@@ -534,12 +534,12 @@ test "spine azure: tail read, small object kept whole (< t.tail), and empty blob
 
         // Direct azure.Object.get(.last) on an empty blob returns an empty Part with total = 0, and .last = 0 is BadRange.
         const obj = try azure.Object.open(&f.transport, .of("az://ctr/empty.parquet"));
-        const part = try obj.get(a, .{ .last = 64 << 10 }, null, null);
+        const part = try obj.get(a, .{ .last = 64 << 10 }, null, &.{});
         try t.expectEqual(@as(usize, 0), part.total);
         try t.expectEqual(@as(usize, 0), part.start);
         try t.expectEqual(@as(usize, 0), part.bytes.len);
-        try t.expectError(error.BadRange, obj.get(a, .{ .last = 0 }, null, null));
-        try t.expectError(error.BadRange, obj.get(a, .{ .span = .{ .start = 0, .len = 0 } }, null, null));
+        try t.expectError(error.BadRange, obj.get(a, .{ .last = 0 }, null, &.{}));
+        try t.expectError(error.BadRange, obj.get(a, .{ .span = .{ .start = 0, .len = 0 } }, null, &.{}));
 
         // Replacing a described blob with an empty blob triggers SourceChanged on pinned reopen without footer snapshot.
         var src = try read.describe(&f.transport, a, t.allocator, &f.endings, az_url);

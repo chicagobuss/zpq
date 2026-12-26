@@ -60,13 +60,13 @@ pub const Object = struct {
         };
     }
 
-    pub fn get(o: Object, a: A, range: store.Range, version: ?[]const u8, into: ?[]u8) !store.Part {
+    pub fn get(o: Object, a: A, range: store.Range, version: ?[]const u8, into: []const []u8) !store.Part {
         const resp = s3.getViaPoolWithOpts(o.io, o.pool, a, o.credentials, o.url, .{
             .range = switch (range) {
                 .last => |n| .suffix(n),
                 .span => |r| .span(r.start, r.start + r.len - 1),
             },
-            .into = into,
+            .into_many = into,
             .prof = o.transport.recorder(),
         }) catch |err| return o.unanswered(err);
         // Gone, or shorter than it was.
@@ -107,7 +107,7 @@ pub const Object = struct {
             416 => return error.TooSmall,
             else => return try o.partOf(a, resp, null),
         };
-        return try o.get(a, .{ .last = n }, null, null);
+        return try o.get(a, .{ .last = n }, null, &.{});
     }
 
     /// One address as given, without expanding `*`.

@@ -926,6 +926,8 @@ pub const GetOpts = struct {
     detect_if_match_rejection: bool = false,
     /// Where the body goes, in place of a buffer of its own.
     into: ?[]u8 = null,
+    /// Multiple target buffers filled in order when non-empty.
+    into_many: []const []u8 = &.{},
     /// Records the request as an `http_get` span when set.
     prof: ?*profile.Thread = null,
 };
@@ -1116,14 +1118,14 @@ pub fn requestViaPool(
                 p.noteS3(io, .{
                     .get = opts.method == .GET,
                     .head = opts.method == .HEAD,
-                    .bytes = if (opts.method == .HEAD) 0 else out.body.len,
+                    .bytes = if (opts.method == .HEAD) 0 else out.bodyLen(),
                     .ttfb_ns = @intCast(@max(0, out.ttfb_ns)),
                 });
                 if (opts.prof != null) {
                     const t_done = clock.monoNs();
                     const first = if (out.first_byte_ns != 0) out.first_byte_ns else t_done;
                     trace.status = out.status;
-                    trace.body_len = out.body.len;
+                    trace.body_len = out.bodyLen();
                     trace.acquire_ns = t_send - t_acquire;
                     trace.ttfb_ns = first - t_send;
                     trace.body_ns = t_done - first;
@@ -1628,7 +1630,12 @@ fn buildAndSend(
         .headers = req_headers.items,
         .keep_error_status = opts.range != null,
     };
-    const response = if (opts.into) |target| http.sendRequestInto(req_arena, conn, request, target, null) else http.sendRequest(req_arena, conn, request);
+    const response = if (opts.into_many.len > 0)
+        http.sendRequestIntoMany(req_arena, conn, request, opts.into_many, null)
+    else if (opts.into) |target|
+        http.sendRequestInto(req_arena, conn, request, target, null)
+    else
+        http.sendRequest(req_arena, conn, request);
     return withRequestSecrets(try response, creds);
 }
 

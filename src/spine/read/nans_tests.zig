@@ -298,7 +298,9 @@ test "spine read: whoever looks for a NaN first asks a store for less, and never
     try t.expectEqualStrings("{\"s\":null}\n", got.text);
     try t.expectEqualStrings(whole.text, got.text);
     try t.expectEqual(0, counts.take(.column_undecided));
-    try t.expect(got.gets <= whole.gets);
+    // Each kept row group's filter column is fetched once (2 footer GETs + 1 per group); `whole` joins touching groups.
+    try t.expectEqual(2 + kept, got.gets);
+    try t.expect(whole.gets < got.gets);
     try t.expectEqual(whole.bytes - spared, got.bytes);
 
     // Whoever wants no other column, or hardly more, asks for all at once.

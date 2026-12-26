@@ -113,8 +113,20 @@ fn fewest() usize {
 }
 /// For the tests, whose files are so small that every gap would be read along.
 pub threadlocal var gap_here: if (testing) ?u64 else void = if (testing) null else {};
-/// For a piece's `bytes` or for one of its feeds.
-const Request = struct { piece: *Piece, load: ?*Load = null, from: usize, len: usize };
+/// One slice of a piece's `bytes` or of a feed load.
+const Slice = struct { piece: *Piece, from: usize, len: usize };
+/// Most pieces that can share one GET when their ranges touch across row groups.
+const most_joined = store.Object.most_into;
+/// For one or more touching pieces' `bytes`, or for one of a piece's feeds.
+const Request = struct {
+    parts: [most_joined]Slice = undefined,
+    n: usize = 1,
+    load: ?*Load = null,
+
+    fn slices(q: *const Request) []const Slice {
+        return q.parts[0..q.n];
+    }
+};
 /// As many row groups that come page by page share the window.
 const most_shares = 8;
 /// A request for less than this takes longer to answer than to transfer.
@@ -240,10 +252,11 @@ pub const Remote = struct {
         // of it. It comes alone, once a worker wants it. Until then nothing passes it.
         const alone = n > window.bytes or p.share != null and n == window.bytes;
         if (alone and (!wanted or r.held > 0)) return false;
-        if (!alone and (r.held >= window.segments or n > window.bytes -| r.paid)) return false;
+        const most_held = if (r.part > 0 and window.segments > 1) window.segments *| most_joined else window.segments;
+        if (!alone and (r.held >= most_held or n > window.bytes -| r.paid)) return false;
         // A tile has to fit beside all that is held. Otherwise what comes ahead of time takes the room of the one that
         // is due, and all of it was fetched for nothing.
-        if (r.held > 0 and r.paid +| n +| r.largest > r.cap()) return false;
+        if (r.held > 0 and r.paid +| n +| @max(r.largest, r.tiles) > r.cap()) return false;
         // The window has room for what the workers are in. Ahead of them no more is asked for than can be under way.
         const under_way = if (window.part == 0) window.bytes else window.jobs *| window.part;
         if (!wanted and r.unbegun > 0 and r.paid - r.begun +| n > under_way) return false;
@@ -388,31 +401,36 @@ pub const Remote = struct {
     }
     /// One of its requests has ended.
     fn arrive(r: *Remote, q: Request, result: anyerror!void) void {
-        const p = q.piece;
         r.requests -= 1;
-        p.active -= 1;
         if (q.load) |load| {
+            const first = q.parts[0];
+            const p = first.piece;
+            p.active -= 1;
             load.active -= 1;
-            result catch |err| if (q.from < load.err_at) {
+            result catch |err| if (first.from < load.err_at) {
                 load.err = err;
-                load.err_at = q.from;
+                load.err_at = first.from;
                 r.unlist(load);
             };
             if (p.active == 0 and p.state == .leaving) r.drop(p);
             r.changed();
             return;
         }
-        result catch |err| if (q.from < p.err_at) {
-            r.failedAt(p - r.pieces.ptr, err);
-            p.err = err;
-            p.err_at = q.from;
-        };
-        if (p.active == 0) {
-            if (p.state == .leaving) {
-                r.drop(p);
-            } else if (p.err) |err| {
-                r.fail(p, err);
-            } else if (p.asked == p.bytes.len) p.state = .here;
+        for (q.slices()) |part| {
+            const p = part.piece;
+            p.active -= 1;
+            result catch |err| if (part.from < p.err_at) {
+                r.failedAt(p - r.pieces.ptr, err);
+                p.err = err;
+                p.err_at = part.from;
+            };
+            if (p.active == 0) {
+                if (p.state == .leaving) {
+                    r.drop(p);
+                } else if (p.err) |err| {
+                    r.fail(p, err);
+                } else if (p.asked == p.bytes.len) p.state = .here;
+            }
         }
         r.changed();
     }
@@ -581,15 +599,13 @@ pub const Remote = struct {
     /// The next request for a feed.
     fn nextPart(r: *Remote, load: *Load) Request {
         const left = load.into.len - load.asked;
-        const q: Request = .{
-            .piece = &r.pieces[load.piece],
-            .load = load,
-            .from = load.asked,
-            .len = r.partOf(left),
-        };
-        load.asked += q.len;
+        const len = r.partOf(left);
+        const p = &r.pieces[load.piece];
+        var q: Request = .{ .load = load };
+        q.parts[0] = .{ .piece = p, .from = load.asked, .len = len };
+        load.asked += len;
         load.active += 1;
-        q.piece.active += 1;
+        p.active += 1;
         r.requests += 1;
         if (load.asked == load.into.len) r.unlist(load);
         return q;
@@ -617,10 +633,37 @@ pub const Remote = struct {
                 if (!r.admit(p, mine != null)) return null;
                 if (p.state != .coming) continue;
             }
-            const q: Request = .{ .piece = p, .from = p.asked, .len = r.partOf(place(p.spans, p.asked).len) };
-            p.asked += q.len;
+            const first = place(p.spans, p.asked);
+            const len = r.partOf(first.len);
+            var q: Request = .{};
+            q.parts[0] = .{ .piece = p, .from = p.asked, .len = len };
+            p.asked += len;
             p.active += 1;
             r.requests += 1;
+            if (r.plan.window.jobs > 0 and r.part > 0 and r.visits == null) {
+                const limit = r.part;
+                var end = first.start + len;
+                var total = len;
+                while (q.n < most_joined and total < limit and
+                    q.parts[q.n - 1].piece.asked == q.parts[q.n - 1].piece.bytes.len)
+                {
+                    r.front += 1;
+                    while (r.front < r.pieces.len and r.pieces[r.front].state == .gone) r.front += 1;
+                    if (r.front >= r.pieces.len or r.front >= r.ahead or r.front > r.failed.n) break;
+                    const other = &r.pieces[r.front];
+                    if (other.file != p.file or other.state != .waiting or other.share != null) break;
+                    if (other.spans.len == 0 or other.spans[0].len == 0 or other.spans[0].start != end) break;
+                    if (!r.admit(other, false)) break;
+                    if (other.state != .coming) break;
+                    const step = @min(other.spans[0].len, limit - total);
+                    q.parts[q.n] = .{ .piece = other, .from = 0, .len = step };
+                    q.n += 1;
+                    other.asked = step;
+                    other.active += 1;
+                    end += step;
+                    total += step;
+                }
+            }
             return q;
         }
         return null;
@@ -635,13 +678,16 @@ pub const Remote = struct {
     fn fetch(r: *Remote, q: Request) !void {
         var scratch = Arena.init(r.memory());
         defer scratch.deinit();
-        const object = &q.piece.file.object;
+        const first = q.parts[0];
+        const object = &first.piece.file.object;
         if (q.load) |load| {
-            _ = try object.fetch(scratch.allocator(), load.start + q.from, load.into[q.from..][0..q.len]);
+            _ = try object.fetch(scratch.allocator(), load.start + first.from, load.into[first.from..][0..first.len]);
             return;
         }
-        const at = place(q.piece.spans, q.from);
-        _ = try object.fetch(scratch.allocator(), at.start, q.piece.bytes[q.from..][0..q.len]);
+        const at = place(first.piece.spans, first.from);
+        var bufs: [most_joined][]u8 = undefined;
+        for (q.slices(), bufs[0..q.n]) |part, *dst| dst.* = part.piece.bytes[part.from..][0..part.len];
+        try object.fetchMany(scratch.allocator(), at.start, bufs[0..q.n]);
     }
     /// Decode the next tile of a piece that is `here`, without the lock. Null if there wasn't room, but now is more.
     ///

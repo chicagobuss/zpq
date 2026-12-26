@@ -2021,3 +2021,191 @@ test "spine read: remote stays deadlock-free with a slow head under can_run_ahea
         }
     }
 }
+
+test "spine read: touching ranges across row groups share one GET" {
+    const remote = @import("remote.zig");
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var f: Fixture = undefined;
+    try f.start(); // 8 row groups x 4 columns (~6.8 KiB each, ~54.5 KiB total)
+    defer f.deinit();
+    const near = try read.describe(null, a, t.allocator, null, "ci/fixtures/parquet/bloom_keys.parquet");
+    const all_cols = [_]C.ReadSlot{ .of(0), .of(1), .of(2), .of(3) };
+    const two_ends = [_]C.ReadSlot{ .of(0), .of(3) };
+
+    // All columns, whole file after the footer in one joined GET, and sliced across 16 KiB parts.
+    const want_all = try Dump.all(a, null, near, .{ .source = .of(0), .columns = &all_cols });
+    const src = try read.describe(&f.transport, a, t.allocator, &f.endings, url);
+    const shapes = [_]struct { part: usize, gets: u32 }{
+        .{ .part = 1 << 20, .gets = 1 },
+        .{ .part = 16 << 10, .gets = 4 },
+    };
+    for (shapes) |c| {
+        const before = .{ f.server.gets, f.server.get_bytes };
+        const p: C.ReadPlan = .{
+            .source = .of(0),
+            .columns = &all_cols,
+            .window = .{ .bytes = 1 << 20, .segments = 8, .jobs = 2, .part = c.part },
+        };
+        const got = try Dump.all(a, &f.transport, src, p);
+        try t.expectEqualStrings(want_all.text.items, got.text.items);
+        try t.expectEqual(c.gets, f.server.gets - before[0]);
+        try t.expect(f.server.get_bytes - before[1] < f.bytes.len);
+    }
+
+    // Two ends with gap bridging off: RG[g].col3 joins RG[g+1].col0, so 8 groups take 9 data GETs instead of 16.
+    const want_ends = try Dump.all(a, null, near, .{ .source = .of(0), .columns = &two_ends });
+    remote.gap_here = 0;
+    defer remote.gap_here = null;
+    {
+        const before = f.server.gets;
+        const p: C.ReadPlan = .{
+            .source = .of(0),
+            .columns = &two_ends,
+            .window = .{ .bytes = 1 << 20, .segments = 8, .jobs = 2, .part = 1 << 20 },
+        };
+        const got = try Dump.all(a, &f.transport, src, p);
+        try t.expectEqualStrings(want_ends.text.items, got.text.items);
+        try t.expectEqual(@as(u32, 9), f.server.gets - before);
+    }
+
+    // A joined GET that reaches into bytes kept with the footer fetches only the missing prefix.
+    remote.gap_here = null;
+    f.transport.tail = 32 << 10;
+    const before_tail = .{ f.server.gets, f.server.get_bytes };
+    const src_tail = try read.describe(&f.transport, a, t.allocator, &f.endings, url);
+    const p_tail: C.ReadPlan = .{
+        .source = .of(0),
+        .columns = &all_cols,
+        .window = .{ .bytes = 1 << 20, .segments = 8, .jobs = 2, .part = 1 << 20 },
+    };
+    const got_tail = try Dump.all(a, &f.transport, src_tail, p_tail);
+    try t.expectEqualStrings(want_all.text.items, got_tail.text.items);
+    try t.expectEqual(@as(u32, 2), f.server.gets - before_tail[0]); // 1 tail GET + 1 prefix GET
+    try t.expect(f.server.get_bytes - before_tail[1] <= f.bytes.len);
+}
+
+test "spine read: a store that fails or changes on a joined GET fails every group in it, and a dropped GET retries" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var f: Fixture = undefined;
+    try f.start();
+    defer f.deinit();
+    const all_cols = [_]C.ReadSlot{ .of(0), .of(1), .of(2), .of(3) };
+    const near = try read.describe(null, a, t.allocator, null, "ci/fixtures/parquet/bloom_keys.parquet");
+    const want = try Dump.all(a, null, near, .{ .source = .of(0), .columns = &all_cols });
+    const src = try read.describe(&f.transport, a, t.allocator, &f.endings, url);
+    const p: C.ReadPlan = .{
+        .source = .of(0),
+        .columns = &all_cols,
+        .window = .{ .bytes = 1 << 20, .segments = 8, .jobs = 1, .part = 16 << 10 },
+    };
+    const lease: C.Lease = .{ .allocator = t.allocator, .bytes = 4 << 20 };
+
+    // 1. A dropped connection or 503 on a joined GET retries and writes every joined slice intact.
+    f.server.drop = "GET /bkt/obj";
+    f.server.apply_dropped = false;
+    defer f.server.drop = null;
+    const retried = try Dump.all(a, &f.transport, src, p);
+    try t.expectEqualStrings(want.text.items, retried.text.items);
+    try t.expectEqual(@as(u32, 1), f.server.dropped);
+
+    // 2. 403 failure or ETag change on the second joined GET (which completes group 2 and brings groups 3..4).
+    for ([_]enum { denied, changed }{ .denied, .changed }) |fault| {
+        const r = try read.open(&f.transport, lease, src, p, 1, &.{}, none, .{});
+        defer r.deinit();
+        defer r.close();
+        const before = f.server.gets;
+        // Group 0's GET also carries group 1 whole and the start of group 2.
+        for (0..2) |g| {
+            try t.expect(try r.segment(0, g));
+            try t.expectEqual(@as(usize, 500), (try r.nextTile(0, .{})).?.offer.tile.len);
+            try t.expectEqual(@as(?C.Next, null), try r.nextTile(0, .{}));
+        }
+        try t.expectEqual(@as(u32, 1), f.server.gets - before);
+        switch (fault) {
+            .denied => {
+                f.server.fail = "GET /bkt/obj";
+                f.server.fail_status = 403;
+                f.server.fail_code = "AccessDenied";
+                f.server.fails_left = 10;
+            },
+            .changed => try f.server.serveVersion("obj", f.bytes, "replaced-version"),
+        }
+        defer {
+            f.server.fail = null;
+            f.server.serveBytes("obj", f.bytes) catch unreachable;
+        }
+        const expected = if (fault == .denied) error.AccessDenied else error.SourceChanged;
+        try t.expect(try r.segment(0, 2));
+        try t.expectError(expected, r.nextTile(0, .{}));
+        const after_fail = f.server.gets;
+        // Groups 3 and 4 shared that failed GET and must fail without sending another request.
+        try t.expect(try r.segment(0, 3));
+        try t.expectError(expected, r.nextTile(0, .{}));
+        try t.expectEqual(after_fail, f.server.gets);
+    }
+}
+
+test "spine read: joined GETs stop at LIMIT and keep fixed-size least memory unchanged" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var f: Fixture = undefined;
+    try f.start();
+    defer f.deinit();
+
+    // LIMIT 2 stops at row group 0 (1 group); LIMIT 2 OFFSET 499 joins groups 0 and 1 into 1 GET and stops before 2.
+    for ([_]struct { sql: []const u8, max_bytes: u64 }{
+        .{ .sql = "SELECT * FROM '" ++ url ++ "' LIMIT 2", .max_bytes = 8_000 },
+        .{ .sql = "SELECT * FROM '" ++ url ++ "' LIMIT 2 OFFSET 499", .max_bytes = 15_000 },
+    }) |case| {
+        var q: query.Query = undefined;
+        const opts: @import("../choose.zig").Settings = .{ .workers = 3, .all_workers = true, .memory = 64 << 20 };
+        try q.init(t.allocator, case.sql, opts, &f.transport, null);
+        defer q.deinit();
+        const before = .{ f.server.gets, f.server.get_bytes };
+        var out: std.Io.Writer.Allocating = .init(a);
+        var sink: query.jsonl.Sink = .init(q.schema(), &out.writer, null);
+        _ = try q.run(t.allocator, sink.sink());
+        try t.expectEqual(@as(usize, 2), std.mem.countScalar(u8, out.written(), '\n'));
+        try t.expectEqual(@as(u32, 1), f.server.gets - before[0]);
+        try t.expect(f.server.get_bytes - before[1] < case.max_bytes);
+    }
+
+    // With fixed sizes (segments=1, jobs=0), touching all-column groups never join, keeping peak memory minimal.
+    const all_cols = [_]C.ReadSlot{ .of(0), .of(1), .of(2), .of(3) };
+    const src = try read.describe(&f.transport, a, t.allocator, &f.endings, url);
+    const p: C.ReadPlan = .{
+        .source = .of(0),
+        .columns = &all_cols,
+        .window = .{ .bytes = 1 << 20, .segments = 1, .jobs = 0, .part = 0 },
+    };
+    const before = f.server.gets;
+    var got: Dump = .{};
+    var budget: ledger.SharedBudget = .{ .limit = 64 << 20 };
+    var charged: ledger.Charged = .{ .child = t.allocator, .budget = &budget };
+    try got.one(a, &f.transport, .{
+        .allocator = charged.allocator(),
+        .bytes = C.Lease.least_bytes,
+        .rows = C.Lease.least_rows,
+    }, src, p);
+    try t.expectEqual(@as(u32, 8), f.server.gets - before);
+    try t.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
+    const least = budget.peak.load(.monotonic);
+    // Exact peak succeeds; one byte less is refused cleanly.
+    for ([_]usize{ least, least - 1 }, [_]bool{ true, false }) |limit, ok| {
+        var b: ledger.SharedBudget = .{ .limit = limit };
+        var ch: ledger.Charged = .{ .child = t.allocator, .budget = &b };
+        var d: Dump = .{};
+        const res = d.one(a, &f.transport, .{
+            .allocator = ch.allocator(),
+            .bytes = C.Lease.least_bytes,
+            .rows = C.Lease.least_rows,
+        }, src, p);
+        try t.expectEqual(@as(usize, 0), b.used.load(.monotonic));
+        if (ok) try res else try t.expectError(error.OutOfMemory, res);
+    }
+}

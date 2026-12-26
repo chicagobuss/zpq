@@ -62,7 +62,7 @@ pub const Object = struct {
         a: A,
         method: http.Method,
         range: ?s3.Range,
-        into: ?[]u8,
+        into: []const []u8,
     ) !http.Response {
         const az = o.credentials.azure orelse return error.NoCredentials;
         const host = try s3.hostFor(a, o.credentials, o.url.bucket);
@@ -75,7 +75,7 @@ pub const Object = struct {
             path: []const u8,
             method: http.Method,
             range: ?s3.Range,
-            into: ?[]u8,
+            into: []const []u8,
 
             fn send(self: @This(), ra: A, conn: *tls.Connection) !http.Response {
                 var range_buf: [64]u8 = undefined;
@@ -106,8 +106,8 @@ pub const Object = struct {
                     .headers = auth.headers,
                     .keep_error_status = self.range != null,
                 };
-                const resp = if (self.into) |target|
-                    try http.sendRequestInto(ra, conn, request, target, null)
+                const resp = if (self.into.len > 0)
+                    try http.sendRequestIntoMany(ra, conn, request, self.into, null)
                 else
                     try http.sendRequest(ra, conn, request);
                 return s3.withAzureSecret(resp, auth.secret);
@@ -136,7 +136,7 @@ pub const Object = struct {
     }
 
     fn headProperties(o: Object, a: A, expected: ?[]const u8) !HeadInfo {
-        const resp = try o.sendRequest(a, .HEAD, null, null);
+        const resp = try o.sendRequest(a, .HEAD, null, &.{});
         if (expected != null and resp.status == 404) return error.SourceChanged;
         if (resp.status != 200) return o.refused(.HeadObject, resp);
         const clen = resp.header("Content-Length") orelse return error.BadResponse;
@@ -144,7 +144,7 @@ pub const Object = struct {
         return .{ .version = try a.dupe(u8, try store.versionOf(a, resp, len, expected)), .len = len };
     }
 
-    pub fn get(o: Object, a: A, range: store.Range, version: ?[]const u8, into: ?[]u8) !store.Part {
+    pub fn get(o: Object, a: A, range: store.Range, version: ?[]const u8, into: []const []u8) !store.Part {
         switch (range) {
             .span => |r| {
                 if (r.len == 0) return error.BadRange;
@@ -161,7 +161,7 @@ pub const Object = struct {
     /// The last `n` bytes, or null if the blob is still at `version`. That takes the one request that says how long it is.
     pub fn newer(o: Object, a: A, n: usize, version: []const u8, len: usize) !?store.Part {
         const head = try o.headProperties(a, null);
-        return if (head.len == len and store.isStill(head.version, version)) null else try o.last(a, n, head, null);
+        return if (head.len == len and store.isStill(head.version, version)) null else try o.last(a, n, head, &.{});
     }
 
     /// How many bytes `get(.last)` brings of an object that has `len`. They are asked for once that is known.
@@ -169,19 +169,23 @@ pub const Object = struct {
         return if (len <= n) len else @min(o.transport.first(len, n), len);
     }
 
-    fn last(o: Object, a: A, n: usize, head: HeadInfo, into: ?[]u8) !store.Part {
+    fn last(o: Object, a: A, n: usize, head: HeadInfo, into: []const []u8) !store.Part {
         if (n == 0) return error.BadRange;
         if (head.len == 0) return .{
-            .bytes = if (into) |buf| buf[0..0] else &.{},
+            .bytes = if (into.len == 1) into[0][0..0] else &.{},
+            .len = 0,
             .start = 0,
             .total = 0,
             .version = head.version,
         };
         const take = o.lastOf(n, head.len);
-        const span_into = if (into) |buf| blk: {
-            if (buf.len < take) return error.BadRange;
-            break :blk buf[0..take];
-        } else null;
+        if (into.len > 1) return error.BadRange;
+        var one: [1][]u8 = undefined;
+        const span_into: []const []u8 = if (into.len == 1) blk: {
+            if (into[0].len < take) return error.BadRange;
+            one[0] = into[0][0..take];
+            break :blk &one;
+        } else &.{};
         return o.get(a, .{ .span = .{ .start = head.len - take, .len = take } }, head.version, span_into);
     }
 

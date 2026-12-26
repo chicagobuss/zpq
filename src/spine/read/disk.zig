@@ -22,7 +22,7 @@ pub const Object = struct {
     }
 
     /// Everything that is lent by a mapping ends with it, so this copies.
-    pub fn get(o: Object, a: A, range: store.Range, version: ?[]const u8, into: ?[]u8) !store.Part {
+    pub fn get(o: Object, a: A, range: store.Range, version: ?[]const u8, into: []const []u8) !store.Part {
         const file = local.map(o.path, version) catch |err| return switch (err) {
             error.OutOfMemory, error.SourceChanged => err,
             error.EmptyFile => error.TooSmall,
@@ -36,10 +36,30 @@ pub const Object = struct {
             .span => |r| .{ r.start, r.len },
         };
         if (start > total or len > total - start) return error.BadRange;
-        const bytes = if (into) |buf| buf[0..len] else try a.alloc(u8, len);
-        @memcpy(bytes, file.bytes[start..][0..len]);
+        var bytes: []const u8 = &.{};
+        if (into.len == 0) {
+            const own = try a.alloc(u8, len);
+            @memcpy(own, file.bytes[start..][0..len]);
+            bytes = own;
+        } else {
+            var want: usize = 0;
+            for (into) |buf| want +|= buf.len;
+            if (want != len) return error.BadRange;
+            var at = start;
+            for (into) |buf| {
+                @memcpy(buf, file.bytes[at..][0..buf.len]);
+                at += buf.len;
+            }
+            if (into.len == 1) bytes = into[0];
+        }
         file.intact(o.path) catch return error.SourceChanged;
-        return .{ .bytes = bytes, .start = start, .total = total, .version = try a.dupe(u8, &local.version(file.stamp)) };
+        return .{
+            .bytes = bytes,
+            .len = len,
+            .start = start,
+            .total = total,
+            .version = try a.dupe(u8, &local.version(file.stamp)),
+        };
     }
 
     pub fn lastOf(_: Object, n: usize, len: usize) usize {
@@ -48,7 +68,7 @@ pub const Object = struct {
 
     /// Nobody keeps the end of a local file from one query to the next.
     pub fn newer(o: Object, a: A, n: usize, _: []const u8, _: usize) !?store.Part {
-        return try o.get(a, .{ .last = n }, null, null);
+        return try o.get(a, .{ .last = n }, null, &.{});
     }
 
     pub fn expand(_: *store.Transport, _: A, _: []const u8) ![]const store.Address {

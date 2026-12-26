@@ -251,6 +251,7 @@ pub const Range = union(enum) { last: usize, span: struct { start: usize, len: u
 /// Part of an object. All of it borrows from the request's allocator, or `bytes` from the buffer it was given.
 pub const Part = struct {
     bytes: []const u8,
+    len: usize,
     start: usize,
     /// The whole object's length.
     total: usize,
@@ -268,8 +269,9 @@ pub const Part = struct {
         const total = std.fmt.parseInt(usize, text[slash + 1 ..], 10) catch return error.BadResponse;
         // First: of another version any part may come.
         const version = try versionOf(a, resp, total, expected);
-        if (last < start or last >= total or resp.body.len != last - start + 1) return error.BadResponse;
-        return .{ .bytes = resp.body, .start = start, .total = total, .version = version };
+        const body_len = resp.bodyLen();
+        if (last < start or last >= total or body_len != last - start + 1) return error.BadResponse;
+        return .{ .bytes = resp.body, .len = body_len, .start = start, .total = total, .version = version };
     }
 };
 
@@ -357,7 +359,7 @@ pub const End = struct {
             end.deinit();
             break :changed now;
         } else switch (store) {
-            inline else => |o| try o.get(arena.allocator(), .{ .last = last }, expected, null),
+            inline else => |o| try o.get(arena.allocator(), .{ .last = last }, expected, &.{}),
         };
         const total = part.total;
         if (total < 12) return error.TooSmall;
@@ -522,23 +524,50 @@ pub const Object = struct {
         return .{ .store = try .open(t, addr), .version = version, .len = len, .kept = kept };
     }
 
+    pub const most_into = 32;
+
     /// Fill `into` with the bytes from `start` on. What the request itself needs beyond its usual size comes from `a`.
     pub fn fetch(obj: Object, a: A, start: usize, into: []u8) ![]const u8 {
-        if (into.len == 0 or start >= obj.len or into.len > obj.len - start) return error.BadRange;
-        // What came with the footer needn't come again.
-        const due = into[0..if (obj.kept) |kept| kept.endings.copyEnd(kept.ending, start, into) else into.len];
-        if (due.len == 0) return into;
+        try obj.fetchMany(a, start, &.{into});
+        return into;
+    }
+
+    /// Fill the slices in `into` one after another with the bytes from `start` on.
+    pub fn fetchMany(obj: Object, a: A, start: usize, into: []const []u8) !void {
+        var total: usize = 0;
+        for (into) |buf| total +|= buf.len;
+        if (total == 0 or into.len > most_into or start >= obj.len or total > obj.len - start) return error.BadRange;
+        // What came with the footer needn't come again. Walk backwards so an eviction mid-walk leaves a single prefix.
+        var trimmed: [most_into][]u8 = undefined;
+        @memcpy(trimmed[0..into.len], into);
+        var count = into.len;
+        var due_len = total;
+        if (obj.kept) |kept| {
+            var pos = start + total;
+            while (count > 0) {
+                const buf = trimmed[count - 1];
+                pos -= buf.len;
+                const missing = kept.endings.copyEnd(kept.ending, pos, buf);
+                due_len -= buf.len - missing;
+                if (missing == 0) {
+                    count -= 1;
+                    continue;
+                }
+                trimmed[count - 1] = buf[0..missing];
+                break;
+            }
+        }
+        if (due_len == 0) return;
         // The headers may arrive with 16 KB of the body behind them or alone. A request that was sent must not fail for
         // want of that little memory: it would have to be sent again.
         var usual: [64 << 10]u8 = undefined;
         var request: std.heap.BufferFirstAllocator = .init(&usual, a);
-        const range: Range = .{ .span = .{ .start = start, .len = due.len } };
+        const range: Range = .{ .span = .{ .start = start, .len = due_len } };
         const part = switch (obj.store) {
-            inline else => |o| try o.get(request.allocator(), range, obj.version, due),
+            inline else => |o| try o.get(request.allocator(), range, obj.version, trimmed[0..count]),
         };
         if (part.total != obj.len) return error.SourceChanged;
-        if (part.start != start or part.bytes.len != due.len) return error.BadResponse;
-        return into;
+        if (part.start != start or part.len != due_len) return error.BadResponse;
     }
 
     /// Keep `bytes`, which begin at `start`, for later queries: as long as the object has this version, and its footer

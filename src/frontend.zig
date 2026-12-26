@@ -1762,3 +1762,150 @@ test "review_windows: local glob handles backslashes" {
     try std.testing.expectEqual(@as(usize, 1), relative.len);
     try std.testing.expectEqualStrings(try std.fmt.allocPrint(arena, "{s}{s}", .{ cwd[0..2], local_name }), relative[0]);
 }
+
+fn globTestEnv(a: std.mem.Allocator, fake: *const zpq.io.fake_s3.FakeS3) !std.process.Environ {
+    const lines = try a.allocSentinel(?[*:0]const u8, 4, null);
+    lines[0] = try std.fmt.allocPrintSentinel(a, "S3_ENDPOINT_URL=http://127.0.0.1:{d}", .{fake.port}, 0);
+    lines[1] = "AWS_REGION=us-east-1";
+    const keys = [_][*:0]const u8{ "AWS_ACCESS_KEY_ID=ak", "AWS_SECRET_ACCESS_KEY=sk" };
+    lines[2] = keys[0];
+    lines[3] = keys[1];
+    return .{ .block = .{ .slice = lines } };
+}
+
+fn globBelow(a: std.mem.Allocator, base: []const u8, names: []const []const u8) ![]const []const u8 {
+    const out = try a.alloc([]const u8, names.len);
+    for (names, out) |name, *o| {
+        try std.testing.expect(std.mem.startsWith(u8, name, base));
+        o.* = name[base.len..];
+    }
+    std.sort.pdq([]const u8, out, {}, struct {
+        fn lt(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.lessThan(u8, x, y);
+        }
+    }.lt);
+    return out;
+}
+
+test "glob: an S3 pattern names the files the same pattern names locally, and none from a subdirectory" {
+    const test_skip = @import("test_skip.zig");
+    if (comptime test_skip.lacks(.posix)) return test_skip.skipNeeding(.posix, "POSIX environment fixture");
+    var fake: zpq.io.fake_s3.FakeS3 = undefined;
+    try fake.start(std.testing.allocator);
+    defer fake.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = @import("test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+
+    const tree = [_][]const u8{
+        "top.parquet",        "dir/p1.parquet",            "dir/p2.parquet",  "dir/q1.parquet",
+        "dir/sub/p1.parquet", "dir/sub/deeper/p9.parquet", "dirx/p1.parquet",
+    };
+    const s3_only = [_][]const u8{ "dir/", "dir/p3.parquet/", "dir//p4.parquet", "dir/sub/" };
+    for (tree ++ s3_only) |key| try fake.serveBytes(key, "x");
+    try tmp.dir.createDirPath(std.testing.io, "dir/sub/deeper");
+    try tmp.dir.createDirPath(std.testing.io, "dirx");
+    for (tree) |name| {
+        const fd = try local_fs.createFile(try std.fmt.allocPrint(a, "{s}/{s}", .{ tmp.path, name }));
+        local_fs.close(fd);
+    }
+
+    const env = try globTestEnv(a, &fake);
+    const Capture = struct {
+        fn write(_: []const u8) void {}
+    };
+    const saved = diagnostic_fn;
+    diagnostic_fn = Capture.write;
+    defer diagnostic_fn = saved;
+    var diag: Diag = .{};
+    const cases = [_]struct { pattern: []const u8, want: []const []const u8 }{
+        .{ .pattern = "dir/p*.parquet", .want = &.{ "dir/p1.parquet", "dir/p2.parquet" } },
+        .{ .pattern = "dir/p*", .want = &.{ "dir/p1.parquet", "dir/p2.parquet" } },
+        .{ .pattern = "dir/*.parquet", .want = &.{ "dir/p1.parquet", "dir/p2.parquet", "dir/q1.parquet" } },
+        .{ .pattern = "dir/*", .want = &.{ "dir/p1.parquet", "dir/p2.parquet", "dir/q1.parquet" } },
+        .{ .pattern = "dir/sub/p*.parquet", .want = &.{"dir/sub/p1.parquet"} },
+        .{ .pattern = "dirx/p*", .want = &.{"dirx/p1.parquet"} },
+        .{ .pattern = "*.parquet", .want = &.{"top.parquet"} },
+        .{ .pattern = "dir/p?.parquet", .want = &.{"dir/p?.parquet"} },
+        .{ .pattern = "dir/p**.parquet", .want = &.{} },
+    };
+    const local_base = try std.fmt.allocPrint(a, "{s}/", .{tmp.path});
+    for (cases) |c| {
+        const remote = try expandGlob(a, std.testing.io, try std.fmt.allocPrint(a, "s3://bkt/{s}", .{c.pattern}), env, &diag);
+        const local = try expandGlob(a, std.testing.io, try std.fmt.allocPrint(a, "{s}{s}", .{ local_base, c.pattern }), env, &diag);
+        const remote_names = try globBelow(a, "s3://bkt/", remote);
+        const local_names = try globBelow(a, local_base, local);
+        try std.testing.expectEqual(c.want.len, remote_names.len);
+        for (c.want, remote_names) |w, got| try std.testing.expectEqualStrings(w, got);
+        try std.testing.expectEqual(local_names.len, remote_names.len);
+        for (local_names, remote_names) |l, r| try std.testing.expectEqualStrings(l, r);
+    }
+    for ([_][]const u8{ "d*/p*.parquet", "dir/*/p*.parquet" }) |pattern| {
+        try std.testing.expectError(error.BadArgs, expandGlob(a, std.testing.io, try std.fmt.allocPrint(a, "s3://bkt/{s}", .{pattern}), env, &diag));
+        try std.testing.expectError(error.BadArgs, expandGlob(a, std.testing.io, try std.fmt.allocPrint(a, "{s}{s}", .{ local_base, pattern }), env, &diag));
+    }
+}
+
+test "glob: keys the listing escapes come back as they were written, and read" {
+    const test_skip = @import("test_skip.zig");
+    if (comptime test_skip.lacks(.posix)) return test_skip.skipNeeding(.posix, "POSIX environment fixture");
+    const metadata = zpq.core.parquet.metadata;
+    var fake: zpq.io.fake_s3.FakeS3 = undefined;
+    try fake.start(std.testing.allocator);
+    defer fake.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = @import("test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+
+    const fixture_bytes = try metadata.readFileSlice("ci/fixtures/parquet/group_order.parquet", a);
+    const fixture_meta = try metadata.open(a, fixture_bytes);
+    const rows = fixture_meta.num_rows;
+
+    const keys = [_][]const u8{
+        "amp/p&1.parquet",       "amp/p<2>.parquet", "amp/p\"3'.parquet", "amp/p&amp;4.parquet", "amp/t\t1.parquet",
+        "amp/p\xc3\xa9.parquet", "amp/q1.parquet",   "a&b/p1.parquet",    "a&b/p2.parquet",      "amp/sub&/p1.parquet",
+    };
+    for (keys) |key| {
+        try fake.serveBytes(key, fixture_bytes);
+        const slash = std.mem.lastIndexOfScalar(u8, key, '/').?;
+        try tmp.dir.createDirPath(std.testing.io, key[0..slash]);
+        const fd = try local_fs.createFile(try std.fmt.allocPrint(a, "{s}/{s}", .{ tmp.path, key }));
+        local_fs.close(fd);
+    }
+    const env = try globTestEnv(a, &fake);
+    var diag: Diag = .{};
+    const local_base = try std.fmt.allocPrint(a, "{s}/", .{tmp.path});
+    const patterns = [_]struct { pattern: []const u8, count: usize }{
+        .{ .pattern = "amp/p*.parquet", .count = 5 },
+        .{ .pattern = "amp/t*", .count = 1 },
+        .{ .pattern = "amp/*", .count = 7 },
+        .{ .pattern = "amp/q*", .count = 1 },
+        .{ .pattern = "a&b/p*.parquet", .count = 2 },
+    };
+    for (patterns) |c| {
+        const remote = try expandGlob(a, std.testing.io, try std.fmt.allocPrint(a, "s3://bkt/{s}", .{c.pattern}), env, &diag);
+        const local = try expandGlob(a, std.testing.io, try std.fmt.allocPrint(a, "{s}{s}", .{ local_base, c.pattern }), env, &diag);
+        const remote_names = try globBelow(a, "s3://bkt/", remote);
+        const local_names = try globBelow(a, local_base, local);
+        try std.testing.expectEqual(c.count, remote_names.len);
+        try std.testing.expectEqual(local_names.len, remote_names.len);
+        for (local_names, remote_names) |l, r| try std.testing.expectEqualStrings(l, r);
+    }
+    // Every expanded key reads back from S3 with no 404, and their footers' rows add up.
+    const matched = try expandGlob(a, std.testing.io, "s3://bkt/amp/p*.parquet", env, &diag);
+    try std.testing.expectEqual(@as(usize, 5), matched.len);
+    var total_rows: i64 = 0;
+    for (matched) |url_str| {
+        const parsed = try s3.Url.parse(url_str);
+        const creds = try s3.Credentials.fromEnvForUrl(a, env, parsed);
+        const resp = try s3.get(a, creds, parsed, null);
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        const meta = try metadata.open(a, resp.body);
+        total_rows += meta.num_rows;
+    }
+    try std.testing.expectEqual(5 * rows, total_rows);
+}

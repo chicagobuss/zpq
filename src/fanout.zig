@@ -1,7 +1,5 @@
 //! Shared CLI/Lambda coordinator entry point. Only the Invoke adapter knows Lambda transport.
 const std = @import("std");
-const route = @import("frontend/route.zig");
-const joined = @import("engine/fanout.zig");
 pub const coordinator = @import("coordinator.zig");
 const invoke = @import("io/invoke.zig");
 const memory = @import("core/memory.zig");
@@ -63,10 +61,8 @@ fn handleOver(
 ) ![]u8 {
     const backing = charged.allocator();
     pool.beginRequest(io);
-    var fixed_limit = false;
     errdefer {
-        if (!fixed_limit and pool.worker_reason.len == 0)
-            pool.coordinator_limit = charged.budget.limit;
+        if (pool.worker_reason.len == 0) pool.coordinator_limit = charged.budget.limit;
     }
     const started = clock.monoNs();
     var arena = std.heap.ArenaAllocator.init(backing);
@@ -74,12 +70,6 @@ fn handleOver(
     const a = arena.allocator();
     const event = try std.json.parseFromSliceLeaky(Event, a, body, .{ .parse_numbers = false });
     if (event.request != .object) return error.UnsupportedFanoutQuery;
-    const engine = try route.fanout(a, env);
-    if (engine == .today) {
-        // Keep the original coordinator's fixed allowance and diagnostics.
-        fixed_limit = true;
-        charged.budget.limit = 512 << 20;
-    }
     const region = event.region orelse envValue(env, "AWS_REGION") orelse envValue(env, "AWS_DEFAULT_REGION");
     // Local endpoints need no region; function path construction still has one uniform contract.
     if (event.counts != null and event.row_group_counts != null) return error.ConflictingCounts;
@@ -94,14 +84,7 @@ fn handleOver(
     const before = pool.connections.snapshotStats();
     const retries_before = pool.snapshotRetries();
     var rows: []const u8 = undefined;
-    var out = if (engine == .today) try joined.run(a, backing, client.transport(), event.request, .{
-        .workers = event.workers,
-        .concurrency = event.concurrency,
-        .counts = event.counts orelse event.row_group_counts,
-        .order_by = event.order_by,
-        .limit = event.limit,
-        .changed_input = &pool.changed_input,
-    }) else blk: {
+    var out = out: {
         const report = try coordinator.run(a, charged, &client, event.request, .{
             .workers = event.workers,
             .concurrency = event.concurrency,
@@ -110,7 +93,7 @@ fn handleOver(
             .limit = event.limit,
         });
         rows = report.rows;
-        break :blk report.stats;
+        break :out report.stats;
     };
     const after = pool.connections.snapshotStats();
     var transport: std.json.Value = .{ .object = .{} };
@@ -130,7 +113,6 @@ fn handleOver(
     try out.object.put(a, "transport", transport);
     try out.object.put(a, "coordinator_setup_ms", .{ .float = @as(f64, @floatFromInt(ready_ns - started)) / 1e6 });
     try out.object.put(a, "e2e_ms", .{ .float = @as(f64, @floatFromInt(clock.monoNs() - started)) / 1e6 });
-    if (engine == .today) return std.json.Stringify.valueAlloc(gpa, out, .{});
     const wire = try std.json.Stringify.valueAlloc(backing, coordinator.Report{ .stats = out, .rows = rows }, .{});
     defer backing.free(wire);
     // The caller owns the final copy. Charge it until ownership passes out of this request.
@@ -150,23 +132,13 @@ test "fanout event: legacy count hints decode and conflicting aliases refuse bef
     try std.testing.expectError(error.ConflictingCounts, handle(std.testing.io, std.testing.allocator, .empty, &pool, "{\"endpoints\":[\"invalid\"],\"request\":{},\"counts\":[8],\"row_group_counts\":[8]}"));
 }
 
-test "fanout handler refuses unknown and impossible engine requests before connecting" {
-    if (route.nameForTests(.spine) == null or @import("builtin").os.tag == .windows) return error.SkipZigTest;
+test "fanout handler refuses a request without inputs before connecting" {
     const t = std.testing;
     var pool: invoke.Pool = undefined;
     try pool.init(t.allocator);
     defer pool.deinit();
-    for ([_]struct { [*:0]const u8, []const u8, anyerror }{
-        .{ "ZPQ_ENGINE=other", "{}", error.UnknownEngine },
-        .{ "ZPQ_ENGINE=spine", "{\"join\":{}}", error.NoWorkersOrInputs },
-        .{ "ZPQ_ENGINE=today", "{\"sql\":\"SELECT 1\"}", error.UnsupportedFanoutQuery },
-    }) |case| {
-        const lines = [_:null]?[*:0]const u8{case[0]};
-        const env: std.process.Environ = .{ .block = .{ .slice = &lines } };
-        const body = try std.fmt.allocPrint(t.allocator, "{{\"endpoints\":[\"http://127.0.0.1:1\"],\"request\":{s}}}", .{case[1]});
-        defer t.allocator.free(body);
-        try t.expectError(case[2], handle(t.io, t.allocator, env, &pool, body));
-    }
+    const body = "{\"endpoints\":[\"http://127.0.0.1:1\"],\"request\":{\"join\":{}}}";
+    try t.expectError(error.NoWorkersOrInputs, handle(t.io, t.allocator, .empty, &pool, body));
 }
 
 test "fanout reports the coordinator allowance only when its own budget runs out" {

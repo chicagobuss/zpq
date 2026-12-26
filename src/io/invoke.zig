@@ -1,6 +1,5 @@
 //! Lambda Invoke over zpq's pooled HTTP/TLS and SigV4, or unsigned local Invoke endpoints.
 const std = @import("std");
-const fanout = @import("../engine/fanout.zig");
 const pool_mod = @import("pool.zig");
 const http = @import("http.zig");
 const s3 = @import("s3.zig");
@@ -25,7 +24,7 @@ const HttpFailure = struct {
         var out: HttpFailure = .{ .index = index, .status = response.status, .attempts = attempts };
         var name = response.header("x-amzn-ErrorType") orelse "";
         if (name.len == 0) {
-            const body = fanout.parse(a, response.body[0..@min(response.body.len, 4096)]) catch return out;
+            const body = std.json.parseFromSliceLeaky(std.json.Value, a, response.body[0..@min(response.body.len, 4096)], .{ .parse_numbers = false }) catch return out;
             if (body == .object) for ([_][]const u8{ "__type", "code", "errorType", "Type" }) |key| {
                 if (body.object.get(key)) |v| if (v == .string) {
                     name = v.string;
@@ -95,10 +94,6 @@ const Slots = struct {
 pub const Pool = struct {
     connections: pool_mod.Pool(256) = undefined,
     slots: Slots = .{},
-    capability_key: [32]u8 = @splat(0),
-    /// The structured plan versions the pinned Lambda advertised (`fanout.Transport.plan_versions`); 0 until asked.
-    plan_versions: u8 = 0,
-    aligned_v1: bool = false,
     changed_input: @import("../core/diag.zig").Text = .{},
     coordinator_limit: ?usize = null,
     worker_reason: @import("../core/diag.zig").Text = .{},
@@ -286,41 +281,9 @@ pub const Client = struct {
     endpoints: []const Endpoint,
     /// Non-null only for AWS; local endpoints never inspect credentials.
     region: ?[]const u8 = null,
-    pub fn transport(self: *Client) fanout.Transport {
-        var known: ?*u8 = null;
-        if (self.region) |region| if (self.endpoints.len == 1) {
-            const path = self.endpoints[0].path;
-            if (std.mem.indexOf(u8, path, "?Qualifier=")) |q| {
-                const version = path[q + "?Qualifier=".len ..];
-                var immutable = version.len > 0;
-                for (version) |ch| if (!std.ascii.isDigit(ch)) {
-                    immutable = false;
-                };
-                if (immutable) {
-                    var hash = std.crypto.hash.sha2.Sha256.init(.{});
-                    hash.update(region);
-                    hash.update(self.endpoints[0].authority);
-                    hash.update(path);
-                    const key = hash.finalResult();
-                    if (!std.mem.eql(u8, &key, &self.pool.capability_key)) {
-                        self.pool.capability_key = key;
-                        self.pool.plan_versions = 0;
-                        self.pool.aligned_v1 = false;
-                    }
-                    known = &self.pool.plan_versions;
-                }
-            }
-        };
-        return .{
-            .ctx = self,
-            .invoke = invoke,
-            .plan_versions = known,
-            .aligned_v1 = if (known != null) &self.pool.aligned_v1 else null,
-            .endpoints = self.endpoints.len,
-        };
-    }
-    fn invoke(ctx: *anyopaque, a: A, index: usize, body: []const u8) ![]const u8 {
-        const self: *Client = @ptrCast(@alignCast(ctx));
+
+    /// Sends one request to the worker of this place in the list and gives its answer, which lives as long as `a`.
+    pub fn invoke(self: *Client, a: A, index: usize, body: []const u8) ![]const u8 {
         return self.request(a, index, body, null);
     }
 

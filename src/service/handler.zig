@@ -181,14 +181,6 @@ pub const Admission = struct {
     pub const Refusal = error{ OverCeiling, WaitTimeout, Closed };
 };
 
-pub const Legacy = *const fn (
-    allocator: std.mem.Allocator,
-    env: std.process.Environ,
-    input: ?[]const u8,
-    filter: ?[]const u8,
-    body: []const u8,
-) anyerror![]u8;
-
 /// Answer one JSON request with a JSON response, an `{"error":...}` one for a request or query that fails. The same
 /// request schema and response shapes for the Lambda and for libzpq; inputs and `output_url` may be local paths as
 /// well as `s3://` URLs. Runs on `pool`'s connections and metadata cache, which outlive the request. Errors only when
@@ -199,9 +191,8 @@ pub fn handle(
     env: std.process.Environ,
     body: []const u8,
     pool: *PersistentPool,
-    legacy: ?Legacy,
 ) ![]u8 {
-    return handleStaged(io, allocator, env, body, pool, legacy, null);
+    return handleStaged(io, allocator, env, body, pool, null);
 }
 
 /// An embedding caller may retain publication until its response is fully allocated. It must commit or abort.
@@ -211,19 +202,17 @@ pub fn handleStaged(
     env: std.process.Environ,
     body: []const u8,
     pool: *PersistentPool,
-    legacy: ?Legacy,
     staged: ?*zpq.output_publication.OutputPublication,
 ) ![]u8 {
-    return handleWithColumns(io, allocator, env, body, pool, legacy, staged, null);
+    return handleWithColumns(io, allocator, env, body, pool, staged, null);
 }
 
 /// Who takes an answer in columns as they come, from whichever engine runs the request.
 pub const Columns = struct {
-    today: engine.ColumnarSink,
     spine: if (@hasDecl(zpq.spine, "arrow")) zpq.spine.arrow.Out else void,
 };
 
-pub fn handleWithColumns(io: std.Io, allocator: std.mem.Allocator, env: std.process.Environ, body: []const u8, pool: *PersistentPool, legacy: ?Legacy, staged: ?*zpq.output_publication.OutputPublication, columns: ?Columns) ![]u8 {
+pub fn handleWithColumns(io: std.Io, allocator: std.mem.Allocator, env: std.process.Environ, body: []const u8, pool: *PersistentPool, staged: ?*zpq.output_publication.OutputPublication, columns: ?Columns) ![]u8 {
     if (body.len == 0) {
         return std.fmt.allocPrint(allocator, "{{\"error\":\"empty_body\"}}", .{});
     }
@@ -331,10 +320,6 @@ pub fn handleWithColumns(io: std.Io, allocator: std.mem.Allocator, env: std.proc
         // engine, so options like `scan_all` flow without touching them.
         // The profile's buffers come out of the query's budget, sized to it (`profile.Options.forBudget`).
         const prof_opts = zpq.profile.Options.forBudget(budget);
-        const runs_on = switch (try engineFor(allocator, env, pool, &req, budget)) {
-            .engine => |chosen| chosen,
-            .refused => |response| return response,
-        };
         // A query that aggregates or writes holds its whole budget while it runs, where a gate is set.
         const runs = columns != null or req.sql != null or req.aggregate != null or req.group_by != null or req.output_url != null or
             req.plan != null or req.part != null;
@@ -365,8 +350,8 @@ pub fn handleWithColumns(io: std.Io, allocator: std.mem.Allocator, env: std.proc
             var query_buf: [MAX_PROFILE_QUERY]u8 = undefined;
             meta.query = zpq.profile.utf8Prefix(zpq.core.remote_url.redactQueriesBuf(&query_buf, trimmed), MAX_PROFILE_QUERY);
             meta.s3_preconnect_ns = pool.preconnect_ns;
-            meta.engine = if (runs_on == .spine) "spine" else zpq.route.nameForTests(.today);
-            if (runs_on == .spine) meta.parallelism = workersOf(req.parallelism, env);
+            meta.engine = "spine";
+            meta.parallelism = workersOf(req.parallelism, env);
             // Read, not stored: requests on one pool may run at once (libzpq).
             if (pool.initialized.load(.acquire))
                 meta.s3_preconnect_opened = pool.inner.preconnect_parked.load(.monotonic);
@@ -399,29 +384,23 @@ pub fn handleWithColumns(io: std.Io, allocator: std.mem.Allocator, env: std.proc
             null;
         const query_memory = engineShare(after_profiler, 0, plan_ledger.used.load(.monotonic)) orelse
             return engineError(allocator, error.ExceededMemoryBudget, &Diag{});
-        var qa: engine.QueryArgs = .{
+        const options: Options = .{
             .inputs = req.inputs,
             .parallelism = req.parallelism,
-            .filter = req.filter,
             .output = req.output_url,
             .fsync = req.fsync orelse zpq.output_publication.default_fsync,
-            .columns = req.columns,
-            .select = req.select,
             .codec = output_codec,
             .parquet_version = parquet_version,
             .compress_priority = compress_priority,
             .scan_all = req.scan_all,
             .trust_stats = req.trust_stats,
-            .cache = req.cache,
-            .unordered = req.unordered,
             .max_memory = query_memory,
             .max_memory_explicit = max_memory,
             .row_group = row_group,
             .bloom_filters = bloom_filters,
             .bloom_filters_enabled = req.bloom_filters_enabled,
-            .row_groups = req.row_groups,
+            .profiler = profiler,
         };
-        qa.profiler = profiler;
         var trace: ?TraceTarget = if (profiled) if (req.profile_url) |url| .{ .url = url } else null else null;
         // What a request writes can be none of the files that it names, however they are spelled. The new engine compares
         // again, its output too, once it knows the files behind a text or a pattern.
@@ -434,87 +413,24 @@ pub fn handleWithColumns(io: std.Io, allocator: std.mem.Allocator, env: std.proc
                     return budgetRefusal(allocator, &names.charged, err);
                 to.keepOff(names.allocator(), env, files) catch |err|
                     return if (err == error.ProfileUrlConflict) refusedTrace(allocator, err) else budgetRefusal(allocator, &names.charged, err);
-                to.apart = runs_on == .today and req.sql == null and for (files) |file| {
-                    if (std.mem.indexOfScalar(u8, file, '*') != null) break false;
-                } else true;
             }
-            if (runs_on == .today) if (req.output_url) |output| zpq.io.same_object.checkNotInput(names.allocator(), env, output, req.inputs) catch |err|
-                return budgetRefusal(allocator, &names.charged, err);
         }
-        qa.columnar_sink = if (columns) |taker| taker.today else null;
 
         const result_cap: ResultCap = if (columns != null)
             .{ .bytes = std.math.maxInt(usize) / 3, .lambda = false }
         else
             .of(req.max_result_bytes, budget, zpq.core.system.onLambda(env));
-        // A request that asks for nothing is the same to both engines: it ends at the bottom.
-        if (runs_on == .spine and (runs or req.operation == .prepare_aggregate)) {
+        if (runs or req.operation == .prepare_aggregate) {
             const whole = zpq.profile.Span.begin(zpq.profile.threadOf(profiler, .main));
-            const response = try runSpine(io, allocator, env, pool, qa, &req, result_cap, columns, staged, if (trace) |*to| to else null, if (asked) |*it| it else null);
+            const response = try runSpine(io, allocator, env, pool, options, &req, result_cap, columns, staged, if (trace) |*to| to else null, if (asked) |*it| it else null);
             whole.end(.query, zpq.profile.args(.{}));
             const p = profiler orelse return response;
             return attachProfile(io, allocator, env, pool, p, trace, budget, result_cap, response);
         }
-        if (req.sql) |sql| {
-            // `Request.parse` lets nothing stand beside `sql` that would send it here.
-            if (comptime !zpq.route.reachesToday(.empty)) {
-                const captured: Captured = .begin();
-                defer captured.end();
-                var diag: Diag = .{};
-                return explained(allocator, zpq.route.refuse(null, &diag), &diag);
-            }
-            const response = try runSql(io, allocator, env, pool, qa, sql, result_cap);
-            const p = profiler orelse return response;
-            return attachProfile(io, allocator, env, pool, p, trace, budget, result_cap, response);
-        }
-
-        // or group-by wins, then write, then the legacy single-file diagnostics.
-        if (qa.plan_source == null and (req.aggregate != null or req.group_by != null)) {
-            var flags_arena = std.heap.ArenaAllocator.init(allocator);
-            defer flags_arena.deinit();
-            const parsed = try zpq.core.meaning.ParsedQuery.parseFlags(flags_arena.allocator(), .{
-                .aggregate = req.aggregate,
-                .group_by = req.group_by,
-                .filter = req.filter,
-                .column_order = req.column_order,
-                .rules = zpq.core.meaning.Rules.flags,
-            });
-            qa.plan_source = engine.meaning_plan.source(&parsed);
-            const response = try runAggregate(io, allocator, env, pool, qa, result_cap, null);
-            const p = profiler orelse return response;
-            return attachProfile(io, allocator, env, pool, p, trace, budget, result_cap, response);
-        }
-        if (qa.kind() != .rows) {
-            const response = try runAggregate(io, allocator, env, pool, qa, result_cap, null);
-            const p = profiler orelse return response;
-            return attachProfile(io, allocator, env, pool, p, trace, budget, result_cap, response);
-        }
-        if (qa.output != null) {
-            const response = try runWrite(io, allocator, env, pool, qa, staged);
-            const p = profiler orelse return response;
-            return attachProfile(io, allocator, env, pool, p, trace, budget, result_cap, response);
-        }
-        if (columns != null) {
-            var registry = persistentPoolAdapter(pool);
-            var diag: Diag = .{};
-            qa.diag = &diag;
-            _ = engine.runPrintSink(.{ .gpa = allocator, .env = env, .io = io, .pool_registry = &registry, .meta_cache = pool.metaCache(), .worker_io = pool.worker_io }, qa, .jsonl, null, -1, 0, null) catch |err| return engineError(allocator, err, &diag);
-            return allocator.dupe(u8, "{}");
-        }
-        const f = legacy orelse return rejectResponse(
-            allocator,
-            "bad_request",
-            "NoOperation",
-            "expected",
-            "aggregate, group_by or output_url",
-        );
-        return f(allocator, env, if (req.inputs.len > 0) req.inputs[0] else null, qa.filter, body);
+        return rejectResponse(allocator, "bad_request", "NoOperation", "expected", "aggregate, group_by or output_url");
     }
 
-    // Not a JSON object.
-    const f = legacy orelse
-        return std.fmt.allocPrint(allocator, "{{\"error\":\"bad_json\",\"reason\":\"NotAnObject\"}}", .{});
-    return f(allocator, env, null, null, body);
+    return allocator.dupe(u8, "{\"error\":\"bad_json\",\"reason\":\"NotAnObject\"}");
 }
 
 // Each caller owns diagnostics and parsing state; concurrent requests must never share query state.
@@ -528,39 +444,28 @@ fn captureSqlMessage(message_in: []const u8) void {
     sql_message_len += n;
 }
 
-fn runSql(
-    io: std.Io,
-    allocator: std.mem.Allocator,
-    env: std.process.Environ,
-    pool: *PersistentPool,
-    options: engine.QueryArgs,
-    sql: []const u8,
-    result_cap: ResultCap,
-) ![]u8 {
-    if (comptime !has_sql) {
-        return rejectResponse(allocator, "engine", "SqlNotCompiledIn", "message", no_sql_message);
-    } else {
-        const captured: Captured = .begin();
-        defer captured.end();
-        var diag: Diag = .{};
-        var parse_arena = std.heap.ArenaAllocator.init(allocator);
-        defer parse_arena.deinit();
-        var capped: Capped = .{ .parent = allocator, .cap = result_cap.memory() };
-        const result_memory = capped.allocator();
-        const sql_arena = parse_arena.allocator();
-        var scratch: ScratchCharge = .{ .limit = options.max_memory };
-        var top: SqlStages = .{ .io = io, .gpa = allocator, .result_memory = result_memory, .arena = sql_arena, .env = env, .pool = pool, .options = options, .diag = &diag, .scratch = &scratch };
-        return result_cap.admit(allocator, top.runText(sql, .{}) catch |err| {
-            if (capped.hit) return resultTooLarge(allocator, result_cap);
-            if (err == error.OutOfMemory) return err;
-            return explained(allocator, err, &diag);
-        });
-    }
-}
-
 /// Whether this program includes the SQL frontend (`-Dsql=true`, always true for libzpq).
 const has_sql = @hasDecl(zpq.core.expr.sql_parser, "parseSqlQuery");
 const no_sql_message = "this build has no SQL frontend (built with -Dsql=false)";
+
+/// What a request says about how its query runs and what it writes, read and checked.
+const Options = struct {
+    inputs: []const []const u8,
+    parallelism: usize,
+    output: ?[]const u8,
+    fsync: bool,
+    codec: ?schema.CompressionCodec,
+    parquet_version: schema.ParquetVersion,
+    compress_priority: engine.CompressPriority,
+    scan_all: bool,
+    trust_stats: bool,
+    max_memory: usize,
+    max_memory_explicit: ?usize,
+    row_group: engine.RowGroupTarget,
+    bloom_filters: []const engine.BloomSpec,
+    bloom_filters_enabled: bool,
+    profiler: ?*zpq.profile.Profiler,
+};
 
 /// The new engine's answer to a request, or what it says about an error.
 fn runSpine(
@@ -568,7 +473,7 @@ fn runSpine(
     allocator: std.mem.Allocator,
     env: std.process.Environ,
     pool: *PersistentPool,
-    options: engine.QueryArgs,
+    options: Options,
     req: *const request.Request,
     result_cap: ResultCap,
     columns: ?Columns,
@@ -679,7 +584,7 @@ fn filesNamed(arena: std.mem.Allocator, req: *const request.Request) ![]const []
             try addTables(arena, &files, try zpq.core.expr.syntax_json.join(arena, value));
     }
     if (req.output_url) |output| try files.append(arena, output);
-    if (req.join) |value| try addTables(arena, &files, try engine.fanout_plan.decodeJoin(arena, value));
+    if (req.join) |value| try addTables(arena, &files, try zpq.core.expr.syntax_json.join(arena, value));
     return files.items;
 }
 
@@ -829,36 +734,6 @@ fn explained(allocator: std.mem.Allocator, err: anyerror, diag: *const Diag) ![]
     return out.toOwnedSlice();
 }
 
-/// The engine for a request, or the response that says by name why none takes it.
-fn engineFor(
-    allocator: std.mem.Allocator,
-    env: std.process.Environ,
-    pool: *const PersistentPool,
-    req: *const request.Request,
-    budget: usize,
-) !union(enum) { engine: zpq.route.Engine, refused: []u8 } {
-    const asked = zpq.route.forTests(env) catch |err| return .{ .refused = try engineError(allocator, err, &.{}) };
-    if (req.part != null or req.plan != null or req.operation == .prepare_aggregate or req.operation.isPartial()) {
-        // A part of a query that others share: only the new engine knows those.
-        return if (asked != .today) .{ .engine = .spine } else .{ .refused = try engineError(allocator, error.UnsupportedQuery, &.{}) };
-    }
-    if (comptime !has_sql) {
-        if (req.sql != null) return .{ .refused = try rejectResponse(allocator, "engine", "SqlNotCompiledIn", "message", no_sql_message) };
-    }
-    const captured: Captured = .begin();
-    defer captured.end();
-    var diag: Diag = .{};
-    const statement: zpq.route.Statement = .{
-        .query = if (req.sql) |sql| .{ .sql = sql } else .{ .flags = flagsOf(req, null) },
-        .admit = spineAdmission(pool, env, budget),
-    };
-    const choice = zpq.route.choose(allocator, asked, .empty, statement, &diag) catch |err| {
-        if (err == error.OutOfMemory) return error.OutOfMemory;
-        return .{ .refused = try explained(allocator, err, &diag) };
-    };
-    return .{ .engine = choice.engine };
-}
-
 /// Which requests write: rows go to `output_url`, and the trace of a query to `profile_url`. Any other request with one of
 /// them is refused by name before anything is opened, so nobody gets an answer without the file, or a file and an error.
 /// (`sql` and what a coordinator sends have their own fields, and `Request.parse` lets no `output_url` stand beside them.)
@@ -881,217 +756,6 @@ fn misplaced(req: *const request.Request, columns: bool) ?struct { reason: []con
 /// How many workers the new engine gets: as many as the request says, or else what the computer has.
 fn workersOf(asked: usize, env: std.process.Environ) usize {
     return if (asked > 0) asked else zpq.core.system.discoverAvailableParallelism(env);
-}
-
-/// How one SQL text of a request runs, beyond the request's own options.
-const SqlRun = struct {
-    /// A stage: the rows go into this scratch Parquet file, not the response.
-    out: ?[]const u8 = null,
-    /// zpq's own text over queries already admitted (`setops.Origin.generated`), held to no depth limit.
-    internal: bool = false,
-    /// A plan a stage rule built from the parse tree (`stage_plan.Action.bound`): nothing left to parse or stage.
-    prebuilt: ?*const zpq.core.expr.sql_parser.ParsedQuery = null,
-    in_stage_rewrite: bool = false,
-    preserve_required_i64: bool = false,
-
-    fn admission(run: SqlRun, pool: *const PersistentPool, env: std.process.Environ, options: engine.QueryArgs) zpq.spine.Admit {
-        if (run.internal) return .{ .limits = .{ .max_expression_depth = std.math.maxInt(u32) } };
-        return sqlAdmission(pool, env, options);
-    }
-};
-
-/// A request's multi-stage SQL (CTEs, derived tables, set operations, windows), as the CLI runs it: `engine.stages`
-/// plans the stages, and every text it hands back (a stage, the final query, a rewrite) comes through `runText` again.
-/// Stages go to scratch Parquet files on disk, never the in-memory store, and read S3 through the request's pool.
-const SqlStages = struct {
-    io: std.Io,
-    gpa: std.mem.Allocator,
-    result_memory: std.mem.Allocator,
-    arena: std.mem.Allocator,
-    env: std.process.Environ,
-    pool: *PersistentPool,
-    options: engine.QueryArgs,
-    diag: *Diag,
-    scratch: *ScratchCharge,
-    run: SqlRun = .{},
-    /// A CTE's scratch directory while its stages run: a branch there keeps its required INT64 columns.
-    cte_dir: ?[]const u8 = null,
-    names: zpq.frontend.ColumnNames = undefined,
-    /// The response the last query of this text built (`finish`, a rewrite or a bound plan).
-    answer: ?[]u8 = null,
-
-    fn runText(self: *SqlStages, sql: []const u8, run: SqlRun) ![]u8 {
-        if (run.prebuilt != null) return self.execute(sql, run);
-        var inner = self.*;
-        inner.run = run;
-        inner.cte_dir = null;
-        inner.answer = null;
-        var schemas: engine.join.LocalSchemas = .{ .arena = self.arena, .ctx = .{ .gpa = self.gpa, .io = self.io, .env = self.env, .diag = self.diag } };
-        defer schemas.deinit();
-        inner.names = .{ .schemas = &schemas, .io = self.io, .env = self.env, .diag = self.diag };
-        const threads = if (self.options.parallelism > 0) self.options.parallelism else zpq.core.system.discoverAvailableParallelism(self.env);
-        errdefer if (inner.answer) |built| self.result_memory.free(built);
-        const outcome = try engine.stages.dispatch(.{
-            .gpa = self.gpa,
-            .io = self.io,
-            .env = self.env,
-            .diag = self.diag,
-            .arena = self.arena,
-            .raw_query = sql,
-            // A stage's own stages keep their scratch beside its file, inside the outer scratch directory.
-            .output = run.out,
-            .explain = false,
-            .max_memory = self.options.max_memory,
-            .internal_text = run.internal,
-            .preserve_required_i64 = run.preserve_required_i64,
-            .in_stage_rewrite = run.in_stage_rewrite,
-            .admit = run.admission(self.pool, self.env, self.options),
-            .stager = .{ .ptr = &inner, .stage = stage, .finish = finish, .say = captureSqlMessage, .threads = threads },
-            .host = .{
-                .ctx = &inner,
-                .run_rewritten = runRewritten,
-                .run_bound = runBound,
-                .table_columns = tableColumns,
-                .set_cte_dir = setCteDir,
-                .set_mem_store = setMemStore,
-            },
-            .threads = threads,
-        });
-        if (!outcome.handled) return self.execute(outcome.query, run);
-        return inner.answer orelse self.gpa.alloc(u8, 0);
-    }
-
-    fn execute(self: *SqlStages, sql: []const u8, run: SqlRun) ![]u8 {
-        var registry = persistentPoolAdapter(self.pool);
-        const ctx: engine.Context = .{
-            .gpa = self.gpa,
-            .env = self.env,
-            .io = self.io,
-            .diag = self.diag,
-            .pool_registry = &registry,
-            .meta_cache = self.pool.metaCache(),
-            .worker_io = self.pool.worker_io,
-        };
-        const query: SqlQuery = .{ .ctx = ctx, .stages = self, .out = run.out };
-        return engine.sql_open.run([]u8, .{
-            .ctx = ctx,
-            .arena = self.arena,
-            .sql = sql,
-            .prebuilt = run.prebuilt,
-            .admit = run.admission(self.pool, self.env, self.options),
-            .max_memory = self.options.max_memory,
-            // A stage's file and the response are built anew by each attempt; an embedder's sink has taken what it got.
-            .output = if (run.out == null and self.options.columnar_sink != null) .shared else .own,
-            .threads = self.options.parallelism,
-            .stage = run.out != null,
-        }, query, executeBound);
-    }
-
-    fn stage(ptr: *anyopaque, sql: []const u8, out: []const u8, leaf: bool) anyerror!void {
-        const self: *SqlStages = @ptrCast(@alignCast(ptr));
-        // A runner that thinks its stages are in memory has not made the directory.
-        if (std.fs.path.dirname(out)) |dir| if (dir.len > 0) try engine.setops.ensureScratchDir(self.io, dir);
-        const keep_i64 = leaf and self.cte_dir != null and self.run.preserve_required_i64;
-        // A stage's text writes its file and answers nothing to free.
-        _ = try self.runText(sql, .{ .out = out, .internal = !leaf, .in_stage_rewrite = self.run.in_stage_rewrite, .preserve_required_i64 = keep_i64 });
-        try self.scratch.charge(self.io, self.arena, out);
-    }
-
-    fn finish(ptr: *anyopaque, sql: []const u8, origin: engine.setops.Origin) anyerror!void {
-        const self: *SqlStages = @ptrCast(@alignCast(ptr));
-        var run = self.run;
-        run.internal = origin == .generated;
-        run.preserve_required_i64 = false;
-        // A window runner writes its passes beside its input stage, outside `stage`.
-        try self.scratch.charge(self.io, self.arena, null);
-        self.answer = try self.runText(sql, run);
-    }
-
-    fn runRewritten(ctx: *anyopaque, sql: []const u8, preserve_required_i64: bool) anyerror!void {
-        const self: *SqlStages = @ptrCast(@alignCast(ctx));
-        self.answer = try self.runText(sql, .{ .out = self.run.out, .in_stage_rewrite = true, .preserve_required_i64 = preserve_required_i64 });
-    }
-
-    fn runBound(ctx: *anyopaque, plan: *const zpq.core.expr.sql_parser.ParsedQuery) anyerror!void {
-        const self: *SqlStages = @ptrCast(@alignCast(ctx));
-        self.answer = try self.runText("", .{ .out = self.run.out, .in_stage_rewrite = true, .prebuilt = plan });
-    }
-
-    fn tableColumns(ctx: *anyopaque, arena: std.mem.Allocator, table: []const u8) anyerror![]const []const u8 {
-        const self: *SqlStages = @ptrCast(@alignCast(ctx));
-        return zpq.frontend.ColumnNames.of(&self.names, arena, table);
-    }
-
-    fn setCteDir(ctx: *anyopaque, dir: ?[]const u8) void {
-        const self: *SqlStages = @ptrCast(@alignCast(ctx));
-        self.cte_dir = dir;
-    }
-
-    /// The store stays empty: every stage is written to disk, which each runner falls back to.
-    fn setMemStore(_: *anyopaque, _: ?*engine.mem_stage.Store) void {}
-};
-
-/// What a request's staged files hold on disk, charged to its budget: a daemon's or a Lambda's /tmp is shared by every
-/// request, so one large CTE may not fill it. Measured after each stage is written and before each final query, so a
-/// single stage's write is not stopped part way.
-const ScratchCharge = struct {
-    limit: u64,
-    /// The directories stages were written into; a nested one is counted with the one it is in.
-    dirs: std.ArrayList([]const u8) = .empty,
-
-    fn charge(self: *ScratchCharge, io: std.Io, arena: std.mem.Allocator, out: ?[]const u8) !void {
-        return self.chargeDir(io, arena, std.fs.path.dirname(out orelse ""));
-    }
-
-    fn chargeDir(self: *ScratchCharge, io: std.Io, arena: std.mem.Allocator, added: ?[]const u8) !void {
-        if (added) |dir| {
-            for (self.dirs.items) |seen| {
-                if (std.mem.eql(u8, seen, dir)) break;
-            } else try self.dirs.append(arena, try arena.dupe(u8, dir));
-        }
-        var held: u64 = 0;
-        for (self.dirs.items) |dir| {
-            const nested = for (self.dirs.items) |outer| {
-                if (dir.len > outer.len and std.mem.startsWith(u8, dir, outer) and dir[outer.len] == '/') break true;
-            } else false;
-            if (nested) continue;
-            // A runner that has finished removed its directory.
-            var d = std.Io.Dir.cwd().openDir(io, dir, .{ .iterate = true }) catch continue;
-            defer d.close(io);
-            var walker = try d.walk(arena);
-            defer walker.deinit();
-            while (try walker.next(io)) |entry| if (entry.kind == .file) {
-                held += (entry.dir.statFile(io, entry.basename, .{}) catch continue).size;
-            };
-        }
-        if (held <= self.limit) return;
-        var buf: [160]u8 = undefined;
-        captureSqlMessage(std.fmt.bufPrint(&buf, "sql: the query's staged files hold {d} bytes, more than its budget of {d}\n", .{ held, self.limit }) catch "");
-        return error.ScratchTooLarge;
-    }
-};
-
-/// Run a stage's query into the scratch Parquet file `out`, as the CLI writes one (`stageOptions`).
-fn writeStage(ctx: engine.Context, args: engine.QueryArgs, out: []const u8) ![]u8 {
-    var qa = args;
-    const order = qa.row_order;
-    var publication: zpq.output_publication.OutputPublication = .{ .fsync = false };
-    defer publication.abort();
-    qa.output = try publication.prepare(ctx.io, out, qa.inputs);
-    qa.output_fd = publication.fd orelse return error.BadOutputUrl;
-    qa.output_restartable = true;
-    qa.stage_timestamps = true;
-    qa.typed_answer = true;
-    qa.columnar_sink = null;
-    if (qa.kind() != .rows or (order.limit == null and order.offset == 0 and order.rows.len == 0)) {
-        var result = try engine.runQuery(ctx, qa);
-        result.deinit(ctx.gpa);
-    } else {
-        const limit: ?usize = if (order.limit) |n| @intCast(n) else null;
-        _ = try engine.runPrintTo(ctx, qa, .parquet, limit, qa.output_fd.?, @intCast(order.offset));
-    }
-    try publication.commit(ctx.io);
-    return ctx.gpa.alloc(u8, 0);
 }
 
 /// The largest response the Lambda Runtime API takes (6 MB), less room for the envelope.
@@ -1192,32 +856,6 @@ fn resultTooLarge(allocator: std.mem.Allocator, cap: ResultCap) ![]u8 {
     );
 }
 
-/// A SQL request's query, run once `engine.sql_open` has bound it.
-const SqlQuery = struct {
-    ctx: engine.Context,
-    stages: *const SqlStages,
-    out: ?[]const u8,
-};
-
-/// How a SQL request's text is admitted: the depth the context or the operator allows (and the one that names it, for
-/// the refusal), and the memory the request may hold.
-fn sqlAdmission(
-    pool: *const PersistentPool,
-    env: std.process.Environ,
-    options: engine.QueryArgs,
-) zpq.spine.Admit {
-    const setting = zpq.core.system.winEnvValue(env, "ZPQ_MAX_EXPRESSION_DEPTH");
-    const operator = if (setting) |v| zpq.core.limits.parseDepth(v) else null;
-    return .{
-        .limits = .{
-            .max_expression_depth = pool.max_expression_depth orelse operator orelse
-                zpq.core.limits.default.max_expression_depth,
-        },
-        .max_memory = options.max_memory,
-        .knob = if (pool.max_expression_depth != null) .option else .setting,
-    };
-}
-
 /// The same for the new engine, which is told where the parser's words go. Only while a `Captured` lasts.
 fn spineAdmission(pool: *const PersistentPool, env: std.process.Environ, memory: usize) zpq.spine.Admit {
     var admit = sqlAdmission(pool, env, .{ .inputs = &.{}, .max_memory = memory });
@@ -1226,73 +864,6 @@ fn spineAdmission(pool: *const PersistentPool, env: std.process.Environ, memory:
     else
         zpq.core.expr.parse_admit.diagnostic_fn;
     return admit;
-}
-
-fn executeBound(query: SqlQuery, b: engine.sql_open.Bound) ![]u8 {
-    const ctx = query.ctx;
-    const allocator = ctx.gpa;
-    const result_memory = query.stages.result_memory;
-    const pq = b.pq;
-    if (b.scratch) |dir| try query.stages.scratch.chargeDir(ctx.io, query.stages.arena, dir);
-    var qa = query.stages.options;
-    qa.inputs = b.inputs;
-    // A coordinator's pins (`source_snapshots`) are checked against fresh footers, never the binder's.
-    if (qa.source_snapshots == null) qa.remote_footers = b.remote_footers;
-    if (qa.source_snapshots == null) qa.remote_read_policies = b.remote_read_policies;
-    qa.replicated_join_limit = if (b.remote_join) qa.max_memory else null;
-    qa.plan_source = b.plan_source;
-    qa.filter = pq.filter_str;
-    qa.select = pq.select_str;
-    qa.select_cols = pq.select_cols;
-    qa.row_order = .of(pq.result_order);
-    qa.empty_scalar = pq.group_by_str == null and (pq.result_order.limit == 0 or pq.result_order.offset > 0);
-    qa.quiet_diagnostics = true;
-    qa.diag = ctx.diag;
-    if (query.out) |out| return writeStage(ctx, qa, out);
-    if (qa.columnar_sink != null) {
-        if (qa.kind() != .rows) {
-            var result = try engine.runQuery(ctx, qa);
-            defer result.deinit(allocator);
-        } else {
-            _ = try engine.runPrintSink(ctx, qa, .jsonl, if (pq.result_order.limit) |n| @intCast(n) else null, -1, @intCast(pq.result_order.offset), null);
-        }
-        return allocator.dupe(u8, "{}");
-    }
-    var out: std.Io.Writer.Allocating = .init(result_memory);
-    defer out.deinit();
-    try out.writer.writeAll("{\"ok\":true,\"ndjson\":\"");
-    // Quoted into the response as they are printed: an NDJSON copy beside it held the answer twice, under one cap.
-    var quote_buf: [4096]u8 = undefined;
-    var rows: JsonQuoting = .init(&out.writer, &quote_buf);
-    var decimal: engine.DecimalColumns = .{ .gpa = allocator };
-    defer decimal.deinit();
-    if (qa.kind() != .rows) {
-        qa.text_output = .{ .format = .jsonl, .sink = &rows.writer };
-        var result = try engine.runQuery(ctx, qa);
-        defer result.deinit(allocator);
-        const answer = result.aggregate.output;
-        for (result.aggregate.answer_types, 0..) |ty, ci| if (ty.decimal) {
-            const name = if (answer.group_cols) |cols| cols[ci] else answer.aggs[ci].alias;
-            try decimal.names.append(allocator, try allocator.dupe(u8, name));
-        };
-    } else {
-        qa.decimal_columns = &decimal;
-        _ = try engine.runPrintSink(
-            ctx,
-            qa,
-            .jsonl,
-            if (pq.result_order.limit) |n| @intCast(n) else null,
-            1,
-            @intCast(pq.result_order.offset),
-            &rows.writer,
-        );
-    }
-    try rows.finish();
-    try out.writer.writeByte('"');
-    try writeDecimalList(&out.writer, decimal.names.items);
-    try zpq.route.writeNameForTests(&out.writer, .today);
-    try out.writer.writeAll("}");
-    return out.toOwnedSlice();
 }
 
 /// Bytes of the request echoed into a profile's metadata.
@@ -1552,333 +1123,6 @@ fn writeS3Failure(w: *std.Io.Writer, f: zpq.core.diag.S3Failure) !void {
         }
     }
     try w.writeByte('}');
-}
-
-/// Adapter that lets engine.runQuery use a PersistentPool (warm connection reuse) without engine knowing about it.
-fn persistentPoolAdapter(pool: *PersistentPool) engine.PoolRegistry {
-    const Wrapper = struct {
-        fn ensure(
-            ctx: *anyopaque,
-            gpa: std.mem.Allocator,
-            creds: s3.Credentials,
-            bucket: []const u8,
-        ) anyerror!*s3.Pool(engine.POOL_SIZE) {
-            const self: *PersistentPool = @ptrCast(@alignCast(ctx));
-            return self.ensureForBucket(gpa, creds, bucket);
-        }
-        fn ensureOutput(
-            ctx: *anyopaque,
-            gpa: std.mem.Allocator,
-            creds: s3.Credentials,
-            bucket: []const u8,
-        ) anyerror!*engine.OutputLane {
-            const self: *PersistentPool = @ptrCast(@alignCast(ctx));
-            return self.ensureOutput(gpa, creds, bucket);
-        }
-    };
-    return .{
-        .ctx = @ptrCast(pool),
-        .ensure_for_bucket = Wrapper.ensure,
-        .ensure_output = Wrapper.ensureOutput,
-    };
-}
-
-/// The aggregate handler — one shape for single-file and multi-file. Same code path as the CLI's
-/// `zpq query 's3://...'`, with a JSON envelope instead of stdout.
-fn runAggregate(
-    io: std.Io,
-    allocator: std.mem.Allocator,
-    env: std.process.Environ,
-    pool: *PersistentPool,
-    qa: engine.QueryArgs,
-    result_cap: ResultCap,
-    /// `partial_aggregate`'s members (`fanout_plan.partialMembers`), added to the answer with its schema fingerprint.
-    partial: ?[]const u8,
-) ![]u8 {
-    // 1-row S3 output not yet supported (Stage 5b); engine.runQuery
-    // gives aggregate precedence over output, so qa.output is ignored.
-    const t_start = nowMonoNs();
-
-    var registry = persistentPoolAdapter(pool);
-    var diag: Diag = .{};
-    var args = qa;
-    args.diag = &diag;
-
-    if (qa.columnar_sink != null) {
-        var result = engine.runQuery(.{ .gpa = allocator, .env = env, .io = io, .pool_registry = &registry, .meta_cache = pool.metaCache(), .worker_io = pool.worker_io }, args) catch |err| return engineError(allocator, err, &diag);
-        defer result.deinit(allocator);
-        return allocator.dupe(u8, "{}");
-    }
-    var capped: Capped = .{ .parent = allocator, .cap = result_cap.memory() };
-    var aw: std.Io.Writer.Allocating = .init(capped.allocator());
-    defer aw.deinit();
-    var source_arena = std.heap.ArenaAllocator.init(allocator);
-    defer source_arena.deinit();
-    var observed: engine.ObservedSources = .{ .arena = source_arena.allocator() };
-    if (partial != null and qa.aligned_join == null and qa.source_snapshots == null)
-        args.observed_sources = &observed;
-    const Envelope = struct {
-        writer: *std.Io.Writer,
-        started: i64,
-        pool: *PersistentPool,
-        partial: ?[]const u8,
-        pinned: bool,
-        typed: bool,
-        observed: ?*const engine.ObservedSources,
-        failure: ?anyerror = null,
-        fn write(ctx: *anyopaque, ar: engine.AggResult) !void {
-            const e: *@This() = @ptrCast(@alignCast(ctx));
-            const total_ms = @divTrunc(nowMonoNs() - e.started, std.time.ns_per_ms);
-            aggregateResponse(e.writer, ar, total_ms, e.pool, e.partial, e.pinned, e.typed, e.observed) catch |err| {
-                e.failure = err;
-                return err;
-            };
-        }
-    };
-    var envelope: Envelope = .{
-        .writer = &aw.writer,
-        .started = t_start,
-        .pool = pool,
-        .partial = partial,
-        .pinned = qa.source_snapshots != null,
-        .typed = qa.column_types.len != 0,
-        .observed = args.observed_sources,
-    };
-    args.aggregate_sink = .{ .ctx = &envelope, .write_fn = Envelope.write };
-    if (pool.per_call_stats) pool.resetStats();
-    var result = engine.runQuery(.{
-        .gpa = allocator,
-        .env = env,
-        .io = io,
-        .pool_registry = &registry,
-        .meta_cache = pool.metaCache(),
-        .worker_io = pool.worker_io,
-    }, args) catch |err| {
-        if (capped.hit) return resultTooLarge(allocator, result_cap);
-        if (envelope.failure) |failure| return failure;
-        return engineError(allocator, err, &diag);
-    };
-    defer result.deinit(allocator);
-    if (args.output != null) aggregateResponse(
-        &aw.writer,
-        result.aggregate,
-        @divTrunc(nowMonoNs() - t_start, std.time.ns_per_ms),
-        pool,
-        partial,
-        qa.source_snapshots != null,
-        qa.column_types.len != 0,
-        args.observed_sources,
-    ) catch |err| {
-        if (capped.hit) return resultTooLarge(allocator, result_cap);
-        return err;
-    };
-    return result_cap.admit(allocator, try aw.toOwnedSlice());
-}
-
-/// `,"decimal":[...]`: the answer's DECIMAL columns, which a reader parses exactly (python/zpq.py does); nothing when
-/// there are none.
-fn writeDecimalNames(w: *std.Io.Writer, ar: engine.AggResult) !void {
-    var sep: []const u8 = ",\"decimal\":[";
-    for (ar.answer_types, 0..) |ty, ci| if (ty.decimal) {
-        try w.writeAll(sep);
-        sep = ",";
-        try engine.writeJsonQuoted(w, if (ar.output.group_cols) |cols| cols[ci] else ar.output.aggs[ci].alias);
-    };
-    if (sep.len == 1) try w.writeByte(']');
-}
-
-/// `,"avg_decimal":{...}`: the argument type of each AVG over a DECIMAL in a partial, by answer column name, so a
-/// coordinator finalizes the merged sum and count at the type `Dec.avg` gives it. Always present, `{}` when no AVG is
-/// over a DECIMAL.
-fn writeAvgDecimal(w: *std.Io.Writer, ar: engine.AggResult) !void {
-    try w.writeAll(",\"avg_decimal\":{");
-    var sep: []const u8 = "";
-    for (ar.answer_types, 0..) |ty, ci| if (ty.avg_arg) |arg| {
-        try w.writeAll(sep);
-        sep = ",";
-        try engine.writeJsonQuoted(w, if (ar.output.group_cols) |cols| cols[ci] else ar.output.aggs[ci].alias);
-        try w.print(":{{\"precision\":{d},\"scale\":{d}}}", .{ arg.precision, arg.scale });
-    };
-    try w.writeByte('}');
-}
-
-/// The DECIMAL columns of a SQL answer, as `writeDecimalNames` writes them.
-fn writeDecimalList(w: *std.Io.Writer, names: []const []const u8) !void {
-    if (names.len == 0) return;
-    try w.writeAll(",\"decimal\":[");
-    for (names, 0..) |name, i| {
-        if (i > 0) try w.writeByte(',');
-        try engine.writeJsonQuoted(w, name);
-    }
-    try w.writeByte(']');
-}
-
-/// `runAggregate`'s response for `ar`, onto `w`.
-fn aggregateResponse(w: *std.Io.Writer, ar: engine.AggResult, total_ms: i64, pool: *PersistentPool, partial: ?[]const u8, pinned: bool, typed: bool, observed: ?*const engine.ObservedSources) !void {
-    if (ar.output.group_cols != null) {
-        try w.print("{{\"ok\":true,\"files_in\":{d},\"rows_in\":{d},\"rows_scanned\":{d},\"rows_matched\":{d},\"row_groups_in\":{d},\"row_groups_pruned\":{d},\"row_groups_full_match\":{d},\"cols_stat_pruned\":{d},\"bytes_in\":{d},\"agg\":", .{
-            ar.files_in,      ar.rows_in,           ar.rows_scanned,          ar.rows_matched,
-            ar.row_groups_in, ar.row_groups_pruned, ar.row_groups_full_match, ar.cols_stat_pruned,
-            ar.bytes_in,
-        });
-        try engine.writeAggregateJsonValue(w, ar.output, ar.text_kinds, ar.output.rowCount());
-    } else {
-        try w.print("{{\"ok\":true,\"files_in\":{d},\"rows_in\":{d},\"rows_scanned\":{d},\"rows_matched\":{d},\"row_groups_in\":{d},\"row_groups_pruned\":{d},\"row_groups_full_match\":{d},\"cols_stat_pruned\":{d},\"bytes_in\":{d},\"agg\":{{", .{
-            ar.files_in,      ar.rows_in,           ar.rows_scanned,          ar.rows_matched,
-            ar.row_groups_in, ar.row_groups_pruned, ar.row_groups_full_match, ar.cols_stat_pruned,
-            ar.bytes_in,
-        });
-        for (ar.output.aggs, 0..) |item, i| {
-            if (i > 0) try w.writeByte(',');
-            try engine.writeJsonQuoted(w, item.alias);
-            try w.writeByte(':');
-            try engine.writeTypedAggValueJson(w, item.value, engine.kindAt(ar.text_kinds, i));
-        }
-        try w.writeByte('}');
-    }
-    try writeDecimalNames(w, ar);
-    // As the CLI summary's: wall-clock phases, then each worker phase summed over the workers.
-    const ms = std.time.ns_per_ms;
-    try w.print(",\"total_ms\":{d},\"wall_ms\":{{\"open\":{d},\"parse\":{d},\"scan\":{d},\"footer\":{d}}},\"worker_ms\":{{\"decode\":{d},\"filter\":{d},\"fold\":{d},\"encode\":0,\"sink\":{d}}},", .{
-        total_ms,
-        ar.timings.read_ns / ms,
-        ar.timings.parse_ns / ms,
-        ar.timings.decode_wall_ns / ms,
-        ar.timings.footer_ns / ms,
-        ar.timings.core.decode_ns / ms,
-        ar.timings.core.eval_ns / ms,
-        ar.timings.core.encode_ns / ms,
-        ar.timings.core.sink_ns / ms,
-    });
-    try engine.writeMembershipJson(w, ar.membership);
-    try w.writeByte(',');
-    try writePoolStats(w, pool.stats());
-    if (pinned) try w.writeAll(",\"source_snapshots_checked\":true");
-    if (typed) try w.writeAll(",\"column_types_settled\":true");
-    if (observed) |sources| {
-        // Leave `source_snapshots` keys verbatim for now because the fan-out coordinator matches on exact input keys.
-        try w.writeAll(",\"source_snapshots\":");
-        try std.json.Stringify.value(sources.snapshots, .{}, w);
-    }
-    if (partial) |members| {
-        try w.print(",\"partial_version\":{d},", .{request.partial_version});
-        try w.writeAll(members);
-        try writeAvgDecimal(w, ar);
-        try w.writeAll(",\"schema_fingerprint\":");
-        if (ar.schema_fingerprint) |fp| {
-            try w.print("\"{s}\"", .{std.fmt.bytesToHex(fp, .lower)});
-        } else try w.writeAll("null");
-    }
-    try zpq.route.writeNameForTests(w, .today);
-    try w.writeByte('}');
-}
-
-/// The write handler — the iceberg-compaction shape (filter + project + write). Same engine path as the CLI's
-/// `zpq query 's3://...' -o 's3://...'`, with a JSON envelope.
-fn runWrite(
-    io: std.Io,
-    allocator: std.mem.Allocator,
-    env: std.process.Environ,
-    pool: *PersistentPool,
-    qa: engine.QueryArgs,
-    staged: ?*zpq.output_publication.OutputPublication,
-) ![]u8 {
-    const t_start = nowMonoNs();
-
-    var registry = persistentPoolAdapter(pool);
-    var diag: Diag = .{};
-    var args = qa;
-    args.diag = &diag;
-    var local_publication: zpq.output_publication.OutputPublication = .{};
-    const publication = staged orelse &local_publication;
-    publication.fsync = qa.fsync;
-    var written = false;
-    defer if (!written or staged == null) publication.abort();
-    args.output = publication.prepare(io, qa.output, qa.inputs) catch |err|
-        return engineError(allocator, err, &diag);
-    args.output_fd = publication.fd;
-    args.output_restartable = publication.fd != null;
-
-    if (pool.per_call_stats) pool.resetStats();
-    const result = engine.runQuery(.{
-        .gpa = allocator,
-        .env = env,
-        .io = io,
-        .pool_registry = &registry,
-        .meta_cache = pool.metaCache(),
-        .worker_io = pool.worker_io,
-    }, args) catch |err| return engineError(allocator, err, &diag);
-    const wr = result.write;
-    const output_url_str = qa.output.?; // dispatch only routes here when set
-    const total_ms = @divTrunc(nowMonoNs() - t_start, std.time.ns_per_ms);
-
-    const cache_stats: zpq.io.meta_cache.Stats = if (pool.metaCache()) |c| blk: {
-        const s = c.snapshotStats();
-        // Don't reset — cache stats are cumulative for the warm
-        // container. Inserts/evictions are LRU-state, not per-invoke.
-        break :blk s;
-    } else .{};
-    // Allocate the response before publishing: even an allocation failure must preserve an earlier target.
-    const response = try writeResponse(allocator, output_url_str, wr, total_ms, pool.stats(), cache_stats);
-    if (staged == null) publication.commit(io) catch |err| {
-        allocator.free(response);
-        return engineError(allocator, err, &diag);
-    };
-    written = true;
-    return response;
-}
-
-/// The success response for a write. `output` is the caller's URL or path, so it is escaped like every other string
-/// the response echoes back.
-fn writeResponse(
-    allocator: std.mem.Allocator,
-    output: []const u8,
-    wr: engine.WriteResult,
-    total_ms: i64,
-    stats: s3.Pool(POOL_SIZE).Stats,
-    cache_stats: zpq.io.meta_cache.Stats,
-) ![]u8 {
-    var aw: std.Io.Writer.Allocating = .init(allocator);
-    defer aw.deinit();
-    const w = &aw.writer;
-    try w.writeAll("{\"ok\":true,\"output\":");
-    try engine.writeRedactedJsonQuoted(w, zpq.core.remote_url.stripQuery(output));
-    try w.print(
-        ",\"files_in\":{d},\"rows_in\":{d},\"rows_scanned\":{d},\"rows_matched\":{d},\"bytes_in\":{d},\"bytes_out\":{d},\"row_groups_in\":{d},\"row_groups_kept\":{d},\"total_ms\":{d},\"wall_ms\":{{\"open\":{d},\"parse\":{d},\"scan\":{d},\"footer\":{d},\"mp_await\":{d},\"mp_complete\":{d}}},\"worker_ms\":{{\"decode\":{d},\"filter\":{d},\"fold\":0,\"encode\":{d},\"sink\":{d}}},\"meta_cache\":{{\"hits\":{d},\"misses\":{d},\"revalidations\":{d},\"invalidations\":{d},\"inserts\":{d},\"evictions\":{d}}},",
-        .{
-            wr.files_in,
-            wr.rows_in,
-            wr.rows_scanned,
-            wr.rows_matched,
-            wr.bytes_in,
-            wr.bytes_out,
-            wr.row_groups_in,
-            wr.row_groups_kept,
-            total_ms,
-            wr.timings.read_ns / std.time.ns_per_ms,
-            wr.timings.parse_ns / std.time.ns_per_ms,
-            wr.timings.decode_wall_ns / std.time.ns_per_ms,
-            wr.timings.footer_ns / std.time.ns_per_ms,
-            wr.timings.mp_await_ns / std.time.ns_per_ms,
-            wr.timings.mp_complete_ns / std.time.ns_per_ms,
-            wr.timings.core.decode_ns / std.time.ns_per_ms,
-            wr.timings.core.eval_ns / std.time.ns_per_ms,
-            wr.timings.core.encode_ns / std.time.ns_per_ms,
-            wr.timings.core.sink_ns / std.time.ns_per_ms,
-            cache_stats.hits,
-            cache_stats.misses,
-            cache_stats.revalidations,
-            cache_stats.invalidations,
-            cache_stats.inserts,
-            cache_stats.evictions,
-        },
-    );
-    try engine.writeMembershipJson(w, wr.membership);
-    try w.writeByte(',');
-    try writePoolStats(w, stats);
-    try zpq.route.writeNameForTests(w, .today);
-    try w.writeByte('}');
-    return aw.toOwnedSlice();
 }
 
 /// The `"pool"` member: this invocation's connection reuse, idle evictions and retries. Cold TLS handshakes against

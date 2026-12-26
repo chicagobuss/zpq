@@ -89,10 +89,8 @@ const PoolCounts = struct {
     retries: u64 = 0,
 };
 
-const route = @import("frontend/route.zig");
 
 const Counters = struct {
-    engine: ?route.Engine = null,
     rows_in: u64,
     bytes_in: u64,
     row_groups_in: u64,
@@ -118,7 +116,6 @@ const Totals = struct {
 };
 
 const Stat = struct {
-    engine: ?route.Engine,
     issue_ms: f64,
     invoke_ms: f64,
     request_bytes: usize,
@@ -365,7 +362,6 @@ const Scatter = struct {
         if (checking) return;
         try s.totals.add(counters);
         s.stats[index] = .{
-            .engine = if (route.nameForTests(.spine) != null) counters.engine else null,
             .request_bytes = payload.len,
             .response_bytes = body.len,
             .issue_ms = ms(issue - s.started),
@@ -569,8 +565,7 @@ fn round(
         prep.operation = .prepare_partial;
         prep.profile_url = null;
         if (msg.sql != null) prep.split = null;
-        const trans = client.transport();
-        const response = try trans.invoke(trans.ctx, tmp, 0, try prep.bytes(tmp));
+        const response = try client.invoke(tmp, 0, try prep.bytes(tmp));
         const result = try checked(tmp, response);
         if (refusal(result)) |err| {
             client.pool.worker_reason.set(reason(result, err));
@@ -686,7 +681,6 @@ fn round(
     }
     const report = try std.json.Stringify.valueAlloc(tmp, .{
         .workers = parts.len,
-        .engine = route.nameForTests(.spine),
         .worker_stats = s.stats,
         .worker_totals = s.totals,
         .protocol = if (by_key == null) "partial" else "aligned",

@@ -215,11 +215,7 @@ fn writeSummary(q: *const spine.Query, output: ?[]const u8, ran: Ran, memory: us
     var out = FdWriter.init(std.Io.File.stderr().handle, &buffer, false);
     const w = &out.interface;
     try w.print("{{\"type\":\"summary\",\"ok\":true,\"rows\":{d},\"output\":", .{ran.state.written});
-    if (output) |path| {
-        try w.writeByte('"');
-        try zpq.engine.json_string.writeRedactedJsonString(w, zpq.core.remote_url.stripQuery(path));
-        try w.writeByte('"');
-    } else try w.writeAll("null");
+    try writeOutputName(w, output);
     try w.print(
         ",\"rows_in\":{d},\"rows_scanned\":{d},\"rows_matched\":{d},\"bytes_in\":{d},\"bytes_out\":{d},\"files_in\":{d},\"row_groups_in\":{d},\"row_groups_pruned\":{d},\"row_groups_full_match\":{d},\"cols_stat_pruned\":0,\"codec\":",
         .{
@@ -265,9 +261,16 @@ fn writeSummary(q: *const spine.Query, output: ?[]const u8, ran: Ran, memory: us
             s.sink_ns / std.time.ns_per_ms,
         },
     );
-    try zpq.route.writeNameForTests(w, .spine);
     try w.writeAll("}\n");
     try w.flush();
+}
+
+/// The file an answer went to, without the signature an Azure address may carry.
+pub fn writeOutputName(w: *std.Io.Writer, output: ?[]const u8) !void {
+    const path = output orelse return w.writeAll("null");
+    try w.writeByte('"');
+    try zpq.engine.json_string.writeRedactedJsonString(w, zpq.core.remote_url.stripQuery(path));
+    try w.writeByte('"');
 }
 
 /// `"csv":{"types":{"a":"BIGINT"}}` for a query over one CSV file: the types its columns turned out to have.

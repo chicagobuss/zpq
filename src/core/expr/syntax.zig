@@ -1,4 +1,5 @@
-//! Owned, schema-independent syntax shared by native frontends and versioned worker requests.
+//! Expressions, conditions, aggregates and joins as they were written, before anybody knows the schema. SQL, the CLI's
+//! flags and JSON requests are all parsed into this.
 const std = @import("std");
 const ast = @import("ast.zig");
 const digitsEnd = @import("number_text.zig").digitsEnd;

@@ -589,7 +589,7 @@ fn bindOne(ctx: BindCtx, syn: syntax.Expr, depth: u32) anyerror!BoundExpr {
                 return makeEvalOrNull(ctx.arena, res_m, &.{ lhs, rhs }, h);
             }
 
-            // Preserve legacy `(INT + INT) + DECIMAL(9,2) -> DECIMAL(22,2)` typing until its dedicated visible-change commit.
+            // Beside a DECIMAL, a computed integer counts as a BIGINT: `(INT + INT) + DECIMAL(9,2)` is a DECIMAL(22,2).
             const l_op = decCompatOperand(lhs, rm == .decimal);
             const r_op = decCompatOperand(rhs, lm == .decimal);
 

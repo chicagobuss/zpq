@@ -64,8 +64,7 @@ pub fn pruneRowGroup(
         ),
         .boolean => |leaf| pruneBoolean(leafStats(rg, leaf, file_meta), leaf.op, leaf.value),
         .null_check => |nc| pruneNullCheck(rg, nc.col_idx, nc.is_not, file_meta, trustOf(nc.trust_stats)),
-        // LIKE: prefix patterns are stat-prunable via min/max (a future
-        // win); conservatively keep for now. Correctness is in eval.
+        // The bounds could rule out a prefix. Nobody asks for that here yet.
         .like => .unknown,
         .and_filter, .or_filter => |c| blk: {
             if (c.neverTrue(filter == .and_filter)) break :blk .skip;
@@ -268,9 +267,9 @@ fn pruneNumeric(
     return .keep;
 }
 
-/// Whether a chunk is known to hold no NaN: a nan_count of zero, a NaN probe of its values (`nanprobe.zig`), or,
-/// under `--trust-stats` (`trust_nan`), no count at all. Float bounds leave NaN out, so without one a NaN row may pass
-/// a comparison no bound does (see `encoded.rangeIntersects`).
+/// Whether a chunk is known to hold no NaN: a nan_count of zero, `nan_free` (a probe of its values, or a missing count
+/// under `--trust-stats`), or, with `trust_nan`, no count at all. Float bounds leave NaN out, so without one a NaN row
+/// may pass a comparison no bound does (see `encoded.rangeIntersectsValues`).
 fn nanFree(chunk: *const schema.ColumnChunk, trust_nan: bool) bool {
     if (chunk.nan_free) return true;
     const stats = (chunk.meta_data orelse return false).statistics orelse return false;
@@ -278,8 +277,8 @@ fn nanFree(chunk: *const schema.ColumnChunk, trust_nan: bool) bool {
     return (stats.nan_count orelse missing) == 0;
 }
 
-/// Unsigned columns compare bounds as unsigned. `chunkBounds` never hands back the signed-ordered deprecated pair,
-/// whose bounds are swapped for a chunk spanning 2^31 (or 2^63).
+/// Unsigned columns compare bounds as unsigned. `statistics.chunkStats` never hands back the signed-ordered deprecated
+/// pair, whose bounds are swapped for a chunk spanning 2^31 (or 2^63).
 fn pruneUnsigned(
     rg: *const schema.RowGroup,
     st: statistics.ChunkStats,

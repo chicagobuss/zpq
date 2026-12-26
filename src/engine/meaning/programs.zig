@@ -66,7 +66,7 @@ pub const Program = struct {
     field: c.Field,
     /// The input columns it reads, in ascending order.
     reads: []const usize,
-    /// Meaning of each slot in `reads` (parallel to `reads`), used to bridge tiles to `core/expr` and `core/filter`.
+    /// Meaning of each slot in `reads` (parallel to `reads`).
     read_meanings: []const c.Meaning = &.{},
     /// Which slots in `reads` say that they are never NULL (parallel to `reads`, or empty). If the field says so of itself,
     /// it may be because of them.

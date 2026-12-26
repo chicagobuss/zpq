@@ -3,7 +3,7 @@
 //! Layers go one way (down only):
 //! - programs (`cli/`, `lambda/`, `libzpq/`, `wasm.zig`, `wasm_query.zig`)
 //! - session & fan-out (`service/`, `coordinator.zig`, `fanout.zig`)
-//! - engine (`engine/`, single entry door `engine/query.zig` / `engine.zig`)
+//! - engine (`engine/`, whose way in is `engine/query.zig`; `engine.zig` is a root for the build and tests)
 //! - places (`io/`) and formats (`core/csv/`, `core/parquet/`, `core/writer/`)
 //! - base (`core/`, `clock.zig`, `local_fs.zig`, `profile.zig`, `cpu_level.zig`, `output_publication.zig`, `fanout_split.zig`)
 //!
@@ -46,7 +46,7 @@ const rules = [_]Rule{
     .{ &.{ "engine/stage.zig", passing, per_entry }, &.{contract} },
     .{ &.{"engine/stored.zig"}, &.{ contract, "core/scratch.zig" } },
     .{ &.{shapes}, &.{ contract, "engine/work/rows.zig" } },
-    // CLI flag fragment parsing still uses `core/expr/parser.zig` prefix parsers directly.
+    // The text of a flag is parsed by `core/expr/parser.zig` and `core/filter/parser.zig`.
     .{
         &.{"engine/meaning/flags.zig"},
         &.{
@@ -66,8 +66,8 @@ const rules = [_]Rule{
             "core/diag.zig",
         },
     },
-    // Expressions bind directly into `BoundExpr` / `BoundFilter` and evaluate natively on tiles (never `core/expr/eval`,
-    // `core/filter/eval`, `core/filter/selection`, or `core/expr/parser`).
+    // Expressions are bound into `BoundExpr` and `BoundFilter`, and evaluated on tiles, all in this folder. Only
+    // `flags.zig` has a use for `core/expr/parser.zig`.
     .{
         &.{"engine/meaning/"},
         &.{

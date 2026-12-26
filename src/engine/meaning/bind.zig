@@ -5083,7 +5083,7 @@ const AggRefusal = struct {
     err: enum { interval_mismatch, int96_mismatch, unsupported_agg },
 };
 
-/// Refusals kept from 0.6; `work/` handles every lane, so deleting an entry lifts it later.
+/// The types that these aggregates refuse. The first entry that fits decides the error.
 /// For `approx_count_distinct`, `.interval` precedes `.non_column` so non-column INTERVAL expressions report TypeMismatch.
 const agg_type_refusals = [_]AggRefusal{
     .{ .func = .arg_minmax, .role = .either, .kind = .interval, .err = .interval_mismatch },

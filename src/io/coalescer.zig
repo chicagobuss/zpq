@@ -268,7 +268,7 @@ test "s3 coalesce at the 64-connection gap keeps a wanted column's far neighbour
     defer allocator.free(apart);
     try std.testing.expectEqual(@as(usize, 4), apart.len);
     try std.testing.expectEqual(selected, spanBytes(apart));
-    // The same chunks under the old whole-link gap (2 MiB cap) are bridged, and the 2x budget still stops the second.
+    // With a gap cap of `s3_gap_max` the same chunks are bridged, and the 2x budget still stops the second.
     var wide = pieces;
     for (&wide) |*p| p.gap_cap = s3_gap_max;
     const bridged = try coalesceDispatch(allocator, &wide, 1, selected * 2, null);

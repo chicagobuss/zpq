@@ -112,7 +112,7 @@ pub const Emit = struct {
     pub const Writer = union(enum) { source: ?[]const u8, zpq };
 };
 
-/// Resolved view of one source column chunk inside a `RawRowGroup` (supports both new `g.chunks` and legacy `Frame.bytes`).
+/// One column chunk of a `RawRowGroup`, taken from its `chunks` or, if it has none, from `Frame.bytes`.
 const SourceChunk = struct {
     leaf: usize,
     col: *const schema.ColumnChunk,
@@ -1619,7 +1619,7 @@ fn resolveSourceChunk(f: C.Frame, g: *const frame.RawRowGroup, out_i: usize) !So
     };
 }
 
-/// Where a chunk began in the file it comes from, and its bytes (legacy whole-RG `Frame.bytes` form).
+/// Where a chunk began in the file it comes from, and its bytes in `Frame.bytes`.
 pub fn chunkOf(f: C.Frame, g: *const frame.RawRowGroup, col: *const schema.ColumnChunk) !struct { usize, []const u8 } {
     const cm = col.meta_data orelse return error.InvalidColumnOffsets;
     const at = fastpath.chunkRange(&cm, g.byte_origin +| f.bytes.len) orelse return error.InvalidColumnOffsets;

@@ -1,9 +1,8 @@
-//! Filter AST + Operator enum.
+//! What footers and Bloom filters are asked about a condition (`Filter`), and the operators and leaves that it shares
+//! with the condition that rows are tested with (`BoundFilter` in `engine/meaning/bound_expr.zig`).
 //!
 //! Leaf nodes carry a typed value plus the column index they reference;
-//! composites carry their operands, two or more, flat (see `Composite`).
-//!
-//! Surface: =, !=, <, <=, >, >= with AND/OR.
+//! composites carry their operands, flat (see `Composite`).
 
 const std = @import("std");
 const cmp = @import("../cmp.zig");
@@ -90,8 +89,8 @@ pub const Composite = struct {
     /// which keeps its `in_set`. Only grouping parentheses deepen a tree, and the parser bounds their nesting
     /// (`parser.MAX_GROUP_DEPTH`), so every recursive pass over it is bounded however long the expression.
     children: []const Filter,
-    /// Set on the root of an IN / NOT IN list the parser built: the list's literals bound for evaluation in one pass
-    /// (see `in_set.zig`). The leaves below stay for every other reader (pruning, membership).
+    /// The literals of an IN / NOT IN list, bound for evaluation in one pass (see `in_set.zig`). Only a `BoundFilter`
+    /// has them, and takes the type from here. Pruning and membership go by the leaves.
     in_set: ?*const in_set_mod.InSet = null,
     /// A NULL member of an IN list (or a comparison with NULL): UNKNOWN for every row no other member matches. The OR
     /// form (`x IN (1, NULL)`) is then exactly the OR of its children, which may be none (`x = NULL`); the AND form
@@ -129,12 +128,12 @@ pub fn Leaf(comptime T: type) type {
         /// at the column's scale, INT96 to nanoseconds, FLOAT16 to f64) leave it unset, and so does any leaf built
         /// elsewhere.
         stored: bool = false,
-        /// `--trust-stats` on a FLOAT/DOUBLE leaf: a chunk or page whose statistics carry no NaN count is pruned as
-        /// if they said zero, so `>`/`>=` skip on the bounds as they did before NaN counted. Without it a missing count
-        /// means NaN may be present, and such a chunk is kept (see `encoded.rangeIntersects`).
+        /// Only tests set this one and `trust_stats`: `--trust-stats` works in `engine/read/footer.zig`. On a
+        /// FLOAT/DOUBLE leaf, a chunk whose statistics carry no NaN count is pruned as if they said zero. Without it a
+        /// missing count means NaN may be present, and such a chunk is kept (see `encoded.rangeIntersectsValues`).
         trust_missing_nan_count: bool = false,
-        /// `--trust-stats`: statistics that are plausible but contradict themselves or go uncorroborated are pruned on
-        /// as written (`statistics.Trust.plausible`).
+        /// Statistics that are plausible but contradict themselves or go uncorroborated are pruned on as written
+        /// (`statistics.Trust.plausible`).
         trust_stats: bool = false,
     };
 }

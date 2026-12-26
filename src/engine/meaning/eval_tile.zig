@@ -1,4 +1,4 @@
-//! Tile-native filter evaluation built from a single-definition compile-time operator table.
+//! Filter evaluation on tiles, built from a single-definition compile-time operator table.
 //!
 //! Each comparison operator is defined once over `anytype` (`cmpOp`) with lane rules in one place per lane
 //! (boolean ordering via `@intFromBool`, float total order with `NaN > +inf` via `floatOp`, and byte slices).
@@ -210,7 +210,7 @@ fn lookupCmp(lane: c.Lane, op: filter_ast.Operator) *const CmpRule {
 }
 
 // ============================================================
-// Tile-native filter evaluation
+// Filter evaluation on tiles
 // ============================================================
 
 /// If `filter` is an infallible, strictly null-rejecting subtree (no `.null_check`) reading only one local column,

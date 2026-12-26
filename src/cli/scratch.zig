@@ -1,4 +1,4 @@
-//! Temporary scratch directories for CLI queries that spill intermediate files.
+//! Private temporary directories. The CLI keeps a Parquet file in one before it goes into a pipe (`query.zig:Aside`).
 const std = @import("std");
 const zpq = @import("zpq");
 const local_fs = zpq.local_fs;
@@ -54,8 +54,8 @@ fn isLowerHex(s: []const u8) bool {
     return true;
 }
 
-/// True only for zpq's generated scratch directory names:
-/// `.zpq-(cte|setop|ntile|prefix|value|pipe|window-<idx>)-<pid>-<hex>-<seq>`.
+/// True only for names such as `scratchDirPath` makes:
+/// `.zpq-(cte|setop|ntile|prefix|value|pipe|window-<idx>)-<pid>-<hex>-<seq>`. Only `pipe` is still in use.
 /// Arbitrary user directories that happen to start with `.zpq-` (such as `.zpq-results`) return false.
 pub fn isScratchName(path: []const u8) bool {
     const trimmed = std.mem.trimEnd(u8, path, "/\\");
@@ -261,7 +261,7 @@ fn processNonce() u64 {
     return scratch_nonce.cmpxchgStrong(0, fresh, .monotonic, .monotonic) orelse fresh;
 }
 
-/// Shared scratch-directory path builder for setops, windows, CTEs, and NTILE stage rewrites.
+/// A path for a new scratch directory: `prefix`, the process and a number. Not beside `leaves`, which are read.
 pub fn scratchDirPath(
     arena: std.mem.Allocator,
     leaves: []const []const u8,

@@ -33,9 +33,8 @@ pub const Error = error{
     UnterminatedString,
 } || std.mem.Allocator.Error;
 
-/// How deep grouping parentheses may nest. Each level adds at most an OR and an AND node, and evaluation clones the
-/// row selection once per OR level, so this caps the tree height every walker (evaluation, pruning, negation,
-/// membership) recurses through and the selections live at once. `limits.Limits.filter_group_depth` has the reason.
+/// How deep grouping parentheses may nest. Each level adds at most an OR and an AND node, so this caps the height of
+/// the tree that everything after the parser recurses through (`limits.Limits.filter_group_depth`).
 pub const MAX_GROUP_DEPTH: u32 = limits.default.filter_group_depth;
 
 pub fn parseSyntax(arena: std.mem.Allocator, expr: []const u8) Error!syntax.Predicate {

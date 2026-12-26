@@ -1,8 +1,7 @@
-//! zpq — pure sans-IO core surface.
+//! The `zpq` module: what the CLI, the Lambda, libzpq, WebAssembly and other Zig programs import.
 //!
-//! Anything I/O-related lives behind the io.* namespace.
-//! Anything in core.* is pure logic and must remain free
-//! of allocations beyond what callers pass in.
+//! `engine` answers queries, `fanout` divides one among several workers, and `frontend` has the words for what was
+//! refused. `core` has the formats, types and rules below them, and `io` talks to S3 and Azure.
 
 pub const fanout = @import("fanout.zig");
 /// Version and revision. Another program may mean something else by the same query.

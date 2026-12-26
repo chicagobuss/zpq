@@ -3425,7 +3425,7 @@ test "engine cli: avg_state across JSON, NDJSON, CSV, Parquet, wide decimals, OR
         );
     }
 
-    // Refusals match today.
+    // These are refused.
     for ([_]struct { path: []const u8, col: []const u8, err: anyerror }{
         .{ .path = p_avg, .col = "dt", .err = error.TypeMismatch },
         .{ .path = p_int96, .col = "h", .err = error.TypeMismatch },
@@ -4054,7 +4054,7 @@ test "engine cli: exact variance and stddev cover all types, pinned edge cases, 
         try CliTest.expectExact(a, io, sql, w1, &.{ 3, 8 }, false);
     }
 
-    // Refusals matching today.
+    // These are refused.
     for ([_]struct { path: []const u8, expr: []const u8, err: anyerror }{
         .{ .path = p_num, .expr = "var_pop(*)", .err = error.StarOnlyValidInCount },
         .{ .path = p_num, .expr = "var_samp(DISTINCT i8)", .err = error.DistinctNotSupported },

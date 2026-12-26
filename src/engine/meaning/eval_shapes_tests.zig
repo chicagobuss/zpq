@@ -103,7 +103,7 @@ fn scalarFilterHit(which_f: usize, plain: c.Tile, row: usize) bool {
         // 5: s LIKE '%alpha%' AND b = true (multi-column AND + bytes LIKE + bool)
         5 => (if (sv) |v| std.mem.indexOf(u8, v.bytes, "alpha") != null else false) and
             (if (bv) |v| v.boolean else false),
-        // 6: x + 1 > 10 (tile-native .expr comparison)
+        // 6: x + 1 > 10 (an .expr comparison)
         6 => if (xv) |v| v.int + 1 > 10 else false,
         // 7: (x + y) IS NOT NULL
         7 => xv != null and yv != null,
@@ -537,7 +537,7 @@ test "eval_shapes: BoundExpr CASE, COALESCE, LEAST/GREATEST, unary neg, booleans
         \\  ATAN2(x, y) AS atan2_xy,
         \\  TRY_CAST(s AS INTEGER) AS try_s,
         \\  CAST(b AS VARCHAR) AS b_str,
-        \\  CASE WHEN x >= 0 THEN strlen(s) ELSE 0 END AS legacy_arm,
+        \\  CASE WHEN x >= 0 THEN strlen(s) ELSE 0 END AS case_arm,
         \\  LEAST(x, y, 10) AS least_i,
         \\  GREATEST(w, x) AS greatest_w,
         \\  COALESCE(s, 'fallback') AS coal_s,

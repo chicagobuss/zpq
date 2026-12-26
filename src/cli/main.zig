@@ -81,8 +81,6 @@ pub fn main(init: std.process.Init) void {
     };
 }
 
-/// Leave with `code` after writing what this process did to the expression program's parity log (a no-op unless that
-/// check is engaged): a refusal is the path on which the log's account of a query is most easily lost.
 fn exitWith(code: u8) noreturn {
     std.process.exit(code);
 }

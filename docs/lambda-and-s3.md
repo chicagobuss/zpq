@@ -41,9 +41,9 @@ zpq fanout --function zpq-worker:7 --sql "
   ORDER BY units DESC, l_shipmode LIMIT 3"
 ```
 
-The aggregate flags below use the same protocol. A request with a JSON `join` uses the original
-[aligned or replicated join protocol](#aligned-and-replicated-joins). The request form determines
-the protocol before any worker runs.
+The aggregate flags below use the same protocol, and so does a request with a JSON `join`. If the join's tables are
+ordered by its key, each worker can get a range of keys instead of a run of row groups
+([aligned and replicated joins](#aligned-and-replicated-joins)).
 
 ### Queries that can't be split
 
@@ -69,21 +69,21 @@ and a larger `--max-memory` helps.
 
 ### How the work is divided
 
-Named inputs go straight to workers unless the SQL needs a join. Optional `--counts` hints affect
+Named inputs go straight to workers unless the query needs a join. Optional `--counts` hints affect
 balancing only. For SQL joins a worker chooses the largest table that can be split while preserving the
-row order of a single process. For a glob or a SQL join,
+row order of a single process. For a glob or a join,
 one worker first expands the names, reads the footers and reports row group counts, column sizes,
 file versions and the common schema. The coordinator binds the query against those schemas before
 issuing the shares.
 
-Without `--workers` the coordinator chooses how many workers to use. Where a preparation has read the footers (globs, SQL joins, and
-files that store a column as two types), it knows the bytes of the columns the query reads: one worker for each 128 MiB,
-or up to 32 while each still reads 16 MiB, balanced by those bytes. For other named inputs it has no sizes, and takes
-8 MiB for each row group in `--counts` (or each file, without it) and at least 32 workers, balanced by row groups. A
-JSON join runs on 32.
+Without `--workers` the coordinator chooses how many workers to use. Where a preparation has read the footers (globs,
+joins, and files that store a column as two types), it knows the bytes of the columns the query reads: one worker for
+each 128 MiB, or up to 32 while each still reads 16 MiB, balanced by those bytes. For other named inputs it has no
+sizes, and takes 8 MiB for each row group in `--counts` (or each file, without it) and at least 32 workers, balanced by
+row groups. An aligned join gets up to 32 ranges.
 
-`--concurrency` (default 128, maximum 256) guides the choice of worker count and limits simultaneous calls. For SQL and aggregate
-fan-out without a JSON join, at most 64 calls run at once, even with a higher setting. Extra shares wait their turn. For example,
+`--concurrency` (default 128, maximum 256) guides the choice of worker count and limits simultaneous calls. At most
+64 calls run at once, even with a higher setting. Extra shares wait their turn. For example,
 `--workers 200` still gives 200 shares, and `--concurrency 10` on a large query still allows the coordinator
 to choose 32 workers, ten at a time. Where the account or the function has fewer free
 slots than that, Lambda refuses the calls past them (HTTP 429), and each is sent again when one of the query's own calls
@@ -118,8 +118,8 @@ workers of a function together is the simplest. While some are of 0.6 and some o
 refuses two kinds of query: with `SchemaMismatch`, named files grouped by a TIME or TIMESTAMP, and with `WorkerRefused`,
 a pattern whose files store a column as different types, if a worker of this version prepared it.
 
-If you invoke workers yourself, distinguish the two protocols. SQL and aggregate flags use `prepare_partial` and `partial`.
-`prepare_aggregate`, `plan` and `partial_aggregate` are those of 0.6
+If you invoke workers yourself, distinguish the two protocols. SQL, aggregate flags and JSON joins use
+`prepare_partial` and `partial`. `prepare_aggregate`, `plan` and `partial_aggregate` are those of 0.6
 ([format](../tools/serverless/PLAN-V1.md)).
 
 The coordinator checks the program revision,
@@ -129,8 +129,7 @@ up to four reply bodies at a time. Decoding, the merged groups and the rest of t
 three quarters of the Lambda function's memory, or 384 MiB for a 512 MiB function. The CLI uses
 384 MiB by default. Set `zpq fanout --max-memory SIZE` to change the CLI coordinator's allowance.
 `--scan-all` tells the workers to ignore the files' statistics and test every row, as it does for `zpq query`.
-The `max_memory` inside `request` applies to each worker. The original coordinator used for
-JSON joins keeps its fixed 512 MiB limit.
+The `max_memory` inside `request` applies to each worker.
 
 The summary reports `coordinator_limit_bytes` and the peak charged through the final sort as
 `coordinator_peak_bytes`. Packaging the reply follows. If the coordinator returns
@@ -143,7 +142,7 @@ The summary reports `rounds: 2`, the `prepare_reason` and the time spent in the 
 Incompatible types fail as they do in one process. AVG and numeric sums
 keep their unfinished state through the merge so an intermediate total can exceed the final type's range.
 
-For SQL and aggregate flags, `worker_stats` lists the shares that produced the answer.
+`worker_stats` lists the shares that produced the answer.
 `worker_totals` sums their `rows_in` and `row_groups_in` and reports the largest worker
 `total_ms` as `max_total_ms`. Its `pool` sums `get_requests`, `head_requests`, `bytes_fetched`
 and `retries`. These numbers exclude preparation and any discarded round. The coordinator

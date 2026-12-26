@@ -1,4 +1,5 @@
-//! Compile the boundaries without linking the CLI (`build.zig:refuseSteps`).
+//! Not the way into the engine: that is `engine/query.zig`, which other programs know as `zpq.engine`. This is a root
+//! for the build and its tests, to compile the boundaries without linking the CLI (`build.zig:refuseSteps`).
 const std = @import("std");
 pub const contract = @import("engine/contract.zig");
 pub const stage = @import("engine/stage.zig");

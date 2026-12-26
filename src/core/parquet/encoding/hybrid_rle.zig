@@ -1514,7 +1514,7 @@ test "run-counted levels keep packed carry across arbitrary consumer windows" {
     }
 }
 
-test "level run admission is encoded-byte based and leaves packed pages on the legacy path" {
+test "level run admission is encoded-byte based and leaves packed pages to decodeLevels" {
     try std.testing.expect(HybridRleDecoder.preferLevelRuns(&.{ 128, 1, 1, 128, 1, 0 }, 1, 128));
     try std.testing.expect(!HybridRleDecoder.preferLevelRuns(&.{ 3, 0xff }, 1, 8));
     try std.testing.expect(!HybridRleDecoder.preferLevelRuns(&.{ 5, 0xff }, 1, 8));

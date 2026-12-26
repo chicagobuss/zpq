@@ -2490,7 +2490,7 @@ test "engine types: unused conflicting column, post-agg intdiv/overflow, and com
             .{path},
         );
         defer a.free(sql_ovf);
-        // Native INT128 keeps wide sums exact across piped expressions (matching DuckDB); Parquet writer still refuses.
+        // INT128 keeps wide sums exact across piped expressions (matching DuckDB); Parquet writer still refuses.
         const got_wide_mul = try runJsonl(a, sql_ovf, 2);
         defer a.free(got_wide_mul);
         try t.expectEqualStrings("{\"t\":13835058055282163730}\n", got_wide_mul);
@@ -2672,7 +2672,7 @@ test "engine types: no program reads a lane that the tile leaves out" {
     for (projected[7..]) |program| _ = try eval.eval(program, left, scratch);
 }
 
-test "engine types: native INT128 expressions, comparisons, DECIMAL boundary, and masks" {
+test "engine types: INT128 expressions, comparisons, DECIMAL boundary, and masks" {
     const t = std.testing;
     const a = t.allocator;
     var tmp = t.tmpDir(.{});
@@ -2911,7 +2911,7 @@ test "engine types: poisoned dictionary entry faults only when a kept non-NULL r
     try t.expect(!C.isSet(out2.valid, 2));
 }
 
-test "engine types: tile-native dictionary filters and mixed AND short-circuit" {
+test "engine types: filters on dictionary codes and mixed AND short-circuit" {
     const t = std.testing;
     const a = t.allocator;
     var arena: std.heap.ArenaAllocator = .init(a);
@@ -2985,13 +2985,13 @@ test "engine types: tile-native dictionary filters and mixed AND short-circuit" 
                 return i == 1;
             }
         }.f },
-        // Mixed AND: tile-native y = 2 narrows before evaluating x + 1 > 20.
+        // Mixed AND: y = 2 narrows before evaluating x + 1 > 20.
         .{ .sql = "SELECT y, s, x FROM t WHERE y = 2 AND x + 1 > 20", .expected = struct {
             fn f(i: usize, y: i64, _: C.Text, x: i64) bool {
                 return i != 1 and i != 7 and y == 2 and x + 1 > 20;
             }
         }.f },
-        // All-false tile-native conjunct short-circuits before x // 0 can fault.
+        // A conjunct that is false for all rows short-circuits before x // 0 can fault.
         .{ .sql = "SELECT y, s, x FROM t WHERE y = 999 AND x // 0 > 0", .expected = struct {
             fn f(_: usize, _: i64, _: C.Text, _: i64) bool {
                 return false;
@@ -3017,7 +3017,7 @@ test "engine types: tile-native dictionary filters and mixed AND short-circuit" 
     // `y = 999` with `x // 0 > 0` drop all rows without faulting. For two `.like_search` predicates
     // (`x // 0 > 0` and `s LIKE '%zzz%'`), `conditions.join` preserves input order, so they
     // are tested in the order of the query:
-    //   - `s LIKE '%zzz%' AND x // 0 > 0` -> leading native leaf drops all rows (no error),
+    //   - `s LIKE '%zzz%' AND x // 0 > 0` -> the leading leaf drops all rows (no error),
     //   - `x // 0 > 0 AND s LIKE '%zzz%'` -> computed predicate stays first -> `DivisionByZero` at lane 0.
     {
         var p_yfirst: Programs = .{ .arena = aa, .parse = parse };
@@ -3153,7 +3153,7 @@ test "engine types: firstFailure resolves multi-item WHERE and SELECT failures i
     try t.expectEqual(error.IntegerOverflowAdd, earliest_err);
 }
 
-test "engine types: native DATE, TIMESTAMP, and INTERVAL literals filter and project without text rewrite" {
+test "engine types: DATE, TIMESTAMP, and INTERVAL literals filter and project" {
     const t = std.testing;
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
@@ -3200,7 +3200,7 @@ test "engine types: native DATE, TIMESTAMP, and INTERVAL literals filter and pro
     try t.expectEqualStrings("{\"next_yr\":788918400000000}\n", try runJsonl(a, q6, 1));
 }
 
-test "engine types: native ILIKE and NOT ILIKE filter Parquet rows without text rewrite" {
+test "engine types: ILIKE and NOT ILIKE filter Parquet rows" {
     const t = std.testing;
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
@@ -3236,7 +3236,7 @@ test "engine types: native ILIKE and NOT ILIKE filter Parquet rows without text 
     try t.expectEqualStrings("{\"s\":\"ab\"}\n", try runJsonl(a, q4, 2));
 }
 
-test "engine types: native :: casts run end-to-end on Parquet" {
+test "engine types: :: casts run end-to-end on Parquet" {
     const t = std.testing;
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
@@ -3267,7 +3267,7 @@ test "engine types: native :: casts run end-to-end on Parquet" {
     );
 }
 
-test "engine types: native GROUP BY ALL runs end-to-end on Parquet" {
+test "engine types: GROUP BY ALL runs end-to-end on Parquet" {
     const t = std.testing;
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
@@ -3384,7 +3384,7 @@ test "engine types: DECIMAL + across all five lane shapes, cross-lane promotion,
     var p: Programs = .{ .arena = aa, .parse = parse };
     const b = try bind.bind(aa, &p, .{ .describe = opened1.describe }, "SELECT d9 + d9 AS narrow, d18 + bi AS cross_lane, d20 + bi AS wl, bi + d20 AS wr, d20 + d20 AS ww, d18 + 1.25 AS lit, d18 + NULL AS nul, d18 + fl AS flt, d18 / bi AS div_fallback FROM t", .{});
     const proj = b.relations[1].does.rows.project.?;
-    // All 9 are now tile-native (including DECIMAL + DOUBLE and DECIMAL / BIGINT).
+    // All 9 are programs for tiles (including DECIMAL + DOUBLE and DECIMAL / BIGINT).
     for (0..9) |i| {
         const prog = p.of(proj[i]);
         try t.expect(prog.does == .value);
@@ -4185,12 +4185,12 @@ test "engine types: BoundExpr CASE, COALESCE, LEAST/GREATEST, booleans, precisio
         }
     };
 
-    // 1. Native BoundExpr binding + precision checks:
+    // 1. BoundExpr binding + precision checks:
     //    - narrow decimal round trips (d4/d9 -> DEC(9,2) .int, d4/1.25 -> DEC(5,2) .int, d18/bi -> DEC(22,2) .wide)
     //    - unary -d18 stays DEC(18,2) (.int), -d20 stays DEC(20,3) (.wide)
     //    - FLOAT32 rounding preserved in CASE(f4, f4), widened in CASE(f4, 1.1)
-    //    - native BOOLEAN literals and CASE returning BOOLEAN
-    //    - nested UINT64 > 2^63 via CASE/COALESCE wrapping legacy CAST(u AS DECIMAL(38,0))
+    //    - BOOLEAN literals and CASE returning BOOLEAN
+    //    - nested UINT64 > 2^63 via CASE/COALESCE wrapping CAST(u AS DECIMAL(38,0))
     var p: Programs = .{ .arena = aa, .parse = parse };
     const b = try bind.bind(aa, &p, .{ .describe = opened.describe },
         \\SELECT
@@ -4366,7 +4366,7 @@ test "engine types: BoundExpr CASE, COALESCE, LEAST/GREATEST, booleans, precisio
     try t.expectEqual(error.DivisionByZero, coal_fail.err);
 
     // 3. FLOAT32-vs-INT32 filter comparison rounds INT32 to f32 (16_777_217 -> 16_777_216.0 == f4)
-    //    and `.expr_in` tile-native filter `(x + 1) IN (16777218, 10)`.
+    //    and the `.expr_in` filter `(x + 1) IN (16777218, 10)`.
     var p_cmp: Programs = .{ .arena = aa, .parse = parse };
     const b_cmp = try bind.bind(aa, &p_cmp, .{ .describe = opened.describe }, "SELECT x FROM t WHERE f4 = x AND (x + 1) IN (16777218, 10)", .{});
     const cmp_flt = b_cmp.relations[1].does.rows.filter.?;
@@ -4572,7 +4572,7 @@ test "engine types: strict NULL propagation evaluates faulting siblings, pins ro
     try t.expectEqual(@as(usize, 64), std.mem.count(u8, out_lim, "{\"z\":2}\n"));
 }
 
-test "engine types: LegacyBridge slices oversized dictionary codes to tile.len" {
+test "engine types: an expression reads no dictionary codes past tile.len" {
     const t = std.testing;
     const rows_mod = @import("work/rows.zig");
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
@@ -7221,7 +7221,7 @@ test "engine types: functions of text and regex, dictionary memoization, refusal
         try t.expectEqual(fc.err, fail.err);
     }
 
-    // 4. OOM during regex compilation must propagate OutOfMemory (never fall back to legacy).
+    // 4. OOM during regex compilation must propagate OutOfMemory.
     for ([_][]const u8{
         "SELECT regexp_replace(s, '([a-z]+)_([0-9]+)', '\\2-\\1', 'g') AS r FROM t",
         "SELECT regexp_extract(s, '([a-z]+)_([0-9]+)', 1) AS r FROM t",
@@ -8140,7 +8140,7 @@ test "engine types: OR cuts prune row groups, preserve errors vs --scan-all, NUL
     }
 }
 
-test "engine types: Step F native BoundFilter, eval_and_null, mixed temporal/INT96/f16, and direct refusals" {
+test "engine types: BoundFilter, eval_and_null, mixed temporal/INT96/f16, and direct refusals" {
     const t = std.testing;
     const rows_mod = @import("work/rows.zig");
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
@@ -8235,7 +8235,7 @@ test "engine types: Step F native BoundFilter, eval_and_null, mixed temporal/INT
         }
     };
 
-    // 1. Native BoundFilter evaluation across text/regex/temporal/decimal/boolean expression leaves.
+    // 1. BoundFilter evaluation across text/regex/temporal/decimal/boolean expression leaves.
     const filter_cases = [_]struct { sql: []const u8, want: [4]bool }{
         .{ .sql = "SELECT i FROM t WHERE upper(s) = 'ALPHA'", .want = .{ true, false, false, false } },
         .{ .sql = "SELECT i FROM t WHERE length(s) = 5 AND lower(s) LIKE 'al%'", .want = .{ true, false, false, false } },
@@ -8303,7 +8303,7 @@ test "engine types: Step F native BoundFilter, eval_and_null, mixed temporal/INT
         .{ .sql = "SELECT i FROM t WHERE (CASE WHEN b1 THEN b2 ELSE 0 END) + 2147483647 = 2147483648", .want = .{ true, false, false, false } },
     };
     for (filter_cases) |fc| {
-        errdefer std.debug.print("Step F filter case failed: {s}\n", .{fc.sql});
+        errdefer std.debug.print("filter case failed: {s}\n", .{fc.sql});
         const got = try evalFilterSql.run(aa, parse, fc.sql, &tile_all, &.{}, scratch);
         try t.expectEqual(fc.want, got);
     }
@@ -8501,7 +8501,7 @@ test "engine types: Step F native BoundFilter, eval_and_null, mixed temporal/INT
         try t.expectEqual(@as(i64, 2147483647), rows_mod.value(case_bi_add, 3).?.int);
     }
 
-    // 4. Native bind-time refusals (all without `core/expr/parser.zig`).
+    // 4. Bind-time refusals.
     for ([_]struct { sql: []const u8, err: anyerror }{
         .{ .sql = "SELECT unknown_fn(i) AS r FROM t", .err = error.UnknownFunction },
         .{ .sql = "SELECT abs(i, 2) AS r FROM t", .err = error.WrongArity },

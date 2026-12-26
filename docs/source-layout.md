@@ -9,12 +9,19 @@ src/
   lambda/                zpq-lambda binary entry (AWS Lambda bootstrap) and cold-start linker layout
   libzpq/                C ABI shared/static library and Arrow C Stream exporter
   engine/                The query engine: SQL to an answer. See "How a query runs" below
-  service/               JSON requests of the Lambda and libzpq (`handler.zig`), answered by the engine (`answer.zig`)
+  service/               JSON requests of the Lambda and libzpq (`handler.zig`), answered by the engine (`answer.zig`);
+                         what a coordinator of 0.6 asks a worker (`worker.zig`)
   core/                  Parquet and CSV formats, codecs, expressions' syntax, statistics rules, memory ledger
-  fanout.zig             Distributed Lambda fanout coordinator and partial-state merge
+  engine.zig             Root of a build and test step that compiles the engine without the CLI, not the way into it
+  fanout.zig             `zpq fanout` and the Lambda's `fanout` operation: endpoints, credentials, memory limit
+  coordinator.zig        Fan-out: sends each worker its share, puts their groups together and finishes the query
+  fanout_split.zig       How many workers a fan-out uses, and which row groups each gets
   frontend.zig           Shared CLI / in-process SQL path expansion and diagnostics
-  wasm.zig               Browser WASI reactor entry point
-  wasm_query.zig, wasm_heap.zig, wasm_lock.zig   WASI test harness, allocator, and lock
+  wasm.zig               What a browser calls (WASI reactor): one query over a Parquet file in memory
+  wasm_query.zig         That query: its limits and its answer
+  wasm_heap.zig, wasm_lock.zig   The WebAssembly build's allocator, and its lock
+  cpu_level.zig          Startup check of the x86-64-v3 builds: a CPU without a needed feature gets a message
+  clock.zig              Clocks for code that has no `Io`
   profile.zig            Query profiling: per-thread spans, counters, trace export
   profile_summary.zig    Profile summary: phases, wall shares, requests, row groups skipped
   output_publication.zig Atomic temp-file publication and fsync
@@ -49,6 +56,10 @@ Every query goes the same way, whether it comes as SQL or as flags, from the com
 4. **Running it.** `drive.zig` starts all threads, lends all memory, tries again and publishes. Each worker takes the
    next segment of the input, pushes its tiles (blocks of rows, by column) through the steps, and tells them when the
    segment has ended.
+
+Two files beside `query.zig` have uses of their own. `partial.zig` divides a query that several workers answer
+together: each groups its share of the rows, and the coordinator puts the groups together and does the rest.
+`update.zig` is `UPDATE`, which rewrites only the data pages that hold matching rows.
 
 `contract.zig` has the types that these parts share: `Bound`, `Plan`, `Tile`, `Step`, `Reader`, `Sink`. It imports none
 of them. Who may import whom is in `tools/check/import_order.zig`, and every build checks it.

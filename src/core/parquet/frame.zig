@@ -4,7 +4,8 @@ const schema = @import("../schema.zig");
 const thrift = @import("../thrift.zig");
 const Allocator = std.mem.Allocator;
 
-/// The bytes of such a frame are one piece of the file, from `byte_origin` on, that covers every chunk of the row group.
+/// If such a frame has bytes, they are one piece of the file, from `byte_origin` on, that covers every chunk of the row
+/// group.
 pub const format = "parquet/rg-v1";
 
 pub const RawRowGroup = struct {
@@ -13,7 +14,7 @@ pub const RawRowGroup = struct {
     rg: *const schema.RowGroup,
     /// Where in the file `Frame.bytes` begins (0 when `Frame.bytes` is empty for projected runs).
     byte_origin: usize,
-    /// One entry per output leaf in output order; empty stays the legacy whole-RG `Frame.bytes` form.
+    /// One entry per output leaf in output order. If empty, all chunks of the row group are in `Frame.bytes`.
     /// Whole contiguous copies may carry both `Frame.bytes` and `chunks` slicing into that span plus
     /// out-of-span metadata (`column_index`, `offset_index`, `bloom`).
     chunks: []const Chunk = &.{},

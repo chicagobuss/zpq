@@ -121,7 +121,7 @@ fn handleOver(
     return gpa.dupe(u8, wire);
 }
 
-test "fanout event: legacy count hints decode and conflicting aliases refuse before endpoint I/O" {
+test "fanout event: count hints decode by either name and conflicting aliases refuse before endpoint I/O" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const event = try std.json.parseFromSliceLeaky(Event, arena.allocator(), "{\"request\":{},\"row_group_counts\":[8]}", .{});

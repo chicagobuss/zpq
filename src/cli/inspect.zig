@@ -1,4 +1,4 @@
-//! Footer inspection has its own bounded I/O path; it never invokes the scan engine.
+//! Footer inspection has its own bounded I/O path; it never runs a query.
 const std = @import("std");
 const zpq = @import("zpq");
 const schema = zpq.core.schema;

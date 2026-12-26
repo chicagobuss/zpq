@@ -5097,7 +5097,7 @@ test "plan: admit.parseOne reports redacted syntax errors, IN subquery coerces k
     try t.expectError(error.JoinKeyTypeMismatch, bind.bind(a, &p_dt, .{ .describe = Sub.desc }, "SELECT dt FROM dates WHERE dt IN (SELECT ts FROM stamps)", .{}));
 }
 
-test "plan: native typed literals and INTERVAL parse with DuckDB rules and keep keywords usable as names" {
+test "plan: typed literals and INTERVAL parse with DuckDB rules and keep keywords usable as names" {
     const admit = @import("meaning/admit.zig");
     const tree = @import("meaning/tree.zig");
 
@@ -5188,7 +5188,7 @@ test "plan: native typed literals and INTERVAL parse with DuckDB rules and keep 
         } else try t.expect(rc.u.result_column.alias == null);
     }
 
-    // 5. Engine binds native typed literals and INTERVAL arithmetic directly, with no text rewrite pass.
+    // 5. Typed literals and INTERVAL arithmetic bind.
     const Lit = struct {
         const schema: c.Schema = &.{
             .{ .name = "id", .meaning = c.Meaning.int64 },
@@ -5466,7 +5466,7 @@ test "plan: unaliased join expressions use sql_names.ofJoin while single-table q
     try t.expectError(error.SelectAliasRequired, bind.bind(a, &p, .{ .describe = J.desc }, "SELECT CASE WHEN f.id > 1 THEN 1 ELSE 0 END FROM f JOIN d ON f.fk = d.pk", .{}));
 }
 
-test "plan: native ILIKE and NOT ILIKE parse, bind, keep ilike usable as name, and refuse bad forms" {
+test "plan: ILIKE and NOT ILIKE parse, bind, keep ilike usable as name, and refuse bad forms" {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -5538,7 +5538,7 @@ test "plan: native ILIKE and NOT ILIKE parse, bind, keep ilike usable as name, a
     }
 }
 
-test "plan: native :: cast respects unary precedence, DOUBLE PRECISION, params, and INTERVAL '5' FORTNIGHT" {
+test "plan: :: cast respects unary precedence, DOUBLE PRECISION, params, and INTERVAL '5' FORTNIGHT" {
     const admit = @import("meaning/admit.zig");
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
@@ -5653,7 +5653,7 @@ test "plan: native :: cast respects unary precedence, DOUBLE PRECISION, params, 
     }
 }
 
-test "plan: native GROUP BY ALL parses, unparses, binds, and refuses star and constant-with-aggregate" {
+test "plan: GROUP BY ALL parses, unparses, binds, and refuses star and constant-with-aggregate" {
     const admit = @import("meaning/admit.zig");
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();

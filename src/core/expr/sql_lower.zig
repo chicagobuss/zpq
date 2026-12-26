@@ -1166,7 +1166,7 @@ pub const Lower = struct {
                 try pending.append(self.arena, node.u.binary.right orelse return error.BadOperator);
                 try pending.append(self.arena, node.u.binary.left orelse return error.BadOperator);
             } else {
-                // Only an OR inside an AND needs parentheses when spelling this predicate in the legacy grammar.
+                // Counted as in a flag's filter, where only an OR inside an AND needs parentheses.
                 const grouped = op == c.LP_OP_AND and node.kind == c.LP_EXPR_BINARY_OP and node.u.binary.op == c.LP_OP_OR;
                 try terms.append(self.arena, try self.predicate(node, depth + @as(u32, @intFromBool(grouped))));
             }

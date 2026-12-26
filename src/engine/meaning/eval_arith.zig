@@ -1,4 +1,4 @@
-//! Tile-native `BoundExpr` evaluation, `BoundFilter` expression leaves, and row-exact `firstBoundFailure`.
+//! `BoundExpr` evaluation on tiles, `BoundFilter` expression leaves, and row-exact `firstBoundFailure`.
 //!
 //! All unary/binary/function operator binding and tile/scalar dispatch live in `eval_table.zig` (`{ op, bind, kernel }`
 //! table). This file evaluates `BoundExpr` trees directly over `c.Tile`s and evaluates `BoundFilter` expression leaves
@@ -1995,7 +1995,7 @@ fn valAsDoubleConst(v: Val, m: c.Meaning) ?f64 {
 }
 
 // ============================================================
-// Tile-native `BoundFilter` expression leaves
+// `BoundFilter` expression leaves
 // ============================================================
 
 fn cmpVecLoop(comptime op: filter_ast.Operator, comptime T: type, lhs: anytype, rhs: anytype, len: usize, mask: []u64) void {
@@ -2618,7 +2618,7 @@ test "eval_arith: lazy dictionary arithmetic skips unused/masked MAX and faults 
     try testing.expectEqual(error.DivisionByZero, f1.err);
 }
 
-test "eval_arith: independent SQL boundaries and tile-native expr comparisons" {
+test "eval_arith: independent SQL boundaries and expr comparisons" {
     const Sql = @import("bound_sql_tests.zig").Sql;
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -2670,7 +2670,7 @@ test "eval_arith: independent SQL boundaries and tile-native expr comparisons" {
     try testing.expect(std.math.isNan(fmod_out.data.double[1]));
     try testing.expect(std.math.signbit(fmod_out.data.double[1]));
 
-    // Tile-native column-vs-column comparison `d1 < d2` (TPC-H DATE shape) across 66 rows.
+    // Column-vs-column comparison `d1 < d2` (TPC-H DATE shape) across 66 rows.
     var d1: [66]i64 = undefined;
     var d2: [66]i64 = undefined;
     for (0..66) |i| {

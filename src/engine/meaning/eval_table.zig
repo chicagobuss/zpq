@@ -1,4 +1,4 @@
-//! Unified compile-time `{ op, bind, kernel }` operator table for tile-native expression evaluation.
+//! Unified compile-time `{ op, bind, kernel }` operator table for evaluating expressions on tiles.
 //!
 //! One `comptime` rule generator (`rule`) handles arities 1, 2, and 3 across all five `c.Lane`s:
 //!   - Reads `Ctx`, value parameter `Lane`s, optional trailing `std.mem.Allocator` (for byte-allocating kernels),

@@ -270,9 +270,9 @@ pub const Request = struct {
     column_order: ?[]const u8 = null,
     scan_all: bool = false,
     trust_stats: bool = false,
-    /// `"cache": true`. Read through the page cache, never `O_DIRECT`.
+    /// `"cache"`: accepted for old requests, and changes nothing. Local reads always use the page cache.
     cache: bool = false,
-    /// `"ordered": false`; ordered when absent or null.
+    /// `"ordered": false`: accepted for old requests, and changes nothing.
     unordered: bool = false,
     /// `max_memory`: a byte count, or a size string the caller parses (`"512MB"`).
     max_memory: ?MaxMemory = null,

@@ -1,5 +1,5 @@
-//! Which tables of a join may be the one whose rows are read, and which have to wait for others: what every planner has
-//! to know before it chooses an order.
+//! Which tables of a join may be the one whose rows are read, and which have to wait for others: what
+//! `engine/meaning/joins.zig` has to know before it chooses an order.
 
 const std = @import("std");
 

@@ -10,16 +10,14 @@
 const std = @import("std");
 
 pub const Limits = struct {
-    /// How deep a computed expression nests. Class: recursion, and memory: the evaluator materializes a full column per
-    /// node, and `max_memory` is not enforced on that path, so this is the only bound on it. One budget covers the
-    /// expression and predicate trees together (a CASE condition is a predicate whose comparisons hold expressions), so a
-    /// crossing continues the count where it was and never restarts it: a condition starts at the level of the CASE that
-    /// holds it, and the expressions a comparison holds start one level below the group the comparison is in. Lowering
-    /// counts the same way, and what it admits binding must too. The expression core lifts the cap (EC5).
+    /// How deep a computed expression nests. Class: recursion. One budget covers the expression and predicate trees
+    /// together (a CASE condition is a predicate whose comparisons hold expressions), so a crossing continues the count
+    /// where it was and never restarts it: a condition starts at the level of the CASE that holds it, and the
+    /// expressions a comparison holds start one level below the group the comparison is in. Lowering counts the same
+    /// way, and what it admits binding must too.
     expression_depth: u32 = 33,
 
-    /// How deep grouping parentheses nest in a filter. Class: recursion; evaluation also keeps one selection copy per OR
-    /// level. Shares the budget of `expression_depth`.
+    /// How deep grouping parentheses nest in a filter. Class: recursion. Shares the budget of `expression_depth`.
     filter_group_depth: u32 = 33,
 
     /// How deep an expression is printed for its default column name; a deeper one must be given an alias. Class:

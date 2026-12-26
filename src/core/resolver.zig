@@ -1,6 +1,7 @@
 //! What a column's name in an expression stands for: a column of a table, or a slot of a step's input.
 //!
-//! A name resolves once to a slot and is never turned back into a name to be looked up again.
+//! In a tree that is being bound, a slot has a name too, `slot{d}` (`engine/meaning/tree.zig`), and `SchemaResolver`
+//! reads it.
 const std = @import("std");
 const schema = @import("schema.zig");
 const types = @import("types.zig");

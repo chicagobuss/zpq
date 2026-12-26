@@ -70,10 +70,8 @@ const Token = struct {
 };
 
 /// Bounds AST height and the parser's own recursion alike: `lex.depth` catches paren/unary-minus/call nesting before
-/// any node exists, while the tree-height checks bound memory — the evaluator materializes a full intermediate column
-/// per AST node in each row group a worker holds in flight, so peak cost is O(workers x depth x rows_per_row_group).
-/// `max_memory` is unenforced on this path, so this cap is the only thing bounding the pathological case. The count
-/// continues across a CASE's condition and a comparison's sides (`limits.Limits.expression_depth`).
+/// any node exists, while the tree-height checks bound the recursion of whatever walks the tree. The count continues
+/// across a CASE's condition and a comparison's sides (`limits.Limits.expression_depth`).
 pub const MAX_EXPR_DEPTH: u32 = limits.default.expression_depth;
 
 const Lexer = struct {

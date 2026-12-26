@@ -1,5 +1,5 @@
-//! Requests that the new engine answers (`route.zig` sends them here). What every request needs whichever engine
-//! answers it stays in `handler.zig`: reading it, its share of the memory, the cap on its answer, errors and profiles.
+//! Runs the query of a request. What every request needs is in `handler.zig`: reading it, its share of the memory, the
+//! cap on its answer, errors and profiles.
 
 const std = @import("std");
 const zpq = @import("zpq");

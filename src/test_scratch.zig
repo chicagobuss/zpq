@@ -46,3 +46,16 @@ pub fn tmpDir(opts: std.Io.Dir.OpenOptions) TmpDir {
         .path = std.fs.path.join(t.allocator, &.{ root, &name }) catch @panic("OOM"),
     };
 }
+
+pub fn filePath(a: std.mem.Allocator, default: []const u8) ![]const u8 {
+    const base = t.environ.getAlloc(a, "ZPQ_TEST_PARQUET_DIR") catch |err| switch (err) {
+        error.EnvironmentVariableMissing => {
+            if (std.fs.path.dirname(default)) |folder| try std.Io.Dir.cwd().createDirPath(t.io, folder);
+            return a.dupe(u8, default);
+        },
+        else => return err,
+    };
+    defer a.free(base);
+    try std.Io.Dir.cwd().createDirPath(t.io, base);
+    return std.fs.path.join(a, &.{ base, std.fs.path.basename(default) });
+}

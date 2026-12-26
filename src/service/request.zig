@@ -9,7 +9,7 @@ pub const RowGroupRange = @import("zpq").engine.RowGroupRange;
 /// The version of all that a coordinator of 0.6 sends: a plan as the nested JSON of `syntax.Query`, a preparation, a
 /// partial aggregate.
 pub const plan_version = 1;
-/// Of the joins that the first engine still answers.
+/// The version of a join's share that a coordinator of 0.6 sends.
 pub const partial_version = 2;
 pub const Operation = enum {
     query,
@@ -18,7 +18,7 @@ pub const Operation = enum {
     partial_aggregate,
     partial_join_aggregate,
     partial_aligned_join_aggregate,
-    /// One worker's groups of a query that many of them answer together, on the new engine (`Part`).
+    /// One worker's groups of a query that many of them answer together, as our own coordinator asks for them (`Part`).
     partial,
     /// What there is to split of such a query.
     prepare_partial,
@@ -26,7 +26,7 @@ pub const Operation = enum {
     pub fn isPart(self: Operation) bool {
         return self == .partial or self == .prepare_partial;
     }
-    /// For today's engine.
+    /// One worker's share as a coordinator of 0.6 asks for it.
     pub fn isPartial(self: Operation) bool {
         return self == .partial_aggregate or self == .partial_join_aggregate or self == .partial_aligned_join_aggregate;
     }
@@ -390,7 +390,10 @@ pub const Request = struct {
             const one = try arena.alloc([]const u8, 1);
             one[0] = url;
             req.inputs = one;
-        } else if (req.sql == null and req.part == null and req.operation != .capabilities) return error.MissingField;
+        } else if (req.sql == null and req.part == null and req.operation != .capabilities) {
+            bad_field.* = "inputs";
+            return error.MissingField;
+        }
         if (try f.strings(arena, "columns", true)) |cols| {
             if (cols.len > 0) req.columns = cols;
         }
@@ -668,7 +671,7 @@ test "malformed requests are errors, wrong-typed fields named" {
         .{ .body = "{\"inputs\":[\"a\"],\"filter\":\"a\",\"filter\":\"b\"}", .err = error.DuplicateField },
         .{ .body = "[\"a\"]", .err = error.UnexpectedToken },
         .{ .body = "{\"inputs\":[\"a\"],\"ordered\":0}", .err = error.BadFieldType, .field = "ordered" },
-        .{ .body = "{\"filter\":\"a\"}", .err = error.MissingField },
+        .{ .body = "{\"filter\":\"a\"}", .err = error.MissingField, .field = "inputs" },
         .{ .body = "{\"inputs\":\"a\"}", .err = error.BadFieldType, .field = "inputs" },
         .{ .body = "{\"inputs\":[\"a\",1]}", .err = error.BadFieldType, .field = "inputs" },
         .{ .body = "{\"inputs\":[\"a\"],\"filter\":5}", .err = error.BadFieldType, .field = "filter" },

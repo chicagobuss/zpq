@@ -140,8 +140,6 @@ pub const PersistentPool = struct {
     }
 };
 
-/// The diagnostics a request that neither aggregates nor writes falls to: the Lambda's single-file int8 scan, given the
-/// first input (null when the body is no JSON object) and the filter.
 /// Start the regional endpoint's handshakes and return. Best-effort: a missing configuration, a thread that does not
 /// spawn, or a handshake that fails leaves the query to connect on its own. The elapsed time is how long it took to
 /// start them, not the handshakes. The Lambda calls this during init; libzpq only when a context asks for it.
@@ -425,7 +423,7 @@ pub fn handleWithColumns(io: std.Io, allocator: std.mem.Allocator, env: std.proc
             const p = profiler orelse return response;
             return attachProfile(io, allocator, env, pool, p, trace, budget, result_cap, response);
         }
-        return rejectResponse(allocator, "bad_request", "NoOperation", "expected", "aggregate, group_by or output_url");
+        return rejectResponse(allocator, "bad_request", "NoOperation", "message", "The request does not say what to do with its inputs. Add aggregate, group_by or output_url, or use sql instead of inputs.");
     }
 
     return allocator.dupe(u8, "{\"error\":\"bad_json\",\"reason\":\"NotAnObject\"}");

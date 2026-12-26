@@ -1,4 +1,4 @@
-//! `zpq query` through src/spine, for the queries that `route.zig` sends there.
+//! `zpq query`: runs a query and writes its answer, its summary and its profile.
 
 const std = @import("std");
 const zpq = @import("zpq");

@@ -10,7 +10,6 @@ const admit = @import("meaning/admit.zig");
 const bind = @import("meaning/bind.zig");
 const asked = @import("meaning/asked.zig");
 const flags = @import("meaning/flags.zig");
-pub const forms = @import("meaning/forms.zig");
 const tree = @import("meaning/tree.zig");
 const joins = @import("meaning/joins.zig");
 const told = @import("meaning/told.zig");

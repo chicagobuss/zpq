@@ -66,7 +66,7 @@ RIE_PID=$!
 
 curl -XPOST http://localhost:8080/2015-03-31/functions/function/invocations \
   -d '{"hello":"world"}'
-# {"error":"bad_json","reason":"MissingField"}   (no inputs; see lambda_requests.md for real requests)
+# {"error":"bad_json","reason":"MissingField","field":"inputs"}   (no inputs; see lambda_requests.md for real requests)
 
 kill $RIE_PID
 ```

@@ -6,23 +6,12 @@
 //!   - epoll/eventfd2/timerfd_create/signalfd4/mlock are allowed.
 //!   - SO_ZEROCOPY and TCP_FASTOPEN setsockopt allowed.
 //!
-//! Lifecycle (production / S3 path):
+//! Lifecycle:
 //!   1. Before the first `/next`, open `ZPQ_S3_PRECONNECT` connections (default 4) to the
 //!      regional endpoint and park them. Failures are ignored.
-//!   2. Receive `{"s3_url": "...", "filter": "...optional..."}`.
-//!   3. One suffix GET (`engine.footerProbeFor`) for the file size and footer. An explicit
-//!      `ZPQ_S3_FOOTER_PROBE` cannot exceed the memory budget.
-//!   4. If the footer is bigger than that suffix, fetch the missing prefix. The leading
-//!      PAR1 is checked only when a fetched range already covers offset 0.
-//!   5. Parse FileMetaData. If filter is present, parse it against
-//!      the schema.
-//!   6. For each row group: prune via the filter's stats. For
-//!      survivors, range-fetch the int8 column AND any filter
-//!      columns. Coalesce nearby ranges.
-//!   7. Decode each column into typed slices, build a SelectionVector,
-//!      run filter.eval, then aggregate matched int8 values.
-//!   8. Return JSON envelope with row_groups_pruned + matched count
-//!      + min/max/sum.
+//!   2. Receive a request, answer it with `service.handle` over the warm connections and footers,
+//!      or split it over other functions with `fanout.zig` if it asks for that.
+//!   3. Send the answer, or the error, and wait for the next request.
 
 const std = @import("std");
 const zpq = @import("zpq");

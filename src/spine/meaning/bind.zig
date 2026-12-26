@@ -4677,11 +4677,6 @@ pub fn isAggregate(node: *const Node) bool {
         aggregates.get(std.mem.span(node.u.function.name)) != null;
 }
 
-/// Whether `name` is an aggregate that is known and refused.
-pub fn lacksFunction(name: []const u8) bool {
-    return (aggregates.get(name) orelse return false) == null;
-}
-
 const clock_names = .{ .time = "TIME", .timestamp = "TIMESTAMP" };
 
 /// What a file's column is, in a sentence about two files. Times have their unit there, as nothing else may tell them apart.
@@ -4793,7 +4788,7 @@ const AggRefusal = struct {
     err: enum { interval_mismatch, int96_mismatch, unsupported_agg },
 };
 
-/// Refusals kept to match today's engine; `work/` handles every lane, so deleting an entry lifts it later.
+/// Refusals kept from 0.6; `work/` handles every lane, so deleting an entry lifts it later.
 /// For `approx_count_distinct`, `.interval` precedes `.non_column` so non-column INTERVAL expressions report TypeMismatch.
 const agg_type_refusals = [_]AggRefusal{
     .{ .func = .arg_minmax, .role = .either, .kind = .interval, .err = .interval_mismatch },

@@ -562,9 +562,7 @@ test "lambda rejects empty body cleanly" {
     try resp.replyAndClose(std.testing.allocator, 202, "", "");
 }
 
-test "lambda bounds raw events and decodes int8 on cold and warm invocations" {
-    const file_bytes = try readFileSlice(std.testing.allocator, "ci/fixtures/parquet/lambda_int8.parquet");
-    defer std.testing.allocator.free(file_bytes);
+test "lambda refuses an event over 32 MiB, and answers the next two in the same process" {
     var server = try FakeServer.start();
     defer server.deinit();
     const endpoint = try std.fmt.allocPrint(std.testing.allocator, "127.0.0.1:{d}", .{server.port});
@@ -585,15 +583,16 @@ test "lambda bounds raw events and decodes int8 on cold and warm invocations" {
         var poll = try server.acceptRequest(std.testing.allocator);
         try std.testing.expectEqualStrings("GET", poll.method);
         try std.testing.expectEqualStrings("/2018-06-01/runtime/invocation/next", poll.path);
-        const headers = try std.fmt.allocPrint(std.testing.allocator, "Lambda-Runtime-Aws-Request-Id: {s}\r\nContent-Type: application/octet-stream\r\n", .{id});
+        const headers = try std.fmt.allocPrint(std.testing.allocator, "Lambda-Runtime-Aws-Request-Id: {s}\r\nContent-Type: application/json\r\n", .{id});
         defer std.testing.allocator.free(headers);
-        try poll.replyAndClose(std.testing.allocator, 200, headers, file_bytes);
+        try poll.replyAndClose(std.testing.allocator, 200, headers, "{\"inputs\":[\"ci/fixtures/parquet/lambda_int8.parquet\"]," ++
+            "\"aggregate\":\"count(*) AS n, min(int8) AS lo, max(int8) AS hi, sum(int8) AS s\"}");
         var response = try server.acceptRequest(std.testing.allocator);
         try std.testing.expectEqualStrings("POST", response.method);
         const path = try std.fmt.allocPrint(std.testing.allocator, "/2018-06-01/runtime/invocation/{s}/response", .{id});
         defer std.testing.allocator.free(path);
         try std.testing.expectEqualStrings(path, response.path);
-        try std.testing.expectEqualStrings("{\"ok\":true,\"column\":\"int8\",\"rows\":16388,\"min\":-128,\"max\":127,\"sum\":255869,\"row_groups\":4}", response.body);
+        try std.testing.expect(std.mem.indexOf(u8, response.body, "\"agg\":{\"n\":16388,\"lo\":-128,\"hi\":127,\"s\":255869}") != null);
         try response.replyAndClose(std.testing.allocator, 202, "", "");
     }
 }
@@ -816,7 +815,14 @@ test "lambda rejects malformed requests with a clean error and keeps serving" {
             .body = head ++ ",\"aggregate\":\"count(*) AS n\",\"scan_all\":\"yes\"}",
             .want = "{\"error\":\"bad_json\",\"reason\":\"BadFieldType\",\"field\":\"scan_all\"}",
         },
-        .{ .body = "{\"aggregate\":\"count(*) AS n\"}", .want = "{\"error\":\"bad_json\",\"reason\":\"MissingField\"" },
+        .{ .body = "{\"aggregate\":\"count(*) AS n\"}", .want = bad ++ "MissingField\",\"field\":\"inputs\"}" },
+        // It names a file and doesn't say what to do with it.
+        .{ .body = head ++ "}", .want = "\"reason\":\"NoOperation\",\"message\":\"The request does not say what to do with its inputs. Add aggregate," },
+        .{ .body = head ++ ",\"filter\":\"s = 'a'\"}", .want = "{\"error\":\"bad_request\",\"reason\":\"NoOperation\",\"message\":\"" },
+        // It names none.
+        .{ .body = "{}", .want = bad ++ "MissingField\",\"field\":\"inputs\"}" },
+        .{ .body = "[]", .want = bad ++ "NotAnObject\"}" },
+        .{ .body = "PAR1\x15\x04\x15\x10PAR1", .want = bad ++ "NotAnObject\"}" },
         // Still serving: a well-formed request after all of the above.
         .{ .body = head ++ ",\"aggregate\":\"count(*) AS n\"}", .want = "\"agg\":{\"n\":3}" },
     });

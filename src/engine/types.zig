@@ -1,12 +1,9 @@
 const std = @import("std");
 const s3 = @import("../io/s3.zig");
 const pool_mod = @import("../io/pool.zig");
-const schema = @import("../core/schema.zig");
 const compression = @import("../core/parquet/compression.zig");
 const consumer = @import("../core/consumer.zig");
-const expr_agg = @import("../core/expr/agg.zig");
-const membership = @import("../core/filter/membership.zig");
-/// S3 pool permits. Data fetches may use all of them, and so may a batch of footers (`s3_fetch.fetchMetaBatch`).
+/// S3 pool permits. Data fetches may use all of them, and so may a batch of footers.
 pub const POOL_SIZE: usize = s3.S3_IN_FLIGHT_MAX;
 
 /// Permits for an S3 output's part uploads, apart from the input reads' so neither waits for the other, over the same
@@ -14,7 +11,7 @@ pub const POOL_SIZE: usize = s3.S3_IN_FLIGHT_MAX;
 pub const OUTPUT_POOL_SIZE: usize = s3.MAX_PARTS;
 pub const OutputLane = pool_mod.Lane(s3.Pool(POOL_SIZE), OUTPUT_POOL_SIZE);
 
-/// The row groups of one input a query reads (`QueryArgs.row_groups`).
+/// The row groups of one input a query reads.
 pub const RowGroupRange = struct {
     start: u32,
     end: u32,
@@ -32,13 +29,6 @@ pub const RowGroupRange = struct {
         const wide: u64 = n;
         return .{ @intCast(@as(u64, self.start) * wide / of), @intCast(@as(u64, self.end) * wide / of) };
     }
-};
-
-/// Typed synchronous handoff. Columns borrow the query; a sink must own anything it retains.
-pub const ColumnarSink = struct {
-    ctx: *anyopaque,
-    schema_fn: *const fn (*anyopaque, []const expr_agg.OutputCol) anyerror!void,
-    batch_fn: *const fn (*anyopaque, []const expr_agg.OutputCol, usize, usize) anyerror!void,
 };
 
 pub const CompressPriority = compression.CompressPriority;
@@ -65,46 +55,6 @@ pub const BloomSpec = struct {
         if (name.len == 0) return error.BadBloomFilter;
         return .{ .column = name };
     }
-};
-
-pub const WriteResult = struct {
-    /// The codec every written column chunk uses; null when they differ (a
-    /// byte copy, with no codec requested, of inputs stored in several).
-    codec: ?schema.CompressionCodec,
-    files_in: usize,
-    /// Rows in every row group of the inputs; of those, the rows in row groups read (not pruned), and the rows the
-    /// filter kept, which are the rows written.
-    rows_in: i64,
-    rows_scanned: i64,
-    rows_matched: i64,
-    bytes_in: u64,
-    bytes_out: u64,
-    row_groups_in: usize,
-    row_groups_kept: usize,
-    /// Row groups statistics (or membership, or a NaN probe) ruled out before any page was read.
-    row_groups_pruned: usize = 0,
-    /// Bloom filter probing: what it read and the row groups it ruled out beyond statistics.
-    membership: membership.Stats = .{},
-    timings: Timings,
-};
-
-pub const Timings = struct {
-    /// Monotonic start of output work, including gaps between writes. The CLI ends it after publication.
-    output_started_ns: i64 = 0,
-    read_ns: u64 = 0,
-    parse_ns: u64 = 0,
-    core: consumer.Timings = .{},
-    /// Wall-clock of the scan: an aggregate's parallel region (see scan.Timings.decode_wall_ns); a write's or a row
-    /// output's, from its first row group to its footer.
-    decode_wall_ns: u64 = 0,
-    footer_ns: u64 = 0,
-    /// Multipart-upload-only counters; zero for local-fd output.
-    /// `complete_ns` is the CompleteMultipartUpload round-trip
-    /// (currently a fresh non-pooled TLS connect — opportunity).
-    /// `await_ns` is how long the close path blocked draining
-    /// in-flight part workers.
-    mp_complete_ns: u64 = 0,
-    mp_await_ns: u64 = 0,
 };
 
 /// What output row groups are cut at: a row group is closed once it holds `rows` rows or its rows' PLAIN values take

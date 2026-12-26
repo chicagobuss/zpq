@@ -43,7 +43,8 @@ A `columns` entry is one name, commas included; entries are trimmed, and empty e
 projection. Every field may be `null`, which means absent. Unknown fields are ignored; the parser skips them
 without building them, so they cost no memory. With `aggregate` or `group_by` the response is the aggregate JSON;
 otherwise with `output_url` it is the write summary. The two together are refused before anything is opened: an
-aggregate's answer goes into the response only. A request with neither gets the older single-file diagnostic answer for its first input.
+aggregate's answer goes into the response only. A request with neither
+is refused with `bad_request`/`NoOperation`.
 
 ### Splitting a file across workers
 

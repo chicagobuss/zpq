@@ -661,7 +661,8 @@ const Group = struct {
             } else false;
             const args2: []?c.Column = if (has_arg2) try a.alloc(?c.Column, s.plan.totals.len) else &.{};
             if (has_arg2) {
-                // Promise matching today's engine (not merely an optimization): arg2 is evaluated only where FILTER holds and arg is non-NULL, so a faulting ordering expression never fires on a NULL-arg row.
+                // A promise, not only an optimization: arg2 is evaluated only where FILTER holds and arg isn't NULL, so an
+                // ordering expression that fails never does so on a row whose arg is NULL.
                 for (args2, s.plan.totals, 0..) |*arg2, total, i| {
                     const program = total.arg2 orelse {
                         arg2.* = null;

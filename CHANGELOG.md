@@ -6,8 +6,8 @@ zpq 0.7.0 has one planner and one query engine, with joins built in. A query tha
 joins them to customers and ranks regions can use the customer keys to skip pages of orders. If you
 ask for the top twenty customers, zpq can wait until it knows which twenty before reading their addresses.
 
-The CLI, libzpq, WebAssembly and Lambda use the new engine. Lambda requests with a top-level
-`row_groups` or `plan` and the original aggregate worker operations still use the previous engine.
+The CLI, libzpq, WebAssembly and Lambda all use it, and the previous engine is gone. Requests that a 0.6 coordinator
+sends to its workers are translated for the new one.
 There is no Windows build of 0.7.0. [0.6.4](https://github.com/chicagobuss/zpq/releases/tag/v0.6.4) runs on Windows, but Parquet files that it writes can
 carry incorrect statistics. [Which files, and what to do](docs/statistics-trust.md#files-written-by-060-to-064).
 
@@ -94,6 +94,8 @@ available runs for each query.
   around 164 levels. The binder limits computed expressions to 33 levels (depth 33 is accepted; 0.6.4 refused at 33).
   Use a separate subquery to project a nested field before referring to it in a join. `EXISTS` with `LIMIT` or under
   `OR` is refused.
+- **Lambda requests that ask for nothing.** A request with inputs but without `sql`, `aggregate`, `group_by` or
+  `output_url` is refused with `NoOperation`, as libzpq always did. 0.6.4 scanned the first file for a column named `int8`.
 - **Help.** `zpq --help` now fits on a screen, and each command has its own: `zpq query --help`. The details are in `man zpq`.
 - **Types.** Boolean arithmetic such as `flag + 1` is refused. Comparing text to an unquoted number converts the text
   for `=` (`ConversionInvalid`, exit 1 if non-numeric); `<` and `>` are refused with exit 2 advising to quote the

@@ -291,7 +291,7 @@ const QueryOptions = struct {
         return if (std.mem.eql(u8, path, "-")) .jsonl else .parquet;
     }
 
-    /// Refuses what can't be asked for together, whichever engine it is for.
+    /// Refuses what can't be asked for together.
     fn checkTogether(self: *const QueryOptions) !void {
         const rows = self.select != null or self.columns_csv != null;
         if (self.query != null) {
@@ -334,26 +334,6 @@ const QueryOptions = struct {
             diagnosticPrint("zpq query: only Parquet can be written to a remote destination\n", .{});
             return error.BadArgs;
         }
-    }
-
-    /// The query itself, in SQL or in flags.
-    fn statement(self: *const QueryOptions, env: std.process.Environ) zpq.spine.forms.Statement {
-        var admit = admission(self, env);
-        admit.report = if (comptime build_options.enable_sql) zpq.core.expr.sql_parser.diagnostic_fn else zpq.core.expr.parse_admit.diagnostic_fn;
-        const csv: ?bool = switch (self.input_format) {
-            .auto => null,
-            .csv => true,
-            .parquet => false,
-        };
-        return .{ .admit = admit, .csv = csv, .query = if (self.query) |sql| .{ .sql = sql } else .{ .flags = .{
-            .inputs = self.inputs_raw.items,
-            .columns = self.columns_csv,
-            .select = self.select,
-            .filter = self.filter,
-            .group_by = self.group_by,
-            .aggregate = self.aggregate,
-            .column_order = self.column_order,
-        } } };
     }
 
     fn parse(self: *QueryOptions, gpa: std.mem.Allocator, io: std.Io, iter: *std.process.Args.Iterator) !bool {
@@ -668,18 +648,19 @@ fn runQuery(
         Diag.set(diag, "", .{ .unsupported = .of("The option stage-timestamps") });
         return error.UnsupportedQuery;
     }
-    return runSpine(init, gpa, &options, options.statement(init.minimal.environ), diag, arena);
+    return runSpine(init, gpa, &options, diag, arena);
 }
 
 fn runSpine(
     init: std.process.Init,
     gpa: std.mem.Allocator,
     options: *const QueryOptions,
-    statement: zpq.spine.forms.Statement,
     diag: *Diag,
     arena: std.mem.Allocator,
 ) !void {
     const env = init.minimal.environ;
+    var admit = admission(options, env);
+    admit.report = if (comptime build_options.enable_sql) zpq.core.expr.sql_parser.diagnostic_fn else zpq.core.expr.parse_admit.diagnostic_fn;
     if (options.summary and options.profile_out.summary == .text) {
         diagnosticPrint("zpq query: --summary=json requires --profile-summary=json\n", .{});
         return error.BadArgs;
@@ -744,8 +725,16 @@ fn runSpine(
     };
     defer transport.deinit();
     try @import("spine.zig").run(gpa, init.io, .{
-        .sql = if (statement.query == .sql) statement.query.sql else null,
-        .flags = if (statement.query == .flags) statement.query.flags else null,
+        .sql = options.query,
+        .flags = if (options.query != null) null else .{
+            .inputs = options.inputs_raw.items,
+            .columns = options.columns_csv,
+            .select = options.select,
+            .filter = options.filter,
+            .group_by = options.group_by,
+            .aggregate = options.aggregate,
+            .column_order = options.column_order,
+        },
         .limit = options.limit,
         .output = options.output,
         .format = switch (options.outputFormat()) {
@@ -768,7 +757,7 @@ fn runSpine(
         .all_workers = options.all_workers,
         .memory = options.max_memory,
         .memory_reserve = memory_reserve,
-        .admit = statement.admit,
+        .admit = admit,
         .explain = options.explain,
         .summary = options.summary,
         .profile_path = options.profile_out.trace_path,
@@ -1748,16 +1737,17 @@ test "every error that the planner or a parser raises exits with 2, or is known 
         "src/core/filter/parser.zig",
     });
     // The sources lie beside the tests wherever these are built. A machine that only runs them has none.
-    for ([_][]const u8{ "src/spine/meaning", "src/frontend" }) |folder| {
-        var dir = std.Io.Dir.cwd().openDir(io, folder, .{ .iterate = true }) catch return error.SkipZigTest;
-        defer dir.close(io);
-        var entries = dir.iterate();
-        while (try entries.next(io)) |entry| {
-            // Evaluation, which only knows values, has files of its own there.
-            const is_source = std.mem.endsWith(u8, entry.name, ".zig") and !std.mem.endsWith(u8, entry.name, "tests.zig") and
-                !std.mem.startsWith(u8, entry.name, "eval_");
-            if (is_source) try paths.append(arena.allocator(), try std.fs.path.join(arena.allocator(), &.{ folder, entry.name }));
-        }
+    var src = std.Io.Dir.cwd().openDir(io, "src", .{}) catch return error.SkipZigTest;
+    defer src.close(io);
+    const folder = "src/spine/meaning";
+    var dir = try std.Io.Dir.cwd().openDir(io, folder, .{ .iterate = true });
+    defer dir.close(io);
+    var entries = dir.iterate();
+    while (try entries.next(io)) |entry| {
+        // Evaluation, which only knows values, has files of its own there.
+        const is_source = std.mem.endsWith(u8, entry.name, ".zig") and !std.mem.endsWith(u8, entry.name, "tests.zig") and
+            !std.mem.startsWith(u8, entry.name, "eval_");
+        if (is_source) try paths.append(arena.allocator(), try std.fs.path.join(arena.allocator(), &.{ folder, entry.name }));
     }
     var met: usize = 0;
     var unknown: usize = 0;

@@ -272,10 +272,12 @@ pub const Stream = struct {
 };
 
 test "Arrow IPC framing and the padding of a record's buffers" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
     var sink: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer sink.deinit();
     var types = [_]Type{.{ .kind = .int, .bits = 8 }};
-    var s: Stream = .{ .arena = std.testing.allocator, .diag = null, .writer = .{ .sink = &sink.writer }, .types = &types };
+    var s: Stream = .{ .arena = arena.allocator(), .diag = null, .writer = .{ .sink = &sink.writer }, .types = &types };
     const values = [_]u8{ 10, 0, 30 };
     try Stream.lent(&s, .{ .rows = 3, .columns = &.{.{ .nulls = 1, .buffers = .{ &.{5}, &values, "" }, .count = 2 }} });
     try s.finish();

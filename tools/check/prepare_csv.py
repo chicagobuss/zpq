@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""The messy CSV corpus (REPORT-opus §5) as tools/check fixtures: one file per hazard, plus messy_all.csv, which
-combines the ones a reader should survive. Ported from probes/csv/gen_messy.py; the bytes are the same.
+"""The messy CSV corpus as tools/check fixtures: one file per hazard, plus messy_all.csv, which
+combines the ones a reader should survive.
 
 Each file is written byte by byte (no csv module), so its hazard is exactly what its name says. tools/check/cases/
 csv.json says what zpq must do with each: write the exact values (DuckDB's reading of the text, cast to the exact

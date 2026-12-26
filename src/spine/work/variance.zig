@@ -534,7 +534,7 @@ fn runWideOnly(values: []const f64, kind: Kind) ?f64 {
     return finalizeWords(&num, -2148, denom, kind == .stddev_samp or kind == .stddev_pop);
 }
 
-test "variance: Astra edge cases, extreme scales, subnormals, ties, and singletons" {
+test "variance: pinned edge cases, extreme scales, subnormals, ties, and singletons" {
     const t = std.testing;
     const a = t.allocator;
     const inf = std.math.inf(f64);

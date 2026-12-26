@@ -298,7 +298,7 @@ def writes():
     return out
 
 
-# The CSV inputs (REPORT-opus §11) and the type zpq writes for each column, in order: the truth reads the text as
+# The CSV inputs and the type zpq writes for each column, in order: the truth reads the text as
 # DuckDB's RFC 4180 reader splits it (every field VARCHAR, a quoted "" the empty string, never NULL) and casts it to
 # these. Written files are judged on their values (`written_hash`: each written column cast to the truth's type, the
 # two sides' rows compared as multisets of hashes inside DuckDB, so the judge holds neither gigabyte-sized side), so an

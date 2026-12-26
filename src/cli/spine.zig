@@ -3893,7 +3893,7 @@ test "spine cli: avg_state expands to __sum and __count in subqueries, CTEs, and
     }
 }
 
-test "spine cli: exact variance and stddev cover all types, Astra edge cases, workers, flags, and refusals" {
+test "spine cli: exact variance and stddev cover all types, pinned edge cases, workers, flags, and refusals" {
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -3986,7 +3986,7 @@ test "spine cli: exact variance and stddev cover all types, Astra edge cases, wo
         },
     }}, 32);
 
-    // Edge-case fixture matching Astra's pinned cases + (1e9 + 0.1, 1e9 + 0.2, 1e9 + 0.4) + (2,4,4,4,5,5,7,9).
+    // Edge-case fixture: catastrophic cancellation, huge-magnitude overflow, (1e9 + 0.1, 1e9 + 0.2, 1e9 + 0.4), and (2,4,4,4,5,5,7,9).
     const edge_schema: spine.contract.Schema = &.{
         .{ .name = "g", .meaning = spine.contract.Meaning.int32, .nullable = false },
         .{ .name = "v", .meaning = spine.contract.Meaning.float64, .nullable = true },
@@ -4747,24 +4747,24 @@ test "spine cli: post-agg u64 and round survive HAVING pushdown, windows, HAVING
 
     const Case = struct { tmpl: []const u8, want: []const u8, path: []const u8 };
     const ok_cases = [_]Case{
-        // All 6 HAVING orders for Astra #1 (`max(u) - 1`).
+        // All 6 HAVING orders alongside `max(u) - 1`.
         .{ .tmpl = "SELECT max(u)-1 AS r FROM '{s}' GROUP BY g HAVING count(*)>0 AND g>0 AND max(i)>0", .want = "{\"r\":9}\n", .path = t },
         .{ .tmpl = "SELECT max(u)-1 AS r FROM '{s}' GROUP BY g HAVING count(*)>0 AND max(i)>0 AND g>0", .want = "{\"r\":9}\n", .path = t },
         .{ .tmpl = "SELECT max(u)-1 AS r FROM '{s}' GROUP BY g HAVING g>0 AND count(*)>0 AND max(i)>0", .want = "{\"r\":9}\n", .path = t },
         .{ .tmpl = "SELECT max(u)-1 AS r FROM '{s}' GROUP BY g HAVING g>0 AND max(i)>0 AND count(*)>0", .want = "{\"r\":9}\n", .path = t },
         .{ .tmpl = "SELECT max(u)-1 AS r FROM '{s}' GROUP BY g HAVING max(i)>0 AND count(*)>0 AND g>0", .want = "{\"r\":9}\n", .path = t },
         .{ .tmpl = "SELECT max(u)-1 AS r FROM '{s}' GROUP BY g HAVING max(i)>0 AND g>0 AND count(*)>0", .want = "{\"r\":9}\n", .path = t },
-        // All 6 HAVING orders for Astra #2 (`round(max(i), -1)`).
+        // All 6 HAVING orders alongside `round(max(i), -1)`.
         .{ .tmpl = "SELECT round(max(i),-1) AS r FROM '{s}' GROUP BY g HAVING count(*)>0 AND g>0 AND max(i)>0", .want = "{\"r\":20}\n", .path = t },
         .{ .tmpl = "SELECT round(max(i),-1) AS r FROM '{s}' GROUP BY g HAVING count(*)>0 AND max(i)>0 AND g>0", .want = "{\"r\":20}\n", .path = t },
         .{ .tmpl = "SELECT round(max(i),-1) AS r FROM '{s}' GROUP BY g HAVING g>0 AND count(*)>0 AND max(i)>0", .want = "{\"r\":20}\n", .path = t },
         .{ .tmpl = "SELECT round(max(i),-1) AS r FROM '{s}' GROUP BY g HAVING g>0 AND max(i)>0 AND count(*)>0", .want = "{\"r\":20}\n", .path = t },
         .{ .tmpl = "SELECT round(max(i),-1) AS r FROM '{s}' GROUP BY g HAVING max(i)>0 AND count(*)>0 AND g>0", .want = "{\"r\":20}\n", .path = t },
         .{ .tmpl = "SELECT round(max(i),-1) AS r FROM '{s}' GROUP BY g HAVING max(i)>0 AND g>0 AND count(*)>0", .want = "{\"r\":20}\n", .path = t },
-        // Astra #3 & #5: windows beside post-agg expression.
+        // Windows beside post-agg expressions.
         .{ .tmpl = "SELECT max(u)-1 AS r, row_number() OVER () AS n FROM '{s}'", .want = "{\"r\":9,\"n\":1}\n", .path = t },
         .{ .tmpl = "SELECT round(max(i),-1) AS r, row_number() OVER () AS n FROM '{s}'", .want = "{\"r\":20,\"n\":1}\n", .path = t },
-        // Astra #4 & #6: post-agg expressions in HAVING (alone and reordered with key/agg filters).
+        // Post-agg expressions in HAVING (alone and reordered with key/agg filters).
         .{ .tmpl = "SELECT max(u) AS m FROM '{s}' HAVING max(u)-1>0", .want = "{\"m\":10}\n", .path = t },
         .{ .tmpl = "SELECT max(u) AS m FROM '{s}' HAVING max(u)-1>9", .want = "", .path = t },
         .{ .tmpl = "SELECT max(u) AS m FROM '{s}' GROUP BY g HAVING g>0 AND max(u)-1>0", .want = "{\"m\":10}\n", .path = t },

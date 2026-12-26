@@ -501,7 +501,7 @@ test "an answer in columns that is too large hears nothing of a file" {
         "past this answer\"}");
 }
 
-test "whoever takes columns is told how large they may be, and an operation without rows is refused" {
+test "whoever takes columns is told how large they may be, and only ordinary queries have them" {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -525,17 +525,21 @@ test "whoever takes columns is told how large they may be, and an operation with
         try t.expectEqual(case[1], limit);
         try t.expect(taken.rows > 0);
     }
-    for ([_][]const u8{
-        "{\"operation\":\"capabilities\"}",
-        "{\"operation\":\"prepare_aggregate\",\"plan_version\":1,\"inputs\":[\"ci/fixtures/parquet/nullable_mix.parquet\"],\"aggregate\":\"count(*) AS n\"}",
-        worker_part ++ "}",
-        prepare_part ++ "}",
-    }) |body| {
-        errdefer std.debug.print("{s}\n", .{body});
+    const share = "\"inputs\":[\"ci/fixtures/parquet/nullable_mix.parquet\"],\"aggregate\":\"count(*) AS n\"";
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "{\"operation\":\"capabilities\"}", "operation" },
+        .{ "{\"operation\":\"prepare_aggregate\",\"plan_version\":1," ++ share ++ "}", "operation" },
+        .{ "{\"operation\":\"partial_aggregate\",\"plan_version\":1,\"partial\":{" ++ share ++ "}}", "operation" },
+        .{ worker_part ++ "}", "operation" },
+        .{ prepare_part ++ "}", "operation" },
+        .{ "{\"plan\":{},\"plan_version\":1,\"inputs\":[\"ci/fixtures/parquet/nullable_mix.parquet\"]}", "plan" },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
         var taken: Taken = .{ .arena = a };
+        const refusal = "{{\"error\":\"bad_request\",\"reason\":\"ArrowOperationConflict\",\"field\":\"{s}\"}}";
         try t.expectEqualStrings(
-            "{\"error\":\"bad_request\",\"reason\":\"ArrowOperationConflict\",\"field\":\"operation\"}",
-            try service.handleWithColumns(t.io, a, .empty, body, &pool, null, taken.columns()),
+            try std.fmt.allocPrint(a, refusal, .{case[1]}),
+            try service.handleWithColumns(t.io, a, .empty, case[0], &pool, null, taken.columns()),
         );
         try t.expectEqual(0, taken.names.len);
     }

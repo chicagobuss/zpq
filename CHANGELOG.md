@@ -401,8 +401,10 @@ starts at query 0. Study names identify the dataset and query shape in [the benc
 - Arrow streams from libzpq could hang the program in 0.6.4: if an exception left `with zpq.Zpq() as z:` while a stream
   was open, if two streams on one context were joined in DuckDB, or if a stream was released while it waited for memory.
   Closing a context now ends its streams, streams share its memory, and a request that would wait for a stream that
-  nobody reads ends with `StreamsHoldMemory` after 30 s. Operations without rows, such as `capabilities`, are refused
-  there. In 0.6.4 a stream of one ended without rows or an explanation.
+  nobody reads ends with `StreamsHoldMemory` after 30 s.
+- An Arrow stream from libzpq now takes only ordinary queries. A request with an `operation` or a `plan`, which are for
+  workers and their coordinator, is refused with `ArrowOperationConflict`. In 0.6.4 a stream of `capabilities` ended
+  without rows or an explanation.
 - In 0.6.4, opening a second libzpq context replaced a SIGPIPE or SIGIO handler that the program had installed after
   opening the first.
 - Fixed a hang on threaded WebAssembly reads of Snappy data and a failure in libzpq on macOS

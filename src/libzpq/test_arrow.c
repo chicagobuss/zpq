@@ -29,8 +29,11 @@ static int fails(struct ArrowArrayStream *stream, const char *why) {
     return code != 0 && batch.release == NULL && message && strstr(message, why);
 }
 
-/* Closing ends the streams that are open, whatever they wait for. The host keeps them, and what it has read. */
-static int close_before_release(const char *file) {
+static const char closed[] = "{\"error\":\"closed\",\"reason\":\"Closed\",";
+
+/* Closing ends the streams that are open, whatever they wait for. The host keeps them, and what it has read. Shutting
+ * down first ends the one that waits for memory. */
+static int close_before_release(const char *file, int shut_down) {
     zpq_ctx *ctx = NULL;
     CHECK(zpq_open("{\"max_memory\":\"256MB\"}", &ctx, NULL) == ZPQ_OK);
     struct ArrowArrayStream read = {0}, unread = {0}, waiting = {0};
@@ -38,9 +41,13 @@ static int close_before_release(const char *file) {
     CHECK(ids(ctx, file, "", &read) == ZPQ_OK && ids(ctx, file, "", &unread) == ZPQ_OK);
     CHECK(ids(ctx, file, ",\"max_memory\":\"200MB\"", &waiting) == ZPQ_OK);
     CHECK(read.get_next(&read, &first) == 0 && first.length == 65536);
+    if (shut_down) {
+        zpq_shutdown(ctx);
+        CHECK(fails(&waiting, closed));
+    }
     zpq_close(ctx);
-    CHECK(fails(&read, "Closed") && fails(&unread, "Closed") && fails(&waiting, "Closed"));
-    CHECK(fails(&read, "Closed"));
+    CHECK(fails(&read, closed) && fails(&unread, closed) && fails(&waiting, closed));
+    CHECK(fails(&read, closed));
     read.release(&read);
     unread.release(&unread);
     waiting.release(&waiting);
@@ -135,7 +142,8 @@ int main(int argc, char **argv) {
     signal(SIGALRM, too_long);
     for (int cycle = 0; cycle < 20; cycle++) {
         alarm(20);
-        if (close_before_release(argv[1]) || release_before_close(argv[1]) || in_order(argv[1])) return EXIT_FAILURE;
+        if (close_before_release(argv[1], cycle % 2) || release_before_close(argv[1]) || in_order(argv[1]))
+            return EXIT_FAILURE;
     }
     if (errors(argv[1])) return EXIT_FAILURE;
     alarm(0);

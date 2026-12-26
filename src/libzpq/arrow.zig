@@ -201,7 +201,7 @@ pub const State = struct {
     code: c_int = 0,
     charge: Charge = .{},
 
-    const closed_text = "{\"error\":\"closed\",\"reason\":\"Closed\"," ++
+    pub const closed_text = "{\"error\":\"closed\",\"reason\":\"Closed\"," ++
         "\"message\":\"the context was closed before the stream's end\"}";
 
     pub fn batches(self: *State) zpq.engine.arrow.Out {

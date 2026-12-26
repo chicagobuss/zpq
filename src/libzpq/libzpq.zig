@@ -348,7 +348,11 @@ fn arrowProducer(state: *arrow.State) void {
     });
     // Before the reader sees the end. A request that is refused by name is still in line.
     ctx.budget.leave(&state.claim);
-    const response = answer catch |err| return state.finish(@errorName(err), err == error.OutOfMemory);
+    const response = answer catch |err| {
+        // It waited for its memory when the context shut down.
+        const text = if (err == error.ContextClosed) arrow.State.closed_text else @errorName(err);
+        return state.finish(text, err == error.OutOfMemory);
+    };
     defer gpa.free(response);
     // Rows go out by the stream, and what is left to answer is an empty object or an error.
     state.finish(if (std.mem.eql(u8, response, "{}")) null else response, false);

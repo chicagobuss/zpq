@@ -385,8 +385,8 @@ Never pass an Arrow structure to `zpq_free`.
 structure bookkeeping. The default is the larger of `max_memory` (the request's, else the context's) and 1 GiB. A batch
 that would exceed the cap fails before it is handed out. Retaining batches holds caller-owned memory; the producer has
 one pending batch slot. A batch ends with 65,536 rows, or with the row that brings its values to 1 MiB, so one with
-long texts can be larger than that. Operations that answer with JSON of their own (`capabilities`, `prepare_aggregate`,
-`partial`, `prepare_partial`) are refused with `ArrowOperationConflict`.
+long texts can be larger than that. A stream is for ordinary queries: a request with an `operation` or a `plan`, which
+are for workers and their coordinator, is refused with `ArrowOperationConflict`.
 
 ### Memory for streams
 

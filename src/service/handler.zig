@@ -689,9 +689,9 @@ fn explained(allocator: std.mem.Allocator, err: anyerror, diag: *const Diag, sai
 /// other request with one of them is refused by name before anything is opened, so nobody gets an answer without the
 /// file, or a file and an error. (`sql` and coordinator requests have their own fields and cannot take `output_url`.)
 fn misplaced(req: *const request.Request, columns: bool) ?struct { reason: []const u8, field: []const u8 } {
-    // These answer with JSON of their own, not with rows.
-    if (columns and (req.operation == .capabilities or req.operation == .prepare_aggregate or req.part != null))
-        return .{ .reason = "ArrowOperationConflict", .field = "operation" };
+    // Columns are the rows of an ordinary query. What a coordinator asks has its checks, and much of its answer, in JSON.
+    if (columns and (req.operation != .query or req.plan != null))
+        return .{ .reason = "ArrowOperationConflict", .field = if (req.plan != null) "plan" else "operation" };
     const folds = req.aggregate != null or req.group_by != null or req.plan != null;
     if (req.output_url != null) {
         if (columns) return .{ .reason = "ArrowOutputUrlConflict", .field = "output_url" };

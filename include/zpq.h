@@ -130,7 +130,8 @@ int zpq_run(zpq_ctx *ctx, const char *request_json, size_t len, char **out_json,
 
 /*
  * Arrow C stream result, additive in LIBZPQ_1. This function selects Arrow; request_json uses the existing SQL or
- * structured projection/filter/aggregate request. output_url and unsupported nested/logical types are refused.
+ * structured projection/filter/aggregate request. output_url, operation, plan and unsupported nested/logical types
+ * are refused.
  * ZPQ_OK means *out_stream owns a live stream. Query failures (including before its first batch) are reported by
  * get_schema/get_next as errno codes, with get_last_error's UTF-8 message. EOF is 0 with out.release == NULL.
  * Call failures use zpq_status and an optional zpq_free-owned *out_error. Failure clears out_stream. Stream errors

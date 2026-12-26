@@ -567,12 +567,223 @@ fn print(a: std.mem.Allocator, comptime format: []const u8, args: anytype) ![]co
 /// Which rows of `tile` pass; null if the condition is refused, or one of the values.
 fn passing(a: std.mem.Allocator, sql: Sql, tile: c.Tile, text: []const u8) !?[]const bool {
     const f = sql.condition(text) catch |err| return if (err == error.OutOfMemory) err else null;
-    const out = eval_tile.evaluateFilter(a, f, &.{0}, sql.slots, tile) catch |err| return if (err == error.OutOfMemory) err else null;
+    return passes(a, f, sql, tile) catch |err| return if (err == error.OutOfMemory) err else null;
+}
+
+fn passes(a: std.mem.Allocator, f: BoundFilter, sql: Sql, tile: c.Tile) ![]const bool {
+    const reads = [_]usize{ 0, 1, 2 };
+    const out = try eval_tile.evaluateFilter(a, f, reads[0..sql.slots.len], sql.slots, tile);
     const rows = try a.dupe(bool, out.data.boolean[0..tile.len]);
     if (out.valid.len > 0) for (rows, 0..) |*row, i| {
         row.* = row.* and c.isSet(out.valid, i);
     };
     return rows;
+}
+
+/// Writes a condition of ORs, ANDs, NOTs and groups, and says of each row whether it is true, false or neither.
+const Written = struct {
+    r: std.Random,
+    out: *std.Io.Writer,
+    ints: []const ?i64,
+    doubles: []const ?f64,
+    texts: []const ?[]const u8,
+
+    const len = 64;
+    const Truth = [len]?bool;
+    const signs = [_]struct { []const u8, []const std.math.Order }{
+        .{ "=", &.{.eq} }, .{ "<>", &.{ .lt, .gt } }, .{ "<", &.{.lt} },
+        .{ ">", &.{.gt} }, .{ "<=", &.{ .lt, .eq } }, .{ ">=", &.{ .gt, .eq } },
+    };
+
+    fn anyOf(w: Written, depth: usize) std.Io.Writer.Error!Truth {
+        var truth = try w.allOf(depth);
+        while (w.r.uintLessThan(u8, 3) == 0) {
+            try w.out.writeAll(" OR ");
+            for (&truth, try w.allOf(depth)) |*x, y| x.* = if (x.* == true or y == true) true else if (x.* == null or y == null) null else false;
+        }
+        return truth;
+    }
+
+    fn allOf(w: Written, depth: usize) std.Io.Writer.Error!Truth {
+        var truth = try w.one(depth);
+        while (w.r.uintLessThan(u8, 3) == 0) {
+            try w.out.writeAll(" AND ");
+            for (&truth, try w.one(depth)) |*x, y| x.* = if (x.* == false or y == false) false else if (x.* == null or y == null) null else true;
+        }
+        return truth;
+    }
+
+    fn one(w: Written, depth: usize) std.Io.Writer.Error!Truth {
+        if (w.r.uintLessThan(u8, 4) == 0) {
+            try w.out.writeAll("NOT ");
+            return not(try w.one(depth));
+        }
+        if (depth == 0 or w.r.boolean()) return w.leaf();
+        try w.out.writeAll("(");
+        const truth = try w.anyOf(depth - 1);
+        try w.out.writeAll(")");
+        return truth;
+    }
+
+    fn not(truth: Truth) Truth {
+        var out: Truth = undefined;
+        for (&out, truth) |*x, y| x.* = if (y) |yes| !yes else null;
+        return out;
+    }
+
+    fn leaf(w: Written) std.Io.Writer.Error!Truth {
+        var out: Truth = undefined;
+        const sign, const passing_ = signs[w.r.uintLessThan(usize, signs.len)];
+        const negated = w.r.boolean();
+        const maybe_not = if (negated) "NOT " else "";
+        switch (w.r.uintLessThan(u8, 6)) {
+            0 => {
+                const n = w.number();
+                try w.out.print("slot0 {s} {f}", .{ sign, Null(i64){ .value = n } });
+                for (&out, w.ints) |*x, v| x.* = compared(i64, v, n, passing_);
+                return out;
+            },
+            1 => {
+                const n = ([_]?f64{ -1, 0, 0.5, 2, null })[w.r.uintLessThan(usize, 5)];
+                try w.out.print("slot1 {s} {f}", .{ sign, Null(f64){ .value = n } });
+                for (&out, w.doubles) |*x, v| x.* = compared(f64, v, n, passing_);
+                return out;
+            },
+            2 => {
+                const literal, const value = ([_][2][]const u8{ .{ "'it''s'", "it's" }, .{ "'x OR y'", "x OR y" }, .{ "''", "" }, .{ "'ab'", "ab" } })[w.r.uintLessThan(usize, 4)];
+                try w.out.print("slot2 {s} {s}", .{ sign, literal });
+                for (&out, w.texts) |*x, v| x.* = if (v) |text| std.mem.indexOfScalar(std.math.Order, passing_, std.mem.order(u8, text, value)) != null else null;
+                return out;
+            },
+            3 => {
+                try w.out.print("slot0 IS {s}NULL", .{maybe_not});
+                for (&out, w.ints) |*x, v| x.* = (v == null) != negated;
+                return out;
+            },
+            4 => {
+                const members = [_]?i64{ w.number(), w.number(), w.number() };
+                try w.out.print("slot0 {s}IN ({f}, {f}, {f})", .{ maybe_not, Null(i64){ .value = members[0] }, Null(i64){ .value = members[1] }, Null(i64){ .value = members[2] } });
+                for (&out, w.ints) |*x, v| {
+                    x.* = false;
+                    for (members) |member| if (x.* != true) {
+                        x.* = compared(i64, v, member, &.{.eq}) orelse null;
+                        if (x.* == false and std.mem.indexOfScalar(?i64, &members, null) != null) x.* = null;
+                    };
+                }
+            },
+            else => {
+                const lower, const upper = .{ w.number(), w.number() };
+                try w.out.print("slot0 {s}BETWEEN {f} AND {f}", .{ maybe_not, Null(i64){ .value = lower }, Null(i64){ .value = upper } });
+                for (&out, w.ints) |*x, v| {
+                    const above = compared(i64, v, lower, &.{ .gt, .eq });
+                    const below = compared(i64, v, upper, &.{ .lt, .eq });
+                    x.* = if (above == false or below == false) false else if (above == null or below == null) null else true;
+                }
+            },
+        }
+        return if (negated) not(out) else out;
+    }
+
+    fn number(w: Written) ?i64 {
+        return if (w.r.uintLessThan(u8, 8) == 0) null else w.r.uintLessThan(u8, 6);
+    }
+
+    /// NaN is above every number, and -0.0 is 0.
+    fn compared(comptime T: type, left: ?T, right: ?T, orders: []const std.math.Order) ?bool {
+        const x, const y = .{ left orelse return null, right orelse return null };
+        const order: std.math.Order = if (T == f64 and std.math.isNan(x)) .gt else std.math.order(x, y);
+        return std.mem.indexOfScalar(std.math.Order, orders, order) != null;
+    }
+
+    fn Null(comptime T: type) type {
+        return struct {
+            value: ?T,
+            pub fn format(n: @This(), out: *std.Io.Writer) std.Io.Writer.Error!void {
+                if (n.value) |v| try out.print("{d}", .{v}) else try out.writeAll("NULL");
+            }
+        };
+    }
+};
+
+test "fuzz: conditions within conditions pass the rows that three-valued logic passes, in SQL and in --filter" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    var prng: std.Random.DefaultPrng = .init(0x9a7e);
+    const r = prng.random();
+    var ints: [Written.len]?i64 = undefined;
+    var doubles: [Written.len]?f64 = undefined;
+    var texts_: [Written.len]?[]const u8 = undefined;
+    var int_values: [Written.len]i64 = undefined;
+    var double_values: [Written.len]f64 = undefined;
+    var text_values: [Written.len][]const u8 = undefined;
+    var valid: [3]u64 = @splat(0);
+    for (0..Written.len) |i| {
+        ints[i] = if (r.uintLessThan(u8, 5) == 0) null else r.uintLessThan(u8, 6);
+        doubles[i] = ([_]?f64{ -1, -0.0, 0, 0.5, 2, 7, std.math.nan(f64), null })[r.uintLessThan(usize, 8)];
+        texts_[i] = ([_]?[]const u8{ "a", "it's", "x OR y", "ab", "", null })[r.uintLessThan(usize, 6)];
+        int_values[i] = ints[i] orelse 3;
+        double_values[i] = doubles[i] orelse 0.5;
+        text_values[i] = texts_[i] orelse "ab";
+        for (&valid, [_]bool{ ints[i] != null, doubles[i] != null, texts_[i] != null }) |*word, there| word.* |= @as(u64, @intFromBool(there)) << @intCast(i);
+    }
+    const tile: c.Tile = .{ .len = Written.len, .columns = &.{
+        .{ .data = .{ .int = &int_values }, .valid = valid[0..1] },
+        .{ .data = .{ .double = &double_values }, .valid = valid[1..2] },
+        .{ .data = .{ .bytes = &text_values }, .valid = valid[2..3] },
+    } };
+    for (0..400) |_| {
+        _ = arena.reset(.retain_capacity);
+        const a = arena.allocator();
+        const sql: Sql = try .init(a, &.{ .int64, .float64, .text });
+        defer sql.deinit();
+        var text: std.Io.Writer.Allocating = .init(a);
+        const truth = try (Written{ .r = r, .out = &text.writer, .ints = &ints, .doubles = &doubles, .texts = &texts_ }).anyOf(3);
+        errdefer std.debug.print("{s}\n", .{text.written()});
+        for ([_]BoundFilter{ try sql.condition(text.written()), try sql.flag(text.written()) }) |f| {
+            for (truth, try passes(a, f, sql, tile)) |want, got| try t.expectEqual(want == true, got);
+        }
+    }
+}
+
+test "conditions: a hundred thousand of them in a row are one AND or one OR, and as many NOTs are one or none" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const many = 100_000;
+    const sql: Sql = try .init(a, &.{.int64});
+    defer sql.deinit();
+    const tile: c.Tile = .{ .len = 6, .columns = &.{.{ .data = .{ .int = &.{ -3, 0, 7, many - 1, many, 5 } } }} };
+    for ([_]struct { []const u8, []const u8, []const bool }{
+        .{ " AND ", ">=", &.{ false, false, false, true, true, false } },
+        .{ " OR ", "=", &.{ false, true, true, true, false, true } },
+    }) |case| {
+        const join, const sign, const want = case;
+        var text: std.Io.Writer.Allocating = .init(a);
+        for (0..many) |i| try text.writer.print("{s}slot0 {s} {d}", .{ if (i == 0) "" else join, sign, i });
+        const f = try sql.flag(text.written());
+        const children = switch (f) {
+            .and_filter, .or_filter => |x| x.children,
+            else => return error.TestUnexpectedResult,
+        };
+        try t.expectEqual(many, children.len);
+        try t.expectEqualSlices(bool, want, try passes(a, f, sql, tile));
+    }
+    for ([_]struct { usize, []const u8 }{ .{ many, "int64 > 5" }, .{ many + 1, "int64 <= 5" } }) |case| {
+        const text = try std.mem.concat(a, u8, &.{ try repeated(a, "NOT ", case[0]), "slot0 > 5" });
+        // How deep a query is may be limited before this.
+        const short = try std.mem.concat(a, u8, &.{ try repeated(a, "NOT (", case[0] - many + 100), "slot0 > 5", try repeated(a, ")", case[0] - many + 100) });
+        for ([_]BoundFilter{ try sql.flag(text), try sql.condition(short) }) |f| {
+            var out: std.Io.Writer.Allocating = .init(a);
+            try show(&out.writer, f);
+            try t.expectEqualStrings(case[1], out.written());
+        }
+    }
+}
+
+fn repeated(a: std.mem.Allocator, text: []const u8, times: usize) ![]const u8 {
+    const out = try a.alloc(u8, text.len * times);
+    for (out, 0..) |*byte, i| byte.* = text[i % text.len];
+    return out;
 }
 
 test "conditions: a time and an INTERVAL compare as in DuckDB" {

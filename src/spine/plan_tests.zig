@@ -2850,8 +2850,10 @@ test "plan: what is wrong with one condition is said before that all of them tog
     defer arena.deinit();
     const a = arena.allocator();
     // An OR takes one level more beside another condition than by itself.
-    const nots: [@import("../core/limits.zig").default.filter_group_depth][4]u8 = @splat("NOT ".*);
-    const deep = try std.fmt.allocPrint(a, "SELECT a FROM t WHERE a > 0 AND ({s}(a = 4) OR a = 5)", .{std.mem.asBytes(&nots)});
+    const levels = @import("../core/limits.zig").default.filter_group_depth;
+    const open: [levels]["NOT (a = 6 AND ".len]u8 = @splat("NOT (a = 6 AND ".*);
+    const close: [levels]u8 = @splat(')');
+    const deep = try std.fmt.allocPrint(a, "SELECT a FROM t WHERE a > 0 AND ({s}a = 4{s} OR a = 5)", .{ std.mem.asBytes(&open), close });
     _ = try refusal(try std.mem.concat(a, u8, &.{ deep, " AND bad = 1" }), error.UnknownColumn);
     _ = try refusal(deep, error.FilterTooDeep);
     // Nobody reads this one.

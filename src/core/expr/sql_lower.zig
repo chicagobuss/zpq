@@ -900,9 +900,16 @@ pub const Lower = struct {
     pub fn predicate(self: *Lower, node: *const c.LpNode, depth: u32) Error!syntax.Predicate {
         if (depth > filters.MAX_GROUP_DEPTH) return error.FilterTooDeep;
         if (node.kind == c.LP_EXPR_UNARY_OP) {
-            if (node.u.unary.op != c.LP_UOP_NOT) return error.BadOperator;
+            // However many NOTs there are in a row, they are one or none.
+            var of = node;
+            var flips = false;
+            while (of.kind == c.LP_EXPR_UNARY_OP) : (flips = !flips) {
+                if (of.u.unary.op != c.LP_UOP_NOT) return error.BadOperator;
+                of = of.u.unary.operand orelse return error.BadOperator;
+            }
+            if (!flips) return self.predicate(of, depth + 1);
             const out = try self.arena.create(syntax.Predicate);
-            out.* = try self.predicate(node.u.unary.operand orelse return error.BadOperator, depth + 1);
+            out.* = try self.predicate(of, depth + 1);
             return .{ .not_ = out };
         }
         if (node.kind == c.LP_EXPR_BINARY_OP and (node.u.binary.op == c.LP_OP_AND or node.u.binary.op == c.LP_OP_OR))

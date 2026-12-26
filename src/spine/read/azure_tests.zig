@@ -1129,17 +1129,14 @@ test "spine azure: percent-encoded HTTPS names, literal `?` in az:// names, and 
             try t.expect(std.mem.indexOf(u8, Capture.buf[0..Capture.len], dmg_marker) == null);
 
             // SQL syntax error quoting the damaged URL prints the clean address and hides the marker.
-            const sql_parser = @import("../../core/expr/sql_parser.zig");
-            const saved_parser_fn = sql_parser.diagnostic_fn;
-            sql_parser.diagnostic_fn = Capture.write;
-            defer sql_parser.diagnostic_fn = saved_parser_fn;
             const sql_syn = try std.fmt.allocPrint(a, "SELECT * '{s}'", .{bad_url});
             Capture.len = 0;
-            const serr = if (sql_parser.parseSqlQuery(a, sql_syn)) |_|
+            var q_syn: query.Query = undefined;
+            var sdiag: Diag = .{};
+            const serr = if (q_syn.init(t.allocator, sql_syn, .{ .workers = 1, .admit = .{ .report = Capture.write } }, &sas_tr, &sdiag)) |_|
                 return error.TestUnexpectedResult
             else |e|
                 e;
-            var sdiag: Diag = .{};
             frontend.queryError(serr, &sdiag);
             const smsg = Capture.buf[0..Capture.len];
             try t.expect(std.mem.indexOf(u8, smsg, dmg_clean) != null);

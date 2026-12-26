@@ -28,7 +28,7 @@ tables now.
 | `cache` | boolean | Accepted for old requests, and changes nothing (local reads always use the page cache). |
 | `max_memory` | positive number, or size string (`"512MB"`) | As `--max-memory`, bounding decoded row groups, tables, sorts, upload buffers, and decoded structured plans (a plan exceeding the budget is refused as `ExceededMemoryBudget`; see [capabilities.md](capabilities.md)). The remote read-ahead window is `max(1 MiB, max(M/4, min(M/2, 64 MiB)))` (window plus tiles capped at 3/4 of M). Defaults to three quarters of the function's memory (with warm cache capped at `min(256 MiB, available / 16)`). |
 | `max_result_bytes` | positive integer | Cap on the size of the response: an inline JSON or Arrow answer, or what a request with `output_url` returns. A write whose response would be larger fails with `ResultTooLarge` before its file gets its name, so an earlier file of that name stays. In `libzpq` it defaults to `max(max_memory, 1 GiB)`; see [libzpq.md](libzpq.md). |
-| `budget_wait_ms` | non-negative integer | In `libzpq`, how long to wait for the context's memory reservation before returning `budget`/`WaitTimeout`. |
+| `budget_wait_ms` | non-negative integer | In `libzpq`, how long to wait for the context's memory reservation before returning `budget`/`WaitTimeout`, or `budget`/`StreamsHoldMemory` if [open Arrow streams](libzpq.md#memory-for-streams) hold it. |
 | `plan_version`, `plan` | integer (`1`), object | The plan that `prepare_aggregate` answered, sent to each worker by a coordinator of zpq 0.6 (`tools/serverless/PLAN-V1.md`). Cannot be combined with text query fields. |
 | `profile` | boolean | Add a profile summary to the response, as `--profile-summary=json`. |
 | `profile_url` | string | Also upload the full profile trace to this S3 or Azure Blob URL, as `--profile`. For a local path, the answer comes with `BadProfileUrl` in `profile_trace`, and no trace is written. Implies `profile`. It can be neither an input nor `output_url` (`bad_request`/`ProfileUrlConflict`), and a request for neither rows nor groups can't have it (`NothingToProfile`). `prepare_aggregate` and `capabilities` pass over it. |
@@ -218,7 +218,8 @@ known fields (`DuplicateField`), and fields of the incorrect type (`BadFieldType
 `max_memory`) are rejected before any input is opened. Standard JSON string escapes (`\"`,
 `\\`, `\n`, `\uXXXX`) are decoded.
 Other error envelopes are `{"error":"bad_request","reason":R}` (for example `AggregateOutputUrlConflict`,
-`ProfileUrlConflict`, `NoOperation`), `{"error":"budget","reason":R}` (`OverCeiling`, `WaitTimeout`), and
+`ProfileUrlConflict`, `NoOperation`), `{"error":"budget","reason":R}` (`OverCeiling`, `WaitTimeout`,
+`StreamsHoldMemory`), and
 `{"error":"result_too_large","reason":"ResultTooLarge","max_result_bytes":N,"hint":...}`.
 A query the engine rejects answers `{"error":"engine","reason":R}`, plus `"message"` with diagnostic text, `"column":C`
 when the error is about one column (for example `UnknownColumn`, `AmbiguousColumn`, `DuplicateOutputColumn`, but

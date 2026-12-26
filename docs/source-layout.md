@@ -15,12 +15,12 @@ src/
   fanout.zig             Distributed Lambda fanout coordinator and partial-state merge
   frontend.zig           Shared CLI / in-process SQL path expansion and diagnostics
   wasm.zig               Browser WASI reactor entry point
-  wasm_spine.zig, wasm_heap.zig, wasm_lock.zig   Spine WASI reactor test harness, allocator, and lock
+  wasm_spine.zig, wasm_heap.zig, wasm_lock.zig   WASI test harness, allocator, and lock
   profile.zig            Query profiling: per-thread spans, counters, trace export
   profile_summary.zig    Profile summary: phases, wall shares, requests, row groups skipped
   output_publication.zig Atomic temp-file publication and fsync
   local_fs.zig           Cross-platform local file I/O (Linux, macOS, Windows)
-  io/                    S3/Azure HTTP, SigV4, connection pool, multipart/block uploads, local readers, caching
+  io/                    S3/Azure HTTP, SigV4, connection pool, multipart/block uploads, caching
 
 tools/check/             Tiered verification runner (`run_tier.sh`) and SQL case suites
 tools/serverless/        Lambda lifecycle scripts (aws.sh) and structured-plan protocol spec

@@ -46,7 +46,8 @@ _ = try query.runInto(gpa, lines.sink(), false);
 
 ## What else is in it
 
-`core` has the parts below a query (schema, Thrift, codecs, filters, the Parquet writer), and `io` has S3, SigV4, TLS and
-the local reader. Everything that answers a query does it with `spine`.
+`core` has the parts below a query: schema, Thrift, codecs, filters, the Parquet writer. `io` has S3, Azure Blob, SigV4,
+TLS and the connection pool. `fanout` is behind `zpq fanout`. The CLI, `zpq-lambda` and libzpq all answer through
+`zpq.spine.Query`, as the example does.
 
 None of this is a stable interface yet: names and signatures can change with every release. [libzpq](libzpq.md) is stable.

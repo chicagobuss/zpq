@@ -23,9 +23,9 @@ tables now.
 | `parquet_version` | string | As `--parquet-version`: `v1` or `v2`; anything else is `bad_json`/`BadParquetVersion`. Absent: `v2`. |
 | `compress_priority` | string | As `--compress-priority`: `size` or `speed`; anything else is `bad_json`/`BadCompressPriority`. Absent: `size`. |
 | `scan_all`, `trust_stats` | boolean | As `--scan-all` (what zpq skips on the word of a file's metadata, it skips by default and not with this), `--trust-stats` (which also reads a float chunk's missing NaN count as zero when pruning, and trusts plausible statistics, never impossible ones). |
-| `ordered` | boolean | Accepted for old requests; has no effect. |
+| `ordered` | boolean | Accepted for old requests, and changes nothing (`false` was `--unordered` in 0.6). |
 | `parallelism` | non-negative integer | Worker count (`0` chooses automatically). |
-| `cache` | boolean | Accepted for old requests; has no effect (local reads always use the page cache). |
+| `cache` | boolean | Accepted for old requests, and changes nothing (local reads always use the page cache). |
 | `max_memory` | positive number, or size string (`"512MB"`) | As `--max-memory`, bounding decoded row groups, tables, sorts, upload buffers, and decoded structured plans (a plan exceeding the budget is refused as `ExceededMemoryBudget`; see [capabilities.md](capabilities.md)). The remote read-ahead window is `max(1 MiB, max(M/4, min(M/2, 64 MiB)))` (window plus tiles capped at 3/4 of M). Defaults to three quarters of the function's memory (with warm cache capped at `min(256 MiB, available / 16)`). |
 | `max_result_bytes` | positive integer | Cap on an inline JSON or Arrow response size (in `libzpq`, defaults to `max(max_memory, 1 GiB)`; see [libzpq.md](libzpq.md)). |
 | `budget_wait_ms` | non-negative integer | In `libzpq`, how long to wait for the context's memory reservation before returning `budget`/`WaitTimeout`. |
@@ -43,8 +43,14 @@ A `columns` entry is one name, commas included; entries are trimmed, and empty e
 projection. Every field may be `null`, which means absent. Unknown fields are ignored; the parser skips them
 without building them, so they cost no memory. With `aggregate` or `group_by` the response is the aggregate JSON;
 otherwise with `output_url` it is the write summary. The two together are refused before anything is opened: an
-aggregate's answer goes into the response only. A request with neither
-is refused with `bad_request`/`NoOperation`.
+aggregate's answer goes into the response only.
+
+An ordinary query, which has no `operation`, has to ask for something: groups or totals (`aggregate`, `group_by`), a
+query (`sql`), or a file to write (`output_url`). With an input alone, or with a `filter` or `columns` next to it, it is
+refused as `bad_request`/`NoOperation`, and `"message"` says what to add. No input is opened for that. Without
+`inputs`, `s3_url` or `sql` the refusal is `bad_json`/`MissingField`. The operations for workers and coordinators need
+other fields, as described with each. A body that isn't a JSON object, such as the bytes of a file, gets
+`bad_json`/`NotAnObject`.
 
 ### Splitting a file across workers
 
@@ -163,11 +169,10 @@ cache hits from earlier invocations appear only when Lambda reuses a sandbox, wh
 described in [profiling.md](profiling.md), as one object: `total_ns`, `idle_ns`, `threads`, `events`, `dropped`,
 `event_cap`; `cpu` (this run's `user_ns`, `sys_ns`, `minor_faults`, `major_faults`; `peak_rss`, this invocation's peak
 resident memory, `start_rss`, the resident memory when it began, and `peak_rss_scope`, how it was measured: `run`,
-`sampled` or `process`, see [profiling.md](profiling.md); `ledger_peak` and `ledger_limit`, the most the query's memory
-ledger held at once and its limit, `--max-memory`, each only if there is one); `meta` (`zpq_version`, `build_mode`,
-`target`, `cpu_count`, `parallelism`, `memory_bytes`, `on_lambda`, `lambda_memory_mb`, `start_unix_s`, `query`, the
-request cut to 512 bytes, `engine`, always `spine`, and once connections were
-opened ahead of the first request, `s3_preconnect_ns` and `s3_preconnect_opened`);
+`sampled` or `process`, see [profiling.md](profiling.md); `ledger_peak`, the most the query's memory ledger held at
+once, and `ledger_limit`, its limit, if it has one); `meta` (`zpq_version`, `build_mode`, `target`, `cpu_count`,
+`parallelism`, `memory_bytes`, `on_lambda`, `lambda_memory_mb`, `start_unix_s`, `query`, the request cut to 512 bytes,
+and once connections were opened ahead of the first request, `s3_preconnect_ns` and `s3_preconnect_opened`);
 `phases` (per phase: `wall_ns`, `busy_ns`, `share_ns`, `alone_ns`, `spans`); `io`, if something went to S3 or Azure Blob
 (`gets`, `puts`, `bytes`, `ttfb_ns`, `body_ns`, `acquire_ns`, `reused`, `retries`, `errors`, `ranges`, `merged`,
 `fetch_jobs`, `peak_in_flight`, `peak_bytes_in_flight`); `prune`, if row groups were looked at (`row_groups`, `skipped`,

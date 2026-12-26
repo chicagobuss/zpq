@@ -7,8 +7,9 @@ filter can, and so can the dictionary of a column whose every page uses it. zpq 
 zpq query events.parquet -o compacted.parquet --bloom-filter trace_id --bloom-filter user_id:0.001
 ```
 
-The filters are split-block Bloom filters, as in parquet-format's `BloomFilter.md`. Code: `src/core/parquet/bloom.zig` (format, probe, builder),
-`src/spine/read/bloom.zig` (reading and probing) and `src/spine/output/parquet_filters.zig` (writing).
+The filters are split-block Bloom filters, as in parquet-format's `BloomFilter.md`. Code: `src/core/parquet/bloom.zig`
+(format, probe, builder), `src/spine/read/bloom.zig` (reading and probing) and `src/spine/output/parquet_filters.zig`
+(writing).
 
 ## What prunes
 

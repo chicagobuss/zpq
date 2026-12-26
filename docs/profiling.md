@@ -1,10 +1,10 @@
 # Profiling a query
 
 `zpq query` can record where a query spends its time: a per-thread trace you open in Perfetto, and a summary that
-fits in a terminal. The Lambda returns the same summary in its response. Use them to find out which phase,
-column or request to work on next. A flamegraph shows which functions are hot; the profile shows which phase, row group
-and column chunk each thread was in at a given time, and how the threads overlapped. For a flamegraph, use
-`just flamegraph <zpq args>`. `zpq` and `zpq-lambda` keep their frame pointers, so `perf record --call-graph=fp` works too.
+fits in a terminal. The Lambda returns the same summary in its response. Use them to find out which phase or
+request to work on next. A flamegraph shows which functions are hot; the profile shows which phase each thread was in
+at a given time, and how the threads overlapped. For a flamegraph, use `just flamegraph <zpq args>`. `zpq` and
+`zpq-lambda` keep their frame pointers, so `perf record --call-graph=fp` works too.
 
 ```bash
 zpq query data.parquet --aggregate 'sum(x) AS s' --profile trace.json      # trace for ui.perfetto.dev
@@ -21,34 +21,38 @@ the `summary` line).
 
 `--profile PATH` writes a [Chrome Trace Event](https://docs.google.com/document/d/1CvAClvFfyA5R-PhYUmn5OOQtYMH4h6I0nSsKchNAySU)
 JSON file. Open it at <https://ui.perfetto.dev> (Open trace file) or load it with Perfetto's trace processor
-(`pip install perfetto`). Every thread that did work has its own track (`main`, `scan N`, `fetch N`, `encode N`,
-`writer`, `upload N`, `sampler`), and the spans on a track nest.
+(`pip install perfetto`). Every thread that did work has a track, named after what it did first (`main 0`, `scan N`,
+`fetch N`, `upload N`, `sampler 0`), and the spans on a track nest.
 
 | Span | Phase | What it covers | Arguments |
 |------|-------|----------------|-----------|
 | `query` | other | The whole query, on the calling thread. | |
-| `parse_query` | plan | Reading the query and binding it to the schemas. Same timestamps as `wall_ms.parse` in `--summary=json`. | |
-| `plan` | plan | Choosing how the query runs. | `row_groups`, `workers`, `attempts` |
-| `phase_wait` | wait | Waiting for the threads of a phase to finish. | `workers` |
-| `plan_ranges` | plan | How the ranges wanted from row groups that are fetched whole became requests to S3 or Azure Blob. | `ranges` (chunk ranges wanted), `merged` (after coalescing), `fetch_jobs` (requests), `bytes`, `row_groups`, `row_groups_pruned` |
-| `http_get`, `http_put` | io | One request to S3 or Azure Blob, every retry included. | GET: `range_start`, `range_end` (exclusive), `bytes`, `flags` (HTTP status), `attempts`, `reused` (pooled connection), `ttfb_ns` (send to first response byte), `acquire_ns` (pool wait plus connect and TLS), `body_ns` (first byte to last); PUT: `part` in place of the range |
-| `scan` | wait | The calling thread waiting for the scan workers. Same timestamps as `wall_ms.scan`. | `workers` |
-| `scan_worker` | other | One worker's life. | `worker`, `items`, `user_ns`, `sys_ns`, `minor_faults`, `major_faults` (this thread's CPU and page faults, from `getrusage(RUSAGE_THREAD)`) |
-| `decode` | decode | Decoding columns, decompression included. Same timestamps as `worker_ms.decode`. | |
-| `filter` | filter | Evaluating the filter over decoded rows. The timestamps of `worker_ms.filter`. | |
-| `aggregate` | aggregate | Folding selected rows into totals or the group table. The timestamps of `worker_ms.fold`. | |
-| `merge`, `finalize` | merge | Merging per-worker results; building the answer. | |
-| `encode` | encode | Encoding and compressing column chunks. | `columns`, `rows` |
-| `copy_rg` | write | A byte-copied row group. | `bytes` |
-| `sink_write` | write | Bytes handed to the output (file, multipart upload, row-group buffer, or stdout for `--format`). | `bytes` |
+| `parse_query` | plan | Parsing the SQL or the flags, opening the inputs, reading their footers, and finding out what each name and type means. Same timestamps as `wall_ms.parse` in `--summary=json`. | |
+| `plan` | plan | Choosing how to answer: the attempts, their workers and what each may hold. | `attempts`, `workers`, and `row_groups` if their number is known by then |
+| `scan` | wait | The query's thread waiting for one phase's workers. | `workers` |
+| `phase_wait` | wait | The workers of a phase that has more than one, waiting for the last of them. | `workers` |
+| `scan_worker` | other | One worker's share of a phase. | `worker`, `items`, `user_ns`, `sys_ns`, `minor_faults`, `major_faults` (this thread's CPU and page faults, from `getrusage(RUSAGE_THREAD)`) |
+| `plan_ranges` | plan | Planning the requests for row groups that are fetched whole from S3 or Azure Blob. | `ranges` (chunk ranges wanted), `merged` (after joining neighbours), `fetch_jobs` (requests, after splitting big ranges), `bytes`, `row_groups`, `row_groups_pruned` |
+| `http_get`, `http_put` | io | One request to S3 or Azure Blob, every retry included. A HEAD counts as a GET. Listings aren't recorded. | GET: `range_start`, `range_end` (exclusive), `bytes`, `flags` (HTTP status), `attempts`, `reused` (pooled connection), `ttfb_ns` (send to first response byte), `acquire_ns` (pool wait plus connect and TLS), `body_ns` (first byte to last); PUT: `part` in place of the range |
+| `decode` | decode | Reading and decoding values. Same timestamps as `worker_ms.decode`. | |
+| `filter` | filter | Testing the filter on decoded rows. Same timestamps as `worker_ms.filter`. | |
+| `aggregate` | aggregate | Folding rows into aggregates or groups. Same timestamps as `worker_ms.fold`. | |
+| `merge`, `finalize` | merge | Bringing the workers' results together; finishing the answer. | |
+| `encode` | encode | Encoding and compressing columns of a Parquet file. | `columns`, and `rows` if they are a row group's |
+| `copy_rg` | write | Pages or a row group copied as they are from a Parquet source. | `bytes` |
+| `sink_write` | write | Bytes handed to the output: a file, an upload, or stdout. | `bytes` |
 | `upload_create`, `upload_complete` | io | Starting and completing a multipart upload (a single PUT when the output fits one part). | `parts` |
 | `upload_wait` | wait | Waiting for the last parts to finish uploading. | `parts` |
-| `footer_write` | write | Writing the output footer. | `bytes` |
+| `footer_write` | write | Writing the output's footer. | `bytes` |
 
-Counter tracks: `requests in_flight` and `bytes in_flight` (S3 requests and the bytes they move, stepped exactly where
-they change), and `rss bytes` (resident memory, sampled every 2 ms by the `sampler` thread, and at the start and end).
-The sampler keeps 4096 samples in a buffer of its own, outside the event cap; when it fills, every other sample is
-dropped and the period doubles, so a long query's series still covers the whole run.
+A query that ends early, as with a LIMIT, sends fewer requests than `plan_ranges` planned. Row groups that are read page
+by page aren't part of that plan.
+
+Counter tracks: `requests in_flight` and `bytes in_flight` (requests to S3 or Azure Blob and the bytes they move,
+stepped exactly where they change), and `rss bytes` (resident memory, sampled every 2 ms by the `sampler` thread, and at
+the start and end). The sampler keeps 4096 samples in a buffer of its own,
+outside the event cap; when it fills, every other sample is dropped and the period doubles, so a long query's series
+still covers the whole run.
 
 The trace ends with a `zpq` member: `event_cap`, `dropped_events` (lost to the cap during the query) and
 `omitted_events` (left out to keep the Lambda's trace under its size cap; see [What it costs](#what-it-costs)).
@@ -56,6 +60,9 @@ The trace ends with a `zpq` member: `event_cap`, `dropped_events` (lost to the c
 The trace's `otherData` holds the run's metadata: zpq version, build mode, target triple, CPU count, the parallelism
 and memory budget the engine sized itself from, whether it ran on Lambda (and the memory tier), the start time, and
 the query as typed.
+
+Not recorded: single columns and pages, opening a local file, and reading it. A file that is mapped is read while its
+values are decoded, so that time is part of `decode`.
 
 ## The summary
 
@@ -100,38 +107,38 @@ phase          wall ms   busy ms  share ms  alone ms    spans
   with others and made little difference to the wall time.
 - **alone**: wall time the phase ran with no other phase running: the serial part, which more threads cannot hide.
 
-Waiting (a coordinator joining its workers, the dispatcher waiting on its window) is neither busy nor given a share of
-the wall time. Exclusive time of the container spans (`query`, `scan_worker`) is `other`: bookkeeping, thread start-up
-and the like.
+Waiting (`scan`, `phase_wait`, `upload_wait`) is neither busy nor given a share of the wall time. What `query` and
+`scan_worker` spend outside the spans within them is `other`: bookkeeping, thread start-up and the like.
 
 ```
-io     12 GET + 0 PUT, 45.1 MB; avg acquire 1.2 ms, ttfb 23.1 ms, body 40.2 ms
-       9 reused / 3 new connections, 0 retries, 0 errors, peak 8 in flight
-       coalescing: 48 chunk ranges -> 12 merged (4.0x) -> 12 requests
-prune  row groups: 2 total, 0 skipped, 0 full match
-scan   2 workers: user 0.0 ms, sys 0.5 ms, 34 minor faults
-engine parse 0.56 decode 0.50 (wall 0.55) eval 0.00 ms
-       agg 0.04 encode 0.00 ms
+io     200 GET + 0 PUT, 45.7 MB; avg acquire 0.0 ms, ttfb 22.5 ms, body 0.3 ms
+       150 reused / 50 new connections, 0 retries, 0 errors, peak 50 in flight
+       coalescing: 400 chunk ranges -> 200 merged (2.0x) -> 200 requests
+prune  row groups: 200 total, 0 skipped, 0 full match
+scan   6 workers: user 189.9 ms, sys 45.1 ms, 29607 minor faults
+engine parse 5.39 decode 683.94 (wall 514.99) eval 0.29 ms
+       agg 0.00 encode 184.45 ms
 ```
 
-At most `ZPQ_S3_IN_FLIGHT` reads run at once (default 64 outside Lambda, 8 on arm64 Lambda, 16 on x86_64 Lambda); `peak`
-above is what this query had in flight. A query without a request to a store has no `io` lines, and no `io` in its JSON.
+`io` is there only if something went to S3 or Azure Blob. `ZPQ_S3_IN_FLIGHT` sets how many reads may be under way at
+once (default 64 outside Lambda, 8 on arm64 Lambda, 16 on x86_64 Lambda).
 
-`prune` says what the row groups' statistics, Bloom filters and dictionaries decided.
+`prune` counts row groups: all of them, those that statistics, a Bloom filter or a dictionary ruled out, and those whose
+statistics prove that the filter keeps every row. Those ruled out by a dictionary are named again in parentheses.
 
 `engine` prints the sums behind `--summary=json`'s `wall_ms` and `worker_ms` fields in **milliseconds** in text output
 and **nanoseconds** in `--profile-summary=json`. They are taken from the very timestamps the engine uses, so they match;
 `decode` is time summed over workers and `wall` the scan's elapsed time.
 
 `--profile-summary=json` prints the same as one JSON object (`total_ns`, `idle_ns`, `threads`, `events`, `dropped`,
-`event_cap`, `cpu`, `meta`, `phases`, `prune`, `engine`, plus `io` when remote requests ran, `workers` when scan
-workers ran, and `cpu.ledger_peak`/`cpu.ledger_limit` when bounded; all times in nanoseconds), for scripts that compare
-runs.
+`event_cap`, `cpu`, `meta`, `phases`, `engine`, plus `prune` when row groups were looked at, `io` when remote requests
+ran, `workers` when scan workers ran, and `cpu.ledger_limit` when there is a limit; all times in nanoseconds), for
+scripts that compare runs.
 
 ## On Lambda
 
 Add `"profile": true` to the request: the response gains a `"profile"` member with the JSON summary, a few KB however
-large the query, whose text is cut to 512 bytes. Add `"profile_url": "s3://bucket/key.json"` to
+large the query (which is cut to 512 bytes). Add `"profile_url": "s3://bucket/key.json"` to
 also upload the full trace there (it implies `profile`); the response then carries
 `"profile_trace": {"url": ..., "bytes": N}`, or `{"url": ..., "error": ...}` if the upload failed, which does not fail
 the query. The trace replaces what is at that address, so an input or `output_url` there is refused
@@ -139,10 +146,10 @@ the query. The trace replaces what is at that address, so an input or `output_ur
 
 ## What a profile contains
 
-Treat a trace like the query that made it. Spans carry no file paths or column names; the trace records the command line
-as typed (CLI) or the request body (Lambda, up to 4 KB, with inline SAS tokens redacted), the zpq version, and the
-machine's CPU count and memory. It reads no credentials and no row values, but anything written into a path or the query
-is recorded as given. The Lambda's `profile` summary carries the request cut to 512 bytes. Share or upload traces only
+Treat a trace like the query that made it. Its spans name no file and no column. The trace records the command line as
+typed (CLI) or the request body (Lambda, up to 4 KB, with inline SAS tokens redacted), the zpq version, and the
+machine's CPU count and memory. It reads no credentials and no row values, but anything written into a path or the query is
+recorded as given. The Lambda's `profile` summary carries the request cut to 512 bytes. Share or upload traces only
 where the paths, names and query may be seen, and point `profile_url` at a bucket with the same access controls as the
 data.
 

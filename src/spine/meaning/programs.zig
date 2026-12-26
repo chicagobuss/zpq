@@ -842,7 +842,7 @@ pub const Programs = struct {
         }
         const rw = try p.rewriteScalars(fields, node, reads, scalar_fields);
         var lower: Lower = .{ .arena = p.arena, .lp_arena = p.parse };
-        const sr = resolver_mod.SchemaResolver.initSlots(rw.fields, rw.reads);
+        const sr = resolver_mod.SchemaResolver.initSlots(try p.asConditionsSee(rw.fields), rw.reads);
         const read_meanings = try p.meaningsFor(rw.fields, rw.reads);
         const bound = try bound_expr.bindSyntaxWith(p.arena, try lower.expression(rw.node, 0), &sr, read_meanings, p.rules, p.diag, post_agg);
         const meaning = bound.resultMeaning();
@@ -918,7 +918,7 @@ pub const Programs = struct {
     ) !c.ProgramId {
         const rw = try p.rewriteScalars(fields, node, reads, scalar_fields);
         var lower: Lower = .{ .arena = p.arena, .lp_arena = p.parse };
-        const sr = resolver_mod.SchemaResolver.initSlots(rw.fields, rw.reads);
+        const sr = resolver_mod.SchemaResolver.initSlots(try p.asConditionsSee(rw.fields), rw.reads);
         const pred_syn = try lower.predicate(rw.node, 0);
         const read_meanings = try p.meaningsFor(fields, reads);
         const all_meanings = try p.meaningsFor(rw.fields, rw.reads);
@@ -1030,6 +1030,18 @@ pub const Programs = struct {
             .scalars = sids.items,
             .scalar_meanings = smeanings.items,
         };
+    }
+
+    /// A condition on a column goes by the type in the file, an expression by `meaningsFor`. See `Field.half`.
+    fn asConditionsSee(p: *Programs, fields: c.Schema) !c.Schema {
+        for (fields) |field| {
+            if (field.half) break;
+        } else return fields;
+        const seen = try p.arena.dupe(c.Field, fields);
+        for (seen) |*field| {
+            if (field.half) field.meaning = .float16;
+        }
+        return seen;
     }
 
     fn meaningsFor(p: *Programs, fields: c.Schema, reads: []const usize) ![]const c.Meaning {

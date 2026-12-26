@@ -887,6 +887,7 @@ const Binder = struct {
                 if (!setOpTakesNullLiteral(rf.meaning)) return b.unlikeSides(at, .null_only, rf.meaning);
                 const adopted = setOpNormalizeInt(rf.meaning);
                 field.meaning = adopted;
+                field.half = rf.half;
                 field.nullable = true;
                 out_name.bare_null = false;
                 if (!lf.meaning.eql(adopted)) coerce_l = true;
@@ -900,6 +901,8 @@ const Binder = struct {
             } else {
                 const common = setOpCommonMeaning(lf.meaning, rf.meaning) orelse return b.unlikeSides(at, lf.meaning, rf.meaning);
                 field.meaning = common;
+                // Beside an integer it's still a FLOAT16, but not beside a DOUBLE.
+                field.half = common == .float and (lf.half or lf.meaning == .int) and (rf.half or rf.meaning == .int);
                 field.nullable = lf.nullable or rf.nullable;
                 out_name.bare_null = false;
                 if (Programs.needsCoerce(lf.meaning, common)) coerce_l = true;
@@ -1647,10 +1650,14 @@ const Binder = struct {
             try names.append(b.arena, nm);
             try columns.append(b.arena, .of(i));
             try schema.append(b.arena, field);
-            // A FLOAT16 is a DOUBLE to the whole query. Only a copy keeps it, and asks the source for it.
-            if (field.meaning.eql(.float16)) schema.items[i].meaning = .float64;
-            // No type that goes by which file comes first.
-            if (nm.conflicting != null) schema.items[i].meaning = .boolean;
+            if (nm.conflicting != null) {
+                // No type that goes by which file comes first.
+                schema.items[i].meaning = .boolean;
+            } else if (field.meaning.eql(.float16)) {
+                // It's a DOUBLE to the whole query. Only a copy keeps it, and asks the source for it.
+                schema.items[i].meaning = .float64;
+                schema.items[i].half = true;
+            }
         }
         // For each group what says where it is there. `prune` drops those that nobody writes.
         var last: Name = .{ .column = "" };
@@ -2585,12 +2592,13 @@ const Binder = struct {
     }
 
     /// Clone `node`, remapping every non-scalar column slot through `progs` when every referenced slot is a plain
-    /// `.column` pass-through (and, when `forbid_float` is set, not a floating-point key where `0.0` and `-0.0` collapse).
-    fn remapThroughPrograms(b: *Binder, node: *Node, read: []const usize, progs: []const c.ProgramId, forbid_float: bool) !?*Node {
+    /// `.column` pass-through that means the same in `here`, what `progs` make (and, when `forbid_float` is set, not a
+    /// floating-point key where `0.0` and `-0.0` collapse).
+    fn remapThroughPrograms(b: *Binder, node: *Node, read: []const usize, here: c.Schema, progs: []const c.ProgramId, forbid_float: bool) !?*Node {
         for (read) |slot| {
             if (slot >= progs.len) return null;
             const prog = b.programs.of(progs[slot]);
-            if (prog.does != .column) return null;
+            if (prog.does != .column or prog.field.half != here[slot].half) return null;
             if (forbid_float and prog.field.meaning == .float) return null;
         }
         const copy = try tree.clone(b.programs.parse, node);
@@ -2634,7 +2642,7 @@ const Binder = struct {
                 if (rp.project) |project| {
                     if (crossed_fallible) return null;
                     const read = try b.slots(node);
-                    const remapped = try b.remapThroughPrograms(node, read, project, false) orelse return null;
+                    const remapped = try b.remapThroughPrograms(node, read, r.schema, project, false) orelse return null;
                     const below = if (try b.pushBelow(r.inputs[0], remapped, false, true, depth + 1)) |pushed|
                         pushed
                     else blk: {
@@ -2666,7 +2674,7 @@ const Binder = struct {
                 if (crossed_fallible or g.keys.len == 0) return null;
                 const read = try b.slots(node);
                 if (read.len == 0) return null;
-                const remapped = try b.remapThroughPrograms(node, read, g.keys, true) orelse return null;
+                const remapped = try b.remapThroughPrograms(node, read, r.schema, g.keys, true) orelse return null;
                 const saved_agg = b.agg_slots;
                 b.agg_slots = .{};
                 defer b.agg_slots = saved_agg;
@@ -2703,6 +2711,12 @@ const Binder = struct {
                     cur = cr.inputs[0];
                 }
                 if (links.items.len == 0) return null;
+                // A FLOAT16 that a DOUBLE on another side makes a DOUBLE would still round a number on its own side.
+                for (try b.slots(node)) |slot| {
+                    const half = r.schema[slot].half;
+                    if (b.schemaOf(cur)[slot].half != half) return null;
+                    for (links.items) |link| if (b.schemaOf(link.right)[slot].half != half) return null;
+                }
                 const leaf_copy = try tree.clone(b.programs.parse, node);
                 var rebuilt = try b.pushBelow(cur, leaf_copy, false, true, depth + 1) orelse try b.attachFilter(cur, leaf_copy, null, true);
                 var i = links.items.len;
@@ -3207,7 +3221,10 @@ const Binder = struct {
         return .{
             .call = .{ .kind = of.kind, .arg = arg, .arg2 = arg2, .filter = only, .distinct = of.distinct, .param = of.param, .sep = of.sep },
             // A number of rows or values is there even if there are none.
-            .field = .{ .name = called, .meaning = meaning, .nullable = of.kind != .count and of.kind != .approx_count_distinct },
+            .field = .{ .name = called, .meaning = meaning, .nullable = of.kind != .count and of.kind != .approx_count_distinct, .half = switch (of.kind) {
+                .min, .max, .arg_min, .arg_max => b.programs.of(arg.?).field.half,
+                else => false,
+            } },
         };
     }
 
@@ -3451,7 +3468,8 @@ const Binder = struct {
             .ntile => |n| .{ .{ .ntile = n }, .{ .name = "ntile", .meaning = whole_number } },
             .away, .nth => value: {
                 const arg = try b.value(relation, args[0]);
-                const meaning = b.programs.of(arg).field.meaning;
+                const its = b.programs.of(arg).field;
+                const meaning = its.meaning;
                 if (meaning == .interval) {
                     setIntervalMismatch(b.programs.diag, name, meaning);
                     return error.TypeMismatch;
@@ -3464,7 +3482,7 @@ const Binder = struct {
                     } },
                     .nth => |place| .{ .nth = .{ .arg = arg, .n = place.n, .from_end = place.from_end } },
                     else => unreachable,
-                }, .{ .name = try std.ascii.allocLowerString(b.arena, name), .meaning = meaning, .nullable = true } };
+                }, .{ .name = try std.ascii.allocLowerString(b.arena, name), .meaning = meaning, .nullable = true, .half = its.half } };
             },
         };
         try fields.append(b.arena, field);
@@ -4334,7 +4352,7 @@ const Binder = struct {
         }
         try b.use(sub.columns[0], .value);
         const sub_field = b.schemaOf(sub.relation)[0];
-        const field: c.Field = .{ .name = sub_field.name, .meaning = sub_field.meaning, .nullable = true };
+        const field: c.Field = .{ .name = sub_field.name, .meaning = sub_field.meaning, .nullable = true, .half = sub_field.half };
         try b.scalars.append(b.arena, .{ .relation = sub.relation, .field = field });
         return b.becomes(node, scalar_slot + b.scalars.items.len - 1);
     }

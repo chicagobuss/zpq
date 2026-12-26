@@ -420,6 +420,7 @@ fn compareTyped(ctx: BindCtx, column: Column, op: Operator, constant: constants.
         const number = !column.make_date and (column.meaning == .int or column.meaning == .float or
             column.meaning == .decimal or column.meaning == .null_only);
         if (!number) return refuse(ctx.diag, column, .typed_literal_column);
+        if (column.meaning == .float and column.meaning.float != .f64) return compareFloat(column, op, constant.text, false);
         // A whole number written with a scale is that integer beside an integer.
         const whole = if (column.meaning == .decimal) constant.text else constants.wholeNumberText(constant.text);
         return compareStored(ctx, column, op, whole);

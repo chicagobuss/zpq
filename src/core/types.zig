@@ -133,6 +133,9 @@ pub const Field = struct {
     name: []const u8,
     meaning: Meaning,
     nullable: bool = false,
+    /// A FLOAT16 in the file. It's a DOUBLE to the query, but a condition rounds a decimal number beside it to a FLOAT:
+    /// DuckDB reads it as one.
+    half: bool = false,
 
     pub fn lane(f: Field) Lane {
         return f.meaning.lane();

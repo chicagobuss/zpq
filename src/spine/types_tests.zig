@@ -1651,6 +1651,38 @@ test "spine types: NULL (null_only), INT96, and FLOAT16 end-to-end" {
             try t.expectEqualStrings(case[1], got);
         }
 
+        // Only a condition tells it from a DOUBLE. As beside a FLOAT, 1.50000001 is 1.5, and a DOUBLE stays what it is.
+        const table = "(SELECT id, h, lag(h) OVER (ORDER BY id) AS p FROM '" ++ fix ++ "') q ";
+        for ([_][2][]const u8{
+            .{ "WHERE h = 1.50000001", "{\"n\":1}\n" },
+            .{ "WHERE h = 1.50000001e0", "{\"n\":0}\n" },
+            .{ "WHERE h = CAST(1.50000001 AS DECIMAL(9,8))", "{\"n\":1}\n" },
+            .{ "WHERE h < 1.50000001 OR p IN (1.50000001, 4)", "{\"n\":2}\n" },
+            .{ "WHERE CASE WHEN h BETWEEN 1.50000001 AND 1.6 THEN id END = 1", "{\"n\":1}\n" },
+            .{ "WHERE (SELECT max(h) FROM '" ++ fix ++ "') = 9.50000001", "{\"n\":10}\n" },
+            .{ "HAVING arg_max(h, id) = 9.50000001 AND min(h) = 0.50000001", "{\"n\":10}\n" },
+            .{ "JOIN '" ++ fix ++ "' b ON q.id = b.id AND b.h <> 1.50000001", "{\"n\":9}\n" },
+        }) |case| {
+            const sql = try std.mem.concat(a, u8, &.{ "SELECT count(*) AS n FROM ", table, case[0] });
+            defer a.free(sql);
+            const got = try runJsonl(a, sql, 2);
+            defer a.free(got);
+            try t.expectEqualStrings(case[1], got);
+        }
+        // Together with a DOUBLE it is one, also where another column has to be converted. An integer doesn't make it one.
+        for ([_][3][]const u8{
+            .{ "h", "h", "{\"n\":2}\n" },
+            .{ "h", "id", "{\"n\":1}\n" },
+            .{ "h", "CAST(id AS DOUBLE) + 0.5", "{\"n\":0}\n" },
+            .{ "h, id", "CAST(id AS DOUBLE) + 0.5, 1.5e0", "{\"n\":0}\n" },
+        }) |case| {
+            const sql = try std.fmt.allocPrint(a, "SELECT count(*) AS n FROM (SELECT {s} FROM '{s}' UNION ALL SELECT {s} FROM '{s}') q WHERE h = 1.50000001", .{ case[0], fix, case[1], fix });
+            defer a.free(sql);
+            const got = try runJsonl(a, sql, 2);
+            defer a.free(got);
+            try t.expectEqualStrings(case[2], got);
+        }
+
         // Decoded FLOAT16 is written as DOUBLE, and copied row groups keep FLOAT16.
         const pq = try runParquet(a, "SELECT id, h FROM '" ++ fix ++ "' WHERE h > 3 ORDER BY id", false, 2);
         defer a.free(pq.bytes);

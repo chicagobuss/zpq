@@ -17,7 +17,7 @@ src/
   wasm.zig               Browser WASI reactor entry point
   wasm_spine.zig, wasm_heap.zig, wasm_lock.zig   Spine WASI reactor test harness, allocator, and lock
   profile.zig            Query profiling: per-thread spans, counters, trace export
-  profile_summary.zig    Profile summary: phases, wall shares, top chunks
+  profile_summary.zig    Profile summary: phases, wall shares, requests, row groups skipped
   output_publication.zig Atomic temp-file publication and fsync
   local_fs.zig           Cross-platform local file I/O (Linux, macOS, Windows)
   io/                    S3/Azure HTTP, SigV4, connection pool, multipart/block uploads, local readers, caching

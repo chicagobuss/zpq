@@ -212,9 +212,95 @@ def queries(suite):
 BOUNDS = {("ds", 39): {"columns": ["cov1", "cov"], "max_ulps": 4}}
 
 
-def case(q, point, sql, order, accept):
+def _matching_paren(sql, open_idx):
+    """Index of the ')' matching sql[open_idx] == '(', skipping single-quoted strings."""
+    depth = 0
+    i = open_idx
+    n = len(sql)
+    while i < n:
+        ch = sql[i]
+        if ch == "'":
+            i += 1
+            while i < n:
+                if sql[i] == "'":
+                    if i + 1 < n and sql[i + 1] == "'":
+                        i += 2
+                        continue
+                    break
+                i += 1
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return -1
+
+
+def rounded_window_avg(arg, spec, prec, scale):
+    """Compute window avg(arg) OVER (spec) in DuckDB with zpq's DECIMAL rounding (half away from zero)."""
+    scale_pow = 10 ** scale
+    s = f"CAST(sum({arg}) OVER ({spec}) * {scale_pow} AS HUGEINT)"
+    n = f"CAST(count({arg}) OVER ({spec}) AS HUGEINT)"
+    pos = f"((2 * {s} + {n}) // (2 * {n}))"
+    neg = f"-((2 * (-{s}) + {n}) // (2 * {n}))"
+    whole = f"CASE WHEN {n} = 0 THEN NULL WHEN {s} >= 0 THEN {pos} ELSE {neg} END"
+    if scale == 0:
+        return f"CAST({whole} AS DECIMAL({prec},0))"
+    step = "0." + "0" * (scale - 1) + "1"
+    return f"CAST(CAST({whole} AS DECIMAL(38,0)) * CAST({step} AS DECIMAL({scale + 1},{scale})) AS DECIMAL({prec},{scale}))"
+
+
+def round_window_decimal_avgs(sql, pairs):
+    """For an _ord query, round window DECIMAL averages on DuckDB's side to match zpq's written DECIMAL."""
+    dec_cols = {}
+    for p in pairs:
+        if p.get("duck") == "DOUBLE":
+            m = re.fullmatch(r"DECIMAL\((\d+),(\d+)\)", p.get("written", ""))
+            if m:
+                dec_cols[p["column"].lower()] = (p["column"], int(m.group(1)), int(m.group(2)))
+    if not dec_cols:
+        return sql, []
+    out = []
+    replaced = []
+    pos = 0
+    for m in re.finditer(r"\bavg\s*\(", sql, re.I):
+        if m.start() < pos:
+            continue
+        arg_open = m.end() - 1
+        arg_close = _matching_paren(sql, arg_open)
+        if arg_close < 0:
+            continue
+        over_m = re.match(r"\s+OVER\s*\(", sql[arg_close + 1:], re.I)
+        if not over_m:
+            continue
+        spec_open = arg_close + 1 + over_m.end() - 1
+        spec_close = _matching_paren(sql, spec_open)
+        if spec_close < 0:
+            continue
+        alias_m = re.match(r"\s+AS\s+([A-Za-z_][A-Za-z0-9_]*)\b", sql[spec_close + 1:], re.I)
+        if not alias_m:
+            continue
+        col_key = alias_m.group(1).lower()
+        if col_key not in dec_cols:
+            continue
+        col_name, prec, scale = dec_cols[col_key]
+        arg = sql[arg_open + 1:arg_close]
+        spec = sql[spec_open + 1:spec_close]
+        out.append(sql[pos:m.start()])
+        out.append(f"({rounded_window_avg(arg, spec, prec, scale)})")
+        replaced.append((col_name, prec, scale))
+        pos = spec_close + 1
+    if not out:
+        return sql, []
+    out.append(sql[pos:])
+    return "".join(out), replaced
+
+
+def case(q, point, sql, order, accept, oracle_sql=None):
     """One point. A refusal of this point is not mixed with another point's answer."""
-    spec = {"compare": "answer", "sql": sql}
+    spec = {"compare": "answer", "sql": oracle_sql or sql}
     if q["whole"] and point != "ord":
         spec["whole"] = q["whole"]
     if order:
@@ -244,7 +330,7 @@ def case(q, point, sql, order, accept):
     return body
 
 
-def write_cases(planned, accept_of, ord_of=None):
+def write_cases(planned, accept_of, ord_of=None, ord_oracle=None):
     os.makedirs(os.path.join(OUT, "cases"), exist_ok=True)
     files = []
     for q in planned:
@@ -256,13 +342,17 @@ def write_cases(planned, accept_of, ord_of=None):
             files.append(path)
         if q["added_sql"]:
             path = os.path.join(OUT, "cases", f"{q['suite']}{q['n']:02d}_ord.json")
-            extra = list(acc)
-            seen = {a["column"] for a in extra}
-            for a in (ord_of or {}).get((q["suite"], q["n"]), []):
-                if a["column"] not in seen:
-                    extra.append(a)
+            osql = (ord_oracle or {}).get((q["suite"], q["n"]))
+            if osql:
+                extra = list((ord_of or {}).get((q["suite"], q["n"]), []))
+            else:
+                extra = list(acc)
+                seen = {a["column"] for a in extra}
+                for a in (ord_of or {}).get((q["suite"], q["n"]), []):
+                    if a["column"] not in seen:
+                        extra.append(a)
             with open(path, "w") as f:
-                json.dump({"cases": [case(q, "ord", q["added_sql"], q["added_order"], extra)]}, f)
+                json.dump({"cases": [case(q, "ord", q["added_sql"], q["added_order"], extra, oracle_sql=osql)]}, f)
             files.append(path)
     return files
 
@@ -526,6 +616,8 @@ def judge(planned, ledger_path=LEDGER):
     work = os.path.join(OUT, "work")
     accept = {}
     accept_ord = {}
+    ord_oracle = {}
+    ord_rounded_cols = {}
     files = point_files(planned)
     write_cases(planned, accept, accept_ord)
     fails = run_check(files, work)
@@ -538,10 +630,16 @@ def judge(planned, ledger_path=LEDGER):
             if "the query is" not in msg:
                 continue
             pairs = type_pairs(q, work, point, sql)
+            if point == "ord" and pairs:
+                rewritten, cols = round_window_decimal_avgs(sql, pairs)
+                if cols:
+                    ord_oracle[(q["suite"], q["n"])] = rewritten
+                    ord_rounded_cols[(q["suite"], q["n"])] = cols
+                    pairs = type_pairs(q, work, point, rewritten)
             if pairs:
                 dest[(q["suite"], q["n"])] = pairs
-    if accept or accept_ord:
-        write_cases(planned, accept, accept_ord)
+    if accept or accept_ord or ord_oracle:
+        write_cases(planned, accept, accept_ord, ord_oracle)
         # Recheck every point from an empty directory. Mutation probes
         # below need the accepted files from this same invocation.
         fails = run_check(files, work)
@@ -639,6 +737,61 @@ def judge(planned, ledger_path=LEDGER):
                 shown.append({"change": "sum", "query": "h 12", "result": reason})
                 print(reason)
                 break
+        # Prove the rounded _ord decimal-average check still rejects a 0.01 shift and a two-row swap.
+        for q, e in zip(planned, rows):
+            key = (q["suite"], q["n"])
+            if key not in ord_oracle or e.get("order") != "answered" or e.get("rows", 0) < 2:
+                continue
+            src = os.path.join(work, f"{q['suite']}{q['n']:02d}_ord-out.parquet")
+            if not os.path.exists(src):
+                continue
+            col_name, _, scale = ord_rounded_cols[key][0]
+            quoted = '"' + col_name.replace('"', '""') + '"'
+            step = "1" if scale == 0 else ("0." + "0" * (scale - 1) + "1")
+            step_expr = f"CAST({step} AS DECIMAL({max(scale + 1, 1)},{scale}))"
+            # Find the first row whose sort keys differ from row 1 so swapping two rows changes the order.
+            ord_cols = [k["column"] for k in (q["added_order"] or [])]
+            diff_cond = " OR ".join(
+                f'a."{c.replace(chr(34), chr(34) * 2)}" IS DISTINCT FROM b."{c.replace(chr(34), chr(34) * 2)}"'
+                for c in ord_cols
+            )
+            swap_row = int(duck(
+                f"WITH t AS (SELECT *, row_number() OVER () AS _rn FROM read_parquet('{src}')) "
+                f"SELECT min(b._rn) FROM t a, t b WHERE a._rn = 1 AND b._rn > 1 AND ({diff_cond})"
+            ).strip().splitlines()[-1])
+            base = os.path.join(OUT, "mut")
+            wrapper = os.path.join(base, "copyzpq")
+            osql = ord_oracle[key]
+            ord_acc = accept_ord.get(key, [])
+            muts = [
+                ("ord_avg",
+                 f"SELECT * REPLACE (CASE WHEN row_number() OVER () = 1 THEN {quoted} + {step_expr} ELSE {quoted} END AS {quoted}) "
+                 f"FROM read_parquet('{src}')"),
+                ("ord_swap",
+                 f"WITH t AS (SELECT *, row_number() OVER () AS _rn FROM read_parquet('{src}')) "
+                 f"SELECT * EXCLUDE (_rn) FROM t ORDER BY CASE WHEN _rn = 1 THEN {swap_row} WHEN _rn = {swap_row} THEN 1 ELSE _rn END"),
+            ]
+            for label, select in muts:
+                dest = os.path.join(base, label + ".parquet")
+                duck(f"COPY ({select}) TO '{dest}' (FORMAT PARQUET)")
+                with open(wrapper, "w") as f:
+                    f.write("#!/bin/sh\n")
+                    f.write("out=\n")
+                    f.write('while [ $# -gt 0 ]; do if [ "$1" = "-o" ]; then out="$2"; shift; fi; shift; done\n')
+                    f.write(f"cp '{dest}' \"$out\"\n")
+                os.chmod(wrapper, 0o755)
+                body = case(q, "ord", q["added_sql"], q["added_order"], ord_acc, oracle_sql=osql)
+                body["id"] = "mut_" + label
+                case_path = os.path.join(base, label + ".json")
+                with open(case_path, "w") as f:
+                    json.dump({"cases": [body]}, f)
+                cmd = [CHECK, "--zpq", wrapper, "--duckdb", DUCK, "--python", PY,
+                       "--work", os.path.join(base, "work-" + label), "--no-cache", "--cases", case_path]
+                r = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+                reason = shown_reason(r)
+                shown.append({"change": label, "query": f"{q['suite']} {q['n']}", "result": reason})
+                print(reason)
+            break
         ledger["shown"] = shown
     os.makedirs(os.path.dirname(ledger_path), exist_ok=True)
     with open(ledger_path, "w") as f:

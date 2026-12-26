@@ -1,5 +1,6 @@
 """Negative cases for the landing comparators. Run with the tier's Python."""
 from contextlib import redirect_stderr, redirect_stdout
+import csv
 import io
 from pathlib import Path
 from subprocess import CompletedProcess
@@ -52,6 +53,39 @@ class TPC(unittest.TestCase):
         a = 'sql parse error: 1:765: near "SELECT": syntax error\nzpq query: invalid SQL'
         self.assertEqual(tpc.reason_of(a, ""), tpc.reason_of(a.replace("765", "829"), ""))
         self.assertNotEqual(tpc.reason_of(a, ""), tpc.reason_of(a.replace("SELECT", "FROM"), ""))
+
+    def test_round_window_decimal_avgs(self):
+        sql = (
+            "SELECT g, avg(sum(x)) OVER (PARTITION BY g) AS avg_x, "
+            "avg(y) OVER (PARTITION BY g) AS avg_y FROM t"
+        )
+        pairs = [{"column": "avg_x", "duck": "DOUBLE", "written": "DECIMAL(38,2)"}]
+        rewritten, cols = tpc.round_window_decimal_avgs(sql, pairs)
+        self.assertEqual(cols, [("avg_x", 38, 2)])
+        self.assertIn("avg(y) OVER (PARTITION BY g) AS avg_y", rewritten)
+        self.assertNotIn("avg(sum(x)) OVER", rewritten)
+        # Positive, negative, half-way ties, zero, and all-NULL partitions in DuckDB.
+        if Path(tpc.DUCK).exists():
+            expr = tpc.rounded_window_avg("x", "PARTITION BY g", 38, 2)
+            out = tpc.duck(
+                "WITH t(g, x) AS (VALUES "
+                "(1, 0.00::DECIMAL(10,2)), (1, 0.01::DECIMAL(10,2)), "
+                "(2, 0.00::DECIMAL(10,2)), (2, 0.00::DECIMAL(10,2)), (2, 0.01::DECIMAL(10,2)), "
+                "(3, 0.00::DECIMAL(10,2)), (3, -0.01::DECIMAL(10,2)), "
+                "(4, 0.00::DECIMAL(10,2)), (4, 0.00::DECIMAL(10,2)), (4, -0.01::DECIMAL(10,2)), "
+                "(5, -0.01::DECIMAL(10,2)), (5, -0.02::DECIMAL(10,2)), "
+                "(6, NULL::DECIMAL(10,2))) "
+                f"SELECT DISTINCT g, {expr} AS a, typeof({expr}) AS ty FROM t ORDER BY g"
+            )
+            got = list(csv.reader(out.strip().splitlines()))[1:]
+            self.assertEqual(got, [
+                ["1", "0.01", "DECIMAL(38,2)"],
+                ["2", "0.00", "DECIMAL(38,2)"],
+                ["3", "-0.01", "DECIMAL(38,2)"],
+                ["4", "0.00", "DECIMAL(38,2)"],
+                ["5", "-0.02", "DECIMAL(38,2)"],
+                ["6", "", "DECIMAL(38,2)"],
+            ])
 
 
 if __name__ == "__main__":

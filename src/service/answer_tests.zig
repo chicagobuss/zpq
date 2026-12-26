@@ -555,10 +555,12 @@ const Replaced = struct {
         var asked: [4]Asked = @splat(.{});
         var threads: [4]std.Thread = undefined;
         var started: usize = 0;
+        var done: std.atomic.Value(bool) = .init(false);
         {
             defer for (threads[0..started]) |thread| thread.join();
+            defer done.store(true, .release);
             for (&threads, &asked) |*thread, *own| {
-                thread.* = try std.Thread.spawn(.{}, askOften, .{ r, own });
+                thread.* = try std.Thread.spawn(.{}, askOften, .{ r, own, &done });
                 started += 1;
             }
             for (0..20) |n| {
@@ -568,14 +570,16 @@ const Replaced = struct {
         }
         for (asked) |own| {
             try t.expectEqual(0, own.failed);
-            try t.expectEqual(12, own.answers[0] + own.answers[1] + own.changed);
+            try t.expect(own.total >= 12);
+            try t.expectEqual(own.total, own.answers[0] + own.answers[1] + own.changed);
         }
     }
 
-    const Asked = struct { answers: [2]u32 = @splat(0), changed: u32 = 0, failed: u32 = 0 };
+    const Asked = struct { total: u32 = 0, answers: [2]u32 = @splat(0), changed: u32 = 0, failed: u32 = 0 };
 
-    fn askOften(r: *Replaced, asked: *Asked) void {
-        for (0..12) |_| {
+    fn askOften(r: *Replaced, asked: *Asked, done: *const std.atomic.Value(bool)) void {
+        while (asked.total < 12 or !done.load(.acquire)) {
+            asked.total += 1;
             const got = r.askRemote(t.allocator) catch {
                 asked.failed += 1;
                 continue;
@@ -711,6 +715,10 @@ test "Bloom filters are kept for queries that overlap, of the file's own version
     for ([_]usize{ cache.budget, all - 1, 1 }, 0..) |budget, i| {
         errdefer std.debug.print("room for {d} of {d} bytes\n", .{ budget, all });
         cache.budget = budget;
+        // Replace once under the new budget so what was held before cannot survive by escaping eviction.
+        try r.server.serveBytes("one.parquet", r.versions[1]);
+        try t.expectEqualStrings(r.answers[1], try r.askRemote(a));
+        try t.expect(cache.size() <= budget);
         try r.askWhileReplaced();
         try t.expect(cache.size() <= budget);
         try t.expectEqualStrings(r.answers[0], try r.askRemote(a));

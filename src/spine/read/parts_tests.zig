@@ -155,13 +155,30 @@ test "spine read: no more is on its way than the window has room for, however lo
         var rows: anyerror!usize = 0;
         const worker = try std.Thread.spawn(.{}, Worker.run, .{ r, &rows });
         var pumps: [16]std.Thread = undefined;
-        for (&pumps) |*one| one.* = try std.Thread.spawn(.{}, C.Reader.pump, .{r});
-        try std.Io.sleep(t.io, .fromMilliseconds(200), .awake);
-        const waiting = f.server.gets_waiting.load(.monotonic);
-        f.server.release_gets.store(true, .monotonic);
+        var started: usize = 0;
+        var joined = false;
+        errdefer if (!joined) {
+            f.server.release_gets.store(true, .release);
+            r.close();
+            worker.join();
+            for (pumps[0..started]) |one| one.join();
+        };
+        for (&pumps) |*one| {
+            one.* = try std.Thread.spawn(.{}, C.Reader.pump, .{r});
+            started += 1;
+        }
+        // Wait until every expected in-flight part has arrived, then confirm no extra GET joins them.
+        for (0..5000) |_| {
+            if (f.server.gets_waiting.load(.acquire) >= case.asked) break;
+            try std.Io.sleep(t.io, .fromMilliseconds(1), .awake);
+        } else return error.TooFewAtOnce;
+        try std.Io.sleep(t.io, .fromMilliseconds(30), .awake);
+        const waiting = f.server.gets_waiting.load(.acquire);
+        f.server.release_gets.store(true, .release);
         worker.join();
         r.close();
         for (pumps) |one| one.join();
+        joined = true;
         errdefer std.debug.print("{any}: {d}\n", .{ case, waiting });
         try t.expect(try rows > 0);
         try t.expectEqual(case.asked, waiting);

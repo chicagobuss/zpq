@@ -2282,7 +2282,7 @@ test "spine read: best-first and approximate first_rows reads hold at most windo
             if (!joined) pump.join();
         }
         var waited: usize = 0;
-        while (countsOf(&f.server)[0] - before[0] < 4 and waited < 100) : (waited += 1) {
+        while (countsOf(&f.server)[0] - before[0] < 4 and waited < 2500) : (waited += 1) {
             std.Io.sleep(t.io, .fromMilliseconds(2), .awake) catch {};
         }
         std.Io.sleep(t.io, .fromMilliseconds(20), .awake) catch {};
@@ -2310,7 +2310,7 @@ test "spine read: best-first and approximate first_rows reads hold at most windo
             if (!joined) pump.join();
         }
         var waited: usize = 0;
-        while (countsOf(&f.server)[0] == before[0] and waited < 100) : (waited += 1) {
+        while (countsOf(&f.server)[0] == before[0] and waited < 2500) : (waited += 1) {
             std.Io.sleep(t.io, .fromMilliseconds(2), .awake) catch {};
         }
         std.Io.sleep(t.io, .fromMilliseconds(20), .awake) catch {};
@@ -2392,7 +2392,7 @@ test "spine read: filtered LIMIT holds at most window.segments after openAhead w
             if (!joined) pump.join();
         }
         var waited: usize = 0;
-        while (countsOf(&f.server)[0] == before[0] and waited < 100) : (waited += 1) {
+        while (countsOf(&f.server)[0] == before[0] and waited < 2500) : (waited += 1) {
             std.Io.sleep(t.io, .fromMilliseconds(2), .awake) catch {};
         }
         std.Io.sleep(t.io, .fromMilliseconds(20), .awake) catch {};

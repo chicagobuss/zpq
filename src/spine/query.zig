@@ -1727,7 +1727,9 @@ test "FlagQuery.pieces keeps duplicate inputs, checks versions, and rejects out-
     } }, null, .{}, null, &diag));
     try t.expectEqualStrings(path, diag.input.?);
 
-    // Length mismatch is rejected before opening any file.
+    // `pieces` has one entry per input. A program that fills in `FlagQuery` with another number made a mistake of its own,
+    // which no file can cause: InvalidPlan, before any file is opened. The CLI can't ask for this, and the Lambda refuses
+    // such a request while reading it.
     var mismatch_q: Query = undefined;
     try t.expectError(error.InvalidPlan, mismatch_q.initSource(t.allocator, .{ .flags = .{
         .inputs = &.{ path, path },

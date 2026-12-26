@@ -305,6 +305,9 @@ at query 0. Study names identify the dataset and query shape in [the benchmark s
   so other readers could return an incorrect `min` or `max`.
 - `UPDATE` on a `UINT_8` or `UINT_16` column now refuses values from `2^31` to `2^32 - 1` instead of writing an
   out-of-range integer.
+- `UPDATE` now adjusts a `FLOAT` or `DOUBLE` column chunk's `nan_count` instead of dropping it. In 0.6.4, losing
+  `nan_count` while keeping finite bounds let readers that rely on those bounds (and zpq with `--trust-stats`) miss
+  `NaN` rows or return an incorrect `max`.
 - In 0.6.4, `--profile` or `profile_url` naming an input or output could replace the data with a
   trace, even on a failed request. zpq now checks named and expanded inputs and the destination,
   including redirected stdout when it carries the answer. The CLI exits 2. Requests report

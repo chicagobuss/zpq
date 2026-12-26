@@ -197,6 +197,7 @@ const ChunkEdit = struct {
     compressed_delta: i64 = 0,
     uncompressed_delta: i64 = 0,
     null_delta: i64 = 0,
+    nan_delta: i64 = 0,
     unencoded_delta: i64 = 0,
     def_hist_delta: []i64,
     replaced_min: bool = false,
@@ -677,6 +678,7 @@ fn editChunk(
         try replace(a, replacements, &e, p, edited.built, summary);
         summary.values_changed += edited.changed;
         e.null_delta += @as(i64, @intCast(edited.nulls_after)) - @as(i64, @intCast(edited.nulls_before));
+        e.nan_delta += @as(i64, @intCast(edited.nans_after)) - @as(i64, @intCast(edited.nans_before));
         e.unencoded_delta += edited.unencoded_after - edited.unencoded_before;
         for (e.def_hist_delta, edited.def_hist_before, edited.def_hist_after) |*d, b, af| d.* += @as(i64, @intCast(af)) - @as(i64, @intCast(b));
         e.replaced_min = e.replaced_min or edited.replaced_min;
@@ -1262,7 +1264,7 @@ fn patchColumnMeta(
         const bounds_ok = if (elem) |el| el.element.boundOrder().hasOrder() and statistics.boundsReadable(rg, ci, meta) and
             fastpath.writerPolicy(&rg.columns.items[ci], meta) == .trust else false;
         var w = thrift.Writer.init(a);
-        const new = chunkStats(st, cm.type, elem, e, bounds_ok);
+        const new = chunkStats(st, cm.type, elem, e, bounds_ok, cm.num_values);
         try new.write(&w);
         try b.putStruct(12, w.bytes());
     }
@@ -1274,23 +1276,33 @@ fn patchColumnMeta(
     return b.encode();
 }
 
-/// The chunk's statistics after its edits: the null count moved, the bounds widened to every edited page's, exactness
-/// cleared where a bound's value may have been edited away, and any bound cleared when an edited page holds present
-/// non-NaN values without one (such as an uncuttable 64-byte string upper bound). The deprecated pair and the distinct
-/// count are dropped, as is a float's NaN count, which this writer does not recount.
+/// The chunk's statistics after its edits: the null and NaN counts moved, the bounds widened to every edited page's,
+/// exactness cleared where a bound's value may have been edited away, and any bound cleared when an edited page holds
+/// present non-NaN values without one (such as an uncuttable 64-byte string upper bound). The deprecated pair and the
+/// distinct count are dropped; an impossible adjusted NaN count is left absent.
 fn chunkStats(
     st: schema.Statistics,
     physical: schema.Type,
     elem: ?schema.StoredElement,
     e: *const ChunkEdit,
     bounds_ok: bool,
+    num_values: i64,
 ) schema.Statistics {
     var out = st;
     out.min = null;
     out.max = null;
     out.distinct_count = null;
-    if (physical == .FLOAT or physical == .DOUBLE) out.nan_count = null;
     if (out.null_count) |nc| out.null_count = nc + e.null_delta;
+    if (physical == .FLOAT or physical == .DOUBLE) {
+        if (out.nan_count) |nc| {
+            const next = std.math.add(i64, nc, e.nan_delta) catch -1;
+            const limit = if (out.null_count) |nulls|
+                (if (nulls >= 0 and nulls <= num_values) num_values - nulls else num_values)
+            else
+                num_values;
+            out.nan_count = if (next >= 0 and next <= limit) next else null;
+        }
+    }
     if (!bounds_ok) {
         out.stripBounds();
         return out;
@@ -2110,6 +2122,7 @@ const TestFileOpts = struct {
     dict: bool = false,
     rgs: usize = 1,
     stats: ?schema.Statistics = null,
+    nan_count: ??i64 = null,
 };
 
 fn testWriteFile(a: std.mem.Allocator, path: []const u8, opts: TestFileOpts) ![]u8 {
@@ -2138,6 +2151,9 @@ fn testWriteFile(a: std.mem.Allocator, path: []const u8, opts: TestFileOpts) ![]
         v_meta.data_page_offset += v_start;
         if (v_meta.dictionary_page_offset) |d| v_meta.dictionary_page_offset = d + v_start;
         if (opts.stats) |st| v_meta.statistics = st;
+        if (opts.nan_count) |nc| if (v_meta.statistics) |*st| {
+            st.nan_count = nc;
+        };
         var cols: std.ArrayList(schema.ColumnChunk) = .empty;
         try cols.appendSlice(a, &.{ .{ .file_path = null, .file_offset = id_start, .meta_data = id_meta }, .{ .file_path = null, .file_offset = v_start, .meta_data = v_meta } });
         try rgs.append(a, .{ .columns = cols, .total_byte_size = id_meta.total_uncompressed_size + v_meta.total_uncompressed_size, .num_rows = @intCast(n) });
@@ -2293,6 +2309,49 @@ test "UPDATE SET enforces exact integer bounds across INT_8..INT_64 and UINT_8..
                 try std.testing.expectEqualStrings("SET x: the value is not one the column's type holds exactly", problem.text());
                 try std.testing.expectEqualSlices(u8, orig, try local_fs.readFile(a, src));
             }
+        }
+    }
+}
+
+test "UPDATE adjusts FLOAT and DOUBLE chunk nan_count and leaves absent or impossible counts absent" {
+    if (comptime @import("../test_skip.zig").lacks(.posix)) return @import("../test_skip.zig").skipNeeding(.posix, "POSIX file fixture");
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = @import("../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+
+    const nan = std.math.nan(f64);
+    const n: usize = 64;
+    const defs: [n]u32 = @splat(1);
+    const Case = struct { f64_: bool, dict: bool, rgs: usize = 1, n_rows: usize = n, v0: f64, v1: f64, v2: f64, nc: ??i64 = null, w: []const u8, s: []const u8, want: [2]?i64 };
+    const cases = [_]Case{
+        // Unrelated finite row changed: keeps exact nan_count across FLOAT/DOUBLE, plain/dict, untouched 2nd RG.
+        .{ .f64_ = true, .dict = false, .rgs = 2, .v0 = nan, .v1 = nan, .v2 = 5.0, .w = "id = 2", .s = "x = 6.0", .want = .{ 2, 2 } },
+        .{ .f64_ = false, .dict = true, .v0 = nan, .v1 = 1.0, .v2 = 5.0, .w = "id = 2", .s = "x = 6.0", .want = .{ 1, null } },
+        // One of two NaNs replaced by a finite number, untouched RG keeps 2.
+        .{ .f64_ = true, .dict = true, .rgs = 2, .v0 = nan, .v1 = nan, .v2 = 5.0, .w = "id = 0", .s = "x = 6.0", .want = .{ 1, 2 } },
+        // Last NaN replaced -> 0.
+        .{ .f64_ = false, .dict = false, .v0 = nan, .v1 = 1.0, .v2 = 5.0, .w = "id = 0", .s = "x = 6.0", .want = .{ 0, null } },
+        // Chunk holds only NaN + NULL afterwards -> nan_count preserved.
+        .{ .f64_ = true, .dict = false, .n_rows = 2, .v0 = nan, .v1 = 1.0, .v2 = 1.0, .w = "id = 1", .s = "x = NULL", .want = .{ 1, null } },
+        // Source without nan_count stays absent.
+        .{ .f64_ = true, .dict = false, .v0 = nan, .v1 = 1.0, .v2 = 5.0, .nc = @as(?i64, null), .w = "id = 2", .s = "x = 6.0", .want = .{ null, null } },
+        // Impossible adjusted count (negative or above present values) -> absent.
+        .{ .f64_ = true, .dict = false, .v0 = nan, .v1 = 1.0, .v2 = 5.0, .nc = @as(?i64, 0), .w = "id = 0", .s = "x = 6.0", .want = .{ null, null } },
+        .{ .f64_ = false, .dict = false, .v0 = nan, .v1 = 1.0, .v2 = 5.0, .nc = @as(?i64, 99), .w = "id = 2", .s = "x = 6.0", .want = .{ null, null } },
+    };
+
+    for (cases, 0..) |tc, ci| {
+        const elem: schema.SchemaElement = .{ .type = if (tc.f64_) .DOUBLE else .FLOAT, .type_length = null, .repetition_type = .OPTIONAL, .name = "x", .num_children = null, .scale = null, .precision = null, .field_id = null };
+        const vals = try testFloatVals(a, tc.f64_, tc.n_rows, defs[0..tc.n_rows], .{ tc.v0, tc.v1, tc.v2, tc.v2 });
+        const src = try std.fmt.allocPrint(a, "{s}/n{d}.parquet", .{ tmp.path, ci });
+        const dst = try std.fmt.allocPrint(a, "{s}/n{d}_o.parquet", .{ tmp.path, ci });
+        _ = try testWriteFile(a, src, .{ .elem = elem, .values = vals, .dict = tc.dict, .rgs = tc.rgs, .nan_count = tc.nc });
+        var meta = try testUpdateMeta(std.testing.allocator, a, std.testing.io, .{ .target = src, .output = dst, .where = tc.w, .set = tc.s });
+        defer meta.deinit(a);
+        for (0..tc.rgs) |ri| {
+            try std.testing.expectEqual(tc.want[ri], meta.row_groups.items[ri].columns.items[1].meta_data.?.statistics.?.nan_count);
         }
     }
 }

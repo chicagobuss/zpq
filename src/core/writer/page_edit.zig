@@ -283,6 +283,8 @@ pub const Edited = struct {
     rows: u64,
     nulls_before: u64,
     nulls_after: u64,
+    nans_before: u64 = 0,
+    nans_after: u64 = 0,
     /// Total bytes of its present BYTE_ARRAY values, before and after.
     unencoded_before: i64 = 0,
     unencoded_after: i64 = 0,
@@ -418,6 +420,11 @@ fn editTyped(
             e.unencoded_before += @intCast(rowValue(T, values, codes, entries_ptr, i).len);
         };
     }
+    if (T == f32 or T == f64) {
+        for (0..n) |i| if (present(defs, max_def, i) and std.math.isNan(rowValue(T, values, codes, entries_ptr, i))) {
+            e.nans_before += 1;
+        };
+    }
 
     const new: ?T = valueAs(T, value);
     var new_code: u32 = 0;
@@ -484,6 +491,11 @@ fn editTyped(
     if (T == []const u8 and chunk.elem.type == .BYTE_ARRAY) {
         for (0..n) |i| if (present(defs, max_def, i)) {
             e.unencoded_after += @intCast(rowValue(T, values, codes, entries_ptr, i).len);
+        };
+    }
+    if (T == f32 or T == f64) {
+        for (0..n) |i| if (present(defs, max_def, i) and std.math.isNan(rowValue(T, values, codes, entries_ptr, i))) {
+            e.nans_after += 1;
         };
     }
 

@@ -113,6 +113,9 @@ the statistics to decide what to skip, so a filter on such a file can miss rows.
   - a FLOAT or DOUBLE column whose `0.0` or `-0.0` bound was replaced, or a `BYTE_ARRAY` DECIMAL whose bound had
     different leading bytes: the footer can still mark the old bound exact, so while zpq's own answers are right,
     other readers' `min` and `max` can be incorrect
+  - a FLOAT or DOUBLE column with `NaN` values: `UPDATE` dropped `nan_count` while keeping the finite bounds; the bounds
+    stay valid, but without that count readers that rely on them can miss `NaN` rows or return an incorrect `max` (in
+    zpq that happens only with `--trust-stats`)
 
 `zpq inspect` names the program that wrote a file, as in `created_by: zpq version 0.6.4`. A file changed by `UPDATE` still
 names the program that wrote it first.

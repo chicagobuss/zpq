@@ -115,7 +115,7 @@ file. These fields of 0.6.4 have gone away:
 
 `meta` has `s3_preconnect_ns` and `s3_preconnect_opened` only if zpq opened connections ahead of the first request.
 Before, they were always there, as `null` and `0` if it hadn't. The text form of `--profile-summary` has lost the same
-details, among them the list of the slowest column chunks. [Profiling](profiling.md) describes what it has now.
+details, among them the list of the slowest column chunks.
 
 Keep the `--profile` file separate from every input, the output and any file receiving the answer on stdout.
 The CLI refuses a collision with exit 2. A shell can truncate a file named after `>` before zpq starts.

@@ -125,13 +125,47 @@ pub fn containsSigParam(s: []const u8) bool {
     return false;
 }
 
+/// Whether `val` (a `sig=` value containing a literal `/`) is a complete 32-byte HMAC-SHA256 base64 signature:
+/// 44 characters after decoding `%2F`, `%2B`, and `%3D` (`43` base64 characters in `[A-Za-z0-9+/]` followed by `=`).
+fn isWholeSignature(val: []const u8) bool {
+    var i: usize = 0;
+    var n: usize = 0;
+    while (i < val.len) {
+        const ch: u8 = if (val[i] == '%') blk: {
+            if (i + 2 >= val.len) return false;
+            const hi = hexNibble(val[i + 1]) orelse return false;
+            const lo = hexNibble(val[i + 2]) orelse return false;
+            const decoded = (hi << 4) | lo;
+            if (decoded != '/' and decoded != '+' and decoded != '=') return false;
+            i += 3;
+            break :blk decoded;
+        } else blk: {
+            const b = val[i];
+            i += 1;
+            break :blk b;
+        };
+        if (n < 43) {
+            if (!(std.ascii.isAlphanumeric(ch) or ch == '+' or ch == '/')) return false;
+        } else if (n == 43) {
+            if (ch != '=') return false;
+        } else {
+            return false;
+        }
+        n += 1;
+    }
+    return n == 44;
+}
+
 /// Strict predicate for opening: true iff `query` (the slice after `?`) is a complete, well-formed Azure Storage SAS
-/// token — non-empty `&`-delimited `key=value` pairs with no whitespace, control bytes, or `/`, non-empty keys and
-/// values, and containing both `sv` and `sig` (required on every Account, Service, and User Delegation SAS).
+/// token — non-empty `&`-delimited `key=value` pairs with no whitespace or control bytes, non-empty keys and values,
+/// and containing both `sv` and `sig` (required on every Account, Service, and User Delegation SAS). A literal `/` is
+/// forbidden in every parameter except `sig`, where Azure CLI leaves `/` unencoded; a `sig` containing a literal `/`
+/// must be a single whole 32-byte base64 signature (44 characters ending in `=` after decoding `%2F`, `%2B`, `%3D`).
 pub fn looksLikeAzureSas(query: []const u8) bool {
     if (query.len == 0) return false;
     var has_sv = false;
-    var has_sig = false;
+    var sig_count: usize = 0;
+    var slash_in_sig = false;
     var it = std.mem.splitScalar(u8, query, '&');
     while (it.next()) |part| {
         if (part.len == 0) return false;
@@ -142,13 +176,24 @@ pub fn looksLikeAzureSas(query: []const u8) bool {
         for (key) |c| {
             if (!(std.ascii.isAlphanumeric(c) or c == '_' or c == '-')) return false;
         }
+        const is_sig = std.mem.eql(u8, key, "sig");
+        var has_slash = false;
         for (val) |c| {
-            if (c <= 0x20 or c == 0x7f or c == '/') return false;
+            if (c <= 0x20 or c == 0x7f) return false;
+            if (c == '/') {
+                if (!is_sig) return false;
+                has_slash = true;
+            }
+        }
+        if (has_slash) {
+            if (!isWholeSignature(val)) return false;
+            slash_in_sig = true;
         }
         if (std.mem.eql(u8, key, "sv")) has_sv = true;
-        if (std.mem.eql(u8, key, "sig")) has_sig = true;
+        if (is_sig) sig_count += 1;
     }
-    return has_sv and has_sig;
+    if (slash_in_sig and sig_count != 1) return false;
+    return has_sv and sig_count > 0;
 }
 
 pub const AzureQuerySplit = struct {
@@ -164,8 +209,9 @@ pub const AzureOpenQuery = union(enum) {
     params: AzureQuerySplit,
     /// No `sig=` in any query portion; `?` on `az://`/`abfs://` stays part of the literal blob name.
     literal: []const u8,
-    /// Contains `sig=` after a `?`, but is not a complete valid SAS (for example unencoded `/` in base64,
-    /// trailing `&`, `&&`, empty parameter value, or missing `sv`). Carries the secret-free prefix before `?`.
+    /// Contains `sig=` after a `?`, but is not a complete valid SAS (for example `/` outside `sig`, a `sig` with `/`
+    /// that is not a whole 44-char base64 signature ending in `=`, whitespace or control bytes, trailing `&`, `&&`,
+    /// empty parameter value, or missing `sv`). Carries the secret-free prefix before `?`.
     damaged_sas: []const u8,
 };
 
@@ -207,6 +253,18 @@ fn encodedQuestionLen(s: []const u8, idx: usize) usize {
     if (s[idx] == '\\' and idx + 6 <= s.len and std.ascii.startsWithIgnoreCase(s[idx..], "\\u003f")) return 6;
     if (s[idx] == '%' and idx + 3 <= s.len and std.ascii.startsWithIgnoreCase(s[idx..], "%3f")) return 3;
     return 0;
+}
+
+/// The address without its opening query string, for table naming and wildcard detection: uses `classifyAzureOpenQuery`
+/// so a literal `?` in an `az://` / `abfs://` blob name stays intact when a valid SAS follows the last `?`, and falls
+/// back to `stripQuery` on `.literal` so no part of a key can enter a name.
+pub fn openPath(path: []const u8) []const u8 {
+    return switch (classifyAzureOpenQuery(path)) {
+        .sas => |sp| sp.path,
+        .params => |sp| sp.path,
+        .literal => |p| stripQuery(p),
+        .damaged_sas => |clean| clean,
+    };
 }
 
 /// Generous hiding rule for diagnostics, summaries, responses, traces, and explain output:
@@ -531,16 +589,113 @@ test "remote URL classification covers S3 and Azure Blob schemes" {
     try testing.expect(!looksLikeAzureSas("version=2.parquet"));
     try testing.expect(!looksLikeAzureSas("sv=2023-11-03"));
     try testing.expect(!looksLikeAzureSas("sig=only"));
+    // Literal `/` is allowed in `sig` only when the whole value is a 44-char base64 signature of 32 bytes ending in
+    // `=` (after decoding `%2F`, `%2B`, `%3D`), and never in other SAS parameters.
+    const whole_slash_sigs = [_][]const u8{
+        "Kq7ZtWbX3mPdRv/Ny8LhGcTf5JsQw2BkUeAzVoIxMrE=",
+        "Hd4/vTnYq/Wm9RzKc/Pf6LsXb/Gj2QtNe8/UwBoZaVE=",
+        "/Zp5RxCvLm7TqWnYd3KsHfBg8JtPzUeNoAwXiQr6MbE=",
+        "Vb3NkTz//Rq8WxYmLd5PsCf/HgJt7UeZoAaQwKi2M/E=",
+        "T9+kVz/Wq2%2BRmXp%2FYd7LnCs5/HfGbJt8+UeZoAwQi1E=",
+        "T9%2BkVz/Wq2%2BRmXp/Yd7LnCs5/HfGbJt8%2BUeZoAwQi1E%3D",
+    };
+    for (whole_slash_sigs) |sig| {
+        const q = try std.fmt.allocPrint(testing.allocator, "sv=2023-11-03&sig={s}", .{sig});
+        defer testing.allocator.free(q);
+        try testing.expect(looksLikeAzureSas(q));
+    }
     try testing.expect(!looksLikeAzureSas("sv=2023-11-03&sig=ab/cd=MARKER"));
+    try testing.expect(!looksLikeAzureSas("sv=2023-11-03&sig=PART1/PART2/x.parquet"));
+    try testing.expect(!looksLikeAzureSas("sv=2023-11-03&sig=/LEAD_A/MID_B/TAIL_C="));
+    try testing.expect(!looksLikeAzureSas("sv=2023-11-03&sig=Kq7ZtWbX3mPdRv/"));
+    try testing.expect(!looksLikeAzureSas("sv=2023-11-03&sig=Kq7ZtWbX3mPdRv/Ny8Lh"));
+    try testing.expect(!looksLikeAzureSas(
+        "sv=2023-11-03&sig=Kq7ZtWbX3mPdRv/Ny8LhGcTf5JsQw2BkUeAzVoIxMrE%3D/f.parquet",
+    ));
+    try testing.expect(!looksLikeAzureSas("sv=2023-11-03&sig=Kq7ZtWbX3mPdRv/Ny8LhGcTf5JsQw2BkUeAzVoIxMrE=/"));
+    try testing.expect(!looksLikeAzureSas(
+        "sv=2023-11-03&sig=Kq7ZtWbX3mPdRv/Ny8LhGcTf5JsQw2BkUeAzVoIxMrE%3D/*.parquet",
+    ));
+    try testing.expect(!looksLikeAzureSas(
+        "sv=2023-11-03&sig=Kq7ZtWbX3mPdRv/Ny8LhGcTf5JsQw2BkUeAzVoIxMrE=" ++
+            "&sig=Kq7ZtWbX3mPdRv/Ny8LhGcTf5JsQw2BkUeAzVoIxMrE=",
+    ));
+    try testing.expect(!looksLikeAzureSas("sv=2023-11-03/bad&sig=Kq7ZtWbX3mPdRv/Ny8LhGcTf5JsQw2BkUeAzVoIxMrE="));
+    try testing.expect(!looksLikeAzureSas("sv=2023-11-03&sp=r/w&sig=Kq7ZtWbX3mPdRv/Ny8LhGcTf5JsQw2BkUeAzVoIxMrE="));
     try testing.expect(!looksLikeAzureSas("sv=2023-11-03&sig=MARKER&"));
     try testing.expect(!looksLikeAzureSas("sv=2023-11-03&&sig=MARKER"));
     try testing.expect(!looksLikeAzureSas("sv=2023-11-03&sp=&sig=MARKER"));
+    try testing.expect(!looksLikeAzureSas("sv=2023-11-03&sig="));
+    try testing.expect(!looksLikeAzureSas("sv=2023-11-03&sig=ab cd"));
     try testing.expect(!looksLikeAzureSas(""));
+
+    // Valid SAS tokens with `/` in `sig` open across schemes and never leak any slash-delimited piece.
+    const slash_bases = [_][]const u8{
+        "https://exampleaccount.blob.core.windows.net/ctr/f.parquet",
+        "az://ctr/f.parquet",
+        "abfss://ctr@exampleaccount.dfs.core.windows.net/f.parquet",
+    };
+    for (whole_slash_sigs) |sig| {
+        const query = try std.fmt.allocPrint(testing.allocator, "sv=2023-11-03&sp=r&sig={s}", .{sig});
+        defer testing.allocator.free(query);
+        for (slash_bases) |base| {
+            const full = try std.fmt.allocPrint(testing.allocator, "{s}?{s}", .{ base, query });
+            defer testing.allocator.free(full);
+            switch (classifyAzureOpenQuery(full)) {
+                .sas => |sp| {
+                    try testing.expectEqualStrings(base, sp.path);
+                    try testing.expectEqualStrings(query, sp.query);
+                },
+                else => return error.TestUnexpectedResult,
+            }
+            try testing.expectEqualStrings(base, openPath(full));
+            const stripped = stripQuery(full);
+            try testing.expectEqualStrings(base, stripped);
+            const wrapped = try std.fmt.allocPrint(testing.allocator, "FROM '{s}' x", .{full});
+            defer testing.allocator.free(wrapped);
+            const scrubbed = try redactQueriesAlloc(testing.allocator, wrapped);
+            defer testing.allocator.free(scrubbed);
+            const want_wrapped = try std.fmt.allocPrint(testing.allocator, "FROM '{s}' x", .{base});
+            defer testing.allocator.free(want_wrapped);
+            try testing.expectEqualStrings(want_wrapped, scrubbed);
+            // Also verify JSON-escaped `\/` inside `sig=`.
+            const escaped_sig = try std.mem.replaceOwned(u8, testing.allocator, sig, "/", "\\/");
+            defer testing.allocator.free(escaped_sig);
+            const json_in = try std.fmt.allocPrint(
+                testing.allocator,
+                "{{\"url\":\"{s}?sv=2023-11-03&sp=r&sig={s}\"}}",
+                .{ base, escaped_sig },
+            );
+            defer testing.allocator.free(json_in);
+            const json_scrubbed = try redactQueriesAlloc(testing.allocator, json_in);
+            defer testing.allocator.free(json_scrubbed);
+            var pieces = std.mem.splitScalar(u8, sig, '/');
+            while (pieces.next()) |piece| {
+                if (piece.len < 3) continue;
+                try testing.expect(std.mem.indexOf(u8, stripped, piece) == null);
+                try testing.expect(std.mem.indexOf(u8, scrubbed, piece) == null);
+                try testing.expect(std.mem.indexOf(u8, json_scrubbed, piece) == null);
+            }
+        }
+        // Literal `?` in `az://` blob names stays intact in `openPath` while `stripQuery` hides from the first `?`.
+        const qblob = try std.fmt.allocPrint(testing.allocator, "az://ctr/q?sv=1/f.parquet?{s}", .{query});
+        defer testing.allocator.free(qblob);
+        try testing.expectEqualStrings("az://ctr/q?sv=1/f.parquet", openPath(qblob));
+        try testing.expectEqualStrings("az://ctr/q", stripQuery(qblob));
+        const qblob2 = try std.fmt.allocPrint(testing.allocator, "az://ctr/a?b.parquet?{s}", .{query});
+        defer testing.allocator.free(qblob2);
+        try testing.expectEqualStrings("az://ctr/a?b.parquet", openPath(qblob2));
+        try testing.expectEqualStrings("az://ctr/a", stripQuery(qblob2));
+    }
 
     // Generous hiding cuts from the FIRST `?` whenever `sig=` appears anywhere after it (any case,
     // percent-encoded, JSON-escaped, or damaged SAS), while literal `?` without `sig=` is preserved.
     const damaged_forms = [_][]const u8{
         "az://ctr/f.parquet?sv=2023-11-03&sig=ab/cd=MARKER",
+        "az://ctr/f.parquet?sv=2023-11-03&sig=Kq7ZtWbX3mPdRv/MARKER",
+        "az://ctr/f.parquet?sv=2023-11-03&sig=Kq7ZtWbX3mPdRv/Ny8LhGcTf5JsQw2BkUeAzVoIxMrE%3D/MARKER.parquet",
+        "az://ctr/f.parquet?sv=2023-11-03/bad&sig=MARKER",
+        "az://ctr/f.parquet?sv=2023-11-03&sp=r/w&sig=MARKER",
         "az://ctr/f.parquet?sv=2023-11-03&sig=MARKER&",
         "az://ctr/f.parquet?sv=2023-11-03&&sig=MARKER",
         "az://ctr/f.parquet?sv=2023-11-03&sp=&sig=MARKER",

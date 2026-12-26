@@ -1216,14 +1216,63 @@ test "parseUrl handles all supported Azure Blob URL forms" {
     try testing.expectEqualStrings("report?v2.parquet", p_q_both.blob);
     try testing.expectEqualStrings("sv=2023-11-03&sig=abc%3D", p_q_both.sas);
 
+    // Complete 44-char base64 SAS with literal `/` in `sig` (including leading `/`, `//`, several `/`, and `/` near
+    // the end) is accepted across schemes.
+    for ([_][]const u8{
+        "sv=2023-11-03&sp=r&sig=Kq7ZtWbX3mPdRv/Ny8LhGcTf5JsQw2BkUeAzVoIxMrE=",
+        "sv=2023-11-03&sp=r&sig=Hd4/vTnYq/Wm9RzKc/Pf6LsXb/Gj2QtNe8/UwBoZaVE=",
+        "sv=2023-11-03&sp=r&sig=/Zp5RxCvLm7TqWnYd3KsHfBg8JtPzUeNoAwXiQr6MbE=",
+        "sv=2023-11-03&sp=r&sig=Vb3NkTz//Rq8WxYmLd5PsCf/HgJt7UeZoAaQwKi2M/E=",
+        "sv=2023-11-03&sp=r&sig=T9+kVz/Wq2%2BRmXp%2FYd7LnCs5/HfGbJt8+UeZoAwQi1E=",
+    }) |sas| {
+        const u_https = try std.fmt.allocPrint(
+            testing.allocator,
+            "https://exampleaccount.blob.core.windows.net/ctr/dir/f.parquet?{s}",
+            .{sas},
+        );
+        defer testing.allocator.free(u_https);
+        const ph = try parseUrl(u_https);
+        try testing.expectEqualStrings("dir/f.parquet", ph.blob);
+        try testing.expectEqualStrings(sas, ph.sas);
+
+        const u_az = try std.fmt.allocPrint(testing.allocator, "az://ctr/dir/f.parquet?{s}", .{sas});
+        defer testing.allocator.free(u_az);
+        const pa = try parseUrl(u_az);
+        try testing.expectEqualStrings("dir/f.parquet", pa.blob);
+        try testing.expectEqualStrings(sas, pa.sas);
+
+        const u_abfs = try std.fmt.allocPrint(
+            testing.allocator,
+            "abfss://ctr@exampleaccount.dfs.core.windows.net/dir/f.parquet?{s}",
+            .{sas},
+        );
+        defer testing.allocator.free(u_abfs);
+        const pf = try parseUrl(u_abfs);
+        try testing.expectEqualStrings("dir/f.parquet", pf.blob);
+        try testing.expectEqualStrings(sas, pf.sas);
+
+        const u_q = try std.fmt.allocPrint(testing.allocator, "az://ctr/report?v2.parquet?{s}", .{sas});
+        defer testing.allocator.free(u_q);
+        const pq = try parseUrl(u_q);
+        try testing.expectEqualStrings("report?v2.parquet", pq.blob);
+        try testing.expectEqualStrings(sas, pq.sas);
+    }
+
     // Damaged SAS queries (containing `sig=` but not a complete valid SAS) are refused with DamagedAzureSas.
     for ([_][]const u8{
         "az://ctr/f.parquet?sv=2023-11-03&sig=ab/cd=",
+        "az://ctr/f.parquet?sv=2023-11-03&sig=Kq7ZtWbX3mPdRv/",
+        "az://ctr/f.parquet?sv=2023-11-03&sig=Kq7ZtWbX3mPdRv/Ny8LhGcTf5JsQw2BkUeAzVoIxMrE%3D/f.parquet",
+        "az://ctr/f.parquet?sv=2023-11-03/bad&sig=abc",
+        "az://ctr/f.parquet?sv=2023-11-03&sp=r/w&sig=abc",
         "az://ctr/f.parquet?sv=2023-11-03&sig=abc&",
         "az://ctr/f.parquet?sv=2023-11-03&&sig=abc",
         "az://ctr/f.parquet?sv=2023-11-03&sp=&sig=abc",
         "az://ctr/f.parquet?sig=abc",
-        "https://exampleaccount.blob.core.windows.net/ctr/f.parquet?sv=2023-11-03&sig=ab/cd=",
+        "https://exampleaccount.blob.core.windows.net/ctr/f.parquet?sv=2023-11-03&sig=Kq7ZtWbX3mPdRv/",
+        "https://exampleaccount.blob.core.windows.net/ctr/f.parquet" ++
+            "?sv=2023-11-03&sig=Kq7ZtWbX3mPdRv/Ny8LhGcTf5JsQw2BkUeAzVoIxMrE%3D/f.parquet",
+        "https://exampleaccount.blob.core.windows.net/ctr/f.parquet?sv=2023-11-03/bad&sig=abc",
         "https://exampleaccount.blob.core.windows.net/ctr/f.parquet?sig=abc",
     }) |bad| {
         try testing.expectError(error.DamagedAzureSas, parseUrl(bad));

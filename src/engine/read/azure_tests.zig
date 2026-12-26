@@ -1081,7 +1081,7 @@ test "engine azure: percent-encoded HTTPS names, literal `?` in az:// names, and
         const dmg_marker = "DAMAGED_SAS_MARKER_991";
         const dmg_clean = "az://ctr/f.parquet";
         const damaged_forms = [_][]const u8{
-            dmg_clean ++ "?sv=2023-11-03&sig=ab/cd=" ++ dmg_marker,
+            dmg_clean ++ "?sv=2023-11-03/bad&sig=" ++ dmg_marker,
             dmg_clean ++ "?sv=2023-11-03&sig=" ++ dmg_marker ++ "&",
             dmg_clean ++ "?sv=2023-11-03&&sig=" ++ dmg_marker,
             dmg_clean ++ "?sv=2023-11-03&sp=&sig=" ++ dmg_marker,
@@ -1671,4 +1671,302 @@ test "engine azure: retries 503 ServerBusy, maps BlobNotFound, and redacts Azure
     try t.expectEqual(error.AccessDenied, r.err);
     try t.expect(std.mem.indexOf(u8, r.failure.message.get(), "super-secret-azure-token-999") == null);
     try t.expect(std.mem.indexOf(u8, r.failure.message.get(), "mysecret") == null);
+}
+
+fn expectNoSigPiece(output: []const u8, sig: []const u8) !void {
+    try t.expect(std.mem.indexOf(u8, output, sig) == null);
+    var slash_it = std.mem.splitScalar(u8, sig, '/');
+    while (slash_it.next()) |piece| {
+        if (piece.len < 3) continue;
+        try t.expect(std.mem.indexOf(u8, output, piece) == null);
+    }
+}
+
+test "engine azure: SAS with literal slash in sig opens across schemes and operations without leaking pieces" {
+    if (comptime test_skip.lacks(.posix)) return test_skip.skipNeeding(.posix, "POSIX environment fixture");
+    const s3 = @import("../../io/s3.zig");
+    const MetaCache = @import("../../io/meta_cache.zig").MetaCache;
+    const update = @import("../update.zig");
+    const admit = @import("../meaning/admit.zig");
+    const gpa = t.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const pq = try fs.readFile(a, "ci/fixtures/parquet/nullable_mix.parquet");
+    var fake: FakeAzure = undefined;
+    try fake.start(gpa);
+    defer fake.deinit();
+    fake.auth_mode = .sas;
+    try fake.putBlob("ctr", "a.parquet", pq, "\"etag-a\"");
+    try fake.putBlob("ctr", "b.parquet", pq, "\"etag-b\"");
+    try fake.putBlob("ctr", "dir/p1.parquet", pq, "\"etag-p1\"");
+    try fake.putBlob("ctr", "dir/p2.parquet", pq, "\"etag-p2\"");
+    try fake.putBlob("ctr", "q?sv=1/f.parquet", pq, "\"etag-qf\"");
+    try fake.putBlob("ctr", "a?b.parquet", pq, "\"etag-ab\"");
+
+    const ep = try std.fmt.allocPrintSentinel(a, "AZURE_STORAGE_ENDPOINT=http://127.0.0.1:{d}", .{fake.port}, 0);
+    const lines = [_:null]?[*:0]const u8{ ep, "AZURE_STORAGE_ACCOUNT=testacct" };
+    const env: std.process.Environ = .{ .block = .{ .slice = &lines } };
+    const anon_lines = [_:null]?[*:0]const u8{ ep, "AZURE_STORAGE_ACCOUNT=testacct", "AZURE_STORAGE_ANONYMOUS=1" };
+    const anon_env: std.process.Environ = .{ .block = .{ .slice = &anon_lines } };
+
+    const sigs = [_][]const u8{
+        "Kq7ZtWbX3mPdRv/Ny8LhGcTf5JsQw2BkUeAzVoIxMrE=",
+        "Hd4/vTnYq/Wm9RzKc/Pf6LsXb/Gj2QtNe8/UwBoZaVE=",
+        "/Zp5RxCvLm7TqWnYd3KsHfBg8JtPzUeNoAwXiQr6MbE=",
+        "Vb3NkTz//Rq8WxYmLd5PsCf/HgJt7UeZoAaQwKi2M/E=",
+        "T9+kVz/Wq2%2BRmXp%2FYd7LnCs5/HfGbJt8+UeZoAwQi1E=",
+    };
+    const bases = [_][]const u8{
+        "https://testacct.blob.core.windows.net/ctr/a.parquet",
+        "az://ctr/a.parquet",
+        "abfss://ctr@testacct.dfs.core.windows.net/a.parquet",
+    };
+    const glob_bases = [_][]const u8{
+        "https://testacct.blob.core.windows.net/ctr/dir/*.parquet",
+        "az://ctr/dir/*.parquet",
+        "abfss://ctr@testacct.dfs.core.windows.net/dir/*.parquet",
+    };
+
+    var cache: MetaCache = .init(gpa, 8 << 20);
+    defer cache.deinit();
+
+    for (sigs, 0..) |sig, si| {
+        const sas = try std.fmt.allocPrint(a, "sv=2023-11-03&sp=r&sig={s}", .{sig});
+        fake.expected_sas = sas;
+
+        // 1. Plain read, unaliased table qualification (`SELECT a.id`), Explain JSON, and remoteFooter (`schema`)
+        //    across https://, az://, and abfss://.
+        for (bases) |base| {
+            const url = try std.fmt.allocPrint(a, "{s}?{s}", .{ base, sas });
+            var tr: read.Transport = .{ .gpa = gpa, .io = t.io, .env = env, .known = &cache };
+            defer tr.deinit();
+            var q: query.Query = undefined;
+            var dg: Diag = .{};
+            const sql = try std.fmt.allocPrint(a, "SELECT count(a.id) AS n FROM '{s}'", .{url});
+            try q.init(gpa, sql, .{ .workers = 1, .memory = 64 << 20 }, &tr, &dg);
+            defer q.deinit();
+
+            var aw: std.Io.Writer.Allocating = .init(gpa);
+            defer aw.deinit();
+            var sink = query.jsonl.Sink.init(q.schema(), &aw.writer, null);
+            _ = try q.run(gpa, sink.sink());
+            try t.expectEqualStrings("{\"n\":6}\n", aw.written());
+
+            // Explain JSON must show the clean address and zero pieces of `sig`.
+            var exp_aw: std.Io.Writer.Allocating = .init(gpa);
+            defer exp_aw.deinit();
+            const explain: query.Explain = .{ .out = &exp_aw.writer, .programs = &q.programs, .held = q.keeps() };
+            try explain.json(gpa, q.plan);
+            try t.expect(std.mem.indexOf(u8, exp_aw.written(), base) != null);
+            try expectNoSigPiece(exp_aw.written(), sig);
+
+            // `schema` footer path (`read.remoteFooter`) opens with slash-in-sig SAS.
+            var foot_arena = std.heap.ArenaAllocator.init(gpa);
+            defer foot_arena.deinit();
+            const meta = try read.remoteFooter(&tr, foot_arena.allocator(), url);
+            try t.expectEqual(@as(i64, 6), meta.num_rows);
+        }
+
+        // 2. Glob across https://, az://, and abfss://.
+        for (glob_bases) |gbase| {
+            const gurl = try std.fmt.allocPrint(a, "{s}?{s}", .{ gbase, sas });
+            var tr: read.Transport = .{ .gpa = gpa, .io = t.io, .env = env };
+            defer tr.deinit();
+            var q: query.Query = undefined;
+            var dg: Diag = .{};
+            const sql = try std.fmt.allocPrint(a, "SELECT count(*) AS n FROM '{s}'", .{gurl});
+            try q.init(gpa, sql, .{ .workers = 1, .memory = 64 << 20 }, &tr, &dg);
+            defer q.deinit();
+            var aw: std.Io.Writer.Allocating = .init(gpa);
+            defer aw.deinit();
+            var sink = query.jsonl.Sink.init(q.schema(), &aw.writer, null);
+            _ = try q.run(gpa, sink.sink());
+            try t.expectEqualStrings("{\"n\":12}\n", aw.written());
+            try expectNoSigPiece(q.bound.sources[0].name, sig);
+            for (q.bound.sources[0].paths) |p| try expectNoSigPiece(p, sig);
+        }
+
+        // 3. Unaliased JOIN succeeds AND unaliased AmbiguousColumn names `a.id` / `b.id`, never a piece of `sig`.
+        {
+            const url_a = try std.fmt.allocPrint(a, "https://testacct.blob.core.windows.net/ctr/a.parquet?{s}", .{sas});
+            const url_b = try std.fmt.allocPrint(a, "az://ctr/b.parquet?{s}", .{sas});
+            var tr: read.Transport = .{ .gpa = gpa, .io = t.io, .env = env };
+            defer tr.deinit();
+
+            var q_join: query.Query = undefined;
+            var dg_join: Diag = .{};
+            const join_sql = try std.fmt.allocPrint(
+                a,
+                "SELECT count(*) AS n FROM '{s}' JOIN '{s}' ON a.id = b.id",
+                .{ url_a, url_b },
+            );
+            try q_join.init(gpa, join_sql, .{ .workers = 1, .memory = 64 << 20 }, &tr, &dg_join);
+            defer q_join.deinit();
+            var aw: std.Io.Writer.Allocating = .init(gpa);
+            defer aw.deinit();
+            var sink = query.jsonl.Sink.init(q_join.schema(), &aw.writer, null);
+            _ = try q_join.run(gpa, sink.sink());
+            try t.expectEqualStrings("{\"n\":6}\n", aw.written());
+
+            var q_amb: query.Query = undefined;
+            var dg_amb: Diag = .{};
+            const amb_sql = try std.fmt.allocPrint(
+                a,
+                "SELECT id FROM '{s}' JOIN '{s}' ON a.id = b.id",
+                .{ url_a, url_b },
+            );
+            try t.expectError(
+                error.AmbiguousColumn,
+                q_amb.init(gpa, amb_sql, .{ .workers = 1, .memory = 64 << 20 }, &tr, &dg_amb),
+            );
+            var said: frontend.Said = .{};
+            frontend.queryError(said.report(), error.AmbiguousColumn, &dg_amb);
+            try t.expect(std.mem.indexOf(u8, said.text(), "a.id") != null);
+            try t.expect(std.mem.indexOf(u8, said.text(), "b.id") != null);
+            try expectNoSigPiece(said.text(), sig);
+        }
+
+        // 4. `az://` blobs with literal `?` keep their table names (`f` and `"a?b"`) with `/` SAS, `%2F` SAS, and
+        //    without a key, while hiding the SAS in `Source.name` and diagnostics.
+        if (si == 0) {
+            const pct_sas = "sv=2023-11-03&sp=r&sig=Kq7ZtWbX3mPdRv%2FNy8LhGcTf5JsQw2BkUeAzVoIxMrE%3D";
+            for ([_]struct { blob: []const u8, table: []const u8 }{
+                .{ .blob = "q?sv=1/f.parquet", .table = "f" },
+                .{ .blob = "a?b.parquet", .table = "\"a?b\"" },
+            }) |qcase| {
+                // Without a key (anonymous).
+                fake.auth_mode = .any;
+                {
+                    var tr: read.Transport = .{ .gpa = gpa, .io = t.io, .env = anon_env };
+                    defer tr.deinit();
+                    var q: query.Query = undefined;
+                    var dg: Diag = .{};
+                    const sql = try std.fmt.allocPrint(
+                        a,
+                        "SELECT count({s}.id) AS n FROM 'az://ctr/{s}'",
+                        .{ qcase.table, qcase.blob },
+                    );
+                    try q.init(gpa, sql, .{ .workers = 1, .memory = 64 << 20 }, &tr, &dg);
+                    defer q.deinit();
+                    var aw: std.Io.Writer.Allocating = .init(gpa);
+                    defer aw.deinit();
+                    var sink = query.jsonl.Sink.init(q.schema(), &aw.writer, null);
+                    _ = try q.run(gpa, sink.sink());
+                    try t.expectEqualStrings("{\"n\":6}\n", aw.written());
+                }
+                // With `%2F` and with literal `/` SAS.
+                fake.auth_mode = .sas;
+                for ([_][]const u8{ pct_sas, sas }) |key_qs| {
+                    fake.expected_sas = key_qs;
+                    var tr: read.Transport = .{ .gpa = gpa, .io = t.io, .env = env };
+                    defer tr.deinit();
+                    var q: query.Query = undefined;
+                    var dg: Diag = .{};
+                    const sql = try std.fmt.allocPrint(
+                        a,
+                        "SELECT count({s}.id) AS n FROM 'az://ctr/{s}?{s}'",
+                        .{ qcase.table, qcase.blob, key_qs },
+                    );
+                    try q.init(gpa, sql, .{ .workers = 1, .memory = 64 << 20 }, &tr, &dg);
+                    defer q.deinit();
+                    var aw: std.Io.Writer.Allocating = .init(gpa);
+                    defer aw.deinit();
+                    var sink = query.jsonl.Sink.init(q.schema(), &aw.writer, null);
+                    _ = try q.run(gpa, sink.sink());
+                    try t.expectEqualStrings("{\"n\":6}\n", aw.written());
+                    try expectNoSigPiece(q.bound.sources[0].name, sig);
+                    try expectNoSigPiece(q.bound.sources[0].paths[0], sig);
+                }
+            }
+            fake.expected_sas = sas;
+
+            // Damaged slash keys (cut after first `/`, or `/f.parquet` behind the key) are refused with
+            // DamagedAzureSas with zero requests to Azure and zero leaked pieces.
+            const heads0 = fake.heads;
+            const gets0 = fake.gets;
+            for ([_][]const u8{
+                "https://testacct.blob.core.windows.net/ctr/a.parquet?sv=2023-11-03&sp=r&sig=Kq7ZtWbX3mPdRv/",
+                "https://testacct.blob.core.windows.net/ctr/a.parquet?sv=2023-11-03&sp=r&sig=Kq7ZtWbX3mPdRv/Ny8Lh",
+                "https://testacct.blob.core.windows.net/ctr/a.parquet" ++
+                    "?sv=2023-11-03&sp=r&sig=Kq7ZtWbX3mPdRv/Ny8LhGcTf5JsQw2BkUeAzVoIxMrE%3D/f.parquet",
+                "az://ctr/a.parquet?sv=2023-11-03&sp=r&sig=Kq7ZtWbX3mPdRv/Ny8LhGcTf5JsQw2BkUeAzVoIxMrE=/f.parquet",
+            }) |dmg_url| {
+                var tr: read.Transport = .{ .gpa = gpa, .io = t.io, .env = env };
+                defer tr.deinit();
+                var q_dmg: query.Query = undefined;
+                var dg_dmg: Diag = .{};
+                const dmg_sql = try std.fmt.allocPrint(a, "SELECT * FROM '{s}'", .{dmg_url});
+                try t.expectError(
+                    error.DamagedAzureSas,
+                    q_dmg.init(gpa, dmg_sql, .{ .workers = 1, .memory = 64 << 20 }, &tr, &dg_dmg),
+                );
+                var said: frontend.Said = .{};
+                frontend.queryError(said.report(), error.DamagedAzureSas, &dg_dmg);
+                try t.expect(std.mem.indexOf(u8, said.text(), "damaged Azure SAS") != null);
+                try expectNoSigPiece(said.text(), sig);
+            }
+            try t.expectEqual(heads0, fake.heads);
+            try t.expectEqual(gets0, fake.gets);
+        }
+
+        // 5. UPDATE still refuses remote URLs with slash-bearing SAS without leaking any piece.
+        {
+            const url = try std.fmt.allocPrint(a, "https://testacct.blob.core.windows.net/ctr/a.parquet?{s}", .{sas});
+            const upd_sql = try std.fmt.allocPrint(a, "UPDATE '{s}' SET id = 1 WHERE id = 1", .{url});
+            var stmt: update.Statement = undefined;
+            try t.expect(try stmt.init(gpa, upd_sql, .{}));
+            defer stmt.deinit();
+            var problem: update.Problem = .{};
+            try t.expectError(error.UpdateRefused, update.run(&stmt, t.io, .{}, &problem));
+            try expectNoSigPiece(problem.text(), sig);
+        }
+
+        // 6. Error paths (404, 403 body echoing `sig=`, SQL parse error) never leak any piece of `sig`.
+        {
+            const miss_url = try std.fmt.allocPrint(a, "az://ctr/missing.parquet?{s}", .{sas});
+            var tr: read.Transport = .{ .gpa = gpa, .io = t.io, .env = env };
+            defer tr.deinit();
+            var q_miss: query.Query = undefined;
+            var dg_miss: Diag = .{};
+            const sql_miss = try std.fmt.allocPrint(a, "SELECT * FROM '{s}'", .{miss_url});
+            try t.expectError(
+                error.NoSuchKey,
+                q_miss.init(gpa, sql_miss, .{ .workers = 1, .memory = 64 << 20 }, &tr, &dg_miss),
+            );
+            var said: frontend.Said = .{};
+            frontend.queryError(said.report(), error.NoSuchKey, &dg_miss);
+            try t.expect(std.mem.indexOf(u8, said.text(), "az://ctr/missing.parquet") != null);
+            try expectNoSigPiece(said.text(), sig);
+
+            const parsed_url = try s3.Url.parse(miss_url);
+            const creds = try s3.Credentials.fromEnvForUrl(a, env, parsed_url);
+            const err_body = try std.fmt.allocPrint(
+                a,
+                "<Error><Code>AuthenticationFailed</Code><Message>bad sig={s} end</Message></Error>",
+                .{sig},
+            );
+            const ref = s3.refusal(.GetObject, "ctr", "missing.parquet", .{
+                .status = 403,
+                .headers = &.{.{ .name = "x-ms-error-code", .value = "AuthenticationFailed" }},
+                .body = err_body,
+            }, creds);
+            try expectNoSigPiece(ref.failure.message.get(), sig);
+
+            var parse_said: frontend.Said = .{};
+            const lp_arena = @import("liteparser_c").arena_create(16384) orelse return error.OutOfMemory;
+            defer @import("liteparser_c").arena_destroy(lp_arena);
+            const bad_sql = try std.fmt.allocPrint(a, "SELECT * '{s}'", .{miss_url});
+            try t.expectError(
+                error.SqlParseError,
+                admit.parseOne(a, lp_arena, bad_sql, .{ .report = parse_said.report() }),
+            );
+            try t.expect(std.mem.indexOf(u8, parse_said.text(), "az://ctr/missing.parquet") != null);
+            try expectNoSigPiece(parse_said.text(), sig);
+        }
+
+        // Across distinct slash-bearing SAS tokens, MetaCache reuses the cached entry for `a.parquet`.
+        if (si > 0) try t.expect(cache.snapshotStats().revalidations > 0);
+    }
 }

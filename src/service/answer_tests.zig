@@ -1009,6 +1009,38 @@ test "a request writes output_url to S3 and Azure, and leaves no object on failu
         try t.expect(std.mem.indexOf(u8, failed, "\"error\":") != null);
         try t.expect(std.mem.indexOf(u8, failed, "SVCSASMARKER") == null);
         try t.expectEqual(blobs_before, fake.blobs.items.len);
+
+        // Slash-bearing SAS in `sig` works for SQL, remote write, and errors without leaking any slash piece.
+        fake.fail_next_count = 0;
+        const slash_sig = "Hd4/vTnYq/Wm9RzKc/Pf6LsXb/Gj2QtNe8/UwBoZaVE=";
+        const slash_sas = "sv=2023-11-03&sp=rcw&sig=" ++ slash_sig;
+        fake.expected_sas = slash_sas;
+        const slash_in = "https://testacct.blob.core.windows.net/ctr/other.parquet?" ++ slash_sas;
+        const slash_out = "az://ctr/slash_out.parquet?" ++ slash_sas;
+        const slash_write = try service.handle(
+            t.io,
+            a,
+            .{ .block = .{ .slice = &env_az } },
+            "{\"inputs\":[\"" ++ slash_in ++ "\"],\"output_url\":\"" ++ slash_out ++ "\",\"profile\":true}",
+            &pool,
+        );
+        try t.expectStringStartsWith(slash_write, "{\"ok\":true,\"output\":\"az://ctr/slash_out.parquet\"");
+        const slash_amb = try service.handle(
+            t.io,
+            a,
+            .{ .block = .{ .slice = &env_az } },
+            "{\"sql\":\"SELECT id FROM '" ++ slash_in ++ "' JOIN '" ++ slash_out ++ "' ON other.id = slash_out.id\"}",
+            &pool,
+        );
+        try t.expect(std.mem.indexOf(u8, slash_amb, "\"reason\":\"AmbiguousColumn\"") != null);
+        try t.expect(std.mem.indexOf(u8, slash_amb, "other.id") != null);
+        try t.expect(std.mem.indexOf(u8, slash_amb, "slash_out.id") != null);
+        var pieces = std.mem.splitScalar(u8, slash_sig, '/');
+        while (pieces.next()) |piece| {
+            if (piece.len < 3) continue;
+            try t.expect(std.mem.indexOf(u8, slash_write, piece) == null);
+            try t.expect(std.mem.indexOf(u8, slash_amb, piece) == null);
+        }
     }
 }
 

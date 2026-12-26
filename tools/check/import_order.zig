@@ -95,6 +95,7 @@ const rules = [_]Rule{
             "core/filter/in_set.zig",
             "core/filter/parser.zig",
             "core/diag.zig",
+            "core/remote_url.zig",
         },
     },
     .{

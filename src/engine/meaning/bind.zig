@@ -22,6 +22,7 @@ const withs = @import("withs.zig");
 const why = @import("why.zig");
 const stars = @import("stars.zig");
 const diag_mod = @import("../../core/diag.zig");
+const remote_url = @import("../../core/remote_url.zig");
 const windows_ = @import("windows.zig");
 const Diag = diag_mod.Diag;
 
@@ -101,7 +102,7 @@ pub const OneFile = struct {
     pub fn init(programs: *Programs, file: *const c.Source, path: []const u8) !OneFile {
         const catalog: Catalog = .{ .ctx = @constCast(file), .describe = given };
         var one: OneFile = .{ .b = .{ .arena = programs.arena, .programs = programs, .catalog = catalog, .as_rows = true } };
-        one.names = (try one.b.source(path, std.fs.path.stem(path))).columns;
+        one.names = (try one.b.source(path, std.fs.path.stem(remote_url.openPath(path)))).columns;
         return one;
     }
 
@@ -1370,7 +1371,10 @@ const Binder = struct {
                 }
                 const table = try b.parts(node.u.from_table, &.{ "name", "alias", "single_quoted" });
                 const name = std.mem.span(table.name);
-                const called = if (table.alias) |alias| std.mem.span(alias) else std.fs.path.stem(name);
+                const called = if (table.alias) |alias|
+                    std.mem.span(alias)
+                else
+                    std.fs.path.stem(remote_url.openPath(name));
                 if (table.single_quoted == 0) {
                     var with = b.with;
                     while (with) |w| : (with = w.before) if (std.ascii.eqlIgnoreCase(w.name, name)) {

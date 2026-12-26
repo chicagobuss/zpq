@@ -1463,7 +1463,7 @@ test "CLI summary JSON and SQL diagnostics strip inline SAS query" {
     // (each output asserts the clean prefix IS present, so turning off hiding would leak `marker` and fail).
     const az_clean = "az://ctr/f.parquet";
     const damaged_az_urls = [_][]const u8{
-        az_clean ++ "?sv=2023-11-03&sig=ab/cd=" ++ marker,
+        az_clean ++ "?sv=2023-11-03/bad&sig=" ++ marker,
         az_clean ++ "?sv=2023-11-03&sig=" ++ marker ++ "&",
         az_clean ++ "?sv=2023-11-03&&sig=" ++ marker,
         az_clean ++ "?sv=2023-11-03&sp=&sig=" ++ marker,
@@ -1835,7 +1835,13 @@ test "CLI outlet hides SAS across engine -o, percent-encoded 404, schema, and --
         defer remote_dst.deinit();
         try std.testing.expectError(
             error.DamagedAzureSas,
-            remote_dst.open(gpa, std.testing.io, .empty, "az://c/o.parquet?sv=2024-11-04&sig=bad/raw=" ++ marker, .{ .diag = &diag }),
+            remote_dst.open(
+                gpa,
+                std.testing.io,
+                .empty,
+                "az://c/o.parquet?sv=2024-11-04/bad&sig=" ++ marker,
+                .{ .diag = &diag },
+            ),
         );
         machine_diagnostics = false;
         StderrCap.len = 0;
@@ -2159,6 +2165,99 @@ test "CLI exit codes and --summary=json match S3 equivalents for Azure and gs://
         try t.expect(std.mem.indexOf(u8, json, case.need) != null);
         try t.expect(std.mem.indexOf(u8, json, case.forbid) == null);
         try t.expect(std.mem.indexOf(u8, json, "zpq query:") == null);
+    }
+}
+
+test "CLI inspect, schema, summary, and profile accept slash in Azure SAS sig without leaking pieces" {
+    if (comptime @import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    const gpa = t.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const pq = try zpq.local_fs.readFile(a, "ci/fixtures/parquet/nullable_mix.parquet");
+    var fake: zpq.io.fake_azure.FakeAzure = undefined;
+    try fake.start(gpa);
+    defer fake.deinit();
+    fake.auth_mode = .sas;
+    try fake.putBlob("ctr", "dir/one.parquet", pq, "\"etag-1\"");
+    try fake.putBlob("ctr", "dir/two.parquet", pq, "\"etag-2\"");
+
+    const ep = try std.fmt.allocPrintSentinel(a, "AZURE_STORAGE_ENDPOINT=http://127.0.0.1:{d}", .{fake.port}, 0);
+    const lines = [_:null]?[*:0]const u8{ ep, "AZURE_STORAGE_ACCOUNT=testacct" };
+    const env: std.process.Environ = .{ .block = .{ .slice = &lines } };
+
+    const sigs = [_][]const u8{
+        "Kq7ZtWbX3mPdRv/Ny8LhGcTf5JsQw2BkUeAzVoIxMrE=",
+        "Hd4/vTnYq/Wm9RzKc/Pf6LsXb/Gj2QtNe8/UwBoZaVE=",
+        "/Zp5RxCvLm7TqWnYd3KsHfBg8JtPzUeNoAwXiQr6MbE=",
+        "Vb3NkTz//Rq8WxYmLd5PsCf/HgJt7UeZoAaQwKi2M/E=",
+        "T9+kVz/Wq2%2BRmXp%2FYd7LnCs5/HfGbJt8+UeZoAwQi1E=",
+    };
+    const bases = [_][]const u8{
+        "https://testacct.blob.core.windows.net/ctr/dir/one.parquet",
+        "az://ctr/dir/one.parquet",
+        "abfss://ctr@testacct.dfs.core.windows.net/dir/one.parquet",
+    };
+
+    for (sigs) |sig| {
+        const sas = try std.fmt.allocPrint(a, "sv=2023-11-03&sp=rl&sig={s}", .{sig});
+        fake.expected_sas = sas;
+
+        for (bases) |base| {
+            const url = try std.fmt.allocPrint(a, "{s}?{s}", .{ base, sas });
+
+            // `zpq inspect` single file
+            const rep = try @import("inspect.zig").inspect(a, env, url, false);
+            try t.expectEqualStrings(base, rep.path);
+            try t.expectEqual(@as(i64, 6), rep.rows);
+            const rep_json = try std.json.Stringify.valueAlloc(a, rep, .{});
+            try t.expect(std.mem.indexOf(u8, rep_json, base) != null);
+
+            // `--summary=json` output name
+            var sum_aw: std.Io.Writer.Allocating = .init(gpa);
+            defer sum_aw.deinit();
+            try @import("query.zig").writeOutputName(&sum_aw.writer, url);
+            try t.expectEqualStrings(try std.fmt.allocPrint(a, "\"{s}\"", .{base}), sum_aw.written());
+
+            // `--profile` trace metadata redacts SQL containing slash-in-sig URL.
+            const prof = try zpq.profile.Profiler.create(gpa, .{}, .{
+                .query = try std.fmt.allocPrint(a, "zpq query -q 'SELECT * FROM ''{s}'''", .{url}),
+            });
+            defer prof.destroy();
+            prof.finish();
+            var tr_aw: std.Io.Writer.Allocating = .init(gpa);
+            defer tr_aw.deinit();
+            try prof.writeTrace(gpa, &tr_aw.writer);
+            try t.expect(std.mem.indexOf(u8, tr_aw.written(), base) != null);
+
+            var pieces = std.mem.splitScalar(u8, sig, '/');
+            while (pieces.next()) |piece| {
+                if (piece.len < 3) continue;
+                try t.expect(std.mem.indexOf(u8, rep_json, piece) == null);
+                try t.expect(std.mem.indexOf(u8, sum_aw.written(), piece) == null);
+                try t.expect(std.mem.indexOf(u8, tr_aw.written(), piece) == null);
+            }
+        }
+
+        // `zpq inspect` glob expansion (`frontend.expandGlob`) + inspect on each matched URL.
+        const gurl = try std.fmt.allocPrint(
+            a,
+            "https://testacct.blob.core.windows.net/ctr/dir/*.parquet?{s}",
+            .{sas},
+        );
+        const expanded = try expandGlob(a, t.io, gurl, env, null, .{});
+        try t.expectEqual(@as(usize, 2), expanded.len);
+        for (expanded) |matched| {
+            const rep = try @import("inspect.zig").inspect(a, env, matched, false);
+            try t.expectEqual(@as(i64, 6), rep.rows);
+            var pieces = std.mem.splitScalar(u8, sig, '/');
+            while (pieces.next()) |piece| {
+                if (piece.len < 3) continue;
+                try t.expect(std.mem.indexOf(u8, rep.path, piece) == null);
+            }
+        }
     }
 }
 

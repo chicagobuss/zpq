@@ -7,6 +7,7 @@ const shares = @import("fanout_split.zig");
 const ledger = @import("core/ledger.zig");
 const clock = @import("clock.zig");
 const syntax_json = @import("core/expr/syntax_json.zig");
+const remote_url = @import("core/remote_url.zig");
 const A = std.mem.Allocator;
 const V = std.json.Value;
 
@@ -489,7 +490,7 @@ pub fn run(a: A, charged: *ledger.Charged, client: *invoke.Client, request: V, o
         msg.flags = .{ .aggregate = agg, .group_by = req.group_by, .filter = req.filter, .join = join };
     }
     const prepare = msg.split == null or join != null or for (msg.split.?.files) |name| {
-        if (std.mem.indexOfScalar(u8, name, '*') != null) break true;
+        if (std.mem.indexOfScalar(u8, remote_url.openPath(name), '*') != null) break true;
     } else false;
     const began = clock.monoNs();
     return round(a, charged, client, msg, opts, orders, prepare, false) catch |err| {

@@ -6468,7 +6468,7 @@ test "engine cli: -o to S3 and Azure writes atomically, matches local bytes acro
             }, &tr, &dg));
             try t.expectError(error.DamagedAzureSas, run(a, io, .{
                 .flags = rows,
-                .output = "az://ctr/out.parquet?sv=2023-11-03&sig=bad/raw=",
+                .output = "az://ctr/out.parquet?sv=2023-11-03/bad&sig=marker",
                 .format = .parquet,
                 .fsync = false,
                 .workers = 1,
@@ -6476,6 +6476,65 @@ test "engine cli: -o to S3 and Azure writes atomically, matches local bytes acro
                 .explain = false,
                 .summary = false,
             }, &tr, &dg));
+
+            // 2d2. Complete SAS with literal `/` in `sig` writes `-o` across https://, az://, and abfss://
+            // and never leaks any slash-delimited piece in summary output names.
+            const saved_sas = fake.expected_sas;
+            defer fake.expected_sas = saved_sas;
+            for ([_]struct { sig: []const u8, base: []const u8 }{
+                .{
+                    .sig = "T9+kVz/Wq2%2BRmXp%2FYd7LnCs5/HfGbJt8+UeZoAwQi1E=",
+                    .base = "https://testacct.blob.core.windows.net/ctr/slash_https.parquet",
+                },
+                .{
+                    .sig = "Vb3NkTz//Rq8WxYmLd5PsCf/HgJt7UeZoAaQwKi2M/E=",
+                    .base = "az://ctr/slash_az.parquet",
+                },
+                .{
+                    .sig = "/Zp5RxCvLm7TqWnYd3KsHfBg8JtPzUeNoAwXiQr6MbE=",
+                    .base = "abfss://ctr@testacct.dfs.core.windows.net/slash_abfss.parquet",
+                },
+            }) |sc| {
+                const slash_sas = try std.fmt.allocPrint(a, "sv=2023-11-03&sp=rcw&sig={s}", .{sc.sig});
+                defer a.free(slash_sas);
+                fake.expected_sas = slash_sas;
+                const dst_url = try std.fmt.allocPrint(a, "{s}?{s}", .{ sc.base, slash_sas });
+                defer a.free(dst_url);
+                var tr_s: engine.Transport = .{ .gpa = a, .io = io, .env = az_sas_env };
+                defer tr_s.deinit();
+                var dg_s: zpq.core.diag.Diag = .{};
+                try run(a, io, .{
+                    .flags = rows,
+                    .output = dst_url,
+                    .format = .parquet,
+                    .fsync = false,
+                    .workers = 1,
+                    .memory = null,
+                    .explain = false,
+                    .summary = false,
+                }, &tr_s, &dg_s);
+
+                var sum_aw: std.Io.Writer.Allocating = .init(a);
+                defer sum_aw.deinit();
+                try writeOutputName(&sum_aw.writer, dst_url);
+                var pieces = std.mem.splitScalar(u8, sc.sig, '/');
+                while (pieces.next()) |piece| {
+                    if (piece.len < 3) continue;
+                    try t.expect(std.mem.indexOf(u8, sum_aw.written(), piece) == null);
+                }
+
+                // Read back the written blob via the same slash-in-sig SAS URL.
+                var q_rb: engine.Query = undefined;
+                const rb_sql = try std.fmt.allocPrint(a, "SELECT count(*) AS n FROM '{s}'", .{dst_url});
+                defer a.free(rb_sql);
+                try q_rb.init(a, rb_sql, .{ .workers = 1, .memory = 64 << 20 }, &tr_s, &dg_s);
+                defer q_rb.deinit();
+                var rb_aw: std.Io.Writer.Allocating = .init(a);
+                defer rb_aw.deinit();
+                var rb_sink = engine.jsonl.Sink.init(q_rb.schema(), &rb_aw.writer, null);
+                _ = try q_rb.run(a, rb_sink.sink());
+                try t.expect(std.mem.indexOf(u8, rb_aw.written(), "{\"n\":") != null);
+            }
 
             // 2e. InputOutputSame: direct, join, CTE, UNION arm, and cross-scheme Azure URLs are refused,
             // while historical ?snapshot= inputs targeting the live blob are allowed.

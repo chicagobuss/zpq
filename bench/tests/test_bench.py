@@ -11,7 +11,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from bench import engines, lane, replay, score, stalls, suites
+from bench import engines, lane, score, stalls, suites
 
 MS = 1_000_000
 PSI_ZERO = {"host": {"io_some": 0, "io_full": 0, "memory_some": 0, "memory_full": 0},
@@ -206,27 +206,6 @@ class Answers(unittest.TestCase):
             self.assertEqual(Path(answers[1]).read_text(), '[{"x":1}]')
             with self.assertRaises(ValueError):
                 engines.split_session(out, answers + [str(Path(d, "a2"))])
-
-
-class Replay(unittest.TestCase):
-    def test_old_runs_are_quarantined_not_scored(self):
-        with tempfile.TemporaryDirectory() as d:
-            old = Path(d, "host-abc-cold")
-            old.mkdir()
-            cases = [{"suite": "s", "dataset": "d", "query_id": str(i)} for i in range(2)]
-            Path(d, "host-abc-cold.config.json").write_text(json.dumps(
-                {"reps": 3, "cases": cases, "engines": {"zpq": {}}, "candidates": {"zpq": {"revision": "f" * 40}}}))
-            rows = [{"type": "attempt", "suite": "s", "dataset": "d", "query_id": str(i), "engine": e, "rep": k,
-                     "status": "ok", "validation": "ok", "wall_ns": (2000 if (i, k) == (1, 2) else 30) * MS}
-                    for i in range(2) for e in ("zpq", "duckdb20", "polars") for k in (1, 2, 3)]
-            Path(old, "results.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
-            out = replay.convert(old, Path(d, "out"))
-            head = json.loads(Path(out, "header.json").read_text())
-            records = [json.loads(x) for x in Path(out, "journal.jsonl").read_text().splitlines()]
-            s = score.score(head, records, json.loads(Path(out, "planned.json").read_text()), head["max_round"])
-            self.assertEqual(list(s["quarantined"]), ["s/d/1"])
-            self.assertNotIn("s/d/1", [c for _, c in s["ship_bar"]["worst"]])
-            self.assertEqual(s["verdict"], "INCOMPLETE")
 
 
 class CsvSuite(unittest.TestCase):

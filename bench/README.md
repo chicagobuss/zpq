@@ -167,7 +167,6 @@ uv pip install --python ~/.cache/zpq-polars/2.2.0/bin/python polars==2.2.0 polar
 zig build check-runner -Doptimize=ReleaseSafe          # zig-out/bin/zpq-check
 python -m bench run --host HOST --lane cold --binary zig-out/bin/zpq --prev PATH/TO/PREVIOUS/zpq
 python -m bench score ~/bench/runs/RUN...             # re-score; writes RUN/score.json
-python -m bench replay OLD_RUN --out DIR              # an old scorecard-v1 run under these rules
 ```
 
 One command per host and lane. On another host, `run` ships `bench/`, `zpq-check` and both zpq builds over ssh,

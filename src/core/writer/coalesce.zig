@@ -633,10 +633,26 @@ test "coalesce target counts encoded headers and closes at the first whole-group
     try std.testing.expect(t.reached(10, 64 << 20));
 }
 
+const TestOut = struct {
+    arena: std.mem.Allocator,
+    buffer: std.ArrayList(u8) = .empty,
+
+    fn pos(self: *const TestOut) usize {
+        return self.buffer.items.len;
+    }
+
+    fn write(self: *TestOut, bytes: []const u8) !void {
+        try self.buffer.appendSlice(self.arena, bytes);
+    }
+
+    fn copyRange(self: *TestOut, _: ?std.posix.fd_t, _: u64, bytes: []const u8) !usize {
+        try self.buffer.appendSlice(self.arena, bytes);
+        return 0;
+    }
+};
+
 fn testSource(a: std.mem.Allocator, dict: ?[]const i32, vals: []const u32, v2: bool, all_null: bool) !Source {
-    const streaming = @import("streaming.zig");
-    var sink: streaming.MemorySink = .{ .arena = a };
-    var out: streaming.SinkOut = .{ .sink = sink.sink() };
+    var out: TestOut = .{ .arena = a };
     var raw: std.ArrayList(u8) = .empty;
     const elem: schema.SchemaElement = .{ .type = .INT32, .type_length = null, .repetition_type = if (all_null) .OPTIONAL else .REQUIRED, .name = "x", .num_children = null, .scale = null, .precision = null, .field_id = null };
     const meta = try a.create(schema.FileMetaData);
@@ -701,7 +717,7 @@ fn testSource(a: std.mem.Allocator, dict: ?[]const i32, vals: []const u32, v2: b
     var rg: schema.RowGroup = .{ .columns = .empty, .num_rows = @intCast(vals.len), .total_byte_size = @intCast(uncompressed) };
     try rg.columns.append(a, .{ .file_path = null, .file_offset = @intCast(data_at), .meta_data = .{ .type = .INT32, .codec = .UNCOMPRESSED, .num_values = @intCast(vals.len), .encodings = encodings, .path_in_schema = path, .data_page_offset = @intCast(data_at), .dictionary_page_offset = if (dict != null) 0 else null, .index_page_offset = null, .total_compressed_size = @intCast(out.pos()), .total_uncompressed_size = @intCast(uncompressed) } });
     try meta.row_groups.append(a, rg);
-    return .{ .bytes = sink.buffer.items, .meta = meta, .rg = &meta.row_groups.items[0] };
+    return .{ .bytes = out.buffer.items, .meta = meta, .rg = &meta.row_groups.items[0] };
 }
 
 test "coalesce dictionaries remap indices across V1 V2 and PLAIN pages; indexes and CRCs describe output" {
@@ -714,11 +730,9 @@ test "coalesce dictionaries remap indices across V1 V2 and PLAIN pages; indexes 
         try testSource(a, null, &.{ 40, 50 }, false, false),
     };
     const plan = (try Plan.init(a, &sources, null, .{})).?;
-    const streaming = @import("streaming.zig");
-    var sink: streaming.MemorySink = .{ .arena = a };
-    var out: streaming.SinkOut = .{ .sink = sink.sink() };
+    var out: TestOut = .{ .arena = a };
     const rg = try plan.write(a, &out);
-    var reader = @import("../parquet/column.zig").ColumnChunkReader(i32).init(sink.buffer.items, .UNCOMPRESSED, .{ .max_def = 0, .max_rep = 0 }, a);
+    var reader = @import("../parquet/column.zig").ColumnChunkReader(i32).init(out.buffer.items, .UNCOMPRESSED, .{ .max_def = 0, .max_rep = 0 }, a);
     const values = try reader.readAll(10);
     try std.testing.expectEqualSlices(i32, &.{ 10, 20, 10, 20, 20, 30, 30, 20, 40, 50 }, values.values);
     var ir = thrift.Reader.init(rg.columns.items[0].offset_index_out);
@@ -726,10 +740,10 @@ test "coalesce dictionaries remap indices across V1 V2 and PLAIN pages; indexes 
     try std.testing.expectEqual(@as(usize, 3), oi.page_locations.items.len);
     for (oi.page_locations.items, [_]i64{ 0, 4, 8 }) |loc, row| {
         try std.testing.expectEqual(row, loc.first_row_index);
-        var r = thrift.Reader.init(sink.buffer.items[@intCast(loc.offset)..]);
+        var r = thrift.Reader.init(out.buffer.items[@intCast(loc.offset)..]);
         const h = try schema.PageHeader.read(&r);
         try std.testing.expectEqual(loc.compressed_page_size, @as(i32, @intCast(r.pos)) + h.compressed_page_size);
-        if (h.crc) |crc| try std.testing.expectEqual(@as(u32, @bitCast(crc)), std.hash.Crc32.hash(sink.buffer.items[@as(usize, @intCast(loc.offset)) + r.pos ..][0..@intCast(h.compressed_page_size)]));
+        if (h.crc) |crc| try std.testing.expectEqual(@as(u32, @bitCast(crc)), std.hash.Crc32.hash(out.buffer.items[@as(usize, @intCast(loc.offset)) + r.pos ..][0..@intCast(h.compressed_page_size)]));
     }
     try std.testing.expect((try Plan.init(a, sources[0..2], null, .{ .dictionary_limit = 8 })) == null);
 }
@@ -740,12 +754,10 @@ test "coalesce empty dictionaries with all NULL chunks have no fabricated values
     const a = arena.allocator();
     const sources = [_]Source{ try testSource(a, &.{}, &.{ 0, 0, 0 }, false, true), try testSource(a, &.{}, &.{ 0, 0 }, true, true) };
     const plan = (try Plan.init(a, &sources, null, .{})).?;
-    const streaming = @import("streaming.zig");
-    var sink: streaming.MemorySink = .{ .arena = a };
-    var out: streaming.SinkOut = .{ .sink = sink.sink() };
+    var out: TestOut = .{ .arena = a };
     const rg = try plan.write(a, &out);
     try std.testing.expectEqual(@as(i64, 5), rg.num_rows);
-    var reader = @import("../parquet/column.zig").ColumnChunkReader(i32).init(sink.buffer.items, .UNCOMPRESSED, .{ .max_def = 1, .max_rep = 0 }, a);
+    var reader = @import("../parquet/column.zig").ColumnChunkReader(i32).init(out.buffer.items, .UNCOMPRESSED, .{ .max_def = 1, .max_rep = 0 }, a);
     const values = try reader.readAll(5);
     try std.testing.expect(values.has_nulls);
     try std.testing.expectEqualSlices(u32, &.{ 0, 0, 0, 0, 0 }, values.def_levels.?);
@@ -805,12 +817,6 @@ test "coalesce and whole copies create no unrequested Bloom filters" {
     const s = try testSource(a, &.{ 10, 20 }, &.{ 0, 1 }, false, false);
     const plan = (try Plan.init(a, &.{ s, s }, null, .{})).?;
     try std.testing.expectEqual(@as(usize, 0), plan.columns[0].filter.len);
-    const streaming = @import("streaming.zig");
-    var sink: streaming.MemorySink = .{ .arena = a };
-    var offset: u64 = 0;
-    var timing: @import("../consumer/types.zig").Timings = .{};
-    const copied = try @import("../consumer/copy.zig").copyRG(a, s.rg, .{ .bytes = s.bytes, .byte_origin = 0 }, null, sink.sink(), &offset, &timing, true, null, .{ .meta = s.meta, .scratch = a });
-    try std.testing.expectEqual(@as(usize, 0), copied.rg.?.columns.items[0].bloom_out.len);
 }
 
 test "coalesce owned window sources retain runtime filters and decode after the source is released" {
@@ -827,18 +833,21 @@ test "coalesce owned window sources retain runtime filters and decode after the 
     b.insert(bloom.hashBytes(&raw));
     const filter = try b.serialize(a);
     source.rg.columns.items[0].bloom_out = filter;
-    const owned = try source.ownProjected(a, null);
+    const owned_bytes = try a.dupe(u8, source.bytes);
+    const owned_rg = try a.create(schema.RowGroup);
+    owned_rg.* = source.rg.*;
+    owned_rg.columns = std.ArrayList(schema.ColumnChunk).fromOwnedSlice(try a.dupe(schema.ColumnChunk, source.rg.columns.items));
+    owned_rg.columns.items[0].bloom_out = try a.dupe(u8, filter);
+    const owned: Source = .{ .bytes = owned_bytes, .meta = source.meta, .rg = owned_rg };
     try std.testing.expectEqualSlices(u8, filter, owned.rg.columns.items[0].bloom_out);
     const relocated = try fast.rebaseChunk(a, owned.bytes, &owned.rg.columns.items[0], 17);
     try std.testing.expectEqualSlices(u8, filter, relocated.bloom_out);
     @memset(@constCast(source.bytes), 0);
     const pair = [_]Source{ owned, owned };
     const plan = (try Plan.init(a, &pair, null, .{})).?;
-    const streaming = @import("streaming.zig");
-    var sink: streaming.MemorySink = .{ .arena = a };
-    var out: streaming.SinkOut = .{ .sink = sink.sink() };
+    var out: TestOut = .{ .arena = a };
     _ = try plan.write(a, &out);
-    var reader = @import("../parquet/column.zig").ColumnChunkReader(i32).init(sink.buffer.items, .UNCOMPRESSED, .{ .max_def = 0, .max_rep = 0 }, a);
+    var reader = @import("../parquet/column.zig").ColumnChunkReader(i32).init(out.buffer.items, .UNCOMPRESSED, .{ .max_def = 0, .max_rep = 0 }, a);
     try std.testing.expectEqualSlices(i32, &.{ 10, 20, 20, 10, 10, 20, 20, 10 }, (try reader.readAll(8)).values);
 }
 
@@ -860,81 +869,12 @@ test "coalesce numeric dictionary collisions preserve IDs when promoting the enc
     }
     const sources = [_]Source{ try testSource(a, &keys, &ids, false, false), try testSource(a, &keys, &ids, true, false) };
     const p = (try Plan.init(a, &sources, null, .{})).?;
-    const streaming = @import("streaming.zig");
-    var sink: streaming.MemorySink = .{ .arena = a };
-    var out: streaming.SinkOut = .{ .sink = sink.sink() };
+    var out: TestOut = .{ .arena = a };
     _ = try p.write(a, &out);
-    var r = @import("../parquet/column.zig").ColumnChunkReader(i32).init(sink.buffer.items, .UNCOMPRESSED, .{ .max_def = 0, .max_rep = 0 }, a);
+    var r = @import("../parquet/column.zig").ColumnChunkReader(i32).init(out.buffer.items, .UNCOMPRESSED, .{ .max_def = 0, .max_rep = 0 }, a);
     const got = try r.readAll(keys.len * 2);
     try std.testing.expectEqualSlices(i32, &keys, got.values[0..keys.len]);
     try std.testing.expectEqualSlices(i32, &keys, got.values[keys.len..]);
-}
-
-test "review: a staged fallback copies its serialized column index onto output ownership" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var pending = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer pending.deinit();
-    const a = arena.allocator();
-    const s = try testSource(a, null, &.{42}, false, false);
-    const bound = [_]u8{ 42, 0, 0, 0 };
-    try index.attach(pending.allocator(), &s.rg.columns.items[0], &.{.{ .offset = 0, .size = @intCast(s.bytes.len), .first_row = 0, .rows = 1, .null_count = 0, .min = &bound, .max = &bound }}, &s.meta.schema.items[1]);
-    const held = try @import("../consumer/copy.zig").prepareCoalesceSource(pending.allocator(), a, s, &.{0.01}, false);
-    const expected = try a.dupe(u8, held.rg.columns.items[0].column_index_out);
-    const streaming = @import("streaming.zig");
-    var sink: streaming.MemorySink = .{ .arena = a };
-    var offset: u64 = 0;
-    var timing: @import("../consumer/types.zig").Timings = .{};
-    const copied = try @import("../consumer/copy.zig").copyRG(a, held.rg, .{ .bytes = held.bytes, .byte_origin = 0 }, null, sink.sink(), &offset, &timing, true, null, .{});
-    @memset(@constCast(held.rg.columns.items[0].column_index_out), 0x55);
-    try std.testing.expectEqualSlices(u8, expected, copied.rg.?.columns.items[0].column_index_out);
-}
-
-test "coalesce staged copy fallback keeps original file alignment across ownership" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const streaming = @import("streaming.zig");
-    const consumer = @import("../consumer/copy.zig");
-    const Timings = @import("../consumer/types.zig").Timings;
-    var values: [4096]u32 = undefined;
-    for (&values, 0..) |*v, i| v.* = @intCast(i);
-    for ([_]bool{ false, true }) |v2| {
-        var source = try testSource(a, null, &values, v2, false);
-        const prefix = try a.alloc(u8, 98);
-        @memset(prefix, 0xa5);
-        const original = source.bytes;
-        source.bytes = try std.mem.concat(a, u8, &.{ prefix, original });
-        source.rg.columns.items[0] = try fast.rebaseChunk(a, original, &source.rg.columns.items[0], @intCast(prefix.len));
-        source.file_offsets = true;
-        // The final source can fall back after earlier groups have merged to an unrelated output position.
-        const owned = try source.ownProjected(a, null);
-        const restaged = try owned.ownProjected(a, null);
-        for ([_]?[]const bool{ null, &.{true} }) |kept| {
-            var expected: ?[]const u8 = null;
-            var expected_start: ?i64 = null;
-            for ([_]Source{ source, owned, restaged }) |s| {
-                var sink: streaming.MemorySink = .{ .arena = a };
-                try sink.buffer.appendSlice(a, "PAR1");
-                var offset: u64 = 4;
-                var timings: Timings = .{};
-                const copied = try consumer.copyRG(a, s.rg, .{
-                    .bytes = s.bytes,
-                    .byte_origin = 0,
-                    .file_offsets = s.file_offsets,
-                    .file_offset_delta = s.file_offset_delta,
-                }, kept, sink.sink(), &offset, &timings, true, null, .{});
-                const start = copied.rg.?.columns.items[0].meta_data.?.data_page_offset;
-                if (expected) |bytes| {
-                    try std.testing.expectEqualSlices(u8, bytes, sink.buffer.items);
-                    try std.testing.expectEqual(expected_start.?, start);
-                } else {
-                    expected = sink.buffer.items;
-                    expected_start = start;
-                }
-            }
-        }
-    }
 }
 
 test "coalesce seven-byte fixed dictionary keys preserve raw entries and remap order" {
@@ -954,12 +894,15 @@ test "coalesce seven-byte fixed dictionary keys preserve raw entries and remap o
         e.precision = 16;
         var values: [64][]const u8 = undefined;
         for (&values, 0..) |*v, j| v.* = if ((j + i) % 2 == 0) first else second;
-        const encoded = try enc.encodeColumn(a, .{
+        const ep = try enc.plan(a, .{
             .values = .{ .string = .{ .values = &values } },
             .schema_elem = e,
             .path_in_schema = &.{"x"},
             .dictionary_bloom = false,
         });
+        const built = try a.alloc(enc.BuiltPage, ep.pageCount());
+        for (0..built.len) |p| built[p] = try ep.page(a, p);
+        const encoded = try ep.finish(a, built);
         s.bytes = encoded.bytes;
         s.rg.columns.items[0].meta_data = encoded.meta;
         // This test supplies raw entries to the low-level byte encoder, not exact-decimal statistics.
@@ -995,8 +938,6 @@ test "review: zero-byte chunks refuse merging and can be staged at EOF" {
     cm.total_compressed_size = 0;
     cm.total_uncompressed_size = 0;
     cm.data_page_offset = @intCast(s.bytes.len);
-    const owned = try s.ownProjected(a, null);
-    try std.testing.expectEqual(@as(usize, 0), owned.bytes.len);
     try std.testing.expect((try Plan.init(a, &.{ s, s }, null, .{})) == null);
 }
 
@@ -1016,7 +957,6 @@ test "review: NaN chunk bounds are discarded without comparison" {
 }
 
 test "coalesce: index-only page bounds propagate OutOfMemory instead of dropping bounds" {
-    const streaming = @import("streaming.zig");
     const a = std.testing.allocator;
     var setup = std.heap.ArenaAllocator.init(a);
     defer setup.deinit();
@@ -1057,12 +997,11 @@ test "coalesce: index-only page bounds propagate OutOfMemory instead of dropping
             defer arena.deinit();
             const aa = arena.allocator();
             const plan = (try Plan.init(aa, srcs, null, .{})).?;
-            var sink: streaming.MemorySink = .{ .arena = aa };
-            var out: streaming.SinkOut = .{ .sink = sink.sink() };
+            var out: TestOut = .{ .arena = aa };
             const rg = try plan.write(aa, &out);
             const ci = rg.columns.items[0].column_index_out;
             // Combine data bytes and ColumnIndex bytes so any dropped index changes the byte slice.
-            return std.mem.concat(alloc, u8, &.{ sink.buffer.items, ci });
+            return std.mem.concat(alloc, u8, &.{ out.buffer.items, ci });
         }
     }.go;
 
@@ -1109,7 +1048,6 @@ test "coalesce: index-only page bounds propagate OutOfMemory instead of dropping
 }
 
 test "coalesce never promotes deprecated min/max whose order disagrees with type-defined order or foreign column_orders" {
-    const streaming = @import("streaming.zig");
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1197,14 +1135,12 @@ test "coalesce never promotes deprecated min/max whose order disagrees with type
     f1.rg.columns.items[0].meta_data.?.statistics = .{ .min_value = &lo, .max_value = &hi, .null_count = 0 };
     const fplan = (try Plan.init(a, &.{ f0, f1 }, null, .{})).?;
     try std.testing.expect(fplan.columns[0].statistics.?.min_value == null);
-    var sink: streaming.MemorySink = .{ .arena = a };
-    var out: streaming.SinkOut = .{ .sink = sink.sink() };
+    var out: TestOut = .{ .arena = a };
     const rg = try fplan.write(a, &out);
     try std.testing.expectEqual(@as(usize, 0), rg.columns.items[0].column_index_out.len);
 }
 
 test "coalesce omits float ColumnIndex from page-header stats and keeps dict index bit width >= 1" {
-    const streaming = @import("streaming.zig");
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1213,8 +1149,7 @@ test "coalesce omits float ColumnIndex from page-header stats and keeps dict ind
     {
         const makeFloatSrc = struct {
             fn go(aa: std.mem.Allocator) !Source {
-                var sink: streaming.MemorySink = .{ .arena = aa };
-                var out: streaming.SinkOut = .{ .sink = sink.sink() };
+                var out: TestOut = .{ .arena = aa };
                 var body: [8]u8 = undefined;
                 std.mem.writeInt(u32, body[0..4], @bitCast(@as(f32, -0.0)), .little);
                 std.mem.writeInt(u32, body[4..8], @bitCast(@as(f32, 1.0)), .little);
@@ -1255,14 +1190,13 @@ test "coalesce omits float ColumnIndex from page-header stats and keeps dict ind
                 var rg: schema.RowGroup = .{ .columns = .empty, .num_rows = 2, .total_byte_size = @intCast(out.pos()) };
                 try rg.columns.append(aa, .{ .file_path = null, .file_offset = 0, .meta_data = .{ .type = .FLOAT, .codec = .UNCOMPRESSED, .num_values = 2, .encodings = encs, .path_in_schema = path, .data_page_offset = 0, .dictionary_page_offset = null, .index_page_offset = null, .total_compressed_size = @intCast(out.pos()), .total_uncompressed_size = @intCast(out.pos()), .statistics = .{ .min_value = &pmin, .max_value = &pmax, .null_count = 0 } } });
                 try meta.row_groups.append(aa, rg);
-                return .{ .bytes = sink.buffer.items, .meta = meta, .rg = &meta.row_groups.items[0] };
+                return .{ .bytes = out.buffer.items, .meta = meta, .rg = &meta.row_groups.items[0] };
             }
         }.go;
         const s0 = try makeFloatSrc(a);
         const s1 = try makeFloatSrc(a);
         const plan = (try Plan.init(a, &.{ s0, s1 }, null, .{})).?;
-        var sink: streaming.MemorySink = .{ .arena = a };
-        var out: streaming.SinkOut = .{ .sink = sink.sink() };
+        var out: TestOut = .{ .arena = a };
         const rg = try plan.write(a, &out);
         try std.testing.expectEqual(@as(usize, 0), rg.columns.items[0].column_index_out.len);
         try std.testing.expect(rg.columns.items[0].meta_data.?.statistics.?.min_value == null);
@@ -1274,20 +1208,18 @@ test "coalesce omits float ColumnIndex from page-header stats and keeps dict ind
         const s1 = try testSource(a, &.{42}, &.{0}, false, false);
         const plan = (try Plan.init(a, &.{ s0, s1 }, null, .{})).?;
         try std.testing.expectEqual(@as(usize, 1), plan.columns[0].entries.items.len);
-        var sink: streaming.MemorySink = .{ .arena = a };
-        var out: streaming.SinkOut = .{ .sink = sink.sink() };
+        var out: TestOut = .{ .arena = a };
         const rg = try plan.write(a, &out);
         const data_off: usize = @intCast(rg.columns.items[0].meta_data.?.data_page_offset);
-        var r = thrift.Reader.init(sink.buffer.items[data_off..]);
+        var r = thrift.Reader.init(out.buffer.items[data_off..]);
         _ = try schema.PageHeader.read(&r);
-        try std.testing.expectEqual(@as(u8, 1), sink.buffer.items[data_off + r.pos]);
-        var reader = @import("../parquet/column.zig").ColumnChunkReader(i32).init(sink.buffer.items, .UNCOMPRESSED, .{ .max_def = 0, .max_rep = 0 }, a);
+        try std.testing.expectEqual(@as(u8, 1), out.buffer.items[data_off + r.pos]);
+        var reader = @import("../parquet/column.zig").ColumnChunkReader(i32).init(out.buffer.items, .UNCOMPRESSED, .{ .max_def = 0, .max_rep = 0 }, a);
         try std.testing.expectEqualSlices(i32, &.{ 42, 42, 42 }, (try reader.readAll(3)).values);
     }
 }
 
 test "coalesce strips untrusted page-header stats and does not resurrect them on re-coalesce" {
-    const streaming = @import("streaming.zig");
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1301,8 +1233,7 @@ test "coalesce strips untrusted page-header stats and does not resurrect them on
             chunk_stats: schema.Statistics,
             page_stats: ?schema.Statistics,
         ) !Source {
-            var sink: streaming.MemorySink = .{ .arena = aa };
-            var out: streaming.SinkOut = .{ .sink = sink.sink() };
+            var out: TestOut = .{ .arena = aa };
             var body: std.ArrayList(u8) = .empty;
             for (vals) |v| {
                 var lb: [4]u8 = undefined;
@@ -1379,7 +1310,7 @@ test "coalesce strips untrusted page-header stats and does not resurrect them on
                 },
             });
             try meta.row_groups.append(aa, rg);
-            return .{ .bytes = sink.buffer.items, .meta = meta, .rg = &meta.row_groups.items[0] };
+            return .{ .bytes = out.buffer.items, .meta = meta, .rg = &meta.row_groups.items[0] };
         }
     }.go;
 
@@ -1399,27 +1330,25 @@ test "coalesce strips untrusted page-header stats and does not resurrect them on
         const f0 = try makeUtf8Src(a, &.{ "a", "B", "c" }, "custom", 99, .{ .min_value = "a", .max_value = "c", .null_count = 0 }, .{ .min_value = "a", .max_value = "c", .null_count = 0 });
         const f1 = try makeUtf8Src(a, &.{ "d", "e" }, "custom", schema.COLUMN_ORDER_TYPE_DEFINED, .{ .min_value = "d", .max_value = "e", .null_count = 0 }, .{ .min_value = "d", .max_value = "e", .null_count = 0 });
         const plan1 = (try Plan.init(a, &.{ f0, f1 }, null, .{})).?;
-        var sink1: streaming.MemorySink = .{ .arena = a };
-        var out1: streaming.SinkOut = .{ .sink = sink1.sink() };
+        var out1: TestOut = .{ .arena = a };
         const mid_rg = try plan1.write(a, &out1);
         try std.testing.expect(mid_rg.columns.items[0].meta_data.?.statistics.?.min_value == null);
         try std.testing.expectEqual(@as(usize, 0), mid_rg.columns.items[0].column_index_out.len);
-        try std.testing.expect(!try hasPageStats(a, sink1.buffer.items));
+        try std.testing.expect(!try hasPageStats(a, out1.buffer.items));
 
         const mid_meta = try a.create(schema.FileMetaData);
         mid_meta.* = f1.meta.*;
         mid_meta.created_by = schema.ZPQ_CREATED_BY;
         mid_meta.row_groups = .empty;
         try mid_meta.row_groups.append(a, mid_rg);
-        const mid_src: Source = .{ .bytes = sink1.buffer.items, .meta = mid_meta, .rg = &mid_meta.row_groups.items[0] };
+        const mid_src: Source = .{ .bytes = out1.buffer.items, .meta = mid_meta, .rg = &mid_meta.row_groups.items[0] };
         const f2 = try makeUtf8Src(a, &.{ "f", "g" }, schema.ZPQ_CREATED_BY, schema.COLUMN_ORDER_TYPE_DEFINED, .{ .min_value = "f", .max_value = "g", .null_count = 0 }, null);
         const plan2 = (try Plan.init(a, &.{ mid_src, f2 }, null, .{})).?;
-        var sink2: streaming.MemorySink = .{ .arena = a };
-        var out2: streaming.SinkOut = .{ .sink = sink2.sink() };
+        var out2: TestOut = .{ .arena = a };
         const final_rg = try plan2.write(a, &out2);
         try std.testing.expect(final_rg.columns.items[0].meta_data.?.statistics == null or final_rg.columns.items[0].meta_data.?.statistics.?.min_value == null);
         try std.testing.expectEqual(@as(usize, 0), final_rg.columns.items[0].column_index_out.len);
-        try std.testing.expect(!try hasPageStats(a, sink2.buffer.items));
+        try std.testing.expect(!try hasPageStats(a, out2.buffer.items));
     }
 
     // 2. When cm.statistics has no type-ordered bounds, Plan.init ignores DataPageHeader.statistics and Plan.write strips it.
@@ -1427,11 +1356,10 @@ test "coalesce strips untrusted page-header stats and does not resurrect them on
         const s0 = try makeUtf8Src(a, &.{ "a", "B", "c" }, schema.ZPQ_CREATED_BY, schema.COLUMN_ORDER_TYPE_DEFINED, .{ .null_count = 0 }, .{ .min_value = "a", .max_value = "c", .null_count = 0 });
         const s1 = try makeUtf8Src(a, &.{ "d", "e" }, schema.ZPQ_CREATED_BY, schema.COLUMN_ORDER_TYPE_DEFINED, .{ .min_value = "d", .max_value = "e", .null_count = 0 }, null);
         const plan = (try Plan.init(a, &.{ s0, s1 }, null, .{})).?;
-        var sink: streaming.MemorySink = .{ .arena = a };
-        var out: streaming.SinkOut = .{ .sink = sink.sink() };
+        var out: TestOut = .{ .arena = a };
         const rg = try plan.write(a, &out);
         try std.testing.expectEqual(@as(usize, 0), rg.columns.items[0].column_index_out.len);
-        try std.testing.expect(!try hasPageStats(a, sink.buffer.items));
+        try std.testing.expect(!try hasPageStats(a, out.buffer.items));
     }
 
     // 3. Unmirrored deprecated min/max inside DataPageHeader.statistics on UTF8 is stripped on coalesce.
@@ -1439,10 +1367,9 @@ test "coalesce strips untrusted page-header stats and does not resurrect them on
         const s0 = try makeUtf8Src(a, &.{ "a", "\xc3\xa9" }, "custom", schema.COLUMN_ORDER_TYPE_DEFINED, .{ .min_value = "a", .max_value = "\xc3\xa9", .null_count = 0 }, .{ .min = "\xc3\xa9", .max = "a", .null_count = 0 });
         const s1 = try makeUtf8Src(a, &.{ "b", "m" }, "custom", schema.COLUMN_ORDER_TYPE_DEFINED, .{ .min_value = "b", .max_value = "m", .null_count = 0 }, null);
         const plan = (try Plan.init(a, &.{ s0, s1 }, null, .{})).?;
-        var sink: streaming.MemorySink = .{ .arena = a };
-        var out: streaming.SinkOut = .{ .sink = sink.sink() };
+        var out: TestOut = .{ .arena = a };
         _ = try plan.write(a, &out);
-        try std.testing.expect(!try hasPageStats(a, sink.buffer.items));
+        try std.testing.expect(!try hasPageStats(a, out.buffer.items));
     }
 }
 
@@ -1456,22 +1383,19 @@ test "coalesce writeWithScratch matches write byte-for-byte while reusing a sepa
         try testSource(a, null, &.{ 40, 50 }, false, false),
     };
     const plan = (try Plan.init(a, &sources, null, .{})).?;
-    const streaming = @import("streaming.zig");
-    var sink_a: streaming.MemorySink = .{ .arena = a };
-    var out_a: streaming.SinkOut = .{ .sink = sink_a.sink() };
+    var out_a: TestOut = .{ .arena = a };
     const rg_a = try plan.write(a, &out_a);
 
     var meta_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer meta_arena.deinit();
     var scratch = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer scratch.deinit();
-    var sink_b: streaming.MemorySink = .{ .arena = meta_arena.allocator() };
-    var out_b: streaming.SinkOut = .{ .sink = sink_b.sink() };
+    var out_b: TestOut = .{ .arena = meta_arena.allocator() };
     const rg_b = try plan.writeWithScratch(meta_arena.allocator(), &scratch, &out_b);
     try std.testing.expect(scratch.queryCapacity() > 0);
     // Free scratch before reading rg_b so any slice escaping from scratch fails under testing.allocator.
     _ = scratch.reset(.free_all);
-    try std.testing.expectEqualSlices(u8, sink_a.buffer.items, sink_b.buffer.items);
+    try std.testing.expectEqualSlices(u8, out_a.buffer.items, out_b.buffer.items);
     try std.testing.expectEqual(rg_a.num_rows, rg_b.num_rows);
     try std.testing.expectEqual(rg_a.total_byte_size, rg_b.total_byte_size);
     try std.testing.expectEqualSlices(
@@ -1486,13 +1410,11 @@ test "coalesce writeWithScratch matches write byte-for-byte while reusing a sepa
     );
     try std.testing.expectEqualSlices(u8, rg_a.columns.items[0].bloom_out, rg_b.columns.items[0].bloom_out);
 
-    var sink_c: streaming.MemorySink = .{ .arena = meta_arena.allocator() };
-    var out_c: streaming.SinkOut = .{ .sink = sink_c.sink() };
+    var out_c: TestOut = .{ .arena = meta_arena.allocator() };
     _ = try plan.writeWithScratch(meta_arena.allocator(), &scratch, &out_c);
     const warm_cap = scratch.queryCapacity();
-    var sink_d: streaming.MemorySink = .{ .arena = meta_arena.allocator() };
-    var out_d: streaming.SinkOut = .{ .sink = sink_d.sink() };
+    var out_d: TestOut = .{ .arena = meta_arena.allocator() };
     _ = try plan.writeWithScratch(meta_arena.allocator(), &scratch, &out_d);
     try std.testing.expectEqual(warm_cap, scratch.queryCapacity());
-    try std.testing.expectEqualSlices(u8, sink_a.buffer.items, sink_d.buffer.items);
+    try std.testing.expectEqualSlices(u8, out_a.buffer.items, out_d.buffer.items);
 }

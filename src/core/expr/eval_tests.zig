@@ -1359,8 +1359,7 @@ fn evalPlanWindows(
     win_rows: usize,
     out_a: std.mem.Allocator,
 ) ac.Error![]Batch.Column {
-    const RowGroupArena = @import("../row_group_arena.zig").RowGroupArena;
-    var scratch = RowGroupArena.init(gpa);
+    var scratch: std.heap.ArenaAllocator = .init(gpa);
     defer scratch.deinit();
     const win_cols = try out_a.alloc(Batch.Column, batch.cols.len);
     const results = try out_a.alloc(Batch.Column, roots.len);
@@ -1377,7 +1376,7 @@ fn evalPlanWindows(
     var best_fault: ?FloatPlan.PlanFault = null;
     var off: usize = 0;
     while (off < batch.num_rows) {
-        scratch.nextRowGroup();
+        _ = scratch.reset(.retain_capacity);
         const len = @min(win_rows, batch.num_rows - off);
         for (batch.cols, win_cols) |col, *dst| dst.* = try col.sliceRows(off, len);
         var win_sel: selection.SelectionVector = undefined;
@@ -1435,7 +1434,6 @@ fn evalPlanWindows(
 }
 
 test "FloatPlan INT lanes: 17 overflow, div0, narrow-div, mod, competing-fault, selection and NULL parity cases" {
-    const agg = @import("agg.zig");
     const program = @import("program.zig");
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -1617,13 +1615,12 @@ test "FloatPlan INT lanes: 17 overflow, div0, narrow-div, mod, competing-fault, 
         try std.testing.expectEqual(tc.want_err, ref_err);
 
         // Candidate A: tree-flattened `FloatPlan`; Candidate B: `program.Program`-tied `FloatPlan`.
-        const calls = try a.alloc(agg.AggCall, tc.roots.len);
-        for (tc.roots, calls) |r, *call| {
-            const shape: agg.ResultShape = if (r.typeOf() == .i64) .i64 else .f64;
-            call.* = .{ .func = .sum, .arg = (try H.clone(a, r)).*, .result = shape, .alias = "x", .where = null };
-        }
+        const prog_roots = try a.alloc(*ast.Expr, tc.roots.len);
         var pb = program.Builder.init(a, a, null, false);
-        try (program.AggregateRoots{ .calls = calls }).add(&pb);
+        for (tc.roots, prog_roots, 0..) |r, *pr, i| {
+            pr.* = try H.clone(a, r);
+            try pb.addExpr(pr.*, .agg_arg, @intCast(i));
+        }
         const prog = try pb.finish();
         pb.attach(prog);
 
@@ -1631,8 +1628,8 @@ test "FloatPlan INT lanes: 17 overflow, div0, narrow-div, mod, competing-fault, 
             var plan: FloatPlan = .{};
             defer plan.deinit(a);
             const plan_roots = try a.alloc(usize, tc.roots.len);
-            for (tc.roots, calls, plan_roots) |tr, *call, *pr| {
-                const expr_ptr: *const ast.Expr = if (from_prog) &call.arg.? else tr;
+            for (tc.roots, prog_roots, plan_roots) |tr, cr, *pr| {
+                const expr_ptr: *const ast.Expr = if (from_prog) cr else tr;
                 pr.* = (try plan.add(a, b, &lookup, expr_ptr)).?;
             }
             try std.testing.expectEqual(from_prog, plan.from_program);
@@ -1664,10 +1661,8 @@ test "FloatPlan INT lanes: 17 overflow, div0, narrow-div, mod, competing-fault, 
 }
 
 test "FloatPlan INT lanes: O(1) fault ledger parity at limit = windowed_peak (zero full-batch replay)" {
-    const agg = @import("agg.zig");
     const core_memory = @import("../memory.zig");
     const program = @import("program.zig");
-    const RowGroupArena = @import("../row_group_arena.zig").RowGroupArena;
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
@@ -1696,9 +1691,9 @@ test "FloatPlan INT lanes: O(1) fault ledger parity at limit = windowed_peak (ze
     var right_mul: ast.Expr = .{ .binop = .{ .op = .mul, .left = &cb, .right = &cb, .result_type = .i64, .depth = 2 } };
     var top: ast.Expr = .{ .binop = .{ .op = .add, .left = &left_div, .right = &right_mul, .result_type = .i64, .depth = 3 } };
 
-    var calls = [_]agg.AggCall{.{ .func = .sum, .arg = top, .result = .i64, .alias = "x", .where = null }};
+    var prog_top = top;
     var pb = program.Builder.init(a, a, null, false);
-    try (program.AggregateRoots{ .calls = &calls }).add(&pb);
+    try pb.addExpr(&prog_top, .agg_arg, 0);
     const prog = try pb.finish();
     pb.attach(prog);
 
@@ -1707,13 +1702,13 @@ test "FloatPlan INT lanes: O(1) fault ledger parity at limit = windowed_peak (ze
             var budget: core_memory.SharedBudget = .{ .limit = limit };
             var charged: core_memory.Charged = .{ .child = std.testing.allocator, .budget = &budget };
             {
-                var scratch = RowGroupArena.init(charged.allocator());
+                var scratch: std.heap.ArenaAllocator = .init(charged.allocator());
                 defer scratch.deinit();
                 var win_cols: [3]Batch.Column = undefined;
                 var best: ?FloatPlan.PlanFault = null;
                 var off: usize = 0;
                 while (off < b.num_rows) : (off += win_rows) {
-                    scratch.nextRowGroup();
+                    _ = scratch.reset(.retain_capacity);
                     const len = @min(win_rows, b.num_rows - off);
                     for (b.cols, &win_cols) |col, *out| out.* = try col.sliceRows(off, len);
                     const win: Batch = .{ .cols = &win_cols, .num_rows = len };
@@ -1738,7 +1733,7 @@ test "FloatPlan INT lanes: O(1) fault ledger parity at limit = windowed_peak (ze
         @memset(dv, 1);
         var plan: FloatPlan = .{};
         defer plan.deinit(a);
-        const expr_ptr: *const ast.Expr = if (from_prog) &calls[0].arg.? else &top;
+        const expr_ptr: *const ast.Expr = if (from_prog) &prog_top else &top;
         _ = (try plan.add(a, &batch, &lookup, expr_ptr)).?;
 
         const clean = try runBounded(&plan, &batch, &lookup, std.math.maxInt(usize));

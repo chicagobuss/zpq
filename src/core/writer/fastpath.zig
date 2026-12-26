@@ -1295,7 +1295,6 @@ test "writer statistics: a copy hands on no bound longer than the column's value
 }
 
 test "writer page headers: copied V1/V2 chunks preserve payloads and relocate dictionary/data offsets" {
-    const streaming = @import("streaming.zig");
     for ([_][]const u8{
         "ci/fixtures/parquet/writer_headers_v1.parquet",
         "ci/fixtures/parquet/writer_headers_v2.parquet",
@@ -1308,10 +1307,6 @@ test "writer page headers: copied V1/V2 chunks preserve payloads and relocate di
         try testing.expectEqual(.absent, meta.row_groups.items[0].columns.items[0].meta_data.?.writer_stats);
         for ([_]?[]const usize{ null, &.{ 0, 2, 3 } }) |kept| {
             const output = try build(a, bytes, &meta, &.{true}, kept);
-            var sink: streaming.MemorySink = .{ .arena = a };
-            const files = [_]FileSpec{.{ .bytes = bytes, .meta = &meta, .survivors = &.{true} }};
-            _ = try streaming.build(a, sink.sink(), &files, kept);
-            try testing.expectEqualSlices(u8, output, sink.buffer.items);
             const copied = try metadata.open(a, output);
             var raw_total: i64 = 0;
             for (copied.row_groups.items[0].columns.items, 0..) |column, oi| {

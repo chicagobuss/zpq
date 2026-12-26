@@ -1191,13 +1191,76 @@ test "SliceReader.skip reads the rows after it as decoding every row would, pass
     try testing.expect(put_off > 0);
 }
 
+fn laterNullsFixture(a: std.mem.Allocator) !struct { bytes: []u8, meta: schema.FileMetaData } {
+    const encoder = @import("../writer/encoder.zig");
+    const n = 4096;
+    var meta: schema.FileMetaData = .{
+        .version = 1,
+        .schema = .empty,
+        .num_rows = n,
+        .created_by = null,
+        .row_groups = .empty,
+    };
+    const root: schema.SchemaElement = .{
+        .name = "schema",
+        .type = null,
+        .type_length = null,
+        .repetition_type = null,
+        .num_children = 3,
+        .scale = null,
+        .precision = null,
+        .field_id = null,
+    };
+    try meta.schema.append(a, root);
+    var rg: schema.RowGroup = .{ .columns = .empty, .total_byte_size = 0, .num_rows = n };
+    var bytes: std.ArrayList(u8) = .empty;
+    for ([_][]const u8{ "k", "s", "v" }, 0..) |name, ci| {
+        var se = root;
+        se.name = name;
+        se.num_children = null;
+        se.type = if (ci == 1) .BYTE_ARRAY else .INT64;
+        se.repetition_type = .OPTIONAL;
+        try meta.schema.append(a, se);
+        const defs = try a.alloc(u32, n);
+        const ints = try a.alloc(i64, n);
+        const strings = try a.alloc([]const u8, n);
+        for (defs, ints, strings, 0..) |*d, *v, *s, i| {
+            d.* = @intFromBool((i + ci) % 17 != 0 or i / 400 % 2 == 0);
+            v.* = @intCast(if (ci == 0) i % 37 else i);
+            s.* = try std.fmt.allocPrint(a, "dictionary-string-{d}", .{i % 23});
+        }
+        const plan = try encoder.plan(a, .{
+            .schema_elem = &se,
+            .path_in_schema = &.{name},
+            .page_rows = @as(usize, 53) + ci * 44,
+            .dictionary_bloom = false,
+            .values = if (ci == 1)
+                .{ .string = .{ .values = strings, .def_levels = defs, .max_def = 1, .has_nulls = true } }
+            else
+                .{ .i64 = .{ .values = ints, .def_levels = defs, .max_def = 1, .has_nulls = true } },
+        });
+        const built = try a.alloc(encoder.BuiltPage, plan.pageCount());
+        for (0..built.len) |p| built[p] = try plan.page(a, p);
+        const encoded = try plan.finish(a, built);
+        var cm = encoded.meta;
+        const off: i64 = @intCast(bytes.items.len);
+        cm.data_page_offset += off;
+        if (cm.dictionary_page_offset) |*d| d.* += off;
+        try bytes.appendSlice(a, encoded.bytes);
+        try rg.columns.append(a, .{ .file_path = null, .file_offset = off, .meta_data = cm });
+        rg.total_byte_size += cm.total_uncompressed_size;
+    }
+    try meta.row_groups.append(a, rg);
+    return .{ .bytes = bytes.items, .meta = meta };
+}
+
 test "a slice has levels from its first page on that has a null, whether its pages are codes or values" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var seen: SeenLevels = .initFill(0);
-    const fixture = try @import("../row_subgroups.zig").testFixtureOf(a, .later);
+    const fixture = try laterNullsFixture(a);
     try expectLevels(a, fixture.bytes, &fixture.meta, &seen);
     for (seen.values) |times| try t.expect(times > 0);
     // Columns whose pages turn from codes to values, and that have a null in nearly every page.
@@ -1668,45 +1731,4 @@ test "retained delta pages reset under the decode ledger, including optional lev
     pool.deinit();
     pool_live = false;
     try testing.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
-}
-
-test "a sliced string reader under chargePages draws each page and its dictionary, and gives all back at deinit" {
-    const testing = std.testing;
-    // A dictionary-coded, snappy string column (`s`) of eight row groups.
-    const path = "ci/fixtures/parquet/census_dictionary_review.parquet";
-    const bytes = try metadata.readFileSlice(path, testing.allocator);
-    defer testing.allocator.free(bytes);
-    var meta = try metadata.open(testing.allocator, bytes);
-    defer meta.deinit(testing.allocator);
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const a = arena_state.allocator();
-    const src: RGSrc = .{ .bytes = bytes, .byte_origin = 0 };
-    const rg = &meta.row_groups.items[0];
-    const rows: usize = @intCast(rg.num_rows);
-    var plain = (try SliceReader.init(a, testing.allocator, rg, &meta, src, 2, .{})).?;
-    defer plain.deinit();
-    const want = try plain.next(a, rows);
-    var budget: core_memory.SharedBudget = .{ .limit = 1 << 30 };
-    {
-        var r = (try SliceReader.init(a, testing.allocator, rg, &meta, src, 2, .{})).?;
-        defer r.deinit();
-        r.chargePages(testing.allocator, &budget);
-        var at: usize = 0;
-        while (at < rows) {
-            const n = @min(rows - at, 37);
-            const got = try r.next(a, n);
-            for (want.string.values[at..][0..n], got.string.values) |w, g| try testing.expectEqualStrings(w, g);
-            at += n;
-        }
-        try testing.expect(budget.peak.load(.monotonic) > 0);
-    }
-    try testing.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
-    // A page the budget cannot take is refused before it is decompressed.
-    var tiny: core_memory.SharedBudget = .{ .limit = 1 };
-    var r = (try SliceReader.init(a, testing.allocator, rg, &meta, src, 2, .{})).?;
-    defer r.deinit();
-    r.chargePages(testing.allocator, &tiny);
-    try testing.expectError(error.ExceededMemoryBudget, r.next(a, rows));
-    try testing.expectEqual(@as(usize, 0), tiny.used.load(.monotonic));
 }

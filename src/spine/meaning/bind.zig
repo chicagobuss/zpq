@@ -4110,19 +4110,38 @@ const Binder = struct {
                         hides = true;
                         continue;
                     }
-                    if (found != null) {
-                        Diag.setColumn(l.b.programs.diag, switch (how) {
-                            .named => std.mem.span(wanted.column),
-                            else => name.column,
-                        });
-                        return error.AmbiguousColumn;
-                    }
+                    if (found) |one| return l.ambiguous(switch (how) {
+                        .named => std.mem.span(wanted.column),
+                        .leaf => wanted,
+                        else => name.column,
+                    }, l.names[one], name);
                     found = slot;
                 }
                 if (found) |slot| return slot;
                 if (hides) return null;
             }
             return null;
+        }
+
+        /// `said` fits both. Tell how to name either, unless one table has two columns that nothing keeps apart.
+        fn ambiguous(l: Lookup, said: []const u8, one: Name, other: Name) error{ AmbiguousColumn, OutOfMemory } {
+            const names = [_][]const u8{ try l.inFull(one), try l.inFull(other) };
+            const twins = one.origin == other.origin and std.mem.eql(u8, names[0], names[1]);
+            Diag.set(l.b.programs.diag, said, if (twins) .none else .{
+                .ambiguous_column = .{ .one = .of(names[0]), .other = .of(names[1]) },
+            });
+            return error.AmbiguousColumn;
+        }
+
+        /// A field by its path, and any other column with its table, as a query has to write them.
+        fn inFull(l: Lookup, name: Name) error{OutOfMemory}![]const u8 {
+            if (name.path.len > 0 and tree.isMultiSegmentQuotedPath(name.column)) return name.column;
+            var out: std.ArrayList(u8) = .empty;
+            for (if (name.path.len > 0) name.path else &[_][]const u8{ name.table, name.column }, 0..) |part, i| {
+                if (i > 0) try out.append(l.b.arena, '.');
+                try sql_names.writeName(l.b.arena, &out, part);
+            }
+            return out.items;
         }
 
         fn fits(l: Lookup, comptime how: How, name: Name, wanted: anytype) !bool {

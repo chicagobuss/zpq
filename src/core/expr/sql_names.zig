@@ -214,7 +214,7 @@ fn number(allocator: std.mem.Allocator, out: *std.ArrayList(u8), node: *const c.
 
 /// `name` as DuckDB writes a name: bare unless it is empty, starts with a digit, holds anything but letters, digits and
 /// underscores, or is a keyword, and then in double quotes with any inside doubled.
-fn writeName(allocator: std.mem.Allocator, out: *std.ArrayList(u8), name: []const u8) Error!void {
+pub fn writeName(allocator: std.mem.Allocator, out: *std.ArrayList(u8), name: []const u8) error{OutOfMemory}!void {
     var quote = name.len == 0 or std.ascii.isDigit(name[0]) or keywords.isKeyword(name);
     for (name) |ch| if (!std.ascii.isAlphanumeric(ch) and ch != '_') {
         quote = true;

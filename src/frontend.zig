@@ -137,6 +137,22 @@ test "frontend: first-five-minutes failures explain recovery without bare error 
     var diag: Diag = .{};
     Diag.refuse(&diag, "a SELECT needs a FROM", .{});
     try std.testing.expectEqualStrings("sql: a SELECT needs a FROM\n", printed(&buffer, error.UnsupportedQuery, &diag));
+    Diag.set(&diag, "l.list.element", .{ .unsupported_type = .of("LIST") });
+    try std.testing.expectEqualStrings(
+        "zpq query: column `l.list.element` can't be read yet (LIST); name the other columns instead\n",
+        printed(&buffer, error.UnsupportedColumn, &diag),
+    );
+    Diag.set(&diag, "x", .{ .ambiguous_column = .{ .one = .of("a.x"), .other = .of("b.x") } });
+    try std.testing.expectEqualStrings(
+        "zpq query: ambiguous column name `x`: write the one you mean in full, such as `a.x` or `b.x`\n",
+        printed(&buffer, error.AmbiguousColumn, &diag),
+    );
+    Diag.set(&diag, "x", .{ .ambiguous_column = .{ .one = .of("a.x"), .other = .of("a.x") } });
+    try std.testing.expectEqualStrings(
+        "zpq query: ambiguous column name `x`: two tables have `a.x`;\n" ++
+            "  give one of them another name in a subquery, (SELECT a.x AS ... FROM ...)\n",
+        printed(&buffer, error.AmbiguousColumn, &diag),
+    );
     diag = .{};
     Diag.setInput(&diag, "none.parquet", error.FileNotFound);
     try std.testing.expectEqualStrings(
@@ -250,11 +266,20 @@ pub fn queryError(to: Report, err: anyerror, diag: *const Diag) void {
             to.print("zpq query: unknown column `{s}`\n", .{diag.column.get()})
         else
             to.print("zpq query: unknown column referenced in expression\n", .{}),
-        // A parser's ambiguity was named in full by `printDetail`.
-        error.AmbiguousColumn => if (diag.column.len > 0 and diag.detail != .ambiguous_column)
-            to.print("zpq query: ambiguous column name `{s}`\n", .{diag.column.get()})
-        else
-            to.print("zpq query: ambiguous column name\n", .{}),
+        error.AmbiguousColumn => switch (diag.detail) {
+            .ambiguous_column => |*a| if (std.mem.eql(u8, a.one.get(), a.other.get())) to.print(
+                "zpq query: ambiguous column name `{s}`: two tables have `{s}`;\n" ++
+                    "  give one of them another name in a subquery, (SELECT {s} AS ... FROM ...)\n",
+                .{ diag.column.get(), a.one.get(), a.one.get() },
+            ) else to.print(
+                "zpq query: ambiguous column name `{s}`: write the one you mean in full, such as `{s}` or `{s}`\n",
+                .{ diag.column.get(), a.one.get(), a.other.get() },
+            ),
+            else => if (diag.column.len > 0)
+                to.print("zpq query: ambiguous column name `{s}`\n", .{diag.column.get()})
+            else
+                to.print("zpq query: ambiguous column name\n", .{}),
+        },
         error.UnsupportedColumnType => to.print("zpq query: unsupported column type\n", .{}),
         error.UnterminatedString => to.print("zpq query: unterminated string literal in expression\n", .{}),
         error.TypeMismatch, error.UnsupportedAggType => switch (diag.detail) {
@@ -598,6 +623,10 @@ pub fn queryError(to: Report, err: anyerror, diag: *const Diag) void {
         ),
         else => switch (diag.detail) {
             .refused, .unsupported => {}, // `printDetail` has said it in a sentence
+            .unsupported_type => |*ty| to.print(
+                "zpq query: column `{s}` can't be read yet ({s}); name the other columns instead\n",
+                .{ diag.column.get(), ty.get() },
+            ),
             else => if (diag.input) |in| {
                 const name = zpq.core.remote_url.stripQuery(in);
                 to.print("zpq query: {s} (input file {s})\n", .{ @errorName(err), name });
@@ -1006,10 +1035,6 @@ fn printDetail(to: Report, diag: *const Diag) void {
     const name = diag.column.get();
     switch (diag.detail) {
         .none => {},
-        .ambiguous_column => |a| to.print(
-            "{s}: column `{s}` has a name collision: {s}\n",
-            .{ @tagName(a.parser), name, a.hint },
-        ),
         .schema_mismatch => |m| to.print("schema mismatch: file 0 ({s}) vs file {d} ({s}): '{s}' vs '{s}'\n", .{
             zpq.core.remote_url.stripQuery(m.first_input), m.file, zpq.core.remote_url.stripQuery(diag.input.?), name, m.other.get(),
         }),
@@ -1036,7 +1061,6 @@ fn printDetail(to: Report, diag: *const Diag) void {
                 "  expression or LIKE ... ESCAPE)\n",
             .{name},
         ),
-        .unsupported_type => |ty| to.print("column `{s}` has the type {s}, which can't be read yet\n", .{ name, ty.get() }),
         .unsupported => |what| to.print("zpq query: {s} can't be run here yet\n", .{what.get()}),
         .refused => |why| to.print("sql: {s}\n", .{why.get()}),
         .setting => |s| to.print(
@@ -1044,7 +1068,7 @@ fn printDetail(to: Report, diag: *const Diag) void {
             .{ s.name, s.least, s.most },
         ),
         // Printed with the error itself.
-        .nested_selected, .type_mismatch, .invalid_time, .memory => {},
+        .ambiguous_column, .nested_selected, .type_mismatch, .unsupported_type, .invalid_time, .memory => {},
         .bare_non_boolean => |b| to.print(
             "filter: `{s}` alone is a predicate only if it is BOOLEAN (it is {s}); compare it, e.g. `{s} != 0`\n",
             .{ name, b.type_name, name },

@@ -188,6 +188,27 @@ test "spine nested: a field is called by its path, its group is none, and quotes
     try t.expectEqualStrings("NestedColumnSelected", try answer(a, .{ .sql = list }, .{}, &diag));
     try t.expectEqualStrings("l.list.element", diag.detail.nested_selected.example.get());
     try t.expect(diag.detail.nested_selected.repeated);
+    // An ambiguous name comes with two that work. Where both tables have it in full, one needs another name.
+    const renamed = "SELECT ? AS v FROM (SELECT * FROM $) x(i, p, r) JOIN (SELECT * FROM $) y(j, q, \"s t\") ON i = j WHERE i = 2";
+    const twice = "SELECT ? AS v FROM $ x JOIN $ y ON x.id = y.id WHERE x.id = 2";
+    for ([_][4][]const u8{
+        .{ renamed, "a", "p.a", "q.a" },
+        .{ renamed, "n", "r.n", "\"s t\".n" },
+        .{ twice, "id", "x.id", "y.id" },
+        .{ twice, "a", "st.a", "st.a" },
+        .{ twice, "st.a", "st.a", "st.a" },
+    }) |case| for (case[1..], 0..) |name, i| {
+        errdefer std.debug.print("{s} in {s}\n", .{ name, case[0] });
+        const sql = try over(a, try std.mem.replaceOwned(u8, a, case[0], "?", name), nested);
+        const clear = i > 0 and !std.mem.eql(u8, case[2], case[3]);
+        try t.expectEqualStrings(if (clear) "{\"v\":2}\n" else "AmbiguousColumn", try answer(a, .{ .sql = sql }, .{}, &diag));
+        if (clear) continue;
+        try t.expectEqualStrings(name, diag.column.get());
+        try t.expectEqualStrings(case[2], diag.detail.ambiguous_column.one.get());
+        try t.expectEqualStrings(case[3], diag.detail.ambiguous_column.other.get());
+    };
+    const apart = "SELECT mine AS v FROM (SELECT id, st.a AS mine FROM $) x JOIN $ y ON x.id = y.id WHERE x.id = 2";
+    try t.expectEqualStrings("{\"v\":2}\n", try answer(a, .{ .sql = try over(a, apart, nested) }, .{}, null));
     // The column that USING hides isn't found by way of its dot either.
     const using = "SELECT count(a.b) AS n FROM $ x JOIN $ y USING (\"a.b\")";
     try t.expectEqualStrings("{\"n\":2}\n", try answer(a, .{ .sql = try over(a, using, twin) }, .{}, null));

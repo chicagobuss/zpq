@@ -121,8 +121,9 @@ pub const Detail = union(enum) {
     none,
     /// The environment variable `name` (static) has to be a whole number between these.
     setting: struct { name: []const u8, least: usize, most: usize },
-    /// `Diag.column` names several columns. `hint` (static) says how to name the one meant.
-    ambiguous_column: struct { parser: enum { filter, expression }, hint: []const u8 },
+    /// `Diag.column` names several columns, and two of them are called this in full. If that is one name, two tables have
+    /// it.
+    ambiguous_column: struct { one: Text, other: Text },
     /// Input `file` (`Diag.input`) has `other` where input 0, `first_input`, has `Diag.column`.
     schema_mismatch: struct { file: usize, first_input: []const u8, other: Text },
     /// `Diag.column` is `first_type` in `first_input` and `other_type` in `Diag.input`, which one query cannot read as

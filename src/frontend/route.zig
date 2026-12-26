@@ -7,10 +7,7 @@ const std = @import("std");
 const build_options = @import("build_options");
 const system = @import("../core/system.zig");
 const Diag = @import("../core/diag.zig").Diag;
-const forms = if (build_options.enable_sql) @import("../spine/query.zig").forms else struct {
-    pub const Statement = void;
-    pub const Form = void;
-};
+const forms = @import("../spine/query.zig").forms;
 
 pub const Statement = forms.Statement;
 
@@ -69,8 +66,8 @@ const partly: Gaps = .initOne(.parquet_output);
 /// that engine asks here first, while compiling. So a program without a way to it doesn't contain it, and gets it back
 /// with the first exception that needs it.
 pub fn reachesToday(comptime gaps: Gaps) bool {
-    // Tests ask for an engine by name, and without the SQL parser there is no other one.
-    if (build_options.engine_switch or !build_options.enable_sql) return true;
+    // Tests ask for an engine by name.
+    if (build_options.engine_switch) return true;
     return keeps(kept, gaps);
 }
 
@@ -93,22 +90,19 @@ pub const Choice = struct {
 /// The engine for a query that needs `gaps`, or `error.UnsupportedQuery` with the name of the first one in `diag`.
 /// Whoever asks for an engine gets that one or a refusal: the exceptions are only for those who don't.
 pub fn choose(gpa: std.mem.Allocator, asked: ?Engine, gaps: Gaps, statement: ?Statement, diag: ?*Diag) !Choice {
-    // A program built without the SQL parser has only the one engine.
-    if (!build_options.enable_sql) return .{ .engine = .today };
     return decide(gpa, asked orelse default, if (asked == null) kept else .{}, gaps, statement, diag);
 }
 
 /// Fan-out has its own request forms. Choose once, before opening a connection.
 pub fn fanout(gpa: std.mem.Allocator, env: std.process.Environ, json_join: bool) !Engine {
     const asked = try forTests(env);
-    if (!build_options.enable_sql and asked == .spine) return error.UnsupportedQuery;
     const gaps: Gaps = if (json_join) .initOne(.fanout_json_join) else .empty;
     return (try choose(gpa, asked, gaps, null, null)).engine;
 }
 
 test "fanout chooses the original protocol only for a JSON join" {
     try std.testing.expectEqual(Engine.today, try fanout(std.testing.allocator, .empty, true));
-    if (build_options.enable_sql) try std.testing.expectEqual(default, try fanout(std.testing.allocator, .empty, false));
+    try std.testing.expectEqual(default, try fanout(std.testing.allocator, .empty, false));
 }
 
 /// A gap that is no exception refuses the query, whatever else it asks for. If there are several, the one that comes
@@ -174,7 +168,6 @@ fn expect(want: union(enum) { choice: Choice, refused: Gap }, exceptions: Except
 }
 
 test "the new engine runs what it can do, and the rest is refused by name" {
-    if (!build_options.enable_sql) return error.SkipZigTest;
     // Another name takes a decision first.
     try t.expect(kept.gaps.eql(.initMany(&.{ .fanout_json_join, .legacy_worker })));
     try t.expectEqual(0, kept.forms.len);
@@ -195,7 +188,6 @@ test "the new engine runs what it can do, and the rest is refused by name" {
 }
 
 test "an exception lets through nothing but itself, in whatever order gaps are found" {
-    if (!build_options.enable_sql) return error.SkipZigTest;
     for (std.enums.values(Gap)) |kept_one| {
         const exceptions: Exceptions = .{ .gaps = .initOne(kept_one) };
         try expect(.{ .choice = spine }, exceptions, .empty, null);

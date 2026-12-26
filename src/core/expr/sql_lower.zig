@@ -1,8 +1,11 @@
 //! Copy the SQL parser's borrowed C nodes into owned, schema-independent syntax.
 const std = @import("std");
+const build_options = @import("build_options");
 const ast = @import("ast.zig");
-const sql_values = @import("sql_values.zig");
-const parser_text = @import("sql_parser.zig");
+const sql_values = if (build_options.enable_sql) @import("sql_values.zig") else struct {
+    pub const written: []const u8 = "";
+};
+const parser_text = if (build_options.enable_sql) @import("sql_parser.zig") else @import("parse_admit.zig");
 const c = @import("liteparser_c");
 const syntax = @import("syntax.zig");
 const parser = @import("parser.zig");
@@ -1177,6 +1180,7 @@ pub const Lower = struct {
 
 /// The constant `text` names, folded, from the first select item.
 fn foldedFirst(a: std.mem.Allocator, lp_arena: *c.arena_t, text: [:0]const u8) !?[]const u8 {
+    if (comptime !build_options.enable_sql) unreachable;
     var message: [*c]const u8 = null;
     const stmts = c.lp_parse_all(text, lp_arena, &message);
     if (stmts == null) return error.SqlParseError;
@@ -1186,6 +1190,7 @@ fn foldedFirst(a: std.mem.Allocator, lp_arena: *c.arena_t, text: [:0]const u8) !
 }
 
 test "binary spine lowering preserves depth boundary and operand order" {
+    if (comptime !build_options.enable_sql) return error.SkipZigTest;
     const gpa = std.testing.allocator;
     const lp_arena = c.arena_create(64 * 1024) orelse return error.OutOfMemory;
     defer c.arena_destroy(lp_arena);
@@ -1212,6 +1217,7 @@ test "binary spine lowering preserves depth boundary and operand order" {
 }
 
 test "binary spine lowering preserves mixed operands, errors and ownership" {
+    if (comptime !build_options.enable_sql) return error.SkipZigTest;
     const gpa = std.testing.allocator;
     const lp = c.arena_create(64 * 1024) orelse return error.OutOfMemory;
     var arena: std.heap.ArenaAllocator = .init(gpa);
@@ -1253,6 +1259,7 @@ test "binary spine lowering preserves mixed operands, errors and ownership" {
 }
 
 test "binary spine lowering uses bounded stack" {
+    if (comptime !build_options.enable_sql) return error.SkipZigTest;
     const builtin = @import("builtin");
     if (!builtin.link_libc or (builtin.os.tag != .linux and !builtin.os.tag.isDarwin())) return;
     const guard = @import("../stack_guard.zig");
@@ -1340,6 +1347,7 @@ test "binary spine lowering uses bounded stack" {
 }
 
 test "a deep constant tree folds from a worklist, left operand first, with the same values and refusals" {
+    if (comptime !build_options.enable_sql) return error.SkipZigTest;
     const gpa = std.testing.allocator;
     const lp_arena = c.arena_create(64 * 1024) orelse return error.OutOfMemory;
     defer c.arena_destroy(lp_arena);

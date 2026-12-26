@@ -1306,6 +1306,7 @@ test "spine cli: flag queries match SQL byte-for-byte and keep flags-only semant
 }
 
 test "spine cli: MIN, MAX, AVG, bool_and, bool_or, FILTER, DISTINCT match today's engine across types and workers" {
+    if (comptime !@import("build_options").enable_sql) return error.SkipZigTest;
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -2005,6 +2006,7 @@ test "spine cli: --codec writes all five codecs for raw copy, re-encode, mixed i
     };
 }
 test "spine cli: arg_max and arg_min match today across row groups, files, groups, floats, joins, flags, and refusals" {
+    if (comptime !@import("build_options").enable_sql) return error.SkipZigTest;
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -2525,6 +2527,7 @@ test "spine cli: zero-byte range transfer with changed source returns InputChang
 }
 
 test "spine cli: approx_count_distinct matches today's engine across types, INT32 vs BIGINT -1, workers, flags, and refusals" {
+    if (comptime !@import("build_options").enable_sql) return error.SkipZigTest;
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -2889,6 +2892,7 @@ test "spine cli: approx_count_distinct matches today's engine across types, INT3
 }
 
 test "spine cli: median and quantile_cont match today's engine across types, multiple q, workers, flags, and refusals" {
+    if (comptime !@import("build_options").enable_sql) return error.SkipZigTest;
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -3135,6 +3139,7 @@ test "spine cli: median and quantile_cont match today's engine across types, mul
 }
 
 test "spine cli: string_agg matches today across row groups, files, joins, empty strings, separators, tight memory, flags, and refusals" {
+    if (comptime !@import("build_options").enable_sql) return error.SkipZigTest;
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -3432,6 +3437,7 @@ test "spine cli: string_agg matches today across row groups, files, joins, empty
 }
 
 test "spine cli: avg_state matches today across JSON, NDJSON, CSV, Parquet, wide decimals, ORDER BY mean, HAVING/LIMIT, flags, and refusals" {
+    if (comptime !@import("build_options").enable_sql) return error.SkipZigTest;
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -4976,6 +4982,7 @@ test "spine cli: circular CTE refuses with CteCircular" {
 }
 
 test "spine cli: sum, avg, and avg_state over BOOLEAN match today in SQL and flags" {
+    if (comptime !@import("build_options").enable_sql) return error.SkipZigTest;
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -5159,6 +5166,7 @@ test "spine cli: sum, avg, and avg_state over BOOLEAN match today in SQL and fla
 }
 
 test "spine cli: post-agg round(int, neg) matches today, checks overflow, and preserves plain/key refusals" {
+    if (comptime !@import("build_options").enable_sql) return error.SkipZigTest;
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -5299,6 +5307,7 @@ test "spine cli: post-agg round(int, neg) matches today, checks overflow, and pr
 }
 
 test "spine cli: post-agg UINT64 arithmetic matches today, checks overflow, and preserves refusals" {
+    if (comptime !@import("build_options").enable_sql) return error.SkipZigTest;
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -5692,6 +5701,7 @@ test "spine cli: post-agg u64 and round survive HAVING pushdown, windows, HAVING
 }
 
 test "spine cli: twelve written Parquet queries match today's engine metadata field by field" {
+    if (comptime !@import("build_options").enable_sql) return error.SkipZigTest;
     const t = std.testing;
     const a = t.allocator;
     const io = t.io;
@@ -6022,6 +6032,7 @@ test "spine cli: twelve written Parquet queries match today's engine metadata fi
 }
 
 test "spine cli: --row-group-size, --row-group-bytes, --parquet-version, and --compress-priority match today" {
+    if (comptime !@import("build_options").enable_sql) return error.SkipZigTest;
     const t = std.testing;
     const a = t.allocator;
     const io = t.io;

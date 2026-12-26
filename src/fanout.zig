@@ -102,7 +102,7 @@ fn handleOver(
         .order_by = event.order_by,
         .limit = event.limit,
         .changed_input = &pool.changed_input,
-    }) else if (@import("build_options").enable_sql) blk: {
+    }) else blk: {
         const report = try coordinator.run(a, charged, &client, event.request, .{
             .workers = event.workers,
             .concurrency = event.concurrency,
@@ -112,7 +112,7 @@ fn handleOver(
         });
         rows = report.rows;
         break :blk report.stats;
-    } else return error.UnsupportedFanoutQuery;
+    };
     const after = pool.connections.snapshotStats();
     var transport: std.json.Value = .{ .object = .{} };
     const retries_after = pool.snapshotRetries();

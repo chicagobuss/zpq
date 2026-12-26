@@ -1223,6 +1223,9 @@ const CoreDeps = struct {
     /// The SQL frontend's C parser. Only linked into modules built with
     /// `sql = true`; an unreferenced library step is never compiled.
     liteparser: *std.Build.Step.Compile,
+    /// Node tree, arena, walker and unparser without the grammar or tokenizer,
+    /// for `-Dsql=false` builds running flag queries through `src/spine`.
+    liteparser_tree: *std.Build.Step.Compile,
     liteparser_c: *std.Build.Module,
     /// mimalloc, the process allocator of a musl release build (`mimallocLibrary`); null elsewhere.
     mimalloc: ?*std.Build.Step.Compile,
@@ -1290,6 +1293,31 @@ const CoreDeps = struct {
         });
         liteparser_mod.addIncludePath(b.path("vendor/liteparser"));
 
+        const liteparser_tree_mod = b.createModule(.{
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .pic = archivePic(shared),
+            .sanitize_c = if (optimize == .debug) .off else null,
+        });
+        liteparser_tree_mod.addCSourceFile(.{
+            .file = b.path("vendor/liteparser/arena.c"),
+            .flags = std.mem.concat(b.allocator, []const u8, &.{ liteparser_flags, guard_flags }) catch @panic("OOM"),
+        });
+        if (parser_guard) liteparser_tree_mod.addCSourceFile(.{
+            .file = b.path("vendor/liteparser/zpq/guard_alloc.c"),
+            .flags = liteparser_flags,
+        });
+        liteparser_tree_mod.addCSourceFiles(.{
+            .root = b.path("vendor/liteparser"),
+            .files = &.{
+                "liteparser.c",
+                "lp_unparse.c",
+            },
+            .flags = liteparser_flags,
+        });
+        liteparser_tree_mod.addIncludePath(b.path("vendor/liteparser"));
+
         return .{
             .boring_tls = if (target.result.os.tag == .wasi) b.createModule(.{ .root_source_file = b.addWriteFiles().add("no_tls.zig", ""), .target = target, .optimize = optimize }) else b.dependency("boring_tls", .{
                 .target = target,
@@ -1312,6 +1340,10 @@ const CoreDeps = struct {
             .liteparser = b.addLibrary(.{
                 .name = "liteparser",
                 .root_module = liteparser_mod,
+            }),
+            .liteparser_tree = b.addLibrary(.{
+                .name = "liteparser",
+                .root_module = liteparser_tree_mod,
             }),
             .liteparser_c = liteparserCModule(b, target, optimize),
             .mimalloc = if (!shared and usesMimalloc(target, optimize)) mimallocLibrary(b, target, optimize) else null,
@@ -1400,11 +1432,9 @@ fn addCoreModule(
     zpq_mod.linkLibrary(deps.libdeflate);
     zpq_mod.linkLibrary(deps.lz4);
     if (deps.mimalloc) |lib| zpq_mod.linkLibrary(lib);
-    if (options.sql) {
-        zpq_mod.linkLibrary(deps.liteparser);
-        zpq_mod.addIncludePath(b.path("vendor/liteparser"));
-        zpq_mod.addImport("liteparser_c", deps.liteparser_c);
-    }
+    zpq_mod.linkLibrary(if (options.sql) deps.liteparser else deps.liteparser_tree);
+    zpq_mod.addIncludePath(b.path("vendor/liteparser"));
+    zpq_mod.addImport("liteparser_c", deps.liteparser_c);
     return .{ .zpq = zpq_mod, .build_options = opts_mod };
 }
 
@@ -1497,10 +1527,8 @@ fn addBinaryModules(
             .{ .name = "snappy", .module = deps.snappy },
         },
     });
-    if (enable_sql) {
-        root_mod.linkLibrary(deps.liteparser);
-        root_mod.addIncludePath(b.path("vendor/liteparser"));
-    }
+    root_mod.linkLibrary(if (enable_sql) deps.liteparser else deps.liteparser_tree);
+    root_mod.addIncludePath(b.path("vendor/liteparser"));
     if (is_lambda) root_mod.addImport("service", serviceModule(b, target, optimize, core.zpq));
 
     return .{ .root = root_mod, .zpq = core.zpq };

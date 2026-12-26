@@ -4,10 +4,17 @@
 //! the parsed syntax tree.
 
 const std = @import("std");
+const build_options = @import("build_options");
 const c = @import("liteparser_c");
 const stack_guard = @import("../stack_guard.zig");
 const limits = @import("../limits.zig");
 const remote_url = @import("../remote_url.zig");
+
+pub threadlocal var diagnostic_fn: ?*const fn ([]const u8) void = null;
+
+pub noinline fn diagnosticPrint(comptime fmt: []const u8, args: anytype) void {
+    remote_url.redactPrintTo(diagnostic_fn, fmt, args);
+}
 
 /// Stack a parse must have left, beyond the guard's margin: the parser keeps its own stack on the heap and every walk
 /// it makes is a loop, so what it takes is a fixed number of frames whatever the query (`stack_tests.zig` measures
@@ -74,6 +81,7 @@ pub fn parseAll(
     report: ?*const fn ([]const u8) void,
     forms: c_int,
 ) error{ QueryTooDeep, ExceededMemoryBudget, OutOfMemory }![*c]c.LpNodeList {
+    if (comptime !build_options.enable_sql) unreachable;
     const out = report orelse if (admit) |a| a.report else null;
     // Where the thread's stack is unknown (WASI, a host's fiber), the parse's fixed need is not checked.
     if (stack_guard.stackLeft() != null) {

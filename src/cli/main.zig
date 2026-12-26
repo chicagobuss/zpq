@@ -109,6 +109,8 @@ fn runMain(init: std.process.Init) !void {
     if (machine_diagnostics) zpq.frontend.diagnostic_fn = captureSqlDiagnostic;
     defer zpq.frontend.diagnostic_fn = null;
     // And the SQL parser's, before any query is read (a window query is planned before the others).
+    if (machine_diagnostics) zpq.core.expr.parse_admit.diagnostic_fn = captureSqlDiagnostic;
+    defer zpq.core.expr.parse_admit.diagnostic_fn = null;
     if (comptime build_options.enable_sql) {
         if (machine_diagnostics) zpq.core.expr.sql_parser.diagnostic_fn = captureSqlDiagnostic;
     }
@@ -359,7 +361,7 @@ const QueryOptions = struct {
     /// The query itself, in SQL or in flags.
     fn statement(self: *const QueryOptions, env: std.process.Environ) zpq.route.Statement {
         var admit = admission(self, env);
-        admit.report = zpq.core.expr.sql_parser.diagnostic_fn;
+        admit.report = if (comptime build_options.enable_sql) zpq.core.expr.sql_parser.diagnostic_fn else zpq.core.expr.parse_admit.diagnostic_fn;
         const csv: ?bool = switch (self.input_format) {
             .auto => null,
             .csv => true,
@@ -802,7 +804,7 @@ fn unstarted(diag: *Diag) void {
 
 /// How the query's text is admitted (`sql_parser.Admit`): the depth limit and the memory its parse may hold, which is
 /// the query's `--max-memory`. A query of zpq's own writing (a set operation's combining query) is held to neither.
-fn admission(options: *const QueryOptions, env: std.process.Environ) zpq.core.expr.sql_parser.Admit {
+fn admission(options: *const QueryOptions, env: std.process.Environ) zpq.spine.Admit {
     if (options.internal_text) return .{ .limits = .{ .max_expression_depth = std.math.maxInt(u32) } };
     return .{
         .limits = .{ .max_expression_depth = options.max_expression_depth },
@@ -917,15 +919,19 @@ fn runQuery(
         }
     }
     try options.checkTogether();
+    if (comptime !build_options.enable_sql) if (options.query) |sql| {
+        diagnosticPrint("zpq: this build has no SQL frontend — `query` ({s}) needs a build with -Dsql=true\n", .{sql});
+        return error.SqlNotCompiledIn;
+    };
     // An UPDATE is no query. It changes values where they are in the file, and neither engine has a part in that.
     if (comptime build_options.enable_sql) if (options.query) |sql|
         if (try zpq.core.expr.sql_parser.parseSqlUpdate(arena, sql, admission(&options, init.minimal.environ))) |update|
             return runUpdate(init, gpa, arena, update, &options);
     const asked: ?zpq.route.Engine = if (options.spine) .spine else try zpq.route.forTests(init.minimal.environ);
-    const statement: zpq.route.Statement = if (build_options.enable_sql) options.statement(init.minimal.environ) else {};
+    const statement: zpq.route.Statement = options.statement(init.minimal.environ);
     const choice = try zpq.route.choose(gpa, asked, options.gaps(), statement, diag);
     switch (choice.engine) {
-        .spine => if (build_options.enable_sql) return runSpine(init, gpa, &options, statement, diag, arena) else unreachable,
+        .spine => return runSpine(init, gpa, &options, statement, diag, arena),
         .today => if (comptime zpq.route.reachesToday(QueryOptions.possible_gaps))
             return runParsed(init, &options, diag, arena)
         else
@@ -2752,13 +2758,16 @@ test "CLI outlet hides SAS across spine -o, window trace, percent-encoded 404, s
     };
 
     const saved_stderr = zpq.core.remote_url.test_stderr_sink;
-    const saved_parser = zpq.core.expr.sql_parser.diagnostic_fn;
+    const saved_parser = if (comptime build_options.enable_sql) zpq.core.expr.sql_parser.diagnostic_fn else zpq.core.expr.parse_admit.diagnostic_fn;
     const saved_frontend = zpq.frontend.diagnostic_fn;
     const saved_machine = machine_diagnostics;
     zpq.core.remote_url.test_stderr_sink = StderrCap.write;
     defer {
         zpq.core.remote_url.test_stderr_sink = saved_stderr;
-        zpq.core.expr.sql_parser.diagnostic_fn = saved_parser;
+        if (comptime build_options.enable_sql)
+            zpq.core.expr.sql_parser.diagnostic_fn = saved_parser
+        else
+            zpq.core.expr.parse_admit.diagnostic_fn = saved_parser;
         zpq.frontend.diagnostic_fn = saved_frontend;
         machine_diagnostics = saved_machine;
         diagnostic_len = 0;
@@ -2914,11 +2923,13 @@ test "CLI outlet hides SAS across spine -o, window trace, percent-encoded 404, s
         try std.testing.expect(std.mem.indexOf(u8, StderrCap.text(), marker) == null);
 
         // Parser syntax error quoting `%3F` carrying `sig=` followed by `?snapshot=...` hides the signature.
-        StderrCap.len = 0;
-        const pct_sql = "SELECT * 'az://c/a.parquet%3Fsv=1&sig=" ++ marker ++ "?snapshot=2024'";
-        try std.testing.expectError(error.SqlParseError, zpq.core.expr.sql_parser.parseSqlQuery(a, pct_sql));
-        try std.testing.expect(std.mem.indexOf(u8, StderrCap.text(), "az://c/a.parquet") != null);
-        try std.testing.expect(std.mem.indexOf(u8, StderrCap.text(), marker) == null);
+        if (comptime build_options.enable_sql) {
+            StderrCap.len = 0;
+            const pct_sql = "SELECT * 'az://c/a.parquet%3Fsv=1&sig=" ++ marker ++ "?snapshot=2024'";
+            try std.testing.expectError(error.SqlParseError, zpq.core.expr.sql_parser.parseSqlQuery(a, pct_sql));
+            try std.testing.expect(std.mem.indexOf(u8, StderrCap.text(), "az://c/a.parquet") != null);
+            try std.testing.expect(std.mem.indexOf(u8, StderrCap.text(), marker) == null);
+        }
     }
 }
 

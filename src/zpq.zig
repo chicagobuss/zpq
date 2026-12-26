@@ -46,6 +46,7 @@ pub const core = struct {
         pub const program = @import("core/expr/program.zig");
         pub const program_check = @import("core/expr/program_check.zig");
         pub const parser = @import("core/expr/parser.zig");
+        pub const parse_admit = @import("core/expr/parse_admit.zig");
         pub const eval = @import("core/expr/eval.zig");
         pub const agg = @import("core/expr/agg.zig");
         // The SQL frontend (CLI and libzpq) is excluded from the Lambda
@@ -133,7 +134,7 @@ pub const core = struct {
 pub const frontend = @import("frontend.zig");
 pub const route = @import("frontend/route.zig");
 pub const engine = @import("engine.zig");
-pub const spine = if (@import("build_options").enable_sql) @import("spine/query.zig") else struct {};
+pub const spine = @import("spine/query.zig");
 pub const clock = @import("clock.zig");
 pub const profile = @import("profile.zig");
 pub const profile_summary = @import("profile_summary.zig");

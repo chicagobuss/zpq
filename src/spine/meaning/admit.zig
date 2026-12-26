@@ -4,6 +4,7 @@
 //! C-arena memory budget, and expression nesting depth are enforced once at entry.
 
 const std = @import("std");
+const build_options = @import("build_options");
 const parse_admit = @import("../../core/expr/parse_admit.zig");
 const lp = @import("liteparser_c");
 const tree = @import("tree.zig");
@@ -12,6 +13,10 @@ pub const Admit = parse_admit.Admit;
 pub const Knob = parse_admit.Admit.Knob;
 
 pub fn parseOne(arena: std.mem.Allocator, memory: tree.Memory, sql: []const u8, admit: ?Admit) !*tree.Node {
+    if (comptime !build_options.enable_sql) {
+        _ = .{ arena, memory, sql, admit };
+        return error.SqlNotCompiledIn;
+    }
     const report = if (admit) |a| a.report else null;
     var message: [*c]const u8 = null;
     const statements = try parse_admit.parseAll(

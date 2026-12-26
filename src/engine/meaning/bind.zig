@@ -916,8 +916,8 @@ const Binder = struct {
                 const common = setOpCommonMeaning(lf.meaning, rf.meaning) orelse
                     return b.unlikeSides(at, lf.meaning, rf.meaning, .none);
                 field.meaning = common;
-                // Beside an integer it's still a FLOAT16, but not beside a DOUBLE.
-                field.half = common == .float and (lf.half or lf.meaning == .int) and (rf.half or rf.meaning == .int);
+                // Only two FLOAT16 sides stay half; beside an integer or DOUBLE the union carries exact DOUBLE values.
+                field.half = lf.half and rf.half;
                 field.nullable = lf.nullable or rf.nullable;
                 out_name.bare_null = false;
                 if (Programs.needsCoerce(lf.meaning, common)) coerce_l = true;
@@ -2787,7 +2787,7 @@ const Binder = struct {
                     cur = cr.inputs[0];
                 }
                 if (links.items.len == 0) return null;
-                // A FLOAT16 that a DOUBLE on another side makes a DOUBLE would still round a number on its own side.
+                // A FLOAT16 that another side widens to DOUBLE would still round a number on its own side.
                 for (try b.slots(node)) |slot| {
                     const half = r.schema[slot].half;
                     if (b.schemaOf(cur)[slot].half != half) return null;

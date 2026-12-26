@@ -1669,10 +1669,12 @@ test "engine types: NULL (null_only), INT96, and FLOAT16 end-to-end" {
             defer a.free(got);
             try t.expectEqualStrings(case[1], got);
         }
-        // Together with a DOUBLE it is one, also where another column has to be converted. An integer doesn't make it one.
+        // Together with a DOUBLE or an integer it is a DOUBLE, also where another column has to be converted;
+        // beside a bare NULL literal it stays FLOAT16.
         for ([_][3][]const u8{
             .{ "h", "h", "{\"n\":2}\n" },
-            .{ "h", "id", "{\"n\":1}\n" },
+            .{ "h", "NULL", "{\"n\":1}\n" },
+            .{ "h", "id", "{\"n\":0}\n" },
             .{ "h", "CAST(id AS DOUBLE) + 0.5", "{\"n\":0}\n" },
             .{ "h, id", "CAST(id AS DOUBLE) + 0.5, 1.5e0", "{\"n\":0}\n" },
         }) |case| {
@@ -10888,5 +10890,73 @@ test "engine types: lag and lead defaults on FLOAT and FLOAT16 round to f32 and 
     }) |bad| {
         const sql = try std.mem.replaceOwned(u8, a, bad, "$f", path);
         try t.expectError(error.WindowDefaultType, runJsonl(a, sql, 1));
+    }
+}
+
+test "engine types: FLOAT16 unioned with INTEGER or BIGINT compares as DOUBLE" {
+    const t = std.testing;
+    var tmp = @import("../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const h_vals = [_]f64{ 1.0, 2.5 };
+    try writeParquetFile(a, tmp.dir, "f16.parquet", &.{
+        .{ .name = "x", .meaning = C.Meaning.float16, .nullable = false },
+    }, .{ .len = 2, .columns = &.{.{ .data = .{ .double = &h_vals } }} });
+    try writeParquetFile(a, tmp.dir, "i32.parquet", &.{
+        .{ .name = "x", .meaning = C.Meaning.int32, .nullable = false },
+    }, .{ .len = 2, .columns = &.{.{ .data = .{ .int = &.{ 16777216, 16777217 } } }} });
+    try writeParquetFile(a, tmp.dir, "i64.parquet", &.{
+        .{ .name = "x", .meaning = C.Meaning.int64, .nullable = false },
+    }, .{ .len = 3, .columns = &.{.{ .data = .{ .int = &.{ 16777216, 16777217, 999999999999999 } } }} });
+    const f16_p = try tmp.dir.realPathFileAlloc(futex_io, "f16.parquet", a);
+    const i32_p = try tmp.dir.realPathFileAlloc(futex_io, "i32.parquet", a);
+    const i64_p = try tmp.dir.realPathFileAlloc(futex_io, "i64.parquet", a);
+
+    // FLOAT16 with INTEGER or BIGINT in both orders, UNION ALL and UNION: =, <, IN, HAVING.
+    for ([_]struct { left: []const u8, right: []const u8, has_big: bool }{
+        .{ .left = f16_p, .right = i32_p, .has_big = false },
+        .{ .left = i32_p, .right = f16_p, .has_big = false },
+        .{ .left = f16_p, .right = i64_p, .has_big = true },
+        .{ .left = i64_p, .right = f16_p, .has_big = true },
+    }) |pair| {
+        for ([_][]const u8{ "UNION ALL", "UNION" }) |op| {
+            const sub = try std.fmt.allocPrint(a, "(SELECT x FROM '{s}' {s} SELECT x FROM '{s}') s", .{
+                pair.left, op, pair.right,
+            });
+            for ([_][2][]const u8{
+                .{ "SELECT x FROM $s WHERE x = 16777217", "{\"x\":16777217}\n" },
+                .{ "SELECT x FROM $s WHERE x < 16777217 ORDER BY x", "{\"x\":1}\n{\"x\":2.5}\n{\"x\":16777216}\n" },
+                .{ "SELECT x FROM $s WHERE x IN (16777217, 2.5) ORDER BY x", "{\"x\":2.5}\n{\"x\":16777217}\n" },
+                .{ "SELECT x FROM $s GROUP BY x HAVING x = 16777217", "{\"x\":16777217}\n" },
+            }) |case| {
+                const sql = try std.mem.replaceOwned(u8, a, case[0], "$s", sub);
+                errdefer std.debug.print("{s}\n", .{sql});
+                try t.expectEqualStrings(case[1], try runJsonl(a, sql, 1));
+            }
+            if (pair.has_big) {
+                for ([_][]const u8{
+                    "SELECT x FROM $s WHERE x = 999999999999999",
+                    "SELECT x FROM $s WHERE x IN (999999999999999)",
+                    "SELECT x FROM $s GROUP BY x HAVING x = 999999999999999",
+                }) |q| {
+                    const sql = try std.mem.replaceOwned(u8, a, q, "$s", sub);
+                    try t.expectEqualStrings("{\"x\":999999999999999}\n", try runJsonl(a, sql, 1));
+                }
+            }
+        }
+    }
+    // EXCEPT, 3-way union, and bare NULL + FLOAT16 + BIGINT also widen to DOUBLE.
+    for ([_][]const u8{
+        "SELECT x FROM (SELECT x FROM '$i' EXCEPT SELECT x FROM '$h') s WHERE x = 16777217",
+        "SELECT x FROM (SELECT x FROM '$h' UNION ALL SELECT x FROM '$h' UNION ALL SELECT x FROM '$i') s " ++
+            "WHERE x = 16777217",
+        "SELECT x FROM (SELECT NULL AS x FROM '$h' UNION ALL SELECT x FROM '$h' UNION ALL SELECT x FROM '$i') s " ++
+            "WHERE x = 16777217",
+    }) |tpl| {
+        const s1 = try std.mem.replaceOwned(u8, a, tpl, "$h", f16_p);
+        const sql = try std.mem.replaceOwned(u8, a, s1, "$i", i64_p);
+        try t.expectEqualStrings("{\"x\":16777217}\n", try runJsonl(a, sql, 1));
     }
 }

@@ -333,5 +333,9 @@
       }
     },
     "case": {"id": "column-kinds:${pair}:answers-${q}", "fixture": "${fx}", "cli": ["query", "--query", "${zsql}"], "axes": "jobs", "oracle": {"compare": "tied_rows", "sql": "${dsql}"}}}
+  ],
+  "cases": [
+    {"id": "column-kinds:set-operation:refuse:int96-nanos", "fixture": "ck_int96_nanos", "cli": ["query", "--query", "SELECT h FROM '{fixture:ck_int96_nanos-0}' UNION SELECT h FROM '{fixture:ck_int96_nanos-1}'", "--summary=json"], "refuse": {"error": "SetOperationTypes", "diag": "INT96", "exit": 2}},
+    {"id": "column-kinds:set-operation:int96-nanos-epoch", "fixture": "ck_int96_nanos", "cli": ["query", "--query", "SELECT epoch_ns(h) AS t FROM '{fixture:ck_int96_nanos-0}' UNION ALL SELECT epoch_ns(h) AS t FROM '{fixture:ck_int96_nanos-1}'"], "axes": "jobs", "oracle": {"compare": "tied_rows", "sql": "SELECT epoch_ns(h::TIMESTAMP_NS) AS t FROM '{fixture:ck_int96_nanos-0}' UNION ALL SELECT epoch_ns(h) AS t FROM '{fixture:ck_int96_nanos-1}'"}}
   ]
 }

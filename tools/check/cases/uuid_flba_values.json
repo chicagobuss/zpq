@@ -28,6 +28,9 @@
     {"id": "uuid_flba:refuse:uuid-mix-blob", "fixture": "uf", "cli": ["query", "--query", "SELECT CASE WHEN b THEN u1 ELSE y END AS v FROM '{path}'", "--summary=json"], "refuse": {"error": "TypeMismatch", "diag": "CASE mixes UUID", "exit": 2}},
     {"id": "uuid_flba:refuse:uuid-compare-varchar", "fixture": "uf", "cli": ["query", "--query", "SELECT id FROM '{path}' WHERE u1 < s", "--summary=json"], "refuse": {"error": "TypeMismatch", "diag": "UUID < VARCHAR", "exit": 2}},
     {"id": "uuid_flba:refuse:uuid-like", "fixture": "uf", "cli": ["query", "--query", "SELECT id FROM '{path}' WHERE u1 LIKE '00%'", "--summary=json"], "refuse": {"error": "UnsupportedType", "diag": "UUID", "exit": 2}},
-    {"id": "uuid_flba:refuse:uuid-lag-default", "fixture": "uf", "cli": ["query", "--query", "SELECT lag(u1, 1, '00000000-0000-0000-0000-000000000000') OVER (ORDER BY id) AS v FROM '{path}'"], "refuse": {"error": "exit 2", "diag": "the default of lag / lead does not fit", "exit": 2}}
+    {"id": "uuid_flba:refuse:uuid-lag-default", "fixture": "uf", "cli": ["query", "--query", "SELECT lag(u1, 1, '00000000-0000-0000-0000-000000000000') OVER (ORDER BY id) AS v FROM '{path}'"], "refuse": {"error": "exit 2", "diag": "the default of lag / lead does not fit", "exit": 2}},
+    {"id": "uuid_flba:refuse:uuid-computed-like", "fixture": "uf", "cli": ["query", "--query", "SELECT id FROM '{path}' WHERE coalesce(u1, u2) LIKE '00%'", "--summary=json"], "refuse": {"error": "UnsupportedType", "diag": "got UUID", "exit": 2}},
+    {"id": "uuid_flba:refuse:flba-computed-like", "fixture": "uf", "cli": ["query", "--query", "SELECT id FROM '{path}' WHERE CASE WHEN b THEN f4a ELSE f4b END LIKE '%a%'", "--summary=json"], "refuse": {"error": "UnsupportedType", "diag": "got BLOB", "exit": 2}},
+    {"id": "uuid_flba:uuid-cast-like", "fixture": "uf", "sql": "SELECT id FROM (SELECT id, coalesce(u1, u2) AS u FROM '{path}') q WHERE CAST(u AS VARCHAR) LIKE '%5678%' ORDER BY id", "axes": [{"jobs": 1}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT id FROM (SELECT id, coalesce(u1, u2) AS u FROM '{path}') q WHERE CAST(u AS VARCHAR) LIKE '%5678%' ORDER BY id"}}
   ]
 }

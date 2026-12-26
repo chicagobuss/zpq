@@ -235,6 +235,10 @@
       "fixture": "iv_tbl",
       "cli": ["query", "--query", "WITH w AS (SELECT id, iv FROM '{path}') SELECT id, lag(iv) OVER (ORDER BY id) AS v FROM w", "--summary=json"],
       "refuse": {"error": "TypeMismatch", "diag": "INTERVAL values can only be selected, counted, or checked for NULL", "exit": 2}
-    }
+    },
+    {"id": "interval:refuse:window-order", "fixture": "iv_tbl", "cli": ["query", "--query", "SELECT id, rank() OVER (ORDER BY iv) AS r FROM '{path}'", "--summary=json"], "refuse": {"error": "TypeMismatch", "diag": "ORDER BY INTERVAL", "exit": 2}},
+    {"id": "interval:refuse:window-partition", "fixture": "iv_tbl", "cli": ["query", "--query", "SELECT id FROM '{path}' QUALIFY row_number() OVER (PARTITION BY g, iv ORDER BY id) = 1", "--summary=json"], "refuse": {"error": "TypeMismatch", "diag": "PARTITION BY INTERVAL", "exit": 2}},
+    {"id": "interval:refuse:window-shared-order", "fixture": "iv_tbl", "cli": ["query", "--query", "SELECT rank() OVER (ORDER BY id) AS r, count(*) OVER (ORDER BY iv ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS n FROM '{path}'", "--summary=json"], "refuse": {"error": "TypeMismatch", "diag": "ORDER BY INTERVAL", "exit": 2}},
+    {"id": "interval:window-count", "fixture": "iv_tbl", "sql": "SELECT id, count(iv) OVER (PARTITION BY g ORDER BY id) AS n FROM '{path}' ORDER BY id", "axes": [{"jobs": 1}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT id, count(iv) OVER (PARTITION BY g ORDER BY id) AS n FROM '{path}' ORDER BY id"}}
   ]
 }

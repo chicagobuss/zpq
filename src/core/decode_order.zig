@@ -1,6 +1,5 @@
-//! Decode-error ordering, evaluated only after a decoder has failed. Pages are the failing units: their first
-//! logical row wins, then the projected column's position. Each page keeps the decoder's established checks.
-const std = @import("std");
+//! Decode-error site recorded for a column chunk so a decode failure names its row group, column, page, encoding, and
+//! value.
 const schema = @import("schema.zig");
 
 pub const Site = struct {
@@ -9,7 +8,4 @@ pub const Site = struct {
     page: ?u32 = null,
     encoding: ?schema.Encoding = null,
     value: ?i128 = null,
-    // An unverified execution marker must not sort ahead of a reproduced page.
-    first_row: usize = std.math.maxInt(usize),
-    projection: usize = std.math.maxInt(usize),
 };

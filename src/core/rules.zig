@@ -13,15 +13,6 @@ const expr_agg = @import("expr/aggregate/types.zig");
 pub const Dialect = enum {
     sql,
     flags,
-    /// Temporary compatibility column holding the browser ABI's exact current
-    /// behavior (SQL parsing with flags-style filter and temporal aggregate
-    /// semantics). Removable once aligned with `sql`.
-    wasm,
-    /// Decoded v1/v2 wire plans: each filter comparison takes its meaning from
-    /// its own literal's kind (`.flag_token` follows flags rules, `.sql_*`
-    /// follows SQL rules), and `sum`/`avg` on temporal columns consults only
-    /// the `sql_temporals` flag of the call that carries it.
-    wire,
 };
 
 pub const CompareOp = enum { eq, ne, ord };
@@ -68,7 +59,7 @@ pub const CompareAction = union(enum) {
     refuse: Refusal,
 };
 
-pub const TemporalAggAction = enum { refuse, raw_ticks, from_call };
+pub const TemporalAggAction = enum { refuse, raw_ticks };
 
 pub const FilterSurface = struct {
     col_vs_col: bool,
@@ -77,9 +68,6 @@ pub const FilterSurface = struct {
     expr_null_check: bool,
     expr_like: bool,
 };
-
-pub const ColumnOrderFlag = enum { ignore, allow_non_csv };
-pub const BindOrder = enum { calls_filter_keys, filter_keys_calls };
 
 /// Structural depth caps kept separate by reason (see `limits.zig`).
 pub const DepthLimits = struct {
@@ -96,47 +84,15 @@ pub const DepthLimits = struct {
 
 pub const Rules = struct {
     dialect: Dialect,
-    group_by_select_alias: bool,
-    column_order_flag: ColumnOrderFlag,
-    bind_order: BindOrder,
     limits: DepthLimits,
 
     pub const sql: Rules = forDialect(.sql);
     pub const flags: Rules = forDialect(.flags);
-    pub const wasm: Rules = forDialect(.wasm);
-    pub const wire: Rules = forDialect(.wire);
 
     pub fn forDialect(dialect: Dialect) Rules {
-        const d = DepthLimits.fromLimits(limits.default);
-        return switch (dialect) {
-            .sql => .{
-                .dialect = .sql,
-                .group_by_select_alias = true,
-                .column_order_flag = .ignore,
-                .bind_order = .calls_filter_keys,
-                .limits = d,
-            },
-            .flags => .{
-                .dialect = .flags,
-                .group_by_select_alias = false,
-                .column_order_flag = .allow_non_csv,
-                .bind_order = .filter_keys_calls,
-                .limits = d,
-            },
-            .wasm => .{
-                .dialect = .wasm,
-                .group_by_select_alias = true,
-                .column_order_flag = .ignore,
-                .bind_order = .calls_filter_keys,
-                .limits = d,
-            },
-            .wire => .{
-                .dialect = .wire,
-                .group_by_select_alias = false,
-                .column_order_flag = .ignore,
-                .bind_order = .calls_filter_keys,
-                .limits = d,
-            },
+        return .{
+            .dialect = dialect,
+            .limits = DepthLimits.fromLimits(limits.default),
         };
     }
 
@@ -144,7 +100,7 @@ pub const Rules = struct {
         // NULL compares UNKNOWN even on INTERVAL (`filter/parser.zig:1691`).
         if (lit_kind == .sql_null) return .always_unknown;
         return switch (self.dialect) {
-            .sql, .wire => switch (col_class) {
+            .sql => switch (col_class) {
                 .interval => switch (lit_kind) {
                     .flag_token, .sql_string, .sql_int, .sql_number, .sql_bool, .sql_typed => .{ .refuse = .interval_compare },
                     .sql_null => unreachable,
@@ -187,7 +143,7 @@ pub const Rules = struct {
                     .sql_null => unreachable,
                 },
             },
-            .flags, .wasm => switch (col_class) {
+            .flags => switch (col_class) {
                 .interval => switch (lit_kind) {
                     .flag_token, .sql_string, .sql_int, .sql_number, .sql_bool, .sql_typed => .{ .refuse = .interval_compare },
                     .sql_null => unreachable,
@@ -223,14 +179,14 @@ pub const Rules = struct {
     pub fn inMemberOnVarchar(self: Rules, lit_kind: LiteralKind) CompareAction {
         if (lit_kind == .sql_null) return .always_unknown;
         return switch (self.dialect) {
-            .sql, .wire => switch (lit_kind) {
+            .sql => switch (lit_kind) {
                 .sql_int, .sql_string, .flag_token => .cast_varchar_to_i64,
                 .sql_number => .{ .refuse = .varchar_vs_number },
                 .sql_bool => .{ .refuse = .varchar_vs_bool },
                 .sql_typed => .{ .refuse = .typed_literal_column },
                 .sql_null => unreachable,
             },
-            .flags, .wasm => switch (lit_kind) {
+            .flags => switch (lit_kind) {
                 .flag_token, .sql_string, .sql_int, .sql_number, .sql_bool, .sql_typed => .compare_as_column,
                 .sql_null => unreachable,
             },
@@ -256,24 +212,7 @@ pub const Rules = struct {
                 .arg_min,
                 => .raw_ticks,
             },
-            .wire => switch (func) {
-                .sum, .avg => .from_call,
-                .count,
-                .count_distinct,
-                .min,
-                .max,
-                .var_samp,
-                .var_pop,
-                .stddev_samp,
-                .stddev_pop,
-                .approx_count_distinct,
-                .quantile_cont,
-                .string_agg,
-                .arg_max,
-                .arg_min,
-                => .raw_ticks,
-            },
-            .flags, .wasm => switch (func) {
+            .flags => switch (func) {
                 .count,
                 .count_distinct,
                 .sum,
@@ -296,14 +235,14 @@ pub const Rules = struct {
 
     pub fn filterSurface(self: Rules) FilterSurface {
         return switch (self.dialect) {
-            .sql, .wire => .{
+            .sql => .{
                 .col_vs_col = true,
                 .ilike = true,
                 .expr_in = true,
                 .expr_null_check = true,
                 .expr_like = true,
             },
-            .flags, .wasm => .{
+            .flags => .{
                 .col_vs_col = false,
                 .ilike = false,
                 .expr_in = false,
@@ -318,8 +257,6 @@ test "rules: exhaustive compare, temporalAgg, surface, and limits" {
     const t = std.testing;
     const sql = Rules.forDialect(.sql);
     const flags = Rules.forDialect(.flags);
-    const wasm = Rules.forDialect(.wasm);
-    const wire = Rules.forDialect(.wire);
 
     // Every (Dialect, CompareOp, LiteralKind, ColumnClass) cell is total and satisfies core invariants.
     for (std.enums.values(Dialect)) |d| {
@@ -338,75 +275,38 @@ test "rules: exhaustive compare, temporalAgg, surface, and limits" {
         }
     }
 
-    // Key SQL vs flags vs WASM cells.
+    // Key SQL vs flags cells.
     try t.expectEqual(CompareAction.cast_varchar_to_i64, sql.compare(.eq, .sql_int, .varchar));
     try t.expectEqual(CompareAction.cast_varchar_to_i64, sql.compare(.ne, .sql_int, .varchar));
     try t.expectEqual(CompareAction{ .refuse = .varchar_vs_number }, sql.compare(.ord, .sql_int, .varchar));
     try t.expectEqual(CompareAction{ .refuse = .varchar_vs_number }, sql.compare(.eq, .sql_number, .varchar));
     try t.expectEqual(CompareAction{ .refuse = .varchar_vs_bool }, sql.compare(.eq, .sql_bool, .varchar));
     try t.expectEqual(CompareAction.compare_as_column, flags.compare(.eq, .sql_int, .varchar));
-    try t.expectEqual(CompareAction.compare_as_column, wasm.compare(.eq, .sql_int, .varchar));
 
     try t.expectEqual(CompareAction{ .refuse = .temporal_vs_number }, sql.compare(.ord, .sql_int, .temporal));
     try t.expectEqual(CompareAction.temporal_string_strict, sql.compare(.ord, .sql_string, .temporal));
     try t.expectEqual(CompareAction.temporal_raw_ticks, flags.compare(.ord, .sql_int, .temporal));
-    try t.expectEqual(CompareAction.temporal_raw_ticks, wasm.compare(.ord, .sql_int, .temporal));
 
     try t.expectEqual(CompareAction.float_keep_double, sql.compare(.eq, .sql_number, .float32));
     try t.expectEqual(CompareAction.float_round_f32, flags.compare(.eq, .sql_number, .float32));
-    try t.expectEqual(CompareAction.float_round_f32, wasm.compare(.eq, .sql_number, .float32));
     // FLOAT16 flag tokens compare in DOUBLE (compare_as_column), never rounded to f32; SQL numbers stay float_keep_double.
     try t.expectEqual(CompareAction.compare_as_column, flags.compare(.eq, .flag_token, .float16));
-    try t.expectEqual(CompareAction.compare_as_column, wasm.compare(.eq, .flag_token, .float16));
     try t.expectEqual(CompareAction.compare_as_column, sql.compare(.eq, .flag_token, .float16));
-    try t.expectEqual(CompareAction.compare_as_column, wire.compare(.eq, .flag_token, .float16));
     try t.expectEqual(CompareAction.float_keep_double, sql.compare(.eq, .sql_number, .float16));
-    try t.expectEqual(CompareAction.float_keep_double, wire.compare(.eq, .sql_number, .float16));
     try t.expectEqual(CompareAction.compare_as_column, flags.compare(.eq, .sql_number, .float16));
-    try t.expectEqual(CompareAction.compare_as_column, wasm.compare(.eq, .sql_number, .float16));
-
-    // Decoded wire plans match flags on every flag_token cell and SQL on every cell.
-    for (std.enums.values(CompareOp)) |op| {
-        for (std.enums.values(ColumnClass)) |cc| {
-            try t.expectEqual(flags.compare(op, .flag_token, cc), wire.compare(op, .flag_token, cc));
-            for (std.enums.values(LiteralKind)) |lk| {
-                try t.expectEqual(sql.compare(op, lk, cc), wire.compare(op, lk, cc));
-            }
-        }
-    }
-    try t.expectEqual(TemporalAggAction.from_call, wire.temporalAgg(.sum));
-    try t.expectEqual(TemporalAggAction.from_call, wire.temporalAgg(.avg));
-    try t.expectEqual(TemporalAggAction.raw_ticks, wire.temporalAgg(.min));
-    try t.expect(wire.filterSurface().col_vs_col and wire.filterSurface().ilike and wire.filterSurface().expr_in and wire.filterSurface().expr_null_check and wire.filterSurface().expr_like);
-    try t.expect(sql.group_by_select_alias);
-    try t.expect(wasm.group_by_select_alias);
-    try t.expect(!flags.group_by_select_alias);
-    try t.expect(!wire.group_by_select_alias);
-    try t.expectEqual(ColumnOrderFlag.ignore, sql.column_order_flag);
-    try t.expectEqual(ColumnOrderFlag.allow_non_csv, flags.column_order_flag);
-    try t.expectEqual(ColumnOrderFlag.ignore, wasm.column_order_flag);
-    try t.expectEqual(ColumnOrderFlag.ignore, wire.column_order_flag);
 
     try t.expectEqual(CompareAction.cast_varchar_to_i64, sql.inMemberOnVarchar(.sql_int));
     try t.expectEqual(CompareAction{ .refuse = .typed_literal_column }, sql.inMemberOnVarchar(.sql_typed));
     try t.expectEqual(CompareAction.compare_as_column, flags.inMemberOnVarchar(.sql_int));
-    try t.expectEqual(CompareAction.compare_as_column, wasm.inMemberOnVarchar(.sql_int));
 
     try t.expectEqual(TemporalAggAction.refuse, sql.temporalAgg(.sum));
     try t.expectEqual(TemporalAggAction.refuse, sql.temporalAgg(.avg));
     try t.expectEqual(TemporalAggAction.raw_ticks, sql.temporalAgg(.min));
     try t.expectEqual(TemporalAggAction.raw_ticks, flags.temporalAgg(.sum));
     try t.expectEqual(TemporalAggAction.raw_ticks, flags.temporalAgg(.avg));
-    try t.expectEqual(TemporalAggAction.raw_ticks, wasm.temporalAgg(.sum));
 
     try t.expect(sql.filterSurface().col_vs_col and sql.filterSurface().ilike and sql.filterSurface().expr_in and sql.filterSurface().expr_null_check and sql.filterSurface().expr_like);
     try t.expect(!flags.filterSurface().col_vs_col and !flags.filterSurface().ilike and !flags.filterSurface().expr_in and !flags.filterSurface().expr_null_check and !flags.filterSurface().expr_like);
-    try t.expect(!wasm.filterSurface().col_vs_col and !wasm.filterSurface().ilike and !wasm.filterSurface().expr_in and !wasm.filterSurface().expr_null_check and !wasm.filterSurface().expr_like);
-
-    try t.expectEqual(BindOrder.calls_filter_keys, sql.bind_order);
-    try t.expectEqual(BindOrder.filter_keys_calls, flags.bind_order);
-    try t.expectEqual(BindOrder.calls_filter_keys, wasm.bind_order);
-    try t.expectEqual(BindOrder.calls_filter_keys, wire.bind_order);
 
     try t.expectEqual(limits.default.expression_depth, sql.limits.recursion);
     try t.expectEqual(limits.default.filter_group_depth, sql.limits.filter_group);

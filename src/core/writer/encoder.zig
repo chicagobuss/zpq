@@ -2482,53 +2482,6 @@ fn encodeSegmentsViaPlan(arena: std.mem.Allocator, in: ColumnInput) Error!Encode
     return p.finishSegments(arena, pages);
 }
 
-fn decodeViaSliceReader(
-    arena: std.mem.Allocator,
-    elem: schema.SchemaElement,
-    enc: EncodedColumn,
-    n: usize,
-) !column_view.Column {
-    const slice_reader = @import("../consumer/slice_reader.zig");
-    var file_meta: schema.FileMetaData = .{
-        .version = 2,
-        .schema = .empty,
-        .num_rows = @intCast(n),
-        .created_by = null,
-        .row_groups = .empty,
-    };
-    try file_meta.schema.append(arena, .{
-        .type = null,
-        .type_length = null,
-        .repetition_type = .REQUIRED,
-        .name = "schema",
-        .num_children = 1,
-        .scale = null,
-        .precision = null,
-        .field_id = null,
-    });
-    var elem_named = elem;
-    if (enc.meta.path_in_schema.items.len == 1) elem_named.name = enc.meta.path_in_schema.items[0];
-    try file_meta.schema.append(arena, elem_named);
-    var columns: std.ArrayList(schema.ColumnChunk) = .empty;
-    try columns.append(arena, .{ .file_path = null, .file_offset = 0, .meta_data = enc.meta });
-    try file_meta.row_groups.append(arena, .{
-        .columns = columns,
-        .total_byte_size = @intCast(enc.bytes.len),
-        .num_rows = @intCast(n),
-    });
-    var reader = (try slice_reader.SliceReader.init(
-        arena,
-        testing.allocator,
-        &file_meta.row_groups.items[0],
-        &file_meta,
-        .{ .bytes = enc.bytes, .byte_origin = 0 },
-        0,
-        .{},
-    )).?;
-    defer reader.deinit();
-    return reader.next(arena, n);
-}
-
 test "statistics populate legacy bounds only where their signed order is the type order" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -2671,7 +2624,7 @@ test "encodeColumn string with mixed nulls writes valid OPTIONAL page" {
     // encodeColumn with the source's def_levels carried through.
     const column = @import("../parquet/column.zig");
     const meta_mod = @import("../parquet/metadata.zig");
-    const file_bytes = meta_mod.readFileSlice("data/benchmark_100mb.parquet", testing.allocator) catch |err| {
+    const file_bytes = @import("../parquet/test_fixtures.zig").readFileSlice("data/benchmark_100mb.parquet", testing.allocator) catch |err| {
         if (err == error.FileNotFound) return; // missing fixture
         return err;
     };
@@ -2873,7 +2826,7 @@ test "encodeDecimalFlba round-trips i128 through SliceReader (DECIMAL(38,8))" {
     const enc = try encodeViaPlan(arena, .{ .values = .{ .i128 = col }, .schema_elem = &elem, .path_in_schema = &[_][]const u8{"cost"}, .codec = .UNCOMPRESSED });
     try testing.expectEqual(schema.Type.FIXED_LEN_BYTE_ARRAY, enc.meta.type);
 
-    const back = (try decodeViaSliceReader(arena, elem, enc, vals.len)).f64.unscaled.?.i128;
+    const back = (try @import("test_decode.zig").decodeViaSliceReader(arena, elem, enc, vals.len)).f64.unscaled.?.i128;
     for (vals, 0..) |v, i| try testing.expectEqual(v, back[i]);
 }
 
@@ -3403,7 +3356,7 @@ test "a FIXED_LEN_BYTE_ARRAY column is written in FLBA's PLAIN form (no lengths)
     try testing.expectEqualSlices(u8, try std.mem.concat(a, u8, &unrelated), plain_pages[0].payload);
     try testing.expect(std.mem.indexOfScalar(schema.Encoding, plain.meta.encodings.items, .DELTA_LENGTH_BYTE_ARRAY) ==
         null);
-    const plain_back = (try decodeViaSliceReader(a, required, plain, 200)).string;
+    const plain_back = (try @import("test_decode.zig").decodeViaSliceReader(a, required, plain, 200)).string;
     for (unrelated, plain_back.values) |want, got| try testing.expectEqualSlices(u8, want, got);
 
     // Nullable: the page ends with the present values alone, after the definition levels.
@@ -3442,7 +3395,7 @@ test "a FIXED_LEN_BYTE_ARRAY column is written in FLBA's PLAIN form (no lengths)
     const dict_pages = try testPages(a, dict.bytes);
     try testing.expectEqual(schema.PageType.DICTIONARY_PAGE, dict_pages[0].header.type);
     try testing.expectEqualSlices(u8, try std.mem.concat(a, u8, entries[0..3]), dict_pages[0].payload);
-    const dict_back = (try decodeViaSliceReader(a, required, dict, 200)).string;
+    const dict_back = (try @import("test_decode.zig").decodeViaSliceReader(a, required, dict, 200)).string;
     for (repeated, dict_back.values) |want, got| try testing.expectEqualSlices(u8, want, got);
     const coded = try encodeViaPlan(a, .{
         .values = .{ .string = .{ .values = &.{}, .codes = &codes, .dict = &entries } },
@@ -3982,7 +3935,7 @@ test "a chunk under a small page target splits into pages that read back as the 
         const enc = try encodeViaPlan(a, splitInput(.{ .i128 = .{ .values = vals } }, &elem, .UNCOMPRESSED));
         try testing.expect(enc.pages.len >= n * 16 / 300);
         try testing.expectEqual(@as(usize, n), try expectPagesWithin(a, enc, limit));
-        const back = (try decodeViaSliceReader(a, elem, enc, n)).f64.unscaled.?.i128;
+        const back = (try @import("test_decode.zig").decodeViaSliceReader(a, elem, enc, n)).f64.unscaled.?.i128;
         try testing.expectEqualSlices(i128, vals, back);
     }
 }

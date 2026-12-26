@@ -1869,7 +1869,7 @@ test "copied: bounds longer than the column's values aren't handed on, in the fo
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const file_bytes = metadata_mod.readFileSlice("ci/fixtures/parquet/writer_stats.parquet", a) catch |err| {
+    const file_bytes = @import("../../core/parquet/test_fixtures.zig").readFileSlice("ci/fixtures/parquet/writer_stats.parquet", a) catch |err| {
         if (err == error.FileNotFound) return error.SkipZigTest;
         return err;
     };
@@ -1929,7 +1929,7 @@ test "copied: old writer (parquet-cpp 1.2.9) OOM propagates instead of dropping 
     const t = std.testing;
     const a = t.allocator;
     const path = "ci/fixtures/parquet/writer_stats.parquet";
-    const file_bytes = metadata_mod.readFileSlice(path, a) catch |err| {
+    const file_bytes = @import("../../core/parquet/test_fixtures.zig").readFileSlice(path, a) catch |err| {
         if (err == error.FileNotFound) return error.SkipZigTest;
         return err;
     };
@@ -2043,7 +2043,7 @@ test "copied: forced retain, FdCache lifecycle, stamp check, retry, and sharing-
     const t = std.testing;
     const a = t.allocator;
     const path = "ci/fixtures/parquet/bloom_keys.parquet";
-    const file_bytes = metadata_mod.readFileSlice(path, a) catch |err| {
+    const file_bytes = @import("../../core/parquet/test_fixtures.zig").readFileSlice(path, a) catch |err| {
         if (err == error.FileNotFound) return error.SkipZigTest;
         return err;
     };
@@ -2272,7 +2272,7 @@ test "copied: INT96 (year 0001) and LIST columns pass through untouched as copie
     // 1. INT96 year 0001 (outside 1677..2262): must copy verbatim without Int96OutOfRange.
     {
         const path = "ci/fixtures/parquet/int96_year1.parquet";
-        const file_bytes = metadata_mod.readFileSlice(path, a) catch |err| {
+        const file_bytes = @import("../../core/parquet/test_fixtures.zig").readFileSlice(path, a) catch |err| {
             if (err == error.FileNotFound) return error.SkipZigTest;
             return err;
         };
@@ -2340,7 +2340,7 @@ test "copied: INT96 (year 0001) and LIST columns pass through untouched as copie
     // 2. LIST column (REPEATED): passes through untouched via per-chunk copy.
     {
         const path = "ci/fixtures/parquet/list_int64.parquet";
-        const file_bytes = metadata_mod.readFileSlice(path, a) catch |err| {
+        const file_bytes = @import("../../core/parquet/test_fixtures.zig").readFileSlice(path, a) catch |err| {
             if (err == error.FileNotFound) return error.SkipZigTest;
             return err;
         };
@@ -2629,7 +2629,7 @@ test "copied: zero-copy coalescing forwards fd and stamp to copyRange and matche
     const t = std.testing;
     const a = t.allocator;
     const path = "ci/fixtures/parquet/bloom_keys.parquet";
-    const file_bytes = metadata_mod.readFileSlice(path, a) catch |err| {
+    const file_bytes = @import("../../core/parquet/test_fixtures.zig").readFileSlice(path, a) catch |err| {
         if (err == error.FileNotFound) return error.SkipZigTest;
         return err;
     };

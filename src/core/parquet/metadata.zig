@@ -637,6 +637,7 @@ fn dottedPathEql(name: []const u8, segments: []const []const u8) bool {
 
 const testing = std.testing;
 const test_fixtures = @import("test_fixtures.zig");
+const readFileSlice = test_fixtures.readFileSlice;
 
 test "open rejects too-small input" {
     try testing.expectError(error.TooSmall, open(testing.allocator, ""));
@@ -1039,12 +1040,6 @@ test "footer open rejects counts, offsets and sizes no valid file can have" {
     try testing.expectEqual(@as(usize, 2), leafCount(&opened));
     try testing.expectEqualStrings("b", (try leafPathSegments(arena, &opened, 1)).?[0]);
     try testing.expect((try leafPathSegments(arena, &opened, 2)) == null);
-}
-
-/// Read a whole file for tests: `pub` so other modules' tests can load parquet-testing fixtures. A missing file is
-/// `error.FileNotFound`, which those tests turn into a skip.
-pub fn readFileSlice(path: []const u8, allocator: std.mem.Allocator) ![]u8 {
-    return @import("../../local_fs.zig").readFile(allocator, path);
 }
 
 test "resolveColumn: bare names bind top-level, dotted paths bind nested, shared names are ambiguous" {

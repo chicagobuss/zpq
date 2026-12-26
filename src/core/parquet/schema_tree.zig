@@ -301,7 +301,7 @@ const testing = std.testing;
 const metadata = @import("metadata.zig");
 
 fn readFile(arena: std.mem.Allocator, path: []const u8) ![]u8 {
-    return metadata.readFileSlice(path, arena);
+    return @import("test_fixtures.zig").readFileSlice(path, arena);
 }
 
 /// In-memory LIST<STRUCT{ts, code}> schema beside flat leaves (`id`, `score`):

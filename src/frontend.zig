@@ -1680,7 +1680,7 @@ test "glob: keys the listing escapes come back as they were written, and read" {
     var tmp = @import("test_scratch.zig").tmpDir(.{});
     defer tmp.cleanup();
 
-    const fixture_bytes = try metadata.readFileSlice("ci/fixtures/parquet/group_order.parquet", a);
+    const fixture_bytes = try @import("core/parquet/test_fixtures.zig").readFileSlice("ci/fixtures/parquet/group_order.parquet", a);
     const fixture_meta = try metadata.open(a, fixture_bytes);
     const rows = fixture_meta.num_rows;
 

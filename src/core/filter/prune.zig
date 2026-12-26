@@ -970,7 +970,7 @@ test "bounds are unreadable under an undeclared column order or an unordered ann
 test "full match: per-row-group decisions on a real footer" {
     const metadata = @import("../parquet/metadata.zig");
     // Unsigned columns prune in unsigned order but are never proven fully matching.
-    const bytes = try metadata.readFileSlice("ci/fixtures/parquet/full_match.parquet", testing.allocator);
+    const bytes = try test_fixtures.readFileSlice("ci/fixtures/parquet/full_match.parquet", testing.allocator);
     defer testing.allocator.free(bytes);
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -1012,7 +1012,7 @@ test "full match: per-row-group decisions on a real footer" {
 
 test "unsigned columns: row-group decisions read bounds unsigned" {
     const metadata = @import("../parquet/metadata.zig");
-    const bytes = try metadata.readFileSlice("ci/fixtures/parquet/unsigned_order.parquet", testing.allocator);
+    const bytes = try test_fixtures.readFileSlice("ci/fixtures/parquet/unsigned_order.parquet", testing.allocator);
     defer testing.allocator.free(bytes);
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();

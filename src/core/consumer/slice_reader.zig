@@ -724,7 +724,7 @@ test "SliceReader.skip reads the rows after it as decoding every row would, pass
     // (tools/zpq-gen topn_gather).
     var put_off: usize = 0;
     for ([_][]const u8{ "ci/fixtures/parquet/topn_gather_a.parquet", "ci/fixtures/parquet/topn_gather_b.parquet" }) |path| {
-        const bytes = metadata.readFileSlice(path, testing.allocator) catch |err| {
+        const bytes = @import("../parquet/test_fixtures.zig").readFileSlice(path, testing.allocator) catch |err| {
             if (err == error.FileNotFound) return error.SkipZigTest;
             return err;
         };
@@ -855,7 +855,7 @@ test "a slice has levels from its first page on that has a null, whether its pag
     for (seen.values) |times| try t.expect(times > 0);
     // Columns whose pages turn from codes to values, and that have a null in nearly every page.
     for ([_][]const u8{ "ci/fixtures/parquet/topn_gather_a.parquet", "ci/fixtures/parquet/dictionary_fallback.parquet" }) |path| {
-        const bytes = try metadata.readFileSlice(path, a);
+        const bytes = try @import("../parquet/test_fixtures.zig").readFileSlice(path, a);
         const meta = try metadata.open(a, bytes);
         try expectLevels(a, bytes, &meta, &seen);
     }
@@ -908,7 +908,7 @@ fn expectLevels(a: std.mem.Allocator, bytes: []const u8, meta: *const schema.Fil
 
 test "SliceReader borrow_page skips slice copies inside a page and copies across pages" {
     const testing = std.testing;
-    const bytes = metadata.readFileSlice("ci/fixtures/parquet/topn_gather_a.parquet", testing.allocator) catch |err| {
+    const bytes = @import("../parquet/test_fixtures.zig").readFileSlice("ci/fixtures/parquet/topn_gather_a.parquet", testing.allocator) catch |err| {
         if (err == error.FileNotFound) return error.SkipZigTest;
         return err;
     };
@@ -1027,7 +1027,7 @@ fn expectSameColumn(want: column_view.Column, got: column_view.Column) !void {
 
 test "a pooled slice reader reuses its page and decodes the same rows" {
     const testing = std.testing;
-    const bytes = try metadata.readFileSlice("ci/fixtures/parquet/topn_gather_a.parquet", testing.allocator);
+    const bytes = try @import("../parquet/test_fixtures.zig").readFileSlice("ci/fixtures/parquet/topn_gather_a.parquet", testing.allocator);
     defer testing.allocator.free(bytes);
     var meta = try metadata.open(testing.allocator, bytes);
     defer meta.deinit(testing.allocator);
@@ -1279,7 +1279,7 @@ fn checkDecimalFixture(
     expected_byte_width: u8,
 ) !void {
     const testing = std.testing;
-    const file_bytes = metadata.readFileSlice(fixture_path, testing.allocator) catch |err| {
+    const file_bytes = @import("../parquet/test_fixtures.zig").readFileSlice(fixture_path, testing.allocator) catch |err| {
         if (err == error.FileNotFound) return error.SkipZigTest;
         return err;
     };

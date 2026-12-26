@@ -376,7 +376,7 @@ test "byte copy refuses chunk ranges outside its input" {
 
     // `metadata.open` rejects this footer's negative data_page_offset, but the builders take any FileMetaData: one
     // read without that validation must be refused, not panic on the cast.
-    const hostile = metadata.readFileSlice("ci/fixtures/parquet/negative_data_page_offset.parquet", arena) catch |err| {
+    const hostile = @import("../parquet/test_fixtures.zig").readFileSlice("ci/fixtures/parquet/negative_data_page_offset.parquet", arena) catch |err| {
         if (err == error.FileNotFound) return error.SkipZigTest;
         return err;
     };
@@ -387,7 +387,7 @@ test "byte copy refuses chunk ranges outside its input" {
     try testing.expectEqual(@as(?ByteRange, null), chunkRange(&unchecked.row_groups.items[0].columns.items[0].meta_data.?, hostile.len));
 
     // Ranges a footer can't be checked against on its own: past the end of the input, or past maxInt(i64).
-    const bytes = metadata.readFileSlice("ci/fixtures/parquet/column_order.parquet", arena) catch |err| {
+    const bytes = @import("../parquet/test_fixtures.zig").readFileSlice("ci/fixtures/parquet/column_order.parquet", arena) catch |err| {
         if (err == error.FileNotFound) return error.SkipZigTest;
         return err;
     };
@@ -415,7 +415,7 @@ test "carriedFilter: only a filter that reads whole and agrees with the footer" 
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const bytes = metadata.readFileSlice("ci/fixtures/parquet/bloom_keys.parquet", arena) catch |err| {
+    const bytes = @import("../parquet/test_fixtures.zig").readFileSlice("ci/fixtures/parquet/bloom_keys.parquet", arena) catch |err| {
         if (err == error.FileNotFound) return error.SkipZigTest;
         return err;
     };
@@ -489,7 +489,7 @@ test "writer page headers: copied V1/V2 chunks preserve payloads and relocate di
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const a = arena_state.allocator();
-        const bytes = try metadata.readFileSlice(path, a);
+        const bytes = try @import("../parquet/test_fixtures.zig").readFileSlice(path, a);
         const meta = try metadata.open(a, bytes);
         try testing.expectEqual(.absent, meta.row_groups.items[0].columns.items[0].meta_data.?.writer_stats);
         var out: TestOut = .{ .a = a };

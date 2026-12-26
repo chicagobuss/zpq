@@ -1950,7 +1950,7 @@ pub fn ColumnChunkReader(comptime T: type) type {
 
 const testing = std.testing;
 const metadata = @import("metadata.zig");
-const readFileSlice = metadata.readFileSlice;
+const readFileSlice = @import("test_fixtures.zig").readFileSlice;
 const thrift = @import("../thrift.zig");
 
 test "unsplitByteStreamSplit transposes byte-planes back to PLAIN" {
@@ -2342,7 +2342,7 @@ test "malformed-file fixtures decode or fail cleanly instead of trapping" {
 
     { // A bit-packed level run near the end of a page, asked for in one call, overran the 1024-byte unpack pad.
         // pyarrow reads all 21186 values as 0.
-        const bytes = try metadata.readFileSlice("ci/fixtures/parquet/ARROW-GH-43605.parquet", arena);
+        const bytes = try readFileSlice("ci/fixtures/parquet/ARROW-GH-43605.parquet", arena);
         var meta = try metadata.open(arena, bytes);
         const cm = meta.row_groups.items[0].columns.items[0].meta_data.?;
         const start: usize = @intCast(cm.dictionary_page_offset orelse cm.data_page_offset);
@@ -2355,7 +2355,7 @@ test "malformed-file fixtures decode or fail cleanly instead of trapping" {
         }
     }
     { // A dictionary page header with a negative value count was cast straight to usize.
-        const bytes = try metadata.readFileSlice("ci/fixtures/parquet/ARROW-RS-GH-6229-DICTHEADER.parquet", arena);
+        const bytes = try readFileSlice("ci/fixtures/parquet/ARROW-RS-GH-6229-DICTHEADER.parquet", arena);
         var meta = try metadata.open(arena, bytes);
         const cm = meta.row_groups.items[0].columns.items[1].meta_data.?;
         const start: usize = @intCast(cm.dictionary_page_offset orelse cm.data_page_offset);
@@ -2373,7 +2373,7 @@ test "a file whose schema root carries a physical type decodes its columns" {
     defer arena_inst.deinit();
     const arena = arena_inst.allocator();
 
-    const bytes = try metadata.readFileSlice("ci/fixtures/parquet/typed_root.parquet", arena);
+    const bytes = try readFileSlice("ci/fixtures/parquet/typed_root.parquet", arena);
     var meta = try metadata.open(arena, bytes);
     try testing.expect(meta.schema.items[0].type != null);
     const cols = meta.row_groups.items[0].columns.items;

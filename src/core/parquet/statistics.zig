@@ -503,7 +503,7 @@ test "pageIndexIsPlausible: corpus page indexes are kept except the ones their f
     for (cases) |case| {
         var path_buf: [256]u8 = undefined;
         const path = try std.fmt.bufPrint(&path_buf, "data/parquet-testing/data/{s}", .{case.path});
-        const bytes = metadata.readFileSlice(path, testing.allocator) catch |err| {
+        const bytes = test_fixtures.readFileSlice(path, testing.allocator) catch |err| {
             if (err == error.FileNotFound) {
                 std.debug.print("skipping: {s} not present\n", .{path});
                 return error.SkipZigTest;

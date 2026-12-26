@@ -619,7 +619,7 @@ pub const PageReader = struct {
 
 const testing = std.testing;
 const metadata = @import("metadata.zig");
-const readFileSlice = metadata.readFileSlice;
+const readFileSlice = @import("test_fixtures.zig").readFileSlice;
 
 test "iterate pages of one column from the bench fixture" {
     const fixture_path = "data/benchmark_100mb.parquet";

@@ -2303,7 +2303,7 @@ test "assemble reconstructs a request split across spans and stops at a short re
 }
 
 fn openFixture(a: std.mem.Allocator, path: []const u8) !struct { bytes: []u8, meta: schema.FileMetaData } {
-    const bytes = metadata.readFileSlice(path, a) catch |e| {
+    const bytes = test_fixtures.readFileSlice(path, a) catch |e| {
         if (e == error.FileNotFound) return error.SkipZigTest;
         return e;
     };

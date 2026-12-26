@@ -198,7 +198,7 @@ test "recompressChunk: a codec round trip gives back the chunk byte for byte" {
         .{ .path = "ci/fixtures/parquet/writer_headers_v2.parquet", .via = .ZSTD },
     };
     for (fixtures) |case| {
-        const bytes = try metadata.readFileSlice(case.path, testing.allocator);
+        const bytes = try @import("../parquet/test_fixtures.zig").readFileSlice(case.path, testing.allocator);
         defer testing.allocator.free(bytes);
         var meta = try metadata.open(testing.allocator, bytes);
         defer meta.deinit(testing.allocator);
@@ -358,7 +358,7 @@ test "review: old zpq DECIMAL page bounds are stripped before codec recompressio
 test "recompressChunkTo matches recompressChunk byte for byte, and relocated maps page offsets" {
     const testing = std.testing;
     const metadata = @import("../parquet/metadata.zig");
-    const bytes = try metadata.readFileSlice("ci/fixtures/parquet/topn_gather_a.parquet", testing.allocator);
+    const bytes = try @import("../parquet/test_fixtures.zig").readFileSlice("ci/fixtures/parquet/topn_gather_a.parquet", testing.allocator);
     defer testing.allocator.free(bytes);
     var meta = try metadata.open(testing.allocator, bytes);
     defer meta.deinit(testing.allocator);
@@ -413,7 +413,7 @@ test "recompressChunkTo matches recompressChunk byte for byte, and relocated map
 test "recompressChunk and recompressChunkTo reject corrupt bodies, truncated pages, and oversized inflation" {
     const testing = std.testing;
     const metadata = @import("../parquet/metadata.zig");
-    const bytes = try metadata.readFileSlice("ci/fixtures/parquet/topn_gather_a.parquet", testing.allocator);
+    const bytes = try @import("../parquet/test_fixtures.zig").readFileSlice("ci/fixtures/parquet/topn_gather_a.parquet", testing.allocator);
     defer testing.allocator.free(bytes);
     var meta = try metadata.open(testing.allocator, bytes);
     defer meta.deinit(testing.allocator);

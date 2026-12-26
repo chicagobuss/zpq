@@ -89,3 +89,9 @@ pub fn statsLeaf(t: schema.Type) schema.SchemaElement {
         .field_id = null,
     };
 }
+
+/// Read a whole file for tests: `pub` so other modules' tests can load parquet-testing fixtures. A missing file is
+/// `error.FileNotFound`, which those tests turn into a skip.
+pub fn readFileSlice(path: []const u8, allocator: std.mem.Allocator) ![]u8 {
+    return @import("../../local_fs.zig").readFile(allocator, path);
+}

@@ -318,9 +318,9 @@ test "vector mask and probe agree with the spec's scalar block_check" {
 }
 
 test "parquet-testing bloom_filter.xxhash.bin: the inserted strings are present, others nearly all absent" {
-    const metadata = @import("metadata.zig");
+    const test_fixtures = @import("test_fixtures.zig");
     const path = "data/parquet-testing/data/bloom_filter.xxhash.bin";
-    const bytes = metadata.readFileSlice(path, testing.allocator) catch |e| {
+    const bytes = test_fixtures.readFileSlice(path, testing.allocator) catch |e| {
         if (e == error.FileNotFound) return error.SkipZigTest;
         return e;
     };
@@ -339,7 +339,7 @@ test "parquet-testing bloom_filter.xxhash.bin: the inserted strings are present,
     }
     try testing.expect(misses > 990);
     // The deprecated murmur3 file has another header and must read as "no filter", not as an error.
-    const old = metadata.readFileSlice("data/parquet-testing/data/bloom_filter.bin", testing.allocator) catch return;
+    const old = test_fixtures.readFileSlice("data/parquet-testing/data/bloom_filter.bin", testing.allocator) catch return;
     defer testing.allocator.free(old);
     try testing.expect(bitset(old) == null);
 }

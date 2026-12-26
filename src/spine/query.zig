@@ -1630,7 +1630,7 @@ test "FlagQuery.pieces keeps duplicate inputs, checks versions, and rejects out-
 
     // Length mismatch is rejected before opening any file.
     var mismatch_q: Query = undefined;
-    try t.expectError(error.RowGroupOutOfRange, mismatch_q.initSource(t.allocator, .{ .flags = .{
+    try t.expectError(error.InvalidPlan, mismatch_q.initSource(t.allocator, .{ .flags = .{
         .inputs = &.{ path, path },
         .aggregate = "count(*) AS c",
         .pieces = &.{.{ .path = path, .span = .{ .start = 0, .end = 1, .of = null } }},

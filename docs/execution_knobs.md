@@ -19,6 +19,11 @@ For an ordinary remote read, let M be the smaller of the plan's peak allowance a
 The default window is `max(1 MiB, M/4, min(M/2, 64 MiB))`. At 40 MiB that gives 20 MiB. At 512 MiB
 it gives 128 MiB. The smallest retry can skip read-ahead altogether. Uploads have their own limits.
 
+More reads at once help most if the bucket is far away. Close to it, 16 can be as fast as 64 with fewer requests: on
+arm64 VMs in the bucket's region, with 2 to 8 cores, three queries took 6 to 21% less time at 16 or about the same, and
+sent 17 to 26 requests instead of 43 to 62. In a Lambda function leave the default: with 3008 MB on arm64, the same
+queries took 2 to 4 times as long at 64 as at 8.
+
 A value of the three `ZPQ_S3_` variables above that isn't a whole number in range ends the query with an error that names
 the variable and the range. Timeouts of S3 and Azure: see the Lambda and S3 guide (`lambda-and-s3.md` in the source repository). Cache sizes:
 [Hardware-dependent execution](hardware-execution.md). The depth of expressions in the service and the Lambda:

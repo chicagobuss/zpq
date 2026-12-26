@@ -7146,3 +7146,188 @@ test "plan: rows are counted for the most different values where neither they no
         try t.expectEqual(first == .only_all, counts == 0);
     };
 }
+
+test "plan: grammar forms, digit separators, HAVING literals, and string-literal case in group keys" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const parse = lp.arena_create(128 * 1024) orelse return error.OutOfMemory;
+    defer lp.arena_destroy(parse);
+
+    // 1. Grammar forms: //, TRY_CAST, POSITION(... IN ...), EXTRACT(... FROM ...), SUBSTRING(... FROM/FOR ...),
+    //    and keyword names without `(` stay column names.
+    for ([_][2][]const u8{
+        .{ "SELECT a // 7 AS q FROM t", "SELECT a // 7 AS q FROM t" },
+        .{ "SELECT position('a' IN b) AS p FROM t", "SELECT strpos(b, 'a') AS p FROM t" },
+        .{ "SELECT substring(b FROM 2 FOR 3) AS s FROM t", "SELECT substring(b, 2, 3) AS s FROM t" },
+        .{ "SELECT substring(b FROM 2) AS s FROM t", "SELECT substring(b, 2) AS s FROM t" },
+        .{ "SELECT substring(b FOR 4) AS s FROM t", "SELECT substring(b, 1, 4) AS s FROM t" },
+        .{ "SELECT TRY_CAST(a + 1 AS DOUBLE) AS y FROM t", "SELECT try_cast(a + 1 AS DOUBLE) AS y FROM t" },
+        .{ "SELECT a FROM t WHERE a < 1_000", "SELECT a FROM t WHERE a < 1000" },
+        .{ "SELECT a FROM t WHERE d < 1_0.5 AND d < 1_000e1_0 AND d > .5_5", "SELECT a FROM t WHERE d < 10.5 AND d < 1000e10 AND d > .55" },
+    }) |pair| {
+        errdefer std.debug.print("pair: {s}\n", .{pair[0]});
+        try expect(pair[0], .{}, try explained(a, parse, pair[1], .{}));
+    }
+    // Malformed grammar forms and misplaced digit separators fail cleanly without printing to stderr.
+    for ([_][]const u8{
+        "SELECT a // FROM t",
+        "SELECT // 2 FROM t",
+        "SELECT try_cast(a) FROM t",
+        "SELECT a / / 2 FROM t",
+        "SELECT position(b) FROM t",
+        "SELECT position('a', b) FROM t",
+        "SELECT extract(a) FROM t",
+        "SELECT substring(b FROM) FROM t",
+        "SELECT a FROM t WHERE a < 1__0",
+        "SELECT a FROM t WHERE a < 1_",
+        "SELECT a FROM t WHERE a < 1_.5",
+        "SELECT a FROM t WHERE a < 1._5",
+        "SELECT a FROM t WHERE a < 0x1_F",
+    }) |sql| {
+        errdefer std.debug.print("expected SqlParseError for: {s}\n", .{sql});
+        _ = try refusal(sql, error.SqlParseError);
+    }
+    // Grammar form keywords without `(` remain plain column names.
+    {
+        const Kw = struct {
+            const fields = [_]c.Field{
+                .{ .name = "position", .meaning = c.Meaning.int64 },
+                .{ .name = "extract", .meaning = c.Meaning.int64 },
+                .{ .name = "substring", .meaning = c.Meaning.int64 },
+                .{ .name = "try_cast", .meaning = c.Meaning.int64 },
+            };
+            fn desc(_: ?*anyopaque, _: std.mem.Allocator, _: []const u8) !c.Source {
+                return .{ .name = "kw", .schema = &fields, .versions = &.{"1"}, .replayable = true };
+            }
+        };
+        var p_kw: Programs = .{ .arena = a, .parse = parse };
+        const b_kw = try bind.bind(a, &p_kw, .{ .describe = Kw.desc }, "SELECT position, extract, substring, try_cast FROM kw WHERE position = 1", .{});
+        try t.expectEqual(@as(usize, 4), b_kw.relations[b_kw.root.index()].schema.len);
+    }
+
+    // 2. Constant integer expressions keep DuckDB's width, a signed one after its sign.
+    {
+        const scratch: c.Lease = .{ .allocator = a, .bytes = 1 << 20 };
+        const cell = [_]i64{0};
+        const tile: c.Tile = .{ .len = 1, .columns = &.{.{ .data = .{ .int = &cell } }} };
+        for ([_][]const u8{
+            "SELECT -2147483648 - 1 AS v FROM t",
+            "SELECT 2147483647 + 1 AS v FROM t",
+            "SELECT -9223372036854775808 - 1 AS v FROM t",
+            "SELECT 9223372036854775807 + 1 AS v FROM t",
+            "SELECT 3037000500 * 3037000500 AS v FROM t",
+            "SELECT 170141183460469231731687303715884105727 + 1 AS v FROM t",
+        }) |sql| {
+            errdefer std.debug.print("expected overflow for: {s}\n", .{sql});
+            var diag: Diag = .{};
+            var p: Programs = .{ .arena = a, .parse = parse, .diag = &diag };
+            const bound = bind.bind(a, &p, .{ .describe = describe }, sql, .{}) catch continue;
+            const pid = bound.relations[bound.root.index()].does.rows.project.?[0];
+            if (p.evaluator().eval(pid, tile, scratch)) |_| return error.TestExpectedError else |_| {}
+        }
+        for ([_][]const u8{
+            "SELECT -2147483647 - 1 AS v FROM t",
+            "SELECT 2147483648 - 1 AS v FROM t",
+            "SELECT -9223372036854775807 - 1 AS v FROM t",
+            "SELECT 9223372036854775808 - 1 AS v FROM t",
+            "SELECT -2147483648 AS v FROM t",
+        }) |sql| {
+            errdefer std.debug.print("expected success for: {s}\n", .{sql});
+            var p: Programs = .{ .arena = a, .parse = parse };
+            const bound = try bind.bind(a, &p, .{ .describe = describe }, sql, .{});
+            const pid = bound.relations[bound.root.index()].does.rows.project.?[0];
+            _ = try p.evaluator().eval(pid, tile, scratch);
+        }
+    }
+
+    // 3. Regression: a HAVING literal operand is a literal value, never a SELECT column position.
+    for ([_][]const u8{
+        "SELECT b, count(*) AS c FROM t GROUP BY b HAVING 1 BETWEEN 2 AND 3",
+        "SELECT b, count(*) AS c FROM t GROUP BY b HAVING 1 IN (2, 3)",
+        "SELECT b, count(*) AS c FROM t GROUP BY b HAVING 9 IS NULL",
+    }) |sql| {
+        var p: Programs = .{ .arena = a, .parse = parse };
+        const bound = try bind.bind(a, &p, .{ .describe = describe }, sql, .{});
+        // `b` (col 0, text) must not be compared as an integer position — the HAVING binds against the integer literal.
+        try t.expectEqual(@as(usize, 2), bound.relations[bound.root.index()].schema.len);
+    }
+
+    // 3. String-literal case distinguishes GROUP BY / DISTINCT expressions, while SQL keyword/column case folds.
+    {
+        var p_diff: Programs = .{ .arena = a, .parse = parse };
+        const b_diff = try bind.bind(a, &p_diff, .{ .describe = describe }, "SELECT DISTINCT CASE WHEN a = 1 THEN 'a' ELSE 'a' END AS x, CASE WHEN a = 1 THEN 'a' ELSE 'A' END AS y FROM t", .{});
+        var keys_diff: usize = 0;
+        for (b_diff.relations) |rel| if (rel.does == .group) {
+            keys_diff = rel.does.group.keys.len;
+        };
+        try t.expectEqual(@as(usize, 2), keys_diff);
+
+        var p_same: Programs = .{ .arena = a, .parse = parse };
+        const b_same = try bind.bind(a, &p_same, .{ .describe = describe }, "SELECT DISTINCT CASE WHEN a = 1 THEN 'a' END AS x, case when A = 1 then 'a' end AS y FROM t", .{});
+        var keys_same: usize = 0;
+        for (b_same.relations) |rel| if (rel.does == .group) {
+            keys_same = rel.does.group.keys.len;
+        };
+        try t.expectEqual(@as(usize, 1), keys_same);
+    }
+}
+
+test "regression: deep expression chains bind or refuse without overflowing a small stack" {
+    if (comptime @import("../test_skip.zig").lacks(.posix)) return @import("../test_skip.zig").skipNeeding(.posix, "thread stack-size hints do not set distinct Windows reservation sizes");
+    const builtin = @import("builtin");
+    if (!builtin.link_libc or (builtin.os.tag != .linux and !builtin.os.tag.isDarwin())) return error.SkipZigTest;
+    const Runner = struct {
+        shape: usize,
+        depth: usize,
+        err: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            var arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+            defer arena.deinit();
+            const la = arena.allocator();
+            const head = [_][]const u8{
+                "SELECT count(*) AS n FROM t WHERE a < 1",
+                "SELECT count(*) AS n FROM t WHERE a = 1",
+                "SELECT count(*) AS n FROM t WHERE a < 1",
+                "SELECT 1",
+                "SELECT count(*) AS n FROM t WHERE b",
+            };
+            const link = [_][]const u8{ " + 1", " OR a = 1", " + a", " + 1", " COLLATE nocase" };
+            const tail = [_][]const u8{ "", "", "", " AS x FROM t", " = 'a'" };
+            var sql: std.ArrayList(u8) = .empty;
+            sql.appendSlice(la, head[self.shape]) catch |e| {
+                self.err = e;
+                return;
+            };
+            for (0..self.depth) |_| sql.appendSlice(la, link[self.shape]) catch |e| {
+                self.err = e;
+                return;
+            };
+            sql.appendSlice(la, tail[self.shape]) catch |e| {
+                self.err = e;
+                return;
+            };
+            const lp_a = lp.arena_create(16 * 1024 * 1024) orelse {
+                self.err = error.OutOfMemory;
+                return;
+            };
+            defer lp.arena_destroy(lp_a);
+            var p: Programs = .{ .arena = la, .parse = lp_a };
+            _ = bind.bind(la, &p, .{ .describe = describe }, sql.items, .{ .limits = .{ .max_expression_depth = std.math.maxInt(u32) } }) catch |e| switch (e) {
+                error.ExpressionTooDeep, error.FilterTooDeep, error.QueryTooDeep => {},
+                error.UnexpectedChar, error.UnsupportedQuery, error.UnsupportedSyntax => if (self.shape != 4) {
+                    self.err = e;
+                },
+                else => self.err = e,
+            };
+        }
+    };
+    const depth: usize = if (builtin.mode == .debug) 3_000 else 40_000;
+    for (0..5) |shape| {
+        var r: Runner = .{ .shape = shape, .depth = depth };
+        const th = try std.Thread.spawn(.{ .stack_size = 8 << 20 }, Runner.run, .{&r});
+        th.join();
+        if (r.err) |e| return e;
+    }
+}

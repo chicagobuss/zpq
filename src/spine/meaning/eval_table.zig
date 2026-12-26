@@ -4879,3 +4879,64 @@ test "eval_table: empty keep mask skips constant-only faults and optional rules 
     try t.expectEqual(@as(i64, 99), readOutAt(i64, res.column, 2));
     try t.expectEqual(@as(i64, 42), readOutAt(i64, res.column, 4));
 }
+
+test "eval_table: floatRem negative NaN, unary neg sign bits, and DuckDB cast rounding" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // 1. Invalid DOUBLE/FLOAT remainder produces negative NaN on every host; NaN operands preserve sign.
+    const inf = std.math.inf(f64);
+    const pos_nan = std.math.nan(f64);
+    const neg_nan = -std.math.nan(f64);
+    var xs = [_]f64{ inf, -inf, 5, -5, inf, -inf, 0, pos_nan, neg_nan, 5, 5, -7.5 };
+    var ys = [_]f64{ 1, 1, 0, -0.0, 0, inf, 0, 1, 1, pos_nan, neg_nan, 2 };
+    const want_rem = [_]u64{
+        0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000,
+        0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000, 0x7ff8000000000000,
+        0xfff8000000000000, 0x7ff8000000000000, 0xfff8000000000000, @bitCast(@as(f64, -1.5)),
+    };
+    std.mem.doNotOptimizeAway(&xs);
+    std.mem.doNotOptimizeAway(&ys);
+    const mod_rule = bindBinOp(.mod, .{ .meaning = c.Meaning.float64 }, .{ .meaning = c.Meaning.float64 }).?;
+    const mod_out = try evalTileRule(mod_rule, a, .{
+        .{ .column = .{ .data = .{ .double = &xs } } },
+        .{ .column = .{ .data = .{ .double = &ys } } },
+        .null_const,
+    }, xs.len, &.{});
+    for (xs, ys, want_rem, 0..) |x, y, w, i| {
+        try t.expectEqual(w, @as(u64, @bitCast(floatRem(f64, x, y))));
+        try t.expectEqual(w, @as(u64, @bitCast(mod_out.column.data.double[i])));
+    }
+    var xs32 = [_]f32{ std.math.inf(f32), 1, -std.math.nan(f32) };
+    var ys32 = [_]f32{ 1, 0, 1 };
+    std.mem.doNotOptimizeAway(&xs32);
+    std.mem.doNotOptimizeAway(&ys32);
+    for (xs32, ys32) |x, y| try t.expectEqual(@as(u32, 0xffc00000), @as(u32, @bitCast(floatRem(f32, x, y))));
+
+    // 2. Unary DOUBLE negation flips sign bit on +-0.0 and +-NaN.
+    var neg_in = [_]f64{ 0.0, -0.0, pos_nan, neg_nan, 1.5 };
+    const want_neg = [_]u64{
+        @bitCast(@as(f64, -0.0)),
+        @bitCast(@as(f64, 0.0)),
+        @bitCast(neg_nan),
+        @bitCast(pos_nan),
+        @bitCast(@as(f64, -1.5)),
+    };
+    const neg_rule = bindUnary(.neg, .{ .meaning = c.Meaning.float64 }).?;
+    const neg_out = try evalTileRule(neg_rule, a, .{
+        .{ .column = .{ .data = .{ .double = &neg_in } } },
+        .null_const,
+        .null_const,
+    }, neg_in.len, &.{});
+    for (want_neg, 0..) |w, i| try t.expectEqual(w, @as(u64, @bitCast(neg_out.column.data.double[i])));
+
+    // 3. DuckDB cast rounding: DOUBLE ties-to-even, DECIMAL half-away-from-zero.
+    for ([_][2]f64{ .{ 2.5, 2 }, .{ 3.5, 4 }, .{ -2.5, -2 }, .{ -3.5, -4 }, .{ 0.5, 0 }, .{ 2.4999, 2 }, .{ 2.5001, 3 }, .{ -0.5, 0 } }) |pair| {
+        try t.expectEqual(pair[1], roundHalfEven(pair[0]));
+    }
+    for ([_][3]i128{ .{ 250, 100, 3 }, .{ -250, 100, -3 }, .{ 249, 100, 2 }, .{ 5, 10, 1 }, .{ -5, 10, -1 }, .{ 4, 10, 0 }, .{ 2675, 10, 268 } }) |triple| {
+        try t.expectEqual(triple[2], divRoundHalfAway(triple[0], triple[1]));
+    }
+}

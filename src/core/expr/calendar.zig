@@ -736,3 +736,82 @@ test "date_part of a TIMESTAMP_NS floors to microseconds, where date_trunc and t
     // date_trunc still goes through the nearest microsecond, as DuckDB does.
     try std.testing.expectEqual(@as(i64, 0), try trunc(.second, .ts_ns, -1));
 }
+
+test "calendar: epoch counts and seconds are DuckDB 2.0.0's, an infinite time is NULL" {
+    const T = std.testing;
+    const inf = std.math.maxInt(i64);
+    try T.expectEqual(@as(?i64, 1577836800123), try epochCount(.ms, .ts_us, 1577836800123456));
+    try T.expectEqual(@as(?i64, 0), try epochCount(.ms, .ts_us, -1));
+    try T.expectEqual(@as(?i64, 1), try epochCount(.ms, .ts_us, 500));
+    try T.expectEqual(@as(?i64, -1), try epochCount(.ms, .ts_us, -500));
+    try T.expectEqual(@as(?i64, 0), try epochCount(.ms, .ts_ns, 499_499));
+    try T.expectEqual(@as(?i64, 1), try epochCount(.ms, .ts_ns, 499_500));
+    try T.expectEqual(@as(?i64, -1), try epochCount(.us, .ts_ns, -500));
+    try T.expectEqual(@as(?i64, 0), try epochCount(.us, .ts_ns, 500));
+    try T.expectEqual(@as(?i64, 0), try epochCount(.us, .ts_ns, 999));
+    try T.expectEqual(@as(?i64, -1), try epochCount(.us, .ts_ns, -1));
+    try T.expectEqual(@as(?i64, 1), try epochCount(.us, .ts_ns, 1_999));
+    try T.expectEqual(@as(?f64, 2636275384.731065), try epochSeconds(.ts_ns, false, 2636275384731065826));
+    try T.expectEqual(@as(?i64, 1577836800123456789), try epochCount(.ns, .ts_ns, 1577836800123456789));
+    try T.expectEqual(@as(?i64, 1577836800000), try epochCount(.ms, .date, 18262));
+    try T.expectEqual(@as(?i64, null), try epochCount(.us, .ts_us, inf));
+    try T.expectEqual(@as(?i64, null), try epochCount(.ms, .date, std.math.maxInt(i32)));
+    try T.expectError(error.ConversionOutOfRange, epochCount(.us, .date, 200_000_000));
+    try T.expectError(error.ConversionOutOfRange, epochCount(.ns, .ts_us, 9_223_372_036_854_776));
+    try T.expectError(error.ConversionOutOfRange, epochCount(.ms, .ts_us, 9_223_372_036_854_775_500));
+    try T.expectEqual(@as(?f64, 1577836800.123456), try epochSeconds(.ts_us, false, 1577836800123456));
+    try T.expectEqual(@as(?f64, -1e-06), try epochSeconds(.ts_us, false, -1));
+    try T.expectEqual(@as(?f64, 1577836800.0), try epochSeconds(.date, false, 18262));
+    try T.expectEqual(@as(?f64, 4724991793.3989935), try epochSeconds(.ts_us, true, 4724991793398994));
+    try T.expectEqual(@as(?f64, 4724991793.398994), try epochSeconds(.ts_us, false, 4724991793398994));
+    try T.expectEqual(@as(?f64, null), try epochSeconds(.ts_us, false, -inf));
+    try T.expectEqual(@as(?f64, -9223372036854.775), try epochSeconds(.ts_us, true, -9223372036854775806));
+    try T.expectEqual(@as(?f64, -9223372036854.775), try epochSeconds(.ts_us, true, -9223372036854775805));
+    try T.expectEqual(@as(?f64, -9223372036854.773), try epochSeconds(.ts_us, true, -9223372036854775001));
+    try T.expectEqual(@as(?f64, -9223372036854.775), try epochSeconds(.ts_us, true, -9223372036854775000));
+    try T.expectEqual(@as(?f64, -9223372036854.775), try epochSeconds(.ts_us, false, -9223372036854775806));
+    try T.expectEqual(@as(?f64, null), try epochSeconds(.ts_us, true, -inf));
+    try T.expectEqual(@as(?f64, 9223372036854.775), try epochSeconds(.ts_us, true, 9223372036854775806));
+}
+
+test "calendar: casting between DATE and TIMESTAMP matches DuckDB 2.0.0" {
+    const T = std.testing;
+    const ms_per_day = us_per_day / 1000;
+    try T.expectEqual(@as(i64, -1), try temporalCast(true, .ts_us, null, false, -1));
+    try T.expectEqual(@as(i64, 0), try temporalCast(true, .ts_us, null, false, 0));
+    try T.expectEqual(@as(i64, 0), try temporalCast(true, .ts_us, null, false, us_per_day - 1));
+    try T.expectEqual(@as(i64, -1), try temporalCast(true, .ts_us, null, false, -us_per_day));
+    try T.expectEqual(@as(i64, -2), try temporalCast(true, .ts_us, null, false, -us_per_day - 1));
+    try T.expectEqual(@as(i64, -1), try temporalCast(true, .ts_ms, null, false, -1));
+    try T.expectEqual(@as(i64, 1), try temporalCast(true, .ts_ms, null, false, ms_per_day));
+    try T.expectEqual(@as(i64, 0), try temporalCast(false, .ts_ns, null, false, -1));
+    try T.expectEqual(@as(i64, -1), try temporalCast(false, .ts_ns, null, false, -999));
+    try T.expectEqual(@as(i64, -1), try temporalCast(false, .ts_ns, null, false, -500));
+    try T.expectEqual(@as(i64, 0), try temporalCast(false, .ts_ns, null, false, -499));
+    try T.expectEqual(@as(i64, 1), try temporalCast(false, .ts_ns, null, false, 500));
+    try T.expectEqual(@as(i64, 1), try temporalCast(false, .ts_ns, null, false, 999));
+    try T.expectEqual(@as(i64, 0), try temporalCast(true, .ts_ns, null, false, -1));
+    try T.expectEqual(@as(i64, -1), try temporalCast(true, .ts_ns, null, false, -500));
+    try T.expectEqual(@as(i64, 19782 * us_per_day), try temporalCast(false, .date, null, false, 19782));
+    try T.expectEqual(@as(i64, -999_000), try temporalCast(false, .ts_ms, null, false, -999));
+    try T.expectEqual(@as(i64, 106751991 * us_per_day), try temporalCast(false, .date, null, false, 106751991));
+    try T.expectError(error.ConversionOutOfRange, temporalCast(false, .date, null, false, 106751992));
+    try T.expectError(error.ConversionOutOfRange, temporalCast(false, .ts_ms, null, false, std.math.maxInt(i64) - 1));
+    try T.expectEqual(@as(i64, std.math.maxInt(i64)), try temporalCast(false, .date, null, false, std.math.maxInt(i32)));
+    try T.expectEqual(@as(i64, -std.math.maxInt(i32)), try temporalCast(true, .ts_ns, null, false, -std.math.maxInt(i64)));
+    try T.expectEqual(@as(i64, std.math.maxInt(i64)), try temporalCast(false, .ts_ms, null, false, std.math.maxInt(i64)));
+    try T.expectEqual(@as(i64, -165), try temporalCast(true, .date, null, false, -165));
+    try T.expectEqual(@as(i64, -47524859999999), try temporalCast(false, .ts_us, null, false, -47524859999999));
+    try T.expectError(error.ConversionOutOfRange, temporalCast(true, .ts_ms, null, false, 185542587187200000));
+    try T.expectEqual(@as(i64, 106751991), try temporalCast(true, .ts_ms, null, false, 9223372036854775));
+    try T.expectEqual(@as(i64, -106751992), try temporalCast(true, .ts_ms, null, false, -9223372036854775));
+    try T.expectEqual(@as(i64, -9223372022400000000), try temporalCast(false, .ts_ms, null, false, -9223372022400000));
+    try T.expectEqual(@as(i64, -9223372022400001000), try temporalCast(false, .ts_ms, null, false, -9223372022400001));
+    try T.expectEqual(@as(i64, -1), try temporalCast(true, .ts_ns, null, true, -1));
+    try T.expectEqual(@as(i64, 0), try temporalCast(true, .ts_ns, null, false, -1));
+    try T.expectEqual(@as(i64, 0), try temporalCast(true, .ts_ns, null, true, ns_per_day - 1));
+    try T.expectEqual(@as(i64, 45296789000), try temporalCast(false, .time_ms, .time_us, false, 45296789));
+    try T.expectEqual(@as(i64, 45296789000000), try temporalCast(false, .time_ms, .time_ns, false, 45296789));
+    try T.expectEqual(@as(i64, 45296789001000), try temporalCast(false, .time_us, .time_ns, false, 45296789001));
+    try T.expectEqual(@as(i64, 86400_000_000_000), try temporalCast(false, .time_ms, .time_ns, false, 86400_000));
+}

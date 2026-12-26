@@ -301,3 +301,194 @@ pub fn codePointText(buf: *[4]u8, v: i64) ?[]const u8 {
     const n = std.unicode.utf8Encode(cp, buf) catch return null;
     return buf[0..n];
 }
+
+const testing = std.testing;
+
+test "text_ops: split_part cuts fields left to right, from either end, and an empty separator makes characters" {
+    const T = testing;
+    try T.expectEqualStrings("b", splitPart("a,b,c", ",", 2));
+    try T.expectEqualStrings("a", splitPart("a,b,c", ",", 1));
+    try T.expectEqualStrings("c", splitPart("a,b,c", ",", -1));
+    try T.expectEqualStrings("a", splitPart("a,b,c", ",", -3));
+    for ([_]i128{ 0, 4, -4, std.math.maxInt(i64), std.math.minInt(i64) }) |n| try T.expectEqualStrings("", splitPart("a,b,c", ",", n));
+    try T.expectEqualStrings("", splitPart("a,,c", ",", 2));
+    try T.expectEqualStrings("", splitPart("a,b,", ",", 3));
+    try T.expectEqualStrings("abc", splitPart("abc", ",", 1));
+    try T.expectEqualStrings("b", splitPart("a::b::c", "::", 2));
+    try T.expectEqualStrings("a", splitPart("aaa", "aa", 2));
+    try T.expectEqualStrings("日本", splitPart("é,日本,x", ",", 2));
+    try T.expectEqualStrings("", splitPart("", ",", 1));
+    try T.expectEqualStrings("", splitPart("abc", "abc", 2));
+    try T.expectEqualStrings("", splitPart("abc", "abc", -2));
+    try T.expectEqualStrings("a", splitPart("abc", "", 1));
+    try T.expectEqualStrings("c", splitPart("abc", "", -1));
+    try T.expectEqualStrings("日", splitPart("éa日", "", 3));
+    try T.expectEqualStrings("", splitPart("abc", "", 4));
+    try T.expectEqualStrings("a", splitPart("abc", "", -3));
+    try T.expectEqualStrings("", splitPart("abc", "", -4));
+    try T.expectEqualStrings("", splitPart("", "", 1));
+}
+
+test "text_ops: substring takes characters as DuckDB does: negative starts from the end, a negative length backwards" {
+    const s = "héllo wörld";
+    const lens = [_]?i128{ null, -3, -1, 0, 1, 3, 5, 100 };
+    const table = [_]struct { start: i128, want: [8][]const u8 }{
+        .{ .start = -12, .want = .{ s, "", "", "", "", "hé", "héll", s } },
+        .{ .start = -5, .want = .{ "wörld", "lo ", " ", "", "w", "wör", "wörld", "wörld" } },
+        .{ .start = -1, .want = .{ "d", "örl", "l", "", "d", "d", "d", "d" } },
+        .{ .start = 0, .want = .{ s, "", "", "", "", "hé", "héll", s } },
+        .{ .start = 1, .want = .{ s, "", "", "", "h", "hél", "héllo", s } },
+        .{ .start = 2, .want = .{ "éllo wörld", "h", "h", "", "é", "éll", "éllo ", "éllo wörld" } },
+        .{ .start = 11, .want = .{ "d", "örl", "l", "", "d", "d", "d", "d" } },
+        .{ .start = 12, .want = .{ "", "rld", "d", "", "", "", "", "" } },
+        .{ .start = 13, .want = .{ "", "ld", "", "", "", "", "", "" } },
+    };
+    for (table) |row| for (lens, row.want) |len, want| {
+        try testing.expectEqualStrings(want, substring(s, row.start, len));
+    };
+    try testing.expectEqualStrings("", substring("", 1, 3));
+    try testing.expectEqualStrings("日本", substring("日本語", 1, 2));
+}
+
+test "text_ops: substring positive start and length matches charRange on ASCII, multi-byte, and invalid UTF-8" {
+    const samples = [_][]const u8{
+        "",
+        "abcdef",
+        "héllo wörld",
+        "日本語😀a",
+        "\x80\x80",
+        "\x80abc",
+        "a\x80b",
+        "a\x80",
+        "\xC3a\xFF\x80\x81z",
+        "ab\xC3\xA9c",
+    };
+    const starts = [_]i64{ 1, 2, 3, 5, 12, std.math.maxInt(i64) };
+    const lens = [_]i64{ 0, 1, 2, 4, 20, std.math.maxInt(i64) };
+    for (samples) |s| {
+        const n = charCount(s);
+        for (starts) |st| for (lens) |ln| {
+            const want = charRange(s, n, st, @as(i128, st) + @as(i128, ln) - 1);
+            try testing.expectEqualStrings(want, substring(s, st, ln));
+        };
+    }
+}
+
+test "text_ops: upper and lower map code points as DuckDB does, and leave what it leaves" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var bytes: std.ArrayList(u8) = .empty;
+    const cases = [_]struct { upper: bool, in: []const u8, want: []const u8 }{
+        .{ .upper = true, .in = "abc déf 日本", .want = "ABC DÉF 日本" },
+        .{ .upper = false, .in = "ABC DÉF 日本", .want = "abc déf 日本" },
+        .{ .upper = true, .in = "straße", .want = "STRAẞE" },
+        .{ .upper = false, .in = "ẞ", .want = "ß" },
+        .{ .upper = false, .in = "İ", .want = "i" },
+        .{ .upper = true, .in = "ı", .want = "I" },
+        .{ .upper = false, .in = "ΑΣ", .want = "ασ" },
+        .{ .upper = true, .in = "ǅ", .want = "Ǆ" },
+        .{ .upper = true, .in = "ǰ", .want = "ǰ" },
+        .{ .upper = true, .in = "ﬁ", .want = "ﬁ" },
+        .{ .upper = true, .in = "😀x", .want = "😀X" },
+        .{ .upper = true, .in = "", .want = "" },
+        .{ .upper = false, .in = "", .want = "" },
+        .{ .upper = false, .in = "resource/i-10000123456", .want = "resource/i-10000123456" },
+        .{ .upper = true, .in = "resource/i-10000123456", .want = "RESOURCE/I-10000123456" },
+        .{ .upper = false, .in = "prefix_ABC", .want = "prefix_abc" },
+        .{ .upper = true, .in = "prefix_abc", .want = "PREFIX_ABC" },
+        .{ .upper = false, .in = "日本", .want = "日本" },
+        .{ .upper = false, .in = "prefix_日本", .want = "prefix_日本" },
+        .{ .upper = false, .in = "prefix_ABC_日本", .want = "prefix_abc_日本" },
+        .{ .upper = false, .in = "ȺȺȺ", .want = "ⱥⱥⱥ" },
+        .{ .upper = true, .in = "a\xffb", .want = "A\xffB" },
+        .{ .upper = false, .in = "A\xffB", .want = "a\xffb" },
+        .{ .upper = false, .in = "\xff", .want = "\xff" },
+    };
+    for (cases) |c| {
+        const mapped = if (c.upper) try mapCase(true, a, &bytes, c.in) else try mapCase(false, a, &bytes, c.in);
+        try testing.expectEqualStrings(c.want, mapped.slice(bytes.items));
+    }
+    try testing.expectEqual(@as(u32, 0x101), case_map.lower(0x100));
+    try testing.expectEqual(@as(u32, 0x100), case_map.upper(0x101));
+    try testing.expectEqual(@as(u32, 0x101), case_map.lower(0x101));
+    try testing.expectEqual(@as(u32, 0x10428), case_map.lower(0x10400));
+    try testing.expectEqual(@as(u32, 0x10FFFF), case_map.lower(0x10FFFF));
+    try testing.expectEqual(@as(u32, 0), case_map.upper(0));
+}
+
+test "text_ops: left, right, trim, replace, pads, and repeat match DuckDB's answers" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var bytes: std.ArrayList(u8) = .empty;
+    const s = "héllo wörld";
+    try testing.expectEqualStrings("hél", left(s, 3));
+    try testing.expectEqualStrings("héllo wö", left(s, -3));
+    try testing.expectEqualStrings("", left(s, 0));
+    try testing.expectEqualStrings(s, left(s, 100));
+    try testing.expectEqualStrings("", left(s, -100));
+    try testing.expectEqualStrings("rld", right(s, 3));
+    try testing.expectEqualStrings("lo wörld", right(s, -3));
+    try testing.expectEqualStrings("", right(s, 0));
+    try testing.expectEqualStrings(s, right(s, 100));
+    try testing.expectEqualStrings("😀😀", left("😀😀x", 2));
+    try testing.expectEqualStrings("a b", trim(.both, "  a b  "));
+    try testing.expectEqualStrings("a ", trim(.start, "  a "));
+    try testing.expectEqualStrings("  a", trim(.end, "  a "));
+    try testing.expectEqualStrings("", trim(.both, "   "));
+    try testing.expectEqualStrings("a b", trim(.both, " \u{a0}\u{2003}a b\u{3000}\u{1680} "));
+    try testing.expectEqualStrings("a\u{202f}", trim(.start, "\u{a0}\u{205f}a\u{202f}"));
+    try testing.expectEqualStrings("\u{a0}a", trim(.end, "\u{a0}a\u{2000}\u{200a}"));
+    try testing.expectEqualStrings("", trim(.both, "\u{a0}\u{2009}"));
+    for ([_][]const u8{ "\t", "\n", "\r", "\x0b", "\x0c", "\u{85}", "\u{180e}", "\u{200b}", "\u{2028}", "\u{feff}", "\u{2060}", "\u{3164}", "\u{ad}" }) |kept| {
+        const text = try std.mem.concat(a, u8, &.{ kept, "a", kept });
+        try testing.expectEqualStrings(text, trim(.both, text));
+    }
+    try testing.expectEqualStrings("\xe2\x80", trim(.both, "\xe2\x80"));
+    try testing.expectEqualStrings("a\xe2\x80", trim(.end, "a\xe2\x80"));
+    try testing.expectEqualStrings("ba", (try replace(a, &bytes, "aaa", "aa", "b")).slice(bytes.items));
+    try testing.expectEqualStrings("aaaaaa", (try replace(a, &bytes, "aaa", "a", "aa")).slice(bytes.items));
+    try testing.expectEqualStrings(s, (try replace(a, &bytes, s, "", "x")).slice(bytes.items));
+    try testing.expectEqualStrings("", (try replace(a, &bytes, "abcabc", "abc", "")).slice(bytes.items));
+    try testing.expectEqualStrings("héllo world", (try replace(a, &bytes, s, "ö", "o")).slice(bytes.items));
+    try testing.expectEqualStrings("*-*héllo", (try pad(true, a, &bytes, "héllo", 8, "*-")).slice(bytes.items));
+    try testing.expectEqualStrings("héllo*-*", (try pad(false, a, &bytes, "héllo", 8, "*-")).slice(bytes.items));
+    try testing.expectEqualStrings("héllo", (try pad(true, a, &bytes, "héllo", 5, "*")).slice(bytes.items));
+    try testing.expectEqualStrings("hél", (try pad(true, a, &bytes, "héllo", 3, "*")).slice(bytes.items));
+    try testing.expectEqualStrings("hél", (try pad(false, a, &bytes, "héllo", 3, "")).slice(bytes.items));
+    try testing.expectEqualStrings("", (try pad(true, a, &bytes, "héllo", 0, "*")).slice(bytes.items));
+    try testing.expectEqualStrings("", (try pad(true, a, &bytes, "héllo", -1, "*")).slice(bytes.items));
+    try testing.expectEqualStrings("aba", (try pad(true, a, &bytes, "", 3, "ab")).slice(bytes.items));
+    try testing.expectEqualStrings("日本日héllo", (try pad(true, a, &bytes, "héllo", 8, "日本")).slice(bytes.items));
+    try testing.expectError(error.InsufficientPadding, pad(true, a, &bytes, "héllo", 8, ""));
+    try testing.expectError(error.InsufficientPadding, pad(false, a, &bytes, "héllo", 8, ""));
+    try testing.expectEqualStrings("ababab", (try repeat(a, &bytes, "ab", 3)).slice(bytes.items));
+    try testing.expectEqualStrings("日本日本", (try repeat(a, &bytes, "日本", 2)).slice(bytes.items));
+    try testing.expectEqualStrings("", (try repeat(a, &bytes, "ab", 0)).slice(bytes.items));
+    try testing.expectEqualStrings("", (try repeat(a, &bytes, "ab", -4)).slice(bytes.items));
+    try testing.expectEqualStrings("", (try repeat(a, &bytes, "", 1_000_000_000_000)).slice(bytes.items));
+    try testing.expectError(error.ConversionOutOfRange, repeat(a, &bytes, "abcdefgh", 2_147_483_647));
+    try testing.expectEqual(@as(usize, 11), charCount("héllo wörld"));
+    try testing.expectEqual(@as(usize, 2), charCount("a\u{301}"));
+    try testing.expectEqual(@as(usize, 5), charCount("👨‍👩‍👧"));
+}
+
+test "text_ops: ascii and chr: the first code point of a text, and the text of a code point" {
+    try testing.expectEqual(@as(i64, 97), firstCodePoint("abc"));
+    try testing.expectEqual(@as(i64, 0), firstCodePoint(""));
+    try testing.expectEqual(@as(i64, 0xE9), firstCodePoint("é"));
+    try testing.expectEqual(@as(i64, 0x65E5), firstCodePoint("日本"));
+    try testing.expectEqual(@as(i64, 0x1F468), firstCodePoint("👨‍👩‍👧"));
+    try testing.expectEqual(@as(i64, 'e'), firstCodePoint("e\u{301}"));
+    var buf: [4]u8 = undefined;
+    try testing.expectEqualStrings("a", codePointText(&buf, 97).?);
+    try testing.expectEqualStrings("\x00", codePointText(&buf, 0).?);
+    try testing.expectEqualStrings("€", codePointText(&buf, 0x20AC).?);
+    try testing.expectEqualStrings("\u{10FFFF}", codePointText(&buf, 0x10FFFF).?);
+    try testing.expect(codePointText(&buf, 0x110000) == null);
+    try testing.expect(codePointText(&buf, -1) == null);
+    try testing.expect(codePointText(&buf, 0xD800) == null);
+    try testing.expect(codePointText(&buf, 0xDFFF) == null);
+    try testing.expect(codePointText(&buf, 2_147_483_647) == null);
+}

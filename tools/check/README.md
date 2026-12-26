@@ -199,10 +199,9 @@ depth limit and stack it ran with, and the SQL (`--cache`, default `~/.cache/zpq
   reason, stated in the commit that adds the group (the `eks` group has no sibling type: its kernel reads DOUBLE
   codes, and other payload types are slower as codes).
 - **Type contracts (G2).** `contracts/<type>.json` holds, for each aggregate and function over that type, one case: it
-  answers (`same`) or it refuses with a named error (`refuse`). A branch that changes a verdict edits that line, so two
+  answers (`oracle`, against DuckDB or a pinned exact value) or it refuses with a named error (`refuse`). A branch that changes a verdict edits that line, so two
   branches that change one verdict conflict in git, and a branch whose code disagrees with the contract it merges onto
-  fails the contract. Values are checked by the type's own case files; the contract pins only the verdict. The fixtures
-  (`prepare_contracts.py`) give each type a dictionary-coded and a PLAIN row group.
+  fails the contract. The fixtures (`prepare_contracts.py`) give each type a dictionary-coded and a PLAIN row group.
   A case anywhere else that asserts a verdict over a contracted type must agree with the contract's row, so a branch
   that changes a verdict another branch's cases rely on fails where the two meet (`verdicts.zig`). It asserts one when
   its SQL applies a function the contract has a row for to a bare column of that type, as its fixture's footer types

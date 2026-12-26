@@ -239,13 +239,13 @@ const QueryOptions = struct {
     max_memory: ?usize = null,
     /// How deep the query's expressions may nest, as DuckDB counts them (`core/limits`); stage queries inherit it.
     max_expression_depth: u32 = zpq.core.limits.default.max_expression_depth,
-    row_group: zpq.spine.parquet.Cuts = .{},
+    row_group: zpq.engine.parquet.Cuts = .{},
     group_by: ?[]const u8 = null,
     column_order: ?[]const u8 = null,
     profile_out: ProfileOut = .{},
     bloom_filters_enabled: bool = true,
-    bloom_filters: std.ArrayList(zpq.spine.parquet.BloomSpec) = .empty,
-    input_format: zpq.spine.InputFormat = .auto,
+    bloom_filters: std.ArrayList(zpq.engine.parquet.BloomSpec) = .empty,
+    input_format: zpq.engine.InputFormat = .auto,
     csv: zpq.core.csv.plan.Options = .{},
     csv_nulls: std.ArrayList([]const u8) = .empty,
     csv_types: std.ArrayList(zpq.core.csv.plan.Options.Pinned) = .empty,
@@ -399,7 +399,7 @@ const QueryOptions = struct {
                 };
             } else if (std.mem.eql(u8, tok, "--input-format")) {
                 const v = iter.next() orelse "";
-                self.input_format = std.meta.stringToEnum(zpq.spine.InputFormat, v) orelse {
+                self.input_format = std.meta.stringToEnum(zpq.engine.InputFormat, v) orelse {
                     diagnosticPrint("zpq query: --input-format takes parquet or csv\n", .{});
                     return error.BadArgs;
                 };
@@ -438,7 +438,7 @@ const QueryOptions = struct {
                     diagnosticPrint("zpq query: --bloom-filter requires a value\n", .{});
                     return error.BadArgs;
                 };
-                try self.bloom_filters.append(gpa, zpq.spine.parquet.BloomSpec.parse(v) catch {
+                try self.bloom_filters.append(gpa, zpq.engine.parquet.BloomSpec.parse(v) catch {
                     diagnosticPrint("zpq query: invalid --bloom-filter: {s} (want COL or COL:FPP, 0 < FPP < 1)\n", .{v});
                     return error.BadArgs;
                 });
@@ -566,7 +566,7 @@ const QueryOptions = struct {
 
 /// How the query's text is admitted: the depth limit and the memory its parse may hold, which is the query's
 /// `--max-memory`.
-fn admission(options: *const QueryOptions, env: std.process.Environ) zpq.spine.Admit {
+fn admission(options: *const QueryOptions, env: std.process.Environ) zpq.engine.Admit {
     return .{
         .limits = .{ .max_expression_depth = options.max_expression_depth },
         .max_memory = options.max_memory orelse zpq.core.system.discoverAvailableMemory(env),
@@ -604,19 +604,19 @@ fn runQuery(
         return error.SqlNotCompiledIn;
     };
     if (comptime build_options.enable_sql) if (options.query) |sql| {
-        if (zpq.spine.update.Statement.starts(sql)) {
+        if (zpq.engine.update.Statement.starts(sql)) {
             const admit = admission(&options, init.minimal.environ);
-            var stmt: zpq.spine.update.Statement = undefined;
+            var stmt: zpq.engine.update.Statement = undefined;
             if (try stmt.init(gpa, sql, admit)) {
                 defer stmt.deinit();
                 return runUpdate(&stmt, init.io, &options, diag);
             }
         }
     };
-    return runSpine(init, gpa, &options, diag, arena);
+    return runEngine(init, gpa, &options, diag, arena);
 }
 
-fn runSpine(
+fn runEngine(
     init: std.process.Init,
     gpa: std.mem.Allocator,
     options: *const QueryOptions,
@@ -675,7 +675,7 @@ fn runSpine(
     var csv_opts = options.csv;
     csv_opts.nulls = options.csv_nulls.items;
     csv_opts.types = options.csv_types.items;
-    var transport: zpq.spine.Transport = .{
+    var transport: zpq.engine.Transport = .{
         .gpa = gpa,
         .io = init.io,
         .env = env,
@@ -687,7 +687,7 @@ fn runSpine(
         .csv = csv_opts,
     };
     defer transport.deinit();
-    try @import("spine.zig").run(gpa, init.io, .{
+    try @import("query.zig").run(gpa, init.io, .{
         .sql = options.query,
         .flags = if (options.query != null) null else .{
             .inputs = options.inputs_raw.items,
@@ -752,7 +752,7 @@ fn parseCsvTypes(
     if (out.items.len == 0) return error.BadArgs;
 }
 
-fn runUpdate(stmt: *zpq.spine.update.Statement, io: std.Io, options: *const QueryOptions, diag: *Diag) !void {
+fn runUpdate(stmt: *zpq.engine.update.Statement, io: std.Io, options: *const QueryOptions, diag: *Diag) !void {
     const started = nowMonoNs();
     if (options.format != null or options.limit != null or options.explain or options.codec != null or
         options.bloom_filters.items.len > 0 or options.profile_out.wanted())
@@ -765,9 +765,9 @@ fn runUpdate(stmt: *zpq.spine.update.Statement, io: std.Io, options: *const Quer
         diagnosticPrint("zpq query: UPDATE writes a file; -o - names none\n", .{});
         return error.BadArgs;
     };
-    var problem: zpq.spine.update.Problem = .{};
+    var problem: zpq.engine.update.Problem = .{};
     stmt.programs.diag = diag;
-    const s = zpq.spine.update.run(stmt, io, .{
+    const s = zpq.engine.update.run(stmt, io, .{
         .output = output,
         .fsync = options.fsync,
         .scan_all = options.scan_all,
@@ -1246,9 +1246,9 @@ fn runSchemaChecked(gpa: std.mem.Allocator, io: std.Io, env: std.process.Environ
     const display_path = zpq.core.remote_url.stripQuery(path);
     var meta: schema.FileMetaData = undefined;
     if (zpq.core.remote_url.isRemoteUrl(path)) {
-        var transport: zpq.spine.Transport = .{ .gpa = gpa, .io = io, .env = env };
+        var transport: zpq.engine.Transport = .{ .gpa = gpa, .io = io, .env = env };
         defer transport.deinit();
-        meta = zpq.spine.remoteFooter(&transport, arena, path) catch |err| {
+        meta = zpq.engine.remoteFooter(&transport, arena, path) catch |err| {
             diagnosticPrint("zpq schema: {s}: {s}\n", .{ display_path, zpq.frontend.failureMessageFor(display_path, err) });
             return error.SchemaFailed;
         };
@@ -1399,7 +1399,7 @@ test "what can't be asked for together is refused before an engine is chosen" {
     try flags.inputs_raw.append(gpa, "a.parquet");
     var bloom = sql;
     defer bloom.bloom_filters.deinit(gpa);
-    try bloom.bloom_filters.append(gpa, try zpq.spine.parquet.BloomSpec.parse("k"));
+    try bloom.bloom_filters.append(gpa, try zpq.engine.parquet.BloomSpec.parse("k"));
 
     const Case = struct { base: QueryOptions, set: []const []const u8, fails: ?anyerror = null };
     for ([_]Case{
@@ -1460,7 +1460,7 @@ test "CLI summary JSON and SQL diagnostics strip inline SAS query" {
     const sas = "sv=2023-11-03&spr=https,http&sig=" ++ marker;
     const sas_url = "https://exampleaccount.blob.core.windows.net/ctr/out.parquet?" ++ sas;
     const clean_url = "https://exampleaccount.blob.core.windows.net/ctr/out.parquet";
-    try @import("spine.zig").writeOutputName(&aw.writer, sas_url);
+    try @import("query.zig").writeOutputName(&aw.writer, sas_url);
     try std.testing.expectEqualStrings("\"" ++ clean_url ++ "\"", aw.written());
     try std.testing.expectEqual(@as(u8, 2), queryExitCode(error.DamagedAzureSas, false));
 
@@ -1477,7 +1477,7 @@ test "CLI summary JSON and SQL diagnostics strip inline SAS query" {
     for (damaged_az_urls) |bad_az| {
         var sum_aw: std.Io.Writer.Allocating = .init(std.testing.allocator);
         defer sum_aw.deinit();
-        try @import("spine.zig").writeOutputName(&sum_aw.writer, bad_az);
+        try @import("query.zig").writeOutputName(&sum_aw.writer, bad_az);
         try std.testing.expectEqualStrings("\"" ++ az_clean ++ "\"", sum_aw.written());
     }
 
@@ -1494,7 +1494,7 @@ test "CLI summary JSON and SQL diagnostics strip inline SAS query" {
             said.len = 0;
         }
 
-        var tr_empty: zpq.spine.Transport = .{ .gpa = std.testing.allocator, .io = std.testing.io, .env = .empty };
+        var tr_empty: zpq.engine.Transport = .{ .gpa = std.testing.allocator, .io = std.testing.io, .env = .empty };
         defer tr_empty.deinit();
 
         const sql_syntax_cases = [_][]const u8{
@@ -1503,7 +1503,7 @@ test "CLI summary JSON and SQL diagnostics strip inline SAS query" {
         };
         for (sql_syntax_cases) |sql_text| {
             said.len = 0;
-            var q: zpq.spine.Query = undefined;
+            var q: zpq.engine.Query = undefined;
             var diag: Diag = .{};
             const err = if (q.init(std.testing.allocator, sql_text, .{ .workers = 1, .admit = .{ .report = said.report() } }, &tr_empty, &diag)) |_|
                 return error.TestUnexpectedResult
@@ -1517,7 +1517,7 @@ test "CLI summary JSON and SQL diagnostics strip inline SAS query" {
         for (damaged_az_urls) |bad_az| {
             said.len = 0;
             const sql_text = try std.fmt.allocPrint(a, "SELECT * '{s}'", .{bad_az});
-            var q: zpq.spine.Query = undefined;
+            var q: zpq.engine.Query = undefined;
             var diag: Diag = .{};
             const err = if (q.init(std.testing.allocator, sql_text, .{ .workers = 1, .admit = .{ .report = said.report() } }, &tr_empty, &diag)) |_|
                 return error.TestUnexpectedResult
@@ -1552,7 +1552,7 @@ test "CLI summary JSON and SQL diagnostics strip inline SAS query" {
         for (punct_cases) |pc| {
             said.len = 0;
             const sql_text = try std.fmt.allocPrint(a, "SELECT id FROM 'f' WHERE id = 1 '{s}'", .{pc.addr});
-            var q: zpq.spine.Query = undefined;
+            var q: zpq.engine.Query = undefined;
             var diag: Diag = .{};
             const err = if (q.init(std.testing.allocator, sql_text, .{ .workers = 1, .admit = .{ .report = said.report() } }, &tr_empty, &diag)) |_|
                 return error.TestUnexpectedResult
@@ -1626,7 +1626,7 @@ test "CLI summary JSON and SQL diagnostics strip inline SAS query" {
             @memset(damaged[4..12], 0xff);
             try fake.putBlob("ctr", "damaged.parquet", damaged, null);
 
-            var tr: zpq.spine.Transport = .{ .gpa = std.testing.allocator, .io = std.testing.io, .env = env };
+            var tr: zpq.engine.Transport = .{ .gpa = std.testing.allocator, .io = std.testing.io, .env = env };
             defer tr.deinit();
 
             // Unknown column names the column; a damaged page names the clean blob URL without the SAS.
@@ -1644,11 +1644,11 @@ test "CLI summary JSON and SQL diagnostics strip inline SAS query" {
                 const sql_text = try std.fmt.allocPrint(a, "SELECT {s} FROM '{s}'", .{ failure.column, failure.input });
                 var diag: Diag = .{};
                 const err: anyerror = blk: {
-                    var q: zpq.spine.Query = undefined;
+                    var q: zpq.engine.Query = undefined;
                     q.init(std.testing.allocator, sql_text, .{ .workers = 1, .admit = .{ .report = said.report() } }, &tr, &diag) catch |e| break :blk e;
                     defer q.deinit();
                     var none: std.Io.Writer.Discarding = .init(&.{});
-                    var sink = zpq.spine.jsonl.Sink.init(q.schema(), &none.writer, null);
+                    var sink = zpq.engine.jsonl.Sink.init(q.schema(), &none.writer, null);
                     _ = q.run(std.testing.allocator, sink.sink()) catch |e| break :blk e;
                     return error.TestUnexpectedResult;
                 };
@@ -1691,14 +1691,14 @@ test "every error that the planner or a parser raises exits with 2, or is known 
     defer arena.deinit();
     var paths: std.ArrayList([]const u8) = .empty;
     try paths.appendSlice(arena.allocator(), &.{
-        "src/spine/choose.zig",        "src/spine/query.zig",         "src/frontend.zig",
+        "src/engine/choose.zig",       "src/engine/query.zig",        "src/frontend.zig",
         "src/core/expr/parser.zig",    "src/core/expr/syntax.zig",    "src/core/expr/parse_admit.zig",
         "src/core/expr/sql_lower.zig", "src/core/expr/sql_names.zig", "src/core/filter/parser.zig",
     });
     // The sources lie beside the tests wherever these are built. A machine that only runs them has none.
     var src = std.Io.Dir.cwd().openDir(io, "src", .{}) catch return error.SkipZigTest;
     defer src.close(io);
-    const folder = "src/spine/meaning";
+    const folder = "src/engine/meaning";
     var dir = try std.Io.Dir.cwd().openDir(io, folder, .{ .iterate = true });
     defer dir.close(io);
     var entries = dir.iterate();
@@ -1745,7 +1745,7 @@ test "every error that the planner or a parser raises exits with 2, or is known 
     try std.testing.expectEqual(0, unknown);
 }
 
-test "CLI outlet hides SAS across spine -o, percent-encoded 404, schema, and --summary=json" {
+test "CLI outlet hides SAS across engine -o, percent-encoded 404, schema, and --summary=json" {
     if (comptime zpq.test_skip.lacks(.posix)) return zpq.test_skip.skipNeeding(.posix, "POSIX loopback fake Azure");
     const gpa = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
@@ -1780,7 +1780,7 @@ test "CLI outlet hides SAS across spine -o, percent-encoded 404, schema, and --s
     // 1. `zpq query -q "SELECT * FROM 'az://c/p.parquet'" -o "az://c/o.parquet?sv=...&sig=MARKER"`
     {
         var diag: Diag = .{};
-        var remote_dst: zpq.spine.output_remote.Target = .{};
+        var remote_dst: zpq.engine.output_remote.Target = .{};
         defer remote_dst.deinit();
         try std.testing.expectError(
             error.DamagedAzureSas,
@@ -1807,10 +1807,10 @@ test "CLI outlet hides SAS across spine -o, percent-encoded 404, schema, and --s
         };
         const env: std.process.Environ = .{ .block = .{ .slice = &env_lines } };
         const enc_url = "https://exampleaccount.blob.core.windows.net/c/a.parquet%3F" ++ sas;
-        var tr: zpq.spine.Transport = .{ .gpa = gpa, .io = std.testing.io, .env = env };
+        var tr: zpq.engine.Transport = .{ .gpa = gpa, .io = std.testing.io, .env = env };
         defer tr.deinit();
         var diag: Diag = .{};
-        var q_enc: zpq.spine.Query = undefined;
+        var q_enc: zpq.engine.Query = undefined;
         const err = if (q_enc.initSource(gpa, .{ .flags = .{ .inputs = &.{enc_url} } }, null, .{ .workers = 1 }, &tr, &diag)) |_|
             return error.TestUnexpectedResult
         else |e|
@@ -1896,9 +1896,9 @@ test "CLI outlet hides SAS across spine -o, percent-encoded 404, schema, and --s
         if (comptime build_options.enable_sql) {
             StderrCap.len = 0;
             const pct_sql = "SELECT * 'az://c/a.parquet%3Fsv=1&sig=" ++ marker ++ "?snapshot=2024'";
-            var tr_empty: zpq.spine.Transport = .{ .gpa = gpa, .io = std.testing.io, .env = .empty };
+            var tr_empty: zpq.engine.Transport = .{ .gpa = gpa, .io = std.testing.io, .env = .empty };
             defer tr_empty.deinit();
-            var q_pct: zpq.spine.Query = undefined;
+            var q_pct: zpq.engine.Query = undefined;
             var diag_pct: Diag = .{};
             try std.testing.expectError(
                 error.SqlParseError,
@@ -1967,9 +1967,9 @@ test "ProfileOut checkCollisions rejects literal, ./, absent -o, and resolved gl
     defer tmp.cleanup();
     const dir = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
     defer t.allocator.free(dir);
-    const inp = try std.fs.path.join(t.allocator, &.{ dir, "spine.parquet" });
+    const inp = try std.fs.path.join(t.allocator, &.{ dir, "engine.parquet" });
     defer t.allocator.free(inp);
-    const inp_alias = try std.fmt.allocPrint(t.allocator, "{s}/./spine.parquet", .{dir});
+    const inp_alias = try std.fmt.allocPrint(t.allocator, "{s}/./engine.parquet", .{dir});
     defer t.allocator.free(inp_alias);
     const out_absent = try std.fs.path.join(t.allocator, &.{ dir, "alias.parquet" });
     defer t.allocator.free(out_absent);
@@ -2027,7 +2027,7 @@ test "UPDATE reports the same condition error and hint as SELECT" {
     const select = try std.fmt.allocPrint(t.allocator, "SELECT x FROM '{s}' WHERE b < 5", .{path});
     defer t.allocator.free(select);
     var diag: Diag = .{};
-    var query: zpq.spine.Query = undefined;
+    var query: zpq.engine.Query = undefined;
     try t.expectError(error.TypeMismatch, query.init(t.allocator, select, .{}, null, &diag));
     said.len = 0;
     zpq.frontend.queryError(said.report(), error.TypeMismatch, &diag);
@@ -2037,7 +2037,7 @@ test "UPDATE reports the same condition error and hint as SELECT" {
 
     const sql = try std.fmt.allocPrint(t.allocator, "UPDATE '{s}' SET x = 1 WHERE b < 5", .{path});
     defer t.allocator.free(sql);
-    var stmt: zpq.spine.update.Statement = undefined;
+    var stmt: zpq.engine.update.Statement = undefined;
     try t.expect(try stmt.init(t.allocator, sql, .{}));
     defer stmt.deinit();
     diag = .{};

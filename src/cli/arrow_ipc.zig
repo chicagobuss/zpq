@@ -153,10 +153,10 @@ pub const Stream = struct {
     first_ns: i64 = 0,
     sink_ns: u64 = 0,
 
-    pub fn batches(s: *Stream) zpq.spine.arrow.Out {
+    pub fn batches(s: *Stream) zpq.engine.arrow.Out {
         return .{ .ctx = s, .schema = fields, .batch = lent };
     }
-    fn fields(ptr: *anyopaque, columns: zpq.spine.contract.Schema) !void {
+    fn fields(ptr: *anyopaque, columns: zpq.engine.contract.Schema) !void {
         const s: *Stream = @ptrCast(@alignCast(ptr));
         const began = if (s.timed) zpq.clock.monoNs() else 0;
         const before = s.writer.bytes_written;
@@ -170,7 +170,7 @@ pub const Stream = struct {
         s.sink_ns += @intCast(@max(0, @as(i128, ended) - began));
         zpq.profile.record(zpq.profile.threadOf(s.profiler, .writer), .sink_write, @intCast(began), @intCast(ended), zpq.profile.args(.{bytes}));
     }
-    fn begin(s: *Stream, cols: zpq.spine.contract.Schema) !void {
+    fn begin(s: *Stream, cols: zpq.engine.contract.Schema) !void {
         var m: Metadata = .{ .a = s.arena };
         const msg = try m.message(1);
         const header = try m.table(&.{ 0, 4 }, 8, 4);
@@ -179,7 +179,7 @@ pub const Stream = struct {
         m.link(header + 4, list);
         s.types = try s.arena.alloc(Type, cols.len);
         for (cols, s.types, 0..) |col, *t, i| {
-            const fmt = zpq.spine.arrow.format(s.arena, col.meaning) catch |err| {
+            const fmt = zpq.engine.arrow.format(s.arena, col.meaning) catch |err| {
                 zpq.core.diag.Diag.setColumn(s.diag, col.name);
                 if (err != error.OutOfMemory) @import("main.zig").diagnosticPrint("zpq query: Arrow output cannot represent column `{s}` ({s})\n", .{ col.name, typeName(col) });
                 return err;
@@ -196,14 +196,14 @@ pub const Stream = struct {
         try m.write(&s.writer);
         s.open = true;
     }
-    fn typeName(col: zpq.spine.contract.Field) []const u8 {
+    fn typeName(col: zpq.engine.contract.Field) []const u8 {
         return switch (col.meaning) {
             .interval => "INTERVAL",
             .float => "FLOAT16",
             else => @tagName(col.meaning),
         };
     }
-    fn lent(ptr: *anyopaque, got: zpq.spine.arrow.Batch) !void {
+    fn lent(ptr: *anyopaque, got: zpq.engine.arrow.Batch) !void {
         const s: *Stream = @ptrCast(@alignCast(ptr));
         const began = if (s.timed) zpq.clock.monoNs() else 0;
         const before = s.writer.bytes_written;
@@ -231,7 +231,7 @@ pub const Stream = struct {
     /// Where a buffer lies in the body of a record batch.
     const Span = struct { at: usize, len: usize };
     /// What goes between two of them.
-    const padding: [zpq.spine.arrow.Batch.alignment]u8 = @splat(0);
+    const padding: [zpq.engine.arrow.Batch.alignment]u8 = @splat(0);
 
     /// What comes before a body of so many bytes.
     fn recordHeader(s: *Stream, a: Allocator, rows: usize, nulls: []const usize, spans: []const Span, body: usize) !void {

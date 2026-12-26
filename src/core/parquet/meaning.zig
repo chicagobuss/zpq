@@ -1,4 +1,4 @@
-//! Parquet `SchemaElement` to `core/types.Meaning` adapter, shared by `core/resolver.zig` and `spine/read/`.
+//! Parquet `SchemaElement` to `core/types.Meaning` adapter, shared by `core/resolver.zig` and `engine/read/`.
 const types = @import("../types.zig");
 const schema = @import("../schema.zig");
 const decimal = @import("decimal.zig");

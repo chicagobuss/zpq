@@ -27,10 +27,10 @@ Its core:
 
 ```zig
 var diag: zpq.core.diag.Diag = .{};
-var query: zpq.spine.Query = undefined;
+var query: zpq.engine.Query = undefined;
 try query.init(gpa, sql, .{ .workers = 4, .memory = 1 << 30 }, null, &diag);
 defer query.deinit();
-var lines = zpq.spine.jsonl.Sink.init(query.schema(), writer, &diag);
+var lines = zpq.engine.jsonl.Sink.init(query.schema(), writer, &diag);
 _ = try query.runInto(gpa, lines.sink(), false);
 ```
 
@@ -38,7 +38,7 @@ _ = try query.runInto(gpa, lines.sink(), false);
   run more than once.
 - `memory` is the query's limit in bytes, like `--max-memory`. Without it there is none. The allocator must be safe to use
   from several threads if `workers` is more than 1.
-- The `null` is the way to files on S3 and other servers: a `zpq.spine.Transport`. Without it a query reads local files.
+- The `null` is the way to files on S3 and other servers: a `zpq.engine.Transport`. Without it a query reads local files.
   `query.initMemory` reads files that are already in memory.
 - There is a sink for each format: `jsonl`, `json`, `csv`, `parquet` and `arrow`.
 - After an error, `diag` says which column or file it was about, and `zpq.frontend.failureMessage(err)` gives the CLI's
@@ -48,6 +48,6 @@ _ = try query.runInto(gpa, lines.sink(), false);
 
 `core` has the parts below a query: schema, Thrift, codecs, filters, the Parquet writer. `io` has S3, Azure Blob, SigV4,
 TLS and the connection pool. `fanout` is behind `zpq fanout`. The CLI, `zpq-lambda` and libzpq all answer through
-`zpq.spine.Query`, as the example does.
+`zpq.engine.Query`, as the example does.
 
 None of this is a stable interface yet: names and signatures can change with every release. [libzpq](libzpq.md) is stable.

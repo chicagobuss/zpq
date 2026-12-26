@@ -1,7 +1,7 @@
 //! One contiguous share per Invoke. Only the groups, their binding and small statistics survive a reply.
 const std = @import("std");
-const spine = @import("spine/query.zig");
-const partial = spine.partial;
+const engine = @import("engine/query.zig");
+const partial = engine.partial;
 const invoke = @import("io/invoke.zig");
 const shares = @import("fanout_split.zig");
 const ledger = @import("core/ledger.zig");
@@ -73,7 +73,7 @@ const Message = struct {
         share: ?[2]u32 = null,
         schema: ?[]const u8 = null,
         by_key: ?partial.ByKey = null,
-        range: ?spine.key_ranges.Range = null,
+        range: ?engine.key_ranges.Range = null,
     },
     versions: ?[]const ?[]const u8 = null,
 
@@ -219,12 +219,12 @@ const Scatter = struct {
     arena: A,
     msg: Message,
     question: partial.Question,
-    orders: []const spine.Gather.Order,
+    orders: []const engine.Gather.Order,
     limit: ?usize,
     versions: ?[]const ?[]const u8 = null,
     parts: []const shares.Split,
     /// By part, if they go by the keys of a join.
-    by_key: ?[]const spine.key_ranges.Share = null,
+    by_key: ?[]const engine.key_ranges.Share = null,
     stats: []Stat,
     totals: Totals = .{},
     failures: []?anyerror,
@@ -234,7 +234,7 @@ const Scatter = struct {
     // At most four body arenas, even if every worker answers at once. The merger never waits for a slot.
     slots: std.Io.Semaphore = .{ .permits = 4 },
     mutex: std.Io.Mutex = .init,
-    gather: ?*spine.Gather = null,
+    gather: ?*engine.Gather = null,
     merger: partial.Merger = undefined,
     decode_ns: i64 = 0,
     merge_failure: ?anyerror = null,
@@ -244,7 +244,7 @@ const Scatter = struct {
     const Provisional = struct { err: anyerror, schema: []const u8 };
 
     fn bind(s: *Scatter, schemas: partial.Schemas) !void {
-        const g = try s.arena.create(spine.Gather);
+        const g = try s.arena.create(engine.Gather);
         try g.init(s.charged, s.question, schemas.catalog(), s.orders, s.limit);
         errdefer g.deinit();
         try s.merger.init(.{
@@ -296,7 +296,7 @@ const Scatter = struct {
         const paths = try a.alloc([]const u8, runs.len);
         const ranges = try a.alloc([3]u32, runs.len);
         const pins = try a.alloc(?[]const u8, runs.len);
-        const files = try a.alloc(spine.Piece, runs.len);
+        const files = try a.alloc(engine.Piece, runs.len);
         for (runs, 0..) |span, i| {
             if (span.of > std.math.maxInt(u32)) return error.InvalidCounts;
             paths[i] = s.msg.split.?.files[span.input];
@@ -338,7 +338,7 @@ const Scatter = struct {
         const answer = try decode(a, encoded.string);
         const counters = try std.json.parseFromValueLeaky(Counters, a, v, .{ .ignore_unknown_fields = true });
         if (s.gather == null) {
-            const schemas = try spine.Gather.copySchemas(s.arena, try partial.Schemas.of(a, answer));
+            const schemas = try engine.Gather.copySchemas(s.arena, try partial.Schemas.of(a, answer));
             try s.bind(schemas);
             s.split_types = schemas.split();
         }
@@ -471,7 +471,7 @@ pub fn run(a: A, charged: *ledger.Charged, client: *invoke.Client, request: V, o
     if (req.sql) |sql| {
         if (req.inputs != null or req.aggregate != null or req.filter != null or req.group_by != null or
             join != null or opts.order_by != null) return error.ConflictingSqlFields;
-        if (try spine.splitTable(a, charged, sql)) |name| {
+        if (try engine.splitTable(a, charged, sql)) |name| {
             msg.split = .{ .name = name, .files = try a.dupe([]const u8, &.{name}) };
         }
         msg.sql = sql;
@@ -480,7 +480,7 @@ pub fn run(a: A, charged: *ledger.Charged, client: *invoke.Client, request: V, o
         if (paths.len == 0) return error.NoWorkersOrInputs;
         const agg = req.aggregate orelse return error.MissingAggregate;
         if (std.mem.trim(u8, agg, " \r\n\t").len == 0) return error.EmptyAggregate;
-        msg.split = .{ .name = if (join != null) spine.joined_inputs else paths[0], .files = paths };
+        msg.split = .{ .name = if (join != null) engine.joined_inputs else paths[0], .files = paths };
         if (join != null and strategy != .replicated)
             msg.split.?.by_key = .{
                 .workers = @intCast(opts.workers orelse shares.few_workers),
@@ -504,7 +504,7 @@ pub fn run(a: A, charged: *ledger.Charged, client: *invoke.Client, request: V, o
 }
 
 /// The row groups of each share. Its range of the key says which of their rows are its own.
-fn byKey(a: A, all: []const spine.key_ranges.Share, inputs: usize) ![]const shares.Split {
+fn byKey(a: A, all: []const engine.key_ranges.Share, inputs: usize) ![]const shares.Split {
     const parts = try a.alloc(shares.Split, all.len);
     for (parts, all) |*part, share| {
         if (share.files.len != inputs) return error.InvalidPreparation;
@@ -556,9 +556,9 @@ fn round(
         .split = if (msg.split) |split| split.name else null,
     };
     var versions: ?[]const ?[]const u8 = null;
-    var prepared: ?[]const spine.MemoryFile = null;
-    var replicas: ?[]const spine.Query.SplitFiles.Other = null;
-    var by_key: ?[]const spine.key_ranges.Share = null;
+    var prepared: ?[]const engine.MemoryFile = null;
+    var replicas: ?[]const engine.Query.SplitFiles.Other = null;
+    var by_key: ?[]const engine.key_ranges.Share = null;
     const parts = if (prepare) parts: {
         var prep = msg;
         prep.operation = .prepare_partial;
@@ -593,7 +593,7 @@ fn round(
         msg.split = .{ .name = files.split, .files = files.inputs, .schema = files.schema };
         question.split = files.split;
         question.settled = try decode(tmp, files.schema);
-        const catalog = try tmp.alloc(spine.MemoryFile, 1 + files.others.len);
+        const catalog = try tmp.alloc(engine.MemoryFile, 1 + files.others.len);
         catalog[0] = .{ .name = files.split, .bytes = question.settled.? };
         for (files.others, catalog[1..]) |other, *file| file.* = .{
             .name = other.name,
@@ -630,7 +630,7 @@ fn round(
         };
         break :parts try shares.split(tmp, counts, null, workers);
     };
-    const keys = try tmp.alloc(spine.Gather.Order, orders.len);
+    const keys = try tmp.alloc(engine.Gather.Order, orders.len);
     for (keys, orders) |*key, order| key.* = .{ .name = order.name, .desc = order.desc };
     var s: Scatter = .{
         .round_id = id,

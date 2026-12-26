@@ -87,7 +87,7 @@ pub const Response = struct {
     }
 
     /// An attempt that is given up leaves nothing: the next one begins with the first row.
-    pub fn restart(r: *Response) zpq.spine.Restart {
+    pub fn restart(r: *Response) zpq.engine.Restart {
         return .{ .ctx = r, .run = again };
     }
 

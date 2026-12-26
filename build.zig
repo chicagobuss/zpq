@@ -37,7 +37,7 @@ pub fn build(b: *std.Build) void {
     const profile = b.option(bool, "profile", "Compile in query profiling (--profile; default true)") orelse true;
 
     // Test machinery that a release leaves out and the check tiers and unit tests always have: `ZPQ_TILE_ROWS`, after how
-    // many rows a tile ends (src/spine/drive.zig).
+    // many rows a tile ends (src/engine/drive.zig).
     const check_build = b.option(bool, "check-build", "Compile in what only checks use (default false; the check tiers and unit tests always do)") orelse false;
 
     // Test machinery too: the SQL parser's freed memory becomes unreadable, so a slice that outlived its parse faults at
@@ -141,7 +141,7 @@ pub fn build(b: *std.Build) void {
     //   const zpq = b.dependency("zpq", .{ .target = t, .optimize = o })
     //       .module("zpq");
     //
-    // SQL is always in: the engine behind `spine` takes every query as a parsed statement. The module is the same
+    // SQL is always in: the query engine takes every query as a parsed statement. The module is the same
     // surface the binaries use, and examples/query.zig is built and tested against it.
     const exported = addCoreModule(b, a.deps, target, optimize, .{ .sql = true, .export_as = "zpq" });
     const example = b.addRunArtifact(b.addExecutable(.{ .name = "zpq-example", .root_module = exampleModule(b, exported, target, optimize) }));
@@ -1063,20 +1063,20 @@ fn shardStages(b: *std.Build, name: []const u8) []const []const u8 {
     return std.mem.concat(b.allocator, []const u8, &.{ &.{"fixtures"}, sh.stages }) catch @panic("OOM");
 }
 
-/// What a step of the engine may not say must not compile: one build for each case in spine/refused_tests.zig.
+/// What a step of the engine may not say must not compile: one build for each case in engine/refused_tests.zig.
 fn refuseSteps(b: *std.Build, target: std.Build.ResolvedTarget, tests: *std.Build.Step) void {
     const cases = [_]struct { name: []const u8, says: []const u8 }{
         .{ .name = "stops_the_phase_from_its_middle", .says = "expected type '?noreturn', found 'u64'" },
         .{ .name = "has_more_but_no_way_to_ask", .says = "cannot initialize union field with uninstantiable type 'noreturn'" },
-        .{ .name = "hands_out_rows_while_draining", .says = "cannot cast into error union payload 'spine.contract.Drained'" },
+        .{ .name = "hands_out_rows_while_draining", .says = "cannot cast into error union payload 'engine.contract.Drained'" },
         .{ .name = "drains_in_the_middle_of_a_phase", .says = "only a keeper drains" },
         .{
             .name = "takes_codes_side_by_side_where_rows_are_missing",
             .says = "a row without a value may have a code that no dictionary has",
         },
     };
-    const spine_mod = b.createModule(.{
-        .root_source_file = srcFile(b, "spine.zig"),
+    const engine_mod = b.createModule(.{
+        .root_source_file = srcFile(b, "engine.zig"),
         .target = target,
         .optimize = .Debug,
     });
@@ -1084,12 +1084,12 @@ fn refuseSteps(b: *std.Build, target: std.Build.ResolvedTarget, tests: *std.Buil
         const options = b.addOptions();
         options.addOption([]const u8, "name", case.name);
         const object = b.addObject(.{ .name = case.name, .root_module = b.createModule(.{
-            .root_source_file = srcFile(b, "spine/refused_tests.zig"),
+            .root_source_file = srcFile(b, "engine/refused_tests.zig"),
             .target = target,
             .optimize = .Debug,
             .imports = &.{
                 .{ .name = "case", .module = options.createModule() },
-                .{ .name = "spine", .module = spine_mod },
+                .{ .name = "engine", .module = engine_mod },
             },
         }) });
         object.expect_errors = .{ .contains = case.says };
@@ -1210,7 +1210,7 @@ const CoreDeps = struct {
     /// `sql = true`; an unreferenced library step is never compiled.
     liteparser: *std.Build.Step.Compile,
     /// Node tree, arena, walker and unparser without the grammar or tokenizer,
-    /// for `-Dsql=false` builds running flag queries through `src/spine`.
+    /// for `-Dsql=false` builds running flag queries through `src/engine`.
     liteparser_tree: *std.Build.Step.Compile,
     liteparser_c: *std.Build.Module,
     /// mimalloc, the process allocator of a musl release build (`mimallocLibrary`); null elsewhere.
@@ -1794,7 +1794,7 @@ fn validPrerelease(pre: []const u8) bool {
     return true;
 }
 
-/// A browser reactor's module (`src/wasm.zig` over the core), serial or on shared memory. `spine`: also with the call
+/// A browser reactor's module (`src/wasm.zig` over the core), serial or on shared memory. `with_run`: also with the call
 /// that the smoke test asks several files and every output format by.
 const WasmEngine = struct { root: *std.Build.Module, core: Core, deps: CoreDeps };
 
@@ -1803,14 +1803,14 @@ fn wasmEngine(
     target: std.Build.ResolvedTarget,
     optimize: std.lang.Optimize,
     threaded: bool,
-    spine: bool,
+    with_run: bool,
 ) WasmEngine {
     var deps = CoreDeps.init(b, target, optimize, false, false, false);
     deps.profile = false;
     const core = addCoreModule(b, deps, target, optimize, .{ .sql = true });
     core.zpq.single_threaded = !threaded;
     const reactor = b.addOptions();
-    reactor.addOption(bool, "spine", spine);
+    reactor.addOption(bool, "with_run", with_run);
     const root = b.createModule(.{
         .root_source_file = b.path("src/wasm.zig"),
         .target = target,
@@ -1907,19 +1907,19 @@ fn addWasm(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.O
     const threaded = b.option(bool, "wasm-threads", "Build the shared-memory WASI browser reactor") orelse false;
     if (threaded and !target.result.cpu.has(.wasm, .atomics))
         @panic("-Dwasm-threads needs -Dcpu=baseline+atomics+bulk_memory");
-    for ([_]bool{ false, true }) |spine| {
-        const built = wasmEngine(b, target, optimize, threaded, spine);
-        const name = if (spine) "zpq-wasm-spine" else "zpq-wasm";
+    for ([_]bool{ false, true }) |with_run| {
+        const built = wasmEngine(b, target, optimize, threaded, with_run);
+        const name = if (with_run) "zpq-wasm-query" else "zpq-wasm";
         var exports: std.ArrayList([]const u8) = .empty;
         const always = [_][]const u8{ "zpq_alloc", "zpq_free", "zpq_run", "zpq_response_ptr", "zpq_response_len" };
         exports.appendSlice(b.allocator, &always) catch @panic("OOM");
         const pool = [_][]const u8{ "zpq_pool_threads", "wasi_thread_start" };
         if (threaded) exports.appendSlice(b.allocator, &pool) catch @panic("OOM");
-        if (spine) exports.append(b.allocator, "zpq_spine_run") catch @panic("OOM");
+        if (with_run) exports.append(b.allocator, "zpq_query_run") catch @panic("OOM");
         const names = exports.items;
         const exe = linkWasmReactor(b, name, built.root, built.core, built.deps, target, optimize, threaded, names);
         const what = "Build the WASI browser reactor";
-        const step = b.step(name, if (spine) what ++ " with the smoke test's call" else what);
+        const step = b.step(name, if (with_run) what ++ " with the smoke test's call" else what);
         step.dependOn(&b.addInstallArtifact(exe, .{}).step);
     }
 }

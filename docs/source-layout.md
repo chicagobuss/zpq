@@ -4,17 +4,17 @@ Where each part of the engine lives.
 
 ```
 src/
-  zpq.zig                Public surface — exports core.*, spine, frontend, fanout, io.*
+  zpq.zig                Public surface — exports core.*, engine, frontend, fanout, io.*
   cli/                   zpq binary entry, argument parsing, help text, footer inspect
   lambda/                zpq-lambda binary entry (AWS Lambda bootstrap) and cold-start linker layout
   libzpq/                C ABI shared/static library and Arrow C Stream exporter
-  spine/                 The query engine: SQL to an answer. See "How a query runs" below
+  engine/                The query engine: SQL to an answer. See "How a query runs" below
   service/               JSON requests of the Lambda and libzpq (`handler.zig`), answered by the engine (`answer.zig`)
   core/                  Parquet and CSV formats, codecs, expressions' syntax, statistics rules, memory ledger
   fanout.zig             Distributed Lambda fanout coordinator and partial-state merge
   frontend.zig           Shared CLI / in-process SQL path expansion and diagnostics
   wasm.zig               Browser WASI reactor entry point
-  wasm_spine.zig, wasm_heap.zig, wasm_lock.zig   WASI test harness, allocator, and lock
+  wasm_query.zig, wasm_heap.zig, wasm_lock.zig   WASI test harness, allocator, and lock
   profile.zig            Query profiling: per-thread spans, counters, trace export
   profile_summary.zig    Profile summary: phases, wall shares, requests, row groups skipped
   output_publication.zig Atomic temp-file publication and fsync
@@ -31,7 +31,7 @@ vendor/
   zstd/, snappy/, lz4/, libdeflate/, mimalloc/   Vendored C compression and allocator libraries
 ```
 
-## How a query runs (`src/spine/`)
+## How a query runs (`src/engine/`)
 
 Every query goes the same way, whether it comes as SQL or as flags, from the command line, the Lambda or libzpq.
 `query.zig` is the way in:

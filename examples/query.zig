@@ -9,10 +9,10 @@ const zpq = @import("zpq");
 /// Writes the answer of `sql` to `out`. After an error `diag` says which column or file it was about.
 pub fn answer(gpa: std.mem.Allocator, sql: []const u8, out: *std.Io.Writer, diag: *zpq.core.diag.Diag) !void {
     // Parses, binds and plans the query, and reads the footers of its files. It must not move until `deinit`.
-    var query: zpq.spine.Query = undefined;
+    var query: zpq.engine.Query = undefined;
     try query.init(gpa, sql, .{ .workers = 4, .memory = 1 << 30 }, null, diag);
     defer query.deinit();
-    var lines = zpq.spine.jsonl.Sink.init(query.schema(), out, diag);
+    var lines = zpq.engine.jsonl.Sink.init(query.schema(), out, diag);
     _ = try query.runInto(gpa, lines.sink(), false);
 }
 

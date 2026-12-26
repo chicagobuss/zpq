@@ -1,5 +1,5 @@
 //! What a text condition (`--filter`, or a request's `filter`) is read as. What it means for a column is in
-//! `spine/meaning/conditions_tests.zig`.
+//! `engine/meaning/conditions_tests.zig`.
 
 const std = @import("std");
 const syntax = @import("../expr/syntax.zig");

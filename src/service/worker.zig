@@ -6,7 +6,7 @@
 
 const std = @import("std");
 const zpq = @import("zpq");
-const spine = zpq.spine;
+const engine = zpq.engine;
 const answers = @import("answer.zig");
 const request = @import("request.zig");
 const decimal = zpq.core.parquet.decimal;
@@ -14,7 +14,7 @@ const schema = zpq.core.schema;
 const syntax = zpq.core.expr.syntax;
 const isRemote = zpq.core.remote_url.isRemoteUrl;
 const Diag = zpq.core.diag.Diag;
-const Fold = spine.FlagQuery.Parsed;
+const Fold = engine.FlagQuery.Parsed;
 
 /// The version of a file that somebody saw before: 0.6 has its ETag without quotes, or none at all.
 const Seen = struct {
@@ -68,7 +68,7 @@ const Aligned = struct {
 
     /// The same end for both tables: 0.6 has one. All keys below the first range's are in it too, and all above the
     /// last one's, so that no row is lost if a footer doesn't know of it.
-    fn from(share: *const spine.key_ranges.Share, table: Seen, inputs: []const ?Seen) Aligned {
+    fn from(share: *const engine.key_ranges.Share, table: Seen, inputs: []const ?Seen) Aligned {
         const start, const end, _ = share.range.groups;
         return .{
             .low = share.range.inputs.from orelse std.math.minInt(i64),
@@ -82,7 +82,7 @@ const Aligned = struct {
 
 /// A request of these, understood.
 pub const Asked = struct {
-    flags: spine.FlagQuery,
+    flags: engine.FlagQuery,
     /// The versions of the inputs, if the coordinator named them. Otherwise it wants to know them, and compares.
     seen: ?[]const ?Seen = null,
     /// And that of the joined table, if the request has only a part of it.
@@ -117,7 +117,7 @@ pub const Asked = struct {
         }
         if (req.alignment) |value| try asked.takeAligned(arena, req, try .of(arena, value));
         // Always, for a name with a `*` is a file's here: the preparation has looked behind the patterns.
-        const pieces = try arena.alloc(spine.Piece, req.inputs.len);
+        const pieces = try arena.alloc(engine.Piece, req.inputs.len);
         for (pieces, req.inputs, 0..) |*piece, path, i| {
             piece.* = request.pieceOf(path, if (req.row_groups) |ranges| ranges[i] else null);
             const seen = asked.seen orelse continue;
@@ -136,7 +136,7 @@ pub const Asked = struct {
         asked.seen = own.probes;
         asked.joined = own.build_snapshot;
         const join = asked.flags.join.?;
-        const range = try arena.create(spine.key_ranges.Range);
+        const range = try arena.create(engine.key_ranges.Range);
         range.* = .{
             .inputs = .{ .from = own.low, .to = own.high },
             .joined = .{ .from = own.low, .to = own.high },
@@ -153,16 +153,16 @@ pub const Asked = struct {
     }
 
     /// The sizes of the files, which their versions don't cover: a store may give two contents one ETag.
-    pub fn check(asked: *const Asked, q: *const spine.Query, diag: ?*Diag) !void {
+    pub fn check(asked: *const Asked, q: *const engine.Query, diag: ?*Diag) !void {
         const inputs = try tableOf(q, asked.flags.inputs);
         for (q.bound.sources) |*source| {
             const seen: []const ?Seen = if (source == inputs)
                 asked.seen orelse continue
             else if (asked.flags.joined) |own|
-                if (std.mem.eql(u8, source.paths[0], spine.publicName(own.path))) &.{asked.joined} else continue
+                if (std.mem.eql(u8, source.paths[0], engine.publicName(own.path))) &.{asked.joined} else continue
             else
                 continue;
-            if (source.remote) for (seen, source.paths, spine.snapshot.all(source.*).?.files) |one, path, file| {
+            if (source.remote) for (seen, source.paths, engine.snapshot.all(source.*).?.files) |one, path, file| {
                 const version = one orelse continue;
                 if (version.etag.len == 0 or version.size == file.len) continue;
                 Diag.keepInput(diag, path, error.InputChanged);
@@ -173,8 +173,8 @@ pub const Asked = struct {
 
     /// How to write the rows of a part: 0.6 writes a FLOAT as the DOUBLE that it is, 0.10000000149011612 and not 0.1. In
     /// another worker's part that would be another group, or another least value.
-    pub fn fields(arena: std.mem.Allocator, own: spine.contract.Schema) !spine.contract.Schema {
-        const all = try arena.dupe(spine.contract.Field, own);
+    pub fn fields(arena: std.mem.Allocator, own: engine.contract.Schema) !engine.contract.Schema {
+        const all = try arena.dupe(engine.contract.Field, own);
         for (all) |*field| if (field.meaning == .float) {
             field.meaning = .float64;
         };
@@ -186,7 +186,7 @@ pub const Asked = struct {
         asked: *const Asked,
         arena: std.mem.Allocator,
         w: *std.Io.Writer,
-        q: *const spine.Query,
+        q: *const engine.Query,
         env: std.process.Environ,
     ) !void {
         if (asked.joined != null) {
@@ -386,7 +386,7 @@ pub fn prepare(
         error.WriteFailed => unreachable,
         else => return err,
     };
-    const pieces = try arena.alloc(spine.Piece, req.inputs.len);
+    const pieces = try arena.alloc(engine.Piece, req.inputs.len);
     for (pieces, req.inputs) |*piece, path| piece.* = .{ .path = path };
     if (pieces.len == 0) return error.NoInputs;
     if (merge.join) |join| {
@@ -394,7 +394,7 @@ pub fn prepare(
         for (req.inputs) |path| if (!isRemote(path)) return error.AlignedJoinNeedsS3;
         if (!isRemote(join.build.path)) return error.AlignedJoinNeedsS3;
     }
-    const name = if (merge.join != null) spine.joined_inputs else req.inputs[0];
+    const name = if (merge.join != null) engine.joined_inputs else req.inputs[0];
     var running: answers.Running = undefined;
     try running.init(setting, .{ .part = .{
         .question = .{
@@ -417,8 +417,8 @@ pub fn prepare(
         const shares = found.shares orelse return error.AlignedJoinMissingStats;
         if (notIn(join) and shares[0].range.inputs.nulls) return error.AlignedJoinMissingStats;
     }
-    const files = spine.snapshot.all(q.bound.sources[split.index()]).?;
-    const plan: Plan = .of(&merge, if (files.apart) try spine.partial.settled(q, arena) else null);
+    const files = engine.snapshot.all(q.bound.sources[split.index()]).?;
+    const plan: Plan = .of(&merge, if (files.apart) try engine.partial.settled(q, arena) else null);
     var out: std.Io.Writer.Allocating = .init(memory);
     defer out.deinit();
     const w = &out.writer;
@@ -436,8 +436,8 @@ fn writePreparation(
     w: *std.Io.Writer,
     merge: *const Merge,
     plan: *const Plan,
-    q: *const spine.Query,
-    found: spine.Query.SplitFiles,
+    q: *const engine.Query,
+    found: engine.Query.SplitFiles,
 ) !void {
     try w.print("{{\"plan_version\":{d},\"plan\":", .{request.plan_version});
     try plan.write(w);
@@ -455,8 +455,8 @@ fn writePreparation(
 fn writeShares(
     arena: std.mem.Allocator,
     w: *std.Io.Writer,
-    q: *const spine.Query,
-    shares: []const spine.key_ranges.Share,
+    q: *const engine.Query,
+    shares: []const engine.key_ranges.Share,
     joined: []const u8,
 ) !void {
     const seen = try seenBy(arena, q);
@@ -467,7 +467,7 @@ fn writeShares(
     for (shares, 0..) |*share, i| {
         try w.print("{s}{{\"alignment\":{f},\"row_groups\":[", .{
             if (i > 0) "," else "",
-            std.json.fmt(Aligned.from(share, seen.map.get(spine.publicName(joined)).?, inputs), .{}),
+            std.json.fmt(Aligned.from(share, seen.map.get(engine.publicName(joined)).?, inputs), .{}),
         });
         for (share.files, 0..) |groups, file|
             try w.print("{s}[{d},{d}]", .{ if (file > 0) "," else "", groups[0], groups[1] });
@@ -483,23 +483,23 @@ fn notIn(join: *const syntax.Join) bool {
 
 /// The table that consists of these files. If another one does too, either will do. A request names its files one by
 /// one, so there always is one.
-fn tableOf(q: *const spine.Query, files: []const []const u8) !*const spine.contract.Source {
+fn tableOf(q: *const engine.Query, files: []const []const u8) !*const engine.contract.Source {
     for (q.bound.sources) |*source| {
         if (source.paths.len != files.len) continue;
         for (source.paths, files) |own, path| {
-            if (!std.mem.eql(u8, own, spine.publicName(path))) break;
+            if (!std.mem.eql(u8, own, engine.publicName(path))) break;
         } else return source;
     }
     return error.InvalidPlan;
 }
 
 /// The versions of all files of a query that come from a store.
-fn seenBy(arena: std.mem.Allocator, q: *const spine.Query) !SeenByPath {
+fn seenBy(arena: std.mem.Allocator, q: *const engine.Query) !SeenByPath {
     var all: SeenByPath = .{};
     for (q.bound.sources) |source| if (source.remote) for (source.paths, 0..) |path, i|
         try all.map.put(arena, path, .{
             .etag = zpq.io.s3.etagValue(source.versions[i]),
-            .size = spine.snapshot.all(source).?.files[i].len,
+            .size = engine.snapshot.all(source).?.files[i].len,
         });
     return all;
 }
@@ -511,13 +511,13 @@ fn seenBy(arena: std.mem.Allocator, q: *const spine.Query) !SeenByPath {
 /// Null for CSV files, which don't say what they hold. `joined`: columns of other tables, which count as the inputs'
 /// last.
 fn fingerprint(
-    q: *const spine.Query,
-    inputs: *const spine.contract.Source,
+    q: *const engine.Query,
+    inputs: *const engine.contract.Source,
     joined: []const schema.SchemaElement,
     keys: usize,
 ) ?[16]u8 {
     var h: std.crypto.hash.sha2.Sha256 = .init(.{});
-    const elements = switch (spine.snapshot.all(inputs.*).?.files[0].format) {
+    const elements = switch (engine.snapshot.all(inputs.*).?.files[0].format) {
         .parquet => |its| its.meta.schema.items,
         .csv => return null,
     };
@@ -549,7 +549,7 @@ fn fingerprint(
 }
 
 /// What a query can name of the tables that are joined to its inputs, by the names that it has for them.
-fn columnsOf(arena: std.mem.Allocator, q: *const spine.Query, join: *const syntax.Join) ![]const schema.SchemaElement {
+fn columnsOf(arena: std.mem.Allocator, q: *const engine.Query, join: *const syntax.Join) ![]const schema.SchemaElement {
     var all: std.ArrayList(schema.SchemaElement) = .empty;
     try addColumns(arena, q, &join.build, &all);
     for (join.dims) |*dim| try addColumns(arena, q, &dim.build, &all);
@@ -558,12 +558,12 @@ fn columnsOf(arena: std.mem.Allocator, q: *const spine.Query, join: *const synta
 
 fn addColumns(
     arena: std.mem.Allocator,
-    q: *const spine.Query,
+    q: *const engine.Query,
     build: *const syntax.Build,
     all: *std.ArrayList(schema.SchemaElement),
 ) !void {
     const metadata = zpq.core.parquet.metadata;
-    const meta = switch (spine.snapshot.all((try tableOf(q, &.{build.path})).*).?.files[0].format) {
+    const meta = switch (engine.snapshot.all((try tableOf(q, &.{build.path})).*).?.files[0].format) {
         .parquet => |its| its.meta,
         .csv => return,
     };
@@ -580,7 +580,7 @@ fn addColumns(
 /// inputs, followed by those that are joined to it, is one number.
 fn withTables(
     arena: std.mem.Allocator,
-    q: *const spine.Query,
+    q: *const engine.Query,
     env: std.process.Environ,
     join: *const syntax.Join,
     inputs: [16]u8,
@@ -607,7 +607,7 @@ fn snapshotOf(seen: *const SeenByPath, from: []const u8, build: *const syntax.Bu
 }
 
 fn addTable(h: *std.crypto.hash.sha2.Sha256, seen: *const SeenByPath, from: []const u8, build: *const syntax.Build) void {
-    const path = spine.publicName(build.path);
+    const path = engine.publicName(build.path);
     // A local file has no version.
     if (seen.map.get(path)) |own| {
         for ([_][]const u8{ from, path, own.etag }) |text| {

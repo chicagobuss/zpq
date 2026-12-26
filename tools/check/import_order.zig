@@ -1,14 +1,14 @@
 //! Import layer rules across all of src/, checked on every build.
 //!
 //! Layers go one way (down only):
-//! - programs (`cli/`, `lambda/`, `libzpq/`, `wasm.zig`, `wasm_spine.zig`)
+//! - programs (`cli/`, `lambda/`, `libzpq/`, `wasm.zig`, `wasm_query.zig`)
 //! - session & fan-out (`service/`, `coordinator.zig`, `fanout.zig`)
-//! - engine (`spine/`, single entry door `spine/query.zig` / `spine.zig`)
+//! - engine (`engine/`, single entry door `engine/query.zig` / `engine.zig`)
 //! - places (`io/`) and formats (`core/csv/`, `core/parquet/`, `core/writer/`)
 //! - base (`core/`, `clock.zig`, `local_fs.zig`, `profile.zig`, `cpu_level.zig`, `output_publication.zig`, `fanout_split.zig`)
 //!
-//! Inside `spine/`, a query still goes one way: meaning, plan, then reading, work, and output under one driver.
-//! Parts meet in `spine/contract.zig` and nowhere else. Exceptions are exact `(from, to)` pairs with a reason, and
+//! Inside `engine/`, a query still goes one way: meaning, plan, then reading, work, and output under one driver.
+//! Parts meet in `engine/contract.zig` and nowhere else. Exceptions are exact `(from, to)` pairs with a reason, and
 //! any exception that no file triggers anymore fails the build so the list can only shrink.
 
 const std = @import("std");
@@ -22,13 +22,13 @@ pub const Exception = struct {
     reason: []const u8,
 };
 
-const contract = "spine/contract.zig";
+const contract = "engine/contract.zig";
 /// Tiles for tests, and the check of them that only Debug makes.
-const shapes = "spine/shapes.zig";
+const shapes = "engine/shapes.zig";
 /// Which rows a condition lets through: a reader asks it of its filter, and the rows step of any other.
-const passing = "spine/passing.zig";
+const passing = "engine/passing.zig";
 /// What is remembered of each entry of a dictionary: by a reader for its filter, and by steps for expressions.
-const per_entry = "spine/per_entry.zig";
+const per_entry = "engine/per_entry.zig";
 
 const root_base_files = [_][]const u8{
     "clock.zig",
@@ -43,16 +43,16 @@ const root_base_files = [_][]const u8{
 
 const rules = [_]Rule{
     .{ &.{contract}, &.{"core/types.zig"} },
-    .{ &.{ "spine/stage.zig", passing, per_entry }, &.{contract} },
-    .{ &.{"spine/stored.zig"}, &.{ contract, "core/scratch.zig" } },
-    .{ &.{shapes}, &.{ contract, "spine/work/rows.zig" } },
+    .{ &.{ "engine/stage.zig", passing, per_entry }, &.{contract} },
+    .{ &.{"engine/stored.zig"}, &.{ contract, "core/scratch.zig" } },
+    .{ &.{shapes}, &.{ contract, "engine/work/rows.zig" } },
     // CLI flag fragment parsing still uses `core/expr/parser.zig` prefix parsers directly.
     .{
-        &.{"spine/meaning/flags.zig"},
+        &.{"engine/meaning/flags.zig"},
         &.{
             contract,
             shapes,
-            "spine/meaning/",
+            "engine/meaning/",
             "core/types.zig",
             "core/limits.zig",
             "core/resolver.zig",
@@ -69,11 +69,11 @@ const rules = [_]Rule{
     // Expressions bind directly into `BoundExpr` / `BoundFilter` and evaluate natively on tiles (never `core/expr/eval`,
     // `core/filter/eval`, `core/filter/selection`, or `core/expr/parser`).
     .{
-        &.{"spine/meaning/"},
+        &.{"engine/meaning/"},
         &.{
             contract,
             shapes,
-            "spine/meaning/",
+            "engine/meaning/",
             "core/types.zig",
             "core/limits.zig",
             "core/resolver.zig",
@@ -98,47 +98,47 @@ const rules = [_]Rule{
         },
     },
     .{
-        &.{"spine/choose.zig"},
-        &.{ contract, "spine/meaning/programs.zig", "spine/meaning/enough.zig", "spine/plan_check.zig", "spine/trust.zig" },
+        &.{"engine/choose.zig"},
+        &.{ contract, "engine/meaning/programs.zig", "engine/meaning/enough.zig", "engine/plan_check.zig", "engine/trust.zig" },
     },
-    .{ &.{"spine/trust.zig"}, &.{ contract, "spine/meaning/programs.zig" } },
-    .{ &.{ "spine/explain.zig", "spine/plan_check.zig" }, &.{ contract, "spine/meaning/programs.zig" } },
+    .{ &.{"engine/trust.zig"}, &.{ contract, "engine/meaning/programs.zig" } },
+    .{ &.{ "engine/explain.zig", "engine/plan_check.zig" }, &.{ contract, "engine/meaning/programs.zig" } },
     .{
-        &.{ "spine/read.zig", "spine/read/" },
-        &.{ contract, passing, per_entry, "spine/read/", "core/", "io/", "local_fs.zig", "profile.zig", "clock.zig" },
+        &.{ "engine/read.zig", "engine/read/" },
+        &.{ contract, passing, per_entry, "engine/read/", "core/", "io/", "local_fs.zig", "profile.zig", "clock.zig" },
     },
     // Steps see tiles. What a Parquet page or a file is, they can't even name.
     .{
-        &.{ "spine/work.zig", "spine/work/" },
-        &.{ contract, shapes, passing, per_entry, "spine/stage.zig", "spine/work/", "core/bytes.zig", "core/cmp.zig", "core/dec_sum.zig", "core/expr/aggregate/quantile.zig", "core/hw.zig", "core/huge_pages.zig", "core/scratch.zig" },
+        &.{ "engine/work.zig", "engine/work/" },
+        &.{ contract, shapes, passing, per_entry, "engine/stage.zig", "engine/work/", "core/bytes.zig", "core/cmp.zig", "core/dec_sum.zig", "core/expr/aggregate/quantile.zig", "core/hw.zig", "core/huge_pages.zig", "core/scratch.zig" },
     },
     // The one place that writes to a file here. How row groups are laid out it takes from the Parquet writer.
     .{
-        &.{"spine/output/file.zig"},
-        &.{ "spine/output/parquet.zig", "core/writer/fastpath.zig", "core/remote_url.zig", "core/system.zig", "local_fs.zig" },
+        &.{"engine/output/file.zig"},
+        &.{ "engine/output/parquet.zig", "core/writer/fastpath.zig", "core/remote_url.zig", "core/system.zig", "local_fs.zig" },
     },
     // The one place that writes Parquet to S3 or Azure; gated by `host.zig` so wasm32 never sees `io/`.
     .{
-        &.{"spine/output/remote.zig"},
-        &.{ "spine/output/parquet.zig", "spine/read/host.zig", "core/diag.zig", "core/remote_url.zig", "core/system.zig", "profile.zig", "io/" },
+        &.{"engine/output/remote.zig"},
+        &.{ "engine/output/parquet.zig", "engine/read/host.zig", "core/diag.zig", "core/remote_url.zig", "core/system.zig", "profile.zig", "io/" },
     },
     .{
-        &.{"spine/output/"},
-        &.{ contract, "spine/stage.zig", "spine/work/rows.zig", "spine/output/", "core/", "profile.zig", "clock.zig" },
+        &.{"engine/output/"},
+        &.{ contract, "engine/stage.zig", "engine/work/rows.zig", "engine/output/", "core/", "profile.zig", "clock.zig" },
     },
     .{
-        &.{"spine/drive.zig"},
-        &.{ contract, shapes, "spine/stored.zig", "core/blocking.zig", "core/ledger.zig", "core/memory.zig", "core/spawn.zig", "profile.zig", "clock.zig" },
+        &.{"engine/drive.zig"},
+        &.{ contract, shapes, "engine/stored.zig", "core/blocking.zig", "core/ledger.zig", "core/memory.zig", "core/spawn.zig", "profile.zig", "clock.zig" },
     },
-    .{ &.{"spine/query.zig"}, &.{ "spine/", "core/diag.zig", "core/ledger.zig", "profile.zig", "clock.zig" } },
-    .{ &.{"spine/partial.zig"}, &.{ "spine/", "core/diag.zig", "core/parquet/compression.zig", "core/remote_url.zig" } },
+    .{ &.{"engine/query.zig"}, &.{ "engine/", "core/diag.zig", "core/ledger.zig", "profile.zig", "clock.zig" } },
+    .{ &.{"engine/partial.zig"}, &.{ "engine/", "core/diag.zig", "core/parquet/compression.zig", "core/remote_url.zig" } },
     .{
-        &.{"spine/update.zig"},
+        &.{"engine/update.zig"},
         &.{
-            contract,            "spine/meaning/",      "spine/choose.zig",      "spine/read.zig",           "spine/read/snapshot.zig",
-            "spine/work.zig",    "spine/drive.zig",     "spine/output/file.zig", "spine/output/parquet.zig", "core/ledger.zig",
-            "core/resolver.zig", "core/schema.zig",     "core/thrift.zig",       "core/parquet/",            "core/consumer/",
-            "core/writer/",      "core/remote_url.zig", "local_fs.zig",          "output_publication.zig",   "test_scratch.zig",
+            contract,            "engine/meaning/",     "engine/choose.zig",      "engine/read.zig",           "engine/read/snapshot.zig",
+            "engine/work.zig",   "engine/drive.zig",    "engine/output/file.zig", "engine/output/parquet.zig", "core/ledger.zig",
+            "core/resolver.zig", "core/schema.zig",     "core/thrift.zig",        "core/parquet/",             "core/consumer/",
+            "core/writer/",      "core/remote_url.zig", "local_fs.zig",           "output_publication.zig",    "test_scratch.zig",
             "test_skip.zig",
         },
     },
@@ -147,8 +147,8 @@ const rules = [_]Rule{
 /// Exact remaining cross-layer exceptions (file -> import). Unused entries fail the build.
 pub const exceptions = [_]Exception{
     // Base / root files.
-    .{ .from = "frontend.zig", .to = "zpq.zig", .reason = "expandGlob stays in frontend.zig until moved to spine/read/" },
-    .{ .from = "spine/read/describe.zig", .to = "frontend.zig", .reason = "calls expandGlob until moved to spine/read/" },
+    .{ .from = "frontend.zig", .to = "zpq.zig", .reason = "expandGlob stays in frontend.zig until moved to engine/read/" },
+    .{ .from = "engine/read/describe.zig", .to = "frontend.zig", .reason = "calls expandGlob until moved to engine/read/" },
     // core/ reaching out of base.
     .{ .from = "core/filter/membership.zig", .to = "io/coalescer.zig", .reason = "shares range coalescing with remote membership probing" },
 };
@@ -190,7 +190,7 @@ const program_dirs = [_][]const u8{
 fn isProgramFile(path: []const u8) bool {
     return covers(&program_dirs, path) or
         std.mem.eql(u8, path, "wasm.zig") or
-        std.mem.eql(u8, path, "wasm_spine.zig");
+        std.mem.eql(u8, path, "wasm_query.zig");
 }
 
 fn isTestImportOrFile(path: []const u8) bool {
@@ -224,8 +224,8 @@ fn checkModuleImport(path: []const u8, name: []const u8) bool {
         // Only programs and `service/` may import the `"zpq"` / `"service"` named modules.
         if (std.mem.startsWith(u8, path, "core/") or
             std.mem.startsWith(u8, path, "io/") or
-            std.mem.startsWith(u8, path, "spine/") or
-            std.mem.eql(u8, path, "spine.zig") or
+            std.mem.startsWith(u8, path, "engine/") or
+            std.mem.eql(u8, path, "engine.zig") or
             std.mem.eql(u8, path, "coordinator.zig") or
             std.mem.eql(u8, path, "fanout.zig") or
             isRootBaseFile(path) or
@@ -249,16 +249,16 @@ fn allowedByLayer(path: []const u8, target: []const u8) bool {
     // Nobody below programs may import `zpq.zig`.
     if (std.mem.eql(u8, target, "zpq.zig")) return false;
 
-    // Programs: own folder + `service/quoting.zig` (for wasm_spine.zig); never other program folders.
+    // Programs: own folder + `service/quoting.zig` (for wasm_query.zig); never other program folders.
     if (isProgramFile(path)) {
         if (isProgramFile(target)) {
             if (std.mem.startsWith(u8, path, "cli/")) return std.mem.startsWith(u8, target, "cli/");
             if (std.mem.startsWith(u8, path, "lambda/")) return std.mem.startsWith(u8, target, "lambda/");
             if (std.mem.startsWith(u8, path, "libzpq/")) return std.mem.startsWith(u8, target, "libzpq/");
-            if (std.mem.eql(u8, path, "wasm.zig")) return std.mem.eql(u8, target, "wasm_spine.zig");
+            if (std.mem.eql(u8, path, "wasm.zig")) return std.mem.eql(u8, target, "wasm_query.zig");
             return false;
         }
-        return !std.mem.startsWith(u8, target, "spine/") or std.mem.eql(u8, target, "spine/query.zig");
+        return !std.mem.startsWith(u8, target, "engine/") or std.mem.eql(u8, target, "engine/query.zig");
     }
 
     // Session and fan-out (`service/`, `coordinator.zig`, `fanout.zig`).
@@ -267,23 +267,23 @@ fn allowedByLayer(path: []const u8, target: []const u8) bool {
         std.mem.eql(u8, path, "fanout.zig"))
     {
         if (isProgramFile(target)) return false;
-        if (std.mem.startsWith(u8, target, "spine/") and !std.mem.eql(u8, target, "spine/query.zig")) return false;
+        if (std.mem.startsWith(u8, target, "engine/") and !std.mem.eql(u8, target, "engine/query.zig")) return false;
         return std.mem.startsWith(u8, target, "core/") or
             std.mem.startsWith(u8, target, "io/") or
             std.mem.startsWith(u8, target, "service/") or
-            std.mem.eql(u8, target, "spine/query.zig") or
+            std.mem.eql(u8, target, "engine/query.zig") or
             std.mem.eql(u8, target, "coordinator.zig") or
             std.mem.eql(u8, target, "fanout.zig") or
             isRootBaseFile(target);
     }
 
-    // `spine.zig` exports engine modules only.
-    if (std.mem.eql(u8, path, "spine.zig")) {
-        return std.mem.startsWith(u8, target, "spine/");
+    // `engine.zig` exports engine modules only.
+    if (std.mem.eql(u8, path, "engine.zig")) {
+        return std.mem.startsWith(u8, target, "engine/");
     }
 
-    // `spine/` has its own internal DAG and may never see programs or session layers.
-    if (std.mem.startsWith(u8, path, "spine/")) {
+    // `engine/` has its own internal DAG and may never see programs or session layers.
+    if (std.mem.startsWith(u8, path, "engine/")) {
         const may: []const []const u8 = for (rules) |rule| {
             if (covers(rule[0], path)) break rule[1];
         } else &.{};
@@ -445,7 +445,7 @@ fn covers(list: []const []const u8, path: []const u8) bool {
 const debug_print_guarded = [_][]const u8{
     "cli/",
     "frontend.zig",
-    "spine/",
+    "engine/",
     "io/",
     "service/",
     "lambda/",
@@ -455,7 +455,7 @@ fn isTestOnlyFile(path: []const u8) bool {
     const base = std.fs.path.basenamePosix(path);
     return std.mem.endsWith(u8, base, "_tests.zig") or
         std.mem.startsWith(u8, base, "tests_") or
-        std.mem.eql(u8, path, "spine/shapes.zig");
+        std.mem.eql(u8, path, "engine/shapes.zig");
 }
 
 fn isIdentChar(c: u8) bool {
@@ -567,14 +567,14 @@ test "imports go one way across every layer" {
     const t = std.testing;
 
     // Engine internal DAG and single entry door.
-    try t.expectEqual(null, try broken(arena, "spine/work/sort.zig", "const c = @import(\"../contract.zig\");\nconst std = @import(\"std\");"));
-    try t.expectEqualStrings("core/schema.zig", (try broken(arena, "spine/work/sort.zig", "const s = @import(\"../../core/schema.zig\");")).?);
-    try t.expectEqual(null, try broken(arena, "spine/work/sort.zig", "// @import(\"../../core/schema.zig\")"));
-    try t.expectEqualStrings("spine/drive.zig", (try broken(arena, "spine/choose.zig", "const a = @import(\"contract.zig\").b(@import(\"drive.zig\"));")).?);
-    try t.expectEqualStrings("spine/contract.zig", (try broken(arena, "spine/" ++ "new.zig", "const c = @import(\"contract.zig\");")).?);
-    try t.expectEqual(null, try broken(arena, "zpq.zig", "pub const q = @import(\"spine/query.zig\");"));
-    try t.expectEqualStrings("spine/choose.zig", (try broken(arena, "core/types.zig", "const c = @import(\"../spine/choose.zig\");")).?);
-    try t.expectEqual(null, try broken(arena, "cli/main.zig", "const s = @import(\"spine.zig\");"));
+    try t.expectEqual(null, try broken(arena, "engine/work/sort.zig", "const c = @import(\"../contract.zig\");\nconst std = @import(\"std\");"));
+    try t.expectEqualStrings("core/schema.zig", (try broken(arena, "engine/work/sort.zig", "const s = @import(\"../../core/schema.zig\");")).?);
+    try t.expectEqual(null, try broken(arena, "engine/work/sort.zig", "// @import(\"../../core/schema.zig\")"));
+    try t.expectEqualStrings("engine/drive.zig", (try broken(arena, "engine/choose.zig", "const a = @import(\"contract.zig\").b(@import(\"drive.zig\"));")).?);
+    try t.expectEqualStrings("engine/contract.zig", (try broken(arena, "engine/" ++ "new.zig", "const c = @import(\"contract.zig\");")).?);
+    try t.expectEqual(null, try broken(arena, "zpq.zig", "pub const q = @import(\"engine/query.zig\");"));
+    try t.expectEqualStrings("engine/choose.zig", (try broken(arena, "core/types.zig", "const c = @import(\"../engine/choose.zig\");")).?);
+    try t.expectEqual(null, try broken(arena, "cli/main.zig", "const s = @import(\"query.zig\");"));
 
     // One forbidden import per layer.
     try t.expectEqualStrings("io/s3.zig", (try broken(arena, "clock.zig", "const s = @import(\"io/s3.zig\");")).?);
@@ -582,16 +582,16 @@ test "imports go one way across every layer" {
     try t.expectEqualStrings("core/expr/ast.zig", (try broken(arena, "core/csv/plan.zig", "const a = @import(\"../expr/ast.zig\");")).?);
     try t.expectEqualStrings("core/expr/ast.zig", (try broken(arena, "core/parquet/page.zig", "const a = @import(\"../expr/ast.zig\");")).?);
     try t.expectEqualStrings("core/filter/ast.zig", (try broken(arena, "core/writer/fastpath.zig", "const a = @import(\"../filter/ast.zig\");")).?);
-    try t.expectEqualStrings("spine/query.zig", (try broken(arena, "io/s3.zig", "const q = @import(\"../spine/query.zig\");")).?);
-    try t.expectEqualStrings("zpq", (try broken(arena, "spine/work/sort.zig", "const z = @import(\"zpq\");")).?);
-    try t.expectEqualStrings("service", (try broken(arena, "spine/work/sort.zig", "const s = @import(\"service\");")).?);
+    try t.expectEqualStrings("engine/query.zig", (try broken(arena, "io/s3.zig", "const q = @import(\"../engine/query.zig\");")).?);
+    try t.expectEqualStrings("zpq", (try broken(arena, "engine/work/sort.zig", "const z = @import(\"zpq\");")).?);
+    try t.expectEqualStrings("service", (try broken(arena, "engine/work/sort.zig", "const s = @import(\"service\");")).?);
     try t.expectEqualStrings("zpq.zig", (try broken(arena, "coordinator.zig", "const z = @import(\"zpq.zig\");")).?);
     try t.expectEqualStrings("cli/main.zig", (try broken(arena, "service/handler.zig", "const c = @import(\"../cli/main.zig\");")).?);
     try t.expectEqualStrings("lambda/main.zig", (try broken(arena, "cli/main.zig", "const l = @import(\"../lambda/main.zig\");")).?);
     try t.expectEqualStrings("core/types.zig", (try broken(arena, "stray.zig", "@import(\"core/types.zig\")")).?);
     // Test helpers and program -> service/quoting.zig are allowed.
     try t.expectEqual(null, try broken(arena, "io/s3.zig", "const s = @import(\"../test_skip.zig\");"));
-    try t.expectEqual(null, try broken(arena, "wasm_spine.zig", "const q = @import(\"service/quoting.zig\");"));
+    try t.expectEqual(null, try broken(arena, "wasm_query.zig", "const q = @import(\"service/quoting.zig\");"));
     // Imports inside `test` blocks are skipped; code after a `test` block is still checked.
     try t.expectEqual(null, try broken(arena, "core/writer/fastpath.zig", "test \"ok\" {\n    const a = @import(\"../filter/ast.zig\");\n    _ = a;\n}\n"));
     try t.expectEqualStrings("core/filter/ast.zig", (try broken(arena, "core/writer/fastpath.zig", "test \"ok\" {\n    const a = @import(\"../filter/ast.zig\");\n    _ = a;\n}\nconst b = @import(\"../filter/ast.zig\");\n")).?);
@@ -608,17 +608,17 @@ test "std.debug.print is forbidden outside tests in guarded directories" {
     const t = std.testing;
     try t.expectEqual(@as(?usize, 2), forbiddenDebugPrint("cli/main.zig", "pub fn f() void {\n    std.debug.print(\"hi\", .{});\n}\n"));
     try t.expectEqual(@as(?usize, 1), forbiddenDebugPrint("frontend.zig", "fn f() void { std.debug.print(\"x\", .{}); }\n"));
-    try t.expectEqual(@as(?usize, 1), forbiddenDebugPrint("spine/choose.zig", "fn f() void { std.debug.print(\"x\", .{}); }\n"));
+    try t.expectEqual(@as(?usize, 1), forbiddenDebugPrint("engine/choose.zig", "fn f() void { std.debug.print(\"x\", .{}); }\n"));
     try t.expectEqual(@as(?usize, 1), forbiddenDebugPrint("io/s3.zig", "fn f() void { std.debug.print(\"x\", .{}); }\n"));
-    try t.expectEqual(@as(?usize, 1), forbiddenDebugPrint("spine/drive.zig", "fn f() void { std.debug.print(\"x\", .{}); }\n"));
+    try t.expectEqual(@as(?usize, 1), forbiddenDebugPrint("engine/drive.zig", "fn f() void { std.debug.print(\"x\", .{}); }\n"));
     try t.expectEqual(@as(?usize, 1), forbiddenDebugPrint("service/handler.zig", "fn f() void { std.debug.print(\"x\", .{}); }\n"));
     try t.expectEqual(@as(?usize, 1), forbiddenDebugPrint("lambda/main.zig", "fn f() void { std.debug.print(\"x\", .{}); }\n"));
     // Allowed inside `test` blocks, comments, string literals, `*_tests.zig`, `tests_*.zig`, and the outlet in `core/`.
     try t.expectEqual(@as(?usize, null), forbiddenDebugPrint("cli/main.zig", "test \"ok\" {\n    std.debug.print(\"hi\", .{});\n}\n"));
     try t.expectEqual(@as(?usize, null), forbiddenDebugPrint("cli/main.zig", "fn f() void {\n    // std.debug.print(\"hi\", .{});\n    _ = \"std.debug.print\";\n}\n"));
-    try t.expectEqual(@as(?usize, null), forbiddenDebugPrint("spine/" ++ "tests_fake.zig", "fn helper() void { std.debug.print(\"hi\", .{}); }\n"));
-    try t.expectEqual(@as(?usize, null), forbiddenDebugPrint("spine/read/azure_tests.zig", "fn helper() void { std.debug.print(\"hi\", .{}); }\n"));
+    try t.expectEqual(@as(?usize, null), forbiddenDebugPrint("engine/" ++ "tests_fake.zig", "fn helper() void { std.debug.print(\"hi\", .{}); }\n"));
+    try t.expectEqual(@as(?usize, null), forbiddenDebugPrint("engine/read/azure_tests.zig", "fn helper() void { std.debug.print(\"hi\", .{}); }\n"));
     try t.expectEqual(@as(?usize, null), forbiddenDebugPrint("core/remote_url.zig", "fn f() void { std.debug.print(\"hi\", .{}); }\n"));
     // Code AFTER a test block is still checked!
-    try t.expectEqual(@as(?usize, 4), forbiddenDebugPrint("spine/" ++ "x.zig", "test \"ok\" {\n    std.debug.print(\"ok\", .{});\n}\nfn bad() void { std.debug.print(\"no\", .{}); }\n"));
+    try t.expectEqual(@as(?usize, 4), forbiddenDebugPrint("engine/" ++ "x.zig", "test \"ok\" {\n    std.debug.print(\"ok\", .{});\n}\nfn bad() void { std.debug.print(\"no\", .{}); }\n"));
 }

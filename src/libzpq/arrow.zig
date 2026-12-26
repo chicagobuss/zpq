@@ -1,7 +1,7 @@
 //! Arrow C Data/Stream ABI. Only independent C-heap storage crosses this boundary.
 const std = @import("std");
 const zpq = @import("zpq");
-const Batch = zpq.spine.arrow.Batch;
+const Batch = zpq.engine.arrow.Batch;
 const gpa = std.heap.c_allocator;
 const c = std.c;
 
@@ -76,7 +76,7 @@ fn releaseArray(a: *Array) callconv(.c) void {
     own.destroy();
 }
 
-pub fn makeSchema(cols: zpq.spine.contract.Schema) !Schema {
+pub fn makeSchema(cols: zpq.engine.contract.Schema) !Schema {
     const own = try Storage.create();
     var out: Schema = .{ .format = "+s", .release = releaseSchema, .private_data = own };
     errdefer releaseSchema(&out);
@@ -89,7 +89,7 @@ pub fn makeSchema(cols: zpq.spine.contract.Schema) !Schema {
         child.* = .{ .release = releaseSchema, .private_data = co, .flags = if (col.nullable) 2 else 0 };
         children[@intCast(out.n_children)] = child;
         out.n_children += 1;
-        child.format = (try zpq.spine.arrow.format(co.arena.allocator(), col.meaning)).ptr;
+        child.format = (try zpq.engine.arrow.format(co.arena.allocator(), col.meaning)).ptr;
         child.name = (try dupeZ(co.arena.allocator(), col.name)).ptr;
     }
     return out;
@@ -191,13 +191,13 @@ pub const State = struct {
     code: c_int = 0,
     charge: Charge,
 
-    pub fn batches(self: *State) zpq.spine.arrow.Out {
+    pub fn batches(self: *State) zpq.engine.arrow.Out {
         return .{ .ctx = self, .schema = fieldsFn, .batch = lentFn };
     }
     pub fn stream(self: *State) Stream {
         return .{ .get_schema = getSchema, .get_next = getNext, .get_last_error = lastError, .release = release, .private_data = self };
     }
-    fn fieldsFn(ptr: *anyopaque, fields: zpq.spine.contract.Schema) !void {
+    fn fieldsFn(ptr: *anyopaque, fields: zpq.engine.contract.Schema) !void {
         return announce(@ptrCast(@alignCast(ptr)), try makeSchema(fields));
     }
     fn announce(self: *State, made: Schema) !void {

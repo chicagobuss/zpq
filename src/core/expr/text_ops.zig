@@ -1,4 +1,4 @@
-//! Pure UTF-8 text and code-point operations, which `spine/meaning/eval_table.zig` applies to a tile.
+//! Pure UTF-8 text and code-point operations, which `engine/meaning/eval_table.zig` applies to a tile.
 //!
 //! Characters are UTF-8 code points (not bytes and not grapheme clusters), positions are 1-based, and every edge case
 //! (negative starts/lengths, Unicode space separators, case mapping, empty pads/separators, invalid code points)

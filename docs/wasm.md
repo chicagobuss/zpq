@@ -76,11 +76,11 @@ COEP headers).
 
 ```
 zig build wasm-compile
-node tools/wasm-spine-smoke.mjs --native zig-out/bin/zpq --serial serial.wasm --threaded threads.wasm
+node tools/wasm-query-smoke.mjs --native zig-out/bin/zpq --serial serial.wasm --threaded threads.wasm
 ```
 
 `zig build wasm-compile` type-checks both serial and threaded modules for `wasm32-wasi`. The smoke script compares the
 modules' answers with a native `zpq` on the fixtures in `ci/fixtures/parquet`, with 1 to 8 threads and under small
-memory limits. A module built with `zig build zpq-wasm-spine -Dtarget=wasm32-wasi` also exports `zpq_spine_run`, which
+memory limits. A module built with `zig build zpq-wasm-query -Dtarget=wasm32-wasi` also exports `zpq_query_run`, which
 takes several files and formats `"explain"`, `"jsonl"`, `"json"`, `"csv"` and `"parquet"` (not `"arrow"`); it is there
 for this test and isn't an interface to build on. The test runs in Node, so test a page's own workers and headers in a browser.

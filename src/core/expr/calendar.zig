@@ -47,7 +47,7 @@ pub fn inTimestampRange(m: Moment) bool {
     return us > -@as(i128, std.math.maxInt(i64)) and us < std.math.maxInt(i64);
 }
 
-/// Convert parsed epoch nanoseconds into a range-checked `Moment` (shared by `sql_literals` and `spine/meaning`).
+/// Convert parsed epoch nanoseconds into a range-checked `Moment` (shared by `sql_literals` and `engine/meaning`).
 pub fn momentFromNs(ns: i128, is_date: bool) ?Moment {
     const days = @divFloor(ns, ns_per_day);
     if (is_date) {

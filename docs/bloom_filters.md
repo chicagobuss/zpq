@@ -8,7 +8,7 @@ zpq query events.parquet -o compacted.parquet --bloom-filter trace_id --bloom-fi
 ```
 
 The filters are split-block Bloom filters, as in parquet-format's `BloomFilter.md`. Code: `src/core/parquet/bloom.zig`
-(format, probe, builder), `src/spine/read/bloom.zig` (reading and probing) and `src/spine/output/parquet_filters.zig`
+(format, probe, builder), `src/engine/read/bloom.zig` (reading and probing) and `src/engine/output/parquet_filters.zig`
 (writing).
 
 ## What prunes

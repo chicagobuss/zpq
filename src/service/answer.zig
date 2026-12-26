@@ -3,7 +3,7 @@
 
 const std = @import("std");
 const zpq = @import("zpq");
-const spine = zpq.spine;
+const engine = zpq.engine;
 const Diag = zpq.core.diag.Diag;
 const Response = @import("quoting.zig").Response;
 const handler = @import("handler.zig");
@@ -16,14 +16,14 @@ pub const Setting = struct {
     io: std.Io,
     env: std.process.Environ,
     /// Whoever answers many requests: its connections, and what it knows of the files they read.
-    connections: *spine.Transport.Pool,
+    connections: *engine.Transport.Pool,
     pool: *handler.PersistentPool,
     /// For the whole query, granted already.
     memory: usize,
     workers: usize,
     scan_all: bool,
     trust_stats: bool,
-    admit: spine.Admit,
+    admit: engine.Admit,
     /// What records the query, if the request asks for that. Its own memory isn't part of `memory`.
     profiler: ?*zpq.profile.Profiler,
     /// Where the trace of that goes, if anywhere.
@@ -33,11 +33,11 @@ pub const Setting = struct {
 
 /// One query on its way to an answer.
 pub const Running = struct {
-    transport: spine.Transport,
-    q: spine.Query,
+    transport: engine.Transport,
+    q: engine.Query,
 
     /// `file`: the version of the Parquet file that the answer goes to, or null if it goes elsewhere.
-    pub fn init(r: *Running, setting: Setting, asked: spine.Query.Source, file: ?zpq.core.schema.ParquetVersion) !void {
+    pub fn init(r: *Running, setting: Setting, asked: engine.Query.Source, file: ?zpq.core.schema.ParquetVersion) !void {
         r.transport = .{
             .gpa = setting.gpa,
             .io = setting.io,
@@ -59,14 +59,14 @@ pub const Running = struct {
         errdefer r.q.deinit();
         const trace = setting.trace orelse return;
         // Now every pattern and every table in the text has its files, and none of their rows has been read.
-        var files = try spine.output_file.inputPaths(setting.gpa, r.q.bound.sources);
+        var files = try engine.output_file.inputPaths(setting.gpa, r.q.bound.sources);
         defer files.deinit(setting.gpa);
         try trace.keepOff(setting.gpa, setting.env, files.items);
         trace.apart = true;
     }
 
     /// The query's rows into `sink`, recorded if the request asks for that.
-    fn run(r: *const Running, setting: Setting, sink: spine.contract.Sink, timed: bool) !spine.contract.Run {
+    fn run(r: *const Running, setting: Setting, sink: engine.contract.Sink, timed: bool) !engine.contract.Run {
         return r.q.runIntoProfiled(setting.gpa, sink, timed, setting.profiler);
     }
 
@@ -77,15 +77,15 @@ pub const Running = struct {
 };
 
 /// The answer in columns, for whoever takes them as they come. The response is an empty object.
-pub fn arrow(setting: Setting, memory: std.mem.Allocator, asked: spine.Query.Source, out: spine.arrow.Out) ![]u8 {
+pub fn arrow(setting: Setting, memory: std.mem.Allocator, asked: engine.Query.Source, out: engine.arrow.Out) ![]u8 {
     var running: Running = undefined;
     try running.init(setting, asked, null);
     defer running.deinit();
     const q = &running.q;
     var names: std.heap.ArenaAllocator = .init(setting.gpa);
     defer names.deinit();
-    const columns: spine.arrow.Columns = try .of(names.allocator(), q.schema(), q.shape(), setting.diag);
-    var sink: spine.arrow.Sink = .init(columns, out, setting.diag);
+    const columns: engine.arrow.Columns = try .of(names.allocator(), q.schema(), q.shape(), setting.diag);
+    var sink: engine.arrow.Sink = .init(columns, out, setting.diag);
     if (!q.isPinned()) sink.recheck = .{};
     _ = try running.run(setting, sink.sink(), false);
     return memory.dupe(u8, "{}");
@@ -101,7 +101,7 @@ pub fn sql(setting: Setting, memory: std.mem.Allocator, text: []const u8) ![]u8 
     var response: Response = undefined;
     try response.begin(memory);
     defer response.out.deinit();
-    var sink = spine.jsonl.Sink.initShape(q.schema(), q.shape(), &response.rows.writer, setting.diag);
+    var sink = engine.jsonl.Sink.initShape(q.schema(), q.shape(), &response.rows.writer, setting.diag);
     sink.restart = response.restart();
     _ = running.run(setting, sink.sink(), false) catch |err| return noRoom(err);
     const w = response.end() catch |err| return noRoom(err);
@@ -114,7 +114,7 @@ pub fn sql(setting: Setting, memory: std.mem.Allocator, text: []const u8) ![]u8 
 /// `{"ok":true,"agg":{"n":1},"files_in":1,...}`, where `"agg"` is an array of rows if there are groups. It comes first
 /// because it is written while the query runs, and the numbers are known when that is over. `part`: what else a coordinator
 /// of zpq 0.6 wants to know, if it asks.
-pub fn aggregate(setting: Setting, memory: std.mem.Allocator, asked: spine.FlagQuery, part: ?*const worker.Asked) ![]u8 {
+pub fn aggregate(setting: Setting, memory: std.mem.Allocator, asked: engine.FlagQuery, part: ?*const worker.Asked) ![]u8 {
     const started = nowNs();
     if (setting.pool.per_call_stats) setting.pool.resetStats();
     var running: Running = undefined;
@@ -129,11 +129,11 @@ pub fn aggregate(setting: Setting, memory: std.mem.Allocator, asked: spine.FlagQ
     w.writeAll(before_rows) catch |err| return noRoom(err);
     const grouped = if (asked.parsed) |parsed| parsed.keys != null else asked.group_by != null;
     const state = (if (!grouped) rows: {
-        var sink = spine.jsonl.Sink.initShape(fields, q.shape(), w, setting.diag);
+        var sink = engine.jsonl.Sink.initShape(fields, q.shape(), w, setting.diag);
         sink.restart = .{ .ctx = &out, .run = withoutRows };
         break :rows running.run(setting, sink.sink(), true);
     } else rows: {
-        var sink = spine.json.Sink.initShape(fields, q.shape(), w, setting.diag);
+        var sink = engine.json.Sink.initShape(fields, q.shape(), w, setting.diag);
         sink.restart = .{ .ctx = &out, .run = withoutRows };
         break :rows running.run(setting, sink.sink(), true);
     }) catch |err| return noRoom(err);
@@ -152,13 +152,13 @@ pub fn aggregate(setting: Setting, memory: std.mem.Allocator, asked: spine.FlagQ
 /// The groups of one worker's share, for whoever puts them together with the others':
 /// `{"partial_version":1,"groups":"<base64>","files_in":1,...}`, with the numbers that an aggregate has. All of it takes
 /// `most` bytes at most.
-pub fn partial(setting: Setting, memory: std.mem.Allocator, question: spine.partial.Question, share: spine.partial.Share, most: usize) ![]u8 {
+pub fn partial(setting: Setting, memory: std.mem.Allocator, question: engine.partial.Question, share: engine.partial.Share, most: usize) ![]u8 {
     const started = nowNs();
     if (setting.pool.per_call_stats) setting.pool.resetStats();
     var running: Running = undefined;
     try running.init(setting, .{ .part = .{ .question = question, .files = share.files } }, null);
     defer running.deinit();
-    var taker = spine.partial.Taker.init(&running.q, setting.gpa, &share, question.program, (most -| numbers_at_most) / 4 * 3);
+    var taker = engine.partial.Taker.init(&running.q, setting.gpa, &share, question.program, (most -| numbers_at_most) / 4 * 3);
     defer taker.deinit();
     const state = try running.run(setting, taker.sink(), true);
     const bytes = taker.encoded();
@@ -178,8 +178,8 @@ pub fn partial(setting: Setting, memory: std.mem.Allocator, question: spine.part
 const numbers_at_most = 4 << 10;
 
 /// The types of a worker's files, see `partial.typesOf`.
-pub fn typesOf(setting: Setting, arena: std.mem.Allocator, files: []const spine.partial.Piece) ![]const u8 {
-    var transport: spine.Transport = .{
+pub fn typesOf(setting: Setting, arena: std.mem.Allocator, files: []const engine.partial.Piece) ![]const u8 {
+    var transport: engine.Transport = .{
         .gpa = setting.gpa,
         .io = setting.io,
         .env = setting.env,
@@ -187,7 +187,7 @@ pub fn typesOf(setting: Setting, arena: std.mem.Allocator, files: []const spine.
         .known = setting.pool.metaCache().?,
     };
     defer transport.deinit();
-    return spine.partial.typesOf(arena, &transport, files, null);
+    return engine.partial.typesOf(arena, &transport, files, null);
 }
 
 const before_rows = "{\"ok\":true,\"agg\":";
@@ -207,9 +207,9 @@ pub const Written = struct {
     /// Whether columns with a dictionary get a Bloom filter by themselves, and those that get one because they are named.
     parquet_version: zpq.core.schema.ParquetVersion,
     compress_priority: zpq.core.parquet.compression.CompressPriority,
-    row_group: zpq.spine.parquet.Cuts,
+    row_group: zpq.engine.parquet.Cuts,
     dictionary_blooms: bool,
-    blooms: []const zpq.spine.parquet.BloomSpec,
+    blooms: []const zpq.engine.parquet.BloomSpec,
     fsync: bool,
     /// The file of whoever gives it its name later, or null to do that here.
     staged: ?*zpq.output_publication.OutputPublication,
@@ -220,15 +220,15 @@ pub const Written = struct {
 fn ensurePoolOutput(
     ctx: *anyopaque,
     gpa: std.mem.Allocator,
-    creds: spine.output_remote.Credentials,
+    creds: engine.output_remote.Credentials,
     bucket: []const u8,
-) anyerror!*spine.output_remote.OutputLane {
+) anyerror!*engine.output_remote.OutputLane {
     const self: *handler.PersistentPool = @ptrCast(@alignCast(ctx));
     return self.ensureOutput(gpa, creds, bucket);
 }
 
 /// Writes a Parquet file. It is there in full or not at all, and then the response says what was written.
-pub fn write(setting: Setting, memory: std.mem.Allocator, asked: spine.FlagQuery, to: Written) ![]u8 {
+pub fn write(setting: Setting, memory: std.mem.Allocator, asked: engine.FlagQuery, to: Written) ![]u8 {
     const started = nowNs();
     if (setting.pool.per_call_stats) setting.pool.resetStats();
     var running: Running = undefined;
@@ -237,8 +237,8 @@ pub fn write(setting: Setting, memory: std.mem.Allocator, asked: spine.FlagQuery
     const q = &running.q;
     var arena: std.heap.ArenaAllocator = .init(setting.gpa);
     defer arena.deinit();
-    const blooms = try spine.parquet.resolveBlooms(arena.allocator(), q.schema(), q.parquetLayout(), to.blooms, setting.diag);
-    const how: spine.parquet.Options = .{
+    const blooms = try engine.parquet.resolveBlooms(arena.allocator(), q.schema(), q.parquetLayout(), to.blooms, setting.diag);
+    const how: engine.parquet.Options = .{
         .codec = to.codec,
         .zstd = .{ .lambda = to.compress_priority.lambda() },
         .parquet_version = to.parquet_version,
@@ -251,14 +251,14 @@ pub fn write(setting: Setting, memory: std.mem.Allocator, asked: spine.FlagQuery
         .strip_carried_claims = setting.scan_all,
     };
 
-    var inputs = try spine.output_file.inputPaths(setting.gpa, q.bound.sources);
+    var inputs = try engine.output_file.inputPaths(setting.gpa, q.bound.sources);
     defer inputs.deinit(setting.gpa);
 
     if (zpq.core.remote_url.isRemoteUrl(to.path)) {
-        try spine.output_remote.checkNotInput(setting.gpa, setting.env, to.path, inputs.items);
-        var state: spine.contract.Run = undefined;
-        var remote: spine.output_remote.Target = .{};
-        var file = spine.parquet.ParquetSink.initTarget(q.schema(), q.parquetLayout(), remote.target());
+        try engine.output_remote.checkNotInput(setting.gpa, setting.env, to.path, inputs.items);
+        var state: engine.contract.Run = undefined;
+        var remote: engine.output_remote.Target = .{};
+        var file = engine.parquet.ParquetSink.initTarget(q.schema(), q.parquetLayout(), remote.target());
         file.options = how;
         file.timed = true;
         file.profiler = setting.profiler;
@@ -303,12 +303,12 @@ pub fn write(setting: Setting, memory: std.mem.Allocator, asked: spine.FlagQuery
     defer if (!kept or to.staged == null) publication.abort();
     _ = try publication.prepare(setting.io, to.path, inputs.items);
     const fd = publication.fd orelse return error.BadOutputUrl;
-    var target: spine.output_file.Target = .{
+    var target: engine.output_file.Target = .{
         .fd = fd,
         .seekable = true,
-        .share = try spine.output_file.sharesBlocks(setting.env, inputs.items, fd),
+        .share = try engine.output_file.sharesBlocks(setting.env, inputs.items, fd),
     };
-    var file = spine.parquet.ParquetSink.initTarget(q.schema(), q.parquetLayout(), target.target());
+    var file = engine.parquet.ParquetSink.initTarget(q.schema(), q.parquetLayout(), target.target());
     file.options = how;
     file.timed = true;
     file.profiler = setting.profiler;
@@ -338,10 +338,10 @@ pub fn write(setting: Setting, memory: std.mem.Allocator, asked: spine.FlagQuery
 const PreparedWriteResponse = struct {
     setting: Setting,
     memory: std.mem.Allocator,
-    q: *const spine.Query,
-    state: *const spine.contract.Run,
-    file: *const spine.parquet.ParquetSink,
-    remote: *const spine.output_remote.Target,
+    q: *const engine.Query,
+    state: *const engine.contract.Run,
+    file: *const engine.parquet.ParquetSink,
+    remote: *const engine.output_remote.Target,
     path: []const u8,
     started: i64,
     max_result_bytes: usize,
@@ -396,9 +396,9 @@ fn writtenResponse(
     setting: Setting,
     memory: std.mem.Allocator,
     path: []const u8,
-    s: spine.contract.Summary,
+    s: engine.contract.Summary,
     bytes: u64,
-    mp_stats: spine.output_remote.Stats,
+    mp_stats: engine.output_remote.Stats,
     started: i64,
 ) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(memory);
@@ -411,9 +411,9 @@ fn writeWrittenBody(
     w: *std.Io.Writer,
     setting: Setting,
     path: []const u8,
-    s: spine.contract.Summary,
+    s: engine.contract.Summary,
     bytes: u64,
-    mp_stats: spine.output_remote.Stats,
+    mp_stats: engine.output_remote.Stats,
     started: i64,
 ) !void {
     try w.writeAll("{\"ok\":true,\"output\":");
@@ -434,14 +434,14 @@ fn writeWrittenBody(
 }
 
 /// What was read, as every response without SQL says it. A number that isn't measured is 0.
-fn writeCounts(w: *std.Io.Writer, s: spine.contract.Summary) !void {
+fn writeCounts(w: *std.Io.Writer, s: engine.contract.Summary) !void {
     try w.print(",\"files_in\":{d},\"rows_in\":{d},\"rows_scanned\":{d},\"rows_matched\":{d},\"row_groups_in\":{d},\"bytes_in\":{d}", .{
         s.files_in, s.rows_in, s.rows_scanned, s.rows_matched, s.row_groups_in, s.bytes_in,
     });
 }
 
 /// How long it took, and each step summed over the workers.
-fn writeTimes(w: *std.Io.Writer, s: spine.contract.Summary, started: i64, more_wall: []const u8) !void {
+fn writeTimes(w: *std.Io.Writer, s: engine.contract.Summary, started: i64, more_wall: []const u8) !void {
     const ms = std.time.ns_per_ms;
     try w.print(",\"total_ms\":{d},\"wall_ms\":{{\"open\":{d},\"parse\":{d},\"scan\":{d},\"footer\":{d}{s}}},\"worker_ms\":{{\"decode\":{d},\"filter\":{d},\"fold\":{d},\"encode\":{d},\"sink\":{d}}}", .{
         @divTrunc(nowNs() - started, ms),
@@ -474,7 +474,7 @@ fn writeMembershipJson(writer: anytype, s: zpq.core.filter.membership.Stats) !vo
 }
 
 /// The end of a response: what dictionaries and Bloom filters saved, and what the connections did.
-fn writeReading(w: *std.Io.Writer, s: spine.contract.Summary, pool: *handler.PersistentPool) !void {
+fn writeReading(w: *std.Io.Writer, s: engine.contract.Summary, pool: *handler.PersistentPool) !void {
     try w.writeByte(',');
     try writeMembershipJson(w, .{ .row_groups_bloom = s.bloom_pruned, .row_groups_dict = s.dict_pruned });
     try w.writeByte(',');
@@ -483,7 +483,7 @@ fn writeReading(w: *std.Io.Writer, s: spine.contract.Summary, pool: *handler.Per
 }
 
 /// `,"decimal":["price"]`: the columns that are DECIMAL, which a reader has to parse as such. Nothing if there are none.
-fn writeDecimalNames(w: *std.Io.Writer, q: *const spine.Query) !void {
+fn writeDecimalNames(w: *std.Io.Writer, q: *const engine.Query) !void {
     var between: []const u8 = ",\"decimal\":[";
     if (q.shape()) |shape| {
         for (shape) |item| {
@@ -513,12 +513,12 @@ const noRoom = Response.noRoom;
 pub fn preparePartial(
     setting: Setting,
     memory: std.mem.Allocator,
-    question: spine.partial.Question,
+    question: engine.partial.Question,
     files: []const []const u8,
     round: [16]u8,
-    options: spine.partial.ReadOptions,
+    options: engine.partial.ReadOptions,
 ) ![]u8 {
-    const pieces = try memory.alloc(spine.Piece, files.len);
+    const pieces = try memory.alloc(engine.Piece, files.len);
     defer memory.free(pieces);
     for (pieces, files) |*piece, file| piece.* = .{ .path = file };
     var running: Running = undefined;
@@ -536,11 +536,11 @@ pub fn preparePartial(
         .scan_all = options.scan_all orelse false,
     } else null) catch |err| return q.charged.refusal(err);
     const arena = q.arena.allocator();
-    const schema = spine.partial.settled(q, arena) catch |err| return q.charged.refusal(err);
+    const schema = engine.partial.settled(q, arena) catch |err| return q.charged.refusal(err);
     const enc = std.base64.standard.Encoder;
     const encoded = arena.alloc(u8, enc.calcSize(schema.len)) catch |err| return q.charged.refusal(err);
     const token = std.fmt.bytesToHex(round, .lower);
-    var reply: spine.partial.Preparation = .{
+    var reply: engine.partial.Preparation = .{
         .round = &token,
         .program = question.program,
         .split = q.cut.?.tables[q.cut.?.split.index()].name,
@@ -552,7 +552,7 @@ pub fn preparePartial(
         .shares = prepared.shares,
         .schema = enc.encode(encoded, schema),
     };
-    const seal = std.fmt.bytesToHex(spine.partial.sealOf(question, files, options, reply), .lower);
+    const seal = std.fmt.bytesToHex(engine.partial.sealOf(question, files, options, reply), .lower);
     reply.seal = &seal;
     return std.json.Stringify.valueAlloc(memory, reply, .{});
 }

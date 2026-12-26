@@ -1,4 +1,4 @@
-//! Shared total-order comparison kernels used by both filters (`spine/meaning/`) and steps (`spine/work/`).
+//! Shared total-order comparison kernels used by both filters (`engine/meaning/`) and steps (`engine/work/`).
 //!
 //! Each comparison operator is defined once over `anytype` (`evalOp`) with lane rules in one place per type:
 //! - `bool`: `false < true` via `@intFromBool`.

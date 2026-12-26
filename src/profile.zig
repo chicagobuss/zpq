@@ -518,9 +518,9 @@ pub const Profiler = struct {
     /// The most a query's memory ledger held at once, and its limit (`--max-memory`): zero when no ledger ran.
     ledger_peak: u64 = 0,
     ledger_limit: u64 = 0,
-    /// Answering-attempt logical row-group pruning totals (set by `src/spine`).
+    /// Answering-attempt logical row-group pruning totals (set by `src/engine`).
     logical_prune: ?LogicalPrune = null,
-    /// Answering-attempt summary clocks (set by `src/spine/drive.zig`).
+    /// Answering-attempt summary clocks (set by `src/engine/drive.zig`).
     engine_clocks: ?EngineClocks = null,
     /// What the answering run spent on encoding a Parquet file.
     sink_encode_ns: u64 = 0,

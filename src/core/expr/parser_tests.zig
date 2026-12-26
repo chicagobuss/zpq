@@ -1,5 +1,5 @@
 //! What the texts of `--select`, `--group-by` and `--aggregate` are read as. What they mean for a column is in
-//! `spine/types_tests.zig`; a condition's text is in `core/filter/parser_tests.zig`.
+//! `engine/types_tests.zig`; a condition's text is in `core/filter/parser_tests.zig`.
 
 const std = @import("std");
 const syntax = @import("syntax.zig");

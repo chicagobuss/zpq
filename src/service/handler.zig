@@ -11,14 +11,14 @@ const Diag = zpq.core.diag.Diag;
 const schema = zpq.core.schema;
 const s3 = zpq.io.s3;
 
-pub const POOL_SIZE: usize = zpq.spine.output_remote.POOL_SIZE;
+pub const POOL_SIZE: usize = zpq.engine.output_remote.POOL_SIZE;
 
 /// Persistent state that lives for the lifetime of one Lambda
 /// container (across invocations): connection pool + metadata cache.
 /// `s3.Pool` keeps a bounded request permit queue plus a host-keyed
 /// idle LRU, so changing input/output buckets no longer tears down
 /// the whole warm pool. Output uploads take permits of their own over
-/// the same connections (`zpq.spine.output_remote.OutputLane`). `meta_cache` caches
+/// the same connections (`zpq.engine.output_remote.OutputLane`). `meta_cache` caches
 /// parquet footers keyed by (bucket, key) and revalidates with
 /// `If-None-Match`.
 pub const PersistentPool = struct {
@@ -31,7 +31,7 @@ pub const PersistentPool = struct {
     /// Set, with a release store, once `inner` and `cache` are; read with acquire loads, so a query that finds it set
     /// on another thread's first call also sees what it publishes. Written only under `lock`.
     initialized: std.atomic.Value(bool) = .init(false),
-    output: zpq.spine.output_remote.OutputLane = undefined,
+    output: zpq.engine.output_remote.OutputLane = undefined,
     output_initialized: bool = false,
     /// Set when init tried to pre-connect. Null when it did not (no S3 config, or the count is 0).
     preconnect_ns: ?u64 = null,
@@ -97,7 +97,7 @@ pub const PersistentPool = struct {
         gpa: std.mem.Allocator,
         creds: s3.Credentials,
         bucket: []const u8,
-    ) !*zpq.spine.output_remote.OutputLane {
+    ) !*zpq.engine.output_remote.OutputLane {
         _ = creds;
         _ = bucket;
         _ = std.c.pthread_mutex_lock(&self.lock);
@@ -199,7 +199,7 @@ pub fn handleStaged(
 }
 
 /// Who takes an answer in columns as they come.
-pub const Columns = zpq.spine.arrow.Out;
+pub const Columns = zpq.engine.arrow.Out;
 
 pub fn handleWithColumns(io: std.Io, allocator: std.mem.Allocator, env: std.process.Environ, body: []const u8, pool: *PersistentPool, staged: ?*zpq.output_publication.OutputPublication, columns: ?Columns) ![]u8 {
     if (body.len == 0) {
@@ -284,7 +284,7 @@ pub fn handleWithColumns(io: std.Io, allocator: std.mem.Allocator, env: std.proc
             .{},
         );
 
-        var row_group: zpq.spine.parquet.Cuts = .{};
+        var row_group: zpq.engine.parquet.Cuts = .{};
         if (req.row_group_size) |n| row_group.rows = n;
         if (req.row_group_bytes) |b| row_group.bytes = switch (b) {
             .bytes => |n| n,
@@ -296,9 +296,9 @@ pub fn handleWithColumns(io: std.Io, allocator: std.mem.Allocator, env: std.proc
             .{},
         );
 
-        const bloom_filters = try allocator.alloc(zpq.spine.parquet.BloomSpec, req.bloom_filters.len);
+        const bloom_filters = try allocator.alloc(zpq.engine.parquet.BloomSpec, req.bloom_filters.len);
         defer allocator.free(bloom_filters);
-        for (req.bloom_filters, bloom_filters) |text, *spec| spec.* = zpq.spine.parquet.BloomSpec.parse(text) catch
+        for (req.bloom_filters, bloom_filters) |text, *spec| spec.* = zpq.engine.parquet.BloomSpec.parse(text) catch
             return rejectResponse(allocator, "bad_json", "BadBloomFilter", "bloom_filters", text);
 
         // The profile's buffers come out of the query's budget, sized to it (`profile.Options.forBudget`).
@@ -404,7 +404,7 @@ pub fn handleWithColumns(io: std.Io, allocator: std.mem.Allocator, env: std.proc
             .of(req.max_result_bytes, budget, zpq.core.system.onLambda(env));
         if (runs or req.operation == .prepare_aggregate) {
             const whole = zpq.profile.Span.begin(zpq.profile.threadOf(profiler, .main));
-            const response = try runSpine(io, allocator, env, pool, options, &req, result_cap, columns, staged, if (trace) |*to| to else null, if (asked) |*it| it else null);
+            const response = try runEngine(io, allocator, env, pool, options, &req, result_cap, columns, staged, if (trace) |*to| to else null, if (asked) |*it| it else null);
             whole.end(.query, zpq.profile.args(.{}));
             const p = profiler orelse return response;
             return attachProfile(io, allocator, env, pool, p, trace, budget, result_cap, response);
@@ -432,14 +432,14 @@ const Options = struct {
     trust_stats: bool,
     max_memory: usize,
     max_memory_explicit: ?usize,
-    row_group: zpq.spine.parquet.Cuts,
-    bloom_filters: []const zpq.spine.parquet.BloomSpec,
+    row_group: zpq.engine.parquet.Cuts,
+    bloom_filters: []const zpq.engine.parquet.BloomSpec,
     bloom_filters_enabled: bool,
     profiler: ?*zpq.profile.Profiler,
 };
 
 /// Runs a request through the query engine and returns its JSON answer or error response.
-fn runSpine(
+fn runEngine(
     io: std.Io,
     allocator: std.mem.Allocator,
     env: std.process.Environ,
@@ -585,7 +585,7 @@ fn runPart(setting: @import("answer.zig").Setting, memory: std.mem.Allocator, op
         if (flags.join) |value| try zpq.core.expr.syntax_json.join(arena.allocator(), value) else null
     else
         null;
-    const question: zpq.spine.partial.Question = .{
+    const question: zpq.engine.partial.Question = .{
         .text = if (part.sql) |text| .{ .sql = text } else .{ .flags = .{
             .inputs = &.{part.name.?},
             .aggregate = part.flags.?.aggregate,
@@ -616,8 +616,8 @@ fn runPart(setting: @import("answer.zig").Setting, memory: std.mem.Allocator, op
     }, result_cap.bytes);
 }
 
-fn piecesOf(arena: std.mem.Allocator, part: *const request.Part) ![]const zpq.spine.partial.Piece {
-    const pieces = try arena.alloc(zpq.spine.partial.Piece, part.files.len);
+fn piecesOf(arena: std.mem.Allocator, part: *const request.Part) ![]const zpq.engine.partial.Piece {
+    const pieces = try arena.alloc(zpq.engine.partial.Piece, part.files.len);
     for (pieces, part.files) |*piece, file| piece.* = .{
         .path = file.path,
         .span = .{ .start = file.start, .end = file.end, .of = file.of },
@@ -644,15 +644,15 @@ fn withTypes(setting: @import("answer.zig").Setting, part: *const request.Part, 
 }
 
 /// What to read of each input if a request has `row_groups`.
-fn flagPieces(allocator: std.mem.Allocator, req: *const request.Request) !?[]const zpq.spine.Piece {
+fn flagPieces(allocator: std.mem.Allocator, req: *const request.Request) !?[]const zpq.engine.Piece {
     const ranges = req.row_groups orelse return null;
-    const out = try allocator.alloc(zpq.spine.Piece, ranges.len);
+    const out = try allocator.alloc(zpq.engine.Piece, ranges.len);
     for (out, req.inputs, ranges) |*piece, path, range| piece.* = request.pieceOf(path, range);
     return out;
 }
 
 /// A request without SQL, in the words of the command line's flags.
-fn flagsOf(req: *const request.Request, pieces: ?[]const zpq.spine.Piece) zpq.spine.FlagQuery {
+fn flagsOf(req: *const request.Request, pieces: ?[]const zpq.engine.Piece) zpq.engine.FlagQuery {
     return .{
         .inputs = req.inputs,
         .names = req.columns,
@@ -807,7 +807,7 @@ fn tooLarge(allocator: std.mem.Allocator, bytes: usize, hint: []const u8) ![]u8 
 }
 
 /// How far the parser may go with a request, and where its words go.
-fn admission(pool: *const PersistentPool, env: std.process.Environ, memory: usize, report: zpq.frontend.Report) zpq.spine.Admit {
+fn admission(pool: *const PersistentPool, env: std.process.Environ, memory: usize, report: zpq.frontend.Report) zpq.engine.Admit {
     const setting = zpq.core.system.winEnvValue(env, "ZPQ_MAX_EXPRESSION_DEPTH");
     const operator = if (setting) |v| zpq.core.limits.parseDepth(v) else null;
     return .{
@@ -1163,7 +1163,7 @@ test "uploads take permits of their own over the warm pool's connections" {
     // Reads holding every input permit leave every upload permit free.
     var permits: [PersistentPool.Inner.capacity]usize = undefined;
     try std.testing.expectEqual(permits.len, try pool.inner.permits.get(io, &permits, 0));
-    var up: [zpq.spine.output_remote.OutputLane.capacity]usize = undefined;
+    var up: [zpq.engine.output_remote.OutputLane.capacity]usize = undefined;
     try std.testing.expectEqual(up.len, try out.permits.get(io, &up, 0));
 }
 
@@ -1504,7 +1504,7 @@ test "capabilities advertises whether SQL is compiled in" {
 
 test "the operator's ZPQ_MAX_EXPRESSION_DEPTH sets a SQL request's depth limit, and a context's own outranks it" {
     if (comptime zpq.test_skip.lacks(.posix)) return zpq.test_skip.skipNeeding(.posix, "POSIX environment fixture");
-    const Knob = zpq.spine.Admit.Knob;
+    const Knob = zpq.engine.Admit.Knob;
     var pool: PersistentPool = .{};
     // No setting: DuckDB's 1000, named as the operator's, and the request's memory budget for the parse.
     const none = admission(&pool, s3.testEnviron(&.{}), 123 << 20, .{});

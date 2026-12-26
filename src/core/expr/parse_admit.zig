@@ -1,4 +1,4 @@
-//! Query text admission for `spine/meaning/admit.zig`.
+//! Query text admission for `engine/meaning/admit.zig`.
 //!
 //! Enforces thread stack headroom, C-arena parse memory budget, and expression nesting depth before anything walks
 //! the parsed syntax tree.

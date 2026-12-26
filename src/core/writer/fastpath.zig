@@ -1,5 +1,5 @@
 //! The parts of a byte-for-byte copy: column chunks go from the input to the output as they are, and only the footer and
-//! the offsets are written anew. `spine/output/parquet_copied.zig` puts files together from them, `coalesce.zig` row
+//! the offsets are written anew. `engine/output/parquet_copied.zig` puts files together from them, `coalesce.zig` row
 //! groups.
 //!
 //! Nothing is decoded or encoded. Known writer defects require stripping affected statistics, including those in page

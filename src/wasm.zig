@@ -3,7 +3,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const zpq = @import("zpq");
 const reactor = @import("reactor");
-const spine = @import("wasm_spine.zig");
+const query = @import("wasm_query.zig");
 const ledger = zpq.core.memory;
 
 const gpa = std.heap.c_allocator;
@@ -40,11 +40,11 @@ export fn zpq_run(file: [*]const u8, file_len: usize, request: [*]const u8, requ
 }
 
 /// A SELECT over several files, with the format of the answer in the request, exported for the WASI smoke test.
-fn zpq_spine_run(request: [*]const u8, request_len: usize) callconv(.c) c_int {
-    return respond(spine.run, .{ responses.allocator(), &room, request[0..request_len] });
+fn zpq_query_run(request: [*]const u8, request_len: usize) callconv(.c) c_int {
+    return respond(query.run, .{ responses.allocator(), &room, request[0..request_len] });
 }
 comptime {
-    if (reactor.spine) @export(&zpq_spine_run, .{ .name = "zpq_spine_run" });
+    if (reactor.with_run) @export(&zpq_query_run, .{ .name = "zpq_query_run" });
 }
 
 fn respond(comptime answer: anytype, asked: anytype) c_int {
@@ -67,8 +67,8 @@ fn run(file: []const u8, request: []const u8) ![]u8 {
     const req = try std.json.parseFromSlice(Request, gpa, request, .{});
     defer req.deinit();
     const asked = req.value;
-    try spine.checked(asked.max_memory, asked.threads);
+    try query.checked(asked.max_memory, asked.threads);
     room.limit = asked.max_memory;
     const memory = responses.allocator();
-    return spine.answer(memory, file, asked.sql, asked.threads, asked.max_memory);
+    return query.answer(memory, file, asked.sql, asked.threads, asked.max_memory);
 }

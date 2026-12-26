@@ -4,7 +4,6 @@ const std = @import("std");
 const t = std.testing;
 const service = @import("handler.zig");
 const zpq = @import("zpq");
-const spine = zpq.spine;
 
 const f = "'ci/fixtures/parquet/nullable_mix.parquet'";
 const k = "'ci/fixtures/parquet/group_order.parquet'";
@@ -443,14 +442,14 @@ const Taken = struct {
         return .{ .ctx = taken, .schema = begin, .batch = more };
     }
 
-    fn begin(ctx: *anyopaque, schema: spine.contract.Schema) anyerror!void {
+    fn begin(ctx: *anyopaque, schema: zpq.engine.contract.Schema) anyerror!void {
         const taken: *Taken = @ptrCast(@alignCast(ctx));
         var names: std.ArrayList([]const u8) = .empty;
         for (schema) |field| try names.append(taken.arena, field.name);
         taken.names = try std.mem.join(taken.arena, " ", names.items);
     }
 
-    fn more(ctx: *anyopaque, batch: spine.arrow.Batch) anyerror!void {
+    fn more(ctx: *anyopaque, batch: zpq.engine.arrow.Batch) anyerror!void {
         const taken: *Taken = @ptrCast(@alignCast(ctx));
         if (batch.rows > taken.room - taken.rows) return error.ResultTooLarge;
         taken.rows += batch.rows;
@@ -839,12 +838,12 @@ test "service arrow refuses colliding avg_state names while NDJSON succeeds" {
 
     const Never = struct {
         called: bool = false,
-        fn schema(ctx: *anyopaque, _: spine.contract.Schema) anyerror!void {
+        fn schema(ctx: *anyopaque, _: zpq.engine.contract.Schema) anyerror!void {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             self.called = true;
             return error.UnexpectedSchema;
         }
-        fn batch(ctx: *anyopaque, _: spine.arrow.Batch) anyerror!void {
+        fn batch(ctx: *anyopaque, _: zpq.engine.arrow.Batch) anyerror!void {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             self.called = true;
             return error.UnexpectedBatch;
@@ -867,7 +866,7 @@ test "a request writes output_url to S3 and Azure, and leaves no object on failu
     defer tmp.cleanup();
     const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
 
-    // 1. S3 output_url: succeeds matching spine's local output, refuses InputOutputSame,
+    // 1. S3 output_url: succeeds matching engine's local output, refuses InputOutputSame,
     // preserves pre-existing object when max_result_bytes rejects before publish, and leaves no object on failure.
     {
         var r: Replaced = undefined;
@@ -876,24 +875,24 @@ test "a request writes output_url to S3 and Azure, and leaves no object on failu
         const bytes = try std.Io.Dir.cwd().readFileAlloc(t.io, "ci/fixtures/parquet/nullable_mix.parquet", a, .unlimited);
         try r.server.serveBytes("in.parquet", bytes);
         try r.server.serveBytes("other.parquet", bytes);
-        const env_spine = r.env;
+        const env_engine = r.env;
 
-        // Spine local reference for exact byte-length comparison.
-        const local_path = try std.fmt.allocPrint(a, "{s}/ref_spine.parquet", .{dir});
+        // Engine local reference for exact byte-length comparison.
+        const local_path = try std.fmt.allocPrint(a, "{s}/ref_engine.parquet", .{dir});
         const req_local = try std.fmt.allocPrint(
             a,
             "{{\"inputs\":[\"s3://bkt/in.parquet\"],\"filter\":\"id > 3\",\"output_url\":\"{s}\",\"parallelism\":2}}",
             .{local_path},
         );
-        const resp_local = try service.handle(t.io, a, .{ .block = .{ .slice = &env_spine } }, req_local, &r.pool);
+        const resp_local = try service.handle(t.io, a, .{ .block = .{ .slice = &env_engine } }, req_local, &r.pool);
         try t.expectStringStartsWith(resp_local, "{\"ok\":true");
-        const local_bytes = try tmp.dir.readFileAlloc(t.io, "ref_spine.parquet", a, .unlimited);
+        const local_bytes = try tmp.dir.readFileAlloc(t.io, "ref_engine.parquet", a, .unlimited);
 
-        const req_spine = "{\"inputs\":[\"s3://bkt/in.parquet\"],\"filter\":\"id > 3\",\"output_url\":\"s3://bkt/out_spine.parquet\",\"parallelism\":2}";
-        const resp_spine = try service.handle(t.io, a, .{ .block = .{ .slice = &env_spine } }, req_spine, &r.pool);
-        try t.expectStringStartsWith(resp_spine, "{\"ok\":true,\"output\":\"s3://bkt/out_spine.parquet\"");
+        const req_engine = "{\"inputs\":[\"s3://bkt/in.parquet\"],\"filter\":\"id > 3\",\"output_url\":\"s3://bkt/out_engine.parquet\",\"parallelism\":2}";
+        const resp_engine = try service.handle(t.io, a, .{ .block = .{ .slice = &env_engine } }, req_engine, &r.pool);
+        try t.expectStringStartsWith(resp_engine, "{\"ok\":true,\"output\":\"s3://bkt/out_engine.parquet\"");
         try t.expectEqual(@as(usize, 0), r.server.uploads.items.len);
-        const uploaded = r.server.object("out_spine.parquet") orelse return error.TestUnexpectedResult;
+        const uploaded = r.server.object("out_engine.parquet") orelse return error.TestUnexpectedResult;
         try t.expectEqual(local_bytes.len, uploaded.len);
         var local_md5: [std.crypto.hash.Md5.digest_length]u8 = undefined;
         std.crypto.hash.Md5.hash(local_bytes, &local_md5, .{});
@@ -903,7 +902,7 @@ test "a request writes output_url to S3 and Azure, and leaves no object on failu
         const too_large = try service.handle(
             t.io,
             a,
-            .{ .block = .{ .slice = &env_spine } },
+            .{ .block = .{ .slice = &env_engine } },
             "{\"inputs\":[\"s3://bkt/in.parquet\"],\"filter\":\"id > 3\",\"output_url\":\"s3://bkt/other.parquet\",\"max_result_bytes\":1,\"parallelism\":2}",
             &r.pool,
         );
@@ -918,8 +917,8 @@ test "a request writes output_url to S3 and Azure, and leaves no object on failu
         // object stays, or it is there and the response is JSON that keeps within the limit.
         for (0..12) |n| {
             const key = try std.fmt.allocPrint(a, "near{d}.parquet", .{n});
-            const limit = resp_spine.len - 40 + 8 * n;
-            const near = try service.handle(t.io, a, .{ .block = .{ .slice = &env_spine } }, try std.fmt.allocPrint(
+            const limit = resp_engine.len - 40 + 8 * n;
+            const near = try service.handle(t.io, a, .{ .block = .{ .slice = &env_engine } }, try std.fmt.allocPrint(
                 a,
                 "{{\"inputs\":[\"s3://bkt/in.parquet\"],\"filter\":\"id > 3\",\"output_url\":\"s3://bkt/{s}\",\"max_result_bytes\":{d}}}",
                 .{ key, limit },
@@ -935,7 +934,7 @@ test "a request writes output_url to S3 and Azure, and leaves no object on failu
         const same = try service.handle(
             t.io,
             a,
-            .{ .block = .{ .slice = &env_spine } },
+            .{ .block = .{ .slice = &env_engine } },
             "{\"inputs\":[\"s3://bkt/in.parquet\"],\"output_url\":\"s3://bkt/in.parquet\"}",
             &r.pool,
         );
@@ -952,7 +951,7 @@ test "a request writes output_url to S3 and Azure, and leaves no object on failu
         const failed = try service.handle(
             t.io,
             a,
-            .{ .block = .{ .slice = &env_spine } },
+            .{ .block = .{ .slice = &env_engine } },
             "{\"inputs\":[\"s3://bkt/in.parquet\"],\"output_url\":\"s3://bkt/failed.parquet\"}",
             &r.pool,
         );
@@ -1752,7 +1751,7 @@ test "row_groups matches saved answers across aggregates, writes, Arrow, duplica
 
     // S3 Piece.version mismatch returns SourceChanged naming the S3 URL.
     {
-        var tr: spine.Transport = .{
+        var tr: zpq.engine.Transport = .{
             .gpa = t.allocator,
             .io = t.io,
             .env = .{ .block = .{ .slice = &s3_env } },
@@ -1760,7 +1759,7 @@ test "row_groups matches saved answers across aggregates, writes, Arrow, duplica
         };
         defer tr.deinit();
         var diag: zpq.core.diag.Diag = .{};
-        var q: spine.Query = undefined;
+        var q: zpq.engine.Query = undefined;
         try t.expectError(error.SourceChanged, q.initSource(t.allocator, .{ .flags = .{
             .inputs = &.{s3_url},
             .aggregate = "count(*) AS c",

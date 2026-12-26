@@ -1,4 +1,4 @@
-//! Shared column vocabulary across `core/` and `spine/`.
+//! Shared column vocabulary across `core/` and `engine/`.
 //!
 //! Separates two concerns:
 //! - `Lane`: physical storage layout in tiles and row sets (all `work/` sees).

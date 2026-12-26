@@ -53,7 +53,7 @@ pub const core = struct {
 };
 
 pub const frontend = @import("frontend.zig");
-pub const spine = @import("spine/query.zig");
+pub const engine = @import("engine/query.zig");
 pub const clock = @import("clock.zig");
 pub const profile = @import("profile.zig");
 pub const profile_summary = @import("profile_summary.zig");

@@ -1,6 +1,6 @@
 //! What the expressions of a query are made of, whoever reads or works them out: operators and functions by name, and
 //! the number types with their ranges and their rounding. The expression itself is `syntax.Expr` as a query writes it,
-//! and `spine/meaning/bound_expr.zig` has it once its columns are known.
+//! and `engine/meaning/bound_expr.zig` has it once its columns are known.
 
 const std = @import("std");
 const types = @import("../types.zig");

@@ -4,8 +4,8 @@ const std = @import("std");
 const t = std.testing;
 const service = @import("handler.zig");
 const zpq = @import("zpq");
-const spine = zpq.spine;
-const partial = spine.partial;
+const engine = zpq.engine;
+const partial = engine.partial;
 
 const file = "ci/fixtures/parquet/census_topk.parquet"; // 8 row groups
 const round = "\"round\":\"00000000000000000000000000000000\",";
@@ -41,14 +41,14 @@ test "the parts of a query that workers answer make its answer" {
     var w: Worker = .init();
     defer w.deinit();
     const a = w.arena.allocator();
-    const flags: spine.FlagQuery = .{ .inputs = &.{"t"}, .aggregate = "count(*) as n,sum(u) as a", .filter = "u > 300000000000", .group_by = "u % 3 as k", .names_by_text = true };
+    const flags: engine.FlagQuery = .{ .inputs = &.{"t"}, .aggregate = "count(*) as n,sum(u) as a", .filter = "u > 300000000000", .group_by = "u % 3 as k", .names_by_text = true };
     const sql = "SELECT u % 3 AS k, count(*) AS n, sum(u) AS a FROM t WHERE u > 300000000000 GROUP BY 1";
     for ([_]struct { []const u8, partial.Text }{
         .{ "\"sql\":\"" ++ sql ++ "\"", .{ .sql = sql } },
         .{ "\"flags\":{\"aggregate\":\"count(*) as n,sum(u) as a\",\"filter\":\"u > 300000000000\",\"group_by\":\"u % 3 as k\"}", .{ .flags = flags } },
     }) |case| {
         const question: partial.Question = .{ .text = case[1], .split = "t", .program = zpq.program };
-        var q: spine.Query = undefined;
+        var q: engine.Query = undefined;
         try q.initCut(t.allocator, question, &.{file}, .{}, null, null);
         defer q.deinit();
         var merger: partial.Merger = undefined;

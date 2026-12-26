@@ -4,7 +4,7 @@
 //! such as `mode`. They are skipped by the scanner, never built, so a large one costs no memory.
 
 const std = @import("std");
-pub const RowGroupRange = @import("zpq").spine.Piece.Span;
+pub const RowGroupRange = @import("zpq").engine.Piece.Span;
 
 /// The version of all that a coordinator of 0.6 sends: a plan as the nested JSON of `syntax.Query`, a preparation, a
 /// partial aggregate.
@@ -38,7 +38,7 @@ pub const part_version = 1;
 /// The query of a `partial` or `prepare_partial`, and which part of it the worker has.
 pub const Part = struct {
     round: [16]u8,
-    options: @import("zpq").spine.partial.ReadOptions,
+    options: @import("zpq").engine.partial.ReadOptions,
     /// `program` of whoever asks, who only understands the groups of the same one.
     program: []const u8,
     /// One of the two is there.
@@ -57,7 +57,7 @@ pub const Part = struct {
     /// Which keys of the join it has. Null if it reads the joined table whole.
     range: ?Range = null,
 
-    const Range = @import("zpq").spine.key_ranges.Range;
+    const Range = @import("zpq").engine.key_ranges.Range;
     pub const Flags = struct {
         aggregate: ?[]const u8 = null,
         filter: ?[]const u8 = null,
@@ -74,7 +74,7 @@ pub const Part = struct {
         row_groups: ?[]const ?[3]u32 = null,
         schema: ?[]const u8 = null,
         share: ?[2]u32 = null,
-        by_key: ?@import("zpq").spine.partial.ByKey = null,
+        by_key: ?@import("zpq").engine.partial.ByKey = null,
         range: ?Range = null,
     };
 
@@ -171,7 +171,7 @@ pub const Part = struct {
 };
 
 /// The piece of a file that an entry of `row_groups` names.
-pub fn pieceOf(path: []const u8, range: ?RowGroupRange) @import("zpq").spine.Piece {
+pub fn pieceOf(path: []const u8, range: ?RowGroupRange) @import("zpq").engine.Piece {
     const it = range orelse return .{ .path = path };
     return .{ .path = path, .span = .{ .start = it.start, .end = it.end, .of = it.of } };
 }

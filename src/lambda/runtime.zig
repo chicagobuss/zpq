@@ -5,7 +5,7 @@
 //! runtime API is a low-frequency control plane (one round-trip per
 //! invocation), so non-blocking I/O would add complexity without moving
 //! the data-path latency. The S3 data plane blocks too, on its own
-//! sockets, made concurrent by `std.Io` workers (see `src/spine/read/remote.zig`).
+//! sockets, made concurrent by `std.Io` workers (see `src/engine/read/remote.zig`).
 //!
 //! Endpoints used (per AWS Lambda runtime API spec, version 2018-06-01):
 //!

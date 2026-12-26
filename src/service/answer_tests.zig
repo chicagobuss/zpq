@@ -1,4 +1,4 @@
-//! Service request answers, checked against responses saved from the 0.6/today engine (04658fe47).
+//! Service request answers, checked against saved 0.6 responses.
 
 const std = @import("std");
 const t = std.testing;
@@ -65,8 +65,7 @@ test "a SQL request returns the saved answer" {
         errdefer std.debug.print("{s}\n", .{case.body});
         try t.expectEqualStrings(case.want, got);
     }
-    // Intentional difference from 04658fe47 today (`{"error":"engine","reason":"UnknownColumn","message":"unknown column referenced in expression"}`):
-    // spine names the missing column in both `column` and `message`.
+    // An unknown column error names the missing column in both `column` and `message`.
     const nobody = "{\"sql\":\"SELECT nobody FROM " ++ f ++ "\"}";
     try t.expectEqualStrings("{\"error\":\"engine\",\"reason\":\"UnknownColumn\",\"column\":\"nobody\",\"message\":\"unknown column `nobody`\"}", try ask(a, &pool, nobody));
 }
@@ -1427,7 +1426,7 @@ test "row_groups matches saved answers across aggregates, writes, Arrow, duplica
     const dup_in = "{\"inputs\":[\"" ++ full ++ "\",\"" ++ full ++ "\"],";
     const agg = "\"aggregate\":\"count(*) AS c, count(n) AS cn, sum(n) AS sn, min(n) AS mn, max(n) AS xn\"";
 
-    // Top-level row_groups carries spine profile metadata when requested.
+    // Top-level row_groups includes profile metadata when requested.
     {
         const resp = try service.handle(t.io, a, .empty, full_in ++ "\"row_groups\":[[0,2]]," ++ agg ++ ",\"profile\":true}", &pool);
         const obj = (try std.json.parseFromSliceLeaky(std.json.Value, a, resp, .{ .parse_numbers = false })).object;
@@ -1435,7 +1434,7 @@ test "row_groups matches saved answers across aggregates, writes, Arrow, duplica
         try t.expect(obj.get("profile") != null);
     }
 
-    // Scalar and grouped aggregate answers (values and counters) at 1 and 3 workers, saved from 04658fe47 today.
+    // Scalar and grouped aggregate answers (values and counters) at 1 and 3 workers.
     for ([_]struct {
         body: []const u8,
         files_in: []const u8,
@@ -1500,7 +1499,7 @@ test "row_groups matches saved answers across aggregates, writes, Arrow, duplica
         try t.expectEqual(try std.fmt.parseInt(i64, whole_agg.get("sn").?.number_string, 10), total_sn);
     }
 
-    // Write checks (plain copy, filtered, columns, select, empty slice, duplicate input) against 04658fe47 today digests.
+    // Write checks (plain copy, filtered, columns, select, empty slice, duplicate input) against saved read-back digests.
     for ([_]struct {
         spec: []const u8,
         files_in: []const u8,
@@ -1559,7 +1558,7 @@ test "row_groups matches saved answers across aggregates, writes, Arrow, duplica
     try t.expectEqualStrings(whole_agg.get("c").?.number_string, union_row.get("c").?.number_string);
     try t.expectEqualStrings(whole_agg.get("sn").?.number_string, union_row.get("sn").?.number_string);
 
-    // Arrow columnar checks (row scan, grouped aggregate, empty slice) against 04658fe47 today, plus union of slices.
+    // Arrow columnar checks (row scan, grouped aggregate, empty slice), plus union of slices.
     for ([_]struct { body: []const u8, rows: usize, names: []const u8 }{
         .{ .body = full_in ++ "\"row_groups\":[[0,3]],\"columns\":[\"n\",\"b\"],\"filter\":\"n > 100\"}", .rows = 293, .names = "b n" },
         .{ .body = full_in ++ "\"row_groups\":[[1,4]],\"group_by\":\"b\",\"aggregate\":\"count(*) AS c\"}", .rows = 6, .names = "b c" },
@@ -1627,7 +1626,7 @@ test "row_groups matches saved answers across aggregates, writes, Arrow, duplica
         .{ .body = s3_dup ++ "\"row_groups\":[[0,2],[5,8]]," ++ agg ++ "}", .ok = "true", .files_in = "2", .rows_in = "1000", .rows_scanned = "1000", .rows_matched = "1000", .row_groups_in = "5", .bytes_in = "86184", .agg = "{\"c\":1000,\"cn\":760,\"sn\":2387100,\"mn\":3,\"xn\":4797}" },
         .{ .body = s3_in ++ "\"row_groups\":[[3,3]]," ++ agg ++ "}", .ok = "true", .files_in = "1", .rows_in = "0", .rows_scanned = "0", .rows_matched = "0", .row_groups_in = "0", .bytes_in = "43092", .agg = "{\"c\":0,\"cn\":0,\"sn\":null,\"mn\":null,\"xn\":null}" },
         .{
-            // Intentional difference from 04658fe47 today (`bytes_in`: 8493): spine reports whole input object size (43092).
+            // S3 writes report the full input object size in bytes_in (43092), matching local writes and aggregates.
             .body = s3_in ++ "\"row_groups\":[[0,2]],\"output_url\":\"s3://bkt/out.parquet\"}",
             .ok = "true",
             .files_in = "1",
@@ -1638,7 +1637,7 @@ test "row_groups matches saved answers across aggregates, writes, Arrow, duplica
         },
         .{ .body = s3_in ++ "\"row_groups\":[[6,9]]," ++ agg ++ "}", .reason = "\"RowGroupOutOfRange\"", .input = "\"s3://bkt/full.parquet\"" },
         .{
-            // Intentional difference from 04658fe47 today (omitted `input`): spine names the literal URL on NoSuchKey.
+            // With row_groups, a wildcard S3 URL is opened literally and NoSuchKey names that URL in `input`.
             .body = "{\"inputs\":[\"s3://bkt/f*.parquet\"],\"row_groups\":[[0,1]]," ++ agg ++ "}",
             .reason = "\"NoSuchKey\"",
             .input = "\"s3://bkt/f*.parquet\"",

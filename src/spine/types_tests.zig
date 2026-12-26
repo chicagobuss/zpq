@@ -10373,7 +10373,7 @@ test "spine: tracked fixture regressions (V2 miscounted nulls, empty-first multi
                 return error.TestUnexpectedResult;
             } else |err| try t.expect(err == error.DecodeExceededBudget or err == error.ExceededMemoryBudget);
 
-            // 1500 x 100 kB = 150 MB decoded; 128 MiB (below whole-chunk decode) proves streaming; tighter cap deferred to January.
+            // 1500 x 100 kB = 150 MB decoded; 128 MiB is below a whole-chunk decode, proving the column streams instead of buffering every row.
             const ok_big = try runFlags.jsonlOut(a, .{
                 .inputs = &.{dir ++ "dba_pages.parquet"},
                 .aggregate = "count(*) AS n",

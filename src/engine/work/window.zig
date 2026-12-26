@@ -33,7 +33,7 @@ const rows = @import("rows.zig");
 const Allocator = std.mem.Allocator;
 const Cuts = cuts_.Cuts;
 const Mark = cuts_.Mark;
-const lock_io = std.Io.Threaded.global_single_threaded.io();
+const lock_io = @import("../../core/blocking.zig").io;
 
 comptime {
     _ = @as(C.Start, start);

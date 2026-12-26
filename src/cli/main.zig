@@ -980,9 +980,43 @@ fn commandLine(arena: std.mem.Allocator, args: std.process.Args) ![]const u8 {
     return out.items;
 }
 
-/// Expand a path that may contain `*` against the local filesystem.
-/// `data/*.parquet` → all matching files in `data/`, sorted.
-const expandGlob = zpq.frontend.expandGlob;
+/// Expand one `zpq inspect` argument via the shared engine glob path. Plain paths/URLs pass through so `inspect.zig`
+/// handles per-file errors (including JSON error entries); remote globs report errors with `zpq inspect:`.
+fn expandInspectArg(
+    transport: *zpq.engine.Transport,
+    arena: std.mem.Allocator,
+    arg: []const u8,
+    to: zpq.frontend.Report,
+) ![]const []const u8 {
+    const clean = zpq.core.remote_url.stripQuery(arg);
+    if (std.mem.indexOfScalar(u8, clean, '*') == null) return arena.dupe([]const u8, &.{try arena.dupe(u8, arg)});
+    const expanded = zpq.engine.expandGlob(transport, arena, arg, to) catch |err| {
+        if (err == error.BadArgs) {
+            zpq.core.remote_url.reportUnsupportedGlob(to, "zpq inspect", arg);
+            return error.BadArgs;
+        }
+        if (!zpq.core.remote_url.isRemoteUrl(arg)) return err;
+        switch (err) {
+            error.NoFiles => {
+                to.print("zpq inspect: no matches for {s}; check the basename wildcard\n", .{clean});
+                return error.BadArgs;
+            },
+            else => {
+                var diag: zpq.core.diag.Diag = .{ .input = arg };
+                transport.explain(err, &diag);
+                if (diag.detail == .s3_request) to.print("zpq inspect: {f}\n", .{diag.detail.s3_request}) else to.print("zpq inspect: {s}: {s}\n", .{ clean, zpq.frontend.failureMessageFor(clean, err) });
+                return error.InspectionFailed;
+            },
+        }
+    };
+    if (expanded.len == 0) {
+        to.print("zpq inspect: no matches for {s}; check the basename wildcard\n", .{clean});
+        return error.BadArgs;
+    }
+    const out = try arena.alloc([]const u8, expanded.len);
+    for (expanded, out) |addr, *dst| dst.* = addr.open;
+    return out;
+}
 
 /// Open a parquet file via zpq and emit a JSON report describing what
 /// we saw — schema leaves, row count, and a per-column-chunk decode
@@ -1283,9 +1317,12 @@ fn runSchemaChecked(gpa: std.mem.Allocator, io: std.Io, env: std.process.Environ
 }
 
 fn runInspect(init: std.process.Init, iter: *std.process.Args.Iterator) !void {
-    var arena_state = std.heap.ArenaAllocator.init(zpq.core.memory.processAllocator(init.gpa));
+    const gpa = zpq.core.memory.processAllocator(init.gpa);
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    var transport: zpq.engine.Transport = .{ .gpa = gpa, .io = init.io, .env = init.minimal.environ };
+    defer transport.deinit();
     var paths: std.ArrayList([]const u8) = .empty;
     var json = false;
     var detail = false;
@@ -1304,11 +1341,7 @@ fn runInspect(init: std.process.Init, iter: *std.process.Args.Iterator) !void {
             diagnosticPrint("zpq inspect: unrecognized option: {s}; see `zpq inspect --help`\n", .{arg});
             return error.BadArgs;
         } else {
-            const expanded = try expandGlob(arena, init.io, arg, init.minimal.environ, null, reporter());
-            if (expanded.len == 0) {
-                diagnosticPrint("zpq inspect: no matches for {s}; check the basename wildcard\n", .{zpq.core.remote_url.stripQuery(arg)});
-                return error.BadArgs;
-            }
+            const expanded = try expandInspectArg(&transport, arena, arg, reporter());
             try paths.appendSlice(arena, expanded);
         }
     }
@@ -2236,13 +2269,15 @@ test "CLI inspect, schema, summary, and profile accept slash in Azure SAS sig wi
             }
         }
 
-        // `zpq inspect` glob expansion (`frontend.expandGlob`) + inspect on each matched URL.
+        // `zpq inspect` glob expansion (unified engine glob path) + inspect on each matched URL.
+        var transport: zpq.engine.Transport = .{ .gpa = gpa, .io = t.io, .env = env };
+        defer transport.deinit();
         const gurl = try std.fmt.allocPrint(
             a,
             "https://testacct.blob.core.windows.net/ctr/dir/*.parquet?{s}",
             .{sas},
         );
-        const expanded = try expandGlob(a, t.io, gurl, env, null, .{});
+        const expanded = try expandInspectArg(&transport, a, gurl, .{});
         try t.expectEqual(@as(usize, 2), expanded.len);
         for (expanded) |matched| {
             const rep = try @import("inspect.zig").inspect(a, env, matched, false);
@@ -2254,6 +2289,55 @@ test "CLI inspect, schema, summary, and profile accept slash in Azure SAS sig wi
             }
         }
     }
+}
+
+test "zpq inspect remote globs use pooled engine path and report zpq inspect errors without zpq query" {
+    if (comptime zpq.test_skip.lacks(.posix)) return zpq.test_skip.skipNeeding(.posix, "POSIX environment fixture");
+    const t = std.testing;
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var fake_s3: zpq.io.fake_s3.FakeS3 = undefined;
+    try fake_s3.start(t.allocator);
+    defer fake_s3.deinit();
+    try fake_s3.serveBytes("dir/a.parquet", "x");
+    try fake_s3.serveBytes("dir/b.parquet", "x");
+    const s3_ep = try std.fmt.allocPrintSentinel(a, "S3_ENDPOINT_URL=http://127.0.0.1:{d}", .{fake_s3.port}, 0);
+    const s3_lines = [_:null]?[*:0]const u8{ s3_ep, "AWS_REGION=us-east-1", "AWS_ACCESS_KEY_ID=ak", "AWS_SECRET_ACCESS_KEY=sk" };
+    // Without a key it would ask the machine's own cloud for a token.
+    const az_acct = [_:null]?[*:0]const u8{ "AZURE_STORAGE_ACCOUNT=acct", "AZURE_IMDS_ENDPOINT=http://127.0.0.1:1/imds" };
+    var s3_tr: zpq.engine.Transport = .{ .gpa = t.allocator, .io = t.io, .env = .{ .block = .{ .slice = &s3_lines } } };
+    defer s3_tr.deinit();
+    var empty_tr: zpq.engine.Transport = .{ .gpa = t.allocator, .io = t.io, .env = .empty };
+    defer empty_tr.deinit();
+    var az_tr: zpq.engine.Transport = .{ .gpa = t.allocator, .io = t.io, .env = .{ .block = .{ .slice = &az_acct } } };
+    defer az_tr.deinit();
+
+    const got = try expandInspectArg(&s3_tr, a, "s3://bkt/dir/*.parquet", .{});
+    try t.expectEqual(@as(usize, 2), got.len);
+    try t.expectEqualStrings("s3://bkt/dir/a.parquet", got[0]);
+    try t.expectEqualStrings("s3://bkt/dir/b.parquet", got[1]);
+
+    const lists_before = fake_s3.lists;
+    const Case = struct { tr: *zpq.engine.Transport, arg: []const u8, err: anyerror, want: []const u8 };
+    for ([_]Case{
+        .{ .tr = &s3_tr, .arg = "s3://bkt/dir/none*.parquet", .err = error.BadArgs, .want = "zpq inspect: no matches for s3://bkt/dir/none*.parquet" },
+        .{ .tr = &s3_tr, .arg = "s3://bkt/dir/p**.parquet", .err = error.BadArgs, .want = "zpq inspect: unsupported glob pattern s3://bkt/dir/p**.parquet" },
+        .{ .tr = &s3_tr, .arg = "s3://bkt/d*/a*.parquet", .err = error.BadArgs, .want = "zpq inspect: unsupported glob pattern s3://bkt/d*/a*.parquet" },
+        .{ .tr = &empty_tr, .arg = "s3://bkt/dir/*.parquet", .err = error.InspectionFailed, .want = "zpq inspect: s3://bkt/dir/*.parquet:" },
+        .{ .tr = &empty_tr, .arg = "az://ctr/dir/p**.parquet", .err = error.BadArgs, .want = "zpq inspect: unsupported glob pattern az://ctr/dir/p**.parquet" },
+        .{ .tr = &empty_tr, .arg = "d/p**.parquet", .err = error.BadArgs, .want = "zpq inspect: unsupported glob pattern d/p**.parquet" },
+        .{ .tr = &az_tr, .arg = "az://ctr/dir/*.parquet", .err = error.InspectionFailed, .want = "AZURE_STORAGE_KEY" },
+        .{ .tr = &az_tr, .arg = "https://acct.blob.core.windows.net/ctr/dir/*.parquet?sv=2023-11-03&sig=a b", .err = error.InspectionFailed, .want = "SAS in the URL is damaged" },
+    }) |c| {
+        var captured: zpq.frontend.Said = .{};
+        try t.expectError(c.err, expandInspectArg(c.tr, a, c.arg, captured.report()));
+        try t.expect(std.mem.indexOf(u8, captured.text(), c.want) != null);
+        try t.expect(std.mem.indexOf(u8, captured.text(), "zpq query:") == null);
+    }
+    // Only the valid single-star miss (`none*.parquet`) queried S3; refused patterns sent zero LIST requests.
+    try t.expectEqual(lists_before + 1, fake_s3.lists);
 }
 
 test {

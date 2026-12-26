@@ -56,7 +56,7 @@ pub const Cuts = typed.Cuts;
 const magic: [4]u8 = .{ 'P', 'A', 'R', '1' };
 const clock = @import("../../clock.zig");
 const profile = @import("../../profile.zig");
-const futex_io = std.Io.Threaded.global_single_threaded.io();
+const futex_io = @import("../../core/blocking.zig").io;
 
 /// Where Parquet bytes are written. Providing `reset` makes the sink `.staged` (retryable after a
 /// checked truncate+rewind at the next `begin`); leaving `reset == null` makes it `.irreversible`.

@@ -111,7 +111,7 @@ const rules = [_]Rule{
     // Steps see tiles. What a Parquet page or a file is, they can't even name.
     .{
         &.{ "engine/work.zig", "engine/work/" },
-        &.{ contract, shapes, passing, per_entry, "engine/stage.zig", "engine/work/", "core/bytes.zig", "core/cmp.zig", "core/dec_sum.zig", "core/expr/aggregate/quantile.zig", "core/hw.zig", "core/huge_pages.zig", "core/scratch.zig" },
+        &.{ contract, shapes, passing, per_entry, "engine/stage.zig", "engine/work/", "core/blocking.zig", "core/bytes.zig", "core/cmp.zig", "core/dec_sum.zig", "core/expr/aggregate/quantile.zig", "core/hw.zig", "core/huge_pages.zig", "core/scratch.zig" },
     },
     // The one place that writes to a file here. How row groups are laid out it takes from the Parquet writer.
     .{
@@ -146,13 +146,7 @@ const rules = [_]Rule{
 };
 
 /// Exact remaining cross-layer exceptions (file -> import). Unused entries fail the build.
-pub const exceptions = [_]Exception{
-    // Base / root files.
-    .{ .from = "frontend.zig", .to = "zpq.zig", .reason = "expandGlob stays in frontend.zig until moved to engine/read/" },
-    .{ .from = "engine/read/describe.zig", .to = "frontend.zig", .reason = "calls expandGlob until moved to engine/read/" },
-    // core/ reaching out of base.
-    .{ .from = "core/filter/membership.zig", .to = "io/coalescer.zig", .reason = "shares range coalescing with remote membership probing" },
-};
+pub const exceptions = [_]Exception{};
 
 pub const Seen = struct {
     hit: [exceptions.len]bool = @splat(false),
@@ -598,10 +592,9 @@ test "imports go one way across every layer" {
     try t.expectEqualStrings("core/filter/ast.zig", (try broken(arena, "core/writer/fastpath.zig", "test \"ok\" {\n    const a = @import(\"../filter/ast.zig\");\n    _ = a;\n}\nconst b = @import(\"../filter/ast.zig\");\n")).?);
 }
 
-test "unused exception is detected" {
+test "no layering exceptions remain" {
+    try std.testing.expectEqual(@as(usize, 0), exceptions.len);
     var seen: Seen = .{};
-    try std.testing.expect(unusedException(&seen) != null);
-    for (&seen.hit) |*h| h.* = true;
     try std.testing.expectEqual(@as(?Exception, null), unusedException(&seen));
 }
 

@@ -23,7 +23,7 @@ const schema = @import("../schema.zig");
 const bloom = @import("../parquet/bloom.zig");
 const compression = @import("../parquet/compression.zig");
 const thrift = @import("../thrift.zig");
-const coalescer = @import("../../io/coalescer.zig");
+const coalescer = @import("../coalescer.zig");
 const nowMonoNs = @import("../../clock.zig").monoNs;
 const spawn_util = @import("../spawn.zig");
 

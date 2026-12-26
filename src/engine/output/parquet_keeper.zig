@@ -24,7 +24,7 @@ const encoder = @import("../../core/writer/encoder.zig");
 const Scratch = @import("../../core/scratch.zig").Scratch;
 const Allocator = std.mem.Allocator;
 
-const futex_io = std.Io.Threaded.global_single_threaded.io();
+const futex_io = @import("../../core/blocking.zig").io;
 const clock = @import("../../clock.zig");
 const profile = @import("../../profile.zig");
 

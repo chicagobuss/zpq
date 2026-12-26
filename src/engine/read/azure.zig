@@ -213,15 +213,14 @@ pub const Object = struct {
             .literal => |p| .{ p, "", false },
             .damaged_sas => return error.DamagedAzureSas,
         };
-        const star = std.mem.indexOfScalar(u8, pat_path, '*') orelse {
+        if (std.mem.indexOfScalar(u8, pat_path, '*') == null) {
             const one = try a.alloc(store.Address, 1);
             one[0] = try literal(a, path);
             return one;
-        };
+        }
         if (has_params) return error.BadS3Url;
+        const star = (try remote_url.globStar(pat_path)).?;
         const slash = std.mem.lastIndexOfScalar(u8, pat_path, '/') orelse return error.BadArgs;
-        if (star <= slash) return error.BadArgs;
-        if (std.mem.indexOfScalarPos(u8, pat_path, star + 1, '*') != null) return error.BadArgs;
 
         const base_prefix = pat_path[0 .. slash + 1];
         const placeholder_url = try std.fmt.allocPrint(a, "{s}placeholder{s}", .{ base_prefix, pat_query });

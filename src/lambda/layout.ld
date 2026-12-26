@@ -644,7 +644,7 @@ SECTIONS {
     *(".text.engine.read.feed.pagesOf" ".text..Lengine.read.feed.pagesOf")
     *(".text.engine.read.remote.Remote.askDictionaries" ".text..Lengine.read.remote.Remote.askDictionaries")
     *(".text.engine.read.remote.Remote.shareOf" ".text..Lengine.read.remote.Remote.shareOf")
-    *(".text.io.coalescer.coalesceDispatch" ".text..Lio.coalescer.coalesceDispatch")
+    *(".text.core.coalescer.coalesceDispatch" ".text..Lcore.coalescer.coalesceDispatch")
     *(".text.sort.block.block__func_1250" ".text..Lsort.block.block__func_1250")
     *(".text.engine.read.remote.Remote.requestsFor" ".text..Lengine.read.remote.Remote.requestsFor")
     *(".text.engine.drive.Worker.run" ".text..Lengine.drive.Worker.run")

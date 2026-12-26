@@ -17,7 +17,7 @@ const kept = @import("kept.zig");
 const rows = @import("rows.zig");
 const sort = @import("sort.zig");
 const Allocator = std.mem.Allocator;
-const io = std.Io.Threaded.global_single_threaded.io();
+const io = @import("../../core/blocking.zig").io;
 
 /// So many rows are shown of those that are put in order at once.
 const shown_at_once = 16;

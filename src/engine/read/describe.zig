@@ -13,6 +13,7 @@ const csv = @import("../../core/csv/plan.zig");
 const csv_reader = @import("csv.zig");
 const csv_types = @import("../../core/csv/types.zig");
 const store = @import("object.zig");
+const glob = @import("glob.zig");
 const Fs = @import("host.zig").Fs;
 const Ahead = @import("ahead.zig").Ahead;
 const Endings = @import("endings.zig").Endings;
@@ -49,6 +50,8 @@ pub const Use = struct {
     csv_file: ?Fs.Mapped = null,
     /// Where it is said what is the matter with a name that has a `*`.
     report: Report = .{},
+    /// The `Io` to list local glob directories when no `Transport` is passed.
+    io: ?std.Io = null,
     /// For whoever has only a part of a table. By name that is asked for: which part of the file is meant, and in which
     /// version. All of any if there are none. With them each name is that of a file somebody has found, not a pattern.
     pieces: []const Piece = &.{},
@@ -158,8 +161,9 @@ pub fn describeMany(
     diag: ?*Diag,
 ) !C.Source {
     if (inputs.len == 0) return error.NoFiles;
-    const io = std.Io.Threaded.global_single_threaded.io();
     const tr: ?*store.Transport = if (transport) |ctx| try store.Transport.of(ctx) else null;
+    var fallback_io: std.Io.Threaded = .init_single_threaded;
+    const io = if (tr) |t| t.io else use.io orelse fallback_io.io();
     const input_format: Snapshot.InputFormat = if (tr) |t| t.input_format else .auto;
     const csv_opts: csv.Options = if (tr) |t| t.csv else .{};
     // One remote file makes the whole list one for the reader that asks for byte ranges, whatever they come from.
@@ -201,7 +205,10 @@ pub fn describeMany(
             const expanded: []const []const u8 = if (literal)
                 &.{inp}
             else
-                try @import("../../frontend.zig").expandGlob(listing.allocator(), io, inp, .empty, null, use.report);
+                glob.expandLocal(listing.allocator(), io, inp, use.report) catch |err| {
+                    if (err == error.BadArgs) remote_url.reportUnsupportedGlob(use.report, "zpq query", inp);
+                    return err;
+                };
             if (expanded.len == 0) return error.NoFiles;
             for (expanded) |path| {
                 if (any_remote and isCsv(path, &.{}, input_format)) return error.CsvRemoteInput;
@@ -737,7 +744,7 @@ test "engine read: a folder may hold CSV and Parquet files, whichever comes firs
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const io = std.Io.Threaded.global_single_threaded.io();
+    const io = t.io;
     const flat = try std.Io.Dir.cwd().readFileAlloc(io, "ci/fixtures/parquet/list_int64.parquet", a, .unlimited);
     for ([_][2][]const u8{ .{ "a.csv", "b.parquet" }, .{ "b.csv", "a.parquet" } }) |names| {
         var tmp = t.tmpDir(.{});
@@ -746,7 +753,7 @@ test "engine read: a folder may hold CSV and Parquet files, whichever comes firs
         try tmp.dir.writeFile(io, .{ .sub_path = names[1], .data = flat });
         const all = try std.fs.path.join(a, &.{ try tmp.dir.realPathFileAlloc(io, ".", a), "*" });
         // The other columns are missing from the CSV file, which only a look at both can tell.
-        try t.expectError(error.SchemaMismatch, describeMany(null, a, t.allocator, null, &.{all}, .{}, null));
+        try t.expectError(error.SchemaMismatch, describeMany(null, a, t.allocator, null, &.{all}, .{ .io = io }, null));
     }
 }
 
@@ -755,13 +762,13 @@ test "engine read: a column that files have no one type for says what it is in w
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const io = std.Io.Threaded.global_single_threaded.io();
+    const io = t.io;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(io, .{ .sub_path = "a.csv", .data = "id,v\n1,10\n" });
     try tmp.dir.writeFile(io, .{ .sub_path = "b.csv", .data = "id,v\n2,hello\n" });
-    const glob = try std.fs.path.join(a, &.{ try tmp.dir.realPathFileAlloc(io, ".", a), "*.csv" });
-    const src = try describeMany(null, a, t.allocator, null, &.{glob}, .{}, null);
+    const glob_path = try std.fs.path.join(a, &.{ try tmp.dir.realPathFileAlloc(io, ".", a), "*.csv" });
+    const src = try describeMany(null, a, t.allocator, null, &.{glob_path}, .{ .io = io }, null);
     try t.expectEqual(@as(usize, 1), src.unsupported.len);
     try t.expectEqual(@as(usize, 1), src.unsupported[0].column.index());
     try t.expectEqual(C.Source.Conflict{ .type = .int64, .other = 1, .other_type = .text }, src.unsupported[0].reason.mismatch);
@@ -856,7 +863,19 @@ test "engine read: a name in other letters is the same column, unless another co
 
 test "engine read: refused S3, Azure and local glob patterns report one plain reason without leaking SAS" {
     const t = std.testing;
-    const frontend = @import("../../frontend.zig");
+    const Capture = struct {
+        buf: [512]u8 = undefined,
+        len: usize = 0,
+        fn write(ctx: ?*anyopaque, s: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            const n = @min(s.len, self.buf.len - self.len);
+            @memcpy(self.buf[self.len..][0..n], s[0..n]);
+            self.len += n;
+        }
+        fn report(self: *@This()) Report {
+            return .{ .context = self, .write = write };
+        }
+    };
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     var tr: store.Transport = .{ .gpa = t.allocator, .io = t.io, .env = .empty };
@@ -864,18 +883,20 @@ test "engine read: refused S3, Azure and local glob patterns report one plain re
     const sas = "sv=2022-11-02&ss=b&srt=o&sp=r&se=2099-01-01T00:00:00Z&sig=SECRET_GLOB_SIG";
     const cases = [_][]const u8{
         "s3://b/d/**/*.parquet",
+        "s3://b/d/p**.parquet",
         "az://b/d/**/*.parquet",
         "az://b/d/0**.parquet",
         "https://acct.blob.core.windows.net/ctr/d/p**.parquet?" ++ sas,
         "d*/p*.parquet",
+        "d/p**.parquet",
     };
     for (cases) |pat| {
-        var said: frontend.Said = .{};
+        var cap: Capture = .{};
         try t.expectError(
             error.BadArgs,
-            describeMany(&tr, arena.allocator(), t.allocator, null, &.{pat}, .{ .report = said.report() }, null),
+            describeMany(&tr, arena.allocator(), t.allocator, null, &.{pat}, .{ .report = cap.report() }, null),
         );
-        const msg = said.text();
+        const msg = cap.buf[0..cap.len];
         try t.expect(std.mem.indexOf(u8, msg, "only one `*` is allowed, and only in the file name") != null);
         try t.expect(std.mem.indexOf(u8, msg, "SECRET_GLOB_SIG") == null);
     }

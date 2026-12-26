@@ -1,6 +1,6 @@
 //! Something in many shares that several workers add to at the same time: who gets to a share when.
 const std = @import("std");
-const io = std.Io.Threaded.global_single_threaded.io();
+const io = @import("../../core/blocking.zig").io;
 
 /// Of one share. Apart, so that a worker who takes one doesn't slow down who holds another.
 pub const Lock = struct {

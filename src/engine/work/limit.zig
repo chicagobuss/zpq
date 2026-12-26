@@ -15,7 +15,7 @@ const Scratch = @import("../../core/scratch.zig").Scratch;
 const mark = @import("../shapes.zig").mark;
 const Allocator = std.mem.Allocator;
 
-const futex_io = std.Io.Threaded.global_single_threaded.io();
+const futex_io = @import("../../core/blocking.zig").io;
 
 comptime {
     _ = @as(C.Start, start);

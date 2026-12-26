@@ -6,8 +6,10 @@ const Diag = @import("../core/diag.zig").Diag;
 pub const MemoryFile = @import("read/describe.zig").MemoryFile;
 
 const has_host = @import("read/host.zig").has_host;
+pub const Address = @import("read/host.zig").Address;
 pub const Transport = @import("read/host.zig").Transport;
 pub const Endings = @import("read/endings.zig").Endings;
+const Report = @import("../core/remote_url.zig").Report;
 
 pub const open: C.Open = dispatch;
 
@@ -47,6 +49,12 @@ pub fn remoteFooter(t: *Transport, a: std.mem.Allocator, path: []const u8) !@imp
     const store = @import("read/object.zig");
     const end: store.End = try .fetch(t, a, try store.literal(a, path), std.math.maxInt(usize), null);
     return @import("../core/parquet/metadata.zig").openFooter(a, end.footer());
+}
+
+/// Expand one local, S3, or Azure path or basename `*` glob into sorted addresses.
+pub fn expandGlob(t: *Transport, a: std.mem.Allocator, pattern: []const u8, to: Report) ![]const Address {
+    if (comptime !has_host) return error.UnsupportedSource;
+    return @import("read/glob.zig").expand(t, a, pattern, to);
 }
 
 /// `endings` keeps what later looks at the same files want too. Without it they ask again. `diag` hears which of the

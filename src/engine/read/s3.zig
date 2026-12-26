@@ -3,6 +3,7 @@ const std = @import("std");
 const s3 = @import("../../io/s3.zig");
 const store = @import("object.zig");
 const S3Failure = @import("../../core/diag.zig").S3Failure;
+const remote_url = @import("../../core/remote_url.zig");
 const system = @import("../../core/system.zig");
 const A = std.mem.Allocator;
 
@@ -118,13 +119,12 @@ pub const Object = struct {
 
     /// Match the CLI's single star in the last part of the name.
     pub fn expand(t: *store.Transport, a: A, path: []const u8) ![]const store.Address {
-        const star = std.mem.indexOfScalar(u8, path, '*') orelse {
+        const star = (try remote_url.globStar(path)) orelse {
             const one = try a.alloc(store.Address, 1);
             one[0] = try literal(a, path);
             return one;
         };
-        const slash = std.mem.lastIndexOfScalar(u8, path, '/') orelse return error.BadArgs;
-        if (star <= slash) return error.BadArgs;
+        if (std.mem.lastIndexOfScalar(u8, path, '/') == null) return error.BadArgs;
         const url = try s3.Url.parse(path);
         const tail = path[star + 1 ..];
         const prefix = url.key[0 .. url.key.len - tail.len - 1];

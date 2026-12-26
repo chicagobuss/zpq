@@ -434,6 +434,17 @@ pub const Report = struct {
     }
 };
 
+/// Validate the path portion of a glob pattern: at most one `*`, and only after the last `/`.
+/// Plain paths (no `*`) return `null`; valid patterns return the index of the single `*`.
+pub fn globStar(path: []const u8) error{BadArgs}!?usize {
+    const star = std.mem.indexOfScalar(u8, path, '*') orelse return null;
+    if (std.mem.indexOfScalarPos(u8, path, star + 1, '*') != null) return error.BadArgs;
+    if (std.mem.lastIndexOfScalar(u8, path, '/')) |slash| {
+        if (star <= slash) return error.BadArgs;
+    }
+    return star;
+}
+
 /// Report a refused glob pattern with one wording across local files, S3 and Azure.
 pub fn reportUnsupportedGlob(to: Report, command: []const u8, pattern: []const u8) void {
     to.print("{s}: unsupported glob pattern {s}: only one `*` is allowed, and only in the file name\n", .{

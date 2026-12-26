@@ -1,10 +1,13 @@
-//! Frontend paths and diagnostics shared by the CLI and in-process SQL requests.
+//! Frontend diagnostics shared by the CLI and in-process SQL requests.
 const std = @import("std");
-const zpq = @import("zpq.zig");
-const local_fs = zpq.local_fs;
-const s3 = zpq.io.s3;
-const Diag = zpq.core.diag.Diag;
-pub const Report = zpq.core.remote_url.Report;
+const diag_mod = @import("core/diag.zig");
+const remote_url = @import("core/remote_url.zig");
+const consumer = @import("core/consumer/types.zig");
+const expr_parser = @import("core/expr/parser.zig");
+const filter_parser = @import("core/filter/parser.zig");
+const schema = @import("core/schema.zig");
+const Diag = diag_mod.Diag;
+pub const Report = remote_url.Report;
 
 /// What one request says, for the JSON of its answer: up to 16 KiB, and no command's name.
 pub const Said = struct {
@@ -85,10 +88,10 @@ pub fn failureMessage(err: anyerror) []const u8 {
 
 /// `failureMessage` for a file whose name is known, because what to do depends on where it is.
 pub fn failureMessageFor(name: []const u8, err: anyerror) []const u8 {
-    if (zpq.core.remote_url.isGsUrl(name)) return "zpq doesn't read gs:// URLs;\n" ++
+    if (remote_url.isGsUrl(name)) return "zpq doesn't read gs:// URLs;\n" ++
         "  use s3://<bucket>/<key> with S3_ENDPOINT_URL=https://storage.googleapis.com,\n" ++
         "  S3_REGION=auto and an HMAC key in S3_ACCESS_KEY_ID and S3_SECRET_ACCESS_KEY";
-    if (zpq.core.remote_url.isAzureUrl(name)) switch (err) {
+    if (remote_url.isAzureUrl(name)) switch (err) {
         error.NoCredentials => return "Azure credentials are missing;\n" ++
             "  set AZURE_STORAGE_KEY, AZURE_STORAGE_SAS_TOKEN or AZURE_STORAGE_ACCESS_TOKEN,\n" ++
             "  or AZURE_STORAGE_ANONYMOUS=1 for a public container",
@@ -198,7 +201,7 @@ fn printed(buffer: []u8, err: anyerror, diag: *const Diag) []const u8 {
 }
 
 pub fn queryError(to: Report, err: anyerror, diag: *const Diag) void {
-    if (diag.detail == .decode and zpq.core.consumer.isDecodeError(err)) return decodeError(to, err, diag);
+    if (diag.detail == .decode and consumer.isDecodeError(err)) return decodeError(to, err, diag);
     if (csvError(to, err, diag)) return;
     const s3_err: ?anyerror = if (diag.detail == .s3_request) diag.detail.s3_request.err else null;
     if (err == error.NoCredentials or s3_err == @as(?anyerror, error.NoCredentials)) {
@@ -248,7 +251,7 @@ pub fn queryError(to: Report, err: anyerror, diag: *const Diag) void {
             .{},
         ),
         error.FileNotFound => if (cleanInput(diag)) |in| {
-            if (zpq.core.remote_url.isGsUrl(in))
+            if (remote_url.isGsUrl(in))
                 printGsUnsupported(to, in)
             else
                 to.print("zpq query: Parquet input {s} was not found; check its path or glob pattern\n", .{in});
@@ -323,7 +326,7 @@ pub fn queryError(to: Report, err: anyerror, diag: *const Diag) void {
             "zpq query: expression nests too deeply (limit {d}). Each nesting level\n" ++
                 "materializes another full intermediate column, so very deep expressions\n" ++
                 "can exhaust memory; split the expression or precompute part of it.\n",
-            .{zpq.core.expr.parser.MAX_EXPR_DEPTH},
+            .{expr_parser.MAX_EXPR_DEPTH},
         ),
         error.Unsigned64Operand => to.print(
             "zpq query: arithmetic and functions over a UINT64 column are not\n" ++
@@ -457,7 +460,7 @@ pub fn queryError(to: Report, err: anyerror, diag: *const Diag) void {
         ),
         error.FilterTooDeep => to.print(
             "zpq query: filter parentheses nest too deeply (limit {d})\n",
-            .{zpq.core.filter.parser.MAX_GROUP_DEPTH},
+            .{filter_parser.MAX_GROUP_DEPTH},
         ),
         error.BadOperator => if (diag.detail != .refused) to.print("zpq query: invalid operator in filter\n", .{}),
         error.BadValue => to.print("zpq query: invalid value in filter\n", .{}),
@@ -491,7 +494,7 @@ pub fn queryError(to: Report, err: anyerror, diag: *const Diag) void {
                 .{ diag.column.get(), ty.get() },
             ),
             else => if (diag.input) |in| {
-                const name = zpq.core.remote_url.stripQuery(in);
+                const name = remote_url.stripQuery(in);
                 to.print("zpq query: {s} (input file {s})\n", .{ @errorName(err), name });
             } else to.print("zpq query: {s}\n", .{@errorName(err)}),
         },
@@ -507,7 +510,7 @@ fn querySetupError(to: Report, err: anyerror, diag: *const Diag) bool {
         error.BadSetting => {}, // `Diag.detail` says which
         error.NoInputs => to.print("zpq query: no input files specified\n", .{}),
         error.NoFiles => if (cleanInput(diag)) |pattern| {
-            if (zpq.core.remote_url.isGsUrl(pattern))
+            if (remote_url.isGsUrl(pattern))
                 printGsUnsupported(to, pattern)
             else
                 to.print("zpq query: no files matched: {s}\n", .{pattern});
@@ -632,23 +635,23 @@ fn querySetupError(to: Report, err: anyerror, diag: *const Diag) bool {
             .{diag.column.get()},
         ),
         error.BadS3Url => if (cleanInput(diag)) |in| {
-            if (zpq.core.remote_url.isAzureUrl(in)) {
+            if (remote_url.isAzureUrl(in)) {
                 printAzureInvalidUrl(to, in);
-            } else if (zpq.core.remote_url.isGsUrl(in)) {
+            } else if (remote_url.isGsUrl(in)) {
                 printGsUnsupported(to, in);
             } else return false;
         } else return false,
         error.BadOutputUrl => if (cleanInput(diag)) |in| {
-            if (zpq.core.remote_url.isAzureUrl(in))
+            if (remote_url.isAzureUrl(in))
                 printAzureInvalidUrl(to, in)
-            else if (zpq.core.remote_url.isGsUrl(in))
+            else if (remote_url.isGsUrl(in))
                 printGsUnsupported(to, in)
             else
                 to.print("zpq query: invalid output S3 URL\n", .{});
         } else to.print("zpq query: invalid output S3 URL\n", .{}),
         error.DamagedAzureSas => if (diag.input) |in| to.print(
             "zpq query: damaged Azure SAS query on {s} (the signature looks incomplete or contains unencoded characters)\n",
-            .{zpq.core.remote_url.stripQuery(in)},
+            .{remote_url.stripQuery(in)},
         ) else to.print(
             "zpq query: damaged Azure SAS query (the signature looks incomplete or contains unencoded characters)\n",
             .{},
@@ -686,7 +689,7 @@ fn querySetupError(to: Report, err: anyerror, diag: *const Diag) bool {
             .{},
         ),
         error.OpenFailed => if (cleanInput(diag)) |in| {
-            if (zpq.core.remote_url.isGsUrl(in))
+            if (remote_url.isGsUrl(in))
                 printGsUnsupported(to, in)
             else if (diag.cause != null and diag.cause.? == error.FileNotFound)
                 to.print("zpq query: {s}: {s}\n", .{ in, failureMessage(error.FileNotFound) })
@@ -694,11 +697,11 @@ fn querySetupError(to: Report, err: anyerror, diag: *const Diag) bool {
                 to.print("zpq query: failed to open input file {s} ({s})\n", .{ in, causeName(diag) });
         } else to.print("zpq query: failed to open input file\n", .{}),
         error.EmptyFile => if (diag.input) |in|
-            to.print("zpq query: input file {s} is empty\n", .{zpq.core.remote_url.stripQuery(in)})
+            to.print("zpq query: input file {s} is empty\n", .{remote_url.stripQuery(in)})
         else
             to.print("zpq query: input file is empty\n", .{}),
         error.PathTooLong => if (diag.input) |in|
-            to.print("zpq query: input file path {s} too long\n", .{zpq.core.remote_url.stripQuery(in)})
+            to.print("zpq query: input file path {s} too long\n", .{remote_url.stripQuery(in)})
         else
             to.print("zpq query: input file path too long\n", .{}),
         error.RowGroupOutOfRange => if (cleanInput(diag)) |in|
@@ -712,11 +715,11 @@ fn querySetupError(to: Report, err: anyerror, diag: *const Diag) bool {
 
 fn decodeError(to: Report, err: anyerror, diag: *const Diag) void {
     const at = diag.detail.decode;
-    const input = zpq.core.remote_url.stripQuery(at.input);
+    const input = remote_url.stripQuery(at.input);
     var page_buf: [24]u8 = undefined;
     const page = if (at.page) |p| std.fmt.bufPrint(&page_buf, ", page {d}", .{p}) catch "" else "";
     if (err == error.UnsupportedEncoding) if (at.encoding) |encoding| {
-        const name = std.enums.tagName(zpq.core.schema.Encoding, encoding) orelse "UNKNOWN";
+        const name = std.enums.tagName(schema.Encoding, encoding) orelse "UNKNOWN";
         to.print("zpq query: cannot decode input file {s}\n" ++
             "  row group {d}, column `{s}`{s}:\n" ++
             "  unsupported encoding {s} (id {d}) (UnsupportedEncoding)\n", .{
@@ -839,11 +842,11 @@ fn printDetail(to: Report, diag: *const Diag) void {
     switch (diag.detail) {
         .none => {},
         .schema_mismatch => |m| to.print("schema mismatch: file 0 ({s}) vs file {d} ({s}): '{s}' vs '{s}'\n", .{
-            zpq.core.remote_url.stripQuery(m.first_input), m.file, zpq.core.remote_url.stripQuery(diag.input.?), name, m.other.get(),
+            remote_url.stripQuery(m.first_input), m.file, remote_url.stripQuery(diag.input.?), name, m.other.get(),
         }),
         .column_types => |*t| {
             to.print("column `{s}` is {s} in {s} but {s} in {s}", .{
-                name, t.first_type.get(), zpq.core.remote_url.stripQuery(t.first_input), t.other_type.get(), zpq.core.remote_url.stripQuery(diag.input.?),
+                name, t.first_type.get(), remote_url.stripQuery(t.first_input), t.other_type.get(), remote_url.stripQuery(diag.input.?),
             });
             to.print("{s}\n", .{switch (t.why) {
                 .types => ";\n" ++
@@ -889,11 +892,11 @@ fn printDetail(to: Report, diag: *const Diag) void {
 
 fn cleanInput(diag: *const Diag) ?[]const u8 {
     const in = diag.input orelse return null;
-    return zpq.core.remote_url.stripQuery(in);
+    return remote_url.stripQuery(in);
 }
 
 fn isAzureDiag(diag: *const Diag) bool {
-    if (diag.input) |in| if (zpq.core.remote_url.isAzureUrl(in)) return true;
+    if (diag.input) |in| if (remote_url.isAzureUrl(in)) return true;
     return diag.detail == .s3_request and diag.detail.s3_request.provider == .azure;
 }
 
@@ -903,7 +906,7 @@ fn printAzureInvalidUrl(to: Report, in: []const u8) void {
             "  an Azure URL needs an account, a container, and a blob; set\n" ++
             "  AZURE_STORAGE_ACCOUNT or write\n" ++
             "  abfss://<container>@<account>.dfs.core.windows.net/<blob>\n",
-        .{zpq.core.remote_url.stripQuery(in)},
+        .{remote_url.stripQuery(in)},
     );
 }
 
@@ -927,7 +930,7 @@ fn printAzureNoCredentials(to: Report, diag: *const Diag) void {
                         "  set AZURE_STORAGE_KEY, AZURE_STORAGE_SAS_TOKEN, AZURE_STORAGE_ACCESS_TOKEN,\n" ++
                         "  or AZURE_STORAGE_CONNECTION_STRING (or pass a ?sas query on the URL, or set\n" ++
                         "  AZURE_STORAGE_ANONYMOUS=1 for a public container)\n",
-                    .{ f.bucket.get(), zpq.core.remote_url.stripQuery(f.key.get()) },
+                    .{ f.bucket.get(), remote_url.stripQuery(f.key.get()) },
                 );
             } else {
                 to.print(
@@ -972,7 +975,7 @@ fn printGsUnsupported(to: Report, in: []const u8) void {
             "  through its S3-compatible endpoint using s3://<bucket>/<key> with\n" ++
             "  S3_ENDPOINT_URL=https://storage.googleapis.com, S3_REGION=auto, and HMAC\n" ++
             "  keys in S3_ACCESS_KEY_ID / S3_SECRET_ACCESS_KEY\n",
-        .{zpq.core.remote_url.stripQuery(in)},
+        .{remote_url.stripQuery(in)},
     );
 }
 
@@ -1077,504 +1080,10 @@ fn causeName(diag: *const Diag) []const u8 {
     return if (diag.cause) |c| @errorName(c) else "unknown";
 }
 
-/// Plain paths (no glob char) pass through as a single-element slice.
-/// Only `*` is supported as a wildcard, in the basename only — covers
-/// the duckdb-style `prefix/*.parquet` shape we want for the demo.
-/// The paths returned are in `arena`, a plain one's copy included: callers keep them in maps and diagnostics.
-pub fn expandGlob(arena: std.mem.Allocator, io: std.Io, pattern: []const u8, env: std.process.Environ, diag: ?*Diag, to: Report) ![][]const u8 {
-    // Remote URL patterns (s3:// or Azure Blob): plain URLs pass through;
-    // globbed URLs go through S3 ListObjectsV2 or Azure List Blobs.
-    if (zpq.core.remote_url.isRemoteUrl(pattern)) {
-        return expandS3Glob(arena, pattern, env, diag, to);
-    }
-
-    if (std.mem.indexOfScalar(u8, pattern, '*') == null) {
-        const single = try arena.alloc([]const u8, 1);
-        single[0] = try arena.dupe(u8, pattern);
-        return single;
-    }
-
-    if (@import("builtin").os.tag == .windows) return expandWindowsGlob(arena, io, pattern, to);
-
-    const last_slash = std.mem.lastIndexOfScalar(u8, pattern, '/');
-    const dir_path: []const u8 = if (last_slash) |i| pattern[0..i] else ".";
-    const basename: []const u8 = if (last_slash) |i| pattern[i + 1 ..] else pattern;
-
-    if (std.mem.indexOfScalar(u8, dir_path, '*') != null) {
-        zpq.core.remote_url.reportUnsupportedGlob(to, "zpq query", pattern);
-        return error.BadArgs;
-    }
-
-    const names = local_fs.listFiles(arena, io, dir_path) catch |err| {
-        if (err == error.OutOfMemory) return err;
-        to.print("zpq query: cannot open dir {s}\n", .{zpq.core.remote_url.stripQuery(dir_path)});
-        return error.OpenFailed;
-    };
-    var out: std.ArrayList([]const u8) = .empty;
-    for (names) |name| {
-        if (!matchSimpleGlob(basename, name)) continue;
-        const full = if (last_slash != null)
-            try std.fs.path.join(arena, &.{ dir_path, name })
-        else
-            name;
-        try out.append(arena, full);
-    }
-    std.sort.pdq([]const u8, out.items, {}, struct {
-        fn lt(_: void, a: []const u8, b: []const u8) bool {
-            return std.mem.lessThan(u8, a, b);
-        }
-    }.lt);
-    return out.items;
-}
-
-fn expandWindowsGlob(arena: std.mem.Allocator, io: std.Io, pattern: []const u8, to: Report) ![][]const u8 {
-    const dir = windowsGlobFolder(pattern) catch |err| {
-        zpq.core.remote_url.reportUnsupportedGlob(to, "zpq query", pattern);
-        return err;
-    };
-    const names = local_fs.listFiles(arena, io, dir) catch |err| {
-        if (err == error.OutOfMemory) return err;
-        to.print("zpq query: cannot open dir {s}\n", .{zpq.core.remote_url.stripQuery(dir)});
-        return error.OpenFailed;
-    };
-    return windowsGlobMatches(arena, pattern, names);
-}
-
-/// The folder whose files a Windows pattern is about. Like `windowsGlobMatches` it asks nothing of the system it runs
-/// on, so that tests on every platform cover what a pattern means on Windows.
-fn windowsGlobFolder(pattern: []const u8) error{BadArgs}![]const u8 {
-    const dir = windowsDirname(pattern) orelse return ".";
-    return if (std.mem.indexOfScalar(u8, dir, '*') != null) error.BadArgs else dir;
-}
-
-fn windowsDirname(path: []const u8) ?[]const u8 {
-    const dir = std.fs.path.dirnameWindows(path) orelse return null;
-    // Behind `\\?\` the standard library takes the separator off a drive's root. What is left names the volume, which is
-    // no folder.
-    const root = dir[dir.len - 1] == ':' and std.mem.indexOfScalar(u8, "/\\", path[dir.len]) != null;
-    return if (root) path[0 .. dir.len + 1] else dir;
-}
-
-/// The paths of those of a folder's files that a Windows pattern names, in order.
-fn windowsGlobMatches(arena: std.mem.Allocator, pattern: []const u8, names: []const []const u8) ![][]const u8 {
-    const dir = windowsDirname(pattern) orelse "";
-    const basename = std.fs.path.basenameWindows(pattern);
-    // `C:x` is a file in the current folder of drive C, and `C:\x` one in its root.
-    const separator = if (dir.len == 0 or std.mem.indexOfScalar(u8, ":/\\", dir[dir.len - 1]) != null) "" else "\\";
-    var out: std.ArrayList([]const u8) = .empty;
-    for (names) |name| {
-        if (!matchSimpleGlob(basename, name)) continue;
-        try out.append(arena, try std.mem.concat(arena, u8, &.{ dir, separator, name }));
-    }
-    std.sort.pdq([]const u8, out.items, {}, struct {
-        fn lt(_: void, a: []const u8, b: []const u8) bool {
-            return std.mem.lessThan(u8, a, b);
-        }
-    }.lt);
-    return out.items;
-}
-
-/// Expand an `s3://bucket/prefix/*.parquet` pattern via ListObjectsV2.
-/// Plain `s3://bucket/key` (no glob char) returns as-is. Same `*` rules
-/// as the local glob: one wildcard, basename only — pattern up to the
-/// last `/` is treated as the listing prefix; everything after is the
-/// basename glob applied client-side after listing.
-fn expandS3Glob(
-    arena: std.mem.Allocator,
-    pattern: []const u8,
-    env: std.process.Environ,
-    diag: ?*Diag,
-    to: Report,
-) ![][]const u8 {
-    // Strict opening classification: refuse damaged SAS queries before touching Azure or expanding globs.
-    const pat_path, const pat_query, const has_params = switch (zpq.core.remote_url.classifyAzureOpenQuery(pattern)) {
-        .sas => |sp| .{ sp.path, if (sp.query.len > 0) pattern[sp.path.len..] else "", false },
-        .params => |sp| .{ sp.path, "", true },
-        .literal => |p| .{ p, "", false },
-        .damaged_sas => |clean| {
-            Diag.setInput(diag, clean, error.DamagedAzureSas);
-            to.print(
-                "zpq query: damaged Azure SAS query on {s} (the signature looks incomplete or contains unencoded characters)\n",
-                .{clean},
-            );
-            return error.DamagedAzureSas;
-        },
-    };
-
-    if (std.mem.indexOfScalar(u8, pat_path, '*') == null) {
-        const single = try arena.alloc([]const u8, 1);
-        single[0] = try arena.dupe(u8, pattern);
-        return single;
-    }
-    if (has_params) {
-        to.print("zpq query: remote glob does not accept query parameters: {s}\n", .{zpq.core.remote_url.stripQuery(pattern)});
-        return error.BadS3Url;
-    }
-
-    // Split: <scheme-and-container>/<prefix><basename-glob>. Find last '/' that
-    // sits before the wildcard.
-    const star_pos = std.mem.indexOfScalar(u8, pat_path, '*').?;
-    const last_slash = std.mem.lastIndexOfScalar(u8, pat_path[0..star_pos], '/') orelse {
-        zpq.core.remote_url.reportUnsupportedGlob(to, "zpq query", pattern);
-        return error.BadArgs;
-    };
-    if (std.mem.indexOfScalar(u8, pat_path[last_slash + 1 ..], '/') != null) {
-        zpq.core.remote_url.reportUnsupportedGlob(to, "zpq query", pattern);
-        return error.BadArgs;
-    }
-    const prefix_part = pat_path[0 .. last_slash + 1]; // includes trailing '/'
-    const raw_basename_glob = pat_path[last_slash + 1 ..];
-
-    const url_for_prefix = try std.fmt.allocPrint(arena, "{s}placeholder{s}", .{ prefix_part, pat_query });
-    const url_raw = s3.Url.parse(url_for_prefix) catch |err| {
-        to.print("zpq query: bad remote url {s}: {s}\n", .{ zpq.core.remote_url.stripQuery(pattern), @errorName(err) });
-        return err;
-    };
-    const url = try url_raw.decode(arena);
-    const basename_glob: []const u8 = if (url_raw.percent_encoded)
-        zpq.io.azure_auth.decodeBlobPath(arena, raw_basename_glob) catch {
-            to.print("zpq query: bad remote url {s}: BadS3Url\n", .{zpq.core.remote_url.stripQuery(pattern)});
-            return error.BadS3Url;
-        }
-    else
-        raw_basename_glob;
-    const list_prefix = url.key[0 .. url.key.len - "placeholder".len];
-
-    const creds = s3.Credentials.fromEnvForUrl(arena, env, url) catch |err| {
-        if (url.provider == .azure) {
-            to.print("zpq query: azure glob requires Azure credentials: {s}\n", .{@errorName(err)});
-        } else {
-            to.print("zpq query: s3 glob requires S3_*/AWS_* env vars: {s}\n", .{@errorName(err)});
-        }
-        return err;
-    };
-    var client = try s3.Client.init(arena, creds, url.bucket);
-    defer client.deinit();
-    client.diag = diag;
-
-    const entries = try s3.listAll(arena, &client, list_prefix);
-    var out: std.ArrayList([]const u8) = .empty;
-    for (entries) |e| {
-        if (!s3GlobMatches(list_prefix, basename_glob, e.key)) continue;
-        const rel = e.key[list_prefix.len..];
-        const formatted_rel = if (url_raw.percent_encoded) (try s3.buildEncodedPath(arena, rel))[1..] else rel;
-        const full = try std.fmt.allocPrint(arena, "{s}{s}{s}", .{ prefix_part, formatted_rel, pat_query });
-        try out.append(arena, full);
-    }
-    if (out.items.len == 0) {
-        to.print("zpq query: remote glob matched no objects under prefix {s}\n", .{list_prefix});
-    }
-    std.sort.pdq([]const u8, out.items, {}, struct {
-        fn lt(_: void, a: []const u8, b: []const u8) bool {
-            return std.mem.lessThan(u8, a, b);
-        }
-    }.lt);
-    return out.items;
-}
-
-/// Whether the listed `key` is one the local glob would name: a file directly in the directory `list_prefix` (no `/`
-/// in what follows it, so neither `*` nor a directory marker such as `dir/` or `dir//x` reaches into a subdirectory),
-/// whose name matches `basename_glob`. ListObjectsV2 lists everything under the prefix, subdirectories included.
-fn s3GlobMatches(list_prefix: []const u8, basename_glob: []const u8, key: []const u8) bool {
-    if (!std.mem.startsWith(u8, key, list_prefix)) return false;
-    const name = key[list_prefix.len..];
-    if (name.len == 0 or std.mem.indexOfScalar(u8, name, '/') != null) return false;
-    return matchSimpleGlob(basename_glob, name);
-}
-
-/// Minimal `prefix*suffix` matcher — a single `*` wildcard,
-/// non-overlapping. Common case: `*.parquet`.
-fn matchSimpleGlob(pat: []const u8, name: []const u8) bool {
-    const star = std.mem.indexOfScalar(u8, pat, '*') orelse {
-        return std.mem.eql(u8, pat, name);
-    };
-    const prefix = pat[0..star];
-    const suffix = pat[star + 1 ..];
-    if (name.len < prefix.len + suffix.len) return false;
-    if (!std.mem.startsWith(u8, name, prefix)) return false;
-    if (!std.mem.endsWith(u8, name, suffix)) return false;
-    return true;
-}
-
 test "the default test scratch root is separator-free components, joined once" {
     // A component spelled `a/b` meets the platform's separator in the path built under it, and a Windows verbatim
     // path that mixes the two cannot be opened. Checked on every host: the mix is in the spelling, not in Windows.
     for (@import("test_scratch.zig").default_root) |component| {
         try std.testing.expect(std.mem.indexOfAny(u8, component, "/\\") == null);
     }
-}
-
-test "a Windows pattern means the same on every platform" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const names = [_][]const u8{ "b.parquet", "a.parquet", "B.PARQUET", "notes.txt", ".parquet", "parquet" };
-    // The folder that is listed, and what is put before a name.
-    for ([_][3][]const u8{
-        .{ "", ".", "" },
-        .{ "C:", "C:", "C:" },
-        .{ "C:\\", "C:\\", "C:\\" },
-        .{ "C:/", "C:/", "C:/" },
-        .{ "\\", "\\", "\\" },
-        .{ "data\\", "data", "data\\" },
-        .{ "..\\data\\", "..\\data", "..\\data\\" },
-        .{ "C:data\\", "C:data", "C:data\\" },
-        .{ "C:\\my data\\2026\\", "C:\\my data\\2026", "C:\\my data\\2026\\" },
-        // Both separators work, and the last one becomes a backslash.
-        .{ "C:/data/", "C:/data", "C:/data\\" },
-        .{ "C:\\data/2026\\", "C:\\data/2026", "C:\\data/2026\\" },
-        .{ "\\\\server\\share\\", "\\\\server\\share\\", "\\\\server\\share\\" },
-        .{ "\\\\server\\share\\data\\", "\\\\server\\share\\data", "\\\\server\\share\\data\\" },
-        // Its `?` is no wildcard.
-        .{ "\\\\?\\C:\\", "\\\\?\\C:\\", "\\\\?\\C:\\" },
-        .{ "\\\\?\\C:\\data\\", "\\\\?\\C:\\data", "\\\\?\\C:\\data\\" },
-        .{ "\\\\?\\UNC\\server\\share\\", "\\\\?\\UNC\\server\\share", "\\\\?\\UNC\\server\\share\\" },
-    }) |case| {
-        const before, const folder, const parent = case;
-        errdefer std.debug.print("{s}\n", .{before});
-        // Upper and lower case differ in a pattern, also on Windows, where the names of files don't tell them apart.
-        for ([_]struct { []const u8, []const []const u8 }{
-            .{ "*.parquet", &.{ ".parquet", "a.parquet", "b.parquet" } },
-            .{ "*.PARQUET", &.{"B.PARQUET"} },
-            .{ "b*", &.{"b.parquet"} },
-            .{ "*", &.{ ".parquet", "B.PARQUET", "a.parquet", "b.parquet", "notes.txt", "parquet" } },
-            .{ "c*.parquet", &.{} },
-        }) |ending| {
-            const pattern = try std.mem.concat(arena, u8, &.{ before, ending[0] });
-            try std.testing.expectEqualStrings(folder, try windowsGlobFolder(pattern));
-            const got = try windowsGlobMatches(arena, pattern, &names);
-            try std.testing.expectEqual(ending[1].len, got.len);
-            for (ending[1], got) |name, path|
-                try std.testing.expectEqualStrings(try std.mem.concat(arena, u8, &.{ parent, name }), path);
-        }
-    }
-    // Only the name of a file can have a wildcard.
-    for ([_][]const u8{
-        "da*ta\\x.parquet",              "C:\\dir*\\*.parquet",      "C:/dir*/*.parquet",            "C:*\\x.parquet",
-        "\\\\server\\sha*re\\*.parquet", "\\\\?\\C:\\d*\\x.parquet", "\\\\se*ver\\share\\x.parquet",
-    }) |pattern| try std.testing.expectError(error.BadArgs, windowsGlobFolder(pattern));
-}
-
-test "review_windows: local glob handles backslashes" {
-    if (comptime @import("builtin").os.tag != .windows) return;
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var tmp = @import("test_scratch.zig").tmpDir(.{});
-    defer tmp.cleanup();
-    const dir = try std.fmt.allocPrint(arena, "{s}", .{tmp.path});
-    const file = try std.fmt.allocPrint(arena, "{s}\\one.parquet", .{dir});
-    const fd = try local_fs.createFile(file);
-    local_fs.close(fd);
-    const pattern = try std.fmt.allocPrint(arena, "{s}\\*.parquet", .{dir});
-    const files = try expandGlob(arena, std.testing.io, pattern, .empty, null, .{});
-    try std.testing.expectEqual(@as(usize, 1), files.len);
-    try std.testing.expect(std.mem.endsWith(u8, files[0], "one.parquet"));
-    const cwd = try std.process.currentPathAlloc(std.testing.io, arena);
-    const absolute_dir = try std.fs.path.join(arena, &.{ cwd, dir });
-    const absolute = try std.fmt.allocPrint(arena, "{s}\\*.parquet", .{absolute_dir});
-    try std.testing.expectEqual(@as(usize, 1), (try expandGlob(arena, std.testing.io, absolute, .empty, null, .{})).len);
-    const verbatim = try std.fmt.allocPrint(arena, "\\\\?\\{s}\\*.parquet", .{absolute_dir});
-    const verbatim_files = try expandGlob(arena, std.testing.io, verbatim, .empty, null, .{});
-    try std.testing.expectEqual(@as(usize, 1), verbatim_files.len);
-    try std.testing.expect(std.mem.startsWith(u8, verbatim_files[0], "\\\\?\\"));
-    try std.testing.expectError(error.BadArgs, expandGlob(arena, std.testing.io, "C:\\dir*\\*.parquet", .empty, null, .{}));
-    try std.testing.expectError(error.BadArgs, expandGlob(arena, std.testing.io, "\\\\server\\sha*re\\*.parquet", .empty, null, .{}));
-    const local_name = try std.fmt.allocPrint(arena, "review-{s}.parquet", .{tmp.sub_path});
-    const local_fd = try local_fs.createFile(local_name);
-    local_fs.close(local_fd);
-    defer local_fs.removeFile(local_name);
-    const relative_pattern = try std.fmt.allocPrint(arena, "{s}review-{s}*.parquet", .{ cwd[0..2], tmp.sub_path });
-    const relative = try expandGlob(arena, std.testing.io, relative_pattern, .empty, null, .{});
-    try std.testing.expectEqual(@as(usize, 1), relative.len);
-    try std.testing.expectEqualStrings(try std.fmt.allocPrint(arena, "{s}{s}", .{ cwd[0..2], local_name }), relative[0]);
-}
-
-fn globTestEnv(a: std.mem.Allocator, fake: *const zpq.io.fake_s3.FakeS3) !std.process.Environ {
-    const lines = try a.allocSentinel(?[*:0]const u8, 4, null);
-    lines[0] = try std.fmt.allocPrintSentinel(a, "S3_ENDPOINT_URL=http://127.0.0.1:{d}", .{fake.port}, 0);
-    lines[1] = "AWS_REGION=us-east-1";
-    const keys = [_][*:0]const u8{ "AWS_ACCESS_KEY_ID=ak", "AWS_SECRET_ACCESS_KEY=sk" };
-    lines[2] = keys[0];
-    lines[3] = keys[1];
-    return .{ .block = .{ .slice = lines } };
-}
-
-fn globBelow(a: std.mem.Allocator, base: []const u8, names: []const []const u8) ![]const []const u8 {
-    const out = try a.alloc([]const u8, names.len);
-    for (names, out) |name, *o| {
-        try std.testing.expect(std.mem.startsWith(u8, name, base));
-        o.* = name[base.len..];
-    }
-    std.sort.pdq([]const u8, out, {}, struct {
-        fn lt(_: void, x: []const u8, y: []const u8) bool {
-            return std.mem.lessThan(u8, x, y);
-        }
-    }.lt);
-    return out;
-}
-
-test "glob: an S3 pattern names the files the same pattern names locally, and none from a subdirectory" {
-    const test_skip = @import("test_skip.zig");
-    if (comptime test_skip.lacks(.posix)) return test_skip.skipNeeding(.posix, "POSIX environment fixture");
-    var fake: zpq.io.fake_s3.FakeS3 = undefined;
-    try fake.start(std.testing.allocator);
-    defer fake.deinit();
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const a = arena_state.allocator();
-    var tmp = @import("test_scratch.zig").tmpDir(.{});
-    defer tmp.cleanup();
-
-    const tree = [_][]const u8{
-        "top.parquet",        "dir/p1.parquet",            "dir/p2.parquet",  "dir/q1.parquet",
-        "dir/sub/p1.parquet", "dir/sub/deeper/p9.parquet", "dirx/p1.parquet",
-    };
-    const s3_only = [_][]const u8{ "dir/", "dir/p3.parquet/", "dir//p4.parquet", "dir/sub/" };
-    for (tree ++ s3_only) |key| try fake.serveBytes(key, "x");
-    try tmp.dir.createDirPath(std.testing.io, "dir/sub/deeper");
-    try tmp.dir.createDirPath(std.testing.io, "dirx");
-    for (tree) |name| {
-        const fd = try local_fs.createFile(try std.fmt.allocPrint(a, "{s}/{s}", .{ tmp.path, name }));
-        local_fs.close(fd);
-    }
-
-    const env = try globTestEnv(a, &fake);
-    var said: Said = .{};
-    var diag: Diag = .{};
-    const cases = [_]struct { pattern: []const u8, want: []const []const u8 }{
-        .{ .pattern = "dir/p*.parquet", .want = &.{ "dir/p1.parquet", "dir/p2.parquet" } },
-        .{ .pattern = "dir/p*", .want = &.{ "dir/p1.parquet", "dir/p2.parquet" } },
-        .{ .pattern = "dir/*.parquet", .want = &.{ "dir/p1.parquet", "dir/p2.parquet", "dir/q1.parquet" } },
-        .{ .pattern = "dir/*", .want = &.{ "dir/p1.parquet", "dir/p2.parquet", "dir/q1.parquet" } },
-        .{ .pattern = "dir/sub/p*.parquet", .want = &.{"dir/sub/p1.parquet"} },
-        .{ .pattern = "dirx/p*", .want = &.{"dirx/p1.parquet"} },
-        .{ .pattern = "*.parquet", .want = &.{"top.parquet"} },
-        .{ .pattern = "dir/p?.parquet", .want = &.{"dir/p?.parquet"} },
-        .{ .pattern = "dir/p**.parquet", .want = &.{} },
-    };
-    const local_base = try std.fmt.allocPrint(a, "{s}/", .{tmp.path});
-    for (cases) |c| {
-        const remote = try expandGlob(a, std.testing.io, try std.fmt.allocPrint(a, "s3://bkt/{s}", .{c.pattern}), env, &diag, said.report());
-        const local = try expandGlob(a, std.testing.io, try std.fmt.allocPrint(a, "{s}{s}", .{ local_base, c.pattern }), env, &diag, said.report());
-        const remote_names = try globBelow(a, "s3://bkt/", remote);
-        const local_names = try globBelow(a, local_base, local);
-        try std.testing.expectEqual(c.want.len, remote_names.len);
-        for (c.want, remote_names) |w, got| try std.testing.expectEqualStrings(w, got);
-        try std.testing.expectEqual(local_names.len, remote_names.len);
-        for (local_names, remote_names) |l, r| try std.testing.expectEqualStrings(l, r);
-    }
-    for ([_][]const u8{ "d*/p*.parquet", "dir/*/p*.parquet" }) |pattern| {
-        try std.testing.expectError(error.BadArgs, expandGlob(a, std.testing.io, try std.fmt.allocPrint(a, "s3://bkt/{s}", .{pattern}), env, &diag, said.report()));
-        try std.testing.expectError(error.BadArgs, expandGlob(a, std.testing.io, try std.fmt.allocPrint(a, "{s}{s}", .{ local_base, pattern }), env, &diag, said.report()));
-    }
-}
-
-test "glob: keys the listing escapes come back as they were written, and read" {
-    const test_skip = @import("test_skip.zig");
-    if (comptime test_skip.lacks(.posix)) return test_skip.skipNeeding(.posix, "POSIX environment fixture");
-    const metadata = zpq.core.parquet.metadata;
-    var fake: zpq.io.fake_s3.FakeS3 = undefined;
-    try fake.start(std.testing.allocator);
-    defer fake.deinit();
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const a = arena_state.allocator();
-    var tmp = @import("test_scratch.zig").tmpDir(.{});
-    defer tmp.cleanup();
-
-    const fixture_bytes = try @import("core/parquet/test_fixtures.zig").readFileSlice("ci/fixtures/parquet/group_order.parquet", a);
-    const fixture_meta = try metadata.open(a, fixture_bytes);
-    const rows = fixture_meta.num_rows;
-
-    const keys = [_][]const u8{
-        "amp/p&1.parquet",       "amp/p<2>.parquet", "amp/p\"3'.parquet", "amp/p&amp;4.parquet", "amp/t\t1.parquet",
-        "amp/p\xc3\xa9.parquet", "amp/q1.parquet",   "a&b/p1.parquet",    "a&b/p2.parquet",      "amp/sub&/p1.parquet",
-    };
-    for (keys) |key| {
-        try fake.serveBytes(key, fixture_bytes);
-        const slash = std.mem.lastIndexOfScalar(u8, key, '/').?;
-        try tmp.dir.createDirPath(std.testing.io, key[0..slash]);
-        const fd = try local_fs.createFile(try std.fmt.allocPrint(a, "{s}/{s}", .{ tmp.path, key }));
-        local_fs.close(fd);
-    }
-    const env = try globTestEnv(a, &fake);
-    var diag: Diag = .{};
-    const local_base = try std.fmt.allocPrint(a, "{s}/", .{tmp.path});
-    const patterns = [_]struct { pattern: []const u8, count: usize }{
-        .{ .pattern = "amp/p*.parquet", .count = 5 },
-        .{ .pattern = "amp/t*", .count = 1 },
-        .{ .pattern = "amp/*", .count = 7 },
-        .{ .pattern = "amp/q*", .count = 1 },
-        .{ .pattern = "a&b/p*.parquet", .count = 2 },
-    };
-    for (patterns) |c| {
-        const remote = try expandGlob(a, std.testing.io, try std.fmt.allocPrint(a, "s3://bkt/{s}", .{c.pattern}), env, &diag, .{});
-        const local = try expandGlob(a, std.testing.io, try std.fmt.allocPrint(a, "{s}{s}", .{ local_base, c.pattern }), env, &diag, .{});
-        const remote_names = try globBelow(a, "s3://bkt/", remote);
-        const local_names = try globBelow(a, local_base, local);
-        try std.testing.expectEqual(c.count, remote_names.len);
-        try std.testing.expectEqual(local_names.len, remote_names.len);
-        for (local_names, remote_names) |l, r| try std.testing.expectEqualStrings(l, r);
-    }
-    // Every expanded key reads back from S3 with no 404, and their footers' rows add up.
-    const matched = try expandGlob(a, std.testing.io, "s3://bkt/amp/p*.parquet", env, &diag, .{});
-    try std.testing.expectEqual(@as(usize, 5), matched.len);
-    var total_rows: i64 = 0;
-    for (matched) |url_str| {
-        const parsed = try s3.Url.parse(url_str);
-        const creds = try s3.Credentials.fromEnvForUrl(a, env, parsed);
-        const resp = try s3.get(a, creds, parsed, null);
-        try std.testing.expectEqual(@as(u16, 200), resp.status);
-        const meta = try metadata.open(a, resp.body);
-        total_rows += meta.num_rows;
-    }
-    try std.testing.expectEqual(5 * rows, total_rows);
-}
-
-test "glob: paginated Azure listing preserves inline SAS, unescapes XML names, and refuses non-SAS params" {
-    const test_skip = @import("test_skip.zig");
-    if (comptime test_skip.lacks(.posix)) return test_skip.skipNeeding(.posix, "POSIX environment fixture");
-    var fake: zpq.io.fake_azure.FakeAzure = undefined;
-    try fake.start(std.testing.allocator);
-    defer fake.deinit();
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const a = arena_state.allocator();
-
-    const sas = "sv=2023-11-03&sp=rl&sig=LIST_SAS_TOKEN";
-    fake.account = "exampleaccount";
-    fake.auth_mode = .sas;
-    fake.expected_sas = sas;
-    fake.list_page_size = 2;
-    try fake.putBlob("ctr", "dir/a&b.parquet", "ab", null);
-    try fake.putBlob("ctr", "dir/p1.parquet", "p1", null);
-    try fake.putBlob("ctr", "dir/p2.parquet", "p2", null);
-    try fake.putBlob("ctr", "dir/sub/skip.parquet", "sub", null);
-    try fake.putBlob("ctr", "other/x.parquet", "other", null);
-
-    const ep = try std.fmt.allocPrintSentinel(a, "AZURE_STORAGE_ENDPOINT=http://127.0.0.1:{d}", .{fake.port}, 0);
-    const lines = [_:null]?[*:0]const u8{ ep, "AZURE_STORAGE_ACCOUNT=exampleaccount" };
-    const env: std.process.Environ = .{ .block = .{ .slice = &lines } };
-    var diag: Diag = .{};
-
-    const base = "https://exampleaccount.blob.core.windows.net/ctr/dir/";
-    const pat = try std.fmt.allocPrint(a, "{s}*.parquet?{s}", .{ base, sas });
-    const matched = try expandGlob(a, std.testing.io, pat, env, &diag, .{});
-    try std.testing.expectEqual(@as(usize, 2), fake.lists);
-    const want = [_][]const u8{ "a%26b.parquet", "p1.parquet", "p2.parquet" };
-    try std.testing.expectEqual(want.len, matched.len);
-    for (want, matched) |name, got| {
-        try std.testing.expectEqualStrings(try std.fmt.allocPrint(a, "{s}{s}?{s}", .{ base, name, sas }), got);
-    }
-
-    // The percent-encoded `&` blob URL returned by glob expansion reads back cleanly with its SAS intact.
-    const parsed = try (try s3.Url.parse(matched[0])).decode(a);
-    const creds = try s3.Credentials.fromEnvForUrl(a, env, parsed);
-    const resp = try s3.get(a, creds, parsed, null);
-    try std.testing.expectEqual(@as(u16, 200), resp.status);
-    try std.testing.expectEqualStrings("ab", resp.body);
-
-    const snap_pat = try std.fmt.allocPrint(a, "{s}*.parquet?snapshot=2026-01-01T00:00:00.0000000Z", .{base});
-    try std.testing.expectError(error.BadS3Url, expandGlob(a, std.testing.io, snap_pat, env, &diag, .{}));
 }

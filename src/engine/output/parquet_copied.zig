@@ -30,7 +30,7 @@ const writer_statistics = @import("../../core/parquet/writer_statistics.zig");
 const Allocator = std.mem.Allocator;
 const clock = @import("../../clock.zig");
 const profile = @import("../../profile.zig");
-const futex_io = std.Io.Threaded.global_single_threaded.io();
+const futex_io = @import("../../core/blocking.zig").io;
 
 /// Byte-copy accounting for future `--summary=json` reporting (`byte_copy`).
 pub const ByteCopyStats = struct {

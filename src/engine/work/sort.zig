@@ -24,7 +24,7 @@ const min_slack: usize = 64;
 /// Word-aligned chunk size for bulk top-k cutoff filtering and choose-before-copy selection (16 x 64 lanes).
 pub const chunk_rows: usize = 1024;
 const chunk_words: usize = chunk_rows / 64;
-const futex_io = std.Io.Threaded.global_single_threaded.io();
+const futex_io = @import("../../core/blocking.zig").io;
 
 comptime {
     _ = @as(C.Start, start);

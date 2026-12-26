@@ -37,7 +37,8 @@ KW = {"where", "group", "order", "on", "join", "left", "right", "inner", "full",
 
 
 def duck(sql, timeout=120):
-    r = subprocess.run([DUCK, "-no-agent", "-csv", "-c", sql], capture_output=True, text=True, timeout=timeout)
+    # DuckDB 2 writes a NULL into CSV as the word NULL. The callers read an empty field.
+    r = subprocess.run([DUCK, "-no-agent", "-csv", "-nullvalue", "", "-c", sql], capture_output=True, text=True, timeout=timeout)
     if r.returncode:
         raise RuntimeError(r.stderr.strip()[:500])
     return r.stdout

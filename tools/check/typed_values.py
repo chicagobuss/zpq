@@ -458,12 +458,13 @@ def op_arith(c, cols, rng):
 def op_unary(c, cols, rng):
     x, n = col(c), c.name
     # A number's minus and abs overflow at the end of its own type, as DuckDB's do.
-    items = [E("-" + n, "-" + (x.d if c.kind in FLOATS else n), x.t), E("abs(%s)" % n, "abs(%s)" % (x.d if c.kind in FLOATS else n), x.t)]
+    # A FLOAT keeps its type in abs(), floor() and ceil(). Its minus and round() are DOUBLE in zpq.
+    items = [E("-" + n, "-" + (x.d if c.kind in FLOATS else n), x.t), E("abs(%s)" % n, "abs(%s)" % n, x.t)]
     if c.kind in DECS:
         k = rng.randint(0, c.scale)
         items += [E(f % n, f % n, ("dec", c.prec, s)) for f, s in (("round(%%s, %d)" % k, k), ("floor(%s)", 0), ("ceil(%s)", 0))]
     elif c.kind in FLOATS:
-        items += [E(f % n, f % x.d, "dbl") for f in ("round(%s)", "floor(%s)", "ceil(%s)")]
+        items += [E("round(%s)" % n, "round(%s)" % x.d, "dbl")] + [E(f % n, f % n, "dbl") for f in ("floor(%s)", "ceil(%s)")]
     return rows_of(items)
 
 

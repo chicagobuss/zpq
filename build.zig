@@ -761,8 +761,9 @@ fn addTiers(b: *std.Build, release_cfg: Config, strip_override: ?bool) void {
         r.addArtifactArg(fast.cli);
     };
     // Queries over several stages (windows, derived tables, set operations): a fixed seed of the fuzzer holds the new
-    // engine to DuckDB in six output cells (about 2 minutes). The release gate runs it at 500,000 queries.
-    if (tier == .full) if (add(b, &stages, wanted, runner, dir, tier_name, "r-fuzz", "plain", 600)) |r| {
+    // engine to DuckDB in six output cells (about 2 minutes, 10 on the slowest Mac). The release gate runs it at
+    // 500,000 queries.
+    if (tier == .full) if (add(b, &stages, wanted, runner, dir, tier_name, "r-fuzz", "plain", 1800)) |r| {
         r.addArgs(&.{ "--", python, "tools/check/fuzz_r.py", "--oracle", "duckdb", "--engine", "spine", "--check-pages", "--queries", "20000", "--seed", "70", "--out" });
         r.addArg(b.pathJoin(&.{ parquet_dir, "r-fuzz" }));
         r.addArg("--zpq");

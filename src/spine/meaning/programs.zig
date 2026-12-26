@@ -1771,7 +1771,6 @@ fn rowError(err: anyerror) bool {
         error.InsufficientPadding,
         error.ConversionInvalid,
         error.ConversionOutOfRange,
-        error.ComparisonValueOutOfRange,
         error.DecodeInvalidUtf8,
         error.InvalidBinaryValue,
         error.DateOutOfRange,

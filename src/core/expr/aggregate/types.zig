@@ -1,8 +1,6 @@
 const std = @import("std");
 const testing = std.testing;
 const expr_ast = @import("../ast.zig");
-const expr_eval = @import("../eval.zig");
-const filter_eval = @import("../../filter/eval.zig");
 
 pub const AggFunc = enum {
     count,
@@ -140,7 +138,7 @@ pub const Error = error{
     /// the 1-row result *parquet* column. The JSON output path has no such
     /// limit; this only affects `--aggregate -o out.parquet`.
     AggIntTooWide,
-} || std.mem.Allocator.Error || expr_eval.Error || filter_eval.Error;
+} || std.mem.Allocator.Error;
 
 /// Neumaier compensated IEEE-754 binary64 running sum (`sum + comp`).
 /// Preserves lost low-order bits across catastrophic cancellation (e.g. `1e16 + 1.0 + (-1e16) + 2.5 == 3.5`)

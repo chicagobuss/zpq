@@ -118,7 +118,6 @@ pub fn addIntervalTicks(unit: ast.Temporal, v: i64, iv: Interval, sign: i64) err
 }
 
 /// `CAST(v AS DATE)` (`to_date`) or `CAST(v AS TIMESTAMP)` of `v` counted in `unit`, as DuckDB 2.0 casts it.
-/// Shared by `core/expr/eval.zig` and `spine/meaning/eval_table.zig`.
 pub fn temporalCast(to_date: bool, unit: ast.Temporal, target: ?ast.Temporal, utc: bool, v: i64) error{ConversionOutOfRange}!i64 {
     if (unit.isTimeOfDay()) {
         const factor: i64 = switch (unit) {

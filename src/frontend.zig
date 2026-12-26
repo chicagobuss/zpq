@@ -532,10 +532,6 @@ pub fn queryError(err: anyerror, diag: *const Diag) void {
                 "step to FLOAT, and zpq computes in DOUBLE; CAST the FLOAT column to DOUBLE to compare in DOUBLE\n",
             .{},
         ),
-        error.ComparisonValueOutOfRange => diagnosticPrint(
-            "zpq query: a value in a WHERE comparison does not fit the DECIMAL type both sides convert to\n",
-            .{},
-        ),
         error.ConversionInvalid => diagnosticPrint(
             "zpq query: a text that has to be a number isn't one, or doesn't fit its type;\n" ++
                 "  quote the number to compare as text ('5'), or use TRY_CAST to get NULL\n",

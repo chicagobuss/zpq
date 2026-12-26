@@ -2972,7 +2972,7 @@ test "spine types: tile-native dictionary filters and mixed AND short-circuit" {
     // `rankConjuncts` orders `.fixed` (`y = 999`) before `.like_search` (`x // 0 > 0`), so both orders of
     // `y = 999` with `x // 0 > 0` drop all rows without faulting. For two `.like_search` predicates
     // (`x // 0 > 0` and `s LIKE '%zzz%'`), `rankConjuncts` preserves input order, so leading-prefix
-    // `narrowMixedAnd` must match `core/filter/eval.zig`:
+    // `narrowMixedAnd` keeps the order of the conditions:
     //   - `s LIKE '%zzz%' AND x // 0 > 0` -> leading native leaf drops all rows (no error),
     //   - `x // 0 > 0 AND s LIKE '%zzz%'` -> computed predicate stays first -> `DivisionByZero` at lane 0.
     {
@@ -8604,29 +8604,70 @@ test "spine types: deepest allowed expressions (33 levels) run on a 1 MiB stack 
     if (r.err) |e| return e;
 }
 
-test "types: every error of an evaluation is one of a row, or one of the engine or the machine" {
-    const others = [_][]const u8{
-        "BadColumn",
-        "TypeMismatch",
-        "NullableNotSupported",
-        "NestedNotSupported",
-        "UnsupportedCoalesce",
-        "DecimalUnavailable",
-        "NestedFilterNotSupported",
-        "LengthsOnlyColumn",
-        "OutOfMemory",
+test "types: every error that an evaluation raises is one of a row, or one of the engine or the machine" {
+    const of_a_row = [_][]const u8{
+        "DivisionByZero",          "DecimalOverflow",              "IntegerOverflowAdd",         "IntegerOverflowSub",
+        "IntegerOverflowMul",      "IntegerOverflowDiv",           "IntegerOverflowAbs",         "IntegerOverflowRound",
+        "InsufficientPadding",     "ConversionInvalid",            "ConversionOutOfRange",       "DecodeInvalidUtf8",
+        "InvalidBinaryValue",      "DateOutOfRange",               "TimestampOutOfRange",        "InfiniteDate",
+        "Int96CastDateOutOfRange", "Int96CastTimestampOutOfRange", "Int96CastVarcharOutOfRange", "Int96DateTruncOutOfRange",
+        "Int96DatePartOutOfRange", "Int96StrftimeOutOfRange",      "Int96DateDiffOutOfRange",    "Int96DateNameOutOfRange",
+        "Int96EpochOutOfRange",    "Int96EpochNsOutOfRange",       "InvalidRegex",               "UnsupportedRegex",
+        "RegexTooBig",
     };
+    // The format of `strftime` is compiled when a query is bound.
+    const others = [_][]const u8{ "TypeMismatch", "UnsupportedType", "ColumnNotRead", "InvalidFormat", "OutOfMemory", "Canceled" };
     const programs: Programs = .{ .arena = std.testing.allocator, .parse = undefined, .diag = null };
-    var n: usize = 0;
-    inline for (comptime std.meta.fieldNames(@import("../core/expr/eval.zig").Error)) |name| {
-        const other = for (others) |one| {
-            if (std.mem.eql(u8, one, name)) break true;
-        } else false;
-        errdefer std.debug.print("{s}\n", .{name});
-        try std.testing.expect(programs.evaluator().row_error(@field(anyerror, name)) != other);
-        n += @intFromBool(other);
+    inline for (of_a_row) |name| try std.testing.expect(programs.evaluator().row_error(@field(anyerror, name)));
+    // Raised where a column's values are read, `core/parquet/int96.zig`.
+    try std.testing.expect(programs.evaluator().row_error(error.Int96OutOfRange));
+    inline for (others) |name| try std.testing.expect(!programs.evaluator().row_error(@field(anyerror, name)));
+
+    // A new name fails here until somebody has said which of the two it is.
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const known = of_a_row ++ others;
+    var met: [known.len]bool = @splat(false);
+    var unknown: usize = 0;
+    for ([_][]const u8{
+        "src/spine/meaning/eval_arith.zig", "src/spine/meaning/eval_table.zig", "src/spine/meaning/eval_tile.zig",
+        "src/core/expr/calendar.zig",       "src/core/expr/text_ops.zig",       "src/core/expr/regex.zig",
+        "src/core/expr/text_format.zig",
+    }) |path| {
+        // The sources lie beside the tests wherever these are built. A machine that only runs them has none.
+        const text = std.Io.Dir.cwd().readFileAlloc(futex_io, path, arena.allocator(), .limited(16 << 20)) catch |err|
+            return if (err == error.FileNotFound) error.SkipZigTest else err;
+        var in_test = false;
+        var lines = std.mem.splitScalar(u8, text, '\n');
+        while (lines.next()) |line| {
+            if (std.mem.startsWith(u8, line, "test \"")) in_test = true;
+            defer if (std.mem.startsWith(u8, line, "}")) {
+                in_test = false;
+            };
+            if (in_test) continue;
+            const code = line[0 .. std.mem.indexOf(u8, line, "//") orelse line.len];
+            var from: usize = 0;
+            while (std.mem.indexOfPos(u8, code, from, "error.")) |at| {
+                from = at + "error.".len;
+                var end = from;
+                while (end < code.len and std.ascii.isAlphanumeric(code[end])) end += 1;
+                const name = code[from..end];
+                for (known, &met) |one, *seen| {
+                    if (!std.mem.eql(u8, one, name)) continue;
+                    seen.* = true;
+                    break;
+                } else {
+                    unknown += 1;
+                    std.debug.print("{s} names error.{s}: put it into `of_a_row` or `others`\n", .{ path, name });
+                }
+            }
+        }
     }
-    try std.testing.expectEqual(others.len, n);
+    for (known, met) |name, seen| {
+        if (!seen) std.debug.print("no evaluation names error.{s} any more\n", .{name});
+        try std.testing.expect(seen);
+    }
+    try std.testing.expectEqual(0, unknown);
 }
 
 test "spine: multi-file FLOAT16 re-encode preserves numeric bounds and filter rows" {

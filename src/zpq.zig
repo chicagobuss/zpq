@@ -30,7 +30,6 @@ pub const core = struct {
         pub const prune = @import("core/filter/prune.zig");
         pub const membership = @import("core/filter/membership.zig");
         pub const selection = @import("core/filter/selection.zig");
-        pub const eval = @import("core/filter/eval.zig");
         pub const in_set = @import("core/filter/in_set.zig");
     };
     pub const expr = struct {
@@ -41,7 +40,6 @@ pub const core = struct {
         pub const program_check = @import("core/expr/program_check.zig");
         pub const parser = @import("core/expr/parser.zig");
         pub const parse_admit = @import("core/expr/parse_admit.zig");
-        pub const eval = @import("core/expr/eval.zig");
         pub const agg = @import("core/expr/agg.zig");
         pub const sql_setops = @import("core/expr/sql_setops.zig");
     };

@@ -4940,3 +4940,15 @@ test "eval_table: floatRem negative NaN, unary neg sign bits, and DuckDB cast ro
         try t.expectEqual(triple[2], divRoundHalfAway(triple[0], triple[1]));
     }
 }
+
+test "a DOUBLE becomes an integer only if it rounds to one of the type" {
+    // A DOUBLE that rounds outside the type, NaN and the infinities fit no integer.
+    try std.testing.expectEqual(@as(?i64, 2147483647), doubleToIntChecked(.i32, 2147483647.0));
+    try std.testing.expectEqual(@as(?i64, -2147483648), doubleToIntChecked(.i32, -2147483648.4));
+    try std.testing.expectEqual(@as(?i64, null), doubleToIntChecked(.i32, 2147483648.0));
+    try std.testing.expectEqual(@as(?i64, null), doubleToIntChecked(.i8, 127.5));
+    try std.testing.expectEqual(@as(?i64, null), doubleToIntChecked(.i64, 0x1p63));
+    try std.testing.expectEqual(@as(?i64, std.math.minInt(i64)), doubleToIntChecked(.i64, -0x1p63));
+    try std.testing.expectEqual(@as(?i64, null), doubleToIntChecked(.i64, std.math.nan(f64)));
+    try std.testing.expectEqual(@as(?i64, null), doubleToIntChecked(.i16, std.math.inf(f64)));
+}

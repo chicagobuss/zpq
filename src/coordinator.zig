@@ -89,7 +89,6 @@ const PoolCounts = struct {
     retries: u64 = 0,
 };
 
-
 const Counters = struct {
     rows_in: u64,
     bytes_in: u64,

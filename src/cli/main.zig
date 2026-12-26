@@ -1731,10 +1731,9 @@ test "every error that the planner or a parser raises exits with 2, or is known 
     defer arena.deinit();
     var paths: std.ArrayList([]const u8) = .empty;
     try paths.appendSlice(arena.allocator(), &.{
-        "src/spine/choose.zig",      "src/spine/query.zig",       "src/frontend.zig",
-        "src/core/expr/parser.zig",  "src/core/expr/syntax.zig",  "src/core/expr/parse_admit.zig",
-        "src/core/expr/sql_lower.zig", "src/core/expr/sql_names.zig",
-        "src/core/filter/parser.zig",
+        "src/spine/choose.zig",        "src/spine/query.zig",         "src/frontend.zig",
+        "src/core/expr/parser.zig",    "src/core/expr/syntax.zig",    "src/core/expr/parse_admit.zig",
+        "src/core/expr/sql_lower.zig", "src/core/expr/sql_names.zig", "src/core/filter/parser.zig",
     });
     // The sources lie beside the tests wherever these are built. A machine that only runs them has none.
     var src = std.Io.Dir.cwd().openDir(io, "src", .{}) catch return error.SkipZigTest;

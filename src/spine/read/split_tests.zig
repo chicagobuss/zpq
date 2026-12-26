@@ -297,11 +297,11 @@ test "spine read: a join on texts whose row groups are divided, with the same di
     try (try File.init(a, 0, &.{ all / 2, all / 2 })).write(a, folder.tmp.dir, "a.parquet");
     var words: std.Io.Writer.Allocating = .init(a);
     try words.writer.writeAll("d\n");
-    for (0..500) |n| if (n % 9 == 0) try words.writer.print("word {d}\n", .{n});
+    for (0..500) |n| if (n % 60 == 0) try words.writer.print("word {d}\n", .{n});
     try folder.tmp.dir.writeFile(io, .{ .sub_path = "b.csv", .data = words.written() });
     var n: usize = 0;
     var sum: usize = 0;
-    for (0..all) |i| if (i % 11 != 0 and i / 7 % 500 % 9 == 0) {
+    for (0..all) |i| if (i % 11 != 0 and i / 7 % 500 % 60 == 0) {
         n += 1;
         sum += i;
     };

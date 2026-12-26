@@ -131,7 +131,7 @@ pub fn lanesKept(
             } else continue;
             if (col.data == .omitted) continue;
             // The probe of a join asks for all rows anyway. Keys that were `seen` are candidates, and only asked here.
-            if (!c.seen and mostStay(c.set.keys, col, len)) continue;
+            if (!c.seen and someStay(c.set.keys, col, len)) continue;
             keep = both(keep, try among(a, col, len, c.set.keys, c.keep_null, known, n));
         },
         .positions => |all| {
@@ -200,38 +200,50 @@ pub const Hits = struct {
     }
 };
 
-/// Whether there are many keys, and one of a few rows from all over the tile has one. To leave out the others saves
-/// next to nothing then, and to find them takes longer than the probe does, which asks once for each entry too. Where a
-/// file is in the order of its keys, a tile often has none of them, however many there are. This goes by the tile alone
-/// and not by what a worker knows, so that whoever comes to it hands out the same rows.
-fn mostStay(keys: C.Plain, col: C.Column, len: usize) bool {
-    if (col.data != .dictionary) return false;
-    // This and the quarter below were measured on joins of 1 to 4 million rows with 1096 to 60,000 text keys, scattered
-    // and in order, in files of PyArrow, DuckDB and Polars, on 4 threads of a Zen 5: none got over 2 ms slower, and no
-    // other numbers were tried.
+/// A dictionary is compared with a join's keys once for all its rows, so with keys for no more than a quarter of its
+/// entries the rows without one are always left out early. Everywhere else zpq looks at 64 rows of a tile and leaves it
+/// to the join if more than a few of them have a key; the more keys, the fewer are enough.
+///
+/// This goes by the tile alone and not by what a worker knows, so that whoever comes to it hands out the same rows.
+fn someStay(keys: C.Plain, col: C.Column, len: usize) bool {
     const looks = 64;
-    const codes = col.data.dictionary.codes[0..len];
-    switch (col.data.dictionary.values) {
-        inline else => |entries, lane| {
-            if (keys != lane) return false;
-            const wanted = @field(keys, @tagName(lane));
-            if (wanted.len <= entries.len / 4) return false;
-            const T = std.meta.Elem(@TypeOf(entries));
-            var row: usize = 0;
-            while (row < len) : (row += std.math.divCeil(usize, len, looks) catch unreachable) {
-                if (!C.isSet(col.valid, row) or codes[row] >= entries.len) continue;
-                if (std.sort.binarySearch(T, wanted, entries[codes[row]], order(T)) != null) return true;
-            }
-            return false;
-        },
+    // To look at every row would be the lookup itself.
+    if (len <= looks) return false;
+    const n = countOf(keys);
+    if (col.data == .dictionary and n <= countOf(col.data.dictionary.values) / 4) return false;
+    const step = std.math.divCeil(usize, len, looks) catch unreachable;
+    // Measured on joins of 2 to 4 million rows on a Zen 5: to leave rows out early was faster up to 25 rows of 100 with
+    // 10 keys, 15 with 100, 5 with 1,000 and 2 with 10,000.
+    const enough = @as(usize, 16) >> @intCast(std.math.log2_int(usize, @max(1, n)) / 4);
+    var hits: usize = 0;
+    var row: usize = 0;
+    while (row < len) : (row += step) {
+        if (C.isSet(col.valid, row)) hits += @intFromBool(hasKey(keys, col, row));
+        if (hits >= enough) return true;
     }
+    return false;
+}
+
+fn countOf(values: C.Plain) usize {
+    return switch (values) {
+        inline else => |all| all.len,
+    };
+}
+
+fn hasKey(keys: C.Plain, col: C.Column, row: usize) bool {
+    const wanted: C.KeySet = .{ .keys = keys };
+    return switch (col.data) {
+        .omitted => false,
+        .dictionary => |d| switch (d.values) {
+            inline else => |entries, lane| d.codes[row] < entries.len and mayHave(wanted, lane, entries[d.codes[row]]),
+        },
+        inline else => |values, tag| mayHave(wanted, @field(C.Lane, @tagName(tag)), values[row]),
+    };
 }
 
 /// Which of a dictionary's entries are among the keys. To ask for each tile again can take longer than to read it.
 fn hitsOf(a: A, entries: C.Plain, keys: C.Plain, known: ?Hits, cut: usize) ![]const u8 {
-    const n = switch (entries) {
-        inline else => |all| all.len,
-    };
+    const n = countOf(entries);
     if (known) |k| if (k.of[cut].len > 0) {
         std.debug.assert(k.of[cut].len == n + 1);
         return k.of[cut];

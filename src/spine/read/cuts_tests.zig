@@ -230,7 +230,7 @@ test "spine read: every lane is asked by itself, however many there are and what
     };
 }
 
-test "spine read: many keys of a join leave out rows only where a tile seems to have none" {
+test "spine read: a join's keys leave out rows only where few of a tile seem to have one" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -239,23 +239,40 @@ test "spine read: many keys of a join leave out rows only where a tile seems to 
         .columns = &.{.of(7)},
         .cuts = &.{.{ .keys_of = .{ .producer = .of(1), .at = .{ .column = .of(7) } } }},
     };
-    const entries: []const C.Text = &.{ "a", "b", "c", "d", "e", "f", "g", "h" };
-    const len = 1000;
-    const Rows = enum { none, one, half };
-    for ([_][]const C.Text{ &.{ "b", "d", "f" }, &.{ "b", "d" } }) |wanted| for ([_]bool{ false, true }) |seen| {
-        for ([_]Rows{ .none, .one, .half }) |has| {
-            var codes: [len]u32 = @splat(0);
-            if (has == .one) codes[len - 1] = 3;
-            if (has == .half) @memset(codes[len / 2 ..], 1);
-            const col: C.Column = .{ .data = .{ .dictionary = .{ .values = .{ .bytes = entries }, .codes = &codes } } };
-            const set: Set = .{ .keys = .{ .bytes = wanted } };
-            const keys: [1]C.Cut = .{.{ .column = .{ .id = .of(7), .set = set, .keep_null = false, .seen = seen } }};
-            const keep = try cuts.lanesKept(a, plan, &.{col}, len, &keys, null, null);
-            // Only the probe of a join asks again. Candidates that an earlier read has found are asked for here alone.
-            const left = !seen and wanted.len > 2 and has == .half;
-            try std.testing.expectEqual(left, keep.len == 0);
-            if (left) continue;
-            for (codes, 0..) |code, i| try std.testing.expectEqual(code != 0, C.isSet(keep, i));
+    const entries: []const C.Text = &.{ "a", "b", "c", "d" };
+    // With so many entries that the keys are few.
+    const more: []const C.Text = &.{ "a", "b", "c", "d", "g", "h", "i", "j", "k", "l", "m", "n" };
+    const set: Set = .{ .keys = .{ .bytes = &.{ "b", "d", "f" } } };
+    const either = [_]bool{ false, true };
+    for ([_]usize{ 1, 40, 64, 65, 1000 }) |len| for (either) |nulls| for (either) |seen| {
+        // None has a key, only the last one, the last eighth, the last half, all.
+        for ([_]usize{ 0, 1, len / 8, len / 2, len }) |stay| {
+            const codes = try a.alloc(u32, len);
+            const texts = try a.alloc(C.Text, len);
+            for (codes, texts, 0..) |*code, *text, row| {
+                code.* = if (row + stay < len) 2 * @as(u32, @intCast(row % 2)) else 1;
+                text.* = entries[code.*];
+            }
+            // Whatever a NULL's lane holds, it has no key.
+            const valid = try a.alloc(u64, (len + 63) / 64);
+            @memset(valid, 0);
+            const bits: []const u64 = if (nulls) valid else &.{};
+            for ([_]C.Column{
+                .{ .valid = bits, .data = .{ .dictionary = .{ .values = .{ .bytes = more }, .codes = codes } } },
+                .{ .valid = bits, .data = .{ .dictionary = .{ .values = .{ .bytes = entries }, .codes = codes } } },
+                .{ .valid = bits, .data = .{ .bytes = texts } },
+            }, 0..) |col, which| {
+                const cut: C.Cut = .{ .column = .{ .id = .of(7), .set = set, .keep_null = false, .seen = seen } };
+                const keep = try cuts.lanesKept(a, plan, &.{col}, len, &.{cut}, null, null);
+                // Only the probe of a join asks again. What an earlier read has found is asked for here alone.
+                // A tile with hardly more rows than a look takes is looked up as well, and so is one whose dictionary
+                // has far more entries than there are keys.
+                const always = seen or len <= 64 or which == 0;
+                if (always or nulls or stay == 0) try std.testing.expect(keep.len > 0);
+                if (!always and !nulls and stay >= len / 2) try std.testing.expectEqual(0, keep.len);
+                if (keep.len > 0) for (0..len) |row|
+                    try std.testing.expectEqual(!nulls and row + stay >= len, C.isSet(keep, row));
+            }
         }
     };
 }

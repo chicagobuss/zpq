@@ -272,11 +272,12 @@ const Repeated = struct {
         out.options.cuts.rows = rows_a_group;
         _ = try q.run(t.allocator, out.sink());
         try dir.writeFile(t.io, .{ .sub_path = "a.parquet", .data = out.committed });
-        for ([_]usize{ 2, 8, 9 }, [_][]const u8{ "twos.csv", "eights.csv", "nines.csv" }) |every, name| {
+        for ([_]usize{ 2, 75, 125 }) |every| {
             text = .init(a);
             try text.writer.writeAll("k\n");
             var n: usize = 0;
             while (n < 2 * texts) : (n += every) try text.writer.print("key-{d:0>4}\n", .{n});
+            const name = try std.fmt.allocPrint(a, "every-{d}.csv", .{every});
             try dir.writeFile(t.io, .{ .sub_path = name, .data = text.written() });
         }
     }
@@ -290,21 +291,21 @@ test "spine read: a dictionary is compared with a join's keys once, and never ta
     defer tmp.cleanup();
     try Repeated.write(a, tmp.dir);
     // One join, two of one column with other keys each, and two of columns whose dictionaries are the same. With half
-    // of the texts among the keys the probe is left to look them up.
+    // of the texts among the keys the probe is left to look them up. Two joins of one column ask only for the keys that
+    // both have, so each row group holds one of those: without any it isn't read at all.
     const Join = struct { column: usize, every: usize };
     for ([_][]const Join{
-        &.{.{ .column = 0, .every = 9 }},
-        &.{ .{ .column = 0, .every = 9 }, .{ .column = 0, .every = 8 } },
-        &.{ .{ .column = 0, .every = 8 }, .{ .column = 1, .every = 9 } },
-        &.{ .{ .column = 0, .every = 9 }, .{ .column = 1, .every = 9 } },
+        &.{.{ .column = 0, .every = 75 }},
+        &.{ .{ .column = 0, .every = 75 }, .{ .column = 0, .every = 125 } },
+        &.{ .{ .column = 0, .every = 125 }, .{ .column = 1, .every = 75 } },
+        &.{ .{ .column = 0, .every = 75 }, .{ .column = 1, .every = 75 } },
         &.{.{ .column = 1, .every = 2 }},
     }) |joins| {
         var text: std.Io.Writer.Allocating = .init(a);
         try text.writer.writeAll("SELECT count(*) AS n, sum(a.id) AS s FROM '$/a.parquet' a");
         for (joins, 0..) |join, i| {
-            const name = if (join.every == 9) "nines" else if (join.every == 8) "eights" else "twos";
             const own = if (join.column == 0) "k" else "l";
-            try text.writer.print(" JOIN '$/{s}.csv' b{d} ON b{d}.k = a.{s}", .{ name, i, i, own });
+            try text.writer.print(" JOIN '$/every-{d}.csv' b{d} ON b{d}.k = a.{s}", .{ join.every, i, i, own });
         }
         const sql = try std.mem.replaceOwned(u8, a, text.written(), "$", try tmp.dir.realPathFileAlloc(t.io, ".", a));
         errdefer std.debug.print("{s}\n", .{sql});

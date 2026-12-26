@@ -532,7 +532,14 @@ fn runSpine(
     else
         answers.aggregate(setting, capped.allocator(), flags, asked);
     return result_cap.admit(allocator, answer catch |err| {
-        if (capped.hit or err == error.ResultTooLarge) return resultTooLarge(allocator, result_cap);
+        if (capped.hit) return resultTooLarge(allocator, result_cap);
+        // Only a write says so itself: it knows how long its response is before the file gets its name.
+        if (err == error.ResultTooLarge) return tooLarge(
+            allocator,
+            result_cap.bytes,
+            "the limit is for this response, not for the file, which wasn't written: " ++
+                "raise the request's max_result_bytes (a byte count) or leave it out",
+        );
         if (err == error.OutOfMemory) return err;
         if (err == error.ProfileUrlConflict) return refusedTrace(allocator, err);
         return if (asked != null) engineError(allocator, worker.nameOf(err, &diag), &diag) else explained(allocator, err, &diag, &said);
@@ -798,11 +805,15 @@ fn resultTooLarge(allocator: std.mem.Allocator, cap: ResultCap) ![]u8 {
         "a Lambda response holds at most 6 MB: write the answer to output_url"
     else
         "raise the request's max_result_bytes (a byte count) past this answer, or write the answer to output_url";
+    return tooLarge(allocator, cap.bytes, hint);
+}
+
+fn tooLarge(allocator: std.mem.Allocator, bytes: usize, hint: []const u8) ![]u8 {
     return std.fmt.allocPrint(
         allocator,
         "{{\"error\":\"result_too_large\",\"reason\":\"ResultTooLarge\",\"max_result_bytes\":{d}," ++
             "\"hint\":\"{s}\"}}",
-        .{ cap.bytes, hint },
+        .{ bytes, hint },
     );
 }
 

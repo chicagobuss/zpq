@@ -98,12 +98,14 @@ available runs for each query.
   `output_url` is refused with `NoOperation`, as libzpq always did. 0.6.4 scanned the first file for a column named `int8`.
   It did the same with an event that was a Parquet file itself; that's `bad_json` (`NotAnObject`) now.
 - **Help.** `zpq --help` now fits on a screen, and each command has its own: `zpq query --help`. The details are in `man zpq`.
-- **Types.** Boolean arithmetic such as `flag + 1` is refused. Comparing text to an unquoted whole number
+- **Types.** Boolean arithmetic such as `flag + 1` is refused. In SQL, comparing text to an unquoted whole number
   with `=`, `<>` or `IN` converts the text (`ConversionInvalid`, exit 1 if non-numeric), so `s = 1` finds `01` too.
   0.6.4 compared the texts. `<` and `>`, and a number such as `1.0` or `1e0`, are refused with exit 2, advising to quote
-  the number. `s = '1'` is unchanged. In SQL, comparing a DATE, TIMESTAMP or TIME to a number, quoted or not, is refused
-  with exit 2: write `d > DATE '2026-01-31'`, and `t > '12:00:00'` for a TIME. `--filter` and `--select` still compare
-  with the stored number. In SQL, comparing text to TRUE or FALSE is refused with exit 2 as well: write `s = 'true'`.
+  the number. `s = '1'` is unchanged. `--filter` compares as before: `--filter 's = 1'` still compares the texts, and
+  `s < 2` and `s = 1.0` still work there. In SQL, comparing a DATE, TIMESTAMP or TIME to a number, quoted or not, is
+  refused with exit 2: write `d > DATE '2026-01-31'`, and `t > '12:00:00'` for a TIME. `--filter` and `--select` still
+  compare with the stored number. In SQL, comparing text to TRUE or FALSE is refused with exit 2 as well: write
+  `s = 'true'`.
   An empty integer UNION branch may
   need a CAST to combine with text or DECIMAL. INTERVAL supports counting but not grouping or
   comparison. For TIMESTAMP_NS, `dayname`, `monthname`, `last_day`, `date_trunc` and
@@ -178,14 +180,15 @@ available runs for each query.
 - **Damaged statistics.** A bound that is longer or shorter than the column's values, such as 9 bytes for an INT64, is no
   longer used or copied. 0.6.4 read its first bytes, so filters on DECIMAL columns could miss rows and `--trust-stats`
   could give an incorrect `min` or `max`. No writer that we know of makes such files.
-- **Damaged pages in joins.** A join can now stop at a damaged page of its key column although a condition on another
-  column rules out every row of that page. 0.6.4 skipped the page and answered.
+- **Damaged pages.** A query can now stop at a damaged page of a column that it joins or groups by, or at a damaged page
+  header, although a condition on another column rules out every row there. 0.6.4 skipped the page and answered. Some
+  other queries now answer where 0.6.4 stopped.
 - **Copies.** A plain copy can keep the statistics of the original file, also those in the page headers. With `--scan-all`
   it leaves them out, and page indexes and copied Bloom filters too.
 - **Diagnostics.** Join summaries count all inputs, printed rows report input file sizes, and some
   [summary and profile fields](docs/cli-output-contract.md#changes-to-diagnostics-in-070) have changed or gone away.
-  A [profile](docs/profiling.md) has the phases, the workers and every request to a store, but no longer single column
-  chunks and pages, the opening of local files, or how many pages zstd compressed at which level.
+  A [profile](docs/profiling.md) has the phases, the workers and every request to a store but listings. It no longer has
+  single column chunks and pages, the opening of local files, or how many pages zstd compressed at which level.
   `zpq inspect` names a file that it can't read only on stderr, no longer on stdout too. With `--format json` it's still in both.
 - **`--explain`.** It works for every query zpq runs now, not only for aggregates, and prints other fields: `workers`,
   `max_memory` and `plan`, a list of lines for people that can change with every release. `strategy`, `winner`,

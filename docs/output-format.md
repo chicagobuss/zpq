@@ -53,7 +53,8 @@ undetected. This is a query contract, not a whole-file integrity check, and is s
 below.
 
 Columns that a filter doesn't look at are read after it, and only as far as rows are left. A page whose rows the filter
-rejects need not be decoded, so its corruption is not reported. To reach a later row in the same page, zpq reads the
+rejects need not be decoded, so its corruption can go unreported. A damaged page header, or a damaged page of a column
+that the query joins or groups by, can stop the query all the same. To reach a later row in the same page, zpq reads the
 intervening levels and checks that the stream has enough data. A well-formed dictionary code in a skipped row can go
 unchecked against the dictionary size. The pages that are decoded follow the canonical error order below.
 

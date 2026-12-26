@@ -819,7 +819,9 @@ test "a request writes output_url to S3 and Azure on the new engine, and leaves 
             "{\"inputs\":[\"s3://bkt/in.parquet\"],\"filter\":\"id > 3\",\"output_url\":\"s3://bkt/other.parquet\",\"max_result_bytes\":1,\"parallelism\":2}",
             &r.pool,
         );
-        try t.expect(std.mem.indexOf(u8, too_large, "\"error\":\"result_too_large\"") != null);
+        try t.expectEqualStrings("{\"error\":\"result_too_large\",\"reason\":\"ResultTooLarge\"," ++
+            "\"max_result_bytes\":1,\"hint\":\"the limit is for this response, not for the file, " ++
+            "which wasn't written: raise the request's max_result_bytes (a byte count) or leave it out\"}", too_large);
         try t.expectEqual(@as(usize, 0), r.server.uploads.items.len);
         const kept = r.server.object("other.parquet") orelse return error.TestUnexpectedResult;
         try t.expectEqual(bytes.len, kept.len);

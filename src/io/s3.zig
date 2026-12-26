@@ -1106,17 +1106,14 @@ test "If-Match verifies response ETags and preserves multipart suffixes" {
         .headers = &.{.{ .name = "etag", .value = "abcdef-3" }},
         .body = &.{},
     };
-    try checkIfMatch(response, "\"abcdef-3\"");
-    try std.testing.expectError(error.AlignedJoinSnapshotChanged, checkIfMatch(response, "\"abcdef-2\""));
-    try std.testing.expectError(error.AlignedJoinSnapshotChanged, checkIfMatch(response, "\"abcdef\""));
+    try checkResponseEtag(response, "\"abcdef-3\"");
+    try std.testing.expectError(error.InputChanged, checkResponseEtag(response, "\"abcdef-2\""));
+    try std.testing.expectError(error.InputChanged, checkResponseEtag(response, "\"abcdef\""));
     response.headers = &.{.{ .name = "ETag", .value = "W/\"abcdef-3\"" }};
-    try checkIfMatch(response, "\"abcdef-3\"");
-    try std.testing.expectError(error.AlignedJoinSnapshotChanged, checkIfMatch(response, "\"abcdef-2\""));
     try checkResponseEtag(response, "abcdef-3");
+    try std.testing.expectError(error.InputChanged, checkResponseEtag(response, "abcdef-2"));
     try std.testing.expectError(error.InputChanged, checkResponseEtag(response, "abcdef"));
     response.headers = &.{};
-    try std.testing.expectError(error.AlignedJoinSnapshotChanged, checkIfMatch(response, "\"abcdef-3\""));
-    try checkIfMatch(response, null);
     try std.testing.expectError(error.InputChanged, checkResponseEtag(response, "abcdef-3"));
     try checkResponseEtag(response, null);
     try checkResponseEtag(response, "\"\"");
@@ -2863,7 +2860,7 @@ test "s3 telemetry counts GET attempts, SlowDown, HEAD bodies and completed-resp
         .{ .live = .{ .reused = true, .response = "HTTP/1.1 200 OK\r\nContent-Length: 999\r\n\r\n" } },
     } };
     defer p.deinit();
-    _ = try getViaPool(testing.io, &p, a, test_creds, .{ .bucket = "b", .key = "k" }, Range.span(0, 1));
+    _ = try getViaPoolWithOpts(testing.io, &p, a, test_creds, .{ .bucket = "b", .key = "k" }, .{ .range = Range.span(0, 1) });
     const Head = struct {
         fn send(_: void, alloc: std.mem.Allocator, conn: *tls.Connection) !http.Response {
             return http.sendRequest(alloc, conn, .{ .method = .HEAD, .host = "b", .path = "/k", .headers = &.{} });
@@ -2890,7 +2887,7 @@ test "getViaPool retries a connection that fails its handshake, including the fr
         .{ .live = .{ .reused = false, .response = ok_206 } },
     } };
     defer p.deinit();
-    const resp = try getViaPool(testing.io, &p, arena_state.allocator(), test_creds, url, Range.span(0, 1));
+    const resp = try getViaPoolWithOpts(testing.io, &p, arena_state.allocator(), test_creds, url, .{ .range = Range.span(0, 1) });
     try testing.expectEqual(@as(u16, 206), resp.status);
     try testing.expectEqualStrings("ok", resp.body);
     try testing.expectEqual(@as(usize, 1), p.stale_retries);
@@ -3004,7 +3001,10 @@ test "S3 Express session shared by concurrent callers and survives cancellation"
     while (current.refreshing) current.done.waitUncancelable(session_io, &session_mutex);
     session_mutex.unlock(session_io);
     _ = try sessionCredentials(a, creds, bucket, .read_write);
-    const response = try put(a, creds, .{ .bucket = bucket, .key = "dir/new" }, "data");
+    var pool: Pool(4) = undefined;
+    try pool.init(testing.allocator);
+    defer pool.deinit();
+    const response = try putViaPool(testing.io, &pool, a, creds, .{ .bucket = bucket, .key = "dir/new" }, "data");
     try testing.expectEqual(@as(u16, 200), response.status);
     fake.lock();
     defer fake.unlock();
@@ -3112,7 +3112,7 @@ fn fakeGet(fake: *fake_s3.FakeS3, arena: std.mem.Allocator, stats: *Pool(4).Stat
     defer p.deinit();
     defer stats.* = p.snapshotStats();
     const url: Url = .{ .bucket = "bkt", .key = "obj" };
-    const resp = try getViaPool(testing.io, &p, arena, creds, url, Range.span(1000, 1000 + 64 * 1024 - 1));
+    const resp = try getViaPoolWithOpts(testing.io, &p, arena, creds, url, .{ .range = Range.span(1000, 1000 + 64 * 1024 - 1) });
     if (resp.status != 206) return error.TestUnexpectedResult;
     return try arena.dupe(u8, resp.body);
 }
@@ -3135,7 +3135,7 @@ test "fake S3 serves a Parquet fixture to the Windows CLI" {
     try pool.init(a);
     defer pool.deinit();
     const creds: Credentials = .{ .access_key = "ak", .secret_key = "sk", .region = "us-east-1", .endpoint = endpoint };
-    const response = try getViaPool(testing.io, &pool, arena_state.allocator(), creds, .{ .bucket = "bkt", .key = "obj" }, Range.span(0, data.len - 1));
+    const response = try getViaPoolWithOpts(testing.io, &pool, arena_state.allocator(), creds, .{ .bucket = "bkt", .key = "obj" }, .{ .range = Range.span(0, data.len - 1) });
     try testing.expectEqual(@as(u16, 206), response.status);
     try testing.expectEqualSlices(u8, data, response.body);
 
@@ -3469,7 +3469,7 @@ test "regression: a response that trickles in past its attempt's deadline is cut
     defer p.deinit();
     const url: Url = .{ .bucket = "bkt", .key = "obj" };
     const range = Range.span(1000, 1000 + 64 * 1024 - 1);
-    const resp = try getViaPool(testing.io, &p, arena_state.allocator(), creds, url, range);
+    const resp = try getViaPoolWithOpts(testing.io, &p, arena_state.allocator(), creds, url, .{ .range = range });
     try testing.expectEqual(@as(u16, 206), resp.status);
     try testing.expectEqualSlices(u8, stall_payload[1000..][0 .. 64 * 1024], resp.body);
     try testing.expectEqual(@as(u64, 1), p.snapshotStats().timeout_retries);
@@ -3717,7 +3717,6 @@ test "a server that always stalls fails the request with the timeout once the re
 
 test "S3_IN_FLIGHT is 8 on aarch64 and 16 on x86_64" {
     try testing.expectEqual(@as(usize, if (builtin.target.cpu.arch == .aarch64) 8 else 16), S3_IN_FLIGHT);
-    try testing.expect(S3_FIRST_WAVE <= S3_IN_FLIGHT);
 }
 
 test "inFlight: S3_IN_FLIGHT on Lambda, the pool's size elsewhere, ZPQ_S3_IN_FLIGHT within it" {

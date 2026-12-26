@@ -406,11 +406,8 @@ test "s3 coalesce gap is 1 MiB until latency is measured, then bandwidth times t
 
 test "s3 coalesce at the 64-connection gap keeps a wanted column's far neighbour out, and the 2x budget still caps" {
     const allocator = std.testing.allocator;
-    const s3 = @import("s3.zig");
-    const test_skip = @import("../test_skip.zig");
-    if (comptime test_skip.lacks(.posix)) return test_skip.skipNeeding(.posix, "POSIX environment fixture");
     // Two row groups of two wanted chunks (540 KB and 272 KB) 1.2 MB apart, as in a fact table's item_sk and sales_price.
-    const cap = s3CoalesceGap(70 * std.time.ns_per_ms, s3.connectionBytesPerS(s3.testEnviron(&.{"AWS_REGION=us-east-1"})));
+    const cap: u64 = 87_500;
     var pieces: [4]Piece = undefined;
     for (0..2) |g| {
         const base: u64 = g * 6_000_000;

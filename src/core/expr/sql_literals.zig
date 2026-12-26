@@ -893,7 +893,7 @@ test "sql_literals: civil dates round-trip through days" {
     var days: i64 = -719_468; // 0000-03-01: the filter's date parser takes no year before 0
     while (days < 800_000) : (days += 997) {
         const c = civilFromDays(days);
-        try std.testing.expectEqual(days, filters.daysFromCivil(c.y, c.m, c.d));
+        try std.testing.expectEqual(days, calendar.daysFromCivil(c.y, c.m, c.d));
     }
 }
 

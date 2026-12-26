@@ -1047,7 +1047,7 @@ test "writer statistics: page suppression includes null-only predicates and drop
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var fx = try ColumnForTest.init(a, leafForTest(.BYTE_ARRAY), .{ .min_value = "a", .max_value = "b" });
+    const fx = try ColumnForTest.init(a, leafForTest(.BYTE_ARRAY), .{ .min_value = "a", .max_value = "b" });
     const cm = fx.rg.columns.items[0].meta_data.?;
     var ci: schema.ColumnIndex = .{};
     try ci.null_pages.appendSlice(a, &.{ false, false });
@@ -1064,17 +1064,8 @@ test "writer statistics: page suppression includes null-only predicates and drop
     ci.null_pages.items[0] = true;
     ci.min_values.items[0] = "";
     ci.max_values.items[0] = "";
-    fx.fm.created_by = old_cpp;
-    const indexes = [_]?schema.ColumnIndex{ci};
-    const prune = @import("../filter/prune.zig");
-    const ast = @import("../filter/ast.zig");
-    const filter: ast.Filter = .{ .null_check = .{ .col_idx = 0, .is_not = true } };
-    for ([_]bool{ false, true }) |trust| {
-        try testing.expectEqual(prune.Decision.unknown, prune.prunePage(&fx.rg, 0, filter, &indexes, &fx.fm, trust));
-        fx.fm.created_by = "parquet-cpp version 1.3.0";
-        try testing.expectEqual(prune.Decision.skip, prune.prunePage(&fx.rg, 0, filter, &indexes, &fx.fm, trust));
-        fx.fm.created_by = old_cpp;
-    }
+    try testing.expect(!pageWriterUsable(&ci, 0, cm, null, old_cpp));
+    try testing.expect(pageWriterUsable(&ci, 0, cm, null, "parquet-cpp version 1.3.0"));
 }
 
 test "INT96 bounds are ignored for absent, type-defined and chronological orders" {

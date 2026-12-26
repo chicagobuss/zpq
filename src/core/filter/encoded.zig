@@ -13,15 +13,6 @@
 const std = @import("std");
 const ast = @import("ast.zig");
 
-/// True iff a chunk bounded by `[min, max]` could hold a value satisfying `value op needle`. False negatives would
-/// lose rows; false positives only cost a decode, so bounds that do not read as `T` intersect everything.
-/// `nan_free`: the chunk is known to hold no NaN (its nan_count is zero); integers ignore it.
-pub fn rangeIntersects(comptime T: type, op: ast.Operator, min: []const u8, max: []const u8, needle: T, nan_free: bool) bool {
-    const min_v = readFixedLE(T, min) orelse return true;
-    const max_v = readFixedLE(T, max) orelse return true;
-    return rangeIntersectsValues(T, op, min_v, max_v, needle, nan_free);
-}
-
 pub fn rangeIntersectsValues(comptime T: type, op: ast.Operator, min_v: T, max_v: T, needle: T, nan_free: bool) bool {
     if (comptime @typeInfo(T) == .float) {
         // Real files sometimes contain NaN statistics despite the spec.
@@ -126,108 +117,89 @@ pub fn rangeIntersectsBytes(op: ast.Operator, min: []const u8, max: []const u8, 
 
 const testing = std.testing;
 
-fn le(comptime T: type, v: T) [@sizeOf(T)]u8 {
-    var b: [@sizeOf(T)]u8 = undefined;
-    const U = @Int(.unsigned, @bitSizeOf(T));
-    std.mem.writeInt(U, &b, @bitCast(v), .little);
-    return b;
+test "rangeIntersectsValues INT64: Eq inside and outside the range" {
+    try testing.expect(rangeIntersectsValues(i64, .Eq, 50, 200, 100, false));
+    try testing.expect(!rangeIntersectsValues(i64, .Eq, 50, 200, 300, false));
 }
 
-test "rangeIntersects INT64: Eq inside and outside the range" {
-    const min = le(i64, 50);
-    const max = le(i64, 200);
-    try testing.expect(rangeIntersects(i64, .Eq, &min, &max, 100, false));
-    try testing.expect(!rangeIntersects(i64, .Eq, &min, &max, 300, false));
-}
-
-test "rangeIntersects negative INT32 (sign-bit edge)" {
+test "rangeIntersectsValues negative INT32 (sign-bit edge)" {
     // Range [-100, 100], filter Eq -50 → should match.
-    const min = le(i32, -100);
-    const max = le(i32, 100);
-    try testing.expect(rangeIntersects(i32, .Eq, &min, &max, -50, false));
-    try testing.expect(rangeIntersects(i32, .Lt, &min, &max, -50, false)); // -100 < -50
-    try testing.expect(rangeIntersects(i32, .Gt, &min, &max, -50, false)); // 100 > -50
+    try testing.expect(rangeIntersectsValues(i32, .Eq, -100, 100, -50, false));
+    try testing.expect(rangeIntersectsValues(i32, .Lt, -100, 100, -50, false)); // -100 < -50
+    try testing.expect(rangeIntersectsValues(i32, .Gt, -100, 100, -50, false)); // 100 > -50
 }
 
-test "rangeIntersects keeps bounds that do not read as the column type" {
+test "readFixedLE and rangeAlwaysMatches reject bounds that do not read as the column type" {
     const short = [_]u8{ 1, 2, 3 };
-    const max = le(i64, 0);
-    try testing.expect(rangeIntersects(i64, .Eq, &short, &max, 1_000, false));
+    const max = std.mem.toBytes(std.mem.nativeToLittle(i64, 0));
+    try testing.expectEqual(@as(?i64, null), readFixedLE(i64, &short));
     try testing.expect(!rangeAlwaysMatches(i64, .GtEq, &short, &max, -1_000));
 }
 
-test "rangeIntersects DOUBLE keeps pages with NaN bounds" {
-    const nan = le(f64, std.math.nan(f64));
-    const real = le(f64, 100.0);
+test "rangeIntersectsValues DOUBLE keeps pages with NaN bounds" {
+    const nan = std.math.nan(f64);
     const ops = [_]ast.Operator{ .Eq, .NotEq, .Lt, .LtEq, .Gt, .GtEq };
     for (ops) |op| {
-        try testing.expect(rangeIntersects(f64, op, &nan, &real, 5.0, false));
-        try testing.expect(rangeIntersects(f64, op, &real, &nan, 5.0, false));
-        try testing.expect(rangeIntersects(f64, op, &nan, &nan, 5.0, false));
+        try testing.expect(rangeIntersectsValues(f64, op, nan, 100.0, 5.0, false));
+        try testing.expect(rangeIntersectsValues(f64, op, 100.0, nan, 5.0, false));
+        try testing.expect(rangeIntersectsValues(f64, op, nan, nan, 5.0, false));
     }
 }
 
-test "rangeIntersects FLOAT keeps pages with NaN bounds" {
-    const nan = le(f32, std.math.nan(f32));
-    const real = le(f32, 100.0);
-    try testing.expect(rangeIntersects(f32, .Lt, &nan, &real, 5.0, false));
-    try testing.expect(rangeIntersects(f32, .Gt, &real, &nan, 5.0, false));
+test "rangeIntersectsValues FLOAT keeps pages with NaN bounds" {
+    const nan = std.math.nan(f32);
+    try testing.expect(rangeIntersectsValues(f32, .Lt, nan, 100.0, 5.0, false));
+    try testing.expect(rangeIntersectsValues(f32, .Gt, 100.0, nan, 5.0, false));
 }
 
-test "rangeIntersects float != keeps a constant range equal to the literal: NaN rows sit outside the bounds" {
-    const zero = le(f64, 0.0);
-    try testing.expect(rangeIntersects(f64, .NotEq, &zero, &zero, 0.0, false));
-    try testing.expect(!rangeIntersects(f64, .Lt, &zero, &zero, 0.0, false));
+test "rangeIntersectsValues float != keeps a constant range equal to the literal: NaN rows sit outside the bounds" {
+    try testing.expect(rangeIntersectsValues(f64, .NotEq, 0.0, 0.0, 0.0, false));
+    try testing.expect(!rangeIntersectsValues(f64, .Lt, 0.0, 0.0, 0.0, false));
     // Integers have no NaN: a constant chunk equal to the literal still fails `!=` everywhere.
-    const izero = le(i64, 0);
-    try testing.expect(!rangeIntersects(i64, .NotEq, &izero, &izero, 0, false));
+    try testing.expect(!rangeIntersectsValues(i64, .NotEq, 0, 0, 0, false));
 }
 
-test "rangeIntersects float keeps what a NaN row outside the bounds passes, unless the chunk holds no NaN" {
+test "rangeIntersectsValues float keeps what a NaN row outside the bounds passes, unless the chunk holds no NaN" {
     inline for (.{ f32, f64 }) |T| {
-        const lo = le(T, 0.0);
-        const hi = le(T, 1.0);
         const nan = std.math.nan(T);
         // NaN lies above every number: `> 5` and `>= 5` hold for it, `< -1`, `<= -1` and `= 5` do not.
-        try testing.expect(rangeIntersects(T, .Gt, &lo, &hi, 5.0, false));
-        try testing.expect(rangeIntersects(T, .GtEq, &lo, &hi, 5.0, false));
-        try testing.expect(!rangeIntersects(T, .Gt, &lo, &hi, 5.0, true));
-        try testing.expect(!rangeIntersects(T, .GtEq, &lo, &hi, 5.0, true));
-        try testing.expect(!rangeIntersects(T, .Lt, &lo, &hi, -1.0, false));
-        try testing.expect(!rangeIntersects(T, .LtEq, &lo, &hi, -1.0, false));
-        try testing.expect(!rangeIntersects(T, .Eq, &lo, &hi, 5.0, false));
+        try testing.expect(rangeIntersectsValues(T, .Gt, 0.0, 1.0, 5.0, false));
+        try testing.expect(rangeIntersectsValues(T, .GtEq, 0.0, 1.0, 5.0, false));
+        try testing.expect(!rangeIntersectsValues(T, .Gt, 0.0, 1.0, 5.0, true));
+        try testing.expect(!rangeIntersectsValues(T, .GtEq, 0.0, 1.0, 5.0, true));
+        try testing.expect(!rangeIntersectsValues(T, .Lt, 0.0, 1.0, -1.0, false));
+        try testing.expect(!rangeIntersectsValues(T, .LtEq, 0.0, 1.0, -1.0, false));
+        try testing.expect(!rangeIntersectsValues(T, .Eq, 0.0, 1.0, 5.0, false));
         // A NaN literal: NaN rows pass `=`, `>=` and `<=` it, every number `<`, `<=` and `!=` it, nothing `>` it.
         for ([_]bool{ false, true }) |nan_free| {
-            try testing.expect(rangeIntersects(T, .Lt, &lo, &hi, nan, nan_free));
-            try testing.expect(rangeIntersects(T, .LtEq, &lo, &hi, nan, nan_free));
-            try testing.expect(rangeIntersects(T, .NotEq, &lo, &hi, nan, nan_free));
-            try testing.expect(!rangeIntersects(T, .Gt, &lo, &hi, nan, nan_free));
-            try testing.expectEqual(!nan_free, rangeIntersects(T, .Eq, &lo, &hi, nan, nan_free));
-            try testing.expectEqual(!nan_free, rangeIntersects(T, .GtEq, &lo, &hi, nan, nan_free));
+            try testing.expect(rangeIntersectsValues(T, .Lt, 0.0, 1.0, nan, nan_free));
+            try testing.expect(rangeIntersectsValues(T, .LtEq, 0.0, 1.0, nan, nan_free));
+            try testing.expect(rangeIntersectsValues(T, .NotEq, 0.0, 1.0, nan, nan_free));
+            try testing.expect(!rangeIntersectsValues(T, .Gt, 0.0, 1.0, nan, nan_free));
+            try testing.expectEqual(!nan_free, rangeIntersectsValues(T, .Eq, 0.0, 1.0, nan, nan_free));
+            try testing.expectEqual(!nan_free, rangeIntersectsValues(T, .GtEq, 0.0, 1.0, nan, nan_free));
         }
         // `!=` on a constant chunk equal to the literal: only its NaN rows could pass.
-        try testing.expect(rangeIntersects(T, .NotEq, &lo, &lo, 0.0, false));
-        try testing.expect(!rangeIntersects(T, .NotEq, &lo, &lo, 0.0, true));
+        try testing.expect(rangeIntersectsValues(T, .NotEq, 0.0, 0.0, 0.0, false));
+        try testing.expect(!rangeIntersectsValues(T, .NotEq, 0.0, 0.0, 0.0, true));
     }
 }
 
-test "rangeIntersects DOUBLE still prunes real disjoint bounds" {
-    const min = le(f64, 10.0);
-    const max = le(f64, 100.0);
-    try testing.expect(!rangeIntersects(f64, .Lt, &min, &max, 5.0, false));
-    try testing.expect(!rangeIntersects(f64, .Eq, &min, &max, 5.0, false));
-    try testing.expect(rangeIntersects(f64, .Gt, &min, &max, 5.0, false));
+test "rangeIntersectsValues DOUBLE still prunes real disjoint bounds" {
+    try testing.expect(!rangeIntersectsValues(f64, .Lt, 10.0, 100.0, 5.0, false));
+    try testing.expect(!rangeIntersectsValues(f64, .Eq, 10.0, 100.0, 5.0, false));
+    try testing.expect(rangeIntersectsValues(f64, .Gt, 10.0, 100.0, 5.0, false));
 }
 
 test "rangeAlwaysMatches: integers prove a full match, floats never do" {
-    const min = le(i32, 10);
-    const max = le(i32, 20);
+    const min = std.mem.toBytes(std.mem.nativeToLittle(i32, 10));
+    const max = std.mem.toBytes(std.mem.nativeToLittle(i32, 20));
     try testing.expect(rangeAlwaysMatches(i32, .GtEq, &min, &max, 10));
     try testing.expect(!rangeAlwaysMatches(i32, .Gt, &min, &max, 10));
     try testing.expect(rangeAlwaysMatches(i32, .NotEq, &min, &max, 21));
     try testing.expect(!rangeAlwaysMatches(i32, .Lt, &max, &min, 30)); // corrupt: min > max
-    const fmin = le(f64, 10.0);
-    const fmax = le(f64, 20.0);
+    const fmin = std.mem.toBytes(std.mem.nativeToLittle(u64, @bitCast(@as(f64, 10.0))));
+    const fmax = std.mem.toBytes(std.mem.nativeToLittle(u64, @bitCast(@as(f64, 20.0))));
     try testing.expect(!rangeAlwaysMatches(f64, .GtEq, &fmin, &fmax, 0.0));
 }
 

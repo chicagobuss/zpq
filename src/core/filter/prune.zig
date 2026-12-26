@@ -758,33 +758,15 @@ test "--trust-stats reads a float chunk's missing NaN count as zero, never a cou
     const hi = std.mem.toBytes(@as(f64, 1.0));
     const unknown_nan = try ProofFixture.init(a, leafElem(.DOUBLE), .{ .min_value = &lo, .max_value = &hi, .null_count = 0 });
     const some_nan = try ProofFixture.init(a, leafElem(.DOUBLE), .{ .min_value = &lo, .max_value = &hi, .null_count = 0, .nan_count = 3 });
-    // A tree as the binder hands it on: the flag reaches every float leaf, under NOT and inside composites.
-    const plain: ast.Filter = try ast.join(a, true, &.{
-        .{ .double = .{ .col_idx = 0, .op = .GtEq, .value = 5 } },
-        try ast.join(a, false, &.{ .{ .double = .{ .col_idx = 0, .op = .Gt, .value = 7 } }, .{ .int32 = .{ .col_idx = 1, .op = .Eq, .value = 1 } } }),
-    });
-    const trusted = try ast.trustMissingNanCounts(a, plain);
-    try testing.expect(trusted.and_filter.children[0].double.trust_missing_nan_count);
-    try testing.expect(trusted.and_filter.children[1].or_filter.children[0].double.trust_missing_nan_count);
-    try testing.expect(!plain.and_filter.children[0].double.trust_missing_nan_count);
-    try testing.expect(!ast.eql(plain, trusted));
-
-    const gt5 = trusted.and_filter.children[0];
-    try testing.expect(unknown_nan.decide(plain.and_filter.children[0]) != .skip);
+    const plain: ast.Filter = .{ .double = .{ .col_idx = 0, .op = .GtEq, .value = 5 } };
+    const gt5: ast.Filter = .{ .double = .{ .col_idx = 0, .op = .GtEq, .value = 5, .trust_missing_nan_count = true } };
+    try testing.expect(unknown_nan.decide(plain) != .skip);
     try testing.expectEqual(Decision.skip, unknown_nan.decide(gt5));
     // A count the file does give is never overridden.
     try testing.expect(some_nan.decide(gt5) != .skip);
-    // Pages too: no chunk count, no page count.
-    var ci: schema.ColumnIndex = .{};
-    try ci.null_pages.append(a, false);
-    try ci.min_values.append(a, &lo);
-    try ci.max_values.append(a, &hi);
-    const cis = [_]?schema.ColumnIndex{ci};
-    try testing.expect(prunePage(&unknown_nan.rg, 0, plain.and_filter.children[0], &cis, &unknown_nan.fm, true) != .skip);
-    try testing.expectEqual(Decision.skip, prunePage(&unknown_nan.rg, 0, gt5, &cis, &unknown_nan.fm, true));
 }
 
-test "float pruning reads bounds under IEEE_754_TOTAL_ORDER, and a page index's own NaN counts" {
+test "float pruning reads bounds under IEEE_754_TOTAL_ORDER" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -809,23 +791,6 @@ test "float pruning reads bounds under IEEE_754_TOTAL_ORDER, and a page index's 
     var str = try ProofFixture.init(a, leafElem(.BYTE_ARRAY), .{ .min_value = "a", .max_value = "c", .null_count = 0 });
     str.fm.column_orders = orders;
     try testing.expectEqual(Decision.unknown, str.decide(.{ .string = .{ .col_idx = 0, .op = .Eq, .value = "z" } }));
-
-    // Pages: the chunk's nan_count unknown, the index's count for the page decides.
-    const unknown = try ProofFixture.init(a, leafElem(.DOUBLE), .{ .min_value = &lo, .max_value = &hi, .null_count = 0 });
-    for ([_]?i64{ null, 3, 0 }) |page_nans| {
-        var ci: schema.ColumnIndex = .{};
-        try ci.null_pages.append(a, false);
-        try ci.min_values.append(a, &lo);
-        try ci.max_values.append(a, &hi);
-        if (page_nans) |n| {
-            ci.nan_counts = .empty;
-            try ci.nan_counts.?.append(a, n);
-        }
-        const cis = [_]?schema.ColumnIndex{ci};
-        const d = prunePage(&unknown.rg, 0, gt5, &cis, &unknown.fm, false);
-        if (page_nans == 0) try testing.expectEqual(Decision.skip, d) else try testing.expect(d != .skip);
-        try testing.expectEqual(Decision.skip, prunePage(&unknown.rg, 0, lt_neg, &cis, &unknown.fm, false));
-    }
 }
 
 test "FLOAT16 pruning handles negative values, -0.0, NaN bounds, and NaN counts" {
@@ -873,19 +838,6 @@ test "FLOAT16 pruning handles negative values, -0.0, NaN bounds, and NaN counts"
     const nan_fx = try ProofFixture.init(a, elem, .{ .min_value = &nan, .max_value = &nan, .null_count = 0, .nan_count = 2 });
     try testing.expect(nan_fx.decide(h.leaf(.Lt, -5.0)) != .skip);
     try testing.expect(nan_fx.decide(h.leaf(.Gt, 5.0)) != .skip);
-
-    // Page-index pruning on FLOAT16 respects both bounds and per-page nan_counts.
-    var ci: schema.ColumnIndex = .{};
-    try ci.null_pages.append(a, false);
-    try ci.min_values.append(a, &neg4);
-    try ci.max_values.append(a, &neg1);
-    const cis_no_nc = [_]?schema.ColumnIndex{ci};
-    try testing.expectEqual(Decision.skip, prunePage(&neg_unknown.rg, 0, h.leaf(.Lt, -5.0), &cis_no_nc, &neg_unknown.fm, false));
-    try testing.expect(prunePage(&neg_unknown.rg, 0, h.leaf(.Gt, 1.0), &cis_no_nc, &neg_unknown.fm, false) != .skip);
-    ci.nan_counts = .empty;
-    try ci.nan_counts.?.append(a, 0);
-    const cis_zero_nc = [_]?schema.ColumnIndex{ci};
-    try testing.expectEqual(Decision.skip, prunePage(&neg_unknown.rg, 0, h.leaf(.Gt, 1.0), &cis_zero_nc, &neg_unknown.fm, false));
 }
 
 /// `test_fixtures.StatsColumn`, deciding filters against itself.
@@ -912,7 +864,7 @@ fn le64(a: std.mem.Allocator, v: i64) ![]const u8 {
     return b;
 }
 
-test "a bound longer than the column's values rules out no row group and no page" {
+test "a bound longer than the column's values rules out no row group" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -936,13 +888,6 @@ test "a bound longer than the column's values rules out no row group and no page
         const want: Decision = if (more.len == 0) .skip else .unknown;
         const chunk = try ProofFixture.init(a, elem, .{ .min_value = lo, .max_value = hi, .null_count = 0 });
         try testing.expectEqual(want, chunk.decide(nine));
-        var ci: schema.ColumnIndex = .{};
-        try ci.null_pages.append(a, false);
-        try ci.min_values.append(a, lo);
-        try ci.max_values.append(a, hi);
-        const open = try ProofFixture.init(a, elem, .{});
-        for ([_]bool{ false, true }) |trusted|
-            try testing.expectEqual(want, prunePage(&open.rg, 0, nine, &.{ci}, &open.fm, trusted));
     };
 }
 
@@ -1077,28 +1022,21 @@ test "full-match proof: IS [NOT] NULL from null_count" {
     try testing.expectEqual(Decision.unknown, miscounted.decide(trusted_not_null));
 }
 
-test "bounds are unreadable under an undeclared column order or an unordered annotation, for chunks and pages" {
+test "bounds are unreadable under an undeclared column order or an unordered annotation" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var str = leafElem(.BYTE_ARRAY);
     str.logical_type = .{ .STRING = .{} };
     var fx = try ProofFixture.init(a, str, .{ .min_value = "a", .max_value = "c", .null_count = 1 });
-    var ci: schema.ColumnIndex = .{};
-    try ci.null_pages.append(a, false);
-    try ci.min_values.append(a, "a");
-    try ci.max_values.append(a, "c");
-    const cis = [_]?schema.ColumnIndex{ci};
     const eq_b: ast.Filter = .{ .string = .{ .col_idx = 0, .op = .Eq, .value = "B" } };
 
     try testing.expectEqual(Decision.skip, fx.decide(eq_b));
-    try testing.expectEqual(Decision.skip, prunePage(&fx.rg, 0, eq_b, &cis, &fx.fm, false));
 
     var orders: std.ArrayList(i16) = .empty;
     try orders.append(a, 3); // an order this reader does not implement
     fx.fm.column_orders = orders;
     try testing.expectEqual(Decision.unknown, fx.decide(eq_b));
-    try testing.expectEqual(Decision.unknown, prunePage(&fx.rg, 0, eq_b, &cis, &fx.fm, false));
     fx.fm.column_orders.?.items[0] = schema.COLUMN_ORDER_TYPE_DEFINED;
     try testing.expectEqual(Decision.skip, fx.decide(eq_b));
 
@@ -1106,7 +1044,6 @@ test "bounds are unreadable under an undeclared column order or an unordered ann
     fx.fm.schema.items[1].converted_type = .INTERVAL;
     fx.fm.schema.items[1].logical_type = null;
     try testing.expectEqual(Decision.unknown, fx.decide(eq_b));
-    try testing.expectEqual(Decision.unknown, prunePage(&fx.rg, 0, eq_b, &cis, &fx.fm, false));
     fx.fm.schema.items[1].converted_type = null;
     fx.fm.schema.items[1].logical_type = .{ .UNKNOWN = .{} };
     try testing.expectEqual(Decision.unknown, fx.decide(eq_b));

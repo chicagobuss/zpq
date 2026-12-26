@@ -128,10 +128,14 @@ pub const Object = struct {
         const url = try s3.Url.parse(path);
         const tail = path[star + 1 ..];
         const prefix = url.key[0 .. url.key.len - tail.len - 1];
+        const list_prefix = if (s3.directoryBucketZone(url.bucket) != null)
+            if (std.mem.lastIndexOfScalar(u8, prefix, '/')) |slash| prefix[0 .. slash + 1] else ""
+        else
+            prefix;
         var out: std.ArrayList(store.Address) = .empty;
         var failure: ?S3Failure = null;
         const pool = try t.connections();
-        const found = s3.listViaPool(t.io, pool, a, try credentialsFor(t, url), url.bucket, prefix, &failure) catch |err|
+        const found = s3.listViaPool(t.io, pool, a, try credentialsFor(t, url), url.bucket, list_prefix, &failure) catch |err|
             return if (failure) |why| t.refused(path, err, why) else err;
         for (found) |entry| {
             const key = entry.key;

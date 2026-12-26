@@ -370,3 +370,31 @@ test "glob: paginated Azure listing preserves inline SAS, unescapes XML names, a
     try std.testing.expectError(error.BadArgs, expand(&transport, a, try std.fmt.allocPrint(a, "{s}p**.parquet?{s}", .{ base, sas }), .{}));
     try std.testing.expectError(error.BadS3Url, expand(&transport, a, try std.fmt.allocPrint(a, "{s}*.parquet?snapshot=2026-01-01T00:00:00.0000000Z", .{base}), .{}));
 }
+
+test "glob: S3 Express directory bucket lists by folder prefix, sorts keys, and handles top-level patterns" {
+    if (comptime @import("../../test_skip.zig").lacks(.posix)) return @import("../../test_skip.zig").skipNeeding(.posix, "POSIX environment fixture");
+    var fake: @import("../../io/fake_s3.zig").FakeS3 = undefined;
+    try fake.start(std.testing.allocator);
+    defer fake.deinit();
+    fake.require_session = true;
+    for ([_][]const u8{
+        "dir/p2.parquet", "dir/q1.parquet", "dir/p1.parquet", "dir/sub/p9.parquet",
+        "d2.parquet",     "d1.parquet",     "other.parquet",
+    }) |key| try fake.serveBytes(key, "x");
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var transport: store.Transport = .{ .gpa = std.testing.allocator, .io = std.testing.io, .env = try globTestEnv(a, fake.port) };
+    defer transport.deinit();
+
+    const dir_got = try globBelow(a, "s3://test--usw2-az1--x-s3/", try expand(&transport, a, "s3://test--usw2-az1--x-s3/dir/p*.parquet", .{}));
+    try std.testing.expectEqual(@as(usize, 2), dir_got.len);
+    try std.testing.expectEqualStrings("dir/p1.parquet", dir_got[0]);
+    try std.testing.expectEqualStrings("dir/p2.parquet", dir_got[1]);
+
+    const top_got = try globBelow(a, "s3://test--usw2-az1--x-s3/", try expand(&transport, a, "s3://test--usw2-az1--x-s3/d*", .{}));
+    try std.testing.expectEqual(@as(usize, 2), top_got.len);
+    try std.testing.expectEqualStrings("d1.parquet", top_got[0]);
+    try std.testing.expectEqualStrings("d2.parquet", top_got[1]);
+}

@@ -2338,6 +2338,28 @@ test "zpq inspect remote globs use pooled engine path and report zpq inspect err
     }
     // Only the valid single-star miss (`none*.parquet`) queried S3; refused patterns sent zero LIST requests.
     try t.expectEqual(lists_before + 1, fake_s3.lists);
+
+    // S3 Express directory bucket: `dir/p*.parquet` and top-level `d*` list by folder prefix and sort keys.
+    var fake_exp: zpq.io.fake_s3.FakeS3 = undefined;
+    try fake_exp.start(t.allocator);
+    defer fake_exp.deinit();
+    fake_exp.require_session = true;
+    for ([_][]const u8{ "dir/p2.parquet", "dir/q1.parquet", "dir/p1.parquet", "d2.parquet", "d1.parquet" }) |k|
+        try fake_exp.serveBytes(k, "x");
+    const exp_ep = try std.fmt.allocPrintSentinel(a, "S3_ENDPOINT_URL=http://127.0.0.1:{d}", .{fake_exp.port}, 0);
+    const exp_lines = [_:null]?[*:0]const u8{ exp_ep, "AWS_REGION=us-west-2", "AWS_ACCESS_KEY_ID=ak", "AWS_SECRET_ACCESS_KEY=sk" };
+    var exp_tr: zpq.engine.Transport = .{ .gpa = t.allocator, .io = t.io, .env = .{ .block = .{ .slice = &exp_lines } } };
+    defer exp_tr.deinit();
+
+    const exp_dir = try expandInspectArg(&exp_tr, a, "s3://test--usw2-az1--x-s3/dir/p*.parquet", .{});
+    try t.expectEqual(@as(usize, 2), exp_dir.len);
+    try t.expectEqualStrings("s3://test--usw2-az1--x-s3/dir/p1.parquet", exp_dir[0]);
+    try t.expectEqualStrings("s3://test--usw2-az1--x-s3/dir/p2.parquet", exp_dir[1]);
+
+    const exp_top = try expandInspectArg(&exp_tr, a, "s3://test--usw2-az1--x-s3/d*", .{});
+    try t.expectEqual(@as(usize, 2), exp_top.len);
+    try t.expectEqualStrings("s3://test--usw2-az1--x-s3/d1.parquet", exp_top[0]);
+    try t.expectEqualStrings("s3://test--usw2-az1--x-s3/d2.parquet", exp_top[1]);
 }
 
 test {

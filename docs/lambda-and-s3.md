@@ -124,7 +124,8 @@ If you invoke workers yourself, distinguish the two protocols. SQL, aggregate fl
 
 If a URL has an Azure SAS in it, the requests to the workers contain the whole key, and so do their answers to
 `prepare_partial` and `partial`. Don't log either of them. To keep the key out of both, set `AZURE_STORAGE_SAS_TOKEN`
-for the functions and leave it out of the URL.
+for the functions and leave it out of the URL. Patterns and joins need that: with the key in the URL, a worker without
+other credentials refuses them (`WorkerRefused`, `NoCredentials`).
 
 The coordinator checks the program revision,
 query, grouping, share and file versions. It emits an answer only after every share has arrived and

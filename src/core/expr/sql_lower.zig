@@ -1122,7 +1122,7 @@ pub const Lower = struct {
         const terms = try self.arena.alloc(syntax.Predicate, n);
         for (sides[1..], 0..) |*member, i|
             member.* = try self.side(members.items[i] orelse return error.BadValue, depth + 1);
-        try self.sidesInOneType(members.items[0..n], sides[1..]);
+        if (n > 0) try self.sidesInOneType(members.items[0..n], sides[1..]);
         for (terms, 0..) |*term, i| {
             term.* = .{ .expr_compare = .{ .left = &sides[0], .op = if (not) .NotEq else .Eq, .right = &sides[1 + i] } };
         }

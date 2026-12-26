@@ -2039,7 +2039,7 @@ test "UPDATE reports the same condition error and hint as SELECT" {
     zpq.frontend.queryError(said.report(), error.TypeMismatch, &diag);
     const expected = try t.allocator.dupe(u8, said.text());
     defer t.allocator.free(expected);
-    try t.expect(std.mem.indexOf(u8, expected, "quote the number") != null);
+    try t.expect(std.mem.indexOf(u8, expected, "BLOB compared with a number") != null);
 
     const sql = try std.fmt.allocPrint(t.allocator, "UPDATE '{s}' SET x = 1 WHERE b < 5", .{path});
     defer t.allocator.free(sql);

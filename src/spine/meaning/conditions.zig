@@ -318,11 +318,14 @@ fn refuse(diag: ?*Diag, column: Column, reason: rules_mod.Refusal) anyerror {
             break :hint Comparand.interval_hint;
         },
         .varchar_vs_number => hint: {
-            what = .of("VARCHAR compared with a number");
+            what = .of(column.meaning.name());
+            what.append(" compared with a number");
+            if (column.meaning == .binary) break :hint Comparand.blob_hint;
             break :hint "quote the number to compare as text (e.g. '2'), or CAST the column to a number";
         },
         .varchar_vs_bool => hint: {
-            what = .of("VARCHAR compared with a boolean");
+            what = .of(column.meaning.name());
+            what.append(" compared with a boolean");
             break :hint "quote the value to compare as text (e.g. 'true')";
         },
         .temporal_vs_number => hint: {

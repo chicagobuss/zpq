@@ -2235,6 +2235,50 @@ fn inDir(a: std.mem.Allocator, dir: []const u8, sql: []const u8) ![]u8 {
     return std.mem.replaceOwned(u8, a, first, "$b", try std.fmt.allocPrint(a, "'{s}/b.parquet'", .{dir}));
 }
 
+test "spine types: a BLOB beside a number is refused by that name, and what to write instead works" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeParquetFile(a, tmp.dir, "blob.parquet", &.{
+        .{ .name = "id", .meaning = C.Meaning.int64 },
+        .{ .name = "b", .meaning = C.Meaning.bytes },
+        .{ .name = "f", .meaning = .{ .binary = .{ .fixed_len = 1 } } },
+    }, .{ .len = 3, .columns = &.{
+        .{ .data = .{ .int = &.{ 1, 2, 3 } } },
+        .{ .data = .{ .bytes = &.{ "1", "7", "x" } } },
+        .{ .data = .{ .bytes = &.{ "1", "7", "x" } } },
+    } });
+    const path = try tmp.dir.realPathFileAlloc(futex_io, "blob.parquet", a);
+    const from = try std.fmt.allocPrint(a, "SELECT id FROM '{s}' WHERE ", .{path});
+    const cast = "TRY_CAST(decode(x) AS BIGINT)";
+    for ([_][]const u8{ "b", "f" }) |column| {
+        for ([_][3][]const u8{
+            .{ "x < 5", "BLOB compared with a number", cast },
+            .{ "x = 5.5", "BLOB compared with a number", cast },
+            .{ "x BETWEEN 1 AND 5", "BLOB compared with a number", cast },
+            .{ "x = 5", "CAST(BLOB AS BIGINT)", cast },
+            .{ "x IN (1, 2.5)", "CAST(BLOB AS BIGINT)", cast },
+            .{ "TRY_CAST(x AS BIGINT) < 5", "TRY_CAST(BLOB AS BIGINT)", cast },
+            .{ "x = TRUE", "BLOB compared with a boolean", "'true'" },
+        }) |case| {
+            const sql = try std.mem.concat(a, u8, &.{ from, try std.mem.replaceOwned(u8, a, case[0], "x", column) });
+            errdefer std.debug.print("{s}\n", .{sql});
+            var diag: Diag = .{};
+            var q: Query = undefined;
+            try t.expectError(error.TypeMismatch, q.init(a, sql, .{ .workers = 1 }, null, &diag));
+            try t.expectEqualStrings(case[1], diag.detail.type_mismatch.what.get());
+            try t.expect(std.mem.indexOf(u8, diag.detail.type_mismatch.hint, case[2]) != null);
+        }
+        for ([_][]const u8{ "x < '5'", cast ++ " < 5", "x < 'true' AND x = '1'" }) |instead| {
+            const sql = try std.mem.concat(a, u8, &.{ from, try std.mem.replaceOwned(u8, a, instead, "x", column) });
+            try t.expectEqualStrings("{\"id\":1}\n", try runJsonl(a, sql, 1));
+        }
+    }
+}
+
 test "spine types: BINARY, BSON, FLBA, UUID, INTERVAL — JSONL, cuts, GROUP BY, JOIN, Parquet, drift" {
     const t = std.testing;
     const a = t.allocator;

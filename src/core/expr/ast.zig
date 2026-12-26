@@ -472,10 +472,7 @@ pub const Unfit = struct {
             else
                 "only a DATE, a TIMESTAMP or a constant text casts to DATE or TIMESTAMP",
             // A VARCHAR casts to these, so it's a BLOB.
-            .cast_i8, .cast_i16, .cast_i32, .cast_i64, .cast_double => if (a.string)
-                "the file doesn't mark these bytes as text: use CAST(decode(x) AS INTEGER)"
-            else
-                "",
+            .cast_i8, .cast_i16, .cast_i32, .cast_i64, .cast_double => if (a.string) Comparand.blob_hint else "",
             // The part comes first and the times after it; the other functions take the time first.
             .date_diff, .date_trunc, .date_part => if (a.later_text) untyped else "",
             .strftime, .epoch, .epoch_ms, .to_epoch_ms, .to_epoch_us, .to_epoch_ns, .date_name, .last_day => if (a.first_text) untyped else "",
@@ -508,6 +505,9 @@ pub const Comparand = enum {
     /// What to write where a date or time met a number.
     pub const hint = "compare a DATE or TIMESTAMP with one of its own type (`ts > TIMESTAMP '2024-01-31 12:00:00'`)\n" ++
         "  and a TIME with its text (`t > '12:00:00'`); epoch_us(ts) is a TIMESTAMP as a number";
+
+    /// And where a BLOB met one.
+    pub const blob_hint = "the file doesn't mark these bytes as text: compare with a text ('5'), or use TRY_CAST(decode(x) AS BIGINT)";
 
     pub const interval_hint = "INTERVAL values can only be selected, counted, or checked for NULL";
 

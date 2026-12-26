@@ -158,7 +158,7 @@ test "fanout handler refuses unknown and impossible engine requests before conne
     defer pool.deinit();
     for ([_]struct { [*:0]const u8, []const u8, anyerror }{
         .{ "ZPQ_ENGINE=other", "{}", error.UnknownEngine },
-        .{ "ZPQ_ENGINE=spine", "{\"join\":{}}", error.UnsupportedQuery },
+        .{ "ZPQ_ENGINE=spine", "{\"join\":{}}", error.NoWorkersOrInputs },
         .{ "ZPQ_ENGINE=today", "{\"sql\":\"SELECT 1\"}", error.UnsupportedFanoutQuery },
     }) |case| {
         const lines = [_:null]?[*:0]const u8{case[0]};

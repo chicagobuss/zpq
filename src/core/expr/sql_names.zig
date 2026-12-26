@@ -402,7 +402,7 @@ fn castTarget(allocator: std.mem.Allocator, written: []const u8) Error!Spelling 
     return .{ .allocated = try std.fmt.allocPrint(allocator, "DECIMAL({d})", .{p}) };
 }
 
-fn parseTestSelectExpr(sql: [:0]const u8) !struct {
+fn parseTestSelectExpr(sql: [:0]const u8) Error!?struct {
     arena: *c.arena_t,
     expr: *const c.LpNode,
     fn deinit(self: @This()) void {
@@ -414,8 +414,14 @@ fn parseTestSelectExpr(sql: [:0]const u8) !struct {
     var msg: [*c]const u8 = null;
     var code: c_int = 0;
     const stmts = c.lp_parse_all_forms(sql.ptr, arena, c.LP_ALL_FORMS, &msg, &code);
-    if (stmts == null or stmts.*.count != 1) return error.TestUnexpectedResult;
-    const root = stmts.*.items[0] orelse return error.TestUnexpectedResult;
+    if (stmts == null or stmts.*.count != 1) {
+        c.arena_destroy(arena);
+        return null;
+    }
+    const root = stmts.*.items[0] orelse {
+        c.arena_destroy(arena);
+        return null;
+    };
     const rc = root.*.u.select.result_columns.items[0];
     return .{ .arena = arena, .expr = rc.*.u.result_column.expr };
 }
@@ -429,7 +435,7 @@ test "DECIMAL cast names match DuckDB spelling with no leaks" {
         .{ "SELECT cast(a AS decimal) FROM t", "CAST(a AS DECIMAL)" },
     };
     for (cases) |case| {
-        const p = try parseTestSelectExpr(case[0]);
+        const p = (try parseTestSelectExpr(case[0])) orelse return error.TestUnexpectedResult;
         defer p.deinit();
         const got = try ofJoin(t.allocator, p.expr);
         defer t.allocator.free(got);
@@ -447,7 +453,7 @@ test "trig and hyperbolic function names match DuckDB spelling" {
         .{ "SELECT tanh(x) FROM t", "tanh(x)" },
     };
     for (cases) |case| {
-        const p = try parseTestSelectExpr(case[0]);
+        const p = (try parseTestSelectExpr(case[0])) orelse return error.TestUnexpectedResult;
         defer p.deinit();
         const got = try of(t.allocator, p.expr);
         defer t.allocator.free(got);

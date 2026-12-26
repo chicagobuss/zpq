@@ -5,7 +5,11 @@ const std = @import("std");
 const t = std.testing;
 const query = @import("query.zig");
 const shapes = @import("shapes.zig");
+const hw = @import("../core/hw.zig");
 const Settings = @import("choose.zig").Settings;
+
+/// What a worker has of the L2 cache in these queries.
+const l2 = 1 << 20;
 
 pub const Case = struct {
     sql: []const u8,
@@ -204,6 +208,7 @@ pub fn reached(path: shapes.Path) Reached {
         } },
         // They would be more than wait otherwise, but there is room for all. Each worker counts what it has when
         // it finds that out, about 1760 rows. On a busy machine one worker can do nearly all, and be the only one.
+        // How many groups it has by then depends on its cache: with 192 KB or less, no rows of this query get here.
         .group_all_wait => .{ .by = .{
             .sql = "SELECT min(v) AS low, max(v) AS high FROM " ++ F ++
                 "ordered_budget.parquet' GROUP BY k ORDER BY low, high LIMIT 2",
@@ -695,6 +700,9 @@ fn file(a: std.mem.Allocator, sql: []const u8, settings: Settings) ![]const u8 {
 test "every fast loop is one that some query gets to, and the answer is right" {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
+    // The steps choose by the size of the cache too, so it is the same here on every machine.
+    defer hw.test_l2 = null;
+    hw.test_l2 = l2;
     var failed = false;
     for (std.enums.values(shapes.Path)) |path| {
         const case = switch (reached(path)) {

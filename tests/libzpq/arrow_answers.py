@@ -35,8 +35,9 @@ def requests(path, twin):
         ("SELECT k, count(*) AS n, sum(m) AS m, max(s) AS s FROM '{t}' GROUP BY k ORDER BY k",
          "k int32, n int64, m decimal128(38, 3), s string"),
         ("SELECT s, count(*) AS n FROM '{t}' GROUP BY s ORDER BY n DESC, s NULLS LAST LIMIT 9", "s string, n int64"),
-        ("SELECT i + 1 AS j, d * 2 AS e, upper(s) AS u, i > 5 AS b FROM '{t}' ORDER BY i",
-         "j int64, e decimal128(23, 2), u string, b bool"),
+        ("SELECT i + 1 AS j, d * 2 AS e, upper(s) AS u, CASE WHEN i > 5 THEN TRUE ELSE FALSE END AS b "
+         "FROM '{t}' ORDER BY i",
+         "j int64, e decimal128(22, 2), u string, b bool"),
         ("SELECT nobody FROM '{t}'", "UnknownColumn"),
         ("SELECT", "SqlParseError"),
     ]

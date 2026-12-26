@@ -76,7 +76,6 @@ pub fn failureMessage(err: anyerror) []const u8 {
         error.BadRangeResponse => "S3 did not return the requested byte range; check the endpoint and access",
         error.OutOfMemory => "not enough memory; reduce workers with -j 1 or use a host with more memory",
         error.NoSpaceLeft => "output storage is full; free space or choose another output path",
-        error.NoScratchDir => "no writable scratch directory; set TMPDIR to a writable directory, or give -o in one",
         error.PathTooLong, error.NameTooLong => "the path is too long; use a shorter file or directory name",
         error.ExternalColumnChunk => "column data is in another file; rewrite it as a self-contained Parquet file",
         else => "the operation failed; check the input, permissions and available storage,\n" ++
@@ -129,9 +128,6 @@ test "frontend: first-five-minutes failures explain recovery without bare error 
     const full = printed(&buffer, error.NoSpaceLeft, &.{});
     try std.testing.expect(std.mem.indexOf(u8, full, "free space") != null);
     try std.testing.expect(std.mem.indexOf(u8, full, "NoSpaceLeft") == null);
-    const scratch = printed(&buffer, error.NoScratchDir, &.{});
-    try std.testing.expect(std.mem.indexOf(u8, scratch, "set TMPDIR to a writable directory") != null);
-    try std.testing.expect(std.mem.indexOf(u8, scratch, "NoScratchDir") == null);
 
     // What a sentence says isn't followed by the name of the error.
     var diag: Diag = .{};
@@ -420,7 +416,7 @@ pub fn queryError(to: Report, err: anyerror, diag: *const Diag) void {
             .{},
         ),
         error.TruncatedPage => to.print("zpq query: {s}\n", .{failureMessage(err)}),
-        error.NoSpaceLeft, error.OutOfMemory, error.NoScratchDir => to.print("zpq query: {s}\n", .{failureMessage(err)}),
+        error.NoSpaceLeft, error.OutOfMemory => to.print("zpq query: {s}\n", .{failureMessage(err)}),
         error.SqlParseError => to.print("zpq query: invalid SQL\n", .{}),
         error.IntegerOverflowRound => to.print("zpq query: integer overflow in round\n", .{}),
         error.IntegerOverflowAbs => to.print("zpq query: integer overflow in abs\n", .{}),

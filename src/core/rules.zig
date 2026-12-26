@@ -219,7 +219,7 @@ pub const Rules = struct {
     }
 };
 
-test "rules: exhaustive compare, temporalAgg, surface, and limits" {
+test "rules: exhaustive compare, sum and avg of dates, surface, and limits" {
     const t = std.testing;
     const sql = Rules.forDialect(.sql);
     const flags = Rules.forDialect(.flags);

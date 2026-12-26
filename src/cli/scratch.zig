@@ -23,35 +23,19 @@ const scratch_dir_permissions: std.Io.Dir.Permissions = if (@import("builtin").o
 else
     .default_dir;
 
-fn mapCreateError(err: anyerror) anyerror {
-    return switch (err) {
-        error.AccessDenied, error.PermissionDenied, error.ReadOnlyFileSystem, error.NotDir => error.NoScratchDir,
-        else => err,
-    };
-}
-
-/// Make the scratch directory `dir` exclusively with `0700` permissions on POSIX, creating missing
-/// parent directories if needed. Returns `error.PathAlreadyExists` if `dir` already exists, and
-/// `error.NoScratchDir` when the parent cannot be created or written.
+/// Make the directory `dir`, for this user alone on POSIX, and any parent it lacks. `error.PathAlreadyExists` if
+/// `dir` itself is there already.
 pub fn createScratch(io: std.Io, dir: []const u8) !void {
-    const trimmed = std.mem.trimEnd(u8, dir, "/\\");
-    const leaf = if (trimmed.len == 0) dir else trimmed;
     const cwd = std.Io.Dir.cwd();
-    cwd.createDir(io, leaf, scratch_dir_permissions) catch |err| {
-        const e: anyerror = err;
-        if (e == error.FileNotFound) {
-            const parent = std.fs.path.dirname(leaf) orelse return error.NoScratchDir;
-            if (parent.len == 0 or std.mem.eql(u8, parent, leaf)) return error.NoScratchDir;
-            cwd.createDirPath(io, parent) catch |pe| return mapCreateError(pe);
-            cwd.createDir(io, leaf, scratch_dir_permissions) catch |retry_err| return mapCreateError(retry_err);
-            return;
-        }
-        return mapCreateError(e);
+    cwd.createDir(io, dir, scratch_dir_permissions) catch |err| {
+        if (err != error.FileNotFound) return err;
+        try cwd.createDirPath(io, std.fs.path.dirname(dir) orelse return err);
+        try cwd.createDir(io, dir, scratch_dir_permissions);
     };
 }
 
 /// Resolve Windows' configured temporary directory without borrowing a process environment value.
-pub fn scratchParentWindows(arena: std.mem.Allocator, dir_hint: ?[]const u8) ![]const u8 {
+fn scratchParentWindows(arena: std.mem.Allocator, dir_hint: ?[]const u8) ![]const u8 {
     if (dir_hint) |hint| return hint;
     const api = struct {
         extern "kernel32" fn GetTempPathW(u32, [*]u16) callconv(.winapi) u32;
@@ -64,7 +48,7 @@ pub fn scratchParentWindows(arena: std.mem.Allocator, dir_hint: ?[]const u8) ![]
 }
 
 /// Join a Windows scratch path while retaining drive and separator roots.
-pub fn windowsScratchJoin(arena: std.mem.Allocator, parent: []const u8, name: []const u8) ![]const u8 {
+fn windowsScratchJoin(arena: std.mem.Allocator, parent: []const u8, name: []const u8) ![]const u8 {
     if (parent.len == 2 and parent[1] == ':') return std.fmt.allocPrint(arena, "{s}{s}", .{ parent, name });
     const trimmed = std.mem.trimEnd(u8, parent, "/\\");
     const base = if (trimmed.len == 0 or (trimmed.len == 2 and trimmed[1] == ':')) parent else trimmed;
@@ -107,7 +91,7 @@ fn scratchDirPathWith(arena: std.mem.Allocator, dir_hint: ?[]const u8, env_tmp: 
 
 extern "c" fn chmod(path: [*:0]const u8, mode: c_uint) c_int;
 
-test "scratch uses writable TMPDIR, falls back to /tmp, and fails with NoScratchDir when unwritable" {
+test "scratch uses writable TMPDIR, falls back to /tmp, and fails where it can't write" {
     if (comptime @import("builtin").os.tag == .windows) return;
     var tmp = zpq.test_scratch.tmpDir(.{});
     defer tmp.cleanup();
@@ -155,11 +139,13 @@ test "scratch uses writable TMPDIR, falls back to /tmp, and fails with NoScratch
     try std.testing.expect(std.mem.startsWith(u8, from_missing, "/tmp/.zpq-pipe-"));
     const from_too_long = try scratchDirPathWith(a, null, too_long);
     try std.testing.expect(std.mem.startsWith(u8, from_too_long, "/tmp/.zpq-pipe-"));
-    // A directory that cannot be made reports NoScratchDir.
+    // Nothing is made below a directory without write permission, or below a file.
     if (!is_root) {
-        try std.testing.expectError(error.NoScratchDir, createScratch(std.testing.io, try std.fmt.allocPrint(a, "{s}/sub", .{ro})));
+        const below = try std.fmt.allocPrint(a, "{s}/sub", .{ro});
+        try std.testing.expectError(error.AccessDenied, createScratch(std.testing.io, below));
     }
-    try std.testing.expectError(error.NoScratchDir, createScratch(std.testing.io, try std.fmt.allocPrint(a, "{s}/sub", .{file})));
+    const below_file = try std.fmt.allocPrint(a, "{s}/sub", .{file});
+    try std.testing.expectError(error.NotDir, createScratch(std.testing.io, below_file));
 }
 
 test "two scratch directories named in one process differ" {

@@ -124,6 +124,7 @@ pub const columns = [_]struct { []const u8, c.Meaning }{
     .{ "DOUBLE", c.Meaning.float64 },
     .{ "BOOLEAN", .boolean },
     .{ "VARCHAR", .text },
+    .{ "JSON", .json },
     .{ "BLOB", c.Meaning.bytes },
     .{ "BLOB(4)", .{ .binary = .{ .fixed_len = 4 } } },
     .{ "UUID", .uuid },
@@ -204,6 +205,9 @@ const in_sql =
     \\FLOAT16
     \\  ? = 0.1 => double = 0.10000000149011612 computed
     \\  ? = 0.1e0 => double = 0.1 computed
+    \\  ? LIKE '0%' => UnsupportedType
+    \\  coalesce(?, ?) LIKE '0%' => UnsupportedType
+    \\  nullif(?, NULL) LIKE '0%' => UnsupportedType
     \\FLOAT
     \\  ? = 0.1 => float = 0.1
     \\  ? = 0.1e0 => never
@@ -258,27 +262,45 @@ const in_sql =
     \\  ? LIKE NULL => (NULL)
     \\  ? LIKE 5 => TypeMismatch
     \\  upper(?) LIKE 'A%' => text_fn(slot0) LIKE prefix 'A'
+    \\  coalesce(?, ?) LIKE 'a%' => coalesce(slot0, slot0) LIKE prefix 'a'
+    \\  nullif(?, NULL) LIKE 'a%' => slot0 LIKE prefix 'a'
     \\  upper(?) = 5 => TypeMismatch
     \\  upper(?) IN ('A', 'B') => text_fn(slot0) IN string
     \\  ? IS NOT NULL AND ? LIKE '%a%' AND ? = 'b' AND ? < 'c' => (IS NOT NULL AND string = 'b' AND string < 'c' AND LIKE contains 'a')
+    \\JSON
+    \\  ? = '{"a":1}' => string = '{"a":1}'
+    \\  ? LIKE 'a%' => LIKE prefix 'a'
+    \\  ? ILIKE 'A%' => ILIKE general 'a%'
+    \\  coalesce(?, ?) LIKE 'a%' => coalesce(slot0, slot0) LIKE prefix 'a'
+    \\  nullif(?, NULL) LIKE 'a%' => slot0 LIKE prefix 'a'
     \\BLOB
     \\  ? = 'abc' => string = 'abc'
     \\  ? = 5 => TypeMismatch
     \\  ? LIKE 'a%' => LIKE prefix 'a'
+    \\  coalesce(?, ?) LIKE 'a%' => coalesce(slot0, slot0) LIKE prefix 'a'
+    \\  nullif(?, NULL) LIKE 'a%' => slot0 LIKE prefix 'a'
     \\BLOB(4)
     \\  ? = 'abcd' => string = 'abcd'
     \\  ? LIKE 'a%' => UnsupportedType
+    \\  coalesce(?, ?) LIKE 'a%' => UnsupportedType
+    \\  nullif(?, NULL) LIKE 'a%' => UnsupportedType
     \\UUID
     \\  ? = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' => string = '\xa0\xee\xbc\x99\x9c\x0bN\xf8\xbbmk\xb9\xbd8\x0a\x11'
     \\  ? = 'A0EEBC999C0B4EF8BB6D6BB9BD380A11' => string = '\xa0\xee\xbc\x99\x9c\x0bN\xf8\xbbmk\xb9\xbd8\x0a\x11'
     \\  ? = 'abc' => BadValue
     \\  ? = 5 => BadValue
     \\  ? LIKE 'a%' => UnsupportedType
+    \\  coalesce(?, ?) LIKE 'a%' => UnsupportedType
+    \\  coalesce(?, ?) NOT LIKE 'a%' => UnsupportedType
+    \\  coalesce(?, ?) ILIKE 'a%' => UnsupportedType
+    \\  nullif(?, NULL) LIKE 'a%' => UnsupportedType
     \\  coalesce(?, ?) = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' => coalesce(slot0, slot0) = '\xa0\xee\xbc\x99\x9c\x0bN\xf8\xbbmk\xb9\xbd8\x0a\x11'
     \\  coalesce(?, ?) = 'abc' => BadValue
     \\INTERVAL
     \\  ? = '1 day' => TypeMismatch
     \\  ? IS NULL => IS NULL
+    \\  ? LIKE 'a%' => UnsupportedType
+    \\  nullif(?, NULL) LIKE 'a%' => UnsupportedType
     \\DATE
     \\  ? = '2024-01-02' => int32 = 19724
     \\  ? = '2024-01-02 03:04:05' => int32 = 19724
@@ -384,6 +406,8 @@ const in_flags =
     \\  ? LIKE col0 => BadValue
     \\  ? IN ('a', col0) => BadValue
     \\  ? BETWEEN 'a' AND col0 => BadValue
+    \\JSON
+    \\  ? LIKE a% => LIKE prefix 'a'
     \\UUID
     \\  ? = a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11 => string = '\xa0\xee\xbc\x99\x9c\x0bN\xf8\xbbmk\xb9\xbd8\x0a\x11'
     \\DATE
@@ -539,6 +563,33 @@ test "conditions: a column answers as an expression of the same value, IN as its
                 const computed = try passing(a, sql, tile, try print(a, "coalesce(slot0, slot0) {s} {s}", .{ op, operand })) orelse continue;
                 both += 1;
                 try t.expectEqualSlices(bool, computed, rows);
+            }
+        }
+        // LIKE / ILIKE: bare and computed columns follow the same `allowsLike` rule for every type.
+        for ([_][]const u8{ "LIKE", "NOT LIKE", "ILIKE", "NOT ILIKE" }) |op| {
+            const bare_text = try print(a, "slot0 {s} '%a%'", .{op});
+            errdefer std.debug.print("{s}: {s}\n", .{ column[0], bare_text });
+            const wrappers = [_][]const u8{
+                "coalesce(slot0, slot0)",
+                "nullif(slot0, NULL)",
+                "(CASE WHEN true THEN slot0 END)",
+            };
+            if (column[1].allowsLike()) {
+                const want = try passes(a, try sql.condition(bare_text), sql, tile);
+                for (wrappers) |w| {
+                    const expr_text = try print(a, "{s} {s} '%a%'", .{ w, op });
+                    const got = try passes(a, try sql.condition(expr_text), sql, tile);
+                    try t.expectEqualSlices(bool, want, got);
+                }
+            } else {
+                try t.expectError(error.UnsupportedType, sql.condition(bare_text));
+                const nullif_text = try print(a, "nullif(slot0, NULL) {s} '%a%'", .{op});
+                try t.expectError(error.UnsupportedType, sql.condition(nullif_text));
+                for ([_][]const u8{ "coalesce(slot0, slot0)", "(CASE WHEN true THEN slot0 END)" }) |w| {
+                    if (sql.condition(try print(a, "{s} {s} '%a%'", .{ w, op }))) |_|
+                        return error.TestExpectedError
+                    else |_| {}
+                }
             }
         }
         // Every three neighbours as a list.

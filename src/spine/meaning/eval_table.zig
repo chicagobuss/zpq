@@ -1980,7 +1980,7 @@ fn bindCastIntText(a: Operand, extra: CallExtra) ?BindResult(CastIntCtx) {
         else => return null,
     };
     if (ci.target != .i8 and ci.target != .i16 and ci.target != .i32 and ci.target != .i64) return null;
-    if (a.meaning != .text and a.meaning != .json) return null;
+    if (!a.meaning.isText()) return null;
     return .{
         .meaning = meaningOfIntType(ci.target),
         .ctx = .{ .target = ci.target, .lenient = ci.lenient },
@@ -2033,7 +2033,7 @@ fn bindCastDoubleText(a: Operand, extra: CallExtra) ?BindResult(CastDoubleCtx) {
         .cast_double => |v| v,
         else => return null,
     };
-    if (a.meaning != .text and a.meaning != .json) return null;
+    if (!a.meaning.isText()) return null;
     return .{
         .meaning = c.Meaning.float64,
         .ctx = .{ .lenient = cd.lenient },
@@ -2998,10 +2998,6 @@ pub const rules = blk: {
 // Text & regex kernels (`||`, strlen/length/strpos/ascii/chr/decode, str_test, text_fn, regexp_*)
 // ============================================================
 
-fn isTextOrBlob(m: c.Meaning) bool {
-    return m == .text or m == .binary or m == .json;
-}
-
 fn textOutMeaning(m: c.Meaning) c.Meaning {
     return if (m == .binary) .{ .binary = .{} } else .text;
 }
@@ -3082,7 +3078,7 @@ fn runConcatSlice(
 }
 
 fn bindConcat(l: Operand, r: Operand) ?BindResult(void) {
-    if (!isTextOrBlob(l.meaning) or !isTextOrBlob(r.meaning)) return null;
+    if (!l.meaning.isTextOrBytes() or !r.meaning.isTextOrBytes()) return null;
     return .{ .meaning = if (l.meaning == .binary or r.meaning == .binary) .{ .binary = .{} } else .text, .ctx = {} };
 }
 
@@ -3096,7 +3092,7 @@ fn concatKernel(_: void, a: c.Text, b: c.Text, scratch: std.mem.Allocator) anyer
 }
 
 fn bindStrlen(a: Operand) ?BindResult(void) {
-    if (!isTextOrBlob(a.meaning)) return null;
+    if (!a.meaning.isTextOrBytes()) return null;
     return .{ .meaning = c.Meaning.int64, .ctx = {} };
 }
 
@@ -3105,7 +3101,7 @@ fn strlenKernel(_: void, s: c.Text) i64 {
 }
 
 fn bindLength(a: Operand) ?BindResult(void) {
-    if (!isTextOrBlob(a.meaning)) return null;
+    if (!a.meaning.isTextOrBytes()) return null;
     return .{ .meaning = c.Meaning.int64, .ctx = {} };
 }
 
@@ -3114,7 +3110,7 @@ fn lengthKernel(_: void, s: c.Text) i64 {
 }
 
 fn bindStrpos(a: Operand, extra: CallExtra) ?BindResult([]const u8) {
-    if (!isTextOrBlob(a.meaning)) return null;
+    if (!a.meaning.isTextOrBytes()) return null;
     const needle = switch (extra) {
         .str_lit => |v| v,
         else => return null,
@@ -3127,7 +3123,7 @@ fn strposKernel(needle: []const u8, s: c.Text) i64 {
 }
 
 fn bindAscii(a: Operand) ?BindResult(void) {
-    if (!isTextOrBlob(a.meaning)) return null;
+    if (!a.meaning.isTextOrBytes()) return null;
     return .{ .meaning = c.Meaning.int32, .ctx = {} };
 }
 
@@ -3161,7 +3157,7 @@ fn decodeKernel(_: void, s: c.Text) anyerror!c.Text {
 const StrTestCtx = struct { kind: ast.StrTest, needle: []const u8 };
 
 fn bindStrTest(a: Operand, extra: CallExtra) ?BindResult(StrTestCtx) {
-    if (!isTextOrBlob(a.meaning)) return null;
+    if (!a.meaning.isTextOrBytes()) return null;
     const st = switch (extra) {
         .str_test => |v| v,
         else => return null,
@@ -3174,7 +3170,7 @@ fn strTestKernel(ctx: StrTestCtx, s: c.Text) bool {
 }
 
 fn bindTextFnRule(a: Operand, extra: CallExtra) ?BindResult(TextFn) {
-    if (!isTextOrBlob(a.meaning)) return null;
+    if (!a.meaning.isTextOrBytes()) return null;
     const tf = switch (extra) {
         .text_fn => |v| v,
         else => return null,
@@ -3203,7 +3199,7 @@ fn textFnKernel(ctx: TextFn, s: c.Text, scratch: std.mem.Allocator) anyerror!c.T
 }
 
 fn bindRegexpReplace(a: Operand, extra: CallExtra) ?BindResult(*const regex.Replace) {
-    if (!isTextOrBlob(a.meaning)) return null;
+    if (!a.meaning.isTextOrBytes()) return null;
     const re = switch (extra) {
         .re_replace => |v| v,
         else => return null,
@@ -3221,7 +3217,7 @@ fn regexpReplaceKernel(re: *const regex.Replace, s: c.Text, rs: *regex.Scratch) 
 }
 
 fn bindRegexpExtract(a: Operand, extra: CallExtra) ?BindResult(*const regex.Extract) {
-    if (!isTextOrBlob(a.meaning)) return null;
+    if (!a.meaning.isTextOrBytes()) return null;
     const re = switch (extra) {
         .re_extract => |v| v,
         else => return null,
@@ -3234,7 +3230,7 @@ fn regexpExtractKernel(re: *const regex.Extract, s: c.Text, rs: *regex.Scratch) 
 }
 
 fn bindRegexpMatches(a: Operand, extra: CallExtra) ?BindResult(*const regex.Match) {
-    if (!isTextOrBlob(a.meaning)) return null;
+    if (!a.meaning.isTextOrBytes()) return null;
     const re = switch (extra) {
         .re_match => |v| v,
         else => return null,

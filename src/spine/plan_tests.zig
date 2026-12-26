@@ -6500,7 +6500,9 @@ test "plan: string_agg, group_concat, and listagg share one text_list total, cle
         const schema: c.Schema = &.{
             .{ .name = "id", .meaning = c.Meaning.int32, .nullable = false },
             .{ .name = "s", .meaning = .text, .nullable = true },
+            .{ .name = "js", .meaning = .json, .nullable = true },
             .{ .name = "bin", .meaning = c.Meaning.bytes, .nullable = true },
+            .{ .name = "bson", .meaning = .{ .binary = .{ .always_base64 = true } }, .nullable = true },
             .{ .name = "flba", .meaning = .{ .binary = .{ .fixed_len = 4 } }, .nullable = true },
             .{ .name = "u", .meaning = .uuid, .nullable = true },
             .{ .name = "d9", .meaning = .{ .decimal = .{ .precision = 9, .scale = 2 } }, .nullable = true },
@@ -6534,19 +6536,23 @@ test "plan: string_agg, group_concat, and listagg share one text_list total, cle
         \\  listagg(s, '''') AS quote_sep,
         \\  string_agg(upper(s), '+') AS up,
         \\  string_agg(s, '|') FILTER (WHERE id > 0) AS filt,
+        \\  string_agg(js, ';') AS j_out,
         \\  string_agg(bin, ',') AS b_out,
+        \\  string_agg(bson, ',') AS bs_out,
         \\  string_agg(flba, ',') AS f_out
         \\FROM tbl
     ;
     var bound = try bind.bind(a, &programs, .{ .describe = Tbl.desc }, sql, .{});
     const out_s = bound.relations[bound.root.index()].schema;
-    try t.expectEqual(@as(usize, 8), out_s.len);
-    for (out_s[0..6]) |f| {
+    try t.expectEqual(@as(usize, 10), out_s.len);
+    for (out_s[0..7]) |f| {
         try t.expect(f.meaning.eql(.text));
         try t.expect(f.nullable);
     }
-    try t.expect(out_s[6].meaning == .binary and out_s[6].meaning.binary.fixed_len == null and out_s[6].nullable);
     try t.expect(out_s[7].meaning == .binary and out_s[7].meaning.binary.fixed_len == null and out_s[7].nullable);
+    try t.expect(out_s[8].meaning == .binary and out_s[8].meaning.binary.fixed_len == null and
+        out_s[8].meaning.binary.always_base64 and out_s[8].nullable);
+    try t.expect(out_s[9].meaning == .binary and out_s[9].meaning.binary.fixed_len == null and out_s[9].nullable);
 
     const planned = try choose.choose(a, &bound, &programs, .{ .workers = 1 });
     var found_group: ?c.GroupPlan = null;
@@ -6554,13 +6560,15 @@ test "plan: string_agg, group_concat, and listagg share one text_list total, cle
         if (step.op == .group) found_group = step.op.group;
     }
     const gp = found_group.?;
-    try t.expectEqual(@as(usize, 8), gp.answers.len);
-    try t.expectEqual(@as(usize, 5), gp.totals.len);
+    try t.expectEqual(@as(usize, 10), gp.answers.len);
+    try t.expectEqual(@as(usize, 7), gp.totals.len);
     for (0..4) |i| try t.expectEqual(@as(u32, 0), gp.answers[i].of);
     try t.expectEqual(@as(u32, 1), gp.answers[4].of);
     try t.expectEqual(@as(u32, 2), gp.answers[5].of);
     try t.expectEqual(@as(u32, 3), gp.answers[6].of);
     try t.expectEqual(@as(u32, 4), gp.answers[7].of);
+    try t.expectEqual(@as(u32, 5), gp.answers[8].of);
+    try t.expectEqual(@as(u32, 6), gp.answers[9].of);
     try t.expectEqualStrings(",", gp.answers[0].as.joined);
     try t.expectEqualStrings("|", gp.answers[1].as.joined);
     try t.expectEqualStrings("", gp.answers[2].as.joined);
@@ -6597,10 +6605,16 @@ test "plan: string_agg, group_concat, and listagg share one text_list total, cle
         .{ "SELECT string_agg(u, ',') FROM tbl", error.UnsupportedAggType },
         .{ "SELECT string_agg(t96, ',') FROM tbl", error.TypeMismatch },
         .{ "SELECT string_agg(iv, ',') FROM tbl", error.TypeMismatch },
+        .{ "SELECT quantile_cont(js, 0.5) FROM tbl", error.UnsupportedAggType },
+        .{ "SELECT var_samp(js) FROM tbl", error.UnsupportedAggType },
     }) |case| {
         diag = .{};
         try t.expectError(case[1], bind.bind(a, &programs, .{ .describe = Tbl.desc }, case[0], .{}));
     }
+    diag = .{};
+    const var_js = "SELECT var_samp(js) FROM tbl";
+    try t.expectError(error.UnsupportedAggType, bind.bind(a, &programs, .{ .describe = Tbl.desc }, var_js, .{}));
+    try t.expectEqualStrings("CAST the text to a number", diag.detail.type_mismatch.hint);
     diag = .{};
     try t.expectError(error.TypeMismatch, bind.bind(a, &programs, .{ .describe = Tbl.desc }, "SELECT string_agg(t96, ',') FROM tbl", .{}));
     try t.expectEqualStrings("string_agg(INT96)", diag.detail.type_mismatch.what.get());

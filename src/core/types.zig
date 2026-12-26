@@ -124,6 +124,26 @@ pub const Meaning = union(enum) {
         };
     }
 
+    /// Whether `m` is UTF-8 text (`VARCHAR`, `ENUM`, or `JSON`).
+    pub fn isText(m: Meaning) bool {
+        return m == .text or m == .json;
+    }
+
+    /// Whether text functions and `string_agg` read `m`'s bytes directly (`VARCHAR`, `ENUM`, `JSON`, `BLOB`, `BSON`),
+    /// never structured fixed-width types (`UUID`, `INTERVAL`).
+    pub fn isTextOrBytes(m: Meaning) bool {
+        return m.isText() or m == .binary;
+    }
+
+    /// Whether `LIKE` and `ILIKE` may read `m`: text (`VARCHAR`, `ENUM`, `JSON`) or free-length `BYTE_ARRAY`
+    /// (`BLOB`, `BSON`), never `FIXED_LEN_BYTE_ARRAY`, `UUID`, or `INTERVAL`.
+    pub fn allowsLike(m: Meaning) bool {
+        return switch (m) {
+            .binary => |b| b.fixed_len == null,
+            else => m.isTextOrBytes(),
+        };
+    }
+
     pub fn eql(a: Meaning, b: Meaning) bool {
         return std.meta.eql(a, b);
     }

@@ -10553,3 +10553,127 @@ test "spine: tracked fixture regressions (V2 miscounted nulls, empty-first multi
         try t.expectEqualStrings("{\"n\":8,\"m\":6}\n", got);
     }
 }
+
+test "spine types: LIKE, ILIKE, and string_agg share one text rule across bare and computed expressions" {
+    const t = std.testing;
+    const update = @import("update.zig");
+    var tmp = @import("../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // UUID with raw byte 0x2d ('-') in row 1 so a raw-byte LIKE '%-%' would return a row if not refused.
+    const fields = [_]C.Field{
+        .{ .name = "id", .meaning = C.Meaning.int64 },
+        .{ .name = "s", .meaning = .text, .nullable = true },
+        .{ .name = "js", .meaning = .json, .nullable = true },
+        .{ .name = "bin", .meaning = C.Meaning.bytes, .nullable = true },
+        .{ .name = "bson", .meaning = .{ .binary = .{ .always_base64 = true } }, .nullable = true },
+        .{ .name = "flba", .meaning = .{ .binary = .{ .fixed_len = 4 } }, .nullable = true },
+        .{ .name = "u", .meaning = .uuid, .nullable = true },
+        .{ .name = "iv", .meaning = .interval, .nullable = true },
+        .{ .name = "f16", .meaning = C.Meaning.float16, .nullable = true },
+    };
+    const ids = [_]i64{ 1, 2 };
+    const strs = [_]C.Text{ "a-10", "b-20" };
+    const jsons = [_]C.Text{ "{\"k\":10}", "{\"k\":20}" };
+    const bins = [_]C.Text{ "a-10", "b_20" };
+    const bsons = [_]C.Text{ "a-10", "b_20" };
+    const flbas = [_]C.Text{ "a-10", "b_20" };
+    const uuids = [_]C.Text{
+        "\x2d\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01",
+        "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02",
+    };
+    const ivs = [_]C.Text{
+        "\x2d\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01",
+        "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02",
+    };
+    const f16s = [_]f64{ 0.5, 1.5 };
+    try writeParquetFile(a, tmp.dir, "like_rule.parquet", &fields, .{ .len = 2, .columns = &.{
+        .{ .data = .{ .int = &ids } },
+        .{ .data = .{ .bytes = &strs } },
+        .{ .data = .{ .bytes = &jsons } },
+        .{ .data = .{ .bytes = &bins } },
+        .{ .data = .{ .bytes = &bsons } },
+        .{ .data = .{ .bytes = &flbas } },
+        .{ .data = .{ .bytes = &uuids } },
+        .{ .data = .{ .bytes = &ivs } },
+        .{ .data = .{ .double = &f16s } },
+    } });
+    const path = try tmp.dir.realPathFileAlloc(futex_io, "like_rule.parquet", a);
+
+    // 1. UUID, FLBA(4), INTERVAL, and FLOAT16 refuse LIKE/ILIKE bare and computed across every SQL clause.
+    const refused = [_][]const u8{
+        "SELECT id FROM '{s}' WHERE u LIKE '%-%'",
+        "SELECT id FROM '{s}' WHERE coalesce(u, u) LIKE '%-%'",
+        "SELECT id FROM '{s}' WHERE coalesce(u, u) NOT LIKE '%-%'",
+        "SELECT id FROM '{s}' WHERE coalesce(u, u) ILIKE '%-%'",
+        "SELECT id FROM '{s}' WHERE nullif(u, NULL) LIKE '%-%'",
+        "SELECT id FROM '{s}' WHERE (CASE WHEN true THEN u END) LIKE '%-%'",
+        "SELECT id, CASE WHEN coalesce(u, u) LIKE '%-%' THEN 1 ELSE 0 END AS c FROM '{s}'",
+        "SELECT id FROM (SELECT id, coalesce(u, u) AS u2 FROM '{s}') t WHERE u2 LIKE '%-%'",
+        "SELECT id FROM '{s}' GROUP BY id, u HAVING coalesce(u, u) LIKE '%-%'",
+        "SELECT count(*) FILTER (WHERE coalesce(u, u) LIKE '%-%') AS n FROM '{s}'",
+        "SELECT id FROM '{s}' WHERE flba LIKE '%-%'",
+        "SELECT id FROM '{s}' WHERE coalesce(flba, flba) LIKE '%-%'",
+        "SELECT id FROM '{s}' WHERE nullif(flba, NULL) ILIKE '%a%'",
+        "SELECT id FROM '{s}' WHERE (CASE WHEN true THEN flba END) LIKE '%-%'",
+        "SELECT id FROM '{s}' WHERE iv LIKE '%-%'",
+        "SELECT id FROM '{s}' WHERE nullif(iv, NULL) LIKE '%-%'",
+        "SELECT id FROM '{s}' WHERE nullif(iv, NULL) NOT LIKE '%-%'",
+        "SELECT id FROM '{s}' WHERE f16 LIKE '%0%'",
+        "SELECT id FROM '{s}' WHERE coalesce(f16, f16) LIKE '%0%'",
+    };
+    inline for (refused) |tmpl| {
+        const sql = try std.fmt.allocPrint(a, tmpl, .{path});
+        errdefer std.debug.print("expected UnsupportedType: {s}\n", .{sql});
+        try t.expectError(error.UnsupportedType, runJsonl(a, sql, 1));
+    }
+    // UPDATE WHERE refuses bare and computed UUID/FLBA LIKE alike without rewriting the file.
+    for ([_][]const u8{ "u LIKE '%-%'", "coalesce(u, u) LIKE '%-%'", "coalesce(flba, flba) LIKE '%-%'" }) |where| {
+        const sql = try std.fmt.allocPrint(a, "UPDATE '{s}' SET id = 99 WHERE {s}", .{ path, where });
+        var stmt: update.Statement = undefined;
+        try t.expect(try stmt.init(t.allocator, sql, .{}));
+        defer stmt.deinit();
+        var problem: update.Problem = .{};
+        try t.expectError(error.UnsupportedType, update.run(&stmt, futex_io, .{}, &problem));
+    }
+
+    // 2. JSON, VARCHAR, free BYTE_ARRAY, and BSON work bare and computed, including --filter and string_agg.
+    const same = [_]struct { []const u8, []const u8, []const u8 }{
+        .{ "js LIKE '%10%'", "coalesce(js, js) LIKE '%10%'", "{\"id\":1}\n" },
+        .{ "js ILIKE '%K\":10%'", "nullif(js, NULL) ILIKE '%K\":10%'", "{\"id\":1}\n" },
+        .{ "s LIKE '%10%'", "coalesce(s, s) LIKE '%10%'", "{\"id\":1}\n" },
+        .{ "bin LIKE '%-%'", "coalesce(bin, bin) LIKE '%-%'", "{\"id\":1}\n" },
+        .{ "bson LIKE '%-%'", "coalesce(bson, bson) LIKE '%-%'", "{\"id\":1}\n" },
+        .{
+            "CAST(u AS VARCHAR) LIKE '%-%'",
+            "coalesce(CAST(u AS VARCHAR), '') LIKE '%-%'",
+            "{\"id\":1}\n{\"id\":2}\n",
+        },
+    };
+    for (same) |pair| {
+        const qa = try std.fmt.allocPrint(a, "SELECT id FROM '{s}' WHERE {s} ORDER BY id", .{ path, pair[0] });
+        const qb = try std.fmt.allocPrint(a, "SELECT id FROM '{s}' WHERE {s} ORDER BY id", .{ path, pair[1] });
+        const got_a = try runJsonl(a, qa, 1);
+        const got_b = try runJsonl(a, qb, 1);
+        try t.expectEqualStrings(pair[2], got_a);
+        try t.expectEqualStrings(pair[2], got_b);
+    }
+    const agg_js = try runJsonl(a, try std.fmt.allocPrint(a, "SELECT string_agg(js, ';') AS x FROM '{s}'", .{path}), 1);
+    try t.expectEqualStrings("{\"x\":\"{\\\"k\\\":10};{\\\"k\\\":20}\"}\n", agg_js);
+
+    // Flag --filter accepts JSON LIKE just like SQL.
+    var fq: Query = undefined;
+    try fq.initSource(a, .{ .flags = .{
+        .inputs = &.{path},
+        .filter = "js LIKE '%10%'",
+        .aggregate = "count(*) AS n",
+    } }, null, .{ .workers = 1 }, null, null);
+    defer fq.deinit();
+    var aw: std.Io.Writer.Allocating = .init(a);
+    var sink = jsonl.Sink.init(fq.schema(), &aw.writer, null);
+    _ = try fq.run(a, sink.sink());
+    try t.expectEqualStrings("{\"n\":1}\n", aw.written());
+}

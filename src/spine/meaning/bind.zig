@@ -5008,8 +5008,8 @@ fn matchesAggRefusal(kind: @FieldType(AggRefusal, "kind"), prog: programs_mod.Pr
         .null_only => m == .null_only,
         .float32_any => m.eql(.float32) or (prog.does == .value and prog.does.value.involvesFloat()),
         .temporal => m == .date or m == .time or m == .timestamp,
-        .bytes_any => m == .text or m == .binary or m == .uuid,
-        .not_text_or_binary => m != .text and m != .binary,
+        .bytes_any => m.isTextOrBytes() or m == .uuid,
+        .not_text_or_binary => !m.isTextOrBytes(),
     };
 }
 
@@ -5019,7 +5019,7 @@ fn hintFor(kind: @FieldType(AggRefusal, "kind"), arg: c.Meaning) []const u8 {
         .non_column => "it takes a column, not an expression",
         .decimal => "CAST the DECIMAL to DOUBLE",
         .computed_float, .float32_any => "CAST the FLOAT to DOUBLE",
-        .bytes_any => if (arg == .text) number_hint else "",
+        .bytes_any => if (arg.isText()) number_hint else "",
         // UBIGINT has no CAST to VARCHAR yet.
         .not_text_or_binary => if (!arg.eql(.uint64)) "CAST the value to VARCHAR" else "",
         else => "",
@@ -5068,7 +5068,7 @@ fn temporalAggRaw(kind: enum { sum, avg }, rules: Programs.Rules) bool {
 }
 
 fn notANumber(diag: ?*Diag, fn_name: []const u8, arg: c.Meaning) error{UnsupportedAggType} {
-    setTypeMismatch(diag, fn_name, arg, if (arg == .text) number_hint else "");
+    setTypeMismatch(diag, fn_name, arg, if (arg.isText()) number_hint else "");
     return error.UnsupportedAggType;
 }
 

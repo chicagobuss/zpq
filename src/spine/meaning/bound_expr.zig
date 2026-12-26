@@ -1223,10 +1223,6 @@ fn bindStrftime(ctx: BindCtx, raw_args: []const *const syntax.Expr, depth: u32) 
     return error.TypeMismatch;
 }
 
-fn isTextOrBlobMeaning(m: c.Meaning) bool {
-    return m == .text or m == .binary or m == .json;
-}
-
 fn parseIntLitArg(ctx: BindCtx, raw: *const syntax.Expr, depth: u32) anyerror!?i64 {
     const node = try bindNode(ctx, raw.*, depth + 1);
     if (node != .literal or node.literal.int_lit == null or node.meaning() != .int) return null;
@@ -1263,7 +1259,7 @@ fn bindStrpos(ctx: BindCtx, raw_args: []const *const syntax.Expr, depth: u32) an
     const a0 = try bindNode(ctx, raw_args[0].*, depth + 1);
     try rejectU64(a0.meaning());
     const a0_null = a0.meaning() == .null_only;
-    if (!a0_null and !isTextOrBlobMeaning(a0.meaning())) return error.TypeMismatch;
+    if (!a0_null and !a0.meaning().isTextOrBytes()) return error.TypeMismatch;
     if (raw_args[1].* == .null_) {
         const h = try ctx.checkHeight(@max(1, a0.depth()));
         return makeEvalOrNull(ctx.arena, c.Meaning.int64, &.{a0}, h);
@@ -1282,7 +1278,7 @@ fn bindStrTest(ctx: BindCtx, st: ast.StrTest, raw_args: []const *const syntax.Ex
     const a0 = try bindNode(ctx, raw_args[0].*, depth + 1);
     try rejectU64(a0.meaning());
     const a0_null = a0.meaning() == .null_only;
-    if (!a0_null and !isTextOrBlobMeaning(a0.meaning())) return error.TypeMismatch;
+    if (!a0_null and !a0.meaning().isTextOrBytes()) return error.TypeMismatch;
     const a1_null = raw_args[1].* == .null_;
     if (st == .contains and a0_null and a1_null) return error.TypeMismatch;
     if (!a1_null and raw_args[1].* != .string) return error.TypeMismatch;
@@ -1303,7 +1299,7 @@ fn bindConcat(ctx: BindCtx, raw_args: []const *const syntax.Expr, depth: u32) an
         const b = try bindNode(ctx, raw.*, depth + 1);
         try rejectU64(b.meaning());
         // `concat` accepts NULL literals and Parquet NULL-type columns (yielding ""), unlike `concat_ws`.
-        if (!isTextOrBlobMeaning(b.meaning()) and b.meaning() != .null_only) {
+        if (!b.meaning().isTextOrBytes() and b.meaning() != .null_only) {
             return error.TypeMismatch;
         }
         if (b.meaning() == .binary) any_blob = true;
@@ -1331,7 +1327,7 @@ fn bindConcatWs(ctx: BindCtx, raw_args: []const *const syntax.Expr, depth: u32) 
     for (raw_args[1..], args) |raw, *dst| {
         const b = try bindNode(ctx, raw.*, depth + 1);
         try rejectU64(b.meaning());
-        if (!isTextOrBlobMeaning(b.meaning())) return error.TypeMismatch;
+        if (!b.meaning().isTextOrBytes()) return error.TypeMismatch;
         if (b.meaning() == .binary) any_blob = true;
         deepest = @max(deepest, b.depth());
         const ptr = try ctx.arena.create(BoundExpr);
@@ -1439,7 +1435,7 @@ fn bindRegexpReplace(ctx: BindCtx, raw_args: []const *const syntax.Expr, depth: 
     if (raw_args.len == 4 and raw_args[3].* != .string) return error.TypeMismatch;
     const child = try bindNode(ctx, raw_args[0].*, depth + 1);
     try rejectU64(child.meaning());
-    if (!isTextOrBlobMeaning(child.meaning())) return error.TypeMismatch;
+    if (!child.meaning().isTextOrBytes()) return error.TypeMismatch;
     const re = try ctx.arena.create(regex.Replace);
     re.* = try .compile(ctx.arena, raw_args[1].string, raw_args[2].string, if (raw_args.len == 4) raw_args[3].string else "");
     if (eval_table.bindFuncWith(.regexp_replace, &.{child.operand()}, .{ .re_replace = re })) |bound| {
@@ -1454,7 +1450,7 @@ fn bindRegexpExtract(ctx: BindCtx, raw_args: []const *const syntax.Expr, depth: 
     if (raw_args[1].* != .string) return error.TypeMismatch;
     const child = try bindNode(ctx, raw_args[0].*, depth + 1);
     try rejectU64(child.meaning());
-    if (!isTextOrBlobMeaning(child.meaning())) return error.TypeMismatch;
+    if (!child.meaning().isTextOrBytes()) return error.TypeMismatch;
     var group: u32 = 0;
     if (raw_args.len >= 3) {
         const g = try parseIntLitArg(ctx, raw_args[2], depth) orelse return error.TypeMismatch;
@@ -1477,7 +1473,7 @@ fn bindRegexpMatches(ctx: BindCtx, raw_args: []const *const syntax.Expr, depth: 
     if (raw_args.len == 3 and raw_args[2].* != .string) return error.TypeMismatch;
     const child = try bindNode(ctx, raw_args[0].*, depth + 1);
     try rejectU64(child.meaning());
-    if (!isTextOrBlobMeaning(child.meaning())) return error.TypeMismatch;
+    if (!child.meaning().isTextOrBytes()) return error.TypeMismatch;
     const re = try ctx.arena.create(regex.Match);
     re.* = try .compile(ctx.arena, raw_args[1].string, if (raw_args.len == 3) raw_args[2].string else "");
     if (eval_table.bindFuncWith(.regexp_matches, &.{child.operand()}, .{ .re_match = re })) |bound| {

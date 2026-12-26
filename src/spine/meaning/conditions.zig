@@ -622,12 +622,7 @@ fn setOf(arena: std.mem.Allocator, slot: usize, negated: bool, members: []const 
 
 fn likeColumn(ctx: BindCtx, x: @FieldType(syntax.Predicate, "like")) anyerror!BoundFilter {
     const column = try Column.of(ctx, .{ .column = x.column });
-    const readable = switch (column.meaning) {
-        .text => true,
-        .binary => |bytes| bytes.fixed_len == null,
-        else => false,
-    };
-    if (!readable) {
+    if (!column.meaning.allowsLike()) {
         Diag.set(ctx.diag, column.name, .{ .like_non_string = .{ .type_name = column.meaning.name() } });
         return error.UnsupportedType;
     }
@@ -644,7 +639,7 @@ fn likeColumn(ctx: BindCtx, x: @FieldType(syntax.Predicate, "like")) anyerror!Bo
 
 fn likeExpression(ctx: BindCtx, x: @FieldType(syntax.Predicate, "expr_like"), depth: u32) anyerror!BoundFilter {
     const left = try side(ctx, x.expr.*, depth);
-    if (x.expr.* != .null_ and left.meaning().lane() != .bytes) {
+    if (x.expr.* != .null_ and !left.meaning().allowsLike()) {
         Diag.set(ctx.diag, "LIKE", .{ .like_non_string = .{ .type_name = left.meaning().name() } });
         return error.UnsupportedType;
     }

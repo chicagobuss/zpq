@@ -250,7 +250,7 @@ pub fn handleWithColumns(io: std.Io, allocator: std.mem.Allocator, env: std.proc
                 .partial_join_aggregate_version = 1,
                 .replicated_join_max_bytes = @as(usize, 64 << 20),
                 .aligned_join_version = 1,
-                .part_version = @as(?u32, if (has_spine) request.part_version else null),
+                .part_version = request.part_version,
                 .sql = has_sql,
             }, .{});
         if (comptime !has_sql) {
@@ -562,9 +562,6 @@ fn runSql(
 const has_sql = @hasDecl(zpq.core.expr.sql_parser, "parseSqlQuery");
 const no_sql_message = "this build has no SQL frontend (built with -Dsql=false)";
 
-/// Whether this program has the new engine.
-const has_spine = @hasDecl(zpq.spine, "Query");
-
 /// The new engine's answer to a request, or what it says about an error.
 fn runSpine(
     io: std.Io,
@@ -579,81 +576,79 @@ fn runSpine(
     trace: ?*TraceTarget,
     asked: ?*const worker.Asked,
 ) ![]u8 {
-    if (comptime !has_spine) unreachable else {
-        const answers = @import("answer.zig");
-        const captured: Captured = .begin();
-        defer captured.end();
-        var diag: Diag = .{};
-        var capped: Capped = .{ .parent = allocator, .cap = result_cap.memory() };
-        const setting: answers.Setting = .{
-            .gpa = allocator,
-            .io = io,
-            .env = env,
-            .connections = try pool.ensure(allocator),
-            .pool = pool,
-            .memory = options.max_memory,
-            .workers = workersOf(options.parallelism, env),
-            .scan_all = options.scan_all,
-            .trust_stats = options.trust_stats,
-            .admit = spineAdmission(pool, env, options.max_memory),
-            .profiler = options.profiler,
-            .trace = trace,
-            .diag = &diag,
-        };
-        if (req.part) |*part| {
-            const answer = runPart(setting, capped.allocator(), req.operation, part, result_cap) catch |err| {
-                if (capped.hit) return resultTooLarge(allocator, result_cap);
-                if (err == error.OutOfMemory) return err;
-                if (err == error.ProfileUrlConflict) return refusedTrace(allocator, err);
-                // A request with a join in JSON has always been told so by this name.
-                const joins = if (part.flags) |flags| flags.join != null else false;
-                const no_memory = err == error.ExceededMemoryBudget and diag.detail == .memory;
-                if (joins and no_memory and diag.detail.memory.join_table) {
-                    return engineError(allocator, error.JoinBuildExceedsBudget, &diag);
-                }
-                return withTypes(setting, part, err, try explained(allocator, err, &diag));
-            };
-            return result_cap.admit(allocator, answer);
-        }
-        if (req.operation == .prepare_aggregate) {
-            var arena: std.heap.ArenaAllocator = .init(allocator);
-            defer arena.deinit();
-            return worker.prepare(setting, allocator, arena.allocator(), req, result_cap.bytes) catch |err|
-                if (err == error.OutOfMemory) err else engineError(allocator, worker.nameOf(err, &diag), &diag);
-        }
-        const pieces = try flagPieces(allocator, req);
-        defer if (pieces) |p| allocator.free(p);
-        const flags = if (asked) |it| it.flags else flagsOf(req, pieces);
-        const grouped = asked != null or req.aggregate != null or req.group_by != null;
-        const answer = if (grouped and options.bloom_filters.len > 0)
-            error.BloomFilterNeedsRows
-        else if (columns) |taker|
-            answers.arrow(setting, capped.allocator(), if (req.sql) |text| .{ .sql = text } else .{ .flags = flags }, taker.spine)
-        else if (req.sql) |text|
-            answers.sql(setting, capped.allocator(), text)
-        else if (options.output) |path|
-            answers.write(setting, allocator, flags, .{
-                .path = path,
-                .codec = options.codec,
-                .limit = options.max_memory_explicit,
-                .parquet_version = options.parquet_version,
-                .compress_priority = options.compress_priority,
-                .row_group = options.row_group,
-                .dictionary_blooms = options.bloom_filters_enabled,
-                .blooms = options.bloom_filters,
-                .fsync = options.fsync,
-                .staged = staged,
-                .max_result_bytes = result_cap.bytes,
-            })
-        else
-            answers.aggregate(setting, capped.allocator(), flags, asked);
-        return result_cap.admit(allocator, answer catch |err| {
-            if (capped.hit or err == error.ResultTooLarge) return resultTooLarge(allocator, result_cap);
+    const answers = @import("answer.zig");
+    const captured: Captured = .begin();
+    defer captured.end();
+    var diag: Diag = .{};
+    var capped: Capped = .{ .parent = allocator, .cap = result_cap.memory() };
+    const setting: answers.Setting = .{
+        .gpa = allocator,
+        .io = io,
+        .env = env,
+        .connections = try pool.ensure(allocator),
+        .pool = pool,
+        .memory = options.max_memory,
+        .workers = workersOf(options.parallelism, env),
+        .scan_all = options.scan_all,
+        .trust_stats = options.trust_stats,
+        .admit = spineAdmission(pool, env, options.max_memory),
+        .profiler = options.profiler,
+        .trace = trace,
+        .diag = &diag,
+    };
+    if (req.part) |*part| {
+        const answer = runPart(setting, capped.allocator(), req.operation, part, result_cap) catch |err| {
+            if (capped.hit) return resultTooLarge(allocator, result_cap);
             if (err == error.OutOfMemory) return err;
             if (err == error.ProfileUrlConflict) return refusedTrace(allocator, err);
-            return if (asked != null) engineError(allocator, worker.nameOf(err, &diag), &diag) else explained(allocator, err, &diag);
-        });
+            // A request with a join in JSON has always been told so by this name.
+            const joins = if (part.flags) |flags| flags.join != null else false;
+            const no_memory = err == error.ExceededMemoryBudget and diag.detail == .memory;
+            if (joins and no_memory and diag.detail.memory.join_table) {
+                return engineError(allocator, error.JoinBuildExceedsBudget, &diag);
+            }
+            return withTypes(setting, part, err, try explained(allocator, err, &diag));
+        };
+        return result_cap.admit(allocator, answer);
     }
+    if (req.operation == .prepare_aggregate) {
+        var arena: std.heap.ArenaAllocator = .init(allocator);
+        defer arena.deinit();
+        return worker.prepare(setting, allocator, arena.allocator(), req, result_cap.bytes) catch |err|
+            if (err == error.OutOfMemory) err else engineError(allocator, worker.nameOf(err, &diag), &diag);
+    }
+    const pieces = try flagPieces(allocator, req);
+    defer if (pieces) |p| allocator.free(p);
+    const flags = if (asked) |it| it.flags else flagsOf(req, pieces);
+    const grouped = asked != null or req.aggregate != null or req.group_by != null;
+    const answer = if (grouped and options.bloom_filters.len > 0)
+        error.BloomFilterNeedsRows
+    else if (columns) |taker|
+        answers.arrow(setting, capped.allocator(), if (req.sql) |text| .{ .sql = text } else .{ .flags = flags }, taker.spine)
+    else if (req.sql) |text|
+        answers.sql(setting, capped.allocator(), text)
+    else if (options.output) |path|
+        answers.write(setting, allocator, flags, .{
+            .path = path,
+            .codec = options.codec,
+            .limit = options.max_memory_explicit,
+            .parquet_version = options.parquet_version,
+            .compress_priority = options.compress_priority,
+            .row_group = options.row_group,
+            .dictionary_blooms = options.bloom_filters_enabled,
+            .blooms = options.bloom_filters,
+            .fsync = options.fsync,
+            .staged = staged,
+            .max_result_bytes = result_cap.bytes,
+        })
+    else
+        answers.aggregate(setting, capped.allocator(), flags, asked);
+    return result_cap.admit(allocator, answer catch |err| {
+        if (capped.hit or err == error.ResultTooLarge) return resultTooLarge(allocator, result_cap);
+        if (err == error.OutOfMemory) return err;
+        if (err == error.ProfileUrlConflict) return refusedTrace(allocator, err);
+        return if (asked != null) engineError(allocator, worker.nameOf(err, &diag), &diag) else explained(allocator, err, &diag);
+    });
 }
 
 /// Where the trace of a query is to go. An upload replaces what is there, so none begins before it's known that the query
@@ -845,7 +840,7 @@ fn engineFor(
     const asked = zpq.route.forTests(env) catch |err| return .{ .refused = try engineError(allocator, err, &.{}) };
     if (req.part != null or req.plan != null or req.operation == .prepare_aggregate or req.operation.isPartial()) {
         // A part of a query that others share: only the new engine knows those.
-        return if (has_spine and asked != .today) .{ .engine = .spine } else .{ .refused = try engineError(allocator, error.UnsupportedQuery, &.{}) };
+        return if (asked != .today) .{ .engine = .spine } else .{ .refused = try engineError(allocator, error.UnsupportedQuery, &.{}) };
     }
     if (comptime !has_sql) {
         if (req.sql != null) return .{ .refused = try rejectResponse(allocator, "engine", "SqlNotCompiledIn", "message", no_sql_message) };

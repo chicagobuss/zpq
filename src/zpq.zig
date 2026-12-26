@@ -50,8 +50,7 @@ pub const core = struct {
         pub const parse_admit = @import("core/expr/parse_admit.zig");
         pub const eval = @import("core/expr/eval.zig");
         pub const agg = @import("core/expr/agg.zig");
-        // The SQL frontend (CLI and libzpq) is excluded from the Lambda
-        // build, so the module isn't compiled there (no @cImport, no C dep).
+        // `-Dsql=false` leaves the SQL frontend out of the CLI and the Lambda, with liteparser and its @cImport.
         pub const sql_parser = if (@import("build_options").enable_sql)
             @import("core/expr/sql_parser.zig")
         else

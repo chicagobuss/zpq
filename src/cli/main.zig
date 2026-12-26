@@ -1107,7 +1107,7 @@ fn runParsed(
     } else null else options.query;
     const q: Query = .{ .init = init, .options = options, .diag = diag, .arena = arena };
     const q_str = query orelse return execute(q, null);
-    // The SQL frontend is an opt-in build feature. When compiled out (`-Dsql=false`, or any Lambda build)
+    // The SQL frontend is an opt-in build feature. When compiled out (`-Dsql=false`)
     // `sql_parser` is an empty stub, so its calls must sit inside a comptime-TRUE branch.
     if (comptime build_options.enable_sql) {
         return engine.sql_open.run(void, .{

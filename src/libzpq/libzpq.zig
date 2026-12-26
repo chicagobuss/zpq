@@ -330,7 +330,7 @@ export fn zpq_run_arrow(ctx: ?*Ctx, request_json: ?[*]const u8, len: usize, out_
 fn arrowProducer(state: *arrow.State) void {
     const ctx: *Ctx = @ptrCast(@alignCast(state.context));
     defer ctx.leave();
-    const response = service.handleWithColumns(ctx.threaded.io(), gpa, processEnviron(), state.body, &ctx.pool, null, .{ .spine = state.batches() }) catch |err| {
+    const response = service.handleWithColumns(ctx.threaded.io(), gpa, processEnviron(), state.body, &ctx.pool, null, state.batches()) catch |err| {
         state.finish(@errorName(err), err == error.OutOfMemory);
         return;
     };

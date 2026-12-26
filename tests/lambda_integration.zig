@@ -444,7 +444,7 @@ pub fn paddedParquet(allocator: std.mem.Allocator, path: []const u8, pad: usize)
 }
 
 /// A Lambda child whose `s3://` inputs resolve to `s3`.
-fn spawnLambdaForS3(allocator: std.mem.Allocator, runtime_endpoint: []const u8, s3: *const FakeS3, engine: ?[]const u8) !std.process.Child {
+fn spawnLambdaForS3(allocator: std.mem.Allocator, runtime_endpoint: []const u8, s3: *const FakeS3) !std.process.Child {
     var url_buf: [64]u8 = undefined;
     const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}", .{s3.port});
     const extra = [_][2][]const u8{
@@ -452,9 +452,8 @@ fn spawnLambdaForS3(allocator: std.mem.Allocator, runtime_endpoint: []const u8, 
         .{ "S3_ACCESS_KEY_ID", "fake" },
         .{ "S3_SECRET_ACCESS_KEY", "fake" },
         .{ "S3_REGION", "us-east-1" },
-        .{ "ZPQ_ENGINE", engine orelse "" },
     };
-    return spawnLambdaWithEnv(allocator, runtime_endpoint, extra[0 .. extra.len - @intFromBool(engine == null)]);
+    return spawnLambdaWithEnv(allocator, runtime_endpoint, &extra);
 }
 
 /// Pin `pid` (and the threads it starts afterwards) to one CPU. The read stage's worker hand-off races are easiest to
@@ -1006,7 +1005,7 @@ test "lambda answers back-to-back S3 queries without running out of read workers
     defer server.deinit();
     const endpoint = try std.fmt.allocPrint(a, "127.0.0.1:{d}", .{server.port});
     defer a.free(endpoint);
-    var child = try spawnLambdaForS3(a, endpoint, &s3, null);
+    var child = try spawnLambdaForS3(a, endpoint, &s3);
     defer killChild(&child);
     if (child.id) |pid| pinToOneCpu(pid);
 
@@ -1109,7 +1108,7 @@ test "lambda reopens S3 connections the server dropped while it sat idle, withou
     defer server.deinit();
     const endpoint = try std.fmt.allocPrint(a, "127.0.0.1:{d}", .{server.port});
     defer a.free(endpoint);
-    var child = try spawnLambdaForS3(a, endpoint, &s3, null);
+    var child = try spawnLambdaForS3(a, endpoint, &s3);
     defer killChild(&child);
 
     const body = "{\"inputs\":[\"s3://bkt/f0.parquet\",\"s3://bkt/f1.parquet\",\"s3://bkt/f2.parquet\"," ++
@@ -1154,7 +1153,7 @@ test "the connections that the lambda opens at its start serve its first query" 
     defer server.deinit();
     const endpoint = try std.fmt.allocPrint(a, "127.0.0.1:{d}", .{server.port});
     defer a.free(endpoint);
-    var child = try spawnLambdaForS3(a, endpoint, &s3, null);
+    var child = try spawnLambdaForS3(a, endpoint, &s3);
     defer killChild(&child);
 
     // The runtime's first request comes once they are on their way. They need a moment to be there.
@@ -1190,7 +1189,7 @@ test "lambda prunes S3 row groups on Bloom filters and reuses the filters warm" 
     defer server.deinit();
     const endpoint = try std.fmt.allocPrint(a, "127.0.0.1:{d}", .{server.port});
     defer a.free(endpoint);
-    var child = try spawnLambdaForS3(a, endpoint, &s3, null);
+    var child = try spawnLambdaForS3(a, endpoint, &s3);
     defer killChild(&child);
 
     // `cat` has no Bloom filter but every chunk is dictionary-encoded: the dictionaries prune it, read afresh each
@@ -1313,7 +1312,7 @@ test "lambda profiles an S3 query: requests, coalescing and footer fetches land 
     defer server.deinit();
     const endpoint = try std.fmt.allocPrint(a, "127.0.0.1:{d}", .{server.port});
     defer a.free(endpoint);
-    var child = try spawnLambdaForS3(a, endpoint, &s3, null);
+    var child = try spawnLambdaForS3(a, endpoint, &s3);
     defer killChild(&child);
 
     const plain = "{\"inputs\":[\"s3://bkt/f0.parquet\",\"s3://bkt/f1.parquet\"]," ++ S3_AGG ++ ",\"profile\":true";

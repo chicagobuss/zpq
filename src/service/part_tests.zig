@@ -25,7 +25,7 @@ const Worker = struct {
     }
     fn ask(w: *Worker, body: []const u8) ![]u8 {
         const env = [1:null]?[*:0]const u8{"ZPQ_ENGINE=spine"};
-        return service.handle(t.io, w.arena.allocator(), .{ .block = .{ .slice = &env } }, body, &w.pool, null);
+        return service.handle(t.io, w.arena.allocator(), .{ .block = .{ .slice = &env } }, body, &w.pool);
     }
     fn refused(w: *Worker, comptime body: []const u8, reason: []const u8, said: []const u8) ![]u8 {
         const got = try w.ask(body);
@@ -177,13 +177,4 @@ test "whoever has prepared a query hands the workers what they need for it" {
     const found = try std.json.parseFromSliceLeaky(struct { split: []const u8, inputs: []const []const u8 }, a, unnamed, .{ .ignore_unknown_fields = true });
     try t.expectEqualStrings("ci/fixtures/parquet/census_top*.parquet", found.split);
     try t.expectEqualStrings(file, found.inputs[0]);
-}
-
-test "a part is refused where a test asks for today's engine, which has none" {
-    var w: Worker = .init();
-    defer w.deinit();
-    const env = [1:null]?[*:0]const u8{"ZPQ_ENGINE=today"};
-    const body = start ++ "\"sql\":\"SELECT count(*) FROM t\",\"split\":{\"name\":\"t\",\"files\":[\"" ++ file ++ "\"]}}";
-    const got = try service.handle(t.io, w.arena.allocator(), .{ .block = .{ .slice = &env } }, body, &w.pool, null);
-    try t.expectEqualStrings("{\"error\":\"engine\",\"reason\":\"UnsupportedQuery\"}", got);
 }

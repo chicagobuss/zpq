@@ -11,11 +11,10 @@ fn ask(a: std.mem.Allocator, pool: *service.PersistentPool, engine: [*:0]const u
 }
 fn askIn(a: std.mem.Allocator, pool: *service.PersistentPool, env: [:null]const ?[*:0]const u8, body: []const u8) !std.json.Value {
     const engine = env[0].?;
-    const text = try service.handle(t.io, a, .{ .block = .{ .slice = env } }, body, pool, null);
+    const text = try service.handle(t.io, a, .{ .block = .{ .slice = env } }, body, pool);
     errdefer std.debug.print("{s} {s}\n", .{ engine, text });
     var value = try std.json.parseFromSliceLeaky(std.json.Value, a, text, .{ .parse_numbers = false });
-    if (value.object.get("ok") != null) try t.expectEqualStrings(std.mem.span(engine)["ZPQ_ENGINE=".len..], value.object.get("engine").?.string);
-    for ([_][]const u8{ "engine", "profile" }) |name| _ = value.object.orderedRemove(name);
+    _ = value.object.orderedRemove("profile");
     for (value.object.keys(), value.object.values()) |name, *one| if (std.mem.endsWith(u8, name, "_ns") or std.mem.endsWith(u8, name, "_ms")) {
         one.* = .null;
     };

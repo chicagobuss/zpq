@@ -30,7 +30,6 @@ pub const OutputLane = types.OutputLane;
 pub const ColumnarSink = types.ColumnarSink;
 pub const CompressPriority = types.CompressPriority;
 pub const BloomSpec = types.BloomSpec;
-pub const WriteResult = types.WriteResult;
 pub const RowGroupTarget = types.RowGroupTarget;
 pub const RowGroupRange = types.RowGroupRange;
 pub const writeMembershipJson = text.writeMembershipJson;

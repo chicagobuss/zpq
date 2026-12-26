@@ -1,6 +1,5 @@
 const std = @import("std");
 const profile = @import("../../profile.zig");
-const path_registry = @import("../path_registry.zig");
 const spawn = @import("../spawn.zig");
 const schema = @import("../schema.zig");
 const page_mod = @import("../parquet/page.zig");
@@ -24,32 +23,6 @@ pub const RGSrc = struct {
     file_offset_delta: usize = 0,
     /// The pages of one chunk, where they come one at a time. Only a `SliceReader` takes them so; `bytes` is empty.
     more: ?page_mod.PageReader.More = null,
-};
-
-/// Per-phase wall-clock counters in nanoseconds. Both consumers
-/// accumulate into the caller-supplied struct so multi-RG totals
-/// add up naturally.
-pub const Timings = struct {
-    decode_ns: u64 = 0,
-    eval_ns: u64 = 0,
-    encode_ns: u64 = 0,
-    sink_ns: u64 = 0,
-    /// A row output's rows read (in row groups not pruned or passed over) and kept by its filter, for the summary.
-    /// Counted by the drivers, not by `ProjectedRG`, which a top-N runs twice over a row group it keeps rows of.
-    rows_scanned: u64 = 0,
-    rows_matched: u64 = 0,
-    /// Verbatim input bytes a byte copy wrote; of those, the ones its sink's range copy took (shared or copied in the
-    /// kernel), and the zero bytes that aligned them (`fastpath.alignGap`).
-    copied_bytes: u64 = 0,
-    kernel_bytes: u64 = 0,
-    pad_bytes: u64 = 0,
-    /// The fast paths this worker's row groups took (`path_registry`), for `--summary=json`.
-    paths: path_registry.Taken = .{},
-    /// The workers a record owner (`owner_groups`) ran on, for `--summary=json`; 0 when none ran.
-    funded_workers: u32 = 0,
-    /// The accumulating thread's profile buffer; spans reuse the timestamps these counters are taken from. A Timings
-    /// accumulates on one thread at a time, which is what makes handing it the buffer safe.
-    prof: ?*profile.Thread = null,
 };
 
 /// The column chunk this thread last began to decode. A marker, not a scope: set as each chunk (or slice) starts, and

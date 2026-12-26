@@ -207,10 +207,8 @@ pub fn handleStaged(
     return handleWithColumns(io, allocator, env, body, pool, staged, null);
 }
 
-/// Who takes an answer in columns as they come, from whichever engine runs the request.
-pub const Columns = struct {
-    spine: if (@hasDecl(zpq.spine, "arrow")) zpq.spine.arrow.Out else void,
-};
+/// Who takes an answer in columns as they come.
+pub const Columns = zpq.spine.arrow.Out;
 
 pub fn handleWithColumns(io: std.Io, allocator: std.mem.Allocator, env: std.process.Environ, body: []const u8, pool: *PersistentPool, staged: ?*zpq.output_publication.OutputPublication, columns: ?Columns) ![]u8 {
     if (body.len == 0) {
@@ -496,7 +494,7 @@ fn runSpine(
         .workers = workersOf(options.parallelism, env),
         .scan_all = options.scan_all,
         .trust_stats = options.trust_stats,
-        .admit = spineAdmission(pool, env, options.max_memory),
+        .admit = admission(pool, env, options.max_memory),
         .profiler = options.profiler,
         .trace = trace,
         .diag = &diag,
@@ -529,7 +527,7 @@ fn runSpine(
     const answer = if (grouped and options.bloom_filters.len > 0)
         error.BloomFilterNeedsRows
     else if (columns) |taker|
-        answers.arrow(setting, capped.allocator(), if (req.sql) |text| .{ .sql = text } else .{ .flags = flags }, taker.spine)
+        answers.arrow(setting, capped.allocator(), if (req.sql) |text| .{ .sql = text } else .{ .flags = flags }, taker)
     else if (req.sql) |text|
         answers.sql(setting, capped.allocator(), text)
     else if (options.output) |path|
@@ -856,14 +854,19 @@ fn resultTooLarge(allocator: std.mem.Allocator, cap: ResultCap) ![]u8 {
     );
 }
 
-/// The same for the new engine, which is told where the parser's words go. Only while a `Captured` lasts.
-fn spineAdmission(pool: *const PersistentPool, env: std.process.Environ, memory: usize) zpq.spine.Admit {
-    var admit = sqlAdmission(pool, env, .{ .inputs = &.{}, .max_memory = memory });
-    admit.report = if (comptime @hasDecl(zpq.core.expr.sql_parser, "diagnostic_fn"))
-        zpq.core.expr.sql_parser.diagnostic_fn
-    else
-        zpq.core.expr.parse_admit.diagnostic_fn;
-    return admit;
+/// How far the parser may go with a request, and where its words go. Only while a `Captured` lasts.
+fn admission(pool: *const PersistentPool, env: std.process.Environ, memory: usize) zpq.spine.Admit {
+    const setting = zpq.core.system.winEnvValue(env, "ZPQ_MAX_EXPRESSION_DEPTH");
+    const operator = if (setting) |v| zpq.core.limits.parseDepth(v) else null;
+    return .{
+        .limits = .{
+            .max_expression_depth = pool.max_expression_depth orelse operator orelse
+                zpq.core.limits.default.max_expression_depth,
+        },
+        .max_memory = memory,
+        .knob = if (pool.max_expression_depth != null) .option else .setting,
+        .report = if (comptime has_sql) zpq.core.expr.sql_parser.diagnostic_fn else zpq.core.expr.parse_admit.diagnostic_fn,
+    };
 }
 
 /// Bytes of the request echoed into a profile's metadata.
@@ -1193,39 +1196,17 @@ test "regression: a query's default memory budget leaves room for the warm Bloom
     }
 }
 
-test "the write response escapes the output name" {
-    const a = std.testing.allocator;
-    const wr: engine.WriteResult = .{
-        .codec = .SNAPPY,
-        .files_in = 1,
-        .rows_in = 3,
-        .rows_scanned = 3,
-        .rows_matched = 2,
-        .bytes_in = 10,
-        .bytes_out = 8,
-        .row_groups_in = 1,
-        .row_groups_kept = 1,
-        .timings = .{},
-    };
-    for ([_][]const u8{ "out.parquet", "s3://b/a \"q\" c:\\d\n.parquet" }) |name| {
-        const body = try writeResponse(a, name, wr, 5, .{}, .{});
-        defer a.free(body);
-        try expectStringField(body, "output", name);
-    }
-}
-
 test "uploads take permits of their own over the warm pool's connections" {
     const io = std.testing.io;
     var pool: PersistentPool = .{};
-    var registry = persistentPoolAdapter(&pool);
     const creds: s3.Credentials = .{ .access_key = "ak", .secret_key = "sk", .region = "us-east-1" };
-    const out = try registry.ensure_output.?(registry.ctx, std.testing.allocator, creds, "bkt");
+    const out = try pool.ensureOutput(std.testing.allocator, creds, "bkt");
     defer pool.inner.deinit();
     defer pool.cache.deinit();
     try std.testing.expectEqual(&pool.inner, out.pool);
-    const in = try registry.ensure_for_bucket(registry.ctx, std.testing.allocator, creds, "bkt");
+    const in = try pool.ensureForBucket(std.testing.allocator, creds, "bkt");
     try std.testing.expectEqual(&pool.inner, in);
-    try std.testing.expectEqual(out, try registry.ensure_output.?(registry.ctx, std.testing.allocator, creds, "bkt"));
+    try std.testing.expectEqual(out, try pool.ensureOutput(std.testing.allocator, creds, "bkt"));
 
     // Reads holding every input permit leave every upload permit free.
     var permits: [PersistentPool.Inner.capacity]usize = undefined;
@@ -1252,7 +1233,7 @@ test "regression: an inline answer past max_result_bytes fails as too large, bef
         .{ .body = "{\"inputs\":[\"ci/fixtures/parquet/nullable_mix.parquet\"],\"aggregate\":\"count(*) AS n\"," ++
             "\"group_by\":\"id\"}", .too_large = false },
     }) |c| {
-        const response = try handle(std.testing.io, a, .empty, c.body, &pool, null);
+        const response = try handle(std.testing.io, a, .empty, c.body, &pool);
         defer a.free(response);
         if (c.too_large) {
             try expectStringField(response, "reason", "ResultTooLarge");
@@ -1275,14 +1256,14 @@ test "regression: max_result_bytes counts the answer once: one of exactly that m
     var pool: PersistentPool = .sized(256 << 20);
     defer pool.deinit();
     const sql = "{\"sql\":\"SELECT * FROM 'ci/fixtures/parquet/nullable_mix.parquet'\"";
-    const whole = try handle(std.testing.io, a, .empty, sql ++ "}", &pool, null);
+    const whole = try handle(std.testing.io, a, .empty, sql ++ "}", &pool);
     defer a.free(whole);
     try std.testing.expect(std.mem.startsWith(u8, whole, "{\"ok\":true"));
     // The rows and their quoted copy were held under one cap: an answer needed about twice its size.
     for ([_]usize{ whole.len, whole.len - 1 }) |cap| {
         const body = try std.fmt.allocPrint(a, "{s},\"max_result_bytes\":{d}}}", .{ sql, cap });
         defer a.free(body);
-        const response = try handle(std.testing.io, a, .empty, body, &pool, null);
+        const response = try handle(std.testing.io, a, .empty, body, &pool);
         defer a.free(response);
         if (cap == whole.len) try std.testing.expectEqualStrings(whole, response) else {
             try expectStringField(response, "reason", "ResultTooLarge");
@@ -1313,12 +1294,12 @@ test "regression: an unknown output_codec is refused, and an SQL error names no 
     defer pool.deinit();
     // A misspelt codec wrote snappy.
     const codec = try handle(std.testing.io, a, .empty, "{\"inputs\":[\"x.parquet\"],\"output_url\":\"o.parquet\"," ++
-        "\"output_codec\":\"zsdt\"}", &pool, null);
+        "\"output_codec\":\"zsdt\"}", &pool);
     defer a.free(codec);
     try expectStringField(codec, "reason", "BadOutputCodec");
     try expectStringField(codec, "output_codec", "zsdt");
     const missing = "{\"sql\":\"SELECT * FROM 'no/such/file.parquet'\"}";
-    const sql = try handle(std.testing.io, a, .empty, missing, &pool, null);
+    const sql = try handle(std.testing.io, a, .empty, missing, &pool);
     defer a.free(sql);
     const parsed = try std.json.parseFromSlice(std.json.Value, a, sql, .{});
     defer parsed.deinit();
@@ -1336,16 +1317,16 @@ test "regression: an SQL request whose rows are a join's or an IN (SELECT ...)'s
     defer pool.deinit();
     // Every row came back once, as if the IN were not there. It lets two of the six through.
     const rows = "{\"sql\":\"SELECT id FROM '" ++ fixture ++ "' WHERE a IN (SELECT id FROM '" ++ fixture ++ "' WHERE id > 3) ORDER BY id\"}";
-    const answered = try handle(std.testing.io, a, .empty, rows, &pool, null);
+    const answered = try handle(std.testing.io, a, .empty, rows, &pool);
     defer a.free(answered);
     try std.testing.expect(std.mem.startsWith(u8, answered, "{\"ok\":true,\"ndjson\":\"{\\\"id\\\":4}\\n{\\\"id\\\":6}\\n\""));
     const star = "{\"sql\":\"SELECT * FROM '" ++ fixture ++ "' WHERE a IN (SELECT id FROM '" ++ fixture ++ "' WHERE id > 3) ORDER BY id\"}";
-    const starred = try handle(std.testing.io, a, .empty, star, &pool, null);
+    const starred = try handle(std.testing.io, a, .empty, star, &pool);
     defer a.free(starred);
     try std.testing.expect(std.mem.startsWith(u8, starred, "{\"ok\":true,\"ndjson\":\"{\\\"id\\\":4,\\\"a\\\":4,"));
     try std.testing.expect(std.mem.indexOf(u8, starred, "\\n{\\\"id\\\":6,\\\"a\\\":6,") != null);
     const counted = "{\"sql\":\"SELECT count(*) AS n FROM '" ++ fixture ++ "' WHERE a IN (SELECT id FROM '" ++ fixture ++ "' WHERE id > 3)\"}";
-    const answer = try handle(std.testing.io, a, .empty, counted, &pool, null);
+    const answer = try handle(std.testing.io, a, .empty, counted, &pool);
     defer a.free(answer);
     try std.testing.expect(std.mem.startsWith(u8, answer, "{\"ok\":true"));
 }
@@ -1397,7 +1378,7 @@ test "a multi-stage SQL request answers the rows the CLI prints: CTE, set operat
         var body: std.Io.Writer.Allocating = .init(a);
         defer body.deinit();
         try std.json.Stringify.value(.{ .sql = c.sql }, .{}, &body.writer);
-        const response = try handle(std.testing.io, a, .empty, body.written(), &pool, null);
+        const response = try handle(std.testing.io, a, .empty, body.written(), &pool);
         defer a.free(response);
         const parsed = std.json.parseFromSlice(std.json.Value, a, response, .{}) catch |err| {
             std.debug.print("{s}\n", .{response});
@@ -1411,49 +1392,14 @@ test "a multi-stage SQL request answers the rows the CLI prints: CTE, set operat
         try std.testing.expectEqualStrings(c.cli, rows.string);
     }
     // A stage runner's refusal reaches the error JSON as the CLI prints it to stderr.
-    const refused = try handle(std.testing.io, a, .empty, "{\"sql\":\"SELECT id FROM " ++ f ++ " INTERSECT ALL SELECT id FROM " ++ f ++ "\"}", &pool, null);
+    const refused = try handle(std.testing.io, a, .empty, "{\"sql\":\"SELECT id FROM " ++ f ++ " INTERSECT ALL SELECT id FROM " ++ f ++ "\"}", &pool);
     defer a.free(refused);
     try expectStringField(refused, "reason", "SetOperationAll");
     try expectStringField(refused, "message", "sql: INTERSECT ALL and EXCEPT ALL are not supported yet");
-    const rows = try handle(std.testing.io, a, .empty, "{\"sql\":\"SELECT id FROM " ++ f ++ " WHERE id > (SELECT id FROM " ++ f ++ ")\"}", &pool, null);
+    const rows = try handle(std.testing.io, a, .empty, "{\"sql\":\"SELECT id FROM " ++ f ++ " WHERE id > (SELECT id FROM " ++ f ++ ")\"}", &pool);
     defer a.free(rows);
     try expectStringField(rows, "reason", "SubqueryRows");
     try expectStringField(rows, "message", "sql: a subquery used as a value gives more than one row");
-}
-
-test "a SQL request's staged files are charged to its budget, and a window trace stays out of its response" {
-    if (comptime zpq.test_skip.lacks(.posix)) return zpq.test_skip.skipNeeding(.posix, "POSIX environment fixture");
-    const a = std.testing.allocator;
-    const fixture = "ci/fixtures/parquet/nullable_mix.parquet";
-    std.Io.Dir.cwd().access(std.testing.io, fixture, .{}) catch return error.SkipZigTest;
-    var pool: PersistentPool = .sized(256 << 20);
-    defer pool.deinit();
-    const f = "'" ++ fixture ++ "'";
-    // The CTE stages its UNION's branches and the UNION itself: a few kilobytes of Parquet.
-    const sql = "WITH u AS (SELECT id FROM " ++ f ++ " WHERE id < 3 UNION ALL SELECT id FROM " ++ f ++
-        " WHERE id = 6) SELECT count(*) AS n FROM u";
-    var arena_state = std.heap.ArenaAllocator.init(a);
-    defer arena_state.deinit();
-    var diag: Diag = .{};
-    for ([_]u64{ 64, 64 << 20 }) |limit| {
-        var scratch: ScratchCharge = .{ .limit = limit };
-        var stages: SqlStages = .{ .io = std.testing.io, .gpa = a, .result_memory = a, .arena = arena_state.allocator(), .env = .empty, .pool = &pool, .options = .{ .inputs = &.{}, .max_memory = 256 << 20 }, .diag = &diag, .scratch = &scratch };
-        sql_message_len = 0;
-        const answer = stages.runText(sql, .{}) catch |err| {
-            try std.testing.expectEqual(@as(u64, 64), limit);
-            try std.testing.expectEqual(error.ScratchTooLarge, err);
-            try std.testing.expect(std.mem.indexOf(u8, sql_message[0..sql_message_len], "more than its budget of 64") != null);
-            continue;
-        };
-        defer a.free(answer);
-        try std.testing.expect(limit > 64 and std.mem.indexOf(u8, answer, "{\\\"n\\\":3}") != null);
-    }
-    // A trace names internal SQL and scratch paths: it goes to stderr, and nothing of it reaches the client.
-    const window = "{\"sql\":\"SELECT id, row_number() OVER (ORDER BY id) AS rn FROM " ++ f ++ " ORDER BY id\"}";
-    const traced = try handle(std.testing.io, a, s3.testEnviron(&.{"ZPQ_WINDOW_TRACE=1"}), window, &pool, null);
-    defer a.free(traced);
-    try std.testing.expect(std.mem.startsWith(u8, traced, "{\"ok\":true"));
-    try std.testing.expectEqual(@as(usize, 0), sql_message_len);
 }
 
 test "a rejected filter echoes its expression escaped" {
@@ -1543,7 +1489,7 @@ test "parquet version rejects an unknown profile" {
     defer pool.deinit();
     const response = try handle(std.testing.io, a, .empty,
         \\{"inputs":["x.parquet"],"output_url":"o.parquet","parquet_version":"v3"}
-    , &pool, null);
+    , &pool);
     defer a.free(response);
     try expectStringField(response, "reason", "BadParquetVersion");
     try expectStringField(response, "parquet_version", "v3");

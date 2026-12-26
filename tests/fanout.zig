@@ -1549,7 +1549,7 @@ test "fanout parity: non-finite DOUBLE and FLOAT sums, averages, min, max, and o
 /// other is split before anybody has read a footer, and has as many shares as it asks for.
 fn compareSql(scratch: std.mem.Allocator, fixture: *Fixture, sql: []const u8, widths: []const usize, most: ?usize) !void {
     const single = try std.process.run(scratch, io, .{
-        .argv = &.{ opts.cli_bin, "query", "--spine", "--format", "json", "--query", sql },
+        .argv = &.{ opts.cli_bin, "query", "--format", "json", "--query", sql },
     });
     if (single.term != .exited or single.term.exited != 0) {
         std.debug.print("single process {s}\n{s}\n", .{ sql, single.stderr });
@@ -1805,7 +1805,7 @@ test "fanout join preparation protects tied arg_min and preserves duplicate matc
     , .{ left, right, duplicate }));
     const text = try std.fmt.allocPrint(scratch, "SELECT arg_min(s.k,b.score) AS a FROM '{s}' s JOIN '{s}' b ON s.k=b.id", .{ left, right });
     const single = try std.process.run(scratch, io, .{
-        .argv = &.{ opts.cli_bin, "query", "--spine", "--format", "json", "--query", text },
+        .argv = &.{ opts.cli_bin, "query", "--format", "json", "--query", text },
     });
     try std.testing.expectEqualStrings("[{\"a\":2}]\n", single.stdout);
     const req = try parse(scratch, try std.json.Stringify.valueAlloc(scratch, .{ .sql = text }, .{}));

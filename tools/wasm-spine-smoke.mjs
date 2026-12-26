@@ -210,7 +210,7 @@ function runPage(rt, bytes, request) {
 }
 
 function runNative(zpqBin, sql) {
-  return execFileSync(zpqBin, ['query', '--spine', '-q', sql, '--format', 'jsonl'], {
+  return execFileSync(zpqBin, ['query', '-q', sql, '--format', 'jsonl'], {
     encoding: 'utf8',
     maxBuffer: 16 << 20,
   });

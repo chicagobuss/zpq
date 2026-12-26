@@ -220,9 +220,7 @@ const QueryOptions = struct {
     select: ?[]const u8 = null,
     aggregate: ?[]const u8 = null,
     explain: bool = false,
-    /// Not in the help: the new engine, whichever one is the default.
-    spine: bool = false,
-    /// Not in the help either: start every worker, however little there is to do, so that tests with small files see
+    /// Not in the help: start every worker, however little there is to do, so that tests with small files see
     /// what several do.
     all_workers: bool = false,
     query: ?[]const u8 = null,
@@ -338,8 +336,6 @@ const QueryOptions = struct {
                 };
             } else if (std.mem.eql(u8, tok, "--explain")) {
                 self.explain = true;
-            } else if (std.mem.eql(u8, tok, "--spine")) {
-                self.spine = true;
             } else if (std.mem.eql(u8, tok, "--all-workers")) {
                 self.all_workers = true;
             } else if (std.mem.eql(u8, tok, "--aggregate") or std.mem.eql(u8, tok, "-a")) {
@@ -1782,7 +1778,7 @@ test "CLI outlet hides SAS across spine -o, percent-encoded 404, schema, and --s
         said.len = 0;
     }
 
-    // 1. `zpq query --spine -q "SELECT * FROM 'az://c/p.parquet'" -o "az://c/o.parquet?sv=...&sig=MARKER"`
+    // 1. `zpq query -q "SELECT * FROM 'az://c/p.parquet'" -o "az://c/o.parquet?sv=...&sig=MARKER"`
     {
         var diag: Diag = .{};
         var remote_dst: zpq.spine.output_remote.Target = .{};

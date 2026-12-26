@@ -6820,6 +6820,50 @@ test "spine types: functions of time, DATE +/- int, Column +/- INTERVAL, and INT
     try t.expectError(error.ConversionOutOfRange, calendar.temporalCast(false, .ts_ms, null, false, std.math.maxInt(i64) - 1));
 }
 
+test "types: coalesce takes the first value that is there, in the type of all, and works out no more than it needs" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+    defer lp.arena_destroy(parse);
+    const fields = [_]C.Field{
+        .{ .name = "u32", .meaning = .uint32, .nullable = true },
+        .{ .name = "i32", .meaning = .int32, .nullable = true },
+        .{ .name = "i64", .meaning = .int64, .nullable = true },
+        .{ .name = "f64", .meaning = .float64, .nullable = true },
+        .{ .name = "z", .meaning = .int64, .nullable = true },
+        .{ .name = "s", .meaning = .text, .nullable = true },
+        .{ .name = "s2", .meaning = .text, .nullable = true },
+    };
+    const columns = [_]C.Column{
+        .{ .valid = &.{0b0101}, .data = .{ .int = &.{ std.math.maxInt(u32), 9, 7, 9 } } },
+        .{ .valid = &.{0b0011}, .data = .{ .int = &.{ 1, -5, 9, 9 } } },
+        .{ .valid = &.{0b0110}, .data = .{ .int = &.{ 9, 10, -3, 9 } } },
+        .{ .valid = &.{0b0101}, .data = .{ .double = &.{ 1.5, 9, std.math.nan(f64), 9 } } },
+        .{ .valid = &.{0b0111}, .data = .{ .int = &.{ 0, 0, 2, 9 } } },
+        .{ .valid = &.{0b0101}, .data = .{ .bytes = &.{ "a", "no", "", "no" } } },
+        .{ .valid = &.{0b0110}, .data = .{ .bytes = &.{ "no", "b", "c", "no" } } },
+    };
+    // As DuckDB answers.
+    try expectShown(arena.allocator(), parse, &fields, &columns, 0b1111,
+        \\coalesce(i32, i64) => BIGINT 1 -5 -3 NULL
+        \\coalesce(i64, i32) => BIGINT 1 10 -3 NULL
+        \\coalesce(i64, 0) => BIGINT 0 10 -3 0
+        \\coalesce(u32, i64) => BIGINT 4294967295 10 7 NULL
+        \\coalesce(u32, i32) => BIGINT 4294967295 -5 7 NULL
+        \\coalesce(i64, i32, u32) => BIGINT 1 10 -3 NULL
+        \\coalesce(u32, f64) => DOUBLE 4294967295 NULL 7 NULL
+        \\coalesce(f64, u32) => DOUBLE 1.5 NULL nan NULL
+        \\coalesce(u32, 0.5e0) => DOUBLE 4294967295 0.5 7 0.5
+        \\coalesce(f64, 1.5) => DOUBLE 1.5 1.5 nan 1.5
+        \\coalesce(s, s2) => VARCHAR 'a' 'b' '' NULL
+        \\coalesce(s2, s) => VARCHAR 'a' 'b' 'c' NULL
+        \\coalesce(s, 'x') => VARCHAR 'a' 'x' '' 'x'
+        \\coalesce(i32, 10 // z) => BIGINT 1 -5 5 NULL
+        \\u32 + i64 => BIGINT NULL NULL 4 NULL
+        \\u32 * 0.5e0 => DOUBLE 2147483647.5 NULL 3.5 NULL
+    );
+}
+
 test "spine types: functions of text and regex, dictionary memoization, refusals, firstFailure, and OOM propagation" {
     const t = std.testing;
     const rows_mod = @import("work/rows.zig");

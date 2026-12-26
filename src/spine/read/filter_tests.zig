@@ -502,8 +502,10 @@ test "spine read: a dictionary without a wanted value spares its row group, and 
         const want = try answer(a, sql, .{ .workers = 1, .scan_all = true });
         for (std.enums.values(counts.What)) |what| _ = counts.take(what);
         try t.expectEqualStrings(want, try answer(a, sql, .{ .workers = workers, .all_workers = true }));
-        const got = [_]usize{ counts.take(.ruled_out_by_dictionary), counts.take(.footer_entries) };
-        try t.expectEqual([_]usize{ case.spared, case.entries }, got);
+        try t.expectEqual(case.spared, counts.take(.ruled_out_by_dictionary));
+        // If the system took the file out of memory meanwhile, a worker looks ahead, and that takes entries again.
+        const entries = counts.take(.footer_entries);
+        if (counts.take(.told_ahead) == 0) try t.expectEqual(case.entries, entries) else try t.expect(entries >= case.entries);
     };
 }
 

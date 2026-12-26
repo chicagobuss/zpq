@@ -210,8 +210,9 @@ raised, against PostgreSQL 16 and against exact arithmetic.
 DOUBLE, `epoch_ms`, `epoch_us` and `epoch_ns` of one count that unit as a BIGINT (milliseconds rounded half away from zero), all
 NULL for an infinite time and an error where DuckDB's overflow; a TIMESTAMP WITH TIME ZONE is computed as DuckDB does, which is
 not the same double as a TIMESTAMP's. `cbrt`, `asin`, `acos`, `atan`, `sinh`, `cosh`, `tanh`, `degrees`, `radians` and `atan2` of
-numbers are DOUBLEs through the C library, whose last digit can differ between macOS and Linux. `sign(x)` is -1, 0 or 1,
-and `trunc(x)` rounds toward zero (a DECIMAL(p, s) to DECIMAL(p, 0)). `ln`, `log2`, `log10`, `exp`, `sin`, `cos`, `tan`
+numbers are DOUBLEs through the C library, whose last digit can differ between macOS and Linux, and between the released
+Linux programs and DuckDB. `sign(x)` is -1, 0 or 1, and `trunc(x)` rounds toward zero (a DECIMAL(p, s) to
+DECIMAL(p, 0)). `ln`, `log2`, `log10`, `exp`, `sin`, `cos`, `tan`
 and `pow` are not offered: DuckDB's binary carries an older math library whose results differ from a current one's in
 the last digit for 1 to 50 percent of inputs (and in the sign of a NaN),
 so they stay unknown functions. `starts_with` (`prefix`), `ends_with` (`suffix`), `contains` and `regexp_matches(s, 'pattern'

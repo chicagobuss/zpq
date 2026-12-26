@@ -1600,3 +1600,113 @@ test "spine azure: a footer is known only as long as its blob has the same lengt
         try t.expectError(error.SourceChanged, read.describe(&f.transport, a, t.allocator, null, az_url));
     }
 }
+
+test "spine azure: IMDS Managed Identity token exchange and caching across queries" {
+    if (comptime test_skip.lacks(.posix)) return test_skip.skipNeeding(.posix, "POSIX environment fixture");
+    const gpa = t.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const pq = try fs.readFile(a, "ci/fixtures/parquet/bloom_keys.parquet");
+    var fake: FakeAzure = undefined;
+    try fake.start(gpa);
+    defer fake.deinit();
+    fake.auth_mode = .bearer;
+    fake.expected_bearer = "imds-cached-bearer-token";
+    fake.imds_token = "imds-cached-bearer-token";
+    try fake.putBlob("ctr", "f.parquet", pq, null);
+
+    const ep = try std.fmt.allocPrintSentinel(a, "AZURE_STORAGE_ENDPOINT=http://127.0.0.1:{d}", .{fake.port}, 0);
+    const imds = try std.fmt.allocPrintSentinel(a, "AZURE_IMDS_ENDPOINT=http://127.0.0.1:{d}/metadata/identity/oauth2/token", .{fake.port}, 0);
+    const lines = [_:null]?[*:0]const u8{
+        ep,
+        imds,
+        "AZURE_STORAGE_ACCOUNT=testacct",
+    };
+    const env: std.process.Environ = .{ .block = .{ .slice = &lines } };
+
+    for (0..2) |_| {
+        var tr: read.Transport = .{ .gpa = gpa, .io = t.io, .env = env };
+        defer tr.deinit();
+        var q: query.Query = undefined;
+        var dg: Diag = .{};
+        try q.init(gpa, "SELECT count(*) AS n FROM 'az://ctr/f.parquet'", .{ .workers = 1, .memory = 64 << 20 }, &tr, &dg);
+        defer q.deinit();
+        var aw: std.Io.Writer.Allocating = .init(gpa);
+        defer aw.deinit();
+        var sink = query.jsonl.Sink.init(q.schema(), &aw.writer, null);
+        _ = try q.run(gpa, sink.sink());
+        try t.expectEqualStrings("{\"n\":4000}\n", aw.written());
+    }
+    // Cached process-wide: two full queries hit IMDS only once.
+    try t.expectEqual(@as(u32, 1), fake.imds_calls);
+}
+
+test "spine azure: retries 503 ServerBusy, maps BlobNotFound, and redacts Azure secrets" {
+    if (comptime test_skip.lacks(.posix)) return test_skip.skipNeeding(.posix, "POSIX environment fixture");
+    const s3 = @import("../../io/s3.zig");
+    const gpa = t.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const pq = try fs.readFile(a, "ci/fixtures/parquet/bloom_keys.parquet");
+    var fake: FakeAzure = undefined;
+    try fake.start(gpa);
+    defer fake.deinit();
+    fake.auth_mode = .bearer;
+    fake.expected_bearer = "super-secret-azure-token-999";
+    try fake.putBlob("ctr", "ok.parquet", pq, null);
+    fake.fail_next_status = 503;
+    fake.fail_next_code = "ServerBusy";
+    fake.fail_next_count = 1;
+
+    const ep = try std.fmt.allocPrintSentinel(a, "AZURE_STORAGE_ENDPOINT=http://127.0.0.1:{d}", .{fake.port}, 0);
+    const lines = [_:null]?[*:0]const u8{
+        ep,
+        "AZURE_STORAGE_ACCOUNT=testacct",
+        "AZURE_STORAGE_ACCESS_TOKEN=super-secret-azure-token-999",
+    };
+    const env: std.process.Environ = .{ .block = .{ .slice = &lines } };
+
+    // Transient 503 ServerBusy is retried automatically and succeeds.
+    {
+        var tr: read.Transport = .{ .gpa = gpa, .io = t.io, .env = env };
+        defer tr.deinit();
+        var q: query.Query = undefined;
+        var dg: Diag = .{};
+        try q.init(gpa, "SELECT count(*) AS n FROM 'az://ctr/ok.parquet'", .{ .workers = 1, .memory = 64 << 20 }, &tr, &dg);
+        defer q.deinit();
+        var aw: std.Io.Writer.Allocating = .init(gpa);
+        defer aw.deinit();
+        var sink = query.jsonl.Sink.init(q.schema(), &aw.writer, null);
+        _ = try q.run(gpa, sink.sink());
+        try t.expectEqualStrings("{\"n\":4000}\n", aw.written());
+    }
+
+    // Missing blob maps Azure `BlobNotFound` to `error.NoSuchKey` and formats `az://` diagnostic.
+    {
+        var tr: read.Transport = .{ .gpa = gpa, .io = t.io, .env = env };
+        defer tr.deinit();
+        var q: query.Query = undefined;
+        var dg: Diag = .{};
+        try t.expectError(error.NoSuchKey, q.init(gpa, "SELECT count(*) AS n FROM 'az://ctr/missing.parquet'", .{ .workers = 1, .memory = 64 << 20 }, &tr, &dg));
+        try t.expect(dg.detail == .s3_request);
+        const formatted = try std.fmt.allocPrint(a, "{f}", .{dg.detail.s3_request});
+        try t.expect(std.mem.indexOf(u8, formatted, "az://ctr/missing.parquet") != null);
+        try t.expect(std.mem.indexOf(u8, formatted, "BlobNotFound") != null);
+    }
+
+    // Verify secret redaction in `s3.refusal` for Azure Bearer tokens and SAS signatures.
+    const url = try s3.Url.parse("az://ctr/secret.parquet");
+    const creds = try s3.Credentials.fromEnvForUrl(a, env, url);
+    const r = s3.refusal(.GetObject, "ctr", "secret.parquet", .{
+        .status = 403,
+        .headers = &.{.{ .name = "x-ms-error-code", .value = "AuthenticationFailed" }},
+        .body = "<Error><Code>AuthenticationFailed</Code><Message>bad Bearer super-secret-azure-token-999 sig=mysecret</Message></Error>",
+    }, creds);
+    try t.expectEqual(error.AccessDenied, r.err);
+    try t.expect(std.mem.indexOf(u8, r.failure.message.get(), "super-secret-azure-token-999") == null);
+    try t.expect(std.mem.indexOf(u8, r.failure.message.get(), "mysecret") == null);
+}

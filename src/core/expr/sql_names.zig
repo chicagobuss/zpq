@@ -402,9 +402,26 @@ fn castTarget(allocator: std.mem.Allocator, written: []const u8) Error!Spelling 
     return .{ .allocated = try std.fmt.allocPrint(allocator, "DECIMAL({d})", .{p}) };
 }
 
+fn parseTestSelectExpr(sql: [:0]const u8) !struct {
+    arena: *c.arena_t,
+    expr: *const c.LpNode,
+    fn deinit(self: @This()) void {
+        c.arena_destroy(self.arena);
+    }
+} {
+    const arena = c.arena_create(64 * 1024) orelse return error.OutOfMemory;
+    errdefer c.arena_destroy(arena);
+    var msg: [*c]const u8 = null;
+    var code: c_int = 0;
+    const stmts = c.lp_parse_all_forms(sql.ptr, arena, c.LP_ALL_FORMS, &msg, &code);
+    if (stmts == null or stmts.*.count != 1) return error.TestUnexpectedResult;
+    const root = stmts.*.items[0] orelse return error.TestUnexpectedResult;
+    const rc = root.*.u.select.result_columns.items[0];
+    return .{ .arena = arena, .expr = rc.*.u.result_column.expr };
+}
+
 test "DECIMAL cast names match DuckDB spelling with no leaks" {
     const t = std.testing;
-    const sql_join = @import("sql_join.zig");
     const cases = [_]struct { [:0]const u8, []const u8 }{
         .{ "SELECT cast(a AS decimal(15,4)) FROM t", "CAST(a AS DECIMAL(15, 4))" },
         .{ "SELECT cast(a AS decimal(15, 4)) / cast(b AS numeric(10,2)) * 100 FROM t", "((CAST(a AS DECIMAL(15, 4)) / CAST(b AS DECIMAL(10, 2))) * 100)" },
@@ -412,10 +429,9 @@ test "DECIMAL cast names match DuckDB spelling with no leaks" {
         .{ "SELECT cast(a AS decimal) FROM t", "CAST(a AS DECIMAL)" },
     };
     for (cases) |case| {
-        const p = try sql_join.parse(case[0]);
+        const p = try parseTestSelectExpr(case[0]);
         defer p.deinit();
-        const rc = p.root.u.select.result_columns.items[0];
-        const got = try ofJoin(t.allocator, rc.*.u.result_column.expr);
+        const got = try ofJoin(t.allocator, p.expr);
         defer t.allocator.free(got);
         try t.expectEqualStrings(case[1], got);
     }
@@ -423,7 +439,6 @@ test "DECIMAL cast names match DuckDB spelling with no leaks" {
 
 test "trig and hyperbolic function names match DuckDB spelling" {
     const t = std.testing;
-    const sql_join = @import("sql_join.zig");
     const cases = [_]struct { [:0]const u8, []const u8 }{
         .{ "SELECT asin(x) FROM t", "asin(x)" },
         .{ "SELECT acos(x) FROM t", "acos(x)" },
@@ -432,10 +447,9 @@ test "trig and hyperbolic function names match DuckDB spelling" {
         .{ "SELECT tanh(x) FROM t", "tanh(x)" },
     };
     for (cases) |case| {
-        const p = try sql_join.parse(case[0]);
+        const p = try parseTestSelectExpr(case[0]);
         defer p.deinit();
-        const rc = p.root.u.select.result_columns.items[0];
-        const got = try of(t.allocator, rc.*.u.result_column.expr);
+        const got = try of(t.allocator, p.expr);
         defer t.allocator.free(got);
         try t.expectEqualStrings(case[1], got);
     }

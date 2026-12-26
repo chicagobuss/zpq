@@ -3238,28 +3238,24 @@ test "fake S3 reports oversized ranged GET errors with their object, code and me
         try pool.init(testing.allocator);
         defer pool.deinit();
         const url: Url = .{ .bucket = "bkt", .key = "dir/obj" };
-        const buffered = getViaPool(testing.io, &pool, arena, creds, url, Range.span(0, 3));
-        if (case.status == 206) {
-            try testing.expectError(case.err, buffered);
-        } else {
-            const r = refusal(.GetObject, url.bucket, url.key, try buffered, creds);
-            try testing.expectEqual(case.err, r.err);
-            try testing.expectEqualStrings(case.code, r.failure.code.get());
-            try testing.expectEqualStrings(message, r.failure.message.get());
-        }
-
+        // Both buffered and caller-buffer (`into`) ranged GETs read oversized error bodies without touching `target`.
         var target: [4]u8 = @splat(0);
-        const job: FetchJob = .{ .bucket = url.bucket, .key = url.key, .range = .{ .start = 0, .end = 4 }, .target = &target };
-        var diag: diag_mod.Diag = .{};
-        try testing.expectError(case.err, fetchJobs(testing.io, &pool, testing.allocator, arena, creds, &.{job}, 1, null, null, &diag));
-        try testing.expect(diag.detail == .s3_request);
-        const failure = diag.detail.s3_request;
-        try testing.expectEqualStrings(url.bucket, failure.bucket.get());
-        try testing.expectEqualStrings(url.key, failure.key.get());
-        if (case.status != 206) {
-            try testing.expectEqual(case.status, failure.status);
-            try testing.expectEqualStrings(case.code, failure.code.get());
-            try testing.expectEqualStrings(message, failure.message.get());
+        for ([_]?[]u8{ null, &target }) |into| {
+            const resp = getViaPoolWithOpts(testing.io, &pool, arena, creds, url, .{
+                .range = Range.span(0, 3),
+                .into = into,
+            });
+            if (case.status == 206) {
+                try testing.expectError(case.err, resp);
+            } else {
+                const r = refusal(.GetObject, url.bucket, url.key, try resp, creds);
+                try testing.expectEqual(case.err, r.err);
+                try testing.expectEqual(case.status, r.failure.status);
+                try testing.expectEqualStrings(url.bucket, r.failure.bucket.get());
+                try testing.expectEqualStrings(url.key, r.failure.key.get());
+                try testing.expectEqualStrings(case.code, r.failure.code.get());
+                try testing.expectEqualStrings(message, r.failure.message.get());
+            }
         }
         try testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0 }, &target);
         try testing.expectEqual(@as(u32, 2), fake.requests_seen.load(.monotonic));
@@ -3286,9 +3282,12 @@ test "fake S3 retries SlowDown larger than the requested range and fetches the t
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     var target: [4]u8 = undefined;
-    const job: FetchJob = .{ .bucket = "bkt", .key = "obj", .range = .{ .start = 2, .end = 6 }, .target = &target };
-    const fetched = try fetchJobs(testing.io, &pool, testing.allocator, arena.allocator(), creds, &.{job}, 1, null, null, null);
-    try testing.expectEqual(@as(u64, target.len), fetched);
+    const resp = try getViaPoolWithOpts(testing.io, &pool, arena.allocator(), creds, .{ .bucket = "bkt", .key = "obj" }, .{
+        .range = Range.span(2, 5),
+        .into = &target,
+    });
+    try testing.expectEqual(@as(u16, 206), resp.status);
+    try testing.expectEqualStrings("cdef", resp.body);
     try testing.expectEqualStrings("cdef", &target);
     try testing.expectEqual(@as(u32, 3), fake.requests_seen.load(.monotonic));
     const stats = pool.snapshotStats();
@@ -3342,35 +3341,24 @@ test "fake S3 caps unterminated ranged GET errors and discards without retry" {
                 "error response body exceeded the size limit"
             else
                 "error response body was incomplete";
-            {
+            var target: [4]u8 = @splat(0);
+            for ([_]?[]u8{ null, &target }) |into| {
                 var arena = std.heap.ArenaAllocator.init(gpa);
                 defer arena.deinit();
-                const response = try getViaPool(testing.io, &pool, arena.allocator(), creds, url, Range.span(0, 3));
+                const response = try getViaPoolWithOpts(testing.io, &pool, arena.allocator(), creds, url, .{
+                    .range = Range.span(0, 3),
+                    .into = into,
+                });
                 try testing.expectEqual(framing.failure, response.body_failure.?);
                 try testing.expectEqual(@as(usize, 0), response.body.len);
                 const r = refusal(.GetObject, url.bucket, url.key, response, creds);
                 try testing.expectEqual(case.err, r.err);
+                try testing.expectEqual(case.status, r.failure.status);
+                try testing.expectEqualStrings(url.bucket, r.failure.bucket.get());
+                try testing.expectEqualStrings(url.key, r.failure.key.get());
+                try testing.expectEqualStrings(@errorName(case.err), r.failure.code.get());
                 try testing.expectEqualStrings(message, r.failure.message.get());
             }
-
-            var arena = std.heap.ArenaAllocator.init(gpa);
-            defer arena.deinit();
-            var target: [4]u8 = @splat(0);
-            const job: FetchJob = .{
-                .bucket = url.bucket,
-                .key = url.key,
-                .range = .{ .start = 0, .end = 4 },
-                .target = &target,
-            };
-            var diag: diag_mod.Diag = .{};
-            try testing.expectError(case.err, fetchJobs(testing.io, &pool, gpa, arena.allocator(), creds, &.{job}, 1, null, null, &diag));
-            try testing.expect(diag.detail == .s3_request);
-            const failure = diag.detail.s3_request;
-            try testing.expectEqual(case.status, failure.status);
-            try testing.expectEqualStrings(url.bucket, failure.bucket.get());
-            try testing.expectEqualStrings(url.key, failure.key.get());
-            try testing.expectEqualStrings(@errorName(case.err), failure.code.get());
-            try testing.expectEqualStrings(message, failure.message.get());
             try testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0 }, &target);
             if (framing.failure == error.BodyTooLarge) try testing.expect(budget.peak.load(.monotonic) >= 2 << 20);
             try testing.expect(!charge.refused.load(.monotonic));

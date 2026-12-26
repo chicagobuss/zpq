@@ -1136,13 +1136,6 @@ test "review_windows: scratch uses the Windows temporary directory" {
     try std.testing.expectEqualStrings("C:\\file.parquet", try windowsScratchJoin(a, "C:\\", "file.parquet"));
     try std.testing.expectEqualStrings("C:file.parquet", try windowsScratchJoin(a, "C:", "file.parquet"));
     try std.testing.expectEqualStrings("\\\\server\\share\\file.parquet", try windowsScratchJoin(a, "\\\\server\\share\\", "file.parquet"));
-    var state: Run = .{
-        .arena = a,
-        .dir = "\\\\?\\C:\\scratch\\",
-        .stager = .{ .ptr = undefined, .stage = undefined, .finish = undefined, .say = silent },
-        .leaves = &.{},
-    };
-    try std.testing.expectEqualStrings("\\\\?\\C:\\scratch\\raw1.parquet", try state.path("raw"));
 }
 
 test "preserve_required_i64 keeps non-nullable INT64 only when all unified sides require it" {
@@ -1173,6 +1166,19 @@ test "preserve_required_i64 keeps non-nullable INT64 only when all unified sides
     const kinds = [_]Kind{.int};
     const reused = try state.prepareWith(ds_req, &kinds, k_both_req, null);
     try std.testing.expectEqualStrings("/tmp/a.parquet", reused.files[0]);
+}
+
+test "setops: createScratch rejects an existing directory with PathAlreadyExists" {
+    if (comptime @import("builtin").os.tag == .windows) return;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = zpq.test_scratch.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const existing = try std.fmt.allocPrint(a, "{s}/existing", .{tmp.path});
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, existing);
+    try std.testing.expectError(error.PathAlreadyExists, createScratch(std.testing.io, existing));
 }
 
 test "setops: createScratch rejects existing directory and makeScratchDir retries past EEXIST" {

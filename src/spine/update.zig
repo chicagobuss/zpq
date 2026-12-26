@@ -7,25 +7,118 @@
 //! the file; with an output path the file is left as it is.
 
 const std = @import("std");
-const schema = @import("core/schema.zig");
-const thrift = @import("core/thrift.zig");
-const metadata = @import("core/parquet/metadata.zig");
-const statistics = @import("core/parquet/statistics.zig");
-const decimal_mod = @import("core/parquet/decimal.zig");
-const bloom = @import("core/parquet/bloom.zig");
-const query = @import("spine/query.zig");
-const contract = query.contract;
-pub const Statement = query.Update;
-const resolver = @import("core/resolver.zig");
-const consumer_column = @import("core/consumer/column.zig");
-const fastpath = @import("core/writer/fastpath.zig");
-const page_edit = @import("core/writer/page_edit.zig");
-const patch = @import("core/writer/thrift_patch.zig");
-const parquet = query.parquet;
-const remote = @import("core/remote_url.zig");
-const local_fs = @import("local_fs.zig");
-const OutputPublication = @import("output_publication.zig").OutputPublication;
-const Target = query.output_file.Target;
+const schema = @import("../core/schema.zig");
+const thrift = @import("../core/thrift.zig");
+const metadata = @import("../core/parquet/metadata.zig");
+const statistics = @import("../core/parquet/statistics.zig");
+const decimal_mod = @import("../core/parquet/decimal.zig");
+const bloom = @import("../core/parquet/bloom.zig");
+const lp = @import("liteparser_c");
+const contract = @import("contract.zig");
+const ledger = @import("../core/ledger.zig");
+const admit = @import("meaning/admit.zig");
+const Programs = @import("meaning/programs.zig").Programs;
+const read = @import("read.zig");
+const snapshot = @import("read/snapshot.zig");
+const choose = @import("choose.zig");
+const drive = @import("drive.zig");
+const work = @import("work.zig");
+const resolver = @import("../core/resolver.zig");
+const consumer_column = @import("../core/consumer/column.zig");
+const fastpath = @import("../core/writer/fastpath.zig");
+const page_edit = @import("../core/writer/page_edit.zig");
+const patch = @import("../core/writer/thrift_patch.zig");
+const parquet = @import("output/parquet.zig");
+const remote = @import("../core/remote_url.zig");
+const local_fs = @import("../local_fs.zig");
+const OutputPublication = @import("../output_publication.zig").OutputPublication;
+const Target = @import("output/file.zig").Target;
+
+const update = @import("meaning/update.zig");
+
+/// The result of an UPDATE query is a stream of file positions and one constant per SET column.
+/// The caller keeps the mapping locked until it has published the edits.
+pub const Statement = struct {
+    pub const starts = update.starts;
+    pub const Set = update.Set;
+    pub const Filter = @import("meaning/bound_expr.zig").BoundFilter;
+
+    budget: ledger.SharedBudget,
+    charged: ledger.Charged,
+    arena: std.heap.ArenaAllocator,
+    programs: Programs,
+    parsed: update.Parsed,
+    source: contract.Source,
+    where: update.Condition,
+
+    pub fn init(self: *Statement, gpa: std.mem.Allocator, sql: []const u8, policy: Programs.Admit) !bool {
+        self.budget = .{ .limit = policy.max_memory orelse std.math.maxInt(usize) };
+        self.charged = .{ .child = gpa, .budget = &self.budget };
+        self.arena = .init(self.charged.allocator());
+        const parse = lp.arena_create_counted(16384, admit.countBlock, &self.charged) orelse
+            return self.charged.refusal(error.OutOfMemory);
+        self.programs = .{ .arena = self.arena.allocator(), .parse = parse };
+        errdefer self.deinit();
+        self.parsed = (update.parse(&self.programs, sql, policy) catch |err| return self.charged.refusal(err)) orelse {
+            self.deinit();
+            return false;
+        };
+        return true;
+    }
+
+    pub fn deinit(self: *Statement) void {
+        lp.arena_destroy(self.programs.parse);
+        self.arena.deinit();
+    }
+
+    pub fn describe(self: *Statement, file: []const u8) !void {
+        // The caller holds one Parquet file. Its path may have a CSV extension.
+        const name = "update.parquet";
+        self.source = try read.describeMemory(self.arena.allocator(), self.charged.allocator(), &.{
+            .{ .name = name, .bytes = file },
+        }, name, .{});
+    }
+
+    pub fn bindWhere(self: *Statement, table: update.Resolver) !void {
+        self.where = try update.condition(&self.programs, self.source, table, self.parsed.where);
+    }
+
+    pub fn assignment(self: *Statement, table: update.Resolver, set: Set, col: usize) !?Filter {
+        const bound = try update.condition(&self.programs, self.source, table, set.assignment.?);
+        if (bound.columns.len != 1 or bound.columns[0].index() != col) return null;
+        return self.programs.of(bound.id).does.condition;
+    }
+
+    pub fn learn(self: *Statement, a: std.mem.Allocator) !contract.Source {
+        return read.learn(null, a, self.charged.allocator(), self.source, self.where.columns, null);
+    }
+
+    pub fn positions(
+        self: *Statement,
+        a: std.mem.Allocator,
+        source: contract.Source,
+        scan_all: bool,
+        sink: contract.Sink,
+    ) !contract.Summary {
+        const gpa = self.charged.allocator();
+        const facts = source.facts orelse return error.BadMetadata;
+        const rows = facts.rows orelse return error.BadMetadata;
+        const bound = try update.positions(&self.programs, source, self.where);
+        const plan = try choose.choose(a, &bound, &self.programs, .{
+            .memory = self.budget.limit,
+            .scan_all = scan_all,
+        });
+        var state: contract.Run = .{ .plan = &plan };
+        try drive.run(.{
+            .allocator = gpa,
+            .held = self.budget.used.load(.monotonic),
+            .open = read.open,
+            .start = work.start,
+        }, &state, sink);
+        state.summary.rows_in = rows;
+        return state.summary;
+    }
+};
 
 pub const Options = struct {
     output: ?[]const u8 = null,
@@ -189,7 +282,7 @@ fn runCharged(stmt: *Statement, io: std.Io, options: Options, problem: *Problem)
         return err;
     };
 
-    const description = query.snapshot.file(stmt.source, 0).?.format.parquet.meta;
+    const description = snapshot.file(stmt.source, 0).?.format.parquet.meta;
     const table: resolver.SingleTableResolver = .init(description);
     const names = table.resolver();
     try stmt.bindWhere(names);
@@ -202,7 +295,7 @@ fn runCharged(stmt: *Statement, io: std.Io, options: Options, problem: *Problem)
         var scratch = std.heap.ArenaAllocator.init(gpa);
         defer scratch.deinit();
         const source = try stmt.learn(scratch.allocator());
-        const groups = query.snapshot.file(source, 0).?.format.parquet.footer.?.kept.groups;
+        const groups = snapshot.file(source, 0).?.format.parquet.footer.?.kept.groups;
         const sizes = try a.alloc(usize, groups.len);
         for (sizes, groups) |*size, group| size.* = try group.count();
         const rows = try a.alloc(std.ArrayList(u32), groups.len);
@@ -465,7 +558,7 @@ fn valueOf(a: std.mem.Allocator, f: Statement.Filter, elem: schema.SchemaElement
 /// Whether `v` lies in the range an 8- or 16-bit integer annotation allows (`IntRange`): the INT32 that holds a
 /// TINYINT 128 would read back as -128.
 fn inRange(elem: schema.SchemaElement, v: i32) bool {
-    const r = @import("core/parquet/column.zig").IntRange.of(elem) orelse return true;
+    const r = @import("../core/parquet/column.zig").IntRange.of(elem) orelse return true;
     return v >= r.min and v <= r.max;
 }
 
@@ -1247,7 +1340,7 @@ pub fn testRun(gpa: std.mem.Allocator, io: std.Io, req: TestRequest, problem: *P
 test "UPDATE can rule out every row group from NULL alone" {
     const t = std.testing;
     const fixture = "ci/fixtures/parquet/false_bounds.parquet";
-    var tmp = @import("test_scratch.zig").tmpDir(.{});
+    var tmp = @import("../test_scratch.zig").tmpDir(.{});
     defer tmp.cleanup();
     const out = try std.fmt.allocPrint(t.allocator, "{s}/edited.parquet", .{tmp.path});
     defer t.allocator.free(out);
@@ -1269,7 +1362,7 @@ test "UPDATE --scan-all finds a row outside the bounds recorded in the footer" {
     const t = std.testing;
     const fixture = "ci/fixtures/parquet/false_bounds.parquet";
     try std.Io.Dir.cwd().access(t.io, fixture, .{});
-    var tmp = @import("test_scratch.zig").tmpDir(.{});
+    var tmp = @import("../test_scratch.zig").tmpDir(.{});
     defer tmp.cleanup();
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
@@ -1304,7 +1397,7 @@ test "UPDATE preserves the input on refusal and short write, and the whole resul
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var tmp = @import("test_scratch.zig").tmpDir(.{ .iterate = true });
+    var tmp = @import("../test_scratch.zig").tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     const target = try std.fmt.allocPrint(a, "{s}/original.parquet", .{tmp.path});
     const original = try local_fs.readFile(a, fixture);
@@ -1349,7 +1442,7 @@ test "UPDATE rewrites only the pages it changes, keeps every other byte at its o
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const a = arena_state.allocator();
-    var tmp = @import("test_scratch.zig").tmpDir(.{});
+    var tmp = @import("../test_scratch.zig").tmpDir(.{});
     defer tmp.cleanup();
     const src_bytes = try local_fs.readFile(a, fixture);
     const target = try std.fmt.allocPrint(a, "{s}/t.parquet", .{tmp.path});
@@ -1410,8 +1503,8 @@ test "UPDATE rewrites only the pages it changes, keeps every other byte at its o
     };
 
     // Every value equals the source's, but the rows matched: f 42 and k NULL there.
-    const src: @import("core/consumer/types.zig").RGSrc = .{ .bytes = got, .byte_origin = 0 };
-    const ref: @import("core/consumer/types.zig").RGSrc = .{ .bytes = src_bytes, .byte_origin = 0 };
+    const src: @import("../core/consumer/types.zig").RGSrc = .{ .bytes = got, .byte_origin = 0 };
+    const ref: @import("../core/consumer/types.zig").RGSrc = .{ .bytes = src_bytes, .byte_origin = 0 };
     for (before.row_groups.items, after.row_groups.items) |*rb, *ra| {
         const rid = (try consumer_column.decodeWriteColumn(a, ra, &after, src, 2, .{}, null)).i64;
         const f_new = (try consumer_column.decodeWriteColumn(a, ra, &after, src, 1, .{}, null)).i32;
@@ -1466,7 +1559,7 @@ test "UPDATE refuses a target replaced or removed while it ran, even after its s
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const a = arena_state.allocator();
-    var tmp = @import("test_scratch.zig").tmpDir(.{});
+    var tmp = @import("../test_scratch.zig").tmpDir(.{});
     defer tmp.cleanup();
     const src_bytes = try local_fs.readFile(a, fixture);
     const target = try std.fmt.allocPrint(a, "{s}/t.parquet", .{tmp.path});
@@ -1534,7 +1627,7 @@ test "UPDATE that grows a page moves only its chunk, at its offset modulo the bl
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const a = arena_state.allocator();
-    var tmp = @import("test_scratch.zig").tmpDir(.{});
+    var tmp = @import("../test_scratch.zig").tmpDir(.{});
     defer tmp.cleanup();
     const src_bytes = try local_fs.readFile(a, fixture);
     const target = try std.fmt.allocPrint(a, "{s}/t.parquet", .{tmp.path});
@@ -1573,8 +1666,8 @@ test "UPDATE that grows a page moves only its chunk, at its offset modulo the bl
     };
     try std.testing.expectEqual(@as(usize, 1), moved);
     // The values: the matched row holds the new one, every other the source's.
-    const src: @import("core/consumer/types.zig").RGSrc = .{ .bytes = got, .byte_origin = 0 };
-    const ref: @import("core/consumer/types.zig").RGSrc = .{ .bytes = src_bytes, .byte_origin = 0 };
+    const src: @import("../core/consumer/types.zig").RGSrc = .{ .bytes = got, .byte_origin = 0 };
+    const ref: @import("../core/consumer/types.zig").RGSrc = .{ .bytes = src_bytes, .byte_origin = 0 };
     var found = false;
     for (before.row_groups.items, after.row_groups.items) |*rb, *ra| {
         const ids = (try consumer_column.decodeWriteColumn(a, ra, &after, src, 0, .{}, null)).i64;
@@ -1591,7 +1684,7 @@ test "UPDATE that grows a page moves only its chunk, at its offset modulo the bl
 }
 
 test "UPDATE keeps a replaced target when putting it back fails, and says where it is" {
-    if (comptime @import("test_skip.zig").lacks(.posix)) return @import("test_skip.zig").skipNeeding(.posix, "POSIX file fixture or UPDATE locking");
+    if (comptime @import("../test_skip.zig").lacks(.posix)) return @import("../test_skip.zig").skipNeeding(.posix, "POSIX file fixture or UPDATE locking");
     // REVIEW v6: ENOSPC or EIO on the exchange back made the abort unlink the other writer's file.
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -1600,7 +1693,7 @@ test "UPDATE keeps a replaced target when putting it back fails, and says where 
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const a = arena_state.allocator();
-    var tmp = @import("test_scratch.zig").tmpDir(.{});
+    var tmp = @import("../test_scratch.zig").tmpDir(.{});
     defer tmp.cleanup();
     const src_bytes = try local_fs.readFile(a, fixture);
     const target = try std.fmt.allocPrint(a, "{s}/t.parquet", .{tmp.path});
@@ -1653,15 +1746,15 @@ test "UPDATE keeps a replaced target when putting it back fails, and says where 
 }
 
 test "UPDATE drops uncuttable bounds, invalid ColumnIndex entries, stale geospatial_statistics, and foreign-ordered bounds" {
-    if (comptime @import("test_skip.zig").lacks(.posix)) return @import("test_skip.zig").skipNeeding(.posix, "POSIX file fixture");
-    const encoder = @import("core/writer/encoder.zig");
-    const page_index = @import("core/writer/page_index.zig");
+    if (comptime @import("../test_skip.zig").lacks(.posix)) return @import("../test_skip.zig").skipNeeding(.posix, "POSIX file fixture");
+    const encoder = @import("../core/writer/encoder.zig");
+    const page_index = @import("../core/writer/page_index.zig");
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const a = arena_state.allocator();
-    var tmp = @import("test_scratch.zig").tmpDir(.{});
+    var tmp = @import("../test_scratch.zig").tmpDir(.{});
     defer tmp.cleanup();
 
     const writeFixture = struct {

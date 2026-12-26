@@ -134,7 +134,6 @@ pub const core = struct {
 pub const frontend = @import("frontend.zig");
 pub const route = @import("frontend/route.zig");
 pub const engine = @import("engine.zig");
-pub const update = @import("update.zig");
 pub const spine = @import("spine/query.zig");
 pub const clock = @import("clock.zig");
 pub const profile = @import("profile.zig");

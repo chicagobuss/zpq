@@ -7,6 +7,7 @@ const std = @import("std");
 const build_options = @import("build_options");
 const c = @import("liteparser_c");
 const stack_guard = @import("../stack_guard.zig");
+const ledger = @import("../ledger.zig");
 const limits = @import("../limits.zig");
 const remote_url = @import("../remote_url.zig");
 
@@ -60,6 +61,15 @@ pub noinline fn emitRedacted(report: ?*const fn ([]const u8) void, comptime fmt:
 
 fn emit(report: ?*const fn ([]const u8) void, comptime fmt: []const u8, args: anytype) void {
     emitRedacted(report, fmt, args);
+}
+
+/// The parser's memory comes and goes in blocks of its own. It can't handle a refusal, but it stops at the next
+/// word once one of them was too much.
+pub fn countBlock(ctx: ?*anyopaque, bytes: c.ptrdiff_t) callconv(.c) c_int {
+    const charged: *ledger.Charged = @ptrCast(@alignCast(ctx.?));
+    if (bytes > 0) return @intFromBool(!charged.count(@intCast(bytes)));
+    charged.budget.release(@intCast(-bytes));
+    return 0;
 }
 
 /// The one way into the C parser. A query that nests past the parser's own stack, or a parse on a thread with too

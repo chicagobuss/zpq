@@ -9504,7 +9504,7 @@ test "spine: written claims match decoded values across encoded, copied, coalesc
 
     // 5. Updated path (only on POSIX where UPDATE locking works).
     if (comptime !@import("../test_skip.zig").lacks(.posix)) {
-        const update = @import("../update.zig");
+        const update = @import("update.zig");
         const local_fs = @import("../local_fs.zig");
         const s_opt: schema.SchemaElement = .{ .type = .BYTE_ARRAY, .type_length = null, .repetition_type = .OPTIONAL, .name = "s", .num_children = null, .scale = null, .precision = null, .field_id = null, .logical_type = .{ .STRING = .{} }, .converted_type = .UTF8 };
         const defs = [_]u32{ 1, 1 };

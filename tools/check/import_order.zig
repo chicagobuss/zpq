@@ -106,6 +106,16 @@ const rules = [_]Rule{
         &.{"spine/drive.zig"},
         &.{ contract, shapes, "spine/stored.zig", "core/blocking.zig", "core/ledger.zig", "core/memory.zig", "core/spawn.zig", "profile.zig", "clock.zig" },
     },
+    .{
+        &.{"spine/update.zig"},
+        &.{
+            contract,            "spine/meaning/",      "spine/choose.zig",      "spine/read.zig",           "spine/read/snapshot.zig",
+            "spine/work.zig",    "spine/drive.zig",     "spine/output/file.zig", "spine/output/parquet.zig", "core/ledger.zig",
+            "core/resolver.zig", "core/schema.zig",     "core/thrift.zig",       "core/parquet/",            "core/consumer/",
+            "core/writer/",      "core/remote_url.zig", "local_fs.zig",          "output_publication.zig",   "test_scratch.zig",
+            "test_skip.zig",
+        },
+    },
     .{ &.{"spine/query.zig"}, &.{ "spine/", "core/diag.zig", "core/ledger.zig", "profile.zig", "clock.zig" } },
     .{ &.{"spine/partial.zig"}, &.{ "spine/", "core/diag.zig", "core/parquet/compression.zig", "core/remote_url.zig" } },
 };

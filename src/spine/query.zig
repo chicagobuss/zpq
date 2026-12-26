@@ -39,6 +39,7 @@ pub const Piece = read.Piece;
 pub const jsonl = @import("output/jsonl.zig");
 pub const json = @import("output/json.zig");
 pub const csv = @import("output/csv.zig");
+pub const update = @import("update.zig");
 pub const parquet = @import("output/parquet.zig");
 pub const arrow = @import("output/arrow.zig");
 pub const output_file = @import("output/file.zig");
@@ -57,92 +58,6 @@ test {
     _ = @import("meaning/eval_arith.zig");
     _ = @import("meaning/eval_shapes_tests.zig");
 }
-
-const update = @import("meaning/update.zig");
-
-/// The result of an UPDATE query is a stream of file positions and one constant per SET column.
-/// The caller keeps the mapping locked until it has published the edits.
-pub const Update = struct {
-    pub const starts = update.starts;
-    pub const Set = update.Set;
-    pub const Filter = @import("meaning/bound_expr.zig").BoundFilter;
-
-    budget: ledger.SharedBudget,
-    charged: ledger.Charged,
-    arena: std.heap.ArenaAllocator,
-    programs: Programs,
-    parsed: update.Parsed,
-    source: c.Source,
-    where: update.Condition,
-
-    pub fn init(self: *Update, gpa: std.mem.Allocator, sql: []const u8, policy: Programs.Admit) !bool {
-        self.budget = .{ .limit = policy.max_memory orelse std.math.maxInt(usize) };
-        self.charged = .{ .child = gpa, .budget = &self.budget };
-        self.arena = .init(self.charged.allocator());
-        const parse = lp.arena_create_counted(16384, Query.countBlock, &self.charged) orelse
-            return self.charged.refusal(error.OutOfMemory);
-        self.programs = .{ .arena = self.arena.allocator(), .parse = parse };
-        errdefer self.deinit();
-        self.parsed = (update.parse(&self.programs, sql, policy) catch |err| return self.charged.refusal(err)) orelse {
-            self.deinit();
-            return false;
-        };
-        return true;
-    }
-
-    pub fn deinit(self: *Update) void {
-        lp.arena_destroy(self.programs.parse);
-        self.arena.deinit();
-    }
-
-    pub fn describe(self: *Update, file: []const u8) !void {
-        // The caller holds one Parquet file. Its path may have a CSV extension.
-        const name = "update.parquet";
-        self.source = try read.describeMemory(self.arena.allocator(), self.charged.allocator(), &.{
-            .{ .name = name, .bytes = file },
-        }, name, .{});
-    }
-
-    pub fn bindWhere(self: *Update, table: update.Resolver) !void {
-        self.where = try update.condition(&self.programs, self.source, table, self.parsed.where);
-    }
-
-    pub fn assignment(self: *Update, table: update.Resolver, set: Set, col: usize) !?Filter {
-        const bound = try update.condition(&self.programs, self.source, table, set.assignment.?);
-        if (bound.columns.len != 1 or bound.columns[0].index() != col) return null;
-        return self.programs.of(bound.id).does.condition;
-    }
-
-    pub fn learn(self: *Update, a: std.mem.Allocator) !c.Source {
-        return read.learn(null, a, self.charged.allocator(), self.source, self.where.columns, null);
-    }
-
-    pub fn positions(
-        self: *Update,
-        a: std.mem.Allocator,
-        source: c.Source,
-        scan_all: bool,
-        sink: c.Sink,
-    ) !c.Summary {
-        const gpa = self.charged.allocator();
-        const facts = source.facts orelse return error.BadMetadata;
-        const rows = facts.rows orelse return error.BadMetadata;
-        const bound = try update.positions(&self.programs, source, self.where);
-        const plan = try choose.choose(a, &bound, &self.programs, .{
-            .memory = self.budget.limit,
-            .scan_all = scan_all,
-        });
-        var state: c.Run = .{ .plan = &plan };
-        try drive.run(.{
-            .allocator = gpa,
-            .held = self.budget.used.load(.monotonic),
-            .open = read.open,
-            .start = work.start,
-        }, &state, sink);
-        state.summary.rows_in = rows;
-        return state.summary;
-    }
-};
 
 /// A query that is bound and planned, and can run as often as you like. It has to stay where it is.
 pub const Query = struct {
@@ -249,7 +164,7 @@ pub const Query = struct {
         q.endings = .init(allocator, &q.held, if (transport) |t| t.room else read.Endings.usual);
         errdefer q.endings.deinit();
         q.held.spare = q.endings.spare();
-        q.parse = lp.arena_create_counted(16 * 1024, countBlock, &q.charged) orelse return error.OutOfMemory;
+        q.parse = lp.arena_create_counted(16 * 1024, admit.countBlock, &q.charged) orelse return error.OutOfMemory;
         errdefer lp.arena_destroy(q.parse);
         q.programs = .{ .arena = arena, .parse = q.parse, .diag = diag };
         q.transport = transport;
@@ -478,15 +393,6 @@ pub const Query = struct {
 
     fn since(began: i64) u64 {
         return @intCast(@max(0, clock.monoNs() - began));
-    }
-
-    /// The parser's memory comes and goes in blocks of its own. It can't handle a refusal, but it stops at the next
-    /// word once one of them was too much.
-    fn countBlock(ctx: ?*anyopaque, bytes: lp.ptrdiff_t) callconv(.c) c_int {
-        const charged: *ledger.Charged = @ptrCast(@alignCast(ctx.?));
-        if (bytes > 0) return @intFromBool(!charged.count(@intCast(bytes)));
-        charged.budget.release(@intCast(-bytes));
-        return 0;
     }
 
     /// Hands the readers what the binder has no use for: memory that is given back before it goes on.
@@ -1515,7 +1421,7 @@ test "fanout preparation weighs only columns read in the expanded files" {
 /// The only driving table, through derived tables and WITH. A join needs the footers to
 /// choose its driving table, so the worker that prepares the query names it instead.
 pub fn splitTable(a: std.mem.Allocator, charged: *ledger.Charged, sql: []const u8) !?[]const u8 {
-    const parse = lp.arena_create_counted(16 * 1024, Query.countBlock, charged) orelse return error.OutOfMemory;
+    const parse = lp.arena_create_counted(16 * 1024, admit.countBlock, charged) orelse return error.OutOfMemory;
     defer lp.arena_destroy(parse);
     var node = try admit.parseOne(a, parse, sql, .{});
     // Only a preparation with all the footers can prove the driving table of a join.
@@ -1612,7 +1518,7 @@ pub const Gather = struct {
         g.arena = .init(charged.allocator());
         errdefer g.arena.deinit();
         const a = g.arena.allocator();
-        g.parse = lp.arena_create_counted(16 * 1024, Query.countBlock, charged) orelse return error.OutOfMemory;
+        g.parse = lp.arena_create_counted(16 * 1024, admit.countBlock, charged) orelse return error.OutOfMemory;
         errdefer lp.arena_destroy(g.parse);
         g.programs = .{ .arena = a, .parse = g.parse };
         g.cut = try partial.bind(a, &g.programs, catalog, question);

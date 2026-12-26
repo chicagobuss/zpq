@@ -9,6 +9,7 @@ const parse_admit = @import("../../core/expr/parse_admit.zig");
 const lp = @import("liteparser_c");
 const tree = @import("tree.zig");
 
+pub const countBlock = parse_admit.countBlock;
 pub const Admit = parse_admit.Admit;
 pub const Knob = parse_admit.Admit.Knob;
 

@@ -924,10 +924,10 @@ fn runQuery(
         return error.SqlNotCompiledIn;
     };
     if (comptime build_options.enable_sql) if (options.query) |sql| {
-        if (zpq.update.Statement.starts(sql)) {
+        if (zpq.spine.update.Statement.starts(sql)) {
             var admit = admission(&options, init.minimal.environ);
             if (machine_diagnostics) admit.report = captureSqlDiagnostic;
-            var stmt: zpq.update.Statement = undefined;
+            var stmt: zpq.spine.update.Statement = undefined;
             if (try stmt.init(gpa, sql, admit)) {
                 defer stmt.deinit();
                 return runUpdate(&stmt, init.io, &options);
@@ -1565,7 +1565,7 @@ fn parseCsvTypes(
     if (out.items.len == 0) return error.BadArgs;
 }
 
-fn runUpdate(stmt: *zpq.update.Statement, io: std.Io, options: *const QueryOptions) !void {
+fn runUpdate(stmt: *zpq.spine.update.Statement, io: std.Io, options: *const QueryOptions) !void {
     const started = nowMonoNs();
     if (options.format != null or options.limit != null or options.explain or options.codec != null or
         options.bloom_filters.items.len > 0 or options.profile_out.wanted())
@@ -1578,8 +1578,8 @@ fn runUpdate(stmt: *zpq.update.Statement, io: std.Io, options: *const QueryOptio
         diagnosticPrint("zpq query: UPDATE writes a file; -o - names none\n", .{});
         return error.BadArgs;
     };
-    var problem: zpq.update.Problem = .{};
-    const s = zpq.update.run(stmt, io, .{
+    var problem: zpq.spine.update.Problem = .{};
+    const s = zpq.spine.update.run(stmt, io, .{
         .output = output,
         .fsync = options.fsync,
         .scan_all = options.scan_all,

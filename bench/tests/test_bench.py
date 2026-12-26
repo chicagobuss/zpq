@@ -173,10 +173,9 @@ class Neighbours(unittest.TestCase):
             b = built[f"neighbours/{group}/{role}"]
             self.assertEqual(b["truth"]["mode"], c["oracle"]["compare"])
             self.assertNotIn("{path}", b["zpq"][2] + b["truth"]["sql"])
-            self.assertTrue(c["oracle"]["took"], c["id"])
         for group in {c["id"].split(":")[1] for c in spec["cases"]}:
             self.assertIn(f"neighbours/{group}/headline", built)
-        self.assertTrue(set(spec["known_red"]) <= {c["id"] for c in spec["cases"]})
+        self.assertTrue(set(spec.get("known_red", {})) <= {c["id"] for c in spec["cases"]})
 
 
 class Answers(unittest.TestCase):

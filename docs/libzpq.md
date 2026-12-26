@@ -79,13 +79,16 @@ v1 is not a strict Parquet 1.0 file.
 Automatic dictionary Bloom filters default on; `"bloom_filters_enabled": false` opts out.
 Explicit `bloom_filters` specifications still apply, and copied source filters are preserved.
 `parallelism` is a nonnegative integer (0 chooses automatically). Common options remain available: `max_memory`,
-`budget_wait_ms`, `ordered`, `scan_all`, `trust_stats`, `cache`, `profile`, and `profile_url`. `ordered` and
-`cache` have no effect (local reads always go through the page cache). Shutdown has the existing semantics: queued
-queries are refused; running queries finish. No per-query cancellation API exists.
+`budget_wait_ms`, `ordered`, `scan_all`, `trust_stats`, `cache`, `profile`, and `profile_url`. `profile_url` takes an
+S3 or Azure Blob URL. A local path doesn't fail the query, but no trace is written, and `profile_trace` in the response
+says `"error":"BadProfileUrl"`. `ordered` and `cache` have no effect (local reads always go through the page cache).
+Shutdown has the existing semantics: queued queries are refused; running queries finish. No per-query cancellation API
+exists.
 
 SQL failures use the existing `ZPQ_OK` plus error envelope contract. Parser/binder/engine errors carry
 `"error":"engine"`, `"reason"`, and `"message"` with the CLI's diagnostic text; the existing column/input details
-remain available. SQL and structured fields together yield `ConflictingSqlFields`. The shared library
+remain available. SQL and structured fields together yield `ConflictingSqlFields`, SQL and `plan` together
+`ConflictingPlanFields`. The shared library
 always includes SQL, even with `-Dsql=false` (which controls the CLI and the Lambda).
 
 Each context retains its executor, allocator and S3/metadata pools. Each SQL request owns its parsing arena and result
@@ -100,9 +103,9 @@ zig build libzpq -Doptimize=ReleaseFast [-Dtarget=...] [--prefix DIR]
 
 | `-Dtarget=` | library | needs at run time | status |
 |---|---|---|---|
-| (native, Linux x86_64 glibc) | `libzpq.so` | libc.so.6, at the host's glibc version | built and tested: C ABI, ASan, leak loop, Python, differential |
-| `x86_64-linux-gnu.2.28` | `libzpq.so` | glibc ≥ 2.28 (libc, libpthread, libdl) | built; C ABI test run |
-| `aarch64-linux-gnu.2.28` | `libzpq.so` | glibc ≥ 2.28 (libc, libpthread, libdl) | built; native `libzpq` shard runs in CI |
+| (native, Linux x86_64 glibc) | `libzpq.so` | libc.so.6 and libm.so.6, at the host's glibc version | built and tested: C ABI, ASan, leak loop, Python, differential |
+| `x86_64-linux-gnu.2.28` | `libzpq.so` | glibc ≥ 2.28 (libc, libm, libpthread, libdl) | built; C ABI test run |
+| `aarch64-linux-gnu.2.28` | `libzpq.so` | glibc ≥ 2.28 (libc, libm, libpthread, libdl) | built; native `libzpq` shard runs in CI |
 | `x86_64-linux-musl` | `libzpq.so` | musl's libc.so | built; C ABI test run on Alpine 3.24 |
 | `aarch64-linux-musl` | `libzpq.so` | musl's libc.so | cross-built, exports checked |
 | `aarch64-macos` | `libzpq.dylib` | libSystem; macOS ≥ 15 by default | built; native `libzpq` shard runs in CI |
@@ -168,8 +171,9 @@ Every output pointer given is cleared before anything else. On a non-OK status `
   `max_expression_depth`; default 1000), a whole number from 1; anything else, a string or 0 or a negative number, is
   `ZPQ_EINVAL`. It is the context's setting, never a request's: a request that names it is skipped like any unknown
   field. A deeper query answers `{"error":"engine","reason":"QueryTooDeep","message":...}` with its own depth and this
-  option's name. It matters only for a long chain of constants in a `WHERE` or `ON` comparison; the other limits stay as
-  they are. [capabilities.md](capabilities.md), "Expression depth", has them all.
+  option's name. It matters only for a long chain of constants that a column or an aggregate is compared with, in
+  `WHERE`, `ON`, `HAVING`, `QUALIFY`, `CASE WHEN` or `FILTER`; the other limits stay as they are.
+  [capabilities.md](capabilities.md), "Expression depth", has them all.
 - `"preconnect"`: `true` opens connections to the S3 endpoint now, as the Lambda does during init, so the first
   queries find them ready: `ZPQ_S3_PRECONNECT` of them (default 4, at most 8), one thread each, after resolving the
   endpoint on the calling thread. Without S3 credentials in the environment it does nothing; failures are ignored
@@ -179,8 +183,8 @@ Every output pointer given is cleared before anything else. On a non-OK status `
 **Requests and responses.** The Lambda's request (see [lambda_requests.md](lambda_requests.md)): `inputs`, `filter`,
 `aggregate`, `group_by`, `select`, `columns`, `output_url`, `output_codec`, `max_memory`, `budget_wait_ms`,
 `bloom_filters`, `profile` and the rest. Inputs and `output_url` may be local paths as well as `s3://` URLs. A request
-must aggregate (`aggregate` / `group_by`) or write (`output_url`); anything else answers
-`{"error":"bad_request","reason":"NoOperation"}`.
+must aggregate (`aggregate` / `group_by`), write (`output_url`) or run a query ([`sql`](#sql), instead of `inputs`).
+With an input alone, it answers `{"error":"bad_request","reason":"NoOperation"}`.
 
 Local `output_url` files are staged in an exclusive sibling temporary file and renamed only after a successful write.
 Failures preserve an existing target and remove staging files. The JSON request accepts `"fsync": true` or
@@ -226,11 +230,10 @@ reserves its budget before it starts: its request's `max_memory`, else the whole
 
 **What a budget limits.** Queries use the CLI's working-memory budget: decoded row groups, GROUP BY tables,
 read-ahead, merge and answer buffers, and encoded output draw from one ledger. A query that does not fit retries
-narrower paths and otherwise returns an error; a flat row group can be decoded in slices. Fixed slack for thread
-stacks, initial decode buffers, codec state and the final retry remains outside it, as listed under `--max-memory`
-in `zpq --help`. Plain row output also holds at least one decoded page per selected column in memory regardless of the
-budget (decoding a single large page whole), so a wide projection or large pages can exceed a small budget even with
-`LIMIT`.
+narrower paths and otherwise returns an error; a flat row group can be decoded in slices. A query needs at least one
+page of each column that it reads, so with many columns or large pages a small budget can be too little even with a
+`LIMIT`. The binary, thread stacks, mapped input and what the allocator keeps back aren't part of the budget and come on
+top (see `--max-memory` in [capabilities.md](capabilities.md)).
 
 Aggregation state, DISTINCT sets and string arenas draw from this budget. Leave headroom in the host; use a cgroup
 `memory.max` for a hard ceiling. The context's reservation ceiling is not a process memory limit.
@@ -291,6 +294,7 @@ bounds declared budgets only, and does not count the context's caches (see Memor
 
 `python/zpq.py` loads `$ZPQ_LIB`, else `libzpq.so` (`libzpq.dylib` on macOS) next to it, in `../zig-out/lib`, or on
 the loader path. `zpq.Zpq(max_memory=None, library=None, *, preconnect=False, budget_wait_ms=None, max_expression_depth=None)` opens a context.
+A process loads libzpq once: `library`, the path to it, counts for the first `Zpq` and is ignored after that.
 `run` returns the response as a dict and raises `zpq.ZpqError` on an `{"error": ...}` response, unless `check=False`;
 a refused call raises `ValueError`, `MemoryError`, `zpq.ZpqClosed` or `RuntimeError` with its reason. ctypes releases
 the GIL during the call, so threads run queries in parallel. `close` refuses new calls and ends those still waiting

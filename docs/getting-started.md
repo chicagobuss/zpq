@@ -29,6 +29,7 @@ value: INT64 (OPTIONAL)
 ## 1. Filter rows to JSON
 
 Rows print as NDJSON by default, one object per line, keys in column order. `--format json` prints one array instead.
+Options take their value after a space, not after `=`. Only `--summary=json` and `--profile-summary=json` have a `=`.
 
 ```sh
 zpq query "$f" --filter 'value > 10' --columns id,value
@@ -110,8 +111,9 @@ a DECIMAL (`value / 4.0`) gives a DOUBLE. Any Parquet reader can open the output
 
 - [output-format.md](output-format.md): JSON, NDJSON, CSV, Parquet and Arrow IPC answer shapes, and how each type prints.
 - [binary-output.md](binary-output.md): how bytes, UUID, INTERVAL and BSON values print.
-- `zpq --help` or `man zpq`: every option. Exit codes: 0 means success, 1 a read, decode or write failure, 2 an invalid
-  query or option, and 141 a closed stdout pipe.
+- `zpq query --help`: the options of `query`. The other commands do the same, and `man zpq` has everything on one page.
+- Exit codes: 0 means success, 1 a read, decode or write failure, 2 an invalid query or option, and 141 a closed stdout
+  pipe.
 - `--max-memory 2GB` limits what a query holds at once: tables, groups, rows to sort, decoded pages, footers, fetched
   bytes and encoded output. A query whose memory runs out starts over with one worker and the smallest pieces, and is
   refused only if that doesn't fit either. The binary, thread stacks, mapped input and what the allocator keeps back

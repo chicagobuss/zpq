@@ -142,6 +142,10 @@ available runs for each query.
   still do. `min`, `max` and `count` work everywhere. `CAST(t AS VARCHAR)` now gives `00:00:01`, where 0.6.4 gave
   `1000`. To calculate with a TIME, take the seconds from that text ([docs/capabilities.md](docs/capabilities.md) has
   the query).
+- **Defaults of `lag` and `lead`.** A BLOB or TIME column takes only NULL. 0.6.4 also took a text for a BLOB and a
+  number for a TIME. A DECIMAL column now takes a number with a decimal point: `0.0` for a DECIMAL(10, 2), not `0`.
+  A default that doesn't fit the column is now refused with an offset of 0 as well. 0.6.4 mostly ignored it there,
+  because `lag(x, 0, ...)` never uses it. Leave it out.
 - **Averages of DECIMALs.** `avg` is one value everywhere now: the DECIMAL that is printed. In 0.6.4, `HAVING`, `ORDER BY`,
   `QUALIFY`, windows and arithmetic used a DOUBLE with more digits. The DECIMAL has up to four more decimals than the
   column. Over DECIMAL(38,s) there is no room for more, so it keeps s decimals, and every `sum` of DECIMALs is such a
@@ -209,18 +213,17 @@ available runs for each query.
 - **`--explain`.** It works for every query zpq runs now, not only for aggregates, and prints other fields: `workers`,
   `max_memory` and `plan`, a list of lines for people that can change with every release. `strategy`, `winner`,
   `candidates`, `ndv`, `facts` and the other fields about 0.6's strategies are gone.
-- **Lambda and libzpq.** SQL and aggregate requests refuse `output_url`. A request that returns an Arrow stream,
+- **Lambda and libzpq.** A request with `aggregate` or `group_by` refuses `output_url`. 0.6.4 answered it and also wrote
+  the result to that file as Parquet. A request that returns an Arrow stream,
   or asks for neither rows nor groups, refuses `profile_url`. Oversized profiles are omitted with
   `"profile_omitted": true` instead of exceeding the response limit. `max_result_bytes` also limits the response to a
   request with `output_url`: if it would be longer, the request fails with `ResultTooLarge` and an earlier file of that
   name stays. 0.6.4 ignored the limit there. In a Lambda request, a `*` in `inputs` or
   `s3_url` is a pattern, as on the command line. 0.6.4 looked for a file with that name.
-  Six JSON error `reason` values changed: `NestedRowOutputNotSupported` to `UnsupportedColumn`, `AmbiguousJoinColumn` to
-  `AmbiguousColumn`, `AmbiguousOutputColumn` to `DuplicateOutputColumn`, `ColumnMustBeGrouped` to `UnknownColumn`,
-  `UnsupportedStatement` to `UnsupportedQuery`, and `AggregateMutexWithSelect` (`engine`) to `AggregateOutputUrlConflict`
-  (`bad_request`).
-  A name that stands for a struct inside a struct, or for a struct or a list in a condition (`WHERE a = 1`), gives
-  `NestedColumnSelected` instead of `UnknownColumn`.
+  Many refused requests have another `reason` in their JSON error, such as `AmbiguousColumn` instead of
+  `AmbiguousJoinColumn`, `UnsupportedQuery` instead of `UnsupportedStatement`, or `NestedColumnSelected` instead of
+  `UnknownColumn` for a struct or a list in a condition (`WHERE a = 1`). If your code goes by these names, compare it
+  with [the list](docs/lambda_requests.md#reasons-that-changed-in-070).
 - **Requests to S3 and Azure.** Reading from S3 or Azure, zpq now fetches large ranges in parts of 1 MB or more side by
   side: over 371 test queries on S3 it read 41% fewer bytes than 0.6.4 but sent about a third more requests, and a
   single query can send several times as many (finding one row by its id in a 169 MB file written by pyarrow took 43

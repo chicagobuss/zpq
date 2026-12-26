@@ -31,7 +31,7 @@ tables now.
 | `budget_wait_ms` | non-negative integer | In `libzpq`, how long to wait for the context's memory reservation before returning `budget`/`WaitTimeout`. |
 | `plan_version`, `plan` | integer (`1`), object | The plan that `prepare_aggregate` answered, sent to each worker by a coordinator of zpq 0.6 (`tools/serverless/PLAN-V1.md`). Cannot be combined with text query fields. |
 | `profile` | boolean | Add a profile summary to the response, as `--profile-summary=json`. |
-| `profile_url` | string | Also upload the full profile trace to this S3 or Azure Blob URL, as `--profile`. Implies `profile`. It can be neither an input nor `output_url` (`bad_request`/`ProfileUrlConflict`), and a request for neither rows nor groups can't have it (`NothingToProfile`). `prepare_aggregate` and `capabilities` pass over it. |
+| `profile_url` | string | Also upload the full profile trace to this S3 or Azure Blob URL, as `--profile`. For a local path, the answer comes with `BadProfileUrl` in `profile_trace`, and no trace is written. Implies `profile`. It can be neither an input nor `output_url` (`bad_request`/`ProfileUrlConflict`), and a request for neither rows nor groups can't have it (`NothingToProfile`). `prepare_aggregate` and `capabilities` pass over it. |
 | `fsync` | bool | Sync local output data before rename, on by default; `false` opts out. No effect on remote output. |
 | `bloom_filters_enabled` | bool | Automatic dictionary filters, on by default; `false` disables creation. Explicit `bloom_filters` still apply. |
 | `bloom_filters` | array of strings | As `--bloom-filter`, one `"col"` or `"col:fpp"` per entry; only with `output_url`. |
@@ -209,8 +209,9 @@ Give S3 output buckets a lifecycle rule such as `AbortIncompleteMultipartUpload`
 
 ## Errors
 
-A request that cannot be read answers `{"error":"bad_json","reason":R}`, plus `"field":F` when `R` is `BadFieldType`
-(and for `ConflictingSqlFields` or `ConflictingPlanFields`).
+A request that cannot be read answers `{"error":"bad_json","reason":R}`, plus `"field":F` when `R` is `BadFieldType` or
+`ConflictingSqlFields`. `ConflictingPlanFields` (`plan` or `partial` beside a field that it excludes, also beside `sql`)
+usually comes without `field`.
 Malformed JSON (syntax errors, truncation, trailing text, invalid escapes or UTF-8, raw control characters), duplicate
 known fields (`DuplicateField`), and fields of the incorrect type (`BadFieldType`, including a non-positive or unparseable
 `max_memory`) are rejected before any input is opened. Standard JSON string escapes (`\"`,
@@ -219,10 +220,42 @@ Other error envelopes are `{"error":"bad_request","reason":R}` (for example `Agg
 `ProfileUrlConflict`, `NoOperation`), `{"error":"budget","reason":R}` (`OverCeiling`, `WaitTimeout`), and
 `{"error":"result_too_large","reason":"ResultTooLarge","max_result_bytes":N,"hint":...}`.
 A query the engine rejects answers `{"error":"engine","reason":R}`, plus `"message"` with diagnostic text, `"column":C`
-when the error is about one column (for example `UnknownColumn`, `AmbiguousColumn`, `DuplicateOutputColumn`),
+when the error is about one column (for example `UnknownColumn`, `AmbiguousColumn`, `DuplicateOutputColumn`, but
+`ColumnMustBeGrouped` names its column only in `message`),
 `"input":I` with `"cause":E` when about one input file, `"s3"` on remote request failures, and `"local_io"` on local
-I/O failures. In 0.7.0, six `reason` names changed: `NestedRowOutputNotSupported` → `UnsupportedColumn`,
-`AmbiguousJoinColumn` → `AmbiguousColumn`, `AmbiguousOutputColumn` → `DuplicateOutputColumn`,
-`ColumnMustBeGrouped` → `UnknownColumn`, `UnsupportedStatement` → `UnsupportedQuery`, and
-`AggregateMutexWithSelect` (`engine`) → `AggregateOutputUrlConflict` (`bad_request`). An empty event answers
-`{"error":"empty_body"}`.
+I/O failures. An empty event answers `{"error":"empty_body"}`.
+
+### Reasons that changed in 0.7.0
+
+We sent each of these requests to 0.6.4 and to 0.7.0. The list isn't complete, so treat a `reason` that you don't know
+as a refusal. `error` is `engine` unless it says otherwise.
+
+| Request | 0.6.4 | 0.7.0 |
+|---|---|---|
+| A struct or a list in a `filter`, or a struct inside a struct anywhere (`st.deep`) | `UnknownColumn` | `NestedColumnSelected` |
+| `filter` on the elements of a list (`lst.list.element = 1`) | `NestedFilterNotSupported` | `UnsupportedColumn` |
+| `aggregate` over the elements of a list | `NestedAggregateNotSupported` | `UnsupportedColumn` |
+| `group_by` the elements of a list | `NestedGroupKeyNotSupported` | `UnsupportedColumn` |
+| An aggregate with the name of a `group_by` column | `AmbiguousOutputColumn` | `DuplicateOutputColumn` |
+| `aggregate` with `output_url` | answered, and wrote the result there | `bad_request`/`AggregateOutputUrlConflict` |
+| `aggregate` with `output_url` and `select` or `columns` (without `output_url`, both say `AggregateMutexWithSelect`) | `AggregateMutexWithSelect` | `bad_request`/`AggregateOutputUrlConflict` |
+| `inputs` with a pattern that matches no file | `OpenFailed` | `NoFiles` |
+
+These are for `sql`, which 0.6.4 had in libzpq but not in the Lambda:
+
+| Query | 0.6.4 | 0.7.0 |
+|---|---|---|
+| `SELECT *` from a file with a list or a map | `NestedRowOutputNotSupported` | `UnsupportedColumn` |
+| A column that both tables of a join have, without its table | `AmbiguousJoinColumn` | `AmbiguousColumn` |
+| Another statement than a SELECT, such as `DELETE` | `UnsupportedStatement` | `UnsupportedQuery` |
+| `UNION` of different numbers of columns, or of different types | `UnsupportedStatement` | `SetOperationColumns`, `SetOperationTypes` |
+| No `FROM` | `MissingFromClause` | `UnsupportedQuery` |
+| `SELECT id, count(*)` without `GROUP BY` | `MixedSelectNotSupported` | `ColumnMustBeGrouped` |
+| A column that isn't in the file, in a query with `GROUP BY` | `ColumnMustBeGrouped` | `UnknownColumn` |
+| `ORDER BY 3` with fewer columns | `OrderByNotSupported` | `UnknownColumn` |
+| `HAVING` that compares a number with a text | `HavingTypeMismatch` | `BadValue` or `TypeMismatch` |
+| An operator that doesn't take the type of an aggregate (<code>max(id) &#124;&#124; 1</code>) | `PostAggNotSupported` | `TypeMismatch` |
+| `USING` a column that a table doesn't have | `JoinKeyNotFound` | `UnknownColumn` |
+| `IN` with a subquery of two columns | `UnsupportedJoin` | `UnsupportedQuery` |
+| A subquery as a value that has several rows | `SubqueryNotSupported` | `SubqueryRows` |
+| `FROM` a pattern that matches no file | `NoMatches` | `NoFiles` |

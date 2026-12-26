@@ -88,8 +88,9 @@ is the resident memory when the run began, so the difference is what this run ad
 
 An aggregate or a write adds `memory ledger peak X MB of Y MB (--max-memory)` (JSON `ledger_peak`, `ledger_limit`):
 the most its memory ledger held at once, by its own count. Against `rss peak` it shows how close that count is to what
-was resident: well above it, the query refuses or narrows before it needs to; below it, by about the documented fixed
-slack (see `--help`), as expected.
+was resident. Well above it, the query refuses or narrows before it needs to. Some way below it is expected: the
+binary, thread stacks, mapped input and what the allocator keeps back aren't in the ledger (see `--max-memory` in
+[capabilities.md](capabilities.md)).
 
 ```
 phase          wall ms   busy ms  share ms  alone ms    spans

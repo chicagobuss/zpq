@@ -147,7 +147,8 @@ syntax errors, and `()` among the sets is the grand total. A HAVING that names a
 one, `[NOT] MATERIALIZED` is accepted and changes nothing), `WITH` inside any subquery (an inner name shadows an outer one), and a
 SELECT in parentheses in FROM or JOIN, with or without an alias and a column list (`(SELECT ...) AS t(x, y)`). Nested derived tables
 go about 164 deep (past what the parser holds: `QueryTooDeep`). Names compare without case, quoted or not; a quoted string in FROM
-is always a file. A column list names the first columns, and names past the columns are ignored, as in DuckDB. All of it is one plan:
+is always a file. A column list names the first columns, and names past the columns are ignored. DuckDB refuses
+them for a subquery in FROM, but not for a CTE. All of it is one plan:
 a body runs with the query around it, a filter reaches the files through one that is read once, only columns that something reads are
 decoded, and nothing is written to disk. A CTE that nothing reads is not computed. One that is read several times is computed once,
 and its rows are held under `--max-memory`. If they don't fit and it only picks rows and columns from one source that is sure to stay
@@ -186,7 +187,9 @@ answer in `WHERE` (991 in `ON`). A subquery held by an expression (`IN (SELECT .
 afresh. A chain of derived tables can reach the parser limit at about 164 nested SELECTs. The refusal gives the query's own depth. `--max-expression-depth N` raises the limit to N, any whole number from 1; libzpq takes
 it as the `max_expression_depth` option of `zpq_open`, and the service and the Lambda as the operator's `ZPQ_MAX_EXPRESSION_DEPTH`,
 never as a request field (a request that named it could raise its own admission limit); the WASM build keeps the default. It lengthens
-only a constant chain on the value side of a `WHERE` or join `ON` comparison (which zpq folds to a literal). Parentheses, calls, CASE, subqueries, CTEs, derived tables and parenthesized set operations are held to what the parser reads (1000 levels, `QueryTooDeep`, exit 2) and to the thread's stack
+only a constant chain that a column or an aggregate is compared with, in `WHERE`, `ON`, `HAVING`, `QUALIFY`,
+`CASE WHEN` or `FILTER` (zpq folds it to a literal).
+Parentheses, calls, CASE, subqueries, CTEs, derived tables and parenthesized set operations are held to what the parser reads (1000 levels, `QueryTooDeep`, exit 2) and to the thread's stack
 whatever N is, so raising it cannot overflow a stack, where DuckDB's setting can; the refusal of a nesting says so and names no flag.
 A long chain is bounded by memory: its text and its tree are drawn from the query's `--max-memory` as it is parsed, and past that it is
 refused with the memory diagnostic before the tree is built. Every entry names that budget: the CLI's `--max-memory` (the available memory when it names none), the request's
@@ -196,8 +199,9 @@ text, and are held to both the limit and the budget before the first stage runs.
 `--max-expression-depth` does not raise the other limits. In every other computed expression at most 32 operators or
 calls can be inside each other; 33 are refused (`ExpressionTooDeep`, exit 2). That goes for `SELECT`, `GROUP BY`, `ORDER
 BY`, `QUALIFY`, `HAVING` and arithmetic on aggregates, also for a chain of constants (`SELECT 1 + 1 + ...`) or of `//`,
-and for a `WHERE` or `CASE` expression that reads a column. Groups of `AND` and `OR` inside each other can go 67 levels
-deep in a `WHERE` or `HAVING`, fewer in a `CASE`, and 33 in `--filter` (`FilterTooDeep`, exit 2). A query can have 64
+and for a `WHERE` or `CASE` expression that reads a column. Groups of `AND` and `OR` inside each other can go 60 levels
+deep in SQL if they hold plain comparisons, fewer if those calculate something, and 33 in `--filter`
+(`FilterTooDeep`, exit 2; the message names the 33 of `--filter` in every case). A query can have 64
 grouping sets (`GroupingSetsTooMany`, exit 2). Past 1000, results are checked against DuckDB with its limit and stack
 raised, against PostgreSQL 16 and against exact arithmetic.
 
@@ -215,7 +219,8 @@ so they stay unknown functions. `starts_with` (`prefix`), `ends_with` (`suffix`)
 key, under `coalesce` and `CASE`, and in WHERE (alone, under NOT, AND, OR, and in an aggregate's FILTER). `dayname`,
 `monthname` (English names), `last_day` (a DATE; an error past DuckDB's last DATE), `weekofyear`, `strpos` / `instr` (the 1-based
 character position of a constant text, 0 for none; `position(needle IN s)` is its spelling), `concat_ws('sep', a, b, ...)` (NULLs
-skipped; texts only), `ascii(s)` (the first code point, an INTEGER; 0 for `''`), `chr(n)` (a code point of Unicode, not a surrogate; an
+skipped; texts only, so write a bare NULL as `CAST(NULL AS VARCHAR)`; the separator can't be NULL),
+`ascii(s)` (the first code point, an INTEGER; 0 for `''`), `chr(n)` (a code point of Unicode, not a surrogate; an
 INTEGER or narrower, a BIGINT being no function DuckDB has either; an error otherwise), `repeat(s, n)` (`n` a constant; `''` for
 `n` of 0 or less; an error past DuckDB's longest text, 4 GiB) and `mod(a, b)` (`a % b`) match DuckDB too. A function whose second
 argument must be a constant (`contains`, `strpos`, `position`, `repeat`, `regexp_matches`) refuses a column. `reverse` stays unknown: DuckDB reverses grapheme clusters, and zpq has no Unicode segmentation table.
@@ -297,8 +302,15 @@ refused here; `first_value` / `last_value` / `nth_value` follow the frame (the d
 Refused by name: the window functions zpq does not have (`WindowNotSupported`), a RANGE offset the key does not take
 (`WindowRangeKey`), and an offset not written as a literal or written negatively (a column, `1e5`, `-1 PRECEDING`, each
 `WindowNotSupported`); GROUPS frames; `EXCLUDE`; a frame DuckDB's parser refuses; DISTINCT or FILTER on a window call;
-`IGNORE NULLS`; a named `WINDOW` clause; a window call in WHERE, GROUP BY or HAVING (use QUALIFY); a subquery in QUALIFY; and a `lag` / `lead` default that is no literal, does not fit the column
-(`WindowDefaultType`, exit 2), or is anything but NULL on a TIMESTAMP (`WindowTimestampDefault`, exit 2).
+`IGNORE NULLS`; a named `WINDOW` clause; a window call in WHERE, GROUP BY or HAVING (use QUALIFY); and a subquery in
+QUALIFY.
+
+The default of `lag` and `lead` can be NULL for every column. A column of integers, FLOAT, DOUBLE, DECIMAL or text also
+takes a plain literal that fits its type, such as `-1`, `0.5` or `'none'`. For a DECIMAL, write a decimal point: `0.0`
+for a DECIMAL(10, 2) and `0.` for a DECIMAL(10, 0), not `0`. Everything else is refused with exit 2, even with
+an offset of 0, which never uses the default: a literal that doesn't fit as `WindowDefaultType`, a number or text for
+a TIMESTAMP column as `WindowTimestampDefault`, and `TRUE`, `DATE '2024-01-01'`, a CAST or a column as
+`WindowNotSupported`.
 
 **Project** by column name, nested-aware: `events` resolves to every `events.list.element.*` leaf.
 
@@ -488,8 +500,10 @@ its value fits it, and a result outside the type is an overflow error (`count(*)
 keeps 18, with an overflow error past 10^18, as DuckDB's does. `round(max(small), -1)` (and `round` of a whole-number
 aggregate with a digit count) keeps the argument's integer type in Parquet, matching DuckDB, where 0.6.4 wrote `INT64`.
 Post-aggregate expressions in `SELECT`, `HAVING`, and `ORDER BY` share the full scalar expression evaluator (`%`, `//`,
-`||`, `CASE`, `coalesce`, casts, and scalar functions over aggregates and grouping keys); `FLOAT` arithmetic stays
-refused (`TypeMismatch`), `min`/`max` over `UINT64` supports `+`, `-`, `*`, and `round` (with overflow checked in
+`||`, `CASE`, `coalesce`, casts, and scalar functions over aggregates and grouping keys). FLOAT arithmetic such as
+`max(f) + 1` is computed in DOUBLE, as in a SELECT without groups. In a comparison (`HAVING max(f) + 1 > 0`, or in a
+`CASE`) it is refused (`FloatArithmeticComparison`, exit 2). `CAST(max(f) AS DOUBLE) + 1` works there.
+`min`/`max` over `UINT64` supports `+`, `-`, `*`, and `round` (with overflow checked in
 `UINT64`), and an ungrouped column beside an aggregate remains `ColumnMustBeGrouped` (exit 2). HAVING filters the groups before ranking. `SELECT DISTINCT a, b`
 is `GROUP BY a, b` (NULLs one group), `GROUP BY ALL` groups by the SELECT items that are no aggregate (a constant is no key
 of its own: constants alone keep one row per input row, and a constant beside only aggregates is refused by name), and `ORDER BY`
@@ -709,7 +723,10 @@ keeping its mode, and refused if the file changed while it ran; `-o` writes it e
 - If the path is a symlink, the updated file takes the link's place, and the file behind the link keeps its old values.
 - Any number of rows may match; the cost grows with the pages they touch. A statement that changes no value writes
   nothing.
-- Refused, exit 2, naming the reason: a name in `WHERE` that a `SELECT` from the file takes for another column, repeated (LIST/MAP) columns, INT96 and FLOAT16 columns, encrypted files, remote targets (S3 or Azure), `-o -`, `SET required_col = NULL`, duplicate `SET` columns, a page zpq cannot rewrite exactly, STRUCT fields (a leaf under a group), a value outside an 8- or 16-bit
+- Refused, exit 2, naming the reason: a name in `WHERE` that a `SELECT` from the file takes for another column, repeated
+  (LIST/MAP) columns, INT96 and FLOAT16 columns, encrypted files (exit 1 if the footer itself isn't encrypted), remote
+  targets (S3 or Azure), `-o -`, `SET required_col = NULL`, duplicate `SET` columns, a page zpq cannot rewrite exactly,
+  STRUCT fields (a leaf under a group), a value outside an 8- or 16-bit
   integer type's range, a glob, a second UPDATE of the same file while one runs, and the options that shape a result: `--format`, `--limit`,
   `--explain`, `--codec`, `--bloom-filter` and the profile options (`--select`, `--filter` and `--aggregate` cannot
   join `--query` at all). The options an UPDATE uses are `-o`, `--fsync`/`--no-fsync`, `--max-memory` and
@@ -739,8 +756,7 @@ level 3.
 bytes or more, where level 3 looks back 1 to 2 MiB for matches of 5), so a page that compresses only through matches
 they miss is stored as raw blocks: its own size plus about 0.01%. An 8 MiB page repeating 600,000 random bytes, for
 example, is written in 8,388,809 bytes under `speed` and 610,006 at level 3, 13.75 times smaller.
-`--profile-summary` reports the priority and, under `speed`, how many pages took each form and how many failed their
-checks.
+Profiles don't show the priority or the form that a page took.
 
 **Order** is the input's: every output that lists rows (print, `--format`, `-o` writes and byte copies, several files,
 S3 and Lambda) keeps files in the order given, then row groups, then rows, at any `-j`. `GROUP BY` lists groups in the

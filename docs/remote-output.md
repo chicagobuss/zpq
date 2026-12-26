@@ -39,7 +39,11 @@ Supported destination schemes:
 - **Required:** `s3:PutObject` (covers `PutObject`, `CreateMultipartUpload`, `UploadPart`, `CompleteMultipartUpload`) and `s3:AbortMultipartUpload`.
 - **Recommended for lost-response recovery:** `s3:GetObject` (`HEAD` ETag verification after a lost `CompleteMultipartUpload` reply).
 - **S3 Express One Zone directory buckets:** add `s3express:CreateSession` (`ReadWrite`); `zpq` sends per-part `x-amz-checksum-crc32` automatically.
-- **Credentials:** `S3_*` variables override `AWS_*` (`ACCESS_KEY_ID`, `SECRET_ACCESS_KEY`, `SESSION_TOKEN`, `REGION`), plus `S3_ENDPOINT_URL` for S3-compatible endpoints. Path-style addressing is enabled automatically when `S3_ENDPOINT_URL` is set, on AWS Lambda, and for dotted bucket names; S3 Express One Zone directory buckets use virtual-hosted addressing.
+- **Credentials:** if `S3_ACCESS_KEY_ID` is set, zpq takes the key, `S3_SECRET_ACCESS_KEY` and `S3_SESSION_TOKEN` from
+  the `S3_*` variables only, and the region from `S3_REGION`, or else from `AWS_REGION`. If it isn't, they come from the
+  `AWS_*` variables of the same names, and `AWS_REGION` goes before `S3_REGION`. `S3_ENDPOINT_URL` names an
+  S3-compatible endpoint. Path-style addressing is enabled automatically when `S3_ENDPOINT_URL` is set, on AWS Lambda,
+  and for dotted bucket names; S3 Express One Zone directory buckets use virtual-hosted addressing.
 
 ### Azure Blob Storage
 

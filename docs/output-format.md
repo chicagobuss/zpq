@@ -204,10 +204,11 @@ ORDER BY, a window, a CTE and a `-o` file see the same digits, so means that rou
 DOUBLE, or at another scale, cast the argument: `avg(CAST(x AS DOUBLE))`, `avg(CAST(x AS DECIMAL(p, s)))`.
 
 `avg_state(x)` is the same average, kept as state that you can merge. Its `sum` is a DOUBLE for integer, `BOOLEAN` and
-float `x`; for DECIMAL `x`, it is an exact 192-bit integer in text output and `DECIMAL(38, s)` in Parquet and Arrow. Its
-`count` is the number of non-null values. Over no values it is `{"sum":null,"count":0}`. To get the overall mean across
-files or Lambda invocations, divide the sum of the `sum`s by the sum of the `count`s. Averaging per-file means gives an
-incorrect answer. In CSV, Arrow and Parquet, `avg_state` is the two columns `<name>__sum` and `<name>__count`.
+float `x`. For DECIMAL `x` it is exact: in text output a number with the decimals of `x`, such as `39.96`, which can
+have more than 38 digits, and in Parquet and Arrow a `DECIMAL(38, s)`. Its `count` is the number of non-null values.
+Over no values it is `{"sum":null,"count":0}`. To get the overall mean across files or Lambda invocations, divide the
+sum of the `sum`s by the sum of the `count`s. Averaging per-file means gives an incorrect answer. In CSV, Arrow and
+Parquet, `avg_state` is the two columns `<name>__sum` and `<name>__count`.
 
 ```
 $ zpq query tiny.parquet --group-by group --aggregate 'avg_state(value) AS st'

@@ -19,7 +19,7 @@ DATA = HOME / "bench/data"
 CLICKBENCH = FAIR / "repos/ClickBench"
 PINS = Path(__file__).with_name("pins.json")
 SUITES = ("clickbench", "study", "pdsh", "reads-sf1", "writes", "votes-local", "joins", "neighbours", "expressions")
-# Release gate G3: each fast path's headline query and its neighbours, from the check cases that assert the path ran.
+# Each fast path's headline query and its neighbours, from the check cases that assert the path ran.
 NEIGHBOURS = Path(__file__).resolve().parents[1] / "tools/check/cases/neighbours.json"
 KEYED_CENSUS_QUERIES = {
     "i32_hi_sumdbl": "SELECT i32_hi, sum(f64) AS s FROM {T} GROUP BY i32_hi ORDER BY s DESC LIMIT 20",

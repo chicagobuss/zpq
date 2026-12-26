@@ -606,7 +606,7 @@ fn addTiers(b: *std.Build, release_cfg: Config, strip_override: ?bool) void {
     const clickbench = b.option([]const u8, "clickbench", "ClickBench partitions (sub1/, sub16/)") orelse
         b.fmt("{s}/bench/zpq-fair/data/clickbench", .{home});
 
-    // J-D6: strip optimized LLVM binaries in commit and full tiers by default (`-Dstrip=false` keeps symbols).
+    // Strip optimized LLVM binaries in commit and full tiers by default (`-Dstrip=false` keeps symbols).
     const strip_opt = if (tier == .commit or tier == .full)
         (strip_override orelse true)
     else
@@ -895,9 +895,9 @@ fn addTiers(b: *std.Build, release_cfg: Config, strip_override: ?bool) void {
             r.addArg(python);
             r.addArg(b.pathJoin(&.{ parquet_dir, b.fmt("check-work-cpu-{d}", .{i}) }));
         };
-        // A raised depth limit changes no answer (STACK-SAFETY-070 section 3.3, test 5): the same cases through the
-        // same CLI, as it is and with `--max-expression-depth` raised past anything a case holds, hash alike case for
-        // case, but for the cases that declare a depth refusal, which the raised limit removes.
+        // A raised depth limit must change no answer: the same cases through the same CLI, at its default limit and
+        // with `--max-expression-depth` raised past anything a case holds, hash alike case for case, except for the
+        // cases that declare a depth refusal, which the raised limit removes.
         for (parts, 1..) |files, i| {
             const name = b.fmt("depth-parity-{d}", .{i});
             const r = add(b, &stages, wanted, runner, dir, tier_name, name, "plain", 2400) orelse continue;
@@ -922,8 +922,8 @@ fn addTiers(b: *std.Build, release_cfg: Config, strip_override: ?bool) void {
             r.addArg("--lib");
             r.addArtifactArg(fast.libzpq_shared);
         }
-        // Past DuckDB's default expression depth (STACK-SAFETY-070 section 3.3): zpq with its limit raised, DuckDB with
-        // its limit and stack raised, PostgreSQL 16 and exact arithmetic (tools/check/deep.py). It starts a PostgreSQL
+        // Chains past DuckDB's default expression depth: zpq with its limit raised, DuckDB with its limit and stack
+        // raised, PostgreSQL 16 and exact arithmetic (tools/check/deep.py). It starts a PostgreSQL
         // server of its own in the tier's scratch and stops it again; an engine's answer is never cached in a full run.
         // Every host runs it and each runs the legs its limits allow: Linux both engines, macOS both within its 64 MiB
         // stack limit, Windows zpq against the exact value alone (it has no `ulimit` to raise an engine's stack, and no
@@ -1183,7 +1183,7 @@ const CoreDeps = struct {
     /// decode-side fallback; the C version is 3-5× faster on compress).
     snappy: *std.Build.Module,
     /// facebook/zstd 1.5.7 — vendored (`vendor/zstd`, see vendor/README.md). Used for
-    /// both encode (E2b) and decode. Zig stdlib's pure-Zig zstd
+    /// both encode and decode. Zig stdlib's pure-Zig zstd
     /// decoder works correctly but is ~10× slower than libzstd on
     /// dict-encoded numeric column-chunks (perf profile 2026-05-06:
     /// 92% of CLI aggregate CPU time was in `std.compress.zstd`).

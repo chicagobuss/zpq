@@ -960,8 +960,8 @@ test "a request runs on the caller's thread with 4 MiB of stack left, and on one
     const request = try chainRequest(arena.allocator(), 900, "");
     // What a thread's stack size is asked for is no measure of what it has: the test places each call by what
     // `stackLeft` reports where it is made, and checks that report against the threshold from both sides. The threshold
-    // is the design's (STACK-SAFETY-070 Q2: inline with at least 4 MiB left), not `inline_stack`, so a change to that
-    // constant moves the route the test observes and not the test.
+    // is the contract's (run inline when at least 4 MiB is left), not `inline_stack`, so a change to that constant
+    // moves the route the test observes and not the test.
     const threshold: usize = 4 << 20;
     const margin: usize = 64 << 10;
     const Case = struct { name: []const u8, stack: usize, leave: usize, inline_run: bool };

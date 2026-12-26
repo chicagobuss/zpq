@@ -12,9 +12,6 @@ const admit = @import("parse_admit.zig");
 const testing = std.testing;
 
 // ---------------------------------------------------------------------------------------------------------------------
-// D2: a node is shared only by uses evaluated over the same rows. Sharing and isolation, read off the program.
-
-// ---------------------------------------------------------------------------------------------------------------------
 // The check, and that it can be red
 
 /// The text DuckDB gives `a + a + ... + a` of `terms` terms: every sum in parentheses, left to right.

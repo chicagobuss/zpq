@@ -148,9 +148,9 @@ def control(table, zpq="zpq", prev="zpq_prev"):
 
 
 def bounds(table, spec=None):
-    """Release gate G3: each neighbour's zpq median within the stated factor of its group's headline (the check file's
-    `bench` block). A known-red neighbour (`known_red`) is listed by its owner and does not fail the bound; one that
-    meets it is listed too, so its entry can go. Null when the run has no neighbours cells."""
+    """Neighbour benchmark bound: each neighbour's zpq median must stay within the stated factor of its group's
+    headline (the check file's `bench` block). A known-red neighbour (`known_red`) is listed by its owner and does not
+    fail the bound; one that meets it is listed too, so its entry can go. Null when the run has no neighbours cells."""
     if not any(case.startswith("neighbours/") for case in table):
         return None
     spec = spec or json.loads(suites.NEIGHBOURS.read_text())

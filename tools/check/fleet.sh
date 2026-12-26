@@ -317,8 +317,8 @@ check() {  # host: ship its bundle, run, fetch its manifest, compare it with the
     rsync -a --exclude=evidence "$h:$d/out/" "$W/hosts/$h/" || return 1
     [[ ! -e $W/hosts/$h/failed ]] || { echo "runs failed on $h: $(tr '\n' ' ' < "$W/hosts/$h/failed")"; return 1; }
     LC_ALL=C sort "$W/hosts/$h"/*.txt > "$R/answers-$h.txt"
-    # Chains past DuckDB's default depth, on this host's own engines (STACK-SAFETY-070 section 3.3): macOS DuckDB under its
-    # 64 MiB stack limit, Windows zpq against the exact value. The receipt says which legs ran and which were absent.
+    # Chains past DuckDB's default depth, on this host's own engines: macOS DuckDB under its 64 MiB stack limit,
+    # Windows zpq against the exact value. The receipt says which legs ran and which were absent.
     if [[ $full == 1 ]]; then
       ssh "$h" "cd $d && rm -f out/deep.json out/deep.log && sh common/tools/check/fleet-host.sh deep '$(field "$h" memory_max "")'" || true
       rsync -a "$h:$d/out/deep.json" "$h:$d/out/deep.log" "$W/hosts/$h/" 2>/dev/null || true

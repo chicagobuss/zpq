@@ -1714,8 +1714,8 @@ test "UPDATE refuses a target replaced or removed while it ran, even after its s
 }
 
 test "UPDATE that grows a page moves only its chunk, at its offset modulo the block, and nothing else" {
-    // REQ-060-D: a dictionary append grew the dictionary page, every byte after it moved, and the page indexes,
-    // Blooms and footer after the data (61 MB of a 2.7 GB file) were written instead of shared.
+    // Previously, growing a dictionary page shifted every byte after it, forcing the page indexes, Bloom filters,
+    // and footer to be rewritten instead of shared. Only the grown chunk should move to the end.
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     const fixture = "ci/fixtures/parquet/bloom_keys.parquet";
@@ -1795,7 +1795,7 @@ fn testDecodeColumn(
 
 test "UPDATE keeps a replaced target when putting it back fails, and says where it is" {
     if (comptime @import("../test_skip.zig").lacks(.posix)) return @import("../test_skip.zig").skipNeeding(.posix, "POSIX file fixture or UPDATE locking");
-    // REVIEW v6: ENOSPC or EIO on the exchange back made the abort unlink the other writer's file.
+    // Abort must not unlink another writer's committed file if exchanging the backup back fails with ENOSPC/EIO.
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     const fixture = "ci/fixtures/parquet/filtered_records_ordered.parquet";

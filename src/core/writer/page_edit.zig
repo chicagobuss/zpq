@@ -759,7 +759,7 @@ test "page edit: RLE booleans are one bit-packed run, and DECIMAL bytes order nu
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
-    // 35 values, a run of 32 trues then alternation: parquet-go 0.32 misread RLE runs of booleans (review UPD-5).
+    // 35 values, a run of 32 trues then alternation: parquet-go 0.32 misread RLE runs of booleans.
     var bits: [35]bool = undefined;
     for (&bits, 0..) |*b, i| b.* = i < 32 or i % 2 == 1;
     const enc = try bitPackedBools(a, &bits);
@@ -770,7 +770,7 @@ test "page edit: RLE booleans are one bit-packed run, and DECIMAL bytes order nu
     try std.testing.expect(n >= bits.len);
     for (bits, got[0..bits.len]) |want, g| try std.testing.expectEqual(@as(u32, @intFromBool(want)), g);
 
-    // DECIMAL(9,2) in 4 big-endian bytes: 3.00 sorts above -2.00 and -1.00 (review UPD-4).
+    // DECIMAL(9,2) in 4 big-endian bytes: 3.00 sorts above -2.00 and -1.00 numerically.
     const kind: decimal_mod.Kind = .{ .scale = 2, .precision = 9, .physical = .FIXED_LEN_BYTE_ARRAY, .byte_width = 4 };
     const v300 = [_]u8{ 0, 0, 1, 0x2C };
     const vm200 = [_]u8{ 0xFF, 0xFF, 0xFF, 0x38 };

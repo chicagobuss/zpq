@@ -10230,7 +10230,7 @@ test "engine: scan_all drops carried claims, page headers strip unordered and de
         const out2a_zstd = try runOpts(a, try std.fmt.allocPrint(a, "SELECT * FROM '{s}'", .{out2a_path}), .{ .scan_all = true, .codec = .ZSTD, .workers = w });
         try expectNoCarriedClaims(a, out2a_zstd, false);
         try verifyWrittenClaims(a, out2a_zstd);
-        // Also without scan_all: recompressing foreign UTF8 strips unmirrored deprecated page-header stats (bcb9c407 #2b).
+        // Also without scan_all: recompressing foreign UTF8 strips unmirrored deprecated page-header stats.
         const out2a_recomp = try runOpts(a, try std.fmt.allocPrint(a, "SELECT * FROM '{s}'", .{out2a_path}), .{ .codec = .ZSTD, .workers = w });
         try verifyWrittenClaims(a, out2a_recomp);
     }
@@ -10352,8 +10352,8 @@ test "engine: scan_all drops carried claims, page headers strip unordered and de
     }
     if (iv_flt_meta.column_orders) |co| for (co.items) |ord| try t.expect(ord != 0);
 
-    // 5. All four shapes from b4e08f3a:
-    // Shape 1: merge WITHOUT coalescing of column_orders [1, 1] (SNAPPY) and [1, 99] (ZSTD) -> [1, 1].
+    // 5. Column-order merging across non-coalesced inputs, INT96, and INTERVAL:
+    // Non-coalesced merge of column_orders [1, 1] (SNAPPY) and [1, 99] (ZSTD) yields [1, 1].
     try tmp.dir.createDirPath(futex_io, "nc_mix");
     var nc_dir = try tmp.dir.openDir(futex_io, "nc_mix", .{});
     defer nc_dir.close(futex_io);
@@ -10369,7 +10369,7 @@ test "engine: scan_all drops carried claims, page headers strip unordered and de
     const m_nc = try metadata.open(a, out_nc);
     try t.expectEqualSlices(i16, &.{ 1, 1 }, m_nc.column_orders.?.items);
 
-    // Shape 3: INT96 multi-RG copy and --parquet-version v1 -> [1, 1].
+    // INT96 multi-RG copy and --parquet-version v1 yield [1, 1].
     const out_i96_m = try runOpts(a, "SELECT * FROM 'ci/fixtures/parquet/mixed_int96.parquet' UNION ALL SELECT * FROM 'ci/fixtures/parquet/mixed_int96.parquet'", .{});
     try verifyWrittenClaims(a, out_i96_m);
     try t.expectEqualSlices(i16, &.{ 1, 1 }, (try metadata.open(a, out_i96_m)).column_orders.?.items);
@@ -10377,7 +10377,7 @@ test "engine: scan_all drops carried claims, page headers strip unordered and de
     try verifyWrittenClaims(a, out_i96_v1);
     try t.expectEqualSlices(i16, &.{ 1, 1 }, (try metadata.open(a, out_i96_v1)).column_orders.?.items);
 
-    // Shape 4: INTERVAL with --parquet-version v1 -> [1].
+    // INTERVAL with --parquet-version v1 yields [1].
     const out_iv_v1 = try runOpts(a, "SELECT * FROM 'ci/fixtures/parquet/format_interval.parquet'", .{ .encodes = true, .version = .v1 });
     try verifyWrittenClaims(a, out_iv_v1);
     try t.expectEqualSlices(i16, &.{1}, (try metadata.open(a, out_iv_v1)).column_orders.?.items);

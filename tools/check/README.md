@@ -190,7 +190,7 @@ depth limit and stack it ran with, and the SQL (`--cache`, default `~/.cache/zpq
 
 ## Release gates in the case files
 
-- **Neighbours (G3).** `cases/neighbours.json` holds, for each fast path a headline query takes, that query and its
+- **Neighbours.** `cases/neighbours.json` holds, for each fast path a headline query takes, that query and its
   neighbours: a filter on another column, the same data in a sibling physical type, and another function of the same
   class. The file's `bench` block is the bench's bound on
   the same cases (`bench/score.py` `bounds`): each neighbour within the stated factor of its headline. A new fast path
@@ -198,7 +198,7 @@ depth limit and stack it ran with, and the SQL (`--cache`, default `~/.cache/zpq
   type only where the kernel behind it truly depends on that function or type; a group omits a neighbour only for that
   reason, stated in the commit that adds the group (the `eks` group has no sibling type: its kernel reads DOUBLE
   codes, and other payload types are slower as codes).
-- **Type contracts (G2).** `contracts/<type>.json` holds, for each aggregate and function over that type, one case: it
+- **Type contracts.** `contracts/<type>.json` holds, for each aggregate and function over that type, one case: it
   answers (`oracle`, against DuckDB or a pinned exact value) or it refuses with a named error (`refuse`). A branch that changes a verdict edits that line, so two
   branches that change one verdict conflict in git, and a branch whose code disagrees with the contract it merges onto
   fails the contract. The fixtures (`prepare_contracts.py`) give each type a dictionary-coded and a PLAIN row group.

@@ -1,4 +1,4 @@
-"""Layouts a write's local read plan must cover exactly, from the cold-write review.
+"""Layouts a write's local read plan must cover exactly.
 
     prepare_carry_layouts.py PARTIAL LENGTHLESS GAPPED REFUSED
 

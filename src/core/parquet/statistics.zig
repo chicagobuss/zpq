@@ -768,7 +768,7 @@ test "chunkStats: impossible statistics are refused under any trust" {
         .{ .elem = dec, .stats = .{ .min_value = "\x00\x05", .max_value = "\xff\xfe", .null_count = 0 } },
         .{ .elem = leafForTest(.BOOLEAN), .stats = .{ .min_value = "\x01", .max_value = "\x00", .null_count = 0 } },
         .{ .elem = leafForTest(.INT64), .stats = .{ .min = &lo, .max = &hi, .null_count = 0 } },
-        // A null count outside the chunk's 100 values, the 1000-on-100 variant of T2 among them.
+        // A null count outside the chunk's 100 values, including a count far above the row count (1000 on 100).
         .{ .elem = leafForTest(.INT64), .stats = .{ .min_value = &hi, .max_value = &lo, .null_count = -1 } },
         .{ .elem = leafForTest(.INT64), .stats = .{ .min_value = &hi, .max_value = &lo, .null_count = 101 } },
         .{ .elem = leafForTest(.INT64), .stats = .{ .min_value = &hi, .max_value = &lo, .null_count = 1000 } },
@@ -808,7 +808,7 @@ test "chunkStats: contradictory and uncorroborated null counts are used only whe
     const lo = le(i64, 100);
     const hi = le(i64, 199);
 
-    // Every row null, yet bounds (T2): both claims go by default.
+    // Every row null, yet bounds are present: both claims are discarded by default.
     const i64_elem = leafForTest(.INT64);
     const all_null = try ColumnForTest.init(a, i64_elem, .{ .min_value = &lo, .max_value = &hi, .null_count = 100 });
     const strict = chunkStats(&all_null.rg, 0, &all_null.fm, .corroborated);
@@ -823,7 +823,7 @@ test "chunkStats: contradictory and uncorroborated null counts are used only whe
     const honest = try ColumnForTest.init(a, leafForTest(.INT64), .{ .null_count = 100 });
     try testing.expectEqual(@as(?i64, 100), chunkStats(&honest.rg, 0, &honest.fm, .corroborated).null_count);
 
-    // No nulls and no bounds (T3): uncorroborated by default where a writer would have written bounds.
+    // No nulls and no bounds: uncorroborated by default where a writer would have written bounds.
     const bare = try ColumnForTest.init(a, leafForTest(.INT64), .{ .null_count = 0 });
     try testing.expectEqual(@as(?i64, null), chunkStats(&bare.rg, 0, &bare.fm, .corroborated).null_count);
     try testing.expectEqual(@as(?i64, 0), chunkStats(&bare.rg, 0, &bare.fm, .plausible).null_count);
@@ -906,7 +906,7 @@ test "pageIndexIsPlausible: page locations must lie in page order inside the chu
             return err;
         };
     }
-    // T7: pages 1 and 2 swapped while their row starts stay in order.
+    // Pages 1 and 2 swapped in file offset while their row starts stay in order.
     std.mem.swap(i64, &locs[1].offset, &locs[2].offset);
     try testing.expect(!check(&ci, &oi, cm, 30));
     std.mem.swap(i64, &locs[1].offset, &locs[2].offset);
@@ -980,7 +980,7 @@ test "pageIndexIsPlausible: inverted page bounds are refused under any trust, co
     const honest_null: Page = .{ .null_page = true, .min = "", .max = "", .nulls = 10 };
     const cases = [_]Case{
         .{ .pages = &.{ ok, .{ .min = &one, .max = &five, .nulls = 3 } }, .strict = true, .trusted = true },
-        // T6: one value page with min above max.
+        // One value page with min above max.
         .{ .pages = &.{ .{ .min = &five, .max = &one }, ok }, .strict = false, .trusted = false },
         .{
             .type = .BYTE_ARRAY,

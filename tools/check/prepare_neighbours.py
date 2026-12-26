@@ -1,4 +1,4 @@
-"""Fixtures for the fast-path neighbour cases (cases/neighbours.json, release gate G3).
+"""Fixtures for the fast-path neighbour cases (cases/neighbours.json).
 
   prepare_neighbours.py TREND TREND_US KEYS
   prepare_neighbours.py --plain-ndv NDV [--rows ROWS] PATH

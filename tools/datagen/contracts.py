@@ -374,10 +374,10 @@ def writer_defaults(out_dir):
 
 
 def layout(out_dir):
-    """Re-encoding writes' inputs: one row group of 100,000 equal short strings then 100,000 unique 1 KiB ones (the
-    T9/T10 repros); 16, 32 and 48 copies of one string column (one-row slices must amortize per-piece overhead), and
-    that column alone in eight row groups (a fan-out write);
-    and 230,001 rows in row groups of 33,333 that output targets cut across."""
+    """Re-encoding writes' inputs: one row group of 100,000 equal short strings then 100,000 unique 1 KiB ones (where
+    dictionary encoding falls back mid-column); 16, 32 and 48 copies of one string column (one-row slices must amortize
+    per-piece overhead), and that column alone in eight row groups (a fan-out write); and 230,001 rows in row groups of
+    33,333 that output targets cut across."""
     rng = random.Random(5)
     vals = ["same-value"] * 100_000 + ["".join(rng.choice("0123456789abcdef") for _ in range(32)) * 32
                                        for _ in range(100_000)]
@@ -525,7 +525,7 @@ def unknown_encodings(out_dir):
 
 def skspill(out_dir):
     """4M rows of 16-byte dictionary strings, most distinct, in 16 row groups: string-key GROUP BY spill refuses a
-    500MB budget at -j8 that the no-spill path answers (planner review P1-1), pinned as the declared refusal."""
+    500MB budget at -j8 that the no-spill path answers, pinned as the declared refusal."""
     import numpy as np
 
     rng = np.random.default_rng(20261016)

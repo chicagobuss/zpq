@@ -3682,7 +3682,7 @@ test "engine cli: avg_state expanded output name collisions refuse in flat forma
         try std.testing.expectEqualStrings("a__count__sum", sc[2].name);
         try std.testing.expectEqualStrings("a__count__count", sc[3].name);
     }
-    // Subquery collision matches 0.6.4 refusal (DuplicatePath on cddf0537; DuplicateOutputColumn here).
+    // A subquery whose flattened avg_state output collides with another column is refused as DuplicateOutputColumn.
     if (comptime enable_sql) {
         const sql = try std.fmt.allocPrint(a, "SELECT * FROM (SELECT avg_state(v) AS a, max(k) AS a__count FROM '{s}') s", .{p_in});
         defer a.free(sql);

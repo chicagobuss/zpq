@@ -1,7 +1,7 @@
-"""The expression predicates review's fixture (zpq-060/REVIEW-joins.md, EP-1..EP-5): one row whose column pairs meet in
-a common type other than either side's (UINT64 magnitudes, FLOAT against BIGINT (and FLOAT arithmetic with it), DECIMAL against DOUBLE, DECIMALs
-whose common type overflows, INTEGER arithmetic at its edge), plain-encoded as the review wrote it; and 1000 rows of
-DECIMALs at scales 2, 9, 18 and 37 beside their correctly rounded DOUBLEs. Arguments: the two output paths.
+"""Fixtures for cross-type expression predicates: one plain-encoded row whose column pairs meet in a common type other
+than either side's (UINT64 magnitudes, FLOAT against BIGINT and FLOAT arithmetic with it, DECIMAL against DOUBLE,
+DECIMALs whose common type overflows, INTEGER arithmetic at its edge); and 1,000 rows of DECIMALs at scales 2, 9, 18
+and 37 beside their correctly rounded DOUBLEs. Arguments: the two output paths.
 """
 import decimal
 import pathlib

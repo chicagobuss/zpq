@@ -782,7 +782,7 @@ test "SNAPPY writes the same bytes whatever the thread's kept working memory hel
 }
 
 test "every codec reports a refused allocation as OutOfMemory, so the write can retry on less memory" {
-    // T10: SNAPPY and GZIP turned the budget's refusal into CompressionFailed, which no retry takes.
+    // SNAPPY and GZIP previously turned budget refusal into CompressionFailed, which retries do not catch.
     var prng = std.Random.DefaultPrng.init(0x710);
     var src: [70_000]u8 = undefined;
     for (&src, 0..) |*b, i| b.* = if (i % 3 == 0) prng.random().int(u8) else @truncate(i / 7);

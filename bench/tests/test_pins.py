@@ -810,7 +810,7 @@ class PinnedJudgeRoundTrip(unittest.TestCase):
 
             judge = lane.Judge(zpq_check, "missing-duckdb", py_bin, cpus, None)
             try:
-                # 1. Near-cutoff interior inversion when membership is unchanged (review finding #1):
+                # 1. Near-cutoff interior inversion when membership is unchanged:
                 #    A=1+2 ULP, B=1+1 ULP, C=1; observed B=1+2 ULP, A=1+1 ULP, C=1 -> MUST FAIL!
                 want_abc = [
                     {"k": "A", "s": f64_step(1.0, 2)},
@@ -846,7 +846,7 @@ class PinnedJudgeRoundTrip(unittest.TestCase):
                     self.assertFalse(ok_inv, f"near-cutoff interior inversion unexpectedly passed (sec={sec})")
                     self.assertIn("retained top-N order inverted", reason_inv or "")
 
-                # 2. Non-aggregate FLOAT key precision & cross-type BIGINT literal (review finding #2):
+                # 2. Non-aggregate FLOAT key precision & cross-type BIGINT literal:
                 #    key=1.0 (FLOAT) vs observed 1.00000001 -> MUST FAIL!
                 #    id=1 (BIGINT) vs observed 1.0 -> MUST FAIL!
                 case_exact = {
@@ -874,7 +874,7 @@ class PinnedJudgeRoundTrip(unittest.TestCase):
                 self.assertFalse(ok_xt)
 
                 # 3. Malformed pin (exact_rows:[7]) must fail safely without killing the judge daemon,
-                #    and contradictory pin (rows v=1.0 vs exact_rows v="2") must reject observed 2 (finding #3).
+                #    and contradictory pin (rows v=1.0 vs exact_rows v="2") must reject observed 2.
                 bad_shape_case = {
                     "id": "rev/malformed_shape",
                     "inputs": [str(fixture)],
@@ -904,7 +904,7 @@ class PinnedJudgeRoundTrip(unittest.TestCase):
                 self.assertFalse(ok_con)
                 self.assertIn("contradicts exact", reason_con or "")
 
-                # 4. Fixed 4-ULP bound: max_ulps=100 and duplicate float_agg columns must be rejected (finding #4).
+                # 4. Fixed 4-ULP bound: max_ulps=100 and duplicate float_agg columns must be rejected.
                 wide_bound_case = {
                     "id": "rev/wide_bound",
                     "inputs": [str(fixture)],
@@ -933,8 +933,8 @@ class PinnedJudgeRoundTrip(unittest.TestCase):
                 self.assertFalse(ok_dup)
                 self.assertIn("duplicate", reason_dup or "")
 
-                # 5. Subnormal, zero, and binade-boundary ULP checks (reviewer ulp.py 28-case matrix
-                #    + subnormal.py ±4/±5 min subnormal steps from exact zero in one persistent checker).
+                # 5. Subnormal, zero, and binade-boundary ULP checks (28-case boundary matrix plus ±4/±5
+                #    minimum subnormal steps from exact zero in one persistent checker).
                 import math
                 from fractions import Fraction
                 ulp_cases = 0
@@ -1248,7 +1248,7 @@ class PinnedJudgeRoundTrip(unittest.TestCase):
                     judge2.close()
 
     def test_schema_journal_binding_invalidation_cache_hit_and_subnormal_diagnostics(self):
-        """Regression for REVIEW-NATIVE-FLOAT-JUDGE-070 BLOCK 6a7737a1 (schema_repro.py + subnormal.py):
+        """Regression for native float judge schema binding, journal invalidation, and subnormal checks:
         - Direct Judge rejects missing or mismatching observed_schema on JSON float_agg answers.
         - Lane binds journal/hash reuse and resume to (answer_sha256, schema_sha256):
           * Matching JSON + matching schema -> valid hash cache hit.

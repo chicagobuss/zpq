@@ -215,7 +215,7 @@ def build_matrix_fixtures(fdir: Path):
         }),
         fdir / "opt_types.parquet",
     )
-    # The scan cannot filter a FLOAT16 column, which the staged window widens (P2-2).
+    # The scan cannot filter a FLOAT16 column, which the staged window widens.
     pq.write_table(
         pa.table(
             {
@@ -225,7 +225,7 @@ def build_matrix_fixtures(fdir: Path):
                 "bin": pa.array([f"s{i % 5}".encode() for i in range(60)], type=pa.binary()),
                 "s_nul": pa.array([f"n\x00{i % 7}" for i in range(60)], type=pa.string()),
             },
-            # A REQUIRED string, which a set operation will not union with an OPTIONAL one (P2-7).
+            # A REQUIRED string, which a set operation will not union with an OPTIONAL one.
             schema=pa.schema(
                 [
                     pa.field("id", pa.int64()),

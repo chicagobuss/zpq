@@ -1,4 +1,4 @@
-"""Fixtures for the type contracts (tools/check/contracts, release gate G2): one file per type, column `x` of that
+"""Fixtures for the type contracts (tools/check/contracts): one file per type, column `x` of that
 type with NULLs, and `g`, a small INT32 group key.
 
   prepare_contracts.py INT96 DOUBLE DECIMAL TIMESTAMP_NS DATE

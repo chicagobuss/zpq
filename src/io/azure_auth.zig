@@ -1174,7 +1174,7 @@ test "parseUrl handles all supported Azure Blob URL forms" {
     try testing.expectError(error.BadAzureUrl, parseUrl("az://BadUpper/blob"));
     try testing.expectError(error.BadAzureUrl, parseUrl("az://c/a\nb"));
 
-    // P0-1: non-Azure hosts and non-443 ports in URLs must be refused so tokens cannot be exfiltrated.
+    // Non-Azure hosts and non-443 ports in URLs must be refused so tokens cannot be exfiltrated.
     try testing.expectError(error.BadAzureUrl, parseUrl("az://c@evil.example/x.parquet"));
     try testing.expectError(error.BadAzureUrl, parseUrl("az://evil.example/c/x.parquet"));
     try testing.expectError(error.BadAzureUrl, parseUrl("abfss://c@evil.example:8443/x.parquet"));
@@ -1445,7 +1445,7 @@ test "Azure Config: refuses endpoint/URL account mismatch (P1-2) and non-loopbac
     defer arena.deinit();
     const a = arena.allocator();
 
-    // P1-2: dev endpoint must not silently serve a prod URL.
+    // A dev endpoint must not silently serve a prod URL.
     const dev_ep_lines = [_:null]?[*:0]const u8{
         "AZURE_STORAGE_ENDPOINT=https://devacct.blob.core.windows.net",
         "AZURE_STORAGE_ACCESS_TOKEN=tok",
@@ -1456,7 +1456,7 @@ test "Azure Config: refuses endpoint/URL account mismatch (P1-2) and non-loopbac
         Config.fromEnvForUrl(a, dev_ep_env, "prodacct", "prodacct.blob.core.windows.net", ""),
     );
 
-    // P1-2: local endpoint with no matching AZURE_STORAGE_ACCOUNT also refuses a host-bearing URL.
+    // A local endpoint with no matching AZURE_STORAGE_ACCOUNT also refuses a host-bearing URL.
     const local_no_acct = [_:null]?[*:0]const u8{
         "AZURE_STORAGE_ENDPOINT=http://127.0.0.1:10000",
         "AZURE_STORAGE_ACCESS_TOKEN=tok",
@@ -1466,7 +1466,7 @@ test "Azure Config: refuses endpoint/URL account mismatch (P1-2) and non-loopbac
         Config.fromEnvForUrl(a, .{ .block = .{ .slice = &local_no_acct } }, "prodacct", "prodacct.blob.core.windows.net", ""),
     );
 
-    // P1-2: local endpoint with matching AZURE_STORAGE_ACCOUNT is accepted.
+    // A local endpoint with matching AZURE_STORAGE_ACCOUNT is accepted.
     const local_same_acct = [_:null]?[*:0]const u8{
         "AZURE_STORAGE_ENDPOINT=http://127.0.0.1:10000",
         "AZURE_STORAGE_ACCOUNT=testacct",

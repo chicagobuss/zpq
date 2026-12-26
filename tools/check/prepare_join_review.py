@@ -1,7 +1,7 @@
-"""The joins review's fixtures (zpq-060/REVIEW-joins.md): a fact and dimension that share a column name, key tables
-with duplicates and without, a one-row dimension holding a 2 MiB string, and key pairs whose physical integers agree
-while their SQL types do not (timestamp units, unsigned against signed, DECIMAL scales). Arguments: one output path
-per fixture, in the order `main` writes them.
+"""Join edge-case fixtures: a fact and dimension that share a column name, key tables with duplicates and without, a
+one-row dimension holding a 2 MiB string, and key pairs whose physical integers agree while their SQL types do not
+(timestamp units, unsigned against signed, DECIMAL scales). Arguments: one output path per fixture, in the order
+`main` writes them.
 """
 import decimal
 import pathlib
@@ -40,7 +40,7 @@ def main():
                                            type=pa.decimal128(9, 2))}), dec_f)
     pq.write_table(pa.table({"dk": pa.array([decimal.Decimal("1.0"), decimal.Decimal("1.5")], type=pa.decimal128(9, 1))}),
                    dec_d)
-    # Review JR-1: a dictionary DECIMAL that a residual compares and SUM folds.
+    # A dictionary DECIMAL that a residual compares and SUM folds.
     pq.write_table(pa.table({
         "fk": pa.array([0, 0, 0, 0], type=pa.int64()),
         "p": pa.array([decimal.Decimal(".01"), decimal.Decimal(".02"), None, decimal.Decimal("3.00")],
@@ -49,7 +49,7 @@ def main():
     pq.write_table(pa.table({"pk": pa.array([0], type=pa.int64()), "w": pa.array([0], type=pa.int32())}), rdec_d,
                    use_dictionary=True)
 
-    # Review of feat/joins-fd: a UINT32 build column at and past 2^31, as a dependent key and as a snowflake's key.
+    # A UINT32 build column at and past 2^31, as a dependent key and as a snowflake's key.
     pq.write_table(pa.table({"fk": pa.array([1, 1, 2, 3], type=pa.int64()), "q": pa.array([1, 2, 3, 4], type=pa.int64())}),
                    u32_f)
     pq.write_table(pa.table({
@@ -60,8 +60,8 @@ def main():
     pq.write_table(pa.table({"gk": pa.array([3000000000, 7, 2147483648], type=pa.uint32()), "gname": ["big", "small", "edge"]}),
                    u32_g)
 
-    # Review of the sliced coded filters: a row group whose strings and integers are all NULL keeps an empty
-    # dictionary page, and its rows code against no entry: the float slices' strings, the exact tiles' integers. The second row group's dictionaries have entries.
+    # A row group whose strings and integers are all NULL keeps an empty dictionary page, so its rows code against no
+    # entry (the float slices' strings and exact tiles' integers). The second row group's dictionaries have entries.
     pq.write_table(pa.table({
         "s": pa.array([None] * 128 + ["a" if i % 2 else "b" for i in range(128)], type=pa.string()),
         "k": pa.array([None] * 128 + [i % 3 for i in range(128)], type=pa.int64()),

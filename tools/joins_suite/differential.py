@@ -6,8 +6,8 @@ through DuckDB (the oracle) and zpq, and classifies zpq's outcome as in the suit
 without a name, wrong, crash. A refusal is never a failure here; a wrong answer or a crash is.
 
 Shapes (pick with --shapes; default all):
-  inner, star, snow, left, semi, semidup, anti  integer keys, the review harness's shapes (joins-p2 rand.py)
-  derived      HAVING on one derived column, ORDER BY another, LIMIT/OFFSET (join-fixes sib.py)
+  inner, star, snow, left, semi, semidup, anti  integer keys across core join shapes
+  derived      HAVING on one derived column, ORDER BY another, LIMIT/OFFSET
   nullpay      build columns NULL at 0-90%: in SELECT, GROUP BY, WHERE, a residual against the probe, LEFT misses
   strkey       string keys: empty, multibyte, shared prefixes, trailing spaces, case; inner, LEFT, IN, NOT IN
   composite    2-3 key columns of mixed types (INTEGER, VARCHAR, DATE) with NULL parts on both sides

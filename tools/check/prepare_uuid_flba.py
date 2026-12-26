@@ -54,7 +54,7 @@ def main():
     # Write DECIMAL as FIXED_LEN_BYTE_ARRAY (store_decimal_as_integer=False)
     pq.write_table(table, uf, row_group_size=40, store_decimal_as_integer=False)
 
-    # Unique-key right table for N:1 join (J23b)
+    # Unique-key right table for N:1 UUID and fixed-length binary join.
     r_ids = list(range(0, n, 2))
     pq.write_table(pa.table({
         "id": pa.array(r_ids, pa.int32()),
@@ -63,7 +63,7 @@ def main():
         "tag": pa.array([f"t{i}" for i in r_ids], pa.string()),
     }), uf_r_uniq, row_group_size=30)
 
-    # Duplicate-key right table for hash join (J23)
+    # Duplicate-key right table for many-to-many UUID and fixed-length binary hash join.
     d_ids = [i // 2 * 2 for i in range(40)]
     pq.write_table(pa.table({
         "id": pa.array(d_ids, pa.int32()),

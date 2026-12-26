@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Past DuckDB's default expression depth: two engines and exact arithmetic (STACK-SAFETY-070 section 3.3).
+"""Past DuckDB's default expression depth: two engines and exact arithmetic.
 
 DuckDB's default `max_expression_depth` refuses a chain of 994 operators, so past it no oracle answers with its
 settings untouched. Each case here is a chain generated with its exact value, computed with Python's integers and
@@ -41,10 +41,9 @@ ROOT = Path(__file__).resolve().parents[2]
 # the 1 MiB of arguments and environment together. Longer queries go through libzpq, which Windows does not have.
 CLI_ARGUMENTS = {"win32": 30_000, "darwin": 500_000}
 CLI_ARGUMENT = CLI_ARGUMENTS.get(sys.platform, 120 * 1024)
-# The stack each engine is given where `ulimit -s` can raise it, and what that stack holds (the survey's figures,
-# STACK-SAFETY-070 section 3.3): DuckDB needs between 16 and 32 MiB for 20,000 terms (8 MiB crashes it); PostgreSQL's
-# `max_stack_depth` is 7 MB for 2,000 terms, 16 MB for 20,000 and 60 MB for 100,000, and must sit below the server's own
-# stack limit.
+# The stack each engine is given where `ulimit -s` can raise it, and what that stack holds from local measurements:
+# DuckDB needs between 16 and 32 MiB for 20,000 terms (8 MiB crashes it); PostgreSQL's `max_stack_depth` is 7 MB
+# for 2,000 terms, 16 MB for 20,000 and 60 MB for 100,000, and must sit below the server's own stack limit.
 WANT_STACK_KIB = 256 * 1024
 DUCKDB_STACK_FOR = ((32 * 1024, 20_000), (8 * 1024, 2_000))
 PG_DEPTH_FOR = ((60 * 1024, 100_000), (16 * 1024, 20_000), (7 * 1024, 2_000))

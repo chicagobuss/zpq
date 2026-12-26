@@ -6,7 +6,7 @@
 //! overtaken forever by small ones. A query asking for more than the ceiling is refused at once. `close` wakes every
 //! waiter with `error.Closed`.
 //!
-//! Evictable bytes (F5's footer and ETag cache) will live inside the same ceiling. The head waiter asks `reclaimer`,
+//! Evictable bytes (cached footers and ETags) will live inside the same ceiling. The head waiter asks `reclaimer`,
 //! when one is set, to free what it is short of before it blocks; nothing sets one yet.
 
 const std = @import("std");

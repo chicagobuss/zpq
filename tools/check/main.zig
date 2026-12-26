@@ -1780,7 +1780,7 @@ fn selfTest(run: *Run, arena: std.mem.Allocator) !void {
         &problems,
     );
     // Hashed values compare only through casts that lose nothing: a fraction rounded to an integer, a scale cut and
-    // a time of day dropped all fail by their column, while the same values and lossless widenings pass (P1-7).
+    // a time of day dropped all fail by their column, while the same values and lossless widenings pass.
     const hashed = struct {
         fn case(a: std.mem.Allocator, select: []const u8) ![]const u8 {
             return std.fmt.allocPrint(a, "{{\"id\": \"hash\", \"fixture\": \"typed\", \"emit\": \"copy\", " ++

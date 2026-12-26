@@ -1,6 +1,6 @@
-//! Release gate G2: a case outside the type contracts (tools/check/contracts) that asserts a verdict over a
-//! contracted type must agree with the contract's row, so a branch that changes a verdict another branch's cases rely
-//! on fails where they meet, whichever lands first.
+//! Type-contract consistency check: a case outside the type contracts (tools/check/contracts) that asserts a verdict
+//! over a contracted type must agree with the contract's row, so a branch that changes a verdict another branch's
+//! cases rely on fails where they meet, whichever lands first.
 //!
 //! A case asserts a verdict when its SQL calls an aggregate or function the contract has a row for on a bare column of
 //! that type (not as a window function). An answering case asserts "answers" for every such call. A refusing case

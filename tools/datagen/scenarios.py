@@ -608,7 +608,7 @@ def topk(out_dir):
 
 
 def topn_budget(out_dir):
-    """the fixtures for the parallel plain-row Top-N's memory budget, after a review repro."""
+    """Fixtures for the parallel plain-row Top-N's memory budget."""
     DIR = out_dir
     n = 80
     pq.write_table(pa.table({"id": range(n), "s": ["" if i % 7 == 0 else f"z{i:05d}" for i in range(n)],

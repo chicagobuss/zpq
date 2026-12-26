@@ -133,7 +133,7 @@ class Score(unittest.TestCase):
 
 
 class Neighbours(unittest.TestCase):
-    """Release gate G3's bench bound: each neighbour within the factor of its group's headline."""
+    """Neighbour benchmark bound: each neighbour within the factor of its group's headline."""
     SPEC = {"bench": {"factor": 2.0, "factors": {"slow": 4.0}},
             "known_red": {"neighbours:fast:red": "OWNER"},
             "cases": [{"id": f"neighbours:{g}:{r}"} for g, r in (("fast", "headline"), ("fast", "near"),

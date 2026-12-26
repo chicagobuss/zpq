@@ -1,46 +1,37 @@
 # Hardware-dependent execution
 
-`core/hw.zig` discovers cache topology once per process. `hw.current()` and
-`hw.forCpu(logical_cpu)` expose L1 data, L2 and L3 sizes and sharing CPU sets
-for diagnostics. Whoever divides work by it asks `hw.l2BytesPerWorkerOrDefault()`: the minimum
-per-worker budget across the process affinity mask, captured once. This is
-stable across scheduling and conservative on heterogeneous CPUs. Each cache
-is divided by its sharing logical CPUs, reserving a share for an idle sibling.
-Callers subtract fixed state and choose headroom for all live inputs,
-temporaries, selection and group IDs.
+zpq asks once per process how much L2 cache a worker has to itself (`hw.l2BytesPerWorkerOrDefault()` in
+`src/core/hw.zig`). That is the smallest share over all CPUs the process may run on, so it doesn't change when a thread
+moves, and it's on the safe side where cores differ. A cache is divided by the logical CPUs that share it, so a sibling
+that is idle now keeps its part.
 
-CPUID gives sizes and maximum sharing for the executing x86 CPU. Linux sysfs
-supplies the other logical CPUs and concrete sharing sets, including separate
-L3 domains. On aarch64 Linux, a sysfs without `coherency_line_size` (as in
-some VMs) takes the line from `CTR_EL0.DminLine`. macOS has no affinity, so
-every logical CPU is allowed and all get the record sysctl describes: on Apple
-Silicon, the smallest per-worker share across performance levels
-(`hw.perflevelN.l1dcachesize`, `l2cachesize` shared by `cpusperl2` cores), the
-affinity minimum for a scheduler that may place a worker on any level; elsewhere, including Intel Macs,
-`hw.l1dcachesize`/`l2cachesize`/`l3cachesize` shared as `hw.cacheconfig`
-says, with `hw.cachelinesize` for the line. Missing data stays unknown (zero
-bytes / an empty set); consumers must use a conservative path. Linux CPU IDs
-beyond its fixed 1024-bit affinity mask are unknown. Discovery does not change
-affinity and retains no open files. CPU hotplug or affinity changes after
-discovery are outside this snapshot. An unknown allowed CPU makes the
-execution budget zero, as does a Linux sysfs that lists caches without a
-`size`; the answer is then `hw.default_l2_bytes_per_worker` (1 MiB on x86, x86_64 and aarch64; 256 KiB elsewhere).
+GROUP BY goes by it: it decides how many groups a worker keeps to itself before rows are put aside for a table that all
+workers fill, and into how many parts that table is cut. A worker that counts how often each entry of a dictionary
+occurs keeps four tables of counters instead of one if they fit, which is faster where one value comes many times in a
+row.
 
-Tests can set the thread-local `hw.test_cpu` fixture without affecting other
-threads. Process-wide environment overrides are read at discovery; sizes
-accept decimal bytes or uppercase `K` / `M` binary suffixes:
+A cache size can change how the work is divided and how much memory it takes, but never a result, the order of rows,
+which error is reported, or a byte of a written file.
 
-| Setting | Meaning |
-| --- | --- |
-| `ZPQ_HW_L2_BYTES` | Replace discovered L2 sizes, in bytes |
+## Where the sizes come from
 
-Which cores share a cache stays as discovered. Zero means unknown, so that a test can see what happens then, and an
-invalid value changes nothing. The size of a worker's share of L2 decides how many groups the worker keeps to itself
-before rows are put aside for a table that all workers fill. A cache size can change how the work is divided and how
-much memory it takes, but never a result, the order of rows, which error is reported, or a byte of a written file.
+- **Linux:** sysfs says which CPUs share an L2 cache, and one CPU is read for each. CPUID gives the size where all cores
+  of an x86 CPU are alike, and sysfs elsewhere.
+- **macOS** has no affinity, so all CPUs count: on Apple Silicon the smallest share of the performance levels
+  (`hw.perflevelN.l2cachesize`, divided by `cpusperl2`), elsewhere `hw.l2cachesize`, shared as `hw.cacheconfig` says.
 
-`tools/check/cases/hardware.json` runs scalar and grouped answers with several sizes and requires the same bytes of
-each.
+On other systems, and if the size isn't known for one of the CPUs, zpq takes 1 MiB per worker on x86, x86_64 and
+aarch64, and 256 KiB elsewhere. Linux CPUs with an ID beyond 1,023 count as unknown. Changes after the start, such as a
+new affinity, aren't noticed.
 
-The x86 decoding follows the deterministic cache leaves (4 / 0x8000001d), as
-documented by the [Linux cache discovery implementation](https://github.com/torvalds/linux/blob/master/arch/x86/kernel/cpu/cacheinfo.c).
+## Setting it
+
+On Linux and macOS, `ZPQ_HW_L2_BYTES` replaces the size of every L2 cache: bytes, or a number with `K` or `M`. Which
+CPUs share a cache stays as discovered. 0 means unknown, so that a test can see what happens then, and an invalid value
+changes nothing. A unit test sets `hw.test_l2`, a worker's share, for its own thread.
+
+`tools/check/cases/hardware.json` runs queries with several cache sizes and numbers of workers, and requires the same
+bytes every time.
+
+The x86 part follows the deterministic cache leaves (4 / 0x8000001d), as documented by the
+[Linux cache discovery implementation](https://github.com/torvalds/linux/blob/master/arch/x86/kernel/cpu/cacheinfo.c).

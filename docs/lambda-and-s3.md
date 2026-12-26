@@ -260,6 +260,9 @@ Every S3 connection has deadlines, in milliseconds, each overridable from the en
 | the slowest transfer let run, in KiB/s (0: none is bounded by size) | 64 | `ZPQ_S3_MIN_RATE_KIBS` |
 | CompleteMultipartUpload in all | 900 000 | `ZPQ_S3_COMPLETE_TIMEOUT_MS` |
 
+Azure Blob Storage has the same ones. For its connections alone, each can be set with `ZPQ_AZURE_` in place of
+`ZPQ_S3_`.
+
 The idle timeout restarts at every byte. The whole-request bound is the longer of 30 s and the time
 to transfer the bytes at the minimum rate. A server trickling a byte at a time cannot outlast it.
 PUT uploads (`UploadPart` / `Put Block` and single `PutObject` / `Put Blob`) also check a 10-second sliding send-rate

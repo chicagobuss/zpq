@@ -44,10 +44,7 @@
      "jobs": 16
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
+     "jobs": 3
     }
    ],
    "oracle": {
@@ -74,10 +71,7 @@
      "jobs": 16
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
+     "jobs": 3
     }
    ],
    "oracle": {
@@ -104,10 +98,7 @@
      "jobs": 16
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
+     "jobs": 3
     }
    ],
    "oracle": {
@@ -134,10 +125,7 @@
      "jobs": 16
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
+     "jobs": 3
     }
    ],
    "oracle": {
@@ -164,10 +152,7 @@
      "jobs": 16
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
+     "jobs": 3
     }
    ],
    "oracle": {
@@ -194,10 +179,7 @@
      "jobs": 16
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
+     "jobs": 3
     }
    ],
    "oracle": {
@@ -224,10 +206,7 @@
      "jobs": 16
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
+     "jobs": 3
     }
    ],
    "oracle": {
@@ -254,10 +233,7 @@
      "jobs": 16
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
+     "jobs": 3
     }
    ],
    "oracle": {
@@ -284,10 +260,7 @@
      "jobs": 16
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
+     "jobs": 3
     }
    ],
    "oracle": {
@@ -314,10 +287,7 @@
      "jobs": 16
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
+     "jobs": 3
     }
    ],
    "oracle": {
@@ -344,10 +314,7 @@
      "jobs": 16
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
+     "jobs": 3
     }
    ],
    "oracle": {
@@ -374,10 +341,7 @@
      "jobs": 16
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
+     "jobs": 3
     }
    ],
    "oracle": {
@@ -404,10 +368,7 @@
      "jobs": 16
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
+     "jobs": 3
     }
    ],
    "oracle": {
@@ -434,10 +395,7 @@
      "jobs": 16
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
+     "jobs": 3
     }
    ],
    "oracle": {
@@ -464,10 +422,7 @@
      "jobs": 16
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
+     "jobs": 3
     }
    ],
    "oracle": {
@@ -494,10 +449,7 @@
      "jobs": 16
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
+     "jobs": 3
     }
    ],
    "oracle": {
@@ -524,10 +476,7 @@
      "jobs": 16
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
+     "jobs": 3
     }
    ],
    "oracle": {
@@ -554,10 +503,7 @@
      "jobs": 16
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
+     "jobs": 3
     }
    ],
    "oracle": {
@@ -584,10 +530,7 @@
      "jobs": 16
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
+     "jobs": 3
     }
    ],
    "oracle": {
@@ -614,10 +557,7 @@
      "jobs": 16
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
+     "jobs": 3
     }
    ],
    "oracle": {
@@ -644,10 +584,7 @@
      "jobs": 16
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
+     "jobs": 3
     }
    ],
    "oracle": {
@@ -674,10 +611,7 @@
      "jobs": 16
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
+     "jobs": 3
     }
    ],
    "oracle": {
@@ -704,10 +638,7 @@
      "jobs": 16
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
+     "jobs": 3
     }
    ],
    "oracle": {
@@ -734,10 +665,7 @@
      "jobs": 16
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
+     "jobs": 3
     }
    ],
    "oracle": {
@@ -764,10 +692,7 @@
      "jobs": 16
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
+     "jobs": 3
     }
    ],
    "oracle": {
@@ -794,10 +719,7 @@
      "jobs": 16
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
+     "jobs": 3
     }
    ],
    "oracle": {
@@ -824,10 +746,7 @@
      "jobs": 16
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
+     "jobs": 3
     }
    ],
    "oracle": {
@@ -854,10 +773,7 @@
      "jobs": 16
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
+     "jobs": 3
     }
    ],
    "oracle": {
@@ -884,10 +800,7 @@
      "jobs": 16
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
+     "jobs": 3
     }
    ],
    "oracle": {
@@ -914,10 +827,7 @@
      "jobs": 16
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
+     "jobs": 3
     }
    ],
    "oracle": {
@@ -944,10 +854,7 @@
      "jobs": 16
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
+     "jobs": 3
     }
    ],
    "oracle": {
@@ -974,10 +881,7 @@
      "jobs": 16
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
+     "jobs": 3
     }
    ],
    "oracle": {
@@ -1004,10 +908,7 @@
      "jobs": 16
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
+     "jobs": 3
     }
    ],
    "oracle": {
@@ -1034,10 +935,7 @@
      "jobs": 16
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
+     "jobs": 3
     }
    ],
    "oracle": {
@@ -1064,10 +962,7 @@
      "jobs": 16
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
+     "jobs": 3
     }
    ],
    "oracle": {
@@ -1243,10 +1138,7 @@
      "jobs": 16
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
+     "jobs": 3
     }
    ],
    "oracle": {
@@ -1273,10 +1165,7 @@
      "jobs": 16
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
+     "jobs": 3
     }
    ],
    "oracle": {
@@ -1303,10 +1192,7 @@
      "jobs": 16
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
+     "jobs": 3
     }
    ],
    "oracle": {
@@ -1333,10 +1219,7 @@
      "jobs": 16
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
+     "jobs": 3
     }
    ],
    "oracle": {
@@ -1363,10 +1246,7 @@
      "jobs": 16
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
+     "jobs": 3
     }
    ],
    "oracle": {
@@ -1393,10 +1273,7 @@
      "jobs": 16
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
+     "jobs": 3
     }
    ],
    "oracle": {
@@ -2332,7 +2209,7 @@
    "id": "expr:in-set:str-in-and-not-in",
    "fixture": "exprfix",
    "sql": "SELECT count(*) AS n, sum(id) AS s FROM '{path}' WHERE substring(s, 1, 2) IN ('k1', 'k2', 'k5', 'k9') AND substring(t, 1, 2) NOT IN ('k0', 'k3')",
-   "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}, {"jobs": 3, "force": {"ZPQ_DECODE_BATCH_ROWS": "512"}}],
+   "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}, {"jobs": 3}],
    "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS n, sum(id) AS s FROM '{path}' WHERE substring(s, 1, 2) IN ('k1', 'k2', 'k5', 'k9') AND substring(t, 1, 2) NOT IN ('k0', 'k3')"}
   },
   {
@@ -2395,7 +2272,7 @@
    "id": "expr:like:lower-contains-and-not-like",
    "fixture": "nanin",
    "sql": "SELECT count(*) AS n, sum(id) AS s FROM '{path}' WHERE lower(title) LIKE '%news%' AND upper(title) NOT LIKE 'NEWS_1%'",
-   "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}, {"jobs": 3, "force": {"ZPQ_DECODE_BATCH_ROWS": "256"}}],
+   "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}, {"jobs": 3}],
    "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS n, sum(id) AS s FROM '{path}' WHERE lower(title) LIKE '%news%' AND upper(title) NOT LIKE 'NEWS_1%'"}
   },
   {

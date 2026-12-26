@@ -1,7 +1,6 @@
 //! Run whole case files in worker processes while the coordinator holds the fixture-directory lock.
 const std = @import("std");
 const builtin = @import("builtin");
-const parity = @import("parity.zig");
 
 pub const supported = builtin.os.tag == .linux or builtin.os.tag == .macos;
 const Allocator = std.mem.Allocator;
@@ -15,10 +14,7 @@ pub const Counts = struct {
     expected: usize = 0,
     refusals: usize = 0,
     declared_refusals: usize = 0,
-    known_red: usize = 0,
     contract_asserted: usize = 0,
-    /// CLI processes started to run case points. Each owes an account in the parity log.
-    spawned: u64 = 0,
     hits: usize = 0,
     misses: usize = 0,
 
@@ -34,7 +30,6 @@ pub const Counts = struct {
         std.debug.print("check: refusals {d}\n", .{c.refusals});
         std.debug.print("check: refusal declarations {d}\n", .{c.declared_refusals});
         if (c.contract_asserted != 0) std.debug.print("check: contract verdicts asserted {d}\n", .{c.contract_asserted});
-        if (c.known_red != 0) std.debug.print("check: known red {d}\n", .{c.known_red});
         std.debug.print("check: oracle cache {d} hits, {d} misses{s}\n", .{
             c.hits, c.misses, if (cached) "" else " (uncached)",
         });
@@ -103,7 +98,6 @@ fn assign(arena: Allocator, files: []const []const u8, jobs: usize) ![]usize {
 const Worker = struct {
     child: std.process.Child,
     log: []const u8,
-    parity_log: []const u8,
     result: []const u8,
 };
 
@@ -115,8 +109,7 @@ pub fn run(
     work: []const u8,
     files: []const []const u8,
     jobs: usize,
-    parity_log: ?[]const u8,
-) !struct { counts: Counts, parity_ok: bool } {
+) !Counts {
     const cwd = Dir.cwd();
     var nonce: [8]u8 = undefined;
     io.random(&nonce);
@@ -133,7 +126,6 @@ pub fn run(
 
     for (workers, 0..) |*worker, group| {
         const log_path = try std.fmt.allocPrint(arena, "{s}/{d}.stderr", .{ scratch, group });
-        const parity_path = try std.fmt.allocPrint(arena, "{s}/{d}.parity", .{ scratch, group });
         const result_path = try std.fmt.allocPrint(arena, "{s}/{d}.json", .{ scratch, group });
         const log = try cwd.createFile(io, log_path, .{ .exclusive = true });
         defer log.close(io);
@@ -145,7 +137,6 @@ pub fn run(
             if (owner != group) continue;
             try args.appendSlice(arena, &.{ "--case-index", try std.fmt.allocPrint(arena, "{d}", .{index}) });
         }
-        if (parity_log != null) try env.put("ZPQ_EXPR_PARITY_LOG", parity_path);
 
         worker.* = .{
             .child = try std.process.spawn(io, .{
@@ -156,7 +147,6 @@ pub fn run(
                 .environ_map = env,
             }),
             .log = log_path,
-            .parity_log = parity_path,
             .result = result_path,
         };
         started += 1;
@@ -165,8 +155,6 @@ pub fn run(
     const logs = try arena.alloc(?[]const u8, files.len);
     @memset(logs, null);
     var counts: Counts = .{};
-    var merged_parity: std.ArrayList(u8) = .empty;
-    var parity_ok = true;
     var failed_worker = false;
     for (workers, 0..) |*worker, group| {
         const term = try worker.child.wait(io);
@@ -189,14 +177,6 @@ pub fn run(
         }
         if (prev != log.len) return error.BadWorkerLog;
         counts.add(result.counts);
-        if (parity_log != null) {
-            const trace = try cwd.readFileAlloc(io, worker.parity_log, arena, .limited(512 << 20));
-            if (parity.read(trace, result.counts.spawned).failure()) |why| {
-                std.debug.print("check: expr program parity FAILED: {s}\n", .{why});
-                parity_ok = false;
-            }
-            try merged_parity.appendSlice(arena, trace);
-        }
     }
 
     // Replay case diagnostics (including PINNED) in the serial file order.
@@ -206,6 +186,5 @@ pub fn run(
         } else if (!failed_worker) return error.MissingWorkerLog;
     }
     if (failed_worker) return error.CaseWorkerFailed;
-    if (parity_log) |path| try cwd.writeFile(io, .{ .sub_path = path, .data = merged_parity.items });
-    return .{ .counts = counts, .parity_ok = parity_ok };
+    return counts;
 }

@@ -1,13 +1,8 @@
-"""Fixtures for automatic plain-row ORDER BY worker-run (`ZPQ_ROWS_RUN`) path parity.
-
-Creates three 240,000-row fixtures (10 row groups of 24,000 rows, safely inside the `row_auto` region
-for `LIMIT 100000` with `rows_per_keep = 2`):
-  - `rows_auto`: unsorted keys with NULLs, ties, and plain-encoded nullable strings so `row_auto`
-    has sufficient footer metadata and picks `row_run` by default while `ZPQ_ROWS_RUN=0` takes `row_heap`.
-  - `rows_auto_evicted_clean`: descending keys per row group with statistics off and undamaged `v` pages,
-    the positive route-verification twin of `rows_auto_evicted` (`row_run` default vs `row_heap` disabled).
-  - `rows_auto_evicted`: identical to `rows_auto_evicted_clean` except `v` data page 3 in row group 0 is
-    damaged so default and `ZPQ_ROWS_RUN=0` both refuse with the exact declared `UnexpectedPage` error.
+"""Fixtures for a plain-row ORDER BY that keeps 100,000 of 240,000 rows (10 row groups of 24,000 rows):
+  - `rows_auto`: unsorted keys with NULLs, ties, and plain-encoded nullable strings.
+  - `rows_auto_evicted_clean`: descending keys per row group with statistics off and undamaged `v` pages.
+  - `rows_auto_evicted`: the same file with data page 3 of `v` in row group 0 damaged: the query refuses it with the
+    declared `UnexpectedPage` error, at whatever `-j` and budget.
 """
 import pathlib
 import sys

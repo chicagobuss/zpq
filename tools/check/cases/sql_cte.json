@@ -3164,7 +3164,6 @@
    }
   },
   {"id": "sql_cte:memory-of-a-constant-column", "fixture": "wc", "cli": ["query", "--query", "WITH a AS (SELECT x FROM '{fixture:wc}') SELECT count(*) AS n, min(x) AS mn FROM a", "--max-memory", "56M", "--summary=json"], "axes": [{"jobs": 16}, {"jobs": 4}, {"jobs": 1}], "oracle": {"compare": "ordered", "sql": "WITH a AS (SELECT x FROM '{fixture:wc}') SELECT count(*) AS n, min(x) AS mn FROM a"}},
-  {"id": "sql_cte:memory-of-a-constant-column:today", "fixture": "wc", "cli": ["query", "--query", "WITH a AS (SELECT x FROM '{fixture:wc}') SELECT count(*) AS n, min(x) AS mn FROM a", "--max-memory", "56M", "--summary=json"], "force": {"ZPQ_ENGINE": "today", "ZPQ_STAGE_REWRITE": "0"}, "axes": [{"jobs": 16}, {"jobs": 4}, {"jobs": 1}], "oracle": {"compare": "ordered", "sql": "WITH a AS (SELECT x FROM '{fixture:wc}') SELECT count(*) AS n, min(x) AS mn FROM a", "stderr_has": ["\"bytes_in\":0", "\"row_groups_in\":1"]}},
   {
    "id": "sql_cte:window-over-agg-staged",
    "fixture": "cf",
@@ -3221,9 +3220,6 @@
     "--query",
     "SELECT g AS `grp`, sum(v) AS 'tot' FROM (SELECT g, v FROM '{fixture:cf}') GROUP BY g ORDER BY g"
    ],
-   "force": {
-    "ZPQ_STAGE_TRACE": "1"
-   },
    "axes": [
     {
      "jobs": 1
@@ -3237,10 +3233,7 @@
    ],
    "oracle": {
     "compare": "ordered",
-    "sql": "SELECT g AS `grp`, sum(v) AS 'tot' FROM (SELECT g, v FROM '{fixture:cf}') GROUP BY g ORDER BY g",
-    "stderr_has": [
-     "decision=admit rule=inline_projection_derived_table"
-    ]
+    "sql": "SELECT g AS `grp`, sum(v) AS 'tot' FROM (SELECT g, v FROM '{fixture:cf}') GROUP BY g ORDER BY g"
    }
   },
   {
@@ -3251,9 +3244,6 @@
     "--query",
     "SELECT g AS [grp], sum(v) AS [tot] FROM (SELECT g, v FROM '{fixture:cf}') GROUP BY g ORDER BY g"
    ],
-   "force": {
-    "ZPQ_STAGE_TRACE": "1"
-   },
    "axes": [
     {
      "jobs": 1
@@ -3267,10 +3257,7 @@
    ],
    "oracle": {
     "compare": "ordered",
-    "sql": "SELECT g AS \"grp\", sum(v) AS \"tot\" FROM (SELECT g, v FROM '{fixture:cf}') GROUP BY g ORDER BY g",
-    "stderr_has": [
-     "decision=admit rule=inline_projection_derived_table"
-    ]
+    "sql": "SELECT g AS \"grp\", sum(v) AS \"tot\" FROM (SELECT g, v FROM '{fixture:cf}') GROUP BY g ORDER BY g"
    }
   },
   {
@@ -3281,9 +3268,6 @@
     "--query",
     "SELECT id, tag, pct, kw FROM (SELECT id, 'a/b' AS tag, '100%' AS pct, 'intdiv' AS kw FROM '{fixture:cf}' WHERE id <= 5) ORDER BY id"
    ],
-   "force": {
-    "ZPQ_STAGE_TRACE": "1"
-   },
    "axes": [
     {
      "jobs": 1
@@ -3297,10 +3281,7 @@
    ],
    "oracle": {
     "compare": "ordered",
-    "sql": "SELECT id, tag, pct, kw FROM (SELECT id, 'a/b' AS tag, '100%' AS pct, 'intdiv' AS kw FROM '{fixture:cf}' WHERE id <= 5) ORDER BY id",
-    "stderr_has": [
-     "decision=admit rule=inline_projection_derived_table"
-    ]
+    "sql": "SELECT id, tag, pct, kw FROM (SELECT id, 'a/b' AS tag, '100%' AS pct, 'intdiv' AS kw FROM '{fixture:cf}' WHERE id <= 5) ORDER BY id"
    }
   },
   {
@@ -3311,9 +3292,6 @@
     "--query",
     "SELECT sum(c) AS tot FROM (SELECT 1.50 AS c, g FROM '{fixture:cf}') HAVING count(g) > 0"
    ],
-   "force": {
-    "ZPQ_STAGE_TRACE": "1"
-   },
    "axes": [
     {
      "jobs": 1
@@ -3327,10 +3305,7 @@
    ],
    "oracle": {
     "compare": "ordered",
-    "sql": "SELECT sum(c) AS tot FROM (SELECT 1.50 AS c, g FROM '{fixture:cf}') HAVING count(g) > 0",
-    "stderr_has": [
-     "decision=admit rule=inline_projection_derived_table"
-    ]
+    "sql": "SELECT sum(c) AS tot FROM (SELECT 1.50 AS c, g FROM '{fixture:cf}') HAVING count(g) > 0"
    }
   },
   {
@@ -3341,9 +3316,6 @@
     "--query",
     "SELECT sum(c) AS tot FROM (SELECT 1.50 AS c, g FROM '{fixture:cf}') HAVING count(g) > 99999"
    ],
-   "force": {
-    "ZPQ_STAGE_TRACE": "1"
-   },
    "axes": [
     {
      "jobs": 1
@@ -3357,10 +3329,7 @@
    ],
    "oracle": {
     "compare": "ordered",
-    "sql": "SELECT sum(c) AS tot FROM (SELECT 1.50 AS c, g FROM '{fixture:cf}') HAVING count(g) > 99999",
-    "stderr_has": [
-     "decision=admit rule=inline_projection_derived_table"
-    ]
+    "sql": "SELECT sum(c) AS tot FROM (SELECT 1.50 AS c, g FROM '{fixture:cf}') HAVING count(g) > 99999"
    }
   },
   {
@@ -3371,9 +3340,6 @@
     "--query",
     "SELECT count(*) AS n, max(c) AS m FROM (SELECT s, count(*) AS c FROM '{fixture:cf}' GROUP BY s) t"
    ],
-   "force": {
-    "ZPQ_STAGE_TRACE": "1"
-   },
    "axes": [
     {
      "jobs": 1
@@ -3384,10 +3350,7 @@
    ],
    "oracle": {
     "compare": "ordered",
-    "sql": "SELECT count(*) AS n, max(c) AS m FROM (SELECT s, count(*) AS c FROM '{fixture:cf}' GROUP BY s) t",
-    "stderr_has": [
-     "decision=admit rule=grouped_projection"
-    ]
+    "sql": "SELECT count(*) AS n, max(c) AS m FROM (SELECT s, count(*) AS c FROM '{fixture:cf}' GROUP BY s) t"
    }
   },
   {
@@ -3398,9 +3361,6 @@
     "--query",
     "SELECT count(*) AS n FROM (SELECT s, count(*) AS c FROM '{fixture:cf}' WHERE id < 0 GROUP BY s) t"
    ],
-   "force": {
-    "ZPQ_STAGE_TRACE": "1"
-   },
    "axes": [
     {
      "jobs": 1
@@ -3411,10 +3371,7 @@
    ],
    "oracle": {
     "compare": "ordered",
-    "sql": "SELECT count(*) AS n FROM (SELECT s, count(*) AS c FROM '{fixture:cf}' WHERE id < 0 GROUP BY s) t",
-    "stderr_has": [
-     "decision=admit rule=grouped_projection"
-    ]
+    "sql": "SELECT count(*) AS n FROM (SELECT s, count(*) AS c FROM '{fixture:cf}' WHERE id < 0 GROUP BY s) t"
    }
   },
   {
@@ -3425,9 +3382,6 @@
     "--query",
     "WITH t AS (SELECT s, g FROM '{fixture:cf}' GROUP BY s, g) SELECT max(g) AS m FROM t"
    ],
-   "force": {
-    "ZPQ_STAGE_TRACE": "1"
-   },
    "axes": [
     {
      "jobs": 1
@@ -3438,10 +3392,7 @@
    ],
    "oracle": {
     "compare": "ordered",
-    "sql": "WITH t AS (SELECT s, g FROM '{fixture:cf}' GROUP BY s, g) SELECT max(g) AS m FROM t",
-    "stderr_has": [
-     "decision=admit rule=grouped_projection"
-    ]
+    "sql": "WITH t AS (SELECT s, g FROM '{fixture:cf}' GROUP BY s, g) SELECT max(g) AS m FROM t"
    }
   },
   {
@@ -3452,9 +3403,6 @@
     "--query",
     "SELECT count(*) AS n FROM (SELECT s, g FROM '{fixture:cf}' GROUP BY s, g) t"
    ],
-   "force": {
-    "ZPQ_STAGE_TRACE": "1"
-   },
    "axes": [
     {
      "jobs": 1
@@ -3465,10 +3413,7 @@
    ],
    "oracle": {
     "compare": "ordered",
-    "sql": "SELECT count(*) AS n FROM (SELECT s, g FROM '{fixture:cf}' GROUP BY s, g) t",
-    "stderr_has": [
-     "decision=admit rule=grouped_projection"
-    ]
+    "sql": "SELECT count(*) AS n FROM (SELECT s, g FROM '{fixture:cf}' GROUP BY s, g) t"
    }
   },
   {
@@ -3479,9 +3424,6 @@
     "--query",
     "SELECT count(*) AS n FROM (SELECT b FROM '{fixture:f2}' GROUP BY b) t"
    ],
-   "force": {
-    "ZPQ_STAGE_TRACE": "1"
-   },
    "axes": [
     {
      "jobs": 1
@@ -3492,10 +3434,7 @@
    ],
    "oracle": {
     "compare": "ordered",
-    "sql": "SELECT count(*) AS n FROM (SELECT b FROM '{fixture:f2}' GROUP BY b) t",
-    "stderr_has": [
-     "decision=admit rule=count_distinct_fold"
-    ]
+    "sql": "SELECT count(*) AS n FROM (SELECT b FROM '{fixture:f2}' GROUP BY b) t"
    }
   },
   {
@@ -3506,9 +3445,6 @@
     "--query",
     "SELECT max(filtered) AS n FROM (SELECT s, count(*) FILTER (WHERE id > 10) AS filtered FROM '{fixture:cf}' GROUP BY s) t"
    ],
-   "force": {
-    "ZPQ_STAGE_TRACE": "1"
-   },
    "axes": [
     {
      "jobs": 1
@@ -3519,10 +3455,7 @@
    ],
    "oracle": {
     "compare": "ordered",
-    "sql": "SELECT max(filtered) AS n FROM (SELECT s, count(*) FILTER (WHERE id > 10) AS filtered FROM '{fixture:cf}' GROUP BY s) t",
-    "stderr_has": [
-     "decision=admit rule=grouped_projection"
-    ]
+    "sql": "SELECT max(filtered) AS n FROM (SELECT s, count(*) FILTER (WHERE id > 10) AS filtered FROM '{fixture:cf}' GROUP BY s) t"
    }
   },
   {
@@ -3533,9 +3466,6 @@
     "--query",
     "SELECT count(*) FILTER (WHERE s = 's1') AS n FROM (SELECT s, count(*) AS c FROM '{fixture:cf}' GROUP BY s) t"
    ],
-   "force": {
-    "ZPQ_STAGE_TRACE": "1"
-   },
    "axes": [
     {
      "jobs": 1
@@ -3546,10 +3476,7 @@
    ],
    "oracle": {
     "compare": "ordered",
-    "sql": "SELECT count(*) FILTER (WHERE s = 's1') AS n FROM (SELECT s, count(*) AS c FROM '{fixture:cf}' GROUP BY s) t",
-    "stderr_has": [
-     "decision=decline"
-    ]
+    "sql": "SELECT count(*) FILTER (WHERE s = 's1') AS n FROM (SELECT s, count(*) AS c FROM '{fixture:cf}' GROUP BY s) t"
    }
   },
   {
@@ -3560,9 +3487,6 @@
     "--query",
     "SELECT count(*) AS n FROM (SELECT a FROM '{fixture:f2}' GROUP BY a) t"
    ],
-   "force": {
-    "ZPQ_STAGE_TRACE": "1"
-   },
    "axes": [
     {
      "jobs": 1
@@ -3573,10 +3497,7 @@
    ],
    "oracle": {
     "compare": "ordered",
-    "sql": "SELECT count(*) AS n FROM (SELECT a FROM '{fixture:f2}' GROUP BY a) t",
-    "stderr_has": [
-     "decision=decline"
-    ]
+    "sql": "SELECT count(*) AS n FROM (SELECT a FROM '{fixture:f2}' GROUP BY a) t"
    }
   },
   {
@@ -3587,9 +3508,6 @@
     "--query",
     "SELECT count(*) AS n FROM (SELECT s FROM '{fixture:cf}' GROUP BY s) t"
    ],
-   "force": {
-    "ZPQ_STAGE_TRACE": "1"
-   },
    "axes": [
     {
      "jobs": 1
@@ -3600,10 +3518,7 @@
    ],
    "oracle": {
     "compare": "ordered",
-    "sql": "SELECT count(*) AS n FROM (SELECT s FROM '{fixture:cf}' GROUP BY s) t",
-    "stderr_has": [
-     "decision=admit rule=grouped_projection"
-    ]
+    "sql": "SELECT count(*) AS n FROM (SELECT s FROM '{fixture:cf}' GROUP BY s) t"
    }
   }
  ]

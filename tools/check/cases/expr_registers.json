@@ -33,18 +33,18 @@
     }
   ],
   "cases": [
-    {"id": "siblings:guarded-group", "fixture": "rich", "cli": ["query", "--query", "SELECT k, sum(CASE WHEN k < 0 THEN a // 0 ELSE a END) AS guarded, sum(a * 2) AS twice, sum(x*(1-x)+x*2.50) AS z, avg(x*(1-x)+x*2.50) AS m FROM '{path}' GROUP BY k ORDER BY k", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT k, sum(CASE WHEN k < 0 THEN a // 0 ELSE a END) AS guarded, sum(a * 2) AS twice, sum(x*(1-x)+x*2.50) AS z, avg(x*(1-x)+x*2.50) AS m FROM '{path}' GROUP BY k ORDER BY k", "took": ["float_plan_program"]}},
-    {"id": "siblings:guarded", "fixture": "rich", "cli": ["query", "--query", "SELECT sum(CASE WHEN k < 0 THEN a // 0 ELSE a END) AS guarded, sum(a * 2) AS twice, sum(x*(1-x)+x*2.50) AS z, avg(x*(1-x)+x*2.50) AS m FROM '{path}'", "--summary=json"], "axes": [{"jobs": 1}], "oracle": {"compare": "ordered", "sql": "SELECT sum(CASE WHEN k < 0 THEN a // 0 ELSE a END) AS guarded, sum(a * 2) AS twice, sum(x*(1-x)+x*2.50) AS z, avg(x*(1-x)+x*2.50) AS m FROM '{path}'", "took": ["float_plan_program"]}},
-    {"id": "siblings:filter-group", "fixture": "rich", "cli": ["query", "--query", "SELECT k, sum(p) FILTER (WHERE k<4) AS money, sum(x*(1-x)+x*2.50) AS z, avg(x*(1-x)+x*2.50) AS m FROM '{path}' GROUP BY k ORDER BY k", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT k, sum(p) FILTER (WHERE k<4) AS money, sum(x*(1-x)+x*2.50) AS z, avg(x*(1-x)+x*2.50) AS m FROM '{path}' GROUP BY k ORDER BY k", "took": ["float_plan_program"]}},
-    {"id": "siblings:filter", "fixture": "rich", "cli": ["query", "--query", "SELECT sum(p) FILTER (WHERE k<4) AS money, sum(x*(1-x)+x*2.50) AS z, avg(x*(1-x)+x*2.50) AS m FROM '{path}'", "--summary=json"], "axes": [{"jobs": 1}], "oracle": {"compare": "ordered", "sql": "SELECT sum(p) FILTER (WHERE k<4) AS money, sum(x*(1-x)+x*2.50) AS z, avg(x*(1-x)+x*2.50) AS m FROM '{path}'", "took": ["float_plan_program"]}},
-    {"id": "siblings:strings-group", "fixture": "rich", "cli": ["query", "--query", "SELECT k, min(s) AS first_s, max(s) AS last_s, sum(x*(1-x)+x*2.50) AS z, avg(x*(1-x)+x*2.50) AS m FROM '{path}' GROUP BY k ORDER BY k", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT k, min(s) AS first_s, max(s) AS last_s, sum(x*(1-x)+x*2.50) AS z, avg(x*(1-x)+x*2.50) AS m FROM '{path}' GROUP BY k ORDER BY k", "took": ["float_plan_program"]}},
-    {"id": "siblings:strings", "fixture": "rich", "cli": ["query", "--query", "SELECT min(s) AS first_s, max(s) AS last_s, sum(x*(1-x)+x*2.50) AS z, avg(x*(1-x)+x*2.50) AS m FROM '{path}'", "--summary=json"], "axes": [{"jobs": 1}], "oracle": {"compare": "ordered", "sql": "SELECT min(s) AS first_s, max(s) AS last_s, sum(x*(1-x)+x*2.50) AS z, avg(x*(1-x)+x*2.50) AS m FROM '{path}'", "took": ["float_plan_program"]}},
-    {"id": "siblings:decimal-literal-group", "fixture": "rich", "cli": ["query", "--query", "SELECT k, sum(1.50) AS money, sum(x*(1-x)+x*2.50) AS z, avg(x*(1-x)+x*2.50) AS m FROM '{path}' GROUP BY k ORDER BY k", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT k, sum(1.50) AS money, sum(x*(1-x)+x*2.50) AS z, avg(x*(1-x)+x*2.50) AS m FROM '{path}' GROUP BY k ORDER BY k", "took": ["float_plan_program"]}},
-    {"id": "siblings:decimal-literal", "fixture": "rich", "cli": ["query", "--query", "SELECT sum(1.50) AS money, sum(x*(1-x)+x*2.50) AS z, avg(x*(1-x)+x*2.50) AS m FROM '{path}'", "--summary=json"], "axes": [{"jobs": 1}], "oracle": {"compare": "ordered", "sql": "SELECT sum(1.50) AS money, sum(x*(1-x)+x*2.50) AS z, avg(x*(1-x)+x*2.50) AS m FROM '{path}'", "took": ["float_plan_program"]}},
-    {"id": "siblings:decimal-tree-group", "fixture": "rich", "cli": ["query", "--query", "SELECT k, sum(p*2) AS money, sum(a*2) AS twice, sum(x*(1-x)+x*2.50) AS z, avg(x*(1-x)+x*2.50) AS m FROM '{path}' GROUP BY k ORDER BY k", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT k, sum(p*2) AS money, sum(a*2) AS twice, sum(x*(1-x)+x*2.50) AS z, avg(x*(1-x)+x*2.50) AS m FROM '{path}' GROUP BY k ORDER BY k", "took": ["float_plan_program"]}},
-    {"id": "siblings:decimal-tree", "fixture": "rich", "cli": ["query", "--query", "SELECT sum(p*2) AS money, sum(a*2) AS twice, sum(x*(1-x)+x*2.50) AS z, avg(x*(1-x)+x*2.50) AS m FROM '{path}'", "--summary=json"], "axes": [{"jobs": 1}], "oracle": {"compare": "ordered", "sql": "SELECT sum(p*2) AS money, sum(a*2) AS twice, sum(x*(1-x)+x*2.50) AS z, avg(x*(1-x)+x*2.50) AS m FROM '{path}'", "took": ["float_plan_program"]}},
-    {"id": "siblings:decimal-group", "fixture": "rich", "cli": ["query", "--query", "SELECT k, sum(p) AS money, sum(x*(1-x)+x*2.50) AS z, avg(x*(1-x)+x*2.50) AS m FROM '{path}' GROUP BY k ORDER BY k", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT k, sum(p) AS money, sum(x*(1-x)+x*2.50) AS z, avg(x*(1-x)+x*2.50) AS m FROM '{path}' GROUP BY k ORDER BY k", "took": ["float_plan_program"]}},
-    {"id": "siblings:decimal", "fixture": "rich", "cli": ["query", "--query", "SELECT sum(p) AS money, sum(x*(1-x)+x*2.50) AS z, avg(x*(1-x)+x*2.50) AS m FROM '{path}'", "--summary=json"], "axes": [{"jobs": 1}], "oracle": {"compare": "ordered", "sql": "SELECT sum(p) AS money, sum(x*(1-x)+x*2.50) AS z, avg(x*(1-x)+x*2.50) AS m FROM '{path}'", "took": ["float_plan_program"]}},
+    {"id": "siblings:guarded-group", "fixture": "rich", "cli": ["query", "--query", "SELECT k, sum(CASE WHEN k < 0 THEN a // 0 ELSE a END) AS guarded, sum(a * 2) AS twice, sum(x*(1-x)+x*2.50) AS z, avg(x*(1-x)+x*2.50) AS m FROM '{path}' GROUP BY k ORDER BY k", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT k, sum(CASE WHEN k < 0 THEN a // 0 ELSE a END) AS guarded, sum(a * 2) AS twice, sum(x*(1-x)+x*2.50) AS z, avg(x*(1-x)+x*2.50) AS m FROM '{path}' GROUP BY k ORDER BY k"}},
+    {"id": "siblings:guarded", "fixture": "rich", "cli": ["query", "--query", "SELECT sum(CASE WHEN k < 0 THEN a // 0 ELSE a END) AS guarded, sum(a * 2) AS twice, sum(x*(1-x)+x*2.50) AS z, avg(x*(1-x)+x*2.50) AS m FROM '{path}'", "--summary=json"], "axes": [{"jobs": 1}], "oracle": {"compare": "ordered", "sql": "SELECT sum(CASE WHEN k < 0 THEN a // 0 ELSE a END) AS guarded, sum(a * 2) AS twice, sum(x*(1-x)+x*2.50) AS z, avg(x*(1-x)+x*2.50) AS m FROM '{path}'"}},
+    {"id": "siblings:filter-group", "fixture": "rich", "cli": ["query", "--query", "SELECT k, sum(p) FILTER (WHERE k<4) AS money, sum(x*(1-x)+x*2.50) AS z, avg(x*(1-x)+x*2.50) AS m FROM '{path}' GROUP BY k ORDER BY k", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT k, sum(p) FILTER (WHERE k<4) AS money, sum(x*(1-x)+x*2.50) AS z, avg(x*(1-x)+x*2.50) AS m FROM '{path}' GROUP BY k ORDER BY k"}},
+    {"id": "siblings:filter", "fixture": "rich", "cli": ["query", "--query", "SELECT sum(p) FILTER (WHERE k<4) AS money, sum(x*(1-x)+x*2.50) AS z, avg(x*(1-x)+x*2.50) AS m FROM '{path}'", "--summary=json"], "axes": [{"jobs": 1}], "oracle": {"compare": "ordered", "sql": "SELECT sum(p) FILTER (WHERE k<4) AS money, sum(x*(1-x)+x*2.50) AS z, avg(x*(1-x)+x*2.50) AS m FROM '{path}'"}},
+    {"id": "siblings:strings-group", "fixture": "rich", "cli": ["query", "--query", "SELECT k, min(s) AS first_s, max(s) AS last_s, sum(x*(1-x)+x*2.50) AS z, avg(x*(1-x)+x*2.50) AS m FROM '{path}' GROUP BY k ORDER BY k", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT k, min(s) AS first_s, max(s) AS last_s, sum(x*(1-x)+x*2.50) AS z, avg(x*(1-x)+x*2.50) AS m FROM '{path}' GROUP BY k ORDER BY k"}},
+    {"id": "siblings:strings", "fixture": "rich", "cli": ["query", "--query", "SELECT min(s) AS first_s, max(s) AS last_s, sum(x*(1-x)+x*2.50) AS z, avg(x*(1-x)+x*2.50) AS m FROM '{path}'", "--summary=json"], "axes": [{"jobs": 1}], "oracle": {"compare": "ordered", "sql": "SELECT min(s) AS first_s, max(s) AS last_s, sum(x*(1-x)+x*2.50) AS z, avg(x*(1-x)+x*2.50) AS m FROM '{path}'"}},
+    {"id": "siblings:decimal-literal-group", "fixture": "rich", "cli": ["query", "--query", "SELECT k, sum(1.50) AS money, sum(x*(1-x)+x*2.50) AS z, avg(x*(1-x)+x*2.50) AS m FROM '{path}' GROUP BY k ORDER BY k", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT k, sum(1.50) AS money, sum(x*(1-x)+x*2.50) AS z, avg(x*(1-x)+x*2.50) AS m FROM '{path}' GROUP BY k ORDER BY k"}},
+    {"id": "siblings:decimal-literal", "fixture": "rich", "cli": ["query", "--query", "SELECT sum(1.50) AS money, sum(x*(1-x)+x*2.50) AS z, avg(x*(1-x)+x*2.50) AS m FROM '{path}'", "--summary=json"], "axes": [{"jobs": 1}], "oracle": {"compare": "ordered", "sql": "SELECT sum(1.50) AS money, sum(x*(1-x)+x*2.50) AS z, avg(x*(1-x)+x*2.50) AS m FROM '{path}'"}},
+    {"id": "siblings:decimal-tree-group", "fixture": "rich", "cli": ["query", "--query", "SELECT k, sum(p*2) AS money, sum(a*2) AS twice, sum(x*(1-x)+x*2.50) AS z, avg(x*(1-x)+x*2.50) AS m FROM '{path}' GROUP BY k ORDER BY k", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT k, sum(p*2) AS money, sum(a*2) AS twice, sum(x*(1-x)+x*2.50) AS z, avg(x*(1-x)+x*2.50) AS m FROM '{path}' GROUP BY k ORDER BY k"}},
+    {"id": "siblings:decimal-tree", "fixture": "rich", "cli": ["query", "--query", "SELECT sum(p*2) AS money, sum(a*2) AS twice, sum(x*(1-x)+x*2.50) AS z, avg(x*(1-x)+x*2.50) AS m FROM '{path}'", "--summary=json"], "axes": [{"jobs": 1}], "oracle": {"compare": "ordered", "sql": "SELECT sum(p*2) AS money, sum(a*2) AS twice, sum(x*(1-x)+x*2.50) AS z, avg(x*(1-x)+x*2.50) AS m FROM '{path}'"}},
+    {"id": "siblings:decimal-group", "fixture": "rich", "cli": ["query", "--query", "SELECT k, sum(p) AS money, sum(x*(1-x)+x*2.50) AS z, avg(x*(1-x)+x*2.50) AS m FROM '{path}' GROUP BY k ORDER BY k", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT k, sum(p) AS money, sum(x*(1-x)+x*2.50) AS z, avg(x*(1-x)+x*2.50) AS m FROM '{path}' GROUP BY k ORDER BY k"}},
+    {"id": "siblings:decimal", "fixture": "rich", "cli": ["query", "--query", "SELECT sum(p) AS money, sum(x*(1-x)+x*2.50) AS z, avg(x*(1-x)+x*2.50) AS m FROM '{path}'", "--summary=json"], "axes": [{"jobs": 1}], "oracle": {"compare": "ordered", "sql": "SELECT sum(p) AS money, sum(x*(1-x)+x*2.50) AS z, avg(x*(1-x)+x*2.50) AS m FROM '{path}'"}},
     {
       "id": "ec3:int-nullable",
       "fixture": "ec",
@@ -56,30 +56,15 @@
       ],
       "axes": [
         {
-          "jobs": 1,
-          "force": {
-            "ZPQ_EXPR_BATCH_ROWS": "64"
-          }
-        },
-        {
-          "jobs": 4
-        },
-        {
           "jobs": 1
         },
         {
-          "jobs": 1,
-          "force": {
-            "ZPQ_EXPR_BATCH_ROWS": "0"
-          }
+          "jobs": 4
         }
       ],
       "oracle": {
         "compare": "ordered",
-        "sql": "SELECT sum(a * b + d) AS v FROM '{path}'",
-        "took": [
-          "float_plan_program"
-        ]
+        "sql": "SELECT sum(a * b + d) AS v FROM '{path}'"
       }
     },
     {
@@ -93,22 +78,10 @@
       ],
       "axes": [
         {
-          "jobs": 1,
-          "force": {
-            "ZPQ_EXPR_BATCH_ROWS": "64"
-          }
-        },
-        {
-          "jobs": 4
-        },
-        {
           "jobs": 1
         },
         {
-          "jobs": 1,
-          "force": {
-            "ZPQ_EXPR_BATCH_ROWS": "0"
-          }
+          "jobs": 4
         }
       ],
       "oracle": {
@@ -127,30 +100,15 @@
       ],
       "axes": [
         {
-          "jobs": 1,
-          "force": {
-            "ZPQ_EXPR_BATCH_ROWS": "64"
-          }
-        },
-        {
-          "jobs": 4
-        },
-        {
           "jobs": 1
         },
         {
-          "jobs": 1,
-          "force": {
-            "ZPQ_EXPR_BATCH_ROWS": "0"
-          }
+          "jobs": 4
         }
       ],
       "oracle": {
         "compare": "ordered",
-        "sql": "SELECT sum(a * b + 2) AS v FROM '{path}' WHERE id % 2 = 0",
-        "took": [
-          "float_plan_program"
-        ]
+        "sql": "SELECT sum(a * b + 2) AS v FROM '{path}' WHERE id % 2 = 0"
       }
     },
     {
@@ -164,22 +122,10 @@
       ],
       "axes": [
         {
-          "jobs": 1,
-          "force": {
-            "ZPQ_EXPR_BATCH_ROWS": "64"
-          }
-        },
-        {
-          "jobs": 4
-        },
-        {
           "jobs": 1
         },
         {
-          "jobs": 1,
-          "force": {
-            "ZPQ_EXPR_BATCH_ROWS": "0"
-          }
+          "jobs": 4
         }
       ],
       "oracle": {
@@ -198,30 +144,15 @@
       ],
       "axes": [
         {
-          "jobs": 1,
-          "force": {
-            "ZPQ_EXPR_BATCH_ROWS": "64"
-          }
-        },
-        {
-          "jobs": 4
-        },
-        {
           "jobs": 1
         },
         {
-          "jobs": 1,
-          "force": {
-            "ZPQ_EXPR_BATCH_ROWS": "0"
-          }
+          "jobs": 4
         }
       ],
       "oracle": {
         "compare": "ordered",
-        "sql": "SELECT sum(n * a) AS v FROM '{path}'",
-        "took": [
-          "float_plan_program"
-        ]
+        "sql": "SELECT sum(n * a) AS v FROM '{path}'"
       }
     },
     {
@@ -235,30 +166,15 @@
       ],
       "axes": [
         {
-          "jobs": 1,
-          "force": {
-            "ZPQ_EXPR_BATCH_ROWS": "64"
-          }
-        },
-        {
-          "jobs": 4
-        },
-        {
           "jobs": 1
         },
         {
-          "jobs": 1,
-          "force": {
-            "ZPQ_EXPR_BATCH_ROWS": "0"
-          }
+          "jobs": 4
         }
       ],
       "oracle": {
         "compare": "ordered",
-        "sql": "SELECT sum(c * c + a) AS v FROM '{path}'",
-        "took": [
-          "float_plan_program"
-        ]
+        "sql": "SELECT sum(c * c + a) AS v FROM '{path}'"
       }
     },
     {
@@ -272,30 +188,15 @@
       ],
       "axes": [
         {
-          "jobs": 1,
-          "force": {
-            "ZPQ_EXPR_BATCH_ROWS": "64"
-          }
-        },
-        {
-          "jobs": 4
-        },
-        {
           "jobs": 1
         },
         {
-          "jobs": 1,
-          "force": {
-            "ZPQ_EXPR_BATCH_ROWS": "0"
-          }
+          "jobs": 4
         }
       ],
       "oracle": {
         "compare": "ordered",
-        "sql": "SELECT min(a * b - c) AS lo, max(a * b - c) AS hi FROM '{path}'",
-        "took": [
-          "float_plan_program"
-        ]
+        "sql": "SELECT min(a * b - c) AS lo, max(a * b - c) AS hi FROM '{path}'"
       }
     },
     {
@@ -309,30 +210,15 @@
       ],
       "axes": [
         {
-          "jobs": 1,
-          "force": {
-            "ZPQ_EXPR_BATCH_ROWS": "64"
-          }
-        },
-        {
-          "jobs": 4
-        },
-        {
           "jobs": 1
         },
         {
-          "jobs": 1,
-          "force": {
-            "ZPQ_EXPR_BATCH_ROWS": "0"
-          }
+          "jobs": 4
         }
       ],
       "oracle": {
         "compare": "ordered",
-        "sql": "SELECT sum(a % 7 + c // 3) AS v FROM '{path}' WHERE c <> 0",
-        "took": [
-          "float_plan_program"
-        ]
+        "sql": "SELECT sum(a % 7 + c // 3) AS v FROM '{path}' WHERE c <> 0"
       }
     },
     {
@@ -346,30 +232,15 @@
       ],
       "axes": [
         {
-          "jobs": 1,
-          "force": {
-            "ZPQ_EXPR_BATCH_ROWS": "64"
-          }
-        },
-        {
-          "jobs": 4
-        },
-        {
           "jobs": 1
         },
         {
-          "jobs": 1,
-          "force": {
-            "ZPQ_EXPR_BATCH_ROWS": "0"
-          }
+          "jobs": 4
         }
       ],
       "oracle": {
         "compare": "ordered",
-        "sql": "SELECT sum(a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a) AS v FROM '{path}'",
-        "took": [
-          "float_plan_program"
-        ]
+        "sql": "SELECT sum(a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a) AS v FROM '{path}'"
       }
     },
     {
@@ -383,30 +254,15 @@
       ],
       "axes": [
         {
-          "jobs": 1,
-          "force": {
-            "ZPQ_EXPR_BATCH_ROWS": "64"
-          }
-        },
-        {
-          "jobs": 4
-        },
-        {
           "jobs": 1
         },
         {
-          "jobs": 1,
-          "force": {
-            "ZPQ_EXPR_BATCH_ROWS": "0"
-          }
+          "jobs": 4
         }
       ],
       "oracle": {
         "compare": "ordered",
-        "sql": "SELECT avg(a * 2 + b) AS v FROM '{path}'",
-        "took": [
-          "float_plan_program"
-        ]
+        "sql": "SELECT avg(a * 2 + b) AS v FROM '{path}'"
       }
     },
     {
@@ -420,22 +276,10 @@
       ],
       "axes": [
         {
-          "jobs": 1,
-          "force": {
-            "ZPQ_EXPR_BATCH_ROWS": "64"
-          }
-        },
-        {
-          "jobs": 4
-        },
-        {
           "jobs": 1
         },
         {
-          "jobs": 1,
-          "force": {
-            "ZPQ_EXPR_BATCH_ROWS": "0"
-          }
+          "jobs": 4
         }
       ],
       "oracle": {
@@ -454,22 +298,10 @@
       ],
       "axes": [
         {
-          "jobs": 1,
-          "force": {
-            "ZPQ_EXPR_BATCH_ROWS": "64"
-          }
-        },
-        {
-          "jobs": 4
-        },
-        {
           "jobs": 1
         },
         {
-          "jobs": 1,
-          "force": {
-            "ZPQ_EXPR_BATCH_ROWS": "0"
-          }
+          "jobs": 4
         }
       ],
       "oracle": {
@@ -488,22 +320,10 @@
       ],
       "axes": [
         {
-          "jobs": 1,
-          "force": {
-            "ZPQ_EXPR_BATCH_ROWS": "64"
-          }
-        },
-        {
-          "jobs": 4
-        },
-        {
           "jobs": 1
         },
         {
-          "jobs": 1,
-          "force": {
-            "ZPQ_EXPR_BATCH_ROWS": "0"
-          }
+          "jobs": 4
         }
       ],
       "oracle": {
@@ -522,30 +342,15 @@
       ],
       "axes": [
         {
-          "jobs": 1,
-          "force": {
-            "ZPQ_EXPR_BATCH_ROWS": "64"
-          }
-        },
-        {
-          "jobs": 4
-        },
-        {
           "jobs": 1
         },
         {
-          "jobs": 1,
-          "force": {
-            "ZPQ_EXPR_BATCH_ROWS": "0"
-          }
+          "jobs": 4
         }
       ],
       "oracle": {
         "compare": "ordered",
-        "sql": "SELECT k, sum(a * b + c) AS v FROM '{path}' GROUP BY k ORDER BY k",
-        "took": [
-          "float_plan_program"
-        ]
+        "sql": "SELECT k, sum(a * b + c) AS v FROM '{path}' GROUP BY k ORDER BY k"
       }
     },
     {
@@ -559,30 +364,15 @@
       ],
       "axes": [
         {
-          "jobs": 1,
-          "force": {
-            "ZPQ_EXPR_BATCH_ROWS": "64"
-          }
-        },
-        {
-          "jobs": 4
-        },
-        {
           "jobs": 1
         },
         {
-          "jobs": 1,
-          "force": {
-            "ZPQ_EXPR_BATCH_ROWS": "0"
-          }
+          "jobs": 4
         }
       ],
       "oracle": {
         "compare": "ordered",
-        "sql": "SELECT s, sum(a * c) AS v, count(*) AS n FROM '{path}' GROUP BY s ORDER BY s",
-        "took": [
-          "float_plan_program"
-        ]
+        "sql": "SELECT s, sum(a * c) AS v, count(*) AS n FROM '{path}' GROUP BY s ORDER BY s"
       }
     },
     {
@@ -596,22 +386,10 @@
       ],
       "axes": [
         {
-          "jobs": 1,
-          "force": {
-            "ZPQ_EXPR_BATCH_ROWS": "64"
-          }
-        },
-        {
-          "jobs": 4
-        },
-        {
           "jobs": 1
         },
         {
-          "jobs": 1,
-          "force": {
-            "ZPQ_EXPR_BATCH_ROWS": "0"
-          }
+          "jobs": 4
         }
       ],
       "oracle": {
@@ -630,22 +408,10 @@
       ],
       "axes": [
         {
-          "jobs": 1,
-          "force": {
-            "ZPQ_EXPR_BATCH_ROWS": "64"
-          }
-        },
-        {
-          "jobs": 4
-        },
-        {
           "jobs": 1
         },
         {
-          "jobs": 1,
-          "force": {
-            "ZPQ_EXPR_BATCH_ROWS": "0"
-          }
+          "jobs": 4
         }
       ],
       "oracle": {
@@ -664,22 +430,10 @@
       ],
       "axes": [
         {
-          "jobs": 1,
-          "force": {
-            "ZPQ_EXPR_BATCH_ROWS": "64"
-          }
-        },
-        {
-          "jobs": 4
-        },
-        {
           "jobs": 1
         },
         {
-          "jobs": 1,
-          "force": {
-            "ZPQ_EXPR_BATCH_ROWS": "0"
-          }
+          "jobs": 4
         }
       ],
       "oracle": {
@@ -698,30 +452,15 @@
       ],
       "axes": [
         {
-          "jobs": 1,
-          "force": {
-            "ZPQ_EXPR_BATCH_ROWS": "64"
-          }
-        },
-        {
-          "jobs": 4
-        },
-        {
           "jobs": 1
         },
         {
-          "jobs": 1,
-          "force": {
-            "ZPQ_EXPR_BATCH_ROWS": "0"
-          }
+          "jobs": 4
         }
       ],
       "oracle": {
         "compare": "ordered",
-        "sql": "SELECT k, max(a * b) AS v FROM '{path}' WHERE id % 3 = 0 GROUP BY k ORDER BY k",
-        "took": [
-          "float_plan_program"
-        ]
+        "sql": "SELECT k, max(a * b) AS v FROM '{path}' WHERE id % 3 = 0 GROUP BY k ORDER BY k"
       }
     },
     {
@@ -734,18 +473,6 @@
         "--summary=json"
       ],
       "axes": [
-        {
-          "jobs": 1,
-          "force": {
-            "ZPQ_EXPR_BATCH_ROWS": "64"
-          }
-        },
-        {
-          "jobs": 1,
-          "force": {
-            "ZPQ_EXPR_BATCH_ROWS": "0"
-          }
-        },
         {
           "jobs": 1
         }
@@ -766,22 +493,10 @@
       ],
       "axes": [
         {
-          "jobs": 1,
-          "force": {
-            "ZPQ_EXPR_BATCH_ROWS": "64"
-          }
-        },
-        {
-          "jobs": 4
-        },
-        {
           "jobs": 1
         },
         {
-          "jobs": 1,
-          "force": {
-            "ZPQ_EXPR_BATCH_ROWS": "0"
-          }
+          "jobs": 4
         }
       ],
       "oracle": {
@@ -800,30 +515,15 @@
       ],
       "axes": [
         {
-          "jobs": 1,
-          "force": {
-            "ZPQ_EXPR_BATCH_ROWS": "64"
-          }
-        },
-        {
-          "jobs": 4
-        },
-        {
           "jobs": 1
         },
         {
-          "jobs": 1,
-          "force": {
-            "ZPQ_EXPR_BATCH_ROWS": "0"
-          }
+          "jobs": 4
         }
       ],
       "oracle": {
         "compare": "ordered",
-        "sql": "SELECT sum(a * b + c) AS s, max((a * b) - c) AS m, min(c * (a * b) + (a * b)) AS l, sum((a * b) + (c * c)) AS t FROM '{path}'",
-        "took": [
-          "float_plan_program"
-        ]
+        "sql": "SELECT sum(a * b + c) AS s, max((a * b) - c) AS m, min(c * (a * b) + (a * b)) AS l, sum((a * b) + (c * c)) AS t FROM '{path}'"
       }
     },
     {
@@ -837,30 +537,15 @@
       ],
       "axes": [
         {
-          "jobs": 1,
-          "force": {
-            "ZPQ_EXPR_BATCH_ROWS": "64"
-          }
-        },
-        {
-          "jobs": 4
-        },
-        {
           "jobs": 1
         },
         {
-          "jobs": 1,
-          "force": {
-            "ZPQ_EXPR_BATCH_ROWS": "0"
-          }
+          "jobs": 4
         }
       ],
       "oracle": {
         "compare": "ordered",
-        "sql": "SELECT sum((a // d) + (b * b)) AS v FROM '{path}' WHERE id <> 1900 AND id <> 2",
-        "took": [
-          "float_plan_program"
-        ]
+        "sql": "SELECT sum((a // d) + (b * b)) AS v FROM '{path}' WHERE id <> 1900 AND id <> 2"
       }
     },
     {
@@ -874,22 +559,10 @@
       ],
       "axes": [
         {
-          "jobs": 1,
-          "force": {
-            "ZPQ_EXPR_BATCH_ROWS": "64"
-          }
-        },
-        {
-          "jobs": 4
-        },
-        {
           "jobs": 1
         },
         {
-          "jobs": 1,
-          "force": {
-            "ZPQ_EXPR_BATCH_ROWS": "0"
-          }
+          "jobs": 4
         }
       ],
       "oracle": {
@@ -908,22 +581,10 @@
       ],
       "axes": [
         {
-          "jobs": 1,
-          "force": {
-            "ZPQ_EXPR_BATCH_ROWS": "64"
-          }
-        },
-        {
-          "jobs": 4
-        },
-        {
           "jobs": 1
         },
         {
-          "jobs": 1,
-          "force": {
-            "ZPQ_EXPR_BATCH_ROWS": "0"
-          }
+          "jobs": 4
         }
       ],
       "oracle": {
@@ -942,34 +603,18 @@
       ],
       "axes": [
         {
-          "jobs": 1,
-          "force": {
-            "ZPQ_EXPR_BATCH_ROWS": "64"
-          }
-        },
-        {
-          "jobs": 4
-        },
-        {
           "jobs": 1
         },
         {
-          "jobs": 1,
-          "force": {
-            "ZPQ_EXPR_BATCH_ROWS": "0"
-          }
+          "jobs": 4
         }
       ],
       "oracle": {
         "compare": "ordered",
-        "sql": "SELECT sum((a // d) + b) AS v FROM '{path}' WHERE id % 2 = 1",
-        "took": [
-          "float_plan_program"
-        ]
+        "sql": "SELECT sum((a // d) + b) AS v FROM '{path}' WHERE id % 2 = 1"
       }
     },
     {"id": "ec3:fault-competing", "fixture": "fault2", "cli": ["query", "--query", "SELECT sum((a // d) + (b * b)) AS v FROM '{path}'", "--summary=json"], "axes": [{"jobs": 1}], "refuse": {"error": "IntegerOverflowMul", "diag": "integer overflow in *", "exit": 1}},
-    {"id": "ec3:fault-competing:today", "fixture": "fault2", "cli": ["query", "--query", "SELECT sum((a // d) + (b * b)) AS v FROM '{path}'", "--summary=json"], "axes": [{"jobs": 1, "force": {"ZPQ_EXPR_BATCH_ROWS": "64"}}, {"jobs": 1, "force": {"ZPQ_EXPR_BATCH_ROWS": "0"}}, {"jobs": 1}], "refuse": {"error": "DivisionByZero", "diag": "division by zero", "exit": 1}, "force": {"ZPQ_ENGINE": "today"}},
     {
       "id": "ec3:fault-competing-swapped",
       "fixture": "fault2",
@@ -981,18 +626,6 @@
       ],
       "axes": [
         {
-          "jobs": 1,
-          "force": {
-            "ZPQ_EXPR_BATCH_ROWS": "64"
-          }
-        },
-        {
-          "jobs": 1,
-          "force": {
-            "ZPQ_EXPR_BATCH_ROWS": "0"
-          }
-        },
-        {
           "jobs": 1
         }
       ],
@@ -1003,7 +636,6 @@
       }
     },
     {"id": "ec3:fault-compacted", "fixture": "sparse", "cli": ["query", "--query", "SELECT k, sum((b * b) + (a // d)) AS v FROM '{path}' WHERE id % 64 = 6 GROUP BY k ORDER BY k", "--summary=json"], "axes": [{"jobs": 1}], "refuse": {"error": "DivisionByZero", "diag": "division by zero", "exit": 1}},
-    {"id": "ec3:fault-compacted:today", "fixture": "sparse", "cli": ["query", "--query", "SELECT k, sum((b * b) + (a // d)) AS v FROM '{path}' WHERE id % 64 = 6 GROUP BY k ORDER BY k", "--summary=json"], "axes": [{"jobs": 1, "force": {"ZPQ_EXPR_BATCH_ROWS": "64"}}, {"jobs": 1, "force": {"ZPQ_EXPR_BATCH_ROWS": "0"}}, {"jobs": 1}], "refuse": {"error": "IntegerOverflowMul", "diag": "integer overflow", "exit": 1}, "force": {"ZPQ_ENGINE": "today"}},
     {
       "id": "ec3:filter-unguarded",
       "fixture": "ec",
@@ -1014,18 +646,6 @@
         "--summary=json"
       ],
       "axes": [
-        {
-          "jobs": 1,
-          "force": {
-            "ZPQ_EXPR_BATCH_ROWS": "64"
-          }
-        },
-        {
-          "jobs": 1,
-          "force": {
-            "ZPQ_EXPR_BATCH_ROWS": "0"
-          }
-        },
         {
           "jobs": 1
         }
@@ -1047,16 +667,7 @@
       ],
       "axes": [
         {
-          "jobs": 1,
-          "force": {
-            "ZPQ_EXPR_BATCH_ROWS": "64"
-          }
-        },
-        {
-          "jobs": 1,
-          "force": {
-            "ZPQ_EXPR_BATCH_ROWS": "0"
-          }
+          "jobs": 1
         }
       ],
       "refuse": {
@@ -1076,16 +687,7 @@
       ],
       "axes": [
         {
-          "jobs": 1,
-          "force": {
-            "ZPQ_EXPR_BATCH_ROWS": "64"
-          }
-        },
-        {
-          "jobs": 1,
-          "force": {
-            "ZPQ_EXPR_BATCH_ROWS": "0"
-          }
+          "jobs": 1
         }
       ],
       "refuse": {
@@ -1104,18 +706,6 @@
         "--summary=json"
       ],
       "axes": [
-        {
-          "jobs": 1,
-          "force": {
-            "ZPQ_EXPR_BATCH_ROWS": "64"
-          }
-        },
-        {
-          "jobs": 1,
-          "force": {
-            "ZPQ_EXPR_BATCH_ROWS": "0"
-          }
-        },
         {
           "jobs": 1
         }
@@ -1137,30 +727,15 @@
       ],
       "axes": [
         {
-          "jobs": 1,
-          "force": {
-            "ZPQ_EXPR_BATCH_ROWS": "64"
-          }
-        },
-        {
-          "jobs": 4
-        },
-        {
           "jobs": 1
         },
         {
-          "jobs": 1,
-          "force": {
-            "ZPQ_EXPR_BATCH_ROWS": "0"
-          }
+          "jobs": 4
         }
       ],
       "oracle": {
         "compare": "ordered",
-        "sql": "SELECT sum(abs(a) * 2 + b) AS v FROM '{path}'",
-        "avoided": [
-          "float_plan_program"
-        ]
+        "sql": "SELECT sum(abs(a) * 2 + b) AS v FROM '{path}'"
       }
     },
     {
@@ -1174,30 +749,15 @@
       ],
       "axes": [
         {
-          "jobs": 1,
-          "force": {
-            "ZPQ_EXPR_BATCH_ROWS": "64"
-          }
-        },
-        {
-          "jobs": 4
-        },
-        {
           "jobs": 1
         },
         {
-          "jobs": 1,
-          "force": {
-            "ZPQ_EXPR_BATCH_ROWS": "0"
-          }
+          "jobs": 4
         }
       ],
       "oracle": {
         "compare": "ordered",
-        "sql": "SELECT sum(p * 2 + a) AS v FROM '{path}'",
-        "avoided": [
-          "float_plan_program"
-        ]
+        "sql": "SELECT sum(p * 2 + a) AS v FROM '{path}'"
       }
     },
     {
@@ -1211,30 +771,15 @@
       ],
       "axes": [
         {
-          "jobs": 1,
-          "force": {
-            "ZPQ_EXPR_BATCH_ROWS": "64"
-          }
-        },
-        {
-          "jobs": 4
-        },
-        {
           "jobs": 1
         },
         {
-          "jobs": 1,
-          "force": {
-            "ZPQ_EXPR_BATCH_ROWS": "0"
-          }
+          "jobs": 4
         }
       ],
       "oracle": {
         "compare": "ordered",
-        "sql": "SELECT max(p * x) AS v FROM '{path}'",
-        "avoided": [
-          "float_plan_program"
-        ]
+        "sql": "SELECT max(p * x) AS v FROM '{path}'"
       }
     },
     {
@@ -1254,30 +799,15 @@
       ],
       "axes": [
         {
-          "jobs": 1,
-          "force": {
-            "ZPQ_EXPR_BATCH_ROWS": "64"
-          }
-        },
-        {
-          "jobs": 4
-        },
-        {
           "jobs": 1
         },
         {
-          "jobs": 1,
-          "force": {
-            "ZPQ_EXPR_BATCH_ROWS": "0"
-          }
+          "jobs": 4
         }
       ],
       "oracle": {
         "compare": "ordered",
-        "sql": "SELECT sum(v + 1) AS v FROM '{fixture:coded}'",
-        "avoided": [
-          "float_plan_program"
-        ]
+        "sql": "SELECT sum(v + 1) AS v FROM '{fixture:coded}'"
       }
     },
     {

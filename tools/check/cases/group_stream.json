@@ -1,6 +1,6 @@
 {
   "fixtures": [{"recipe": "group_stream", "files": ["group_stream"]}],
-  "axes": {"product": [{"jobs": 1, "force": {"ZPQ_DENSE": "0"}}, {"jobs": 1, "force": {"ZPQ_DENSE": "1"}}, {"jobs": 2, "force": {"ZPQ_DENSE": "1"}}, {"jobs": 4, "force": {"ZPQ_DENSE": "1"}}, {"jobs": 8, "force": {"ZPQ_DENSE": "1"}}, {"jobs": 16, "force": {"ZPQ_DENSE": "1"}}, {"jobs": 1, "force": {"ZPQ_DENSE": "1", "ZPQ_DECODE_BATCH_ROWS": "4096"}}, {"jobs": 4, "force": {"ZPQ_DENSE": "1", "ZPQ_DECODE_BATCH_ROWS": "4096"}}, {"jobs": 16, "force": {"ZPQ_DENSE": "1", "ZPQ_DECODE_BATCH_ROWS": "4096"}}, {"jobs": 1, "force": {"ZPQ_DENSE": "1", "ZPQ_ENCODED": "0"}}, {"jobs": 16, "force": {"ZPQ_DENSE": "1", "ZPQ_ENCODED": "0"}}]},
+  "axes": {"product": [{"jobs": 1}, {"jobs": 2}, {"jobs": 4}, {"jobs": 8}, {"jobs": 16}]},
   "cases": [
     {"id": "group-stream:ki:v", "fixture": "group_stream", "sql": "SELECT sum(v) AS s,ki AS k,count(*) AS c FROM '{path}' GROUP BY ki", "axes": "product", "oracle": {"compare": "ordered", "sql": "SELECT sum(v) AS s,ki AS k,count(*) AS c FROM '{path}' GROUP BY ki ORDER BY min(rid)"}},
     {"id": "group-stream:ki:v:parquet", "fixture": "group_stream", "sql": "SELECT sum(v) AS s,ki AS k,count(*) AS c FROM '{path}' GROUP BY ki", "axes": "product", "oracle": {"compare": "ordered", "sql": "SELECT sum(v) AS s,ki AS k,count(*) AS c FROM '{path}' GROUP BY ki ORDER BY min(rid)"}, "typed": {"compare": "product", "jobs": 16}},

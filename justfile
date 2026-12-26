@@ -123,11 +123,6 @@ libzpq:
 corpus:
     tools/check/run_tier.sh check -Dtier=full -Dshard=corpus
 
-# Encoded-vs-materialized aggregate A/B fuzz (no gate runs it). Commit any crasher as a fixture with a case.
-idle seed="1234" queries="600":
-    zig build -Doptimize=ReleaseSafe cli
-    {{python}} tools/agg_ab_fuzz.py --zpq zig-out/bin/zpq --seed {{seed}} --queries {{queries}}
-
 # The joins suite (tools/joins_suite): 104 analyst join queries over s3://zpq-public-data against DuckDB's answers,
 # local and over S3, one score line. Needs ZPQ_TEST_PARQUET_DIR (or --data) and S3_* credentials. No gate runs it.
 joins-suite *args="":

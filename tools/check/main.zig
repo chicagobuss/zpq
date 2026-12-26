@@ -10,10 +10,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const zpq = @import("zpq");
-const engine = zpq.engine;
-const forcing = @import("forcing.zig");
 const compare = @import("compare.zig");
-const parity = @import("parity.zig");
 const oracle_mod = @import("oracle.zig");
 const verdict = @import("verdict.zig");
 const verdicts = @import("verdicts.zig");
@@ -22,7 +19,7 @@ const case_workers = @import("case_workers.zig");
 
 const usage =
     \\zpq-check --cases FILE [--cases FILE ...] [--duckdb PATH] [--python PATH] [--zpq PATH] [--data DIR] [--work DIR]
-    \\          [--cache DIR | --no-cache] [--only ID] [--limit N] [--parity-case ID --force K=V ...]
+    \\          [--cache DIR | --no-cache] [--only ID] [--limit N] [--force K=V ...]
     \\          [--case-jobs N]  run the complete set of files across N processes (default 1)
     \\          [--bless]     rewrite goldens from this run's output (never exits 0)
     \\zpq-check --self-test      the runner fails on the answers and refusals it must reject
@@ -58,16 +55,15 @@ const Point = struct {
     jobs: ?usize = null,
     /// "" clears the case's budget at this point.
     max_memory: ?[]const u8 = null,
-    force: ?std.json.ArrayHashMap([]const u8) = null,
+    force: ?Force = null,
     scan_all: ?bool = null,
     /// The case's input out of the page cache (synced, `POSIX_FADV_DONTNEED`, `mincore`-verified) or wholly in it
     /// (read through, verified) before this point runs: a query must answer or refuse alike either way. Linux only;
     /// elsewhere the point runs as it finds the file.
     page_cache: ?PageCache = null,
-    /// A row route is checked at this point, independently of byte/error parity with the other points.
-    row_route: ?enum { old, gather } = null,
-    took: ?[]const []const u8 = null,
 };
+
+const Force = std.json.ArrayHashMap([]const u8);
 
 const PageCache = enum { evicted, resident };
 
@@ -162,7 +158,7 @@ const Case = struct {
     max_memory: ?[]const u8 = null,
     trust_stats: bool = false,
     scan_all: bool = false,
-    force: ?std.json.ArrayHashMap([]const u8) = null,
+    force: ?Force = null,
     /// Explicit points, or the name of a preset in the file's `axes`.
     axes: ?std.json.Value = null,
     oracle: ?verdict.Spec = null,
@@ -184,16 +180,9 @@ const Case = struct {
     /// CLI arguments of a second command that must give the same outcome byte for byte at the first point (two
     /// front doors, or a copy path against the path it must equal); it stands beside any expectation.
     same_as: ?[]const []const u8 = null,
-    /// Set from the file's `known_red`: who owns the fix for a path this case does not take yet.
-    known_red: ?[]const u8 = null,
     /// The type-contract row (`contract:<type>:<name>`) whose verdict this case asserts, where the scan for bare
     /// calls cannot see it (`verdicts.zig`).
     contract: ?[]const u8 = null,
-    /// Paths every point takes alike, each at all points or at none, without saying which: a route that must not
-    /// depend on `-j` or the host, where same bytes alone would pass two routes whose answers happen to agree.
-    took_alike: ?[]const []const u8 = null,
-    /// Set at load by `forBothEngines`: the points of a case without what only the earlier engine understands.
-    points: ?[]const Point = null,
 };
 
 const Fixture = struct {
@@ -222,10 +211,6 @@ const File = struct {
     matrices: []const std.json.Value = &.{},
     /// Declared refusals by case id, for cases a matrix generates.
     refuse: ?std.json.ArrayHashMap(Refuse) = null,
-    /// Cases whose `took` path is not taken yet, by case id, each with the work item that owns the fix. The answer
-    /// must still be right and the path must still be missed: a case that takes its path fails until its entry is
-    /// removed, so the list only shrinks.
-    known_red: ?std.json.ArrayHashMap([]const u8) = null,
     /// Not the runner's: the bench's bound on these cases (bench/score.py `bounds`), kept beside the cases it bounds.
     bench: ?std.json.Value = null,
     cases: []const Case = &.{},
@@ -234,7 +219,9 @@ const File = struct {
 const Run = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
-    ctx: *engine.Context,
+    environ: std.process.Environ,
+    /// `--force`: switches every program of the run gets.
+    forced: []const []const u8 = &.{},
     oracle: *oracle_mod.Oracle,
     python: []const u8,
     work: []const u8,
@@ -258,8 +245,8 @@ const Run = struct {
     answers_only: bool = false,
     /// Keep fixtures already in the work directory (shipped from the reference host) instead of making them.
     reuse_fixtures: bool = false,
-    /// Every query runs with the expression depth limit raised to this (`zpq query --max-expression-depth`, and the
-    /// in-process parse). Raising it changes no answer: its manifest is the default's, but for `depth_limited` cases.
+    /// Every query runs with the expression depth limit raised to this (`zpq query
+    /// --max-expression-depth`). Raising it changes no answer: its manifest is the default's, but for `depth_limited` cases.
     max_expression_depth: ?u32 = null,
     /// Leave the `depth_limited` cases out of the manifest: both runs of a default-against-raised comparison say so,
     /// and no other manifest (the CPU parity, the cross-host check) does, so an explicit-flag case and a depth refusal
@@ -271,30 +258,6 @@ const Run = struct {
     contracts_only: bool = false,
     counts: case_workers.Counts = .{},
 };
-
-/// What the expression program's parity check did in this run (`parity.zig`), added up from the log every process
-/// wrote. The run fails here, whatever its cases reported, when the log is not the one this runner started, a process
-/// left its account open or too few of the processes the run started are in it, a program differed from its tree or
-/// had other roots than its query, or a plan-time question was answered by the tree with no declared reason.
-fn parityGate(arena: std.mem.Allocator, io: std.Io, path: []const u8, spawned: u64) bool {
-    // The check reads its switch from the environment through libc, which this OS does not give it: a run that asked
-    // for parity there has none, and says so.
-    if (comptime @import("builtin").os.tag == .windows) {
-        std.debug.print("check: expr program parity FAILED: the check cannot run on this OS: no evidence\n", .{});
-        return false;
-    }
-    const text = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(512 << 20)) catch {
-        std.debug.print("check: expr program parity FAILED: the log {s} cannot be read: no evidence\n", .{path});
-        return false;
-    };
-    const summary = parity.read(text, spawned);
-    parity.print(summary);
-    if (summary.failure()) |why| {
-        std.debug.print("check: expr program parity FAILED: {s}\n", .{why});
-        return false;
-    }
-    return true;
-}
 
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
@@ -319,7 +282,6 @@ pub fn main(init: std.process.Init) !void {
     var no_cache = false;
     var only: ?[]const u8 = null;
     var limit: ?usize = null;
-    var parity_case: ?[]const u8 = null;
     var forced: std.ArrayList([]const u8) = .empty;
     var self_test = false;
     var manifest_path: ?[]const u8 = null;
@@ -382,10 +344,10 @@ pub fn main(init: std.process.Init) !void {
             no_cache = true;
         } else if (eq(u8, arg, "--only")) {
             only = iter.next() orelse return error.BadArgs;
-        } else if (eq(u8, arg, "--parity-case")) {
-            parity_case = iter.next() orelse return error.BadArgs;
         } else if (eq(u8, arg, "--force")) {
-            try forced.append(arena, iter.next() orelse return error.BadArgs);
+            const entry = iter.next() orelse return error.BadArgs;
+            try checkSwitch(entry[0 .. std.mem.indexOfScalar(u8, entry, '=') orelse return error.BadArgs]);
+            try forced.append(arena, entry);
         } else if (eq(u8, arg, "--manifest")) {
             manifest_path = iter.next() orelse return error.BadArgs;
         } else if (eq(u8, arg, "--answers-only")) {
@@ -421,7 +383,7 @@ pub fn main(init: std.process.Init) !void {
     const tz = if (std.c.getenv("TZ")) |t| std.mem.span(t) else "";
 
     if (jobs > 1 or worker_result != null) {
-        if (!case_workers.supported or self_test or bless or only != null or limit != null or parity_case != null or
+        if (!case_workers.supported or self_test or bless or only != null or limit != null or
             forced.items.len != 0 or manifest_path != null or answers_only or reuse_fixtures or contracts_only or
             max_expression_depth != null or leave_out_depth_limited)
             return error.BadArgs;
@@ -446,15 +408,10 @@ pub fn main(init: std.process.Init) !void {
     const inputs: Inputs = if (self_test)
         .{ .files = &.{}, .contracts = verdicts.Table.init(arena) }
     else
-        try loadInputs(arena, io, case_files.items, parity_case == null);
-    if (worker_lock == null and !self_test and (forced.items.len > 0 or namesEngine(inputs.files)))
-        try proveEngines(gpa, arena, io, init.minimal.environ, zpq_bin);
-    // The expression program's parity check logs from the runner and every CLI it starts.
-    const parity_log: ?[]const u8 = if (std.c.getenv("ZPQ_EXPR_PARITY_LOG")) |p| std.mem.span(p) else null;
+        try loadInputs(arena, io, case_files.items);
     if (comptime case_workers.supported) {
         const shard_count = @min(jobs, case_files.items.len);
         if (shard_count > 1) {
-            if (parity_log) |path| try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = "" });
             var env = try init.minimal.environ.createMap(arena);
             var args: std.ArrayList([]const u8) = .empty;
             try args.appendSlice(arena, &.{
@@ -466,42 +423,21 @@ pub fn main(init: std.process.Init) !void {
             } else try args.append(arena, "--no-cache");
             if (data_root) |path| try args.appendSlice(arena, &.{ "--data", path });
             for (case_files.items) |path| try args.appendSlice(arena, &.{ "--cases", path });
-            const summary = try case_workers.run(arena, io, &env, args.items, work, case_files.items, shard_count, parity_log);
-            const parity_ok = if (parity_log) |path| parityGate(arena, io, path, summary.counts.spawned) else true;
-            summary.counts.print(cache != null);
-            if (summary.counts.failed != 0 or !summary.parity_ok or !parity_ok) std.process.exit(1);
-            if (summary.counts.total == 0) return error.NoChecks;
+            const counts = try case_workers.run(arena, io, &env, args.items, work, case_files.items, shard_count);
+            counts.print(cache != null);
+            if (counts.failed != 0) std.process.exit(1);
+            if (counts.total == 0) return error.NoChecks;
             return;
         }
     }
-    if (parity_log) |path| {
-        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = parity.marker ++ "\n" });
-        zpq.core.expr.program_check.begin();
-    }
-    var ctx: engine.Context = .{ .gpa = gpa, .env = init.minimal.environ, .io = io };
-    forcing.cli_overrides = forced.items;
-    forcing.observe = parity_case != null;
-    defer forcing.deinit(gpa);
-    var bindings: std.ArrayList(forcing.Binding) = .empty;
-    defer while (bindings.pop()) |binding| {
-        var b = binding;
-        b.deinit();
-    };
-    for (forced.items) |entry| {
-        const at = std.mem.indexOfScalar(u8, entry, '=') orelse return error.BadArgs;
-        const name = try arena.dupeSentinel(u8, entry[0..at], 0);
-        try bindings.append(arena, try forcing.bind(gpa, &ctx, name, entry[at + 1 ..]));
-    }
-    zpq.core.expr.sql_parser.diagnostic_fn = captureDiag;
-    defer zpq.core.expr.sql_parser.diagnostic_fn = null;
-
     var oracle = try oracle_mod.Oracle.init(gpa, io, duckdb, cache, tz);
     var manifest: std.ArrayList([]const u8) = .empty;
     defer manifest.deinit(gpa);
     var run: Run = .{
         .gpa = gpa,
         .io = io,
-        .ctx = &ctx,
+        .environ = init.minimal.environ,
+        .forced = forced.items,
         .oracle = &oracle,
         .python = python,
         .work = work,
@@ -537,15 +473,6 @@ pub fn main(init: std.process.Init) !void {
         for (file.cases) |c| {
             if (c.refuse != null) run.counts.declared_refusals += 1;
         }
-        if (parity_case) |want| {
-            for (file.cases) |c| if (std.mem.eql(u8, c.id, want)) {
-                const fixtures = try prepareFixtures(&run, arena, file, key);
-                try runParity(&run, arena, fixtures, fixtures.get(c.fixture) orelse return error.MissingFixture, file, c);
-                std.debug.print("check: path-parity case {s}\n", .{c.id});
-                return;
-            };
-            continue;
-        }
         if (only) |want| {
             var any = false;
             for (file.cases) |c| any = any or std.mem.eql(u8, c.id, want);
@@ -564,11 +491,6 @@ pub fn main(init: std.process.Init) !void {
                 try sections.append(arena, .{ .index = index, .start = start, .end = try case_workers.logOffset() });
         }
     }
-    if (parity_case) |want| {
-        std.debug.print("check: no case {s}\n", .{want});
-        return error.MissingCase;
-    }
-
     if (manifest_path) |path| {
         std.mem.sort([]const u8, manifest.items, {}, compare.lessText);
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = try std.mem.join(arena, "", manifest.items) });
@@ -578,16 +500,14 @@ pub fn main(init: std.process.Init) !void {
     }
     run.counts.hits = oracle.hits;
     run.counts.misses = oracle.misses;
-    if (parity_log != null) zpq.core.expr.program_check.flush();
     if (worker_result) |path| {
         const result: case_workers.Result = .{ .counts = run.counts, .sections = sections.items };
         const text = try std.json.Stringify.valueAlloc(arena, result, .{});
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = text });
         return;
     }
-    const parity_ok = if (parity_log) |path| parityGate(arena, io, path, run.counts.spawned) else true;
     run.counts.print(cache != null);
-    if (run.counts.failed != 0 or !parity_ok) std.process.exit(1);
+    if (run.counts.failed != 0) std.process.exit(1);
     if (bless) {
         // A bless run is never a verification, even when nothing else failed.
         std.debug.print("check: blessed {d} goldens; review the diff, then run without --bless\n", .{run.blessed});
@@ -602,8 +522,7 @@ pub fn main(init: std.process.Init) !void {
 
 const Inputs = struct { files: []const File, contracts: verdicts.Table };
 
-/// `both`: also run on the earlier engine what only that one understands (`forBothEngines`).
-fn loadInputs(arena: std.mem.Allocator, io: std.Io, files: []const []const u8, both: bool) !Inputs {
+fn loadInputs(arena: std.mem.Allocator, io: std.Io, files: []const []const u8) !Inputs {
     var contracts = verdicts.Table.init(arena);
     try checkStems(arena, files);
     var ids = std.StringHashMap(void).init(arena);
@@ -621,7 +540,6 @@ fn loadInputs(arena: std.mem.Allocator, io: std.Io, files: []const []const u8, b
                 try contracts.add(c.id, if (c.refuse) |r| .{ .refuses = r.@"error" } else .answers);
             }
         }
-        if (both) loaded_file.cases = try forBothEngines(arena, loaded_file.*);
         for (loaded_file.cases) |c| {
             if ((try ids.getOrPut(c.id)).found_existing) {
                 std.debug.print("duplicate case id {s}\n", .{c.id});
@@ -650,20 +568,10 @@ fn loadFile(arena: std.mem.Allocator, text: []const u8) !File {
             c.oracle = null;
         }
     }
-    if (file.known_red) |red| {
-        var it = red.map.iterator();
-        while (it.next()) |e| {
-            const c = for (cases.items) |*c| {
-                if (std.mem.eql(u8, c.id, e.key_ptr.*)) break c;
-            } else return error.KnownRedForNoCase;
-            if (c.oracle == null or c.oracle.?.took == null) return error.KnownRedWithoutTook;
-            if (std.mem.trim(u8, e.value_ptr.*, " ").len == 0) return error.EmptyExpectation;
-            c.known_red = e.value_ptr.*;
-        }
-    }
     if (cases.items.len == 0) return error.EmptyCaseFile;
     for (cases.items) |*c| {
         try checkExpectation(c.*);
+        try checkPoints(c.*, try pointsOf(arena, file, c.*));
         if (file.setups) |setups| if (c.oracle) |*spec| {
             if (spec.setup) |key| if (setups.map.get(key)) |sql| {
                 spec.setup = sql;
@@ -674,182 +582,42 @@ fn loadFile(arena: std.mem.Allocator, text: []const u8) !File {
     return file;
 }
 
-// ---- two engines, until the earlier one is deleted: this part goes with it
+/// The switches a case or `--force` may set: the size of the cache a worker plans for, and after how many rows a tile
+/// ends (the stage `corpus-odd`). Any other name would change nothing, and the case would look as if it had.
+const switches = [_][]const u8{ "ZPQ_HW_L2_BYTES", "ZPQ_TILE_ROWS" };
 
-const engine_switch = "ZPQ_ENGINE";
-
-/// The switches that need not mean the earlier engine. Both read the sizes of the processor's caches, and whether a
-/// copied file may share blocks. Only the new one reads after how many rows a tile ends.
-fn readByNew(name: []const u8) bool {
-    return std.mem.startsWith(u8, name, "ZPQ_HW_") or std.mem.eql(u8, name, "ZPQ_SHARE_BLOCKS") or std.mem.eql(u8, name, "ZPQ_TILE_ROWS");
+fn checkSwitch(name: []const u8) !void {
+    for (switches) |known| if (std.mem.eql(u8, name, known)) return;
+    std.debug.print("{s}: zpq reads no such switch in a check\n", .{name});
+    return error.UnknownSwitch;
 }
 
-fn namesEngine(files: []const File) bool {
-    for (files) |file| for (file.cases) |c| if (c.force) |f| if (f.map.contains(engine_switch)) return true;
-    return false;
-}
-
-/// Asks the program for each engine once, before the first case. Only a program built with `-Dengine-switch` listens to
-/// `ZPQ_ENGINE`. Any other runs the same engine either way, and its answers look right.
-fn proveEngines(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, environ: std.process.Environ, zpq_bin: []const u8) !void {
-    const start = "\"engine\":\"";
-    for ([_]?[]const u8{ null, "today", "spine" }) |asked| {
-        var env = try environ.createMap(arena);
-        if (asked) |name| try env.put(engine_switch, name) else _ = env.swapRemove(engine_switch);
-        const out = try oracle_mod.captureTimed(gpa, io, &.{
-            zpq_bin,                                                       "query",
-            "--summary=json",                                              "--query",
-            "SELECT count(*) AS n FROM 'packaging/fixtures/tiny.parquet'",
-        }, &env, null);
-        defer gpa.free(out.stdout);
-        defer gpa.free(out.stderr);
-        const ran = if (std.mem.indexOf(u8, out.stderr, start)) |at| std.mem.sliceTo(out.stderr[at + start.len ..], '"') else "without a name";
-        if (asked == null) {
-            std.debug.print("check: engine {s}, unless a case asks for one\n", .{ran});
-        } else if (!std.mem.eql(u8, asked.?, ran)) {
-            std.debug.print("check: ZPQ_ENGINE={s} runs the engine {s}; the cases need a zpq built with -Dengine-switch\n", .{ asked.?, ran });
-            return error.EngineNotChosen;
-        }
+/// What a case's points can't check at all: a switch the program doesn't read, or that one outcome is the same.
+fn checkPoints(c: Case, points: []const Point) !void {
+    if (c.force) |force| for (force.map.keys()) |name| try checkSwitch(name);
+    for (points) |p| if (p.force) |force| for (force.map.keys()) |name| try checkSwitch(name);
+    if (c.same != null and c.same_as == null and points.len < 2) {
+        std.debug.print("case {s}: `same` with one point compares nothing\n", .{c.id});
+        return error.NothingToCompare;
     }
 }
 
-/// Some cases were written for the earlier engine: they set switches (`force`), name its fast paths or read its traces.
-/// Such a case becomes two. `ID` runs as a user runs it: without all that, except for the switches both engines read,
-/// and without the points that then repeat another. `ID:today` runs as written, on the earlier engine. A case whose
-/// `force` names an engine stays one.
-fn forBothEngines(arena: std.mem.Allocator, file: File) ![]const Case {
-    var out: std.ArrayList(Case) = .empty;
-    for (file.cases) |c| {
-        const points = try pointsOf(arena, file, c);
-        const names_engine = if (c.force) |f| f.map.contains(engine_switch) else false;
-        if (names_engine or !writtenForEarlier(c, points)) {
-            try out.append(arena, c);
-            continue;
-        }
-        try out.append(arena, try asShipped(arena, c, points));
-        var earlier = c;
-        earlier.id = try std.fmt.allocPrint(arena, "{s}:today", .{c.id});
-        earlier.force = .{ .map = if (c.force) |f| try f.map.clone(arena) else .empty };
-        try earlier.force.?.map.put(arena, engine_switch, "today");
-        try out.append(arena, earlier);
-    }
-    return out.items;
-}
-
-fn writtenForEarlier(c: Case, points: []const Point) bool {
-    for (points) |p| if (p.force != null or p.took != null or p.row_route != null) return true;
-    if (c.force != null or c.took_alike != null or c.known_red != null) return true;
-    const o = c.oracle orelse return false;
-    if (o.took != null or o.avoided != null or o.max_scans != null) return true;
-    for (o.stderr_has orelse &.{}) |text| if (!ofSummary(text)) return true;
-    return false;
-}
-
-/// Whether a text looked for on stderr is a field of the `--summary=json` line, which every engine prints.
-fn ofSummary(text: []const u8) bool {
-    for ([_][]const u8{ "\"row_groups_pruned\":", "\"row_groups_in\":", "\"bytes_in\":" }) |field| {
-        if (std.mem.startsWith(u8, text, field)) return true;
-    }
-    return false;
-}
-
-fn asShipped(arena: std.mem.Allocator, c: Case, points: []const Point) !Case {
-    var plain = c;
-    plain.force = try forBoth(arena, c.force);
-    plain.took_alike = null;
-    plain.known_red = null;
-    if (plain.oracle) |*o| {
-        o.took = null;
-        o.avoided = null;
-        o.max_scans = null;
-        var texts: std.ArrayList([]const u8) = .empty;
-        for (o.stderr_has orelse &.{}) |text| if (ofSummary(text)) try texts.append(arena, text);
-        o.stderr_has = if (texts.items.len == 0) null else texts.items;
-    }
-    var kept: std.ArrayList(Point) = .empty;
-    next: for (points) |p| {
-        const point: Point = .{
-            .jobs = p.jobs,
-            .max_memory = p.max_memory,
-            .scan_all = p.scan_all,
-            .page_cache = p.page_cache,
-            .force = try forBoth(arena, p.force),
-        };
-        for (kept.items) |k| if (samePoint(k, point)) continue :next;
-        try kept.append(arena, point);
-    }
-    plain.points = kept.items;
-    return plain;
-}
-
-fn samePoint(a: Point, b: Point) bool {
-    const memory = if (a.max_memory) |x| (if (b.max_memory) |y| std.mem.eql(u8, x, y) else false) else b.max_memory == null;
-    return memory and a.jobs == b.jobs and a.scan_all == b.scan_all and a.page_cache == b.page_cache and
-        sameForce(a.force, b.force);
-}
-
-const Force = std.json.ArrayHashMap([]const u8);
-
-/// What is left of `force` for an engine that reads only the switches of both. Null if nothing is.
-fn forBoth(arena: std.mem.Allocator, force: ?Force) !?Force {
-    var kept: Force = .{ .map = .empty };
-    var it = (force orelse return null).map.iterator();
-    while (it.next()) |e| {
-        if (readByNew(e.key_ptr.*)) try kept.map.put(arena, e.key_ptr.*, e.value_ptr.*);
-    }
-    return if (kept.map.count() == 0) null else kept;
-}
-
-fn sameForce(a: ?Force, b: ?Force) bool {
-    const x = a orelse return b == null;
-    const y = b orelse return false;
-    if (x.map.count() != y.map.count()) return false;
-    var it = x.map.iterator();
-    while (it.next()) |e| if (!std.mem.eql(u8, y.map.get(e.key_ptr.*) orelse return false, e.value_ptr.*)) return false;
-    return true;
-}
-
-test "a case with switches of the earlier engine runs on both, each as it should" {
+test checkPoints {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const file = try loadFile(arena,
-        \\{"axes": {"two": [{"jobs": 1}, {"jobs": 4, "force": {"ZPQ_DENSE": "0"}}]}, "cases": [
-        \\ {"id": "plain", "sql": "SELECT 1", "same": "x", "axes": [{"jobs": 1}, {"jobs": 4}]},
-        \\ {"id": "marked", "sql": "SELECT 1", "axes": [{"jobs": 1, "took": ["row_heap"]}, {"jobs": 1, "force": {"ZPQ_ROWS_RUN": "1"}},
-        \\   {"jobs": 1, "max_memory": "1MB"}, {"jobs": 4}, {"jobs": 4, "max_memory": "1MB"}],
-        \\   "oracle": {"compare": "ordered", "sql": "SELECT 1", "took": ["row_heap"], "stderr_has": ["decision=admit", "\"bytes_in\":0"]}},
-        \\ {"id": "preset", "sql": "SELECT 1", "same": "x", "axes": "two"},
-        \\ {"id": "sized", "sql": "SELECT 1", "same": "x", "axes": [{"jobs": 1, "force": {"ZPQ_HW_L2_BYTES": "4096", "ZPQ_DENSE": "0"}},
-        \\   {"jobs": 1, "force": {"ZPQ_HW_L2_BYTES": "4096"}}, {"jobs": 1, "force": {"ZPQ_HW_L2_BYTES": "8192"}}, {"jobs": 1}]},
-        \\ {"id": "own:today", "sql": "SELECT 1", "same": "x", "force": {"ZPQ_ENGINE": "today", "ZPQ_DENSE": "0"}}]}
+    _ = try loadFile(arena,
+        \\{"cases": [{"id": "a", "sql": "SELECT 1", "same": "x", "axes": [{"jobs": 1}, {"force": {"ZPQ_HW_L2_BYTES": "4096"}}]},
+        \\ {"id": "b", "sql": "SELECT 1", "same": "x", "same_as": ["query"]}]}
     );
-    const cases = try forBothEngines(arena, file);
-    const want = [_][]const u8{ "plain", "marked", "marked:today", "preset", "preset:today", "sized", "sized:today", "own:today" };
-    try std.testing.expectEqual(want.len, cases.len);
-    for (want, cases) |id, c| try std.testing.expectEqualStrings(id, c.id);
-
-    // As shipped: one worker and four, each without a limit and with it, and nothing of the earlier engine's.
-    const shipped = try pointsOf(arena, file, cases[1]);
-    try std.testing.expectEqual(4, shipped.len);
-    try std.testing.expect(!writtenForEarlier(cases[1], shipped));
-    try std.testing.expectEqualStrings("\"bytes_in\":0", cases[1].oracle.?.stderr_has.?[0]);
-    try std.testing.expectEqual(1, cases[1].oracle.?.stderr_has.?.len);
-    try std.testing.expectEqual(2, (try pointsOf(arena, file, cases[3])).len);
-
-    // The cache sizes stay: two of them, and the point without one.
-    const sized = try pointsOf(arena, file, cases[5]);
-    try std.testing.expectEqual(3, sized.len);
-    try std.testing.expectEqual(1, sized[0].force.?.map.count());
-    try std.testing.expectEqualStrings("4096", sized[0].force.?.map.get("ZPQ_HW_L2_BYTES").?);
-    try std.testing.expectEqualStrings("8192", sized[1].force.?.map.get("ZPQ_HW_L2_BYTES").?);
-    try std.testing.expectEqual(null, sized[2].force);
-
-    // On the earlier engine: as written.
-    try std.testing.expectEqualStrings("today", cases[2].force.?.map.get(engine_switch).?);
-    try std.testing.expectEqual(5, (try pointsOf(arena, file, cases[2])).len);
-    try std.testing.expectEqualStrings("row_heap", cases[2].oracle.?.took.?[0]);
-    try std.testing.expectEqual(null, cases[1].force);
+    try std.testing.expectError(error.NothingToCompare, loadFile(arena,
+        \\{"cases": [{"id": "a", "sql": "SELECT 1", "same": "x", "axes": [{"jobs": 1}]}]}
+    ));
+    for ([_][]const u8{
+        \\{"cases": [{"id": "a", "sql": "SELECT 1", "same": "x", "axes": [{"jobs": 1}, {"force": {"ZPQ_DENSE": "0"}}]}]}
+        ,
+        \\{"cases": [{"id": "a", "sql": "SELECT 1", "same": "x", "axes": [{"jobs": 1}, {"jobs": 2}], "force": {"ZPQ_DENSE": "0"}}]}
+    }) |text| try std.testing.expectError(error.UnknownSwitch, loadFile(arena, text));
 }
 
 /// Exactly one expectation, and none that is empty: a second declaration could otherwise waive the first's check.
@@ -1094,20 +862,6 @@ fn replace(arena: std.mem.Allocator, text: []const u8, key: []const u8, value: [
 
 // ---- running a case
 
-threadlocal var diag_buf: [8192]u8 = undefined;
-threadlocal var diag_len: usize = 0;
-
-const check_report: zpq.frontend.Report = .{ .write = captureDiag };
-fn captureDiag(_: ?*anyopaque, msg: []const u8) void {
-    const n = @min(msg.len, diag_buf.len -| diag_len);
-    @memcpy(diag_buf[diag_len..][0..n], msg[0..n]);
-    diag_len += n;
-}
-
-fn diagText() []const u8 {
-    return std.mem.trim(u8, diag_buf[0..diag_len], " \t\r\n");
-}
-
 const Outcome = union(enum) {
     /// Output bytes (text, or the written file's contents).
     ok: []const u8,
@@ -1119,7 +873,6 @@ const Outcome = union(enum) {
 };
 
 fn pointsOf(arena: std.mem.Allocator, file: File, c: Case) ![]const Point {
-    if (c.points) |set| return set;
     if (c.axes) |axes| switch (axes) {
         .string => |name| return (file.axes orelse return error.UnknownAxes).map.get(name) orelse
             return error.UnknownAxes,
@@ -1144,7 +897,6 @@ fn runCase(
     fixtures: std.StringHashMap([]const u8),
     c: Case,
 ) !void {
-    forcing.refresh(run.ctx);
     const input = if (c.input) |raw| try dataPath(run, arena, raw) else null;
     const fixture = input orelse fixtures.get(c.fixture) orelse {
         std.debug.print("FAIL {s}  no fixture {s}\n", .{ c.id, c.fixture });
@@ -1176,10 +928,6 @@ fn runCase(
     run.counts.matched += checks;
     if (c.refuse != null) run.counts.expected += checks;
     if (c.same) |note| std.debug.print("BYTE-PARITY {s}: {s}\n", .{ c.id, note });
-    if (c.known_red) |owner| {
-        run.counts.known_red += 1;
-        std.debug.print("KNOWN-RED {s}: path not taken yet, owned by {s}\n", .{ c.id, owner });
-    }
     if (c.oracle) |o| if (std.mem.eql(u8, o.compare, "pinned")) std.debug.print("PINNED {s}: {s}\n", .{
         c.id,
         if (o.sql != null and verdict.pinned_by_oracle) "rows, and the oracle" else "rows",
@@ -1230,7 +978,6 @@ fn judgeAnswer(
     };
     var with_schema = spec;
     if (with_schema.schema == null) with_schema.schema = file.schema;
-    if (c.known_red != null) with_schema.took = null;
     return verdict.run(in, with_schema);
 }
 
@@ -1271,31 +1018,8 @@ fn checkCase(
     std.Io.Dir.cwd().deleteFile(run.io, out_path) catch {};
     const answering = if (c.oracle) |o| std.mem.eql(u8, o.compare, "answer") else false;
     var first: ?Outcome = null;
-    var alike: u64 = 0;
     for (points, 0..) |point, i| {
         const got = try executeAt(run, arena, fixture, c, point, out_path);
-        if (point.took != null or c.took_alike != null) {
-            const stderr = if (got == .ok_cli) got.ok_cli.stderr else return try std.fmt.allocPrint(
-                arena,
-                "point {d}: path assertion requires a successful CLI summary",
-                .{i},
-            );
-            const input: verdict.Inputs = .{ .arena = arena, .io = run.io, .gpa = run.gpa, .oracle = run.oracle, .python = run.python, .work = run.work, .fixture = fixture, .stderr = stderr };
-            if (try verdict.missingPath(input, point.took orelse &.{})) |why| return try std.fmt.allocPrint(
-                arena,
-                "point {d}: {s}",
-                .{ i, why },
-            );
-            var taken: u64 = 0;
-            for (c.took_alike orelse &.{}, 0..) |p, bit| {
-                if (try verdict.missingPath(input, &.{p}) == null) taken |= @as(u64, 1) << @intCast(bit);
-            }
-            if (i == 0) alike = taken else if (taken != alike) return try std.fmt.allocPrint(
-                arena,
-                "point {d} takes the paths {s} unlike point 0 (taken: {b} vs {b})",
-                .{ i, try std.mem.join(arena, ",", c.took_alike.?), taken, alike },
-            );
-        }
         if (answering) switch (got) {
             .refused => {
                 if (first) |base| if (base != .refused or !sameOutcome(base, got)) return try std.fmt.allocPrint(
@@ -1468,13 +1192,7 @@ fn checkCase(
         if (c.oracle) |spec| {
             var with_schema = spec;
             if (with_schema.schema == null) with_schema.schema = file.schema;
-            if (c.known_red != null) with_schema.took = null;
             if (try verdict.run(in, with_schema)) |why| return why;
-            if (c.known_red) |owner| if (try verdict.missingPath(in, spec.took.?) == null) return try std.fmt.allocPrint(
-                arena,
-                "known red ({s}) now takes its path: remove it from known_red",
-                .{owner},
-            );
         }
     }
     if (c.typed) |typed| {
@@ -1651,8 +1369,6 @@ fn executeAt(
     point: Point,
     out_path: []const u8,
 ) !Outcome {
-    try requireRowRoute(point);
-    if (point.row_route != null and c.cli == null) return error.RowRouteRequiresCli;
     if (point.page_cache) |want| try placeInPageCache(fixture, want);
     var at = c;
     if (point.jobs) |j| at.jobs = j;
@@ -1744,22 +1460,16 @@ fn runCli(
     }
     if (c.jobs) |j| try argv.appendSlice(arena, &.{ "-j", try std.fmt.allocPrint(arena, "{d}", .{j}) });
     if (c.max_memory) |m| try argv.appendSlice(arena, &.{ "--max-memory", m });
-    // The child reads overrides from its environment, not from this process's bindings; `--force` wins.
-    var env = try run.ctx.env.createMap(arena);
-    for ([_]?std.json.ArrayHashMap([]const u8){ c.force, point.force }) |maybe| if (maybe) |forced| {
+    var env = try run.environ.createMap(arena);
+    for ([_]?Force{ c.force, point.force }) |maybe| if (maybe) |forced| {
         var it = forced.map.iterator();
         while (it.next()) |e| try env.put(e.key_ptr.*, e.value_ptr.*);
     };
-    var for_earlier = false;
-    for (forcing.cli_overrides) |entry| {
+    // `--force` wins over the case's own.
+    for (run.forced) |entry| {
         const at = std.mem.indexOfScalar(u8, entry, '=').?;
         try env.put(entry[0..at], entry[at + 1 ..]);
-        if (!readByNew(entry[0..at])) for_earlier = true;
     }
-    if (point.row_route == .old) try env.put("ZPQ_TOPN_GATHER", "0");
-    // A switch for the whole run means the earlier engine if that alone reads it.
-    if (for_earlier and !forcing.isForced(engine_switch)) try env.put(engine_switch, "today");
-    run.counts.spawned += 1;
     const out = try oracle_mod.captureTimed(run.gpa, run.io, argv.items, &env, c.timeout_s);
     defer run.gpa.free(out.stdout);
     defer run.gpa.free(out.stderr);
@@ -1799,23 +1509,6 @@ fn runCli(
     } };
 }
 
-fn requireRowRoute(point: Point) !void {
-    if (point.row_route) |route| {
-        const want = switch (route) {
-            .old => "row_heap",
-            .gather => "row_gather",
-        };
-        const paths = point.took orelse return error.RowRouteNeedsPathAssertion;
-        for (paths) |path| if (std.mem.eql(u8, path, want)) return;
-        return error.RowRouteNeedsPathAssertion;
-    }
-}
-
-test "forced row routes require their own path assertion" {
-    try std.testing.expectError(error.RowRouteNeedsPathAssertion, requireRowRoute(.{ .row_route = .old }));
-    try requireRowRoute(.{ .row_route = .old, .took = &.{"row_heap"} });
-}
-
 /// Whether stderr has a JSON error for a program to read, and a second one or a line for people beside it.
 fn moreThanOneError(diag: []const u8) bool {
     var for_programs: usize = 0;
@@ -1852,182 +1545,6 @@ fn lastLine(text: []const u8) []const u8 {
     return if (std.mem.lastIndexOfScalar(u8, t, '\n')) |at| std.mem.trim(u8, t[at + 1 ..], " \t\r\n") else t;
 }
 
-fn memoryOf(c: Case) !?usize {
-    const text = c.max_memory orelse return null;
-    return try zpq.core.system.parseSizeString(text);
-}
-
-/// The case on today's engine in this process, for `--parity-case` alone: it also wants to know what the engine did.
-fn execute(
-    run: *Run,
-    arena: std.mem.Allocator,
-    fixture: []const u8,
-    c: Case,
-    out_path: []const u8,
-    diag: *zpq.core.diag.Diag,
-) ![]const u8 {
-    const gpa = run.gpa;
-    const ctx = run.ctx.*;
-    const jobs = c.jobs orelse 0;
-    const mem = try memoryOf(c);
-    std.Io.Dir.cwd().deleteFile(run.io, out_path) catch {};
-    if (c.sql) |sql| {
-        // A diagnostic can borrow the plan's input name until executeAt renders it in the same case arena.
-        const pq = try parseCaseSql(arena, sql, run.max_expression_depth);
-        const inputs = try expandInputs(arena, ctx, pq.table_name);
-        var args: engine.QueryArgs = .{
-            .inputs = inputs,
-            .plan_source = try engine.meaning_plan.sqlSource(arena, pq.syntax.?, pq.result_order),
-            .filter = pq.filter_str,
-            .select = pq.select_str,
-            .select_cols = pq.select_cols,
-            .row_order = .of(pq.result_order),
-            .parallelism = jobs,
-            .trust_stats = c.trust_stats,
-            .scan_all = c.scan_all,
-            .diag = diag,
-        };
-        if (mem) |n| {
-            args.max_memory = n;
-            args.max_memory_explicit = n;
-        }
-        switch (c.emit) {
-            .answer => return answerText(gpa, arena, ctx, args),
-            .answer_parquet => {
-                args.output = out_path;
-                args.typed_answer = true;
-                var result = try forcing.runQuery(ctx, args);
-                result.deinit(gpa);
-                return readOut(run, arena, out_path);
-            },
-            .rows, .rows_parquet => {
-                if (mem == null) args.max_memory = 512 * 1024 * 1024;
-                const fd = try zpq.local_fs.createFile(out_path);
-                defer zpq.local_fs.close(fd);
-                const limit: ?usize = if (pq.result_order.limit) |n| @intCast(n) else null;
-                _ = try forcing.runPrintTo(
-                    ctx,
-                    args,
-                    if (c.emit == .rows) .jsonl else .parquet,
-                    limit,
-                    fd,
-                    @intCast(pq.result_order.offset),
-                );
-                return readOut(run, arena, out_path);
-            },
-            else => return error.BadEmit,
-        }
-    }
-    const q = c.query;
-    var plan_source: @FieldType(engine.QueryArgs, "plan_source") = null;
-    if (q.aggregate != null or q.group_by != null) {
-        const parsed = try arena.create(zpq.core.meaning.ParsedQuery);
-        parsed.* = try zpq.core.meaning.ParsedQuery.parseFlags(arena, .{
-            .aggregate = q.aggregate,
-            .group_by = q.group_by,
-            .filter = q.filter,
-            .column_order = q.column_order,
-            .rules = zpq.core.meaning.Rules.flags,
-        });
-        plan_source = engine.meaning_plan.source(parsed);
-    }
-    var args: engine.QueryArgs = .{
-        .inputs = try arena.dupe([]const u8, &.{fixture}),
-        .plan_source = plan_source,
-        .filter = q.filter,
-        .columns = q.columns,
-        .select = q.select,
-        .codec = if (q.codec) |name| try parseCodec(name) else null,
-        .parallelism = jobs,
-        .trust_stats = c.trust_stats,
-        .scan_all = c.scan_all,
-        .diag = diag,
-    };
-    if (mem) |n| {
-        args.max_memory = n;
-        args.max_memory_explicit = n;
-    }
-    switch (c.emit) {
-        .answer => return aggregateText(gpa, arena, ctx, args),
-        .answer_parquet, .copy => {
-            args.output = out_path;
-            args.typed_answer = c.emit == .answer_parquet;
-            var result = try forcing.runQuery(ctx, args);
-            result.deinit(gpa);
-            return readOut(run, arena, out_path);
-        },
-        .rows => {
-            const fd = try zpq.local_fs.createFile(out_path);
-            defer zpq.local_fs.close(fd);
-            _ = try forcing.runPrintTo(ctx, args, .jsonl, null, fd, 0);
-            return readOut(run, arena, out_path);
-        },
-        else => return error.BadEmit,
-    }
-}
-
-fn readOut(run: *Run, arena: std.mem.Allocator, path: []const u8) ![]const u8 {
-    return std.Io.Dir.cwd().readFileAlloc(run.io, path, arena, .limited(256 << 20));
-}
-
-fn answerText(
-    gpa: std.mem.Allocator,
-    arena: std.mem.Allocator,
-    ctx: engine.Context,
-    base: engine.QueryArgs,
-) ![]const u8 {
-    var text: std.Io.Writer.Allocating = .init(gpa);
-    defer text.deinit();
-    var args = base;
-    args.text_output = .{ .format = .json, .sink = &text.writer };
-    var result = forcing.runQuery(ctx, args) catch |err|
-        return if (err == error.WriteFailed) error.OutOfMemory else err;
-    defer result.deinit(gpa);
-    if (result != .aggregate) return error.NotAggregate;
-    return arena.dupe(u8, text.written());
-}
-
-/// The JSON text of a query-form aggregate, as the CLI prints it.
-fn aggregateText(
-    gpa: std.mem.Allocator,
-    arena: std.mem.Allocator,
-    ctx: engine.Context,
-    args: engine.QueryArgs,
-) ![]const u8 {
-    var result = try forcing.runQuery(ctx, args);
-    defer result.deinit(gpa);
-    const answer = switch (result) {
-        .aggregate => |*ar| ar,
-        .write => return error.NotAggregate,
-    };
-    const n: usize = if (answer.output.group_rows) |groups| groups.len else if (answer.output.no_row) 0 else 1;
-    var text: std.Io.Writer.Allocating = .init(arena);
-    try engine.writeAggregateText(&text.writer, answer.output, answer.text_kinds, answer.answer_types, n, .json);
-    return text.written();
-}
-
-fn expandInputs(arena: std.mem.Allocator, ctx: engine.Context, pattern: []const u8) ![]const []const u8 {
-    return zpq.frontend.expandGlob(arena, ctx.io, pattern, ctx.env, null, check_report);
-}
-
-fn parseCaseSql(
-    arena: std.mem.Allocator,
-    sql: []const u8,
-    max_expression_depth: ?u32,
-) !zpq.core.expr.sql_parser.ParsedQuery {
-    var schemas: engine.join.LocalSchemas = .{ .arena = arena };
-    defer schemas.deinit();
-    // The CLI's own refusal, flag and all: what the user of the CLI reads.
-    const admit: zpq.core.expr.sql_parser.Admit = .{
-        .limits = .{ .max_expression_depth = max_expression_depth orelse zpq.core.limits.default.max_expression_depth },
-        .knob = .flag,
-    };
-    return (try zpq.core.expr.sql_parser.parseSqlJoinPlanRoot(arena, sql, .{
-        .ctx = &schemas,
-        .footer = engine.join.LocalSchemas.footer,
-    }, null, admit)) orelse try zpq.core.expr.sql_parser.parseSqlPlanWith(arena, sql, admit);
-}
-
 /// `{data}` is the external data root; without `--data` a case that needs it fails rather than skips.
 fn dataPath(run: *Run, arena: std.mem.Allocator, raw: []const u8) ![]const u8 {
     if (std.mem.indexOf(u8, raw, "{data}") == null) return raw;
@@ -2051,96 +1568,6 @@ fn substitute(
     }
     try out.appendSlice(arena, rest);
     return out.items;
-}
-
-fn parseCodec(name: []const u8) !zpq.core.schema.CompressionCodec {
-    const eq = std.ascii.eqlIgnoreCase;
-    if (eq(name, "zstd")) return .ZSTD;
-    if (eq(name, "snappy")) return .SNAPPY;
-    if (eq(name, "gzip")) return .GZIP;
-    if (eq(name, "uncompressed")) return .UNCOMPRESSED;
-    if (eq(name, "lz4") or eq(name, "lz4_raw")) return .LZ4_RAW;
-    return error.BadCodec;
-}
-
-/// Path-parity mode: write the case's JSON and Parquet answers and their execution proofs into the work directory.
-fn runParity(
-    run: *Run,
-    arena: std.mem.Allocator,
-    fixtures: std.StringHashMap([]const u8),
-    fixture: []const u8,
-    file: File,
-    raw: Case,
-) !void {
-    var c = raw;
-    c.sql = try substitute(arena, c.sql orelse return error.MissingSql, fixture, fixtures);
-    const json_path = try std.fmt.allocPrint(arena, "{s}/parity.json", .{run.work});
-    const parquet_path = try std.fmt.allocPrint(arena, "{s}/parity.parquet", .{run.work});
-    var at = c;
-    at.jobs = c.jobs orelse 16;
-    if (c.axes != null) {
-        const points = try pointsOf(arena, file, c);
-        if (points[0].jobs) |j| at.jobs = j;
-    }
-    const parsed = try parseCaseSql(arena, c.sql.?, run.max_expression_depth);
-    const aggregate = parsed.aggregate_str != null or parsed.group_by_str != null;
-    var bound: std.ArrayList(forcing.Binding) = .empty;
-    defer while (bound.pop()) |binding| {
-        var b = binding;
-        b.deinit();
-    };
-    if (c.force) |env| {
-        var it = env.map.iterator();
-        while (it.next()) |e| {
-            const name = try arena.dupeSentinel(u8, e.key_ptr.*, 0);
-            if (!forcing.isForced(name)) try bound.append(
-                arena,
-                try forcing.bind(run.gpa, run.ctx, name, e.value_ptr.*),
-            );
-        }
-    }
-    at.emit = if (aggregate) .answer else .rows;
-    forcing.deinit(run.gpa);
-    diag_len = 0;
-    var diag: zpq.core.diag.Diag = .{};
-    if (execute(run, arena, fixture, at, json_path, &diag)) |bytes| {
-        if (aggregate) try std.Io.Dir.cwd().writeFile(run.io, .{ .sub_path = json_path, .data = bytes });
-    } else |err| {
-        if (std.Io.Dir.cwd().statFile(run.io, json_path, .{})) |st| {
-            if (st.size == 0) std.Io.Dir.cwd().deleteFile(run.io, json_path) catch {};
-        } else |_| {}
-        if (diag_len == 0) zpq.frontend.queryError(check_report, err, &diag);
-        try forcing.recordError(run.gpa, @errorName(err), diagText());
-    }
-    const json_proof = try std.json.Stringify.valueAlloc(arena, forcing.last_proof, .{});
-    try std.Io.Dir.cwd().writeFile(
-        run.io,
-        .{ .sub_path = try std.fmt.allocPrint(
-            arena,
-            "{s}/parity-json-proof.json",
-            .{run.work},
-        ), .data = json_proof },
-    );
-    at.emit = if (aggregate) .answer_parquet else .rows_parquet;
-    forcing.deinit(run.gpa);
-    diag_len = 0;
-    diag = .{};
-    if (execute(run, arena, fixture, at, parquet_path, &diag)) |_| {} else |err| {
-        if (std.Io.Dir.cwd().statFile(run.io, parquet_path, .{})) |st| {
-            if (st.size == 0) std.Io.Dir.cwd().deleteFile(run.io, parquet_path) catch {};
-        } else |_| {}
-        if (diag_len == 0) zpq.frontend.queryError(check_report, err, &diag);
-        try forcing.recordError(run.gpa, @errorName(err), diagText());
-    }
-    const proof = try std.json.Stringify.valueAlloc(arena, .{ .case_id = c.id, .fixture = fixture, .parquet = forcing.last_proof }, .{});
-    try std.Io.Dir.cwd().writeFile(
-        run.io,
-        .{ .sub_path = try std.fmt.allocPrint(
-            arena,
-            "{s}/parity-proof.json",
-            .{run.work},
-        ), .data = proof },
-    );
 }
 
 // ---- self-test: a runner that passes wrong answers is the worst bug, so each guard is exercised here
@@ -2211,13 +1638,10 @@ fn selfTest(run: *Run, arena: std.mem.Allocator) !void {
     expect(!std.meta.isError(checkStems(arena, &.{ "a/foo.json", "a/bar.json" })), "distinct plain names are accepted", &problems);
     // A glob fixture reaches only its own file's fixtures: a stale file another file left under the same position or
     // name does not match, whatever order the files run in.
-    const glob_file = try loadFile(arena, "{\"fixtures\": [{\"name\": \"g\", \"glob\": \"t_*.parquet\"}], \"cases\": [{\"id\": \"glob\", \"same\": \"only its fixtures are read\"}]}");
+    const glob_file = try loadFile(arena, "{\"fixtures\": [{\"name\": \"g\", \"glob\": \"t_*.parquet\"}], \"jobs\": [1, 2], \"cases\": [{\"id\": \"glob\", \"same\": \"only its fixtures are read\"}]}");
     const own = (try prepareFixtures(run, arena, glob_file, "alpha")).get("g").?;
     const stale = try std.fmt.allocPrint(arena, "{s}/beta-t_us.parquet", .{run.work});
     expect(!std.mem.startsWith(u8, stale, own[0..std.mem.indexOfScalar(u8, own, '*').?]), "a glob fixture ignores another file's stale files", &problems);
-    expect((try selfCase(run, arena, "", "{\"id\":\"row-path\",\"cli\":[\"query\",\"--query\",\"SELECT id FROM '{path}' ORDER BY id LIMIT 1\",\"--summary=json\"]," ++
-        "\"axes\":[{\"row_route\":\"old\",\"took\":[\"row_heap\"]},{\"took\":[\"row_full\"]}]," ++
-        "\"same\":\"per-point path check\"}")).failed == 2, "each comparison point asserts its own path", &problems);
     // Extra, missing, changed, duplicate and NULL rows fail; equal rows pass.
     for ([_][]const u8{ "id = 1", "id IS NOT NULL", "id <> 2", "id IS NULL" }) |where| {
         const c =
@@ -2509,7 +1933,6 @@ fn selfTest(run: *Run, arena: std.mem.Allocator) !void {
     expect((try selfCaseOver(run, arena, self_narrow_fixture, "",
         \\{"id": "old-float", "fixture": "narrow", "emit": "rows", "sql": "SELECT f FROM '{path}'", "oracle": {"compare": "tied_rows", "double_sums": {"key": "f", "columns": ["f"], "max_ulps": 4}, "sql": "SELECT f FROM '{path}'"}}
     )).failed == 1, "a bound on FLOAT fails", &problems);
-    problems += parity.selfTest();
     if (problems != 0) {
         std.debug.print("check: self-test found {d} guards that let a wrong result through\n", .{problems});
         std.process.exit(1);

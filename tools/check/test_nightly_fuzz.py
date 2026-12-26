@@ -498,11 +498,5 @@ class MixedFilesDraw(unittest.TestCase):
         self.assertEqual(group_case["refuse"]["error"], "IntegerNotDouble")
 
 
-class RegisteredSwitches(unittest.TestCase):
-    def test_every_execution_switch_is_registered(self):
-        import path_parity
-        path_parity.assert_registered()
-
-
 if __name__ == "__main__":
     unittest.main()

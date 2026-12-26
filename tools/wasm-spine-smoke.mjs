@@ -1,12 +1,10 @@
 // Usage:
 //   node tools/wasm-spine-smoke.mjs --native zig-out/bin/zpq --serial /path/to/serial.wasm [--threaded /path/to/threaded.wasm] [--fixtures ci/fixtures/parquet]
 //
-// Runs filter, GROUP BY by text, JOIN, top-10, DECIMAL sum, and memory-limit refusal queries through the new spine
-// engine under 32-bit wasm32-wasi (serial and shared-memory threaded) and verifies every answer byte-for-byte
-// against the native `zpq query --spine` binary. Then the same for `zpq_run`, the call that pages make.
+// Runs filter, GROUP BY by text, JOIN, top-10, DECIMAL sum, and memory-limit refusal queries under 32-bit
+// wasm32-wasi (serial and shared-memory threaded) and verifies every answer byte-for-byte against the native `zpq query`. Then the same for `zpq_run`, the call that pages make.
 //
-// A reactor of `zig build zpq-wasm` has only that call, so only the second part runs. With today's engine in it, it
-// answers aggregates and refuses the rest.
+// A reactor of `zig build zpq-wasm` has only that call, so only the second part runs.
 import { readFile } from 'node:fs/promises';
 import { writeSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
@@ -325,8 +323,7 @@ for (const q of queries) {
 
 function checkPage(modeName, rt, threads) {
   const bytes = fixtures.bloom_keys.bytes;
-  const today = runPage(rt, bytes, { sql: pageRows[0], threads }).body.error === 'AggregateSqlOnly';
-  for (const sql of today ? pageQueries : [...pageQueries, ...pageRows]) {
+  for (const sql of [...pageQueries, ...pageRows]) {
     for (const max_memory of [undefined, 32 << 20]) {
       const { rc, body } = runPage(rt, bytes, { sql, threads, max_memory });
       assert.equal(rc, 0, `${modeName}/zpq_run failed: ${sql}: ${JSON.stringify(body)}`);
@@ -340,18 +337,16 @@ function checkPage(modeName, rt, threads) {
     [bytes, { sql: 'SELECT count(*) AS n FROM input', threads: 9 }, 'BadThreadCount'],
     [bytes, { sql: 'SELECT count(*) AS n FROM input', max_memory: 0 }, 'BadMaxMemory'],
     [bytes, { sql: 'SELECT count(DISTINCT s) AS n FROM input', max_memory: 100_000 }, 'ExceededMemoryBudget'],
+    // Rows are read piece by piece, but a page gets them all at once.
+    [bytes, { sql: 'SELECT a.s FROM input a CROSS JOIN input b', max_memory: 8 << 20 }, 'ResultTooLarge'],
   ];
-  // Rows are read piece by piece, but a page gets them all at once.
-  const pairs = 'SELECT a.s FROM input a CROSS JOIN input b';
-  if (!today) refused.push([bytes, { sql: pairs, max_memory: 8 << 20 }, 'ResultTooLarge']);
   for (const [file, request, error] of refused) {
     const got = runPage(rt, file, { threads, ...request });
     assert.deepEqual(got, { rc: 1, body: { error } }, `${modeName}/zpq_run: ${JSON.stringify(request)}`);
     // Nothing of it is left.
     assert.equal(runPage(rt, bytes, { sql: pageQueries[0], threads }).body.ndjson, expected.get(pageQueries[0]));
   }
-  const engine = today ? "today's engine, aggregates only" : 'the new engine';
-  console.log(`PASS [${modeName}, threads=${threads}]: zpq_run, ${engine}`);
+  console.log(`PASS [${modeName}, threads=${threads}]: zpq_run`);
 }
 
 async function runMode(modeName, wasmPath, threaded, workerCount) {

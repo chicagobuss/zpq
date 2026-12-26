@@ -334,7 +334,7 @@ def list_int64(out_dir):
 
 
 def many_tiny(out_dir):
-    """the many-tiny-row-groups fixture for the write property test in src/engine/."""
+    """the many-tiny-row-groups fixture for the write property test."""
     ROWS_PER_GROUP = 4
     GROUPS = 512
     OUT = out_dir / "many_tiny.parquet"
@@ -374,7 +374,7 @@ def min_fill(out_dir):
 
 
 def mixed_codec(out_dir):
-    """the mixed-codec fixture for the windowed S3 write tests in src/engine/."""
+    """the mixed-codec fixture for windowed S3 writes."""
     ROWS_PER_GROUP = 8000
     GROUPS = 6
     OUT = out_dir / "mixed_codec.parquet"
@@ -488,7 +488,7 @@ def null_pages(out_dir):
 
 
 def overflow_rows(out_dir):
-    """the fixture for the 'only a consumed row can overflow' tests in src/engine/."""
+    """the fixture for the 'only a consumed row can overflow' tests."""
     ROWS = 1000
     FAULT = 500
     OUT = out_dir / "overflow_rows.parquet"
@@ -608,7 +608,7 @@ def topk(out_dir):
 
 
 def topn_budget(out_dir):
-    """the fixtures for the parallel plain-row Top-N's memory budget (src/engine/), after a review repro."""
+    """the fixtures for the parallel plain-row Top-N's memory budget, after a review repro."""
     DIR = out_dir
     n = 80
     pq.write_table(pa.table({"id": range(n), "s": ["" if i % 7 == 0 else f"z{i:05d}" for i in range(n)],
@@ -631,7 +631,7 @@ kept-key memory under its budget)."""
 
 
 def topn_gather(out_dir):
-    """the fixtures for the parallel plain-row Top-N and its winner gather (src/engine/, src/core/consumer/)."""
+    """the fixtures for the parallel plain-row Top-N and its winner gather."""
     ROWS = 3000
     DIR = out_dir
     def table(file: int) -> pa.Table:

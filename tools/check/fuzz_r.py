@@ -1,57 +1,38 @@
 #!/usr/bin/env python3
-"""Differential fuzzer for the stage-rewrite layer (R).
+"""Fuzzer of queries with several stages (windows, QUALIFY, UNION / INTERSECT / EXCEPT, CTEs, derived tables), judged by
+DuckDB 2.0.1.
 
-Every generated query runs through one zpq binary twice, with `ZPQ_STAGE_REWRITE=1` and `=0`, in six cells: output
-format {ndjson, arrow, parquet} x `-j {1, 16}`. The rewrites are off by default, so the "on" side forces them. Each
-child runs under a timeout. Same-binary on/off isolates what the rewrites change; it cannot see a bug both paths share.
+Every query runs through zpq in six cells, output format {ndjson, arrow, parquet} x `-j {1, 16}`, each child under a
+timeout, and each cell is judged against DuckDB's one answer. `-j 1` and `-j 16` must also answer alike in every format.
+Before the random queries come the written ones of `stage_queries.py`.
 
-Arrow and Parquet answers are compared as a logical table plus schema (names, types, nullability), never as bytes.
-NDJSON compares typed values, so `1` and `1.0`, `true` and `1`, `-0.0` and `0.0` differ. A difference is reported
+Arrow and Parquet answers are compared as a logical table (names and values), never as bytes. A difference is reported
 with its class and severity:
 
   P0  `*_row_diff`, `*_order_diff`   a different row set, values or row order
-  P1  `*_schema*`, `*_nullability*`  a different column name, type or nullability; `ndjson_type_diff`; unreadable
-                                     output; crashes
-  P2  `regression_on_fail`           the rewrite fails where the baseline answers
-      `refusal_drift_on_ok`          the rewrite answers where the baseline refuses, and DuckDB cannot settle it
-                                     (it refuses too, or the rows are an arbitrary LIMIT cut)
-      `exit_class_diff`              both fail, with different exit classes
+  P1  `*_schema_diff`, `*_corrupt`, `crash`   a different column name or count; unreadable output; crashes and timeouts
+  P2  `refusal_vs_duckdb`            zpq refuses and DuckDB answers
+      `refusal_drift_on_ok`          zpq answers and DuckDB refuses
 
-Three classes are accepted, named and counted apart from the findings. Each is narrow and positively identified:
+The generators make the answers deterministic at the source, so the judge is an exact comparison: a window that numbers
+rows, takes a neighbour or an end of its frame, or runs a ROWS frame orders by `id` too, and a top-level ORDER BY ends in
+a unique key (the rows are then compared in order; with no total ORDER BY, as a multiset). Ties stay covered by the
+windows that do not depend on them (rank, dense_rank, percent_rank, cume_dist, RANGE frames). What stays open is a LIMIT
+no total ORDER BY fixes: the same number of rows, each one of DuckDB's answer without the LIMIT (and, under a single-key
+ORDER BY, that key's column as DuckDB's, in order), is ACCEPTED `unordered_limit`.
 
-  `refusal_to_answer`  the baseline refuses and the rewrite's answer has DuckDB's column names and rows (in order
-                       under an ORDER BY). Where DuckDB disagrees the cell is a P0 row or order diff or a P1 schema
-                       diff, not a P2.
-  `count_nullability`  Rule 4 arithmetic over `count(*)` is REQUIRED where the baseline says OPTIONAL
-  `literal_format`     NDJSON that differs only in text: every value has the same type and bits
-
-`--oracle duckdb` is the other mode. It sees what the differential one cannot, the code both paths share (windows,
-QUALIFY, UNION / INTERSECT / EXCEPT, CTEs, derived tables): every query runs once per cell through zpq, by default
-with the stage rewrites on and again with them off (`--rewrite on|off|both`; the rewrites are off by default, so `off`
-alone never tests them), and each is judged against DuckDB 2.0.1's answer, with the same classes. The summary counts
-the findings per setting, and the rules the stage planner admits with the rewrites on. Its generators make the answers deterministic at the
-source, so the judge is an exact comparison: a window that numbers rows, takes a neighbour or an end of its frame, or runs
-a ROWS frame orders by `id` too, and a top-level ORDER BY ends in a unique key (the rows are then compared in order; with
-no total ORDER BY, as a multiset). Ties stay covered by the windows that do not depend on them (rank, dense_rank,
-percent_rank, cume_dist, RANGE frames) and by the differential mode. What stays open is a LIMIT no total ORDER BY fixes:
-the same number of rows, each one of DuckDB's answer without the LIMIT (and, under a single-key ORDER BY, that key's
-column as DuckDB's, in order), is ACCEPTED `unordered_limit`. A cell where zpq
-refuses and DuckDB answers is P2 `refusal_vs_duckdb`; where zpq answers and DuckDB refuses, P2 `refusal_drift_on_ok`.
 Also accepted, and counted: an unaliased aggregate's header (`header_naming_by_design`: zpq names `COUNT(*)` `COUNT`,
-DuckDB `count_star()`), a DECIMAL equal to DuckDB's DOUBLE at its scale (`decimal_vs_double`, `avg` over a DECIMAL), and
-the case_cols fixture (`oracle_skipped`: DuckDB folds case). Where the rows differ, two documented behaviours are
-checked against DuckDB's answer to the query spelled that way, and must match it exactly: a DECIMAL `avg()` is a DECIMAL
-(`avg_decimal_type`) and a NaN sorts above every number in min / max (`nan_min_max`). A harness exception is counted, not a finding, and fails the
-run with exit 2.
+DuckDB `count_star()`), a DECIMAL equal to DuckDB's DOUBLE at its scale (`decimal_vs_double`, `avg` over a DECIMAL), a
+refusal the documentation names (`refused_by_name`), a spelling DuckDB doesn't parse (`parsed_by_zpq_only`), and an error
+DuckDB raises over rows the query never reads (`fails_in_duckdb_only`). DuckDB folds the case of names, so a query over
+the case_cols fixture goes to it over a twin of that file; one the twin can't stand in for is `oracle_skipped`. Where the
+rows differ, documented behaviours are checked against DuckDB's answer to the query spelled that way, and must match it
+exactly: a DECIMAL `avg()` is a DECIMAL (`avg_decimal_type`), a NaN sorts above every number in min / max
+(`nan_min_max`), and a QUALIFY whose rows are those of DuckDB without its optimizer (`duckdb_optimizer`). A harness
+exception is counted, not a finding, and fails the run with exit 2.
 
-`--engine spine` asks the new engine, which has no stage rewrites to switch, so each cell runs once. Before the random
-queries come the written ones of `stage_rewrites.py`. Three more classes are accepted, each by a reason in the query and
-the message that goes with it: a refusal the documentation names (`refused_by_name`), a spelling DuckDB doesn't parse
-(`parsed_by_zpq_only`), and an error DuckDB raises over rows the query never reads (`fails_in_duckdb_only`). A fourth,
-`duckdb_optimizer`, is a QUALIFY query whose rows are those of DuckDB without its optimizer.
-
-Usage: fuzz_r.py --zpq BIN --out DIR [--queries N] [--seed S] [--rule RULE] [--fixtures DIR] [--oracle diff|duckdb]
-Needs PyArrow and DuckDB (the Python modules; `--oracle duckdb` needs duckdb 2.0.1).
+Usage: fuzz_r.py --zpq BIN --out DIR [--queries N] [--seed S] [--rule RULE] [--fixtures DIR]
+Needs PyArrow and duckdb 2.0.1 (the Python modules).
 """
 
 import argparse
@@ -59,7 +40,6 @@ import collections
 import concurrent.futures
 import datetime
 import decimal
-import hashlib
 import json
 import math
 import os
@@ -90,9 +70,7 @@ WIDEN_FILES: List[str] = []
 EXTRA_FILES: List[str] = []
 CASE_FILE = ""
 SPECIAL_FILE = ""
-# `--oracle duckdb` asks the generators for answers DuckDB must give the same way: a tie-sensitive window orders by a
-# unique key as well, and a top-level ORDER BY ends in one (the query is then in TOTAL), so the judge compares exactly.
-ORACLE = False
+# Queries whose top-level ORDER BY ends in a unique key: the judge compares their rows in order.
 TOTAL: set = set()
 
 
@@ -113,7 +91,7 @@ def configure(fix_dir: str) -> None:
 
 def total(tag: str, sql: str, ordered: bool = True) -> Tuple[str, str]:
     """`(tag, sql)`, noting for the judge that `sql`'s top-level ORDER BY, when it has one (`ordered`), is a total order."""
-    if ORACLE and ordered:
+    if ordered:
         TOTAL.add(sql)
     return tag, sql
 
@@ -139,25 +117,15 @@ ALL_CASE_COLS = [
     '"__zpq_bkt"', '"__zpq_cnt"', '"__zpq_g0"', '"__zpq_p0"',
 ]
 
-TRACE_RE = re.compile(
-    r"^stage_plan: decision=(\S+) rule=(\S+) reason=(\S+) recognize_us=(\d+)$"
-)
-
-
 @dataclass
 class RunResult:
     rc: int
     stdout: bytes
-    stderr_clean: str
-    stdout_sha: str
     err_class: str
-    decision: Optional[str] = None
-    rule: Optional[str] = None
-    reason: Optional[str] = None
     timed_out: bool = False
 
 
-def classify_err(rc: int, stderr_clean: str, timed_out: bool) -> str:
+def classify_err(rc: int, stderr: str, timed_out: bool) -> str:
     if timed_out or rc == 124:
         return "timeout_124"
     if rc == 0:
@@ -165,12 +133,12 @@ def classify_err(rc: int, stderr_clean: str, timed_out: bool) -> str:
     if rc < 0 or rc >= 128:
         return f"crash_sig_{rc}"
     first_line = ""
-    for line in stderr_clean.splitlines():
+    for line in stderr.splitlines():
         s = line.strip()
         if s:
             first_line = s[:140]
             break
-    if "panic:" in stderr_clean or "reached unreachable" in stderr_clean or "Segmentation fault" in stderr_clean:
+    if "panic:" in stderr or "reached unreachable" in stderr or "Segmentation fault" in stderr:
         return f"panic_{rc}:{first_line}"
     if rc == 2:
         return f"refusal_2:{first_line}"
@@ -179,55 +147,16 @@ def classify_err(rc: int, stderr_clean: str, timed_out: bool) -> str:
     return f"exit_{rc}:{first_line}"
 
 
-def run_zpq(zpq_bin: str, sql: str, fmt: str, threads: int, rewrite_on: Optional[bool], timeout_s: int = 60) -> RunResult:
-    """One query through `zpq`. `rewrite_on` forces the stage rewrites on or off; None leaves the binary's defaults."""
-    env = dict(os.environ)
-    env.pop("ZPQ_STAGE_REWRITE", None)
-    env.pop("ZPQ_STAGE_TRACE", None)
-    env["ZPQ_ENGINE"] = ENGINE
-    if rewrite_on is not None:
-        env["ZPQ_STAGE_REWRITE"] = "1" if rewrite_on else "0"
-    if rewrite_on:
-        env["ZPQ_STAGE_TRACE"] = "1"
+def run_zpq(zpq_bin: str, sql: str, fmt: str, threads: int, timeout_s: int = 60) -> RunResult:
+    """One query through `zpq`."""
     cmd = [zpq_bin, "query", "--query", sql, "--format", fmt, "-j", str(threads)]
-    timed_out = False
     try:
         # `run` kills the child when the timeout expires, so no hung zpq outlives its cell.
-        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, timeout=timeout_s)
-        rc = proc.returncode
-        stdout = proc.stdout
-        stderr_raw = proc.stderr.decode("utf-8", errors="replace")
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout_s)
     except subprocess.TimeoutExpired:
-        timed_out = True
-        rc = 124
-        stdout = b""
-        stderr_raw = "timeout"
-
-    decision = None
-    rule = None
-    reason = None
-    clean_lines = []
-    for line in stderr_raw.splitlines():
-        m = TRACE_RE.match(line.strip())
-        if m:
-            # The first trace line is the top-level decision.
-            if decision is None:
-                decision, rule, reason = m.group(1), m.group(2), m.group(3)
-        else:
-            clean_lines.append(line)
-    stderr_clean = "\n".join(clean_lines)
-    sha = hashlib.sha256(stdout).hexdigest()[:16]
-    return RunResult(
-        rc=rc,
-        stdout=stdout,
-        stderr_clean=stderr_clean,
-        stdout_sha=sha,
-        err_class=classify_err(rc, stderr_clean, timed_out),
-        decision=decision,
-        rule=rule,
-        reason=reason,
-        timed_out=timed_out,
-    )
+        return RunResult(124, b"", "timeout_124", timed_out=True)
+    stderr = proc.stderr.decode("utf-8", errors="replace")
+    return RunResult(proc.returncode, proc.stdout, classify_err(proc.returncode, stderr, False))
 
 
 def val_key(v: Any, arrow_type: pa.DataType) -> Any:
@@ -333,24 +262,9 @@ def compare_ndjson(b_on: bytes, b_off: bytes) -> Tuple[str, str]:
     return "row_diff", "ndjson differ"
 
 
-# Accepted classes. Each is narrow and identified by a positive check, never by the shape of the SQL alone: a cell that
-# merely looks like one stays a finding.
-
-def is_count_nullability(rule: Optional[str], kind: str, detail: str, sql: str) -> bool:
-    """`count_nullability`: Rule 4 arithmetic over `count(*)` is REQUIRED where the baseline says OPTIONAL."""
-    if rule != "count_only_single_partition_ntile" or kind != "nullability_diff":
-        return False
-    parts = [p.strip() for p in detail.split(";") if p.strip()]
-    if parts and all("nullable False vs True" in p for p in parts):
-        return bool(
-            re.search(r"count\s*\(\s*\*\s*\)\s*[\+\-\*/%]|[\+\-\*/%]\s*count\s*\(\s*\*\s*\)|-\s*count\s*\(\s*\*\s*\)", sql, re.I)
-        )
-    return False
-
-
 _duck = threading.local()
 DUCK_SECONDS = 60
-DUCKDB_VERSION = "2.0.1"  # the oracle `--oracle duckdb` is pinned to
+DUCKDB_VERSION = "2.0.1"
 
 
 def duck_table(sql: str, optimize: bool = True) -> Optional[pa.Table]:
@@ -395,7 +309,7 @@ def make_case_twin() -> None:
     pq.write_table(t, case_twin_path())
 
 
-def duck_case_twin(sql: str) -> Optional[pa.Table]:
+def duck_case_twin(sql: str, optimize: bool = True) -> Optional[pa.Table]:
     """DuckDB's answer to a query over the case_cols fixture, from the twin: each quoted column that DuckDB would fold
     into another is renamed in the query, and back in the answer. None where a column is named unquoted, or DuckDB has no
     answer: that spelling is zpq's own rule, which DuckDB cannot settle."""
@@ -418,11 +332,16 @@ def duck_case_twin(sql: str) -> Optional[pa.Table]:
         return tok
 
     twin_sql = _TOKEN.sub(spell, sql.replace(CASE_FILE, case_twin_path()))
-    ref = duck_table(twin_sql) if ok else None
+    ref = duck_table(twin_sql, optimize) if ok else None
     if ref is None:
         return None
     return ref.rename_columns([n[:-len("__up")] if n.endswith("__up") and n[:-len("__up")] in clash else n
                                for n in ref.column_names])
+
+
+def ask_duckdb(sql: str, optimize: bool = True) -> Optional[pa.Table]:
+    """DuckDB's answer, over the twin for a query over the case_cols fixture."""
+    return (duck_case_twin if CASE_FILE and CASE_FILE in sql else duck_table)(sql, optimize)
 
 
 def canon(v: Any, floating: bool, coarse: bool = False) -> Any:
@@ -522,7 +441,7 @@ def tie_risk(sql: str) -> bool:
 
     A window whose ORDER BY has no unique key (`id`) is at risk when it numbers rows, takes a neighbour or an end of
     the frame, or runs a ROWS frame; a window with no ORDER BY at all is at risk when it numbers rows or takes one.
-    The differential mode's DuckDB judge needs this; `--oracle duckdb` makes its answers deterministic at the source.
+    The generators make this deterministic at the source, but for the queries over the case_cols fixture.
     """
     for m in re.finditer(r"(\w+)\s*\([^()]*\)\s+OVER\s*\(([^()]*)\)", sql, re.I):
         func, spec = m.group(1).lower(), m.group(2)
@@ -536,27 +455,6 @@ def tie_risk(sql: str) -> bool:
         if sensitive and not keys & UNIQUE_KEYS:
             return True
     return False
-
-
-def judge_by_duckdb(sql: str, fmt: str, r_on: RunResult, r_off: RunResult) -> Tuple[str, str, str]:
-    """The baseline refused and the rewrite answered, so DuckDB decides. Returns (class, severity, detail):
-
-      corrupt output                          P1  {fmt}_corrupt_on
-      DuckDB refuses, runs out of time, or reads
-      the case_cols fixture (it folds case)   P2  refusal_drift_on_ok
-      other column names or count             P1  {fmt}_schema_diff
-      rows differ, LIMIT without ORDER BY,
-      or a window whose result depends on ties  P2  refusal_drift_on_ok (either engine's rows may be right)
-      rows differ                             P0  {fmt}_row_diff, or {fmt}_order_diff if only the order differs
-      same names and rows                     accepted refusal_to_answer, with names and rows from DuckDB's
-    """
-    drift = ("refusal_drift_on_ok", "P2", f"rewrite answered (rc=0) but baseline failed ({r_off.err_class})")
-    # DuckDB reads `"V"` and `"v"` as one column, so a query over the case_cols fixture goes to DuckDB on a twin of it.
-    ref = duck_case_twin(sql) if CASE_FILE and CASE_FILE in sql else duck_table(sql)
-    if ref is None:
-        return judge_rows(sql, fmt, r_on.stdout, None, drift)
-    cls, sev, detail = judge_rows(sql, fmt, r_on.stdout, ref, drift)
-    return ("refusal_to_answer", "ACCEPTED", f"off={r_off.err_class}") if sev == "OK" else (cls, sev, detail)
 
 
 def same_to_decimal_scale(rows: List[tuple], raw_want: List[tuple], floating: List[bool], ordered: bool) -> bool:
@@ -595,7 +493,7 @@ AGGREGATES = {"count", "sum", "min", "max", "avg", "stddev", "variance", "median
 def named_by_design(names: List[str], want_names: List[str], sql: str = "") -> bool:
     """Whether the names differ only where zpq names an unaliased aggregate by its function (`COUNT`, `sum`) or by the
     call as `sql` writes it (`COUNT(*)`), and DuckDB by its own spelling of the call (`count_star()`, `sum(x)`). zpq's own
-    naming is the contract, as with the rewrites off."""
+    naming is the contract."""
     if len(names) != len(want_names):
         return False
     differing = [(g, w) for g, w in zip(names, want_names) if g != w]
@@ -616,10 +514,10 @@ def named_by_design(names: List[str], want_names: List[str], sql: str = "") -> b
 
 
 def judge_once(sql: str, fmt: str, stdout: bytes, ref: Optional[pa.Table], drift: Tuple[str, str, str],
-               settled: bool = False, strict: bool = False) -> Tuple[str, str, str]:
+               strict: bool = False) -> Tuple[str, str, str]:
     """An answer against DuckDB's. Returns (class, severity, detail); severity `OK` is the same names and rows.
 
-      corrupt output                          P1  {fmt}_corrupt_on
+      corrupt output                          P1  {fmt}_corrupt
       DuckDB has no answer                    `drift`, the caller's P2
       other column names or count             P1  {fmt}_schema_diff; names that differ only in an unaliased
                                               aggregate's header (`COUNT` for `count_star()`): ACCEPTED
@@ -628,16 +526,14 @@ def judge_once(sql: str, fmt: str, stdout: bytes, ref: Optional[pa.Table], drift
       answers where DuckDB answers a DOUBLE     ACCEPTED decimal_vs_double (`avg` over a DECIMAL)
       rows differ                             P0  {fmt}_row_diff, or {fmt}_order_diff if only the order differs
 
-    Rows are compared as DuckDB gives them, in order where the query's ORDER BY is total. `settled` is `--oracle duckdb`,
-    whose generators make every answer deterministic: the ORDER BY of a query in `TOTAL` ends in a unique key, and a window
-    that ties orders by one too. What stays open there is a LIMIT no total ORDER BY fixes: the same number of rows, each
-    one of DuckDB's whole answer without the LIMIT, is ACCEPTED `unordered_limit`. Without `settled` (the differential
-    mode's judge of a refusal) a LIMIT with no ORDER BY, or a window whose result depends on ties, is `drift`.
+    Rows are compared as DuckDB gives them, in order where the query's ORDER BY is total: it then ends in a unique key
+    (`TOTAL`). What stays open is a LIMIT no total ORDER BY fixes: the same number of rows, each one of DuckDB's whole
+    answer without the LIMIT, is ACCEPTED `unordered_limit`.
     """
     try:
         names, rows = answer_table(fmt, stdout)
     except Exception as e:
-        return f"{fmt}_corrupt_on", "P1", f"the {fmt} answer does not parse: {e}"
+        return f"{fmt}_corrupt", "P1", f"the {fmt} answer does not parse: {e}"
     if ref is None:
         return drift
     want_names = ref.schema.names
@@ -659,31 +555,28 @@ def judge_once(sql: str, fmt: str, stdout: bytes, ref: Optional[pa.Table], drift
     got = [tuple(canon(v, floating[i], coarse) for i, v in enumerate(row)) for row in rows]
     want = [tuple(canon(v, floating[i], coarse) for i, v in enumerate(row)) for row in raw_want]
     keywords = top_level_keywords(sql)
-    ordered = sql in TOTAL if settled else "ORDER BY" in keywords
+    ordered = sql in TOTAL
     if (got == want) if ordered else (collections.Counter(got) == collections.Counter(want)):
         return ("header_naming_by_design", "ACCEPTED", f"columns {names} vs DuckDB {want_names}") if renamed else ("match", "OK", "")
     if not coarse and same_to_decimal_scale(rows, raw_want, floating, ordered):
         return "decimal_vs_double", "ACCEPTED", "DECIMAL answer equals DuckDB's DOUBLE at the DECIMAL's scale"
     detail = f"rows {len(got)} vs DuckDB {len(want)}"
-    if settled:
-        if ("LIMIT" in keywords or "OFFSET" in keywords) and not ordered and len(got) == len(want):
-            # Which rows the cut keeps is open; how many, and from where, is not.
-            t = None if CASE_FILE and CASE_FILE in sql else duck_table(without_limit(sql))
-            if t is None or t.num_columns != len(want_names):
-                return drift
-            whole = list(zip(*[c.to_pylist() for c in t.columns]))
-            if fmt == "ndjson":
-                whole = [tuple(r[i] for i in keep) for r in whole]
-            whole = [tuple(canon(v, floating[i], coarse) for i, v in enumerate(r)) for r in whole]
-            judged = [want_names[i] for i in keep] if fmt == "ndjson" else want_names
-            sole = sole_sort_key(sql, judged) if "ORDER BY" in keywords else None
-            # Ties leave the rows open, not the sort key: a single key's column comes out as DuckDB's, in order.
-            if sole is not None and [r[sole] for r in got] != [r[sole] for r in want]:
-                return f"{fmt}_row_diff", "P0", f"{detail}; the sort key's column is not DuckDB's"
-            if not collections.Counter(got) - collections.Counter(whole):
-                return "unordered_limit", "ACCEPTED", f"{detail}; each row is one of DuckDB's whole answer"
-    elif ("LIMIT" in keywords and not ordered) or tie_risk(sql):
-        return drift
+    if ("LIMIT" in keywords or "OFFSET" in keywords) and not ordered and len(got) == len(want):
+        # Which rows the cut keeps is open; how many, and from where, is not.
+        t = ask_duckdb(without_limit(sql))
+        if t is None or t.num_columns != len(want_names):
+            return drift
+        whole = list(zip(*[c.to_pylist() for c in t.columns]))
+        if fmt == "ndjson":
+            whole = [tuple(r[i] for i in keep) for r in whole]
+        whole = [tuple(canon(v, floating[i], coarse) for i, v in enumerate(r)) for r in whole]
+        judged = [want_names[i] for i in keep] if fmt == "ndjson" else want_names
+        sole = sole_sort_key(sql, judged) if "ORDER BY" in keywords else None
+        # Ties leave the rows open, not the sort key: a single key's column comes out as DuckDB's, in order.
+        if sole is not None and [r[sole] for r in got] != [r[sole] for r in want]:
+            return f"{fmt}_row_diff", "P0", f"{detail}; the sort key's column is not DuckDB's"
+        if not collections.Counter(got) - collections.Counter(whole):
+            return "unordered_limit", "ACCEPTED", f"{detail}; each row is one of DuckDB's whole answer"
     if ordered and collections.Counter(got) == collections.Counter(want):
         return f"{fmt}_order_diff", "P0", f"same rows as DuckDB, other order ({detail})"
     return f"{fmt}_row_diff", "P0", f"answer differs from DuckDB ({detail})"
@@ -737,9 +630,9 @@ def nan_explains(ref: pa.Table, other: pa.Table) -> bool:
     return True
 
 
-def judge_rows(sql: str, fmt: str, stdout: bytes, ref: Optional[pa.Table], drift: Tuple[str, str, str],
-               settled: bool = False) -> Tuple[str, str, str]:
-    """`judge_once`, and where that finds other rows (`--oracle duckdb`), against DuckDB's answer to the same query
+def judge_rows(sql: str, fmt: str, stdout: bytes, ref: Optional[pa.Table],
+               drift: Tuple[str, str, str]) -> Tuple[str, str, str]:
+    """`judge_once`, and where that finds other rows, against DuckDB's answer to the same query
     spelled as zpq's documented behaviour reads it. The answer must then match exactly (or be a LIMIT cut of it):
 
       ACCEPTED avg_decimal_type   a DECIMAL `avg()` cast to zpq's documented type: what a CAST, a filter or an ORDER BY
@@ -749,12 +642,12 @@ def judge_rows(sql: str, fmt: str, stdout: bytes, ref: Optional[pa.Table], drift
       ACCEPTED duckdb_optimizer   zpq's rows are those of DuckDB without its optimizer: 2.0.1 loses rows of a NaN
                                   partition when it pushes a QUALIFY condition down
     """
-    verdict = judge_once(sql, fmt, stdout, ref, drift, settled)
-    if not settled or verdict[1] != "P0" or ref is None:
+    verdict = judge_once(sql, fmt, stdout, ref, drift)
+    if verdict[1] != "P0" or ref is None:
         return verdict
     for cls, spelling in (("avg_decimal_type", decimal_avg_spelling), ("nan_min_max", ordered_minmax_spelling)):
         other = spelling(sql)
-        answer = duck_table(other) if other is not None else None
+        answer = ask_duckdb(other) if other is not None else None
         if answer is None or answer.num_columns != ref.num_columns:
             continue
         answer = answer.rename_columns(ref.schema.names)
@@ -762,63 +655,17 @@ def judge_rows(sql: str, fmt: str, stdout: bytes, ref: Optional[pa.Table], drift
             continue
         if sql in TOTAL:
             TOTAL.add(other)
-        found = judge_once(other, fmt, stdout, answer, drift, settled, strict=True)[0]
+        found = judge_once(other, fmt, stdout, answer, drift, strict=True)[0]
         if found in ("match", "header_naming_by_design", "unordered_limit"):
             return cls, "ACCEPTED", f"matches DuckDB's answer to the same query as zpq reads it ({found})"
-    plain = duck_table(sql, optimize=False) if re.search(r"\bQUALIFY\b", sql, re.I) else None
-    if plain is not None and judge_once(sql, fmt, stdout, plain, drift, settled, strict=True)[0] == "match":
+    plain = ask_duckdb(sql, optimize=False) if re.search(r"\bQUALIFY\b", sql, re.I) else None
+    if plain is not None and judge_once(sql, fmt, stdout, plain, drift, strict=True)[0] == "match":
         return "duckdb_optimizer", "ACCEPTED", "matches DuckDB without its optimizer"
     return verdict
 
 
 def crashed(r: RunResult) -> bool:
     return r.timed_out or r.rc < 0 or r.rc >= 128 or r.err_class.startswith("panic_")
-
-
-def compare_cell(sql: str, fmt: str, r_on: RunResult, r_off: RunResult) -> Tuple[str, str, str]:
-    """Returns (class, severity, detail). Severity `OK` is a match, `ACCEPTED` a named accepted class."""
-    if crashed(r_on):
-        return "crash_on", "P1", f"rewrite side crashed or timed out: {r_on.err_class} (baseline={r_off.err_class})"
-    if crashed(r_off):
-        return "crash_off", "P1", f"baseline crashed or timed out: {r_off.err_class} (rewrite={r_on.err_class})"
-
-    if r_on.rc != r_off.rc:
-        if r_on.rc == 0:
-            return judge_by_duckdb(sql, fmt, r_on, r_off)
-        if r_off.rc == 0:
-            return "regression_on_fail", "P2", f"rewrite failed ({r_on.err_class}) but baseline answered (rc=0)"
-        return "exit_class_diff", "P2", f"both failed with different rc: on={r_on.err_class} vs off={r_off.err_class}"
-
-    if r_on.rc != 0:
-        return "match", "OK", ""
-
-    if fmt == "ndjson":
-        if r_on.stdout == r_off.stdout:
-            return "match", "OK", ""
-        kind, detail = compare_ndjson(r_on.stdout, r_off.stdout)
-        if kind == "format_diff":
-            return "literal_format", "ACCEPTED", detail
-        if kind in ("schema_diff", "type_diff"):
-            return f"ndjson_{kind}", "P1", detail
-        return f"ndjson_{kind}", "P0", detail
-
-    # Arrow and Parquet: the logical table plus schema, never the container bytes.
-    try:
-        t_on = read_table(fmt, r_on.stdout)
-    except Exception as e:
-        return f"{fmt}_corrupt_on", "P1", f"pyarrow failed reading the rewrite's {fmt}: {e}"
-    try:
-        t_off = read_table(fmt, r_off.stdout)
-    except Exception as e:
-        return f"{fmt}_corrupt_off", "P1", f"pyarrow failed reading the baseline's {fmt}: {e}"
-    kind, detail = compare_arrow_tables(t_on, t_off)
-    if kind == "equal":
-        return "match", "OK", ""
-    if is_count_nullability(r_on.rule, kind, detail, sql):
-        return "count_nullability", "ACCEPTED", detail
-    if kind in ("schema_diff", "nullability_diff"):
-        return f"{fmt}_{kind}", "P1", detail
-    return f"{fmt}_{kind}", "P0", detail
 
 
 def read_table(fmt: str, data: bytes) -> pa.Table:
@@ -877,7 +724,7 @@ def make_pred(rng: random.Random, col: str, col_kind: str) -> str:
     ops += ["BETWEEN", "MOD", "LIKE", "CASE", "COALESCE", "CONST"]
     op = rng.choice(ops)
     if op == "CONST":
-        # A predicate that reads no column: a rewrite may push it below a window or fold it into a branch.
+        # A predicate that reads no column, which may be tested below a window or decide a branch for good.
         return rng.choice(["1 = 2", "1 = 1", "'a' = 'b'", "1 < 0", "NULL IS NOT NULL"])
     if col_kind == "str":
         if op == "LIKE":
@@ -1004,7 +851,7 @@ def rand_win_call(rng: random.Random, part_cols: List[str], ord_cols: List[str],
             "ROWS BETWEEN CURRENT ROW AND CURRENT ROW",
             "ROWS UNBOUNDED PRECEDING",
         ])
-    if ORACLE and (fn in ORDER_SENSITIVE or frame.startswith("ROWS")) and "id" not in ord_cols:
+    if (fn in ORDER_SENSITIVE or frame.startswith("ROWS")) and "id" not in ord_cols:
         # Which of tied rows a numbering, a neighbour, an end of the frame or a ROWS frame takes is open: `id` closes it.
         # Now and then it is the only key, as a rule's own shape (a prefix, an NTILE) is.
         oterms = ["id" + rng.choice(["", " ASC", " DESC"])] if rng.random() < 0.3 else oterms + ["id"]
@@ -1076,7 +923,7 @@ def gen_rule1_derived(rng: random.Random) -> Tuple[str, str]:
         else:
             in_where = f" WHERE {p1}"
 
-    if ORACLE and tkind != "case" and "id" not in {x.strip('"').lower() for x in inner_items}:
+    if tkind != "case" and "id" not in {x.strip('"').lower() for x in inner_items}:
         inner_items.append("id")  # the derived table keeps the unique key the outer ORDER BY ends in
     inner = f"SELECT {', '.join(inner_items)} FROM '{fpath}'{in_where}"
 
@@ -1107,7 +954,7 @@ def gen_rule1_derived(rng: random.Random) -> Tuple[str, str]:
         if len(out_names) > 1:
             ord_items.append(f"{out_names[1]} ASC")
         ord_items.append(f"{win_aliases[0]} ASC")
-        if ORACLE and tkind != "case":
+        if tkind != "case":
             ord_items.append("id")
         tail += " ORDER BY " + ", ".join(ord_items)
     if rng.random() < 0.45:
@@ -1154,7 +1001,7 @@ def gen_rule1_qualify(rng: random.Random) -> Tuple[str, str]:
             tail += f" ORDER BY {w_alias} {rng.choice(['ASC', 'DESC'])}, {p0}, {o0}"
         else:
             tail += f" ORDER BY {p0} {rng.choice(['ASC', 'DESC'])}, {o0}"
-        if ORACLE and tkind != "case":
+        if tkind != "case":
             tail += ", id"
     if rng.random() < 0.45:
         tail += f" LIMIT {rng.choice([0, 1, 5, 10])}"
@@ -1343,7 +1190,7 @@ def gen_rule3_prefix(rng: random.Random) -> Tuple[str, str]:
                 "ROWS UNBOUNDED PRECEDING",
             ])
         ord_clause = f"{lead} {dir_s}" + (f", {tie} ASC" if tie != lead and rng.random() < 0.7 else "")
-        if ORACLE and (fn in ORDER_SENSITIVE or "ROWS" in frame) and not re.search(r"\bid\b", ord_clause):
+        if (fn in ORDER_SENSITIVE or "ROWS" in frame) and not re.search(r"\bid\b", ord_clause):
             ord_clause += ", id"
         win = f"{call} OVER (ORDER BY {ord_clause}{frame})"
 
@@ -1353,7 +1200,7 @@ def gen_rule3_prefix(rng: random.Random) -> Tuple[str, str]:
 
     w_alias = rng.choice(["w1", '"rn"', '"Rank"'])
     sel_cols = [lead] + ([tie] if tie != lead else []) + [f"{win} AS {w_alias}"]
-    unique = ORACLE and fpath != CASE_FILE and "id" not in (lead, tie)  # a key the ORDER BY ends in
+    unique = fpath != CASE_FILE and "id" not in (lead, tie)  # a key the ORDER BY ends in
     if rng.random() < 0.25 and partitioned:
         win2 = rand_win_call(rng, [lead], [tie], vcols, allow_frame=False)
         sel_cols.append(f"{win2} AS w2")
@@ -1372,7 +1219,7 @@ def gen_rule3_prefix(rng: random.Random) -> Tuple[str, str]:
         if unique:
             ord_tail += ", id"
         ord_tail += lim_s
-    is_total = ORACLE and fpath != CASE_FILE and (not lead_only) and ("id" in (lead, tie) or unique)
+    is_total = fpath != CASE_FILE and (not lead_only) and ("id" in (lead, tie) or unique)
     if wrapped:
         if unique and not lead_only:
             sel_cols.insert(0, "id")
@@ -1483,7 +1330,7 @@ def gen_rule7_count_distinct(rng: random.Random) -> Tuple[str, str]:
 
 
 def gen_special_literals(rng: random.Random) -> Tuple[str, str]:
-    """A literal a rewrite must print back as the same number: an overflowing one became a bare identifier."""
+    """Literals of every spelling, among them numbers past every type's range."""
     lit = rng.choice(["1e309", "-1e309", "1e308", "2.5", "-0.0", "1.50"])
     op = rng.choice(["<", ">", "<=", ">=", "<>"])
     inner = f"SELECT inf, ROW_NUMBER() OVER (PARTITION BY inf ORDER BY id) AS rn FROM '{SPECIAL_FILE}'"
@@ -1640,7 +1487,7 @@ def gen_opt_pushdown(rng: random.Random) -> Tuple[str, str]:
     agg = rng.choice(["count(*) AS c", "sum(v_small) AS c", "min(v_opt) AS c"])
     if rng.random() < 0.15:
         agg = "count(*) AS c, avg(100 // zero_denom) AS bad"
-    ord_k = f" ORDER BY {k} NULLS LAST" if ORACLE or rng.random() < 0.4 else ""
+    ord_k = f" ORDER BY {k} NULLS LAST"
     kind_s = rng.random()
     if kind_s < 0.22:
         # Nested CTEs (2-level) + optional literal folding / NULL key / empty input
@@ -1664,7 +1511,7 @@ def gen_opt_pushdown(rng: random.Random) -> Tuple[str, str]:
         if rng.random() < 0.35:
             rhs = rng.choice(["avg(v_huge)", "v_huge / 2", "f64_nn", "i32_nn", "v_huge + 1"])
             tv = rng.choice(["9007199254740992", "9007199254740993", "0"])
-            ord_u = " ORDER BY k NULLS LAST" if ORACLE or rng.random() < 0.5 else ""
+            ord_u = " ORDER BY k NULLS LAST"
             sql = (f"SELECT k FROM (SELECT v_huge AS k FROM '{f1}' {op} SELECT {rhs} AS k FROM '{f2}') u "
                    f"WHERE k = {tv}{ord_u}")
             return total("opt_union_mixed", sql, bool(ord_u))
@@ -1675,26 +1522,26 @@ def gen_opt_pushdown(rng: random.Random) -> Tuple[str, str]:
     if kind_s < 0.82:
         # LEFT JOIN with ON equivalence vs WHERE on NULL-filled side (incl. derived LEFT JOIN)
         if rng.random() < 0.25:
-            ord_d = " ORDER BY i NULLS LAST" if ORACLE or rng.random() < 0.5 else ""
+            ord_d = " ORDER BY i NULLS LAST"
             sql = (f"SELECT i FROM (SELECT a.id AS i, b.id AS j FROM '{f1}' a "
                    f"LEFT JOIN '{f2}' b ON a.k_nn = b.k_nn) q WHERE j IS NULL{ord_d}")
             return total("opt_derived_left_null", sql, bool(ord_d))
         w = rng.choice([f"l.{k} = {val}", f"r.{k} IS NULL", f"r.{k} = {val2}", f"l.{k} = {val} AND r.{k} IS NULL"])
-        ord_l = f" ORDER BY l.{k} NULLS LAST" if ORACLE or rng.random() < 0.5 else ""
+        ord_l = f" ORDER BY l.{k} NULLS LAST"
         sql = (f"WITH l AS (SELECT {k}, count(*) AS lc FROM '{f1}' GROUP BY {k}), "
                f"r AS (SELECT {k}, count(*) AS rc FROM '{f2}' GROUP BY {k}) "
                f"SELECT l.{k}, l.lc, r.rc FROM l LEFT JOIN r ON l.{k} = r.{k} WHERE {w}{ord_l}")
         return total("opt_left_join", sql, bool(ord_l))
     if kind_s < 0.88:
         # Window derived table with string-vs-number implicit cast guard
-        ord_w = " ORDER BY id" if ORACLE or rng.random() < 0.5 else ""
+        ord_w = " ORDER BY id"
         sql = (f"SELECT id FROM (SELECT id, s_nn, row_number() OVER (PARTITION BY s_nn ORDER BY id) AS rn "
                f"FROM '{f1}') t WHERE rn = 1 AND s_nn = 1 + 1{ord_w}")
         return total("opt_win_str_cast", sql, bool(ord_w))
     # Multi-reader CTE (same/different filters -> OR pushdown, or self LEFT JOIN)
     j = rng.choice(["JOIN", "LEFT JOIN"])
     w = rng.choice([f"q1.{k} = {val} AND q2.{k} = {val2}", f"q1.{k} = {val}", f"q2.{k} IS NULL"])
-    ord_q = f" ORDER BY q1.{k} NULLS LAST, q2.{k} NULLS LAST" if ORACLE or rng.random() < 0.5 else ""
+    ord_q = f" ORDER BY q1.{k} NULLS LAST, q2.{k} NULLS LAST"
     sql = (f"WITH q AS (SELECT {k}, count(*) AS c FROM '{f1}' GROUP BY {k}) "
            f"SELECT q1.{k} AS k1, q1.c AS c1, q2.c AS c2 FROM q q1 {j} q q2 "
            f"ON q1.{k} = q2.{k} WHERE {w}{ord_q}")
@@ -1728,7 +1575,7 @@ CELLS = [(fmt, threads) for fmt in ("ndjson", "arrow", "parquet") for threads in
 
 
 def same_answer(fmt: str, a: RunResult, b: RunResult) -> bool:
-    """Whether two runs of one side answered alike: by logical value, not by bytes."""
+    """Whether two runs answered alike: by logical value, not by bytes."""
     if a.rc != b.rc:
         return False
     if a.rc != 0 or a.stdout == b.stdout:
@@ -1741,40 +1588,7 @@ def same_answer(fmt: str, a: RunResult, b: RunResult) -> bool:
         return False
 
 
-def eval_query(args_tuple) -> Dict[str, Any]:
-    idx, tag, sql, zpq_bin, timeout_s = args_tuple
-    cells = []
-    first: Optional[RunResult] = None
-    on_runs: Dict[Tuple[str, int], RunResult] = {}
-    for fmt, threads in CELLS:
-        r_on = run_zpq(zpq_bin, sql, fmt, threads, rewrite_on=True, timeout_s=timeout_s)
-        on_runs[(fmt, threads)] = r_on
-        first = first or r_on
-        r_off = run_zpq(zpq_bin, sql, fmt, threads, rewrite_on=False, timeout_s=timeout_s)
-        cls, sev, detail = compare_cell(sql, fmt, r_on, r_off)
-        cells.append({"fmt": fmt, "threads": threads, "cls": cls, "sev": sev, "detail": detail,
-                      "rc_on": r_on.rc, "rc_off": r_off.rc, "err_on": r_on.err_class, "err_off": r_off.err_class})
-
-    # With the rewrite forced on, -j 1 and -j 16 must answer alike in every format.
-    thread_mismatch = None
-    for fmt in ("ndjson", "arrow", "parquet"):
-        if not same_answer(fmt, on_runs[(fmt, 1)], on_runs[(fmt, 16)]):
-            thread_mismatch = f"{fmt}: -j1 (rc={on_runs[(fmt, 1)].rc}) vs -j16 (rc={on_runs[(fmt, 16)].rc})"
-            break
-
-    return {
-        "idx": idx,
-        "tag": tag,
-        "sql": sql,
-        "decision": first.decision or "bypass",
-        "rule": first.rule or "none",
-        "reason": first.reason or "none",
-        "thread_mismatch": thread_mismatch,
-        "cells": cells,
-    }
-
-
-# What the new engine refuses by name and DuckDB answers: the start of the error, and what the query has to have in it.
+# What zpq refuses by name and DuckDB answers: the start of the error, and what the query has to have in it.
 REFUSED_BY_NAME = (
     (r"refusal_2:sql: column \d+ of the set operation has different types on its two sides", r"\bUNION\b|\bINTERSECT\b|\bEXCEPT\b"),
     (r"refusal_2:zpq query: the default of lag / lead does not fit the type of its column", r"\b(lag|lead)\("),
@@ -1787,7 +1601,7 @@ REFUSED_BY_NAME = (
     (r"refusal_2:sql: a frame on ntile is not supported", r"\bntile\("),
     (r"refusal_2:sql: the number of buckets of ntile is out of range", r"\bNTILE\(99999999999999\)"),
     # Two columns of a derived table whose names differ in case only.
-    (r"refusal_2:zpq query: output column `\w+` is defined more than once", r"\bv AS tag\b|\bk, K\b"),
+    (r"refusal_2:zpq query: output column `\w+` is defined more than once", r"\bv AS tag\b|\bk, K\b|/case_cols\.parquet"),
 )
 # What zpq's parser takes and DuckDB's doesn't: an empty name, a name in brackets, QUALIFY as the name of a table.
 PARSED_BY_ZPQ_ONLY = re.compile(r'\bAS ""|\bAS \[\w+\]|\bQUALIFY\s*$', re.IGNORECASE)
@@ -1820,14 +1634,14 @@ def compare_to_duckdb(sql: str, fmt: str, r: RunResult, ref: Optional[pa.Table],
       zpq answers, DuckDB has no answer        P2  refusal_drift_on_ok
       zpq refuses, DuckDB answers              P2  refusal_vs_duckdb
       zpq answers: names and rows are judged as `judge_rows` does, with the same accepted classes
-      the case_cols fixture (DuckDB folds case) is `oracle_skipped`, ACCEPTED, and counted
-      with `--engine spine`, what one of the two is known to refuse is ACCEPTED and counted (`known_difference`)
+      a query over names that DuckDB folds and the twin can't tell apart is `oracle_skipped`, ACCEPTED, and counted
+      what one of the two is known to refuse is ACCEPTED and counted (`known_difference`)
     """
     if crashed(r):
         return "crash", "P1", f"zpq crashed or timed out: {r.err_class}"
     if skipped:
-        return "oracle_skipped", "ACCEPTED", "DuckDB folds case, so it cannot judge this fixture"
-    if ENGINE == "spine" and (r.rc == 0) == (ref is None):
+        return "oracle_skipped", "ACCEPTED", "DuckDB folds the case of these names"
+    if (r.rc == 0) == (ref is None):
         known = known_difference(sql, r, duck_said)
         if known:
             return known, "ACCEPTED", r.err_class
@@ -1836,36 +1650,26 @@ def compare_to_duckdb(sql: str, fmt: str, r: RunResult, ref: Optional[pa.Table],
             return "match", "OK", ""
         return "refusal_vs_duckdb", "P2", f"zpq refused ({r.err_class}) where DuckDB answers"
     drift = ("refusal_drift_on_ok", "P2", "zpq answered where DuckDB refused or ran out of time")
-    return judge_rows(sql, fmt, r.stdout, ref, drift, settled=True)
+    return judge_rows(sql, fmt, r.stdout, ref, drift)
 
 
-REWRITE = "both"  # `--rewrite`: which stage-rewrite settings `--oracle duckdb` runs zpq under
-ENGINE = "today"  # `--engine`: what zpq runs the queries with. The stage rewrites are the earlier engine's alone
-
-
-def eval_query_duckdb(args_tuple) -> Dict[str, Any]:
-    """`eval_query` for `--oracle duckdb`: zpq with the stage rewrites on and/or off, in every cell, against DuckDB's one
-    answer. The decision the stage planner traces for the query (the first cell with rewrites on) is the fire rate."""
+def eval_query(args_tuple) -> Dict[str, Any]:
+    """One query in every cell against DuckDB's one answer."""
     idx, tag, sql, zpq_bin, timeout_s = args_tuple
-    skipped = "/case_cols.parquet" in sql  # `CASE_FILE`, or the written queries' own file of that kind
-    ref = None if skipped else duck_table(sql)
+    ref, skipped = None, "/case_cols.parquet" in sql  # `CASE_FILE`, or the written queries' own file of that kind
+    if not skipped or (CASE_FILE in sql and not tie_risk(sql)):
+        ref = ask_duckdb(sql)
+        skipped = skipped and ref is None
     duck_said = "" if skipped else _duck.said
-    cells, thread_mismatch, first = [], None, None
-    for mode in ("new engine",) if ENGINE == "spine" else ("on", "off") if REWRITE == "both" else (REWRITE,):
-        runs = {}
-        for fmt, threads in CELLS:
-            r = runs[(fmt, threads)] = run_zpq(zpq_bin, sql, fmt, threads, rewrite_on=None if ENGINE == "spine" else mode == "on", timeout_s=timeout_s)
-            first = first or (r if mode == "on" else None)
-            cls, sev, detail = compare_to_duckdb(sql, fmt, r, ref, skipped, duck_said)
-            cells.append({"mode": mode, "fmt": fmt, "threads": threads, "cls": cls, "sev": sev, "detail": detail,
-                          "rc_on": r.rc, "rc_off": None, "err_on": r.err_class, "err_off": None})
-        for fmt in ("ndjson", "arrow", "parquet"):
-            if not thread_mismatch and not same_answer(fmt, runs[(fmt, 1)], runs[(fmt, 16)]):
-                thread_mismatch = f"{mode}, {fmt}: -j1 (rc={runs[(fmt, 1)].rc}) vs -j16 (rc={runs[(fmt, 16)].rc})"
-    admitted = first is not None and first.decision == "admit"
-    return {"idx": idx, "tag": tag, "sql": sql, "decision": (first.decision if first else None) or "none",
-            "rule": (first.rule if admitted else None) or "none", "reason": "none",
-            "thread_mismatch": thread_mismatch, "cells": cells}
+    cells, thread_mismatch, runs = [], None, {}
+    for fmt, threads in CELLS:
+        r = runs[(fmt, threads)] = run_zpq(zpq_bin, sql, fmt, threads, timeout_s=timeout_s)
+        cls, sev, detail = compare_to_duckdb(sql, fmt, r, ref, skipped, duck_said)
+        cells.append({"fmt": fmt, "threads": threads, "cls": cls, "sev": sev, "detail": detail, "rc": r.rc, "err": r.err_class})
+    for fmt in ("ndjson", "arrow", "parquet"):
+        if not thread_mismatch and not same_answer(fmt, runs[(fmt, 1)], runs[(fmt, 16)]):
+            thread_mismatch = f"{fmt}: -j1 (rc={runs[(fmt, 1)].rc}) vs -j16 (rc={runs[(fmt, 16)].rc})"
+    return {"idx": idx, "tag": tag, "sql": sql, "thread_mismatch": thread_mismatch, "cells": cells}
 
 
 def self_test() -> None:
@@ -1884,7 +1688,7 @@ def self_test() -> None:
             TOTAL.discard(sql)
             if is_total:
                 TOTAL.add(sql)
-            return judge_rows(sql, "ndjson", out, ref, ("refusal_drift_on_ok", "P2", ""), True)[0:2]
+            return judge_rows(sql, "ndjson", out, ref, ("refusal_drift_on_ok", "P2", ""))[0:2]
 
         ROW_DIFF, ORDER_DIFF, P0 = "ndjson_row_diff", "ndjson_order_diff", "P0"
         # A total ORDER BY is compared in order and exactly.
@@ -1936,7 +1740,7 @@ def self_test() -> None:
                         w_.write_table(table)
                 else:
                     pq.write_table(table, sink)
-                got = judge_rows(dsql, fmt, sink.getvalue().to_pybytes(), ref, ("refusal_drift_on_ok", "P2", ""), True)[0:2]
+                got = judge_rows(dsql, fmt, sink.getvalue().to_pybytes(), ref, ("refusal_drift_on_ok", "P2", ""))[0:2]
                 assert (got == want) if want else got[1] == "P0", (fmt, value, got)
         assert top_level_keywords(f"SELECT * FROM (SELECT * FROM t LIMIT 1 OFFSET 2) ORDER BY k") == {"ORDER BY"}
         # A header that is the item's own text is zpq's; another call's text, or a wrong value under it, is not.
@@ -1953,7 +1757,7 @@ def self_test() -> None:
             with pa_ipc.new_stream(sink, table.schema) as w_:
                 w_.write_table(table)
             TOTAL.discard(sql)
-            return judge_rows(sql, "arrow", sink.getvalue().to_pybytes(), duck_table(sql), ("refusal_drift_on_ok", "P2", ""), True)[0:2]
+            return judge_rows(sql, "arrow", sink.getvalue().to_pybytes(), duck_table(sql), ("refusal_drift_on_ok", "P2", ""))[0:2]
 
         wrong = ("arrow_row_diff", P0)
         cast = f"SELECT CAST(avg(m) AS DOUBLE) AS a FROM '{d}/m.parquet'"
@@ -1972,26 +1776,13 @@ def self_test() -> None:
 
         def against(sql: str, duck: float, got: Any) -> tuple:
             out = json.dumps({"m": got}).encode() + b"\n"
-            return judge_rows(sql, "ndjson", out, pa.table({"m": [duck]}), ("refusal_drift_on_ok", "P2", ""), True)[0:2]
+            return judge_rows(sql, "ndjson", out, pa.table({"m": [duck]}), ("refusal_drift_on_ok", "P2", ""))[0:2]
 
         top = f"SELECT max(f) AS m FROM '{d}/n.parquet'"  # DuckDB's own max() here is 10.0 in one plan, NaN in another
         assert against(top, 10.0, "NaN") == ("nan_min_max", "ACCEPTED")
         assert against(top, 10.0, 11.0) == (ROW_DIFF, P0)
         assert against(top, float("nan"), 10.0) == (ROW_DIFF, P0)  # not what the ordering gives either
         assert against(f"SELECT max(f) AS m FROM '{d}/p.parquet'", 9.0, 10.0) == (ROW_DIFF, P0)  # no NaN to explain it
-        # A refusal turned answer (the baseline refuses, the rewrite answers) is accepted only where DuckDB gives the same
-        # answer: a right one passes, a wrong one is a finding, and what DuckDB cannot settle stays a P2.
-        def refusal_turned_answer(sql: str, rows: List[tuple]) -> tuple:
-            out = b"".join(json.dumps({"k": r[0], "v": r[1]}).encode() + b"\n" for r in rows)
-            on = RunResult(0, out, "", "", "ok")
-            off = RunResult(2, b"", "unexpected character in expression", "", "other")
-            return judge_by_duckdb(sql, "ndjson", on, off)[0:2]
-
-        q = f"SELECT k, v FROM '{path}' ORDER BY k, v"
-        good = [(1, 10), (1, 20), (1, 30), (2, 40), (3, 50), (4, 60)]
-        assert refusal_turned_answer(q, good) == ("refusal_to_answer", "ACCEPTED")
-        assert refusal_turned_answer(q, good[:-1] + [(4, 61)]) == (ROW_DIFF, P0)
-        assert refusal_turned_answer(q, good[:-1]) == (ROW_DIFF, P0)
         # The case_cols fixture (columns DuckDB folds into one) is judged on its twin: the same rule for a right answer
         # and a wrong one, and no answer where a folded column is named unquoted.
         global CASE_FILE
@@ -2002,15 +1793,14 @@ def self_test() -> None:
 
             def case(sql: str, rows: List[tuple]) -> tuple:
                 out = b"".join(json.dumps({"K": r[0], "id": r[1]}).encode() + b"\n" for r in rows)
-                return judge_by_duckdb(sql, "ndjson", RunResult(0, out, "", "", "ok"),
-                                       RunResult(2, b"", "refused", "", "other"))[0:2]
+                return judge_rows(sql, "ndjson", out, ask_duckdb(sql), ("refusal_drift_on_ok", "P2", ""))[0:2]
 
             cq = f"SELECT \"K\", \"id\" FROM '{CASE_FILE}' WHERE \"k\" = 1 ORDER BY \"id\""
             # The twin is written once, ahead of the workers: sixteen threads judging at once all read the whole file.
             with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
                 got = list(pool.map(lambda _: case(cq, [(10, 1), (20, 2)]), range(64)))
-            assert got == [("refusal_to_answer", "ACCEPTED")] * 64, set(got)
-            assert case(cq, [(10, 1), (20, 2)]) == ("refusal_to_answer", "ACCEPTED")
+            assert got == [("match", "OK")] * 64, set(got)
+            assert case(cq, [(10, 1), (20, 2)]) == ("match", "OK")
             assert case(cq, [(1, 1), (1, 2)])[1] == "P0"  # the lower-case k read as "K"
             assert case(cq, [(10, 1), (21, 2)])[1] == "P0"
             assert case(cq.replace('"K"', "K"), [(10, 1), (20, 2)]) == ("refusal_drift_on_ok", "P2")
@@ -2022,7 +1812,7 @@ def self_test() -> None:
     assert not named_by_design(["COUNT(*)"], ["count_star()"], "SELECT count(*) FROM t")
     # Only the refusal that is known, in a query that has the reason for it, is accepted.
     def known(sql: str, rc: int, said: str, duck_said: str = "") -> Optional[str]:
-        return known_difference(sql, RunResult(rc, b"", "", "", said), duck_said)
+        return known_difference(sql, RunResult(rc, b"", said), duck_said)
 
     named = "refusal_2:sql: a WINDOW clause is not supported"
     assert known("SELECT 1 WINDOW w AS ()", 2, named) == "refused_by_name"
@@ -2033,19 +1823,14 @@ def self_test() -> None:
     assert known("SELECT a", 0, "ok", "Invalid Input Error: Division by zero in it") is None
     # What the generators make deterministic: a window that depends on ties orders by `id` too, and one that does not
     # does not.
-    global ORACLE
-    saved, ORACLE = ORACLE, True
-    try:
-        rng = random.Random(7)
-        sensitive = ("row_number(", "ntile(", "lag(", "lead(", "first_value(", "last_value(", "nth_value(")
-        for _ in range(400):
-            call = rand_win_call(rng, ["k_nn"], ["v_small"], ["v_opt"])
-            if call.startswith(sensitive) or "ROWS" in call:
-                assert re.search(r"\bid\b", call), call
-            else:
-                assert " id" not in call and "id " not in call.replace("OVER", ""), call
-    finally:
-        ORACLE = saved
+    rng = random.Random(7)
+    sensitive = ("row_number(", "ntile(", "lag(", "lead(", "first_value(", "last_value(", "nth_value(")
+    for _ in range(400):
+        call = rand_win_call(rng, ["k_nn"], ["v_small"], ["v_opt"])
+        if call.startswith(sensitive) or "ROWS" in call:
+            assert re.search(r"\bid\b", call), call
+        else:
+            assert " id" not in call and "id " not in call.replace("OVER", ""), call
     print("[fuzz_r] self-test ok")
 
 
@@ -2055,7 +1840,7 @@ def guarded(evaluate):
         try:
             return evaluate(task)
         except Exception as e:
-            return {"idx": task[0], "tag": task[1], "sql": task[2], "decision": "none", "rule": "none", "reason": "none",
+            return {"idx": task[0], "tag": task[1], "sql": task[2],
                     "thread_mismatch": None, "cells": [], "harness_error": f"{type(e).__name__}: {e}"[:300]}
     return run
 
@@ -2073,17 +1858,12 @@ def ensure_fixtures(fix_dir: str, timeout_s: int) -> None:
 
 
 def written_queries(out: str) -> List[Tuple[str, str]]:
-    """The queries that `stage_rewrites.py` holds the earlier engine to, over files of their own. Its tight budget for one
-    of them isn't kept: that is about the earlier engine."""
-    import stage_rewrites as written
+    """The queries of `stage_queries.py`, over files of their own."""
+    import stage_queries
 
     folder = Path(out, "written")
     folder.mkdir(exist_ok=True)
-    written.build_reviewer_fixtures(folder)
-    written.build_matrix_fixtures(folder)
-    matrix, declined = written.portable_61_plus_3_cases(folder)
-    cases = [*written.reviewer_cases(folder), *written.duckdb_cases(folder), *matrix, *declined, *written.generated_cases(folder)]
-    return [(f"written_{case[0]}", case[1]) for case in cases]
+    return [(f"written_{name}", sql) for name, sql in stage_queries.queries(folder)]
 
 
 def check_indexed_pages(args):
@@ -2131,24 +1911,14 @@ def main() -> int:
     ap.add_argument("--fixtures", help="fixture directory (default: OUT/fixtures, built by fuzz_r_fixtures.py)")
     ap.add_argument("--workers", type=int, default=os.cpu_count() or 8)
     ap.add_argument("--timeout", type=int, default=60, help="seconds each zpq child may run")
-    ap.add_argument("--oracle", choices=["diff", "duckdb"], default="diff",
-                    help="diff: stage rewrites on vs off (default); duckdb: zpq against DuckDB %s" % DUCKDB_VERSION)
-    ap.add_argument("--rewrite", choices=["on", "off", "both"], default="both",
-                    help="with --oracle duckdb: the stage-rewrite settings zpq runs under (default: both, each judged "
-                         "against DuckDB's answer; the rewrites are off by default, so `off` alone never tests them)")
-    ap.add_argument("--engine", choices=["spine", "today"], default="today",
-                    help="spine: the engine that zpq uses, against DuckDB (needs --oracle duckdb); today: the earlier "
-                         "engine, which only a zpq built with -Dengine-switch can be told to use")
     args = ap.parse_args()
-    if args.engine == "spine" and args.oracle != "duckdb":
-        ap.error("--engine spine has no stage rewrites to compare: give --oracle duckdb")
     if args.self_test:
         self_test()
         return 0
     if not args.out:
         ap.error("--out is required")
-    if args.oracle == "duckdb" and duckdb.__version__ != DUCKDB_VERSION:
-        print(f"[fuzz_r] --oracle duckdb needs the duckdb module at {DUCKDB_VERSION}, found {duckdb.__version__}",
+    if duckdb.__version__ != DUCKDB_VERSION:
+        print(f"[fuzz_r] needs the duckdb module at {DUCKDB_VERSION}, found {duckdb.__version__}",
               file=sys.stderr)
         return 2
 
@@ -2160,20 +1930,14 @@ def main() -> int:
     configure(fix_dir)
     make_case_twin()
 
-    global ORACLE, REWRITE, ENGINE
-    ENGINE = args.engine
-    ORACLE = args.oracle == "duckdb"
-    REWRITE = args.rewrite
     t0 = time.time()
     queries = generate_batch(args.seed, args.queries, args.rule)
-    if args.engine == "spine" and args.rule == "all":
+    if args.rule == "all":
         queries = written_queries(args.out) + queries
     total_q = len(queries)
     print(f"[fuzz_r] {total_q} queries (rule={args.rule}, seed={args.seed}, workers={args.workers})", flush=True)
 
-    rules = collections.Counter()
     classes = collections.Counter()
-    by_mode: Dict[str, collections.Counter] = collections.defaultdict(collections.Counter)
     finding_queries = 0
     thread_mismatches = 0
     harness_errors: List[str] = []
@@ -2181,31 +1945,28 @@ def main() -> int:
     judged = 0
     causes = set()
 
-    evaluate = guarded(eval_query_duckdb if args.oracle == "duckdb" else eval_query)
+    evaluate = guarded(eval_query)
     tasks = [(i, tag, sql, os.path.abspath(args.zpq), args.timeout) for i, (tag, sql) in enumerate(queries)]
     with open(os.path.join(args.out, "all.jsonl"), "w") as fout, \
             open(os.path.join(args.out, "findings.jsonl"), "w") as ffind, \
             concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as ex:
         for done_i, res in enumerate(ex.map(evaluate, tasks), 1):
             fout.write(json.dumps(res) + "\n")
-            rules[res["rule"]] += 1
             if "harness_error" in res:
                 harness_errors.append(f"{res['idx']}: {res['harness_error']}")
             found = False
             if res["thread_mismatch"]:
                 thread_mismatches += 1
                 found = True
-                causes.add(res["rule"] + "/threads")
+                causes.add("threads")
             # Two runs that fail alike match, so a binary that answers nothing would too.
-            judged += any(cell["rc_on"] == 0 or cell["rc_off"] == 0 for cell in res["cells"])
+            judged += any(cell["rc"] == 0 for cell in res["cells"])
             for cell in res["cells"]:
                 key = f"{cell['sev']}:{cell['cls']}"
                 classes[key] += 1
-                if "mode" in cell:
-                    by_mode[cell["mode"]][key] += 1
                 if is_finding(cell["sev"]):
                     found = True
-                    causes.add("/".join((res["rule"], cell["sev"], cell["cls"])))
+                    causes.add("/".join((cell["sev"], cell["cls"])))
                     examples.setdefault(key, {"sql": res["sql"], "fmt": cell["fmt"], "threads": cell["threads"],
                                               "detail": cell["detail"][:300]})
             if found:
@@ -2218,27 +1979,16 @@ def main() -> int:
     elapsed = time.time() - t0
     findings = {k: v for k, v in classes.items() if is_finding(k.split(":")[0])}
     summary = {
-        "queries": total_q, "seed": args.seed, "rule": args.rule, "oracle": args.oracle, "seconds": round(elapsed, 1),
-        "rules": dict(rules), "classes": dict(classes), "finding_queries": finding_queries,
-        "rewrite": args.rewrite if args.oracle == "duckdb" else None, "by_mode": {m: dict(c) for m, c in by_mode.items()},
+        "queries": total_q, "seed": args.seed, "rule": args.rule, "seconds": round(elapsed, 1),
+        "classes": dict(classes), "finding_queries": finding_queries,
         "thread_mismatches": thread_mismatches, "harness_errors": harness_errors, "examples": examples,
     }
     with open(os.path.join(args.out, "summary.json"), "w") as f:
         json.dump(summary, f, indent=1, sort_keys=True)
     draw_report.write(args.out, args.zpq, args.seed, judged, causes)
     print(f"[fuzz_r] done in {elapsed:.1f}s: {total_q} queries, {judged} answered", flush=True)
-    if by_mode:
-        print("  rules the stage planner admitted (rewrites on):")
-        for rule, n in sorted(rules.items()):
-            if rule != "none":
-                print(f"    {rule:46s} {n:6d}")
-    else:
-        print("  rules:", dict(rules))
-    for mode, counts in sorted(by_mode.items(), reverse=True) or [("", classes)]:
-        if mode:
-            print(f"  -- {mode}" if args.engine == "spine" else f"  -- rewrite {mode}")
-        for key, n in sorted(counts.items()):
-            print(f"  {key:44s} {n:8d}" + ("   <- finding" if is_finding(key.split(":")[0]) else ""))
+    for key, n in sorted(classes.items()):
+        print(f"  {key:44s} {n:8d}" + ("   <- finding" if is_finding(key.split(":")[0]) else ""))
     print(f"  thread_mismatches {thread_mismatches}")
     print(f"  harness_errors {len(harness_errors)}" + "".join(f"\n    {e}" for e in harness_errors[:5]))
     # Findings and nondeterminism fail the run; accepted classes and matches do not.

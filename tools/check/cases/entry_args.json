@@ -7,17 +7,17 @@
     {
       "id": "entry_args:route",
       "cli": ["query", "--query", "SELECT sum(x * 2 + 1) AS a, sum(x * x) AS b, min(x + 1) AS c, max(x - 7) AS e, avg(x * 3) AS f, count(x * 2) AS g, count(DISTINCT x % 7) AS h, sum(d * 3) AS i, max(d * d) AS j, min(s || 'q') AS k FROM '{path}'", "--summary=json"],
-      "oracle": {"compare": "ordered", "sql": "SELECT sum(x * 2 + 1) AS a, sum(x * x) AS b, min(x + 1) AS c, max(x - 7) AS e, avg(x * 3) AS f, count(x * 2) AS g, count(DISTINCT x % 7) AS h, sum(d * 3) AS i, max(d * d) AS j, min(s || 'q') AS k FROM '{path}'", "took": ["entry_args"]}
+      "oracle": {"compare": "ordered", "sql": "SELECT sum(x * 2 + 1) AS a, sum(x * x) AS b, min(x + 1) AS c, max(x - 7) AS e, avg(x * 3) AS f, count(x * 2) AS g, count(DISTINCT x % 7) AS h, sum(d * 3) AS i, max(d * d) AS j, min(s || 'q') AS k FROM '{path}'"}
     },
     {
       "id": "entry_args:filtered",
       "cli": ["query", "--query", "SELECT sum(x * 2) FILTER (WHERE y > 0) AS a, sum(x * 3) AS b FROM '{path}' WHERE x <> 3", "--summary=json"],
-      "oracle": {"compare": "ordered", "sql": "SELECT sum(x * 2) FILTER (WHERE y > 0) AS a, sum(x * 3) AS b FROM '{path}' WHERE x <> 3", "took": ["entry_args"]}
+      "oracle": {"compare": "ordered", "sql": "SELECT sum(x * 2) FILTER (WHERE y > 0) AS a, sum(x * 3) AS b FROM '{path}' WHERE x <> 3"}
     },
     {
       "id": "entry_args:nulls",
       "cli": ["query", "--query", "SELECT sum(n * 2) AS a, count(n + 1) AS b, sum(coalesce(n, 1) * 2) AS c FROM '{path}'", "--summary=json"],
-      "oracle": {"compare": "ordered", "sql": "SELECT sum(n * 2) AS a, count(n + 1) AS b, sum(coalesce(n, 1) * 2) AS c FROM '{path}'", "took": ["entry_args"]}
+      "oracle": {"compare": "ordered", "sql": "SELECT sum(n * 2) AS a, count(n + 1) AS b, sum(coalesce(n, 1) * 2) AS c FROM '{path}'"}
     },
     {
       "id": "entry_args:unused-entries-overflow",
@@ -29,11 +29,11 @@
       "cli": ["query", "--query", "SELECT sum(x * 100000000) AS a FROM '{path}'", "--summary=json"],
       "refuse": {"error": "IntegerOverflowMul", "diag": "integer overflow in *", "exit": 1}
     },
-    {"id": "entry_args:double-bits", "axes": [{"jobs": 1, "force": {"ZPQ_ENCODED": "0"}}, {"jobs": 1, "force": {"ZPQ_ENCODED": "1"}}, {"jobs": 4, "force": {"ZPQ_ENCODED": "1"}}, {"jobs": 16, "force": {"ZPQ_ENCODED": "1"}}], "cli": ["query", "--query", "SELECT sum(d * 1000000.1 + 0.3) AS a, sum(d / 7) AS b, avg(d * d * 0.7) AS c, sum(d * 1000000.1) FILTER (WHERE d < 2) AS e FROM '{path}'"], "oracle": {"compare": "pinned", "rows": [{"a": 390000099000, "b": 55714.28571428572, "c": 3.5945, "e": 95000009500}], "why": "A sum of DOUBLEs is the exact sum rounded once, and the average is that by the count: Python's math.fsum over the file. DuckDB adds up as it reads."}},
+    {"id": "entry_args:double-bits", "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}], "cli": ["query", "--query", "SELECT sum(d * 1000000.1 + 0.3) AS a, sum(d / 7) AS b, avg(d * d * 0.7) AS c, sum(d * 1000000.1) FILTER (WHERE d < 2) AS e FROM '{path}'"], "oracle": {"compare": "pinned", "rows": [{"a": 390000099000, "b": 55714.28571428572, "c": 3.5945, "e": 95000009500}], "why": "A sum of DOUBLEs is the exact sum rounded once, and the average is that by the count: Python's math.fsum over the file. DuckDB adds up as it reads."}},
     {
       "id": "entry_args:split-sum",
       "cli": ["query", "--query", "SELECT sum(x - y) AS a, sum(y + x) AS b, sum(x - y) FILTER (WHERE y > 0) AS c, sum(y - x) AS e FROM '{path}'", "--summary=json"],
-      "oracle": {"compare": "ordered", "sql": "SELECT sum(x - y) AS a, sum(y + x) AS b, sum(x - y) FILTER (WHERE y > 0) AS c, sum(y - x) AS e FROM '{path}'", "took": ["split_sum"]}
+      "oracle": {"compare": "ordered", "sql": "SELECT sum(x - y) AS a, sum(y + x) AS b, sum(x - y) FILTER (WHERE y > 0) AS c, sum(y - x) AS e FROM '{path}'"}
     },
     {
       "id": "entry_args:split-sum-nulls",
@@ -53,7 +53,7 @@
     {
       "id": "entry_args:case-key",
       "cli": ["query", "--query", "SELECT CASE WHEN x < 10 THEN 'small' WHEN x < 30 THEN 'mid' ELSE 'big' END AS k, count(*) AS c, sum(y) AS a FROM '{path}' GROUP BY 1 ORDER BY 1", "--summary=json"],
-      "oracle": {"compare": "ordered", "sql": "SELECT CASE WHEN x < 10 THEN 'small' WHEN x < 30 THEN 'mid' ELSE 'big' END AS k, count(*) AS c, sum(y) AS a FROM '{path}' GROUP BY 1 ORDER BY 1", "took": ["entry_keys"]}
+      "oracle": {"compare": "ordered", "sql": "SELECT CASE WHEN x < 10 THEN 'small' WHEN x < 30 THEN 'mid' ELSE 'big' END AS k, count(*) AS c, sum(y) AS a FROM '{path}' GROUP BY 1 ORDER BY 1"}
     },
     {
       "id": "entry_args:case-key-nulls",
@@ -78,7 +78,7 @@
     {
       "id": "entry_args:case-argument",
       "cli": ["query", "--query", "SELECT sum(CASE WHEN x < 10 THEN 1 ELSE 0 END) AS a, max(CASE WHEN x < 10 THEN x * 3 ELSE 0 - x END) AS b, min(CASE WHEN s = '7' OR s = '9' THEN 'hit' ELSE 'miss' END) AS c, sum(CASE WHEN x = 0 THEN 0 ELSE 1000 // x END) AS e FROM '{path}'", "--summary=json"],
-      "oracle": {"compare": "ordered", "sql": "SELECT sum(CASE WHEN x < 10 THEN 1 ELSE 0 END) AS a, max(CASE WHEN x < 10 THEN x * 3 ELSE 0 - x END) AS b, min(CASE WHEN s = '7' OR s = '9' THEN 'hit' ELSE 'miss' END) AS c, sum(CASE WHEN x = 0 THEN 0 ELSE 1000 // x END) AS e FROM '{path}'", "took": ["entry_args"]}
+      "oracle": {"compare": "ordered", "sql": "SELECT sum(CASE WHEN x < 10 THEN 1 ELSE 0 END) AS a, max(CASE WHEN x < 10 THEN x * 3 ELSE 0 - x END) AS b, min(CASE WHEN s = '7' OR s = '9' THEN 'hit' ELSE 'miss' END) AS c, sum(CASE WHEN x = 0 THEN 0 ELSE 1000 // x END) AS e FROM '{path}'"}
     },
     {
       "id": "entry_args:case-argument-two-columns",

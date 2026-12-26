@@ -39,7 +39,7 @@ A run holds an exclusive lock on `<work>/.lock` until it and its children exit; 
                {"name": "copy", "zpq": ["query", "{fixture:main}", "-o", "{path}", "--codec", "zstd"]}],
   "schema": ["id", "amt"],
   "jobs": [1, 16],
-  "axes": {"product": [{"jobs": 1, "force": {"ZPQ_DENSE": "0"}}]},
+  "axes": {"product": [{"jobs": 1, "force": {"ZPQ_HW_L2_BYTES": "8192"}}]},
   "cases": [...]
 }
 ```
@@ -57,37 +57,9 @@ and `force` (environment overrides) apply at every point.
 
 `axes` is a list of points (`jobs`, `max_memory` with `""` for none, `force`), or the name of a file preset; with
 none, the file's `jobs` are the points. Every point must produce identical bytes, or the same refusal and message.
-Two engines answer queries for now. A case runs on the one a user gets. What only the earlier one understands, its
-switches in `force`, the names of its fast paths (`took`, `avoided`, `took_alike`, `row_route`, `known_red`) and its
-traces, makes two cases of one when the file loads: `ID` runs without any of it, and without the points that then repeat
-another, and `ID:today` runs as written with `ZPQ_ENGINE=today`. Both keep the switches that both engines read: the
-sizes of the processor's caches (`ZPQ_HW_L2_BYTES` and the like) and `ZPQ_SHARE_BLOCKS`. `--only` takes either name. A
-case whose own `force` names the engine stays one; the files write `ID:today` out where the two engines are expected to
-answer differently. `--force` for a whole run means the earlier engine if it sets anything that this one alone reads. All
-of this goes when that engine does. `ZPQ_TILE_ROWS`, a power of two up to 16384, is the most rows the new engine works on
-in one step; the stage `corpus-odd` sets 4. Only a zpq built with `-Dengine-switch` listens to it.
-
-For CLI cases with `--summary=json`, a point may add `took: ["path"]` to assert the route at that point, independent
-of the first point's oracle. A case's `took_alike: ["path"]` asserts that every point takes each path, or none
-does, without naming the route: a route `-j` and the host may not move, where identical bytes alone would pass two routes
-whose answers happen to agree. `row_route: "old"` forces the serial heap and requires such an assertion; `"gather"`
-requires an assertion and checks the observed route.
-`force: {"ZPQ_ROWS_RUN": "1"}` forces the worker-run route over a query with an ORDER BY (it refuses one without):
-`row_run` and the mode its workers stored rows in, `row_run_heap`, `row_run_select` or `row_run_full` (`ZPQ_HW_L2_BYTES`
-sets the cache that chooses between the first two), or `row_run_unsupported` for a shape it declines and
-`row_run_fallback` when it declined while running. The run reads at least the chunks the serial heap reads, so a fault the
-heap raises is one the run meets, and on any fault the run replays the heap, which answers or raises its own first error:
-`cases/rows_reads.json` damages chunks the heap reads and the run's reads might miss, `cases/rows_types.json` runs every
-key type in each storage mode against DuckDB. `ZPQ_ROWS_RUN=0` is the legacy default (what the default selects with the
-run route off, whichever way the switch is set); `rows_switch.py`, a tier stage, runs the legacy route and the candidate
-side by side over a budget sweep and the 32 MB full sort (legacy refused, the candidate answering at the identical budget
-with its ledger within the limit, legacy at 512 MB for the bytes): a legacy answer is never a refusal, and an answer is
-the legacy bytes. It also checks the executor's own choice of the run (`src/engine/row_auto.zig`), with no knob set: the
-route each keep takes on both sides of every bound of its region (65,536 / 65,537, 99,999 / 100,000, the ten-times-the-keep
-rows bound, one worker and two), that the gather the default selects is left as it is, divergences and the DECIMAL case
-included, with undamaged twins that assert `row_gather`, that the first error over the region is the serial heap's, and
-the refused heap's replacement at the identical budget (`row_run_recovered`). `--reference-binary` compares the default's
-bytes with an older release's for the control selectors.
+`force` takes two names, and a file or a `--force` with any other is refused: `ZPQ_HW_L2_BYTES`, the size of the cache a
+worker plans for, which every program reads, and `ZPQ_TILE_ROWS`, a power of two up to 16384, the most rows the engine
+works on in one step. Only a program built with `-Dcheck-build` listens to the second; the stage `corpus-odd` sets 4.
 
 Then exactly one expectation, checked at the first point (a case with none, two, or an empty one is rejected
 when the file loads, as is a file with no cases):
@@ -133,15 +105,7 @@ Some modes judge a written file or an explanation instead: `written_as` (DuckDB 
 inputs; `types` adds PyArrow's), `readers_agree`, `footer` and `plan` (readback.py's view or the `--explain` JSON
 `holds` a declared subset: `{"$len": N}`, `{"$list": [...]}`, `{"$all": X}`), `page_index`, `bloom` (filters checked
 from the spec's hashing alone), `summary` (`rg_pruned`: exactly that many row groups ruled out by statistics), and `golden`/`golden_rows` (`--bless` rewrites goldens; review the diff).
-`stderr_has` and `max_scans` (plan events in a `--profile` trace) apply to any mode. So does `took`: the fast paths
-the query must have taken, by their names in `src/core/path_registry.zig`, read from the `paths` of the
-`--summary=json` line the CLI case prints (`--explain` names the paths a plan commits to before it reads a row group).
-`avoided` is its converse: paths the query must not have taken, so a case that forces a route and gives it a shape it
-declines asserts the decline, and a fallback is a result and not a missing mark. Both read the first point, so a case
-that forces a route puts the forced point first and the default after it, and every point must print the same bytes.
-A file-level `known_red` map names cases, by id, whose `took` path is not taken yet, each with the work item that owns
-the fix: the answer must still be right and the path must still be missed, so an entry that turns green fails until it
-is removed. The list only shrinks.
+`stderr_has` applies to any mode.
 
 Matrices expand parametric cases: every combination of one entry per dimension instantiates `case` (`${VAR}`
 interpolates; a list element exactly `${VAR}` splices a list).
@@ -227,7 +191,7 @@ depth limit and stack it ran with, and the SQL (`--cache`, default `~/.cache/zpq
 
 - **Neighbours (G3).** `cases/neighbours.json` holds, for each fast path a headline query takes, that query and its
   neighbours: a filter on another column, the same data in a sibling physical type, and another function of the same
-  class. Each case asserts the path ran (`took`), not only the answer. The file's `bench` block is the bench's bound on
+  class. The file's `bench` block is the bench's bound on
   the same cases (`bench/score.py` `bounds`): each neighbour within the stated factor of its headline. A new fast path
   for a headline query brings its neighbours here. Review rule: an admission test may name a function or a physical
   type only where the kernel behind it truly depends on that function or type; a group omits a neighbour only for that
@@ -253,42 +217,6 @@ tiers build their unit tests, the runner and the CLI of the `cpu-parity` stages 
 (`vendor/liteparser/zpq/guard_alloc.c`), where that read faults. It sees the parser's memory alone, not a Zig arena's.
 `zig build cli -Dparser-guard=true` makes such a CLI to reproduce one.
 
-## Expression program parity
-
-A bound query's expressions and conditions are also built into one flat program, beside the trees
-(`src/core/expr/program.zig`). The check is compiled in with `-Dexpr-parity=true`, which the check tiers and the unit
-tests set and a release build leaves off (a release binary has no `program_check` symbol and ignores the variable). With
-`ZPQ_EXPR_PARITY=1` in the environment of a process built that way, each program is held to its trees at bind
-(`program_check.zig`): the roots the query should have (listed from the bound query by a walk of its own)
-against the roots the program has, in order, by kind, index and the tree each came from; then every tree node,
-expression and predicate alike, against the node it was interned into: its tag, each operand (a node some visit of the
-operand's tree produced), the attribute the binder chose, lane, DECIMAL spec, SQL integer type, nullability,
-boolean-ness, FLOAT typing, height, and the columns it reads (as the ordered walk with its repeats, as the sets the
-plan-time questions ask, and per column). A difference stops the query at bind with `ProgramMismatch` and the line names
-the property and the node; every difference is also written to the parity log.
-
-Every `cases` stage sets the switch for the runner and for each CLI the runner starts, and gives them one log
-(`ZPQ_EXPR_PARITY_LOG`) that the runner begins with its own marker. Each process opens an account in the log as it
-starts (`open`) and closes it as it ends (`close`, with the counts of what it answered), on every exit path the CLI has,
-a refusal included. The run's verdict reads the log, not the cases' exit codes, so a CLI that reports the stop as a
-declared refusal hides nothing. **The run fails**, whatever its cases reported, when the log cannot be read or lacks the
-marker; when a process opened an account and never closed it; when the log holds the account of fewer processes than
-the runner started (a log with nothing but the marker is right only for a run that started none); when a program
-differed from its tree or had other roots than its query; when a bound query has no program (a shape the builder has no
-node for); or when a plan-time question (`mentions`, `mark_set`, `exact_tree`, `float_safe`, `range`,
-`collect_columns`, `append_columns`) was answered by the tree with no declared reason, whether counted at the end of its
-process or noted as it happened (`fallback`, which stands alone: the process may not have lived to count). A declared
-deferral is counted as one, by reason, and not as coverage; binds that ended with no program for a budget refusal or a
-tree already tied to another program are reported. `tools/check/parity.zig` holds the verdict and its own cases
-(`zpq-check --self-test` runs them).
-
-`ZPQ_EXPR_PARITY_INJECT=property|root|operand` corrupts every program built, to show the gate red; `undeclared` makes a
-process answer its declared deferrals as gaps, and `unclosed` has it leave its account open. With
-`ZPQ_EXPR_PARITY_TRACE=1` a stack trace is printed at the first question each walker answers from the tree. With the
-check engaged a bind with no query ledger builds its program under a ledger of its own, so every route is held to its
-trees; without it, such a bind builds none and the tree answers. The check's own memory (visits, expected roots,
-comparison maps) never comes from a query's ledger, so a checked bind refuses where an unchecked one does.
-
 ## Grouped-answer comparisons
 
 Ordered GROUP BY gives the same bits at every `-j`: a group's rows are added block by block in input order, over blocks
@@ -296,26 +224,26 @@ cut from the work list alone (`plan.blockCount`, `plan.blockStart`).
 
 **In the commit tier (`keyed-k0`, `keyed_k0.py`).** Generates its own inputs and runs the CLI at `-j` 1, 2, 16 and 64:
 printed and typed answers (floating-point raw bits and validity, read back by PyArrow and DuckDB) equal across worker
-counts, encodings and disabled families; the routes the summary reports; competing faults across files, row groups,
-calls and subtrees; and budgets and the terminal refusal. Each comparator has a self-test that it rejects a missing
-route, a one-bit change, and a later error. It asks the new engine first (`--engine spine`: no routes to compare or
-disable, the rest alike), then the earlier one, which still groups for the original worker protocol and for row-group
-ranges. The stage owns `wide-*` and `fault-*` in its workdir and deletes earlier
-copies before generating.
+counts and encodings; competing faults across files, row groups, calls and subtrees; and budgets and the refusal. Each
+comparator has a self-test that it rejects a one-bit change and a later error. The stage owns `wide-*` and `fault-*` in
+its workdir and deletes earlier copies before generating.
+
+**`rows-budget` (`rows_budget.py`).** Plain rows in order at budgets from too little to plenty, at `-j` 1, 2 and 16: the
+rows of a stable sort or a refusal for memory, and an answer from the budget on that each query is known to need.
 
 ## Author test loop
 
 From the repository root, keep a narrow Debug test running while editing. Pass a substring of the test name.
 
 ```sh
-just test-core-watch 'direct_hash_fold: the fold takes the generic hash route'
+just test-core-watch 'a CSV record that is not whole'
 ```
 
 The recipe prepares the pinned fixtures and runs the core test target directly with Zig's watcher and incremental
 compiler. In a checkout with fixtures ready, run the same target directly.
 
 ```sh
-zig build test-core -Doptimize=Debug -Dtest-filter='direct_hash_fold: the fold takes the generic hash route' --watch -fincremental
+zig build test-core -Doptimize=Debug -Dtest-filter='a CSV record that is not whole' --watch -fincremental
 ```
 
 Before every hand-back, run the complete ReleaseSafe core suite with the pinned fixtures.
@@ -338,7 +266,7 @@ The gates are build.zig steps; CI and the justfile call them.
 |---|---|---|
 | edit | `zig build check -Dtier=edit [-Dtest-filter=X]` | core unit tests (ReleaseSafe) |
 | commit | `zig build check -Dtier=commit` | fixtures, core unit tests, the runner's self-test and the nightly wrapper's (`tools/check/test_nightly_fuzz.py`), the bench's rules, `grammar` (the committed `parse.c` and `parse.h` are what `lp_parse.y` makes: `tools/grammar.sh check`), `release-checks` (the packaging checks release.yml and Verify run that need no build or network: `tools/generate_cli_docs.py --check`, which includes the manual's pin (the page's digest; the gzip digest depends on the zlib build and is checked only when packaging), `tools/package_release.py --check-docs`, which includes the CHANGELOG section a release publishes, and `tools/check/test_runner_paths.py`), `cross-macos` (the CLI, the runner and the core tests type-checked for the shipped Macs, nothing run: `zig build cross-macos`), `wasm-compile` (the serial and threaded browser reactors type-checked for wasm32-wasi, where `usize` is 32 bits: `zig build wasm-compile`), every commit-tier case file against the cached oracle, `keyed-k0` (grouped-answer comparisons, below), `mixed-files` (one table as a glob of files that disagree, `tools/check/mixed_files.py --short --seed 70`) |
-| full | `zig build check -Dtier=full [-Dshard=NAME]` | fixtures, every unit-test binary in Debug, Lambda integration, the self-tests (and `release-checks`), every case uncached, the corpus, decode errors and hardware parity, the query fuzzer against DuckDB at a fixed seed, `mixed-files` at `--long` (every type pair, each grouping route forced, a new seed unless one is passed), ClickBench, path parity, OS contracts, `cross-macos`, `wasm-compile`, libzpq |
+| full | `zig build check -Dtier=full [-Dshard=NAME]` | fixtures, every unit-test binary in Debug, Lambda integration, the self-tests (and `release-checks`), every case uncached, the corpus, decode errors and hardware parity, the query fuzzer against DuckDB at a fixed seed, `mixed-files` at `--long` (every type pair, a new seed unless one is passed), ClickBench, OS contracts, `cross-macos`, `wasm-compile`, libzpq |
 | fleet | `tools/check/fleet.sh [--full]` | each push's architecture check over the fleet; with `--full`, also the full tier's shards (tools/check/shards.json) |
 
 ### Landing, nightly and release checks
@@ -356,13 +284,13 @@ during checks stops the landing. Run `tools/release/land.sh --retry integ/0.7.0`
 scratch SHA and finish the landing. The fleet runs outside the job, so CI needs no fleet SSH access. Busy or offline
 hosts are named.
 
-**Typed values.** `tools/check/typed_values.py` writes random Parquet files with a column of each type zpq reads except INT96, FLOAT16 and nested types: every integer width, DECIMALs of any precision and scale, and each TIME and TIMESTAMP unit. The layouts and writer choices vary too. It draws filters, groupings, sorts, arithmetic, casts, CASE, scalar functions and windows over them and compares the typed results with DuckDB's. The landing job runs `--short` (600 queries, about a minute) with the date as its seed. The nightly runs `--long` (2,000 queries, each also at eight threads with two execution routes forced). Joins and queries over several files are not drawn.
+**Typed values.** `tools/check/typed_values.py` writes random Parquet files with a column of each type zpq reads except INT96, FLOAT16 and nested types: every integer width, DECIMALs of any precision and scale, and each TIME and TIMESTAMP unit. The layouts and writer choices vary too. It draws filters, groupings, sorts, arithmetic, casts, CASE, scalar functions and windows over them and compares the typed results with DuckDB's. The landing job runs `--short` (600 queries, about a minute) with the date as its seed. The nightly runs `--long` (2,000 queries, each also at eight threads with another cache size). Joins and queries over several files are not drawn.
 
 A refusal passes only if DuckDB refuses the query too or `ALLOWED` in the script names it with the document that says so. `KNOWN` holds filed faults with their task. Each must still differ from DuckDB, so the commit that fixes one also removes its entry and whatever the draw leaves out for it. To replay a failure, run the script again with the printed `--seed` and the same size. Its files, cases and `check.log` stay in the work directory.
 
-**Numbered groups.** `tools/check/numbered_groups.py` writes random Parquet files with integer keys: few or many values, sorted, in runs or at random, NULL nowhere, here and there or throughout a row group. It groups by one to three of them with `count(*)` and SUMs, with and without a filter, at 1, 3 and 16 threads, and compares the rows and their order with DuckDB's. A point that `--explain` gives the plan `numbered_tiles` must then run it, and a draw where fewer than a quarter do fails as a broken check. The nightly runs `--long`. A failure prints its SQL; run the script again with the printed `--seed` to replay it.
+**Numbered groups.** Groups come back in the order they first appear in the file. `tools/check/numbered_groups.py` writes random Parquet files with integer keys: few or many values, sorted, in runs or at random, NULL nowhere, here and there or throughout a row group. It groups by one to three of them with `count(*)` and SUMs, with and without a filter, at 1, 3 and 16 threads, and compares the rows and their order with DuckDB's. The nightly runs `--long`. A failure prints its SQL; run the script again with the printed `--seed` to replay it.
 
-**Nightly.** The controller fetches the current integration tip in a private checkout. The timer takes a normal build slot and respects timing locks. It starts only the required runners and stops them on exit. On an unchanged tip with both full tiers and the sweep green, it runs just the fuzzers. The full tiers use the pinned CLI and read-only ClickBench data. The sweep uses `fleet.sh --sweep`. Each long draw prints a fresh seed. The R fuzzer compares stage rewrites on and off. The mixed-files, typed-values and numbered-groups fuzzers run `--long`. A final draw has at most five minutes past the three hours, and none starts that would need longer.
+**Nightly.** The controller fetches the current integration tip in a private checkout. The timer takes a normal build slot and respects timing locks. It starts only the required runners and stops them on exit. On an unchanged tip with both full tiers and the sweep green, it runs just the fuzzers. The full tiers use the pinned CLI and read-only ClickBench data. The sweep uses `fleet.sh --sweep`. Each long draw prints a fresh seed. The R fuzzer compares with DuckDB. The mixed-files, typed-values and numbered-groups fuzzers run `--long`. A final draw has at most five minutes past the three hours, and none starts that would need longer.
 
 A draw counts only if it left a report with the commit its zpq binary names, its own seed and at least one judged query. Without one, or if a suite finishes no draw, the job fails and names the suite and the reason. `zig-out/nightly/suites.txt` holds one line per suite with its draws, queries judged and commit. To try the job's command in a minute or two, set `NIGHTLY_SECONDS=1 NIGHTLY_QUERIES=100`: each suite then makes one small draw. Outside CI the expected commit is the checkout's HEAD.
 
@@ -389,8 +317,7 @@ zig build check-binaries -Dtier=commit
 
 The commit and full tiers strip their optimized native executables and shared library (`ReleaseSafe`/`ReleaseFast`,
 including `cpu-parity` baseline artifacts) by default; full-tier Debug unit tests keep debug symbols. Run with
-`-Dstrip=false` to reproduce a failure with symbolized stack traces. `ZPQ_EXPR_PARITY_TRACE=1` also keeps symbols in
-tier builds so the trace can name source frames. Edit tier and standalone targets keep their existing symbol defaults.
+`-Dstrip=false` to reproduce a failure with symbolized stack traces.  Edit tier and standalone targets keep their existing symbol defaults.
 Full-tier `fanout-self` and `zig build test-fanout -Doptimize=ReleaseSafe` still run the `ReleaseSafe` CLI against the `ReleaseSafe` Lambda; commit-tier `fanout-self` shares the `ReleaseFast` CLI. `tools/check/run_tier.sh` (used by `just check`, `just full`, `just test-core`, and `just corpus`) and `zpq-check` normalize `umask` to `022` on POSIX before launching builds or checks so direct `zig build check` and CI runs use a standard user umask; `run_tier.sh` also reads Linux cgroup v2 `memory.max` (or cgroup v1 `memory.limit_in_bytes` along the process's memory cgroup hierarchy) when scoped below `MemTotal`, and automatically passes `--maxrss <limit - 3 GiB>` (for example, `--maxrss 16106127360` under `MemoryMax=18G`) to prevent concurrent-compile OOMs.
 
 The commit cases stage runs four workers on Linux and macOS. Use `-Dcase-jobs=N` to change the count or
@@ -407,8 +334,7 @@ Each stage runs through `zpq-check stage` under its timeout (a hang fails the st
 leaves `zig-out/receipts/NAME.log` and `NAME.json`: the SHA and whether the tree was clean, the host, compiler and
 oracle, the case files' tree hash, the fixtures, and the counts its runner printed. `zpq-check verdict` passes a tier
 only when every stage has a receipt for HEAD from a clean tree, its log still hashes as recorded, it ran something,
-failed nothing and skipped nothing it may not. A stage that tests only the earlier engine prints
-`ONLY THE EARLIER ENGINE: ` and what it tests; its line and the verdict say so beside the pass (`path-parity`). A unit
+failed nothing and skipped nothing it may not. A unit
 test that cannot run on a platform says so with
 `if (comptime test_skip.lacks(.linux)) return test_skip.skipNeeding(.linux, "epoll")` (`src/test_skip.zig`): it is taken
 only where the target lacks the need, and the runner's log line carries it. The receipt keeps each skip's need and
@@ -442,15 +368,12 @@ through it, and on Linux the shipped Lambda through the fake runtime (`zig build
 `fuzz_r.py` generates queries over several stages (windows over derived tables and `QUALIFY`, tagged `UNION ALL`
 prefixes, `NTILE` counts, `COUNT(DISTINCT)` folds, odd literals) and runs each in six cells: ndjson, Arrow and Parquet
 at `-j 1` and `-j 16`. Arrow and Parquet answers are compared as a logical table plus schema, never as bytes; NDJSON
-compares typed values (`1` and `1.0` differ). With `--oracle duckdb --engine spine` the new engine's answers are held to
-DuckDB's, and the written queries of `stage_rewrites.py` come first. (That script checks the earlier engine's rewrites, which no
-query reaches any more, so no gate runs it.) The full tier's `r-fuzz` stage runs that at a fixed
-seed, 20,000 queries (about 2 minutes), the nightly at a new seed each time, and the release gate 500,000. Without the
-two options it compares the earlier engine with itself, `ZPQ_STAGE_REWRITE=1` against `=0`, which isolates what the
-rewrites change and can't see a bug both paths share.
+compares typed values (`1` and `1.0` differ). DuckDB's answer is the judge of each cell, and the queries of
+`stage_queries.jsonl` come first. The full tier's `r-fuzz` stage runs that at a fixed seed, 20,000 queries (about 2
+minutes), the nightly at a new seed each time, and the release gate 500,000.
 
 ```
-python3 tools/check/fuzz_r.py --oracle duckdb --engine spine --zpq zig-out/bin/zpq --out DIR [--queries N] [--seed S] [--rule r1|r1q|r2|r3|r4|r5|r6|r7|special|crash]
+python3 tools/check/fuzz_r.py --zpq zig-out/bin/zpq --out DIR [--queries N] [--seed S] [--rule r1|r1q|r2|r3|r4|r5|r6|r7|special|crash]
 ```
 
 It needs PyArrow and DuckDB (the Python modules). It builds its 14 fixtures with `fuzz_r_fixtures.py` (deterministic)
@@ -458,8 +381,5 @@ into `DIR/fixtures` when they are missing, and writes `all.jsonl`, `findings.jso
 under `--timeout` (60 s). 25,000 queries take about 100 s on a 20-thread host. The exit status is 1 when anything
 outside the accepted classes differs.
 
-Differences carry a class: P0 `*_row_diff` and `*_order_diff`, P1 `*_schema*`, `*_nullability*` and
-`ndjson_type_diff`, P2 `regression_on_fail`, `refusal_drift_on_ok` and `exit_class_diff`. Three narrow classes are
-accepted and counted apart: `refusal_to_answer` (the baseline refuses and the rewrite's answer equals DuckDB's),
-`count_nullability` and `literal_format` (NDJSON that differs only in text). A cell that merely resembles one of them
-stays a finding.
+The head of `fuzz_r.py` lists the classes of a difference and what is accepted. A cell that merely resembles an accepted
+one stays a finding.

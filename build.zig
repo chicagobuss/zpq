@@ -36,12 +36,9 @@ pub fn build(b: *std.Build) void {
     // `-Dprofile=false` compiles the span sites out entirely.
     const profile = b.option(bool, "profile", "Compile in query profiling (--profile; default true)") orelse true;
 
-    // The expression program's parity check (src/core/expr/program_check.zig) is test machinery: 880 lines of reference
-    // walks and fault injection. `zig build check` and the unit tests compile it in; a release build leaves it out.
-    const expr_parity = b.option(bool, "expr-parity", "Compile in the expression program's parity check (default false; the check tiers and unit tests always do)") orelse false;
-
-    // Test machinery too: ZPQ_ENGINE in the environment says which engine runs a query (src/frontend/route.zig).
-    const engine_switch = b.option(bool, "engine-switch", "Let ZPQ_ENGINE=spine or today choose the engine (default false; the check tiers and unit tests always do)") orelse false;
+    // Test machinery that a release leaves out and the check tiers and unit tests always have: `ZPQ_TILE_ROWS`, after how
+    // many rows a tile ends (src/spine/drive.zig).
+    const check_build = b.option(bool, "check-build", "Compile in what only checks use (default false; the check tiers and unit tests always do)") orelse false;
 
     // Test machinery too: the SQL parser's freed memory becomes unreadable, so a slice that outlived its parse faults at
     // its first use in every build (vendor/liteparser/zpq/guard_alloc.c).
@@ -95,8 +92,7 @@ pub fn build(b: *std.Build) void {
         .version = version,
         .sql = sql,
         .strip = strip,
-        .expr_parity = expr_parity,
-        .engine_switch = engine_switch,
+        .check_build = check_build,
         .parser_guard = parser_guard,
         .revision = b.option([]const u8, "revision", "Revision recorded in the artifact manifest") orelse
             @import("tools/build_revision.zig").current(b),
@@ -131,10 +127,9 @@ pub fn build(b: *std.Build) void {
     libzpq_step.dependOn(&b.addInstallFile(b.path("include/zpq.h"), "include/zpq.h").step);
 
     // The correctness runner alone; `zig build check -Dtier=...` builds and runs a whole tier (addTiers).
-    // A check build carries the expression program's parity check whatever `-Dexpr-parity` says of the release.
+    // It gets a check build whatever `-Dcheck-build` says of the release.
     var check_cfg = cfg;
-    check_cfg.expr_parity = true;
-    check_cfg.engine_switch = true;
+    check_cfg.check_build = true;
     const checking = artifacts(b, check_cfg, optimize);
     b.step("check-runner", "Build the correctness runner (zpq-check)").dependOn(&b.addInstallArtifact(checking.check, .{}).step);
     b.step("check-test", "Run the correctness runner's own tests").dependOn(&b.addRunArtifact(checking.check_tests).step);
@@ -255,8 +250,7 @@ const Config = struct {
     version: []const u8,
     sql: bool,
     strip: bool,
-    expr_parity: bool,
-    engine_switch: bool,
+    check_build: bool,
     parser_guard: bool,
     revision: []const u8,
     test_filters: []const []const u8,
@@ -298,7 +292,7 @@ fn artifacts(b: *std.Build, cfg: Config, optimize: std.lang.Optimize) Artifacts 
     // The incremental linker needs unique archive members, which the source build provides.
     var cli_deps = deps;
     if (cfg.cli_boringssl_from_source) cli_deps.boring_tls = libzpq_deps.boring_tls;
-    const cli_zpq = addBinaryModules(b, cli_deps, target, optimize, .cli, cfg.sql, cfg.strip, cfg.expr_parity, cfg.engine_switch, cfg.revision);
+    const cli_zpq = addBinaryModules(b, cli_deps, target, optimize, .cli, cfg.sql, cfg.strip, cfg.check_build, cfg.revision);
     cli_zpq.root.addImport("arrow_data", b.createModule(.{ .root_source_file = srcFile(b, "libzpq/arrow.zig"), .imports = &.{.{ .name = "zpq", .module = cli_zpq.zpq }} }));
     const cli_version = b.addOptions();
     cli_version.addOption([]const u8, "revision", cfg.revision);
@@ -311,7 +305,7 @@ fn artifacts(b: *std.Build, cfg: Config, optimize: std.lang.Optimize) Artifacts 
     alignText(b, cli, target, optimize);
     declareLlvmMemory(cli, optimize, mem_cli, false);
 
-    // The correctness runner: JSON cases, in-process zpq, the DuckDB CLI as the oracle.
+    // The correctness runner: JSON cases, each asked of the zpq program, with the DuckDB CLI as the oracle.
     const check_module = b.createModule(.{
         .root_source_file = b.path("tools/check/main.zig"),
         .target = target,
@@ -323,7 +317,7 @@ fn artifacts(b: *std.Build, cfg: Config, optimize: std.lang.Optimize) Artifacts 
     const check = b.addExecutable(.{ .name = "zpq-check", .root_module = check_module });
     declareLlvmMemory(check, optimize, mem_check, false);
 
-    const lambda_zpq = addBinaryModules(b, deps, target, optimize, .lambda, cfg.sql, cfg.strip, cfg.expr_parity, cfg.engine_switch, cfg.revision);
+    const lambda_zpq = addBinaryModules(b, deps, target, optimize, .lambda, cfg.sql, cfg.strip, cfg.check_build, cfg.revision);
     const lambda = b.addExecutable(.{ .name = "zpq-lambda", .root_module = lambda_zpq.root });
     addCpuStart(b, lambda, target);
     declareLlvmMemory(lambda, optimize, mem_lambda, false);
@@ -335,7 +329,7 @@ fn artifacts(b: *std.Build, cfg: Config, optimize: std.lang.Optimize) Artifacts 
     }
 
     // libzpq: the JSON handler behind a C ABI (include/zpq.h).
-    const libzpq_core = addCoreModule(b, libzpq_deps, target, optimize, .{ .sql = true, .expr_parity = cfg.expr_parity, .engine_switch = cfg.engine_switch, .revision = cfg.revision });
+    const libzpq_core = addCoreModule(b, libzpq_deps, target, optimize, .{ .sql = true, .check_build = cfg.check_build, .revision = cfg.revision });
     const libzpq_mod = b.createModule(.{
         .root_source_file = srcFile(b, "libzpq/libzpq.zig"),
         .target = target,
@@ -366,7 +360,7 @@ fn artifacts(b: *std.Build, cfg: Config, optimize: std.lang.Optimize) Artifacts 
 
     // Tests compile the SQL frontend in, as the CLI does, and also root the Lambda's own sources.
     const filters = cfg.test_filters;
-    const test_core = addCoreModule(b, deps, target, optimize, .{ .sql = true, .expr_parity = true, .engine_switch = true });
+    const test_core = addCoreModule(b, deps, target, optimize, .{ .sql = true, .check_build = true });
     test_core.zpq.strip = cfg.strip;
     const test_service = serviceModule(b, target, optimize, test_core.zpq);
     test_service.strip = cfg.strip;
@@ -420,7 +414,7 @@ fn artifacts(b: *std.Build, cfg: Config, optimize: std.lang.Optimize) Artifacts 
 
     // The core unit tests linked against BoringSSL built from source: the pinned prebuilt archives repeat members,
     // which lld tolerates and the self-hosted linker that incremental builds use does not.
-    const dev_core = if (target.result.os.tag == .windows) test_core else addCoreModule(b, libzpq_deps, target, optimize, .{ .sql = true, .expr_parity = true, .engine_switch = true });
+    const dev_core = if (target.result.os.tag == .windows) test_core else addCoreModule(b, libzpq_deps, target, optimize, .{ .sql = true, .check_build = true });
     dev_core.zpq.strip = cfg.strip;
 
     // Lambda integration: the built zpq-lambda against an in-process fake runtime API, and the CLI for the S3 paths
@@ -599,11 +593,9 @@ fn declareLlvmMemory(exe: *std.Build.Step.Compile, optimize: std.lang.Optimize, 
 /// passes only on a clean receipt for this SHA from every stage the tier names. The tiers build their own artifacts
 /// whatever -Doptimize says: a ReleaseSafe runner and core tests, a ReleaseFast CLI, and Debug units in full.
 fn addTiers(b: *std.Build, release_cfg: Config, strip_override: ?bool) void {
-    // The tiers hold every query to its expression program, so what they build carries the check.
     var cfg = release_cfg;
-    cfg.expr_parity = true;
-    cfg.engine_switch = true;
-    // The tests, the runner that binds every case in process, and the CLI `cpu-parity` runs the cases through read freed
+    cfg.check_build = true;
+    // The tests, the runner, and the CLI `cpu-parity` runs the cases through read freed
     // parser memory as a fault. The CLI the other stages run is the one that ships, without the guard.
     cfg.parser_guard = canGuardParser(cfg.target);
     const Tier = enum { edit, commit, full };
@@ -621,9 +613,9 @@ fn addTiers(b: *std.Build, release_cfg: Config, strip_override: ?bool) void {
     const clickbench = b.option([]const u8, "clickbench", "ClickBench partitions (sub1/, sub16/)") orelse
         b.fmt("{s}/bench/zpq-fair/data/clickbench", .{home});
 
-    // J-D6: strip optimized LLVM binaries in commit and full tiers by default (`-Dstrip=false` or a trace keeps symbols).
+    // J-D6: strip optimized LLVM binaries in commit and full tiers by default (`-Dstrip=false` keeps symbols).
     const strip_opt = if (tier == .commit or tier == .full)
-        (strip_override orelse true) and b.graph.environ_map.get("ZPQ_EXPR_PARITY_TRACE") == null
+        (strip_override orelse true)
     else
         cfg.strip;
     var opt_cfg = cfg;
@@ -728,17 +720,16 @@ fn addTiers(b: *std.Build, release_cfg: Config, strip_override: ?bool) void {
         r.addArtifactArg(fast.cli);
     };
     if (tier != .edit) if (add(b, &stages, wanted, runner, dir, tier_name, "keyed-k0", "plain", 900)) |r| {
-        // The new engine, then the earlier one, which still groups for the original worker protocol and row-group ranges.
-        r.addArgs(&.{ "--", "sh", "-ec", "\"$@\" --engine spine; \"$@\" --engine today", "keyed-k0", python, "tools/check/keyed_k0.py", "--workdir" });
+        r.addArgs(&.{ "--", python, "tools/check/keyed_k0.py", "--workdir" });
         r.addArg(b.pathJoin(&.{ parquet_dir, "keyed-k0" }));
         r.addArg("--binary");
         r.addArtifactArg(fast.cli);
     };
-    // Plain rows in order: at every budget the rows of a stable sort or a refusal for memory, and never a refusal where
-    // the earlier engine answers. Without `--engine` the script compares the earlier engine's own routes.
-    if (tier != .edit) if (add(b, &stages, wanted, runner, dir, tier_name, "rows-switch", "plain", 600)) |r| {
-        r.addArgs(&.{ "--", python, "tools/check/rows_switch.py", "--engine", "spine", "--workdir" });
-        r.addArg(b.pathJoin(&.{ parquet_dir, "rows-switch" }));
+    // Plain rows in order: at every budget the rows of a stable sort or a refusal for memory, and an answer from the
+    // budget on that each query is known to need.
+    if (tier != .edit) if (add(b, &stages, wanted, runner, dir, tier_name, "rows-budget", "plain", 600)) |r| {
+        r.addArgs(&.{ "--", python, "tools/check/rows_budget.py", "--workdir" });
+        r.addArg(b.pathJoin(&.{ parquet_dir, "rows-budget" }));
         r.addArg("--binary");
         r.addArtifactArg(fast.cli);
     };
@@ -768,11 +759,11 @@ fn addTiers(b: *std.Build, release_cfg: Config, strip_override: ?bool) void {
         r.addArg("--zpq");
         r.addArtifactArg(fast.cli);
     };
-    // Queries over several stages (windows, derived tables, set operations): a fixed seed of the fuzzer holds the new
-    // engine to DuckDB in six output cells (about 2 minutes, 10 on the slowest Mac). The release gate runs it at
-    // 500,000 queries.
+    // Queries over several stages (windows, derived tables, set operations): a fixed seed of the fuzzer holds zpq
+    // to DuckDB in six output cells (about 2 minutes, 10 on the slowest Mac). The release gate runs it at 500,000
+    // queries.
     if (tier == .full) if (add(b, &stages, wanted, runner, dir, tier_name, "r-fuzz", "plain", 1800)) |r| {
-        r.addArgs(&.{ "--", python, "tools/check/fuzz_r.py", "--oracle", "duckdb", "--engine", "spine", "--check-pages", "--queries", "20000", "--seed", "70", "--out" });
+        r.addArgs(&.{ "--", python, "tools/check/fuzz_r.py", "--check-pages", "--queries", "20000", "--seed", "70", "--out" });
         r.addArg(b.pathJoin(&.{ parquet_dir, "r-fuzz" }));
         r.addArg("--zpq");
         r.addArtifactArg(fast.cli);
@@ -874,10 +865,6 @@ fn addTiers(b: *std.Build, release_cfg: Config, strip_override: ?bool) void {
         .full => full_cases.items,
     };
     for (case_stages) |c| if (add(b, &stages, wanted, runner, dir, tier_name, c.name, "cases", c.timeout)) |r| {
-        // Every query a case binds builds its expression program and holds it to the tree (`program_check.zig`); the
-        // runner and every CLI it starts append what they did to this log, and the runner prints the sum.
-        r.setEnvironmentVariable("ZPQ_EXPR_PARITY", "1");
-        r.setEnvironmentVariable("ZPQ_EXPR_PARITY_LOG", b.fmt("{s}/expr-parity-{s}.log", .{ dir, c.name }));
         r.addArg("--");
         r.addArtifactArg(runner);
         if (tier == .commit and case_jobs != 1) r.addArgs(&.{ "--case-jobs", b.fmt("{d}", .{case_jobs}) });
@@ -893,12 +880,6 @@ fn addTiers(b: *std.Build, release_cfg: Config, strip_override: ?bool) void {
         r.addArtifactArg(fast.cli);
     };
     if (tier == .full) {
-        if (add(b, &stages, wanted, runner, dir, tier_name, "path-parity", "plain", 1800)) |r| {
-            r.addArgs(&.{ "--", python, "tools/check/path_parity.py", "--duckdb", duckdb, "--out", b.pathJoin(&.{ parquet_dir, "path-parity" }), "--check" });
-            r.addArtifactArg(runner);
-            r.addArg("--zpq");
-            r.addArtifactArg(fast.cli);
-        }
         // Hardware choices must preserve output bytes: the same cases, answers only, through native-CPU and
         // baseline-CPU builds, must hash alike case for case. 2400 s per part, not 1800: the part holding
         // layout.json (one file, and most of the sweep's time) needed about 1300 s on the slowest runner seen.
@@ -1366,10 +1347,8 @@ const CoreOptions = struct {
     /// Compile the SQL frontend (`build_options.enable_sql`) and link
     /// liteparser.
     sql: bool,
-    /// Compile in the expression program's parity check (`build_options.expr_parity`).
-    expr_parity: bool = false,
-    /// Let `ZPQ_ENGINE` choose the engine (`build_options.engine_switch`).
-    engine_switch: bool = false,
+    /// Compile in what only checks use (`build_options.check_build`).
+    check_build: bool = false,
     /// What tells this program from another (`build_options.program`): the workers of a query all have to be the same one.
     /// Tests have the same whatever commit they are of, so that their build can come from the cache.
     revision: []const u8 = "tests",
@@ -1398,8 +1377,7 @@ fn addCoreModule(
     const opts = b.addOptions();
     opts.addOption(bool, "enable_sql", options.sql);
     opts.addOption(bool, "enable_profile", deps.profile);
-    opts.addOption(bool, "expr_parity", options.expr_parity);
-    opts.addOption(bool, "engine_switch", options.engine_switch);
+    opts.addOption(bool, "check_build", options.check_build);
     opts.addOption([]const u8, "version", deps.version);
     opts.addOption([]const u8, "program", b.fmt("{s}+{s}", .{ deps.version, @import("tools/build_revision.zig").identity(options.revision) }));
     opts.addOption(bool, "use_mimalloc", deps.mimalloc != null);
@@ -1501,8 +1479,7 @@ fn addBinaryModules(
     binary: Binary,
     sql: bool,
     strip: bool,
-    expr_parity: bool,
-    engine_switch: bool,
+    check_build: bool,
     revision: []const u8,
 ) BinaryModules {
     const is_lambda = binary == .lambda;
@@ -1511,7 +1488,7 @@ fn addBinaryModules(
     // is touched: src/lambda/layout.ld keeps those few, and has to be made again when the code of a first request moves
     // (docs/lambda_capabilities.md).
     const enable_sql = sql;
-    const core = addCoreModule(b, deps, target, optimize, .{ .sql = enable_sql, .expr_parity = expr_parity, .engine_switch = engine_switch, .revision = revision });
+    const core = addCoreModule(b, deps, target, optimize, .{ .sql = enable_sql, .check_build = check_build, .revision = revision });
 
     const root_mod = b.createModule(.{
         .root_source_file = srcFile(b, if (is_lambda) "lambda/main.zig" else "cli/main.zig"),
@@ -1815,8 +1792,8 @@ fn validPrerelease(pre: []const u8) bool {
     return true;
 }
 
-/// A browser reactor's module (`src/wasm.zig` over the core), serial or on shared memory. `spine`: with the new engine
-/// whichever one `src/frontend/route.zig` has for everybody, and with the call that tests compare it by.
+/// A browser reactor's module (`src/wasm.zig` over the core), serial or on shared memory. `spine`: also with the call
+/// that the smoke test asks several files and every output format by.
 const WasmEngine = struct { root: *std.Build.Module, core: Core, deps: CoreDeps };
 
 fn wasmEngine(
@@ -1847,12 +1824,11 @@ fn wasmEngine(
 }
 
 /// `zig build wasm-compile`: type-check, without linking or installing, the browser reactors (serial, and shared-memory
-/// with atomics) for wasm32-wasi, each with the engine that everybody has and with the new one (`bind`, `choose`,
-/// `drive`, all steps, and sinks). Their integers are 32 bits wide, so a `usize` that holds a 64-bit count is a compile
+/// with atomics) for wasm32-wasi, the smoke test's call included. Their integers are 32 bits wide, so a `usize` that holds a 64-bit count is a compile
 /// error here, on the host that wrote it, rather than in the site's playground build. The commit tier runs it as the
 /// `wasm-compile` stage. Each engine is an object nothing consumes, so Zig analyzes the code and skips code generation.
 fn addWasmCompile(b: *std.Build) void {
-    const step = b.step("wasm-compile", "Type-check the serial and threaded WASI browser reactors and spine engine (no code generated)");
+    const step = b.step("wasm-compile", "Type-check the serial and threaded WASI browser reactors (no code generated)");
     const serial = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .wasi });
     const atomics = b.resolveTargetQuery(.{
         .cpu_arch = .wasm32,
@@ -1860,9 +1836,9 @@ fn addWasmCompile(b: *std.Build) void {
         .cpu_features_add = std.Target.wasm.featureSet(&.{ .atomics, .bulk_memory }),
     });
     for ([_]struct { std.Build.ResolvedTarget, bool }{ .{ serial, false }, .{ atomics, true } }) |v| {
-        for ([_]bool{ false, true }) |spine| step.dependOn(&b.addObject(.{
-            .name = if (spine) "zpq-spine-wasm-check" else "zpq-wasm-check",
-            .root_module = wasmEngine(b, v[0], .ReleaseSafe, v[1], spine).root,
+        step.dependOn(&b.addObject(.{
+            .name = "zpq-wasm-check",
+            .root_module = wasmEngine(b, v[0], .ReleaseSafe, v[1], true).root,
         }).step);
     }
 }
@@ -1941,7 +1917,7 @@ fn addWasm(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.O
         const names = exports.items;
         const exe = linkWasmReactor(b, name, built.root, built.core, built.deps, target, optimize, threaded, names);
         const what = "Build the WASI browser reactor";
-        const step = b.step(name, if (spine) what ++ " with the new engine, to compare" else what);
+        const step = b.step(name, if (spine) what ++ " with the smoke test's call" else what);
         step.dependOn(&b.addInstallArtifact(exe, .{}).step);
     }
 }

@@ -164,22 +164,20 @@ def hugeint_escape(cli, work):
     for name, shape in HUGEINT_SHAPES.items():
         sql = shape.format(p=source)
         want = con.execute(sql).to_arrow_table()
-        for env in ({}, {"ZPQ_DIRECT_HASH_FOLD": "1"}):
-            out = subprocess.run([cli, "query", "--query", sql, "--format", "arrow"], capture_output=True,
-                                 env={**os.environ, **env})
-            assert out.returncode == 0, (name, env, out.stderr)
-            got = pa.ipc.open_stream(out.stdout).read_all()
-            assert got.column_names == want.column_names, (name, got.column_names, want.column_names)
-            for field, ref in zip(got.schema, want.schema):
-                if pa.types.is_decimal(ref.type):
-                    assert field.type == ref.type, (name, env, field.name, field.type, ref.type)
-            for have, expect in zip(got.to_pylist(), want.to_pylist()):
-                for key, value in expect.items():
-                    if isinstance(value, float):
-                        assert abs(have[key] - value) <= abs(value) * 1e-12, (name, env, key, have[key], value)
-                    else:
-                        assert have[key] == value, (name, env, key, have[key], value)
-            assert got.num_rows == want.num_rows, (name, env, got.num_rows, want.num_rows)
+        out = subprocess.run([cli, "query", "--query", sql, "--format", "arrow"], capture_output=True)
+        assert out.returncode == 0, (name, out.stderr)
+        got = pa.ipc.open_stream(out.stdout).read_all()
+        assert got.column_names == want.column_names, (name, got.column_names, want.column_names)
+        for field, ref in zip(got.schema, want.schema):
+            if pa.types.is_decimal(ref.type):
+                assert field.type == ref.type, (name, field.name, field.type, ref.type)
+        for have, expect in zip(got.to_pylist(), want.to_pylist()):
+            for key, value in expect.items():
+                if isinstance(value, float):
+                    assert abs(have[key] - value) <= abs(value) * 1e-12, (name, key, have[key], value)
+                else:
+                    assert have[key] == value, (name, key, have[key], value)
+        assert got.num_rows == want.num_rows, (name, got.num_rows, want.num_rows)
     # A SUM over integers past INT64 still refuses in typed output, naming the cast that does not.
     refused = subprocess.run([cli, "query", "--query", f"SELECT sum(w) AS s FROM '{source}'", "--format", "arrow"],
                              capture_output=True)

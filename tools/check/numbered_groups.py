@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
-"""Draw files and grouped queries for the scan that numbers its keys before it reads, and judge them with DuckDB.
+"""Draw files and queries that group by one or two integer keys, and judge them with DuckDB.
 
-One or two integer keys, count(*) and SUMs, with and without a filter, no ORDER BY: groups come back in the order
-they first appear in the file. `--explain` says which points take that scan, and each of those must then take it.
-A draw where few do has tested something else, and fails as a broken check. A missing --seed is today's date.
+count(*) and SUMs, with and without a filter, no ORDER BY: groups come back in the order they first appear in the file,
+at every `-j`. A missing --seed is today's date.
 """
 
-import argparse, concurrent.futures, json, os, random, re, resource, shutil, subprocess, sys, time
+import argparse, json, os, random, re, resource, shutil, subprocess, sys, time
 
 import numpy as np
 import pyarrow as pa
@@ -14,7 +13,6 @@ import pyarrow.parquet as pq
 
 import draw_report
 
-ROUTE = "numbered_tiles"
 JOBS = (1, 3, 16)
 KEYS = ("a", "b", "c")
 # Name, Arrow type and the largest magnitude its integers may have. The last DECIMAL is stored in bytes.
@@ -123,16 +121,9 @@ def draw_query(rng, path, rows, pools):
     return "SELECT %s FROM '%s'%s GROUP BY %s" % (", ".join(items), path, where, ", ".join(keys)), where, fits
 
 
-def strategy(zpq, sql, jobs):
-    env = {**{k: v for k, v in os.environ.items() if not k.startswith("ZPQ_")}, "ZPQ_IO_PROFILE": "mmap"}
-    p = subprocess.run([zpq, "query", "--query", sql, "-j", str(jobs), "--explain"], stdout=subprocess.PIPE,
-                       stderr=subprocess.DEVNULL, env=env, timeout=60)
-    return json.loads(p.stdout).get("strategy") if p.returncode == 0 else None
-
-
-def build(work, seed, files, queries, zpq, duckdb):
+def build(work, seed, files, queries):
     rng = random.Random(seed)
-    cases, counts = [], []
+    cases = []
     for f in range(files):
         path = os.path.join(work, "f%d.parquet" % f)
         rows, pools = write_file(path, rng)
@@ -140,23 +131,10 @@ def build(work, seed, files, queries, zpq, duckdb):
             sql, where, fits = draw_query(rng, path, rows, pools)
             # A Parquet file has no column for a wider integer than 64 bits; text does.
             to = ["-o", "{out}"] if fits and rng.random() < 0.6 else ["--format", "jsonl"]
-            cases.append({"id": "numbered-%d-%d" % (f, q), "input": path, "force": {"ZPQ_IO_PROFILE": "mmap"},
+            cases.append({"id": "numbered-%d-%d" % (f, q), "input": path, "axes": [{"jobs": j} for j in JOBS],
                           "cli": ["query", "--query", sql, "--summary=json", *to],
                           "oracle": {"compare": "ordered", "sql": sql + " ORDER BY min(rid)"}})
-            counts.append("SELECT %d AS i, count(*) AS n FROM '%s'%s" % (len(counts), path, where))
-    out = subprocess.run([duckdb, "-json", "-c", " UNION ALL ".join(counts)], stdout=subprocess.PIPE, check=True)
-    kept = {row["i"]: row["n"] for row in json.loads(out.stdout)}
-    with concurrent.futures.ThreadPoolExecutor(4) as ex:
-        said = list(ex.map(lambda c: [strategy(zpq, c["cli"][2], j) for j in JOBS], cases))
-    taken = 0
-    for i, (case, plans) in enumerate(zip(cases, said)):
-        # Where no row is left, no worker folds anything, and the run names no route.
-        case["axes"] = [{"jobs": j, "took": [ROUTE]} if plan == ROUTE and kept[i] else {"jobs": j}
-                        for j, plan in zip(JOBS, plans)]
-        taken += sum("took" in point for point in case["axes"])
-        if ROUTE not in plans:
-            case["oracle"]["avoided"] = [ROUTE]
-    return cases, taken
+    return cases
 
 
 def main():
@@ -184,7 +162,7 @@ def main():
     open(path, "w").close()
     files = 24 if args.long else 6
     each = 20 if args.queries is None else max(1, args.queries // files)
-    cases, taken = build(work, args.seed, files, each, args.zpq, args.duckdb)
+    cases = build(work, args.seed, files, each)
     with open(path, "w") as f:
         json.dump({"cases": cases}, f)
     root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -200,9 +178,9 @@ def main():
     for ident in dict.fromkeys(ident.split("@")[0] for ident, _ in failed):
         print("SQL %s %s" % (ident, by_id.get(ident)))
     draw_report.write(work, args.zpq, args.seed, judged // len(JOBS), {re.sub(r"\d+", "N", why)[:80] for _, why in failed})
-    print("seed %d: %d of %d checks judged, %d had to take %s" % (args.seed, judged, points, taken, ROUTE))
-    if judged != points or taken * 4 < points:
-        print("not every query was judged, or fewer than a quarter tested the route")
+    print("seed %d: %d of %d checks judged" % (args.seed, judged, points))
+    if judged != points:
+        print("not every query was judged")
         return 2
     return proc.returncode
 

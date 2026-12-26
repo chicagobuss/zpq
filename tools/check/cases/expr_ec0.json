@@ -188,7 +188,6 @@
       }
     },
     {"id": "ec0:competing-faults", "fixture": "fault", "cli": ["query", "--query", "SELECT sum((a // d) + (b * b)) AS v FROM '{path}'", "--summary=json"], "axes": [{"jobs": 1}], "refuse": {"error": "IntegerOverflowMul", "diag": "integer overflow in *", "exit": 1}},
-    {"id": "ec0:competing-faults:today", "fixture": "fault", "cli": ["query", "--query", "SELECT sum((a // d) + (b * b)) AS v FROM '{path}'", "--summary=json"], "axes": [{"jobs": 1, "force": {"ZPQ_EXPR_BATCH_ROWS": "0"}}, {"jobs": 1, "force": {"ZPQ_EXPR_BATCH_ROWS": "64"}}], "refuse": {"error": "DivisionByZero", "diag": "division by zero", "exit": 1}, "force": {"ZPQ_ENGINE": "today"}},
     {
       "id": "ec0:all-null",
       "fixture": "ec",
@@ -460,16 +459,7 @@
       ],
       "axes": [
         {
-          "jobs": 1,
-          "force": {
-            "ZPQ_EXPR_BATCH_ROWS": "0"
-          }
-        },
-        {
-          "jobs": 1,
-          "force": {
-            "ZPQ_EXPR_BATCH_ROWS": "64"
-          }
+          "jobs": 1
         }
       ],
       "refuse": {

@@ -285,7 +285,7 @@
     {"name": "ct_f64n_u64x-1", "copy": "COPY (SELECT (CASE WHEN i % 11 = 0 THEN NULL WHEN i = 3000 THEN 18446744073709551615 ELSE i % 300 END)::UBIGINT AS h, (i)::UBIGINT AS u, (i % 40)::INTEGER AS p, (i + 4096)::BIGINT AS k, (i % 7)::BIGINT AS v, 's' || (i % 90) AS s, {'x': (CASE WHEN i % 11 = 0 THEN NULL WHEN i = 3000 THEN 18446744073709551615 ELSE i % 300 END)::UBIGINT} AS r FROM range(4096) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 2048)"},
     {"name": "ct_f64n_u64x", "glob": "ct_f64n_u64x-*.parquet"}
   ],
-  "axes": {"routes": [{"jobs": 1}, {"jobs": 16}, {"jobs": 1, "force": {"ZPQ_INTEGER_RECORDS": "1"}}, {"jobs": 16, "force": {"ZPQ_INTEGER_RECORDS": "1"}}], "jobs": [{"jobs": 1}, {"jobs": 16}]},
+  "axes": {"routes": [{"jobs": 1}, {"jobs": 16}], "jobs": [{"jobs": 1}, {"jobs": 16}]},
   "matrices": [
     {"vars": {
       "pair": {

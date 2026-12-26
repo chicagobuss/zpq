@@ -684,13 +684,9 @@ OPS = (
 
 # ── The run ──
 
-# Switches that change the route and never the answer. Every long case runs once more with two of them.
-ROUTES = [("ZPQ_" + k, v) for k, v in (
-    ("DENSE", "0"), ("DENSE", "1"), ("DIRECT_HASH_FOLD", "0"), ("DIRECT_HASH_FOLD", "1"), ("ENCODED", "0"), ("PARTAGG", "1"),
-    ("DECODE_BATCH_ROWS", "0"), ("DECODE_BATCH_ROWS", "7"), ("DECODE_BATCH_ROWS", "97"), ("TOPN_GATHER", "0"), ("ROWS_RUN", "0"),
-    ("GROUP_KEY_FD", "0"), ("ORDERED_PARTS", "0"), ("EXPR_BATCH_ROWS", "0"), ("EXPR_PROGRAM_PLANS", "0"), ("LATE_FETCH", "0"),
-    ("INTEGER_RECORDS", "0"), ("INTEGER_RECORDS", "1"), ("BYTE_RECORDS", "0"), ("MSD_RECORDS", "0"), ("SKETCH_TOPK", "1"),
-    ("HW_L2_BYTES", "8192"), ("STAGE_REWRITE", "0"))]
+# The size of the cache a worker plans for changes how it groups and never the answer. Every long case runs once more
+# with one of these.
+CACHES = ("8192", "262144")
 
 
 def case(ident, path, q, points):
@@ -744,7 +740,7 @@ def build(work, rng, rows, queries, nfiles, long):
         q = op(rng.choice(mine), cols, rng)
         if q is None:
             continue
-        points = [{"jobs": 1}, {"jobs": 8, "force": dict(rng.sample(ROUTES, 2))}] if long else [{"jobs": rng.choice((1, 4))}]
+        points = [{"jobs": 1}, {"jobs": 8, "force": {"ZPQ_HW_L2_BYTES": rng.choice(CACHES)}}] if long else [{"jobs": rng.choice((1, 4))}]
         add("q%d" % drawn, path, q, points, "%s %s" % (op.__name__[3:], kind))
         drawn += 1
     return cases, about, drawn

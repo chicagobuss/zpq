@@ -29,101 +29,19 @@
       ],
       "axes": [
         {
-          "jobs": 4,
-          "force": {
-            "ZPQ_DENSE": "0",
-            "ZPQ_DECODE_BATCH_ROWS": "1024"
-          }
-        },
-        {
-          "jobs": 4,
-          "force": {
-            "ZPQ_DENSE": "0",
-            "ZPQ_DECODE_BATCH_ROWS": "1024",
-            "ZPQ_EXPR_PROGRAM_PLANS": "0"
-          }
-        },
-        {
-          "jobs": 1,
-          "force": {
-            "ZPQ_DENSE": "0",
-            "ZPQ_DECODE_BATCH_ROWS": "1024"
-          }
-        },
-        {
-          "jobs": 4,
-          "max_memory": "8MB",
-          "force": {
-            "ZPQ_DENSE": "0",
-            "ZPQ_DECODE_BATCH_ROWS": "1024"
-          }
-        },
-        {
-          "jobs": 4,
-          "force": {
-            "ZPQ_DENSE": "0",
-            "ZPQ_DECODE_BATCH_ROWS": "0"
-          }
-        },
-        {
-          "jobs": 4,
-          "force": {
-            "ZPQ_DENSE": "0",
-            "ZPQ_DECODE_BATCH_ROWS": "0",
-            "ZPQ_EXPR_PROGRAM_PLANS": "0"
-          }
-        },
-        {
           "jobs": 4
+        },
+        {
+          "jobs": 1
+        },
+        {
+          "jobs": 4,
+          "max_memory": "8MB"
         }
       ],
       "oracle": {
         "compare": "group",
-        "sql": "SELECT rf, ls, sum(q) AS sq, sum(p) AS sp, sum(p * (1 - d)) AS sdp, sum(p * (1 - d) * (1 + t)) AS sc, count(*) AS n FROM '{path}' WHERE sd <= DATE '1998-09-02' GROUP BY rf, ls",
-        "took": [
-          "exact_tiles_program"
-        ]
-      }
-    },
-    {
-      "id": "ec4:tiles:reference",
-      "fixture": "li",
-      "cli": [
-        "query",
-        "--query",
-        "SELECT rf, ls, sum(q) AS sq, sum(p) AS sp, sum(p * (1 - d)) AS sdp, sum(p * (1 - d) * (1 + t)) AS sc, count(*) AS n FROM '{path}' WHERE sd <= '1998-09-02' GROUP BY rf, ls",
-        "--summary=json"
-      ],
-      "axes": [
-        {
-          "jobs": 4,
-          "force": {
-            "ZPQ_DENSE": "0",
-            "ZPQ_DECODE_BATCH_ROWS": "1024",
-            "ZPQ_EXPR_PROGRAM_PLANS": "0"
-          }
-        },
-        {
-          "jobs": 4,
-          "force": {
-            "ZPQ_DENSE": "0",
-            "ZPQ_DECODE_BATCH_ROWS": "1024"
-          }
-        },
-        {
-          "jobs": 1,
-          "force": {
-            "ZPQ_DENSE": "0",
-            "ZPQ_DECODE_BATCH_ROWS": "1024"
-          }
-        }
-      ],
-      "oracle": {
-        "compare": "group",
-        "sql": "SELECT rf, ls, sum(q) AS sq, sum(p) AS sp, sum(p * (1 - d)) AS sdp, sum(p * (1 - d) * (1 + t)) AS sc, count(*) AS n FROM '{path}' WHERE sd <= DATE '1998-09-02' GROUP BY rf, ls",
-        "avoided": [
-          "exact_tiles_program"
-        ]
+        "sql": "SELECT rf, ls, sum(q) AS sq, sum(p) AS sp, sum(p * (1 - d)) AS sdp, sum(p * (1 - d) * (1 + t)) AS sc, count(*) AS n FROM '{path}' WHERE sd <= DATE '1998-09-02' GROUP BY rf, ls"
       }
     },
     {
@@ -137,63 +55,22 @@
       ],
       "axes": [
         {
-          "jobs": 4,
-          "force": {
-            "ZPQ_DENSE": "0",
-            "ZPQ_DECODE_BATCH_ROWS": "1024"
-          }
-        },
-        {
-          "jobs": 4,
-          "force": {
-            "ZPQ_DENSE": "0",
-            "ZPQ_DECODE_BATCH_ROWS": "1024",
-            "ZPQ_EXPR_PROGRAM_PLANS": "0"
-          }
-        },
-        {
-          "jobs": 1,
-          "force": {
-            "ZPQ_DENSE": "0",
-            "ZPQ_DECODE_BATCH_ROWS": "1024"
-          }
-        },
-        {
-          "jobs": 4,
-          "max_memory": "8MB",
-          "force": {
-            "ZPQ_DENSE": "0",
-            "ZPQ_DECODE_BATCH_ROWS": "1024"
-          }
-        },
-        {
-          "jobs": 4,
-          "force": {
-            "ZPQ_DENSE": "0",
-            "ZPQ_DECODE_BATCH_ROWS": "0"
-          }
-        },
-        {
-          "jobs": 4,
-          "force": {
-            "ZPQ_DENSE": "0",
-            "ZPQ_DECODE_BATCH_ROWS": "0",
-            "ZPQ_EXPR_PROGRAM_PLANS": "0"
-          }
-        },
-        {
           "jobs": 4
+        },
+        {
+          "jobs": 1
+        },
+        {
+          "jobs": 4,
+          "max_memory": "8MB"
         }
       ],
       "oracle": {
         "compare": "group",
-        "sql": "SELECT rf, sum(p * (1 - d)) AS a, sum(p) AS b, sum(q) AS c, sum(q * (1 + t)) AS e, sum((1 - d) * p) AS f FROM '{path}' GROUP BY rf",
-        "took": [
-          "exact_tiles_program"
-        ]
+        "sql": "SELECT rf, sum(p * (1 - d)) AS a, sum(p) AS b, sum(q) AS c, sum(q * (1 + t)) AS e, sum((1 - d) * p) AS f FROM '{path}' GROUP BY rf"
       }
     },
-    {"id": "ec4:tiles:means", "fixture": "li", "cli": ["query", "--query", "SELECT rf, ls, sum(q) AS sq, sum(p * (1 - d) * (1 + t)) AS sc, avg(q) AS aq, avg(p) AS ap, avg(d) AS ad, avg(p * (1 - d)) AS am, count(*) AS n FROM '{path}' WHERE sd <= '1998-09-02' GROUP BY rf, ls ORDER BY rf, ls", "--summary=json"], "axes": [{"jobs": 4, "force": {"ZPQ_DENSE": "0", "ZPQ_DECODE_BATCH_ROWS": "1024"}}, {"jobs": 4, "force": {"ZPQ_DENSE": "0", "ZPQ_DECODE_BATCH_ROWS": "1024", "ZPQ_EXPR_PROGRAM_PLANS": "0"}}, {"jobs": 1, "force": {"ZPQ_DENSE": "0", "ZPQ_DECODE_BATCH_ROWS": "1024"}}, {"jobs": 4, "max_memory": "8MB", "force": {"ZPQ_DENSE": "0", "ZPQ_DECODE_BATCH_ROWS": "1024"}}, {"jobs": 4, "force": {"ZPQ_DENSE": "0", "ZPQ_DECODE_BATCH_ROWS": "0"}}, {"jobs": 4, "force": {"ZPQ_DENSE": "0", "ZPQ_DECODE_BATCH_ROWS": "0", "ZPQ_EXPR_PROGRAM_PLANS": "0"}}, {"jobs": 4}], "oracle": {"compare": "ordered", "sql": "SELECT rf, ls, sum(q) AS sq, sum(p * (1 - d) * (1 + t)) AS sc, ((2 * (sum(q) * 100)::HUGEINT * 10000 + count(q)) // (2 * count(q)))::DECIMAL(20,0) * 0.000001::DECIMAL(7,6) AS aq, ((2 * (sum(p) * 100)::HUGEINT * 10000 + count(p)) // (2 * count(p)))::DECIMAL(20,0) * 0.000001::DECIMAL(7,6) AS ap, ((2 * (sum(d) * 100)::HUGEINT * 10000 + count(d)) // (2 * count(d)))::DECIMAL(20,0) * 0.000001::DECIMAL(7,6) AS ad, ((2 * (sum(p * (1 - d)) * 10000)::HUGEINT * 10000 + count(p * (1 - d))) // (2 * count(p * (1 - d))))::DECIMAL(20,0) * 0.00000001::DECIMAL(9,8) AS am, count(*) AS n FROM '{path}' WHERE sd <= '1998-09-02' GROUP BY rf, ls ORDER BY rf, ls"}},
+    {"id": "ec4:tiles:means", "fixture": "li", "cli": ["query", "--query", "SELECT rf, ls, sum(q) AS sq, sum(p * (1 - d) * (1 + t)) AS sc, avg(q) AS aq, avg(p) AS ap, avg(d) AS ad, avg(p * (1 - d)) AS am, count(*) AS n FROM '{path}' WHERE sd <= '1998-09-02' GROUP BY rf, ls ORDER BY rf, ls", "--summary=json"], "axes": [{"jobs": 4}, {"jobs": 1}, {"jobs": 4, "max_memory": "8MB"}], "oracle": {"compare": "ordered", "sql": "SELECT rf, ls, sum(q) AS sq, sum(p * (1 - d) * (1 + t)) AS sc, ((2 * (sum(q) * 100)::HUGEINT * 10000 + count(q)) // (2 * count(q)))::DECIMAL(20,0) * 0.000001::DECIMAL(7,6) AS aq, ((2 * (sum(p) * 100)::HUGEINT * 10000 + count(p)) // (2 * count(p)))::DECIMAL(20,0) * 0.000001::DECIMAL(7,6) AS ap, ((2 * (sum(d) * 100)::HUGEINT * 10000 + count(d)) // (2 * count(d)))::DECIMAL(20,0) * 0.000001::DECIMAL(7,6) AS ad, ((2 * (sum(p * (1 - d)) * 10000)::HUGEINT * 10000 + count(p * (1 - d))) // (2 * count(p * (1 - d))))::DECIMAL(20,0) * 0.00000001::DECIMAL(9,8) AS am, count(*) AS n FROM '{path}' WHERE sd <= '1998-09-02' GROUP BY rf, ls ORDER BY rf, ls"}},
     {
       "id": "ec4:tiles:wide",
       "fixture": "wide",
@@ -205,160 +82,19 @@
       ],
       "axes": [
         {
-          "jobs": 4,
-          "force": {
-            "ZPQ_DENSE": "0",
-            "ZPQ_DECODE_BATCH_ROWS": "1024"
-          }
-        },
-        {
-          "jobs": 4,
-          "force": {
-            "ZPQ_DENSE": "0",
-            "ZPQ_DECODE_BATCH_ROWS": "1024",
-            "ZPQ_EXPR_PROGRAM_PLANS": "0"
-          }
-        },
-        {
-          "jobs": 1,
-          "force": {
-            "ZPQ_DENSE": "0",
-            "ZPQ_DECODE_BATCH_ROWS": "1024"
-          }
-        },
-        {
-          "jobs": 4,
-          "max_memory": "8MB",
-          "force": {
-            "ZPQ_DENSE": "0",
-            "ZPQ_DECODE_BATCH_ROWS": "1024"
-          }
-        },
-        {
-          "jobs": 4,
-          "force": {
-            "ZPQ_DENSE": "0",
-            "ZPQ_DECODE_BATCH_ROWS": "0"
-          }
-        },
-        {
-          "jobs": 4,
-          "force": {
-            "ZPQ_DENSE": "0",
-            "ZPQ_DECODE_BATCH_ROWS": "0",
-            "ZPQ_EXPR_PROGRAM_PLANS": "0"
-          }
-        },
-        {
           "jobs": 4
+        },
+        {
+          "jobs": 1
+        },
+        {
+          "jobs": 4,
+          "max_memory": "8MB"
         }
       ],
       "oracle": {
         "compare": "group",
-        "sql": "SELECT k, sum(v) AS sv, sum(v + w) AS svw, sum(s + v) AS ssv, sum(v * 2 - w) AS sv2 FROM '{path}' GROUP BY k",
-        "took": [
-          "exact_tiles_program"
-        ]
-      }
-    },
-    {
-      "id": "ec4:exact:q1",
-      "fixture": "li",
-      "cli": [
-        "query",
-        "--query",
-        "SELECT rf, ls, sum(q) AS sq, sum(p) AS sp, sum(p * (1 - d)) AS sdp, sum(p * (1 - d) * (1 + t)) AS sc, count(*) AS n FROM '{path}' WHERE sd <= '1998-09-02' GROUP BY rf, ls",
-        "--summary=json"
-      ],
-      "axes": [
-        {
-          "jobs": 1,
-          "force": {
-            "ZPQ_DENSE": "0",
-            "ZPQ_DECODE_BATCH_ROWS": "0"
-          }
-        },
-        {
-          "jobs": 1,
-          "force": {
-            "ZPQ_DENSE": "0",
-            "ZPQ_DECODE_BATCH_ROWS": "0",
-            "ZPQ_EXPR_PROGRAM_PLANS": "0"
-          }
-        },
-        {
-          "jobs": 4,
-          "force": {
-            "ZPQ_DENSE": "0",
-            "ZPQ_DECODE_BATCH_ROWS": "0"
-          }
-        },
-        {
-          "jobs": 4,
-          "max_memory": "8MB",
-          "force": {
-            "ZPQ_DENSE": "0",
-            "ZPQ_DECODE_BATCH_ROWS": "0"
-          }
-        },
-        {
-          "jobs": 4,
-          "force": {
-            "ZPQ_DENSE": "0",
-            "ZPQ_DECODE_BATCH_ROWS": "1024"
-          }
-        },
-        {
-          "jobs": 4
-        }
-      ],
-      "oracle": {
-        "compare": "group",
-        "sql": "SELECT rf, ls, sum(q) AS sq, sum(p) AS sp, sum(p * (1 - d)) AS sdp, sum(p * (1 - d) * (1 + t)) AS sc, count(*) AS n FROM '{path}' WHERE sd <= DATE '1998-09-02' GROUP BY rf, ls",
-        "took": [
-          "exact_plan_program"
-        ]
-      }
-    },
-    {
-      "id": "ec4:exact:reference",
-      "fixture": "li",
-      "cli": [
-        "query",
-        "--query",
-        "SELECT rf, ls, sum(q) AS sq, sum(p) AS sp, sum(p * (1 - d)) AS sdp, sum(p * (1 - d) * (1 + t)) AS sc, count(*) AS n FROM '{path}' WHERE sd <= '1998-09-02' GROUP BY rf, ls",
-        "--summary=json"
-      ],
-      "axes": [
-        {
-          "jobs": 1,
-          "force": {
-            "ZPQ_DENSE": "0",
-            "ZPQ_DECODE_BATCH_ROWS": "0",
-            "ZPQ_EXPR_PROGRAM_PLANS": "0"
-          }
-        },
-        {
-          "jobs": 1,
-          "force": {
-            "ZPQ_DENSE": "0",
-            "ZPQ_DECODE_BATCH_ROWS": "0"
-          }
-        },
-        {
-          "jobs": 4,
-          "force": {
-            "ZPQ_DENSE": "0",
-            "ZPQ_DECODE_BATCH_ROWS": "0"
-          }
-        }
-      ],
-      "oracle": {
-        "compare": "group",
-        "sql": "SELECT rf, ls, sum(q) AS sq, sum(p) AS sp, sum(p * (1 - d)) AS sdp, sum(p * (1 - d) * (1 + t)) AS sc, count(*) AS n FROM '{path}' WHERE sd <= DATE '1998-09-02' GROUP BY rf, ls",
-        "avoided": [
-          "exact_plan_program"
-        ]
+        "sql": "SELECT k, sum(v) AS sv, sum(v + w) AS svw, sum(s + v) AS ssv, sum(v * 2 - w) AS sv2 FROM '{path}' GROUP BY k"
       }
     },
     {
@@ -372,52 +108,19 @@
       ],
       "axes": [
         {
-          "jobs": 1,
-          "force": {
-            "ZPQ_DENSE": "0",
-            "ZPQ_DECODE_BATCH_ROWS": "0"
-          }
-        },
-        {
-          "jobs": 1,
-          "force": {
-            "ZPQ_DENSE": "0",
-            "ZPQ_DECODE_BATCH_ROWS": "0",
-            "ZPQ_EXPR_PROGRAM_PLANS": "0"
-          }
-        },
-        {
-          "jobs": 4,
-          "force": {
-            "ZPQ_DENSE": "0",
-            "ZPQ_DECODE_BATCH_ROWS": "0"
-          }
-        },
-        {
-          "jobs": 4,
-          "max_memory": "8MB",
-          "force": {
-            "ZPQ_DENSE": "0",
-            "ZPQ_DECODE_BATCH_ROWS": "0"
-          }
-        },
-        {
-          "jobs": 4,
-          "force": {
-            "ZPQ_DENSE": "0",
-            "ZPQ_DECODE_BATCH_ROWS": "1024"
-          }
+          "jobs": 1
         },
         {
           "jobs": 4
+        },
+        {
+          "jobs": 4,
+          "max_memory": "8MB"
         }
       ],
       "oracle": {
         "compare": "group",
-        "sql": "SELECT rf, sum(p * (1 - d)) AS a, sum((1 - d) * p) AS b, sum(p * (1 - d) * (1 + t)) AS c, sum(p) AS e, sum(q * p + (1 - d)) AS f, sum(c * q) AS g FROM '{path}' GROUP BY rf",
-        "took": [
-          "exact_plan_program"
-        ]
+        "sql": "SELECT rf, sum(p * (1 - d)) AS a, sum((1 - d) * p) AS b, sum(p * (1 - d) * (1 + t)) AS c, sum(p) AS e, sum(q * p + (1 - d)) AS f, sum(c * q) AS g FROM '{path}' GROUP BY rf"
       }
     },
     {
@@ -431,52 +134,19 @@
       ],
       "axes": [
         {
-          "jobs": 1,
-          "force": {
-            "ZPQ_DENSE": "0",
-            "ZPQ_DECODE_BATCH_ROWS": "0"
-          }
-        },
-        {
-          "jobs": 1,
-          "force": {
-            "ZPQ_DENSE": "0",
-            "ZPQ_DECODE_BATCH_ROWS": "0",
-            "ZPQ_EXPR_PROGRAM_PLANS": "0"
-          }
-        },
-        {
-          "jobs": 4,
-          "force": {
-            "ZPQ_DENSE": "0",
-            "ZPQ_DECODE_BATCH_ROWS": "0"
-          }
-        },
-        {
-          "jobs": 4,
-          "max_memory": "8MB",
-          "force": {
-            "ZPQ_DENSE": "0",
-            "ZPQ_DECODE_BATCH_ROWS": "0"
-          }
-        },
-        {
-          "jobs": 4,
-          "force": {
-            "ZPQ_DENSE": "0",
-            "ZPQ_DECODE_BATCH_ROWS": "1024"
-          }
+          "jobs": 1
         },
         {
           "jobs": 4
+        },
+        {
+          "jobs": 4,
+          "max_memory": "8MB"
         }
       ],
       "oracle": {
         "compare": "group",
-        "sql": "SELECT ls, sum(q * p) AS a, sum(q * p + t) AS b, sum(p * (1 - d)) AS c FROM '{path}' WHERE id % 5 <> 0 AND id % 7 <> 3 GROUP BY ls",
-        "took": [
-          "exact_plan_program"
-        ]
+        "sql": "SELECT ls, sum(q * p) AS a, sum(q * p + t) AS b, sum(p * (1 - d)) AS c FROM '{path}' WHERE id % 5 <> 0 AND id % 7 <> 3 GROUP BY ls"
       }
     },
     {
@@ -490,44 +160,14 @@
       ],
       "axes": [
         {
-          "jobs": 1,
-          "force": {
-            "ZPQ_DENSE": "0",
-            "ZPQ_DECODE_BATCH_ROWS": "0"
-          }
-        },
-        {
-          "jobs": 1,
-          "force": {
-            "ZPQ_DENSE": "0",
-            "ZPQ_DECODE_BATCH_ROWS": "0",
-            "ZPQ_EXPR_PROGRAM_PLANS": "0"
-          }
-        },
-        {
-          "jobs": 4,
-          "force": {
-            "ZPQ_DENSE": "0",
-            "ZPQ_DECODE_BATCH_ROWS": "0"
-          }
-        },
-        {
-          "jobs": 4,
-          "max_memory": "8MB",
-          "force": {
-            "ZPQ_DENSE": "0",
-            "ZPQ_DECODE_BATCH_ROWS": "0"
-          }
-        },
-        {
-          "jobs": 4,
-          "force": {
-            "ZPQ_DENSE": "0",
-            "ZPQ_DECODE_BATCH_ROWS": "1024"
-          }
+          "jobs": 1
         },
         {
           "jobs": 4
+        },
+        {
+          "jobs": 4,
+          "max_memory": "8MB"
         }
       ],
       "oracle": {
@@ -546,52 +186,19 @@
       ],
       "axes": [
         {
-          "jobs": 1,
-          "force": {
-            "ZPQ_DENSE": "0",
-            "ZPQ_DECODE_BATCH_ROWS": "0"
-          }
-        },
-        {
-          "jobs": 1,
-          "force": {
-            "ZPQ_DENSE": "0",
-            "ZPQ_DECODE_BATCH_ROWS": "0",
-            "ZPQ_EXPR_PROGRAM_PLANS": "0"
-          }
-        },
-        {
-          "jobs": 4,
-          "force": {
-            "ZPQ_DENSE": "0",
-            "ZPQ_DECODE_BATCH_ROWS": "0"
-          }
-        },
-        {
-          "jobs": 4,
-          "max_memory": "8MB",
-          "force": {
-            "ZPQ_DENSE": "0",
-            "ZPQ_DECODE_BATCH_ROWS": "0"
-          }
-        },
-        {
-          "jobs": 4,
-          "force": {
-            "ZPQ_DENSE": "0",
-            "ZPQ_DECODE_BATCH_ROWS": "1024"
-          }
+          "jobs": 1
         },
         {
           "jobs": 4
+        },
+        {
+          "jobs": 4,
+          "max_memory": "8MB"
         }
       ],
       "oracle": {
         "compare": "group",
-        "sql": "SELECT k, sum(a * c) AS s1, sum(a + b * c) AS s2, sum(c * c * 3) AS s3 FROM '{path}' WHERE id < 200000 GROUP BY k",
-        "took": [
-          "exact_plan_program"
-        ]
+        "sql": "SELECT k, sum(a * c) AS s1, sum(a + b * c) AS s2, sum(c * c * 3) AS s3 FROM '{path}' WHERE id < 200000 GROUP BY k"
       }
     },
     {
@@ -605,53 +212,19 @@
       ],
       "axes": [
         {
-          "jobs": 1,
-          "force": {
-            "ZPQ_DENSE": "0",
-            "ZPQ_DECODE_BATCH_ROWS": "0"
-          }
-        },
-        {
-          "jobs": 1,
-          "force": {
-            "ZPQ_DENSE": "0",
-            "ZPQ_DECODE_BATCH_ROWS": "0",
-            "ZPQ_EXPR_PROGRAM_PLANS": "0"
-          }
-        },
-        {
-          "jobs": 4,
-          "force": {
-            "ZPQ_DENSE": "0",
-            "ZPQ_DECODE_BATCH_ROWS": "0"
-          }
-        },
-        {
-          "jobs": 4,
-          "max_memory": "8MB",
-          "force": {
-            "ZPQ_DENSE": "0",
-            "ZPQ_DECODE_BATCH_ROWS": "0"
-          }
-        },
-        {
-          "jobs": 4,
-          "force": {
-            "ZPQ_DENSE": "0",
-            "ZPQ_DECODE_BATCH_ROWS": "1024"
-          }
+          "jobs": 1
         },
         {
           "jobs": 4
+        },
+        {
+          "jobs": 4,
+          "max_memory": "8MB"
         }
       ],
       "oracle": {
         "compare": "group",
-        "sql": "SELECT kk, sum(p * (1 - d)) AS a, sum(q * p) AS b, sum(p) AS c FROM '{path}' GROUP BY kk",
-        "took": [
-          "coded_group_by",
-          "exact_plan_program"
-        ]
+        "sql": "SELECT kk, sum(p * (1 - d)) AS a, sum(q * p) AS b, sum(p) AS c FROM '{path}' GROUP BY kk"
       }
     },
     {
@@ -665,37 +238,15 @@
       ],
       "axes": [
         {
-          "jobs": 4,
-          "force": {
-            "ZPQ_DENSE": "0",
-            "ZPQ_DECODE_BATCH_ROWS": "1024"
-          }
-        },
-        {
-          "jobs": 4,
-          "force": {
-            "ZPQ_DENSE": "0",
-            "ZPQ_DECODE_BATCH_ROWS": "1024",
-            "ZPQ_EXPR_PROGRAM_PLANS": "0"
-          }
+          "jobs": 4
         },
         {
           "jobs": 1
-        },
-        {
-          "jobs": 4,
-          "force": {
-            "ZPQ_DENSE": "0",
-            "ZPQ_DECODE_BATCH_ROWS": "0"
-          }
         }
       ],
       "oracle": {
         "compare": "group",
-        "sql": "SELECT kd, sum(p * (1 - d)) AS a, sum(q * p) AS b FROM '{path}' GROUP BY kd",
-        "avoided": [
-          "exact_tiles_program"
-        ]
+        "sql": "SELECT kd, sum(p * (1 - d)) AS a, sum(q * p) AS b FROM '{path}' GROUP BY kd"
       }
     },
     {
@@ -709,38 +260,12 @@
       ],
       "axes": [
         {
-          "jobs": 4,
-          "force": {
-            "ZPQ_DENSE": "0",
-            "ZPQ_DECODE_BATCH_ROWS": "1024"
-          }
-        },
-        {
-          "jobs": 4,
-          "force": {
-            "ZPQ_DENSE": "0",
-            "ZPQ_DECODE_BATCH_ROWS": "0"
-          }
-        },
-        {
-          "jobs": 4,
-          "force": {
-            "ZPQ_DENSE": "0",
-            "ZPQ_DECODE_BATCH_ROWS": "0",
-            "ZPQ_EXPR_PROGRAM_PLANS": "0"
-          }
-        },
-        {
           "jobs": 4
         }
       ],
       "oracle": {
         "compare": "group",
-        "sql": "SELECT rf, sum(p % 7 + q) AS a, sum(round(p * d, 1)) AS b FROM '{path}' GROUP BY rf",
-        "avoided": [
-          "exact_plan_program",
-          "exact_tiles_program"
-        ]
+        "sql": "SELECT rf, sum(p % 7 + q) AS a, sum(round(p * d, 1)) AS b FROM '{path}' GROUP BY rf"
       }
     },
     {
@@ -754,33 +279,7 @@
       ],
       "axes": [
         {
-          "jobs": 1,
-          "force": {
-            "ZPQ_DENSE": "0",
-            "ZPQ_DECODE_BATCH_ROWS": "0"
-          }
-        },
-        {
-          "jobs": 1,
-          "force": {
-            "ZPQ_DENSE": "0",
-            "ZPQ_DECODE_BATCH_ROWS": "0",
-            "ZPQ_EXPR_PROGRAM_PLANS": "0"
-          }
-        },
-        {
-          "jobs": 4,
-          "force": {
-            "ZPQ_DENSE": "0",
-            "ZPQ_DECODE_BATCH_ROWS": "0"
-          }
-        },
-        {
-          "jobs": 4,
-          "force": {
-            "ZPQ_DENSE": "0",
-            "ZPQ_DECODE_BATCH_ROWS": "1024"
-          }
+          "jobs": 1
         },
         {
           "jobs": 4
@@ -805,33 +304,7 @@
       ],
       "axes": [
         {
-          "jobs": 1,
-          "force": {
-            "ZPQ_DENSE": "0",
-            "ZPQ_DECODE_BATCH_ROWS": "0"
-          }
-        },
-        {
-          "jobs": 1,
-          "force": {
-            "ZPQ_DENSE": "0",
-            "ZPQ_DECODE_BATCH_ROWS": "0",
-            "ZPQ_EXPR_PROGRAM_PLANS": "0"
-          }
-        },
-        {
-          "jobs": 4,
-          "force": {
-            "ZPQ_DENSE": "0",
-            "ZPQ_DECODE_BATCH_ROWS": "0"
-          }
-        },
-        {
-          "jobs": 4,
-          "force": {
-            "ZPQ_DENSE": "0",
-            "ZPQ_DECODE_BATCH_ROWS": "1024"
-          }
+          "jobs": 1
         },
         {
           "jobs": 4
@@ -856,52 +329,19 @@
       ],
       "axes": [
         {
-          "jobs": 1,
-          "force": {
-            "ZPQ_DENSE": "0",
-            "ZPQ_DECODE_BATCH_ROWS": "0"
-          }
-        },
-        {
-          "jobs": 1,
-          "force": {
-            "ZPQ_DENSE": "0",
-            "ZPQ_DECODE_BATCH_ROWS": "0",
-            "ZPQ_EXPR_PROGRAM_PLANS": "0"
-          }
-        },
-        {
-          "jobs": 4,
-          "force": {
-            "ZPQ_DENSE": "0",
-            "ZPQ_DECODE_BATCH_ROWS": "0"
-          }
-        },
-        {
-          "jobs": 4,
-          "max_memory": "8MB",
-          "force": {
-            "ZPQ_DENSE": "0",
-            "ZPQ_DECODE_BATCH_ROWS": "0"
-          }
-        },
-        {
-          "jobs": 4,
-          "force": {
-            "ZPQ_DENSE": "0",
-            "ZPQ_DECODE_BATCH_ROWS": "1024"
-          }
+          "jobs": 1
         },
         {
           "jobs": 4
+        },
+        {
+          "jobs": 4,
+          "max_memory": "8MB"
         }
       ],
       "oracle": {
         "compare": "group",
-        "sql": "SELECT k, sum(c) AS x, sum(a * b) AS y, sum(b + a * a * c) AS z, sum(c + a * b) AS w FROM '{path}' WHERE id < 250000 GROUP BY k",
-        "took": [
-          "exact_plan_program"
-        ]
+        "sql": "SELECT k, sum(c) AS x, sum(a * b) AS y, sum(b + a * a * c) AS z, sum(c + a * b) AS w FROM '{path}' WHERE id < 250000 GROUP BY k"
       }
     },
     {
@@ -915,93 +355,19 @@
       ],
       "axes": [
         {
-          "jobs": 1,
-          "force": {
-            "ZPQ_DECODE_BATCH_ROWS": "1024",
-            "ZPQ_EXPR_BATCH_ROWS": "512"
-          }
+          "jobs": 1
         },
         {
-          "jobs": 1,
-          "force": {
-            "ZPQ_DECODE_BATCH_ROWS": "1024",
-            "ZPQ_EXPR_BATCH_ROWS": "512",
-            "ZPQ_EXPR_PROGRAM_PLANS": "0"
-          }
-        },
-        {
-          "jobs": 4,
-          "force": {
-            "ZPQ_DECODE_BATCH_ROWS": "1024",
-            "ZPQ_EXPR_BATCH_ROWS": "512"
-          }
-        },
-        {
-          "jobs": 4,
-          "force": {
-            "ZPQ_DECODE_BATCH_ROWS": "1024",
-            "ZPQ_EXPR_BATCH_ROWS": "512",
-            "ZPQ_EXPR_PROGRAM_PLANS": "0"
-          }
-        },
-        {
-          "jobs": 4,
-          "force": {
-            "ZPQ_DECODE_BATCH_ROWS": "0",
-            "ZPQ_EXPR_BATCH_ROWS": "0"
-          }
+          "jobs": 4
         },
         {
           "jobs": 4,
           "max_memory": "16MB"
-        },
-        {
-          "jobs": 4
         }
       ],
       "oracle": {
         "compare": "ordered",
-        "sql": "SELECT sum(x * y) AS a, sum(x * y + z) AS b, sum((x + y) * (x + y)) AS c, sum(x / 4.0 - y) AS d, count(*) AS n FROM '{path}'",
-        "took": [
-          "float_plan_program"
-        ]
-      }
-    },
-    {
-      "id": "ec4:float:reference",
-      "fixture": "flt",
-      "cli": [
-        "query",
-        "--query",
-        "SELECT sum(x * y) AS a, sum(x * y + z) AS b, sum((x + y) * (x + y)) AS c, sum(x / 4.0 - y) AS d, count(*) AS n FROM '{path}'",
-        "--summary=json"
-      ],
-      "axes": [
-        {
-          "jobs": 1,
-          "force": {
-            "ZPQ_DECODE_BATCH_ROWS": "1024",
-            "ZPQ_EXPR_BATCH_ROWS": "512",
-            "ZPQ_EXPR_PROGRAM_PLANS": "0"
-          }
-        },
-        {
-          "jobs": 1,
-          "force": {
-            "ZPQ_DECODE_BATCH_ROWS": "1024",
-            "ZPQ_EXPR_BATCH_ROWS": "512"
-          }
-        },
-        {
-          "jobs": 4
-        }
-      ],
-      "oracle": {
-        "compare": "ordered",
-        "sql": "SELECT sum(x * y) AS a, sum(x * y + z) AS b, sum((x + y) * (x + y)) AS c, sum(x / 4.0 - y) AS d, count(*) AS n FROM '{path}'",
-        "avoided": [
-          "float_plan_program"
-        ]
+        "sql": "SELECT sum(x * y) AS a, sum(x * y + z) AS b, sum((x + y) * (x + y)) AS c, sum(x / 4.0 - y) AS d, count(*) AS n FROM '{path}'"
       }
     },
     {
@@ -1015,56 +381,19 @@
       ],
       "axes": [
         {
-          "jobs": 1,
-          "force": {
-            "ZPQ_DECODE_BATCH_ROWS": "1024",
-            "ZPQ_EXPR_BATCH_ROWS": "512"
-          }
+          "jobs": 1
         },
         {
-          "jobs": 1,
-          "force": {
-            "ZPQ_DECODE_BATCH_ROWS": "1024",
-            "ZPQ_EXPR_BATCH_ROWS": "512",
-            "ZPQ_EXPR_PROGRAM_PLANS": "0"
-          }
-        },
-        {
-          "jobs": 4,
-          "force": {
-            "ZPQ_DECODE_BATCH_ROWS": "1024",
-            "ZPQ_EXPR_BATCH_ROWS": "512"
-          }
-        },
-        {
-          "jobs": 4,
-          "force": {
-            "ZPQ_DECODE_BATCH_ROWS": "1024",
-            "ZPQ_EXPR_BATCH_ROWS": "512",
-            "ZPQ_EXPR_PROGRAM_PLANS": "0"
-          }
-        },
-        {
-          "jobs": 4,
-          "force": {
-            "ZPQ_DECODE_BATCH_ROWS": "0",
-            "ZPQ_EXPR_BATCH_ROWS": "0"
-          }
+          "jobs": 4
         },
         {
           "jobs": 4,
           "max_memory": "16MB"
-        },
-        {
-          "jobs": 4
         }
       ],
       "oracle": {
         "compare": "ordered",
-        "sql": "SELECT k, sum(x * y) AS a, sum(x * y + z) AS b, sum((x + y) * (x + y)) AS c, count(*) AS n FROM '{path}' GROUP BY k ORDER BY k",
-        "took": [
-          "float_plan_program"
-        ]
+        "sql": "SELECT k, sum(x * y) AS a, sum(x * y + z) AS b, sum((x + y) * (x + y)) AS c, count(*) AS n FROM '{path}' GROUP BY k ORDER BY k"
       }
     },
     {
@@ -1078,56 +407,19 @@
       ],
       "axes": [
         {
-          "jobs": 1,
-          "force": {
-            "ZPQ_DECODE_BATCH_ROWS": "1024",
-            "ZPQ_EXPR_BATCH_ROWS": "512"
-          }
+          "jobs": 1
         },
         {
-          "jobs": 1,
-          "force": {
-            "ZPQ_DECODE_BATCH_ROWS": "1024",
-            "ZPQ_EXPR_BATCH_ROWS": "512",
-            "ZPQ_EXPR_PROGRAM_PLANS": "0"
-          }
-        },
-        {
-          "jobs": 4,
-          "force": {
-            "ZPQ_DECODE_BATCH_ROWS": "1024",
-            "ZPQ_EXPR_BATCH_ROWS": "512"
-          }
-        },
-        {
-          "jobs": 4,
-          "force": {
-            "ZPQ_DECODE_BATCH_ROWS": "1024",
-            "ZPQ_EXPR_BATCH_ROWS": "512",
-            "ZPQ_EXPR_PROGRAM_PLANS": "0"
-          }
-        },
-        {
-          "jobs": 4,
-          "force": {
-            "ZPQ_DECODE_BATCH_ROWS": "0",
-            "ZPQ_EXPR_BATCH_ROWS": "0"
-          }
+          "jobs": 4
         },
         {
           "jobs": 4,
           "max_memory": "16MB"
-        },
-        {
-          "jobs": 4
         }
       ],
       "oracle": {
         "compare": "ordered",
-        "sql": "SELECT k, sum(x * z) AS a, sum(x * z + y) AS b, sum(z * z) AS c FROM '{path}' WHERE id % 3 <> 0 GROUP BY k ORDER BY k",
-        "took": [
-          "float_plan_program"
-        ]
+        "sql": "SELECT k, sum(x * z) AS a, sum(x * z + y) AS b, sum(z * z) AS c FROM '{path}' WHERE id % 3 <> 0 GROUP BY k ORDER BY k"
       }
     },
     {
@@ -1141,42 +433,15 @@
       ],
       "axes": [
         {
-          "jobs": 1,
-          "force": {
-            "ZPQ_DECODE_BATCH_ROWS": "1024",
-            "ZPQ_EXPR_BATCH_ROWS": "512"
-          }
+          "jobs": 1
         },
         {
-          "jobs": 1,
-          "force": {
-            "ZPQ_DECODE_BATCH_ROWS": "1024",
-            "ZPQ_EXPR_BATCH_ROWS": "512",
-            "ZPQ_EXPR_PROGRAM_PLANS": "0"
-          }
-        },
-        {
-          "jobs": 4,
-          "force": {
-            "ZPQ_DECODE_BATCH_ROWS": "1024",
-            "ZPQ_EXPR_BATCH_ROWS": "512"
-          }
-        },
-        {
-          "jobs": 4,
-          "force": {
-            "ZPQ_DECODE_BATCH_ROWS": "1024",
-            "ZPQ_EXPR_BATCH_ROWS": "512",
-            "ZPQ_EXPR_PROGRAM_PLANS": "0"
-          }
+          "jobs": 4
         }
       ],
       "oracle": {
         "compare": "ordered",
-        "sql": "SELECT k, sum(x * y + abs(z)) AS a, sum(abs(x) * (y + k)) AS b FROM '{path}' GROUP BY k ORDER BY k",
-        "avoided": [
-          "float_plan_program"
-        ]
+        "sql": "SELECT k, sum(x * y + abs(z)) AS a, sum(abs(x) * (y + k)) AS b FROM '{path}' GROUP BY k ORDER BY k"
       }
     },
     {

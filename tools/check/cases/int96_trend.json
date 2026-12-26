@@ -4,11 +4,10 @@
     {"name": "trend", "glob": "trend_*.parquet"}
   ],
   "axes": {"paths": [
-    {"jobs": 1, "force": {"ZPQ_ENCODED": "0"}},
-    {"jobs": 1, "force": {"ZPQ_ENCODED": "1"}},
-    {"jobs": 4, "force": {"ZPQ_ENCODED": "1"}},
-    {"jobs": 7, "force": {"ZPQ_ENCODED": "1"}},
-    {"jobs": 16, "force": {"ZPQ_ENCODED": "1"}}
+    {"jobs": 1},
+    {"jobs": 4},
+    {"jobs": 7},
+    {"jobs": 16}
   ]},
   "cases": [
     {"id": "int96-trend:trunc-microsecond", "fixture": "trend", "axes": "paths", "sql": "SELECT date_trunc('microsecond', t) AS k, count(*) AS n, sum(c) AS s, min(id) AS first_id FROM '{path}' GROUP BY k ORDER BY k NULLS FIRST", "oracle": {"compare": "tied_rows", "sql": "SELECT epoch_us(date_trunc('microsecond', t)) AS k, count(*) AS n, fsum(c) AS s, min(id) AS first_id FROM '{path}' GROUP BY k ORDER BY k NULLS FIRST"}},

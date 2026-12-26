@@ -21,11 +21,10 @@ if [ -x tools/check/run_tier.sh ]; then
     MAXRSS_ARGS=(--maxrss "$maxrss")
   fi
 fi
-# -Dengine-switch lets sql_differential.py and arrow_differential.py ask both engines of the same programs (ZPQ_ENGINE).
 # Prepend --maxrss and guard empty arrays for bash <=4.3 (macOS /bin/bash 3.2) under `set -u`.
 # Safe in full tier because libzpq is the final stage (no concurrent outer compiles).
-$ZIG build ${MAXRSS_ARGS[@]+"${MAXRSS_ARGS[@]}"} libzpq -Dengine-switch -Doptimize="$OPT" ${STRIP_ARGS[@]+"${STRIP_ARGS[@]}"} -j"$JOBS"
-$ZIG build ${MAXRSS_ARGS[@]+"${MAXRSS_ARGS[@]}"} -Dengine-switch -Doptimize="$OPT" ${STRIP_ARGS[@]+"${STRIP_ARGS[@]}"} -j"$JOBS" # the CLI and the Lambda the differential compares with
+$ZIG build ${MAXRSS_ARGS[@]+"${MAXRSS_ARGS[@]}"} libzpq -Doptimize="$OPT" ${STRIP_ARGS[@]+"${STRIP_ARGS[@]}"} -j"$JOBS"
+$ZIG build ${MAXRSS_ARGS[@]+"${MAXRSS_ARGS[@]}"} -Doptimize="$OPT" ${STRIP_ARGS[@]+"${STRIP_ARGS[@]}"} -j"$JOBS" # the CLI and the Lambda the differential compares with
 lib=$PWD/zig-out/lib
 # LeakSanitizer is part of Linux's ASan only: macOS's refuses detect_leaks=1 and aborts. There the ASan run still
 # checks every access; leaks are checked on Linux.
@@ -58,4 +57,4 @@ ZPQ_LIB="$so" "$PY" tests/libzpq/finalize_failure.py
 ZPQ_LIB="$so" "$PY" tests/libzpq/differential.py
 
 ZPQ_LIB="$so" "$PY" tests/libzpq/sql_differential.py
-ZPQ_LIB="$so" "$PY" tests/libzpq/arrow_differential.py
+ZPQ_LIB="$so" "$PY" tests/libzpq/arrow_answers.py

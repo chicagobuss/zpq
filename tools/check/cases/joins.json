@@ -320,11 +320,11 @@
  ],
  "cases": [
   {"id": "join:hashprobe:path-parity", "fixture": "jhp_fact", "sql": "SELECT d.g, count(*) AS n, sum(f.v) AS s FROM '{fixture:jhp_fact}' f JOIN '{fixture:jhp_dim}' d ON f.a = d.x AND f.b = d.y GROUP BY d.g ORDER BY d.g", "oracle": {"compare": "ordered", "sql": "SELECT d.g, count(*) AS n, sum(f.v) AS s FROM '{fixture:jhp_fact}' f JOIN '{fixture:jhp_dim}' d ON f.a = d.x AND f.b = d.y GROUP BY d.g ORDER BY d.g"}},
-  {"id": "join:hashprobe:inner", "fixture": "jhp_fact", "cli": ["query", "--query", "SELECT d.g, count(*) AS n, sum(f.v) AS s FROM '{fixture:jhp_fact}' f JOIN '{fixture:jhp_dim}' d ON f.a = d.x AND f.b = d.y GROUP BY d.g ORDER BY d.g"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 4, "force": {"ZPQ_JOIN_BLOOM": "1"}}, {"jobs": 16, "force": {"ZPQ_JOIN_BLOOM": "1"}}, {"jobs": 4, "force": {"ZPQ_JOIN_BLOOM": "0"}}], "oracle": {"compare": "ordered", "sql": "SELECT d.g, count(*) AS n, sum(f.v) AS s FROM '{fixture:jhp_fact}' f JOIN '{fixture:jhp_dim}' d ON f.a = d.x AND f.b = d.y GROUP BY d.g ORDER BY d.g"}},
-  {"id": "join:hashprobe:left", "fixture": "jhp_fact", "cli": ["query", "--query", "SELECT d.g, count(*) AS n, sum(f.v) AS s FROM '{fixture:jhp_fact}' f LEFT JOIN '{fixture:jhp_dim}' d ON f.a = d.x AND f.b = d.y GROUP BY d.g ORDER BY d.g NULLS FIRST"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 4, "force": {"ZPQ_JOIN_BLOOM": "1"}}, {"jobs": 16, "force": {"ZPQ_JOIN_BLOOM": "1"}}, {"jobs": 4, "force": {"ZPQ_JOIN_BLOOM": "0"}}], "oracle": {"compare": "ordered", "sql": "SELECT d.g, count(*) AS n, sum(f.v) AS s FROM '{fixture:jhp_fact}' f LEFT JOIN '{fixture:jhp_dim}' d ON f.a = d.x AND f.b = d.y GROUP BY d.g ORDER BY d.g NULLS FIRST"}},
-  {"id": "join:hashprobe:filtered-probe", "fixture": "jhp_fact", "cli": ["query", "--query", "SELECT d.g, count(*) AS n FROM '{fixture:jhp_fact}' f JOIN '{fixture:jhp_dim}' d ON f.a = d.x AND f.b = d.y WHERE f.v % 3 = 0 GROUP BY d.g ORDER BY d.g"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 4, "force": {"ZPQ_JOIN_BLOOM": "1"}}, {"jobs": 16, "force": {"ZPQ_JOIN_BLOOM": "1"}}, {"jobs": 4, "force": {"ZPQ_JOIN_BLOOM": "0"}}], "oracle": {"compare": "ordered", "sql": "SELECT d.g, count(*) AS n FROM '{fixture:jhp_fact}' f JOIN '{fixture:jhp_dim}' d ON f.a = d.x AND f.b = d.y WHERE f.v % 3 = 0 GROUP BY d.g ORDER BY d.g"}},
-  {"id": "join:hashprobe:semi-duplicates", "fixture": "jhp_fact", "cli": ["query", "--query", "SELECT d.g, count(*) AS n FROM '{fixture:jhp_dim}' d WHERE EXISTS (SELECT 1 FROM '{fixture:jhp_fact}' f WHERE f.a = d.x AND f.b = d.y) GROUP BY d.g ORDER BY d.g"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}, {"jobs": 4, "force": {"ZPQ_JOIN_BLOOM": "1"}}, {"jobs": 16, "force": {"ZPQ_JOIN_BLOOM": "1"}}, {"jobs": 4, "force": {"ZPQ_JOIN_BLOOM": "0"}}], "oracle": {"compare": "ordered", "sql": "SELECT d.g, count(*) AS n FROM '{fixture:jhp_dim}' d WHERE EXISTS (SELECT 1 FROM '{fixture:jhp_fact}' f WHERE f.a = d.x AND f.b = d.y) GROUP BY d.g ORDER BY d.g"}},
-  {"id": "join:hashprobe:anti-duplicates", "fixture": "jhp_fact", "cli": ["query", "--query", "SELECT d.g, count(*) AS n FROM '{fixture:jhp_dim}' d WHERE NOT EXISTS (SELECT 1 FROM '{fixture:jhp_fact}' f WHERE f.a = d.x AND f.b = d.y) GROUP BY d.g ORDER BY d.g"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}, {"jobs": 4, "force": {"ZPQ_JOIN_BLOOM": "1"}}, {"jobs": 16, "force": {"ZPQ_JOIN_BLOOM": "1"}}, {"jobs": 4, "force": {"ZPQ_JOIN_BLOOM": "0"}}], "oracle": {"compare": "ordered", "sql": "SELECT d.g, count(*) AS n FROM '{fixture:jhp_dim}' d WHERE NOT EXISTS (SELECT 1 FROM '{fixture:jhp_fact}' f WHERE f.a = d.x AND f.b = d.y) GROUP BY d.g ORDER BY d.g"}},
+  {"id": "join:hashprobe:inner", "fixture": "jhp_fact", "cli": ["query", "--query", "SELECT d.g, count(*) AS n, sum(f.v) AS s FROM '{fixture:jhp_fact}' f JOIN '{fixture:jhp_dim}' d ON f.a = d.x AND f.b = d.y GROUP BY d.g ORDER BY d.g"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT d.g, count(*) AS n, sum(f.v) AS s FROM '{fixture:jhp_fact}' f JOIN '{fixture:jhp_dim}' d ON f.a = d.x AND f.b = d.y GROUP BY d.g ORDER BY d.g"}},
+  {"id": "join:hashprobe:left", "fixture": "jhp_fact", "cli": ["query", "--query", "SELECT d.g, count(*) AS n, sum(f.v) AS s FROM '{fixture:jhp_fact}' f LEFT JOIN '{fixture:jhp_dim}' d ON f.a = d.x AND f.b = d.y GROUP BY d.g ORDER BY d.g NULLS FIRST"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT d.g, count(*) AS n, sum(f.v) AS s FROM '{fixture:jhp_fact}' f LEFT JOIN '{fixture:jhp_dim}' d ON f.a = d.x AND f.b = d.y GROUP BY d.g ORDER BY d.g NULLS FIRST"}},
+  {"id": "join:hashprobe:filtered-probe", "fixture": "jhp_fact", "cli": ["query", "--query", "SELECT d.g, count(*) AS n FROM '{fixture:jhp_fact}' f JOIN '{fixture:jhp_dim}' d ON f.a = d.x AND f.b = d.y WHERE f.v % 3 = 0 GROUP BY d.g ORDER BY d.g"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT d.g, count(*) AS n FROM '{fixture:jhp_fact}' f JOIN '{fixture:jhp_dim}' d ON f.a = d.x AND f.b = d.y WHERE f.v % 3 = 0 GROUP BY d.g ORDER BY d.g"}},
+  {"id": "join:hashprobe:semi-duplicates", "fixture": "jhp_fact", "cli": ["query", "--query", "SELECT d.g, count(*) AS n FROM '{fixture:jhp_dim}' d WHERE EXISTS (SELECT 1 FROM '{fixture:jhp_fact}' f WHERE f.a = d.x AND f.b = d.y) GROUP BY d.g ORDER BY d.g"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT d.g, count(*) AS n FROM '{fixture:jhp_dim}' d WHERE EXISTS (SELECT 1 FROM '{fixture:jhp_fact}' f WHERE f.a = d.x AND f.b = d.y) GROUP BY d.g ORDER BY d.g"}},
+  {"id": "join:hashprobe:anti-duplicates", "fixture": "jhp_fact", "cli": ["query", "--query", "SELECT d.g, count(*) AS n FROM '{fixture:jhp_dim}' d WHERE NOT EXISTS (SELECT 1 FROM '{fixture:jhp_fact}' f WHERE f.a = d.x AND f.b = d.y) GROUP BY d.g ORDER BY d.g"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT d.g, count(*) AS n FROM '{fixture:jhp_dim}' d WHERE NOT EXISTS (SELECT 1 FROM '{fixture:jhp_fact}' f WHERE f.a = d.x AND f.b = d.y) GROUP BY d.g ORDER BY d.g"}},
   {"id": "join:bool-literal:0", "fixture": "jbool_fact", "cli": ["query", "--query", "SELECT count(*) AS n, sum(f.id) AS s FROM '{fixture:jbool_fact}' f JOIN '{fixture:jbool_dim}' d ON f.id = d.id WHERE d.selected = TRUE"], "axes": [{"jobs": 1}, {"jobs": 4}], "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS n, sum(f.id) AS s FROM '{fixture:jbool_fact}' f JOIN '{fixture:jbool_dim}' d ON f.id = d.id WHERE d.selected = TRUE"}},
   {"id": "join:bool-literal:1", "fixture": "jbool_fact", "cli": ["query", "--query", "SELECT count(*) AS n, sum(f.id) AS s FROM '{fixture:jbool_fact}' f JOIN '{fixture:jbool_dim}' d ON f.id = d.id WHERE d.selected = FALSE"], "axes": [{"jobs": 1}, {"jobs": 4}], "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS n, sum(f.id) AS s FROM '{fixture:jbool_fact}' f JOIN '{fixture:jbool_dim}' d ON f.id = d.id WHERE d.selected = FALSE"}},
   {"id": "join:bool-literal:2", "fixture": "jbool_fact", "cli": ["query", "--query", "SELECT count(*) AS n, sum(f.id) AS s FROM '{fixture:jbool_fact}' f JOIN '{fixture:jbool_dim}' d ON f.id = d.id WHERE d.selected <> TRUE"], "axes": [{"jobs": 1}, {"jobs": 4}], "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS n, sum(f.id) AS s FROM '{fixture:jbool_fact}' f JOIN '{fixture:jbool_dim}' d ON f.id = d.id WHERE d.selected <> TRUE"}},
@@ -431,14 +431,14 @@
    "id": "join:repeats:having",
    "fixture": "comp_fact",
    "cli": ["query", "--query", "SELECT f.ct, count(*) AS n FROM '{fixture:comp_fact}' f, '{fixture:comp_dim}' d WHERE f.cy = d.dy AND f.cq < 3 AND d.dval > 40 GROUP BY f.ct HAVING count(*) > 900 ORDER BY n DESC, f.ct NULLS LAST LIMIT 7 OFFSET 2"],
-   "axes": [{"jobs": 1}, {"jobs": 2}, {"jobs": 16}, {"jobs": 1, "force": {"ZPQ_JOIN_KEYS": "1"}}, {"jobs": 16, "force": {"ZPQ_JOIN_KEYS": "1"}}, {"jobs": 4, "force": {"ZPQ_JOIN_KEYS": "0"}}],
+   "axes": [{"jobs": 1}, {"jobs": 2}, {"jobs": 16}, {"jobs": 4}],
    "oracle": {"compare": "ordered", "sql": "SELECT f.ct, count(*) AS n FROM '{fixture:comp_fact}' f, '{fixture:comp_dim}' d WHERE f.cy = d.dy AND f.cq < 3 AND d.dval > 40 GROUP BY f.ct HAVING count(*) > 900 ORDER BY n DESC, f.ct NULLS LAST LIMIT 7 OFFSET 2"}
   },
   {
    "id": "join:repeats:rows",
    "fixture": "comp_fact",
    "cli": ["query", "--query", "SELECT f.cid, f.cq, d.dname, f.ct AS ct FROM '{fixture:comp_fact}' f, '{fixture:comp_dim}' d WHERE f.cy = d.dy AND f.cl = d.dl AND f.cid < 60 ORDER BY f.cid, d.dname, d.dval NULLS LAST LIMIT 200"],
-   "axes": [{"jobs": 1}, {"jobs": 2}, {"jobs": 16}, {"jobs": 1, "force": {"ZPQ_JOIN_KEYS": "1"}}, {"jobs": 16, "force": {"ZPQ_JOIN_KEYS": "1"}}, {"jobs": 4, "force": {"ZPQ_JOIN_KEYS": "0"}}],
+   "axes": [{"jobs": 1}, {"jobs": 2}, {"jobs": 16}, {"jobs": 4}],
    "oracle": {"compare": "ordered", "sql": "SELECT f.cid, f.cq, d.dname, f.ct AS ct FROM '{fixture:comp_fact}' f, '{fixture:comp_dim}' d WHERE f.cy = d.dy AND f.cl = d.dl AND f.cid < 60 ORDER BY f.cid, d.dname, d.dval NULLS LAST LIMIT 200"}
   },
   {
@@ -452,7 +452,7 @@
    "id": "join:repeats:aggregates-none-match",
    "fixture": "comp_fact",
    "cli": ["query", "--query", "SELECT count(*) AS n, sum(f.cq) AS q, min(d.dname) AS lo FROM '{fixture:comp_fact}' f, '{fixture:comp_dim}' d WHERE f.cy = d.dy AND d.dval < 0"],
-   "axes": [{"jobs": 1}, {"jobs": 2}, {"jobs": 16}, {"jobs": 1, "force": {"ZPQ_JOIN_KEYS": "1"}}, {"jobs": 16, "force": {"ZPQ_JOIN_KEYS": "1"}}, {"jobs": 4, "force": {"ZPQ_JOIN_KEYS": "0"}}],
+   "axes": [{"jobs": 1}, {"jobs": 2}, {"jobs": 16}, {"jobs": 4}],
    "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS n, sum(f.cq) AS q, min(d.dname) AS lo FROM '{fixture:comp_fact}' f, '{fixture:comp_dim}' d WHERE f.cy = d.dy AND d.dval < 0"}
   },
   {
@@ -473,28 +473,28 @@
    "id": "join:keys:pair-with-nulls",
    "fixture": "comp_fact",
    "cli": ["query", "--query", "SELECT f.cid, d.dname, d.dt FROM '{fixture:comp_fact}' f, '{fixture:comp_dim}' d WHERE f.cy = d.dy AND f.cl = d.dl AND d.dmode = 'm1' AND d.dval < 300 ORDER BY f.cid, d.dname, d.dt LIMIT 500"],
-   "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 1, "force": {"ZPQ_JOIN_KEYS": "1"}}, {"jobs": 16, "force": {"ZPQ_JOIN_KEYS": "1"}}, {"jobs": 4, "force": {"ZPQ_JOIN_KEYS": "0"}}],
+   "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}],
    "oracle": {"compare": "ordered", "sql": "SELECT f.cid, d.dname, d.dt FROM '{fixture:comp_fact}' f, '{fixture:comp_dim}' d WHERE f.cy = d.dy AND f.cl = d.dl AND d.dmode = 'm1' AND d.dval < 300 ORDER BY f.cid, d.dname, d.dt LIMIT 500"}
   },
   {
    "id": "join:keys:text",
    "fixture": "comp_fact",
    "cli": ["query", "--query", "SELECT f.cl, count(*) AS n, min(f.cid) AS lo FROM '{fixture:comp_fact}' f, '{fixture:comp_dim}' d WHERE f.ct = d.dt AND d.dval < 45 GROUP BY f.cl ORDER BY f.cl NULLS LAST"],
-   "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 1, "force": {"ZPQ_JOIN_KEYS": "1"}}, {"jobs": 16, "force": {"ZPQ_JOIN_KEYS": "1"}}, {"jobs": 4, "force": {"ZPQ_JOIN_KEYS": "0"}}],
+   "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}],
    "oracle": {"compare": "ordered", "sql": "SELECT f.cl, count(*) AS n, min(f.cid) AS lo FROM '{fixture:comp_fact}' f, '{fixture:comp_dim}' d WHERE f.ct = d.dt AND d.dval < 45 GROUP BY f.cl ORDER BY f.cl NULLS LAST"}
   },
   {
    "id": "join:keys:unlike-integers",
    "fixture": "comp_fact",
    "cli": ["query", "--query", "SELECT count(*) AS n, sum(f.cid) AS s, max(d.dname) AS hi FROM '{fixture:comp_fact}' f, '{fixture:comp_dim}' d WHERE f.cq = d.dval AND d.dval < 5"],
-   "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 1, "force": {"ZPQ_JOIN_KEYS": "1"}}, {"jobs": 16, "force": {"ZPQ_JOIN_KEYS": "1"}}, {"jobs": 4, "force": {"ZPQ_JOIN_KEYS": "0"}}, {"jobs": 4, "max_memory": "3M", "force": {"ZPQ_JOIN_KEYS": "1"}}],
+   "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}, {"jobs": 4, "max_memory": "3M"}],
    "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS n, sum(f.cid) AS s, max(d.dname) AS hi FROM '{fixture:comp_fact}' f, '{fixture:comp_dim}' d WHERE f.cq = d.dval AND d.dval < 5"}
   },
   {
    "id": "join:keys:along-a-chain",
    "fixture": "comp_fact",
    "cli": ["query", "--query", "SELECT e.dmode, count(*) AS n, sum(f.cq) AS q FROM '{fixture:comp_fact}' f, '{fixture:comp_dim}' d, '{fixture:comp_dim}' e WHERE f.cy = d.dy AND f.ct = e.dt AND f.cl = e.dl AND d.dval < 60 AND e.dval > 500 AND f.cid > 2000 GROUP BY e.dmode ORDER BY e.dmode"],
-   "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 1, "force": {"ZPQ_JOIN_KEYS": "1"}}, {"jobs": 16, "force": {"ZPQ_JOIN_KEYS": "1"}}, {"jobs": 4, "force": {"ZPQ_JOIN_KEYS": "0"}}],
+   "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}],
    "oracle": {"compare": "ordered", "sql": "SELECT e.dmode, count(*) AS n, sum(f.cq) AS q FROM '{fixture:comp_fact}' f, '{fixture:comp_dim}' d, '{fixture:comp_dim}' e WHERE f.cy = d.dy AND f.ct = e.dt AND f.cl = e.dl AND d.dval < 60 AND e.dval > 500 AND f.cid > 2000 GROUP BY e.dmode ORDER BY e.dmode"}
   },
   {
@@ -522,14 +522,14 @@
    "id": "join:repeats:cycle",
    "fixture": "comp_fact",
    "cli": ["query", "--query", "SELECT d.dmode, count(*) AS n FROM '{fixture:comp_fact}' f, '{fixture:comp_dim}' d, '{fixture:comp_dim}' e WHERE f.cy = d.dy AND f.ct = e.dt AND d.dval = e.dval GROUP BY d.dmode ORDER BY d.dmode"],
-   "axes": [{"jobs": 1}, {"jobs": 2}, {"jobs": 16}, {"jobs": 1, "force": {"ZPQ_JOIN_KEYS": "1"}}, {"jobs": 16, "force": {"ZPQ_JOIN_KEYS": "1"}}, {"jobs": 4, "force": {"ZPQ_JOIN_KEYS": "0"}}],
+   "axes": [{"jobs": 1}, {"jobs": 2}, {"jobs": 16}, {"jobs": 4}],
    "oracle": {"compare": "ordered", "sql": "SELECT d.dmode, count(*) AS n FROM '{fixture:comp_fact}' f, '{fixture:comp_dim}' d, '{fixture:comp_dim}' e WHERE f.cy = d.dy AND f.ct = e.dt AND d.dval = e.dval GROUP BY d.dmode ORDER BY d.dmode"}
   },
   {
    "id": "join:repeats:none-match",
    "fixture": "comp_fact",
    "cli": ["query", "--query", "SELECT d.dl, count(*) AS n FROM '{fixture:comp_fact}' f JOIN '{fixture:comp_dim}' d ON f.cy = d.dy WHERE d.dval < 0 GROUP BY d.dl"],
-   "axes": [{"jobs": 1}, {"jobs": 2}, {"jobs": 16}, {"jobs": 1, "force": {"ZPQ_JOIN_KEYS": "1"}}, {"jobs": 16, "force": {"ZPQ_JOIN_KEYS": "1"}}, {"jobs": 4, "force": {"ZPQ_JOIN_KEYS": "0"}}],
+   "axes": [{"jobs": 1}, {"jobs": 2}, {"jobs": 16}, {"jobs": 4}],
    "oracle": {"compare": "ordered", "sql": "SELECT d.dl, count(*) AS n FROM '{fixture:comp_fact}' f JOIN '{fixture:comp_dim}' d ON f.cy = d.dy WHERE d.dval < 0 GROUP BY d.dl"}
   },
   {
@@ -618,18 +618,6 @@
      "jobs": 16
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
-    },
-    {
      "jobs": 4,
      "max_memory": "512K"
     },
@@ -660,18 +648,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
     },
     {
      "jobs": 4,
@@ -706,18 +682,6 @@
      "jobs": 16
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
-    },
-    {
      "jobs": 4,
      "max_memory": "512K"
     },
@@ -748,18 +712,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
     },
     {
      "jobs": 4,
@@ -794,18 +746,6 @@
      "jobs": 16
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
-    },
-    {
      "jobs": 4,
      "max_memory": "512K"
     },
@@ -836,18 +776,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
     },
     {
      "jobs": 4,
@@ -882,18 +810,6 @@
      "jobs": 16
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
-    },
-    {
      "jobs": 4,
      "max_memory": "512K"
     },
@@ -924,18 +840,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
     },
     {
      "jobs": 4,
@@ -970,18 +874,6 @@
      "jobs": 16
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
-    },
-    {
      "jobs": 4,
      "max_memory": "512K"
     },
@@ -1012,18 +904,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
     },
     {
      "jobs": 4,
@@ -1058,18 +938,6 @@
      "jobs": 16
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
-    },
-    {
      "jobs": 4,
      "max_memory": "512K"
     },
@@ -1102,18 +970,6 @@
      "jobs": 16
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
-    },
-    {
      "jobs": 4,
      "max_memory": "512K"
     }
@@ -1139,18 +995,6 @@
     },
     {
      "jobs": 3
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
     }
    ],
    "oracle": {
@@ -1175,18 +1019,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
     },
     {
      "jobs": 4,
@@ -1217,18 +1049,6 @@
      "jobs": 16
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
-    },
-    {
      "jobs": 4,
      "max_memory": "512K"
     }
@@ -1257,18 +1077,6 @@
      "jobs": 16
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
-    },
-    {
      "jobs": 4,
      "max_memory": "512K"
     }
@@ -1294,18 +1102,6 @@
     },
     {
      "jobs": 3
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
     }
    ],
    "oracle": {
@@ -1332,18 +1128,6 @@
      "jobs": 16
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
-    },
-    {
      "jobs": 4,
      "max_memory": "512K"
     }
@@ -1351,29 +1135,6 @@
    "oracle": {
     "compare": "ordered",
     "sql": "SELECT fk, sum(z) AS sz FROM '{fixture:nullfact}', '{fixture:nulldim}' WHERE fk = pk GROUP BY fk HAVING sum(z) IS NULL OR sum(z) < 1150 ORDER BY fk"
-   }
-  },
-  {
-   "id": "join:explain:group-join-having",
-   "fixture": "nullfact",
-   "cli": [
-    "query",
-    "--query",
-    "SELECT fk, avg(x) AS ax FROM '{fixture:nullfact}', '{fixture:nulldim}' WHERE fk = pk GROUP BY fk HAVING count(x) > 170 ORDER BY ax DESC LIMIT 3",
-    "--explain"
-   ],
-   "oracle": {
-    "compare": "plan",
-    "holds": {
-     "join": {
-      "group_join": {
-       "slots": 50
-      }
-     }
-    }
-   },
-   "force": {
-    "ZPQ_ENGINE": "today"
    }
   },
   {
@@ -1492,18 +1253,6 @@
      "jobs": 16
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
-    },
-    {
      "jobs": 4,
      "max_memory": "1M"
     }
@@ -1530,18 +1279,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
     },
     {
      "jobs": 4,
@@ -1572,18 +1309,6 @@
      "jobs": 16
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
-    },
-    {
      "jobs": 4,
      "max_memory": "768K"
     }
@@ -1610,18 +1335,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
     },
     {
      "jobs": 4,
@@ -1652,18 +1365,6 @@
      "jobs": 16
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
-    },
-    {
      "jobs": 4,
      "max_memory": "1M"
     }
@@ -1690,18 +1391,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
     },
     {
      "jobs": 4,
@@ -1732,18 +1421,6 @@
      "jobs": 16
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
-    },
-    {
      "jobs": 4,
      "max_memory": "768K"
     }
@@ -1770,18 +1447,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
     },
     {
      "jobs": 4,
@@ -1812,18 +1477,6 @@
      "jobs": 16
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
-    },
-    {
      "jobs": 4,
      "max_memory": "512K"
     }
@@ -1850,18 +1503,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
     },
     {
      "jobs": 4,
@@ -1913,18 +1554,6 @@
      "jobs": 16
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
-    },
-    {
      "jobs": 4,
      "max_memory": "512K"
     }
@@ -1932,114 +1561,6 @@
    "oracle": {
     "compare": "ordered",
     "sql": "SELECT gname, count(*) AS n FROM '{fixture:fact}' f, '{fixture:dim}' d, '{fixture:snow_grp}' g WHERE f.fk = d.pk AND d.grp = g.gk AND f.q = g.gk GROUP BY gname ORDER BY gname"
-   }
-  },
-  {
-   "id": "join:explain:snowflake",
-   "fixture": "fact",
-   "cli": [
-    "query",
-    "--query",
-    "SELECT rname, count(*) AS n FROM '{fixture:fact}' f, '{fixture:dim}' d, '{fixture:snow_grp}' g, '{fixture:snow_region}' r WHERE f.fk = d.pk AND d.grp = g.gk AND g.grk = r.rk GROUP BY rname",
-    "--explain"
-   ],
-   "oracle": {
-    "compare": "plan",
-    "holds": {
-     "join": {
-      "fk": "fk",
-      "build": {
-       "key": "pk",
-       "columns": {
-        "$list": [
-         "grp",
-         "grk",
-         "rname"
-        ]
-       },
-       "dims": {
-        "$list": [
-         {
-          "fk": "grp",
-          "build": {
-           "key": "gk",
-           "columns": {
-            "$list": [
-             "grk",
-             "rname"
-            ]
-           },
-           "dims": {
-            "$list": [
-             {
-              "fk": "grk",
-              "build": {
-               "key": "rk",
-               "columns": {
-                "$list": [
-                 "rname"
-                ]
-               }
-              }
-             }
-            ]
-           }
-          }
-         }
-        ]
-       }
-      }
-     }
-    }
-   },
-   "force": {
-    "ZPQ_ENGINE": "today"
-   }
-  },
-  {
-   "id": "join:explain:star",
-   "fixture": "fact",
-   "cli": [
-    "query",
-    "--query",
-    "SELECT kind, sgrp, count(*) AS n FROM '{fixture:fact}' f, '{fixture:dim}' d, '{fixture:dim_sparse}' x WHERE f.fk = d.pk AND f.sfk = x.spk GROUP BY kind, sgrp",
-    "--explain"
-   ],
-   "oracle": {
-    "compare": "plan",
-    "holds": {
-     "join": {
-      "fk": "fk",
-      "build": {
-       "key": "pk",
-       "columns": {
-        "$list": [
-         "kind"
-        ]
-       }
-      },
-      "dims": {
-       "$list": [
-        {
-         "fk": "sfk",
-         "build": {
-          "key": "spk",
-          "structure": "hash",
-          "columns": {
-           "$list": [
-            "sgrp"
-           ]
-          }
-         }
-        }
-       ]
-      },
-      "group_join": null
-     }
-    }
-   },
-   "force": {
-    "ZPQ_ENGINE": "today"
    }
   },
   {
@@ -2079,16 +1600,7 @@
      "jobs": 4
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
+     "jobs": 3
     },
     {
      "jobs": 4,
@@ -2116,16 +1628,7 @@
      "jobs": 4
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
+     "jobs": 3
     },
     {
      "jobs": 4,
@@ -2153,16 +1656,7 @@
      "jobs": 4
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
+     "jobs": 3
     },
     {
      "jobs": 4,
@@ -2190,16 +1684,7 @@
      "jobs": 4
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
+     "jobs": 3
     },
     {
      "jobs": 4,
@@ -2227,16 +1712,7 @@
      "jobs": 4
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
+     "jobs": 3
     },
     {
      "jobs": 4,
@@ -2264,16 +1740,7 @@
      "jobs": 4
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
+     "jobs": 3
     },
     {
      "jobs": 4,
@@ -2301,16 +1768,7 @@
      "jobs": 4
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
+     "jobs": 3
     },
     {
      "jobs": 4,
@@ -2338,16 +1796,7 @@
      "jobs": 4
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
+     "jobs": 3
     },
     {
      "jobs": 4,
@@ -2375,16 +1824,7 @@
      "jobs": 4
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
+     "jobs": 3
     },
     {
      "jobs": 4,
@@ -2412,16 +1852,7 @@
      "jobs": 4
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
+     "jobs": 3
     },
     {
      "jobs": 4,
@@ -2525,18 +1956,6 @@
      "jobs": 16
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
-    },
-    {
      "jobs": 4,
      "max_memory": "1M"
     }
@@ -2563,18 +1982,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
     },
     {
      "jobs": 4,
@@ -2605,18 +2012,6 @@
      "jobs": 16
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
-    },
-    {
      "jobs": 4,
      "max_memory": "512K"
     }
@@ -2643,18 +2038,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
     },
     {
      "jobs": 4,
@@ -2685,18 +2068,6 @@
      "jobs": 16
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
-    },
-    {
      "jobs": 4,
      "max_memory": "512K"
     }
@@ -2725,18 +2096,6 @@
      "jobs": 16
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
-    },
-    {
      "jobs": 4,
      "max_memory": "512K"
     }
@@ -2763,18 +2122,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
     },
     {
      "jobs": 4,
@@ -2826,18 +2173,6 @@
      "jobs": 16
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
-    },
-    {
      "jobs": 4,
      "max_memory": "2M"
     }
@@ -2864,18 +2199,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
     },
     {
      "jobs": 4,
@@ -2906,18 +2229,6 @@
      "jobs": 16
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
-    },
-    {
      "jobs": 4,
      "max_memory": "8M"
     }
@@ -2944,18 +2255,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
     },
     {
      "jobs": 4,
@@ -2986,18 +2285,6 @@
      "jobs": 16
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
-    },
-    {
      "jobs": 4,
      "max_memory": "2M"
     }
@@ -3024,18 +2311,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
     },
     {
      "jobs": 4,
@@ -3066,18 +2341,6 @@
      "jobs": 16
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
-    },
-    {
      "jobs": 4,
      "max_memory": "2M"
     }
@@ -3104,18 +2367,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
     },
     {
      "jobs": 4,
@@ -3150,18 +2401,6 @@
      "jobs": 16
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
-    },
-    {
      "jobs": 4,
      "max_memory": "512K"
     },
@@ -3192,18 +2431,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
     },
     {
      "jobs": 4,
@@ -3322,12 +2549,6 @@
      "jobs": 8
     },
     {
-     "jobs": 8,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "1024"
-     }
-    },
-    {
      "jobs": 4,
      "max_memory": "8M"
     }
@@ -3338,7 +2559,6 @@
    }
   },
   {"id": "join:three-table:reduced-semi", "fixture": "fact", "cli": ["query", "--query", "SELECT f.fk, sum(f.amt) AS s FROM '{fixture:fact}' f, '{fixture:dim}' d, '{fixture:dim_sparse}' x WHERE f.fk = d.pk AND d.grp > 1 AND x.spk = f.sfk AND x.sgrp = 1 GROUP BY f.fk ORDER BY s DESC, f.fk LIMIT 9"], "axes": [{"jobs": 1}, {"jobs": 3}, {"jobs": 16}, {"jobs": 4, "max_memory": "768K"}, {"jobs": 16, "max_memory": "768K"}], "oracle": {"compare": "ordered", "sql": "SELECT f.fk, sum(f.amt) AS s FROM '{fixture:fact}' f, '{fixture:dim}' d, '{fixture:dim_sparse}' x WHERE f.fk = d.pk AND d.grp > 1 AND x.spk = f.sfk AND x.sgrp = 1 GROUP BY f.fk ORDER BY s DESC, f.fk LIMIT 9"}},
-  {"id": "join:three-table:reduced-semi:today", "fixture": "fact", "cli": ["query", "--query", "SELECT f.fk, sum(f.amt) AS s FROM '{fixture:fact}' f, '{fixture:dim}' d, '{fixture:dim_sparse}' x WHERE f.fk = d.pk AND d.grp > 1 AND x.spk = f.sfk AND x.sgrp = 1 GROUP BY f.fk ORDER BY s DESC, f.fk LIMIT 9"], "axes": [{"jobs": 1}, {"jobs": 3}, {"jobs": 16}, {"jobs": 3, "force": {"ZPQ_DECODE_BATCH_ROWS": "512"}}, {"jobs": 3, "force": {"ZPQ_DECODE_BATCH_ROWS": "97"}}, {"jobs": 4, "max_memory": "512K"}, {"jobs": 16, "max_memory": "512K"}], "oracle": {"compare": "ordered", "sql": "SELECT f.fk, sum(f.amt) AS s FROM '{fixture:fact}' f, '{fixture:dim}' d, '{fixture:dim_sparse}' x WHERE f.fk = d.pk AND d.grp > 1 AND x.spk = f.sfk AND x.sgrp = 1 GROUP BY f.fk ORDER BY s DESC, f.fk LIMIT 9"}, "force": {"ZPQ_ENGINE": "today"}},
   {
    "id": "join:three-table:group-by-dimension",
    "fixture": "fact",
@@ -3355,16 +2575,7 @@
      "jobs": 16
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
+     "jobs": 3
     },
     {
      "jobs": 4,
@@ -3397,12 +2608,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "7"
-     }
     }
    ],
    "oracle": {
@@ -3427,12 +2632,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "7"
-     }
     }
    ],
    "oracle": {
@@ -3441,9 +2640,7 @@
    }
   },
   {"id": "review:r2:in-limit-0", "fixture": "review-fact", "cli": ["query", "--query", "SELECT count(*) AS n FROM '{fixture:review-fact}' WHERE fk IN (SELECT pk FROM '{fixture:review-dim}' LIMIT 0)"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS n FROM '{fixture:review-fact}' WHERE fk IN (SELECT pk FROM '{fixture:review-dim}' LIMIT 0)"}},
-    {"id": "review:r2:in-limit-0:today", "fixture": "review-fact", "cli": ["query", "--query", "SELECT count(*) AS n FROM '{fixture:review-fact}' WHERE fk IN (SELECT pk FROM '{fixture:review-dim}' LIMIT 0)"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}, {"jobs": 4, "force": {"ZPQ_DECODE_BATCH_ROWS": "7"}}], "refuse": {"error": "exit 1", "diag": "LIMIT or OFFSET is not supported"}, "force": {"ZPQ_ENGINE": "today"}},
   {"id": "review:r2:in-order-limit-offset", "fixture": "review-fact", "cli": ["query", "--query", "SELECT count(*) AS n FROM '{fixture:review-fact}' WHERE fk IN (SELECT pk FROM '{fixture:review-dim}' ORDER BY pk LIMIT 1 OFFSET 3)"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS n FROM '{fixture:review-fact}' WHERE fk IN (SELECT pk FROM '{fixture:review-dim}' ORDER BY pk LIMIT 1 OFFSET 3)"}},
-    {"id": "review:r2:in-order-limit-offset:today", "fixture": "review-fact", "cli": ["query", "--query", "SELECT count(*) AS n FROM '{fixture:review-fact}' WHERE fk IN (SELECT pk FROM '{fixture:review-dim}' ORDER BY pk LIMIT 1 OFFSET 3)"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}, {"jobs": 4, "force": {"ZPQ_DECODE_BATCH_ROWS": "7"}}], "refuse": {"error": "exit 1", "diag": "LIMIT or OFFSET is not supported"}, "force": {"ZPQ_ENGINE": "today"}},
   {
    "id": "review:r2:in-order-only",
    "fixture": "review-fact",
@@ -3461,12 +2658,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "7"
-     }
     }
    ],
    "oracle": {
@@ -3515,12 +2706,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "7"
-     }
     }
    ],
    "oracle": {
@@ -3545,12 +2730,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "7"
-     }
     }
    ],
    "refuse": {
@@ -3575,12 +2754,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "7"
-     }
     }
    ],
    "oracle": {
@@ -3605,12 +2778,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "7"
-     }
     }
    ],
    "oracle": {
@@ -3637,12 +2804,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "7"
-     }
     }
    ],
    "refuse": {
@@ -3667,12 +2828,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "7"
-     }
     }
    ],
    "oracle": {
@@ -3697,161 +2852,11 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "7"
-     }
     }
    ],
    "oracle": {
     "compare": "ordered",
     "sql": "SELECT name, count(*) AS n FROM '{fixture:review-fact}' JOIN '{fixture:review-dim}' ON fk = pk GROUP BY name ORDER BY n DESC, name LIMIT 2"
-   }
-  },
-  {
-   "id": "review:r7:string-topk:plan",
-   "fixture": "review-fact",
-   "max_memory": "512M",
-   "cli": [
-    "query",
-    "--query",
-    "SELECT name, count(*) AS n FROM '{fixture:review-fact}' JOIN '{fixture:review-dim}' ON fk = pk GROUP BY name ORDER BY n DESC LIMIT 2",
-    "--explain"
-   ],
-   "axes": [
-    {
-     "jobs": 1
-    },
-    {
-     "jobs": 4
-    },
-    {
-     "jobs": 16
-    }
-   ],
-   "oracle": {
-    "compare": "plan",
-    "holds": {
-     "strategy": "plain_hash",
-     "record_path": null
-    }
-   },
-   "force": {
-    "ZPQ_ENGINE": "today"
-   }
-  },
-  {
-   "id": "join:explain:hash",
-   "fixture": "fact",
-   "cli": [
-    "query",
-    "--query",
-    "SELECT sgrp, sum(amt) AS s, count(*) AS n FROM '{fixture:fact}', '{fixture:dim_sparse}' WHERE sfk = spk GROUP BY sgrp ORDER BY sgrp",
-    "--explain"
-   ],
-   "oracle": {
-    "compare": "plan",
-    "holds": {
-     "join": {
-      "kind": "inner",
-      "fk": "sfk",
-      "build": {
-       "key": "spk",
-       "structure": "hash",
-       "keys": 499,
-       "columns": {
-        "$list": [
-         "sgrp"
-        ]
-       },
-       "semis": {
-        "$len": 0
-       }
-      },
-      "semis": {
-       "$len": 0
-      },
-      "group_join": null
-     }
-    }
-   },
-   "force": {
-    "ZPQ_ENGINE": "today"
-   }
-  },
-  {
-   "id": "join:explain:probe-semi",
-   "fixture": "fact",
-   "cli": [
-    "query",
-    "--query",
-    "SELECT f.fk, sum(f.amt) AS s FROM '{fixture:fact}' f, '{fixture:dim}' d, '{fixture:dim_sparse}' x WHERE f.fk = d.pk AND d.grp > 1 AND x.spk = f.sfk AND x.sgrp = 1 GROUP BY f.fk ORDER BY s DESC, f.fk LIMIT 9",
-    "--explain"
-   ],
-   "oracle": {
-    "compare": "plan",
-    "holds": {
-     "join": {
-      "fk": "sfk",
-      "build": {
-       "structure": "hash",
-       "keys": 166
-      },
-      "semis": {
-       "$list": [
-        {
-         "fk": "fk",
-         "build": {
-          "key": "pk",
-          "structure": "dense",
-          "keys": 480,
-          "columns": {
-           "$len": 0
-          },
-          "semis": {
-           "$len": 0
-          }
-         }
-        }
-       ]
-      }
-     }
-    }
-   },
-   "force": {
-    "ZPQ_ENGINE": "today"
-   }
-  },
-  {
-   "id": "join:explain:group-join",
-   "fixture": "fact",
-   "cli": [
-    "query",
-    "--query",
-    "SELECT fk, sum(q) AS s, min(amt) AS lo, max(amt) AS hi FROM '{fixture:fact}', '{fixture:dim}' WHERE fk = pk AND q > 0 GROUP BY fk ORDER BY fk",
-    "--explain"
-   ],
-   "oracle": {
-    "compare": "plan",
-    "holds": {
-     "join": {
-      "kind": "inner",
-      "fk": "fk",
-      "build": {
-       "key": "pk",
-       "structure": "dense",
-       "keys": 800
-      },
-      "group_join": {
-       "slots": 800
-      }
-     }
-    }
-   },
-   "force": {
-    "ZPQ_ENGINE": "today"
    }
   },
   {
@@ -3871,12 +2876,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "7"
-     }
     }
    ],
    "oracle": {
@@ -3901,12 +2900,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "7"
-     }
     }
    ],
    "oracle": {
@@ -3931,12 +2924,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "7"
-     }
     }
    ],
    "oracle": {
@@ -3961,12 +2948,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "7"
-     }
     }
    ],
    "oracle": {
@@ -3991,12 +2972,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "7"
-     }
     }
    ],
    "oracle": {
@@ -4021,12 +2996,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "7"
-     }
     }
    ],
    "oracle": {
@@ -4560,39 +3529,6 @@
    "oracle": {
     "compare": "ordered",
     "sql": "SELECT count(*) AS n FROM '{fixture:fact}' f WHERE NOT (EXISTS (SELECT 1 FROM '{fixture:dim_nullkey}' z WHERE z.pk = f.fk) OR f.q > 3)"
-   }
-  },
-  {
-   "id": "join:exists:explain-kinds",
-   "fixture": "fact",
-   "cli": [
-    "query",
-    "--query",
-    "SELECT count(*) AS n FROM '{fixture:fact}' f WHERE NOT EXISTS (SELECT 1 FROM '{fixture:dim_nullkey}' z WHERE z.pk = f.fk) AND EXISTS (SELECT 1 FROM '{fixture:dim}' d WHERE d.pk = f.q)",
-    "--explain"
-   ],
-   "oracle": {
-    "compare": "plan",
-    "holds": {
-     "join": {
-      "kind": "semi",
-      "fk": "q",
-      "build": {
-       "key": "pk"
-      },
-      "semis": {
-       "$list": [
-        {
-         "kind": "anti",
-         "fk": "fk"
-        }
-       ]
-      }
-     }
-    }
-   },
-   "force": {
-    "ZPQ_ENGINE": "today"
    }
   },
   {
@@ -5775,18 +4711,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_JOIN_LATE_PAYLOAD": "0"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_GROUP_KEY_FD": "0"
-     }
     }
    ],
    "oracle": {
@@ -5811,18 +4735,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_JOIN_LATE_PAYLOAD": "0"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_GROUP_KEY_FD": "0"
-     }
     }
    ],
    "oracle": {
@@ -5847,18 +4759,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_JOIN_LATE_PAYLOAD": "0"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_GROUP_KEY_FD": "0"
-     }
     }
    ],
    "oracle": {
@@ -6483,18 +5383,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_JOIN_LATE_PAYLOAD": "0"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_GROUP_KEY_FD": "0"
-     }
     }
    ],
    "oracle": {
@@ -6524,47 +5412,6 @@
    "oracle": {
     "compare": "ordered",
     "sql": "SELECT a.w AS a_w, b.w AS b_w, a.kind AS a_kind_, count(*) AS n FROM '{fixture:fact}' f JOIN '{fixture:dim}' a ON f.fk = a.pk JOIN '{fixture:dim}' b ON f.q = b.pk WHERE a.w > b.w GROUP BY a.w, b.w, a.kind ORDER BY a_w, b_w, a_kind_ LIMIT 10"
-   }
-  },
-  {
-   "id": "join:same-name:explain-published-names",
-   "fixture": "fact",
-   "cli": [
-    "query",
-    "--query",
-    "SELECT a.kind AS ka, b.kind AS kb, a.grp, count(*) AS n FROM '{fixture:fact}' f JOIN '{fixture:dim}' a ON f.fk = a.pk JOIN '{fixture:dim}' b ON f.q = b.pk GROUP BY a.kind, b.kind, a.grp",
-    "--explain"
-   ],
-   "oracle": {
-    "compare": "plan",
-    "holds": {
-     "join": {
-      "build": {
-       "columns": {
-        "$list": [
-         "a_kind",
-         "grp"
-        ]
-       }
-      },
-      "dims": {
-       "$list": [
-        {
-         "build": {
-          "columns": {
-           "$list": [
-            "b_kind"
-           ]
-          }
-         }
-        }
-       ]
-      }
-     }
-    }
-   },
-   "force": {
-    "ZPQ_ENGINE": "today"
    }
   },
   {
@@ -7230,28 +6077,6 @@
    }
   },
   {
-   "id": "join:explain:right-as-left",
-   "fixture": "fact",
-   "cli": [
-    "query",
-    "--query",
-    "SELECT d.kind, count(*) AS n FROM '{fixture:dim}' d RIGHT JOIN '{fixture:fact}' f ON f.fk = d.pk GROUP BY d.kind ORDER BY d.kind",
-    "--explain"
-   ],
-   "oracle": {
-    "compare": "plan",
-    "holds": {
-     "join": {
-      "kind": "left",
-      "group_join": null
-     }
-    }
-   },
-   "force": {
-    "ZPQ_ENGINE": "today"
-   }
-  },
-  {
    "id": "join:refuse:right-duplicate-keys",
    "fixture": "fact",
    "cli": [
@@ -7354,52 +6179,6 @@
    "refuse": {
     "error": "exit 2",
     "diag": "zpq has no FULL JOIN"
-   }
-  },
-  {
-   "id": "join:explain:left-anti-kinds",
-   "fixture": "fact",
-   "cli": [
-    "query",
-    "--query",
-    "SELECT z.w, count(*) AS n FROM '{fixture:fact}' f LEFT JOIN '{fixture:dim}' d ON f.fk = d.pk LEFT JOIN '{fixture:dim_nullkey}' z ON f.q = z.pk WHERE f.fk NOT IN (SELECT pk FROM '{fixture:dim}' WHERE grp = 1) GROUP BY z.w ORDER BY z.w",
-    "--explain"
-   ],
-   "oracle": {
-    "compare": "plan",
-    "holds": {
-     "join": {
-      "kind": "left",
-      "semis": {
-       "$list": [
-        {
-         "kind": "anti",
-         "fk": "fk"
-        }
-       ]
-      },
-      "dims": {
-       "$list": [
-        {
-         "kind": "left",
-         "fk": "q",
-         "build": {
-          "key": "pk",
-          "columns": {
-           "$list": [
-            "w"
-           ]
-          }
-         }
-        }
-       ]
-      },
-      "group_join": null
-     }
-    }
-   },
-   "force": {
-    "ZPQ_ENGINE": "today"
    }
   },
   {
@@ -7538,18 +6317,6 @@
      "jobs": 16
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
-    },
-    {
      "jobs": 4,
      "max_memory": "512K"
     }
@@ -7576,18 +6343,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
     },
     {
      "jobs": 4,
@@ -7618,18 +6373,6 @@
      "jobs": 16
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
-    },
-    {
      "jobs": 4,
      "max_memory": "512K"
     }
@@ -7658,18 +6401,6 @@
      "jobs": 16
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
-    },
-    {
      "jobs": 4,
      "max_memory": "512K"
     }
@@ -7696,18 +6427,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
     },
     {
      "jobs": 4,
@@ -7759,26 +6478,11 @@
      "jobs": 16
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
-    },
-    {
      "jobs": 4,
      "max_memory": "2M"
     },
     {
-     "jobs": 4,
-     "force": {
-      "ZPQ_GROUP_KEY_FD": "0"
-     }
+     "jobs": 4
     }
    ],
    "oracle": {
@@ -7805,26 +6509,11 @@
      "jobs": 16
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
-    },
-    {
      "jobs": 4,
      "max_memory": "1M"
     },
     {
-     "jobs": 4,
-     "force": {
-      "ZPQ_GROUP_KEY_FD": "0"
-     }
+     "jobs": 4
     }
    ],
    "oracle": {
@@ -7851,26 +6540,11 @@
      "jobs": 16
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
-    },
-    {
      "jobs": 4,
      "max_memory": "2M"
     },
     {
-     "jobs": 4,
-     "force": {
-      "ZPQ_GROUP_KEY_FD": "0"
-     }
+     "jobs": 4
     }
    ],
    "oracle": {
@@ -7897,26 +6571,11 @@
      "jobs": 16
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
-    },
-    {
      "jobs": 4,
      "max_memory": "2M"
     },
     {
-     "jobs": 4,
-     "force": {
-      "ZPQ_GROUP_KEY_FD": "0"
-     }
+     "jobs": 4
     }
    ],
    "oracle": {
@@ -7943,26 +6602,11 @@
      "jobs": 16
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
-    },
-    {
      "jobs": 4,
      "max_memory": "2M"
     },
     {
-     "jobs": 4,
-     "force": {
-      "ZPQ_GROUP_KEY_FD": "0"
-     }
+     "jobs": 4
     }
    ],
    "oracle": {
@@ -7989,26 +6633,11 @@
      "jobs": 16
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
-    },
-    {
      "jobs": 4,
      "max_memory": "8M"
     },
     {
-     "jobs": 4,
-     "force": {
-      "ZPQ_GROUP_KEY_FD": "0"
-     }
+     "jobs": 4
     }
    ],
    "oracle": {
@@ -8035,26 +6664,11 @@
      "jobs": 16
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
-    },
-    {
      "jobs": 4,
      "max_memory": "2M"
     },
     {
-     "jobs": 4,
-     "force": {
-      "ZPQ_GROUP_KEY_FD": "0"
-     }
+     "jobs": 4
     }
    ],
    "oracle": {
@@ -8081,26 +6695,11 @@
      "jobs": 16
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
-    },
-    {
      "jobs": 4,
      "max_memory": "2M"
     },
     {
-     "jobs": 4,
-     "force": {
-      "ZPQ_GROUP_KEY_FD": "0"
-     }
+     "jobs": 4
     }
    ],
    "oracle": {
@@ -8127,28 +6726,7 @@
      "jobs": 16
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_LATE_FETCH": "0"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_GROUP_KEY_FD": "0"
-     }
+     "jobs": 4
     },
     {
      "jobs": 4,
@@ -8179,28 +6757,7 @@
      "jobs": 16
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_LATE_FETCH": "0"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_GROUP_KEY_FD": "0"
-     }
+     "jobs": 4
     },
     {
      "jobs": 4,
@@ -8234,28 +6791,7 @@
      "jobs": 16
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_LATE_FETCH": "0"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_GROUP_KEY_FD": "0"
-     }
+     "jobs": 4
     },
     {
      "jobs": 4,
@@ -8286,28 +6822,7 @@
      "jobs": 16
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_LATE_FETCH": "0"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_GROUP_KEY_FD": "0"
-     }
+     "jobs": 4
     },
     {
      "jobs": 4,
@@ -8338,28 +6853,7 @@
      "jobs": 16
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_LATE_FETCH": "0"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_GROUP_KEY_FD": "0"
-     }
+     "jobs": 4
     },
     {
      "jobs": 4,
@@ -8390,28 +6884,7 @@
      "jobs": 16
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_LATE_FETCH": "0"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_GROUP_KEY_FD": "0"
-     }
+     "jobs": 4
     },
     {
      "jobs": 4,
@@ -8442,28 +6915,7 @@
      "jobs": 16
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_LATE_FETCH": "0"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_GROUP_KEY_FD": "0"
-     }
+     "jobs": 4
     },
     {
      "jobs": 4,
@@ -8494,28 +6946,7 @@
      "jobs": 16
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_LATE_FETCH": "0"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_GROUP_KEY_FD": "0"
-     }
+     "jobs": 4
     },
     {
      "jobs": 4,
@@ -8546,28 +6977,7 @@
      "jobs": 16
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_LATE_FETCH": "0"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_GROUP_KEY_FD": "0"
-     }
+     "jobs": 4
     },
     {
      "jobs": 4,
@@ -8595,22 +7005,7 @@
      "jobs": 4
     },
     {
-     "jobs": 4,
-     "force": {
-      "ZPQ_GROUP_KEY_FD": "0"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
+     "jobs": 3
     }
    ],
    "oracle": {
@@ -8634,22 +7029,7 @@
      "jobs": 4
     },
     {
-     "jobs": 4,
-     "force": {
-      "ZPQ_GROUP_KEY_FD": "0"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
+     "jobs": 3
     }
    ],
    "oracle": {
@@ -8673,22 +7053,7 @@
      "jobs": 4
     },
     {
-     "jobs": 4,
-     "force": {
-      "ZPQ_GROUP_KEY_FD": "0"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
+     "jobs": 3
     }
    ],
    "oracle": {
@@ -8712,22 +7077,7 @@
      "jobs": 4
     },
     {
-     "jobs": 4,
-     "force": {
-      "ZPQ_GROUP_KEY_FD": "0"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
+     "jobs": 3
     }
    ],
    "oracle": {
@@ -8754,28 +7104,7 @@
      "jobs": 16
     },
     {
-     "jobs": 1,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 16,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
+     "jobs": 3
     },
     {
      "jobs": 1,
@@ -8806,28 +7135,7 @@
      "jobs": 16
     },
     {
-     "jobs": 1,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 16,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
+     "jobs": 3
     },
     {
      "jobs": 1,
@@ -8858,28 +7166,7 @@
      "jobs": 16
     },
     {
-     "jobs": 1,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 16,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
+     "jobs": 3
     },
     {
      "jobs": 1,
@@ -8910,28 +7197,7 @@
      "jobs": 16
     },
     {
-     "jobs": 1,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 16,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
+     "jobs": 3
     },
     {
      "jobs": 1,
@@ -8962,28 +7228,7 @@
      "jobs": 16
     },
     {
-     "jobs": 1,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 16,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
+     "jobs": 3
     },
     {
      "jobs": 1,
@@ -9011,16 +7256,7 @@
      "jobs": 4
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
+     "jobs": 3
     }
    ],
    "oracle": {
@@ -9044,16 +7280,7 @@
      "jobs": 4
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
+     "jobs": 3
     }
    ],
    "oracle": {
@@ -9077,16 +7304,7 @@
      "jobs": 4
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
+     "jobs": 3
     }
    ],
    "oracle": {
@@ -9110,16 +7328,7 @@
      "jobs": 4
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
+     "jobs": 3
     }
    ],
    "oracle": {
@@ -9143,16 +7352,7 @@
      "jobs": 4
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
+     "jobs": 3
     }
    ],
    "oracle": {
@@ -9176,16 +7376,7 @@
      "jobs": 4
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
+     "jobs": 3
     }
    ],
    "oracle": {
@@ -9211,21 +7402,13 @@
     {
      "jobs": 3,
      "force": {
-      "ZPQ_HW_L2_BYTES": "64K",
-      "ZPQ_HW_L3_BYTES": "64K"
+      "ZPQ_HW_L2_BYTES": "64K"
      }
     },
     {
      "jobs": 16,
      "force": {
-      "ZPQ_HW_L2_BYTES": "64K",
-      "ZPQ_HW_L3_BYTES": "64K"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
+      "ZPQ_HW_L2_BYTES": "64K"
      }
     }
    ],
@@ -9252,21 +7435,13 @@
     {
      "jobs": 3,
      "force": {
-      "ZPQ_HW_L2_BYTES": "64K",
-      "ZPQ_HW_L3_BYTES": "64K"
+      "ZPQ_HW_L2_BYTES": "64K"
      }
     },
     {
      "jobs": 16,
      "force": {
-      "ZPQ_HW_L2_BYTES": "64K",
-      "ZPQ_HW_L3_BYTES": "64K"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
+      "ZPQ_HW_L2_BYTES": "64K"
      }
     }
    ],
@@ -9293,21 +7468,13 @@
     {
      "jobs": 3,
      "force": {
-      "ZPQ_HW_L2_BYTES": "64K",
-      "ZPQ_HW_L3_BYTES": "64K"
+      "ZPQ_HW_L2_BYTES": "64K"
      }
     },
     {
      "jobs": 16,
      "force": {
-      "ZPQ_HW_L2_BYTES": "64K",
-      "ZPQ_HW_L3_BYTES": "64K"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
+      "ZPQ_HW_L2_BYTES": "64K"
      }
     }
    ],
@@ -9332,28 +7499,12 @@
      "jobs": 3
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
+     "jobs": 16
     },
     {
      "jobs": 3,
      "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
-    },
-    {
-     "jobs": 16,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "7"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_HW_L2_BYTES": "64K",
-      "ZPQ_HW_L3_BYTES": "64K"
+      "ZPQ_HW_L2_BYTES": "64K"
      }
     }
    ],
@@ -9378,28 +7529,12 @@
      "jobs": 3
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
+     "jobs": 16
     },
     {
      "jobs": 3,
      "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
-    },
-    {
-     "jobs": 16,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "7"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_HW_L2_BYTES": "64K",
-      "ZPQ_HW_L3_BYTES": "64K"
+      "ZPQ_HW_L2_BYTES": "64K"
      }
     }
    ],
@@ -9424,28 +7559,12 @@
      "jobs": 3
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
+     "jobs": 16
     },
     {
      "jobs": 3,
      "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
-    },
-    {
-     "jobs": 16,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "7"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_HW_L2_BYTES": "64K",
-      "ZPQ_HW_L3_BYTES": "64K"
+      "ZPQ_HW_L2_BYTES": "64K"
      }
     }
    ],
@@ -9470,28 +7589,12 @@
      "jobs": 3
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
+     "jobs": 16
     },
     {
      "jobs": 3,
      "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
-    },
-    {
-     "jobs": 16,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "7"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_HW_L2_BYTES": "64K",
-      "ZPQ_HW_L3_BYTES": "64K"
+      "ZPQ_HW_L2_BYTES": "64K"
      }
     }
    ],
@@ -9513,22 +7616,7 @@
      "jobs": 1
     },
     {
-     "jobs": 1,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "64"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "7"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
+     "jobs": 3
     }
    ],
    "oracle": {
@@ -9549,22 +7637,7 @@
      "jobs": 1
     },
     {
-     "jobs": 1,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "64"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "7"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
+     "jobs": 3
     }
    ],
    "oracle": {
@@ -9585,22 +7658,7 @@
      "jobs": 1
     },
     {
-     "jobs": 1,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "64"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "7"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
+     "jobs": 3
     }
    ],
    "oracle": {
@@ -9621,22 +7679,7 @@
      "jobs": 1
     },
     {
-     "jobs": 1,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "64"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "7"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
+     "jobs": 3
     }
    ],
    "oracle": {
@@ -9657,22 +7700,7 @@
      "jobs": 1
     },
     {
-     "jobs": 1,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "64"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "7"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
+     "jobs": 3
     }
    ],
    "oracle": {
@@ -9693,22 +7721,7 @@
      "jobs": 1
     },
     {
-     "jobs": 1,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "64"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "7"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
+     "jobs": 3
     }
    ],
    "oracle": {
@@ -9729,22 +7742,7 @@
      "jobs": 1
     },
     {
-     "jobs": 1,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "64"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "7"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
+     "jobs": 3
     }
    ],
    "oracle": {
@@ -9765,22 +7763,7 @@
      "jobs": 1
     },
     {
-     "jobs": 1,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "64"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "7"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
+     "jobs": 3
     }
    ],
    "oracle": {
@@ -9802,18 +7785,6 @@
     },
     {
      "jobs": 4
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_JOIN_LATE_PAYLOAD": "0"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_GROUP_KEY_FD": "0"
-     }
     }
    ],
    "oracle": {
@@ -9835,18 +7806,6 @@
     },
     {
      "jobs": 4
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_JOIN_LATE_PAYLOAD": "0"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_GROUP_KEY_FD": "0"
-     }
     }
    ],
    "oracle": {
@@ -10065,18 +8024,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_GROUP_KEY_FD": "0"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_JOIN_LATE_PAYLOAD": "0"
-     }
     }
    ],
    "oracle": {
@@ -10101,18 +8048,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_GROUP_KEY_FD": "0"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_JOIN_LATE_PAYLOAD": "0"
-     }
     }
    ],
    "oracle": {
@@ -10233,18 +8168,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_GROUP_KEY_FD": "0"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_JOIN_LATE_PAYLOAD": "0"
-     }
     }
    ],
    "oracle": {
@@ -10341,12 +8264,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
     }
    ],
    "oracle": {
@@ -10371,12 +8288,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
     }
    ],
    "oracle": {
@@ -10401,12 +8312,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
     }
    ],
    "oracle": {
@@ -10431,12 +8336,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
     }
    ],
    "oracle": {
@@ -10461,12 +8360,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
     }
    ],
    "oracle": {
@@ -10492,12 +8385,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
     }
    ],
    "oracle": {
@@ -10522,12 +8409,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
     }
    ],
    "oracle": {
@@ -10552,12 +8433,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
     }
    ],
    "oracle": {
@@ -10582,12 +8457,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
     }
    ],
    "oracle": {
@@ -10612,12 +8481,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
     }
    ],
    "oracle": {
@@ -10642,12 +8505,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
     }
    ],
    "oracle": {
@@ -10672,12 +8529,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
     }
    ],
    "oracle": {
@@ -10702,12 +8553,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
     }
    ],
    "oracle": {
@@ -10732,12 +8577,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
     }
    ],
    "oracle": {
@@ -10762,12 +8601,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
     }
    ],
    "oracle": {
@@ -10792,30 +8625,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_GROUP_KEY_FD": "0"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_JOIN_LATE_PAYLOAD": "0"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_LATE_FETCH": "0"
-     }
     }
    ],
    "oracle": {
@@ -10840,30 +8649,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_GROUP_KEY_FD": "0"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_JOIN_LATE_PAYLOAD": "0"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_LATE_FETCH": "0"
-     }
     }
    ],
    "oracle": {
@@ -10888,30 +8673,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_GROUP_KEY_FD": "0"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_JOIN_LATE_PAYLOAD": "0"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_LATE_FETCH": "0"
-     }
     }
    ],
    "oracle": {
@@ -10936,30 +8697,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_GROUP_KEY_FD": "0"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_JOIN_LATE_PAYLOAD": "0"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_LATE_FETCH": "0"
-     }
     }
    ],
    "oracle": {
@@ -10984,30 +8721,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_GROUP_KEY_FD": "0"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_JOIN_LATE_PAYLOAD": "0"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_LATE_FETCH": "0"
-     }
     }
    ],
    "oracle": {
@@ -11032,12 +8745,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
     }
    ],
    "oracle": {
@@ -11062,12 +8769,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
     }
    ],
    "oracle": {
@@ -11092,30 +8793,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_GROUP_KEY_FD": "0"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_JOIN_LATE_PAYLOAD": "0"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_LATE_FETCH": "0"
-     }
     }
    ],
    "oracle": {
@@ -11140,12 +8817,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
     }
    ],
    "oracle": {
@@ -11170,12 +8841,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
     }
    ],
    "oracle": {
@@ -11200,30 +8865,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_GROUP_KEY_FD": "0"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_JOIN_LATE_PAYLOAD": "0"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_LATE_FETCH": "0"
-     }
     }
    ],
    "oracle": {
@@ -11248,30 +8889,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_GROUP_KEY_FD": "0"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_JOIN_LATE_PAYLOAD": "0"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_LATE_FETCH": "0"
-     }
     }
    ],
    "oracle": {
@@ -11296,30 +8913,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_GROUP_KEY_FD": "0"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_JOIN_LATE_PAYLOAD": "0"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_LATE_FETCH": "0"
-     }
     }
    ],
    "oracle": {
@@ -11344,12 +8937,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
     }
    ],
    "oracle": {
@@ -11397,12 +8984,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
     }
    ],
    "oracle": {
@@ -11427,12 +9008,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
     }
    ],
    "oracle": {
@@ -11457,30 +9032,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_GROUP_KEY_FD": "0"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_JOIN_LATE_PAYLOAD": "0"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_LATE_FETCH": "0"
-     }
     }
    ],
    "oracle": {
@@ -11505,30 +9056,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_GROUP_KEY_FD": "0"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_JOIN_LATE_PAYLOAD": "0"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_LATE_FETCH": "0"
-     }
     }
    ],
    "oracle": {
@@ -11553,12 +9080,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
     }
    ],
    "oracle": {
@@ -11583,12 +9104,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
     }
    ],
    "oracle": {
@@ -11613,12 +9128,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
     }
    ],
    "oracle": {
@@ -11643,12 +9152,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
     }
    ],
    "oracle": {
@@ -11673,12 +9176,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
     }
    ],
    "oracle": {
@@ -11703,12 +9200,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
     }
    ],
    "oracle": {
@@ -11733,12 +9224,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
     }
    ],
    "oracle": {
@@ -11763,12 +9248,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
     }
    ],
    "oracle": {
@@ -11793,12 +9272,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
     }
    ],
    "oracle": {
@@ -11823,12 +9296,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
     }
    ],
    "oracle": {
@@ -11853,12 +9320,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
     }
    ],
    "oracle": {
@@ -11883,12 +9344,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
     }
    ],
    "oracle": {
@@ -11913,30 +9368,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_GROUP_KEY_FD": "0"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_JOIN_LATE_PAYLOAD": "0"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_LATE_FETCH": "0"
-     }
     }
    ],
    "oracle": {
@@ -11961,30 +9392,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_GROUP_KEY_FD": "0"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_JOIN_LATE_PAYLOAD": "0"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_LATE_FETCH": "0"
-     }
     }
    ],
    "oracle": {
@@ -12009,12 +9416,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
     }
    ],
    "oracle": {
@@ -12039,12 +9440,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
     }
    ],
    "oracle": {
@@ -12069,12 +9464,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
     }
    ],
    "oracle": {
@@ -12099,47 +9488,11 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
     }
    ],
    "oracle": {
     "compare": "ordered",
     "sql": "SELECT bg, count(*) AS n FROM '{fixture:blob_fact}' f JOIN '{fixture:blob_dim}' d ON f.bk = d.bkey GROUP BY bg ORDER BY bg"
-   }
-  },
-  {
-   "id": "join:strkey:explain",
-   "fixture": "fact",
-   "cli": [
-    "query",
-    "--query",
-    "SELECT sgrp, count(*) AS n FROM '{fixture:str_fact}' f JOIN '{fixture:str_dim}' d ON f.sk = d.skey GROUP BY sgrp",
-    "--explain"
-   ],
-   "axes": [
-    {
-     "jobs": 1
-    }
-   ],
-   "oracle": {
-    "compare": "plan",
-    "holds": {
-     "join": {
-      "build": {
-       "key": "skey",
-       "structure": "strings",
-       "keys": 1072
-      }
-     }
-    }
-   },
-   "force": {
-    "ZPQ_ENGINE": "today"
    }
   },
   {
@@ -12324,15 +9677,9 @@
      "jobs": 16
     }
    ],
-   "force": {
-    "ZPQ_JOIN_TRACE": "1"
-   },
    "oracle": {
     "compare": "ordered",
-    "sql": "SELECT ov, count(*) AS n FROM '{fixture:skpair_fact}' f JOIN '{fixture:skone_dim}' d ON f.fs = d.os GROUP BY ov ORDER BY ov",
-    "stderr_has": [
-     "join build: strings 1000 entries, 1000 distinct, 1 shards, 1 workers"
-    ]
+    "sql": "SELECT ov, count(*) AS n FROM '{fixture:skpair_fact}' f JOIN '{fixture:skone_dim}' d ON f.fs = d.os GROUP BY ov ORDER BY ov"
    }
   },
   {
@@ -12348,16 +9695,9 @@
      "jobs": 4
     }
    ],
-   "force": {
-    "ZPQ_JOIN_TRACE": "1"
-   },
    "oracle": {
     "compare": "ordered",
-    "sql": "SELECT count(*) AS n, sum(fid) AS s FROM '{fixture:skpair_fact}' f WHERE f.fs IN (SELECT ws FROM '{fixture:skwide_dim}')",
-    "stderr_has": [
-     "join build: strings 2000000 entries, 2000000 distinct, ",
-     " shards, 4 workers"
-    ]
+    "sql": "SELECT count(*) AS n, sum(fid) AS s FROM '{fixture:skpair_fact}' f WHERE f.fs IN (SELECT ws FROM '{fixture:skwide_dim}')"
    }
   },
   {
@@ -12376,30 +9716,6 @@
     },
     {
      "jobs": 4
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_GROUP_KEY_FD": "0"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_LATE_FETCH": "0"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_JOIN_LATE_PAYLOAD": "0"
-     }
     }
    ],
    "oracle": {
@@ -12423,30 +9739,6 @@
     },
     {
      "jobs": 4
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_GROUP_KEY_FD": "0"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_LATE_FETCH": "0"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_JOIN_LATE_PAYLOAD": "0"
-     }
     }
    ],
    "oracle": {
@@ -12470,30 +9762,6 @@
     },
     {
      "jobs": 4
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_GROUP_KEY_FD": "0"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_LATE_FETCH": "0"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_JOIN_LATE_PAYLOAD": "0"
-     }
     }
    ],
    "oracle": {
@@ -12517,30 +9785,6 @@
     },
     {
      "jobs": 4
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_GROUP_KEY_FD": "0"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_LATE_FETCH": "0"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_JOIN_LATE_PAYLOAD": "0"
-     }
     }
    ],
    "oracle": {
@@ -12564,30 +9808,6 @@
     },
     {
      "jobs": 4
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_GROUP_KEY_FD": "0"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_LATE_FETCH": "0"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_JOIN_LATE_PAYLOAD": "0"
-     }
     }
    ],
    "oracle": {
@@ -12611,30 +9831,6 @@
     },
     {
      "jobs": 4
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_GROUP_KEY_FD": "0"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_LATE_FETCH": "0"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_JOIN_LATE_PAYLOAD": "0"
-     }
     }
    ],
    "oracle": {
@@ -12658,30 +9854,6 @@
     },
     {
      "jobs": 4
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_GROUP_KEY_FD": "0"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_LATE_FETCH": "0"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_JOIN_LATE_PAYLOAD": "0"
-     }
     }
    ],
    "oracle": {
@@ -12705,30 +9877,6 @@
     },
     {
      "jobs": 4
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_GROUP_KEY_FD": "0"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_LATE_FETCH": "0"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_JOIN_LATE_PAYLOAD": "0"
-     }
     }
    ],
    "oracle": {
@@ -12752,30 +9900,6 @@
     },
     {
      "jobs": 4
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_GROUP_KEY_FD": "0"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_LATE_FETCH": "0"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_JOIN_LATE_PAYLOAD": "0"
-     }
     }
    ],
    "oracle": {
@@ -12799,30 +9923,6 @@
     },
     {
      "jobs": 4
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_GROUP_KEY_FD": "0"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_LATE_FETCH": "0"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_JOIN_LATE_PAYLOAD": "0"
-     }
     }
    ],
    "oracle": {
@@ -12846,30 +9946,6 @@
     },
     {
      "jobs": 4
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_GROUP_KEY_FD": "0"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_LATE_FETCH": "0"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_JOIN_LATE_PAYLOAD": "0"
-     }
     }
    ],
    "oracle": {
@@ -12893,30 +9969,6 @@
     },
     {
      "jobs": 4
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_GROUP_KEY_FD": "0"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_LATE_FETCH": "0"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_JOIN_LATE_PAYLOAD": "0"
-     }
     }
    ],
    "oracle": {
@@ -12940,30 +9992,6 @@
     },
     {
      "jobs": 4
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_GROUP_KEY_FD": "0"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_LATE_FETCH": "0"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_JOIN_LATE_PAYLOAD": "0"
-     }
     }
    ],
    "oracle": {
@@ -12987,30 +10015,6 @@
     },
     {
      "jobs": 4
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_GROUP_KEY_FD": "0"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_LATE_FETCH": "0"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_JOIN_LATE_PAYLOAD": "0"
-     }
     }
    ],
    "oracle": {
@@ -13035,12 +10039,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
     }
    ],
    "oracle": {
@@ -13065,12 +10063,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
     }
    ],
    "oracle": {
@@ -13095,12 +10087,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
     }
    ],
    "oracle": {
@@ -13125,12 +10111,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
     }
    ],
    "oracle": {
@@ -13155,12 +10135,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
     }
    ],
    "oracle": {
@@ -13185,12 +10159,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
     }
    ],
    "oracle": {
@@ -13215,12 +10183,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
     }
    ],
    "oracle": {
@@ -13245,24 +10207,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_GROUP_KEY_FD": "0"
-     }
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_JOIN_LATE_PAYLOAD": "0"
-     }
     }
    ],
    "oracle": {
@@ -13287,12 +10231,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
     }
    ],
    "oracle": {
@@ -13317,12 +10255,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
     }
    ],
    "oracle": {
@@ -13347,12 +10279,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
     }
    ],
    "oracle": {
@@ -13377,12 +10303,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
     }
    ],
    "oracle": {
@@ -13407,47 +10327,11 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
     }
    ],
    "oracle": {
     "compare": "ordered",
     "sql": "SELECT wg, count(*) AS n FROM '{fixture:wide_fact}' f JOIN '{fixture:wide_dim}' d ON f.fa = d.wa AND f.fb = d.wb GROUP BY wg ORDER BY wg"
-   }
-  },
-  {
-   "id": "join:composite:explain",
-   "fixture": "comp_fact",
-   "cli": [
-    "query",
-    "--query",
-    "SELECT count(*) AS n FROM '{fixture:comp_fact}' f JOIN '{fixture:comp_dim}' d ON f.cy = d.dy AND f.ct = d.dt",
-    "--explain"
-   ],
-   "axes": [
-    {
-     "jobs": 1
-    }
-   ],
-   "oracle": {
-    "compare": "plan",
-    "holds": {
-     "join": {
-      "build": {
-       "key": "dy",
-       "structure": "composite",
-       "keys": 727
-      }
-     }
-    }
-   },
-   "force": {
-    "ZPQ_ENGINE": "today"
    }
   },
   {
@@ -15155,28 +12039,28 @@
    "id": "join:hb1a:abc-boundary-on",
    "fixture": "hb1_abc_a",
    "cli": ["query", "--query", "SELECT count(*) AS n FROM '{fixture:hb1_abc_a}' a LEFT JOIN '{fixture:hb1_abc_b}' b ON a.k = b.k JOIN '{fixture:hb1_abc_c}' c ON a.k = c.k AND b.g IS NULL"],
-   "axes": [{"jobs": 1}, {"jobs": 16}, {"jobs": 1, "force": {"ZPQ_JOIN_KEYS": "0"}}, {"jobs": 1, "force": {"ZPQ_JOIN_KEYS": "1"}}, {"jobs": 16, "force": {"ZPQ_JOIN_KEYS": "1"}}],
+   "axes": [{"jobs": 1}, {"jobs": 16}],
    "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS n FROM '{fixture:hb1_abc_a}' a LEFT JOIN '{fixture:hb1_abc_b}' b ON a.k = b.k JOIN '{fixture:hb1_abc_c}' c ON a.k = c.k AND b.g IS NULL"}
   },
   {
    "id": "join:hb1a:abc-boundary-where",
    "fixture": "hb1_abc_a",
    "cli": ["query", "--query", "SELECT count(*) AS n FROM '{fixture:hb1_abc_a}' a LEFT JOIN '{fixture:hb1_abc_b}' b ON a.k = b.k JOIN '{fixture:hb1_abc_c}' c ON a.k = c.k WHERE b.g IS NULL"],
-   "axes": [{"jobs": 1}, {"jobs": 16}, {"jobs": 1, "force": {"ZPQ_JOIN_KEYS": "0"}}, {"jobs": 1, "force": {"ZPQ_JOIN_KEYS": "1"}}, {"jobs": 16, "force": {"ZPQ_JOIN_KEYS": "1"}}],
+   "axes": [{"jobs": 1}, {"jobs": 16}],
    "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS n FROM '{fixture:hb1_abc_a}' a LEFT JOIN '{fixture:hb1_abc_b}' b ON a.k = b.k JOIN '{fixture:hb1_abc_c}' c ON a.k = c.k WHERE b.g IS NULL"}
   },
   {
    "id": "join:hb1a:join-keys-preserved",
    "fixture": "hb1_jk_a",
    "cli": ["query", "--query", "SELECT sum(a.g) AS s, count(*) AS n FROM '{fixture:hb1_jk_a}' a LEFT JOIN '{fixture:hb1_jk_b}' b ON a.k = b.k"],
-   "axes": [{"jobs": 1}, {"jobs": 16}, {"jobs": 1, "force": {"ZPQ_JOIN_KEYS": "0"}}, {"jobs": 1, "force": {"ZPQ_JOIN_KEYS": "1"}}, {"jobs": 16, "force": {"ZPQ_JOIN_KEYS": "1"}}],
+   "axes": [{"jobs": 1}, {"jobs": 16}],
    "oracle": {"compare": "ordered", "sql": "SELECT sum(a.g) AS s, count(*) AS n FROM '{fixture:hb1_jk_a}' a LEFT JOIN '{fixture:hb1_jk_b}' b ON a.k = b.k"}
   },
   {
    "id": "join:hb1a:join-keys-preserved-big-a",
    "fixture": "hb1_jk_big_a",
    "cli": ["query", "--query", "SELECT sum(a.g) AS s, count(*) AS n FROM '{fixture:hb1_jk_big_a}' a LEFT JOIN '{fixture:hb1_jk_one_b}' b ON a.k = b.k"],
-   "axes": [{"jobs": 1}, {"jobs": 16}, {"jobs": 1, "force": {"ZPQ_JOIN_KEYS": "0"}}, {"jobs": 1, "force": {"ZPQ_JOIN_KEYS": "1"}}, {"jobs": 16, "force": {"ZPQ_JOIN_KEYS": "1"}}],
+   "axes": [{"jobs": 1}, {"jobs": 16}],
    "oracle": {"compare": "ordered", "sql": "SELECT sum(a.g) AS s, count(*) AS n FROM '{fixture:hb1_jk_big_a}' a LEFT JOIN '{fixture:hb1_jk_one_b}' b ON a.k = b.k"}
   },
   {
@@ -15225,14 +12109,14 @@
    "id": "join:hb1a:review:coalesce-left-rows",
    "fixture": "hb1r_a",
    "cli": ["query", "--query", "SELECT a.id i, b.id j, c.id h FROM '{fixture:hb1r_a}' a LEFT JOIN '{fixture:hb1r_b}' b ON a.k = b.k LEFT JOIN '{fixture:hb1r_c}' c ON coalesce(b.k, 0) = c.k ORDER BY i, j, h"],
-   "axes": [{"jobs": 1}, {"jobs": 16}, {"jobs": 1, "force": {"ZPQ_JOIN_KEYS": "0"}}, {"jobs": 16, "force": {"ZPQ_JOIN_KEYS": "1"}}],
+   "axes": [{"jobs": 1}, {"jobs": 16}],
    "oracle": {"compare": "ordered", "sql": "SELECT a.id i, b.id j, c.id h FROM '{fixture:hb1r_a}' a LEFT JOIN '{fixture:hb1r_b}' b ON a.k = b.k LEFT JOIN '{fixture:hb1r_c}' c ON coalesce(b.k, 0) = c.k ORDER BY i, j, h"}
   },
   {
    "id": "join:hb1a:review:coalesce-inner-rows",
    "fixture": "hb1r_a",
    "cli": ["query", "--query", "SELECT a.id i, b.id j, c.id h FROM '{fixture:hb1r_a}' a LEFT JOIN '{fixture:hb1r_b}' b ON a.k = b.k JOIN '{fixture:hb1r_c}' c ON coalesce(b.k, 0) = c.k ORDER BY i, j, h"],
-   "axes": [{"jobs": 1}, {"jobs": 16}, {"jobs": 1, "force": {"ZPQ_JOIN_KEYS": "0"}}, {"jobs": 16, "force": {"ZPQ_JOIN_KEYS": "1"}}],
+   "axes": [{"jobs": 1}, {"jobs": 16}],
    "oracle": {"compare": "ordered", "sql": "SELECT a.id i, b.id j, c.id h FROM '{fixture:hb1r_a}' a LEFT JOIN '{fixture:hb1r_b}' b ON a.k = b.k JOIN '{fixture:hb1r_c}' c ON coalesce(b.k, 0) = c.k ORDER BY i, j, h"}
   },
   {

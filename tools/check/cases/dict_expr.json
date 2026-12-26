@@ -4,15 +4,14 @@
   ],
   "axes": {
     "paths": [
-      {"jobs": 1, "force": {"ZPQ_ENCODED": "0"}},
-      {"jobs": 1, "force": {"ZPQ_ENCODED": "1"}},
-      {"jobs": 4, "force": {"ZPQ_ENCODED": "1"}},
-      {"jobs": 16, "force": {"ZPQ_ENCODED": "1"}}
+      {"jobs": 1},
+      {"jobs": 4},
+      {"jobs": 16}
     ],
     "encoded": [
-      {"jobs": 1, "force": {"ZPQ_ENCODED": "1"}},
-      {"jobs": 4, "force": {"ZPQ_ENCODED": "1"}},
-      {"jobs": 16, "force": {"ZPQ_ENCODED": "1"}}
+      {"jobs": 1},
+      {"jobs": 4},
+      {"jobs": 16}
     ]
   },
   "cases": [
@@ -21,7 +20,7 @@
       "fixture": "mixed",
       "axes": "encoded",
       "cli": ["query", "--query", "SELECT count(*) AS n FROM '{path}' WHERE lower(s) = 'alpha-00'", "--summary=json"],
-      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS n FROM '{path}' WHERE lower(s) = 'alpha-00'", "took": ["dict_filter"]}
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS n FROM '{path}' WHERE lower(s) = 'alpha-00'"}
     },
     {
       "id": "dict-expr:where-coalesce-null-preserving",
@@ -35,7 +34,7 @@
       "fixture": "mixed",
       "axes": "encoded",
       "cli": ["query", "--query", "SELECT count(*) AS n FROM '{path}' WHERE i * 2 + 1 > 6", "--summary=json"],
-      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS n FROM '{path}' WHERE i * 2 + 1 > 6", "took": ["dict_filter"]}
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS n FROM '{path}' WHERE i * 2 + 1 > 6"}
     },
     {
       "id": "dict-expr:where-unused-fault-cast",
@@ -70,25 +69,23 @@
       "fixture": "mixed",
       "axes": "encoded",
       "cli": ["query", "--query", "SELECT lower(s) AS k, count(*) AS n, sum(f_ord) AS sf FROM '{path}' GROUP BY k ORDER BY k NULLS LAST", "--summary=json"],
-      "oracle": {"compare": "ordered", "sql": "SELECT lower(s) AS k, count(*) AS n, sum(f_ord) AS sf FROM '{path}' GROUP BY k ORDER BY k NULLS LAST", "took": ["coded_group_by", "entry_keys"]}
+      "oracle": {"compare": "ordered", "sql": "SELECT lower(s) AS k, count(*) AS n, sum(f_ord) AS sf FROM '{path}' GROUP BY k ORDER BY k NULLS LAST"}
     },
     {"id": "dict-expr:group-lower-byte-identical", "fixture": "mixed", "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}], "sql": "SELECT lower(s) AS k, count(*) AS n, sum(f) AS sf FROM '{path}' GROUP BY k ORDER BY k NULLS LAST", "oracle": {"compare": "golden", "golden": "dict_expr/group-lower-byte-identical.json"}},
-    {"id": "dict-expr:group-lower-byte-identical:today", "fixture": "mixed", "axes": "paths", "sql": "SELECT lower(s) AS k, count(*) AS n, sum(f) AS sf FROM '{path}' GROUP BY k ORDER BY k NULLS LAST", "same": "encoded entry_keys must be byte-identical to ZPQ_ENCODED=0 across -j1/4/16", "force": {"ZPQ_ENGINE": "today"}},
     {"id": "dict-expr:group-lower-unordered-order", "fixture": "mixed", "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}], "sql": "SELECT lower(s) AS k, count(*) AS n, sum(f) AS sf FROM '{path}' GROUP BY k", "oracle": {"compare": "golden", "golden": "dict_expr/group-lower-unordered-order.json"}},
-    {"id": "dict-expr:group-lower-unordered-order:today", "fixture": "mixed", "axes": "paths", "sql": "SELECT lower(s) AS k, count(*) AS n, sum(f) AS sf FROM '{path}' GROUP BY k", "same": "first-seen group order and row-order float sums must match ZPQ_ENCODED=0 across -j1/4/16", "force": {"ZPQ_ENGINE": "today"}},
     {
       "id": "dict-expr:group-concat-route",
       "fixture": "mixed",
       "axes": "encoded",
       "cli": ["query", "--query", "SELECT s || '/x' AS k, count(*) AS n FROM '{path}' GROUP BY k ORDER BY k NULLS LAST", "--summary=json"],
-      "oracle": {"compare": "ordered", "sql": "SELECT s || '/x' AS k, count(*) AS n FROM '{path}' GROUP BY k ORDER BY k NULLS LAST", "took": ["coded_group_by", "entry_keys"]}
+      "oracle": {"compare": "ordered", "sql": "SELECT s || '/x' AS k, count(*) AS n FROM '{path}' GROUP BY k ORDER BY k NULLS LAST"}
     },
     {
       "id": "dict-expr:group-substr-route",
       "fixture": "mixed",
       "axes": "encoded",
       "cli": ["query", "--query", "SELECT substr(s, 1, 5) AS k, count(*) AS n, sum(f_ord) AS sf FROM '{path}' GROUP BY k ORDER BY k NULLS LAST", "--summary=json"],
-      "oracle": {"compare": "ordered", "sql": "SELECT substr(s, 1, 5) AS k, count(*) AS n, sum(f_ord) AS sf FROM '{path}' GROUP BY k ORDER BY k NULLS LAST", "took": ["coded_group_by", "entry_keys"]}
+      "oracle": {"compare": "ordered", "sql": "SELECT substr(s, 1, 5) AS k, count(*) AS n, sum(f_ord) AS sf FROM '{path}' GROUP BY k ORDER BY k NULLS LAST"}
     },
     {
       "id": "dict-expr:group-coalesce-null-collision-oracle",
@@ -98,7 +95,6 @@
       "oracle": {"compare": "ordered", "sql": "SELECT coalesce(s, 'Alpha-00') AS k, count(*) AS n, sum(f_ord) AS sf FROM '{path}' GROUP BY k ORDER BY k NULLS LAST"}
     },
     {"id": "dict-expr:group-coalesce-null-collision-same", "fixture": "mixed", "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}], "sql": "SELECT coalesce(s, 'Alpha-00') AS k, count(*) AS n, sum(f) AS sf FROM '{path}' GROUP BY k ORDER BY k NULLS LAST", "oracle": {"compare": "golden", "golden": "dict_expr/group-coalesce-null-collision-same.json"}},
-    {"id": "dict-expr:group-coalesce-null-collision-same:today", "fixture": "mixed", "axes": "paths", "sql": "SELECT coalesce(s, 'Alpha-00') AS k, count(*) AS n, sum(f) AS sf FROM '{path}' GROUP BY k ORDER BY k NULLS LAST", "same": "nullable coalesce must decline entry_keys and stay byte-identical to ZPQ_ENCODED=0", "force": {"ZPQ_ENGINE": "today"}},
     {
       "id": "dict-expr:group-unused-fault-cast",
       "fixture": "mixed",

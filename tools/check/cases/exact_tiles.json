@@ -4,12 +4,9 @@
     {"name": "wide", "copy": "COPY (SELECT CASE i % 2 WHEN 0 THEN 'x' ELSE 'y' END AS k, (CASE WHEN i < 150000 THEN 9999999999999999.99 ELSE -9999999999999999.98 END)::DECIMAL(18,2) AS v, (i % 7)::DECIMAL(18,2) AS w, (CASE WHEN i % 1000 = 7 THEN 9999999999999999.99 ELSE i % 100 END)::DECIMAL(18,2) AS s FROM range(300000) r(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 100000)"}
   ],
   "axes": {"exact": [
-    {"jobs": 1, "force": {"ZPQ_DENSE": "0"}},
-    {"jobs": 4, "force": {"ZPQ_DENSE": "0"}},
-    {"jobs": 4, "force": {"ZPQ_DENSE": "0", "ZPQ_DECODE_BATCH_ROWS": "1024"}},
-    {"jobs": 4, "force": {"ZPQ_DENSE": "0", "ZPQ_DECODE_BATCH_ROWS": "0"}},
-    {"jobs": 4, "max_memory": "4MB", "force": {"ZPQ_DENSE": "0"}},
-    {"jobs": 4}
+    {"jobs": 1},
+    {"jobs": 4},
+    {"jobs": 4, "max_memory": "4MB"}
   ]},
   "cases": [
     {"axes": "exact", "id": "exact-tiles:q1-sums", "fixture": "li", "sql": "SELECT rf, ls, sum(q) AS sq, sum(p) AS sp, sum(p * (1 - d)) AS sdp, sum(p * (1 - d) * (1 + t)) AS sc, count(*) AS n FROM '{path}' WHERE sd <= '1998-09-02' GROUP BY rf, ls", "oracle": {"compare": "group", "sql": "SELECT rf, ls, sum(q) AS sq, sum(p) AS sp, sum(p * (1 - d)) AS sdp, sum(p * (1 - d) * (1 + t)) AS sc, count(*) AS n FROM '{path}' WHERE sd <= DATE '1998-09-02' GROUP BY rf, ls"}},

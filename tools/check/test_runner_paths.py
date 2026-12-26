@@ -25,7 +25,8 @@ class RunnerPaths(unittest.TestCase):
         fake.chmod(0o755)
         (self.cwd / "cases.json").write_text(json.dumps({
             "fixtures": [{"name": "main", "zpq": ["fixture", "{path}"]}],
-            "cases": [{"id": "relative", "cli": ["query"], "same": "spawn path regression"}],
+            "cases": [{"id": "relative", "cli": ["query"], "axes": [{"jobs": 1}, {"jobs": 2}],
+                       "same": "spawn path regression"}],
         }))
 
     def run_checker(self, binary="bin/zpq", env=None, files=("cases.json",), jobs=1):
@@ -37,7 +38,7 @@ class RunnerPaths(unittest.TestCase):
     def test_relative_binary_from_other_cwd(self):
         result = self.run_checker()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("1/1 checks match", result.stderr)
+        self.assertIn("2/2 checks match", result.stderr)
 
     def test_missing_binary_names_path(self):
         result = self.run_checker("bin/missing")
@@ -53,7 +54,7 @@ class RunnerPaths(unittest.TestCase):
         (self.cwd / "link").symlink_to("real/nested")
         result = self.run_checker("link/../zpq")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("1/1 checks match", result.stderr)
+        self.assertIn("2/2 checks match", result.stderr)
 
     @unittest.skipUnless(sys.platform in ("linux", "darwin"), "requires inherited POSIX work lock")
     def test_sharded_relative_paths_and_log_order(self):
@@ -66,7 +67,7 @@ class RunnerPaths(unittest.TestCase):
         self.assertEqual(serial.returncode, 0, serial.stderr)
         self.assertEqual(sharded.returncode, 0, sharded.stderr)
         self.assertEqual(sharded.stderr, serial.stderr)
-        self.assertIn("2/2 checks match", sharded.stderr)
+        self.assertIn("4/4 checks match", sharded.stderr)
 
     @unittest.skipUnless(sys.platform in ("linux", "darwin"), "requires inherited POSIX work lock")
     def test_sharded_rejects_duplicate_ids_across_files(self):
@@ -93,7 +94,7 @@ class RunnerPaths(unittest.TestCase):
         self.assertEqual(sharded.stderr, serial.stderr)
         self.assertIn("BYTE-PARITY relative:", sharded.stderr)
         self.assertIn("FAIL unexpected_answer", sharded.stderr)
-        self.assertIn("check: 1/2 checks match", sharded.stderr)
+        self.assertIn("check: 2/4 checks match", sharded.stderr)
 
 
 if __name__ == "__main__":

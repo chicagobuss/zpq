@@ -492,10 +492,10 @@ def test_binary_text(z):
         bad = pa.Array.from_buffers(pa.string(), 2, [None, pa.py_buffer(struct.pack("<iii", 0, 1, 3)),
                                                      pa.py_buffer(b"\xff\xfe\x80")])
         pq.write_table(pa.table({"bad": bad}), invalid)
-        # The new engine names the column of the answer, today's the one in the file.
-        for sql, columns in ((f"SELECT * FROM '{invalid}'", ("bad",)), (f"SELECT max(bad) AS hi FROM '{invalid}'", ("bad", "hi"))):
+        # It names the column of the answer.
+        for sql, column in ((f"SELECT * FROM '{invalid}'", "bad"), (f"SELECT max(bad) AS hi FROM '{invalid}'", "hi")):
             r = z.run({"sql": sql}, check=False)
-            check(r.get("reason") == "InvalidUtf8" and r.get("column") in columns, f"invalid UTF-8 {r}")
+            check(r.get("reason") == "InvalidUtf8" and r.get("column") == column, f"invalid UTF-8 {r}")
 
 
 def test_arrow_types(z):

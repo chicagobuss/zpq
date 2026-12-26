@@ -39,10 +39,6 @@
         {"jobs": 1},
         {"jobs": 4},
         {"jobs": 16},
-        {"jobs": 4, "force": {"ZPQ_DIRECT_HASH_FOLD": "0"}},
-        {"jobs": 4, "force": {"ZPQ_DIRECT_HASH_FOLD": "0", "ZPQ_ORDERED_PARTS": "0"}},
-        {"jobs": 4, "force": {"ZPQ_DIRECT_HASH_FOLD": "0", "ZPQ_ENCODED": "0"}},
-        {"jobs": 4, "force": {"ZPQ_DIRECT_HASH_FOLD": "1"}},
         {"jobs": 4, "max_memory": "64M"}
       ],
       "oracle": {
@@ -61,11 +57,7 @@
       ],
       "axes": [
         {"jobs": 1},
-        {"jobs": 4},
-        {"jobs": 4, "force": {"ZPQ_DIRECT_HASH_FOLD": "0"}},
-        {"jobs": 4, "force": {"ZPQ_DIRECT_HASH_FOLD": "0", "ZPQ_ORDERED_PARTS": "0"}},
-        {"jobs": 4, "force": {"ZPQ_DIRECT_HASH_FOLD": "0", "ZPQ_ENCODED": "0"}},
-        {"jobs": 4, "force": {"ZPQ_DIRECT_HASH_FOLD": "1"}}
+        {"jobs": 4}
       ],
       "oracle": {
         "compare": "ordered",
@@ -85,13 +77,9 @@
         {"jobs": 1},
         {"jobs": 4},
         {"jobs": 16},
-        {"jobs": 4, "force": {"ZPQ_DIRECT_HASH_FOLD": "0"}},
-        {"jobs": 4, "force": {"ZPQ_DIRECT_HASH_FOLD": "0", "ZPQ_ORDERED_PARTS": "0"}},
-        {"jobs": 4, "force": {"ZPQ_DIRECT_HASH_FOLD": "0", "ZPQ_ENCODED": "0"}},
-        {"jobs": 4, "force": {"ZPQ_DIRECT_HASH_FOLD": "1"}},
         {"jobs": 4, "max_memory": "64M"}
       ],
-      "same": "Neumaier compensated DOUBLE SUM and AVG agree across worker counts, execution routes (coded, ordered_parts, one-table, uncoded hash, direct_hash_fold_f64), and memory budgets on all finite, cancellation, NULL, signed-zero, infinite, and NaN groups."
+      "same": "Neumaier compensated DOUBLE SUM and AVG agree across worker counts and memory budgets on all finite, cancellation, NULL, signed-zero, infinite, and NaN groups."
     },
     {
       "id": "double-accuracy:edge-specials-exact",
@@ -104,9 +92,7 @@
       ],
       "axes": [
         {"jobs": 1},
-        {"jobs": 4, "force": {"ZPQ_DIRECT_HASH_FOLD": "0"}},
-        {"jobs": 4, "force": {"ZPQ_DIRECT_HASH_FOLD": "0", "ZPQ_ENCODED": "0"}},
-        {"jobs": 4, "force": {"ZPQ_DIRECT_HASH_FOLD": "1"}}
+        {"jobs": 4}
       ],
       "oracle": {
         "compare": "ordered",
@@ -181,9 +167,7 @@
       "axes": [
         {"jobs": 1},
         {"jobs": 4},
-        {"jobs": 16},
-        {"jobs": 4, "force": {"ZPQ_ENCODED": "0"}},
-        {"jobs": 4, "force": {"ZPQ_DECODE_BATCH_ROWS": "64"}}
+        {"jobs": 16}
       ],
       "oracle": {
         "compare": "ordered",
@@ -325,9 +309,7 @@
       "max_memory": "16M",
       "sql": "SELECT k, COUNT(*) AS c, SUM(d) AS sd, AVG(d) AS ad FROM '{path}' GROUP BY k ORDER BY k LIMIT 25",
       "axes": [
-        {"jobs": 4},
-        {"jobs": 4, "force": {"ZPQ_DIRECT_HASH_FOLD": "0"}},
-        {"jobs": 4, "force": {"ZPQ_DIRECT_HASH_FOLD": "1"}}
+        {"jobs": 4}
       ],
       "safe": ["ExceededMemoryBudget"]
     },
@@ -337,9 +319,7 @@
       "max_memory": "64M",
       "sql": "SELECT k, COUNT(*) AS c, SUM(d) AS sd, AVG(d) AS ad FROM '{path}' GROUP BY k ORDER BY k LIMIT 25",
       "axes": [
-        {"jobs": 4},
-        {"jobs": 4, "force": {"ZPQ_DIRECT_HASH_FOLD": "0"}},
-        {"jobs": 4, "force": {"ZPQ_DIRECT_HASH_FOLD": "1"}}
+        {"jobs": 4}
       ],
       "safe": ["ExceededMemoryBudget"]
     },

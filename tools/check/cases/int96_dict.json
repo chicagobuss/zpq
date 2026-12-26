@@ -5,9 +5,8 @@
     {"name": "parts", "glob": "int96_part*.parquet"}
   ],
   "axes": {"paths": [
-    {"jobs": 1, "force": {"ZPQ_ENCODED": "0"}},
-    {"jobs": 1, "force": {"ZPQ_ENCODED": "1"}},
-    {"jobs": 4, "force": {"ZPQ_ENCODED": "1"}}
+    {"jobs": 1},
+    {"jobs": 4}
   ]},
   "cases": [
     {"id": "int96-dict:range", "fixture": "parts", "axes": "paths", "sql": "SELECT count(*) AS n FROM '{path}' WHERE t >= '1970-01-01 23:59:59.999999999' AND t < '1970-01-02 00:00:00.000000002'", "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS n FROM '{path}' WHERE ns >= 86399999999999 AND ns < 86400000000002"}},

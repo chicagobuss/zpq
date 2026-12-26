@@ -851,9 +851,9 @@ const RunningAttempt = struct {
     }
 
     /// `ZPQ_TILE_ROWS`, a power of two, makes tiles end after fewer rows. Answers and refusals may not depend on where
-    /// they end. Only programs built for tests (`-Dengine-switch`) look at it.
+    /// they end. Only programs built for tests (`-Dcheck-build`) look at it.
     fn mostRows() usize {
-        if (!build_options.engine_switch) return c.Lease.most_rows;
+        if (!build_options.check_build) return c.Lease.most_rows;
         const word = std.c.getenv("ZPQ_TILE_ROWS") orelse return c.Lease.most_rows;
         const rows = std.fmt.parseInt(usize, std.mem.span(word), 10) catch 0;
         if (rows == 0 or !std.math.isPowerOfTwo(rows) or rows > c.Lease.most_rows) @panic("ZPQ_TILE_ROWS is no power of two up to 16384");

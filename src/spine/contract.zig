@@ -970,7 +970,7 @@ pub const Join = struct {
     /// anything, and `Bound.root` has to be made instead.
     once: bool = false,
     /// Whoever asked says that no two rows of the right side have the same keys, and wants to be told if two have. So
-    /// this join stays where it was written: its right side is always the one that is held.
+    /// this join stays where it was written: its right side is always the one that is held, and has all of its rows.
     unique: bool = false,
     /// In the form for rows that something fails on: this join has more keys in the query, and here pairs are tested with
     /// them. The usual form doesn't look for these keys in the footers, so this one mustn't either.
@@ -985,6 +985,13 @@ pub const Join = struct {
     /// at most `largest` rows of it pass its conditions, and of the one that is read instead at least `read` do. For
     /// --explain.
     instead: ?struct { read: u64, largest: u64 } = null,
+
+    /// Whether the right side may lose rows before the join, because nothing above it would have kept their pairs.
+    /// Every rule that takes a condition below a join asks this. A row of LEFT would go on without its partner, and of keys
+    /// that have to be there once somebody has to see all rows.
+    pub fn rightMayLoseRows(j: Join) bool {
+        return j.kind == .inner and !j.unique;
+    }
 
     pub const OnPairs = struct {
         /// Which of the keys stay that, at least one: those that can't fail, or else the first.

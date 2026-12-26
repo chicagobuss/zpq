@@ -114,6 +114,10 @@ pub const Part = struct {
             .flags = try f.as(arena, "flags", Flags),
             .limit = try f.as(arena, "limit", usize),
         };
+        // No join is one that isn't there, for whoever reads this.
+        if (part.flags) |*flags| if (flags.join) |value| if (value == .null) {
+            flags.join = null;
+        };
         if (part.sql == null and part.flags == null) return error.MissingField;
         if (part.sql != null and part.flags != null) return error.ConflictingSqlFields;
         if (part.sql) |text| if (std.mem.indexOfScalar(u8, text, 0) != null) return f.bad("sql");

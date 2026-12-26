@@ -165,7 +165,7 @@ const Moves = struct {
                 };
                 if (held == 0) return m.heldWith(relation.inputs[0], below);
                 const table = relation.inputs[1];
-                if (held < slots.len or join.kind != .inner or m.readers[table.index()] != 1) return null;
+                if (held < slots.len or !join.rightMayLoseRows() or m.readers[table.index()] != 1) return null;
                 return try m.heldWith(table, below) orelse .{ .id = table, .slots = below };
             },
             .source, .group, .regroup, .window, .sort, .union_all => return null,
@@ -207,8 +207,7 @@ const Moves = struct {
                 if (m.joinCanFail(join)) return here;
                 const width = m.relationAt(relation.inputs[0]).schema.len;
                 if (slot.at < width) return m.belowGroups(.{ .id = relation.inputs[0], .at = slot.at }, grouped) orelse here;
-                // A row of an outer join that finds nobody there any more would still go on.
-                if (join.kind != .inner) return here;
+                if (!join.rightMayLoseRows()) return here;
                 return m.belowGroups(.{ .id = relation.inputs[1], .at = slot.at - width }, grouped) orelse here;
             },
             .regroup, .sort, .window, .union_all => return here,

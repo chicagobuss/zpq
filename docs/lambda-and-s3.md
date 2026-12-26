@@ -194,10 +194,16 @@ joined tables may be S3 paths, globs or files that every worker has, and keys ma
 The response's `protocol` says `aligned` or `partial`.
 
 Inner and left joins require unique build keys, after the build's own `filter`, and fail with `DuplicateBuildKey`
-otherwise. An aligned join looks for repeated keys only between the lowest and the highest key that the inputs'
-footers have; with `scan_all` no footer is believed, so a repeated key anywhere in the build is refused. Semi joins
-test membership. Anti joins use `NOT IN` NULL semantics and take one key; with `"not_exists":true` a NULL matches
-nothing, and `fk_more` and `key_more` can name further keys. Stars and nested dimensions are accepted.
+otherwise. The request's `filter` comes after the join, so it can't make keys unique. An aligned join looks for
+repeated keys only between the lowest and the highest key that the inputs' footers have; with `scan_all` no footer is
+believed, so a repeated key anywhere in the build is refused. Semi joins test membership. Anti joins use `NOT IN` NULL
+semantics and take one key; with `"not_exists":true` a NULL matches nothing, and `fk_more` and `key_more` can name
+further keys. Stars and nested dimensions are accepted.
+
+Every name in `join` is a column of one table: `fk` and `fk_more` of the inputs, or of the build that they stand in,
+and all others of their own build. The names in `filter`, `aggregate` and `group_by` can be the inputs' or those that a
+build publishes in `columns`. One that several tables have is refused (`AmbiguousColumn`); `columns_as` gives a build's
+column another name.
 
 The worker fetches only the build columns it needs, and holds them within its memory budget (`max_memory`). A build
 that does not fit fails with `JoinBuildExceedsBudget` while it is read.

@@ -16,6 +16,9 @@ const slot_mark: c_uint = 1 << 16;
 /// Marks a column of a filter in flags whose name has an operator in it, and has that operator in the low bits.
 const operator_mark: c_uint = 1 << 17;
 
+/// Marks a column reference that is a name in one table, whatever other tables call their columns.
+const table_mark: c_uint = 1 << 18;
+
 /// Marks a join whose right side has each key once, or the query fails. The parser sets only the low bits.
 const unique_mark: c_int = 1 << 16;
 
@@ -52,6 +55,27 @@ pub fn columnRef(memory: Memory, arena: std.mem.Allocator, name: []const u8) !*N
     const column = try arena.dupeSentinel(u8, name, 0);
     node.u = .{ .column_ref = .{ .schema = null, .table = null, .column = column.ptr, .quoted = 0 } };
     return node;
+}
+
+/// From here on `node`, a column reference, is a name in `table` alone.
+pub fn giveTable(arena: std.mem.Allocator, node: *Node, table: []const u8) !void {
+    node.u.column_ref.table = (try arena.dupeSentinel(u8, table, 0)).ptr;
+    node.u.column_ref.quoted |= table_mark;
+}
+
+/// The table of `giveTable`.
+pub fn onlyTable(node: *const Node) ?[]const u8 {
+    const ref = node.u.column_ref;
+    return if (ref.quoted & slot_mark == 0 and ref.quoted & table_mark != 0) std.mem.span(ref.table) else null;
+}
+
+/// The name as it would stand if that were the only table.
+pub fn withoutTable(memory: Memory, node: *const Node) !*Node {
+    const bare: *Node = lp.lp_node_alloc(memory, lp.LP_EXPR_COLUMN_REF) orelse return error.OutOfMemory;
+    bare.u = node.u;
+    bare.u.column_ref.table = null;
+    bare.u.column_ref.quoted &= ~table_mark;
+    return bare;
 }
 
 /// The column of a filter in flags whose name has `operator` in it: an expression, unless a column is called so.

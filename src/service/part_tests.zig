@@ -119,6 +119,10 @@ test "a part that isn't asked for rightly is refused with the name of the field"
     var w: Worker = .init();
     defer w.deinit();
     const count = "\"sql\":\"SELECT count(*) FROM t\"";
+    const flags = "\"flags\":{\"aggregate\":\"count(*)\"";
+    const prepare = "{\"operation\":\"prepare_partial\",\"partial_version\":1," ++ program ++ ",";
+    const range = "\"split\":{\"name\":\"t\",\"files\":[\"a\"],\"range\":{}}}";
+    const by_key = "\"split\":{\"name\":\"t\",\"files\":[\"a\"],\"by_key\":{\"workers\":2,\"must\":false}}}";
     inline for (.{
         .{ "{\"operation\":\"partial\",\"partial_version\":1}", "round" },
         .{ "{\"operation\":\"prepare_partial\",\"partial_version\":1,\"round\":\"12\"}", "round" },
@@ -130,6 +134,11 @@ test "a part that isn't asked for rightly is refused with the name of the field"
         .{ start ++ count ++ ",\"split\":{\"name\":\"t\",\"files\":[\"a\"],\"row_groups\":[[1,3,2]]}}", "split" },
         .{ start ++ count ++ ",\"split\":{\"name\":\"t\",\"files\":[\"a\"],\"schema\":\"?\"}}", "split" },
         .{ start ++ count ++ ",\"split\":{\"name\":\"t\",\"files\":[\"a\"],\"other\":1}}", "split" },
+        // A range of a join's key, where there is no join. One that is null is none.
+        .{ start ++ flags ++ "}," ++ range, "split" },
+        .{ start ++ flags ++ ",\"join\":null}," ++ range, "split" },
+        .{ prepare ++ flags ++ "}," ++ by_key, "split" },
+        .{ prepare ++ flags ++ ",\"join\":null}," ++ by_key, "split" },
         .{ start ++ count ++ ",\"versions\":[\"AA==\",\"AA==\"],\"split\":{\"name\":\"t\",\"files\":[\"a\"]}}", "versions" },
         .{ start ++ count ++ ",\"output_url\":\"b\",\"split\":{\"name\":\"t\",\"files\":[\"a\"]}}", "output_url" },
         .{ "{\"operation\":\"partial\",\"partial_version\":2," ++ program ++ "," ++ count ++ ",\"split\":{\"name\":\"t\",\"files\":[\"a\"]}}", "UnsupportedPlanVersion" },

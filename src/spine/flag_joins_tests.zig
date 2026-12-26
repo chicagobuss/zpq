@@ -95,6 +95,8 @@ test "spine: a join in JSON means what SQL would say" {
     const names = "\"build\":{\"path\":{names},\"key\":\"id\"";
     const twice = "\"build\":{\"path\":{twice},\"key\":\"id\"";
     const pairs = "\"fk\":\"k\",\"fk_more\":[\"g\"],\"build\":{\"path\":{pairs},\"key\":\"a\",\"key_more\":[\"b\"]";
+    // The table that is joined to this one publishes a `k` that is none of the inputs'.
+    const through = "\"fk\":\"k\"," ++ names ++ ",\"columns\":[\"k\"],\"columns_as\":[\"other\"],\"dims\":[{\"fk\":\"k\",\"build\":{\"path\":{places},\"key\":\"k\",\"columns\":[\"k\"]}}]}";
     const there = "{\"null_check\":{\"column\":\"id\",\"is_not\":true}}";
     const Case = struct { []const u8, ?[]const u8, ?[]const u8, anyerror![]const u8 };
     const cases = [_]Case{
@@ -114,6 +116,10 @@ test "spine: a join in JSON means what SQL would say" {
         .{ "{\"kind\":\"inner\",\"fk\":\"k\"," ++ twice ++ ",\"filter\":{\"comparison\":{\"operand\":{\"column\":\"name\"},\"op\":\"NotEq\",\"value\":\"'again'\"}}}}", null, null, "{\"s\":39,\"n\":4}\n" },
         .{ "{\"kind\":\"inner\",\"fk\":\"k\",\"build\":{\"path\":{many},\"key\":\"id\"}}", null, null, error.DuplicateBuildKey },
 
+        // The query's own condition comes after that: it can't leave one of them.
+        .{ "{\"kind\":\"inner\",\"fk\":\"k\"," ++ twice ++ ",\"columns\":[\"name\"]}}", "name <> 'again'", null, error.DuplicateBuildKey },
+        .{ "{\"kind\":\"inner\",\"fk\":\"k\"," ++ names ++ "},\"dims\":[{\"fk\":\"g\"," ++ twice ++ ",\"columns\":[\"name\"]}}]}", "name = 'p'", null, error.DuplicateBuildKey },
+
         // Keys of two columns.
         .{ "{\"kind\":\"inner\"," ++ pairs ++ ",\"columns\":[\"w\"]}}", "w > 100", null, "{\"s\":14,\"n\":3}\n" },
         .{ "{\"kind\":\"anti\",\"not_exists\":true," ++ pairs ++ "}}", null, null, "{\"s\":48,\"n\":2}\n" },
@@ -121,6 +127,17 @@ test "spine: a join in JSON means what SQL would say" {
 
         // A name means the inputs' column, unless the join gives it to a table's.
         .{ "{\"kind\":\"inner\",\"fk\":\"k\"," ++ names ++ ",\"columns\":[\"k\"],\"columns_as\":[\"other\"]}}", "k < 3 and other > 10", "other", "{\"other\":20,\"s\":6,\"n\":2}\n" },
+
+        // A key is of the table that the join says, whatever others publish. A name in the query's own texts may be of any.
+        .{ "{\"kind\":\"inner\",\"fk\":\"k\"," ++ names ++ ",\"columns\":[\"k\"]}}", null, null, "{\"s\":15,\"n\":4}\n" },
+        .{ "{\"kind\":\"inner\",\"fk\":\"k\"," ++ names ++ ",\"columns\":[\"k\"]}}", "k = 1", null, error.AmbiguousColumn },
+        .{ "{\"kind\":\"inner\",\"fk\":\"k\"," ++ names ++ ",\"columns\":[\"id\"],\"columns_as\":[\"g\"]},\"dims\":[{\"fk\":\"g\"," ++ names ++ "}}],\"semis\":[{\"fk\":\"g\"," ++ names ++ "}}]}", null, null, "{\"s\":15,\"n\":4}\n" },
+        .{ "{\"kind\":\"inner\",\"fk\":\"other\"," ++ names ++ ",\"columns\":[\"k\"],\"columns_as\":[\"other\"]}}", null, null, error.UnknownColumn },
+        .{ "{\"kind\":\"semi\"," ++ through ++ "}", null, null, "{\"s\":7,\"n\":3}\n" },
+        .{ "{\"kind\":\"anti\"," ++ through ++ "}", null, null, "{\"s\":40,\"n\":2}\n" },
+        .{ "{\"kind\":\"anti\",\"not_exists\":true," ++ through ++ "}", null, null, "{\"s\":56,\"n\":3}\n" },
+        .{ "{\"kind\":\"inner\"," ++ through ++ "}", null, null, "{\"s\":7,\"n\":3}\n" },
+        .{ "{\"kind\":\"inner\",\"fk\":\"\\\"k\\\"\"," ++ names ++ ",\"columns\":[\"\\\"name\\\"\"]}}", "name = 'a'", null, "{\"s\":1,\"n\":1}\n" },
 
         // Tables that stand beside, or are joined to, or thin out another one.
         .{ "{\"kind\":\"semi\",\"fk\":\"k\"," ++ names ++ "},\"dims\":[{\"fk\":\"g\"," ++ names ++ ",\"columns\":[\"name\"]}}]}", null, "name", "{\"name\":\"a\",\"s\":3,\"n\":2}\n{\"name\":\"b\",\"s\":12,\"n\":2}\n" },
@@ -205,6 +222,8 @@ test "spine: shares of a join by its key come to the answer of the whole" {
     for ([_][]const u8{ "right", "none", "left", "twins", "narrow" }) |table| for ([_][]const u8{
         "{\"kind\":\"inner\",\"fk\":\"k\",\"build\":{\"path\":{t},\"key\":\"id\"}}",
         "{\"kind\":\"left\",\"fk\":\"k\",\"build\":{\"path\":{t},\"key\":\"id\"}}",
+        // Its key is called as the inputs' is.
+        "{\"kind\":\"left\",\"fk\":\"k\",\"build\":{\"path\":{t},\"key\":\"id\",\"columns\":[\"id\"],\"columns_as\":[\"k\"]}}",
         "{\"kind\":\"semi\",\"fk\":\"k\",\"build\":{\"path\":{t},\"key\":\"id\"}}",
         "{\"kind\":\"anti\",\"fk\":\"k\",\"build\":{\"path\":{t},\"key\":\"id\"}}",
         "{\"kind\":\"anti\",\"not_exists\":true,\"fk\":\"k\",\"build\":{\"path\":{t},\"key\":\"id\"}}",

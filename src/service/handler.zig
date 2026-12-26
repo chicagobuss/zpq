@@ -723,7 +723,7 @@ fn filesNamed(arena: std.mem.Allocator, req: *const request.Request) ![]const []
     try files.appendSlice(arena, req.inputs);
     if (req.part) |part| {
         for (part.files) |file| try files.append(arena, file.path);
-        if (part.flags) |flags| if (flags.join) |value| if (value != .null)
+        if (part.flags) |flags| if (flags.join) |value|
             try addTables(arena, &files, try zpq.core.expr.syntax_json.join(arena, value));
     }
     if (req.output_url) |output| try files.append(arena, output);
@@ -745,10 +745,10 @@ fn runPart(setting: @import("answer.zig").Setting, memory: std.mem.Allocator, op
     if (!std.mem.eql(u8, part.program, zpq.program)) return error.OtherProgram;
     var arena: std.heap.ArenaAllocator = .init(setting.gpa);
     defer arena.deinit();
-    const join: ?zpq.core.expr.syntax.Join = if (part.flags) |flags| if (flags.join) |value| switch (value) {
-        .null => null,
-        else => try zpq.core.expr.syntax_json.join(arena.allocator(), value),
-    } else null else null;
+    const join: ?zpq.core.expr.syntax.Join = if (part.flags) |flags|
+        if (flags.join) |value| try zpq.core.expr.syntax_json.join(arena.allocator(), value) else null
+    else
+        null;
     const question: zpq.spine.partial.Question = .{
         .text = if (part.sql) |text| .{ .sql = text } else .{ .flags = .{
             .inputs = &.{part.name.?},

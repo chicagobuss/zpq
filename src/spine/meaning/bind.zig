@@ -2519,7 +2519,7 @@ const Binder = struct {
                 const width = b.schemaOf(r.inputs[0]).len;
                 const side: usize = switch (try b.sideOf(node, width)) {
                     .left => 0,
-                    .right => if (here.kind == .inner) 1 else return .no_one_side,
+                    .right => if (here.rightMayLoseRows()) 1 else return .no_one_side,
                     .both => return .no_one_side,
                 };
                 const own = if (side == 0) node else try b.shifted(node, width);
@@ -2623,7 +2623,7 @@ const Binder = struct {
                     inputs[0] = try b.pushBelow(inputs[0], node, crossed_fallible, below_scope, depth + 1) orelse try b.attachFilter(inputs[0], node, null, below_scope);
                     return try b.add(inputs, r.schema, r.does);
                 }
-                if (side == .right and j.kind == .inner) {
+                if (side == .right and j.rightMayLoseRows()) {
                     const shifted_node = try b.shifted(node, width);
                     inputs[1] = try b.pushBelow(inputs[1], shifted_node, crossed_fallible, below_scope, depth + 1) orelse try b.attachFilter(inputs[1], shifted_node, null, below_scope);
                     return try b.add(inputs, r.schema, r.does);
@@ -4001,9 +4001,22 @@ const Binder = struct {
             return try l.columnOf(node) orelse l.fieldOf(node);
         }
 
+        /// The same, as if the other tables had no columns.
+        fn among(l: Lookup, table: []const u8) !Lookup {
+            const names = try l.b.arena.dupe(Name, l.names);
+            for (names) |*name| if (!std.mem.eql(u8, name.table, table)) {
+                name.* = .{ .column = "", .there = true };
+            };
+            var other = l;
+            other.names = names;
+            return other;
+        }
+
         /// The column that `node` names, by its exact spelling or else in any letters. If it is a group that is spelled
         /// so, it isn't a column in other letters.
         fn columnOf(l: Lookup, node: *Node) !?usize {
+            if (tree.onlyTable(node)) |table|
+                return (try l.among(table)).columnOf(try tree.withoutTable(l.b.programs.parse, node));
             const exact = l.spelled(.exact);
             if (try exact.slotOfName(node)) |slot| return slot;
             if (exact.groupAt((try l.pathOf(node)).names) != null) return null;
@@ -4012,6 +4025,8 @@ const Binder = struct {
 
         /// The one field that is called so, whatever group it is in. A group itself is no column.
         fn fieldOf(l: Lookup, node: *Node) !?usize {
+            if (tree.onlyTable(node)) |table|
+                return (try l.among(table)).fieldOf(try tree.withoutTable(l.b.programs.parse, node));
             const names = (try l.pathOf(node)).names;
             for (Spelling.in_order) |spelling| if (l.spelled(spelling).groupAt(names)) |around| return l.b.isGroup(l.names, around);
             if (names.len != 1) return null;
@@ -4081,7 +4096,8 @@ const Binder = struct {
                 Diag.setColumn(l.b.programs.diag, std.mem.span(node.u.column_ref.column));
                 return if (operator == '%') error.ModuloNotSupported else error.ExpressionInPredicate;
             }
-            const path = l.pathOf(node) catch return error.OutOfMemory;
+            const own = if (tree.onlyTable(node) == null) node else try tree.withoutTable(l.b.programs.parse, node);
+            const path = l.pathOf(own) catch return error.OutOfMemory;
             Diag.setColumn(l.b.programs.diag, std.mem.join(l.b.arena, ".", path.names) catch return error.OutOfMemory);
             return error.UnknownColumn;
         }

@@ -353,8 +353,8 @@ fn prune(
         }
         const new_schema = try arena.alloc(c.Field, kept);
         for (rel.schema, map.*) |field, to| if (to) |place| {
-            new_schema[place.slot] = field;
-            if (place.presence) new_schema[place.slot].meaning = .boolean;
+            // Nothing else of its type may be left: in a split query another worker's files may have another one.
+            new_schema[place.slot] = if (place.presence) .{ .name = field.name, .meaning = .boolean, .nullable = field.nullable } else field;
         };
         switch (rel.does) {
             .source => |*src| {

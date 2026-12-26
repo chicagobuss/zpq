@@ -751,7 +751,7 @@ test "partial: files may disagree on a type if the query only asks which rows ha
     defer table.deinit();
     const from = " AS x FROM 'ci/fixtures/parquet/census_topk.parquet' WHERE u % 7 % 5 = ";
     try table.write("1.parquet", "SELECT u, CASE WHEN u % 3 = 0 THEN s END" ++ from ++ "1");
-    try table.write("4.parquet", "SELECT u, CASE WHEN u % 4 = 0 THEN s END" ++ from ++ "4");
+    try table.write("4.parquet", "SELECT g AS u, h AS x FROM 'ci/fixtures/parquet/mixed_float16.parquet'");
     const shares: []const []const usize = &.{ &.{0}, &.{ 1, 2 }, &.{3}, &.{4} };
     for ([_][]const u8{
         "SELECT count(*) AS n, count(x) AS a FROM $",

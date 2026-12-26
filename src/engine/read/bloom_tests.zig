@@ -788,3 +788,101 @@ test "engine read: UBIGINT Bloom filters and remote dictionaries prune values ac
         try t.expect(dict_bytes < scan_bytes);
     }
 }
+
+/// Four row groups, and `s` has the same three texts in each, with the group's number behind them. Their bounds are
+/// those of an order that knows no letter case: as bytes, `B` comes before both.
+fn writeOrdered(a: std.mem.Allocator, with_bloom: bool, orders: ?[]const i16) ![]const u8 {
+    const C = @import("../contract.zig");
+    const out = try @import("../output/parquet.zig").ParquetSink.init(a, &.{
+        .{ .name = "id", .meaning = C.Meaning.int64 },
+        .{ .name = "s", .meaning = .text },
+        .{ .name = "pad", .meaning = .text },
+    }, null);
+    defer out.deinit();
+    out.options.cuts.rows = 64;
+    out.options.dictionary_bloom = with_bloom;
+    out.options.bloom_fpp = if (with_bloom) &.{ 0.001, 0.001, null } else &.{};
+    const sink = out.sink();
+    for (0..4) |g| {
+        var ids: [64]i64 = undefined;
+        var texts: [64]C.Text = undefined;
+        var pads: [64]C.Text = undefined;
+        for (&ids, &texts, &pads, 0..) |*id, *text, *pad, i| {
+            id.* = @intCast(g * 64 + i);
+            text.* = try std.fmt.allocPrint(a, "{c}{d}", .{ "aBc"[i % 3], g });
+            const long = try a.alloc(u8, 256);
+            @memset(long, @intCast('a' + i % 26));
+            _ = try std.fmt.bufPrint(long, "{d:0>8}", .{id.*});
+            pad.* = long;
+        }
+        try sink.write(sink.ctx, .{ .tile = .{ .len = 64, .columns = &.{
+            .{ .data = .{ .int = &ids } }, .{ .data = .{ .bytes = &texts } }, .{ .data = .{ .bytes = &pads } },
+        } } });
+    }
+    try sink.commit(sink.ctx);
+    var meta = try @import("../../core/parquet/metadata.zig").open(a, out.committed);
+    for (meta.row_groups.items) |*rg| {
+        const chunk = &rg.columns.items[1];
+        chunk.meta_data.?.statistics = .{ .min_value = "a", .max_value = "d", .null_count = 0 };
+        chunk.column_index_offset = null;
+        chunk.column_index_length = null;
+    }
+    meta.column_orders = if (orders) |all| .fromOwnedSlice(try a.dupe(i16, all)) else null;
+    return @import("footer_tools.zig").refooted(a, out.committed, "", &meta);
+}
+
+test "engine read: filters and dictionaries judge a column's bounds by its own order" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var f: @import("remote_tests.zig").Fixture = undefined;
+    try f.serve(path);
+    defer f.deinit();
+    f.transport.request = 1;
+    const Ordered = struct { orders: ?[]const i16, readable: bool };
+    for ([_]Ordered{
+        // Unknown, empty, not there: nothing may be ruled out by the bounds of `s`.
+        .{ .orders = &.{ 1, 99, 1 }, .readable = false },
+        .{ .orders = &.{ 1, 0, 1 }, .readable = false },
+        .{ .orders = &.{1}, .readable = false },
+        .{ .orders = &.{}, .readable = false },
+        // What another column has doesn't matter: these bounds say that there is no `B`.
+        .{ .orders = &.{ 99, 1, 99 }, .readable = true },
+        .{ .orders = &.{ 0, 1 }, .readable = true },
+        .{ .orders = &.{ 1, 1, 1 }, .readable = true },
+        .{ .orders = null, .readable = true },
+    }, 0..) |case, n| for ([_]bool{ true, false }) |with_bloom| {
+        const name = try std.fmt.allocPrint(a, "{d}-{}", .{ n, with_bloom });
+        const bytes = try writeOrdered(a, with_bloom, case.orders);
+        try tmp.dir.writeFile(t.io, .{ .sub_path = name, .data = bytes });
+        try f.server.serveBytes(name, bytes);
+        for ([_]struct { []const u8, ?*read.Transport }{
+            .{ try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/{s}", .{ tmp.sub_path, name }), null },
+            .{ try std.fmt.allocPrint(a, "s3://bkt/{s}", .{name}), &f.transport },
+        }) |place| for ([_][]const u8{ "s = 'B2'", "s = 'B2' AND id = 129", "s IN ('B2', 'B9')" }) |where| {
+            const sql = try std.fmt.allocPrint(a, "SELECT id, s, pad FROM '{s}' WHERE {s}", .{ place[0], where });
+            errdefer std.debug.print("{s}\n", .{sql});
+            var q: query.Query = undefined;
+            try q.init(t.allocator, sql, .{ .workers = 1 }, place[1], null);
+            defer q.deinit();
+            var out: std.Io.Writer.Allocating = .init(a);
+            var sink: query.jsonl.Sink = .init(q.schema(), &out.writer, null);
+            const said = (try q.runInto(t.allocator, sink.sink(), true)).summary;
+            const all = try answer(a, sql, .{ .workers = 1, .scan_all = true }, place[1], null);
+            try t.expect(std.mem.indexOf(u8, all.text, "B2") != null);
+            if (case.readable) {
+                try t.expectEqualStrings("", out.written());
+                try t.expectEqual(0, said.bloom_pruned + said.dict_pruned);
+                continue;
+            }
+            try t.expectEqualStrings(all.text, out.written());
+            // The bounds of `id`, where they have an order, leave one row group and nothing to spare.
+            const by_id = std.mem.indexOf(u8, where, "id") != null and case.orders.?.len > 0;
+            const spared: u64 = if (by_id) 0 else 3;
+            try t.expectEqual(if (with_bloom) spared else 0, said.bloom_pruned);
+            if (place[1] != null and !with_bloom) try t.expectEqual(spared, said.dict_pruned);
+        };
+    };
+}

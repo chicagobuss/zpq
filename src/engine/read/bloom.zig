@@ -175,8 +175,7 @@ pub fn ask(
             const groups = if (any_here) footers[file].?.kept.groups.len else 0;
             if (groups > 0) {
                 const f = footers[file].?;
-                meta = f.meta.*;
-                meta.row_groups = .empty;
+                meta = try f.forFew(s, columns.items);
                 while (at < groups and n < most and (pages == null or held < pages.?.room)) : (at += 1) {
                     if (pages) |p| if (p.spares[file][at] == 0) continue;
                     n += 1;

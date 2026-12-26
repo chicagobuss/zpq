@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.7.0 — 2026-12-29
 
 zpq 0.7.0 has one planner and one query engine, with joins built in. A query that filters orders,
 joins them to customers and ranks regions can use the customer keys to skip pages of orders. If you

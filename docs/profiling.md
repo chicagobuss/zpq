@@ -206,7 +206,7 @@ zpq profile: 2.49 ms wall, 2 threads, 34 events
   cpu user 0.0 ms, sys 2.0 ms (0.8 cores); 203 minor faults
   rss peak 8 MB (this run), 3 MB at start
   memory ledger peak 0 MB of 4819 MB (--max-memory)
-  0.6.3 fast x86_64-linux-musl, 20 cpus, parallelism 20
+  0.7.0 fast x86_64-linux-musl, 20 cpus, parallelism 20
 
 phase          wall ms   busy ms  share ms  alone ms    spans
   plan            0.63      0.63      0.63      0.63        2

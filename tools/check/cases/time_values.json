@@ -28,7 +28,7 @@
     {"id": "time_values:join", "fixture": "tv", "axes": [{"jobs": 1}, {"jobs": 16}], "cli": ["query", "--query", "SELECT L.id, coalesce(L.t, R.u) AS a, CAST(R.u AS VARCHAR) AS c FROM '{path}' L JOIN '{fixture:tv_r}' R ON L.id = R.id ORDER BY L.id", "-o", "{out}"], "oracle": {"compare": "answer", "sql": "SELECT L.id, coalesce(L.t, R.u) AS a, CAST(R.u AS VARCHAR) AS c FROM '{path}' L JOIN '{fixture:tv_r}' R ON L.id = R.id ORDER BY L.id"}},
     {"id": "time_values:refuse:minus", "fixture": "tv", "cli": ["query", "--query", "SELECT t - u AS v FROM '{path}'"], "refuse": {"error": "exit 2", "diag": "TIME - TIME", "exit": 2}},
     {"id": "time_values:refuse:plus", "fixture": "tv", "cli": ["query", "--query", "SELECT t + 1 AS v FROM '{path}'"], "refuse": {"error": "exit 2", "diag": "TIME + INTEGER", "exit": 2}},
-    {"id": "time_values:refuse:sum", "fixture": "tv", "cli": ["query", "--query", "SELECT sum(t) AS v FROM '{path}'"], "refuse": {"error": "TIME", "diag": "sum(TIME)", "exit": 2}},
+    {"id": "time_values:refuse:sum", "fixture": "tv", "cli": ["query", "--query", "SELECT sum(t) AS v FROM '{path}'"], "refuse": {"error": "exit 2", "diag": "sum(TIME)", "exit": 2}},
     {"id": "time_values:refuse:ns", "fixture": "tv", "cli": ["query", "--query", "SELECT coalesce(t, n) AS v FROM '{path}'"], "refuse": {"error": "exit 2", "diag": "TIME_NS", "exit": 2}},
     {"id": "time_values:refuse:tz-mix", "fixture": "tv", "cli": ["query", "--query", "SELECT coalesce(tz1, t) AS v FROM '{path}'"], "refuse": {"error": "exit 2", "diag": "TIME WITH TIME ZONE", "exit": 2}},
     {"id": "time_values:refuse:number", "fixture": "tv", "cli": ["query", "--query", "SELECT coalesce(t, id) AS v FROM '{path}'"], "refuse": {"error": "exit 2", "diag": "coalesce(TIME", "exit": 2}},

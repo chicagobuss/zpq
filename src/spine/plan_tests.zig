@@ -4863,7 +4863,7 @@ test "plan: admit.parseOne reports redacted syntax errors, IN subquery coerces k
         }
     };
 
-    // 1. Parser error includes line:col and token like today's engine.
+    // 1. Parser error includes line:col and offending token.
     Capture.len = 0;
     try t.expectError(error.SqlParseError, admit.parseOne(a, parse, "SELEC id FROM 'f'", .{ .report = .{ .write = Capture.record } }));
     try t.expectEqualStrings("sql parse error: 1:1: near \"SELEC\": syntax error\n", Capture.get());
@@ -4900,7 +4900,7 @@ test "plan: admit.parseOne reports redacted syntax errors, IN subquery coerces k
     try t.expectError(error.SqlParseError, bind.bind(a, &programs, .{ .describe = describe }, "SELECT CAST(a AS ) FROM t", .{}));
     try t.expectError(error.BadOperator, bind.bind(a, &programs, .{ .describe = describe }, "SELECT a FROM t WHERE abs(a) IN ()", .{}));
 
-    // BOOLEAN supports sum/avg/avg_state in aggregates (matching today's engine), while window sum/avg keep refusing.
+    // BOOLEAN supports sum/avg/avg_state in aggregates (matching 0.6.4), while window sum/avg refuse.
     var p_bool: Programs = .{ .arena = a, .parse = parse };
     const b_bool = try bind.bind(a, &p_bool, .{ .describe = describe }, "SELECT sum(f) AS s, avg(f) AS m FROM t", .{});
     const out_bool = b_bool.relations[b_bool.relations.len - 1].schema;
@@ -6105,7 +6105,7 @@ test "plan: arg_max and arg_min bind aliases, share totals, prune arg2, explain,
     diag = .{};
     try t.expectError(error.SchemaMismatch, bind.bind(a, &programs, .{ .describe = Tbl.desc }, "SELECT arg_max(id, bad) FROM cf", .{}));
 
-    // All refusals matching today's engine.
+    // Refusals for invalid arg_max/arg_min arity, DISTINCT, and argument types.
     for ([_]struct { []const u8, anyerror }{
         .{ "SELECT arg_max(i) FROM tbl", error.WrongArity },
         .{ "SELECT arg_max(i, f, g) FROM tbl", error.WrongArity },
@@ -6132,7 +6132,7 @@ test "plan: arg_max and arg_min bind aliases, share totals, prune arg2, explain,
         diag = .{};
         try t.expectError(case[1], bind.bind(a, &programs, .{ .describe = Tbl.desc }, case[0], .{}));
     }
-    // Check INT96 diagnostic substring matches today's engine.
+    // INT96 diagnostic names the function and type.
     diag = .{};
     try t.expectError(error.TypeMismatch, bind.bind(a, &programs, .{ .describe = Tbl.desc }, "SELECT arg_min(t96, g) FROM tbl", .{}));
     try t.expectEqualStrings("arg_min(INT96)", diag.detail.type_mismatch.what.get());
@@ -6284,7 +6284,7 @@ test "plan: approx_count_distinct binds meanings to hll kinds, explains, and enf
     diag = .{};
     try t.expectError(error.SchemaMismatch, bind.bind(a, &programs, .{ .describe = Tbl.desc }, "SELECT approx_count_distinct(bad) FROM cf", .{}));
 
-    // Refusals matching today's engine.
+    // Refusals for invalid approx_count_distinct arity, DISTINCT, and argument types.
     for ([_]struct { []const u8, anyerror }{
         .{ "SELECT approx_count_distinct(*) FROM tbl", error.StarOnlyValidInCount },
         .{ "SELECT approx_count_distinct() FROM tbl", error.WrongArity },
@@ -6404,7 +6404,7 @@ test "plan: median and quantile_cont share one sorted total per argument and fil
     diag = .{};
     try t.expectError(error.SchemaMismatch, bind.bind(a, &programs, .{ .describe = Tbl.desc }, "SELECT median(bad) FROM cf", .{}));
 
-    // Refusals matching today's engine.
+    // Refusals for invalid median and quantile_cont arguments.
     for ([_]struct { []const u8, anyerror }{
         .{ "SELECT median(*) FROM tbl", error.StarOnlyValidInCount },
         .{ "SELECT quantile_cont(*) FROM tbl", error.StarOnlyValidInCount },
@@ -6686,7 +6686,7 @@ test "plan: avg_state uses Bound.Shape.is.avg_state, shares totals with avg, kee
     _ = try bind.bind(a, &programs, .{ .describe = Tbl.desc }, "SELECT g, avg_state(x) AS x FROM tbl GROUP BY g HAVING x > 1", .{});
     _ = try bind.bind(a, &programs, .{ .describe = Tbl.desc }, "SELECT g, sum(x) AS s FROM tbl GROUP BY g ORDER BY avg_state(x)", .{});
 
-    // Refusals match today's engine (temporal errors name avg(...)).
+    // Temporal avg_state refusals report avg(...) in the diagnostic.
     for ([_]struct { []const u8, []const u8 }{
         .{ "SELECT avg_state(dt) AS m FROM tbl", "avg(DATE)" },
         .{ "SELECT avg_state(t96) AS m FROM tbl", "avg(INT96)" },
@@ -6698,7 +6698,7 @@ test "plan: avg_state uses Bound.Shape.is.avg_state, shares totals with avg, kee
     }
     diag = .{};
     try t.expectError(error.UnsupportedAggType, bind.bind(a, &programs, .{ .describe = Tbl.desc }, "SELECT avg_state(s) AS m FROM tbl", .{}));
-    // BOOLEAN avg_state is supported and matches today's engine (integer sum/count, non-decimal shape).
+    // BOOLEAN avg_state produces integer sum/count (non-decimal shape), matching 0.6.4.
     {
         const b_bound = try bind.bind(a, &programs, .{ .describe = Tbl.desc }, "SELECT avg_state(b) AS m FROM tbl", .{});
         try t.expect(b_bound.shape != null);
@@ -6811,7 +6811,7 @@ test "plan: variance and stddev bind, share one total, coerce ints and decimals,
     diag = .{};
     try t.expectError(error.SchemaMismatch, bind.bind(a, &programs, .{ .describe = Tbl.desc }, "SELECT var_pop(bad) FROM cf", .{}));
 
-    // Refusals matching today's engine.
+    // Refusals for invalid variance and stddev arguments.
     for ([_]struct { []const u8, anyerror }{
         .{ "SELECT var_pop(*) FROM tbl", error.StarOnlyValidInCount },
         .{ "SELECT stddev(*) FROM tbl", error.StarOnlyValidInCount },

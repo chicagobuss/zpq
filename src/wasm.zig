@@ -39,7 +39,7 @@ export fn zpq_run(file: [*]const u8, file_len: usize, request: [*]const u8, requ
     return respond(run, .{ file[0..file_len], request[0..request_len] });
 }
 
-/// A SELECT over several files, with the format of the answer in the request. Only for comparing the engines.
+/// A SELECT over several files, with the format of the answer in the request, exported for the WASI smoke test.
 fn zpq_spine_run(request: [*]const u8, request_len: usize) callconv(.c) c_int {
     return respond(spine.run, .{ responses.allocator(), &room, request[0..request_len] });
 }

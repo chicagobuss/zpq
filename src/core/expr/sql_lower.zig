@@ -337,8 +337,8 @@ pub const Lower = struct {
     }
 
     /// `concat(a, b, ...)` joins its arguments and reads a NULL as the empty text (unlike `||`, where it makes the result
-    /// NULL). Keep it as a `concat` call so the spine binder maps it straight to `concat_ws('', ...)` (one buffered
-    /// loop without per-arg `coalesce`), while the legacy binder expands it with `coalesce(arg, '') || ...`.
+    /// NULL). Keep it as a `concat` call so the binder maps it straight to `concat_ws('', ...)` in one buffered loop
+    /// instead of per-argument `coalesce`.
     fn concatCall(self: *Lower, f: anytype, depth: u32) Error!syntax.Expr {
         if (f.args.count == 0) return error.WrongArity;
         const args = try self.arena.alloc(*const syntax.Expr, @intCast(f.args.count));

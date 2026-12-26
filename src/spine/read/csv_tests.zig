@@ -153,7 +153,7 @@ test "spine read: a CSV lane without a value has one that can be loaded, whateve
     try t.expectEqualStrings("x", tile.columns[3].data.bytes[1]);
 }
 
-test "spine read: a CSV record that is not whole is refused under the name that today's engine gives it" {
+test "spine read: a malformed or short CSV record refuses with CsvFieldCount or CsvMalformed" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();

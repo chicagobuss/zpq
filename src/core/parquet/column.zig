@@ -1442,7 +1442,7 @@ pub fn ColumnChunkReader(comptime T: type) type {
             scatterByLevels(T, values, src, max_def, num_present, defaultValue());
         }
 
-        /// `decodePageSlice` on a validity-bit page. A slice without nulls decodes as today's all-present path does.
+        /// `decodePageSlice` on a validity-bit page. A slice without nulls decodes directly without scattering.
         /// PLAIN fixed-width values expand straight from the page bytes; every other decoder fills the front of
         /// `values`, which then spreads in place.
         fn decodeBitsSlice(

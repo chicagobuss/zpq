@@ -416,7 +416,7 @@ pub fn startWriteback(fd: fd_t, offset: u64, len: u64) !void {
 }
 
 /// Triggers non-blocking Linux writeback (`startWriteback`) every 64 MiB written so dirty pages begin
-/// flushing while later output is still encoded. Shared by both engines' local file sinks.
+/// flushing while later output is still encoded.
 pub const Writeback = struct {
     pub const step: u64 = 64 << 20;
 

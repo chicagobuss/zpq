@@ -1649,7 +1649,7 @@ test "spine cli: MIN, MAX, AVG, bool_and, bool_or, FILTER, DISTINCT across types
         },
     }) |fc| try CliTest.expectExactFlags(a, io, fc.fq, fc.want, &CliTest.default_workers);
 
-    // DISTINCT inside SUM/AVG/MIN/MAX (unsupported by today's engine; verify exact answer across 1, 3, 8 workers).
+    // DISTINCT inside SUM/AVG/MIN/MAX: verify exact answer across 1, 3, and 8 workers.
     const distinct_sql = try std.fmt.allocPrint(
         a,
         "SELECT sum(DISTINCT i) AS sdi, avg(DISTINCT i) AS adi, min(DISTINCT i) AS mndi, max(DISTINCT i) AS mxdi, sum(DISTINCT d9) AS sdd, avg(DISTINCT u64) AS adu FROM '{s}'",
@@ -1666,7 +1666,7 @@ test "spine cli: MIN, MAX, AVG, bool_and, bool_or, FILTER, DISTINCT across types
     try std.testing.expect(std.mem.indexOf(u8, first_distinct, "\"mxdi\":20") != null);
     try std.testing.expect(std.mem.indexOf(u8, first_distinct, "\"sdd\":1.67") != null);
 
-    // Type refusals match today's engine error tags.
+    // Unsupported argument types refuse with the expected error tags.
     for ([_]struct { column: []const u8, err: anyerror }{
         .{ .column = "bool_and(i)", .err = error.TypeMismatch },
         .{ .column = "bool_or(i)", .err = error.TypeMismatch },
@@ -1946,7 +1946,7 @@ test "spine cli: --codec writes all five codecs for raw copy, re-encode, mixed i
         .flags = .{ .inputs = &.{in_path} },
         .output = want_jsonl,
         .format = .jsonl,
-        .codec = .ZSTD, // ignored for text formats, matching today's CLI
+        .codec = .ZSTD, // ignored for text formats
         .fsync = false,
         .workers = 1,
         .memory = null,
@@ -2324,7 +2324,7 @@ test "spine cli: arg_max and arg_min across row groups, files, groups, floats, j
         },
     }) |fc| try CliTest.expectExactFlags(a, io, fc.fq, fc.want, &CliTest.default_workers);
 
-    // Refusals match today's error tags.
+    // Invalid arg_max and arg_min calls refuse with the expected error tags.
     for ([_]struct { path: []const u8, expr: []const u8, err: anyerror }{
         .{ .path = p_multi, .expr = "arg_max(id)", .err = error.WrongArity },
         .{ .path = p_multi, .expr = "arg_max(DISTINCT id, val_i)", .err = error.DistinctNotSupported },
@@ -2806,7 +2806,7 @@ test "spine cli: approx_count_distinct across types, INT32 vs BIGINT -1, workers
         },
     }) |fc| try CliTest.expectExactFlags(a, io, fc.fq, fc.want, &CliTest.default_workers);
 
-    // Refusals and runtime overflow match today's error tags.
+    // Invalid approx_count_distinct calls and runtime overflow refuse with the expected error tags.
     for ([_]struct { path: []const u8, expr: []const u8, err: anyerror }{
         .{ .path = p_all, .expr = "approx_count_distinct(*)", .err = error.StarOnlyValidInCount },
         .{ .path = p_all, .expr = "approx_count_distinct(DISTINCT i32_neg)", .err = error.DistinctNotSupported },
@@ -3210,7 +3210,7 @@ test "spine cli: string_agg across row groups, files, joins, empty strings, sepa
         })));
     }
 
-    // Refusals matching today's engine.
+    // Invalid string_agg calls refuse with the expected error tags.
     for ([_]struct { path: []const u8, expr: []const u8, err: anyerror }{
         .{ .path = p_sa1, .expr = "string_agg(*)", .err = error.StarOnlyValidInCount },
         .{ .path = p_sa1, .expr = "string_agg(id, ',')", .err = error.UnsupportedAggType },

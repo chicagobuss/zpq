@@ -457,7 +457,7 @@ pub const Seen = struct {
     /// Row groups whose footer proves the whole WHERE.
     groups_full: u64 = 0,
 };
-/// Numbers the new engine measured. A field that was not measured stays 0 here and is left out of the printed line.
+/// Counts measured during a query run. A field that was not measured stays 0 here and is left out of the printed line.
 /// `copied` is where the writer reports copied bytes; `byte_copy` stays out of the line for now.
 pub const Summary = struct {
     rows_in: u64 = 0,

@@ -1,7 +1,6 @@
 //! Page-level Parquet column-chunk recompression.
 //!
-//! Shared between today's copy path (`core/consumer/copy.zig`) and the streaming
-//! spine sink (`spine/output/parquet.zig`) so both emit identical pages, headers,
+//! Used by the streaming Parquet sink (`spine/output/parquet.zig`) to emit pages, headers,
 //! and relocated page offsets without holding an entire recompressed chunk in memory.
 
 const std = @import("std");

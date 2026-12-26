@@ -1,4 +1,4 @@
-//! The browser's queries on the new engine. `src/wasm.zig` has the ABI.
+//! Browser query execution behind the WASI ABI in `src/wasm.zig`.
 const std = @import("std");
 const builtin = @import("builtin");
 const zpq = @import("zpq");

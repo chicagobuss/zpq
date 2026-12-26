@@ -4922,7 +4922,7 @@ fn setOpNormalizeInt(m: c.Meaning) c.Meaning {
     return if (m == .int and m.int.signed and m.int.bits <= 64) c.Meaning.int64 else m;
 }
 
-/// Types a bare SQL `NULL` literal adopts across `UNION ALL`, matching `engine/setops.zig`.
+/// Types a bare SQL `NULL` literal adopts across `UNION ALL`.
 fn setOpTakesNullLiteral(m: c.Meaning) bool {
     return switch (m) {
         .int => |i| i.signed,
@@ -4933,7 +4933,7 @@ fn setOpTakesNullLiteral(m: c.Meaning) bool {
     };
 }
 
-/// Strict set-operation type unification for non-bare-NULL branches, matching `engine/setops.zig`.
+/// Strict set-operation type unification for non-bare-NULL branches.
 /// Unlike `commonMeaning` (joins), normalizes signed INT8..64 to BIGINT and refuses FLOAT/DOUBLE, differing DECIMALs,
 /// INT/DECIMAL, unsigned/signed, differing unsigned widths, and text/JSON.
 fn setOpCommonMeaning(a: c.Meaning, b: c.Meaning) ?c.Meaning {

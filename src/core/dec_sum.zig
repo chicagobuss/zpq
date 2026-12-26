@@ -1,7 +1,6 @@
 //! Exact 192-bit decimal accumulator (`DecSum`), 38-digit fit check, and single-rounded `meanOf`.
 //!
-//! Shared between the existing aggregate path (`core/expr/aggregate/types.zig`) and the spine
-//! (`spine/work/groups.zig`) with zero dependencies beyond `std`.
+//! Used by `spine/work/groups.zig` with zero dependencies beyond `std`.
 const std = @import("std");
 
 pub const max_precision: u8 = 38;

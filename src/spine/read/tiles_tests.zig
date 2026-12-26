@@ -147,7 +147,7 @@ pub const Text = struct {
     }
 };
 
-/// All rows of a column as today's engine decodes them, in the lane they go to the steps in.
+/// Reference decode of every row in a column via SliceReader, placed in the lane the steps read.
 fn wholeColumn(a: A, f: File, g: parquet.RowGroup, id: C.ColumnId) !C.Column {
     const n = g.segment.rows;
     const cm = g.rg.columns.items[id.index()].meta_data orelse return error.BadMetadata;

@@ -1066,7 +1066,7 @@ test "spine types: FLOAT keeps f32 semantics in WHERE f = i, JSONL output, and C
     try t.expectEqualStrings("{\"f\":0.1,\"s\":\"0.1\"}\n", got_txt);
 
     // 2. A FLOAT compared with a BIGINT rounds it to a FLOAT, as DuckDB does: 16777217 equals 16777216.0. A join of
-    // the two says the same; UNION ALL refuses FLOAT with BIGINT (SetOperationTypes) to match today's setops rules.
+    // the two says the same; UNION ALL refuses FLOAT with BIGINT with SetOperationTypes (matching 0.6.4).
     for ([_][2][]const u8{
         .{ "SELECT i FROM '{s}' WHERE f = i", "{\"i\":16777217}\n" },
         .{ "SELECT y.i FROM '{s}' AS x JOIN '{s}' AS y ON x.f = y.i", "{\"i\":16777217}\n" },
@@ -4722,7 +4722,7 @@ test "spine types: numeric functions, and /, // and % of a DECIMAL" {
         \\ATAN2(NULL, d9) => DOUBLE NULL
     );
 
-    // ABS(NULL) stays rejected as TypeMismatch (matching today's binder).
+    // ABS(NULL) refuses with TypeMismatch (matching 0.6.4).
     var p_abs_null: Programs = .{ .arena = aa, .parse = parse };
     try t.expectError(error.TypeMismatch, bind.bind(aa, &p_abs_null, .{ .describe = opened.describe }, "SELECT ABS(NULL) FROM t", .{}));
 
@@ -6424,7 +6424,7 @@ test "spine types: UNION ALL bare NULL adopts sibling type and strict type pairs
         try t.expectError(error.SetOperationColumns, runJsonl(a, sql, 1));
     }
 
-    // 4. Every mismatched pair refused by today's engine refuses with SetOperationTypes.
+    // 4. Mismatched UNION ALL column type pairs refuse with SetOperationTypes.
     const bad_pairs = [_][]const u8{
         "SELECT NULL AS v FROM '{s}' UNION ALL SELECT fl AS v FROM '{s}'",
         "SELECT CAST(NULL AS INTEGER) AS v FROM '{s}' WHERE id < 0 UNION ALL SELECT flag AS v FROM '{s}'",

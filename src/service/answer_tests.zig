@@ -850,7 +850,7 @@ test "service arrow refuses colliding avg_state names while NDJSON succeeds" {
     try t.expect(std.mem.indexOf(u8, got, "\"column\":\"a__count\"") != null);
 }
 
-test "a request writes output_url to S3 and Azure on the new engine, and leaves no object on failure" {
+test "a request writes output_url to S3 and Azure, and leaves no object on failure" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();

@@ -391,8 +391,8 @@ pub fn handleWithColumns(io: std.Io, allocator: std.mem.Allocator, env: std.proc
             .profiler = profiler,
         };
         var trace: ?TraceTarget = if (profiled) if (req.profile_url) |url| .{ .url = url } else null else null;
-        // What a request writes can be none of the files that it names, however they are spelled. The new engine compares
-        // again, its output too, once it knows the files behind a text or a pattern.
+        // What a request writes can be none of the files that it names, however they are spelled. The query engine
+        // checks again, including its output, once it expands a SQL query or glob pattern.
         if (req.output_url != null or trace != null) {
             var names: TypedStorage = undefined;
             names.init(allocator, &plan_ledger);
@@ -445,7 +445,7 @@ const Options = struct {
     profiler: ?*zpq.profile.Profiler,
 };
 
-/// The new engine's answer to a request, or what it says about an error.
+/// Runs a request through the query engine and returns its JSON answer or error response.
 fn runSpine(
     io: std.Io,
     allocator: std.mem.Allocator,
@@ -706,7 +706,7 @@ fn misplaced(req: *const request.Request, columns: bool) ?struct { reason: []con
     return null;
 }
 
-/// How many workers the new engine gets: as many as the request says, or else what the computer has.
+/// How many workers a query gets: as many as the request says, or else what the computer has.
 fn workersOf(asked: usize, env: std.process.Environ) usize {
     return if (asked > 0) asked else zpq.core.system.discoverAvailableParallelism(env);
 }

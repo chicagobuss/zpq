@@ -297,6 +297,13 @@ pub const Chunk = struct {
             dm.writer_stats = c.policy;
             if (c.strip_carried_claims) {
                 dm.statistics = null;
+                // What says that a dictionary holds every value, so that a value missing from it is in no row
+                // (`membership.dictionaryCoversChunk`): the encodings of the pages, or, without those, a list that has
+                // PLAIN_DICTIONARY and no PLAIN.
+                dm.encoding_stats = null;
+                const listed = dm.encodings.items;
+                if (std.mem.indexOfScalar(schema.Encoding, listed, .PLAIN_DICTIONARY) != null and
+                    std.mem.indexOfScalar(schema.Encoding, listed, .PLAIN) == null) try dm.encodings.append(kept, .PLAIN);
             } else if (c.policy != .trust) {
                 if (dm.statistics) |st| {
                     const pair = if (st.min_value != null and st.max_value != null)

@@ -10379,6 +10379,75 @@ test "engine: scan_all drops carried claims, page headers strip unordered and de
     const out_iv_v1 = try runOpts(a, "SELECT * FROM 'ci/fixtures/parquet/format_interval.parquet'", .{ .encodes = true, .version = .v1 });
     try verifyWrittenClaims(a, out_iv_v1);
     try t.expectEqualSlices(i16, &.{1}, (try metadata.open(a, out_iv_v1)).column_orders.?.items);
+
+    // 6. A footer that says every page is dictionary-encoded where the second one is PLAIN and has a value (9) that the
+    // dictionary (7, 8) lacks. Nothing in a copy with --scan-all may repeat that, in either way a footer can say it.
+    var fell: std.ArrayList(u8) = .empty;
+    var starts: [3]usize = undefined;
+    const numbers = std.mem.sliceAsBytes(&[_]i64{ 7, 8, 7, 9 });
+    const data = [_]struct { type: schema.PageType, body: []const u8, encoding: schema.Encoding }{
+        .{ .type = .DICTIONARY_PAGE, .body = numbers[0..16], .encoding = .PLAIN },
+        .{ .type = .DATA_PAGE, .body = &.{ 1, 2 << 1, 0 }, .encoding = .PLAIN_DICTIONARY }, // one bit; 7 twice
+        .{ .type = .DATA_PAGE, .body = numbers[16..32], .encoding = .PLAIN },
+    };
+    for (data, &starts) |page, *start| {
+        start.* = fell.items.len;
+        var hw = thrift.Writer.init(a);
+        try (schema.PageHeader{
+            .type = page.type,
+            .compressed_page_size = @intCast(page.body.len),
+            .uncompressed_page_size = @intCast(page.body.len),
+            .crc = null,
+            .data_page_header = if (page.type == .DATA_PAGE) .{ .num_values = 2, .encoding = page.encoding, .definition_level_encoding = .RLE, .repetition_level_encoding = .RLE } else null,
+            .data_page_header_v2 = null,
+            .dictionary_page_header = if (page.type == .DICTIONARY_PAGE) .{ .num_values = 2, .encoding = page.encoding, .is_sorted = null } else null,
+        }).write(&hw);
+        try fell.appendSlice(a, hw.bytes());
+        try fell.appendSlice(a, page.body);
+    }
+    var said: std.ArrayList(schema.PageEncodingStats) = .empty;
+    try said.append(a, .{ .page_type = @backingInt(schema.PageType.DICTIONARY_PAGE), .encoding = @backingInt(schema.Encoding.PLAIN), .count = 1 });
+    try said.append(a, .{ .page_type = @backingInt(schema.PageType.DATA_PAGE), .encoding = @backingInt(schema.Encoding.PLAIN_DICTIONARY), .count = 2 });
+    for ([_]?std.ArrayList(schema.PageEncodingStats){ said, null }, [_][]const u8{ "said", "listed" }) |stats, way| {
+        var id_path: schema.StringList = .empty;
+        try id_path.append(a, "id");
+        var listed: schema.EncodingList = .empty;
+        try listed.appendSlice(a, &.{ .PLAIN_DICTIONARY, .RLE });
+        const cm: schema.ColumnMetaData = .{
+            .type = .INT64,
+            .encodings = listed,
+            .path_in_schema = id_path,
+            .codec = .UNCOMPRESSED,
+            .num_values = 4,
+            .total_uncompressed_size = @intCast(fell.items.len),
+            .total_compressed_size = @intCast(fell.items.len),
+            .data_page_offset = @intCast(starts[1]),
+            .index_page_offset = null,
+            .dictionary_page_offset = 0,
+            .statistics = null,
+            .encoding_stats = stats,
+        };
+        for ([_]usize{ 1, 2 }) |groups| {
+            const name = try std.fmt.allocPrint(a, "{s}{d}.parquet", .{ way, groups });
+            const damaged = if (groups == 1)
+                try writeFile(a, tmp.dir, name, &.{ root1, i_elem }, &.{.{ .num_rows = 4, .chunks = &.{.{ .bytes = fell.items, .meta = cm }} }}, "custom", null)
+            else
+                try writeFile(a, tmp.dir, name, &.{ root1, i_elem }, &.{ .{ .num_rows = 4, .chunks = &.{.{ .bytes = fell.items, .meta = cm }} }, .{ .num_rows = 4, .chunks = &.{.{ .bytes = fell.items, .meta = cm }} } }, "custom", null);
+            const where = "SELECT count(*) AS n FROM '{s}' WHERE id = 9";
+            // The false claim is believed in the file itself, or this would test nothing.
+            try t.expectEqualStrings("{\"n\":0}\n", try runJsonl(a, try std.fmt.allocPrint(a, where, .{damaged}), 1));
+            for ([_]?schema.CompressionCodec{ null, .ZSTD }) |codec| {
+                errdefer std.debug.print("{s}, codec {?}\n", .{ name, codec });
+                const copy = try runOpts(a, try std.fmt.allocPrint(a, "SELECT * FROM '{s}'", .{damaged}), .{ .scan_all = true, .codec = codec });
+                try expectNoCarriedClaims(a, copy, false);
+                const copied = try std.fmt.allocPrint(a, "copy_{s}", .{name});
+                try tmp.dir.writeFile(futex_io, .{ .sub_path = copied, .data = copy });
+                const at = try tmp.dir.realPathFileAlloc(futex_io, copied, a);
+                const want = try std.fmt.allocPrint(a, "{{\"n\":{d}}}\n", .{groups});
+                try t.expectEqualStrings(want, try runJsonl(a, try std.fmt.allocPrint(a, where, .{at}), 1));
+            }
+        }
+    }
 }
 
 test "engine: tracked fixture regressions (V2 miscounted nulls, empty-first multi-file, DBA budgets/lengths, dict decimals, INT96 root names)" {

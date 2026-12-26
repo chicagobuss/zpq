@@ -90,9 +90,10 @@ PyArrow 25, for one, doesn't write that count. NaN lies above every number, so `
 then leave out rows with NaN. So can `ORDER BY x DESC LIMIT n`, also after a join, a GROUP BY or a DISTINCT. `max` and
 `sum` don't rely on a missing count: they read the column.
 
-`--trust-stats` trades correctness on files with bad statistics for speed, per query. `--scan-all` uses no
-statistics at all: row-group pruning is off and every filter is evaluated on decoded values (`count(*)` still comes
-from the row counts).
+`--trust-stats` trades correctness on files with bad statistics for speed, per query. `--scan-all` takes no part of an
+answer from statistics: row-group pruning is off and every filter is evaluated on decoded values (`count(*)` still comes
+from the row counts). Only the order in which three or more tables are joined can still go by them, and with it the order
+of the rows and which ones a `LIMIT` without `ORDER BY` returns.
 
 `--fast-levels` is still accepted and changes nothing: whether a page has NULLs is always read from its levels, never from
 statistics.

@@ -217,8 +217,9 @@ in 0.6.4.
   header, although a condition on another column rules out every row there. 0.6.4 skipped the page and answered. Some
   other queries now answer where 0.6.4 stopped.
 - **Copies.** A plain copy can keep the statistics of the original file, also those in the page headers. With `--scan-all`
-  it leaves out statistics, page indexes, copied Bloom filters and `encoding_stats`, the footer's counts of how the
-  pages are encoded. 0.6.4 copied all four, so if one of them was false, a filter on the copy could still miss rows.
+  it leaves out the original's statistics, page indexes, Bloom filters and `encoding_stats`, the footer's counts of how
+  the pages are encoded. Where it merges row groups, it counts the pages afresh. 0.6.4 copied all four, so if one of
+  them was false, a filter on the copy could still miss rows.
 - **Diagnostics.** Join summaries count all inputs, printed rows report input file sizes, and some
   [summary and profile fields](docs/cli-output-contract.md#changes-to-diagnostics-in-070) have changed or gone away.
   A [profile](docs/profiling.md) has the phases, the workers and every request to a store but listings. It no longer has

@@ -115,11 +115,22 @@ jobs:
 
       # Step 1b: the lean-core build (-Dsql=false). "Build the binary you
       # want" is a real promise only if CI keeps the minimal path compiling
-      # and genuinely SQL-free. Built into a separate prefix so it can't
-      # clobber the default artifacts the identity checks below inspect.
-      - name: Build minimal CLI (no SQL frontend)
+      # and genuinely SQL-free for both CLI and Lambda. Built into a separate
+      # prefix so it can't clobber the default artifacts the identity checks below inspect.
+      - name: Build minimal CLI and Lambda (no SQL frontend)
         run: |
-          zig build -Dsql=false cli --prefix zig-out-minimal --summary all
+          zig build -Dsql=false cli lambda --prefix zig-out-minimal --summary all
+          test -x zig-out-minimal/bin/zpq-lambda
+          file zig-out-minimal/bin/zpq-lambda | grep -q "ELF.*executable"
+          grep -aFq "/2018-06-01/runtime/invocation/" zig-out-minimal/bin/zpq-lambda
+          for bin in zig-out/bin/zpq zig-out/bin/zpq-lambda; do
+            nm "$bin" | grep -qE ' [Tt] lp_parse$' || { echo "FAIL: control $bin missing lp_parse symbol"; exit 1; }
+          done
+          for bin in zig-out-minimal/bin/zpq zig-out-minimal/bin/zpq-lambda; do
+            if nm "$bin" | grep -qE ' [Tt] lp_parse$'; then
+              echo "FAIL: $bin contains lp_parse under -Dsql=false"; exit 1
+            fi
+          done
           # Must reject `query` with a clear error — not crash, and not
           # silently accept SQL (which would mean the frontend leaked in).
           if zig-out-minimal/bin/zpq query --query "SELECT 1 FROM t" 2>err.txt; then

@@ -123,10 +123,13 @@ pub fn Leaf(comptime T: type) type {
         col_idx: usize,
         op: Operator,
         value: T,
-        /// Set by the binder alone, when `value` is exactly a value the column stores in its physical type, so its
-        /// PLAIN bytes are what a Bloom filter hashed and a dictionary holds. Lanes that convert on the way in (DECIMAL
-        /// at the column's scale, INT96 to nanoseconds, FLOAT16 to f64) leave it unset, and so does any leaf built
-        /// elsewhere.
+        /// Set only when `value` is in the column's non-converting stored representation (not a lane that converts on
+        /// the way in, such as DECIMAL at the column's scale, INT96 to nanoseconds, or FLOAT16 to f64), marking the
+        /// leaf as a candidate whose PLAIN bytes match what a Bloom filter hashed and a dictionary holds. Set by the
+        /// binder (`src/engine/meaning/conditions.zig`, from settled field meaning) and by `comparisons` in
+        /// `src/engine/read/bloom.zig` (after checking the file's physical type); `membership.keyOf` / `chunkSlot` /
+        /// `storedForm` still check each chunk's physical type, widening, fixed width, and NaNs before probing. Any
+        /// other leaf leaves it unset.
         stored: bool = false,
         /// Only tests set this one and `trust_stats`: `--trust-stats` works in `engine/read/footer.zig`. On a
         /// FLOAT/DOUBLE leaf, a chunk whose statistics carry no NaN count is pruned as if they said zero. Without it a

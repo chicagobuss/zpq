@@ -5182,13 +5182,6 @@ fn checkAggTypes(
     }
 }
 
-fn temporalAggRaw(kind: enum { sum, avg }, rules: Programs.Rules) bool {
-    return rules.temporalAgg(switch (kind) {
-        .sum => .sum,
-        .avg => .avg,
-    }) == .raw_ticks;
-}
-
 fn notANumber(diag: ?*Diag, fn_name: []const u8, arg: c.Meaning) error{UnsupportedAggType} {
     setTypeMismatch(diag, fn_name, arg, if (arg.isText()) number_hint else "");
     return error.UnsupportedAggType;
@@ -5199,7 +5192,7 @@ fn sumMeaning(arg: c.Meaning, rules: Programs.Rules, diag: ?*Diag) error{ TypeMi
         .int, .boolean => c.Meaning.int128,
         .float => c.Meaning.float64,
         .decimal => |d| .{ .decimal = .{ .precision = 38, .scale = d.scale } },
-        .date, .time, .timestamp, .int96 => if (temporalAggRaw(.sum, rules))
+        .date, .time, .timestamp, .int96 => if (rules.temporalSumAvgRaw())
             c.Meaning.int128
         else {
             setTypeMismatch(diag, "sum", arg, "not supported for these types");
@@ -5221,7 +5214,7 @@ fn avgMeaning(arg: c.Meaning, rules: Programs.Rules, diag: ?*Diag) error{ TypeMi
             const grow: u8 = @min(4, 38 - d.precision);
             break :blk .{ .decimal = .{ .precision = d.precision + grow, .scale = d.scale + @as(i8, @intCast(grow)) } };
         },
-        .date, .time, .timestamp, .int96 => if (temporalAggRaw(.avg, rules))
+        .date, .time, .timestamp, .int96 => if (rules.temporalSumAvgRaw())
             c.Meaning.float64
         else {
             setTypeMismatch(diag, "avg", arg, "not supported for these types");

@@ -1,12 +1,11 @@
-//! Exhaustive dialect rules for expression, filter, and aggregate meaning.
+//! Dialect rules for literal comparisons, `sum`/`avg` over temporal columns,
+//! filter surface, and expression depth limits (`sql` vs `flags`).
 //!
-//! Callers never branch on a dialect flag: every semantic decision returns an
-//! action or an exact refusal from an exhaustive switch over dialect, column
-//! class, and literal kind, so adding a dialect or type fails to compile until
-//! every cell is filled.
+//! Each decision here returns an action, refusal, or boolean from an exhaustive
+//! switch over dialect (and, for comparisons, column class and literal kind), so
+//! adding a dialect or type fails to compile until every cell is filled.
 const std = @import("std");
 const limits = @import("limits.zig");
-const expr_agg = @import("expr/aggregate/types.zig");
 
 /// Query dialects supported by the binder. Future dialects (e.g. `postgres`)
 /// add one variant here and fill every switch in this file.
@@ -58,8 +57,6 @@ pub const CompareAction = union(enum) {
     always_unknown,
     refuse: Refusal,
 };
-
-pub const TemporalAggAction = enum { refuse, raw_ticks };
 
 pub const FilterSurface = struct {
     col_vs_col: bool,
@@ -193,43 +190,12 @@ pub const Rules = struct {
         };
     }
 
-    pub fn temporalAgg(self: Rules, func: expr_agg.AggFunc) TemporalAggAction {
+    /// Whether `sum` and `avg` over temporal columns take raw ticks (`.flags`)
+    /// or refuse (`.sql`). Other aggregates decide temporal types in the binder.
+    pub fn temporalSumAvgRaw(self: Rules) bool {
         return switch (self.dialect) {
-            .sql => switch (func) {
-                .sum, .avg => .refuse,
-                .count,
-                .count_distinct,
-                .min,
-                .max,
-                .var_samp,
-                .var_pop,
-                .stddev_samp,
-                .stddev_pop,
-                .approx_count_distinct,
-                .quantile_cont,
-                .string_agg,
-                .arg_max,
-                .arg_min,
-                => .raw_ticks,
-            },
-            .flags => switch (func) {
-                .count,
-                .count_distinct,
-                .sum,
-                .min,
-                .max,
-                .avg,
-                .var_samp,
-                .var_pop,
-                .stddev_samp,
-                .stddev_pop,
-                .approx_count_distinct,
-                .quantile_cont,
-                .string_agg,
-                .arg_max,
-                .arg_min,
-                => .raw_ticks,
-            },
+            .sql => false,
+            .flags => true,
         };
     }
 
@@ -299,11 +265,8 @@ test "rules: exhaustive compare, temporalAgg, surface, and limits" {
     try t.expectEqual(CompareAction{ .refuse = .typed_literal_column }, sql.inMemberOnVarchar(.sql_typed));
     try t.expectEqual(CompareAction.compare_as_column, flags.inMemberOnVarchar(.sql_int));
 
-    try t.expectEqual(TemporalAggAction.refuse, sql.temporalAgg(.sum));
-    try t.expectEqual(TemporalAggAction.refuse, sql.temporalAgg(.avg));
-    try t.expectEqual(TemporalAggAction.raw_ticks, sql.temporalAgg(.min));
-    try t.expectEqual(TemporalAggAction.raw_ticks, flags.temporalAgg(.sum));
-    try t.expectEqual(TemporalAggAction.raw_ticks, flags.temporalAgg(.avg));
+    try t.expect(!sql.temporalSumAvgRaw());
+    try t.expect(flags.temporalSumAvgRaw());
 
     try t.expect(sql.filterSurface().col_vs_col and sql.filterSurface().ilike and sql.filterSurface().expr_in and sql.filterSurface().expr_null_check and sql.filterSurface().expr_like);
     try t.expect(!flags.filterSurface().col_vs_col and !flags.filterSurface().ilike and !flags.filterSurface().expr_in and !flags.filterSurface().expr_null_check and !flags.filterSurface().expr_like);

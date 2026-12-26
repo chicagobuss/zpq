@@ -4713,7 +4713,8 @@ test "spine types: numeric functions, and /, // and % of a DECIMAL" {
         \\ATAN2(NULL, d9) => DOUBLE NULL
     );
 
-    // The last bit of these is the C library's own, and glibc, musl and macOS don't round alike.
+    // The last bit of these is the C library's own, and glibc, musl and macOS don't round alike. Nor does the compiler,
+    // which works them out itself if it knows the arguments. So it only gets to see `late` ones.
     const libm = struct {
         extern "c" fn cbrt(x: f64) f64;
         extern "c" fn asin(x: f64) f64;
@@ -4723,17 +4724,21 @@ test "spine types: numeric functions, and /, // and % of a DECIMAL" {
         extern "c" fn cosh(x: f64) f64;
         extern "c" fn tanh(x: f64) f64;
         extern "c" fn atan2(y: f64, x: f64) f64;
+        fn late(x: f64) f64 {
+            const at: *const volatile f64 = &x;
+            return at.*;
+        }
     };
     const library_cases = [_]struct { []const u8, f64 }{
-        .{ "CBRT(d9)", libm.cbrt(-12.35) },
-        .{ "ASIN(0.5)", libm.asin(0.5) },
-        .{ "ACOS(0.5)", libm.acos(0.5) },
-        .{ "ATAN(d9)", libm.atan(-12.35) },
-        .{ "SINH(0.5)", libm.sinh(0.5) },
-        .{ "COSH(0.5)", libm.cosh(0.5) },
-        .{ "TANH(d9)", libm.tanh(-12.35) },
-        .{ "ATAN2(d9, d20)", libm.atan2(-12.35, -12.55) },
-        .{ "ATAN2(i32_v, f8_v)", libm.atan2(-7, -2.5) },
+        .{ "CBRT(d9)", libm.cbrt(libm.late(-12.35)) },
+        .{ "ASIN(0.5)", libm.asin(libm.late(0.5)) },
+        .{ "ACOS(0.5)", libm.acos(libm.late(0.5)) },
+        .{ "ATAN(d9)", libm.atan(libm.late(-12.35)) },
+        .{ "SINH(0.5)", libm.sinh(libm.late(0.5)) },
+        .{ "COSH(0.5)", libm.cosh(libm.late(0.5)) },
+        .{ "TANH(d9)", libm.tanh(libm.late(-12.35)) },
+        .{ "ATAN2(d9, d20)", libm.atan2(libm.late(-12.35), libm.late(-12.55)) },
+        .{ "ATAN2(i32_v, f8_v)", libm.atan2(libm.late(-7), libm.late(-2.5)) },
     };
     for (library_cases) |case| {
         const line = try std.fmt.allocPrint(aa, "{s} => DOUBLE {any}", case);

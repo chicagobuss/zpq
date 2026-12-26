@@ -988,14 +988,7 @@ pub const Lower = struct {
                 };
                 if (!(try readsColumn(left))) if (try self.literalOrNull(left)) |value| {
                     if (right.kind == c.LP_EXPR_COLUMN_REF) {
-                        const reversed: filter.Operator = switch (op) {
-                            .Eq, .NotEq => op,
-                            .Lt => .Gt,
-                            .LtEq => .GtEq,
-                            .Gt => .Lt,
-                            .GtEq => .LtEq,
-                        };
-                        break :blk .{ .comparison = .{ .operand = try self.operand(right), .op = reversed, .value = value } };
+                        break :blk .{ .comparison = .{ .operand = try self.operand(right), .op = op.mirror(), .value = value } };
                     }
                 };
                 const sides = try self.arena.alloc(syntax.Expr, 2);

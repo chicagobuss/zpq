@@ -12,7 +12,6 @@ const bound_expr = @import("bound_expr.zig");
 const lp = @import("liteparser_c");
 const ast = @import("../../core/expr/ast.zig");
 const Lower = @import("../../core/expr/sql_lower.zig").Lower;
-const filters = @import("../../core/filter/parser.zig");
 const filter_ast = @import("../../core/filter/ast.zig");
 const resolver_mod = @import("../../core/resolver.zig");
 const rules_mod = @import("../../core/rules.zig");
@@ -842,7 +841,6 @@ pub const Programs = struct {
             return p.column(fields, reads[0]);
         }
         const rw = try p.rewriteScalars(fields, node, reads, scalar_fields);
-        try checkFlagStringColumnClash(p.arena, fields, rw.node, p.diag);
         var lower: Lower = .{ .arena = p.arena, .lp_arena = p.parse };
         const sr = resolver_mod.SchemaResolver.initSlots(rw.fields, rw.reads);
         const read_meanings = try p.meaningsFor(rw.fields, rw.reads);
@@ -919,7 +917,6 @@ pub const Programs = struct {
         post_agg: []const bool,
     ) !c.ProgramId {
         const rw = try p.rewriteScalars(fields, node, reads, scalar_fields);
-        try checkFlagStringColumnClash(p.arena, fields, rw.node, p.diag);
         var lower: Lower = .{ .arena = p.arena, .lp_arena = p.parse };
         const sr = resolver_mod.SchemaResolver.initSlots(rw.fields, rw.reads);
         const pred_syn = try lower.predicate(rw.node, 0);
@@ -1033,64 +1030,6 @@ pub const Programs = struct {
             .scalars = sids.items,
             .scalar_meanings = smeanings.items,
         };
-    }
-
-    /// Reject `--filter` tokens on string/binary columns that are not single-quoted and match a column name
-    /// (`s = t` or `s = "t"`), matching `core/filter/parser.zig:stringValue`.
-    fn checkFlagStringColumnClash(arena: std.mem.Allocator, fields: c.Schema, root: *const tree.Node, diag: ?*Diag) !void {
-        const checkPair = struct {
-            fn go(a: std.mem.Allocator, fs: c.Schema, lhs: ?*const tree.Node, rhs: ?*const tree.Node, dg: ?*Diag) !void {
-                const l = lhs orelse return;
-                const r = rhs orelse return;
-                if (r.kind != lp.LP_EXPR_FLAG_TOKEN) return;
-                const slot = tree.slotOf(l) orelse return;
-                if (slot >= fs.len) return;
-                const m = fs[slot].meaning;
-                if (m != .text and m != .json and m != .binary) return;
-                const tok = std.mem.span(r.u.literal.value);
-                if (tok.len == 0 or tok[0] == '\'' or std.ascii.eqlIgnoreCase(tok, "NULL")) return;
-                const unq = try tree.unquoteIdent(a, tok);
-                for (fs) |f| {
-                    if (std.mem.eql(u8, f.name, unq)) {
-                        Diag.set(dg, fs[slot].name, .non_literal_value);
-                        return error.BadValue;
-                    }
-                }
-            }
-        }.go;
-
-        var stack: std.ArrayList(*const tree.Node) = .empty;
-        defer stack.deinit(arena);
-        try stack.append(arena, root);
-        while (stack.pop()) |cur| {
-            switch (cur.kind) {
-                lp.LP_EXPR_BINARY_OP => {
-                    const b = cur.u.binary;
-                    switch (b.op) {
-                        lp.LP_OP_EQ, lp.LP_OP_NE, lp.LP_OP_LT, lp.LP_OP_LE, lp.LP_OP_GT, lp.LP_OP_GE, lp.LP_OP_LIKE, lp.LP_OP_ILIKE => {
-                            try checkPair(arena, fields, b.left, b.right, diag);
-                        },
-                        lp.LP_OP_AND, lp.LP_OP_OR => {
-                            if (b.right) |rn| try stack.append(arena, rn);
-                            if (b.left) |ln| try stack.append(arena, ln);
-                        },
-                        else => {},
-                    }
-                },
-                lp.LP_EXPR_UNARY_OP => if (cur.u.unary.operand) |op| try stack.append(arena, op),
-                lp.LP_EXPR_BETWEEN => {
-                    try checkPair(arena, fields, cur.u.between.expr, cur.u.between.low, diag);
-                    try checkPair(arena, fields, cur.u.between.expr, cur.u.between.high, diag);
-                },
-                lp.LP_EXPR_IN => for (tree.list(cur.u.in.values)) |v| try checkPair(arena, fields, cur.u.in.expr, v, diag),
-                lp.LP_EXPR_CASE => {
-                    for (tree.list(cur.u.case_.when_exprs)) |w| try stack.append(arena, w);
-                    if (cur.u.case_.else_expr) |el| try stack.append(arena, el);
-                },
-                lp.LP_EXPR_FUNCTION => for (tree.list(cur.u.function.args)) |arg| try stack.append(arena, arg),
-                else => {},
-            }
-        }
     }
 
     fn meaningsFor(p: *Programs, fields: c.Schema, reads: []const usize) ![]const c.Meaning {
@@ -1238,14 +1177,7 @@ pub const Programs = struct {
                         if (li < n and ri >= n)
                             .{ .real = li, .sc = ri - n, .op = ec.op }
                         else if (ri < n and li >= n)
-                            .{ .real = ri, .sc = li - n, .op = switch (ec.op) {
-                                .Eq => .Eq,
-                                .NotEq => .NotEq,
-                                .Lt => .Gt,
-                                .LtEq => .GtEq,
-                                .Gt => .Lt,
-                                .GtEq => .LtEq,
-                            } }
+                            .{ .real = ri, .sc = li - n, .op = ec.op.mirror() }
                         else
                             null;
                     if (pair) |pr| if (meanings[pr.real].eql(scalar_meanings[pr.sc])) {
@@ -1983,17 +1915,6 @@ const SpecializeResult = struct {
     needs_scalars: bool = false,
 };
 
-fn flipOp(op: filter_ast.Operator) filter_ast.Operator {
-    return switch (op) {
-        .Eq => .Eq,
-        .NotEq => .NotEq,
-        .Lt => .Gt,
-        .LtEq => .GtEq,
-        .Gt => .Lt,
-        .GtEq => .LtEq,
-    };
-}
-
 fn filterReadsScalar(f: bound_expr.BoundFilter, real_n: usize) bool {
     return switch (f) {
         .and_filter, .or_filter => |comp| blk: {
@@ -2079,7 +2000,7 @@ fn specializeFilter(
                     if (li < real_n and ri >= real_n)
                         .{ .real = li, .sc = ri - real_n, .op = ec.op }
                     else if (ri < real_n and li >= real_n)
-                        .{ .real = ri, .sc = li - real_n, .op = flipOp(ec.op) }
+                        .{ .real = ri, .sc = li - real_n, .op = ec.op.mirror() }
                     else
                         null;
                 if (pair) |pr| {

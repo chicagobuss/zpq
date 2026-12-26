@@ -1022,15 +1022,23 @@ fn patchOffsetIndex(a: std.mem.Allocator, raw: []const u8, edit: ?*const ChunkEd
     var b = patch.Builder.init(a);
     try b.keep(fields);
     if (changed) try b.putStructList(1, encoded);
-    if (edit) |e| if (e.unencoded_delta != 0) if (patch.find(fields, 2)) |f| {
-        if (try patchI64List(a, f.raw, e, struct {
-            fn per(ed: *const page_edit.Edited) i64 {
-                return ed.unencoded_after - ed.unencoded_before;
+    if (edit) |e| if (patch.find(fields, 2)) |f| {
+        const any_unencoded = for (e.pages) |p| {
+            if (p) |*ed| if (ed.unencoded_after != ed.unencoded_before) break true;
+        } else false;
+        if (any_unencoded) {
+            if (try patchI64List(a, f.raw, e, struct {
+                fn per(ed: *const page_edit.Edited) i64 {
+                    return ed.unencoded_after - ed.unencoded_before;
+                }
+            }.per)) |list| {
+                try b.putI64List(2, list);
+                changed = true;
+            } else {
+                b.drop(2);
+                changed = true;
             }
-        }.per)) |list| {
-            try b.putI64List(2, list);
-            changed = true;
-        } else b.drop(2);
+        }
     };
     if (!changed) return raw;
     return b.encode();
@@ -2127,6 +2135,7 @@ const TestFileOpts = struct {
     rgs: usize = 1,
     stats: ?schema.Statistics = null,
     nan_count: ??i64 = null,
+    unencoded_pages: ?[]const i64 = null,
 };
 
 fn testWriteFile(a: std.mem.Allocator, path: []const u8, opts: TestFileOpts) ![]u8 {
@@ -2160,6 +2169,18 @@ fn testWriteFile(a: std.mem.Allocator, path: []const u8, opts: TestFileOpts) ![]
         };
         var cols: std.ArrayList(schema.ColumnChunk) = .empty;
         try cols.appendSlice(a, &.{ .{ .file_path = null, .file_offset = id_start, .meta_data = id_meta }, .{ .file_path = null, .file_offset = v_start, .meta_data = v_meta } });
+        if (opts.unencoded_pages) |up| {
+            const page_index = @import("../core/writer/page_index.zig");
+            var ow = thrift.Writer.init(a);
+            try (try page_index.offsetIndex(a, v_enc.pages, @intCast(v_start))).write(&ow);
+            var pb = patch.Builder.init(a);
+            try pb.keep(try patch.fieldsOf(a, ow.bytes()));
+            try pb.putI64List(2, up);
+            const oi = try pb.encode();
+            cols.items[1].offset_index_offset = @intCast(buf.items.len);
+            cols.items[1].offset_index_length = @intCast(oi.len);
+            try buf.appendSlice(a, oi);
+        }
         try rgs.append(a, .{ .columns = cols, .total_byte_size = id_meta.total_uncompressed_size + v_meta.total_uncompressed_size, .num_rows = @intCast(n) });
     }
     var elems: std.ArrayList(schema.SchemaElement) = .empty;
@@ -2385,4 +2406,29 @@ test "UPDATE refuses a non-NULL value on a Parquet NULL (UNKNOWN) column and lea
     try std.testing.expectError(error.UpdateRefused, testRun(std.testing.allocator, std.testing.io, .{ .target = pa, .where = "h IS NULL", .set = "h = 42" }, &problem));
     try std.testing.expectEqualStrings("SET h: UPDATE of a NULL column is not supported", problem.text());
     try std.testing.expectEqualSlices(u8, pa_orig, try local_fs.readFile(a, pa));
+}
+
+test "UPDATE patches OffsetIndex per-page unencoded byte counts even when page deltas cancel" {
+    if (comptime @import("../test_skip.zig").lacks(.posix)) return @import("../test_skip.zig").skipNeeding(.posix, "POSIX file fixture");
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = @import("../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+
+    const n: usize = 64;
+    const vs = try a.alloc([]const u8, n);
+    @memset(vs, "bb");
+    vs[0] = "a";
+    vs[n - 1] = "abcdefghi";
+    const elem: schema.SchemaElement = .{ .type = .BYTE_ARRAY, .type_length = null, .repetition_type = .REQUIRED, .name = "s", .num_children = null, .scale = null, .precision = null, .field_id = null, .logical_type = .{ .STRING = .{} }, .converted_type = .UTF8 };
+    const src = try std.fmt.allocPrint(a, "{s}/oi.parquet", .{tmp.path});
+    const dst = try std.fmt.allocPrint(a, "{s}/oi_o.parquet", .{tmp.path});
+    _ = try testWriteFile(a, src, .{ .elem = elem, .values = .{ .string = .{ .values = vs } }, .unencoded_pages = &.{ 63, 71 } });
+    var meta = try testUpdateMeta(std.testing.allocator, a, std.testing.io, .{ .target = src, .output = dst, .where = "id IN (0, 63)", .set = "s = 'hello'" });
+    defer meta.deinit(a);
+    const ch = meta.row_groups.items[0].columns.items[1];
+    const got = try local_fs.readFile(a, dst);
+    const fields = try patch.fieldsOf(a, got[@intCast(ch.offset_index_offset.?)..][0..@intCast(ch.offset_index_length.?)]);
+    try std.testing.expectEqualSlices(i64, &.{ 67, 67 }, try readI64s(a, patch.find(fields, 2).?.raw));
 }

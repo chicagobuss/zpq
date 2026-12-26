@@ -310,6 +310,8 @@ at query 0. Study names identify the dataset and query shape in [the benchmark s
   `NaN` rows or return an incorrect `max`.
 - `UPDATE` now refuses setting a non-`NULL` value on a Parquet `NULL` (`LogicalType::UNKNOWN`) column instead of
   writing a value that cannot be decoded.
+- `UPDATE` now patches per-page `OffsetIndex` unencoded byte counts whenever any edited page changes length, even when
+  opposing page changes cancel across the chunk.
 - In 0.6.4, `--profile` or `profile_url` naming an input or output could replace the data with a
   trace, even on a failed request. zpq now checks named and expanded inputs and the destination,
   including redirected stdout when it carries the answer. The CLI exits 2. Requests report

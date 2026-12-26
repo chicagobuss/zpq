@@ -420,6 +420,15 @@ fn expectTable(a: std.mem.Allocator, table: []const u8, flags: bool) !void {
         for ([_][]const u8{ "", "col0", "LIKE" }) |name| {
             if (std.mem.eql(u8, name, named)) break;
         } else try t.expectEqualStrings("col0", named);
+        // And its type as SQL writes it.
+        const said = switch (diag.detail) {
+            inline .like_non_string, .bare_non_boolean => |x| x.type_name,
+            else => continue,
+        };
+        if (std.mem.eql(u8, named, "col0"))
+            try t.expectEqualStrings(sql.slots[0].name(), said)
+        else
+            try t.expect(std.ascii.isUpper(said[0]));
     }
 }
 

@@ -55,7 +55,7 @@ pub fn bind(ctx: BindCtx, pred: syntax.Predicate, depth: u32) anyerror!BoundFilt
         .boolean => |name| {
             const column = try Column.of(ctx, .{ .column = name });
             if (column.meaning != .boolean) {
-                Diag.set(ctx.diag, column.name, .{ .bare_non_boolean = .{ .type_name = @tagName(column.meaning) } });
+                Diag.set(ctx.diag, column.name, .{ .bare_non_boolean = .{ .type_name = column.meaning.name() } });
                 return error.BadOperator;
             }
             return .{ .boolean = .{ .col_idx = column.slot, .op = .Eq, .value = true, .stored = true } };
@@ -624,11 +624,7 @@ fn likeColumn(ctx: BindCtx, x: @FieldType(syntax.Predicate, "like")) anyerror!Bo
         else => false,
     };
     if (!readable) {
-        const type_name = switch (column.meaning) {
-            .uuid, .interval => column.meaning.name(),
-            else => @tagName(column.meaning),
-        };
-        Diag.set(ctx.diag, column.name, .{ .like_non_string = .{ .type_name = type_name } });
+        Diag.set(ctx.diag, column.name, .{ .like_non_string = .{ .type_name = column.meaning.name() } });
         return error.UnsupportedType;
     }
     const pattern = try patternOf(ctx, column.name, x.pattern) orelse return unknown;
@@ -645,7 +641,7 @@ fn likeColumn(ctx: BindCtx, x: @FieldType(syntax.Predicate, "like")) anyerror!Bo
 fn likeExpression(ctx: BindCtx, x: @FieldType(syntax.Predicate, "expr_like"), depth: u32) anyerror!BoundFilter {
     const left = try side(ctx, x.expr.*, depth);
     if (x.expr.* != .null_ and left.meaning().lane() != .bytes) {
-        Diag.set(ctx.diag, "LIKE", .{ .like_non_string = .{ .type_name = @tagName(left.meaning()) } });
+        Diag.set(ctx.diag, "LIKE", .{ .like_non_string = .{ .type_name = left.meaning().name() } });
         return error.UnsupportedType;
     }
     const pattern = try patternOf(ctx, "LIKE", x.pattern) orelse return unknown;

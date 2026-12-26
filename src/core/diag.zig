@@ -137,7 +137,7 @@ pub const Detail = union(enum) {
     },
     /// A filter follows IS with something other than NULL or NOT NULL.
     is_operand,
-    /// A filter applies LIKE to `Diag.column`, whose physical type (static) is `type_name`.
+    /// A filter applies LIKE to `Diag.column`, whose type (static) is `type_name`.
     like_non_string: struct { type_name: []const u8 },
     /// A filter compares the string column `Diag.column` with something other than a literal.
     non_literal_value,
@@ -145,7 +145,7 @@ pub const Detail = union(enum) {
     /// path; `repeated` says it is a LIST or MAP, whose rows hold several values each.
     nested_selected: struct { example: Text, repeated: bool },
     /// A filter names `Diag.column` alone as a predicate, which only a BOOLEAN column is; `type_name` (static) is its
-    /// physical type.
+    /// type.
     bare_non_boolean: struct { type_name: []const u8 },
     /// An operator, function, cast or aggregate met operands of types it does not take: `what` is it over those
     /// types (`DATE - TIMESTAMP`, `date_diff(VARCHAR, DATE, DATE)`), `hint` (static, may be empty) what to write

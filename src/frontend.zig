@@ -93,7 +93,7 @@ pub fn failureMessageFor(name: []const u8, err: anyerror) []const u8 {
         error.NoCredentials => return "Azure credentials are missing;\n" ++
             "  set AZURE_STORAGE_KEY, AZURE_STORAGE_SAS_TOKEN or AZURE_STORAGE_ACCESS_TOKEN,\n" ++
             "  or AZURE_STORAGE_ANONYMOUS=1 for a public container",
-        error.BadS3Url, error.BadInputUrl => return "an Azure URL needs an account, a container and a blob;\n" ++
+        error.BadS3Url => return "an Azure URL needs an account, a container and a blob;\n" ++
             "  set AZURE_STORAGE_ACCOUNT, or write\n" ++
             "  abfss://<container>@<account>.dfs.core.windows.net/<blob>",
         error.DamagedAzureSas => return "the SAS in the URL is damaged; copy it again, with all of its signature",
@@ -108,7 +108,7 @@ test "frontend: a file on Azure or Google Cloud never asks for AWS keys" {
     const expect = std.testing.expect;
     for ([_][]const u8{ "az://c/f.parquet", "abfss://c@a.dfs.core.windows.net/f.parquet" }) |name| {
         try expect(std.mem.indexOf(u8, failureMessageFor(name, error.NoCredentials), "AZURE_STORAGE_KEY") != null);
-        for ([_]anyerror{ error.BadS3Url, error.BadInputUrl, error.DnsFailed }) |err|
+        for ([_]anyerror{ error.BadS3Url, error.DnsFailed }) |err|
             try expect(std.mem.indexOf(u8, failureMessageFor(name, err), "AZURE_STORAGE_ACCOUNT") != null);
         try std.testing.expectEqualStrings(failureMessage(error.BadMagic), failureMessageFor(name, error.BadMagic));
     }
@@ -257,10 +257,6 @@ pub fn queryError(to: Report, err: anyerror, diag: *const Diag) void {
             else
                 to.print("zpq query: Parquet input {s} was not found; check its path or glob pattern\n", .{in});
         } else to.print("zpq query: Parquet input file was not found; check its path or glob pattern\n", .{}),
-        error.UnsupportedFromClause => to.print(
-            "zpq query: this FROM clause is not supported; joins require supported table and join forms\n",
-            .{},
-        ),
         error.UnexpectedEnd => to.print("zpq query: unexpected end of expression\n", .{}),
         error.BadNumber => to.print("zpq query: invalid number in expression\n", .{}),
         error.UnsupportedCodec => to.print(
@@ -294,7 +290,6 @@ pub fn queryError(to: Report, err: anyerror, diag: *const Diag) void {
             else
                 to.print("zpq query: ambiguous column name\n", .{}),
         },
-        error.UnsupportedColumnType => to.print("zpq query: unsupported column type\n", .{}),
         error.UnterminatedString => to.print("zpq query: unterminated string literal in expression\n", .{}),
         error.TypeMismatch, error.UnsupportedAggType => switch (diag.detail) {
             .type_mismatch => |m| to.print("zpq query: type mismatch in expression `{s}`:\n  {s}\n", .{
@@ -346,95 +341,18 @@ pub fn queryError(to: Report, err: anyerror, diag: *const Diag) void {
         error.StarOnlyValidInCount => to.print("zpq query: '*' is only valid inside count(*)\n", .{}),
         error.TrailingTokens => to.print("zpq query: trailing tokens after expression\n", .{}),
         error.GroupKeyAliasRequired => to.print("zpq query: non-trivial GROUP BY key requires AS alias\n", .{}),
-        error.BadGroupKey => to.print("zpq query: corrupted GROUP BY key framing\n", .{}),
         error.DuplicateBuildKey => to.print(
             "zpq query: '{s}' holds a key of {s} twice: this build joins N:1 only\n",
             .{ diag.input orelse "the build", diag.column.get() },
-        ),
-        error.JoinNonUnique => to.print(
-            "zpq query: join lookup keys are not unique after re-rooting; a many-to-many join takes inner joins of local files, with no subquery beside them\n",
-            .{},
         ),
         error.JoinBuildExceedsBudget => to.print(
             "zpq query: the join's build of '{s}' on {s} does not fit --max-memory\n",
             .{ diag.input orelse "the build", diag.column.get() },
         ),
-        error.JoinNotLocal => to.print(
-            "zpq query: a join reads local Parquet files in this release, not {s}\n",
-            .{diag.input orelse "S3"},
-        ),
         error.UnsupportedJoin => if (diag.detail != .refused)
             to.print("zpq query: this form of join isn't supported\n", .{}),
-        error.JoinTooManyTables => to.print(
-            "zpq query: a join reads at most {d} tables\n",
-            .{zpq.core.limits.default.join_tables},
-        ),
         error.JoinKeyNotFound => to.print(
             "zpq query: a join needs one key equality between its tables; expression join keys are not supported\n",
-            .{},
-        ),
-        error.JoinMultiFileBuild => to.print(
-            "zpq query: a glob table can only be the scanned side of a join, not a lookup build\n",
-            .{},
-        ),
-        error.UsingJoinNotSupported => to.print(
-            "zpq query: JOIN USING supports one column between two tables in this release\n",
-            .{},
-        ),
-        error.JoinResidualNotSupported => to.print(
-            "zpq query: a join condition reads both tables beyond its one key equality\n",
-            .{},
-        ),
-        error.LeftJoinOn => to.print(
-            "zpq query: a LEFT JOIN's ON is one key equality with the largest table the joins keep, and conditions on its own table\n",
-            .{},
-        ),
-        error.LeftJoinWhere => to.print(
-            "zpq query: a condition outside a LEFT JOIN's ON reads its table; this release reads it only in SELECT, GROUP BY and ORDER BY\n",
-            .{},
-        ),
-        error.AmbiguousJoinColumn => to.print("zpq query: a column name is in both tables of the join; qualify it\n", .{}),
-        error.JoinColumnsShareName => to.print(
-            "zpq query: two tables of the join have a column of one name the query reads\n" ++
-                "  (a self join's a.w < b.w); a join carries one column per name in this release\n",
-            .{},
-        ),
-        error.JoinRowsNotSupported => to.print("zpq query: a join or an IN (SELECT ...) must aggregate (or GROUP BY) in this release\n", .{}),
-        error.SubqueryLimitNotSupported => to.print(
-            "zpq query: an IN (SELECT ...) with LIMIT or OFFSET is not supported in this release\n",
-            .{},
-        ),
-        error.CorrelatedSubqueryNotSupported => to.print(
-            "zpq query: an IN (SELECT ...) that reads the outer query (a correlated subquery) is not supported in this release\n",
-            .{},
-        ),
-        error.ExistsSubquery => to.print(
-            "zpq query: [NOT] EXISTS takes (SELECT ... FROM one table WHERE its_column = outer_alias.column AND\n" ++
-                "  conditions on its own table): key equalities with one table of the outer query, each outer column\n" ++
-                "  qualified, and no aggregate, GROUP BY, HAVING or LIMIT\n",
-            .{},
-        ),
-        error.JoinColumnNeedsAlias => to.print(
-            "zpq query: a select item computes over a column whose name another table of the join has too;\n" ++
-                "  name the item with AS\n",
-            .{},
-        ),
-        error.JoinNestedColumn => to.print(
-            "zpq query: a join or an IN (SELECT ...) does not read a struct's field by a three-part name (t.s.v) in this release\n",
-            .{},
-        ),
-        error.JoinRowsShape => to.print(
-            "zpq query: the rows of a join name their columns: SELECT * is not supported in this one, and an expression needs AS\n",
-            .{},
-        ),
-        error.JoinRowsFloat => to.print(
-            "zpq query: the rows of a join do not show a FLOAT or DOUBLE column in this release ({s}):\n" ++
-                "  that needs rows grouped by a float's exact bits. Aggregate it, CAST it to a DECIMAL, or leave it out\n",
-            .{diag.column.get()},
-        ),
-        error.JoinRowsExceedBudget => to.print(
-            "zpq query: the rows of a join are held in memory in this release, and these do not fit --max-memory;\n" ++
-                "  add a filter or a LIMIT, or aggregate\n",
             .{},
         ),
         error.JoinKeyType => to.print(
@@ -442,27 +360,9 @@ pub fn queryError(to: Report, err: anyerror, diag: *const Diag) void {
                 "  nor a string\n",
             .{diag.column.get()},
         ),
-        error.JoinKeyRange => to.print(
-            "zpq query: the join's key columns in '{s}' span more values together than fit 63 bits\n",
-            .{diag.input orelse "the build"},
-        ),
         error.JoinNotInComposite => to.print(
             "zpq query: NOT IN over more than one key column is not supported; NOT EXISTS is\n",
             .{},
-        ),
-        error.JoinPayloadType => to.print(
-            "zpq query: a column the query reads from '{s}' holds NULLs or a type a join does not carry in this release\n",
-            .{diag.input orelse "the build"},
-        ),
-        error.JoinIntervalUse => to.print(
-            "zpq query: this join can show the INTERVAL column {s}, count it and test it for NULL, but not compare, sort,\n" ++
-                "  group or compute with it, nor hand it to an outer query\n",
-            .{diag.column.get()},
-        ),
-        error.JoinBytesUse => to.print(
-            "zpq query: this join can't compute with the UUID or fixed-length binary column {s}, nor hand it to an outer\n" ++
-                "  query; it can show, compare, sort, group and count it\n",
-            .{diag.column.get()},
         ),
         error.JoinKeyTypeMismatch => switch (diag.detail) {
             .type_mismatch => |m| to.print("zpq query: the join compares {s} with a key of another SQL type, `{s}`:\n  {s}\n", .{
@@ -488,21 +388,13 @@ pub fn queryError(to: Report, err: anyerror, diag: *const Diag) void {
                 "  both are at one scale (DuckDB's Conversion Error)\n",
             .{},
         ),
-        error.WindowRangeOffset => to.print(
-            "zpq query: a RANGE offset reaches the wrong way from the ORDER BY key\n" ++
-                "  (DuckDB's Invalid RANGE PRECEDING value)\n",
-            .{},
-        ),
         error.WindowRangeKey => to.print(
             "zpq query: a RANGE offset needs one ORDER BY key whose type it reaches\n" ++
                 "  (an integer, DECIMAL, DOUBLE, DATE or TIMESTAMP), and an offset that key\n" ++
                 "  takes: a number, or an INTERVAL on a DATE or TIMESTAMP\n",
             .{},
         ),
-        error.WindowColumnType => to.print("zpq query: a column of a window query has a type zpq does not carry through a window (nested, INT96, INTERVAL)\n", .{}),
-        error.WindowTooManyRows => to.print("zpq query: a window over more than 4294967294 rows is not supported\n", .{}),
         error.WindowArgumentType => to.print("zpq query: this window function does not take that type (SUM and AVG take signed integers, DECIMAL, FLOAT and DOUBLE; TIMESTAMP, including INT96, is unsupported)\n", .{}),
-        error.ForcedRowSortUnsupported => to.print("zpq query: forced row sort cannot serve this query\n", .{}),
         error.ExceededMemoryBudget => {
             to.print("zpq query: the query needs more memory than --max-memory allows\n", .{});
             if (diag.detail == .memory) to.print("  {f}\n", .{diag.detail.memory});
@@ -522,18 +414,6 @@ pub fn queryError(to: Report, err: anyerror, diag: *const Diag) void {
                 "type; zpq stops rather than return a rounded or wrapped value\n",
             .{},
         ),
-        error.AvgDecimalOverflow => to.print(
-            "zpq query: an expression over avg() of a DECIMAL needs more digits than its type holds (at\n" ++
-                "most 38); avg() answers its input's type widened by up to four digits. Average a DOUBLE\n" ++
-                "(avg(CAST(x AS DOUBLE))) or a DECIMAL of fewer digits (avg(CAST(x AS DECIMAL(p, s))))\n",
-            .{},
-        ),
-        error.AvgDecimalScaleTooLarge => to.print(
-            "zpq query: a DECIMAL product over avg() would have more than 38 digits after the point;\n" ++
-                "average a DOUBLE (avg(CAST(x AS DOUBLE))) or a DECIMAL of fewer digits\n" ++
-                "(avg(CAST(x AS DECIMAL(p, s)))), or divide by 1.0 to compute it as a DOUBLE\n",
-            .{},
-        ),
         error.TooLarge => to.print(
             "zpq query: the output would hold a value, record or footer larger\n" ++
                 "than Parquet can describe (a page holds at most 2 GiB)\n",
@@ -542,12 +422,6 @@ pub fn queryError(to: Report, err: anyerror, diag: *const Diag) void {
         error.TruncatedPage => to.print("zpq query: {s}\n", .{failureMessage(err)}),
         error.NoSpaceLeft, error.OutOfMemory, error.NoScratchDir => to.print("zpq query: {s}\n", .{failureMessage(err)}),
         error.SqlParseError => to.print("zpq query: invalid SQL\n", .{}),
-        error.RowGroupTooLarge => to.print(
-            "zpq query: a row group needs more memory to decode than --max-memory\n" ++
-                "allows, even one aggregate or slice of rows at a time; raise\n" ++
-                "--max-memory or rewrite the file with smaller row groups\n",
-            .{},
-        ),
         error.IntegerOverflowRound => to.print("zpq query: integer overflow in round\n", .{}),
         error.IntegerOverflowAbs => to.print("zpq query: integer overflow in abs\n", .{}),
         error.ConversionOutOfRange => to.print("zpq query: a CAST value does not fit the type it casts to\n", .{}),
@@ -563,11 +437,6 @@ pub fn queryError(to: Report, err: anyerror, diag: *const Diag) void {
         ),
         error.DecodeInvalidUtf8 => to.print("zpq query: decode() input is not valid UTF-8\n", .{}),
         error.InsufficientPadding => to.print("zpq query: lpad/rpad needs padding and its pad text is empty\n", .{}),
-        error.PostAggTypeUnknown => to.print(
-            "zpq query: arithmetic on the min or max of an expression or of a FLOAT column is not supported: its\n" ++
-                "SQL type is not one zpq resolves. Use a column of another type, or sum() the expression\n",
-            .{},
-        ),
         error.DecimalScaleTooLarge => to.print(
             "zpq query: a DECIMAL product would have more than 38 digits after the\n" ++
                 "point; cast an operand to DOUBLE (divide by 1.0) to compute it inexactly\n",
@@ -583,11 +452,6 @@ pub fn queryError(to: Report, err: anyerror, diag: *const Diag) void {
             .{},
         ),
         error.DivisionByZero => to.print("zpq query: division by zero\n", .{}),
-        error.LengthsOnlyColumn => to.print(
-            "zpq query: a string function read a column decoded to its lengths only; this is a zpq\n" ++
-                "fault, not the query's: please report it with the query (LengthsOnlyColumn)\n",
-            .{},
-        ),
         error.UnbalancedParentheses => to.print("zpq query: unbalanced parentheses in filter\n", .{}),
         error.UnsupportedCase => to.print(
             "zpq query: CASE takes the searched form (CASE WHEN cond THEN v ... END) or a column and\n" ++
@@ -595,20 +459,9 @@ pub fn queryError(to: Report, err: anyerror, diag: *const Diag) void {
                 "branches of one DECIMAL type)\n",
             .{},
         ),
-        error.HavingTypeMismatch => to.print(
-            "zpq query: HAVING compares a result with a value of another type: a number compares with numbers, text with\n" ++
-                "text, and a date or time with one of its own type and unit, as in max(ts) > TIMESTAMP '2024-01-31 12:00:00'\n" ++
-                "or max(CAST(d AS TIMESTAMP)) = max(ts); for a TIME, count the rows instead:\n" ++
-                "count(*) FILTER (WHERE t > '12:00:00') > 0\n",
-            .{},
-        ),
         error.FilterTooDeep => to.print(
             "zpq query: filter parentheses nest too deeply (limit {d})\n",
             .{zpq.core.filter.parser.MAX_GROUP_DEPTH},
-        ),
-        error.PostAggregateTooDeep => to.print(
-            "zpq query: arithmetic over aggregates nests too deeply (limit {d})\n",
-            .{zpq.core.limits.default.post_aggregate_depth},
         ),
         error.BadOperator => if (diag.detail != .refused) to.print("zpq query: invalid operator in filter\n", .{}),
         error.BadValue => to.print("zpq query: invalid value in filter\n", .{}),
@@ -654,7 +507,7 @@ fn querySetupError(to: Report, err: anyerror, diag: *const Diag) bool {
     switch (err) {
         // RollbackFailed: UPDATE printed where the files are.
         // QueryTooDeep: the parse printed what nests too deeply and the limit.
-        error.BadArgs, error.NoMatches, error.SqlNotCompiledIn, error.RollbackFailed, error.QueryTooDeep => {},
+        error.BadArgs, error.SqlNotCompiledIn, error.RollbackFailed, error.QueryTooDeep => {},
         error.BadSetting => {}, // `Diag.detail` says which
         error.NoInputs => to.print("zpq query: no input files specified\n", .{}),
         error.NoFiles => if (cleanInput(diag)) |pattern| {
@@ -686,7 +539,6 @@ fn querySetupError(to: Report, err: anyerror, diag: *const Diag) bool {
             "zpq query: aggregate functions are mutually exclusive with --select / --columns\n",
             .{},
         ),
-        error.MissingOutputOrAggregate => to.print("zpq query: missing --output or --aggregate\n", .{}),
         error.SelectAliasRequired => to.print("zpq query: a computed select item needs an alias (AS name)\n", .{}),
         error.SchemaMismatch => to.print("zpq query: schema mismatch across inputs\n", .{}),
         error.StatisticsMismatch => to.print(
@@ -715,31 +567,9 @@ fn querySetupError(to: Report, err: anyerror, diag: *const Diag) bool {
                 .{diag.column.get()},
             ),
         },
-        error.NestedRowOutputNotSupported => if (diag.column.len > 0) to.print(
-            "zpq query: column `{s}` is repeated\n" ++
-                "  (in a LIST or MAP, or a legacy REPEATED field); row output does not\n" ++
-                "  support repeated columns yet\n",
-            .{diag.column.get()},
-        ) else to.print(
-            "zpq query: repeated columns (LIST, MAP or legacy REPEATED) are not\n" ++
-                "  supported in row output yet\n",
-            .{},
-        ),
         error.NestedFilterNotSupported => to.print(
             "zpq query: filter column `{s}` is repeated\n" ++
                 "  (in a LIST or MAP, or a legacy REPEATED field); filtering on list\n" ++
-                "  elements is not supported\n",
-            .{diag.column.get()},
-        ),
-        error.NestedAggregateNotSupported => to.print(
-            "zpq query: aggregate argument column `{s}` is repeated\n" ++
-                "  (in a LIST or MAP, or a legacy REPEATED field); aggregating list\n" ++
-                "  elements is not supported\n",
-            .{diag.column.get()},
-        ),
-        error.NestedGroupKeyNotSupported => to.print(
-            "zpq query: GROUP BY key column `{s}` is repeated\n" ++
-                "  (in a LIST or MAP, or a legacy REPEATED field); grouping by list\n" ++
                 "  elements is not supported\n",
             .{diag.column.get()},
         ),
@@ -796,20 +626,10 @@ fn querySetupError(to: Report, err: anyerror, diag: *const Diag) bool {
             else => unreachable,
         }}),
         error.Int96EpochNsOutOfRange => to.print("zpq query: epoch_ns(INT96) is outside the BIGINT range\n", .{}),
-        error.UnsupportedDecimalPrecision => to.print(
-            "zpq query: column `{s}` has unsupported decimal precision (> 38)\n",
-            .{diag.column.get()},
-        ),
         error.DecimalValueExceedsPrecision => to.print(
             "zpq query: column `{s}` has a decimal value exceeding its declared precision\n",
             .{diag.column.get()},
         ),
-        error.UnsupportedLogicalTypeReencode => to.print(
-            "zpq query: cannot preserve the logical annotation while changing its physical type\n",
-            .{},
-        ),
-        error.FooterSchemaChunkMismatch => to.print("zpq query: footer schema chunk mismatch\n", .{}),
-        error.CrossBucketNotSupported => to.print("zpq query: cross-bucket queries are not supported\n", .{}),
         error.BadS3Url => if (cleanInput(diag)) |in| {
             if (zpq.core.remote_url.isAzureUrl(in)) {
                 printAzureInvalidUrl(to, in);
@@ -817,14 +637,6 @@ fn querySetupError(to: Report, err: anyerror, diag: *const Diag) bool {
                 printGsUnsupported(to, in);
             } else return false;
         } else return false,
-        error.BadInputUrl => if (cleanInput(diag)) |in| {
-            if (zpq.core.remote_url.isAzureUrl(in))
-                printAzureInvalidUrl(to, in)
-            else if (zpq.core.remote_url.isGsUrl(in))
-                printGsUnsupported(to, in)
-            else
-                to.print("zpq query: invalid input S3 URL\n", .{});
-        } else to.print("zpq query: invalid input S3 URL\n", .{}),
         error.BadOutputUrl => if (cleanInput(diag)) |in| {
             if (zpq.core.remote_url.isAzureUrl(in))
                 printAzureInvalidUrl(to, in)
@@ -843,7 +655,6 @@ fn querySetupError(to: Report, err: anyerror, diag: *const Diag) bool {
         error.NoCredentials => to.print("zpq query: {s}\n", .{failureMessage(err)}),
         error.NoRegion => to.print("zpq query: no S3 region; set AWS_REGION (or S3_REGION)\n", .{}),
         error.BadResponse => to.print("zpq query: bad S3 HTTP response\n", .{}),
-        error.TailTooSmall => to.print("zpq query: file footer metadata tail too small\n", .{}),
         error.EncryptedFile => if (diag.input) |in| to.print(
             "zpq query: input file {s}\n" ++
                 "  is encrypted Parquet; zpq does not decrypt, so it neither reads nor\n" ++
@@ -868,7 +679,6 @@ fn querySetupError(to: Report, err: anyerror, diag: *const Diag) bool {
             "zpq query: input file {s} is not a valid Parquet file ({s})\n",
             .{ in, causeName(diag) },
         ) else to.print("zpq query: input file is not a valid Parquet file\n", .{}),
-        error.AggSumOverflow => to.print("zpq query: aggregate sum overflowed integer limits\n", .{}),
         error.AggIntTooWide => to.print(
             "zpq query: a SUM over integers exceeds INT64 (AggIntTooWide), the type of its typed output;\n" ++
                 "use SUM(CAST(x AS DECIMAL(38,0))) for a wider result.\n",
@@ -970,28 +780,6 @@ fn csvError(to: Report, err: anyerror, diag: *const Diag) bool {
     const path = diag.input orelse "the input";
     switch (err) {
         error.CsvMalformed, error.CsvFieldCount, error.CsvTypeChanged, error.CsvPinnedType => {},
-        error.CsvQueryNotSupported => {
-            to.print(
-                "zpq query: a CSV input is written to Parquet: zpq query data.csv -o data.parquet,\n" ++
-                    "  whole, by column, filtered or with expressions (--filter, --select, or\n" ++
-                    "  SELECT a, b + 1 AS c FROM 'data.csv' WHERE ...), or aggregated, with or without\n" ++
-                    "  GROUP BY and HAVING; ORDER BY, LIMIT and joins read the Parquet it writes\n",
-                .{},
-            );
-            return true;
-        },
-        error.CsvJoinNotSupported => {
-            to.print(
-                "zpq query: a join over a CSV input is not supported ({s}); write it to Parquet first\n" ++
-                    "  (zpq query data.csv -o data.parquet) and join that\n",
-                .{path},
-            );
-            return true;
-        },
-        error.CsvOneInput, error.CsvMixedInputs => {
-            to.print("zpq query: give one CSV input per query, and no other input with it\n", .{});
-            return true;
-        },
         error.CsvRemoteInput => {
             to.print("zpq query: zpq can't read CSV from cloud storage yet; copy the file to a local disk\n", .{});
             return true;

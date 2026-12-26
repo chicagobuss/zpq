@@ -27,11 +27,8 @@ const schema = @import("../schema.zig");
 
 pub const Error = error{
     EmptySchema,
-    MalformedListAnnotation,
-    MalformedMapAnnotation,
     DuplicatePath,
     TruncatedFlat,
-    BadLeafIndex,
 } || std.mem.Allocator.Error;
 
 pub const GroupKind = enum {

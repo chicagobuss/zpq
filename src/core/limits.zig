@@ -22,13 +22,6 @@ pub const Limits = struct {
     /// level. Shares the budget of `expression_depth`.
     filter_group_depth: u32 = 33,
 
-    /// How deep arithmetic over aggregates nests (`sum(x) + 1 + ...`). Class: recursion in the result stage's
-    /// evaluator, which walks the expression once per result row.
-    post_aggregate_depth: u32 = 33,
-
-    /// How deep a HAVING clause nests. Class: recursion.
-    having_depth: u32 = 33,
-
     /// How deep an expression is printed for its default column name; a deeper one must be given an alias. Class:
     /// recursion.
     name_print_depth: u32 = 64,
@@ -39,9 +32,6 @@ pub const Limits = struct {
     /// raises what loops (chains) and nothing that recurses: the parser's own stack, the CTE and subquery counters and
     /// the expression caps above do not move with it, so raising it cannot move a crash point.
     max_expression_depth: u32 = 1000,
-
-    /// Tables one join reads. Class: storage: table sets are a `u64` bit set. DuckDB's own limit is 998.
-    join_tables: u32 = 64,
 
     /// Grouping sets one query makes (ROLLUP, CUBE, GROUPING SETS). Class: product: each set is a scan.
     grouping_sets: u32 = 64,

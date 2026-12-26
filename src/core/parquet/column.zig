@@ -1092,10 +1092,6 @@ pub fn ColumnChunkReader(comptime T: type) type {
             return oob != 0;
         }
 
-        /// Drain only the definition levels (count(col) needs nothing else). Pages are still
-        /// decompressed (V1 levels sit inside the compressed body); no value is decoded. Null for nested columns.
-        pub const LevelsResult = struct { def_levels: ?[]u32 };
-
         /// The next `def_out.len` leaves' definition levels, and no value of them, for a reader taken a slice at a
         /// time: a count(col) then reads the same pages whichever way its budget cuts the row group. Returns the leaves
         /// read, fewer only at the chunk's end.

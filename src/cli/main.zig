@@ -812,30 +812,25 @@ fn runUpdate(stmt: *zpq.engine.update.Statement, io: std.Io, options: *const Que
 /// What only a query, an option or a URL is refused for, and only before the query starts. Every other error exits
 /// with 1: it is about a file, a value or the memory, or a running query can end with it too.
 const refusals = [_][]const u8{
-    "BadArgs",                      "NoInputs",                    "NoMatches",             "SqlNotCompiledIn",             "UnknownColumn",               "UnknownFunction",
-    "UnknownAggFunc",               "WrongArity",                  "EmptyExpr",             "EmptyAggregate",               "EmptyColumnList",             "UnexpectedChar",
-    "UnexpectedEnd",                "BadNumber",                   "UnterminatedString",    "TypeMismatch",                 "ExpectedLParen",              "ExpectedRParen",
-    "ExpectedIdentifier",           "ExpectedWhere",               "ExpectedAggFunc",       "StarOnlyValidInCount",         "TrailingTokens",              "BadAggArg",
-    "AggregateMutexWithSelect",     "DuplicateOutputColumn",       "AmbiguousOutputColumn", "AmbiguousColumn",              "ExpressionTooDeep",           "GroupKeyAliasRequired",
-    "SqlParseError",                "OrderByNotSupported",         "LimitNotSupported",     "DistinctNotSupported",         "HavingNotSupported",          "MixedSelectNotSupported",
-    "UnsupportedStatement",         "SubqueryNotSupported",        "WindowNotSupported",    "ColumnMustBeGrouped",          "BadOutputUrl",                "DamagedAzureSas",
-    "BadOperator",                  "BadValue",                    "BloomFilterNeedsRows",  "BloomFilterUnsupportedColumn", "Unsigned64Operand",           "NullableNotSupported",
-    "NestedNotSupported",           "NestedRowOutputNotSupported", "UnbalancedParentheses", "FilterTooDeep",                "AggregateInGroupBy",          "HavingTypeMismatch",
-    "UnsupportedCase",              "UnsupportedType",             "DecimalScaleTooLarge",  "AvgDecimalScaleTooLarge",      "MissingOutputOrAggregate",    "SelectAliasRequired",
-    "ColumnsNotSupported",          "ColumnsNoMatch",              "ColumnsExcludeMissing", "WindowArgumentType",           "MultipleStatements",          "CteNotSupported",
-    "AggregateInWhere",             "WindowRangeKey",              "WindowRangeCast",       "MissingFromClause",            "MissingTableName",            "UnsupportedFromClause",
-    "UnsupportedAggType",           "UnsupportedCoalesce",         "UnsupportedColumnType", "UnlabelledColumn",             "INT96ReencodeNotSupported",   "NestedReencodeNotSupported",
-    "NestedFilterNotSupported",     "ModuloNotSupported",          "ExpressionInPredicate", "NestedColumnSelected",         "NestedAggregateNotSupported", "NestedGroupKeyNotSupported",
-    "UnsupportedDatePart",          "InvalidRegex",                "UnsupportedRegex",      "RegexTooBig",                  "TypedLiteralColumn",          "BadInterval",
-    "IntervalNotSupported",         "TemporalOutOfRange",          "IlikePatternNotAscii",  "PostAggNotSupported",          "UpdateWithoutWhere",          "UnparseError",
-    "SetOperationAll",              "SetOperationByName",          "SetOperationOrder",     "SetOperationNesting",          "InputOutputSame",             "OutputNotRegular",
-    "NoFiles",                      "GroupingSetsKey",             "GroupingSetsDistinct",  "GroupingSetsNesting",          "GroupingSetsGrouping",        "GroupingSetsTooMany",
-    "CteRecursive",                 "CteDuplicate",                "CteCircular",           "LateralNotSupported",          "JoinRowsNotSupported",        "JoinRowsShape",
-    "StarWithItemsNotSupported",    "GroupingSetsQualify",         "QueryTooDeep",          "PostAggregateTooDeep",         "UnsupportedQuery",            "UnsupportedFormat",
-    "UnsupportedColumn",            "UnsupportedStep",             "BadSetting",            "JoinKeyType",                  "JoinKeyTypeMismatch",         "UnsupportedJoin",
-    "UnsupportedAggregate",         "FloatArithmeticComparison",   "SetOperationColumns",   "SetOperationTypes",            "WindowDefaultType",           "WindowTimestampDefault",
-    "BadS3Url",                     "JoinMultiFileBuild",          "JoinNotLocal",          "CsvJoinNotSupported",          "UnknownEngine",               "CsvRemoteInput",
-    "ArrowLogicalTypeNotSupported",
+    "BadArgs",                  "NoInputs",                     "SqlNotCompiledIn",          "UnknownColumn",                "UnknownFunction",           "UnknownAggFunc",
+    "WrongArity",               "EmptyExpr",                    "EmptyAggregate",            "EmptyColumnList",              "UnexpectedChar",            "UnexpectedEnd",
+    "BadNumber",                "UnterminatedString",           "TypeMismatch",              "ExpectedLParen",               "ExpectedRParen",            "ExpectedIdentifier",
+    "ExpectedWhere",            "ExpectedAggFunc",              "StarOnlyValidInCount",      "TrailingTokens",               "BadAggArg",                 "AggregateMutexWithSelect",
+    "DuplicateOutputColumn",    "AmbiguousOutputColumn",        "AmbiguousColumn",           "ExpressionTooDeep",            "GroupKeyAliasRequired",     "SqlParseError",
+    "LimitNotSupported",        "DistinctNotSupported",         "HavingNotSupported",        "MixedSelectNotSupported",      "UnsupportedStatement",      "SubqueryNotSupported",
+    "WindowNotSupported",       "ColumnMustBeGrouped",          "BadOutputUrl",              "DamagedAzureSas",              "BadOperator",               "BadValue",
+    "BloomFilterNeedsRows",     "BloomFilterUnsupportedColumn", "Unsigned64Operand",         "NullableNotSupported",         "NestedNotSupported",        "UnbalancedParentheses",
+    "FilterTooDeep",            "UnsupportedCase",              "UnsupportedType",           "DecimalScaleTooLarge",         "SelectAliasRequired",       "ColumnsNotSupported",
+    "ColumnsNoMatch",           "ColumnsExcludeMissing",        "WindowArgumentType",        "MultipleStatements",           "AggregateInWhere",          "WindowRangeKey",
+    "WindowRangeCast",          "MissingTableName",             "UnsupportedAggType",        "UnlabelledColumn",             "INT96ReencodeNotSupported", "NestedReencodeNotSupported",
+    "NestedFilterNotSupported", "ModuloNotSupported",           "ExpressionInPredicate",     "NestedColumnSelected",         "UnsupportedDatePart",       "InvalidRegex",
+    "UnsupportedRegex",         "RegexTooBig",                  "TypedLiteralColumn",        "BadInterval",                  "IntervalNotSupported",      "TemporalOutOfRange",
+    "IlikePatternNotAscii",     "UpdateWithoutWhere",           "UnparseError",              "SetOperationAll",              "SetOperationByName",        "SetOperationOrder",
+    "SetOperationNesting",      "InputOutputSame",              "OutputNotRegular",          "NoFiles",                      "GroupingSetsNesting",       "GroupingSetsGrouping",
+    "GroupingSetsTooMany",      "CteRecursive",                 "CteDuplicate",              "CteCircular",                  "LateralNotSupported",       "QueryTooDeep",
+    "UnsupportedQuery",         "UnsupportedColumn",            "UnsupportedStep",           "BadSetting",                   "JoinKeyType",               "JoinKeyTypeMismatch",
+    "UnsupportedJoin",          "UnsupportedAggregate",         "FloatArithmeticComparison", "SetOperationColumns",          "SetOperationTypes",         "WindowDefaultType",
+    "WindowTimestampDefault",   "BadS3Url",                     "CsvRemoteInput",            "ArrowLogicalTypeNotSupported",
 };
 
 fn queryExitCode(err: anyerror, execution_started: bool) u8 {
@@ -1441,12 +1436,14 @@ test "what can't be asked for together is refused before an engine is chosen" {
 
 test "what an engine refuses or can't do exits with 2 before a query runs, and with 1 once it does" {
     for ([_]anyerror{
-        error.UnsupportedQuery,     error.UnsupportedFormat,            error.UnsupportedColumn,
-        error.UnsupportedStep,      error.InputOutputSame,              error.OutputNotRegular,
-        error.JoinKeyType,          error.JoinKeyTypeMismatch,          error.UnsupportedJoin,
-        error.UnsupportedAggregate, error.SetOperationColumns,          error.SetOperationTypes,
-        error.WindowDefaultType,    error.WindowTimestampDefault,       error.BadS3Url,
-        error.CsvRemoteInput,       error.ArrowLogicalTypeNotSupported,
+        error.UnsupportedQuery,       error.UnsupportedColumn,
+        error.UnsupportedStep,        error.InputOutputSame,
+        error.OutputNotRegular,       error.JoinKeyType,
+        error.JoinKeyTypeMismatch,    error.UnsupportedJoin,
+        error.UnsupportedAggregate,   error.SetOperationColumns,
+        error.SetOperationTypes,      error.WindowDefaultType,
+        error.WindowTimestampDefault, error.BadS3Url,
+        error.CsvRemoteInput,         error.ArrowLogicalTypeNotSupported,
     }) |err| {
         try std.testing.expectEqual(@as(u8, 2), queryExitCode(err, false));
         try std.testing.expectEqual(@as(u8, 1), queryExitCode(err, true));
@@ -1665,26 +1662,25 @@ test "every error that the planner or a parser raises exits with 2, or is known 
     // A new name fails here until somebody has said which of the two it is.
     const others = [_][]const u8{
         // About a file, the memory or the place where something is, not about the query.
-        "BadMagic",             "NotParquet",                 "TooSmall",            "SchemaMismatch",       "InvalidDecimalType",
-        "OpenFailed",           "AlignedJoinSnapshotChanged", "UnsupportedEncoding", "IntegerNotBigint",     "IntegerNotDouble",
-        "ExceededMemoryBudget", "OutOfMemory",                "Canceled",            "Overflow",
+        "BadMagic",             "NotParquet",          "TooSmall",             "SchemaMismatch",        "InvalidDecimalType",
+        "OpenFailed",           "UnsupportedEncoding", "IntegerNotBigint",     "IntegerNotDouble",      "ExceededMemoryBudget",
+        "OutOfMemory",          "Canceled",            "Overflow",
 
         // A value, also one that is computed before the query starts because it is constant.
-                    "DateOutOfRange",
-        "DecimalOverflow",      "Unsigned64OutOfRange",       "SubqueryRows",
+                    "DateOutOfRange",        "DecimalOverflow",
+        "Unsigned64OutOfRange", "SubqueryRows",
         // Checks of the engine's own work, and what its callers turn into another error.
-               "ColumnNotRead",        "MissingScalarProducer",
-        "ScalarNotReady",       "UnsupportedPlan",            "TooMany",             "LimitConflict",        "NullConstant",
-        "UnexpectedToken",      "Unnameable",
+               "ColumnNotRead",        "MissingScalarProducer", "ScalarNotReady",
+        "UnsupportedPlan",      "TooMany",             "LimitConflict",        "NullConstant",          "UnexpectedToken",
+        "Unnameable",
         // Only fan-out ends with these, and its command exits with 1 for every error.
-                        "CannotSplit",         "NotPrepared",          "UnknownOrderColumn",
-        "UnexpectedProduct",    "UnexpectedFileRead",         "BadMetadata",
+                  "CannotSplit",         "NotPrepared",          "UnknownOrderColumn",    "UnexpectedProduct",
+        "UnexpectedFileRead",   "BadMetadata",
         // Joins of requests in JSON, which the Lambda and fan-out have. No option of the CLI asks for one.
-                "JoinKeyNotFound",      "JoinNotInComposite",
-        "AlignedJoinKeyType",   "AlignedJoinUnordered",       "AlignedJoinNoKeys",   "InexactSourceVersion",
+                "JoinKeyNotFound",      "JoinNotInComposite",    "AlignedJoinKeyType",
+        "AlignedJoinUnordered", "AlignedJoinNoKeys",   "InexactSourceVersion",
         // Only a program that fills in the library's own types can cause these.
-        "InvalidPlan",
-        "InvalidBoundPlan",
+        "InvalidPlan",           "InvalidBoundPlan",
     };
     const io = std.testing.io;
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -1743,6 +1739,63 @@ test "every error that the planner or a parser raises exits with 2, or is known 
     }
     try std.testing.expect(met > 400);
     try std.testing.expectEqual(0, unknown);
+
+    // Every listed name must also be raised somewhere in non-test src/ (outside frontend.zig).
+    const Scan = struct {
+        fn isSkippedFile(name: []const u8) bool {
+            return std.mem.eql(u8, name, "tests.gen.zig") or
+                std.mem.endsWith(u8, name, "_tests.zig") or
+                std.mem.endsWith(u8, name, "_test.zig") or
+                std.mem.startsWith(u8, name, "tests_") or
+                std.mem.startsWith(u8, name, "test_") or
+                std.mem.startsWith(u8, name, "fake_");
+        }
+        fn collect(io_: std.Io, a: std.mem.Allocator, rel: []const u8, out_set: *std.StringHashMapUnmanaged(void)) !void {
+            var d = try std.Io.Dir.cwd().openDir(io_, rel, .{ .iterate = true });
+            defer d.close(io_);
+            var it = d.iterate();
+            while (try it.next(io_)) |entry| {
+                const full = try std.fs.path.join(a, &.{ rel, entry.name });
+                if (entry.kind == .directory) {
+                    try collect(io_, a, full, out_set);
+                    continue;
+                }
+                if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".zig")) continue;
+                if (std.mem.eql(u8, full, "src/frontend.zig") or isSkippedFile(entry.name)) continue;
+                const text = try std.Io.Dir.cwd().readFileAlloc(io_, full, a, .limited(16 << 20));
+                var in_test = false;
+                var ls = std.mem.splitScalar(u8, text, '\n');
+                while (ls.next()) |line| {
+                    if (std.mem.startsWith(u8, line, "test \"") or std.mem.startsWith(u8, line, "test {")) in_test = true;
+                    defer if (std.mem.startsWith(u8, line, "}")) {
+                        in_test = false;
+                    };
+                    if (in_test) continue;
+                    const code = line[0 .. std.mem.indexOf(u8, line, "//") orelse line.len];
+                    for ([_][]const u8{ "return error.", "orelse error.", "else error.", "=> error.", "= error.", ") error." }) |raises| {
+                        var from: usize = 0;
+                        while (std.mem.indexOfPos(u8, code, from, raises)) |at| {
+                            from = at + raises.len;
+                            if (raises[0] == '=' and at > 0 and (code[at - 1] == '=' or code[at - 1] == '!')) continue;
+                            var end = from;
+                            while (end < code.len and (std.ascii.isAlphanumeric(code[end]) or code[end] == '_')) end += 1;
+                            if (end > from) try out_set.put(a, code[from..end], {});
+                        }
+                    }
+                }
+            }
+        }
+    };
+    var raised: std.StringHashMapUnmanaged(void) = .empty;
+    try Scan.collect(io, arena.allocator(), "src", &raised);
+    var unraised: usize = 0;
+    for (refusals ++ others) |known| {
+        if (!raised.contains(known)) {
+            unraised += 1;
+            std.debug.print("refusals/others lists {s}, but nothing in non-test src/ raises error.{s}\n", .{ known, known });
+        }
+    }
+    try std.testing.expectEqual(0, unraised);
 }
 
 test "CLI outlet hides SAS across engine -o, percent-encoded 404, schema, and --summary=json" {

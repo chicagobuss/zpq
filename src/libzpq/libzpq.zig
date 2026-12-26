@@ -89,10 +89,6 @@ pub const Ctx = struct {
     runners: Runners = .{},
     /// Set by `zpq_shutdown` (and so by `zpq_close`): new calls are refused with ZPQ_ECLOSED.
     closing: bool = false,
-    /// Reserved for the ETag-validated object cache (F5). It will charge its bytes to `budget` as evictable,
-    /// register itself as `budget.reclaimer` so a waiting query can evict before it blocks, and be freed in
-    /// `zpq_close` after the queries drain. Nothing lives here yet.
-    object_cache: void = {},
 
     fn admission(self: *Ctx) service.Admission {
         return .{ .ctx = self, .acquireFn = admit, .releaseFn = release, .ceiling = self.budget.ceiling };

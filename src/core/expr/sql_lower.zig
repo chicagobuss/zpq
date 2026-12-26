@@ -12,7 +12,7 @@ const limits = @import("../limits.zig");
 const filter = @import("../filter/ast.zig");
 const metadata = @import("../parquet/metadata.zig");
 const lits = @import("sql_literals.zig");
-const Error = parser.Error || error{ SqlParseError, UnparseError, BadInterval, IntervalNotSupported, ExpressionInPredicate, WrongArity, UnsupportedColumnType, ModuloNotSupported };
+const Error = parser.Error || error{ SqlParseError, UnparseError, BadInterval, IntervalNotSupported, ExpressionInPredicate, WrongArity, ModuloNotSupported };
 
 /// Whether `node` reads a column anywhere beneath it.
 pub fn readsColumn(node: *const c.LpNode) !bool {
@@ -55,7 +55,6 @@ pub const Lower = struct {
     report: Report = .{},
     diag: ?*Diag = null,
     hidden: std.ArrayList(*const c.LpNode) = .empty,
-    rows: std.ArrayList(syntax.RowKey) = .empty,
 
     fn refuseInterval(self: *const Lower) error{IntervalNotSupported} {
         self.report.print("sql: INTERVAL is supported only added to or subtracted from a DATE or TIMESTAMP\n", .{});

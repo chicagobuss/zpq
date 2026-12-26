@@ -1028,7 +1028,6 @@ fn engineError(allocator: std.mem.Allocator, err: anyerror, diag: *const Diag) !
     // Sink details are CLI diagnostics; keep the public service/ABI error vocabulary stable.
     const public_err = switch (err) {
         error.NoSpaceLeft, error.BrokenPipe, error.CloseFailed => error.WriteFailed,
-        error.AlignedJoinSnapshotChanged => error.InputChanged,
         else => err,
     };
     try w.print("{{\"error\":\"engine\",\"reason\":\"{s}\"", .{@errorName(public_err)});

@@ -316,6 +316,10 @@ at query 0. Study names identify the dataset and query shape in [the benchmark s
   writing a value that cannot be decoded.
 - `UPDATE` now patches per-page `OffsetIndex` unencoded byte counts whenever any edited page changes length, even when
   opposing page changes cancel across the chunk.
+- A file that `UPDATE` changed in 0.6.0 to 0.6.4 can still have a bound marked exact that isn't, or lack its
+  `nan_count`. A plain copy or another `UPDATE` can keep both faults.
+  [Files written by 0.6.0 to 0.6.4](docs/statistics-trust.md#files-written-by-060-to-064) says how to write such a file
+  again with correct statistics.
 - In 0.6.4, `--profile` or `profile_url` naming an input or output could replace the data with a
   trace, even on a failed request. zpq now checks named and expanded inputs and the destination,
   including redirected stdout when it carries the answer. The CLI exits 2. Requests report

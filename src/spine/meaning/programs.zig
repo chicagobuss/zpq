@@ -464,7 +464,7 @@ pub const Programs = struct {
             if (place.presence) meaning.* = .boolean;
         }
         var field = prog.field;
-        if (prog.does == .column) field.meaning = read_meanings[0];
+        if (prog.does == .column and places[0].presence) field = .{ .name = field.name, .meaning = .boolean, .nullable = field.nullable };
         const new_id = try p.add(.{
             .does = switch (prog.does) {
                 .column => |slot| .{ .column = map[slot].?.slot },

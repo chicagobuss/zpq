@@ -747,17 +747,17 @@ test "partial: a worker needn't care for what is made of the groups" {
 
 test "partial: files may disagree on a type if the query only asks which rows have a value" {
     var table: Table = undefined;
-    try table.init("u, NULLIF(u % 7, 3) AS x");
+    try table.init("NULLIF(u % 7, 3) AS h, u AS g");
     defer table.deinit();
-    const from = " AS x FROM 'ci/fixtures/parquet/census_topk.parquet' WHERE u % 7 % 5 = ";
-    try table.write("1.parquet", "SELECT u, CASE WHEN u % 3 = 0 THEN s END" ++ from ++ "1");
-    try table.write("4.parquet", "SELECT g AS u, h AS x FROM 'ci/fixtures/parquet/mixed_float16.parquet'");
+    try table.write("1.parquet", "SELECT CASE WHEN u % 3 = 0 THEN s END AS h, u AS g FROM 'ci/fixtures/parquet/census_topk.parquet' WHERE u % 7 % 5 = 1");
+    // Its bytes: what a query makes of a FLOAT16 is written as a DOUBLE.
+    try std.Io.Dir.cwd().copyFile("ci/fixtures/parquet/mixed_float16.parquet", table.tmp.dir, "4.parquet", std.Io.Threaded.global_single_threaded.io(), .{});
     const shares: []const []const usize = &.{ &.{0}, &.{ 1, 2 }, &.{3}, &.{4} };
     for ([_][]const u8{
-        "SELECT count(*) AS n, count(x) AS a FROM $",
-        "SELECT u % 10 AS k, count(*) AS n, count(x) AS a FROM $ GROUP BY 1",
-        "SELECT CASE WHEN x IS NULL THEN 1 ELSE 2 END AS k, count(*) AS n, sum(u) AS a FROM $ GROUP BY 1",
-        "SELECT u % 10 AS k, sum(u) AS a FROM $ WHERE x IS NOT NULL GROUP BY 1",
+        "SELECT count(*) AS n, count(h) AS a FROM $",
+        "SELECT g % 10 AS k, count(*) AS n, count(h) AS a FROM $ GROUP BY 1",
+        "SELECT CASE WHEN h IS NULL THEN 1 ELSE 2 END AS k, count(*) AS n, sum(g) AS a FROM $ GROUP BY 1",
+        "SELECT g % 10 AS k, sum(g) AS a FROM $ WHERE h IS NOT NULL GROUP BY 1",
     }) |sql| {
         errdefer std.debug.print("{s}\n", .{sql});
         const want = try table.alone(sql);
@@ -768,7 +768,7 @@ test "partial: files may disagree on a type if the query only asks which rows ha
     }
     // Its values are another matter: no type suits all files.
     var q: Query = undefined;
-    const question = asked("SELECT max(x) AS a FROM t");
+    const question = asked("SELECT max(h) AS a FROM t");
     try t.expectError(error.SplitTypesDiffer, table.merged(question, try table.answered(question, &.{ &.{0}, &.{1} }, .{ .workers = 1 }), &.{ 0, 1 }));
     try t.expectError(error.SchemaMismatch, q.initCut(t.allocator, question, &table.paths, .{}, null, null));
 }

@@ -217,14 +217,9 @@ pub const Written = struct {
     max_result_bytes: usize = std.math.maxInt(usize),
 };
 
-fn ensurePoolOutput(
-    ctx: *anyopaque,
-    gpa: std.mem.Allocator,
-    creds: engine.output_remote.Credentials,
-    bucket: []const u8,
-) anyerror!*engine.output_remote.OutputLane {
+fn ensurePoolOutput(ctx: *anyopaque, gpa: std.mem.Allocator) anyerror!*engine.output_remote.OutputLane {
     const self: *handler.PersistentPool = @ptrCast(@alignCast(ctx));
-    return self.ensureOutput(gpa, creds, bucket);
+    return self.ensureOutput(gpa);
 }
 
 /// Writes a Parquet file. It is there in full or not at all, and then the response says what was written.

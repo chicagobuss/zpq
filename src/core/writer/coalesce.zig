@@ -37,7 +37,6 @@ const Page = struct {
     drop_header_stats: bool = false,
 };
 const Column = struct {
-    ci: usize,
     elem: schema.SchemaElement,
     codec: schema.CompressionCodec,
     /// The pages' definition levels, the same in every source. Each source was asked by its own name for the column:
@@ -59,22 +58,20 @@ pub const Plan = struct {
     rows: u64,
     strip_carried_claims: bool = false,
     /// Null ends a run early; all admission precedes output. Callers retain whole-group copy for a single source.
-    pub fn init(a: std.mem.Allocator, sources: []const Source, kept: ?[]const usize, opts: Options) !?Plan {
+    pub fn init(a: std.mem.Allocator, sources: []const Source, opts: Options) !?Plan {
         if (sources.len < 2) return null;
         const first = sources[0];
-        const columns = try a.alloc(Column, if (kept) |k| k.len else first.rg.columns.items.len);
+        const columns = try a.alloc(Column, first.rg.columns.items.len);
         var rows: u64 = 0;
         for (sources) |s| {
             if (s.rg.num_rows < 0 or s.rg.columns.items.len != first.rg.columns.items.len) return null;
             rows += @intCast(s.rg.num_rows);
         }
-        for (columns, 0..) |*col, oi| {
-            const ci = if (kept) |k| k[oi] else oi;
+        for (columns, 0..) |*col, ci| {
             const cm0 = first.rg.columns.items[ci].meta_data orelse return null;
             const elem = (first.meta.storedSchema(cm0.leaf) orelse return null).element;
             if (schema.isFloat16(elem)) return null;
             col.* = .{
-                .ci = ci,
                 .elem = elem,
                 .codec = cm0.codec,
                 .max_def = (first.meta.storedLevels(cm0.leaf) orelse return null).max_def,
@@ -272,8 +269,8 @@ pub const Plan = struct {
             if (has_filter and filters_complete) {
                 var header: [bloom.max_header_bytes]u8 = undefined;
                 col.filter = try std.mem.concat(a, u8, &.{ bloom.writeHeader(@intCast(filter_bits.?.len), &header), filter_bits.? });
-            } else if (oi < opts.filter_fpp.len) {
-                if (opts.filter_fpp[oi]) |fpp| if (elem.supportsBloom()) {
+            } else if (ci < opts.filter_fpp.len) {
+                if (opts.filter_fpp[ci]) |fpp| if (elem.supportsBloom()) {
                     if (col.has_dictionary and col.all_dictionary) {
                         var b = try bloom.Builder.init(a, col.entries.items.len, fpp);
                         defer b.deinit(a);
@@ -299,8 +296,8 @@ pub const Plan = struct {
         out: anytype,
     ) !schema.RowGroup {
         var columns: std.ArrayList(schema.ColumnChunk) = .empty;
-        for (p.columns) |col| {
-            var chunk = fast.shiftChunk(&p.sources[0].rg.columns.items[col.ci], 0);
+        for (p.columns, 0..) |col, ci| {
+            var chunk = fast.shiftChunk(&p.sources[0].rg.columns.items[ci], 0);
             const cm = &chunk.meta_data.?;
             cm.leaf = .none; // of the file it came from
             cm.encodings = .empty;
@@ -311,7 +308,7 @@ pub const Plan = struct {
             cm.dictionary_page_offset = null;
             cm.index_page_offset = null;
             chunk.bloom_out = try a.dupe(u8, col.filter);
-            for (p.sources) |s| for (s.rg.columns.items[col.ci].meta_data.?.encodings.items) |e| {
+            for (p.sources) |s| for (s.rg.columns.items[ci].meta_data.?.encodings.items) |e| {
                 if (std.mem.indexOfScalar(schema.Encoding, cm.encodings.items, e) == null) try cm.encodings.append(a, e);
             };
             const start = out.pos();
@@ -698,7 +695,7 @@ test "coalesce dictionaries remap indices across V1 V2 and PLAIN pages; indexes 
         try testSource(a, &.{ 20, 30 }, &.{ 0, 1, 1, 0 }, true, false),
         try testSource(a, null, &.{ 40, 50 }, false, false),
     };
-    const plan = (try Plan.init(a, &sources, null, .{})).?;
+    const plan = (try Plan.init(a, &sources, .{})).?;
     var out: TestOut = .{ .arena = a };
     const rg = try plan.write(a, &out);
     var reader = @import("../parquet/column.zig").ColumnChunkReader(i32).init(out.buffer.items, .UNCOMPRESSED, .{ .max_def = 0, .max_rep = 0 }, a);
@@ -714,7 +711,7 @@ test "coalesce dictionaries remap indices across V1 V2 and PLAIN pages; indexes 
         try std.testing.expectEqual(loc.compressed_page_size, @as(i32, @intCast(r.pos)) + h.compressed_page_size);
         if (h.crc) |crc| try std.testing.expectEqual(@as(u32, @bitCast(crc)), std.hash.Crc32.hash(out.buffer.items[@as(usize, @intCast(loc.offset)) + r.pos ..][0..@intCast(h.compressed_page_size)]));
     }
-    try std.testing.expect((try Plan.init(a, sources[0..2], null, .{ .dictionary_limit = 8 })) == null);
+    try std.testing.expect((try Plan.init(a, sources[0..2], .{ .dictionary_limit = 8 })) == null);
 }
 
 test "coalesce: files that spell a column in other letters keep its rows, whichever comes first" {
@@ -732,7 +729,7 @@ test "coalesce: files that spell a column in other letters keep its rows, whiche
             try testColumn(a, names[0], &.{ 10, 20 }, &.{ 0, 1, 0 }, v2, defs),
             try testColumn(a, names[1], &.{ 30, 20 }, &.{ 0, 1, 1 }, v2, defs),
         };
-        const plan = (try Plan.init(a, &sources, null, .{})).?;
+        const plan = (try Plan.init(a, &sources, .{})).?;
         var out: TestOut = .{ .arena = a };
         const rg = try plan.write(a, &out);
         try std.testing.expectEqualStrings(names[0], rg.columns.items[0].meta_data.?.path_in_schema.items[0]);
@@ -752,7 +749,7 @@ test "coalesce empty dictionaries with all NULL chunks have no fabricated values
     defer arena.deinit();
     const a = arena.allocator();
     const sources = [_]Source{ try testSource(a, &.{}, &.{ 0, 0, 0 }, false, true), try testSource(a, &.{}, &.{ 0, 0 }, true, true) };
-    const plan = (try Plan.init(a, &sources, null, .{})).?;
+    const plan = (try Plan.init(a, &sources, .{})).?;
     var out: TestOut = .{ .arena = a };
     const rg = try plan.write(a, &out);
     try std.testing.expectEqual(@as(i64, 5), rg.num_rows);
@@ -779,8 +776,8 @@ test "coalesce Bloom unions and dictionary rebuilds cover every source value" {
     }
     for (0..2) |mode| {
         if (mode == 1) sources[1].rg.columns.items[0].bloom_out = &.{};
-        if (mode == 1) try std.testing.expectEqual(@as(usize, 0), (try Plan.init(a, &sources, null, .{})).?.columns[0].filter.len);
-        const plan = (try Plan.init(a, &sources, null, .{ .filter_fpp = &.{0.01} })).?;
+        if (mode == 1) try std.testing.expectEqual(@as(usize, 0), (try Plan.init(a, &sources, .{})).?.columns[0].filter.len);
+        const plan = (try Plan.init(a, &sources, .{ .filter_fpp = &.{0.01} })).?;
         const bits = bloom.bitset(plan.columns[0].filter).?;
         for ([_]i32{ 10, 20, 30 }) |v| {
             var raw: [4]u8 = undefined;
@@ -796,12 +793,12 @@ test "coalesce Bloom unions and dictionary rebuilds cover every source value" {
         different.insert(bloom.hashBytes(&raw));
     }
     sources[1].rg.columns.items[0].bloom_out = try different.serialize(a);
-    try std.testing.expectEqual(@as(usize, 0), (try Plan.init(a, &sources, null, .{})).?.columns[0].filter.len);
-    const rebuilt = (try Plan.init(a, &sources, null, .{ .filter_fpp = &.{0.01} })).?;
+    try std.testing.expectEqual(@as(usize, 0), (try Plan.init(a, &sources, .{})).?.columns[0].filter.len);
+    const rebuilt = (try Plan.init(a, &sources, .{ .filter_fpp = &.{0.01} })).?;
     try std.testing.expect(rebuilt.columns[0].filter.len > 0);
     sources[1] = try testSource(a, null, &.{ 30, 40 }, false, false);
-    try std.testing.expectEqual(@as(usize, 0), (try Plan.init(a, &sources, null, .{})).?.columns[0].filter.len);
-    const mixed = (try Plan.init(a, &sources, null, .{ .filter_fpp = &.{0.01} })).?;
+    try std.testing.expectEqual(@as(usize, 0), (try Plan.init(a, &sources, .{})).?.columns[0].filter.len);
+    const mixed = (try Plan.init(a, &sources, .{ .filter_fpp = &.{0.01} })).?;
     for ([_]i32{ 10, 20, 30, 40 }) |v| {
         var raw: [4]u8 = undefined;
         std.mem.writeInt(i32, &raw, v, .little);
@@ -814,7 +811,7 @@ test "coalesce and whole copies create no unrequested Bloom filters" {
     defer arena.deinit();
     const a = arena.allocator();
     const s = try testSource(a, &.{ 10, 20 }, &.{ 0, 1 }, false, false);
-    const plan = (try Plan.init(a, &.{ s, s }, null, .{})).?;
+    const plan = (try Plan.init(a, &.{ s, s }, .{})).?;
     try std.testing.expectEqual(@as(usize, 0), plan.columns[0].filter.len);
 }
 
@@ -843,7 +840,7 @@ test "coalesce owned window sources retain runtime filters and decode after the 
     try std.testing.expectEqualSlices(u8, filter, relocated.bloom_out);
     @memset(@constCast(source.bytes), 0);
     const pair = [_]Source{ owned, owned };
-    const plan = (try Plan.init(a, &pair, null, .{})).?;
+    const plan = (try Plan.init(a, &pair, .{})).?;
     var out: TestOut = .{ .arena = a };
     _ = try plan.write(a, &out);
     var reader = @import("../parquet/column.zig").ColumnChunkReader(i32).init(out.buffer.items, .UNCOMPRESSED, .{ .max_def = 0, .max_rep = 0 }, a);
@@ -867,7 +864,7 @@ test "coalesce numeric dictionary collisions preserve IDs when promoting the enc
         found += 1;
     }
     const sources = [_]Source{ try testSource(a, &keys, &ids, false, false), try testSource(a, &keys, &ids, true, false) };
-    const p = (try Plan.init(a, &sources, null, .{})).?;
+    const p = (try Plan.init(a, &sources, .{})).?;
     var out: TestOut = .{ .arena = a };
     _ = try p.write(a, &out);
     var r = @import("../parquet/column.zig").ColumnChunkReader(i32).init(out.buffer.items, .UNCOMPRESSED, .{ .max_def = 0, .max_rep = 0 }, a);
@@ -910,7 +907,7 @@ test "coalesce seven-byte fixed dictionary keys preserve raw entries and remap o
         s.meta.row_groups.items[0].num_rows = values.len;
         @constCast(s.meta).num_rows = values.len;
     }
-    const plan = (try Plan.init(a, &sources, null, .{})).?;
+    const plan = (try Plan.init(a, &sources, .{})).?;
     try std.testing.expectEqual(@as(usize, 2), plan.columns[0].entries.items.len);
     try std.testing.expectEqualSlices(u32, &.{ 0, 1 }, plan.columns[0].maps[0]);
     try std.testing.expectEqualSlices(u32, &.{ 1, 0 }, plan.columns[0].maps[1]);
@@ -927,7 +924,7 @@ test "review: zero-byte chunks refuse merging and can be staged at EOF" {
     cm.total_compressed_size = 0;
     cm.total_uncompressed_size = 0;
     cm.data_page_offset = @intCast(s.bytes.len);
-    try std.testing.expect((try Plan.init(a, &.{ s, s }, null, .{})) == null);
+    try std.testing.expect((try Plan.init(a, &.{ s, s }, .{})) == null);
 }
 
 test "review: NaN chunk bounds are discarded without comparison" {
@@ -941,7 +938,7 @@ test "review: NaN chunk bounds are discarded without comparison" {
         s.rg.columns.items[0].meta_data.?.type = .FLOAT;
         s.rg.columns.items[0].meta_data.?.statistics = .{ .min_value = &nan, .max_value = &nan, .null_count = 0 };
     }
-    const plan = (try Plan.init(a, &sources, null, .{})).?;
+    const plan = (try Plan.init(a, &sources, .{})).?;
     try std.testing.expect(plan.columns[0].statistics.?.min_value == null);
 }
 
@@ -985,7 +982,7 @@ test "coalesce: index-only page bounds propagate OutOfMemory instead of dropping
             var arena = std.heap.ArenaAllocator.init(alloc);
             defer arena.deinit();
             const aa = arena.allocator();
-            const plan = (try Plan.init(aa, srcs, null, .{})).?;
+            const plan = (try Plan.init(aa, srcs, .{})).?;
             var out: TestOut = .{ .arena = aa };
             const rg = try plan.write(aa, &out);
             const ci = rg.columns.items[0].column_index_out;
@@ -1000,7 +997,7 @@ test "coalesce: index-only page bounds propagate OutOfMemory instead of dropping
     {
         var arena = std.heap.ArenaAllocator.init(a);
         defer arena.deinit();
-        const plan = (try Plan.init(arena.allocator(), &sources, null, .{})).?;
+        const plan = (try Plan.init(arena.allocator(), &sources, .{})).?;
         try std.testing.expectEqual(@as(usize, 2), plan.columns[0].pages.items.len);
         try std.testing.expect(plan.columns[0].pages.items[0].stats != null);
         try std.testing.expect(plan.columns[0].pages.items[1].stats != null);
@@ -1031,7 +1028,7 @@ test "coalesce: index-only page bounds propagate OutOfMemory instead of dropping
     bad0.rg = bad_rg;
     var bad_arena = std.heap.ArenaAllocator.init(a);
     defer bad_arena.deinit();
-    const bad_plan = (try Plan.init(bad_arena.allocator(), &.{ bad0, s1 }, null, .{})).?;
+    const bad_plan = (try Plan.init(bad_arena.allocator(), &.{ bad0, s1 }, .{})).?;
     try std.testing.expect(bad_plan.columns[0].pages.items[0].stats == null);
     try std.testing.expect(bad_plan.columns[0].pages.items[1].stats != null);
 }
@@ -1084,7 +1081,7 @@ test "coalesce never promotes deprecated min/max whose order disagrees with type
                     .null_count = 0,
                 };
             }
-            const plan = (try Plan.init(a, &.{ s0, s1 }, null, .{})).?;
+            const plan = (try Plan.init(a, &.{ s0, s1 }, .{})).?;
             const st = plan.columns[0].statistics.?;
             try std.testing.expect(st.min == null and st.max == null);
             try std.testing.expectEqual(c.keep, st.min_value != null and st.max_value != null);
@@ -1109,7 +1106,7 @@ test "coalesce never promotes deprecated min/max whose order disagrees with type
             s.rg.columns.items[0].meta_data.?.writer_stats = @import("../parquet/writer_statistics.zig").policy(s.meta.created_by, .BYTE_ARRAY, .{ .element = elem.* });
             s.rg.columns.items[0].meta_data.?.statistics = .{ .min = "\xc3\xa9", .max = "a", .null_count = 0 };
         }
-        try std.testing.expect((try Plan.init(a, &.{ mr0, mr1 }, null, .{})) == null);
+        try std.testing.expect((try Plan.init(a, &.{ mr0, mr1 }, .{})) == null);
     }
 
     // 2. Foreign column_orders = [99] drops chunk bounds and ColumnIndex on coalesce.
@@ -1122,7 +1119,7 @@ test "coalesce never promotes deprecated min/max whose order disagrees with type
     const hi = [_]u8{ 2, 0, 0, 0 };
     f0.rg.columns.items[0].meta_data.?.statistics = .{ .min_value = &lo, .max_value = &hi, .null_count = 0 };
     f1.rg.columns.items[0].meta_data.?.statistics = .{ .min_value = &lo, .max_value = &hi, .null_count = 0 };
-    const fplan = (try Plan.init(a, &.{ f0, f1 }, null, .{})).?;
+    const fplan = (try Plan.init(a, &.{ f0, f1 }, .{})).?;
     try std.testing.expect(fplan.columns[0].statistics.?.min_value == null);
     var out: TestOut = .{ .arena = a };
     const rg = try fplan.write(a, &out);
@@ -1184,7 +1181,7 @@ test "coalesce omits float ColumnIndex from page-header stats and keeps dict ind
         }.go;
         const s0 = try makeFloatSrc(a);
         const s1 = try makeFloatSrc(a);
-        const plan = (try Plan.init(a, &.{ s0, s1 }, null, .{})).?;
+        const plan = (try Plan.init(a, &.{ s0, s1 }, .{})).?;
         var out: TestOut = .{ .arena = a };
         const rg = try plan.write(a, &out);
         try std.testing.expectEqual(@as(usize, 0), rg.columns.items[0].column_index_out.len);
@@ -1195,7 +1192,7 @@ test "coalesce omits float ColumnIndex from page-header stats and keeps dict ind
     {
         const s0 = try testSource(a, &.{ 42, 42 }, &.{ 0, 1 }, false, false);
         const s1 = try testSource(a, &.{42}, &.{0}, false, false);
-        const plan = (try Plan.init(a, &.{ s0, s1 }, null, .{})).?;
+        const plan = (try Plan.init(a, &.{ s0, s1 }, .{})).?;
         try std.testing.expectEqual(@as(usize, 1), plan.columns[0].entries.items.len);
         var out: TestOut = .{ .arena = a };
         const rg = try plan.write(a, &out);
@@ -1319,7 +1316,7 @@ test "coalesce strips untrusted page-header stats and does not resurrect them on
     {
         const f0 = try makeUtf8Src(a, &.{ "a", "B", "c" }, "custom", 99, .{ .min_value = "a", .max_value = "c", .null_count = 0 }, .{ .min_value = "a", .max_value = "c", .null_count = 0 });
         const f1 = try makeUtf8Src(a, &.{ "d", "e" }, "custom", schema.COLUMN_ORDER_TYPE_DEFINED, .{ .min_value = "d", .max_value = "e", .null_count = 0 }, .{ .min_value = "d", .max_value = "e", .null_count = 0 });
-        const plan1 = (try Plan.init(a, &.{ f0, f1 }, null, .{})).?;
+        const plan1 = (try Plan.init(a, &.{ f0, f1 }, .{})).?;
         var out1: TestOut = .{ .arena = a };
         const mid_rg = try plan1.write(a, &out1);
         try std.testing.expect(mid_rg.columns.items[0].meta_data.?.statistics.?.min_value == null);
@@ -1334,7 +1331,7 @@ test "coalesce strips untrusted page-header stats and does not resurrect them on
         mid_meta.row_groups.items[0].columns.items[0].meta_data.?.leaf = .of(0);
         const mid_src: Source = .{ .bytes = out1.buffer.items, .meta = mid_meta, .rg = &mid_meta.row_groups.items[0] };
         const f2 = try makeUtf8Src(a, &.{ "f", "g" }, schema.ZPQ_CREATED_BY, schema.COLUMN_ORDER_TYPE_DEFINED, .{ .min_value = "f", .max_value = "g", .null_count = 0 }, null);
-        const plan2 = (try Plan.init(a, &.{ mid_src, f2 }, null, .{})).?;
+        const plan2 = (try Plan.init(a, &.{ mid_src, f2 }, .{})).?;
         var out2: TestOut = .{ .arena = a };
         const final_rg = try plan2.write(a, &out2);
         try std.testing.expect(final_rg.columns.items[0].meta_data.?.statistics == null or final_rg.columns.items[0].meta_data.?.statistics.?.min_value == null);
@@ -1346,7 +1343,7 @@ test "coalesce strips untrusted page-header stats and does not resurrect them on
     {
         const s0 = try makeUtf8Src(a, &.{ "a", "B", "c" }, schema.ZPQ_CREATED_BY, schema.COLUMN_ORDER_TYPE_DEFINED, .{ .null_count = 0 }, .{ .min_value = "a", .max_value = "c", .null_count = 0 });
         const s1 = try makeUtf8Src(a, &.{ "d", "e" }, schema.ZPQ_CREATED_BY, schema.COLUMN_ORDER_TYPE_DEFINED, .{ .min_value = "d", .max_value = "e", .null_count = 0 }, null);
-        const plan = (try Plan.init(a, &.{ s0, s1 }, null, .{})).?;
+        const plan = (try Plan.init(a, &.{ s0, s1 }, .{})).?;
         var out: TestOut = .{ .arena = a };
         const rg = try plan.write(a, &out);
         try std.testing.expectEqual(@as(usize, 0), rg.columns.items[0].column_index_out.len);
@@ -1357,7 +1354,7 @@ test "coalesce strips untrusted page-header stats and does not resurrect them on
     {
         const s0 = try makeUtf8Src(a, &.{ "a", "\xc3\xa9" }, "custom", schema.COLUMN_ORDER_TYPE_DEFINED, .{ .min_value = "a", .max_value = "\xc3\xa9", .null_count = 0 }, .{ .min = "\xc3\xa9", .max = "a", .null_count = 0 });
         const s1 = try makeUtf8Src(a, &.{ "b", "m" }, "custom", schema.COLUMN_ORDER_TYPE_DEFINED, .{ .min_value = "b", .max_value = "m", .null_count = 0 }, null);
-        const plan = (try Plan.init(a, &.{ s0, s1 }, null, .{})).?;
+        const plan = (try Plan.init(a, &.{ s0, s1 }, .{})).?;
         var out: TestOut = .{ .arena = a };
         _ = try plan.write(a, &out);
         try std.testing.expect(!try hasPageStats(a, out.buffer.items));
@@ -1373,7 +1370,7 @@ test "coalesce writeWithScratch matches write byte-for-byte while reusing a sepa
         try testSource(a, &.{ 20, 30 }, &.{ 0, 1, 1, 0 }, true, false),
         try testSource(a, null, &.{ 40, 50 }, false, false),
     };
-    const plan = (try Plan.init(a, &sources, null, .{})).?;
+    const plan = (try Plan.init(a, &sources, .{})).?;
     var out_a: TestOut = .{ .arena = a };
     const rg_a = try plan.write(a, &out_a);
 

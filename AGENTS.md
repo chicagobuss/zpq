@@ -63,6 +63,10 @@ OS contracts, libzpq and the architecture check.
 - Size batches and partitions from the runtime cache sizes (`src/core/hw.zig`), with forced-path controls for test
   coverage. Hardware choices must not change output bytes; floating-point reductions keep their canonical order.
 - Every allocation a query holds draws from the memory ledger (`src/core/memory.zig`) before it allocates.
+- Assertions vs errors: release binaries build with `ReleaseFast`, which strips `std.debug.assert`. Use
+  `std.debug.assert` only for programmer invariants that only a fault in zpq itself can break. Anything that a file, a
+  request, or a user can cause, or that would emit a damaged file, returns an error in every build; when unsure, make it
+  an error.
 - Source lines: 120 columns, by convention (`zig fmt` doesn't wrap). Human-facing output (`src/cli/help/`, errors)
   wraps at 80. Never put line breaks in JSON output format strings.
 - Comments say why, not what: invariants, lifetimes, determinism, and the bug a line guards against. Keep them short.

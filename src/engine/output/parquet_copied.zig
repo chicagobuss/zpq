@@ -1251,8 +1251,6 @@ pub const Group = struct {
         const sources = try ea.alloc(fastpath.coalesce.Source, rem.len);
         const fds = try ea.alloc(?std.posix.fd_t, rem.len);
         const stamps = try ea.alloc(?frame.RawRowGroup.Stamp, rem.len);
-        const kept_indices = try ea.alloc(usize, n_cols);
-        for (0..n_cols) |i| kept_indices[i] = i;
 
         for (rem, sources, fds, stamps) |entry, *dst_src, *dst_fd, *dst_stamp| {
             const fd = g.fds.lookup(entry.raw);
@@ -1267,7 +1265,10 @@ pub const Group = struct {
             // the first trial reuses the bounded retained capacity from `Group.next`.
             if (used < rem.len) _ = g.plan_arena.reset(.free_all);
             // Propagate OutOfMemory directly so available memory never changes row-group boundaries.
-            if (try fastpath.coalesce.Plan.init(g.plan_arena.allocator(), sources[0..used], kept_indices, .{ .filter_fpp = g.bloom_fpp, .strip_carried_claims = g.strip_carried_claims })) |plan| {
+            if (try fastpath.coalesce.Plan.init(g.plan_arena.allocator(), sources[0..used], .{
+                .filter_fpp = g.bloom_fpp,
+                .strip_carried_claims = g.strip_carried_claims,
+            })) |plan| {
                 const run = try ea.create(CoalesceRun);
                 run.* = .{
                     .plan = plan,

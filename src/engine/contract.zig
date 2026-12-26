@@ -112,9 +112,9 @@ pub const Source = struct {
     /// Whether that is so too if all that is asked of such a column is which
     /// rows have a value. In a CSV file each value is looked at then as well.
     checks_presence: bool = false,
-    /// A path that two columns of a file share. What the footer says of a
-    /// column is found by its path, so one of them would be read as the other.
-    /// Whoever reads or copies any column of this source refuses that.
+    /// A path that two columns of a file share. Chunks resolve by leaf number
+    /// (`ColumnMetaData.leaf`), not path, but a schema with duplicate paths is
+    /// still refused whenever a query reads or copies any column of this source.
     same_path: ?SamePath = null,
     /// Bound owns these facts and any borrowed text for the query lifetime.
     facts: ?Facts = null,

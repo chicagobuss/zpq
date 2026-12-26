@@ -131,12 +131,12 @@ test "engine: the largest groups are the same by every way, and among equal ones
             }
         }
         var memory: usize = 200 << 10;
-        var enough = false;
+        var enough = [_]bool{ false, false, false };
         while (memory < 8 << 20) : (memory += memory / 3) {
             // Several workers hold some 3 KB more than one, however many they are. So they get that on top, and have to
             // answer wherever one does.
             var alone: ?bool = null;
-            for ([_]usize{ 1, 3, 8 }) |workers| {
+            for ([_]usize{ 1, 3, 8 }, &enough) |workers, *was| {
                 errdefer std.debug.print("{d} bytes, {d} workers\n", .{ memory, workers });
                 const limit = if (workers == 1) memory else memory + (4 << 10);
                 const said = limits.answer(a, sql, .{ .workers = workers, .memory = limit, .all_workers = true, .cells = cells });
@@ -144,11 +144,11 @@ test "engine: the largest groups are the same by every way, and among equal ones
                 const answered = if (said) |_| true else |_| false;
                 if (alone == null) alone = answered;
                 try t.expect(answered or !alone.?);
+                // What is answered at one limit is at every higher one.
+                try t.expect(answered or !was.*);
+                was.* = answered;
                 refused += @intFromBool(!answered);
             }
-            // What is answered at one limit is at every higher one.
-            try t.expect(alone.? or !enough);
-            enough = alone.?;
         }
     };
     // Eight queries, three numbers of workers, and with fixed sizes again.

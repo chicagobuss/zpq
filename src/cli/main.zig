@@ -228,9 +228,6 @@ const QueryOptions = struct {
     parallelism: usize = 0,
     scan_all: bool = false,
     trust_stats: bool = false,
-    cache: bool = false,
-    fast_levels: bool = false,
-    unordered: bool = false,
     format: ?CliFormat = null,
     summary: bool = false,
     limit: ?usize = null,
@@ -442,14 +439,14 @@ const QueryOptions = struct {
                 });
             } else if (std.mem.eql(u8, tok, "--scan-all")) {
                 self.scan_all = true; // valueless: disable all stats shortcuts, decode everything
-            } else if (std.mem.eql(u8, tok, "--cache")) {
-                self.cache = true;
             } else if (std.mem.eql(u8, tok, "--trust-stats")) {
                 self.trust_stats = true; // valueless: opt in to stats-as-answer for min/max/sum
-            } else if (std.mem.eql(u8, tok, "--fast-levels")) {
-                self.fast_levels = true; // valueless: skip def levels on provably no-null pages
-            } else if (std.mem.eql(u8, tok, "--unordered")) {
-                self.unordered = true; // valueless: GROUP BY order and float bits may vary
+            } else if (std.mem.eql(u8, tok, "--cache") or
+                std.mem.eql(u8, tok, "--fast-levels") or
+                std.mem.eql(u8, tok, "--unordered"))
+            {
+                // Accepted for 0.6 CLI compatibility and ignored: local reads always use the page cache,
+                // null-free pages always take the fast level path, and output stays deterministic.
             } else if (std.mem.eql(u8, tok, "--format")) {
                 const v = iter.next() orelse {
                     diagnosticPrint("zpq query: --format requires a value\n", .{});

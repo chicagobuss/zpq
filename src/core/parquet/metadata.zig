@@ -219,16 +219,17 @@ pub fn checkRowGroupFields(rg: *schema.RowGroup, total_rows: *i64) Error!void {
     }
 }
 
-/// Check each column chunk against the schema leaf at its position, before anything reads it.
+/// Check each column chunk against the schema leaf at its position and record `ColumnMetaData.leaf` before anything
+/// reads it.
 ///
-/// zpq picks a column's chunk by leaf ordinal but resolves that chunk's schema element and levels through the chunk's
-/// own `path_in_schema`. The two are independent statements of the same alignment, so when they disagree the file is
-/// internally inconsistent and decoding would silently pair one column's bytes with another column's name and type.
+/// Readers resolve a chunk's schema element and levels by `ColumnMetaData.leaf`, while `path_in_schema` is an
+/// independent statement of the same alignment; when they disagree, the file is internally inconsistent and decoding
+/// would silently pair one column's bytes with another column's name and type.
 /// Rejected, as Hardwood does:
 ///   - a path that names a different leaf (swapped or misordered chunks),
 ///   - a path that names no leaf at all,
 ///   - a row group whose chunk count differs from the leaf count.
-/// Tolerated, rewritten to the schema leaf's path so later path lookups resolve:
+/// Tolerated, rewritten to the schema leaf's canonical path:
 ///   - an omitted (empty) path, which some writers leave out despite the format requiring it,
 ///   - a path that differs from its own leaf only in ASCII case and names no other leaf.
 pub fn reconcileChunkPaths(allocator: std.mem.Allocator, meta: *schema.FileMetaData) (Error || std.mem.Allocator.Error)!void {

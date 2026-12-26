@@ -26,7 +26,6 @@ pub const POOL_SIZE: usize = if (has_host) s3.S3_IN_FLIGHT_MAX else 0;
 pub const OUTPUT_POOL_SIZE: usize = if (has_host) s3.MAX_PARTS else 0;
 pub const OutputLane = if (has_host) pool_mod.Lane(s3.Pool(POOL_SIZE), OUTPUT_POOL_SIZE) else struct {};
 pub const Stats = if (has_host) multipart_sink.MultipartSink.Stats else struct {};
-pub const Credentials = if (has_host) s3.Credentials else struct {};
 pub const PrePublish = if (has_host) multipart_sink.PrePublish else struct {
     ctx: *anyopaque,
     check: *const fn (*anyopaque) anyerror!void,
@@ -34,12 +33,7 @@ pub const PrePublish = if (has_host) multipart_sink.PrePublish else struct {
 
 pub const EnsureOutput = struct {
     ctx: *anyopaque,
-    ensure: *const fn (
-        ctx: *anyopaque,
-        gpa: std.mem.Allocator,
-        creds: Credentials,
-        bucket: []const u8,
-    ) anyerror!*OutputLane,
+    ensure: *const fn (ctx: *anyopaque, gpa: std.mem.Allocator) anyerror!*OutputLane,
 };
 
 pub const Options = struct {
@@ -120,7 +114,7 @@ pub const Target = struct {
 
         const out_criteria = try s3.poolCriteria(a, creds, out_url.bucket);
         const out_lane: *OutputLane = if (opts.ensure_output) |provider|
-            try provider.ensure(provider.ctx, gpa, creds, out_url.bucket)
+            try provider.ensure(provider.ctx, gpa)
         else blk: {
             const p = try a.create(s3.Pool(POOL_SIZE));
             try p.init(gpa);

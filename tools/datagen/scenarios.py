@@ -115,7 +115,7 @@ and dictionaries) in the unit and Lambda integration tests."""
 
 
 def census(out_dir):
-    """the near-unique GROUP BY fixture for the census top-k tests in src/core/scan/."""
+    """the near-unique GROUP BY fixture for the census top-k tests."""
     ROWS_PER_GROUP = 1000
     GROUPS = 8
     OUT = out_dir / "census_topk.parquet"
@@ -190,7 +190,7 @@ def count_certificate(out_dir):
 
 
 def decimal_exact(out_dir):
-    """the fixture for the exact-DECIMAL tests in src/core/scan/."""
+    """the fixture for the exact-DECIMAL tests."""
     D = decimal.Decimal
     ROWS_PER_GROUP = 100
     GROUPS = 3
@@ -286,7 +286,7 @@ def dictionary_fallback(out_dir):
 
 
 def full_match(out_dir):
-    """the fixture for the full-match (filter-only column skip) tests in src/core/scan/."""
+    """the fixture for the full-match (filter-only column skip) tests."""
     ROWS_PER_GROUP = 200
     GROUPS = 8
     OUT = out_dir / "full_match.parquet"
@@ -326,7 +326,7 @@ def json_escape(out_dir):
 
 
 def list_int64(out_dir):
-    """the LIST fixture for the repeated-leaf refusal tests in src/core/scan/."""
+    """the LIST fixture for the repeated-leaf refusal tests."""
     OUT = out_dir / "list_int64.parquet"
     t = pa.table({"id": pa.array(range(6), pa.int64()),
                   "l": pa.array([[1, 2], [], None, [None], [3], [4, 5, 6]], pa.list_(pa.int64()))})
@@ -350,7 +350,7 @@ def many_tiny(out_dir):
 
 
 def min_fill(out_dir):
-    """the fixture for the page min-fill tests in src/core/scan/."""
+    """the fixture for the page min-fill tests."""
     ROWS = 1000
     OUT = out_dir / "min_fill_or.parquet"
     i = list(range(ROWS))
@@ -472,7 +472,7 @@ def nested_key(out_dir):
 
 
 def null_pages(out_dir):
-    """the fixture for the all-null page tests in src/core/scan/."""
+    """the fixture for the all-null page tests."""
     ROWS = 2000
     OUT = out_dir / "null_pages.parquet"
     def v_of(i: int) -> int | None:
@@ -581,7 +581,7 @@ def ordered_budget(out_dir):
 
 
 def topk(out_dir):
-    """the skewed GROUP BY fixture for the top-k merge tests in src/core/scan/."""
+    """the skewed GROUP BY fixture for the top-k merge tests."""
     ROWS_PER_GROUP = 1250
     GROUPS = 16
     OUT = out_dir / "topk_skew.parquet"

@@ -62,17 +62,6 @@ pub const PersistentPool = struct {
         return available -| self.cache_budget;
     }
 
-    pub fn ensureForBucket(
-        self: *PersistentPool,
-        gpa: std.mem.Allocator,
-        creds: s3.Credentials,
-        bucket: []const u8,
-    ) !*Inner {
-        _ = creds;
-        _ = bucket;
-        return self.ensure(gpa);
-    }
-
     /// Set the pool up now rather than at the first S3 request, so queries that start together all see it ready.
     pub fn warm(self: *PersistentPool, gpa: std.mem.Allocator) !void {
         _ = try self.ensure(gpa);
@@ -92,14 +81,7 @@ pub const PersistentPool = struct {
         return &self.inner;
     }
 
-    pub fn ensureOutput(
-        self: *PersistentPool,
-        gpa: std.mem.Allocator,
-        creds: s3.Credentials,
-        bucket: []const u8,
-    ) !*zpq.engine.output_remote.OutputLane {
-        _ = creds;
-        _ = bucket;
+    pub fn ensureOutput(self: *PersistentPool, gpa: std.mem.Allocator) !*zpq.engine.output_remote.OutputLane {
         _ = std.c.pthread_mutex_lock(&self.lock);
         defer _ = std.c.pthread_mutex_unlock(&self.lock);
         const inner = try self.ensureLocked(gpa);
@@ -148,7 +130,7 @@ pub fn preconnectS3(
     creds.path_style = true;
     const t0 = nowMonoNs();
     pool.preconnect_ns = 0;
-    const inner = pool.ensureForBucket(allocator, creds, "preconnect") catch return;
+    const inner = pool.ensure(allocator) catch return;
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const criteria = s3.poolCriteria(arena_state.allocator(), creds, "preconnect") catch {
@@ -927,7 +909,7 @@ fn uploadTrace(
     defer arena_state.deinit();
     var creds = s3.Credentials.fromEnvForUrl(arena_state.allocator(), env, url) catch return error.NoCredentials;
     if (!creds.isAzure()) creds.path_style = true;
-    const inner = try pool.ensureForBucket(allocator, creds, url.bucket);
+    const inner = try pool.ensure(allocator);
     const resp = try s3.putViaPool(io, inner, arena_state.allocator(), creds, url, trace.written());
     if (resp.status != 200 and !(creds.isAzure() and resp.status == 201)) return error.TraceUploadFailed;
     return st;
@@ -1154,14 +1136,13 @@ test "regression: a query's default memory budget leaves room for the warm Bloom
 test "uploads take permits of their own over the warm pool's connections" {
     const io = std.testing.io;
     var pool: PersistentPool = .{};
-    const creds: s3.Credentials = .{ .access_key = "ak", .secret_key = "sk", .region = "us-east-1" };
-    const out = try pool.ensureOutput(std.testing.allocator, creds, "bkt");
+    const out = try pool.ensureOutput(std.testing.allocator);
     defer pool.inner.deinit();
     defer pool.cache.deinit();
     try std.testing.expectEqual(&pool.inner, out.pool);
-    const in = try pool.ensureForBucket(std.testing.allocator, creds, "bkt");
+    const in = try pool.ensure(std.testing.allocator);
     try std.testing.expectEqual(&pool.inner, in);
-    try std.testing.expectEqual(out, try pool.ensureOutput(std.testing.allocator, creds, "bkt"));
+    try std.testing.expectEqual(out, try pool.ensureOutput(std.testing.allocator));
 
     // Reads holding every input permit leave every upload permit free.
     var permits: [PersistentPool.Inner.capacity]usize = undefined;

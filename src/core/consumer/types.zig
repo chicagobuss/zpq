@@ -28,8 +28,13 @@ pub const RGSrc = struct {
 /// read only once a decode error has ended the query, so it names where that error was raised. A worker hands its own
 /// to the thread that reports the error (`decodeFailure`, `setDecodeFailure`), which names the file, row group,
 /// column path and page of the message.
-const decode_order = @import("../decode_order.zig");
-pub const DecodeSite = decode_order.Site;
+pub const DecodeSite = struct {
+    rg: *const schema.RowGroup,
+    column: usize,
+    page: ?u32 = null,
+    encoding: ?schema.Encoding = null,
+    value: ?i128 = null,
+};
 threadlocal var decode_site: ?DecodeSite = null;
 
 /// Mark `column` of `rg` as this thread's chunk. Its page is unknown until a page begins, so a slice reader that

@@ -6,7 +6,6 @@ const column_view = @import("../parquet/column_view.zig");
 const decimal_mod = @import("../parquet/decimal.zig");
 const int96_mod = @import("../parquet/int96.zig");
 const core_memory = @import("../memory.zig");
-const invariant = @import("../invariant.zig");
 const types = @import("types.zig");
 const RGSrc = types.RGSrc;
 const DecodeSite = types.DecodeSite;
@@ -107,7 +106,8 @@ pub const SliceReader = struct {
         }
         const start: usize = if (cm.dictionary_page_offset) |dp| @intCast(dp) else @intCast(cm.data_page_offset);
         const len: usize = @intCast(cm.total_compressed_size);
-        invariant.assert(start >= @as(usize, @intCast(src.byte_origin)));
+        // Programmer invariant (stripped under ReleaseFast; never for user input): the caller framed `src` around `cm`.
+        std.debug.assert(start >= @as(usize, @intCast(src.byte_origin)));
         const buf_off = start - @as(usize, @intCast(src.byte_origin));
         if (src.more == null and buf_off + len > src.bytes.len) return error.MissingChunkBytes;
         const chunk = if (src.more == null) src.bytes[buf_off .. buf_off + len] else &.{};
@@ -294,7 +294,7 @@ pub const SliceReader = struct {
                     inline .i64, .f32, .f64 => |*o, lane| {
                         const entries = @field(self.wide_dict.?, @tagName(lane));
                         // A chunk has one dictionary, whichever slice asked for it first.
-                        invariant.assert(entries.dict.len == c.dict.len);
+                        std.debug.assert(entries.dict.len == c.dict.len);
                         o.dict = entries.dict;
                         o.dict_unscaled = entries.dict_unscaled;
                     },

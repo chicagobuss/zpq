@@ -294,3 +294,38 @@ pub const State = struct {
         s.private_data = null;
     }
 };
+
+test "copyOf charges the validity bitmap against the result cap" {
+    const values = std.mem.asBytes(&[_]i64{ 1, 2, 3, 4, 5, 6, 7, 8 });
+    const validity = [_]u8{0b1111_1110};
+    const non_null: Batch = .{
+        .rows = 8,
+        .columns = &.{.{ .nulls = 0, .buffers = .{ &.{}, values, &.{} }, .count = 2 }},
+    };
+    const nullable: Batch = .{
+        .rows = 8,
+        .columns = &.{.{ .nulls = 1, .buffers = .{ &validity, values, &.{} }, .count = 2 }},
+    };
+
+    // A cap equal to the values fits a non-null column, but refuses a nullable one once the validity bitmap is charged.
+    var fits: Charge = .{ .cap = values.len };
+    var ok = try copyOf(non_null, &fits);
+    defer ok.release.?(&ok);
+    try std.testing.expectEqual(values.len, fits.bytes);
+    try std.testing.expect(ok.children.?[0].buffers.?[0] == null);
+
+    var too_small: Charge = .{ .cap = values.len };
+    try std.testing.expectError(error.ResultTooLarge, copyOf(nullable, &too_small));
+
+    // Refusing the validity bitmap itself (first buffer) also returns ResultTooLarge cleanly.
+    var no_room: Charge = .{ .cap = 0 };
+    try std.testing.expectError(error.ResultTooLarge, copyOf(nullable, &no_room));
+
+    // Raising the cap by the validity bitmap length admits the nullable array.
+    var exact: Charge = .{ .cap = values.len + validity.len };
+    var copied = try copyOf(nullable, &exact);
+    defer copied.release.?(&copied);
+    try std.testing.expectEqual(values.len + validity.len, exact.bytes);
+    try std.testing.expectEqual(@as(i64, 1), copied.children.?[0].null_count);
+    try std.testing.expect(copied.children.?[0].buffers.?[0] != null);
+}

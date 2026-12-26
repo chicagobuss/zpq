@@ -1538,7 +1538,7 @@ test "SliceReader borrow_page skips slice copies inside a page and copies across
     }
 }
 
-fn expectSameColumn(want: filter_eval.Batch.Column, got: filter_eval.Batch.Column) !void {
+fn expectSameColumn(want: column_view.Column, got: column_view.Column) !void {
     const testing = std.testing;
     try testing.expectEqual(std.meta.activeTag(want), std.meta.activeTag(got));
     switch (want) {

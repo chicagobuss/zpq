@@ -211,6 +211,8 @@ available runs for each query.
   `AmbiguousColumn`, `AmbiguousOutputColumn` to `DuplicateOutputColumn`, `ColumnMustBeGrouped` to `UnknownColumn`,
   `UnsupportedStatement` to `UnsupportedQuery`, and `AggregateMutexWithSelect` (`engine`) to `AggregateOutputUrlConflict`
   (`bad_request`).
+  A name that stands for a struct inside a struct, or for a struct or a list in a condition (`WHERE a = 1`), gives
+  `NestedColumnSelected` instead of `UnknownColumn`.
 - **Requests to S3 and Azure.** Reading from S3 or Azure, zpq now fetches large ranges in parts of 1 MB or more side by
   side: over 371 test queries on S3 it read 41% fewer bytes than 0.6.4 but sent about a third more requests, and a
   single query can send several times as many (finding one row by its id in a 169 MB file written by pyarrow took 43

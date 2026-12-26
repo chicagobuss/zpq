@@ -301,7 +301,7 @@
         "i32_i16": {"fx": "ct_i32_i16", "ty": "INTEGER", "rty": "INTEGER", "lit": "32767", "end": "2147483647"},
         "u16_u32": {"fx": "ct_u16_u32", "ty": "UINTEGER", "rty": "UINTEGER", "lit": "65535", "end": "4294967295"},
         "u32_u16": {"fx": "ct_u32_u16", "ty": "UINTEGER", "rty": "UINTEGER", "lit": "65535", "end": "4294967295"},
-        "u32_u64": {"fx": "ct_u32_u64", "ty": "UBIGINT", "rty": "BIGINT", "lit": "4294967295", "end": "9223372036854775807"},
+        "u32_u64": {"fx": "ct_u32_u64", "ty": "UBIGINT", "rty": "UBIGINT", "lit": "4294967295", "end": "9223372036854775807"},
         "u64_u32": {"fx": "ct_u64_u32", "ty": "UBIGINT", "rty": "UBIGINT", "lit": "4294967295", "end": "9223372036854775807"},
         "u32_u64over": {"fx": "ct_u32_u64over", "ty": "UBIGINT", "rty": "UBIGINT", "lit": "4294967295", "end": "18446744073709551615"},
         "u64over_u32": {"fx": "ct_u64over_u32", "ty": "UBIGINT", "rty": "UBIGINT", "lit": "4294967295", "end": "18446744073709551615"},
@@ -354,7 +354,7 @@
         "i32_i16": {"fx": "ct_i32_i16", "ty": "INTEGER", "rty": "INTEGER", "lit": "32767", "end": "2147483647"},
         "u16_u32": {"fx": "ct_u16_u32", "ty": "UINTEGER", "rty": "UINTEGER", "lit": "65535", "end": "4294967295"},
         "u32_u16": {"fx": "ct_u32_u16", "ty": "UINTEGER", "rty": "UINTEGER", "lit": "65535", "end": "4294967295"},
-        "u32_u64": {"fx": "ct_u32_u64", "ty": "UBIGINT", "rty": "BIGINT", "lit": "4294967295", "end": "9223372036854775807"},
+        "u32_u64": {"fx": "ct_u32_u64", "ty": "UBIGINT", "rty": "UBIGINT", "lit": "4294967295", "end": "9223372036854775807"},
         "u64_u32": {"fx": "ct_u64_u32", "ty": "UBIGINT", "rty": "UBIGINT", "lit": "4294967295", "end": "9223372036854775807"},
         "u32_u64over": {"fx": "ct_u32_u64over", "ty": "UBIGINT", "rty": "UBIGINT", "lit": "4294967295", "end": "18446744073709551615"},
         "u64over_u32": {"fx": "ct_u64over_u32", "ty": "UBIGINT", "rty": "UBIGINT", "lit": "4294967295", "end": "18446744073709551615"},
@@ -402,7 +402,6 @@
         "i32_i16": {"fx": "ct_i32_i16", "ty": "INTEGER", "rty": "INTEGER", "lit": "32767", "end": "2147483647"},
         "u16_u32": {"fx": "ct_u16_u32", "ty": "UINTEGER", "rty": "UINTEGER", "lit": "65535", "end": "4294967295"},
         "u32_u16": {"fx": "ct_u32_u16", "ty": "UINTEGER", "rty": "UINTEGER", "lit": "65535", "end": "4294967295"},
-        "u32_u64": {"fx": "ct_u32_u64", "ty": "UBIGINT", "rty": "BIGINT", "lit": "4294967295", "end": "9223372036854775807"},
         "i64_u64": {"fx": "ct_i64_u64", "ty": "BIGINT", "rty": "BIGINT", "lit": "5000000000", "end": "9223372036854775807"},
         "u64_i64": {"fx": "ct_u64_i64", "ty": "BIGINT", "rty": "BIGINT", "lit": "5000000000", "end": "9223372036854775807"},
         "i32_u64": {"fx": "ct_i32_u64", "ty": "BIGINT", "rty": "BIGINT", "lit": "2147483647", "end": "9223372036854775807"},
@@ -430,7 +429,7 @@
         "i32_i16": {"fx": "ct_i32_i16", "ty": "INTEGER", "rty": "INTEGER", "lit": "32767", "end": "2147483647"},
         "u16_u32": {"fx": "ct_u16_u32", "ty": "UINTEGER", "rty": "UINTEGER", "lit": "65535", "end": "4294967295"},
         "u32_u16": {"fx": "ct_u32_u16", "ty": "UINTEGER", "rty": "UINTEGER", "lit": "65535", "end": "4294967295"},
-        "u32_u64": {"fx": "ct_u32_u64", "ty": "UBIGINT", "rty": "BIGINT", "lit": "4294967295", "end": "9223372036854775807"},
+        "u32_u64": {"fx": "ct_u32_u64", "ty": "UBIGINT", "rty": "UBIGINT", "lit": "4294967295", "end": "9223372036854775807"},
         "u64_u32": {"fx": "ct_u64_u32", "ty": "UBIGINT", "rty": "UBIGINT", "lit": "4294967295", "end": "9223372036854775807"},
         "u32_u64over": {"fx": "ct_u32_u64over", "ty": "UBIGINT", "rty": "UBIGINT", "lit": "4294967295", "end": "18446744073709551615"},
         "u64over_u32": {"fx": "ct_u64over_u32", "ty": "UBIGINT", "rty": "UBIGINT", "lit": "4294967295", "end": "18446744073709551615"},
@@ -461,7 +460,7 @@
         "i32_i16": {"fx": "ct_i32_i16", "ty": "INTEGER", "rty": "INTEGER", "lit": "32767", "end": "2147483647"},
         "u16_u32": {"fx": "ct_u16_u32", "ty": "UINTEGER", "rty": "UINTEGER", "lit": "65535", "end": "4294967295"},
         "u32_u16": {"fx": "ct_u32_u16", "ty": "UINTEGER", "rty": "UINTEGER", "lit": "65535", "end": "4294967295"},
-        "u32_u64": {"fx": "ct_u32_u64", "ty": "UBIGINT", "rty": "BIGINT", "lit": "4294967295", "end": "9223372036854775807"},
+        "u32_u64": {"fx": "ct_u32_u64", "ty": "UBIGINT", "rty": "UBIGINT", "lit": "4294967295", "end": "9223372036854775807"},
         "u64_u32": {"fx": "ct_u64_u32", "ty": "UBIGINT", "rty": "UBIGINT", "lit": "4294967295", "end": "9223372036854775807"},
         "u32_u64over": {"fx": "ct_u32_u64over", "ty": "UBIGINT", "rty": "UBIGINT", "lit": "4294967295", "end": "18446744073709551615"},
         "u64over_u32": {"fx": "ct_u64over_u32", "ty": "UBIGINT", "rty": "UBIGINT", "lit": "4294967295", "end": "18446744073709551615"},
@@ -555,7 +554,7 @@
         "i32_i16": {"fx": "ct_i32_i16", "ty": "INTEGER", "rty": "INTEGER", "lit": "32767", "end": "2147483647"},
         "u16_u32": {"fx": "ct_u16_u32", "ty": "UINTEGER", "rty": "UINTEGER", "lit": "65535", "end": "4294967295"},
         "u32_u16": {"fx": "ct_u32_u16", "ty": "UINTEGER", "rty": "UINTEGER", "lit": "65535", "end": "4294967295"},
-        "u32_u64": {"fx": "ct_u32_u64", "ty": "UBIGINT", "rty": "BIGINT", "lit": "4294967295", "end": "9223372036854775807"},
+        "u32_u64": {"fx": "ct_u32_u64", "ty": "UBIGINT", "rty": "UBIGINT", "lit": "4294967295", "end": "9223372036854775807"},
         "u64_u32": {"fx": "ct_u64_u32", "ty": "UBIGINT", "rty": "UBIGINT", "lit": "4294967295", "end": "9223372036854775807"},
         "u32_u64over": {"fx": "ct_u32_u64over", "ty": "UBIGINT", "rty": "UBIGINT", "lit": "4294967295", "end": "18446744073709551615"},
         "u64over_u32": {"fx": "ct_u64over_u32", "ty": "UBIGINT", "rty": "UBIGINT", "lit": "4294967295", "end": "18446744073709551615"},
@@ -622,7 +621,7 @@
         "i32_i16": {"fx": "ct_i32_i16", "ty": "INTEGER", "rty": "INTEGER", "lit": "32767", "end": "2147483647"},
         "u16_u32": {"fx": "ct_u16_u32", "ty": "UINTEGER", "rty": "UINTEGER", "lit": "65535", "end": "4294967295"},
         "u32_u16": {"fx": "ct_u32_u16", "ty": "UINTEGER", "rty": "UINTEGER", "lit": "65535", "end": "4294967295"},
-        "u32_u64": {"fx": "ct_u32_u64", "ty": "UBIGINT", "rty": "BIGINT", "lit": "4294967295", "end": "9223372036854775807"},
+        "u32_u64": {"fx": "ct_u32_u64", "ty": "UBIGINT", "rty": "UBIGINT", "lit": "4294967295", "end": "9223372036854775807"},
         "u64_u32": {"fx": "ct_u64_u32", "ty": "UBIGINT", "rty": "UBIGINT", "lit": "4294967295", "end": "9223372036854775807"},
         "u32_u64over": {"fx": "ct_u32_u64over", "ty": "UBIGINT", "rty": "UBIGINT", "lit": "4294967295", "end": "18446744073709551615"},
         "u64over_u32": {"fx": "ct_u64over_u32", "ty": "UBIGINT", "rty": "UBIGINT", "lit": "4294967295", "end": "18446744073709551615"},
@@ -689,7 +688,7 @@
         "i32_i16": {"fx": "ct_i32_i16", "ty": "INTEGER", "rty": "INTEGER", "lit": "32767", "end": "2147483647", "cols": "*"},
         "u16_u32": {"fx": "ct_u16_u32", "ty": "UINTEGER", "rty": "UINTEGER", "lit": "65535", "end": "4294967295", "cols": "*"},
         "u32_u16": {"fx": "ct_u32_u16", "ty": "UINTEGER", "rty": "UINTEGER", "lit": "65535", "end": "4294967295", "cols": "*"},
-        "u32_u64": {"fx": "ct_u32_u64", "ty": "UBIGINT", "rty": "BIGINT", "lit": "4294967295", "end": "9223372036854775807", "cols": "*"},
+        "u32_u64": {"fx": "ct_u32_u64", "ty": "UBIGINT", "rty": "UBIGINT", "lit": "4294967295", "end": "9223372036854775807", "cols": "*"},
         "u64_u32": {"fx": "ct_u64_u32", "ty": "UBIGINT", "rty": "UBIGINT", "lit": "4294967295", "end": "9223372036854775807", "cols": "*"},
         "u32_u64over": {"fx": "ct_u32_u64over", "ty": "UBIGINT", "rty": "UBIGINT", "lit": "4294967295", "end": "18446744073709551615", "cols": "*"},
         "u64over_u32": {"fx": "ct_u64over_u32", "ty": "UBIGINT", "rty": "UBIGINT", "lit": "4294967295", "end": "18446744073709551615", "cols": "*"},
@@ -748,7 +747,7 @@
         "i32_i16": {"fx": "ct_i32_i16", "ty": "INTEGER", "rty": "INTEGER", "lit": "32767", "end": "2147483647"},
         "u16_u32": {"fx": "ct_u16_u32", "ty": "UINTEGER", "rty": "UINTEGER", "lit": "65535", "end": "4294967295"},
         "u32_u16": {"fx": "ct_u32_u16", "ty": "UINTEGER", "rty": "UINTEGER", "lit": "65535", "end": "4294967295"},
-        "u32_u64": {"fx": "ct_u32_u64", "ty": "UBIGINT", "rty": "BIGINT", "lit": "4294967295", "end": "9223372036854775807"},
+        "u32_u64": {"fx": "ct_u32_u64", "ty": "UBIGINT", "rty": "UBIGINT", "lit": "4294967295", "end": "9223372036854775807"},
         "u64_u32": {"fx": "ct_u64_u32", "ty": "UBIGINT", "rty": "UBIGINT", "lit": "4294967295", "end": "9223372036854775807"},
         "u32_u64over": {"fx": "ct_u32_u64over", "ty": "UBIGINT", "rty": "UBIGINT", "lit": "4294967295", "end": "18446744073709551615"},
         "u64over_u32": {"fx": "ct_u64over_u32", "ty": "UBIGINT", "rty": "UBIGINT", "lit": "4294967295", "end": "18446744073709551615"},
@@ -797,7 +796,7 @@
       }
     },
     "case": {"id": "column-types:${pair}:${q}", "fixture": "${fx}", "cli": ["query", "--query", "${zsql}"], "axes": "jobs", "oracle": {"compare": "ordered", "sql": "${dsql}"}}},
-    {"vars": {
+    {"defaults": {"error": "exit 1"}, "vars": {
       "pair": {
         "i32_f32n": {"fx": "ct_i32_f32n", "said": "column `h` is INTEGER in"},
         "f32n_i32": {"fx": "ct_f32n_i32", "said": "column `h` is FLOAT in"},
@@ -815,10 +814,10 @@
         "bool_i64": {"fx": "ct_bool_i64", "said": "column `h` is BOOLEAN in"},
         "i64_str": {"fx": "ct_i64_str", "said": "column `h` is BIGINT in"},
         "str_i64": {"fx": "ct_str_i64", "said": "column `h` is VARCHAR in"},
-        "i64_u64over": {"fx": "ct_i64_u64over", "said": "column `h` is BIGINT in"},
-        "u64over_i64": {"fx": "ct_u64over_i64", "said": "column `h` is UBIGINT in"},
-        "i32_u64over": {"fx": "ct_i32_u64over", "said": "column `h` is INTEGER in"},
-        "u64over_i32": {"fx": "ct_u64over_i32", "said": "column `h` is UBIGINT in"},
+        "i64_u64over": {"fx": "ct_i64_u64over", "error": "IntegerNotBigint", "said": "column `h` holds 18446744073709551615 in", "also": "signed integers and UBIGINTs, which one query reads as BIGINT"},
+        "u64over_i64": {"fx": "ct_u64over_i64", "error": "IntegerNotBigint", "said": "column `h` holds 18446744073709551615 in", "also": "signed integers and UBIGINTs, which one query reads as BIGINT"},
+        "i32_u64over": {"fx": "ct_i32_u64over", "error": "IntegerNotBigint", "said": "column `h` holds 18446744073709551615 in", "also": "signed integers and UBIGINTs, which one query reads as BIGINT"},
+        "u64over_i32": {"fx": "ct_u64over_i32", "error": "IntegerNotBigint", "said": "column `h` holds 18446744073709551615 in", "also": "signed integers and UBIGINTs, which one query reads as BIGINT"},
         "d38_d30": {"fx": "ct_d38_d30", "said": "column `h` is DECIMAL"},
         "d30_d38": {"fx": "ct_d30_d38", "said": "column `h` is DECIMAL"},
         "d9_f32": {"fx": "ct_d9_f32", "said": "column `h` is DECIMAL"},
@@ -846,7 +845,7 @@
         "sub-keys": {"zsql": "SELECT count(*) AS c FROM (SELECT h, count(*) AS n FROM '{path}' GROUP BY h) t"}
       }
     },
-    "case": {"id": "column-types:${pair}:refuses-${q}", "fixture": "${fx}", "cli": ["query", "--query", "${zsql}"], "axes": "routes", "refuse": {"error": "exit 1", "diag": "${said}", "exit": 1, "no_output": true}}},
+    "case": {"id": "column-types:${pair}:refuses-${q}", "fixture": "${fx}", "cli": ["query", "--query", "${zsql}"], "axes": "routes", "refuse": {"error": "${error}", "diag": "${said}", "also": "${also}", "exit": 1, "no_output": true}}},
     {"vars": {
       "pair": {
         "i32_f32n": {"fx": "ct_i32_f32n", "said": "column `h` is INTEGER in"},
@@ -933,5 +932,11 @@
       }
     },
     "case": {"id": "column-types:${pair}:exact-${q}", "fixture": "${fx}", "cli": ["query", "--query", "${zsql}"], "axes": "jobs", "oracle": {"compare": "tied_rows", "sql": "${dsql}"}}}
+  ],
+  "cases": [
+    {"id": "column-types:u32_u64:arithmetic:answer", "fixture": "ct_u32_u64", "cli": ["query", "--query", "SELECT count(DISTINCT u + 0) AS d, max(u - 1) AS b, max(u % 1000) AS m, sum(v) AS s FROM '{path}' WHERE p > 2", "--summary=json"], "axes": "routes", "refuse": {"error": "Unsigned64Operand", "diag": "arithmetic and functions over a UINT64 column are not", "exit": 2, "no_output": true}},
+    {"id": "column-types:u32_u64:arithmetic:parquet", "fixture": "ct_u32_u64", "cli": ["query", "--query", "SELECT count(DISTINCT u + 0) AS d, max(u - 1) AS b, max(u % 1000) AS m, sum(v) AS s FROM '{path}' WHERE p > 2", "--format", "parquet", "-o", "{out}", "--summary=json"], "axes": "routes", "refuse": {"error": "Unsigned64Operand", "diag": "arithmetic and functions over a UINT64 column are not", "exit": 2, "no_output": true}},
+    {"id": "column-types:u32_u64:arithmetic-cast:answer", "fixture": "ct_u32_u64", "cli": ["query", "--query", "SELECT count(DISTINCT CAST(u AS DECIMAL(20, 0)) + 0) AS d, max(CAST(u AS DECIMAL(20, 0)) - 1) AS b, max(CAST(u AS DECIMAL(20, 0)) % 1000) AS m, sum(v) AS s FROM '{path}' WHERE p > 2"], "axes": "routes", "oracle": {"compare": "ordered", "sql": "SELECT count(DISTINCT CAST(u AS DECIMAL(20, 0)) + 0) AS d, max(CAST(u AS DECIMAL(20, 0)) - 1) AS b, max(CAST(u AS DECIMAL(20, 0)) % 1000) AS m, sum(v) AS s FROM read_parquet('{path}', union_by_name=true) WHERE p > 2"}},
+    {"id": "column-types:u32_u64:arithmetic-cast:parquet", "fixture": "ct_u32_u64", "cli": ["query", "--query", "SELECT count(DISTINCT CAST(u AS DECIMAL(20, 0)) + 0) AS d, max(CAST(u AS DECIMAL(20, 0)) - 1) AS b, max(CAST(u AS DECIMAL(20, 0)) % 1000) AS m, sum(v) AS s FROM '{path}' WHERE p > 2", "--format", "parquet", "-o", "{out}"], "axes": "routes", "oracle": {"compare": "written_sql", "sql": "SELECT count(DISTINCT CAST(u AS DECIMAL(20, 0)) + 0) AS d, max(CAST(u AS DECIMAL(20, 0)) - 1) AS b, max(CAST(u AS DECIMAL(20, 0)) % 1000) AS m, sum(v) AS s FROM read_parquet('{path}', union_by_name=true) WHERE p > 2"}}
   ]
 }

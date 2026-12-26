@@ -562,9 +562,9 @@ test "imports go one way across every layer" {
     const t = std.testing;
 
     // Engine internal DAG and single entry door.
-    try t.expectEqual(null, try broken(arena, "engine/work/sort.zig", "const c = @import(\"../contract.zig\");\nconst std = @import(\"std\");"));
-    try t.expectEqualStrings("core/schema.zig", (try broken(arena, "engine/work/sort.zig", "const s = @import(\"../../core/schema.zig\");")).?);
-    try t.expectEqual(null, try broken(arena, "engine/work/sort.zig", "// @import(\"../../core/schema.zig\")"));
+    try t.expectEqual(null, try broken(arena, "engine/work/top_n.zig", "const c = @import(\"../contract.zig\");\nconst std = @import(\"std\");"));
+    try t.expectEqualStrings("core/schema.zig", (try broken(arena, "engine/work/top_n.zig", "const s = @import(\"../../core/schema.zig\");")).?);
+    try t.expectEqual(null, try broken(arena, "engine/work/top_n.zig", "// @import(\"../../core/schema.zig\")"));
     try t.expectEqualStrings("engine/drive.zig", (try broken(arena, "engine/choose.zig", "const a = @import(\"contract.zig\").b(@import(\"drive.zig\"));")).?);
     try t.expectEqualStrings("engine/contract.zig", (try broken(arena, "engine/" ++ "new.zig", "const c = @import(\"contract.zig\");")).?);
     try t.expectEqual(null, try broken(arena, "zpq.zig", "pub const q = @import(\"engine/query.zig\");"));
@@ -578,8 +578,8 @@ test "imports go one way across every layer" {
     try t.expectEqualStrings("core/expr/ast.zig", (try broken(arena, "core/parquet/page.zig", "const a = @import(\"../expr/ast.zig\");")).?);
     try t.expectEqualStrings("core/filter/ast.zig", (try broken(arena, "core/writer/fastpath.zig", "const a = @import(\"../filter/ast.zig\");")).?);
     try t.expectEqualStrings("engine/query.zig", (try broken(arena, "io/s3.zig", "const q = @import(\"../engine/query.zig\");")).?);
-    try t.expectEqualStrings("zpq", (try broken(arena, "engine/work/sort.zig", "const z = @import(\"zpq\");")).?);
-    try t.expectEqualStrings("service", (try broken(arena, "engine/work/sort.zig", "const s = @import(\"service\");")).?);
+    try t.expectEqualStrings("zpq", (try broken(arena, "engine/work/top_n.zig", "const z = @import(\"zpq\");")).?);
+    try t.expectEqualStrings("service", (try broken(arena, "engine/work/top_n.zig", "const s = @import(\"service\");")).?);
     try t.expectEqualStrings("zpq.zig", (try broken(arena, "coordinator.zig", "const z = @import(\"zpq.zig\");")).?);
     try t.expectEqualStrings("cli/main.zig", (try broken(arena, "service/handler.zig", "const c = @import(\"../cli/main.zig\");")).?);
     try t.expectEqualStrings("lambda/main.zig", (try broken(arena, "cli/main.zig", "const l = @import(\"../lambda/main.zig\");")).?);

@@ -351,7 +351,7 @@ fn leaveOut(pages: []Located, out: []const page_index.Range) usize {
 /// Parts of the file's end, as far as that is still here.
 const Tail = struct {
     a: A,
-    kept: @import("endings.zig").Endings.Kept,
+    kept: @import("tail_cache.zig").Endings.Kept,
     spans: std.ArrayList(parquet.Span) = .empty,
     bytes: std.ArrayList(u8) = .empty,
 

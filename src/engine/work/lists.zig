@@ -14,8 +14,8 @@ const rows = @import("rows.zig");
 const Block = @import("block.zig").Block;
 const Texts = @import("kept.zig").Texts;
 const text_word = @import("text_word.zig");
-const Layout = @import("groups.zig").Layout;
-const Part = @import("groups.zig").Part;
+const Layout = @import("group_table.zig").Layout;
+const Part = @import("group_table.zig").Part;
 const huge_pages = @import("../../core/huge_pages.zig");
 const Allocator = std.mem.Allocator;
 

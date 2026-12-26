@@ -4,7 +4,7 @@
 
 const std = @import("std");
 const c = @import("../contract.zig");
-const groups_of = @import("groups.zig");
+const groups_of = @import("group_table.zig");
 const rows = @import("rows.zig");
 const totals_of = @import("totals.zig");
 const wire = @import("wire.zig");

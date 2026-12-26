@@ -4,8 +4,8 @@
 //! cache.
 
 const c = @import("../contract.zig");
-const Part = @import("groups.zig").Part;
-const Layout = @import("groups.zig").Layout;
+const Part = @import("group_table.zig").Part;
+const Layout = @import("group_table.zig").Layout;
 const Scratch = @import("../../core/scratch.zig").Scratch;
 
 pub const Source = union(enum) {

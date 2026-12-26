@@ -9,7 +9,7 @@ const csv_scan = @import("../../core/csv/scan.zig");
 const csv_types = @import("../../core/csv/types.zig");
 const csv = @import("csv.zig");
 const Address = @import("host.zig").Address;
-const Endings = @import("endings.zig").Endings;
+const Endings = @import("tail_cache.zig").Endings;
 
 pub const InputFormat = enum { auto, parquet, csv };
 /// What a file is, once somebody has looked.

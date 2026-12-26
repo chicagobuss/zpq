@@ -8,7 +8,7 @@ const io = @import("../../core/blocking.zig").io;
 const ledger = @import("../../core/ledger.zig");
 const spawn = @import("../../core/spawn.zig").spawn;
 const store = @import("object.zig");
-const Endings = @import("endings.zig").Endings;
+const Endings = @import("tail_cache.zig").Endings;
 const A = std.mem.Allocator;
 
 pub const Ahead = struct {

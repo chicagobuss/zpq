@@ -18,7 +18,7 @@ const Scratch = @import("../../core/scratch.zig").Scratch;
 const best = @import("best.zig");
 const bloom = @import("bloom.zig");
 const nans = @import("nans.zig");
-const Coming = @import("coming.zig");
+const Coming = @import("readahead.zig");
 const Arena = std.heap.ArenaAllocator;
 
 // Capture the identity of the mapping itself. Encoding fields as words avoids

@@ -68,7 +68,7 @@ of them. Who may import whom is in `tools/check/import_order.zig`, and every bui
 |---|---|---|
 | `meaning/` | SQL and flags to a `Bound`; expressions and how they are evaluated | `bind.zig`, `programs.zig`, `eval_table.zig` |
 | `read/` | Parquet and CSV as tiles, from local files, S3 and Azure; what statistics, page indexes and Bloom filters rule out | `describe.zig`, `parquet.zig`, `remote.zig`, `csv.zig` |
-| `work/` | The steps: filter and SELECT list, GROUP BY, joins, sorts, windows, LIMIT | `../work.zig` (which file does which step), `group.zig`, `join.zig`, `sort.zig` |
+| `work/` | The steps: filter and SELECT list, GROUP BY, joins, sorts, windows, LIMIT | `../work.zig` (which file does which step), `group.zig`, `join.zig`, `top_n.zig`, `full_sort.zig` |
 | `output/` | Rows as Parquet, CSV, JSON, JSONL and Arrow | `text.zig`, `parquet.zig`, `arrow.zig` |
 
 ### When something fails

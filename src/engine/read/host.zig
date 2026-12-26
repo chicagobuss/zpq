@@ -38,7 +38,7 @@ pub const Transport = if (has_host) @import("object.zig").Transport else struct 
 };
 pub const Object = if (has_host) @import("object.zig").Object else struct {
     len: usize = 0,
-    pub fn open(_: *Transport, _: Address, _: []const u8, _: usize, _: ?@import("endings.zig").Endings.Kept) !@This() {
+    pub fn open(_: *Transport, _: Address, _: []const u8, _: usize, _: ?@import("tail_cache.zig").Endings.Kept) !@This() {
         return error.UnsupportedSource;
     }
     pub fn fetch(_: @This(), _: std.mem.Allocator, _: usize, _: []u8) ![]const u8 {
@@ -71,7 +71,7 @@ pub const Ahead = if (has_host) @import("ahead.zig").Ahead else struct {
         }
         pub fn deinit(_: End) void {}
     };
-    pub fn start(_: *@This(), _: *Transport, _: ?*@import("endings.zig").Endings, _: []const Wanted) !void {
+    pub fn start(_: *@This(), _: *Transport, _: ?*@import("tail_cache.zig").Endings, _: []const Wanted) !void {
         return error.UnsupportedSource;
     }
     pub fn take(_: *@This(), _: usize) !?End {

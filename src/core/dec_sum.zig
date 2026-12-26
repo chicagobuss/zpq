@@ -1,6 +1,6 @@
 //! Exact 192-bit decimal accumulator (`DecSum`), 38-digit fit check, and single-rounded `meanOf`.
 //!
-//! Used by `engine/work/groups.zig` with zero dependencies beyond `std`.
+//! Used by `engine/work/group_table.zig` with zero dependencies beyond `std`.
 const std = @import("std");
 
 pub const max_precision: u8 = 38;

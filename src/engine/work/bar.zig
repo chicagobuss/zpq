@@ -15,7 +15,7 @@ const shapes = @import("../shapes.zig");
 const heads = @import("heads.zig");
 const kept = @import("kept.zig");
 const rows = @import("rows.zig");
-const sort = @import("sort.zig");
+const sort = @import("top_n.zig");
 const Allocator = std.mem.Allocator;
 const io = @import("../../core/blocking.zig").io;
 

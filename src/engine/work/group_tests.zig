@@ -5,8 +5,8 @@ const c = @import("../contract.zig");
 const candidates = @import("candidates.zig");
 const Codes = @import("group_coded.zig").Codes;
 const group = @import("group.zig");
-const Layout = @import("groups.zig").Layout;
-const Part = @import("groups.zig").Part;
+const Layout = @import("group_table.zig").Layout;
+const Part = @import("group_table.zig").Part;
 const rows = @import("rows.zig");
 const shapes = @import("../shapes.zig");
 const t = std.testing;
@@ -1440,7 +1440,7 @@ test "the sum of nothing is NULL, and one of integers goes past 64 bits" {
 }
 
 test "a group of two parts begins where its first row is, whichever part had it" {
-    const groups = @import("groups.zig");
+    const groups = @import("group_table.zig");
     const a = t.allocator;
     const layout: groups.Layout = try .init(a, by_name[0..1], &.{.{ .keep = .count }}, &.{}, false);
     defer layout.deinit(a);
@@ -1460,7 +1460,7 @@ test "a group of two parts begins where its first row is, whichever part had it"
 }
 
 test "an answer is the same in a column of many groups as by itself, whatever it adds to each value" {
-    const groups = @import("groups.zig");
+    const groups = @import("group_table.zig");
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();

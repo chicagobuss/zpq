@@ -12,7 +12,7 @@ const std = @import("std");
 const C = @import("../contract.zig");
 const parquet = @import("parquet.zig");
 const Page = @import("feed.zig").Page;
-const Coming = @import("coming.zig");
+const Coming = @import("readahead.zig");
 const Mapped = @import("host.zig").Fs.Mapped;
 const A = std.mem.Allocator;
 

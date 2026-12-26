@@ -8,7 +8,7 @@ pub const MemoryFile = @import("read/describe.zig").MemoryFile;
 const has_host = @import("read/host.zig").has_host;
 pub const Address = @import("read/host.zig").Address;
 pub const Transport = @import("read/host.zig").Transport;
-pub const Endings = @import("read/endings.zig").Endings;
+pub const Endings = @import("read/tail_cache.zig").Endings;
 const Report = @import("../core/remote_url.zig").Report;
 
 pub const open: C.Open = dispatch;

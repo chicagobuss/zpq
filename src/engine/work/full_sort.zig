@@ -1,5 +1,5 @@
 //! ORDER BY for all rows or a good many, and without keys the rows as they came, for those that are read more than once.
-//! A small LIMIT is in `sort.zig`.
+//! A small LIMIT is in `top_n.zig`.
 //!
 //! Rows are kept where they came in, and only their numbers are put in order. A set too large for one worker is cut
 //! into pieces first, each with the rows from one cut to the next:

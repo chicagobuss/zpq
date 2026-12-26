@@ -12,107 +12,7 @@
 //! into the file footer.
 
 const std = @import("std");
-test "review: raw-byte DECIMAL writer bounds cannot exclude a present value" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    var elem: schema.SchemaElement = .{ .name = "d", .type = .BYTE_ARRAY, .type_length = null, .repetition_type = .REQUIRED, .num_children = null, .converted_type = .DECIMAL, .scale = 0, .precision = 9, .field_id = null };
-    const samples = [_][]const []const u8{ &.{ "\xf6", "\xff\x00", "\x64" }, &.{ "\x01", "\x01\x00", "\x7f" } };
-    for (samples) |sample| for ([_]usize{ 3, 192 }) |n| {
-        const values = try a.alloc([]const u8, n);
-        for (values, 0..) |*v, i| v.* = sample[i % sample.len];
-        const encoded = try encodeViaPlan(a, .{ .values = .{ .string = .{ .values = values } }, .schema_elem = &elem, .path_in_schema = &.{"d"}, .dictionary_bloom = false });
-        const st = encoded.meta.statistics.?;
-        const kind = decimal_mod.kindFromSchema(&elem).?;
-        for (values) |v| {
-            const x = decimal_mod.statToI128(v, kind).?;
-            if (st.min_value) |lo| try std.testing.expect(decimal_mod.statToI128(lo, kind).? <= x);
-            if (st.max_value) |hi| try std.testing.expect(decimal_mod.statToI128(hi, kind).? >= x);
-        }
-        for (encoded.pages) |pg| for (values[@intCast(pg.first_row)..][0..@intCast(pg.rows)]) |v| {
-            const x = decimal_mod.statToI128(v, kind).?;
-            if (pg.min) |lo| try std.testing.expect(decimal_mod.statToI128(lo, kind).? <= x);
-            if (pg.max) |hi| try std.testing.expect(decimal_mod.statToI128(hi, kind).? >= x);
-        };
-    };
-}
-test "a proven unique integer column skips only a declined dictionary attempt" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    for ([_]usize{ 10, 64, 65, 5000 }) |n| for ([_]bool{ false, true }) |nulls| {
-        const values = try a.alloc(i64, n);
-        const defs = try a.alloc(u32, n);
-        for (values, defs, 0..) |*v, *d, i| {
-            v.* = @as(i64, @intCast(i)) * -730201;
-            d.* = @intFromBool(i % 13 != 0);
-        }
-        const elem: schema.SchemaElement = .{
-            .name = "k",
-            .type = .INT64,
-            .repetition_type = if (nulls) .OPTIONAL else .REQUIRED,
-            .type_length = null,
-            .num_children = 0,
-            .scale = null,
-            .precision = null,
-            .field_id = null,
-        };
-        const input: ColumnInput = .{
-            .values = .{ .i64 = .{
-                .values = values,
-                .def_levels = if (nulls) defs else null,
-                .max_def = @intFromBool(nulls),
-                .has_nulls = nulls,
-            } },
-            .schema_elem = &elem,
-            .path_in_schema = &.{"k"},
-        };
-        const expected = try encodeViaPlan(a, input);
-        var skipped = input;
-        skipped.distinct = true;
-        const got = try encodeViaPlan(a, skipped);
-        try std.testing.expectEqualSlices(u8, expected.bytes, got.bytes);
-    };
-}
 const schema = @import("../schema.zig");
-test "a proven unique short byte column skips only a declined dictionary attempt" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    for ([_]usize{ 10, 64, 65, 5000 }) |n| for ([_]bool{ false, true }) |nulls| {
-        const values = try a.alloc([]const u8, n);
-        const defs = try a.alloc(u32, n);
-        for (values, defs, 0..) |*v, *d, i| {
-            v.* = try std.fmt.allocPrint(a, "key-{d}", .{i});
-            d.* = @intFromBool(i % 13 != 0);
-        }
-        const elem: schema.SchemaElement = .{
-            .name = "k",
-            .type = .BYTE_ARRAY,
-            .repetition_type = if (nulls) .OPTIONAL else .REQUIRED,
-            .type_length = null,
-            .num_children = 0,
-            .scale = null,
-            .precision = null,
-            .field_id = null,
-        };
-        const input: ColumnInput = .{
-            .values = .{ .string = .{
-                .values = values,
-                .def_levels = if (nulls) defs else null,
-                .max_def = @intFromBool(nulls),
-                .has_nulls = nulls,
-            } },
-            .schema_elem = &elem,
-            .path_in_schema = &.{"k"},
-        };
-        const expected = try encodeViaPlan(a, input);
-        var skipped = input;
-        skipped.distinct = true;
-        const got = try encodeViaPlan(a, skipped);
-        try std.testing.expectEqualSlices(u8, expected.bytes, got.bytes);
-    };
-}
 const thrift = @import("../thrift.zig");
 const column_view = @import("../parquet/column_view.zig");
 const hybrid_rle = @import("../parquet/encoding/hybrid_rle.zig");
@@ -4667,4 +4567,107 @@ test "bounds, nan_count, and bloom follow Parquet spec order across PLAIN, multi
         try testing.expectEqual(@as(?i64, 0), st.null_count);
         try testing.expectEqual(@as(?i64, 0), st.nan_count);
     }
+}
+
+test "review: raw-byte DECIMAL writer bounds cannot exclude a present value" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var elem: schema.SchemaElement = .{ .name = "d", .type = .BYTE_ARRAY, .type_length = null, .repetition_type = .REQUIRED, .num_children = null, .converted_type = .DECIMAL, .scale = 0, .precision = 9, .field_id = null };
+    const samples = [_][]const []const u8{ &.{ "\xf6", "\xff\x00", "\x64" }, &.{ "\x01", "\x01\x00", "\x7f" } };
+    for (samples) |sample| for ([_]usize{ 3, 192 }) |n| {
+        const values = try a.alloc([]const u8, n);
+        for (values, 0..) |*v, i| v.* = sample[i % sample.len];
+        const encoded = try encodeViaPlan(a, .{ .values = .{ .string = .{ .values = values } }, .schema_elem = &elem, .path_in_schema = &.{"d"}, .dictionary_bloom = false });
+        const st = encoded.meta.statistics.?;
+        const kind = decimal_mod.kindFromSchema(&elem).?;
+        for (values) |v| {
+            const x = decimal_mod.statToI128(v, kind).?;
+            if (st.min_value) |lo| try std.testing.expect(decimal_mod.statToI128(lo, kind).? <= x);
+            if (st.max_value) |hi| try std.testing.expect(decimal_mod.statToI128(hi, kind).? >= x);
+        }
+        for (encoded.pages) |pg| for (values[@intCast(pg.first_row)..][0..@intCast(pg.rows)]) |v| {
+            const x = decimal_mod.statToI128(v, kind).?;
+            if (pg.min) |lo| try std.testing.expect(decimal_mod.statToI128(lo, kind).? <= x);
+            if (pg.max) |hi| try std.testing.expect(decimal_mod.statToI128(hi, kind).? >= x);
+        };
+    };
+}
+
+test "a proven unique integer column skips only a declined dictionary attempt" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]usize{ 10, 64, 65, 5000 }) |n| for ([_]bool{ false, true }) |nulls| {
+        const values = try a.alloc(i64, n);
+        const defs = try a.alloc(u32, n);
+        for (values, defs, 0..) |*v, *d, i| {
+            v.* = @as(i64, @intCast(i)) * -730201;
+            d.* = @intFromBool(i % 13 != 0);
+        }
+        const elem: schema.SchemaElement = .{
+            .name = "k",
+            .type = .INT64,
+            .repetition_type = if (nulls) .OPTIONAL else .REQUIRED,
+            .type_length = null,
+            .num_children = 0,
+            .scale = null,
+            .precision = null,
+            .field_id = null,
+        };
+        const input: ColumnInput = .{
+            .values = .{ .i64 = .{
+                .values = values,
+                .def_levels = if (nulls) defs else null,
+                .max_def = @intFromBool(nulls),
+                .has_nulls = nulls,
+            } },
+            .schema_elem = &elem,
+            .path_in_schema = &.{"k"},
+        };
+        const expected = try encodeViaPlan(a, input);
+        var skipped = input;
+        skipped.distinct = true;
+        const got = try encodeViaPlan(a, skipped);
+        try std.testing.expectEqualSlices(u8, expected.bytes, got.bytes);
+    };
+}
+
+test "a proven unique short byte column skips only a declined dictionary attempt" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]usize{ 10, 64, 65, 5000 }) |n| for ([_]bool{ false, true }) |nulls| {
+        const values = try a.alloc([]const u8, n);
+        const defs = try a.alloc(u32, n);
+        for (values, defs, 0..) |*v, *d, i| {
+            v.* = try std.fmt.allocPrint(a, "key-{d}", .{i});
+            d.* = @intFromBool(i % 13 != 0);
+        }
+        const elem: schema.SchemaElement = .{
+            .name = "k",
+            .type = .BYTE_ARRAY,
+            .repetition_type = if (nulls) .OPTIONAL else .REQUIRED,
+            .type_length = null,
+            .num_children = 0,
+            .scale = null,
+            .precision = null,
+            .field_id = null,
+        };
+        const input: ColumnInput = .{
+            .values = .{ .string = .{
+                .values = values,
+                .def_levels = if (nulls) defs else null,
+                .max_def = @intFromBool(nulls),
+                .has_nulls = nulls,
+            } },
+            .schema_elem = &elem,
+            .path_in_schema = &.{"k"},
+        };
+        const expected = try encodeViaPlan(a, input);
+        var skipped = input;
+        skipped.distinct = true;
+        const got = try encodeViaPlan(a, skipped);
+        try std.testing.expectEqualSlices(u8, expected.bytes, got.bytes);
+    };
 }

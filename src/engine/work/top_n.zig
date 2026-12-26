@@ -1,5 +1,5 @@
 //! ORDER BY with a small LIMIT, and a LIMIT without ORDER BY for rows that are read more than once. All rows in order
-//! and large LIMITs are in `order.zig`.
+//! and large LIMITs are in `full_sort.zig`.
 //!
 //! A worker never holds much more than the first `offset + limit` rows it has seen: now and then it drops the rest, and
 //! from then on it compares every row with the last one it kept. Sealing sorts references to all workers' rows, not the

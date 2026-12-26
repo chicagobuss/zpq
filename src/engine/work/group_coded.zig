@@ -9,7 +9,7 @@
 
 const std = @import("std");
 const c = @import("../contract.zig");
-const groups_of = @import("groups.zig");
+const groups_of = @import("group_table.zig");
 const Part = groups_of.Part;
 const rows = @import("rows.zig");
 const block = @import("block.zig");

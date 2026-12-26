@@ -4,11 +4,11 @@ const std = @import("std");
 const c = @import("../contract.zig");
 const shapes = @import("../shapes.zig");
 const stored = @import("../stored.zig");
-const order = @import("order.zig");
+const order = @import("full_sort.zig");
 const rows = @import("rows.zig");
 const Block = @import("block.zig").Block;
 const run = @import("run_tests.zig");
-const sort = @import("sort.zig");
+const sort = @import("top_n.zig");
 const A = std.mem.Allocator;
 const t = std.testing;
 

@@ -2,7 +2,7 @@
 //! many.
 const std = @import("std");
 const c = @import("../contract.zig");
-const order = @import("order.zig");
+const order = @import("full_sort.zig");
 const rows = @import("rows.zig");
 const run = @import("run_tests.zig");
 const shapes = @import("../shapes.zig");

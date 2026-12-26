@@ -1124,12 +1124,14 @@ fn generateTestRoots(b: *std.Build) void {
     var src = b.root.openDir(io, "src", .{ .iterate = true }) catch @panic("src");
     defer src.close(io);
     var lists: [roots.len]std.ArrayList([]const u8) = @splat(.empty);
+    const import_order = @import("tools/check/import_order.zig");
+    var seen_exceptions: import_order.Seen = .{};
     var walker = src.walk(b.allocator) catch @panic("OOM");
     defer walker.deinit();
     while (walker.next(io) catch @panic("src")) |e| {
         if (e.kind != .file or !std.mem.endsWith(u8, e.path, ".zig") or std.mem.endsWith(u8, e.path, "tests.gen.zig")) continue;
         const text = src.readFileAlloc(io, e.path, b.allocator, .limited(64 << 20)) catch @panic("src");
-        if (@import("tools/check/import_order.zig").broken(b.allocator, e.path, text) catch @panic("OOM")) |target|
+        if (import_order.brokenTracked(b.allocator, e.path, text, &seen_exceptions) catch @panic("OOM")) |target|
             std.process.fatal("src/{s} may not import src/{s}: tools/check/import_order.zig says what each part may use", .{ e.path, target });
         if (@import("tools/check/import_order.zig").forbiddenDebugPrint(e.path, text)) |line|
             std.process.fatal("src/{s}:{d} calls std.debug.print outside tests: use remote_url.redactPrintTo / stderrPrint / tracePrint instead", .{ e.path, line });
@@ -1142,6 +1144,8 @@ fn generateTestRoots(b: *std.Build) void {
         if (std.mem.eql(u8, rel, roots[owner].file)) continue;
         lists[owner].append(b.allocator, b.dupe(rel)) catch @panic("OOM");
     }
+    if (import_order.unusedException(&seen_exceptions)) |ex|
+        std.process.fatal("tools/check/import_order.zig: unused exception {s} -> {s} ({s})", .{ ex.from, ex.to, ex.reason });
     var texts: [roots.len][]const u8 = undefined;
     for (&lists, 0..) |*list, i| {
         std.mem.sort([]const u8, list.items, {}, struct {

@@ -189,15 +189,6 @@ pub const Query = struct {
         if (profile.enabled) if (profiler) |p| {
             const lim: u64 = if (q.held.limit == std.math.maxInt(usize)) 0 else q.held.limit;
             p.noteLedger(q.held.peak.load(.monotonic), lim);
-            var files: std.ArrayList([]const u8) = .empty;
-            defer files.deinit(allocator);
-            for (q.bound.sources) |src| {
-                if (src.paths.len == 0)
-                    files.append(allocator, src.name) catch break
-                else
-                    files.appendSlice(allocator, src.paths) catch break;
-            }
-            p.setFiles(files.items);
         };
     }
 

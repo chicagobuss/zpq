@@ -567,7 +567,6 @@ pub fn ColumnChunkReader(comptime T: type) type {
             pages.byte_limit = options.page_bytes_limit;
             // Byte-array values are slices into the page bytes, so those pages must outlive the reader.
             if (T != []const u8) pages.scratch = scratch;
-            if (scratch) |s| pages.prof = s.prof;
             return .{
                 .pages = pages,
                 .arena = arena,

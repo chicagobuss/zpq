@@ -13,22 +13,22 @@ carry incorrect statistics. [Which files, and what to do](docs/statistics-trust.
 
 ### How much faster?
 
-With 16 workers and warm inputs, 0.7.0 was faster on 361 of 464 cases, including
-39 of 43 ClickBench queries. The geometric mean of the per-query time ratios
-(0.7.0 ÷ 0.6.4) was 0.729 overall and 0.598 on ClickBench.
+With 16 workers and warm inputs, 0.7.0 was faster on 373 of 464 cases, including
+40 of 43 ClickBench queries. The geometric mean of the per-query time ratios
+(0.7.0 ÷ 0.6.4) was 0.714 overall and 0.575 on ClickBench.
 
 The table sums wall times in seconds, so long queries count for more. A speedup of 2×
 means 0.7.0 took half as long. Ratios use the unrounded times.
 
 | Suite | Faster on 0.7.0 | 0.7.0 | 0.6.4 | Speedup |
 |---|---:|---:|---:|---:|
-| ClickBench | 39/43 | 8.456 | 12.920 | 1.53× |
-| Study | 305/390 | 27.682 | 37.413 | 1.35× |
-| Local reads | 4/14 | 0.206 | 0.204 | 0.99× |
-| PDS-H | 7/8 | 0.804 | 1.011 | 1.26× |
-| Votes | 1/1 | 0.065 | 0.070 | 1.09× |
-| All reads | 356/456 | 37.212 | 51.618 | 1.39× |
-| Disk writes | 5/8 | 0.626 | 0.666 | 1.06× |
+| ClickBench | 40/43 | 8.352 | 12.920 | 1.55× |
+| Study | 310/390 | 27.513 | 37.413 | 1.36× |
+| Local reads | 9/14 | 0.198 | 0.204 | 1.03× |
+| PDS-H | 7/8 | 0.810 | 1.011 | 1.25× |
+| Votes | 1/1 | 0.065 | 0.070 | 1.08× |
+| All reads | 367/456 | 36.937 | 51.618 | 1.40× |
+| Disk writes | 6/8 | 0.617 | 0.666 | 1.08× |
 
 Study runs 15 query shapes across 26 datasets. PDS-H runs Q1 and Q6 on four versions of the
 lineitem table. The eight disk writes are separate from the read totals.
@@ -37,8 +37,8 @@ Each query ran in a fresh process after warm-up. Wall time includes startup and 
 checking. The input was in the page cache (for ClickBench, the pages needed by the query).
 The comparison uses saved 0.6.4 medians from three runs on the same machine on 13 December.
 For 0.7.0 we ran 79 previously slow or borderline cases three times. The rest ran once, with two
-more runs if the first took over 5% and over 2 ms longer than 0.6.4. We used the median of the
-available runs for each query.
+more runs for the nine that took over 5% and over 2 ms longer than 0.6.4 at first. That makes 88
+cases with three runs. We used the median of the available runs for each query.
 
 ### What's new
 
@@ -152,12 +152,11 @@ available runs for each query.
   column. An example: the mean of the daily totals 10.00, 10.00, 10.00 and 10.01 is 10.0025. `avg(total)` is 10.00, so
   `HAVING avg(total) > 10.00` leaves that group out, where 0.6.4 kept it. `avg(CAST(total AS DOUBLE))` is 10.0025 and keeps it.
 - **Sums and averages of FLOATs and DOUBLEs.** They round only at the end, as variances and standard deviations do.
-  Variances and standard deviations for many groups take less memory than in 0.6.4 all the same: 154 MiB
-  instead of 482 for a million groups over 4 million rows. Only groups whose values lie more than about
-  2^43 apart can take more.
-  Results can differ substantially
-  for values that nearly cancel or have little spread around a large mean. The sum or average of nothing
-  but `-0.0` is now `-0`, where 0.6.4 gave `0`.
+  Variances and standard deviations for many groups take less memory than in 0.6.4 all the same: 175 MiB
+  instead of 362 for a million groups over 4 million rows, without the pages of the input file. Only groups whose
+  values lie more than about 2^43 apart can take more. Results can differ substantially for values that nearly cancel
+  or have little spread around a large mean. The sum or average of nothing but `-0.0` is now `-0`, where 0.6.4 gave
+  `0`.
 - **FLOAT.** Grouping keys, `min` and `max` print at FLOAT precision. `abs`, `floor`, `ceil`, `coalesce`, `greatest`,
   `least` and `CASE` of FLOATs alone now return a FLOAT, as in DuckDB. 0.6.4 returned a DOUBLE and printed `0.1` as
   `0.10000000149011612`. `-f`, `round(f)` and arithmetic such as `f + 1` still return a DOUBLE. In HAVING,
@@ -184,8 +183,8 @@ available runs for each query.
   codec, encodings and missing page indexes, without adding automatic Bloom filters. Ask for `--parquet-version v1` to re-encode
   where possible. If a group’s bounds imply every row passes, zpq can omit the filter. Use `--scan-all` for suspect statistics.
   With `--filter` and only some of the columns in `--columns`, row groups that the filter keeps whole are encoded again.
-  0.6.4 copied them if they already had the output's codec (Snappy by default). The rows are the same, but the file can
-  have another size, and it doesn't share blocks with its input on btrfs or XFS.
+  0.6.4 copied them if they already had the output's codec (Snappy by default). The rows are the same, but it takes more
+  CPU time, the file can have another size, and it doesn't share blocks with its input on btrfs or XFS.
 - **NaN with `--trust-stats`.** If a file doesn't say how many NaN a FLOAT or DOUBLE column has,
   `ORDER BY x DESC LIMIT n` can now leave out rows with NaN, as `>` and `>=` already did. 0.6.4 kept them.
 - **False page indexes.** If a file's page index gives a false min or max for a page, `WHERE` and `--filter` can leave
@@ -225,67 +224,68 @@ available runs for each query.
   `UnknownColumn` for a struct or a list in a condition (`WHERE a = 1`). If your code goes by these names, compare it
   with [the list](docs/lambda_requests.md#reasons-that-changed-in-070).
 - **Requests to S3 and Azure.** Reading from S3 or Azure, zpq now fetches large ranges in parts of 1 MB or more side by
-  side: over 371 test queries on S3 it read 41% fewer bytes than 0.6.4 but sent about a third more requests, and a
+  side: over 365 test queries on S3 it read 42% fewer bytes than 0.6.4 but sent about a third more requests, and a
   single query can send several times as many (finding one row by its id in a 169 MB file written by pyarrow took 43
-  requests instead of 7, in about half the time). If your store charges per request, set `ZPQ_S3_IN_FLIGHT=8` to get
+  requests instead of 7, for the same bytes). If your store charges per request, set `ZPQ_S3_IN_FLIGHT=8` to get
   fewer and larger parts: that query then sends 9, though queries that read a lot can take longer.
   Close to the bucket, 16 is often as fast as the default of 64 ([settings](docs/execution_knobs.md)).
-  A large LIMIT or OFFSET without a filter now reads ahead. In our measurements it never read more bytes than 0.6.4, and
-  it was faster where a file has large row groups.
+  A large LIMIT or OFFSET without a filter now reads ahead, which helps most where a file has large row groups. In our
+  42 test queries it never read more bytes than 0.6.4.
 - **Settings.** `--cache`, `--fast-levels` and `--unordered` are accepted but have no effect.
   Check [environment settings](docs/execution_knobs.md) for obsolete overrides. Build from source
   with Zig 0.17.1 or a later 0.17 release.
 
 ### Where queries took longer
 
-Of the 103 cases that took longer than in 0.6.4, 42 were slower by more than 10% and more than 5 ms.
+Of the 91 cases that took longer than in 0.6.4, 40 were slower by more than 10% and more than 5 ms.
+Most of them are from Study: 14 look for the ten groups with the most rows, and 16 count distinct values, as
+ClickBench 8 does. The largest slowdown is 1.82×, from 29.5 to 53.8 ms.
+
 The table gives wall times in milliseconds, largest relative slowdown first. ClickBench starts
 at query 0. Study names identify the dataset and query shape in [the benchmark suite](bench/suites.py).
 
 | Query | 0.7.0 | 0.6.4 |
 |---|---:|---:|
-| Study `i32_100k/q02_topc_w30` | 54.29 | 29.51 |
-| Study `carduniq/q09_grp_cd` | 263.83 | 152.64 |
-| Study `card100k/q02_topc_w30` | 52.67 | 30.61 |
-| Study `compzipf/q01_topc` | 113.11 | 68.59 |
-| Study `lstr100k/q07_cd_x` | 16.26 | 10.23 |
-| Study `comp100k/q01_topc` | 35.54 | 22.93 |
-| Study `lstr1m/q07_cd_x` | 15.71 | 10.24 |
-| Study `sorted10m/q01_topc` | 78.51 | 52.62 |
-| Study `comp100k/q06_grp_full` | 99.92 | 67.42 |
-| ClickBench 8 | 317.08 | 216.52 |
-| Study `card10m/q09_grp_cd` | 222.15 | 157.76 |
-| Study `files50_100k/q01_topc` | 43.83 | 31.66 |
-| Study `sstr100k/q02_topc_w30` | 88.58 | 64.19 |
-| Study `files50_100k/q02_topc_w30` | 50.40 | 37.22 |
-| Study `rg64k_10m/q09_grp_cd` | 221.55 | 163.94 |
-| Study `sorted10m/q09_grp_cd` | 192.85 | 144.47 |
-| Study `sstr10m/q02_topc_w30` | 89.09 | 66.94 |
-| Study `nulls100k/q09_grp_cd` | 255.11 | 191.72 |
-| Study `plainsstr100k/q07_cd_x` | 45.94 | 35.57 |
-| Study `comp100k/q14_topsum` | 73.50 | 57.06 |
-| Study `nulls100k/q02_topc_w30` | 55.35 | 43.26 |
-| Study `sorted10m/q02_topc_w30` | 46.02 | 36.00 |
-| Study `plainsstr100k/q02_topc_w30` | 82.81 | 65.25 |
-| Study `sstr10m/q14_topsum` | 239.09 | 188.81 |
-| Study `plain100k/q07_cd_x` | 45.45 | 36.66 |
-| Study `sorted10m/q08_cd_k` | 70.21 | 57.48 |
-| Study `i32_100k/q09_grp_cd` | 169.15 | 140.28 |
-| Study `card100k/q09_grp_cd` | 168.12 | 142.85 |
-| Study `plainsstr100k/q03_topc_w1` | 38.28 | 32.75 |
-| Study `sstr10m/q03_topc_w1` | 37.74 | 32.29 |
-| Study `card1k/q09_grp_cd` | 38.39 | 32.91 |
-| Study `files50_100k/q09_grp_cd` | 169.22 | 146.36 |
-| Study `compzipf/q06_grp_full` | 154.89 | 135.11 |
-| Study `plain100k/q09_grp_cd` | 153.85 | 134.54 |
-| Study `compzipf/q14_topsum` | 118.64 | 104.42 |
-| ClickBench 22 | 500.76 | 441.38 |
-| Study `compzipf/q02_topc_w30` | 66.35 | 58.70 |
-| Study `nullszipf/q14_topsum` | 109.24 | 96.69 |
-| Study `sstr100k/q14_topsum` | 210.09 | 186.25 |
-| PDS-H `ours-snappy-sf10/1` | 88.36 | 78.45 |
-| Study `carduniq/q14_topsum` | 158.70 | 142.94 |
-| Study `heavy/q14_topsum` | 140.85 | 127.40 |
+| Study `i32_100k/q02_topc_w30` | 53.77 | 29.51 |
+| Study `carduniq/q09_grp_cd` | 261.22 | 152.64 |
+| Study `card100k/q02_topc_w30` | 52.07 | 30.61 |
+| Study `compzipf/q01_topc` | 110.34 | 68.59 |
+| Study `lstr100k/q07_cd_x` | 16.36 | 10.23 |
+| Study `lstr1m/q07_cd_x` | 15.94 | 10.24 |
+| Study `card10m/q07_cd_x` | 24.25 | 15.77 |
+| Study `comp100k/q01_topc` | 35.03 | 22.93 |
+| Study `sorted10m/q01_topc` | 78.49 | 52.62 |
+| ClickBench 8 | 318.83 | 216.52 |
+| Study `comp100k/q06_grp_full` | 96.56 | 67.42 |
+| Study `card10m/q09_grp_cd` | 222.02 | 157.76 |
+| Study `sstr10m/q07_cd_x` | 20.73 | 15.22 |
+| Study `sstr100k/q02_topc_w30` | 86.77 | 64.19 |
+| Study `files50_100k/q01_topc` | 42.69 | 31.66 |
+| Study `rg64k_10m/q09_grp_cd` | 220.38 | 163.94 |
+| Study `sorted10m/q09_grp_cd` | 191.93 | 144.47 |
+| Study `nulls100k/q09_grp_cd` | 251.97 | 191.72 |
+| Study `sstr10m/q02_topc_w30` | 87.80 | 66.94 |
+| Study `files50_100k/q02_topc_w30` | 48.76 | 37.22 |
+| Study `comp100k/q14_topsum` | 72.94 | 57.06 |
+| Study `nulls100k/q02_topc_w30` | 54.84 | 43.26 |
+| Study `plainsstr100k/q07_cd_x` | 44.91 | 35.57 |
+| Study `plainsstr100k/q02_topc_w30` | 82.32 | 65.25 |
+| Study `sorted10m/q02_topc_w30` | 44.95 | 36.00 |
+| Study `plain100k/q07_cd_x` | 45.42 | 36.66 |
+| Study `sstr10m/q14_topsum` | 232.48 | 188.81 |
+| Study `i32_100k/q09_grp_cd` | 169.75 | 140.28 |
+| Study `sorted10m/q08_cd_k` | 67.92 | 57.48 |
+| Study `sstr100k/q03_topc_w1` | 36.59 | 31.17 |
+| Study `card100k/q09_grp_cd` | 165.87 | 142.85 |
+| Study `files50_100k/q09_grp_cd` | 168.60 | 146.36 |
+| Study `compzipf/q14_topsum` | 119.61 | 104.42 |
+| Study `sstr100k/q14_topsum` | 210.75 | 186.25 |
+| ClickBench 22 | 499.30 | 441.38 |
+| Study `compzipf/q02_topc_w30` | 66.31 | 58.70 |
+| Study `compzipf/q06_grp_full` | 152.19 | 135.11 |
+| PDS-H `ours-snappy-sf10/1` | 88.26 | 78.45 |
+| Study `plain100k/q09_grp_cd` | 151.13 | 134.54 |
+| Study `nullszipf/q14_topsum` | 106.54 | 96.69 |
 
 ### Fixed
 
@@ -358,8 +358,8 @@ at query 0. Study names identify the dataset and query shape in [the benchmark s
   workers do the same. A coordinator of 0.7.0 refuses such a query with `SchemaMismatch`. Query the files of each unit
   separately.
 - A subselect with a large `LIMIT` holds the rows that it lets through if it also has a `WHERE` or an `OFFSET`. 0.6.4
-  passed them on. Only the columns that the query uses count: two BIGINT columns take about 17 MB for a million rows. So
-  `SELECT k, sum(v) FROM (SELECT * FROM t WHERE v > 0 LIMIT 10000000) GROUP BY k` over 4 million rows needs 66 MB, where
+  passed them on. Only the columns that the query uses count: two BIGINT columns take about 18 MB for a million rows. So
+  `SELECT k, sum(v) FROM (SELECT * FROM t WHERE v > 0 LIMIT 10000000) GROUP BY k` over 4 million rows needs 65 MB, where
   0.6.4 needed 2. With less it's refused with `ExceededMemoryBudget`. Raise `--max-memory`, or leave out a `LIMIT` that
   keeps every row anyway.
 - Some Parquet files are no longer copied as they are: those with a DECIMAL stored as `BYTE_ARRAY` or in more than 16

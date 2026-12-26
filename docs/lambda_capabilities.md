@@ -188,8 +188,8 @@ start-up hasn't read.
 `tools/lambda/layout.sh` makes the list. It builds the program as it is shipped (stripped), has LLD write a map of it,
 and runs both architectures under qemu-user against a stand-in for the runtime API; the map says which function each
 address that ran belongs to. Names the list no longer matches cost locality, never correctness. But the cost is real:
-while 0.7.0 still had the list of older code, a cold `count(*)` ran code in 49 blocks on x86_64 and 47 on arm64, start-up
-included, and took 17 to 18 ms longer than with 0.6.4, which needs 36 and 32. With a list of its own it needs 22 and 18.
+with a list of older code, a cold `count(*)` in 0.7.0 ran code in 46 blocks on x86_64 and 40 on arm64, start-up
+included; 0.6.4 needs 36 and 32. With a list of its own it needs 22 and 19.
 So make the list again on the last code before each release.
 
 `zpq-lambda` can also be built with `-Dsql=false` to omit the SQL grammar and tokenizer while keeping flag,

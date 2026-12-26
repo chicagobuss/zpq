@@ -543,14 +543,14 @@ from one budget before they are allocated:
   rows it has to keep. A subselect with a `LIMIT` and a `WHERE` or an `OFFSET` keeps the rows it lets through. The need
   is nearly the same for any number of workers. We test limits from 40 MB on; below that, a query runs if it can. Very
   wide tables can need more than 40 MB. A GROUP BY with 100 groups and a sum for each of 1,024 columns needed a limit of
-  55 MB with pages of 17 KB, and 208 MB with pages of 160 KB. For 2,048 columns with the small pages it was 104 MB.
+  54 MB with pages of 17 KB, and 208 MB with pages of 160 KB. For 2,048 columns with the small pages it was 106 MB.
 - **Input larger than memory:** files are read a row group per worker and a few thousand rows at a time. From S3 and
   Azure, the [read-ahead window](execution_knobs.md) depends on available memory and the plan.
 - **Parquet output:** a row group that zpq encodes takes at most a sixteenth of the limit. That is the one thing
   `--max-memory` changes in a file, and only if you give it: see "Output layout" below.
 
 What the process holds beside the limit: the binary, thread stacks, mapped input, and what its allocator keeps back.
-With 1 to 16 workers, a sort at its limit took up to 8 MiB more than that. For a hard ceiling, run zpq under a
+With 1 to 16 workers, two sorts at their limit took up to 3 MiB more than that. For a hard ceiling, run zpq under a
 cgroup `memory.max` or `ulimit -v`.
 
 `--max-memory` has to stay well below such a ceiling, because it doesn't cover everything the process and the kernel

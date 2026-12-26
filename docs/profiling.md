@@ -203,33 +203,33 @@ zpq query packaging/fixtures/tiny.parquet \
 ```
 
 ```
-zpq profile: 2.49 ms wall, 2 threads, 34 events
-  cpu user 0.0 ms, sys 2.0 ms (0.8 cores); 203 minor faults
+zpq profile: 1.30 ms wall, 2 threads, 34 events
+  cpu user 1.2 ms, sys 0.0 ms (0.9 cores); 182 minor faults
   rss peak 8 MB (this run), 3 MB at start
-  memory ledger peak 0 MB of 4819 MB (--max-memory)
+  memory ledger peak 0 MB of 8266 MB (--max-memory)
   0.7.0 fast x86_64-linux-musl, 20 cpus, parallelism 20
 
 phase          wall ms   busy ms  share ms  alone ms    spans
-  plan            0.63      0.63      0.63      0.63        2
-  decode          0.50      0.50      0.50      0.50       11
+  plan            0.56      0.56      0.56      0.56        2
+  decode          0.07      0.07      0.07      0.07       11
   filter          0.00      0.00      0.00      0.00        2
-  aggregate       0.03      0.03      0.03      0.03        4
-  write           0.00      0.00      0.00      0.00        1
-  merge           0.01      0.01      0.01      0.01        6
-  other           1.30      1.30      1.30      1.30        3
+  aggregate       0.02      0.02      0.02      0.02        4
+  write           0.01      0.01      0.01      0.01        1
+  merge           0.01      0.01      0.01      0.01        7
+  other           0.63      0.63      0.63      0.63        3
   (idle)          0.00                0.00
 
 prune  row groups: 2 total, 0 skipped, 0 full match
-scan   2 workers: user 0.0 ms, sys 0.5 ms, 34 minor faults
-engine parse 0.56 decode 0.50 (wall 0.55) eval 0.00 ms
-       agg 0.04 encode 0.00 ms
+scan   2 workers: user 0.6 ms, sys 0.0 ms, 29 minor faults
+engine parse 0.47 decode 0.07 (wall 0.10) eval 0.00 ms
+       agg 0.03 encode 0.00 ms
 ```
 
 Reading it top down:
 
 - `tiny.parquet` has 2 row groups, so the scan ran 2 workers (even with 20 CPUs available).
-- `other` holds 1.30 ms of the 2.49 ms wall time (thread setup and teardown dominate a tiny 3-row file), followed by
-  `plan` (0.63 ms) and `decode` (0.50 ms).
+- `other` holds 0.63 ms of the 1.30 ms wall time (thread setup and teardown take much of it for a tiny 3-row file),
+  followed by `plan` (0.56 ms) and `decode` (0.07 ms).
 - `engine` repeats the same `parse`, `decode` (summed and wall), `eval`, `agg`, and `encode` numbers in milliseconds
   (matching `--profile-summary=json`'s nanosecond fields).
 

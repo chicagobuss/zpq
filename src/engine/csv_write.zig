@@ -1,25 +1,14 @@
-//! A CSV file written as Parquet: the CSV source of the write window.
-//!
-//! The file is cut into fixed byte chunks. Each chunk's producer counts its quote bytes; the XOR of the earlier
-//! chunks' parities is the exact quote state at its first byte (`core/csv/scan.zig`), so it finds its first record,
-//! parses its records straight into typed output columns (a `write_window.Piece`, never a row table; strings stay
-//! slices of the input), and hands the piece to the write window. The window's assembler cuts output row groups by
-//! the writer's row and byte targets, encodes them on the shared executor and places them in order, exactly as it
-//! does re-encoded Parquet: where chunks start and end never shows in the output, and the bytes are the same at
-//! every `-j`.
+//! What a CSV file is told to be (`Options`), what its first record says about it, and why it was refused.
 //!
 //! Types (`core/csv/types.zig`) come from a sample of the first records and are a promise checked on every value:
-//! a value its column's type does not hold stops the write (`error.CsvTypeChanged`), the whole file is classified in
-//! parallel, the types widen to what every value fits, and the write starts again. A pinned type (`Options.types`)
-//! or `--csv-strict` refuses instead. DECIMAL precision is not part of that promise: the schema is written in the
-//! footer, so it is set there from the largest value. Malformed input is refused at its line, byte and column; no
-//! value is ever rounded, truncated, coerced or dropped.
+//! a value its column's type does not hold stops the read (`error.CsvTypeChanged`), the types widen to what every value
+//! fits, and it starts again. A pinned type (`Options.types`) or `--csv-strict` refuses instead. Malformed input is
+//! refused at its line, byte and column; no value is ever rounded, truncated, coerced or dropped.
 
 const std = @import("std");
 const csv_scan = @import("../core/csv/scan.zig");
 const csv_types = @import("../core/csv/types.zig");
 const Diag = @import("../core/diag.zig").Diag;
-const local_reader = @import("../io/local_reader.zig");
 pub const Type = csv_types.Type;
 /// What a CSV source is told; every field has a default that sniffs or detects it.
 pub const Options = struct {
@@ -38,16 +27,6 @@ pub const Options = struct {
     columns: ?[]const []const u8 = null,
     /// How much of the file the types are sampled from.
     sample_bytes: usize = 4 << 20,
-    /// Forced-path control: the chunk size (chunks never change the output's bytes).
-    chunk_bytes: ?usize = null,
-    /// Forced-path controls for the reader: its profile (as `ZPQ_IO_PROFILE`), and what a chunk's read takes past it.
-    io_profile: ?local_reader.Policy.Profile = null,
-    overhang: ?usize = null,
-    /// Forced-path control for tests: chunk `fault_chunk`'s producer fails before it reads, as a failed read does.
-    fault_chunk: ?usize = null,
-    /// Forced-path control: string columns are parsed into dictionary codes (`Coder`); off, into values. Either way
-    /// the output's bytes are the same.
-    dictionaries: bool = true,
 
     pub const Pinned = struct { column: []const u8, type: Type };
 };

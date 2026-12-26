@@ -820,9 +820,8 @@ pub const Mapped = struct {
     bytes: []align(std.heap.page_size_min) const u8,
     /// Its entry in `guard`, when one was free.
     slot: ?usize = null,
-    /// Open for as long as the mapping, so a reader reads the file mapped through it
-    /// (`local_reader.Reader.borrowFile`) and `intact` asks that file, whatever the path names by then. Null when
-    /// the process's descriptors ran short (`fdsShort`): closed once mapped, as the mapping needs none.
+    /// Open for as long as the mapping, so `intact` asks the file that is mapped, whatever the path names by then.
+    /// Null when the process's descriptors ran short (`fdsShort`): closed once mapped, as the mapping needs none.
     fd: ?fd_t,
     /// The file as it was mapped.
     stamp: Stamp,

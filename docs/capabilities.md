@@ -676,7 +676,11 @@ types which don't go together, but only if it needs the column's values. `count(
 only whether there is a value, so they work, also through a subquery or a join.
 Integer columns get the widest of the files' types. Signed beside unsigned gives BIGINT, and a UINT64 value past its
 maximum ends the query with `IntegerNotBigint` (exit 1). UINT64 beside other unsigned types gives UINT64. zpq has no
-arithmetic over a UINT64 column, so write `CAST(x AS DECIMAL(20, 0)) + 1` there.
+arithmetic over a UINT64 column, so write `CAST(x AS DECIMAL(20, 0)) + 1` there. FLOAT or an integer type beside DOUBLE
+gives DOUBLE, and an integer that a DOUBLE can't hold exactly ends the query with `IntegerNotDouble` (exit 1). FLOAT
+beside integers of up to 16 bits gives DOUBLE too; beside wider ones it is refused, unless another file has a DOUBLE.
+DECIMALs, also beside integers, get a DECIMAL with room for all of them, if 38 digits are enough. Text beside bytes
+gives bytes.
 
 **Copies share blocks.** A copied run of input bytes (a whole row group, or one projected column chunk) is placed at
 the same offset modulo 4 KiB as in its input, after up to 4,095 zero bytes no footer offset points at, whenever the
@@ -693,11 +697,12 @@ is at most 4,095 bytes per run and always fewer than the run's whole blocks; the
 
 **Concatenation.** Several inputs (a glob or a file list) with no filter, `--select` or computed column are one byte
 copy: each input's row groups are copied whole, in input order, under one footer. The inputs' schemas must agree
-column for column (names, physical and logical types, repetition, nesting and DECIMAL scale and precision); inputs that
-differ only in integer width (such as `INT32` beside `INT64`) widen to `INT64` instead of refusing; the first
-that differs is refused, naming the file and the column where it parts from the first input's. When copied row groups declare
-different column orders, byte-copying continues and omits `column_orders` from the output footer. File key-value metadata (an embedded Arrow schema among it) is
-carried by no write but UPDATE, so it never decides a concatenation.
+column for column (names, types and nesting). Columns of different types get one type for all where the rule for files
+that disagree on a column's type has one, and a file with another type may be encoded again. The first input that
+differs in another way is refused, naming the file and the column where it parts from the first input's. When copied
+row groups declare different column orders, byte-copying continues and omits `column_orders` from the output footer.
+File key-value metadata (an embedded Arrow schema among it) is carried by no write but UPDATE, so it never decides a
+concatenation.
 
 **UPDATE.** `zpq query --query "UPDATE 'f.parquet' SET col = literal [, col = NULL ...] WHERE predicate"` sets the
 matching rows' values by rewriting only the data pages that hold them; every other byte of the file is copied as it

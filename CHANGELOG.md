@@ -294,6 +294,15 @@ at query 0. Study names identify the dataset and query shape in [the benchmark s
   are ordered by a TIMESTAMP with times of day. Rows on days that the month at the other end of the
   frame doesn't have were affected: on 29, 30 and 31 March such a frame starts on 28 February again.
   `count`, `min` and `max` were correct.
+- Files that store a column in different integer types: 0.6.4 could read a value as the type of the first file. A
+  UINT64 value above 9223372036854775807 became negative if a file with a signed or a smaller type came first, and a
+  negative number became a huge one if a UINT64 file came first. Sums, `min`, `max`, groups and filters could be
+  incorrect then, also with `--scan-all`. Now the types of all files decide, in any order: UINT64 beside smaller
+  unsigned types stays UINT64, and a signed type beside an unsigned one gives BIGINT. If a UINT64 value doesn't fit
+  BIGINT, the query ends with `IntegerNotBigint` (exit 1). It does so even if the UINT64 file comes first, where 0.6.4
+  was right as long as no number was negative. Then read each file in its own SELECT, with `CAST(v AS DECIMAL(20, 0))`,
+  and combine them with `UNION ALL`. `SELECT v` and `-o` now read such files as well; 0.6.4 refused both with a schema
+  mismatch. [docs/capabilities.md](docs/capabilities.md) has the rule for all number types.
 - In an `UPDATE`, casting an unannotated `BYTE_ARRAY` column to `VARCHAR` now escapes binary bytes as in `SELECT`.
   In 0.6.4, `WHERE CAST(bin AS VARCHAR) < 'K'` compared the raw bytes and could change rows the condition excluded.
 - An `UPDATE` could change other rows than a `SELECT` with the same `WHERE` shows. In `a.parquet`, `a.v` is column `v`

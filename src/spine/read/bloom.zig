@@ -124,7 +124,7 @@ pub fn ask(
         } else false;
         if (!any or storedAs(first.meta, cut.column) == null) continue;
         values +|= switch (cut.column.set.keys) {
-            .boolean, .wide => continue,
+            .boolean => continue,
             inline else => |keys| keys.len,
         };
         if (values > most_values) return .{};
@@ -247,6 +247,8 @@ fn storedAs(meta: *const schema.FileMetaData, cut: @FieldType(C.Cut, "column")) 
     const physical = e.type orelse return null;
     // Their values are compared as something else than what is stored, and so hashed.
     if (decimal.kindFromSchema(&e) != null or schema.isFloat16(e) or physical == .INT96) return null;
+    // Wide keys match stored 8-byte values only for 64-bit unsigned integers (UBIGINT).
+    if (cut.set.keys == .wide and (physical != .INT64 or !schema.isUnsignedInt64(e))) return null;
     return e;
 }
 
@@ -291,7 +293,15 @@ fn comparisons(a: A, meta: *const schema.FileMetaData, cut: @FieldType(C.Cut, "c
             },
             else => return null,
         },
-        .boolean, .wide => return null,
+        // Whole numbers up to 2^64: decimals and non-UBIGINT wide columns were left out in `storedAs`.
+        .wide => |keys| {
+            if (physical != .INT64 or !schema.isUnsignedInt64(e)) return null;
+            for (keys) |key| {
+                const v = std.math.cast(u64, key) orelse continue;
+                try any.append(a, .{ .uint64 = .{ .col_idx = at, .op = .Eq, .value = v, .stored = true } });
+            }
+        },
+        .boolean => return null,
     }
     return switch (any.items.len) {
         0 => null,
@@ -443,13 +453,23 @@ test "spine read: a wanted value is asked for as the file stores it, or the filt
     const a = arena.allocator();
     const nan = std.math.nan(f64);
     const unsigned: schema.LogicalType = .{ .INTEGER = .{ .bitWidth = 32, .isSigned = false } };
+    const unsigned64: schema.LogicalType = .{ .INTEGER = .{ .bitWidth = 64, .isSigned = false } };
+    const signed64: schema.LogicalType = .{ .INTEGER = .{ .bitWidth = 64, .isSigned = true } };
     const money: schema.LogicalType = .{ .DECIMAL = .{ .scale = 2, .precision = 9 } };
+    const wide_money: schema.LogicalType = .{ .DECIMAL = .{ .scale = 2, .precision = 38 } };
+    const high: i128 = @as(i128, 1) << 63;
+    const max_u64: i128 = std.math.maxInt(u64);
+    const over_u64: i128 = @as(i128, 1) << 64;
     const Case = struct {
         type: schema.Type,
+        type_length: ?i32 = null,
         logical: ?schema.LogicalType = null,
+        converted: ?schema.ConvertedType = null,
         keys: C.Plain,
         /// How many values are asked for. Null if none is.
         asked: ?usize,
+        /// Exact u64 values expected when non-empty.
+        u64s: []const u64 = &.{},
     };
     for ([_]Case{
         .{ .type = .INT32, .keys = .{ .int = &.{ -5, 7 } }, .asked = 2 },
@@ -465,6 +485,44 @@ test "spine read: a wanted value is asked for as the file stores it, or the filt
         .{ .type = .DOUBLE, .keys = .{ .double = &.{ 0.1, nan } }, .asked = null },
         .{ .type = .BYTE_ARRAY, .keys = .{ .bytes = &.{ "", "a" } }, .asked = 2 },
         .{ .type = .BOOLEAN, .keys = .{ .boolean = &.{true} }, .asked = null },
+        .{
+            .type = .INT64,
+            .logical = unsigned64,
+            .keys = .{ .wide = &.{ -1, 0, high, max_u64, over_u64 } },
+            .asked = 3,
+            .u64s = &.{ 0, 1 << 63, std.math.maxInt(u64) },
+        },
+        .{
+            .type = .INT64,
+            .converted = .UINT_64,
+            .keys = .{ .wide = &.{ 0, high, max_u64 } },
+            .asked = 3,
+            .u64s = &.{ 0, 1 << 63, std.math.maxInt(u64) },
+        },
+        .{ .type = .INT64, .logical = unsigned64, .keys = .{ .wide = &.{ -1, over_u64 } }, .asked = null },
+        .{ .type = .INT64, .logical = unsigned64, .keys = .{ .wide = &.{} }, .asked = null },
+        // Other wide or non-UBIGINT columns must never be asked with 8-byte hashes.
+        .{ .type = .INT64, .keys = .{ .wide = &.{1} }, .asked = null },
+        .{ .type = .INT64, .logical = signed64, .keys = .{ .wide = &.{1} }, .asked = null },
+        .{ .type = .INT64, .logical = unsigned, .keys = .{ .wide = &.{1} }, .asked = null },
+        .{ .type = .INT64, .logical = money, .keys = .{ .wide = &.{1} }, .asked = null },
+        .{ .type = .INT32, .logical = unsigned, .keys = .{ .wide = &.{1} }, .asked = null },
+        .{ .type = .INT96, .keys = .{ .wide = &.{1} }, .asked = null },
+        .{
+            .type = .FIXED_LEN_BYTE_ARRAY,
+            .type_length = 16,
+            .logical = wide_money,
+            .keys = .{ .wide = &.{1} },
+            .asked = null,
+        },
+        .{
+            .type = .FIXED_LEN_BYTE_ARRAY,
+            .type_length = 16,
+            .logical = unsigned64,
+            .keys = .{ .wide = &.{1} },
+            .asked = null,
+        },
+        .{ .type = .FIXED_LEN_BYTE_ARRAY, .type_length = 16, .keys = .{ .wide = &.{1} }, .asked = null },
     }) |case| {
         errdefer std.debug.print("{t}, {any}\n", .{ case.type, case.keys });
         const none: schema.SchemaElement = .{
@@ -480,7 +538,9 @@ test "spine read: a wanted value is asked for as the file stores it, or the filt
         var elements = [_]schema.SchemaElement{ none, none };
         elements[1].name = "c";
         elements[1].type = case.type;
+        elements[1].type_length = case.type_length;
         elements[1].logical_type = case.logical;
+        elements[1].converted_type = case.converted;
         elements[1].num_children = null;
         elements[1].repetition_type = .OPTIONAL;
         var meta: schema.FileMetaData = .{
@@ -494,6 +554,14 @@ test "spine read: a wanted value is asked for as the file stores it, or the filt
         const got = try comparisons(a, &meta, .{ .id = .of(0), .set = .{ .keys = case.keys }, .keep_null = false }, 0);
         const n: ?usize = if (got) |f| (if (f == .or_filter) f.or_filter.children.len else 1) else null;
         try t.expectEqual(case.asked, n);
+        if (case.u64s.len > 0) {
+            const list = if (got.? == .or_filter) got.?.or_filter.children else &[_]ast.Filter{got.?};
+            try t.expectEqual(case.u64s.len, list.len);
+            for (case.u64s, list) |want, leaf| {
+                try t.expect(leaf == .uint64 and leaf.uint64.op == .Eq and leaf.uint64.stored);
+                try t.expectEqual(want, leaf.uint64.value);
+            }
+        }
         // With a NULL among what is wanted, or after the values themselves were seen, a filter proves nothing.
         for ([_][2]bool{ .{ true, false }, .{ false, true } }) |no| {
             const set: @FieldType(@FieldType(C.Cut, "column"), "set") = .{ .keys = case.keys };

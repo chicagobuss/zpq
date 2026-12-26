@@ -613,3 +613,170 @@ test "spine read: dictionaries give all memory back, and once the file changed t
     defer narrow.close();
     try t.expectEqual(before, f.server.gets);
 }
+
+fn writeUbigintParquet(a: std.mem.Allocator, with_bloom: bool) ![]const u8 {
+    const C = @import("../contract.zig");
+    const ParquetSink = @import("../output/parquet.zig").ParquetSink;
+    const out = try ParquetSink.init(a, &.{
+        .{ .name = "id", .meaning = C.Meaning.uint64, .nullable = false },
+        .{ .name = "pad", .meaning = .text, .nullable = false },
+    }, null);
+    defer out.deinit();
+    out.options.cuts.rows = 64;
+    out.options.dictionary_bloom = with_bloom;
+    out.options.bloom_fpp = if (with_bloom) &.{ 0.001, null } else &.{};
+    const sink = out.sink();
+    const high: i128 = @as(i128, 1) << 63;
+    const max_u64: i128 = std.math.maxInt(u64);
+    var pads: [64]C.Text = undefined;
+    for (&pads, 0..) |*p, i| {
+        const buf = try a.alloc(u8, 256);
+        @memset(buf, @intCast('a' + (i % 26)));
+        _ = std.fmt.bufPrint(buf[0..8], "{d:0>8}", .{i}) catch unreachable;
+        p.* = buf;
+    }
+    // Four row groups of 64 rows each; group 0 holds 0, 2^63 and 2^64-1 while groups 1..3 hold neighbours.
+    for (0..4) |g| {
+        var ids: [64]i128 = undefined;
+        const base: i128 = @intCast(g);
+        const vals = [4]i128{ base, 10 + base, high + base, max_u64 - base };
+        for (&ids, 0..) |*v, i| v.* = vals[i % vals.len];
+        try sink.write(sink.ctx, .{ .tile = .{
+            .len = 64,
+            .columns = &.{
+                .{ .data = .{ .wide = &ids } },
+                .{ .data = .{ .bytes = &pads } },
+            },
+        } });
+    }
+    try sink.commit(sink.ctx);
+    return a.dupe(u8, out.committed);
+}
+
+test "spine read: UBIGINT Bloom filters and remote dictionaries prune values across 0, 2^63 and 2^64-1" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const C = @import("../contract.zig");
+    const bloom = @import("bloom.zig");
+    const metadata = @import("../../core/parquet/metadata.zig");
+    const Footer = @import("footer.zig").Footer;
+    const tools = @import("footer_tools.zig");
+
+    const bloom_logical = try writeUbigintParquet(a, true);
+    const dict_logical = try writeUbigintParquet(a, false);
+    // Drop statistics and switch to converted_type UINT_64 alone so Bloom/dictionary pruning must decide 0 and 2^64-1.
+    const stripToConverted = struct {
+        fn make(alloc: std.mem.Allocator, raw: []const u8) ![]const u8 {
+            var meta = try metadata.open(alloc, raw);
+            meta.schema.items[1].logical_type = null;
+            meta.schema.items[1].converted_type = .UINT_64;
+            for (meta.row_groups.items) |*rg| rg.columns.items[0].meta_data.?.statistics = null;
+            return tools.refooted(alloc, raw, "", &meta);
+        }
+    }.make;
+    const bloom_converted = try stripToConverted(a, bloom_logical);
+    const dict_converted = try stripToConverted(a, dict_logical);
+
+    // Out-of-range wide keys must neither ask filters nor drop any row group.
+    {
+        const meta = try a.create(schema.FileMetaData);
+        meta.* = try metadata.open(a, bloom_logical);
+        const foot: Footer = try .read(a, a, meta, try metadata.footerOf(bloom_logical), bloom_logical.len, &.{0}, .{});
+        try t.expect(foot.kept.hasBloom(0));
+        const cuts = [_]C.Cut{.{ .column = .{
+            .id = .of(0),
+            .set = .{ .keys = .{ .wide = &.{ -1, @as(i128, 1) << 64 } } },
+            .keep_null = false,
+            .stored_keys = true,
+        } }};
+        const plan: C.ReadPlan = .{ .source = .of(0), .columns = &.{.of(0)}, .cuts = &cuts };
+        var from: bloom.Local = .{ .files = &.{bloom_logical} };
+        const got = try bloom.ask(a, t.allocator, &.{&foot}, plan, &cuts, 1 << 30, &from, null);
+        try t.expect(!got.asked and got.files.len == 0);
+    }
+
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "ub.parquet", .data = bloom_converted });
+    const local_bloom = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/ub.parquet", .{tmp.sub_path});
+
+    var f: @import("remote_tests.zig").Fixture = undefined;
+    try f.serve(path);
+    defer f.deinit();
+    f.transport.request = 1;
+    try f.server.serveBytes("bloom-logical", bloom_logical);
+    try f.server.serveBytes("bloom-converted", bloom_converted);
+    try f.server.serveBytes("dict-converted", dict_converted);
+
+    const Check = struct { where: []const u8, spared: u64, rows: usize };
+    const checks = [_]Check{
+        .{ .where = "id = 0", .spared = 3, .rows = 16 },
+        .{ .where = "id = 9223372036854775808", .spared = 3, .rows = 16 },
+        .{ .where = "id = 18446744073709551615", .spared = 3, .rows = 16 },
+        .{ .where = "id = 9223372036854775807", .spared = 4, .rows = 0 },
+        .{ .where = "id = 18446744073709551610", .spared = 4, .rows = 0 },
+        .{ .where = "id IN (0, 9223372036854775808, 18446744073709551615)", .spared = 3, .rows = 48 },
+        .{ .where = "id IN (99, 9223372036854775807, 18446744073709551610)", .spared = 4, .rows = 0 },
+    };
+
+    // Bloom filters: local mapped file and remote S3 (converted UINT_64 without stats, and logical UINT_64 with stats).
+    for (checks) |c| {
+        for ([_]struct { []const u8, ?*read.Transport }{
+            .{ local_bloom, null },
+            .{ "s3://bkt/bloom-converted", &f.transport },
+        }) |place| {
+            const sql = try std.fmt.allocPrint(a, "SELECT id, pad FROM '{s}' WHERE {s}", .{ place[0], c.where });
+            errdefer std.debug.print("{s}\n", .{sql});
+            const scan = try answer(a, sql, .{ .workers = 1, .scan_all = true }, place[1], null);
+            const got = try answer(a, sql, .{ .workers = 1 }, place[1], null);
+            try t.expectEqualStrings(scan.text, got.text);
+            try t.expectEqual(c.rows, std.mem.count(u8, got.text, "\n"));
+            try t.expectEqual(0, scan.by_bloom);
+            try t.expectEqual(0, scan.said);
+            try t.expectEqual(c.spared, got.by_bloom);
+            try t.expectEqual(c.spared, got.said);
+        }
+        // With stats intact (logical INTEGER(64, false)), answers stay exact and interior misses still Bloom-prune.
+        const sql_log = try std.fmt.allocPrint(a, "SELECT id FROM 's3://bkt/bloom-logical' WHERE {s}", .{c.where});
+        const scan_log = try answer(a, sql_log, .{ .workers = 1, .scan_all = true }, &f.transport, null);
+        const got_log = try answer(a, sql_log, .{ .workers = 1 }, &f.transport, null);
+        try t.expectEqualStrings(scan_log.text, got_log.text);
+        try t.expectEqual(c.rows, std.mem.count(u8, got_log.text, "\n"));
+        try t.expectEqual(0, scan_log.by_bloom);
+        if (std.mem.eql(u8, c.where, "id = 9223372036854775808")) try t.expectEqual(3, got_log.by_bloom);
+        if (std.mem.eql(u8, c.where, "id = 9223372036854775807")) try t.expectEqual(4, got_log.by_bloom);
+
+        // Remote dictionary pruning on a file without Bloom filters; --scan-all asks no dictionary.
+        const sql_dict = try std.fmt.allocPrint(
+            a,
+            "SELECT id, pad FROM 's3://bkt/dict-converted' WHERE {s}",
+            .{c.where},
+        );
+        var q_scan: query.Query = undefined;
+        try q_scan.init(t.allocator, sql_dict, .{ .workers = 1, .scan_all = true }, &f.transport, null);
+        defer q_scan.deinit();
+        var out_scan: std.Io.Writer.Allocating = .init(a);
+        var sink_scan: query.jsonl.Sink = .init(q_scan.schema(), &out_scan.writer, null);
+        const bytes_before_scan = f.server.get_bytes;
+        const sum_scan = (try q_scan.runInto(t.allocator, sink_scan.sink(), true)).summary;
+        const scan_bytes = f.server.get_bytes - bytes_before_scan;
+
+        var q_dict: query.Query = undefined;
+        try q_dict.init(t.allocator, sql_dict, .{ .workers = 1 }, &f.transport, null);
+        defer q_dict.deinit();
+        var out_dict: std.Io.Writer.Allocating = .init(a);
+        var sink_dict: query.jsonl.Sink = .init(q_dict.schema(), &out_dict.writer, null);
+        const bytes_before_dict = f.server.get_bytes;
+        const sum_dict = (try q_dict.runInto(t.allocator, sink_dict.sink(), true)).summary;
+        const dict_bytes = f.server.get_bytes - bytes_before_dict;
+
+        try t.expectEqualStrings(out_scan.written(), out_dict.written());
+        try t.expectEqual(c.rows, std.mem.count(u8, out_dict.written(), "\n"));
+        try t.expectEqual(0, sum_scan.bloom_pruned);
+        try t.expectEqual(0, sum_scan.dict_pruned);
+        try t.expectEqual(0, sum_dict.bloom_pruned);
+        try t.expectEqual(c.spared, sum_dict.dict_pruned);
+        try t.expect(dict_bytes < scan_bytes);
+    }
+}

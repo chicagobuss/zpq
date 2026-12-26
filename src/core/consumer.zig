@@ -20,7 +20,6 @@
 //! any I/O. The `Sink` is opaque; the source is a borrowed slice.
 
 const types = @import("consumer/types.zig");
-pub const Timings = types.Timings;
 pub const isDecodeError = types.isDecodeError;
 const encode_module = @import("consumer/encode.zig");
 pub const answer_rg_rows = encode_module.answer_rg_rows;

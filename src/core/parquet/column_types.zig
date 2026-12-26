@@ -7,7 +7,6 @@ const decimal = @import("decimal.zig");
 const metadata = @import("metadata.zig");
 const statistics = @import("statistics.zig");
 const expr_ast = @import("../expr/ast.zig");
-const expr_agg = @import("../expr/agg.zig");
 const filter_ast = @import("../filter/ast.zig");
 const Diag = @import("../diag.zig").Diag;
 

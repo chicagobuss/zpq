@@ -1,5 +1,4 @@
 const std = @import("std");
-const profile = @import("../../profile.zig");
 const spawn = @import("../spawn.zig");
 const schema = @import("../schema.zig");
 const page_mod = @import("../parquet/page.zig");

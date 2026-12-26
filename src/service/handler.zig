@@ -1499,7 +1499,7 @@ test "capabilities advertises whether SQL is compiled in" {
     const gpa = std.testing.allocator;
     var pool: PersistentPool = .sized(64 << 20);
     defer pool.deinit();
-    const resp = try handle(std.testing.io, gpa, .empty, "{\"operation\":\"capabilities\"}", &pool, null);
+    const resp = try handle(std.testing.io, gpa, .empty, "{\"operation\":\"capabilities\"}", &pool);
     defer gpa.free(resp);
     const parsed = try std.json.parseFromSlice(std.json.Value, gpa, resp, .{});
     defer parsed.deinit();

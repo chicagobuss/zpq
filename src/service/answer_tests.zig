@@ -870,7 +870,6 @@ test "the trace of a request never replaces what the query reads or writes" {
 }
 
 test "a request writes the file that it names, or is refused and leaves that alone" {
-    if (true) return error.SkipZigTest; // until the first requests with `join` have their form in the one engine
     if (!zpq.profile.enabled) return error.SkipZigTest;
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
@@ -927,7 +926,8 @@ test "a request writes the file that it names, or is refused and leaves that alo
         errdefer std.debug.print("{s}\n", .{kind[0]});
         const plain = try service.handle(t.io, a, released, try std.mem.concat(a, u8, &.{ kind[0], "}" }), &r.pool);
         errdefer std.debug.print("{s}\n", .{plain});
-        try t.expectEqual(kind[1].answers, !std.mem.startsWith(u8, plain, "{\"error\""));
+        // Rows have to have somewhere to go.
+        try t.expectEqual(kind[1].answers and !kind[1].rows, !std.mem.startsWith(u8, plain, "{\"error\""));
         for ([_]struct { []const u8, []const u8, bool }{
             .{ "output_url", local, kind[1].rows },
             .{ "output_url", "s3://bkt/there.parquet", kind[1].rows },

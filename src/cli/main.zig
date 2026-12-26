@@ -2485,7 +2485,7 @@ test "CLI summary JSON and SQL diagnostics strip inline SAS query" {
     }
 
     // SQL syntax errors quoting a signed address and unknown-column diagnostics through the CLI's capture hook.
-    {
+    if (comptime build_options.enable_sql) {
         var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena_state.deinit();
         const a = arena_state.allocator();
@@ -2815,12 +2815,11 @@ test "CLI outlet hides SAS across spine -o, percent-encoded 404, schema, and --s
         };
         const env: std.process.Environ = .{ .block = .{ .slice = &env_lines } };
         const enc_url = "https://exampleaccount.blob.core.windows.net/c/a.parquet%3F" ++ sas;
-        const enc_sql = "SELECT * FROM '" ++ enc_url ++ "'";
         var tr: zpq.spine.Transport = .{ .gpa = gpa, .io = std.testing.io, .env = env };
         defer tr.deinit();
         var diag: Diag = .{};
         var q_enc: zpq.spine.Query = undefined;
-        const err = if (q_enc.init(gpa, enc_sql, .{ .workers = 1 }, &tr, &diag)) |_|
+        const err = if (q_enc.initSource(gpa, .{ .flags = .{ .inputs = &.{enc_url} } }, null, .{ .workers = 1 }, &tr, &diag)) |_|
             return error.TestUnexpectedResult
         else |e|
             e;

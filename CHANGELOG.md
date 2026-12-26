@@ -126,9 +126,12 @@ available runs for each query.
   still do. `min`, `max` and `count` work everywhere. `CAST(t AS VARCHAR)` now gives `00:00:01`, where 0.6.4 gave
   `1000`. To calculate with a TIME, take the seconds from that text ([docs/capabilities.md](docs/capabilities.md) has
   the query).
-- **Averages.** For DECIMAL(p,s), `avg` now returns DECIMAL(q,s+q−p), where q is the smaller of
-  38 and p+4. Use `avg(CAST(x AS DOUBLE))` for a floating-point result. FLOAT and DOUBLE sums,
-  averages, variances and standard deviations round only at the end.
+- **Averages of DECIMALs.** `avg` is one value everywhere now: the DECIMAL that is printed. In 0.6.4, `HAVING`, `ORDER BY`,
+  `QUALIFY`, windows and arithmetic used a DOUBLE with more digits. The DECIMAL has up to four more decimals than the
+  column. Over DECIMAL(38,s) there is no room for more, so it keeps s decimals, and every `sum` of DECIMALs is such a
+  column. An example: the mean of the daily totals 10.00, 10.00, 10.00 and 10.01 is 10.0025. `avg(total)` is 10.00, so
+  `HAVING avg(total) > 10.00` leaves that group out, where 0.6.4 kept it. `avg(CAST(total AS DOUBLE))` is 10.0025 and keeps it.
+- **Sums and averages of FLOATs and DOUBLEs.** They round only at the end, as variances and standard deviations do.
   Variances and standard deviations for many groups take less memory than in 0.6.4 all the same: 154 MiB
   instead of 482 for a million groups over 4 million rows. Only groups whose values lie more than about
   2^43 apart can take more.

@@ -162,11 +162,6 @@ const Piece = struct {
         fn goesOn(g: Group) bool {
             return if (g.part) |part| part.from > 0 else false;
         }
-
-        /// Whether it has rows enough for two pieces. This takes none of its columns' entries.
-        fn isLarge(g: Group) bool {
-            return split.isLarge(g.footer.kept.groups[g.at].count() catch return false);
-        }
     };
 
     /// A part of a CSV file.
@@ -637,7 +632,8 @@ const Local = struct {
                 try before.append(a, nth);
                 continue;
             };
-            const starts: []const usize = if (wanted != null)
+            const cap = if (large.part) |part| part.to else null;
+            var starts: []const usize = if (wanted != null)
                 if (some[nth]) |one| try one.starts(a, each) else &.{}
             else starts: {
                 _ = group_arena.reset(.free_all);
@@ -648,17 +644,29 @@ const Local = struct {
                 if (whole and tiles.Tiles.inDictionaries(g, r.plan)) break :starts &.{};
                 break :starts try split.starts(a, brief, g, p.file.backing.slice(), mappedOf(p), r.plan, each);
             };
-            const found: ?*std.atomic.Value(Piece.Found) = if (starts.len == 0) null else try a.create(std.atomic.Value(Piece.Found));
-            if (found) |own| own.* = .init(.nothing_yet);
-            const left: ?*std.atomic.Value(usize) = if (starts.len == 0) null else try a.create(std.atomic.Value(usize));
-            if (left) |own| own.* = .init(starts.len + 1);
+            if (cap) |end| {
+                var k = starts.len;
+                while (k > 0 and starts[k - 1] >= end) k -= 1;
+                starts = starts[0..k];
+            }
+            if (starts.len == 0) {
+                var one = p.*;
+                one.n = pieces.items.len;
+                try pieces.append(a, one);
+                try before.append(a, nth);
+                continue;
+            }
+            const found = try a.create(std.atomic.Value(Piece.Found));
+            found.* = .init(.nothing_yet);
+            const left = try a.create(std.atomic.Value(usize));
+            left.* = .init(starts.len + 1);
             for (0..starts.len + 1) |i| {
                 var one = large.*;
-                if (found) |own| one.part = .{
+                one.part = .{
                     .from = if (i == 0) 0 else starts[i - 1],
-                    .to = if (i == starts.len) null else starts[i],
-                    .found = own,
-                    .open = left.?,
+                    .to = if (i == starts.len) cap else starts[i],
+                    .found = found,
+                    .open = left,
                 };
                 const piece: Piece = .{
                     .file = p.file,
@@ -699,7 +707,7 @@ const Local = struct {
     /// The row group of a piece that may be worth dividing.
     fn largeOf(p: *const Piece) ?*const Piece.Group {
         return switch (p.format) {
-            .parquet => |*g| if (!p.nothing and g.isLarge()) g else null,
+            .parquet => |*g| if (!p.nothing and split.isLarge(g.rows() catch return null)) g else null,
             .csv => null,
         };
     }
@@ -894,18 +902,35 @@ pub fn open(
             const by_bloom = !none and by_footer != null and ruled_out.has(path, at);
             if (by_bloom) counts.add(.ruled_out_by_bloom);
             const left = if (none or by_bloom) null else by_footer;
+            const part: ?Piece.Part = if (left != null) if (plan.first_rows) |limit| switch (limit) {
+                .exact => |want| if (before < want and want - before < rows) part: {
+                    const found = try a.create(std.atomic.Value(Piece.Found));
+                    found.* = .init(.nothing_yet);
+                    const open_ = try a.create(std.atomic.Value(usize));
+                    open_.* = .init(1);
+                    break :part .{ .from = 0, .to = want - before, .found = found, .open = open_ };
+                } else null,
+                .about => null,
+            } else null else null;
             r.pieces[i] = .{
                 .file = f,
                 .n = i,
                 .nothing = left == null,
-                .format = .{ .parquet = .{ .footer = footer, .at = at, .first = first, .by_bloom = by_bloom } },
+                .format = .{ .parquet = .{
+                    .footer = footer,
+                    .at = at,
+                    .first = first,
+                    .by_bloom = by_bloom,
+                    .part = part,
+                } },
             };
             if (by) |one| looks[i] = if (left) |segment| try .at(a, one, source.schema, segment, cuts) else .nothing;
             i += 1;
             if (plan.reaches(before)) end = i;
             if (left) |segment| {
-                before +|= segment.rows;
-                if (first_nonempty == null and segment.rows > 0) first_nonempty = i;
+                const take = if (part) |some| some.to.? else segment.rows;
+                before +|= take;
+                if (first_nonempty == null and take > 0) first_nonempty = i;
             }
             if (sufficient == null and plan.satisfied(before)) sufficient = i;
         }

@@ -1211,19 +1211,20 @@ pub const ReadPlan = struct {
     /// No step looks at these columns in this read, though its relation has
     /// slots for them. READ may leave them out.
     unread: []const ColumnId = &.{},
-    /// If set, the keeper looks at no more than about the first so many rows.
-    /// READ may end with the segment that has the last of them, counting only
-    /// segments that the cuts leave. A keeper that needs more reports a failed
-    /// proof, since it can't tell this end from that of the source. Never
-    /// together with best_first.
-    first_rows: ?usize = null,
+    /// If set, the keeper looks at no more than the first so many rows:
+    /// - `.about`: end with the whole segment that reaches `n` among segments
+    ///   the cuts leave (`GroupPlan.First.appearance`). A keeper that needs more
+    ///   reports a failed proof. Never together with `best_first` or `wanted`.
+    /// - `.exact`: hand out just the first `n` rows of the source in file order,
+    ///   slicing the row group that crosses `n`. Never together with `best_first`.
+    first_rows: ?FirstRows = null,
     /// About how many of its rows may be enough for a LIMIT without an order.
     /// READ says in Reader.promising which segments have so many by their
     /// footers (`.segments`), or which first surviving nonempty segment should
     /// run its first tile before later workers start (`.first_tile`, for local
     /// filtered or joined reads). It may delay later visits and what they fetch,
     /// and nothing else: only the keeper can say that it has enough. Never with
-    /// best_first or first_rows.
+    /// best_first or first_rows.about.
     wanted: ?Wanted = null,
     cuts: []const Cut = &.{},
     /// The filter of the rows step right after this read. READ may evaluate it
@@ -1294,18 +1295,30 @@ pub const ReadPlan = struct {
     /// one is copied as it is, where the footers' bounds of whole row groups
     /// say what to read first, or where a few rows will do.
     pub fn divides(plan: ReadPlan) bool {
-        return plan.mode != .raw and plan.best_first == null and plan.first_rows == null and plan.wanted == null;
+        return plan.mode != .raw and plan.best_first == null and
+            (plan.first_rows == null or plan.first_rows.? == .exact) and plan.wanted == null;
     }
 
     /// Whether the segment is read that has so many rows before it.
     pub fn reaches(plan: ReadPlan, rows: usize) bool {
-        return if (plan.first_rows) |most| rows < most else true;
+        return if (plan.first_rows) |most| rows < most.rows() else true;
     }
 
     /// Whether so many rows may be enough for a LIMIT.
     pub fn satisfied(plan: ReadPlan, rows: usize) bool {
         return if (plan.wanted) |most| rows >= most.rows else false;
     }
+
+    pub const FirstRows = union(enum) {
+        about: usize,
+        exact: usize,
+
+        pub fn rows(self: FirstRows) usize {
+            return switch (self) {
+                .about, .exact => |n| n,
+            };
+        }
+    };
 
     pub const Wanted = struct {
         rows: usize,

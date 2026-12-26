@@ -221,7 +221,10 @@ pub const Explain = struct {
                 }
                 try e.out.writeAll(")");
                 if (read.mode != .decoded) try e.out.print(" as {s}", .{@tagName(read.mode)});
-                if (read.first_rows) |rows_| try e.out.print(", about the first {d} rows", .{rows_});
+                if (read.first_rows) |rows_| switch (rows_) {
+                    .about => |n| try e.out.print(", about the first {d} rows", .{n}),
+                    .exact => |n| try e.out.print(", first {d} rows", .{n}),
+                };
                 for (read.cuts) |cut| try e.leftOut(source, cut);
                 if (read.best_first) |by| try e.out.print("; {s} {s} first{s}", .{
                     if (by.direction == .asc) "smallest" else "largest",

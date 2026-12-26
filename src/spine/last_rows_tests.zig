@@ -213,7 +213,10 @@ pub fn trusted(a: std.mem.Allocator, attempt: c.Attempt) ![]const u8 {
         if (plan.best_first) |best| {
             try lines.append(a, try std.fmt.allocPrint(a, "{d}.{d} {t} first, {?d}\n", .{ from, best.column.index(), best.direction, best.wanted }));
         }
-        if (plan.first_rows) |n| try lines.append(a, try std.fmt.allocPrint(a, "{d} ends after {d} rows\n", .{ from, n }));
+        if (plan.first_rows) |rows_| try lines.append(
+            a,
+            try std.fmt.allocPrint(a, "{d} ends after {t} {d} rows\n", .{ from, rows_, rows_.rows() }),
+        );
     };
     std.mem.sort([]const u8, lines.items, {}, struct {
         fn before(_: void, x: []const u8, y: []const u8) bool {

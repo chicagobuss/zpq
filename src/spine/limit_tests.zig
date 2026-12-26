@@ -823,3 +823,245 @@ test "spine limits: rows that nobody can take back come from an attempt that nee
         };
     };
 }
+
+test "spine limits: a bare LIMIT in a subselect streams its prefix without holding its rows" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = @import("../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+
+    // 120,000 rows across 2 row groups of 60,000 rows (large enough that RG 1's [0, 40,000) slice can also be divided):
+    // materializing 100,000 rows of two BIGINT columns takes ~1.7 MiB, which exceeds the 1 MiB budget below;
+    // streaming the prefix with `first_rows = .exact` stays well below it.
+    const total: usize = 120_000;
+    const per_rg: usize = 60_000;
+    const ks = try a.alloc(i64, per_rg);
+    const vs = try a.alloc(i64, per_rg);
+    const schema: c.Schema = &.{
+        .{ .name = "k", .meaning = c.Meaning.int64, .nullable = false },
+        .{ .name = "v", .meaning = c.Meaning.int64, .nullable = false },
+    };
+    const out = try parquet.ParquetSink.init(a, schema, null);
+    defer out.deinit();
+    out.options.cuts.rows = per_rg;
+    const sink = out.sink();
+    var base: usize = 0;
+    while (base < total) : (base += per_rg) {
+        for (ks, vs, 0..) |*k, *v, i| {
+            const row = base + i;
+            k.* = @intCast((row * 7 + 3) % 10);
+            v.* = @intCast(row);
+        }
+        try sink.write(sink.ctx, .{ .tile = .{ .len = per_rg, .columns = &.{
+            .{ .data = .{ .int = ks } },
+            .{ .data = .{ .int = vs } },
+        } } });
+    }
+    try sink.commit(sink.ctx);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "big.parquet", .data = out.committed });
+    const path = try std.fs.path.join(a, &.{ tmp.path, "big.parquet" });
+
+    // 1. Subselect LIMIT into GROUP BY: no `.sort` step, coded loop, answers well under 1 MiB (also with divided RGs).
+    const split = @import("read/split.zig");
+    const prev_split = split.tested;
+    defer split.tested = prev_split;
+    const sql = try std.fmt.allocPrint(
+        a,
+        "SELECT k, count(*) AS n, sum(v) AS s FROM (SELECT * FROM '{s}' LIMIT 100000) GROUP BY k",
+        .{path},
+    );
+    var q: query.Query = undefined;
+    try q.init(t.allocator, sql, .{ .workers = 4, .memory = 1 << 20, .all_workers = true }, null, null);
+    defer q.deinit();
+    const first = q.plan.attempts[0];
+    var saw_exact = false;
+    var saw_coded = false;
+    for (first.steps) |step| switch (step.op) {
+        .read => |read_| if (read_.first_rows) |fr| if (fr == .exact and fr.exact == 100_000) {
+            saw_exact = true;
+        },
+        .group => |group| if (group.loop == .coded) {
+            saw_coded = true;
+        },
+        .sort => return error.UnexpectedSortPhase,
+        else => {},
+    };
+    try t.expect(saw_exact and saw_coded);
+    const want = try answer(a, sql, .{ .workers = 1, .memory = 64 << 20 });
+    for ([_]?u64{ prev_split, 1 << 10 }) |threshold| {
+        split.tested = threshold;
+        for ([_]usize{ 1, 4, 8 }) |workers| for ([_]bool{ false, true }) |scan_all| {
+            const got = try answer(a, sql, .{
+                .workers = workers,
+                .memory = 1 << 20,
+                .all_workers = true,
+                .scan_all = scan_all,
+            });
+            try t.expectEqualStrings(want, got);
+        };
+    }
+    split.tested = prev_split;
+
+    // 2. Shared CTE with bare LIMIT used twice: re-reads the exact prefix under a 1 MiB budget.
+    const cte_sql = try std.fmt.allocPrint(
+        a,
+        "WITH c AS (SELECT k, v FROM '{s}' LIMIT 100000) " ++
+            "SELECT count(*) AS n, sum(v) AS s FROM c UNION ALL SELECT count(*) AS n, sum(v) AS s FROM c",
+        .{path},
+    );
+    const cte_want = "{\"n\":100000,\"s\":4999950000}\n{\"n\":100000,\"s\":4999950000}\n";
+    for ([_]usize{ 1, 4 }) |workers| {
+        const got = try answer(a, cte_sql, .{ .workers = workers, .memory = 1 << 20, .all_workers = true });
+        try t.expectEqualStrings(cte_want, got);
+    }
+}
+
+test "spine limits: exact first_rows handles multi-file, empty row groups, edges, and false footers" {
+    const metadata = @import("../core/parquet/metadata.zig");
+    const thrift = @import("../core/thrift.zig");
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = @import("../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+
+    const schema: c.Schema = &.{
+        .{ .name = "k", .meaning = c.Meaning.int64, .nullable = false },
+        .{ .name = "v", .meaning = c.Meaning.int64, .nullable = false },
+    };
+    const rewriteFooter = struct {
+        const Meta = @import("../core/schema.zig").FileMetaData;
+        fn go(alloc: std.mem.Allocator, raw: []const u8, meta: *const Meta) ![]u8 {
+            const footer_off = raw.len - 8 - std.mem.readInt(u32, raw[raw.len - 8 ..][0..4], .little);
+            var tw: thrift.Writer = .init(alloc);
+            try meta.write(&tw);
+            const enc = tw.bytes();
+            var bytes = try std.ArrayList(u8).initCapacity(alloc, footer_off + enc.len + 8);
+            bytes.appendSliceAssumeCapacity(raw[0..footer_off]);
+            bytes.appendSliceAssumeCapacity(enc);
+            var tail: [8]u8 = undefined;
+            std.mem.writeInt(u32, tail[0..4], @intCast(enc.len), .little);
+            @memcpy(tail[4..8], "PAR1");
+            bytes.appendSliceAssumeCapacity(&tail);
+            return bytes.items;
+        }
+    }.go;
+    const writeFileRows = struct {
+        fn go(alloc: std.mem.Allocator, dir: std.Io.Dir, name: []const u8, start: usize, counts: []const usize) !void {
+            const sink_out = try parquet.ParquetSink.init(alloc, schema, null);
+            defer sink_out.deinit();
+            const s = sink_out.sink();
+            var cur = start;
+            for (counts) |n| {
+                if (n == 0) continue;
+                const ks = try alloc.alloc(i64, n);
+                const vs = try alloc.alloc(i64, n);
+                for (ks, vs, 0..) |*k, *v, i| {
+                    k.* = @intCast((cur + i) % 5);
+                    v.* = @intCast(cur + i);
+                }
+                sink_out.options.cuts.rows = n;
+                try s.write(s.ctx, .{ .tile = .{ .len = n, .columns = &.{
+                    .{ .data = .{ .int = ks } },
+                    .{ .data = .{ .int = vs } },
+                } } });
+                cur += n;
+            }
+            try s.commit(s.ctx);
+            try dir.writeFile(t.io, .{ .sub_path = name, .data = sink_out.committed });
+        }
+    }.go;
+
+    // Three files: f0 has 0 rows (empty file), f1 has 4 RGs (0, 40, 0, 60), f2 has 2 RGs (50, 50). Total 200 rows.
+    try writeFileRows(a, tmp.dir, "part_0.parquet", 0, &.{});
+    try writeFileRows(a, tmp.dir, "part_1.parquet", 0, &.{ 40, 60 });
+    try writeFileRows(a, tmp.dir, "part_2.parquet", 100, &.{ 50, 50 });
+    const raw_f1 = try tmp.dir.readFileAlloc(t.io, "part_1.parquet", a, .unlimited);
+    {
+        var meta = try metadata.open(a, raw_f1);
+        var empty_rg = meta.row_groups.items[0];
+        empty_rg.num_rows = 0;
+        empty_rg.total_byte_size = 0;
+        empty_rg.columns = .empty;
+        for (meta.row_groups.items[0].columns.items) |col| {
+            var c0 = col;
+            var cm = col.meta_data.?;
+            cm.num_values = 0;
+            cm.total_compressed_size = 0;
+            cm.total_uncompressed_size = 0;
+            cm.data_page_offset = 4;
+            cm.dictionary_page_offset = null;
+            cm.statistics = null;
+            c0.file_offset = 4;
+            c0.meta_data = cm;
+            try empty_rg.columns.append(a, c0);
+        }
+        try meta.row_groups.insert(a, 0, empty_rg);
+        try meta.row_groups.insert(a, 2, empty_rg);
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "part_1.parquet", .data = try rewriteFooter(a, raw_f1, &meta) });
+    }
+    const glob = try std.fs.path.join(a, &.{ tmp.path, "part_*.parquet" });
+    const f1 = try std.fs.path.join(a, &.{ tmp.path, "part_1.parquet" });
+
+    for ([_]struct { []const u8, []const u8 }{
+        // LIMIT 0, inside first non-empty RG, at RG boundary, crossing empty RG and file boundary, beyond end,
+        // OFFSET, count(*) with 0 cols, nested LIMIT, and same table joined twice under different LIMITs.
+        .{ "SELECT count(*) AS n, sum(v) AS s FROM (SELECT * FROM '{g}' LIMIT 0)", "{\"n\":0,\"s\":null}\n" },
+        .{ "SELECT count(*) AS n, sum(v) AS s FROM (SELECT * FROM '{g}' LIMIT 25)", "{\"n\":25,\"s\":300}\n" },
+        .{ "SELECT count(*) AS n, sum(v) AS s FROM (SELECT * FROM '{g}' LIMIT 40)", "{\"n\":40,\"s\":780}\n" },
+        .{ "SELECT count(*) AS n, sum(v) AS s FROM (SELECT * FROM '{g}' LIMIT 41)", "{\"n\":41,\"s\":820}\n" },
+        .{ "SELECT count(*) AS n, sum(v) AS s FROM (SELECT * FROM '{g}' LIMIT 100)", "{\"n\":100,\"s\":4950}\n" },
+        .{ "SELECT count(*) AS n, sum(v) AS s FROM (SELECT * FROM '{g}' LIMIT 120)", "{\"n\":120,\"s\":7140}\n" },
+        .{ "SELECT count(*) AS n, sum(v) AS s FROM (SELECT * FROM '{g}' LIMIT 999)", "{\"n\":200,\"s\":19900}\n" },
+        .{
+            "SELECT count(*) AS n, sum(v) AS s FROM (SELECT * FROM '{g}' LIMIT 30 OFFSET 90)",
+            "{\"n\":30,\"s\":3135}\n",
+        },
+        .{ "SELECT count(*) AS n FROM (SELECT * FROM '{g}' LIMIT 120)", "{\"n\":120}\n" },
+        .{
+            "SELECT count(*) AS n, sum(v) AS s FROM (SELECT * FROM (SELECT * FROM '{g}' LIMIT 120) LIMIT 75)",
+            "{\"n\":75,\"s\":2775}\n",
+        },
+        .{
+            "SELECT count(*) AS n, sum(a.v + b.v) AS s " ++
+                "FROM (SELECT * FROM '{f}' LIMIT 20) a JOIN (SELECT * FROM '{f}' LIMIT 50) b ON a.v = b.v",
+            "{\"n\":20,\"s\":380}\n",
+        },
+    }) |case| {
+        const sql = try std.mem.replaceOwned(u8, a, try std.mem.replaceOwned(u8, a, case[0], "{g}", glob), "{f}", f1);
+        for ([_]usize{ 1, 4 }) |workers| for ([_]bool{ false, true }) |scan_all| {
+            const got = try answer(a, sql, .{
+                .workers = workers,
+                .all_workers = true,
+                .scan_all = scan_all,
+                .memory = 16 << 20,
+            });
+            try t.expectEqualStrings(case[1], got);
+        };
+    }
+
+    // False footer row counts in RG 0 (actual 40): high (60) -> ShortDecode; low (25) -> PageValueCountExceedsChunk.
+    for ([_]struct { i64, anyerror }{ .{ 60, error.ShortDecode }, .{ 25, error.PageValueCountExceedsChunk } }) |bad| {
+        var meta = try metadata.open(a, raw_f1);
+        meta.row_groups.items[0].num_rows = bad[0];
+        for (meta.row_groups.items[0].columns.items) |*col| col.meta_data.?.num_values = bad[0];
+        meta.num_rows = bad[0] + 60;
+        const name = if (bad[0] > 40) "false_high.parquet" else "false_low.parquet";
+        try tmp.dir.writeFile(t.io, .{ .sub_path = name, .data = try rewriteFooter(a, raw_f1, &meta) });
+        const bad_path = try std.fs.path.join(a, &.{ tmp.path, name });
+        const bad_sql = try std.fmt.allocPrint(
+            a,
+            "SELECT count(*), sum(v) FROM (SELECT * FROM '{s}' LIMIT 80)",
+            .{bad_path},
+        );
+        for ([_]usize{ 1, 4 }) |workers| for ([_]bool{ false, true }) |scan_all| {
+            try t.expectError(bad[1], answer(a, bad_sql, .{
+                .workers = workers,
+                .all_workers = true,
+                .scan_all = scan_all,
+                .memory = 16 << 20,
+            }));
+        };
+    }
+}

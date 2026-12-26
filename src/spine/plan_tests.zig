@@ -2558,6 +2558,59 @@ test "plan: a read is told how many rows may be enough only if a LIMIT without a
     }
 }
 
+test "plan: exact first_rows keeps wanted when a join, filter, or UNION ALL arm can meet an outer LIMIT early" {
+    const W = c.ReadPlan.Wanted;
+    const F = c.ReadPlan.FirstRows;
+    for ([_]struct { []const u8, ?W }{
+        // Bare exact reads with no outer LIMIT or an outer LIMIT >= n always read every row in the prefix.
+        .{ "SELECT name FROM (SELECT name FROM coded_far LIMIT 100)", null },
+        .{ "SELECT name FROM (SELECT name FROM coded_far LIMIT 100) LIMIT 100", null },
+        // A tighter outer LIMIT, multiplying join, filter, or UNION ALL arm can still stop early.
+        .{ "SELECT name FROM (SELECT name FROM coded_far LIMIT 100) LIMIT 10", .{ .rows = 10 } },
+        .{
+            "SELECT s.name, dim.k FROM (SELECT name FROM coded_far LIMIT 100) s" ++
+                " LEFT JOIN dim ON s.name = dim.name LIMIT 100",
+            .{ .rows = 100, .keeps_all = false },
+        },
+        .{
+            "SELECT count(*) FROM (SELECT s.name FROM (SELECT name FROM coded_far LIMIT 100) s" ++
+                " LEFT JOIN dim ON s.name = dim.name LIMIT 100)",
+            .{ .rows = 100, .keeps_all = false },
+        },
+        .{
+            "SELECT name FROM coded UNION ALL" ++
+                " SELECT name FROM (SELECT name FROM coded_far LIMIT 100) LIMIT 100",
+            .{ .rows = 100 },
+        },
+        .{
+            "SELECT name FROM (SELECT name FROM coded_far LIMIT 100) WHERE name > 'a' LIMIT 100",
+            .{ .rows = 100, .keeps_all = false },
+        },
+    }) |case| {
+        const sql, const want = case;
+        errdefer std.debug.print("in {s}\n", .{sql});
+        var arena: std.heap.ArenaAllocator = .init(t.allocator);
+        defer arena.deinit();
+        const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+        defer lp.arena_destroy(parse);
+        var programs: Programs = .{ .arena = arena.allocator(), .parse = parse };
+        const written = try bind.bind(arena.allocator(), &programs, .{ .describe = describe }, sql, .{});
+        const bound = try joins.ordered(arena.allocator(), &programs, written);
+        const plan = try choose.choose(arena.allocator(), &bound, &programs, .{ .workers = 3, .memory = 1 << 30 });
+        for (plan.attempts) |attempt| {
+            var saw = false;
+            for (attempt.steps) |step| if (step.op == .read) {
+                const read = step.op.read;
+                if (!std.mem.eql(u8, bound.sources[read.source.index()].name, "coded_far")) continue;
+                saw = true;
+                try t.expectEqual(@as(?F, .{ .exact = 100 }), read.first_rows);
+                try t.expectEqual(want, read.wanted);
+            };
+            try t.expect(saw);
+        }
+    }
+}
+
 test "plan: how much memory there is doesn't decide whether a file is read best first" {
     // With a wrong footer the two have different rows.
     const best = "SELECT a FROM t ORDER BY a LIMIT 5";

@@ -24,7 +24,7 @@ const Belief = struct {
         /// so nothing fails on it there.
         keys_held: []const c.ColumnId,
         best_first: c.BestFirst,
-        first_rows: usize,
+        first_rows: c.ReadPlan.FirstRows,
     };
 };
 

@@ -2247,7 +2247,7 @@ fn countsOf(server: *FakeS3) struct { u32, u64 } {
     return .{ server.gets, server.get_bytes };
 }
 
-test "spine read: best-first and first_rows reads hold at most window.segments ahead" {
+test "spine read: best-first and approximate first_rows reads hold at most window.segments ahead" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -2292,12 +2292,12 @@ test "spine read: best-first and first_rows reads hold at most window.segments a
         try t.expectEqual(@as(u32, 4), countsOf(&f.server)[0] - before[0]);
     }
 
-    // 2. first_rows read: holds at most window.segments even when a larger window is given.
+    // 2. Approximate first_rows (.about) read: holds at most window.segments even when a larger window is given.
     {
         const p: C.ReadPlan = .{
             .source = .of(0),
             .columns = &all_cols,
-            .first_rows = 500,
+            .first_rows = .{ .about = 500 },
             .window = .{ .bytes = 1 << 20, .segments = 4, .jobs = 2, .part = 1 << 20 },
         };
         const r = try read.open(&f.transport, lease, src, p, 1, &.{}, none, .{});
@@ -2432,4 +2432,92 @@ test "spine read: filtered LIMIT holds at most window.segments after openAhead w
         try t.expect(after[0] - before[0] <= segs + 2);
         try t.expect(after[1] - before[1] <= (segs + 2) * group_bytes + 4096);
     }
+}
+
+test "spine read: exact first_rows stops at the row limit, joins touching groups, and skips later groups" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var f: Fixture = undefined;
+    try f.start();
+    defer f.deinit();
+    const lease: C.Lease = .{ .allocator = t.allocator, .bytes = 1 << 20 };
+    const described = try read.describe(&f.transport, a, t.allocator, &f.endings, url);
+    const src = try read.learn(&f.transport, a, t.allocator, described, &.{.of(0)}, null);
+    // bloom_keys.parquet has 8 row groups of 500 rows; in group g, row j holds 16*j + 2*g.
+    const want_rows: usize = 1234;
+    var p = plan(4);
+    p.first_rows = .{ .exact = want_rows };
+    const gets_before = f.server.gets;
+    const reader = try read.open(&f.transport, lease, src, p, 2, &.{}, none, .{});
+    defer reader.deinit();
+    defer reader.close();
+    var seen_rows: usize = 0;
+    var seg: usize = 0;
+    while (try reader.segment(0, seg)) : (seg += 1) {
+        while (try reader.nextTile(0, .{})) |next| switch (next) {
+            .offer => |offer| {
+                const tile = offer.tile;
+                const vals = tile.columns[0].data.int;
+                for (vals, 0..) |v, i| try t.expectEqual(@as(i64, @intCast(16 * (tile.first + i) + 2 * seg)), v);
+                seen_rows += tile.len;
+            },
+            .passed => {},
+            .counted, .values => return error.Unexpected,
+        };
+    }
+    try t.expectEqual(want_rows, seen_rows);
+    try t.expectEqual(@as(usize, 3), seg); // only row groups 0, 1, 2; groups 3..7 untouched
+    try t.expect(f.server.gets - gets_before <= 4);
+
+    // Zero-column count(*) over exact first_rows sends no data requests and yields exact row count.
+    const gets_zero = f.server.gets;
+    var p0 = p;
+    p0.columns = &.{};
+    const r0 = try read.open(&f.transport, lease, src, p0, 2, &.{}, none, .{});
+    defer r0.deinit();
+    defer r0.close();
+    var zero_rows: usize = 0;
+    seg = 0;
+    while (try r0.segment(0, seg)) : (seg += 1) {
+        while (try r0.nextTile(0, .{})) |next| switch (next) {
+            .offer => |offer| zero_rows += offer.tile.len,
+            .passed => {},
+            .counted, .values => return error.Unexpected,
+        };
+    }
+    try t.expectEqual(want_rows, zero_rows);
+    try t.expectEqual(gets_zero, f.server.gets);
+
+    // Exact first_rows reads every remaining piece, so touching small row groups join past window.segments (4).
+    const groups = 48;
+    const per_group = 16;
+    const many = try writeManyGroups(a, groups, per_group);
+    try f.server.serveBytes("obj", many);
+    const many_src = try read.describe(&f.transport, a, t.allocator, &f.endings, url);
+    const all_cols = [_]C.ReadSlot{ .of(0), .of(1) };
+    const want_many: usize = groups * per_group - 5;
+    const p_many: C.ReadPlan = .{
+        .source = .of(0),
+        .columns = &all_cols,
+        .first_rows = .{ .exact = want_many },
+        .window = .{ .bytes = 1 << 20, .segments = 4, .jobs = 2, .part = 1 << 20 },
+    };
+    const before_many = countsOf(&f.server);
+    const r_many = try read.open(&f.transport, lease, many_src, p_many, 1, &.{}, none, .{});
+    defer r_many.deinit();
+    defer r_many.close();
+    var many_rows: usize = 0;
+    seg = 0;
+    while (try r_many.segment(0, seg)) : (seg += 1) {
+        while (try r_many.nextTile(0, .{})) |next| switch (next) {
+            .offer => |offer| many_rows += offer.tile.len,
+            .passed => {},
+            .counted, .values => return error.Unexpected,
+        };
+    }
+    try t.expectEqual(want_many, many_rows);
+    try t.expectEqual(@as(usize, groups), seg);
+    // 48 touching groups with most_joined = 32 take 2 joined GETs, not 12 capped at window.segments = 4.
+    try t.expectEqual(@as(u32, 2), countsOf(&f.server)[0] - before_many[0]);
 }

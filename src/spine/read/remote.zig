@@ -310,7 +310,9 @@ pub const Remote = struct {
         r.work.signal(io); // more can go ahead now
     }
     fn parse(r: *const Remote, a: A, p: *const Piece) !RowGroup {
-        return p.file.footer.group(a, p.at, p.n, p.file.object.len, r.plan);
+        var g = try p.file.footer.group(a, p.at, p.n, p.file.object.len, r.plan);
+        g.to = p.rows;
+        return g;
     }
     /// What the window holds and the tiles that are lent may take together. The rest is for the steps that use them.
     /// It decides when a row group is fetched and when a tile is lent, never how large it is.
@@ -621,11 +623,14 @@ pub const Remote = struct {
         return r.plan.window.jobs > 0 and r.part > 0 and r.visits == null;
     }
 
-    /// Whether this read is certain to take every remaining piece. A read that can stop early (`wanted`,
-    /// `best_first`, or `first_rows`) keeps `window.segments` as its held-piece cap so pumps do not fetch far ahead;
-    /// it may still join touching ranges within that cap when `joins()` holds.
+    /// Whether this read is certain to take every remaining piece. A read that can stop early (`wanted`, `best_first`,
+    /// or approximate `first_rows` `.about`) keeps `window.segments` as its held-piece cap so pumps do not fetch far
+    /// ahead; it may still join touching ranges within that cap when `joins()` holds. `first_rows` `.exact` trims
+    /// `r.pieces` to the limit upfront and reads every remaining piece.
     fn readsAll(r: *const Remote) bool {
-        return r.plan.wanted == null and r.plan.best_first == null and r.plan.first_rows == null;
+        if (r.plan.wanted != null or r.plan.best_first != null) return false;
+        if (r.plan.first_rows) |limit| if (limit == .about) return false;
+        return true;
     }
 
     /// The next request to send, or null if there is none now. A worker waiting for piece `mine` starts only at `mine`
@@ -1159,10 +1164,15 @@ pub fn open(
             const by_bloom = by_footer != null and ruled_out.has(i, at);
             if (by_bloom) counts.add(.ruled_out_by_bloom);
             const left = if (by_bloom) null else by_footer;
-            const raw = if (left) |g| plan.mode == .raw and g.copyable(plan, cuts) else false;
-            const some = if (left) |g| r.choose(brief, g, &f.object, &looks_at_pages) else null;
-            const nothing = left == null or left.?.segment.rows == 0 or if (some) |one| one.nothing() else false;
-            const all = if (left) |g| try g.beside(a, plan, cuts, f.object.len) else &.{};
+            const rg_rows = try f.footer.kept.groups[at].count();
+            const take = if (left != null) if (plan.first_rows) |limit| switch (limit) {
+                .exact => |want| @min(rg_rows, want -| before),
+                .about => rg_rows,
+            } else rg_rows else rg_rows;
+            const raw = if (left) |g| plan.mode == .raw and take == rg_rows and g.copyable(plan, cuts) else false;
+            const some = if (left != null and take > 0) r.choose(brief, left.?, &f.object, &looks_at_pages) else null;
+            const nothing = left == null or take == 0 or if (some) |one| one.nothing() else false;
+            const all = if (left != null and take > 0) try left.?.beside(a, plan, cuts, f.object.len) else &.{};
             const wanted = if (some) |one| one.spans else all;
             const first = if (nothing) null else try r.columnFirst(left.?, sizeOf(wanted), f.object.len);
             const spans = if (first) |one| try a.dupe(parquet.Span, &.{one.span}) else wanted;
@@ -1171,7 +1181,7 @@ pub fn open(
                 .path = std.math.cast(u32, i) orelse return error.TooManyFiles,
                 .at = at,
                 .n = n,
-                .rows = try f.footer.kept.groups[at].count(),
+                .rows = take,
                 .spans = spans,
                 .size = sizeOf(spans),
                 .chosen = some,
@@ -1187,7 +1197,7 @@ pub fn open(
             if (plan.best_first) |by|
                 try looks.append(a, if (left) |g| try .at(a, by, src.schema, g.segment, cuts) else .nothing);
             if (plan.reaches(before)) reached = n + 1;
-            if (left) |g| before +|= g.segment.rows;
+            if (left != null) before +|= take;
             if (sufficient == null and plan.satisfied(before)) sufficient = n + 1;
         }
     }
@@ -1208,19 +1218,23 @@ pub fn open(
     const keeps_all = if (plan.wanted) |w| w.keeps_all else false;
     var prior_rows: usize = 0;
     for (r.pieces, 0..) |*p, n| {
+        const rg_rows = p.file.footer.kept.groups[p.at].count() catch p.rows;
         if (n < sufficient orelse 0) {
             if (!keeps_all) {
                 p.soon = .grow;
             } else {
                 const want_rows = plan.wanted.?.rows;
-                if (prior_rows +| p.rows <= want_rows or p.rows == 0) {
+                const need_rows = @min(p.rows, want_rows -| prior_rows);
+                if (p.rows == 0 or need_rows >= rg_rows) {
                     p.soon = .no;
                 } else {
-                    const need_rows = want_rows -| prior_rows;
-                    const est: usize = @intCast((@as(u128, p.size) * need_rows + p.rows - 1) / p.rows);
+                    const est: usize = @intCast((@as(u128, p.size) * need_rows + rg_rows - 1) / @max(1, rg_rows));
                     p.soon = .{ .fixed = @max(p.least, est) };
                 }
             }
+        } else if (p.rows < rg_rows and rg_rows > 0) {
+            const est: usize = @intCast((@as(u128, p.size) * p.rows + rg_rows - 1) / rg_rows);
+            p.soon = .{ .fixed = @max(p.least, est) };
         } else p.soon = .no;
         if (p.footer_says != .none) prior_rows +|= p.rows;
         if (p.state == .waiting) if (p.unsure) |one| {

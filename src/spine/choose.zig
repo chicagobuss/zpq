@@ -1020,14 +1020,37 @@ const Planner = struct {
             .finish_sort => |f| {
                 const relation = p.relationAt(f.id);
                 const from = vals.pop().?;
-                if (!p.scan_all) p.bestFirst(from, relation.inputs[0], f.sort);
-                if (f.sort.keys.len == 0) if (f.sort.limit) |most| p.mayStop(from, most +| f.sort.offset);
-                const done = try p.phase(from, f.id, &.{}, .{ .sort = try p.sorted(f.sort) });
-                p.sealed[f.id.index()] = done;
-                try vals.append(p.arena, try p.arm(done));
+                if (p.pushLimit(from, f.sort)) {
+                    try vals.append(p.arena, try p.sealIfShared(f.id, from));
+                } else {
+                    if (!p.scan_all) p.bestFirst(from, relation.inputs[0], f.sort);
+                    if (f.sort.keys.len == 0) if (f.sort.limit) |most| p.mayStop(from, most +| f.sort.offset);
+                    const done = try p.phase(from, f.id, &.{}, .{ .sort = try p.sorted(f.sort) });
+                    p.sealed[f.id.index()] = done;
+                    try vals.append(p.arena, try p.arm(done));
+                }
             },
         };
         return vals.pop().?;
+    }
+
+    /// Turn a keyless LIMIT without OFFSET over one source with known row counts into an exact `first_rows` on its
+    /// read. An OFFSET stays on `.sort`: skipping earlier row groups by footer count would hide a false row count or a
+    /// failing row.
+    fn pushLimit(p: *Planner, from: []const Draft, sort: c.SortPlan) bool {
+        const limit = sort.limit orelse return false;
+        if (sort.keys.len > 0 or sort.offset != 0 or from.len != 1) return false;
+        const target = p.readOf(from[0]) orelse return false;
+        if (!p.keepsAll(from[0])) return false;
+        const plan = &target.op.read;
+        if (plan.best_first != null or plan.wanted != null) return false;
+        if ((p.sourceAt(plan.source).facts orelse return false).rows == null) return false;
+        const exact = if (plan.first_rows) |was| switch (was) {
+            .exact => |n| @min(n, limit),
+            .about => return false,
+        } else limit;
+        plan.first_rows = .{ .exact = exact };
+        return true;
     }
 
     /// From now on read again what several others read, as far as that can be and `most_again` goes. Whether there is
@@ -1035,7 +1058,8 @@ const Planner = struct {
     fn readAgain(p: *Planner) bool {
         var left: usize = most_again;
         for (p.again, p.readers, 0..) |*again, readers, i| {
-            if (readers < 2 or readers - 1 > left or p.relationAt(.of(i)).does != .rows) continue;
+            const does = p.relationAt(.of(i)).does;
+            if (readers < 2 or readers - 1 > left or (does != .rows and does != .sort)) continue;
             again.* = p.staysTheSame(.of(i));
             if (again.*) left -= readers - 1;
         }
@@ -1048,15 +1072,20 @@ const Planner = struct {
         var bytes: u64 = 0;
         for (p.again, 0..) |again, i| if (again) {
             var at: c.RelationId = .of(i);
+            var limit: ?u64 = null;
             const source = while (true) switch (p.relationAt(at).does) {
                 .rows => |rows| {
                     if (rows.filter != null) return false;
                     at = p.relationAt(at).inputs[0];
                 },
+                .sort => |sort| {
+                    limit = if (limit) |n| @min(n, sort.limit.?) else sort.limit.?;
+                    at = p.relationAt(at).inputs[0];
+                },
                 .source => |source| break source,
                 else => unreachable, // see `staysTheSame`
             };
-            bytes +|= p.bytesOf(source.id, source.columns) orelse return false;
+            bytes +|= p.bytesOf(source.id, source.columns, limit) orelse return false;
         };
         return bytes > p.peak / 2;
     }
@@ -1066,16 +1095,24 @@ const Planner = struct {
     /// it may fail for a row either, not even the read: whoever keeps it meets that row, and a LIMIT may end before.
     fn staysTheSame(p: *const Planner, id: c.RelationId) bool {
         var at = id;
+        var limited = false;
         while (true) switch (p.relationAt(at).does) {
             .source => |read_| {
                 const source = p.sourceAt(read_.id);
+                if (limited and (source.facts orelse return false).rows == null) return false;
                 for (read_.columns) |slot| if (slot.physical()) |own| {
                     if (source.canFail(own)) return false;
                 };
                 return source.canReplayPinned();
             },
             .rows => |rows| {
+                if (limited and rows.filter != null) return false;
                 if (p.canFail(.{ .rows = rows })) return false;
+                at = p.relationAt(at).inputs[0];
+            },
+            .sort => |sort| {
+                if (sort.keys.len > 0 or sort.offset != 0 or sort.limit == null or sort.limit.? == 0) return false;
+                limited = true;
                 at = p.relationAt(at).inputs[0];
             },
             else => return false,
@@ -1382,21 +1419,27 @@ const Planner = struct {
                 .read => |plan| plan,
                 else => continue,
             };
-            if (plan.first_rows != null) continue; // so few rows aren't worth a second worker
             const facts: c.Facts = p.sourceAt(plan.source).facts orelse .{};
-            const bytes = p.bytesOf(plan.source, plan.columns);
-            const segments = if (plan.divides()) facts.pieces orelse facts.segments else facts.segments;
+            const exact: ?u64 = if (plan.first_rows) |limit| switch (limit) {
+                .about => continue, // so few rows aren't worth a second worker
+                .exact => |n| n,
+            } else null;
+            const bytes = p.bytesOf(plan.source, plan.columns, exact);
+            var segments = if (plan.divides()) facts.pieces orelse facts.segments else facts.segments;
+            if (exact) |n| if (facts.rows) |all| if (segments) |*s| {
+                s.* = scaleCount(s.*, n, all);
+            };
             most = @max(most, c.workersFor(if (helped) null else segments, bytes));
         }
         return most;
     }
 
-    /// About how much these columns of a source take once they are decoded. Null if its footers don't say.
-    fn bytesOf(p: *const Planner, id: c.SourceId, columns: []const c.ReadSlot) ?u64 {
+    /// About how much these columns of a source take once they are decoded, or for the first `limit` rows of it.
+    fn bytesOf(p: *const Planner, id: c.SourceId, columns: []const c.ReadSlot, limit: ?u64) ?u64 {
         const source = p.sourceAt(id);
         const facts: c.Facts = source.facts orelse .{};
         var known: u64 = 0;
-        return for (columns) |slot| {
+        const total = for (columns) |slot| {
             const own = slot.physical() orelse continue;
             if (own.wants == .group) continue; // read along with a column below it
             const column = own.id.index();
@@ -1404,6 +1447,16 @@ const Planner = struct {
             const lane: c.Lane = if (own.wants == .value) source.schema[column].lane() else .boolean;
             known +|= @max(unpacked orelse break null, (facts.rows orelse 0) *| lane.width());
         } else known;
+        const all = total orelse return null;
+        if (limit) |n| if (facts.rows) |rows| if (rows > 0 and n < rows) {
+            return @intCast((@as(u128, all) * n + rows - 1) / rows);
+        };
+        return all;
+    }
+
+    fn scaleCount(total: u64, part: u64, whole_rows: u64) u64 {
+        if (whole_rows == 0 or part >= whole_rows) return total;
+        return @max(1, @as(u64, @intCast((@as(u128, total) * part + whole_rows - 1) / whole_rows)));
     }
 
     /// How many rows and segments these read from files, or null if one doesn't say.
@@ -1414,8 +1467,15 @@ const Planner = struct {
             const read_ = p.stepAt(one.read).op;
             if (read_ != .read) return null;
             const facts = p.sourceAt(read_.read.source).facts orelse return null;
-            rows +|= facts.rows orelse return null;
-            segments +|= facts.segments orelse return null;
+            const all = facts.rows orelse return null;
+            var its = all;
+            var segs = facts.segments orelse return null;
+            if (read_.read.first_rows) |limit| if (limit == .exact and limit.exact < all) {
+                its = limit.exact;
+                segs = scaleCount(segs, its, all);
+            };
+            rows +|= its;
+            segments +|= segs;
         }
         return .{ .rows = rows, .segments = segments };
     }
@@ -2036,6 +2096,7 @@ const Planner = struct {
             const program = p.programs.of(project[slot]);
             return if (program.does == .column) p.codesFrom(relation.inputs[0], program.does.column) else null;
         } else return p.codesFrom(relation.inputs[0], slot);
+        if (relation.does == .sort and relation.does.sort.keys.len == 0) return p.codesFrom(relation.inputs[0], slot);
         return p.origin(id, slot);
     }
 
@@ -2113,6 +2174,7 @@ const Planner = struct {
                     if (program.does != .column) return false;
                     slot = program.does.column;
                 },
+                .sort => |sort| if (sort.keys.len > 0) return false,
                 .join => |join| {
                     slot = join.out.?[slot];
                     if (slot >= p.relationAt(relation.inputs[0]).schema.len) return true;
@@ -2709,6 +2771,7 @@ const Planner = struct {
         if (target.relation != place.relation) return;
         if (p.canHaveFailed(from[0])) return;
         const plan = &target.op.read;
+        if (plan.first_rows != null) return;
         const all = p.keepsAll(from[0]);
         plan.best_first = .{
             .column = (place.slot.physical() orelse return).id,
@@ -2764,8 +2827,12 @@ const Planner = struct {
             const target = p.stepAt(one.read);
             if (target.op != .read) continue;
             const plan = &target.op.read;
-            if (plan.best_first != null or plan.first_rows != null) continue;
+            if (plan.best_first != null) continue;
             const keeps_all = p.keepsAll(one);
+            if (plan.first_rows) |limit| switch (limit) {
+                .about => continue,
+                .exact => |n| if (from.len == 1 and keeps_all and rows >= n) continue,
+            };
             plan.wanted = .{
                 .rows = rows,
                 .keeps_all = keeps_all,
@@ -2887,7 +2954,7 @@ const Planner = struct {
             // It is keys that are counted, not rows.
             if (read_.best_first) |*by| by.wanted = null;
             if (first.order == .appearance) {
-                read_.first_rows = c.GroupPlan.First.look;
+                read_.first_rows = .{ .about = c.GroupPlan.First.look };
                 // One page after another, since the first few are likely to do.
                 if (p.sourceAt(read_.source).remote) read_.window = .{ .segments = 1, .bytes = least_ahead_bytes };
             }
@@ -3042,6 +3109,7 @@ const Planner = struct {
     /// The answer is columns of one source as they are, and its rows are all those that `plan`, the read of that source,
     /// can't leave out. So the chunks of a row group that passes as a whole can be copied without a look inside.
     fn whole(p: *const Planner, root: c.RelationId, plan: c.ReadPlan) !bool {
+        if (plan.first_rows != null) return false;
         const columns = try p.asInFile(root) orelse return false;
         if (!handsOut(plan, columns)) return false;
         var filter: ?c.ProgramId = null;

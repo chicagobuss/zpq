@@ -407,8 +407,7 @@ test "spine azure: a file that didn't change takes one HEAD, and a replaced one 
     var f: Fixture = undefined;
     try f.start();
     defer f.deinit();
-    var cache: @import("../../io/meta_cache.zig").MetaCache = undefined;
-    cache.init(t.allocator, 4);
+    var cache: @import("../../io/meta_cache.zig").MetaCache = .init(t.allocator, 1 << 20);
     defer cache.deinit();
     f.transport.known = &cache;
     const other = try fs.readFile(a, "ci/fixtures/parquet/count_certificate_plain.parquet");
@@ -425,7 +424,7 @@ test "spine azure: a file that didn't change takes one HEAD, and a replaced one 
         _ = try read.learn(&f.transport, a, t.allocator, src, &.{.of(0)}, null);
         try t.expectEqual(@as(u32, 1), f.server.gets - len); // without `endings` the footer is asked for again
     }
-    try t.expectEqual(@as(usize, 1), cache.len);
+    try t.expectEqual(@as(usize, 1), cache.by_key.count());
 }
 
 test "spine azure: a profile counts the requests and bytes that the store saw" {
@@ -455,12 +454,12 @@ test "spine azure: tail read, small object kept whole (< t.tail), and empty blob
     if (comptime test_skip.lacks(.posix)) return test_skip.skipNeeding(.posix, "POSIX socket fixture");
 
     // 1. Mirror remote_tests.zig: footer takes 1 HEAD + 1 GET and brings the last six row groups along, short tail
-    // takes 1 HEAD + 2 GETs. The HEAD says that the object is small, so no more than 64 KiB is ever asked for at first.
+    // takes 1 HEAD + 2 GETs. An object that isn't longer than what is asked for at first comes whole, as from S3.
     const Case = struct { tail: usize, open_heads: u32, open_gets: u32, all_gets: u32 };
     for ([_]Case{
         .{ .tail = 64 << 10, .open_heads = 1, .open_gets = 1, .all_gets = 1 + 2 },
         .{ .tail = 100, .open_heads = 1, .open_gets = 2, .all_gets = 2 + 8 },
-        .{ .tail = 1 << 20, .open_heads = 1, .open_gets = 1, .all_gets = 1 + 2 },
+        .{ .tail = 1 << 20, .open_heads = 1, .open_gets = 1, .all_gets = 1 },
     }) |case| {
         var arena = std.heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();
@@ -1541,8 +1540,7 @@ test "spine azure: a footer is known only as long as its blob has the same lengt
     var f: Fixture = undefined;
     try f.start();
     defer f.deinit();
-    var cache: @import("../../io/meta_cache.zig").MetaCache = undefined;
-    cache.init(t.allocator, 4);
+    var cache: @import("../../io/meta_cache.zig").MetaCache = .init(t.allocator, 1 << 20);
     defer cache.deinit();
     f.transport.known = &cache;
     f.transport.tail = 8;

@@ -164,6 +164,11 @@ pub const Object = struct {
         return if (head.len == len and store.isStill(head.version, version)) null else try o.last(a, n, head, null);
     }
 
+    /// How many bytes `get(.last)` brings of an object that has `len`. They are asked for once that is known.
+    pub fn lastOf(o: Object, n: usize, len: usize) usize {
+        return if (len <= n) len else @min(o.transport.first(len, n), len);
+    }
+
     fn last(o: Object, a: A, n: usize, head: HeadInfo, into: ?[]u8) !store.Part {
         if (n == 0) return error.BadRange;
         if (head.len == 0) return .{
@@ -172,7 +177,7 @@ pub const Object = struct {
             .total = 0,
             .version = head.version,
         };
-        const take = @min(o.transport.first(head.len, n), head.len);
+        const take = o.lastOf(n, head.len);
         const span_into = if (into) |buf| blk: {
             if (buf.len < take) return error.BadRange;
             break :blk buf[0..take];

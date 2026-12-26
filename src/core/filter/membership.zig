@@ -212,10 +212,11 @@ pub const Source = struct {
             spans: []const Span,
             out: [][]const u8,
         ) anyerror!void,
-        /// A whole filter already in memory (a warm cache), or null.
-        cached: ?*const fn (ctx: *anyopaque, arena: std.mem.Allocator, span: Span) ?[]const u8 = null,
         /// A whole filter this query read, offered for reuse by later queries.
         retain: ?*const fn (ctx: *anyopaque, span: Span, bytes: []const u8) void = null,
+        /// How many bytes of filters would stay for later queries if this one retained them, none of `file` longer than
+        /// `longest`. Without this, none.
+        room: ?*const fn (ctx: *anyopaque, file: u32, longest: u64) u64 = null,
         /// Start fetching `spans` in the background, so the reads after it overlap instead of waiting in turn: on a
         /// mapping, one cold page fault per probe would otherwise be one disk read at a time.
         prefetch: ?*const fn (ctx: *anyopaque, spans: []const Span) void = null,
@@ -1302,6 +1303,8 @@ const Probing = struct {
     body_covers: ?[]const Span = null,
     /// Bytes the wave in hand was charged, so release can separate that from the planner's arrays.
     wave_charge: u64 = 0,
+    /// Bytes of whole filters that were left to later queries.
+    retained: u64 = 0,
     /// (file, row group) pairs already counted in `row_groups_bloom`.
     bloom_counted: std.AutoHashMapUnmanaged(u64, void) = .empty,
 
@@ -1777,22 +1780,20 @@ const Probing = struct {
                 spans[i] = null;
             }
         }
-        if (!self.src.cost.remote()) {
-            // A mapping's hit is a slice of the file. A remote hit is copied into the wave buffer in `readPlaced`.
-            for (wave, spans, fetch) |_, s, *f| if (s) |sp| if (self.src.vtable.cached) |cached| {
-                if (cached(self.src.ctx, a, sp)) |bytes| f.* = .{ .bytes = bytes };
-            };
-        }
-
-        // Whole filters, or just the blocks the keys select, by the source's cost model. A whole filter can serve later
-        // queries from the warm cache, blocks only this one, so blocks must save a quarter of the time to be chosen.
+        // Whole filters, or just the blocks the keys select, by the source's cost model. Blocks are many requests, so
+        // they must save a quarter of the time to be chosen. And they serve only this query: where whole filters stay
+        // for later ones, those may take four times as long, which the fourth query has made up for. Filters in the
+        // cache cost nothing. They are copied into the wave buffer in `readPlaced`.
         var plan = try self.wholePlan(wave, spans, fetch);
         var planned_covers: ?[]const Span = if (self.src.cost.remote()) self.body_covers else null;
         if (self.src.cost.remote()) {
             if (try self.sparsePlan(wave, spans, fetch)) |sparse| {
                 const cost = self.src.currentCost();
                 const t_sparse = try estimateReqs(a, sparse.reqs.items, cost);
-                if (t_sparse * 4 < try estimateReqs(a, plan.reqs.items, cost) * 3) {
+                var due: std.ArrayList(Req) = .empty;
+                for (plan.reqs.items) |r| if (!self.src.hasCached(r.span)) try due.append(a, r);
+                const least: u64 = if (self.wouldStay(due.items)) 1 else 3;
+                if (t_sparse * 4 < try estimateReqs(a, due.items, cost) * least) {
                     plan = sparse;
                     planned_covers = null;
                 }
@@ -1809,7 +1810,10 @@ const Probing = struct {
                 .whole => |ri| {
                     const r = plan.reqs.items[ri];
                     if (self.src.vtable.retain) |retain| {
-                        if (r.out.len == r.span.len()) retain(self.src.ctx, r.span, r.out);
+                        if (r.out.len == r.span.len()) {
+                            retain(self.src.ctx, r.span, r.out);
+                            self.retained += r.out.len;
+                        }
                     }
                     try self.probeWhole(t, r.out);
                 },
@@ -1883,6 +1887,15 @@ const Probing = struct {
         var buf: [bloom.max_header_bytes]u8 = undefined;
         const want = bloom.canonicalHeader(h.len + h.num_bytes, &buf);
         self.verdicts[file] = if (want != null and std.mem.eql(u8, want.?, bytes[0..h.len])) .canonical else .other;
+    }
+
+    /// Whether later queries find what these requests bring.
+    fn wouldStay(self: *const Probing, reqs: []const Req) bool {
+        const room = self.src.vtable.room orelse return false;
+        var n = self.retained;
+        for (reqs) |r| n += r.span.len();
+        for (reqs) |r| if (n > room(self.src.ctx, r.span.file, r.span.len())) return false;
+        return true;
     }
 
     fn wholePlan(self: *Probing, wave: []const *Target, spans: []const ?Span, fetch: []const Fetch) !ReadPlan {
@@ -2535,6 +2548,9 @@ const FakeRemote = struct {
     /// Spans a warm cache already holds. A hit is copied into the caller's buffer and is not fetched.
     cached: []const Span = &.{},
     cache_copies: usize = 0,
+    /// How much would be kept of a file for later queries.
+    room: u64 = 0,
+    retained: u64 = 0,
 
     fn source(self: *FakeRemote) Source {
         return .{ .ctx = self, .vtable = &.{
@@ -2543,7 +2559,19 @@ const FakeRemote = struct {
             .read_into = readInto,
             .has_cached = hasCached,
             .copy_cached = copyCached,
+            .retain = retainFn,
+            .room = roomFn,
         }, .cost = self.cost };
+    }
+
+    fn retainFn(ctx: *anyopaque, span: Span, _: []const u8) void {
+        const self: *FakeRemote = @ptrCast(@alignCast(ctx));
+        self.retained += span.len();
+    }
+
+    fn roomFn(ctx: *anyopaque, _: u32, _: u64) u64 {
+        const self: *FakeRemote = @ptrCast(@alignCast(ctx));
+        return self.room;
     }
 
     fn suffixFn(ctx: *anyopaque, file: u32) ?Span {
@@ -2673,6 +2701,18 @@ test "remote: big filters are read by block, each file's layout verified, and ev
     try testing.expect(kept <= 3);
     try testing.expect(st.row_groups_bloom >= 37);
 
+    // But filters that an earlier query left whole take no request at all.
+    clearAbsent(&metas);
+    const whole = try a.alloc(Span, 40);
+    for (whole, 0..) |*s, i| {
+        const at = filterOff(sf, i);
+        s.* = .{ .file = 0, .start = at, .end = at + filterLen(sf, i) };
+    }
+    var warm: FakeRemote = .{ .files = &.{sf.bytes}, .cost = remote.cost, .cached = whole };
+    const again = try load(a, testing.allocator, f, &metas, warm.source(), .{});
+    try testing.expectEqual(0, warm.requests);
+    try testing.expectEqual(st.row_groups_bloom, again.row_groups_bloom);
+
     // S3-like costs on the same file: its filters sit back to back, so reading them whole in a few large requests
     // beats a block request per filter. Same answers.
     for (metas[0].row_groups.items) |rg| for (rg.columns.items) |*c| {
@@ -2691,6 +2731,38 @@ test "remote: big filters are read by block, each file's layout verified, and ev
     _ = try load(arena2.allocator(), testing.allocator, f, &metas2, mapped.source(), .{});
     for (metas[0].row_groups.items, metas2[0].row_groups.items) |*x, *y|
         try testing.expectEqual(prune.pruneRowGroup(x, f, &metas[0]), prune.pruneRowGroup(y, f, &metas2[0]));
+}
+
+test "remote: whole filters are preferred where they stay for later queries, but not at any price" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const sf = try SynthFile.init(a, 40, 200_000);
+    const metas = [_]schema.FileMetaData{sf.meta};
+    const f = try has(&metas[0], "c", "k7-123");
+    var all: u64 = 0;
+    for (0..40) |i| all += filterLen(sf, i);
+    // Blocks take a third of the time that whole filters do, and in the last case a sixth. The filters are read in
+    // several waves: with less room than all need, the first ones may come whole.
+    const Case = struct { request_bytes: u64, room: u64, least: u64, most: u64 };
+    var ruled_out: ?usize = null;
+    for ([_]Case{
+        .{ .request_bytes = 128 << 10, .room = 0, .least = 0, .most = all / 100 },
+        .{ .request_bytes = 128 << 10, .room = all / 40, .least = 0, .most = all / 100 },
+        .{ .request_bytes = 128 << 10, .room = all - 1, .least = all / 40, .most = all - all / 40 },
+        .{ .request_bytes = 128 << 10, .room = all, .least = all, .most = all },
+        .{ .request_bytes = 64 << 10, .room = all, .least = 0, .most = all / 100 },
+    }) |case| {
+        errdefer std.debug.print("{any}\n", .{case});
+        clearAbsent(&metas);
+        const cost: Cost = .{ .request_bytes = case.request_bytes, .concurrency = 8, .max_request = 24 << 20 };
+        var remote: FakeRemote = .{ .files = &.{sf.bytes}, .cost = cost, .room = case.room };
+        const st = try load(a, testing.allocator, f, &metas, remote.source(), .{});
+        errdefer std.debug.print("{d} bytes\n", .{remote.bytes});
+        try testing.expect(case.least <= remote.bytes and remote.bytes <= case.most);
+        if (case.room > 0) try testing.expect(remote.retained <= case.room);
+        if (ruled_out) |n| try testing.expectEqual(n, st.row_groups_bloom) else ruled_out = st.row_groups_bloom;
+    }
 }
 
 test "remote: a forged header layout voids the blocks it located" {

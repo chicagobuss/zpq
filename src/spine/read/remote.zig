@@ -1004,6 +1004,7 @@ fn askBloom(r: *Remote, a: A, brief: A, room: usize, pages: ?bloom.Pages) !bloom
         end.* = f.footer_at;
     }
     var from: bloom.Remote = .{
+        .transport = t,
         .objects = objects,
         .ends = ends,
         .brief = brief,

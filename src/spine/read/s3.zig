@@ -86,6 +86,11 @@ pub const Object = struct {
         return o.transport.refused(o.name, err, s3.transportFailure(.GetObject, o.url.bucket, o.url.key, err));
     }
 
+    /// How many bytes `get(.last)` brings of an object that has `len`, which nobody knows before.
+    pub fn lastOf(_: Object, n: usize, len: usize) usize {
+        return @min(n, len);
+    }
+
     /// The last `n` bytes, or null if the object is still at `version`. For one that changed some stores send the range
     /// (206), and others the whole object, as if no range had been asked for (200). A large one is refused as soon as
     /// its length is known, and the connection is closed. Then the end is asked for by itself.

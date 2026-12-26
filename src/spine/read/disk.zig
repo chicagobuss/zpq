@@ -42,6 +42,10 @@ pub const Object = struct {
         return .{ .bytes = bytes, .start = start, .total = total, .version = try a.dupe(u8, &local.version(file.stamp)) };
     }
 
+    pub fn lastOf(_: Object, n: usize, len: usize) usize {
+        return @min(n, len);
+    }
+
     /// Nobody keeps the end of a local file from one query to the next.
     pub fn newer(o: Object, a: A, n: usize, _: []const u8, _: usize) !?store.Part {
         return try o.get(a, .{ .last = n }, null, null);

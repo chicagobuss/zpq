@@ -313,6 +313,8 @@ pub const Local = struct {
 
 /// Files in a store, read by several requests at once.
 pub const Remote = struct {
+    /// Has the filters that earlier queries read, if anybody runs several.
+    transport: *const host.Transport,
     objects: []const host.Object,
     /// Where the footer of each begins. No filter reaches that far.
     ends: []const usize,
@@ -333,7 +335,15 @@ pub const Remote = struct {
         r.start = start;
         return .{
             .ctx = r,
-            .vtable = &.{ .read = read, .read_into = readInto, .size = size },
+            .vtable = &.{
+                .read = read,
+                .read_into = readInto,
+                .size = size,
+                .retain = retain,
+                .room = room,
+                .has_cached = hasCached,
+                .copy_cached = copyCached,
+            },
             .cost = .{
                 .request_bytes = r.request,
                 .concurrency = r.at_once,
@@ -358,6 +368,26 @@ pub const Remote = struct {
     fn size(ctx: *anyopaque, file: u32) u64 {
         const r: *Remote = @ptrCast(@alignCast(ctx));
         return r.ends[r.start + file];
+    }
+
+    fn retain(ctx: *anyopaque, s: membership.Span, bytes: []const u8) void {
+        const r: *Remote = @ptrCast(@alignCast(ctx));
+        r.objects[r.start + s.file].keep(r.transport, s.start, bytes);
+    }
+
+    fn room(ctx: *anyopaque, file: u32, longest: u64) u64 {
+        const r: *Remote = @ptrCast(@alignCast(ctx));
+        return r.objects[r.start + file].room(r.transport, longest);
+    }
+
+    fn hasCached(ctx: *anyopaque, s: membership.Span) bool {
+        const r: *Remote = @ptrCast(@alignCast(ctx));
+        return r.objects[r.start + s.file].isKept(r.transport, s.start, @intCast(s.end - s.start));
+    }
+
+    fn copyCached(ctx: *anyopaque, s: membership.Span, dest: []u8) bool {
+        const r: *Remote = @ptrCast(@alignCast(ctx));
+        return r.objects[r.start + s.file].recall(r.transport, s.start, dest);
     }
 
     /// All of every span, or an error.

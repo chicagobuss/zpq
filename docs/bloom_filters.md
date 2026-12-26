@@ -52,6 +52,9 @@ A filter is asked before anything else of its row group is read, for local files
   blocks, so a file that isn't in memory costs two rounds of parallel reads and not one after another per filter.
 - **Files in a store** are read with several requests at once, each at most 8 MiB. Filters that lie near each other share
   one. The plan assumes 25 ms for a request and 80 MB/s for what it brings.
+- **Whole filters are kept** by a warm Lambda and by a libzpq context, for later queries over the same object. They
+  belong to its strong ETag: once that changes, or for an object without one, they aren't used. Blocks aren't kept, so
+  where whole filters would be, zpq reads those even if they take up to four times as long as the blocks.
 - **When it isn't worth it.** For files in a store the filters of a few row groups are read first. If they rule out
   fewer than a quarter of those, zpq stops asking. A filter that doesn't fit the memory set aside for them isn't read,
   and its row group stays.
@@ -61,8 +64,8 @@ A filter that is damaged, or of a kind zpq doesn't know, is no filter. A request
 A dictionary can rule out a row group too: if every data page of the filter's column is coded by it and none of its
 values passes, no other column of that row group is decoded.
 
-`--scan-all` reads neither. The query summary's `membership` object has the row groups that each of them ruled out,
-`bloom_pruned` and `dict_pruned`.
+`--scan-all` reads neither, and doesn't use a filter that was kept. The query summary's `membership` object has the row
+groups that each of them ruled out, `bloom_pruned` and `dict_pruned`.
 
 ## Writing them
 

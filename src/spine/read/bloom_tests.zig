@@ -5,6 +5,7 @@ const query = @import("../query.zig");
 const read = @import("../read.zig");
 const schema = @import("../../core/schema.zig");
 const counts = @import("counts.zig");
+const MetaCache = @import("../../io/meta_cache.zig").MetaCache;
 
 const path = "ci/fixtures/parquet/bloom_keys.parquet";
 
@@ -94,6 +95,100 @@ test "spine read: Bloom filters spare row groups on S3 and on Azure, and a query
     try f.serve(path);
     defer f.deinit();
     try expectSpared(arena.allocator(), "az://ctr/obj", &f.transport, &f.server.gets);
+}
+
+/// What a query over a store of `Fixture` sent, and what it said.
+const Sent = struct { text: []const u8, gets: u32, bytes: u64 };
+
+fn send(f: anytype, a: std.mem.Allocator, sql: []const u8, settings: @import("../choose.zig").Settings) !Sent {
+    // The end of the object that a query has at hand is gone after it, unless somebody runs several.
+    const bytes = f.server.get_bytes;
+    const got = try answer(a, sql, settings, &f.transport, &f.server.gets);
+    return .{ .text = got.text, .gets = got.gets, .bytes = f.server.get_bytes - bytes };
+}
+
+/// Make each kept filter say that no value is there, as one of another version of the object could.
+fn falsify(cache: *MetaCache) usize {
+    const filters = @import("../../core/parquet/bloom.zig");
+    var n: usize = 0;
+    var entries = cache.by_key.valueIterator();
+    while (entries.next()) |entry| {
+        var kept = entry.*.parts.valueIterator();
+        while (kept.next()) |bytes| : (n += 1) @memset(@constCast(filters.bitset(bytes.*).?), 0);
+    }
+    return n;
+}
+
+fn setTag(f: anytype, tag: []const u8) !void {
+    if (@hasField(@TypeOf(f.server), "tag")) f.server.tag = tag else try f.server.putBlob("ctr", "obj", f.bytes, tag);
+}
+
+/// The filters of `id` are eight, and only an earlier query over the same version of the object spares their requests.
+fn expectKept(f: anytype, a: std.mem.Allocator, from: []const u8) !void {
+    var cache: MetaCache = .init(t.allocator, 1 << 20);
+    defer cache.deinit();
+    f.transport.known = &cache;
+    defer f.transport.known = null;
+    const meta = try @import("footer_tools.zig").whole(a, path);
+    var filters: u64 = 0;
+    for (meta.row_groups.items) |rg| filters += @intCast(rg.columns.items[0].meta_data.?.bloom_filter_length.?);
+    const all: @import("../choose.zig").Settings = .{ .workers = 1, .scan_all = true };
+    for ([_][]const u8{ "id = 16", "id IN (16, 4001, 18)", "id = 4001" }, [_]u32{ 1, 2, 0 }, 1..) |where, rows, n| {
+        const sql = try std.fmt.allocPrint(a, "SELECT id, s FROM '{s}' WHERE {s} ORDER BY id", .{ from, where });
+        errdefer std.debug.print("{s}\n", .{sql});
+        try setTag(f, try std.fmt.allocPrint(a, "\"{d}\"", .{n}));
+        const plain = try send(f, a, sql, all);
+        const cold = try send(f, a, sql, .{ .workers = 1 });
+        const warm = try send(f, a, sql, .{ .workers = 1 });
+        for ([_]Sent{ cold, warm }) |one| try t.expectEqualStrings(plain.text, one.text);
+        try t.expectEqual(8 + rows, cold.gets);
+        try t.expectEqual(rows, warm.gets);
+        try t.expectEqual(filters, cold.bytes - warm.bytes);
+        // With little memory, and by several workers.
+        for ([_]@import("../choose.zig").Settings{
+            .{ .workers = 1, .memory = 4 << 20 },
+            .{ .workers = 8, .all_workers = true },
+        }) |settings|
+            try t.expectEqualStrings(plain.text, (try send(f, a, sql, settings)).text);
+
+        // That they are believed can be seen once they are false. With `--scan-all` they aren't.
+        try t.expectEqual(8, falsify(&cache));
+        const misled = try send(f, a, sql, .{ .workers = 1 });
+        try t.expectEqual(0, misled.gets);
+        try t.expectEqualStrings("", misled.text);
+        const without = try send(f, a, sql, all);
+        try t.expectEqualStrings(plain.text, without.text);
+        try t.expectEqual(plain.gets, without.gets);
+
+        // Of the next version nothing is known, though it has the same name and length.
+        try setTag(f, try std.fmt.allocPrint(a, "\"{d} again\"", .{n}));
+        const next = try send(f, a, sql, .{ .workers = 1 });
+        try t.expectEqualStrings(plain.text, next.text);
+        try t.expectEqual(cold.gets, next.gets);
+        // And of one whose tag may stand for other bytes too nothing is kept.
+        try setTag(f, "W/\"weak\"");
+        for (0..2) |_| {
+            const weak = try send(f, a, sql, .{ .workers = 1 });
+            try t.expectEqualStrings(plain.text, weak.text);
+            try t.expectEqual(cold.gets, weak.gets);
+        }
+        try t.expectEqual(0, cache.size());
+    }
+}
+
+test "spine read: a Bloom filter that an earlier query read isn't asked for again, as long as its object is the same" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    {
+        var f: @import("remote_tests.zig").Fixture = undefined;
+        try f.serve(path);
+        defer f.deinit();
+        try expectKept(&f, arena.allocator(), "s3://bkt/obj");
+    }
+    var f: @import("azure_tests.zig").Fixture = undefined;
+    try f.serve(path);
+    defer f.deinit();
+    try expectKept(&f, arena.allocator(), "az://ctr/obj");
 }
 
 test "spine read: a damaged Bloom filter is no filter, and no error" {

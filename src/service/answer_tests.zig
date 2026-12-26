@@ -506,6 +506,7 @@ const Replaced = struct {
     pool: service.PersistentPool,
     versions: [2][]const u8,
     answers: [2][]const u8,
+    body: []const u8,
     env: [5:null]?[*:0]const u8,
 
     const query = "SELECT count(*) AS n, sum(k) AS k, sum(f) AS f FROM ";
@@ -517,6 +518,7 @@ const Replaced = struct {
 
     fn start(r: *Replaced, a: std.mem.Allocator) !void {
         r.pool = .sized(256 << 20);
+        r.body = remote;
         errdefer r.pool.deinit();
         for ([_][]const u8{ "filtered_records_ordered", "count_certificate_plain" }, &r.versions, &r.answers, saved) |name, *bytes, *answer, want| {
             const path = try std.fmt.allocPrint(a, "ci/fixtures/parquet/{s}.parquet", .{name});
@@ -545,7 +547,29 @@ const Replaced = struct {
     }
 
     fn askRemote(r: *Replaced, a: std.mem.Allocator) ![]u8 {
-        return service.handle(t.io, a, .{ .block = .{ .slice = &r.env } }, remote, &r.pool);
+        return service.handle(t.io, a, .{ .block = .{ .slice = &r.env } }, r.body, &r.pool);
+    }
+
+    /// Four ask at the same time, and the file is replaced over and over. In the end it has its first version.
+    fn askWhileReplaced(r: *Replaced) !void {
+        var asked: [4]Asked = @splat(.{});
+        var threads: [4]std.Thread = undefined;
+        var started: usize = 0;
+        {
+            defer for (threads[0..started]) |thread| thread.join();
+            for (&threads, &asked) |*thread, *own| {
+                thread.* = try std.Thread.spawn(.{}, askOften, .{ r, own });
+                started += 1;
+            }
+            for (0..20) |n| {
+                std.Io.sleep(t.io, .fromMilliseconds(5), .awake) catch {};
+                try r.server.serveBytes("one.parquet", r.versions[(n + 1) % 2]);
+            }
+        }
+        for (asked) |own| {
+            try t.expectEqual(0, own.failed);
+            try t.expectEqual(12, own.answers[0] + own.answers[1] + own.changed);
+        }
     }
 
     const Asked = struct { answers: [2]u32 = @splat(0), changed: u32 = 0, failed: u32 = 0 };
@@ -641,25 +665,66 @@ test "queries that overlap with a file's replacement answer for one version of i
     var r: Replaced = undefined;
     try r.start(arena.allocator());
     defer r.deinit();
-    var asked: [4]Replaced.Asked = @splat(.{});
-    var threads: [4]std.Thread = undefined;
-    var started: usize = 0;
-    {
-        defer for (threads[0..started]) |thread| thread.join();
-        for (&threads, &asked) |*thread, *own| {
-            thread.* = try std.Thread.spawn(.{}, Replaced.askOften, .{ &r, own });
-            started += 1;
-        }
-        for (0..20) |n| {
-            std.Io.sleep(t.io, .fromMilliseconds(5), .awake) catch {};
-            try r.server.serveBytes("one.parquet", r.versions[(n + 1) % 2]);
-        }
-    }
-    for (asked) |own| {
-        try t.expectEqual(0, own.failed);
-        try t.expectEqual(12, own.answers[0] + own.answers[1] + own.changed);
-    }
+    try r.askWhileReplaced();
     try t.expectEqualStrings(r.answers[0], try r.askRemote(arena.allocator()));
+}
+
+test "Bloom filters are kept for queries that overlap, of the file's own version, within both limits" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    var r: Replaced = undefined;
+    try r.start(a);
+    defer r.deinit();
+    r.env[4] = "ZPQ_S3_FOOTER_PROBE=8";
+    // One version has 16 and not 17, and the other one 17 and not 16. So the filters of either rule out the answer that
+    // the other one has.
+    const asks = "\"sql\":\"SELECT count(*) AS n, sum(id) AS id FROM '{s}' WHERE id IN (16, 17)\",\"parallelism\":2";
+    for (&r.versions, &r.answers, [_][]const u8{ "id", "id + 1" }) |*bytes, *answer, id| {
+        const path = try std.fmt.allocPrint(a, "{s}/{d}.parquet", .{ dir, id.len });
+        const write = "{{\"inputs\":[\"ci/fixtures/parquet/bloom_keys.parquet\"],\"select\":\"{s} AS id, s\"," ++
+            "\"bloom_filters\":[\"id\"],\"row_group_size\":500,\"output_url\":\"{s}\"}}";
+        const written = try ask(a, &r.pool, try std.fmt.allocPrint(a, write, .{ id, path }));
+        try t.expectStringStartsWith(written, "{\"ok\":true");
+        bytes.* = try std.Io.Dir.cwd().readFileAlloc(t.io, path, a, .unlimited);
+        answer.* = try ask(a, &r.pool, try std.fmt.allocPrint(a, "{{" ++ asks ++ "}}", .{path}));
+    }
+    try t.expect(!std.mem.eql(u8, r.answers[0], r.answers[1]));
+    const body = try std.fmt.allocPrint(a, "{{" ++ asks, .{"s3://bkt/one.parquet"});
+    // The least that this query is answered with, so that whatever it copies has to fit into it too.
+    const step = 16 << 10;
+    const least = for (1..256) |n| {
+        r.body = try std.fmt.allocPrint(a, "{s},\"max_memory\":{d}}}", .{ body, n * step });
+        try r.server.serveBytes("one.parquet", r.versions[0]);
+        if (std.mem.eql(u8, r.answers[0], try r.askRemote(a))) break n * step;
+    } else return error.NeedsTooMuch;
+    errdefer std.debug.print("answered from {d} bytes on\n", .{least});
+
+    // The cache has room for all that is known of this file, for all but the last filter, or not even for its footer.
+    const cache = r.pool.metaCache().?;
+    const all = cache.size();
+    try t.expect(all > 0);
+    for ([_]usize{ cache.budget, all - 1, 1 }, 0..) |budget, i| {
+        errdefer std.debug.print("room for {d} of {d} bytes\n", .{ budget, all });
+        cache.budget = budget;
+        try r.askWhileReplaced();
+        try t.expect(cache.size() <= budget);
+        try t.expectEqualStrings(r.answers[0], try r.askRemote(a));
+        const held = cache.size();
+        for (0..2) |_| {
+            const before = r.server.gets;
+            try t.expectEqualStrings(r.answers[0], try r.askRemote(a));
+            // Whether the file has changed, and the row group that is left. Then a filter, or all eight and the footer.
+            try t.expectEqual(([_]u32{ 2, 3, 11 })[i], r.server.gets - before);
+        }
+        try t.expectEqual(held, cache.size());
+        try t.expectEqual(i == 0, held == all);
+        try t.expectEqual(i == 2, held == 0);
+    }
 }
 
 /// Requests at the same time on one context, over a store that says nothing more once their footer is there.

@@ -245,10 +245,9 @@ test "ahead: what is kept of the files never costs a query its memory" {
     try w.add(try stretched(a, bytes, 0, 300 << 10));
 
     const usual = .{ w.transport.room, w.transport.tail };
-    var cache: MetaCache = undefined;
-    cache.init(t.allocator, 100);
+    var cache: MetaCache = .init(t.allocator, 16 << 20);
     defer cache.deinit();
-    // Usually small files come whole. With less asked for at first, all of them are among what earlier queries knew.
+    // Usually small files come whole, and are known whole. With less asked for at first, only their ends are.
     for ([_]usize{ usual[1], 6 << 10 }) |tail|
         // Rows that can't be taken back go straight to the attempt that needs least.
         for (cases) |case| for ([_]c.Sink.Mode{ .resumable, .irreversible }) |mode| {
@@ -274,7 +273,7 @@ test "ahead: what is kept of the files never costs a query its memory" {
                 errdefer std.debug.print("{s} {s}, {t}, {d} at first, known {}: {d}\n", .{ case[0], case[1], mode, tail, known != null, enough });
                 if (known) |all| {
                     _ = try w.run(true, case[0], case[1], null, mode);
-                    try t.expectEqual(@as(usize, if (tail == usual[1]) 1 else w.files), all.len);
+                    try t.expectEqual(w.files, all.by_key.count());
                 } else {
                     const less = try w.run(true, case[0], case[1], too_little, mode);
                     try t.expect(less.failed.? == error.ExceededMemoryBudget);

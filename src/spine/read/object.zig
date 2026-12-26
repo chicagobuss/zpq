@@ -344,8 +344,8 @@ pub const End = struct {
         defer names.deinit();
         const cache = if (store == .disk) null else t.known;
         const memory: ?Memory = if (cache) |known| try .of(known, t.io, names.allocator(), store) else null;
-        const before = if (expected != null) null else if (memory) |m| try m.recall(a) else null;
         const last = t.first(addr.len, most);
+        const before = if (expected != null) null else if (memory) |m| try m.recall(a, store, last) else null;
         const part = if (before) |end| changed: {
             errdefer end.deinit();
             const now = switch (store) {
@@ -458,28 +458,56 @@ const Memory = struct {
         }
     }
 
-    fn recall(m: Memory, a: A) !?End {
-        const own = try m.cache.copy(m.io, m.scope, m.key, a) orelse return null;
+    /// Not more of the object than the query would ask for itself, which are the `last` bytes, unless its footer is
+    /// longer. Null if it was less that came: nobody knows what is in the rest. It may be the page index, or all rows.
+    fn recall(m: Memory, a: A, store: Store, last: usize) !?End {
+        const own = try m.cache.copyEnd(m.io, m.scope, m.key, last, a) orelse return null;
         const bytes = own.block[own.etag_len..];
+        const due = switch (store) {
+            inline else => |o| o.lastOf(last, @intCast(own.total_size)),
+        };
+        if (own.came < due) {
+            a.free(own.block);
+            return null;
+        }
         return .{
             .a = a,
             .block = own.block,
             .version = own.block[0..own.etag_len],
             .bytes = bytes,
             .start = own.total_size - bytes.len,
-            .footer_len = std.mem.readInt(u32, bytes[bytes.len - 8 ..][0..4], .little),
+            .footer_len = own.footer - 8,
         };
     }
 
-    /// An end that finds no room is not kept. Nor is that of an object that came whole: asking for it again takes one
-    /// request, but asking whether it changed takes one and then another for its rows. Nor is one whose version may stand
-    /// for other bytes too: that nothing changed would say nothing.
+    /// All that came is of use again: the page index, small filters, and the last rows. An end that finds no room is
+    /// not kept. Nor is one whose version may stand for other bytes too: that nothing changed would say nothing.
     fn remember(m: Memory, end: End) void {
-        if (end.start == 0 or !isExact(end.version)) return m.cache.invalidate(m.io, m.scope, m.key);
-        // The footer, and before it only what is little: all objects share the room.
-        const from = @max(end.start, @min(end.footerAt(), end.len() -| Transport.little));
-        m.cache.put(m.io, m.scope, m.key, end.version, end.len(), from, end.bytes[from - end.start ..]) catch {};
+        if (!isExact(end.version)) return m.cache.invalidate(m.io, m.scope, m.key);
+        const footer = end.footer_len + 8;
+        m.cache.put(m.io, m.scope, m.key, .{
+            .etag = end.version,
+            .total_size = end.len(),
+            .bytes = end.bytes,
+            .footer = footer,
+            // All objects share the room, so of most only the footer lasts, and what is little before it. One that came
+            // whole does so again with one request. However many there are, no footer goes for them.
+            .lasting = if (end.start == 0) 0 else @max(footer, @min(end.bytes.len, Transport.little)),
+        }) catch {};
     }
+
+    /// Of an object that was opened. Null if there is nothing that outlives the query, or if the object's version may
+    /// stand for other bytes too. No allocator is asked, so a query takes as much memory with a cache as without: a
+    /// name that has no room in `names` is one that nothing is kept of.
+    fn ofVersion(obj: Object, t: *const Transport, names: []u8) ?Memory {
+        const cache = t.known orelse return null;
+        if (obj.store == .disk or !isExact(obj.version)) return null;
+        var own: std.heap.FixedBufferAllocator = .init(names);
+        return of(cache, t.io, own.allocator(), obj.store) catch null;
+    }
+
+    /// Twice the longest name of an object, and its host.
+    const most_names = 4 << 10;
 };
 
 pub const Object = struct {
@@ -511,5 +539,34 @@ pub const Object = struct {
         if (part.total != obj.len) return error.SourceChanged;
         if (part.start != start or part.bytes.len != due.len) return error.BadResponse;
         return into;
+    }
+
+    /// Keep `bytes`, which begin at `start`, for later queries: as long as the object has this version, and its footer
+    /// is kept.
+    pub fn keep(obj: Object, t: *const Transport, start: u64, bytes: []const u8) void {
+        var names: [Memory.most_names]u8 = undefined;
+        const m = Memory.ofVersion(obj, t, &names) orelse return;
+        m.cache.keep(m.io, m.scope, m.key, obj.version, start, bytes);
+    }
+
+    /// How many bytes a query could `keep` now, none of its parts longer than `longest`.
+    pub fn room(obj: Object, t: *const Transport, longest: u64) usize {
+        var names: [Memory.most_names]u8 = undefined;
+        const m = Memory.ofVersion(obj, t, &names) orelse return 0;
+        return m.cache.room(m.io, m.scope, m.key, obj.version, longest);
+    }
+
+    /// Whether `recall` would find `len` bytes at `start`. Another query may take their room before it does.
+    pub fn isKept(obj: Object, t: *const Transport, start: u64, len: usize) bool {
+        var names: [Memory.most_names]u8 = undefined;
+        const m = Memory.ofVersion(obj, t, &names) orelse return false;
+        return m.cache.has(m.io, m.scope, m.key, obj.version, start, len);
+    }
+
+    /// Fill `into` with what a query kept from `start` on, of this version of the object. False if there is nothing.
+    pub fn recall(obj: Object, t: *const Transport, start: u64, into: []u8) bool {
+        var names: [Memory.most_names]u8 = undefined;
+        const m = Memory.ofVersion(obj, t, &names) orelse return false;
+        return m.cache.copy(m.io, m.scope, m.key, obj.version, start, into);
     }
 };

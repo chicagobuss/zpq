@@ -236,9 +236,11 @@ Aggregation state, DISTINCT sets and string arenas draw from this budget. Leave 
 `memory.max` for a hard ceiling. The context's reservation ceiling is not a process memory limit.
 
 Outside the ceiling altogether:
-- the footer cache and warm Bloom filters, together up to a sixteenth of the ceiling (at most 256 MiB), held by the
-  context until `zpq_close`. The page index isn't kept with a footer, so in a context, as in a warm Lambda, only the
-  first query over an object leaves out [pages](statistics-trust.md) by it; later ones fetch whole column chunks;
+- what the context keeps until `zpq_close` of the objects in S3 or Azure that its queries read: footers with the page
+  index and whatever else came along, whole [Bloom filters](bloom_filters.md), and objects of up to 1 MiB as a whole.
+  All of it together takes up to a sixteenth of the ceiling (at most 256 MiB), as in a warm Lambda. When that is full,
+  small objects go first, then filters and page indexes, and footers last. Each query asks the store whether an object
+  is still the same, by its strong ETag, and of any other version nothing is used;
 - local inputs, which are memory-mapped: their pages count in the process's resident memory (and in a cgroup's
   memory use) while a query reads them, as page cache the kernel can reclaim.
 - an answer returned in the response (SQL rows, GROUP BY rows), built once, at most the request's

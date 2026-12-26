@@ -539,11 +539,11 @@ test "spine read: a described S3 source opens without a request and never mixes 
 
 test "spine read: S3 is asked whether a file changed, not for its end again" {
     // The end alone in one request or in two, or the whole object. What the second query asks for after that is the same.
-    const Case = struct { tail: usize, first: u32, second: u32, known: usize };
+    const Case = struct { tail: usize, first: u32, second: u32 };
     for ([_]Case{
-        .{ .tail = 8, .first = 2, .second = 1, .known = 1 },
-        .{ .tail = 64 << 10, .first = 1, .second = 1, .known = 1 },
-        .{ .tail = 1 << 20, .first = 1, .second = 1, .known = 0 },
+        .{ .tail = 8, .first = 2, .second = 1 },
+        .{ .tail = 64 << 10, .first = 1, .second = 1 },
+        .{ .tail = 1 << 20, .first = 1, .second = 1 },
     }) |case| {
         var arena = std.heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();
@@ -551,8 +551,7 @@ test "spine read: S3 is asked whether a file changed, not for its end again" {
         var f: Fixture = undefined;
         try f.start();
         defer f.deinit();
-        var cache: MetaCache = undefined;
-        cache.init(t.allocator, 4);
+        var cache: MetaCache = .init(t.allocator, 1 << 20);
         defer cache.deinit();
         f.transport.known = &cache;
         f.transport.tail = case.tail;
@@ -565,19 +564,17 @@ test "spine read: S3 is asked whether a file changed, not for its end again" {
             defer endings.deinit();
             const src = try read.describe(&f.transport, a, t.allocator, &endings, url);
             try t.expectEqual(asked, f.server.gets - before);
-            if (n == 1 and case.known == 1) try t.expectEqual(bytes, f.server.get_bytes);
+            if (n == 1) try t.expectEqual(bytes, f.server.get_bytes);
             const described = f.server.gets;
             const far: Dump = try .all(a, &f.transport, src, plan(8));
             try t.expectEqualStrings(near.text.items, far.text.items);
             rows.* = f.server.gets - described;
         }
         try t.expectEqual(for_rows[0], for_rows[1]);
-        try t.expectEqual(case.known, cache.len);
+        try t.expectEqual(1, cache.by_key.count());
         // A limit that has no room for what is known refuses the query, and nothing stays behind.
-        if (case.known == 1) {
-            var none_left: std.testing.FailingAllocator = .init(t.allocator, .{ .fail_index = 0 });
-            try t.expectError(error.OutOfMemory, read.describe(&f.transport, a, none_left.allocator(), null, url));
-        }
+        var none_left: std.testing.FailingAllocator = .init(t.allocator, .{ .fail_index = 0 });
+        try t.expectError(error.OutOfMemory, read.describe(&f.transport, a, none_left.allocator(), null, url));
     }
 }
 
@@ -588,8 +585,7 @@ test "spine read: what is known of an S3 file is never mixed with another versio
     var f: Fixture = undefined;
     try f.start();
     defer f.deinit();
-    var cache: MetaCache = undefined;
-    cache.init(t.allocator, 4);
+    var cache: MetaCache = .init(t.allocator, 1 << 20);
     defer cache.deinit();
     f.transport.known = &cache;
     const old = try read.describe(&f.transport, a, t.allocator, null, url);
@@ -607,7 +603,7 @@ test "spine read: what is known of an S3 file is never mixed with another versio
         try t.expectEqual(local.schema.len, new.schema.len);
         for (local.schema, new.schema) |x, y| try t.expectEqualStrings(x.name, y.name);
     }
-    try t.expectEqual(1, cache.len);
+    try t.expectEqual(1, cache.by_key.count());
 
     // Replaced between the answer that nothing changed and the first rows.
     try f.server.serveBytes("obj", f.bytes);
@@ -627,10 +623,10 @@ test "spine read: what is known of an S3 file is never mixed with another versio
     f.transport.tail = 64 << 10;
     const large = try @import("../../local_fs.zig").readFile(a, "ci/fixtures/parquet/census_widefilter.parquet");
     const small = try @import("../../local_fs.zig").readFile(a, "ci/fixtures/parquet/dict_index_ok.parquet");
-    for ([_]struct { bytes: []const u8, first: u32, again: u32, known: usize }{
-        .{ .bytes = large, .first = 2, .again = 1, .known = 1 },
-        .{ .bytes = small, .first = 2, .again = 1, .known = 0 },
-        .{ .bytes = f.bytes, .first = 1, .again = 1, .known = 1 },
+    for ([_]struct { bytes: []const u8, first: u32, again: u32 }{
+        .{ .bytes = large, .first = 2, .again = 1 },
+        .{ .bytes = small, .first = 2, .again = 1 },
+        .{ .bytes = f.bytes, .first = 1, .again = 1 },
     }) |case| {
         try f.server.serveBytes("obj", case.bytes);
         for ([_]u32{ case.first, case.again }) |asked| {
@@ -639,7 +635,7 @@ test "spine read: what is known of an S3 file is never mixed with another versio
             try t.expectEqual(asked, f.server.gets - before);
             try t.expectEqual(case.bytes.len, @import("snapshot.zig").file(new, 0).?.len);
         }
-        try t.expectEqual(case.known, cache.len);
+        try t.expectEqual(1, cache.by_key.count());
     }
 
     // The same name at another endpoint is another file, even if its version looks the same.
@@ -649,7 +645,7 @@ test "spine read: what is known of an S3 file is never mixed with another versio
     elsewhere.transport.known = &cache;
     _ = try read.describe(&elsewhere.transport, a, t.allocator, null, url);
     try t.expectEqual(2, elsewhere.server.gets);
-    try t.expectEqual(2, cache.len);
+    try t.expectEqual(2, cache.by_key.count());
 }
 
 /// Every value of a source as text, one line per row, read by one worker. Also how many tiles it took.
@@ -1037,13 +1033,12 @@ test "spine read: what S3 says when it refuses something is told of the file tha
         try std.fmt.allocPrint(a, "{f}", .{diag.detail.s3_request}),
     );
     // One that an earlier query read is refused when it is asked whether it changed.
-    var cache: MetaCache = undefined;
-    cache.init(t.allocator, 8);
+    var cache: MetaCache = .init(t.allocator, 1 << 20);
     defer cache.deinit();
     f.transport.known = &cache;
     f.server.fail = null;
     _ = try read.describe(&f.transport, a, t.allocator, null, "s3://bkt/d/a.parquet");
-    try t.expectEqual(1, cache.len);
+    try t.expectEqual(1, cache.by_key.count());
     f.server.fail = "GET /bkt/d/a.";
     f.server.fails_left = 1000;
     var known: Diag = .{};
@@ -1680,8 +1675,7 @@ test "spine read: S3 may write its ETag in any way or send none, and is never as
         var f: Fixture = undefined;
         try f.start();
         defer f.deinit();
-        var cache: MetaCache = undefined;
-        cache.init(t.allocator, 4);
+        var cache: MetaCache = .init(t.allocator, 1 << 20);
         defer cache.deinit();
         f.transport.known = &cache;
         f.server.get_etag = case.tag;
@@ -1690,7 +1684,7 @@ test "spine read: S3 may write its ETag in any way or send none, and is never as
         const src = try read.describe(&f.transport, a, t.allocator, &f.endings, url);
         // Any other tag than a strong one may be shared by files that differ.
         try t.expect(src.replayable and src.canReplayPinned() == (case.tag == .always));
-        try t.expectEqual(@intFromBool(case.tag == .always), cache.len);
+        try t.expectEqual(@intFromBool(case.tag == .always), cache.by_key.count());
         const lease: C.Lease = .{ .allocator = t.allocator, .bytes = 4 << 20 };
         const r = try read.open(&f.transport, lease, src, plan(8), 1, &.{}, none, .{});
         defer r.deinit();
@@ -1801,8 +1795,7 @@ test "spine read: a footer that was read is known only by a strong ETag" {
     var f: Fixture = undefined;
     try f.start();
     defer f.deinit();
-    var cache: MetaCache = undefined;
-    cache.init(t.allocator, 4);
+    var cache: MetaCache = .init(t.allocator, 1 << 20);
     defer cache.deinit();
     f.transport.known = &cache;
     f.transport.tail = 8;

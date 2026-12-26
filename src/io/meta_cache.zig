@@ -1,25 +1,13 @@
-//! In-process metadata cache for S3-like fetches.
+//! What a process that runs many queries keeps of the remote objects that they read: the objects' ends, with footer
+//! and page index, and whole Bloom filters. The warm Lambda container and libzpq's context own one each.
 //!
-//! Holds a bounded LRU of `(bucket, key) → entry`, where each entry
-//! captures enough information to reconstruct the sparse file_buf
-//! that `engine.doFetchMeta` produces — total file size, the trailing
-//! footer bytes, and the offset where they belong in the file. The
-//! cache also carries the object's ETag so callers can issue
-//! `If-None-Match` conditional GETs on hit.
+//! All of it belongs to one version of an object, by its ETag. Nothing here talks to a store: whoever uses what is kept
+//! asks the store first whether the object is still that version, and puts the new one here if it isn't.
 //!
-//! Lifetime model: the cache is owned by whoever runs many queries (the
-//! warm Lambda container and libzpq's context, on the PersistentPool), and
-//! entries live until evicted by LRU. Two limits hold: how many objects are
-//! known, and how many bytes all that is kept of them may take.
+//! One limit holds for the bytes of all of it, names included, and none for how many objects that is. When there is no
+//! room, what is worth least goes first (`Worth`), and of that what nobody asked for longest.
 //!
-//! Concurrency: a single mutex guards the LRU. Cache hot path is one
-//! lookup + one move-to-MRU per metadata fetch, which is negligible
-//! next to network round trips.
-//!
-//! This module is sans-IO. It does not perform any HTTP calls or
-//! validation — the caller is responsible for issuing the conditional
-//! GET, deciding what to do with a 304 vs 200 response, and updating
-//! the cache accordingly.
+//! One lock guards all of it. A query looks something up once per file and filter, which is nothing beside a request.
 
 const std = @import("std");
 const Io = std.Io;
@@ -33,260 +21,313 @@ pub const Stats = struct {
     evictions: u64 = 0,
 };
 
-pub const Entry = struct {
-    /// Owned: `<bucket>\0<key>`. The map's key is this same slice.
-    name: []u8,
-    /// Owned.
-    etag: []u8,
-    /// File size when the entry was captured. ETag is the source of
-    /// truth for "is this still valid"; total_size is just rebuilt
-    /// for the consumer's sparse buffer allocation.
+/// The end of an object, from anywhere before its footer on.
+pub const End = struct {
+    etag: []const u8,
     total_size: u64,
-    /// Where `footer_bytes` sit in the source file: footer trailer
-    /// (PAR1 + 4-byte length) lives at `[total_size - 8, total_size)`
-    /// and the encoded thrift starts at `footer_offset`.
-    footer_offset: u64,
-    /// Owned. The contiguous bytes covering
-    /// `[footer_offset, total_size)` — i.e. the thrift footer plus
-    /// the trailing 4-byte length and PAR1 magic.
-    footer_bytes: []u8,
-    /// Owned. Byte ranges of this version of the object kept for reuse (whole Bloom filters), keyed by offset. The
-    /// ETag that revalidates the footer vouches for them too.
-    blobs: std.ArrayList(Blob) = .empty,
-    /// LRU ordering — appended to the tail on insert/touch.
-    lru_node: std.DoublyLinkedList.Node = .{},
+    bytes: []const u8,
+    /// So many of the last bytes are the footer, with its trailer. A reader needs all of them.
+    footer: usize,
+    /// So many of the last bytes are `Worth.lasting`, and the others are spare. With none, the object came whole.
+    lasting: usize,
 };
 
-pub const Blob = struct {
-    offset: u64,
-    bytes: []u8,
+/// What goes before what.
+pub const Worth = enum {
+    /// Objects that came whole. One request brings one of them again, and there can be any number, so they take no room
+    /// from the others.
+    whole,
+    /// What else is kept beside a footer: Bloom filters, the page index and rows. Without it a query reads more.
+    spare,
+    /// Footers, and what little is before them. Every query needs them.
+    lasting,
 };
+
+/// What is kept of one object. It owns all of its bytes.
+pub const Entry = struct {
+    /// `<bucket>\0<key>`. The map's key is this same slice.
+    name: []u8,
+    etag: []u8,
+    total_size: u64,
+    /// See `End.footer`.
+    footer: usize,
+    /// How long the end was when it was put here. Less can be left of it.
+    came: usize,
+    /// The object's last bytes, and those right before them. See `End.lasting`.
+    lasting: []u8,
+    before: []u8 = &.{},
+    /// Other parts of the object, by where they begin: whole Bloom filters. They are spare too.
+    parts: std.AutoHashMapUnmanaged(u64, []u8) = .empty,
+    node: std.DoublyLinkedList.Node = .{},
+    /// While something of it is spare.
+    spare_node: std.DoublyLinkedList.Node = .{},
+
+    fn of(node: *std.DoublyLinkedList.Node) *Entry {
+        return @alignCast(@fieldParentPtr("node", node));
+    }
+
+    fn isWhole(e: *const Entry) bool {
+        return e.lasting.len == 0;
+    }
+
+    fn hasSpare(e: *const Entry) bool {
+        return !e.isWhole() and (e.before.len > 0 or e.parts.count() > 0);
+    }
+
+    /// What it takes beside its spare bytes.
+    fn least(e: *const Entry) usize {
+        return @sizeOf(Entry) + e.name.len + e.etag.len + e.lasting.len + if (e.isWhole()) e.before.len else 0;
+    }
+
+    /// How long the end is that is kept.
+    fn len(e: *const Entry) usize {
+        return e.before.len + e.lasting.len;
+    }
+
+    /// The object's `n` bytes from `offset` on, in two pieces, if they are kept.
+    fn at(e: *const Entry, offset: u64, n: usize) ?[2][]const u8 {
+        const start = e.total_size - e.len();
+        if (offset < start) {
+            const part = e.parts.get(offset) orelse return null;
+            return if (part.len == n) .{ part, "" } else null;
+        }
+        if (offset - start > e.len() or n > e.len() - (offset - start)) return null;
+        const from: usize = @intCast(offset - start);
+        if (from >= e.before.len) return .{ e.lasting[from - e.before.len ..][0..n], "" };
+        const first = @min(n, e.before.len - from);
+        return .{ e.before[from..][0..first], e.lasting[0 .. n - first] };
+    }
+};
+
+fn join(pieces: [2][]const u8, into: []u8) void {
+    @memcpy(into[0..pieces[0].len], pieces[0]);
+    @memcpy(into[pieces[0].len..], pieces[1]);
+}
 
 pub const MetaCache = struct {
     allocator: std.mem.Allocator,
     mutex: Io.Mutex = .init,
-    entries: std.DoublyLinkedList = .{},
-    /// Hot-path lookup, by the entries' names. Pointers stay stable
-    /// across LRU moves because each entry is heap-allocated.
+    /// By the entries' names. An entry stays where it is until it goes.
     by_key: std.StringHashMapUnmanaged(*Entry) = .empty,
-    len: usize = 0,
-    capacity: usize,
+    /// The objects that came whole, the others, and those of the others of which something is spare. In each list the
+    /// one that nobody asked for longest comes first.
+    whole: std.DoublyLinkedList = .{},
+    large: std.DoublyLinkedList = .{},
+    spare: std.DoublyLinkedList = .{},
+    /// The bytes that may be kept, and those that are. Nothing gets more than a quarter at a time.
+    budget: usize,
+    held: std.EnumArray(Worth, usize) = .initFill(0),
     stats: Stats = .{},
-    /// Bytes that all entries may hold together, and hold: footers and blobs. No single piece gets more than a quarter.
-    budget: usize = default_budget,
-    held: usize = 0,
 
     pub const default_budget: usize = 64 << 20;
 
-    pub fn init(self: *MetaCache, allocator: std.mem.Allocator, capacity: usize) void {
-        self.* = .{
-            .allocator = allocator,
-            .mutex = .init,
-            .entries = .{},
-            .by_key = .empty,
-            .len = 0,
-            .capacity = capacity,
-            .stats = .{},
-        };
+    pub fn init(allocator: std.mem.Allocator, budget: usize) MetaCache {
+        return .{ .allocator = allocator, .budget = budget };
     }
 
     pub fn deinit(self: *MetaCache) void {
-        while (self.entries.first) |n| self.remove(@alignCast(@fieldParentPtr("lru_node", n)));
+        while (self.whole.first orelse self.large.first) |node| self.remove(.of(node));
         self.by_key.deinit(self.allocator);
     }
 
+    /// All bytes that are kept.
+    pub fn size(self: *const MetaCache) usize {
+        var n: usize = 0;
+        for (self.held.values) |bytes| n += bytes;
+        return n;
+    }
+
+    fn listOf(self: *MetaCache, e: *const Entry) *std.DoublyLinkedList {
+        return if (e.isWhole()) &self.whole else &self.large;
+    }
+
     fn remove(self: *MetaCache, e: *Entry) void {
+        if (e.hasSpare()) self.dropSpare(e);
         _ = self.by_key.remove(e.name);
-        self.entries.remove(&e.lru_node);
-        self.len -= 1;
-        self.held -= e.footer_bytes.len;
-        self.dropBlobs(e);
-        self.allocator.free(e.name);
-        self.allocator.free(e.etag);
-        self.allocator.free(e.footer_bytes);
+        self.listOf(e).remove(&e.node);
+        self.held.getPtr(if (e.isWhole()) .whole else .lasting).* -= e.least();
+        for ([_][]u8{ e.name, e.etag, e.lasting, e.before }) |bytes| self.allocator.free(bytes);
         self.allocator.destroy(e);
     }
 
-    /// Build the lookup key in `out_buf`. An object whose name is too
-    /// long for that is never kept.
-    fn cacheKey(out_buf: []u8, bucket: []const u8, key: []const u8) ?[]const u8 {
-        const need = bucket.len + 1 + key.len;
-        if (need > out_buf.len) return null;
-        @memcpy(out_buf[0..bucket.len], bucket);
-        out_buf[bucket.len] = 0;
-        @memcpy(out_buf[bucket.len + 1 ..][0..key.len], key);
-        return out_buf[0..need];
-    }
-
-    /// What `get` copies out of an entry under the lock. Another reader of the same footer batch may `put` or
-    /// `invalidate` as soon as the lock is released, freeing the entry. The caller owns both slices.
-    pub const Hit = struct {
-        etag: []u8,
-        total_size: u64,
-        footer_offset: u64,
-        footer_bytes: []u8,
-
-        pub fn deinit(self: Hit, gpa: std.mem.Allocator) void {
-            gpa.free(self.etag);
-            gpa.free(self.footer_bytes);
+    fn dropSpare(self: *MetaCache, e: *Entry) void {
+        self.spare.remove(&e.spare_node);
+        var n = e.before.len;
+        self.allocator.free(e.before);
+        e.before = &.{};
+        var parts = e.parts.valueIterator();
+        while (parts.next()) |bytes| {
+            n += bytes.len;
+            self.allocator.free(bytes.*);
         }
-    };
-
-    /// Look up an entry and copy it into `gpa`, or null. On a hit, the entry moves to the MRU end.
-    pub fn get(self: *MetaCache, io: Io, bucket: []const u8, key: []const u8, gpa: std.mem.Allocator) error{OutOfMemory}!?Hit {
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        const entry = self.find(bucket, key) orelse return null;
-        const etag = try gpa.dupe(u8, entry.etag);
-        errdefer gpa.free(etag);
-        const footer_bytes = try gpa.dupe(u8, entry.footer_bytes);
-        self.touch(entry);
-        return .{
-            .etag = etag,
-            .total_size = entry.total_size,
-            .footer_offset = entry.footer_offset,
-            .footer_bytes = footer_bytes,
-        };
+        e.parts.deinit(self.allocator);
+        e.parts = .empty;
+        self.held.getPtr(.spare).* -= n;
     }
 
-    /// The same in one block: the ETag, and behind it the bytes up to the object's end. The caller owns the block.
-    pub const Copy = struct { block: []u8, etag_len: usize, total_size: u64 };
+    /// Whether there is room for `bytes` more now. Nothing that is worth more goes for them, and nothing of `mine`.
+    fn makeRoom(self: *MetaCache, bytes: usize, worth: Worth, mine: ?*Entry) bool {
+        var staying: usize = bytes;
+        for (std.enums.values(Worth)) |one| {
+            if (@backingInt(one) > @backingInt(worth)) staying += self.held.get(one);
+        }
+        if (bytes > self.budget / 4 or staying > self.budget) return false;
+        while (self.size() + bytes > self.budget) {
+            if (self.whole.first) |node| {
+                self.evict(.of(node));
+                continue;
+            }
+            const first = self.spare.first;
+            const next = if (mine != null and first == &mine.?.spare_node) first.?.next else first;
+            if (next) |node| {
+                self.dropSpare(@alignCast(@fieldParentPtr("spare_node", node)));
+                continue;
+            }
+            if (worth != .lasting) return false;
+            self.evict(.of(self.large.first orelse return false));
+        }
+        return true;
+    }
 
+    fn evict(self: *MetaCache, e: *Entry) void {
+        self.remove(e);
+        self.stats.evictions += 1;
+    }
+
+    /// It was used just now, so it goes last.
+    fn touch(self: *MetaCache, e: *Entry) void {
+        const list = self.listOf(e);
+        list.remove(&e.node);
+        list.append(&e.node);
+        if (!e.hasSpare()) return;
+        self.spare.remove(&e.spare_node);
+        self.spare.append(&e.spare_node);
+    }
+
+    /// The name that an object has here. One that is too long is never kept.
+    fn nameOf(buffer: *[4096]u8, bucket: []const u8, key: []const u8) ?[]const u8 {
+        return std.fmt.bufPrint(buffer, "{s}\x00{s}", .{ bucket, key }) catch null;
+    }
+
+    /// An object's last bytes, and before them its ETag, in one block that the caller owns.
+    pub const Copy = struct { block: []u8, etag_len: usize, total_size: u64, footer: usize, came: usize };
+
+    /// The object's last bytes, not more than `most` of them if the footer isn't longer.
+    ///
     /// `gpa` is only asked while the cache is not locked. Where it draws on a budget it may have to wait for others to
     /// give something back, and those may be waiting for this cache.
-    pub fn copy(self: *MetaCache, io: Io, bucket: []const u8, key: []const u8, gpa: std.mem.Allocator) error{OutOfMemory}!?Copy {
+    pub fn copyEnd(
+        self: *MetaCache,
+        io: Io,
+        bucket: []const u8,
+        key: []const u8,
+        most: usize,
+        gpa: std.mem.Allocator,
+    ) error{OutOfMemory}!?Copy {
         var block: []u8 = &.{};
         while (true) {
-            const size = size: {
+            const long = long: {
                 self.mutex.lockUncancelable(io);
                 defer self.mutex.unlock(io);
-                const entry = self.find(bucket, key) orelse break;
-                const size = entry.etag.len + entry.footer_bytes.len;
+                var name: [4096]u8 = undefined;
+                const e = self.by_key.get(nameOf(&name, bucket, key) orelse "") orelse {
+                    self.stats.misses += 1;
+                    break;
+                };
+                const n = @min(e.len(), @max(most, e.footer));
                 // The entry can be another one than when its size was looked up, but this one fits.
-                if (block.len != size) break :size size;
-                @memcpy(block[0..entry.etag.len], entry.etag);
-                @memcpy(block[entry.etag.len..], entry.footer_bytes);
-                self.touch(entry);
-                return .{ .block = block, .etag_len = entry.etag.len, .total_size = entry.total_size };
+                if (block.len != e.etag.len + n) break :long e.etag.len + n;
+                @memcpy(block[0..e.etag.len], e.etag);
+                join(e.at(e.total_size - n, n).?, block[e.etag.len..]);
+                self.touch(e);
+                self.stats.hits += 1;
+                return .{
+                    .block = block,
+                    .etag_len = e.etag.len,
+                    .total_size = e.total_size,
+                    .footer = e.footer,
+                    .came = e.came,
+                };
             };
             gpa.free(block);
             block = &.{};
-            block = try gpa.alloc(u8, size);
+            block = try gpa.alloc(u8, long);
         }
         gpa.free(block);
         return null;
     }
 
-    fn find(self: *MetaCache, bucket: []const u8, key: []const u8) ?*Entry {
-        var key_buf: [4096]u8 = undefined;
-        if (cacheKey(&key_buf, bucket, key)) |name| if (self.by_key.get(name)) |entry| return entry;
-        self.stats.misses += 1;
-        return null;
-    }
-
-    /// It was used just now, so it goes last.
-    fn touch(self: *MetaCache, entry: *Entry) void {
-        self.entries.remove(&entry.lru_node);
-        self.entries.append(&entry.lru_node);
-        self.stats.hits += 1;
-    }
-
-    /// Record a successful 304 revalidation; only the statistics change.
+    /// The store said that an object hasn't changed. This is only counted.
     pub fn noteRevalidated(self: *MetaCache, io: Io) void {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         self.stats.revalidations += 1;
     }
 
-    /// Insert (or replace) an entry. The slices passed in are duped;
-    /// the cache owns the resulting allocations.
-    ///
-    /// Past either limit the least recently used entries go. More than a
-    /// quarter of the budget is not kept for a single object.
-    pub fn put(
-        self: *MetaCache,
-        io: Io,
-        bucket: []const u8,
-        key: []const u8,
-        etag: []const u8,
-        total_size: u64,
-        footer_offset: u64,
-        footer_bytes: []const u8,
-    ) !void {
+    /// Keep a copy of an object's end, as much as there is room for. Of any other version nothing stays.
+    pub fn put(self: *MetaCache, io: Io, bucket: []const u8, key: []const u8, end: End) !void {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-
-        var key_buf: [4096]u8 = undefined;
-        const looked_up = cacheKey(&key_buf, bucket, key) orelse return;
-        // What was known of the object is out of date, whether or not the new version is kept.
-        if (self.by_key.get(looked_up)) |old| {
+        var buffer: [4096]u8 = undefined;
+        const name = nameOf(&buffer, bucket, key) orelse return;
+        if (self.by_key.get(name)) |old| {
+            // Of several queries that asked at the same time, the first one put it here, and more may be with it now.
+            if (std.mem.eql(u8, old.etag, end.etag) and old.len() >= end.bytes.len) return self.touch(old);
             self.remove(old);
             self.stats.invalidations += 1;
         }
-        if (footer_bytes.len > self.budget / 4) return;
+        const whole = end.lasting == 0;
+        const before = end.bytes[0 .. end.bytes.len - end.lasting];
+        const lasting = end.bytes[before.len..];
+        const least = @sizeOf(Entry) + name.len + end.etag.len + if (whole) before.len else lasting.len;
+        if (!self.makeRoom(least, if (whole) .whole else .lasting, null)) return;
 
-        const name = try self.allocator.dupe(u8, looked_up);
-        errdefer self.allocator.free(name);
-        const etag_owned = try self.allocator.dupe(u8, etag);
-        errdefer self.allocator.free(etag_owned);
-        const footer_owned = try self.allocator.dupe(u8, footer_bytes);
-        errdefer self.allocator.free(footer_owned);
-        try self.by_key.ensureUnusedCapacity(self.allocator, 1);
-        const entry = try self.allocator.create(Entry);
-
+        const e = try self.allocator.create(Entry);
+        errdefer self.allocator.destroy(e);
+        const own_name = try self.allocator.dupe(u8, name);
+        errdefer self.allocator.free(own_name);
+        const etag = try self.allocator.dupe(u8, end.etag);
+        errdefer self.allocator.free(etag);
+        const own = try self.allocator.dupe(u8, if (whole) before else lasting);
+        errdefer self.allocator.free(own);
+        try self.by_key.putNoClobber(self.allocator, own_name, e);
         // Nothing fails from here on.
-        entry.* = .{
-            .name = name,
-            .etag = etag_owned,
-            .total_size = total_size,
-            .footer_offset = footer_offset,
-            .footer_bytes = footer_owned,
+        e.* = .{
+            .name = own_name,
+            .etag = etag,
+            .total_size = end.total_size,
+            .footer = end.footer,
+            .came = end.bytes.len,
+            .lasting = &.{},
         };
-        self.by_key.putAssumeCapacity(name, entry);
-        self.entries.append(&entry.lru_node);
-        self.len += 1;
-        self.held += footer_owned.len;
+        if (whole) e.before = own else e.lasting = own;
+        self.listOf(e).append(&e.node);
+        self.held.getPtr(if (whole) .whole else .lasting).* += least;
         self.stats.inserts += 1;
-        while (self.len > self.capacity or self.held > self.budget) {
-            self.remove(@alignCast(@fieldParentPtr("lru_node", self.entries.first.?)));
-            self.stats.evictions += 1;
-        }
+        if (whole or before.len == 0 or !self.makeRoom(before.len, .spare, e)) return;
+        e.before = self.allocator.dupe(u8, before) catch return;
+        self.held.getPtr(.spare).* += before.len;
+        self.spare.append(&e.spare_node);
     }
 
-    /// Drop a known-stale entry. Called when a conditional GET
-    /// returned 200 (object replaced) — caller will repopulate via
-    /// `put` afterwards.
+    /// The object is known to have changed, and nothing is to be kept of what it is now.
     pub fn invalidate(self: *MetaCache, io: Io, bucket: []const u8, key: []const u8) void {
-        var key_buf: [4096]u8 = undefined;
-        const ck = cacheKey(&key_buf, bucket, key) orelse return;
-
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-
-        if (self.by_key.get(ck)) |e| {
-            self.remove(e);
-            self.stats.invalidations += 1;
-        }
+        var name: [4096]u8 = undefined;
+        const e = self.by_key.get(nameOf(&name, bucket, key) orelse return) orelse return;
+        self.remove(e);
+        self.stats.invalidations += 1;
     }
 
-    fn dropBlobs(self: *MetaCache, e: *Entry) void {
-        for (e.blobs.items) |b| {
-            self.held -= b.bytes.len;
-            self.allocator.free(b.bytes);
-        }
-        e.blobs.deinit(self.allocator);
-        e.blobs = .empty;
-    }
-
-    fn entryFor(self: *MetaCache, bucket: []const u8, key: []const u8, etag: []const u8) ?*Entry {
-        var key_buf: [4096]u8 = undefined;
-        const ck = cacheKey(&key_buf, bucket, key) orelse return null;
-        const e = self.by_key.get(ck) orelse return null;
+    fn version(self: *MetaCache, bucket: []const u8, key: []const u8, etag: []const u8) ?*Entry {
+        var name: [4096]u8 = undefined;
+        const e = self.by_key.get(nameOf(&name, bucket, key) orelse return null) orelse return null;
         return if (std.mem.eql(u8, e.etag, etag)) e else null;
     }
 
-    /// A copy, in `out`, of the `len` bytes at `offset` kept for this version (`etag`) of the object, or null.
-    pub fn getBlob(
+    /// Whether `copy` would find `len` bytes at `offset`. Another query may take their room before it does.
+    pub fn has(
         self: *MetaCache,
         io: Io,
         bucket: []const u8,
@@ -294,21 +335,50 @@ pub const MetaCache = struct {
         etag: []const u8,
         offset: u64,
         len: usize,
-        out: std.mem.Allocator,
-    ) ?[]u8 {
+    ) bool {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        const e = self.entryFor(bucket, key, etag) orelse return null;
-        for (e.blobs.items) |b| {
-            if (b.offset == offset and b.bytes.len == len) return out.dupe(u8, b.bytes) catch null;
-        }
-        return null;
+        const e = self.version(bucket, key, etag) orelse return false;
+        return e.at(offset, len) != null;
     }
 
-    /// Keep `bytes`, read at `offset` from this version (`etag`) of an object whose footer is cached, for later
-    /// queries. Best effort: past the budget, blobs of the least recently used objects go first, never a footer, and a
-    /// blob that would need more than a quarter of the budget is not kept.
-    pub fn putBlob(
+    /// Fill `into` with the bytes from `offset` on of this version of the object. False if they aren't kept. They are
+    /// copied while the cache is locked, since the next query may take their room.
+    pub fn copy(
+        self: *MetaCache,
+        io: Io,
+        bucket: []const u8,
+        key: []const u8,
+        etag: []const u8,
+        offset: u64,
+        into: []u8,
+    ) bool {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const e = self.version(bucket, key, etag) orelse return false;
+        join(e.at(offset, into.len) orelse return false, into);
+        return true;
+    }
+
+    /// How many bytes `keep` would find room for, one part after another and none longer than `longest`, if nobody else
+    /// needed any.
+    pub fn room(
+        self: *MetaCache,
+        io: Io,
+        bucket: []const u8,
+        key: []const u8,
+        etag: []const u8,
+        longest: u64,
+    ) usize {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (longest > self.budget / 4 or self.version(bucket, key, etag) == null) return 0;
+        return self.budget -| self.held.get(.lasting);
+    }
+
+    /// Keep a copy of `bytes`, which stand at `offset` in this version of the object, for as long as the object is
+    /// known and nobody needs the room. Does nothing if there is none, or if the object isn't known.
+    pub fn keep(
         self: *MetaCache,
         io: Io,
         bucket: []const u8,
@@ -317,197 +387,216 @@ pub const MetaCache = struct {
         offset: u64,
         bytes: []const u8,
     ) void {
-        if (bytes.len > self.budget / 4) return;
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        const e = self.entryFor(bucket, key, etag) orelse return;
-        for (e.blobs.items) |b| if (b.offset == offset) return;
-        var node = self.entries.first;
-        while (self.held + bytes.len > self.budget) {
-            const n = node orelse return;
-            node = n.next;
-            const victim: *Entry = @alignCast(@fieldParentPtr("lru_node", n));
-            if (victim != e) self.dropBlobs(victim);
-        }
-        const owned = self.allocator.dupe(u8, bytes) catch return;
-        e.blobs.append(self.allocator, .{ .offset = offset, .bytes = owned }) catch {
-            self.allocator.free(owned);
-            return;
-        };
-        self.held += owned.len;
+        const e = self.version(bucket, key, etag) orelse return;
+        if (e.parts.contains(offset) or e.at(offset, bytes.len) != null) return;
+        if (e.isWhole() or !self.makeRoom(bytes.len, .spare, e)) return;
+        const own = self.allocator.dupe(u8, bytes) catch return;
+        const listed = e.hasSpare();
+        e.parts.put(self.allocator, offset, own) catch return self.allocator.free(own);
+        self.held.getPtr(.spare).* += own.len;
+        if (!listed) self.spare.append(&e.spare_node);
     }
 
+    /// Not locked: the numbers are only shown, and may be a moment old.
     pub fn snapshotStats(self: *MetaCache) Stats {
-        // No lock — Stats is POD and slightly stale reads are fine
-        // for telemetry. Atomics aren't used elsewhere in pool.zig
-        // either; same shape on purpose.
         return self.stats;
     }
 };
 
-// ============================================================
-// Tests
-// ============================================================
-
 const testing = std.testing;
+const tio = testing.io;
 
-fn cached(cache: *MetaCache, io: Io, bucket: []const u8, key: []const u8) !bool {
-    const hit = try cache.get(io, bucket, key, testing.allocator) orelse return false;
-    hit.deinit(testing.allocator);
-    return true;
+/// The end of an object of 1000 bytes that says of every byte where it stands. Its footer has ten.
+fn endOf(etag: []const u8, comptime n: usize, lasting: usize) End {
+    const bytes = comptime bytes: {
+        @setEvalBranchQuota(4000);
+        var bytes: [n]u8 = undefined;
+        for (&bytes, 1000 - n..) |*b, at| b.* = at % 251;
+        break :bytes bytes;
+    };
+    return .{ .etag = etag, .total_size = 1000, .bytes = &bytes, .footer = 10, .lasting = lasting };
 }
 
-test "MetaCache miss/insert/hit cycle" {
-    var cache: MetaCache = undefined;
-    cache.init(testing.allocator, 4);
-    defer cache.deinit();
-
-    const io = Io.Threaded.global_single_threaded.io();
-
-    try testing.expect(!try cached(&cache, io, "b1", "k1"));
-    try testing.expectEqual(@as(u64, 1), cache.snapshotStats().misses);
-
-    const footer = "FOOTER_BYTES_FOR_TEST";
-    try cache.put(io, "b1", "k1", "etag-v1", 1024, 1003, footer);
-    try testing.expectEqual(@as(u64, 1), cache.snapshotStats().inserts);
-
-    const e = try cache.get(io, "b1", "k1", testing.allocator) orelse return error.TestUnexpectedNull;
-    defer e.deinit(testing.allocator);
-    try testing.expectEqualStrings("etag-v1", e.etag);
-    try testing.expectEqual(@as(u64, 1024), e.total_size);
-    try testing.expectEqual(@as(u64, 1003), e.footer_offset);
-    try testing.expectEqualStrings(footer, e.footer_bytes);
-    try testing.expectEqual(@as(u64, 1), cache.snapshotStats().hits);
+/// How many of the object's last bytes are kept, all of them the right ones. Null if it isn't known.
+fn endKept(cache: *MetaCache, key: []const u8, most: usize) !?usize {
+    const got = try cache.copyEnd(tio, "b", key, most, testing.allocator) orelse return null;
+    defer testing.allocator.free(got.block);
+    const bytes = got.block[got.etag_len..];
+    try testing.expectEqual(1000, got.total_size);
+    try testing.expectEqual(10, got.footer);
+    for (bytes, 1000 - bytes.len..) |b, at| try testing.expectEqual(@as(u8, @intCast(at % 251)), b);
+    return bytes.len;
 }
 
-test "MetaCache LRU eviction at capacity" {
-    var cache: MetaCache = undefined;
-    cache.init(testing.allocator, 2);
+test "MetaCache: an object's end is kept for one version, and handed out as far as it's asked for" {
+    var cache: MetaCache = .init(testing.allocator, 64 << 10);
     defer cache.deinit();
+    try testing.expectEqual(null, try endKept(&cache, "k", 1000));
+    try cache.put(tio, "b", "k", endOf("one", 100, 30));
+    // The whole footer always, and the rest from its end on: spare bytes come before those that last.
+    for ([_][2]usize{ .{ 0, 10 }, .{ 25, 25 }, .{ 30, 30 }, .{ 31, 31 }, .{ 1000, 100 } }) |case|
+        try testing.expectEqual(case[1], try endKept(&cache, "k", case[0]));
+    try testing.expectEqual(null, try endKept(&cache, "K", 1000));
+    try testing.expectEqualDeep(Stats{ .hits = 5, .misses = 2, .inserts = 1 }, cache.snapshotStats());
 
-    const io = Io.Threaded.global_single_threaded.io();
+    // Any part of it, of this version alone.
+    var got: [100]u8 = undefined;
+    for ([_]struct { []const u8, u64, usize, bool }{
+        .{ "one", 900, 100, true }, .{ "one", 900, 70, true },  .{ "one", 920, 60, true },
+        .{ "one", 970, 30, true },  .{ "one", 985, 15, true },  .{ "one", 1000, 0, true },
+        .{ "one", 899, 10, false }, .{ "one", 990, 11, false }, .{ "one", 1001, 0, false },
+        .{ "two", 900, 10, false },
+    }) |case| {
+        errdefer std.debug.print("{s} {d} {d}\n", .{ case[0], case[1], case[2] });
+        try testing.expectEqual(case[3], cache.has(tio, "b", "k", case[0], case[1], case[2]));
+        try testing.expectEqual(case[3], cache.copy(tio, "b", "k", case[0], case[1], got[0..case[2]]));
+        if (case[3]) for (got[0..case[2]], case[1]..) |b, at| try testing.expectEqual(@as(u8, @intCast(at % 251)), b);
+    }
 
-    try cache.put(io, "b", "k1", "e1", 100, 90, "f1");
-    try cache.put(io, "b", "k2", "e2", 200, 190, "f2");
-    try cache.put(io, "b", "k3", "e3", 300, 290, "f3"); // evicts k1
-
-    try testing.expect(!try cached(&cache, io, "b", "k1")); // evicted
-    try testing.expect(try cached(&cache, io, "b", "k2"));
-    try testing.expect(try cached(&cache, io, "b", "k3"));
-    try testing.expectEqual(@as(u64, 1), cache.snapshotStats().evictions);
+    // Two that asked at once bring the same version twice. What is known of it stays, and more of it is taken.
+    cache.keep(tio, "b", "k", "one", 5, "01234");
+    try cache.put(tio, "b", "k", endOf("one", 50, 30));
+    try testing.expect(cache.has(tio, "b", "k", "one", 5, 5));
+    try testing.expectEqual(100, try endKept(&cache, "k", 1000));
+    try cache.put(tio, "b", "k", endOf("one", 200, 30));
+    try testing.expectEqual(200, try endKept(&cache, "k", 1000));
+    // Of another one nothing stays.
+    cache.keep(tio, "b", "k", "one", 5, "01234");
+    try cache.put(tio, "b", "k", endOf("two", 50, 30));
+    try testing.expectEqual(50, try endKept(&cache, "k", 1000));
+    for ([_][]const u8{ "one", "two" }) |tag| try testing.expect(!cache.has(tio, "b", "k", tag, 5, 5));
+    cache.invalidate(tio, "b", "k");
+    try testing.expectEqual(null, try endKept(&cache, "k", 1000));
+    try testing.expectEqual(0, cache.size() + cache.by_key.count());
 }
 
-test "MetaCache invalidate drops entry" {
-    var cache: MetaCache = undefined;
-    cache.init(testing.allocator, 4);
+/// What an entry with a name of one byte and a tag of three takes beside the bytes of its object.
+const beside = @sizeOf(Entry) + 3 + 3;
+
+test "MetaCache: parts are kept beside an end, each no more than once" {
+    var cache: MetaCache = .init(testing.allocator, 4 * (beside + 30));
     defer cache.deinit();
+    var got: [10]u8 = undefined;
+    // Nothing is kept of an object that isn't known.
+    cache.keep(tio, "b", "k", "one", 10, "0123456789");
+    try testing.expectEqual(0, cache.room(tio, "b", "k", "one", 1));
+    try testing.expect(!cache.copy(tio, "b", "k", "one", 10, &got));
 
-    const io = Io.Threaded.global_single_threaded.io();
-
-    try cache.put(io, "b", "k", "e", 100, 90, "f");
-    try testing.expect(try cached(&cache, io, "b", "k"));
-    cache.invalidate(io, "b", "k");
-    try testing.expect(!try cached(&cache, io, "b", "k"));
+    try cache.put(tio, "b", "k", endOf("one", 10, 10));
+    try testing.expectEqual(3 * beside + 110, cache.room(tio, "b", "k", "one", beside + 30));
+    try testing.expectEqual(0, cache.room(tio, "b", "k", "one", beside + 31));
+    try testing.expectEqual(0, cache.room(tio, "b", "k", "two", 1));
+    for ([_]u64{ 10, 10, 990 }) |at| cache.keep(tio, "b", "k", "one", at, "0123456789");
+    try testing.expectEqual(beside + 20, cache.size());
+    for ([_]struct { []const u8, u64, usize, bool }{
+        .{ "one", 10, 10, true },
+        .{ "two", 10, 10, false },
+        .{ "one", 11, 9, false },
+        .{ "one", 10, 9, false },
+    }) |case| {
+        try testing.expectEqual(case[3], cache.has(tio, "b", "k", case[0], case[1], case[2]));
+        try testing.expectEqual(case[3], cache.copy(tio, "b", "k", case[0], case[1], got[0..case[2]]));
+    }
+    try testing.expectEqualStrings("0123456789", &got);
+    // Nothing gets more than a quarter, and what an object has already doesn't go for more of it: beside its end there
+    // is room for three such parts and not for four.
+    const some: [beside + 31]u8 = @splat(0);
+    cache.keep(tio, "b", "k", "one", 50, &some);
+    try testing.expectEqual(beside + 20, cache.size());
+    for ([_]u64{ 100, 200, 300, 400 }) |at| cache.keep(tio, "b", "k", "one", at, some[0 .. beside + 30]);
+    for ([_]struct { u64, bool }{ .{ 100, true }, .{ 200, true }, .{ 300, true }, .{ 400, false } }) |case|
+        try testing.expectEqual(case[1], cache.has(tio, "b", "k", "one", case[0], beside + 30));
+    try testing.expect(cache.has(tio, "b", "k", "one", 10, 10));
 }
 
-test "MetaCache blobs: kept per version, dropped with their entry, bounded by the budget" {
-    var cache: MetaCache = undefined;
-    cache.init(testing.allocator, 4);
+test "MetaCache: whole objects go first, then what is spare, and footers last" {
+    var cache: MetaCache = .init(testing.allocator, 1 << 20);
     defer cache.deinit();
-    cache.budget = 66; // with room for the two footers
-    const io = Io.Threaded.global_single_threaded.io();
+    const some: [100]u8 = @splat(0);
+    const Whole = struct {
+        fn end(etag: []const u8, comptime n: usize) End {
+            return .{ .etag = etag, .total_size = n, .bytes = &@as([n]u8, @splat(0)), .footer = 10, .lasting = 0 };
+        }
+        fn isHere(c: *MetaCache, key: []const u8) bool {
+            var name: [4096]u8 = undefined;
+            return c.by_key.contains(MetaCache.nameOf(&name, "b", key).?);
+        }
+    };
+    // Two large ones, each with a filter and 100 bytes more than has to last.
+    for ([_][]const u8{ "A", "B" }) |key| {
+        try cache.put(tio, "b", key, endOf("one", 500, 400));
+        cache.keep(tio, "b", key, "one", 0, &some);
+    }
+    try testing.expectEqual(2 * (beside + 600), cache.size());
 
-    // No footer cached, nothing kept.
-    cache.putBlob(io, "b", "k", "e1", 10, "0123456789");
-    try testing.expect(cache.getBlob(io, "b", "k", "e1", 10, 10, testing.allocator) == null);
+    // There is room for one that came whole, and none has room for more than that, however many come.
+    cache.budget = cache.size() + beside + 60;
+    for ([_]struct { []const u8, End, []const u8 }{
+        .{ "s", Whole.end("one", 50), "s" },
+        .{ "t", Whole.end("one", 60), "t" },
+        .{ "u", Whole.end("one", 61), "t" },
+        .{ "t", Whole.end("two", 40), "t" },
+    }) |case| {
+        try cache.put(tio, "b", case[0], case[1]);
+        for ([_][]const u8{ "s", "t", "u" }) |key|
+            try testing.expectEqual(std.mem.eql(u8, key, case[2]), Whole.isHere(&cache, key));
+        for ([_][]const u8{ "A", "B" }) |key| for ([_]u64{ 0, 500, 900 }) |at|
+            try testing.expect(cache.has(tio, "b", key, "one", at, 100));
+    }
 
-    try cache.put(io, "b", "k", "e1", 100, 90, "f");
-    cache.putBlob(io, "b", "k", "e1", 10, "0123456789");
-    const got = cache.getBlob(io, "b", "k", "e1", 10, 10, testing.allocator) orelse return error.TestUnexpectedNull;
-    defer testing.allocator.free(got);
-    try testing.expectEqualStrings("0123456789", got);
-    // Another version of the object, another offset or length: no hit.
-    try testing.expect(cache.getBlob(io, "b", "k", "e2", 10, 10, testing.allocator) == null);
-    try testing.expect(cache.getBlob(io, "b", "k", "e1", 11, 10, testing.allocator) == null);
-    try testing.expect(cache.getBlob(io, "b", "k", "e1", 10, 9, testing.allocator) == null);
-    // Too big for a quarter of the budget.
-    cache.putBlob(io, "b", "k", "e1", 50, &@as([17]u8, @splat(0)));
-    try testing.expectEqual(@as(usize, 11), cache.held);
+    // It goes for a filter, and after that what is spare of the object that nobody asked for longest.
+    cache.budget = cache.size();
+    cache.keep(tio, "b", "B", "one", 200, &some);
+    try testing.expect(!Whole.isHere(&cache, "t"));
+    try testing.expect(cache.has(tio, "b", "A", "one", 0, 100));
+    cache.budget = cache.size();
+    cache.keep(tio, "b", "B", "one", 300, &some);
+    for ([_]u64{ 0, 500 }) |at| try testing.expect(!cache.has(tio, "b", "A", "one", at, 100));
+    for ([_]u64{ 0, 200, 300, 500 }) |at| try testing.expect(cache.has(tio, "b", "B", "one", at, 100));
+    try testing.expectEqual(400, try endKept(&cache, "A", 1000));
+    cache.budget = cache.size() + 10;
+    try cache.put(tio, "b", "s", Whole.end("one", 11));
+    try testing.expect(!Whole.isHere(&cache, "s"));
+    try testing.expectEqual(500, try endKept(&cache, "B", 1000));
 
-    // Past the budget, the least recently used object's blobs go first.
-    try cache.put(io, "b", "k2", "x", 100, 90, "f");
-    cache.putBlob(io, "b", "k2", "x", 0, &@as([16]u8, @splat(1)));
-    cache.putBlob(io, "b", "k2", "x", 16, &@as([16]u8, @splat(1)));
-    cache.putBlob(io, "b", "k2", "x", 32, &@as([16]u8, @splat(1)));
-    cache.putBlob(io, "b", "k2", "x", 48, &@as([16]u8, @splat(1)));
-    try testing.expectEqual(@as(usize, 66), cache.held);
-    try testing.expect(cache.getBlob(io, "b", "k", "e1", 10, 10, testing.allocator) == null);
-
-    // Replacing an entry frees its blobs.
-    try cache.put(io, "b", "k2", "y", 100, 90, "f");
-    try testing.expectEqual(@as(usize, 2), cache.held);
+    // Footers go only for another one's, and what is spare before them.
+    cache.budget = cache.size();
+    try cache.put(tio, "b", "C", endOf("one", 100, 100));
+    for ([_][]const u8{ "A", "B" }) |key| try testing.expectEqual(400, try endKept(&cache, key, 1000));
+    try testing.expect(!cache.has(tio, "b", "B", "one", 0, 100));
+    try testing.expectEqual(0, cache.held.get(.spare));
+    cache.budget = cache.size();
+    try cache.put(tio, "b", "D", endOf("one", 100, 100));
+    // The first two were asked for after the third had come.
+    for ([_]struct { []const u8, ?usize }{ .{ "A", 400 }, .{ "B", 400 }, .{ "C", null }, .{ "D", 100 } }) |case|
+        try testing.expectEqual(case[1], try endKept(&cache, case[0], 1000));
 }
 
-test "MetaCache footers: the budget holds for them too, and a store without memory stays as it was" {
-    var cache: MetaCache = undefined;
-    cache.init(testing.allocator, 8);
+test "MetaCache: without memory it stays as it was" {
+    var cache: MetaCache = .init(testing.allocator, 1 << 20);
     defer cache.deinit();
-    cache.budget = 40;
-    const io = Io.Threaded.global_single_threaded.io();
-    const ten: [10]u8 = @splat(7);
-
-    for ([_][]const u8{ "k1", "k2", "k3", "k4" }) |key| try cache.put(io, "b", key, "\"e\"", 100, 90, &ten);
-    try testing.expectEqual(@as(usize, 40), cache.held);
-    try testing.expect(try cached(&cache, io, "b", "k1")); // now the second is the one nobody asked for longest
-    try cache.put(io, "b", "k5", "\"e\"", 100, 90, &ten);
-    try testing.expect(!try cached(&cache, io, "b", "k2"));
-    try testing.expect(try cached(&cache, io, "b", "k1"));
-
-    // Too large for one object: the version before it goes all the same.
-    try cache.put(io, "b", "k1", "\"f\"", 100, 89, &(ten ++ ten));
-    try testing.expect(!try cached(&cache, io, "b", "k1"));
-    try testing.expectEqual(@as(usize, 30), cache.held);
-
-    const whole = (try cache.copy(io, "b", "k5", testing.allocator)).?;
-    defer testing.allocator.free(whole.block);
-    try testing.expectEqualStrings("\"e\"", whole.block[0..whole.etag_len]);
-    try testing.expectEqualSlices(u8, &ten, whole.block[whole.etag_len..]);
-    try testing.expectEqual(@as(u64, 100), whole.total_size);
-
-    var name: [2]u8 = "x0".*;
-    for (0..8) |n| {
+    for ([_]usize{ 0, 10 }) |lasting| for (0..8) |n| {
         var few: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = n });
         cache.allocator = few.allocator();
         defer cache.allocator = testing.allocator;
-        name[1] = '0' + @as(u8, @intCast(n));
-        const before = cache.len;
-        if (cache.put(io, "b", &name, "\"e\"", 100, 99, "f")) |_| {
-            try testing.expect(try cached(&cache, io, "b", &name));
-            break;
+        const before = cache.size();
+        const key: [2]u8 = .{ 'a' + @as(u8, @intCast(lasting)), 'a' + @as(u8, @intCast(n)) };
+        const got = cache.put(tio, "b", &key, endOf("one", 20, lasting));
+        const kept = try endKept(&cache, &key, 1000);
+        if (got) |_| {
+            if (!few.has_induced_failure) break try testing.expectEqual(20, kept);
+            try testing.expectEqual(10, kept);
         } else |err| {
             try testing.expectEqual(error.OutOfMemory, err);
-            try testing.expectEqual(before, cache.len);
-            try testing.expect(!try cached(&cache, io, "b", &name));
+            try testing.expectEqual(null, kept);
+            try testing.expectEqual(before, cache.size());
         }
     } else return error.TestNeverSucceeded;
 }
 
-test "regression: a hit outlives its entry's replacement and invalidation" {
-    // Footer readers of one batch share the cache: one's `put` or `invalidate` frees an entry another just got.
-    var cache: MetaCache = undefined;
-    cache.init(testing.allocator, 4);
-    defer cache.deinit();
-    const io = Io.Threaded.global_single_threaded.io();
-    try cache.put(io, "b", "k", "etag-v1", 100, 90, "footer-v1");
-    const e = try cache.get(io, "b", "k", testing.allocator) orelse return error.TestUnexpectedNull;
-    defer e.deinit(testing.allocator);
-    try cache.put(io, "b", "k", "etag-v2", 100, 90, "footer-v2");
-    cache.invalidate(io, "b", "k");
-    try testing.expectEqualStrings("etag-v1", e.etag);
-    try testing.expectEqualStrings("footer-v1", e.footer_bytes);
-}
-
-test "MetaCache copy: nobody is asked for memory while the cache is locked" {
+test "MetaCache: nobody is asked for memory while the cache is locked" {
     // Uses the cache itself whenever it is asked, as others would that it has to wait for.
     const Budget = struct {
         cache: *MetaCache,
@@ -516,13 +605,17 @@ test "MetaCache copy: nobody is asked for memory while the cache is locked" {
         /// What happens to the entry while the first block is made.
         meanwhile: enum { nothing, other_size, same_size, gone } = .nothing,
 
+        fn fill(b: *@This(), etag: []const u8, size: u64, bytes: []const u8) !void {
+            const end: End = .{ .etag = etag, .total_size = size, .bytes = bytes, .footer = 10, .lasting = 20 };
+            try b.cache.put(tio, "b", "k", end);
+        }
         fn look(b: *@This()) void {
             b.asked += 1;
             if (!b.cache.mutex.tryLock()) {
                 b.locked += 1;
                 return;
             }
-            b.cache.mutex.unlock(testing.io);
+            b.cache.mutex.unlock(tio);
         }
         fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
             const b: *@This() = @ptrCast(@alignCast(ctx));
@@ -531,9 +624,9 @@ test "MetaCache copy: nobody is asked for memory while the cache is locked" {
             b.meanwhile = .nothing;
             if (b.locked == 0) switch (now) {
                 .nothing => {},
-                .other_size => b.cache.put(testing.io, "b", "k", "longer", 200, 90, &@as([110]u8, @splat('B'))) catch return null,
-                .same_size => b.cache.put(testing.io, "b", "k", "e23", 300, 201, &@as([99]u8, @splat('C'))) catch return null,
-                .gone => b.cache.invalidate(testing.io, "b", "k"),
+                .other_size => b.fill("longer", 200, &@as([110]u8, @splat('B'))) catch return null,
+                .same_size => b.fill("e23", 300, &@as([99]u8, @splat('C'))) catch return null,
+                .gone => b.cache.invalidate(tio, "b", "k"),
             };
             return testing.allocator.rawAlloc(len, alignment, ra);
         }
@@ -559,12 +652,11 @@ test "MetaCache copy: nobody is asked for memory while the cache is locked" {
         .{ .gone, null },
     }) |want| {
         errdefer std.debug.print("{t}\n", .{want[0]});
-        var cache: MetaCache = undefined;
-        cache.init(testing.allocator, 4);
+        var cache: MetaCache = .init(testing.allocator, 64 << 10);
         defer cache.deinit();
-        try cache.put(testing.io, "b", "k", "e1", 1000, 900, &@as([100]u8, @splat('A')));
         var budget: Budget = .{ .cache = &cache, .meanwhile = want[0] };
-        const got = try cache.copy(testing.io, "b", "k", budget.allocator());
+        try budget.fill("e1", 1000, &@as([100]u8, @splat('A')));
+        const got = try cache.copyEnd(tio, "b", "k", 1000, budget.allocator());
         defer if (got) |one| budget.allocator().free(one.block);
         try testing.expect(budget.asked > 0);
         try testing.expectEqual(0, budget.locked);

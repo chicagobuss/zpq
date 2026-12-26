@@ -24,15 +24,10 @@ pub const POOL_SIZE: usize = engine.POOL_SIZE;
 /// `If-None-Match`.
 pub const PersistentPool = struct {
     const Inner = s3.Pool(POOL_SIZE);
-    /// Capacity tuned for typical Lambda fan-out (up to a few dozen
-    /// distinct files in a single invocation, plus carryover across
-    /// warm calls). Each entry stores a parquet footer (~hundreds of
-    /// bytes to a few KB), so even at the cap the cache is sub-MB.
-    const META_CACHE_CAPACITY: usize = 128;
 
     inner: Inner = undefined,
     cache: zpq.io.meta_cache.MetaCache = undefined,
-    /// What the cache may hold of footers and Bloom filters across warm invocations.
+    /// What the cache may hold across warm invocations, all in all.
     cache_budget: usize = zpq.io.meta_cache.MetaCache.default_budget,
     /// Set, with a release store, once `inner` and `cache` are; read with acquire loads, so a query that finds it set
     /// on another thread's first call also sees what it publishes. Written only under `lock`.
@@ -58,7 +53,7 @@ pub const PersistentPool = struct {
     /// request field: a request that could raise its own admission limit would make the limit mean nothing here.
     max_expression_depth: ?u32 = null,
 
-    /// A sixteenth of the function's memory for warm footers and Bloom filters (188 MB at 3008 MB), at most 256 MiB.
+    /// A sixteenth of the function's memory for what stays warm (`MetaCache`), and at most 256 MiB.
     pub fn sized(available: usize) PersistentPool {
         return .{ .cache_budget = @min(256 << 20, available / 16) };
     }
@@ -93,8 +88,7 @@ pub const PersistentPool = struct {
     fn ensureLocked(self: *PersistentPool, gpa: std.mem.Allocator) !*Inner {
         if (self.initialized.load(.acquire)) return &self.inner;
         try self.inner.init(gpa);
-        self.cache.init(gpa, META_CACHE_CAPACITY);
-        self.cache.budget = self.cache_budget;
+        self.cache = .init(gpa, self.cache_budget);
         self.initialized.store(true, .release);
         return &self.inner;
     }

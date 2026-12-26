@@ -44,6 +44,16 @@ pub const Object = if (has_host) @import("object.zig").Object else struct {
     pub fn fetch(_: @This(), _: std.mem.Allocator, _: usize, _: []u8) ![]const u8 {
         return error.UnsupportedSource;
     }
+    pub fn keep(_: @This(), _: *const Transport, _: u64, _: []const u8) void {}
+    pub fn room(_: @This(), _: *const Transport, _: u64) usize {
+        return 0;
+    }
+    pub fn isKept(_: @This(), _: *const Transport, _: u64, _: usize) bool {
+        return false;
+    }
+    pub fn recall(_: @This(), _: *const Transport, _: u64, _: []u8) bool {
+        return false;
+    }
 };
 pub const Ahead = if (has_host) @import("ahead.zig").Ahead else struct {
     brief: std.mem.Allocator,

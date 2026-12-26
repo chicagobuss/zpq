@@ -4,6 +4,7 @@ const std = @import("std");
 const zpq = @import("zpq");
 const writeByteCopy = @import("summary.zig").writeByteCopy;
 const spine = zpq.spine;
+const enable_sql = @import("build_options").enable_sql;
 /// Whoever calls `run` reports the error that it returns. What is said here goes into the same report.
 const diagnosticPrint = zpq.frontend.diagnosticPrint;
 
@@ -649,15 +650,21 @@ test "spine cli: Parquet for a pipe is made aside, by several workers, and witho
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
-    for ([_]struct { []const u8, bool }{
-        .{ "SELECT k, count(*) AS n FROM 'ci/fixtures/parquet/group_order.parquet' GROUP BY k", true },
-        .{ "SELECT i + 1 AS i, k FROM 'ci/fixtures/parquet/group_order.parquet'", true },
-        .{ "SELECT * FROM 'ci/fixtures/parquet/group_order.parquet' WHERE i > 100", true },
-        .{ "SELECT * FROM 'ci/fixtures/parquet/group_order.parquet'", false },
+    const inputs = &.{"ci/fixtures/parquet/group_order.parquet"};
+    for ([_]struct { spine.FlagQuery, bool }{
+        .{ .{ .inputs = inputs, .group_by = "k", .aggregate = "count(*) AS n" }, true },
+        .{ .{ .inputs = inputs, .select = "i + 1 AS i, k" }, true },
+        .{ .{ .inputs = inputs, .filter = "i > 100" }, true },
+        .{ .{ .inputs = inputs }, false },
     }, 0..) |case, n| {
-        const sql, const gains = case;
+        const flags, const gains = case;
         var q: spine.Query = undefined;
-        try q.init(std.testing.allocator, sql, .{ .workers = 3, .memory = 1 << 30, .copies = true, .all_workers = true }, null, null);
+        try q.initSource(std.testing.allocator, .{ .flags = flags }, null, .{
+            .workers = 3,
+            .memory = 1 << 30,
+            .copies = true,
+            .all_workers = true,
+        }, null, null);
         defer q.deinit();
         try std.testing.expectEqual(gains, q.gainsFromAttempts());
         var files: [3][]const u8 = undefined;
@@ -736,13 +743,11 @@ test "spine cli: toFile refuses input-is-output (direct and symlink) and directo
     try tmp.dir.writeFile(io, .{ .sub_path = "in.parquet", .data = src_bytes });
     try tmp.dir.symLink(io, in_path, "link.parquet", .{});
 
-    const sql = try std.fmt.allocPrint(a, "SELECT * FROM '{s}'", .{in_path});
-    defer a.free(sql);
     var transport: spine.Transport = .{ .gpa = a, .io = io, .env = .empty };
     defer transport.deinit();
     var diag: zpq.core.diag.Diag = .{};
     try std.testing.expectError(error.InputOutputSame, run(a, io, .{
-        .sql = sql,
+        .flags = .{ .inputs = &.{in_path} },
         .output = in_path,
         .fsync = false,
         .workers = 1,
@@ -751,7 +756,7 @@ test "spine cli: toFile refuses input-is-output (direct and symlink) and directo
         .summary = false,
     }, &transport, &diag));
     try std.testing.expectError(error.InputOutputSame, run(a, io, .{
-        .sql = sql,
+        .flags = .{ .inputs = &.{in_path} },
         .output = link_path,
         .fsync = false,
         .workers = 1,
@@ -760,7 +765,7 @@ test "spine cli: toFile refuses input-is-output (direct and symlink) and directo
         .summary = false,
     }, &transport, &diag));
     try std.testing.expectError(error.OutputNotRegular, run(a, io, .{
-        .sql = sql,
+        .flags = .{ .inputs = &.{in_path} },
         .output = dir_path,
         .fsync = false,
         .workers = 1,
@@ -797,14 +802,24 @@ test "spine cli: text that is no UTF-8 is refused with the name of its column, w
     defer a.free(dir);
     const out = try std.fs.path.join(a, &.{ dir, "out" });
     defer a.free(out);
-    const sql = try std.fmt.allocPrint(a, "SELECT id, bad AS said FROM '{s}/in.parquet'", .{dir});
-    defer a.free(sql);
+    const input = try std.fs.path.join(a, &.{ dir, "in.parquet" });
+    defer a.free(input);
+    const projection: spine.FlagQuery = .{ .inputs = &.{input}, .select = "id, bad AS said" };
     var transport: spine.Transport = .{ .gpa = a, .io = io, .env = .empty };
     defer transport.deinit();
     for ([_]Format{ .jsonl, .json, .csv, .arrow }) |format| {
         errdefer std.debug.print("{t}\n", .{format});
         var diag: zpq.core.diag.Diag = .{};
-        try std.testing.expectError(error.InvalidUtf8, run(a, io, .{ .sql = sql, .output = out, .format = format, .fsync = false, .workers = 1, .memory = null, .explain = false, .summary = false }, &transport, &diag));
+        try std.testing.expectError(error.InvalidUtf8, run(a, io, .{
+            .flags = projection,
+            .output = out,
+            .format = format,
+            .fsync = false,
+            .workers = 1,
+            .memory = null,
+            .explain = false,
+            .summary = false,
+        }, &transport, &diag));
         try std.testing.expectEqualStrings("said", diag.column.get());
     }
 }
@@ -823,8 +838,15 @@ test "spine cli: toFile writes jsonl, json, csv, and parquet formats" {
     defer a.free(src_bytes);
     try tmp.dir.writeFile(io, .{ .sub_path = "in.parquet", .data = src_bytes });
 
-    const sql = try std.fmt.allocPrint(a, "SELECT count(*) AS n FROM '{s}'", .{in_path});
-    defer a.free(sql);
+    var opts: Options = .{
+        .flags = .{ .inputs = &.{in_path}, .aggregate = "count(*) AS n" },
+        .output = null,
+        .fsync = false,
+        .workers = 1,
+        .memory = null,
+        .explain = false,
+        .summary = false,
+    };
     var transport: spine.Transport = .{ .gpa = a, .io = io, .env = .empty };
     defer transport.deinit();
     var diag: zpq.core.diag.Diag = .{};
@@ -832,28 +854,36 @@ test "spine cli: toFile writes jsonl, json, csv, and parquet formats" {
     // No extension inference: explicit format decides the output encoding.
     const jsonl_path = try std.fs.path.join(a, &.{ dir_path, "out.answer" });
     defer a.free(jsonl_path);
-    try run(a, io, .{ .sql = sql, .output = jsonl_path, .format = .jsonl, .fsync = false, .workers = 1, .memory = null, .explain = false, .summary = false }, &transport, &diag);
+    opts.output = jsonl_path;
+    opts.format = .jsonl;
+    try run(a, io, opts, &transport, &diag);
     const jsonl_bytes = try tmp.dir.readFileAlloc(io, "out.answer", a, .limited(1 << 20));
     defer a.free(jsonl_bytes);
     try std.testing.expect(std.mem.startsWith(u8, jsonl_bytes, "{\"n\":") and std.mem.endsWith(u8, jsonl_bytes, "}\n"));
 
     const json_path = try std.fs.path.join(a, &.{ dir_path, "out.json" });
     defer a.free(json_path);
-    try run(a, io, .{ .sql = sql, .output = json_path, .format = .json, .fsync = false, .workers = 1, .memory = null, .explain = false, .summary = false }, &transport, &diag);
+    opts.output = json_path;
+    opts.format = .json;
+    try run(a, io, opts, &transport, &diag);
     const json_bytes = try tmp.dir.readFileAlloc(io, "out.json", a, .limited(1 << 20));
     defer a.free(json_bytes);
     try std.testing.expect(std.mem.startsWith(u8, json_bytes, "[{\"n\":") and std.mem.endsWith(u8, json_bytes, "}]\n"));
 
     const csv_path = try std.fs.path.join(a, &.{ dir_path, "out.csv" });
     defer a.free(csv_path);
-    try run(a, io, .{ .sql = sql, .output = csv_path, .format = .csv, .fsync = false, .workers = 1, .memory = null, .explain = false, .summary = false }, &transport, &diag);
+    opts.output = csv_path;
+    opts.format = .csv;
+    try run(a, io, opts, &transport, &diag);
     const csv_bytes = try tmp.dir.readFileAlloc(io, "out.csv", a, .limited(1 << 20));
     defer a.free(csv_bytes);
     try std.testing.expect(std.mem.startsWith(u8, csv_bytes, "n\n") and std.mem.endsWith(u8, csv_bytes, "\n"));
 
     const pq_path = try std.fs.path.join(a, &.{ dir_path, "out.pq" });
     defer a.free(pq_path);
-    try run(a, io, .{ .sql = sql, .output = pq_path, .format = .parquet, .fsync = false, .workers = 1, .memory = null, .explain = false, .summary = false }, &transport, &diag);
+    opts.output = pq_path;
+    opts.format = .parquet;
+    try run(a, io, opts, &transport, &diag);
     const pq_bytes = try tmp.dir.readFileAlloc(io, "out.pq", a, .limited(1 << 20));
     defer a.free(pq_bytes);
     try std.testing.expect(pq_bytes.len >= 8 and std.mem.eql(u8, pq_bytes[0..4], "PAR1") and std.mem.eql(u8, pq_bytes[pq_bytes.len - 4 ..], "PAR1"));
@@ -924,6 +954,7 @@ test "spine cli: Parquet keeps its groups, --columns takes fields out of them, a
             .wrote = .{ .fields = "id!", .rows = "{\"n\":1,\"s\":1}\n" },
         },
     }) |case| {
+        if (!enable_sql and case.sql != null) continue;
         errdefer std.debug.print("{s}\n", .{case.sql orelse case.flags.?.columns orelse "all columns"});
         var diag: zpq.core.diag.Diag = .{};
         const ran = run(std.testing.allocator, io, .{ .sql = case.sql, .flags = case.flags, .output = out, .format = .parquet, .fsync = false, .workers = 1, .memory = null, .explain = false, .summary = false }, &transport, &diag);
@@ -941,8 +972,16 @@ test "spine cli: Parquet keeps its groups, --columns takes fields out of them, a
         try writeFields(meta.schema.items, &at, &fields.writer);
         try std.testing.expectEqualStrings(wrote.fields, fields.written());
 
-        const sql = try std.fmt.allocPrint(a, "SELECT count(*) AS n, sum({s}) AS s FROM '{s}'", .{ wrote.sum, out });
-        try run(std.testing.allocator, io, .{ .sql = sql, .output = lines, .format = .jsonl, .fsync = false, .workers = 1, .memory = null, .explain = false, .summary = false }, &transport, &diag);
+        const aggregate = try std.fmt.allocPrint(a, "count(*) AS n, sum({s}) AS s", .{wrote.sum});
+        try run(std.testing.allocator, io, .{
+            .flags = .{ .inputs = &.{out}, .aggregate = aggregate },
+            .output = lines,
+            .fsync = false,
+            .workers = 1,
+            .memory = null,
+            .explain = false,
+            .summary = false,
+        }, &transport, &diag);
         try std.testing.expectEqualStrings(wrote.rows, try tmp.dir.readFileAlloc(io, "out.jsonl", a, .limited(1 << 20)));
         try tmp.dir.deleteFile(io, "out.parquet");
     }
@@ -965,15 +1004,18 @@ test "spine cli: scan_all disables read cuts and best_first, and --input-format 
     try tmp.dir.writeFile(io, .{ .sub_path = "in.parquet", .data = src_bytes });
     const pq_sql = try std.fmt.allocPrint(a, "SELECT id FROM '{s}' WHERE id < 5 ORDER BY id LIMIT 1", .{pq_path});
     defer a.free(pq_sql);
+    const request: spine.Query.Source = if (enable_sql) .{ .sql = pq_sql } else .{
+        .flags = .{ .inputs = &.{pq_path}, .select = "id", .filter = "id < 5", .limit = 1 },
+    };
     var pq_transport: spine.Transport = .{ .gpa = a, .io = io, .env = .empty };
     defer pq_transport.deinit();
     var diag: zpq.core.diag.Diag = .{};
 
     var q_default: spine.Query = undefined;
-    try q_default.init(a, pq_sql, .{ .workers = 1 }, &pq_transport, &diag);
+    try q_default.initSource(a, request, null, .{ .workers = 1 }, &pq_transport, &diag);
     defer q_default.deinit();
     var q_scan_all: spine.Query = undefined;
-    try q_scan_all.init(a, pq_sql, .{ .workers = 1, .scan_all = true }, &pq_transport, &diag);
+    try q_scan_all.initSource(a, request, null, .{ .workers = 1, .scan_all = true }, &pq_transport, &diag);
     defer q_scan_all.deinit();
     var saw_cut_or_best = false;
     for (q_default.plan.attempts[0].steps) |st| {
@@ -996,8 +1038,7 @@ test "spine cli: scan_all disables read cuts and best_first, and --input-format 
     const txt_path = try std.fs.path.join(a, &.{ dir_path, "rows.txt" });
     defer a.free(txt_path);
     try tmp.dir.writeFile(io, .{ .sub_path = "rows.txt", .data = "1|NA\n2|\"NA\"\nNA|ok\n" });
-    const csv_sql = try std.fmt.allocPrint(a, "SELECT * FROM '{s}'", .{txt_path});
-    defer a.free(csv_sql);
+
     const out_path = try std.fs.path.join(a, &.{ dir_path, "out.csv" });
     defer a.free(out_path);
     var csv_transport: spine.Transport = .{
@@ -1009,7 +1050,7 @@ test "spine cli: scan_all disables read cuts and best_first, and --input-format 
     };
     defer csv_transport.deinit();
     try run(a, io, .{
-        .sql = csv_sql,
+        .flags = .{ .inputs = &.{txt_path} },
         .output = out_path,
         .format = .csv,
         .fsync = false,
@@ -1024,6 +1065,7 @@ test "spine cli: scan_all disables read cuts and best_first, and --input-format 
 }
 
 test "spine cli: zero-column projection under count(*) reads only filter column and counts accurately" {
+    if (comptime !enable_sql) return error.SkipZigTest;
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -1064,6 +1106,7 @@ test "spine cli: zero-column projection under count(*) reads only filter column 
 }
 
 test "spine cli: SELECT DISTINCT, comma joins, and JOIN USING run end to end" {
+    if (comptime !enable_sql) return error.SkipZigTest;
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -1197,52 +1240,63 @@ test "spine cli: flag queries match SQL byte-for-byte and keep flags-only semant
     defer transport.deinit();
     var diag: zpq.core.diag.Diag = .{};
 
-    // 1. Byte-for-byte parity between flags and SQL across formats (jsonl, json, csv).
-    for ([_]Format{ .jsonl, .json, .csv }) |fmt| {
-        const sql = try std.fmt.allocPrint(a, "SELECT k, v + 1 AS vp FROM '{s}' WHERE v >= 20 LIMIT 1", .{p1});
-        defer a.free(sql);
-        try run(a, io, .{ .sql = sql, .output = out_a, .format = fmt, .fsync = false, .workers = 1, .memory = null, .explain = false, .summary = false }, &transport, &diag);
+    // 1. Keep the same expected bytes for builds with and without SQL.
+    for ([_]struct { Format, []const u8 }{
+        .{ .jsonl, "{\"k\":2,\"vp\":21}\n" },
+        .{ .json, "[{\"k\":2,\"vp\":21}]\n" },
+        .{ .csv, "k,vp\n2,21\n" },
+    }) |case| {
+        const fmt, const expected = case;
         try run(a, io, .{ .flags = .{ .inputs = &.{p1}, .select = "k, v + 1 AS vp", .filter = "v >= 20" }, .limit = 1, .output = out_b, .format = fmt, .fsync = false, .workers = 1, .memory = null, .explain = false, .summary = false }, &transport, &diag);
-        const bytes_sql = try tmp.dir.readFileAlloc(io, "out_a", a, .limited(1 << 20));
-        defer a.free(bytes_sql);
         const bytes_flags = try tmp.dir.readFileAlloc(io, "out_b", a, .limited(1 << 20));
         defer a.free(bytes_flags);
-        try std.testing.expectEqualStrings(bytes_sql, bytes_flags);
+        try std.testing.expectEqualStrings(expected, bytes_flags);
+        if (comptime enable_sql) {
+            const sql = try std.fmt.allocPrint(a, "SELECT k, v + 1 AS vp FROM '{s}' WHERE v >= 20 LIMIT 1", .{p1});
+            defer a.free(sql);
+            try run(a, io, .{ .sql = sql, .output = out_a, .format = fmt, .fsync = false, .workers = 1, .memory = null, .explain = false, .summary = false }, &transport, &diag);
+            const bytes_sql = try tmp.dir.readFileAlloc(io, "out_a", a, .limited(1 << 20));
+            defer a.free(bytes_sql);
+            try std.testing.expectEqualStrings(bytes_sql, bytes_flags);
+        }
     }
 
     // 2. Multi-file parity (Parquet output re-read as JSONL for comparison).
-    const sql_multi = try std.fmt.allocPrint(a, "SELECT count(*) AS count, sum(v) AS sum FROM '{s}/p*.csv'", .{dir_path});
-    defer a.free(sql_multi);
-    try run(a, io, .{ .sql = sql_multi, .output = out_a, .format = .parquet, .fsync = false, .workers = 1, .memory = null, .explain = false, .summary = false }, &transport, &diag);
     try run(a, io, .{ .flags = .{ .inputs = &.{ p1, p2 }, .aggregate = "count(*), sum(v)" }, .output = out_b, .format = .parquet, .fsync = false, .workers = 1, .memory = null, .explain = false, .summary = false }, &transport, &diag);
-    const out_ja = try std.fs.path.join(a, &.{ dir_path, "ja.jsonl" });
-    defer a.free(out_ja);
     const out_jb = try std.fs.path.join(a, &.{ dir_path, "jb.jsonl" });
     defer a.free(out_jb);
-    const read_a = try std.fmt.allocPrint(a, "SELECT * FROM '{s}'", .{out_a});
-    defer a.free(read_a);
-    const read_b = try std.fmt.allocPrint(a, "SELECT * FROM '{s}'", .{out_b});
-    defer a.free(read_b);
-    try run(a, io, .{ .sql = read_a, .output = out_ja, .format = .jsonl, .fsync = false, .workers = 1, .memory = null, .explain = false, .summary = false }, &transport, &diag);
-    try run(a, io, .{ .sql = read_b, .output = out_jb, .format = .jsonl, .fsync = false, .workers = 1, .memory = null, .explain = false, .summary = false }, &transport, &diag);
-    const ja = try tmp.dir.readFileAlloc(io, "ja.jsonl", a, .limited(1 << 20));
-    defer a.free(ja);
+    try run(a, io, .{ .flags = .{ .inputs = &.{out_b} }, .output = out_jb, .format = .jsonl, .fsync = false, .workers = 1, .memory = null, .explain = false, .summary = false }, &transport, &diag);
     const jb = try tmp.dir.readFileAlloc(io, "jb.jsonl", a, .limited(1 << 20));
     defer a.free(jb);
-    try std.testing.expectEqualStrings("{\"count\":4,\"sum\":100}\n", ja);
-    try std.testing.expectEqualStrings(ja, jb);
+    try std.testing.expectEqualStrings("{\"count\":4,\"sum\":100}\n", jb);
+    if (comptime enable_sql) {
+        const sql_multi = try std.fmt.allocPrint(a, "SELECT count(*) AS count, sum(v) AS sum FROM '{s}/p*.csv'", .{dir_path});
+        defer a.free(sql_multi);
+        try run(a, io, .{ .sql = sql_multi, .output = out_a, .format = .parquet, .fsync = false, .workers = 1, .memory = null, .explain = false, .summary = false }, &transport, &diag);
+        const out_ja = try std.fs.path.join(a, &.{ dir_path, "ja.jsonl" });
+        defer a.free(out_ja);
+        const read_a = try std.fmt.allocPrint(a, "SELECT * FROM '{s}'", .{out_a});
+        defer a.free(read_a);
+        try run(a, io, .{ .sql = read_a, .output = out_ja, .format = .jsonl, .fsync = false, .workers = 1, .memory = null, .explain = false, .summary = false }, &transport, &diag);
+        const ja = try tmp.dir.readFileAlloc(io, "ja.jsonl", a, .limited(1 << 20));
+        defer a.free(ja);
+        try std.testing.expectEqualStrings(ja, jb);
+    }
 
     // 3. Real Parquet fixture parity.
     const pq_path = "ci/fixtures/parquet/bloom_keys.parquet";
-    const sql_pq = try std.fmt.allocPrint(a, "SELECT count(*) AS count FROM '{s}'", .{pq_path});
-    defer a.free(sql_pq);
-    try run(a, io, .{ .sql = sql_pq, .output = out_a, .format = .jsonl, .fsync = false, .workers = 1, .memory = null, .explain = false, .summary = false }, &transport, &diag);
     try run(a, io, .{ .flags = .{ .inputs = &.{pq_path}, .aggregate = "count(*)" }, .output = out_b, .format = .jsonl, .fsync = false, .workers = 1, .memory = null, .explain = false, .summary = false }, &transport, &diag);
-    const pq_sql = try tmp.dir.readFileAlloc(io, "out_a", a, .limited(1 << 20));
-    defer a.free(pq_sql);
     const pq_flags = try tmp.dir.readFileAlloc(io, "out_b", a, .limited(1 << 20));
     defer a.free(pq_flags);
-    try std.testing.expectEqualStrings(pq_sql, pq_flags);
+    try std.testing.expectEqualStrings("{\"count\":4000}\n", pq_flags);
+    if (comptime enable_sql) {
+        const sql_pq = try std.fmt.allocPrint(a, "SELECT count(*) AS count FROM '{s}'", .{pq_path});
+        defer a.free(sql_pq);
+        try run(a, io, .{ .sql = sql_pq, .output = out_a, .format = .jsonl, .fsync = false, .workers = 1, .memory = null, .explain = false, .summary = false }, &transport, &diag);
+        const pq_sql = try tmp.dir.readFileAlloc(io, "out_a", a, .limited(1 << 20));
+        defer a.free(pq_sql);
+        try std.testing.expectEqualStrings(pq_sql, pq_flags);
+    }
 
     // 4. Flags-only behaviors: --columns keeps user order (deduped) for CSV and file order (deduped) for Parquet,
     //    bare-word filter, VARCHAR vs number, --limit 0 scalar agg, and --group-by with empty --aggregate "".
@@ -1254,16 +1308,15 @@ test "spine cli: flag queries match SQL byte-for-byte and keep flags-only semant
     // CSV --columns written to Parquet keeps user-given order with and without --filter.
     const out_csv_ord = try std.fs.path.join(a, &.{ dir_path, "csv_ord.parquet" });
     defer a.free(out_csv_ord);
-    const read_csv_ord = try std.fmt.allocPrint(a, "SELECT * FROM '{s}'", .{out_csv_ord});
-    defer a.free(read_csv_ord);
+
     try run(a, io, .{ .flags = .{ .inputs = &.{p1}, .columns = "s,k" }, .output = out_csv_ord, .format = .parquet, .fsync = false, .workers = 1, .memory = null, .explain = false, .summary = false }, &transport, &diag);
-    try run(a, io, .{ .sql = read_csv_ord, .output = out_a, .format = .jsonl, .fsync = false, .workers = 1, .memory = null, .explain = false, .summary = false }, &transport, &diag);
+    try run(a, io, .{ .flags = .{ .inputs = &.{out_csv_ord} }, .output = out_a, .format = .jsonl, .fsync = false, .workers = 1, .memory = null, .explain = false, .summary = false }, &transport, &diag);
     const got_csv_pq = try tmp.dir.readFileAlloc(io, "out_a", a, .limited(1 << 20));
     defer a.free(got_csv_pq);
     try std.testing.expectEqualStrings("{\"s\":\"hi\",\"k\":1}\n{\"s\":\"bye\",\"k\":2}\n", got_csv_pq);
 
     try run(a, io, .{ .flags = .{ .inputs = &.{p1}, .columns = "s,k", .filter = "k > 1" }, .output = out_csv_ord, .format = .parquet, .fsync = false, .workers = 1, .memory = null, .explain = false, .summary = false }, &transport, &diag);
-    try run(a, io, .{ .sql = read_csv_ord, .output = out_a, .format = .jsonl, .fsync = false, .workers = 1, .memory = null, .explain = false, .summary = false }, &transport, &diag);
+    try run(a, io, .{ .flags = .{ .inputs = &.{out_csv_ord} }, .output = out_a, .format = .jsonl, .fsync = false, .workers = 1, .memory = null, .explain = false, .summary = false }, &transport, &diag);
     const got_csv_pq_filt = try tmp.dir.readFileAlloc(io, "out_a", a, .limited(1 << 20));
     defer a.free(got_csv_pq_filt);
     try std.testing.expectEqualStrings("{\"s\":\"bye\",\"k\":2}\n", got_csv_pq_filt);
@@ -1302,9 +1355,11 @@ test "spine cli: flag queries match SQL byte-for-byte and keep flags-only semant
     try std.testing.expectEqual(@as(usize, 3), key_lines.items.len);
 
     // 5. --limit conflicts with SQL LIMIT.
-    const sql_conflict = try std.fmt.allocPrint(a, "SELECT k FROM '{s}' LIMIT 1", .{p1});
-    defer a.free(sql_conflict);
-    try std.testing.expectError(error.BadArgs, run(a, io, .{ .sql = sql_conflict, .limit = 2, .output = out_a, .format = .jsonl, .fsync = false, .workers = 1, .memory = null, .explain = false, .summary = false }, &transport, &diag));
+    if (comptime enable_sql) {
+        const sql_conflict = try std.fmt.allocPrint(a, "SELECT k FROM '{s}' LIMIT 1", .{p1});
+        defer a.free(sql_conflict);
+        try std.testing.expectError(error.BadArgs, run(a, io, .{ .sql = sql_conflict, .limit = 2, .output = out_a, .format = .jsonl, .fsync = false, .workers = 1, .memory = null, .explain = false, .summary = false }, &transport, &diag));
+    }
 }
 
 /// Shared test-only CLI harness: keeps production `Options` fields required while removing repeated
@@ -1627,6 +1682,7 @@ test "spine cli: MIN, MAX, AVG, bool_and, bool_or, FILTER, DISTINCT across types
 }
 
 test "spine cli: IN and NOT IN coerce mixed keys and preserve NULL semantics across workers" {
+    if (comptime !enable_sql) return error.SkipZigTest;
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -1767,18 +1823,19 @@ test "spine cli: 100,000 coded text groups across 8 workers with no filter prese
         try f.writeStreamingAll(io, ps.committed);
     }
 
-    const sql = try std.fmt.allocPrint(
-        a,
-        "SELECT k, count(*) AS c, min(v) AS mn, max(v) AS mx, avg(v) AS av FROM '{s}/coded_*.parquet' GROUP BY k",
-        .{dir_path},
-    );
-    defer a.free(sql);
+    const files = try std.fs.path.join(a, &.{ dir_path, "coded_*.parquet" });
+    defer a.free(files);
+    const grouped: spine.FlagQuery = .{
+        .inputs = &.{files},
+        .group_by = "k",
+        .aggregate = "count(*) AS c, min(v) AS mn, max(v) AS mx, avg(v) AS av",
+    };
 
     var tr: spine.Transport = .{ .gpa = a, .io = io, .env = .empty };
     defer tr.deinit();
     var q: spine.Query = undefined;
     var dg: zpq.core.diag.Diag = .{};
-    try q.initSource(a, .{ .sql = sql }, null, .{ .workers = 8 }, &tr, &dg);
+    try q.initSource(a, .{ .flags = grouped }, null, .{ .workers = 8 }, &tr, &dg);
     defer q.deinit();
 
     var saw_codes_read = false;
@@ -1870,10 +1927,9 @@ test "spine cli: --codec writes all five codecs for raw copy, re-encode, mixed i
     // Baseline raw copy without --codec.
     const default_out = try std.fs.path.join(a, &.{ dir_path, "default.parquet" });
     defer a.free(default_out);
-    const sql_all = try std.fmt.allocPrint(a, "SELECT * FROM '{s}'", .{in_path});
-    defer a.free(sql_all);
+
     try run(a, io, .{
-        .sql = sql_all,
+        .flags = .{ .inputs = &.{in_path} },
         .output = default_out,
         .format = .parquet,
         .fsync = false,
@@ -1889,7 +1945,7 @@ test "spine cli: --codec writes all five codecs for raw copy, re-encode, mixed i
     const want_jsonl = try std.fs.path.join(a, &.{ dir_path, "want.jsonl" });
     defer a.free(want_jsonl);
     try run(a, io, .{
-        .sql = sql_all,
+        .flags = .{ .inputs = &.{in_path} },
         .output = want_jsonl,
         .format = .jsonl,
         .codec = .ZSTD, // ignored for text formats, matching today's CLI
@@ -1910,7 +1966,7 @@ test "spine cli: --codec writes all five codecs for raw copy, re-encode, mixed i
         const out_path = try std.fs.path.join(a, &.{ dir_path, name });
         defer a.free(out_path);
         try run(a, io, .{
-            .sql = sql_all,
+            .flags = .{ .inputs = &.{in_path} },
             .output = out_path,
             .format = .parquet,
             .codec = codec,
@@ -1930,12 +1986,11 @@ test "spine cli: --codec writes all five codecs for raw copy, re-encode, mixed i
         };
 
         // Read back through spine to verify identical rows.
-        const rb_sql = try std.fmt.allocPrint(a, "SELECT * FROM '{s}'", .{out_path});
-        defer a.free(rb_sql);
+
         const rb_path = try std.fs.path.join(a, &.{ dir_path, "rb.jsonl" });
         defer a.free(rb_path);
         try run(a, io, .{
-            .sql = rb_sql,
+            .flags = .{ .inputs = &.{out_path} },
             .output = rb_path,
             .format = .jsonl,
             .fsync = false,
@@ -1953,10 +2008,9 @@ test "spine cli: --codec writes all five codecs for raw copy, re-encode, mixed i
         defer a.free(enc_name);
         const enc_path = try std.fs.path.join(a, &.{ dir_path, enc_name });
         defer a.free(enc_path);
-        const sql_enc = try std.fmt.allocPrint(a, "SELECT count(*) AS n FROM '{s}'", .{in_path});
-        defer a.free(sql_enc);
+
         try run(a, io, .{
-            .sql = sql_enc,
+            .flags = .{ .inputs = &.{in_path}, .aggregate = "count(*) AS n" },
             .output = enc_path,
             .format = .parquet,
             .codec = codec,
@@ -2010,7 +2064,7 @@ test "spine cli: --codec writes all five codecs for raw copy, re-encode, mixed i
     defer a.free(existing_path);
     try tmp.dir.writeFile(io, .{ .sub_path = "existing.parquet", .data = "preexisting-sentinel-bytes" });
     try run(a, io, .{
-        .sql = sql_all,
+        .flags = .{ .inputs = &.{in_path} },
         .output = existing_path,
         .format = .parquet,
         .codec = .ZSTD,
@@ -2337,13 +2391,12 @@ test "spine cli: copied chunks produce identical bytes across -j1/-j2/-j8, shari
         defer a.free(baseline);
 
         // Local copies at -j1, -j2, -j8 and with ZPQ_SHARE_BLOCKS=0 must all be byte-for-byte identical.
-        const local_sql = try std.fmt.allocPrint(a, "SELECT * FROM '{s}'", .{fx.path});
-        defer a.free(local_sql);
-        const runs = [_]struct { workers: usize, env: std.process.Environ, sql: []const u8 }{
-            .{ .workers = 1, .env = .empty, .sql = local_sql },
-            .{ .workers = 2, .env = .empty, .sql = local_sql },
-            .{ .workers = 8, .env = .empty, .sql = local_sql },
-            .{ .workers = 4, .env = noshare_env, .sql = local_sql },
+
+        const runs = [_]struct { workers: usize, env: std.process.Environ }{
+            .{ .workers = 1, .env = .empty },
+            .{ .workers = 2, .env = .empty },
+            .{ .workers = 8, .env = .empty },
+            .{ .workers = 4, .env = noshare_env },
         };
         for (runs, 0..) |r, ri| {
             var transport: spine.Transport = .{ .gpa = a, .io = io, .env = r.env };
@@ -2354,7 +2407,7 @@ test "spine cli: copied chunks produce identical bytes across -j1/-j2/-j8, shari
             const out_path = try std.fs.path.join(a, &.{ dir_path, out_name });
             defer a.free(out_path);
             try run(a, io, .{
-                .sql = r.sql,
+                .flags = .{ .inputs = &.{fx.path} },
                 .output = out_path,
                 .format = .parquet,
                 .fsync = false,
@@ -2374,8 +2427,8 @@ test "spine cli: copied chunks produce identical bytes across -j1/-j2/-j8, shari
 
         // Remote Azure copy (with external page indexes + Bloom fetched under pin) must match local byte-for-byte!
         {
-            const remote_sql = try std.fmt.allocPrint(a, "SELECT * FROM 'az://ctr/{s}?{s}'", .{ fx.name, sas });
-            defer a.free(remote_sql);
+            const url = try std.fmt.allocPrint(a, "az://ctr/{s}?{s}", .{ fx.name, sas });
+            defer a.free(url);
             var transport: spine.Transport = .{ .gpa = a, .io = io, .env = remote_env };
             defer transport.deinit();
             var diag: zpq.core.diag.Diag = .{};
@@ -2384,7 +2437,7 @@ test "spine cli: copied chunks produce identical bytes across -j1/-j2/-j8, shari
             const out_path = try std.fs.path.join(a, &.{ dir_path, out_name });
             defer a.free(out_path);
             try run(a, io, .{
-                .sql = remote_sql,
+                .flags = .{ .inputs = &.{url} },
                 .output = out_path,
                 .format = .parquet,
                 .fsync = false,
@@ -3421,8 +3474,10 @@ test "spine cli: avg_state expanded output name collisions refuse in flat format
 
     const out_path = try std.fmt.allocPrint(a, "{s}/dupe.out", .{dir_path});
     defer a.free(out_path);
-    const sql_count = try std.fmt.allocPrint(a, "SELECT avg_state(v) AS a, max(k) AS a__count FROM '{s}'", .{p_in});
-    defer a.free(sql_count);
+    const collision: spine.FlagQuery = .{
+        .inputs = &.{p_in},
+        .aggregate = "avg_state(v) AS a, max(k) AS a__count",
+    };
 
     // JSONL and JSON keep avg_state as one object under "a" and answer normally.
     for ([_]struct { Format, []const u8 }{
@@ -3435,7 +3490,7 @@ test "spine cli: avg_state expanded output name collisions refuse in flat format
         defer tr.deinit();
         var diag: zpq.core.diag.Diag = .{};
         try run(a, io, .{
-            .sql = sql_count,
+            .flags = collision,
             .output = ok_path,
             .format = case[0],
             .workers = 1,
@@ -3452,7 +3507,7 @@ test "spine cli: avg_state expanded output name collisions refuse in flat format
         var exp_aw: std.Io.Writer.Allocating = .init(a);
         defer exp_aw.deinit();
         try run(a, io, .{
-            .sql = sql_count,
+            .flags = collision,
             .output = null,
             .format = case[0],
             .workers = 1,
@@ -3471,7 +3526,7 @@ test "spine cli: avg_state expanded output name collisions refuse in flat format
         defer tr.deinit();
         var diag: zpq.core.diag.Diag = .{};
         try std.testing.expectError(error.DuplicateOutputColumn, run(a, io, .{
-            .sql = sql_count,
+            .flags = collision,
             .output = out_path,
             .format = fmt,
             .workers = 1,
@@ -3487,7 +3542,7 @@ test "spine cli: avg_state expanded output name collisions refuse in flat format
         defer exp_aw.deinit();
         var exp_diag: zpq.core.diag.Diag = .{};
         try std.testing.expectError(error.DuplicateOutputColumn, run(a, io, .{
-            .sql = sql_count,
+            .flags = collision,
             .output = null,
             .format = fmt,
             .workers = 1,
@@ -3501,7 +3556,7 @@ test "spine cli: avg_state expanded output name collisions refuse in flat format
     }
 
     // a__sum, reversed order, case-insensitive, GROUP BY key, unaliased, and FILTER: refuse in flat, succeed in JSONL.
-    inline for (.{
+    if (comptime enable_sql) inline for (.{
         .{ "SELECT avg_state(v) AS a, max(k) AS a__sum FROM '{s}'", "a__sum" },
         .{ "SELECT max(k) AS a__count, avg_state(v) AS a FROM '{s}'", "a__count" },
         .{ "SELECT avg_state(v) AS a, max(k) AS A__COUNT FROM '{s}'", "A__COUNT" },
@@ -3540,7 +3595,7 @@ test "spine cli: avg_state expanded output name collisions refuse in flat format
             .summary = false,
         }, &tr, &ok_diag);
         tmp.dir.deleteFile(io, "ok-case.jsonl") catch {};
-    }
+    };
 
     // Flags path: colliding aggregate, GROUP BY key, and --column-order alias refuse in CSV and succeed in JSONL.
     for ([_]struct { fq: spine.FlagQuery, col: []const u8 }{
@@ -3604,13 +3659,12 @@ test "spine cli: avg_state expanded output name collisions refuse in flat format
     {
         const ok_pq = try std.fmt.allocPrint(a, "{s}/two.parquet", .{dir_path});
         defer a.free(ok_pq);
-        const ok_sql = try std.fmt.allocPrint(a, "SELECT avg_state(v) AS a, avg_state(k) AS a__count FROM '{s}'", .{p_in});
-        defer a.free(ok_sql);
+
         var tr: spine.Transport = .{ .gpa = a, .io = io, .env = .empty };
         defer tr.deinit();
         var diag: zpq.core.diag.Diag = .{};
         try run(a, io, .{
-            .sql = ok_sql,
+            .flags = .{ .inputs = &.{p_in}, .aggregate = "avg_state(v) AS a, avg_state(k) AS a__count" },
             .output = ok_pq,
             .format = .parquet,
             .workers = 1,
@@ -3619,9 +3673,8 @@ test "spine cli: avg_state expanded output name collisions refuse in flat format
             .summary = false,
         }, &tr, &diag);
         var q: spine.Query = undefined;
-        const rd_sql = try std.fmt.allocPrint(a, "SELECT * FROM '{s}'", .{ok_pq});
-        defer a.free(rd_sql);
-        try q.initSource(a, .{ .sql = rd_sql }, null, .{ .workers = 1 }, &tr, &diag);
+
+        try q.initSource(a, .{ .flags = .{ .inputs = &.{ok_pq} } }, null, .{ .workers = 1 }, &tr, &diag);
         defer q.deinit();
         const sc = q.schema();
         try std.testing.expectEqual(@as(usize, 4), sc.len);
@@ -3631,7 +3684,7 @@ test "spine cli: avg_state expanded output name collisions refuse in flat format
         try std.testing.expectEqualStrings("a__count__count", sc[3].name);
     }
     // Subquery collision matches 0.6.4 refusal (DuplicatePath on cddf0537; DuplicateOutputColumn here).
-    {
+    if (comptime enable_sql) {
         const sql = try std.fmt.allocPrint(a, "SELECT * FROM (SELECT avg_state(v) AS a, max(k) AS a__count FROM '{s}') s", .{p_in});
         defer a.free(sql);
         for ([_]Format{ .jsonl, .csv, .parquet }) |fmt| {
@@ -3657,7 +3710,7 @@ test "spine cli: avg_state expanded output name collisions refuse in flat format
         }
     }
     // avg_state inside an arithmetic expression refuses with TypeMismatch across JSONL, CSV, and Parquet.
-    {
+    if (comptime enable_sql) {
         const sql = try std.fmt.allocPrint(a, "SELECT avg_state(v) + 0 AS a, max(k) AS a__count FROM '{s}'", .{p_in});
         defer a.free(sql);
         for ([_]Format{ .jsonl, .csv, .parquet }) |fmt| {
@@ -3685,6 +3738,7 @@ test "spine cli: avg_state expanded output name collisions refuse in flat format
 }
 
 test "spine cli: avg_state expands to __sum and __count in subqueries, CTEs, and UNION ALL" {
+    if (comptime !enable_sql) return error.SkipZigTest;
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -3960,6 +4014,16 @@ test "spine cli: exact variance and stddev cover all types, Astra edge cases, wo
         },
     }}, 4);
 
+    // Flags agree across workers.
+    const fq: spine.FlagQuery = .{ .inputs = &.{p_edge}, .group_by = "g", .aggregate = "var_pop(v) AS vp, stddev_samp(v) AS ss" };
+    const f1 = try CliTest.runSpine(a, io, CliTest.opts(.{ .flags = fq, .workers = 1 }));
+    defer a.free(f1);
+    const f3 = try CliTest.runSpine(a, io, CliTest.opts(.{ .flags = fq, .workers = 3 }));
+    defer a.free(f3);
+    try std.testing.expectEqualStrings(f1, f3);
+
+    if (comptime !enable_sql) return;
+
     // 1. Exact edge cases across 1, 3, and 8 workers (verify JSONL matches exact rounded-once values & worker invariance).
     const esql = try std.fmt.allocPrint(
         a,
@@ -3990,14 +4054,6 @@ test "spine cli: exact variance and stddev cover all types, Astra edge cases, wo
         defer a.free(w1);
         try CliTest.expectExact(a, io, sql, w1, &.{ 3, 8 }, false);
     }
-
-    // Flags binding matches SQL across workers.
-    const fq: spine.FlagQuery = .{ .inputs = &.{p_edge}, .group_by = "g", .aggregate = "var_pop(v) AS vp, stddev_samp(v) AS ss" };
-    const f1 = try CliTest.runSpine(a, io, CliTest.opts(.{ .flags = fq, .workers = 1 }));
-    defer a.free(f1);
-    const f3 = try CliTest.runSpine(a, io, CliTest.opts(.{ .flags = fq, .workers = 3 }));
-    defer a.free(f3);
-    try std.testing.expectEqualStrings(f1, f3);
 
     // Refusals matching today.
     for ([_]struct { path: []const u8, expr: []const u8, err: anyerror }{
@@ -4035,8 +4091,6 @@ test "spine cli: --explain with -j 16 and -o emits one JSON object and leaves ou
     const sentinel = "keep-existing-bytes\n";
     try tmp.dir.writeFile(io, .{ .sub_path = "existing.parquet", .data = sentinel });
 
-    const sql = try std.fmt.allocPrint(a, "SELECT * FROM '{s}'", .{in_path});
-    defer a.free(sql);
     var transport: spine.Transport = .{ .gpa = a, .io = io, .env = .empty };
     defer transport.deinit();
     var diag: zpq.core.diag.Diag = .{};
@@ -4045,7 +4099,7 @@ test "spine cli: --explain with -j 16 and -o emits one JSON object and leaves ou
     var out1: std.Io.Writer.Allocating = .init(a);
     defer out1.deinit();
     try run(a, io, .{
-        .sql = sql,
+        .flags = .{ .inputs = &.{in_path} },
         .output = missing_out,
         .fsync = false,
         .workers = 16,
@@ -4060,7 +4114,7 @@ test "spine cli: --explain with -j 16 and -o emits one JSON object and leaves ou
     var out2: std.Io.Writer.Allocating = .init(a);
     defer out2.deinit();
     try run(a, io, .{
-        .sql = sql,
+        .flags = .{ .inputs = &.{in_path} },
         .output = existing_out,
         .fsync = false,
         .workers = 16,
@@ -4097,10 +4151,11 @@ test "spine cli: Bloom filters (auto dictionary, --no-bloom-filters, --bloom-fil
     var transport: spine.Transport = .{ .gpa = a, .io = io, .env = .empty };
     defer transport.deinit();
 
+    const keys = "ci/fixtures/parquet/bloom_keys.parquet";
     // 1. Auto dictionary Bloom filters ON by default on newly encoded output,
     //    disabled by --no-bloom-filters, and identical bytes at -j1 and -j4.
     {
-        const sql_enc = "SELECT cat, id + 1 AS v FROM 'ci/fixtures/parquet/bloom_keys.parquet'";
+        const encode: spine.FlagQuery = .{ .inputs = &.{keys}, .select = "cat, id + 1 AS v" };
         const auto1 = try std.fs.path.join(a, &.{ dir_path, "auto_j1.parquet" });
         defer a.free(auto1);
         const auto4 = try std.fs.path.join(a, &.{ dir_path, "auto_j4.parquet" });
@@ -4110,7 +4165,7 @@ test "spine cli: Bloom filters (auto dictionary, --no-bloom-filters, --bloom-fil
 
         var diag: zpq.core.diag.Diag = .{};
         try run(a, io, .{
-            .sql = sql_enc,
+            .flags = encode,
             .output = auto1,
             .format = .parquet,
             .fsync = false,
@@ -4120,7 +4175,7 @@ test "spine cli: Bloom filters (auto dictionary, --no-bloom-filters, --bloom-fil
             .summary = false,
         }, &transport, &diag);
         try run(a, io, .{
-            .sql = sql_enc,
+            .flags = encode,
             .output = auto4,
             .format = .parquet,
             .fsync = false,
@@ -4130,7 +4185,7 @@ test "spine cli: Bloom filters (auto dictionary, --no-bloom-filters, --bloom-fil
             .summary = false,
         }, &transport, &diag);
         try run(a, io, .{
-            .sql = sql_enc,
+            .flags = encode,
             .output = off1,
             .format = .parquet,
             .bloom_filters_enabled = false,
@@ -4180,10 +4235,9 @@ test "spine cli: Bloom filters (auto dictionary, --no-bloom-filters, --bloom-fil
         const reenc = try std.fs.path.join(a, &.{ dir_path, "exp_reenc.parquet" });
         defer a.free(reenc);
 
-        const sql_all = "SELECT * FROM '" ++ src_path ++ "'";
         var diag: zpq.core.diag.Diag = .{};
         try run(a, io, .{
-            .sql = sql_all,
+            .flags = .{ .inputs = &.{src_path} },
             .output = plain_out,
             .format = .parquet,
             .fsync = false,
@@ -4194,7 +4248,7 @@ test "spine cli: Bloom filters (auto dictionary, --no-bloom-filters, --bloom-fil
         }, &transport, &diag);
         const specs = [_]zpq.engine.BloomSpec{.{ .column = "K", .fpp = 0.05 }};
         try run(a, io, .{
-            .sql = sql_all,
+            .flags = .{ .inputs = &.{src_path} },
             .output = exp1,
             .format = .parquet,
             .bloom_filters_enabled = false,
@@ -4206,7 +4260,7 @@ test "spine cli: Bloom filters (auto dictionary, --no-bloom-filters, --bloom-fil
             .summary = false,
         }, &transport, &diag);
         try run(a, io, .{
-            .sql = sql_all,
+            .flags = .{ .inputs = &.{src_path} },
             .output = exp4,
             .format = .parquet,
             .bloom_filters_enabled = false,
@@ -4219,7 +4273,7 @@ test "spine cli: Bloom filters (auto dictionary, --no-bloom-filters, --bloom-fil
         }, &transport, &diag);
         // Also test explicit --bloom-filter with --codec zstd (recompress path).
         try run(a, io, .{
-            .sql = sql_all,
+            .flags = .{ .inputs = &.{src_path} },
             .output = reenc,
             .format = .parquet,
             .codec = .ZSTD,
@@ -4278,10 +4332,10 @@ test "spine cli: Bloom filters (auto dictionary, --no-bloom-filters, --bloom-fil
         defer a.free(flt_off);
         const flt_auto = try std.fs.path.join(a, &.{ dir_path, "flt_auto.parquet" });
         defer a.free(flt_auto);
-        const sql_flt = "SELECT * FROM 'ci/fixtures/parquet/bloom_keys.parquet' WHERE cat > 'a-0'";
+
         var diag: zpq.core.diag.Diag = .{};
         try run(a, io, .{
-            .sql = sql_flt,
+            .flags = .{ .inputs = &.{keys}, .filter = "cat > 'a-0'" },
             .output = flt_off,
             .format = .parquet,
             .bloom_filters_enabled = false,
@@ -4292,7 +4346,7 @@ test "spine cli: Bloom filters (auto dictionary, --no-bloom-filters, --bloom-fil
             .summary = false,
         }, &transport, &diag);
         try run(a, io, .{
-            .sql = sql_flt,
+            .flags = .{ .inputs = &.{keys}, .filter = "cat > 'a-0'" },
             .output = flt_auto,
             .format = .parquet,
             .bloom_filters_enabled = true,
@@ -4337,22 +4391,24 @@ test "spine cli: Bloom filters (auto dictionary, --no-bloom-filters, --bloom-fil
         const out_p = try std.fs.path.join(a, &.{ dir_path, "refuse.parquet" });
         defer a.free(out_p);
         var diag: zpq.core.diag.Diag = .{};
-        for ([_]struct { label: []const u8, sql: []const u8, col: []const u8, format: Format = .parquet, limit: ?usize = null, err: anyerror }{
-            .{ .label = "non-Parquet format", .sql = "SELECT id FROM 'ci/fixtures/parquet/bloom_keys.parquet'", .col = "id", .format = .jsonl, .err = error.BadArgs },
-            .{ .label = "--limit", .sql = "SELECT id FROM 'ci/fixtures/parquet/bloom_keys.parquet'", .col = "id", .limit = 5, .err = error.BadArgs },
+        for ([_]struct { label: []const u8, sql: ?[]const u8 = null, flags: ?spine.FlagQuery = null, col: []const u8, format: Format = .parquet, limit: ?usize = null, err: anyerror }{
+            .{ .label = "non-Parquet format", .flags = .{ .inputs = &.{keys}, .select = "id" }, .col = "id", .format = .jsonl, .err = error.BadArgs },
+            .{ .label = "--limit", .flags = .{ .inputs = &.{keys}, .select = "id" }, .col = "id", .limit = 5, .err = error.BadArgs },
             .{ .label = "SQL LIMIT", .sql = "SELECT id FROM 'ci/fixtures/parquet/bloom_keys.parquet' LIMIT 5", .col = "id", .err = error.BadArgs },
-            .{ .label = "aggregate", .sql = "SELECT count(*) AS id FROM 'ci/fixtures/parquet/bloom_keys.parquet'", .col = "id", .err = error.BloomFilterNeedsRows },
-            .{ .label = "unknown column", .sql = "SELECT id FROM 'ci/fixtures/parquet/bloom_keys.parquet'", .col = "no_such_col", .err = error.UnknownColumn },
-            .{ .label = "BOOLEAN", .sql = "SELECT true AS b FROM 'ci/fixtures/parquet/bloom_keys.parquet'", .col = "b", .err = error.BloomFilterUnsupportedColumn },
-            .{ .label = "FLBA DECIMAL", .sql = "SELECT * FROM 'ci/fixtures/parquet/decimal_exact.parquet'", .col = "d38", .err = error.BloomFilterUnsupportedColumn },
-            .{ .label = "INT96", .sql = "SELECT * FROM 'ci/fixtures/parquet/int96_year1.parquet'", .col = "ts", .err = error.BloomFilterUnsupportedColumn },
-            .{ .label = "LIST (repeated)", .sql = "SELECT * FROM 'ci/fixtures/parquet/list_int64.parquet'", .col = "l.list.element", .err = error.BloomFilterUnsupportedColumn },
+            .{ .label = "aggregate", .flags = .{ .inputs = &.{keys}, .aggregate = "count(*) AS id" }, .col = "id", .err = error.BloomFilterNeedsRows },
+            .{ .label = "unknown column", .flags = .{ .inputs = &.{keys}, .select = "id" }, .col = "no_such_col", .err = error.UnknownColumn },
+            .{ .label = "BOOLEAN", .flags = .{ .inputs = &.{"ci/fixtures/parquet/sql_windows.parquet"}, .select = "b" }, .col = "b", .err = error.BloomFilterUnsupportedColumn },
+            .{ .label = "FLBA DECIMAL", .flags = .{ .inputs = &.{"ci/fixtures/parquet/decimal_exact.parquet"} }, .col = "d38", .err = error.BloomFilterUnsupportedColumn },
+            .{ .label = "INT96", .flags = .{ .inputs = &.{"ci/fixtures/parquet/int96_year1.parquet"} }, .col = "ts", .err = error.BloomFilterUnsupportedColumn },
+            .{ .label = "LIST (repeated)", .flags = .{ .inputs = &.{"ci/fixtures/parquet/list_int64.parquet"} }, .col = "l.list.element", .err = error.BloomFilterUnsupportedColumn },
         }) |bc| {
+            if (!enable_sql and bc.sql != null) continue;
             diag = .{};
             const spec = [_]zpq.engine.BloomSpec{.{ .column = bc.col }};
-            errdefer std.debug.print("bloom refusal '{s}' failed (want error.{s}): sql=\"{s}\"\n", .{ bc.label, @errorName(bc.err), bc.sql });
+            errdefer std.debug.print("bloom refusal '{s}' failed (want error.{s})\n", .{ bc.label, @errorName(bc.err) });
             try t.expectError(bc.err, run(a, io, CliTest.opts(.{
                 .sql = bc.sql,
+                .flags = bc.flags,
                 .limit = bc.limit,
                 .output = out_p,
                 .format = bc.format,
@@ -4363,6 +4419,7 @@ test "spine cli: Bloom filters (auto dictionary, --no-bloom-filters, --bloom-fil
 }
 
 test "spine cli: circular CTE refuses with CteCircular" {
+    if (comptime !enable_sql) return error.SkipZigTest;
     const a = std.testing.allocator;
     const io = std.testing.io;
     var transport: spine.Transport = .{ .gpa = a, .io = io, .env = .empty };
@@ -4646,6 +4703,7 @@ test "spine cli: post-agg UINT64 arithmetic checks values, overflow, and refusal
 }
 
 test "spine cli: post-agg u64 and round survive HAVING pushdown, windows, HAVING conditions, QUALIFY, and CASE" {
+    if (comptime !enable_sql) return error.SkipZigTest;
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -5488,7 +5546,10 @@ test "spine cli: --profile and --profile-summary cover SQL, pruning, Parquet, CS
         var dg: zpq.core.diag.Diag = .{};
         const q_span = zpq.profile.Span.begin(zpq.profile.threadOf(p, .main));
         var q: spine.Query = undefined;
-        try q.initSourceProfiled(a, .{ .sql = sql }, null, .{ .workers = 2, .memory = 1 << 24, .all_workers = true }, &tr, &dg, p);
+        const source: spine.Query.Source = if (enable_sql) .{ .sql = sql } else .{
+            .flags = .{ .inputs = &.{pq_in}, .aggregate = "count(*) AS n, sum(x) AS s", .filter = "g >= 2" },
+        };
+        try q.initSourceProfiled(a, source, null, .{ .workers = 2, .memory = 1 << 24, .all_workers = true }, &tr, &dg, p);
         defer q.deinit();
         var aw: std.Io.Writer.Allocating = .init(a);
         defer aw.deinit();
@@ -5559,7 +5620,10 @@ test "spine cli: --profile and --profile-summary cover SQL, pruning, Parquet, CS
         defer tr.deinit();
         var dg: zpq.core.diag.Diag = .{};
         var q: spine.Query = undefined;
-        try q.initSourceProfiled(a, .{ .sql = sql }, null, .{ .workers = workers, .copies = true, .all_workers = true }, &tr, &dg, p);
+        const source: spine.Query.Source = if (enable_sql) .{ .sql = sql } else .{
+            .flags = .{ .inputs = &.{pq_in}, .select = "g, x + 1 AS y" },
+        };
+        try q.initSourceProfiled(a, source, null, .{ .workers = workers, .copies = true, .all_workers = true }, &tr, &dg, p);
         defer q.deinit();
         const fd = try zpq.local_fs.createNewFile(pq_out);
         defer zpq.local_fs.close(fd);
@@ -5591,7 +5655,10 @@ test "spine cli: --profile and --profile-summary cover SQL, pruning, Parquet, CS
         defer tr.deinit();
         var dg: zpq.core.diag.Diag = .{};
         var q: spine.Query = undefined;
-        try q.initSourceProfiled(a, .{ .sql = sql }, null, .{ .workers = 1 }, &tr, &dg, p);
+        const source: spine.Query.Source = if (enable_sql) .{ .sql = sql } else .{
+            .flags = .{ .inputs = &.{csv_in}, .aggregate = "count(*) AS n" },
+        };
+        try q.initSourceProfiled(a, source, null, .{ .workers = 1 }, &tr, &dg, p);
         defer q.deinit();
         var aw: std.Io.Writer.Allocating = .init(a);
         defer aw.deinit();
@@ -5633,7 +5700,8 @@ test "spine cli: --profile and --profile-summary cover SQL, pruning, Parquet, CS
         defer tr.deinit();
         var dg: zpq.core.diag.Diag = .{};
         try run(a, io, .{
-            .sql = sql,
+            .sql = if (enable_sql) sql else null,
+            .flags = if (enable_sql) null else .{ .inputs = &.{pq_in}, .aggregate = "count(*) AS n" },
             .output = untouched,
             .format = .parquet,
             .workers = 2,
@@ -5676,7 +5744,8 @@ test "spine cli: --profile and --profile-summary cover SQL, pruning, Parquet, CS
         defer tr.deinit();
         var dg: zpq.core.diag.Diag = .{};
         try std.testing.expectError(error.UnknownColumn, run(a, io, .{
-            .sql = bad_sql,
+            .sql = if (enable_sql) bad_sql else null,
+            .flags = if (enable_sql) null else .{ .inputs = &.{pq_in}, .select = "missing_col" },
             .output = null,
             .workers = 1,
             .memory = null,
@@ -5689,7 +5758,7 @@ test "spine cli: --profile and --profile-summary cover SQL, pruning, Parquet, CS
     }
 
     // 6. Two-copy UNION ALL GROUP BY matches Summary clocks (including group drain) and omits fabricated trace args.
-    {
+    if (comptime enable_sql) {
         const t1_bytes = try zpq.local_fs.readFile(a, "packaging/fixtures/tiny.parquet");
         defer a.free(t1_bytes);
         try tmp.dir.writeFile(io, .{ .sub_path = "t1.parquet", .data = t1_bytes });
@@ -5755,7 +5824,10 @@ test "spine cli: --profile and --profile-summary cover SQL, pruning, Parquet, CS
         defer tr.deinit();
         var dg: zpq.core.diag.Diag = .{};
         var q: spine.Query = undefined;
-        try q.initSourceProfiled(a, .{ .sql = sql }, null, .{ .workers = 1 }, &tr, &dg, p);
+        const source: spine.Query.Source = if (enable_sql) .{ .sql = sql } else .{
+            .flags = .{ .inputs = &.{pq_in}, .select = "g, x" },
+        };
+        try q.initSourceProfiled(a, source, null, .{ .workers = 1 }, &tr, &dg, p);
         defer q.deinit();
         const fd = try zpq.local_fs.createNewFile(out_arrow);
         defer zpq.local_fs.close(fd);
@@ -5809,7 +5881,7 @@ test "spine cli: --profile and --profile-summary cover SQL, pruning, Parquet, CS
             .summary = false,
             .profile_path = pq_alias,
         }, &tr, &dg));
-        try std.testing.expectError(error.BadArgs, run(a, io, .{
+        if (comptime enable_sql) try std.testing.expectError(error.BadArgs, run(a, io, .{
             .sql = sql_glob,
             .output = null,
             .workers = 1,
@@ -5851,7 +5923,10 @@ test "spine cli: --profile and --profile-summary cover SQL, pruning, Parquet, CS
         const p = try zpq.profile.Profiler.create(a, .{ .sample_interval_ns = 0 }, .{ .engine = "spine", .parallelism = 1, .query = sql });
         defer p.destroy();
         var q: spine.Query = undefined;
-        try q.initSourceProfiled(a, .{ .sql = sql }, null, .{ .workers = 1, .all_workers = true, .copies = true }, null, null, p);
+        const source: spine.Query.Source = if (enable_sql) .{ .sql = sql } else .{
+            .flags = .{ .inputs = &.{"packaging/fixtures/tiny.parquet"} },
+        };
+        try q.initSourceProfiled(a, source, null, .{ .workers = 1, .all_workers = true, .copies = true }, null, null, p);
         defer q.deinit();
         const Slow = struct {
             io: std.Io,
@@ -5903,12 +5978,20 @@ test "regression: spine cli: standard output goes on behind what the file alread
     const t = std.testing;
     const io = t.io;
     const system = std.posix.system;
-    const from = " FROM 'ci/fixtures/parquet/filtered_records_indexed.parquet'";
+    const inputs = &.{"ci/fixtures/parquet/filtered_records_indexed.parquet"};
     const Shell = struct {
         dir: std.Io.Dir,
 
         /// What a file holds after `{ echo before; zpq …; zpq …; echo after; } > file`, or `>> file` when it had a line.
-        fn block(s: @This(), a: std.mem.Allocator, sql: []const u8, twice: bool, format: @FieldType(Options, "format"), explain: bool, append: bool) ![]const u8 {
+        fn block(
+            s: @This(),
+            a: std.mem.Allocator,
+            request: spine.FlagQuery,
+            failure: ?anyerror,
+            format: Format,
+            explain: bool,
+            append: bool,
+        ) ![]const u8 {
             const file = try s.dir.createFile(io, "out", .{ .read = true });
             defer file.close(io);
             if (append) {
@@ -5924,20 +6007,20 @@ test "regression: spine cli: standard output goes on behind what the file alread
                 try t.expect(system.dup2(file.handle, 1) == 1);
                 defer _ = system.dup2(own, 1);
                 try zpq.local_fs.writeAll(1, "before\n");
-                for (0..@as(usize, 1) + @intFromBool(twice)) |_| {
+                for (0..@as(usize, if (failure == null) 2 else 1)) |_| {
                     var transport: spine.Transport = .{ .gpa = t.allocator, .io = io, .env = .empty };
                     defer transport.deinit();
                     var diag: zpq.core.diag.Diag = .{};
-                    const failed = if (run(t.allocator, io, .{
-                        .sql = sql,
+                    const result = run(t.allocator, io, .{
+                        .flags = request,
                         .output = null,
                         .format = format,
                         .workers = 2,
                         .memory = 1 << 30, // --explain prints it, and free memory changes between two runs
                         .explain = explain,
                         .summary = false,
-                    }, &transport, &diag)) false else |_| true;
-                    try t.expectEqual(!twice, failed);
+                    }, &transport, &diag);
+                    if (failure) |err| try t.expectError(err, result) else try result;
                 }
                 try zpq.local_fs.writeAll(1, "after\n");
             }
@@ -5954,10 +6037,15 @@ test "regression: spine cli: standard output goes on behind what the file alread
     for ([_]bool{ false, true }) |append| {
         const begin = if (append) "had\nbefore\n" else "before\n";
         // Few rows, and more than a buffer holds.
-        for ([_][]const u8{ "SELECT max(b) AS b" ++ from, "SELECT *" ++ from }) |sql| {
+        for ([_]spine.FlagQuery{
+            .{ .inputs = inputs, .aggregate = "max(b) AS b" },
+            .{ .inputs = inputs },
+        }) |request| {
             inline for (.{ .jsonl, .csv, .parquet, .arrow }) |format| for ([_]bool{ false, true }) |explain| {
-                errdefer std.debug.print("{t}, append {}, explain {}: {s}\n", .{ @as(@FieldType(Options, "format"), format), append, explain, sql });
-                const got = try shell.block(a, sql, true, format, explain, append);
+                errdefer std.debug.print("{t}, append {}, explain {}: {s}\n", .{
+                    @as(Format, format), append, explain, request.aggregate orelse "all rows",
+                });
+                const got = try shell.block(a, request, null, format, explain, append);
                 try t.expect(std.mem.startsWith(u8, got, begin) and std.mem.endsWith(u8, got, "after\n"));
                 const both = got[begin.len .. got.len - "after\n".len];
                 try t.expect(both.len > 0 and both.len % 2 == 0);
@@ -5965,10 +6053,15 @@ test "regression: spine cli: standard output goes on behind what the file alread
             };
         }
         // A query that fails leaves alone what was there, whether it fails before it reads or while it does.
-        for ([_][]const u8{ "SELECT nowhere" ++ from, "SELECT CAST('x' || CAST(k AS VARCHAR) AS BIGINT) AS n" ++ from }) |sql| {
+        for ([_]struct { []const u8, anyerror }{
+            .{ "nowhere", error.UnknownColumn },
+            .{ "1 // (k - k) AS n", error.DivisionByZero },
+        }) |case| {
+            const projection, const failure = case;
+            const request: spine.FlagQuery = .{ .inputs = inputs, .select = projection };
             inline for (.{ .jsonl, .csv, .parquet, .arrow }) |format| {
-                errdefer std.debug.print("{t}, append {}: {s}\n", .{ @as(@FieldType(Options, "format"), format), append, sql });
-                const got = try shell.block(a, sql, false, format, false, append);
+                errdefer std.debug.print("{t}, append {}: {s}\n", .{ @as(Format, format), append, projection });
+                const got = try shell.block(a, request, failure, format, false, append);
                 try t.expect(std.mem.startsWith(u8, got, begin) and std.mem.endsWith(u8, got, "after\n"));
             }
         }
@@ -6018,8 +6111,7 @@ test "spine cli: -o to S3 and Azure writes atomically, matches local bytes acros
         try tmp.dir.writeFile(io, .{ .sub_path = "in.parquet", .data = made.committed });
     }
 
-    const sql = try std.fmt.allocPrint(a, "SELECT id, val FROM '{s}' WHERE id >= 0", .{in_path});
-    defer a.free(sql);
+    const rows: spine.FlagQuery = .{ .inputs = &.{in_path}, .select = "id, val", .filter = "id >= 0" };
 
     // Reference local output produced by spine.
     const local_ref = try std.fs.path.join(a, &.{ dir_path, "local_ref.parquet" });
@@ -6029,7 +6121,7 @@ test "spine cli: -o to S3 and Azure writes atomically, matches local bytes acros
         defer tr.deinit();
         var dg: zpq.core.diag.Diag = .{};
         try run(a, io, .{
-            .sql = sql,
+            .flags = rows,
             .output = local_ref,
             .format = .parquet,
             .fsync = false,
@@ -6065,7 +6157,7 @@ test "spine cli: -o to S3 and Azure writes atomically, matches local bytes acros
 
         // 1a. Single-object PutObject (default 8 MiB part size > ref_bytes.len).
         try run(a, io, .{
-            .sql = sql,
+            .flags = rows,
             .output = "s3://bkt/single.parquet",
             .format = .parquet,
             .fsync = false,
@@ -6107,7 +6199,7 @@ test "spine cli: -o to S3 and Azure writes atomically, matches local bytes acros
             const url = try std.fmt.allocPrint(a, "s3://bkt/{s}", .{case.key});
             defer a.free(url);
             try run(a, io, .{
-                .sql = sql,
+                .flags = rows,
                 .output = url,
                 .format = .parquet,
                 .remote_part_size = 4096,
@@ -6131,7 +6223,7 @@ test "spine cli: -o to S3 and Azure writes atomically, matches local bytes acros
         fake.fail_code = "AccessDenied";
         fake.fails_left = 100;
         try t.expectError(error.AccessDenied, run(a, io, .{
-            .sql = sql,
+            .flags = rows,
             .output = "s3://bkt/aborted.parquet",
             .format = .parquet,
             .remote_part_size = 4096,
@@ -6190,14 +6282,9 @@ test "spine cli: -o to S3 and Azure writes atomically, matches local bytes acros
         // DivisionByZero; spine aborts the open multipart upload and leaves no object behind.
         {
             const creates_before = fake.creates;
-            const fail_sql = try std.fmt.allocPrint(
-                a,
-                "SELECT id, 1000 // (id - 7999) AS q, val FROM '{s}'",
-                .{in_path},
-            );
-            defer a.free(fail_sql);
+
             try t.expectError(error.DivisionByZero, run(a, io, .{
-                .sql = fail_sql,
+                .flags = .{ .inputs = &.{in_path}, .select = "id, 1000 // (id - 7999) AS q, val" },
                 .output = "s3://bkt/mid_query_abort.parquet",
                 .format = .parquet,
                 .row_group = .{ .rows = 2000 },
@@ -6268,7 +6355,7 @@ test "spine cli: -o to S3 and Azure writes atomically, matches local bytes acros
             defer tr.deinit();
             var dg: zpq.core.diag.Diag = .{};
             try run(a, io, .{
-                .sql = sql,
+                .flags = rows,
                 .output = "az://ctr/single.parquet",
                 .format = .parquet,
                 .fsync = false,
@@ -6296,7 +6383,7 @@ test "spine cli: -o to S3 and Azure writes atomically, matches local bytes acros
                 const url = try std.fmt.allocPrint(a, "https://testacct.blob.core.windows.net/ctr/{s}?{s}", .{ case.name, sas });
                 defer a.free(url);
                 try run(a, io, .{
-                    .sql = sql,
+                    .flags = rows,
                     .output = url,
                     .format = .parquet,
                     .remote_part_size = 4096,
@@ -6317,7 +6404,10 @@ test "spine cli: -o to S3 and Azure writes atomically, matches local bytes acros
             const rb_out = try std.fs.path.join(a, &.{ dir_path, "rb_count.jsonl" });
             defer a.free(rb_out);
             try run(a, io, .{
-                .sql = "SELECT count(*) AS n FROM 'https://testacct.blob.core.windows.net/ctr/multi_j4.parquet?" ++ sas ++ "'",
+                .flags = .{
+                    .inputs = &.{"https://testacct.blob.core.windows.net/ctr/multi_j4.parquet?" ++ sas},
+                    .aggregate = "count(*) AS n",
+                },
                 .output = rb_out,
                 .format = .jsonl,
                 .fsync = false,
@@ -6341,7 +6431,7 @@ test "spine cli: -o to S3 and Azure writes atomically, matches local bytes acros
             fake.fail_next_code = "AuthorizationFailure";
             fake.fail_next_count = 100;
             try t.expectError(error.AccessDenied, run(a, io, .{
-                .sql = sql,
+                .flags = rows,
                 .output = "az://ctr/never_visible.parquet",
                 .format = .parquet,
                 .remote_part_size = 4096,
@@ -6361,7 +6451,7 @@ test "spine cli: -o to S3 and Azure writes atomically, matches local bytes acros
             defer tr.deinit();
             var dg: zpq.core.diag.Diag = .{};
             try t.expectError(error.BadArgs, run(a, io, .{
-                .sql = sql,
+                .flags = rows,
                 .output = "az://ctr/out.jsonl",
                 .format = .jsonl,
                 .fsync = false,
@@ -6371,7 +6461,7 @@ test "spine cli: -o to S3 and Azure writes atomically, matches local bytes acros
                 .summary = false,
             }, &tr, &dg));
             try t.expectError(error.BadOutputUrl, run(a, io, .{
-                .sql = sql,
+                .flags = rows,
                 .output = "https://testacct.blob.core.windows.net/ctr/out.parquet?snapshot=2024-01-01T00:00:00.0000000Z",
                 .format = .parquet,
                 .fsync = false,
@@ -6381,7 +6471,7 @@ test "spine cli: -o to S3 and Azure writes atomically, matches local bytes acros
                 .summary = false,
             }, &tr, &dg));
             try t.expectError(error.DamagedAzureSas, run(a, io, .{
-                .sql = sql,
+                .flags = rows,
                 .output = "az://ctr/out.parquet?sv=2023-11-03&sig=bad/raw=",
                 .format = .parquet,
                 .fsync = false,
@@ -6405,7 +6495,7 @@ test "spine cli: -o to S3 and Azure writes atomically, matches local bytes acros
                 "az://ctr/single.parquet",
                 &.{"https://testacct.blob.core.windows.net/ctr/single.parquet?snapshot=2024-01-01T00:00:00.0000000Z"},
             );
-            for ([_][]const u8{
+            if (comptime enable_sql) for ([_][]const u8{
                 "SELECT id FROM 'az://ctr/single.parquet'",
                 "SELECT a.id FROM 'az://ctr/multi_j1.parquet' a JOIN 'az://ctr/single.parquet' b ON a.id = b.id",
                 "WITH t AS (SELECT id FROM 'az://ctr/single.parquet') SELECT * FROM t",
@@ -6421,7 +6511,7 @@ test "spine cli: -o to S3 and Azure writes atomically, matches local bytes acros
                     .explain = false,
                     .summary = false,
                 }, &tr, &dg));
-            }
+            };
         }
     }
 }
@@ -6490,8 +6580,7 @@ test "spine cli: remote S3 write at 40 MB with 8 workers handles slow out-of-ord
 
     // Re-encode through the full 8-worker keeper (SELECT id + 1 prevents raw copy) so encoder and
     // part buffers share the 40 MB budget. Capture the exact local reference bytes first.
-    const sql = try std.fmt.allocPrint(a, "SELECT id + 1 AS id, payload FROM '{s}'", .{in_path});
-    defer a.free(sql);
+    const reencode: spine.FlagQuery = .{ .inputs = &.{in_path}, .select = "id + 1 AS id, payload" };
     const ref_path = try std.fs.path.join(a, &.{ dir_path, "big_ref.parquet" });
     defer a.free(ref_path);
     {
@@ -6499,7 +6588,7 @@ test "spine cli: remote S3 write at 40 MB with 8 workers handles slow out-of-ord
         defer tr.deinit();
         var dg: zpq.core.diag.Diag = .{};
         try run(a, io, .{
-            .sql = sql,
+            .flags = reencode,
             .output = ref_path,
             .format = .parquet,
             .fsync = false,
@@ -6560,7 +6649,7 @@ test "spine cli: remote S3 write at 40 MB with 8 workers handles slow out-of-ord
         defer tr.deinit();
         var dg: zpq.core.diag.Diag = .{};
         try run(a, io, .{
-            .sql = sql,
+            .flags = reencode,
             .output = "s3://bkt/slow_ooo_2m.parquet",
             .format = .parquet,
             .remote_part_size = 2 * 1024 * 1024,
@@ -6585,7 +6674,7 @@ test "spine cli: remote S3 write at 40 MB with 8 workers handles slow out-of-ord
         defer tr.deinit();
         var dg: zpq.core.diag.Diag = .{};
         try run(a, io, .{
-            .sql = sql,
+            .flags = reencode,
             .output = "s3://bkt/slow_8m.parquet",
             .format = .parquet,
             .fsync = false,
@@ -6611,7 +6700,7 @@ test "spine cli: remote S3 write at 40 MB with 8 workers handles slow out-of-ord
         defer tr.deinit();
         var dg: zpq.core.diag.Diag = .{};
         try run(a, io, .{
-            .sql = sql,
+            .flags = reencode,
             .output = "s3://bkt/retry_5xx.parquet",
             .format = .parquet,
             .remote_part_size = 2 * 1024 * 1024,
@@ -6715,12 +6804,11 @@ test "spine cli: zero-copy coalescing produces identical bytes across -j1/-j8, 4
     var local_tr: spine.Transport = .{ .gpa = a, .io = io, .env = .empty };
     defer local_tr.deinit();
 
-    const sql_all = try std.fmt.allocPrint(a, "SELECT * FROM '{s}'", .{in_path});
-    defer a.free(sql_all);
+    const inputs_local = [_][]const u8{in_path};
 
     // 1. Unlimited whole copy: -j1 and -j8 coalesce 16 RGs -> 1 RG with identical bytes.
     const whole_j1 = try runCopy(a, io, tmp.dir, dir_path, "whole_j1.parquet", .{
-        .sql = sql_all,
+        .flags = .{ .inputs = &inputs_local },
         .output = null,
         .workers = 1,
         .memory = null,
@@ -6729,7 +6817,7 @@ test "spine cli: zero-copy coalescing produces identical bytes across -j1/-j8, 4
     }, &local_tr);
     defer a.free(whole_j1);
     const whole_j8 = try runCopy(a, io, tmp.dir, dir_path, "whole_j8.parquet", .{
-        .sql = sql_all,
+        .flags = .{ .inputs = &inputs_local },
         .output = null,
         .workers = 8,
         .memory = null,
@@ -6747,7 +6835,7 @@ test "spine cli: zero-copy coalescing produces identical bytes across -j1/-j8, 4
 
     // 2. Bounded at --max-memory 40MB: -j1 and -j8 produce identical bytes.
     const mem40_j1 = try runCopy(a, io, tmp.dir, dir_path, "mem40_j1.parquet", .{
-        .sql = sql_all,
+        .flags = .{ .inputs = &inputs_local },
         .output = null,
         .workers = 1,
         .memory = 40 * 1024 * 1024,
@@ -6756,7 +6844,7 @@ test "spine cli: zero-copy coalescing produces identical bytes across -j1/-j8, 4
     }, &local_tr);
     defer a.free(mem40_j1);
     const mem40_j8 = try runCopy(a, io, tmp.dir, dir_path, "mem40_j8.parquet", .{
-        .sql = sql_all,
+        .flags = .{ .inputs = &inputs_local },
         .output = null,
         .workers = 8,
         .memory = 40 * 1024 * 1024,
@@ -6767,7 +6855,7 @@ test "spine cli: zero-copy coalescing produces identical bytes across -j1/-j8, 4
     try t.expectEqualSlices(u8, mem40_j1, mem40_j8);
 
     // 3. Projected `--columns` (both single-column zero-copy and two-column packed paths): -j1 == -j8.
-    const inputs_local = [_][]const u8{in_path};
+
     const cols1 = [_][]const u8{"cat"};
     const cols2 = [_][]const u8{ "id", "val" };
     const col1_j1 = try runCopy(a, io, tmp.dir, dir_path, "col1_j1.parquet", .{
@@ -6828,9 +6916,9 @@ test "spine cli: zero-copy coalescing produces identical bytes across -j1/-j8, 4
         const env: std.process.Environ = .{ .block = .{ .slice = &env_lines } };
         var s3_tr: spine.Transport = .{ .gpa = a, .io = io, .env = env };
         defer s3_tr.deinit();
-
+        const inputs_s3 = [_][]const u8{"s3://bkt/in16.parquet"};
         const s3_whole_j1 = try runCopy(a, io, tmp.dir, dir_path, "s3_whole_j1.parquet", .{
-            .sql = "SELECT * FROM 's3://bkt/in16.parquet'",
+            .flags = .{ .inputs = &inputs_s3 },
             .output = null,
             .workers = 1,
             .memory = null,
@@ -6839,7 +6927,7 @@ test "spine cli: zero-copy coalescing produces identical bytes across -j1/-j8, 4
         }, &s3_tr);
         defer a.free(s3_whole_j1);
         const s3_whole_j8 = try runCopy(a, io, tmp.dir, dir_path, "s3_whole_j8.parquet", .{
-            .sql = "SELECT * FROM 's3://bkt/in16.parquet'",
+            .flags = .{ .inputs = &inputs_s3 },
             .output = null,
             .workers = 8,
             .memory = null,
@@ -6850,7 +6938,6 @@ test "spine cli: zero-copy coalescing produces identical bytes across -j1/-j8, 4
         try t.expectEqualSlices(u8, whole_j1, s3_whole_j1);
         try t.expectEqualSlices(u8, whole_j1, s3_whole_j8);
 
-        const inputs_s3 = [_][]const u8{"s3://bkt/in16.parquet"};
         const s3_col1 = try runCopy(a, io, tmp.dir, dir_path, "s3_col1.parquet", .{
             .flags = .{ .inputs = &inputs_s3, .names = &cols1 },
             .output = null,

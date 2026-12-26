@@ -406,6 +406,8 @@ fn expectTable(a: std.mem.Allocator, table: []const u8, flags: bool) !void {
         }
         const at = std.mem.lastIndexOf(u8, line, " => ").?;
         const text = try std.mem.replaceOwned(u8, a, line[2..at], "?", "slot0");
+        var diag: Diag = .{};
+        sql.diag = &diag;
         var out: std.Io.Writer.Allocating = .init(a);
         if (if (flags) sql.flag(text) else sql.condition(text)) |f|
             try show(&out.writer, f)
@@ -413,6 +415,11 @@ fn expectTable(a: std.mem.Allocator, table: []const u8, flags: bool) !void {
             try out.writer.writeAll(@errorName(err));
         errdefer std.debug.print("{s}\n", .{line});
         try t.expectEqualStrings(line[at + 4 ..], out.written());
+        // A message calls the column by its name, not by its slot.
+        const named = diag.column.get();
+        for ([_][]const u8{ "", "col0", "LIKE" }) |name| {
+            if (std.mem.eql(u8, name, named)) break;
+        } else try t.expectEqualStrings("col0", named);
     }
 }
 

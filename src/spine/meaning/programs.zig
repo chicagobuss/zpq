@@ -846,8 +846,7 @@ pub const Programs = struct {
         var lower: Lower = .{ .arena = p.arena, .lp_arena = p.parse };
         const sr = resolver_mod.SchemaResolver.initSlots(rw.fields, rw.reads);
         const read_meanings = try p.meaningsFor(rw.fields, rw.reads);
-        const bound = bound_expr.bindSyntaxWith(p.arena, try lower.expression(rw.node, 0), &sr, read_meanings, p.rules, p.diag, post_agg) catch |err|
-            return p.named(rw.fields, err);
+        const bound = try bound_expr.bindSyntaxWith(p.arena, try lower.expression(rw.node, 0), &sr, read_meanings, p.rules, p.diag, post_agg);
         const meaning = bound.resultMeaning();
         const read_nullable = try p.arena.alloc(bool, rw.reads.len);
         for (rw.reads, read_nullable) |slot, *dst| dst.* = rw.fields[slot].nullable;
@@ -863,14 +862,6 @@ pub const Programs = struct {
             .scalars = rw.scalars,
             .scalar_meanings = rw.scalar_meanings,
         });
-    }
-
-    /// The parsers know a column only by its slot, and so does what they say of it. Whoever reads that knows its name.
-    fn named(p: *const Programs, fields: c.Schema, err: anytype) @TypeOf(err) {
-        if (p.diag) |diag| if (tree.slotNamed(diag.column.get())) |slot| {
-            if (slot < fields.len) diag.column.set(fields[slot].name);
-        };
-        return err;
     }
 
     pub fn condition(p: *Programs, fields: c.Schema, node: *const tree.Node, reads: []const usize) !c.ProgramId {
@@ -934,8 +925,7 @@ pub const Programs = struct {
         const pred_syn = try lower.predicate(rw.node, 0);
         const read_meanings = try p.meaningsFor(fields, reads);
         const all_meanings = try p.meaningsFor(rw.fields, rw.reads);
-        const bound_filter = bound_expr.bindPredicate(p.arena, pred_syn, &sr, all_meanings, p.rules, p.diag, post_agg) catch |err|
-            return p.named(rw.fields, err);
+        const bound_filter = try bound_expr.bindPredicate(p.arena, pred_syn, &sr, all_meanings, p.rules, p.diag, post_agg);
         return p.add(.{
             .does = .{ .condition = bound_filter },
             .field = .{ .name = try p.nameOf(rw.node, rw.fields), .meaning = .boolean },

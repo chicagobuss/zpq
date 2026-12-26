@@ -60,7 +60,10 @@ pub fn bind(ctx: BindCtx, pred: syntax.Predicate, depth: u32) anyerror!BoundFilt
             }
             return .{ .boolean = .{ .col_idx = column.slot, .op = .Eq, .value = true, .stored = true } };
         },
-        .null_check => |x| return .{ .null_check = .{ .col_idx = (try Column.of(ctx, .{ .column = x.column })).slot, .is_not = x.is_not } },
+        .null_check => |x| {
+            const column = try Column.of(ctx, .{ .column = x.column });
+            return .{ .null_check = .{ .col_idx = column.slot, .is_not = x.is_not } };
+        },
         .like => |x| {
             if (x.fold and !surface.ilike) return error.BadOperator;
             return likeColumn(ctx, x);
@@ -85,8 +88,8 @@ pub fn bind(ctx: BindCtx, pred: syntax.Predicate, depth: u32) anyerror!BoundFilt
     }
 }
 
-/// An AND or OR of `operands`; one of the same kind among them gives its own. An AND tests the cheapest first, so that a
-/// dearer test runs on what the others left.
+/// An AND or OR of `operands`; one of the same kind among them gives its own. An AND tests the cheapest first, so that
+/// a dearer test runs on what the others left.
 fn join(arena: std.mem.Allocator, conjunction: bool, operands: []const BoundFilter) error{OutOfMemory}!BoundFilter {
     if (operands.len == 1) return operands[0];
     var flat: std.ArrayList(BoundFilter) = .empty;
@@ -134,7 +137,16 @@ fn cost(f: BoundFilter) filter_ast.Cost {
 fn negate(arena: std.mem.Allocator, f: BoundFilter) error{OutOfMemory}!BoundFilter {
     var out = f;
     switch (out) {
-        inline .int32, .int64, .uint64, .float, .double, .decimal, .string, .boolean, .expr => |*x| x.op = x.op.negate(),
+        inline .int32,
+        .int64,
+        .uint64,
+        .float,
+        .double,
+        .decimal,
+        .string,
+        .boolean,
+        .expr,
+        => |*x| x.op = x.op.negate(),
         .null_check => |*x| x.is_not = !x.is_not,
         .expr_null_check => |*x| x.is_not = !x.is_not,
         .like => |*x| x.negate = !x.negate,
@@ -165,8 +177,10 @@ fn negate(arena: std.mem.Allocator, f: BoundFilter) error{OutOfMemory}!BoundFilt
 
 const Column = struct {
     slot: usize,
-    /// As the parser wrote it, slot and all. `Programs` puts the column's own name in a `Diag`.
+    /// Its own, for a `Diag`.
     name: []const u8,
+    /// How an expression names it.
+    written: []const u8,
     meaning: c.Meaning,
     /// `make_date(c)` of whole numbers: the DATE that each counts the days of, so its comparisons are theirs.
     make_date: bool,
@@ -175,13 +189,22 @@ const Column = struct {
         const found = try ctx.sr.resolver().resolveName(operand.column, ctx.diag);
         const field = found.field.?;
         if (operand.make_date) {
-            const days = field.meaning == .int and field.meaning.int.bits <= @as(u16, if (field.meaning.int.signed) 32 else 16);
+            const days = switch (field.meaning) {
+                .int => |int| int.bits <= @as(u16, if (int.signed) 32 else 16),
+                else => false,
+            };
             if (!days) {
-                Diag.setColumn(ctx.diag, operand.column);
+                Diag.setColumn(ctx.diag, field.name);
                 return error.UnsupportedType;
             }
         }
-        return .{ .slot = found.slot, .name = operand.column, .meaning = field.meaning, .make_date = operand.make_date };
+        return .{
+            .slot = found.slot,
+            .name = field.name,
+            .written = operand.column,
+            .meaning = field.meaning,
+            .make_date = operand.make_date,
+        };
     }
 
     fn class(x: Column) rules_mod.ColumnClass {
@@ -219,7 +242,13 @@ const Column = struct {
     }
 };
 
-fn compareConstant(ctx: BindCtx, column: Column, op: Operator, constant: syntax.Literal, depth: u32) anyerror!BoundFilter {
+fn compareConstant(
+    ctx: BindCtx,
+    column: Column,
+    op: Operator,
+    constant: syntax.Literal,
+    depth: u32,
+) anyerror!BoundFilter {
     const kind: rules_mod.CompareOp = switch (op) {
         .Eq => .eq,
         .NotEq => .ne,
@@ -239,11 +268,13 @@ fn compareConstant(ctx: BindCtx, column: Column, op: Operator, constant: syntax.
                 return compareFloat(column, op, text, double);
             if (!double) return compareStored(ctx, column, op, text);
             const number = std.fmt.parseFloat(f64, text) catch return error.BadValue;
-            if (column.roundsBeside(number))
-                return compare(ctx, .{ .column = column.name }, op, try constants.numberExpr(ctx.arena, text), depth);
+            if (column.roundsBeside(number)) {
+                const right = try constants.numberExpr(ctx.arena, text);
+                return compare(ctx, .{ .column = column.written }, op, right, depth);
+            }
+            if (!std.math.isFinite(number)) return compareStored(ctx, column, op, text);
             // The digits that the DOUBLE has, not those written past them.
-            const shortest = if (std.math.isFinite(number)) try std.fmt.allocPrint(ctx.arena, "{e}", .{number}) else text;
-            return compareStored(ctx, column, op, shortest);
+            return compareStored(ctx, column, op, try std.fmt.allocPrint(ctx.arena, "{e}", .{number}));
         },
         .float_round_f32 => {
             if (constant.text().len == 0) return error.BadValue;
@@ -251,7 +282,8 @@ fn compareConstant(ctx: BindCtx, column: Column, op: Operator, constant: syntax.
         },
         .temporal_string_strict => {
             // Only a flag says a time as the number that is stored.
-            if (std.fmt.parseInt(i128, constants.stripStringQuotes(constant.text()), 10)) |_| return error.BadValue else |_| {}
+            const text = constants.stripStringQuotes(constant.text());
+            if (std.fmt.parseInt(i128, text, 10)) |_| return error.BadValue else |_| {}
             return compareStored(ctx, column, op, constant.text());
         },
         .temporal_raw_ticks, .compare_as_column => return compareStored(ctx, column, op, constant.text()),
@@ -304,7 +336,8 @@ fn refuse(diag: ?*Diag, column: Column, reason: rules_mod.Refusal) anyerror {
     return error.TypeMismatch;
 }
 
-/// A FLOAT beside a number. A FLOAT16 reads as a FLOAT too, but its tiles hold DOUBLEs, and no Bloom filter knows those.
+/// A FLOAT beside a number. A FLOAT16 reads as a FLOAT too, but its tiles hold DOUBLEs, and no Bloom filter knows
+/// those.
 fn compareFloat(column: Column, op: Operator, text: []const u8, double: bool) !BoundFilter {
     if (column.meaning.float == .f32) {
         var leaf = try constants.floatLeaf(column.slot, op, text, double);
@@ -421,7 +454,11 @@ fn nsPerTick(meaning: c.Meaning) i128 {
 fn compareTicks(column: Column, op: Operator, ticks: i128, between: bool) BoundFilter {
     const slot = column.slot;
     if (column.isUnsigned()) return stored(.{ .uint64 = filter_ast.exactLeaf(u64, slot, op, ticks, between) });
-    const narrow = column.make_date or column.meaning == .date or (column.meaning == .time and column.meaning.time.unit == .millis);
+    const narrow = column.make_date or switch (column.meaning) {
+        .date => true,
+        .time => |clock| clock.unit == .millis,
+        else => false,
+    };
     if (narrow) return stored(.{ .int32 = filter_ast.exactLeaf(i32, slot, op, ticks, between) });
     return stored(.{ .int64 = filter_ast.exactLeaf(i64, slot, op, ticks, between) });
 }
@@ -473,7 +510,7 @@ fn compareAsInteger(
     with: union(enum) { number: i64, text: []const u8 },
     depth: u32,
 ) anyerror!BoundFilter {
-    const left = try side(ctx, try bigint(ctx.arena, .{ .column = column.name }), depth);
+    const left = try side(ctx, try bigint(ctx.arena, .{ .column = column.written }), depth);
     const right = switch (with) {
         .number => |number| try kept(ctx.arena, .{ .literal = .{
             .meaning = c.Meaning.int64,
@@ -530,7 +567,8 @@ fn compareMember(ctx: BindCtx, column: Column, op: Operator, value: syntax.Liter
                 .number = std.fmt.parseInt(i64, value.sql_int, 10) catch return error.BadValue,
             }, depth);
             const text = try textOf(ctx, column.name, value.text());
-            const number = text_cast.parseInt(text) orelse return compareAsInteger(ctx, column, op, .{ .text = text }, depth);
+            const number = text_cast.parseInt(text) orelse
+                return compareAsInteger(ctx, column, op, .{ .text = text }, depth);
             return compareAsInteger(ctx, column, op, .{ .number = number }, depth);
         },
         else => return compareStored(ctx, column, op, value.text()),
@@ -595,7 +633,13 @@ fn likeColumn(ctx: BindCtx, x: @FieldType(syntax.Predicate, "like")) anyerror!Bo
     }
     const pattern = try patternOf(ctx, column.name, x.pattern) orelse return unknown;
     const kind, const operand = try likeKind(ctx, column.name, pattern, x.fold);
-    return .{ .like = .{ .col_idx = column.slot, .kind = kind, .operand = operand, .negate = x.negate, .fold = x.fold } };
+    return .{ .like = .{
+        .col_idx = column.slot,
+        .kind = kind,
+        .operand = operand,
+        .negate = x.negate,
+        .fold = x.fold,
+    } };
 }
 
 fn likeExpression(ctx: BindCtx, x: @FieldType(syntax.Predicate, "expr_like"), depth: u32) anyerror!BoundFilter {
@@ -612,7 +656,7 @@ fn likeExpression(ctx: BindCtx, x: @FieldType(syntax.Predicate, "expr_like"), de
 
 /// The text of a pattern; null for NULL.
 fn patternOf(ctx: BindCtx, name: []const u8, pattern: syntax.Literal) anyerror!?[]const u8 {
-    const column: Column = .{ .slot = 0, .name = name, .meaning = .text, .make_date = false };
+    const column: Column = .{ .slot = 0, .name = name, .written = name, .meaning = .text, .make_date = false };
     return switch (ctx.rules.compare(.ord, kindOf(pattern), .varchar)) {
         .always_unknown => null,
         .refuse => |reason| refuse(ctx.diag, column, reason),
@@ -620,7 +664,12 @@ fn patternOf(ctx: BindCtx, name: []const u8, pattern: syntax.Literal) anyerror!?
     };
 }
 
-fn likeKind(ctx: BindCtx, name: []const u8, pattern: []const u8, fold: bool) !struct { filter_ast.LikeKind, []const u8 } {
+fn likeKind(
+    ctx: BindCtx,
+    name: []const u8,
+    pattern: []const u8,
+    fold: bool,
+) !struct { filter_ast.LikeKind, []const u8 } {
     if (!fold) {
         const of = filter_ast.classifyLike(pattern);
         return .{ of.kind, of.operand };
@@ -657,8 +706,8 @@ fn compare(ctx: BindCtx, left: syntax.Expr, op: Operator, right: syntax.Expr, de
 }
 
 fn compareValues(ctx: BindCtx, left: *const BoundExpr, op: Operator, right: *const BoundExpr) anyerror!BoundFilter {
-    if (readsQuoted(left.meaning()) and quotedText(right) != null) return compareQuoted(ctx, left, op, quotedText(right).?);
-    if (readsQuoted(right.meaning()) and quotedText(left) != null) return compareQuoted(ctx, right, op.mirror(), quotedText(left).?);
+    if (readsQuoted(left.meaning())) if (quotedText(right)) |text| return compareQuoted(ctx, left, op, text);
+    if (readsQuoted(right.meaning())) if (quotedText(left)) |text| return compareQuoted(ctx, right, op.mirror(), text);
     // Said before the types of times are compared: a text beside a FLOAT is refused as such.
     if (isText(left) != isText(right) and left.meaning() != .null_only and right.meaning() != .null_only)
         return incomparable(ctx.diag, left, op, right);
@@ -681,7 +730,8 @@ fn areUuidBytes(op: Operator, left: c.Meaning, right: c.Meaning) bool {
     return (left == .uuid and right == .binary) or (left == .binary and right == .uuid);
 }
 
-/// Whether numbers meet in FLOAT, as DuckDB compares one with whole numbers and DECIMALs. Beside a DOUBLE it's a DOUBLE.
+/// Whether numbers meet in FLOAT, as DuckDB compares one with whole numbers and DECIMALs. Beside a DOUBLE it's a
+/// DOUBLE.
 fn inFloat(values: []const *const BoundExpr) bool {
     var float = false;
     for (values) |x| if (x.meaning() == .float) {
@@ -697,7 +747,10 @@ fn inTypeOf(ctx: BindCtx, x: *const BoundExpr, other: c.Meaning) anyerror!*const
     const bound = switch (other) {
         .int96 => switch (own) {
             .date => eval_table.bindFunc(.widen_timestamp_ns, &.{x.operand()}),
-            .timestamp => |clock| if (clock.utc) return x else eval_table.bindFunc(.widen_timestamp_ns, &.{x.operand()}),
+            .timestamp => |clock| if (clock.utc)
+                return x
+            else
+                eval_table.bindFunc(.widen_timestamp_ns, &.{x.operand()}),
             else => return x,
         },
         .timestamp => |clock| if (clock.unit == .micros and !clock.utc and isDateConstant(x))
@@ -739,29 +792,32 @@ fn readsQuoted(meaning: c.Meaning) bool {
 }
 
 fn quotedText(x: *const BoundExpr) ?[]const u8 {
-    return if (x.* == .literal and x.literal.meaning == .text and x.literal.val == .bytes_const) x.literal.val.bytes_const else null;
+    if (x.* != .literal or x.literal.meaning != .text or x.literal.val != .bytes_const) return null;
+    return x.literal.val.bytes_const;
 }
 
 /// A UUID or TIME beside a text that says one.
 fn compareQuoted(ctx: BindCtx, left: *const BoundExpr, op: Operator, text: []const u8) anyerror!BoundFilter {
     if (left.meaning() == .uuid) {
         const bytes = constants.parseUuid(text) orelse return error.BadValue;
-        const uuid = try kept(ctx.arena, .{ .literal = .{ .meaning = .uuid, .val = .{ .bytes_const = try ctx.arena.dupe(u8, &bytes) } } });
+        const own = try ctx.arena.dupe(u8, &bytes);
+        const uuid = try kept(ctx.arena, .{ .literal = .{ .meaning = .uuid, .val = .{ .bytes_const = own } } });
         return .{ .expr = .{ .op = op, .left = left, .right = uuid, .float32 = false } };
     }
     const at = try constants.parseTimeOfDayNs(text);
     const ns: i64 = @intCast(at.ns);
     const clock = left.meaning().time;
     const per_tick: i64 = @intCast(nsPerTick(left.meaning()));
-    if (!at.sub_ns and @mod(ns, per_tick) == 0)
-        return .{ .expr = .{ .op = op, .left = left, .right = try timeOf(ctx.arena, @divExact(ns, per_tick), clock), .float32 = false } };
+    if (!at.sub_ns and @mod(ns, per_tick) == 0) {
+        const time = try timeOf(ctx.arena, @divExact(ns, per_tick), clock);
+        return .{ .expr = .{ .op = op, .left = left, .right = time, .float32 = false } };
+    }
     // Finer than the column: both in nanoseconds.
     const nanos: c.Meaning = .{ .time = .{ .unit = .nanos, .utc = clock.utc } };
     const fine = try inTypeOf(ctx, left, nanos);
-    if (!at.sub_ns)
-        return .{ .expr = .{ .op = op, .left = fine, .right = try timeOf(ctx.arena, ns, nanos.time), .float32 = false } };
-    // Between `ns` and the next: no time equals it, and what is after `ns` is after it.
     const beside = try timeOf(ctx.arena, ns, nanos.time);
+    if (!at.sub_ns) return .{ .expr = .{ .op = op, .left = fine, .right = beside, .float32 = false } };
+    // Between `ns` and the next: no time equals it, and what is after `ns` is after it.
     const o: Operator, const r = switch (op) {
         .Eq => .{ .Lt, fine },
         .NotEq => .{ .GtEq, fine },
@@ -798,7 +854,8 @@ fn inExpressions(ctx: BindCtx, list: @FieldType(syntax.Predicate, "expr_in"), de
 }
 
 /// The values of `x IN (...)`, to look a row's up in one step, from its comparisons with `x`. Null if they aren't
-/// compared in one type, or one of them fails (`1 // 0`): then each is compared by itself, and fails where it is reached.
+/// compared in one type, or one of them fails (`1 // 0`): then each is compared by itself, and fails where it is
+/// reached.
 fn probeOf(
     arena: std.mem.Allocator,
     x: *const BoundExpr,
@@ -814,7 +871,10 @@ fn probeOf(
         if (member.expr.left != x) return null;
         const value = eval_arith.constantOf(arena, member.expr.right.*) catch |err|
             return if (err == error.OutOfMemory) error.OutOfMemory else null;
-        if (value == .null_) null_member.* = true else try found.append(arena, .{ .value = value, .of = member.expr.right });
+        if (value == .null_)
+            null_member.* = true
+        else
+            try found.append(arena, .{ .value = value, .of = member.expr.right });
     }
     const meaning = x.meaning();
     if (found.items.len == 0 or meaning == .null_only) return .empty;
@@ -831,8 +891,10 @@ fn probeOf(
     } else false;
     if (floats) {
         const doubles = try arena.alloc(f64, found.items.len);
-        for (found.items, doubles) |member, *double| double.* =
-            eval_arith.scalarAsDouble(member.value, member.of.meaning() == .decimal, scaleOf(member.of)) catch return null;
+        for (found.items, doubles) |member, *double| {
+            const decimal = member.of.meaning() == .decimal;
+            double.* = eval_arith.scalarAsDouble(member.value, decimal, scaleOf(member.of)) catch return null;
+        }
         if (!inFloat(compared)) return .{ .f64 = try .init(arena, doubles) };
         const singles = try arena.alloc(f32, doubles.len);
         for (doubles, singles) |double, *single| single.* = @floatCast(double);
@@ -849,7 +911,7 @@ fn probeOf(
         };
         try wide.append(arena, rescaled(value, scaleOf(member.of), scaleOf(x)) orelse continue);
     }
-    if (meaning == .int and meaning.int.bits == 64 and !meaning.int.signed) return narrowed(u64, "u64", arena, wide.items);
+    if (std.meta.eql(meaning, c.Meaning.uint64)) return narrowed(u64, "u64", arena, wide.items);
     if (meaning == .decimal or meaning.lane() == .wide) return narrowed(i128, "dec", arena, wide.items);
     return narrowed(i64, "i64", arena, wide.items);
 }
@@ -858,7 +920,12 @@ fn scaleOf(x: *const BoundExpr) u8 {
     return if (x.meaning() == .decimal) @intCast(x.meaning().decimal.scale) else 0;
 }
 
-fn narrowed(comptime T: type, comptime lane: []const u8, arena: std.mem.Allocator, wide: []const i128) error{OutOfMemory}!?filter_ast.ExprIn.Probe {
+fn narrowed(
+    comptime T: type,
+    comptime lane: []const u8,
+    arena: std.mem.Allocator,
+    wide: []const i128,
+) error{OutOfMemory}!?filter_ast.ExprIn.Probe {
     var values: std.ArrayList(T) = .empty;
     for (wide) |value| try values.append(arena, std.math.cast(T, value) orelse continue);
     if (values.items.len == 0) return .empty;

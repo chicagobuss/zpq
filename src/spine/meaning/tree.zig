@@ -96,12 +96,6 @@ pub fn slotOf(node: *const Node) ?usize {
     return std.fmt.parseInt(usize, std.mem.span(node.u.column_ref.column)["slot".len..], 10) catch unreachable;
 }
 
-/// Which slot has this name, if it is one of `slotName`.
-pub fn slotNamed(name: []const u8) ?usize {
-    if (!std.mem.startsWith(u8, name, "slot")) return null;
-    return std.fmt.parseInt(usize, name["slot".len..], 10) catch null;
-}
-
 pub fn slotName(arena: std.mem.Allocator, slot: usize) ![:0]u8 {
     return std.fmt.allocPrintSentinel(arena, "slot{d}", .{slot}, 0);
 }

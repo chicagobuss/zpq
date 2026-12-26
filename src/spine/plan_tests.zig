@@ -5011,6 +5011,8 @@ test "plan: native typed literals and INTERVAL parse with DuckDB rules and keep 
         "SELECT CASE WHEN d < DATE '2020-06-01' THEN 1 ELSE 0 END AS bucket FROM lit",
         "SELECT DATE '1994-01-01' + INTERVAL '1' YEAR AS next_yr FROM lit",
         "SELECT id FROM lit WHERE d >= DATE /* comment */ '1994-01-01' AND d < DATE '1994-01-01' + INTERVAL 1 YEAR",
+        "SELECT id FROM lit WHERE ts_u < ts_u + INTERVAL '1' DAY",
+        "SELECT id FROM lit WHERE CAST(d AS TIMESTAMP) < d + INTERVAL '1' DAY",
     }) |sql| {
         var diag: Diag = .{};
         var p: Programs = .{ .arena = a, .parse = parse, .diag = &diag };
@@ -5023,7 +5025,8 @@ test "plan: native typed literals and INTERVAL parse with DuckDB rules and keep 
         .{ .sql = "SELECT id FROM lit WHERE ts_u < TIMESTAMP '2020-01-01 25:00:00'", .err = error.BadValue },
         .{ .sql = "SELECT id FROM lit WHERE d < DATE '9999-12-31' + INTERVAL '2000000' YEAR", .err = error.BadValue },
         .{ .sql = "SELECT id FROM lit WHERE ts_u > INTERVAL '1' DAY", .err = error.IntervalNotSupported },
-        .{ .sql = "SELECT id FROM lit WHERE d < d + INTERVAL '1' DAY", .err = error.IntervalNotSupported },
+        // A DATE and a TIMESTAMP compare only after a CAST.
+        .{ .sql = "SELECT id FROM lit WHERE d < d + INTERVAL '1' DAY", .err = error.TypeMismatch },
         .{ .sql = "SELECT id FROM lit WHERE d < DATE '2020-01-01' + INTERVAL '1.5' DAY", .err = error.BadInterval },
         .{ .sql = "SELECT id FROM lit WHERE d < DATE '2020-01-01' + INTERVAL '5'", .err = error.BadInterval },
         .{ .sql = "SELECT id FROM lit WHERE d < DATE '2020-01-01' + INTERVAL (1 + 1) DAY", .err = error.IntervalNotSupported },

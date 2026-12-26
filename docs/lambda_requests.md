@@ -18,7 +18,7 @@ tables now.
 | `aggregate` | string | As `--aggregate`. |
 | `group_by` | string | As `--group-by`. |
 | `column_order` | string | As `--column-order`. Without `group_by` it changes nothing. |
-| `output_url` | string | Write the rows here, as `-o`. Not with `aggregate`, `group_by` or `plan`: `bad_request`/`AggregateOutputUrlConflict`. |
+| `output_url` | string | Write rows, aggregates or groups here, as `-o`. Not with `plan` (`bad_request`/`AggregateOutputUrlConflict`), `sql` (`bad_json`/`ConflictingSqlFields`), non-query operations (`bad_json`/`ConflictingPlanFields`), or an Arrow stream (`bad_request`/`ArrowOutputUrlConflict`). |
 | `output_codec` | string | `snappy`, `zstd`, `gzip`, `lz4`/`lz4_raw` or `uncompressed`, in upper or lower case; anything else is `bad_json`/`BadOutputCodec`. Absent: as `-o` without `--codec`. |
 | `parquet_version` | string | As `--parquet-version`: `v1` or `v2`; anything else is `bad_json`/`BadParquetVersion`. Absent: `v2`. |
 | `compress_priority` | string | As `--compress-priority`: `size` or `speed`; anything else is `bad_json`/`BadCompressPriority`. Absent: `size`. |
@@ -41,9 +41,8 @@ tables now.
 
 A `columns` entry is one name, commas included; entries are trimmed, and empty entries or an empty array mean no
 projection. Every field may be `null`, which means absent. Unknown fields are ignored; the parser skips them
-without building them, so they cost no memory. With `aggregate` or `group_by` the response is the aggregate JSON;
-otherwise with `output_url` it is the write summary. The two together are refused before anything is opened: an
-aggregate's answer goes into the response only.
+without building them, so they cost no memory. With `output_url` the response is the write summary (for rows,
+aggregates or groups); otherwise with `aggregate` or `group_by` it is the aggregate JSON.
 
 An ordinary query, which has no `operation`, has to ask for something: groups or totals (`aggregate`, `group_by`), a
 query (`sql`), or a file to write (`output_url`). With an input alone, or with a `filter` or `columns` next to it, it is
@@ -112,9 +111,9 @@ Every field below is always there. `cols_stat_pruned` and all fields of `members
 `dict_pruned` are always 0, and the two `_stopped` flags are `false`.
 
 **SQL** (`sql` set): `ok`, and `ndjson`, the rows as the CLI prints them, in one string. With DECIMAL columns also
-`decimal`, their names. `sql` cannot be paired with `output_url` (`bad_request`/`AggregateOutputUrlConflict` or `ConflictingSqlFields`).
+`decimal`, their names. `sql` cannot be paired with `output_url` (`bad_json`/`ConflictingSqlFields`).
 The Lambda handler caps responses at `5,934,464` bytes (6 MB minus 64 KiB envelope; the runtime POST limit is `6,291,556` bytes)
-and answers `result_too_large` past that. Write a larger result to a file instead, with `select` and `output_url`.
+and answers `result_too_large` past that. Write a larger result to a file instead, with `select`, `aggregate` or `group_by` and `output_url`.
 
 **Aggregate** (`aggregate` or `group_by` set):
 
@@ -131,10 +130,11 @@ and answers `result_too_large` past that. Write a larger result to a file instea
 | `membership` | Bloom filter and dictionary pruning, below. |
 | `pool` | Connection pool counters, below. |
 
-**Write** (`output_url` set, no aggregate): `ok`, `output` (the URL, escaped), `files_in`, `rows_in`, `rows_scanned`,
-`rows_matched` (the rows written), `bytes_in`, `bytes_out`, `row_groups_in`, `row_groups_kept`, `total_ms`; `wall_ms`
-with `open`, `parse`, `scan`, `footer`, `mp_await`, `mp_complete`; `worker_ms` with `decode`, `filter`, `fold` (0),
-`encode`, `sink`, summed over the workers; `meta_cache` with the
+**Write** (`output_url` set): `ok`, `output` (the URL, escaped), `files_in`, `rows_in`, `rows_scanned`,
+`rows_matched` (input rows that matched the filter; equal to rows written when not aggregating or grouping),
+`bytes_in`, `bytes_out`, `row_groups_in`, `row_groups_kept`, `total_ms`; `wall_ms` with `open`, `parse`, `scan`,
+`footer`, `mp_await`, `mp_complete`; `worker_ms` with `decode`, `filter`, `fold` (0 for row writes), `encode`,
+`sink`, summed over the workers; `meta_cache` with the
 container's cumulative footer-cache counters `hits`, `misses`, `revalidations`, `invalidations`, `inserts`,
 `evictions`; `membership`; and `pool`.
 
@@ -237,8 +237,6 @@ as a refusal. `error` is `engine` unless it says otherwise.
 | `aggregate` over the elements of a list | `NestedAggregateNotSupported` | `UnsupportedColumn` |
 | `group_by` the elements of a list | `NestedGroupKeyNotSupported` | `UnsupportedColumn` |
 | An aggregate with the name of a `group_by` column | `AmbiguousOutputColumn` | `DuplicateOutputColumn` |
-| `aggregate` with `output_url` | answered, and wrote the result there | `bad_request`/`AggregateOutputUrlConflict` |
-| `aggregate` with `output_url` and `select` or `columns` (without `output_url`, both say `AggregateMutexWithSelect`) | `AggregateMutexWithSelect` | `bad_request`/`AggregateOutputUrlConflict` |
 | `inputs` with a pattern that matches no file | `OpenFailed` | `NoFiles` |
 
 These are for `sql`, which 0.6.4 had in libzpq but not in the Lambda:

@@ -4,8 +4,9 @@ Use CLI `-o` to write a SELECT or flag query straight to Amazon S3, an S3-compat
 Only Parquet can go to a remote destination. JSONL, JSON, CSV and Arrow give exit 2 before execution
 (`zpq query: only Parquet can be written to a remote destination`).
 
-In Lambda and libzpq, use a structured row request with `inputs` and `output_url`. Do not combine `output_url`
-with `sql`, an aggregate, grouping, a worker plan or an Arrow stream. A trace needs its own destination.
+In Lambda and libzpq, use a structured request (`inputs` with rows, `aggregate`, or `group_by`) and `output_url`.
+Do not combine `output_url` with `sql`, a worker plan, a non-query `operation`, or an Arrow stream. A trace needs
+its own destination.
 A `profile_url` that names an input or output is refused with `ProfileUrlConflict`.
 
 The CLI refuses an output that names any input (`InputOutputSame`, exit 2). This includes both sides of

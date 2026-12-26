@@ -49,7 +49,7 @@ test "a SQL request returns the saved answer" {
         },
         .{
             .body = "{\"sql\":\"SELECT k FROM " ++ k ++ "\",\"max_result_bytes\":1000}",
-            .want = "{\"error\":\"result_too_large\",\"reason\":\"ResultTooLarge\",\"max_result_bytes\":1000,\"hint\":\"raise the request's max_result_bytes (a byte count) past this answer, or write the answer to output_url\"}",
+            .want = "{\"error\":\"result_too_large\",\"reason\":\"ResultTooLarge\",\"max_result_bytes\":1000,\"hint\":\"raise the request's max_result_bytes (a byte count) past this answer\"}",
         },
         .{
             .body = "{\"sql\":\"SELECT\"}",
@@ -69,14 +69,46 @@ test "a SQL request returns the saved answer" {
     try t.expectEqualStrings("{\"error\":\"engine\",\"reason\":\"UnknownColumn\",\"column\":\"nobody\",\"message\":\"unknown column `nobody`\"}", try ask(a, &pool, nobody));
 }
 
-test "an aggregate can't go into a file of rows" {
+test "aggregates and groups write to output_url, and refusals leave no file" {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var pool: service.PersistentPool = .sized(256 << 20);
     defer pool.deinit();
-    const to_file = "{\"inputs\":[\"a.parquet\"],\"aggregate\":\"count(*)\",\"output_url\":\"b.parquet\"}";
-    try t.expectEqualStrings("{\"error\":\"bad_request\",\"reason\":\"AggregateOutputUrlConflict\",\"field\":\"output_url\"}", try service.handle(t.io, a, .empty, to_file, &pool));
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const out = try std.fs.path.join(a, &.{ dir, "out.parquet" });
+    const tot = try std.fs.path.join(a, &.{ dir, "tot.parquet" });
+    const bad = try std.fs.path.join(a, &.{ dir, "bad.parquet" });
+    const same = try std.fs.path.join(a, &.{ dir, "same.parquet" });
+    const src = try std.Io.Dir.cwd().readFileAlloc(t.io, "ci/fixtures/parquet/nullable_mix.parquet", a, .unlimited);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "same.parquet", .data = src });
+    const grp = "\"inputs\":[\"ci/fixtures/parquet/group_order.parquet\"],\"group_by\":\"k\",\"aggregate\":\"count(*) AS n\"";
+    for ([_]struct { body: []const u8, path: []const u8, want: []const u8 }{
+        .{ .body = try std.fmt.allocPrint(a, "{{{s},\"output_url\":\"{s}\"}}", .{ grp, out }), .path = out, .want = "\"g\":6,\"n\":12000" },
+        .{ .body = try std.fmt.allocPrint(a, "{{\"inputs\":[\"ci/fixtures/parquet/nullable_mix.parquet\"],\"aggregate\":\"count(*) AS n\",\"output_url\":\"{s}\"}}", .{tot}), .path = tot, .want = "\"g\":1,\"n\":6" },
+    }) |case| {
+        const got = try said(a, &pool, case.body);
+        try t.expect(got.get("ok").?.bool and got.get("output") != null and got.get("agg") == null);
+        const back = try ask(a, &pool, try std.fmt.allocPrint(a, "{{\"inputs\":[\"{s}\"],\"aggregate\":\"count(*) AS g, sum(n) AS n\"}}", .{case.path}));
+        try t.expect(std.mem.indexOf(u8, back, case.want) != null);
+    }
+    for ([_]struct { []const u8, []const u8 }{
+        .{ try std.fmt.allocPrint(a, "{{\"inputs\":[\"a.parquet\"],\"plan_version\":1,\"plan\":{{}},\"output_url\":\"{s}\"}}", .{bad}), "AggregateOutputUrlConflict" },
+        .{ try std.fmt.allocPrint(a, "{{\"sql\":\"SELECT 1\",\"output_url\":\"{s}\"}}", .{bad}), "ConflictingSqlFields" },
+        .{ try std.fmt.allocPrint(a, "{{{s},\"bloom_filters\":[\"k\"],\"output_url\":\"{s}\"}}", .{ grp, bad }), "BloomFilterNeedsRows" },
+        .{ try std.fmt.allocPrint(a, "{{{s},\"max_result_bytes\":50,\"output_url\":\"{s}\"}}", .{ grp, bad }), "ResultTooLarge" },
+        .{ try std.fmt.allocPrint(a, "{{{s},\"max_memory\":\"1KB\",\"output_url\":\"{s}\"}}", .{ grp, bad }), "ExceededMemoryBudget" },
+    }) |case| {
+        try t.expectEqualStrings(case[1], (try said(a, &pool, case[0])).get("reason").?.string);
+        try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "bad.parquet", .{}));
+    }
+    const overlap = try said(a, &pool, try std.fmt.allocPrint(a, "{{\"inputs\":[\"{s}\"],\"aggregate\":\"count(*) AS n\",\"output_url\":\"{s}\"}}", .{ same, same }));
+    try t.expectEqualStrings("InputOutputSame", overlap.get("reason").?.string);
+    try t.expectEqualSlices(u8, src, try tmp.dir.readFileAlloc(t.io, "same.parquet", a, .unlimited));
+    const inline_big = try ask(a, &pool, "{\"inputs\":[\"ci/fixtures/parquet/group_order.parquet\"],\"group_by\":\"k\",\"max_result_bytes\":100}");
+    try t.expect(std.mem.indexOf(u8, inline_big, "or write the answer to output_url") != null);
 }
 
 test "a request that asks for a profile gets its profile beside its answer" {
@@ -466,7 +498,7 @@ test "an answer in columns that is too large hears nothing of a file" {
     const body = "{\"sql\":\"SELECT id FROM " ++ f ++ "\"}";
     const got = try service.handleWithColumns(t.io, a, .empty, body, &pool, null, taken.columns());
     try t.expectStringEndsWith(got, "\"hint\":\"raise the request's max_result_bytes (a byte count) " ++
-        "past this answer, or write the answer to output_url\"}");
+        "past this answer\"}");
 }
 
 test "answers in columns without SQL too" {
@@ -1157,7 +1189,7 @@ test "a request writes the file that it names, or is refused and leaves that alo
 
     // Whether each answers as it stands, and which of the two files it writes. `over`: it answers with a `profile_url` too,
     // but writes nothing there.
-    const Kind = struct { []const u8, struct { answers: bool = true, rows: bool = false, trace: bool = false, over: bool = false } };
+    const Kind = struct { []const u8, struct { answers: bool = true, rows: bool = false, to_file: bool = false, trace: bool = false, over: bool = false } };
     const marker = "what was there before";
     for ([_]Kind{
         .{ "{\"operation\":\"capabilities\"", .{ .over = true } },
@@ -1166,10 +1198,10 @@ test "a request writes the file that it names, or is refused and leaves that alo
         .{ "{" ++ in ++ ",\"row_groups\":[[0,1]]", .{ .rows = true } },
         .{ "{" ++ in ++ "," ++ join, .{ .answers = false } },
         .{ "{\"sql\":\"SELECT id FROM 's3://bkt/in.parquet'\"", .{ .trace = true } },
-        .{ "{" ++ in ++ "," ++ count, .{ .trace = true } },
-        .{ "{" ++ in ++ ",\"group_by\":\"id\"", .{ .trace = true } },
-        .{ "{" ++ in ++ "," ++ count ++ ",\"group_by\":\"id\"", .{ .trace = true } },
-        .{ "{" ++ in ++ "," ++ count ++ ",\"row_groups\":[[0,1]]", .{ .trace = true } },
+        .{ "{" ++ in ++ "," ++ count, .{ .to_file = true, .trace = true } },
+        .{ "{" ++ in ++ ",\"group_by\":\"id\"", .{ .to_file = true, .trace = true } },
+        .{ "{" ++ in ++ "," ++ count ++ ",\"group_by\":\"id\"", .{ .to_file = true, .trace = true } },
+        .{ "{" ++ in ++ "," ++ count ++ ",\"row_groups\":[[0,1]]", .{ .to_file = true, .trace = true } },
         .{ "{" ++ in ++ ",\"plan_version\":1,\"plan\":{\"aggregate\":true,\"calls\":[{\"func\":\"sum\",\"arg\":{\"column\":\"id\"},\"where\":null,\"alias\":\"_a0\",\"default_name\":null}]}", .{ .trace = true } },
         .{ prepare ++ ",\"plan_version\":1", .{ .over = true } },
         .{ prepare ++ ",\"plan_version\":1,\"workers\":1," ++ join, .{ .over = true } },
@@ -1185,8 +1217,8 @@ test "a request writes the file that it names, or is refused and leaves that alo
         // Rows have to have somewhere to go.
         try t.expectEqual(kind[1].answers and !kind[1].rows, !std.mem.startsWith(u8, plain, "{\"error\""));
         for ([_]struct { []const u8, []const u8, bool }{
-            .{ "output_url", local, kind[1].rows },
-            .{ "output_url", "s3://bkt/there.parquet", kind[1].rows },
+            .{ "output_url", local, kind[1].rows or kind[1].to_file },
+            .{ "output_url", "s3://bkt/there.parquet", kind[1].rows or kind[1].to_file },
             .{ "profile_url", "s3://bkt/there.parquet", kind[1].trace },
         }) |target| for ([_][]const u8{ "", ",\"max_result_bytes\":10" }) |small| for ([_]bool{ false, true }) |columns| {
             try tmp.dir.writeFile(t.io, .{ .sub_path = "there.parquet", .data = marker });

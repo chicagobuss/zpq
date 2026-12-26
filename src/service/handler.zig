@@ -398,10 +398,11 @@ pub fn handleWithColumns(io: std.Io, allocator: std.mem.Allocator, env: std.proc
             }
         }
 
+        const can_output = columns == null and req.sql == null and req.plan == null and req.operation == .query;
         const result_cap: ResultCap = if (columns != null)
-            .{ .bytes = std.math.maxInt(usize) / 3, .lambda = false }
+            .{ .bytes = std.math.maxInt(usize) / 3, .lambda = false, .can_output = false }
         else
-            .of(req.max_result_bytes, budget, zpq.core.system.onLambda(env));
+            .of(req.max_result_bytes, budget, zpq.core.system.onLambda(env), can_output);
         if (runs or req.operation == .prepare_aggregate) {
             const whole = zpq.profile.Span.begin(zpq.profile.threadOf(profiler, .main));
             const response = try runEngine(io, allocator, env, pool, options, &req, result_cap, columns, staged, if (trace) |*to| to else null, if (asked) |*it| it else null);
@@ -680,14 +681,14 @@ fn explained(allocator: std.mem.Allocator, err: anyerror, diag: *const Diag, sai
     return out.toOwnedSlice();
 }
 
-/// Which requests write: rows go to `output_url`, and the trace of a query to `profile_url`. Any other request with one of
-/// them is refused by name before anything is opened, so nobody gets an answer without the file, or a file and an error.
-/// (`sql` and what a coordinator sends have their own fields, and `Request.parse` lets no `output_url` stand beside them.)
+/// Which requests write: rows, aggregates or groups go to `output_url`, and the trace of a query to `profile_url`. Any
+/// other request with one of them is refused by name before anything is opened, so nobody gets an answer without the
+/// file, or a file and an error. (`sql` and coordinator requests have their own fields and cannot take `output_url`.)
 fn misplaced(req: *const request.Request, columns: bool) ?struct { reason: []const u8, field: []const u8 } {
     const folds = req.aggregate != null or req.group_by != null or req.plan != null;
     if (req.output_url != null) {
         if (columns) return .{ .reason = "ArrowOutputUrlConflict", .field = "output_url" };
-        if (folds or req.operation != .query) return .{ .reason = "AggregateOutputUrlConflict", .field = "output_url" };
+        if (req.plan != null or req.operation != .query) return .{ .reason = "AggregateOutputUrlConflict", .field = "output_url" };
     }
     if (req.profile_url != null) {
         if (!zpq.profile.enabled) return .{ .reason = "ProfileNotCompiledIn", .field = "profile_url" };
@@ -713,14 +714,15 @@ const default_result_floor = 1 << 30;
 const ResultCap = struct {
     bytes: usize,
     lambda: bool,
+    can_output: bool = true,
 
     /// An answer returned inline is built whole, beside the query. On Lambda it can be no larger than the 6 MB a
     /// response may be (a larger one was posted and refused, with no reason given), whatever the request asks for.
     /// Elsewhere the floor of 1 GiB keeps every answer an embedding host took before (built three times over then, once
     /// now) under a budget set for the scan, not the answer.
-    fn of(asked: ?usize, budget: usize, lambda: bool) ResultCap {
-        if (lambda) return .{ .bytes = @min(asked orelse lambda_result_cap, lambda_result_cap), .lambda = true };
-        return .{ .bytes = asked orelse @max(budget, default_result_floor), .lambda = false };
+    fn of(asked: ?usize, budget: usize, lambda: bool, can_output: bool) ResultCap {
+        const bytes = if (lambda) @min(asked orelse lambda_result_cap, lambda_result_cap) else asked orelse @max(budget, default_result_floor);
+        return .{ .bytes = bytes, .lambda = lambda, .can_output = can_output };
     }
 
     /// What building an answer of `bytes` may hold: a growing buffer has slack past what it holds, and the old and
@@ -791,9 +793,11 @@ const Capped = struct {
 
 fn resultTooLarge(allocator: std.mem.Allocator, cap: ResultCap) ![]u8 {
     const hint = if (cap.lambda)
-        "a Lambda response holds at most 6 MB: write the answer to output_url"
+        if (cap.can_output) "a Lambda response holds at most 6 MB: write the answer to output_url" else "a Lambda response holds at most 6 MB"
+    else if (cap.can_output)
+        "raise the request's max_result_bytes (a byte count) past this answer, or write the answer to output_url"
     else
-        "raise the request's max_result_bytes (a byte count) past this answer, or write the answer to output_url";
+        "raise the request's max_result_bytes (a byte count) past this answer";
     return tooLarge(allocator, cap.bytes, hint);
 }
 
@@ -1197,7 +1201,7 @@ test "a request can lower Lambda's limit on an answer and can't raise it" {
     for ([_]struct { ?usize, bool, usize }{
         .{ null, true, limit },    .{ 100, true, 100 },  .{ limit, true, limit },          .{ 100 << 20, true, limit },
         .{ null, false, 1 << 30 }, .{ 100, false, 100 }, .{ 100 << 20, false, 100 << 20 },
-    }) |case| try std.testing.expectEqual(ResultCap{ .bytes = case[2], .lambda = case[1] }, ResultCap.of(case[0], 40 << 20, case[1]));
+    }) |case| try std.testing.expectEqual(ResultCap{ .bytes = case[2], .lambda = case[1] }, ResultCap.of(case[0], 40 << 20, case[1], true));
 }
 
 test "regression: max_result_bytes counts the answer once: one of exactly that many bytes is returned" {

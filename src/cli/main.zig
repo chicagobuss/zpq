@@ -2415,7 +2415,6 @@ test "each option that is a gap is told as that one and no other" {
         try o.inputs_raw.append(gpa, "in.parquet");
         try std.testing.expectEqual(Gaps.initOne(.parquet_output), o.gaps());
         switch (gap) {
-            .legacy_worker => continue, // no option of a query
             .parquet_output => continue, // as it stands
             .stage_timestamps => o.stage_timestamps = true,
         }

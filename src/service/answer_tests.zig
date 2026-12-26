@@ -64,8 +64,6 @@ test "what the new engine can't do of a request is refused by name" {
     defer pool.deinit();
     const to_file = "{\"inputs\":[\"a.parquet\"],\"aggregate\":\"count(*)\",\"output_url\":\"b.parquet\"}";
     try t.expectEqualStrings("{\"error\":\"bad_request\",\"reason\":\"AggregateOutputUrlConflict\",\"field\":\"output_url\"}", try service.handle(t.io, a, .empty, to_file, &pool, null));
-    const part = "{\"operation\":\"partial_join_aggregate\",\"plan_version\":1,\"partial\":{\"inputs\":[\"a\"],\"row_groups\":[[0,1]],\"aggregate\":\"count(*) AS n\",\"join\":{}}}";
-    try t.expect(std.mem.indexOf(u8, try ask(a, &pool, "ZPQ_ENGINE=spine", part), "with a join as JSON can't") != null);
     const unknown = try ask(a, &pool, "ZPQ_ENGINE=other", "{\"sql\":\"SELECT id FROM " ++ f ++ "\"}");
     try t.expectEqualStrings("{\"error\":\"engine\",\"reason\":\"UnknownEngine\"}", unknown);
 }
@@ -911,7 +909,7 @@ test "the trace of a request never replaces what the query reads or writes" {
         .{ "{\"sql\":\"SELECT nope FROM 's3://bkt/in.parquet'\"," ++ over, unknown },
         .{ "{\"sql\":\"SELECT count(*) AS n FROM 's3://bkt/none.parquet' a, 's3://bkt/in.parquet' b\"," ++ over, unknown },
         .{ "{" ++ some ++ "\"aggregate\":\"sum(nope) AS n\"," ++ over, unknown },
-        // Today's engine: an input, a pattern that it opens by itself, and the table of a join.
+        // An input that is a part of its file, a pattern beside a part, and the table of a join.
         .{ "{" ++ one ++ "\"row_groups\":[[0,1]]," ++ count ++ over, conflict },
         .{ "{" ++ some ++ "\"row_groups\":[[0,1]]," ++ count ++ over, unknown },
         .{ joined ++ over, conflict },

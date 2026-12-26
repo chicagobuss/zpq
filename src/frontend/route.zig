@@ -24,14 +24,12 @@ pub const default: Engine = .spine;
 /// What can be asked for beside the query itself that the new engine can't do yet, or not in full. What it can't do of
 /// a query's own meaning it refuses by name where it finds that out.
 pub const Gap = enum {
-    legacy_worker,
     stage_timestamps,
     parquet_output,
 
     /// The same words for a flag of the command line and a field of a request.
     pub fn name(gap: Gap) []const u8 {
         return switch (gap) {
-            .legacy_worker => "A request with a join as JSON",
             .stage_timestamps => "The option stage-timestamps",
             .parquet_output => "Parquet output",
         };
@@ -47,9 +45,9 @@ const Exceptions = struct {
     forms: []const forms.Form = &.{},
 };
 
-/// These are all of them: nothing else gets to today's engine by another way. It is the join that a request to one
-/// worker has as JSON. Any other name here has to be an exception that somebody decided on.
-const kept: Exceptions = .{ .gaps = .initOne(.legacy_worker) };
+/// These are all of them: nothing else gets to today's engine by another way. There are none, and any name here has to
+/// be an exception that somebody decided on.
+const kept: Exceptions = .{};
 
 comptime {
     for (kept.forms) |form| if (!form.missing())
@@ -161,7 +159,7 @@ fn expect(want: union(enum) { choice: Choice, refused: Gap }, exceptions: Except
 
 test "the new engine runs what it can do, and the rest is refused by name" {
     // Another name takes a decision first.
-    try t.expect(kept.gaps.eql(.initOne(.legacy_worker)));
+    try t.expectEqual(0, kept.gaps.count());
     try t.expectEqual(0, kept.forms.len);
 
     try expect(.{ .choice = spine }, .{}, .empty, null);
@@ -201,7 +199,7 @@ test "an exception lets through nothing but itself, in whatever order gaps are f
 
 test "a query with an exception in it goes to today's engine whole" {
     if (!build_options.enable_sql) return error.SkipZigTest;
-    const exceptions: Exceptions = .{ .gaps = .initOne(.stage_timestamps), .forms = &.{.{ .function = "median" }} };
+    const exceptions: Exceptions = .{ .forms = &.{.{ .function = "median" }} };
     const nothing = "SELECT x FROM 't'";
     const median = "SELECT median(x) AS m FROM 't'";
     // var_samp is none, and median takes it along, whichever comes first.
@@ -213,7 +211,7 @@ test "a query with an exception in it goes to today's engine whole" {
     }) |sql| {
         try expect(.{ .choice = today("median") }, exceptions, .empty, sql);
         // An option that is no exception refuses it all the same.
-        try expect(.{ .refused = .legacy_worker }, exceptions, .initOne(.legacy_worker), sql);
+        try expect(.{ .refused = .stage_timestamps }, exceptions, .initOne(.stage_timestamps), sql);
     }
     try expect(.{ .choice = spine }, exceptions, .empty, nothing);
     try expect(.{ .choice = spine }, exceptions, .empty, "SELECT var_samp(x) AS v FROM 't'");
@@ -222,7 +220,8 @@ test "a query with an exception in it goes to today's engine whole" {
     try expect(.{ .choice = today("CSV input") }, csv, .empty, "SELECT x FROM 't.csv'");
     try expect(.{ .choice = spine }, csv, .empty, nothing);
     // An option that is one is enough by itself.
-    try expect(.{ .choice = today(Gap.stage_timestamps.name()) }, exceptions, .initOne(.stage_timestamps), nothing);
+    const option: Exceptions = .{ .gaps = .initOne(.stage_timestamps), .forms = exceptions.forms };
+    try expect(.{ .choice = today(Gap.stage_timestamps.name()) }, option, .initOne(.stage_timestamps), nothing);
     // What is no statement ends here. With no form to look for, nobody reads it.
     const broken: Statement = .{ .query = .{ .sql = "SELEC x" }, .admit = .{ .report = quiet } };
     try t.expectError(error.SqlParseError, decide(t.allocator, .spine, exceptions, .empty, broken, null));
@@ -234,9 +233,7 @@ fn quiet(_: []const u8) void {}
 test "a program has today's engine where an exception leads to it" {
     for ([_]struct { Exceptions, Gaps, bool }{
         .{ .{}, .full, false },
-        .{ kept, .empty, false },
-        .{ kept, .initMany(&.{ .stage_timestamps, .parquet_output }), false },
-        .{ kept, .initMany(&.{ .parquet_output, .legacy_worker }), true },
+        .{ kept, .full, false },
         .{ .{ .gaps = .initOne(.parquet_output) }, .initOne(.parquet_output), true },
     }) |case| try t.expectEqual(case[2], keeps(case[0], case[1]));
     // This one was built for tests, so they can ask for it by name.

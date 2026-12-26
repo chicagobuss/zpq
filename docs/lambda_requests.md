@@ -3,8 +3,9 @@
 `zpq-lambda` takes one JSON object per invocation (`src/service/request.zig`). It maps onto the same query options as
 the CLI flags of the same name. [libzpq](libzpq.md) takes the same requests, and `sql` works the same in both.
 
-A coordinator of zpq 0.6 and its workers understand each other's requests: `prepare_aggregate`, `plan` and
-`partial_aggregate` take and answer what they did in 0.6. Only requests with `join` still use the engine of zpq 0.6.
+A coordinator of zpq 0.6 can use these workers: `prepare_aggregate`, `plan`, `partial_aggregate` and its two forms with
+a `join` take and answer what they did in 0.6. With a `join`, the counts of files, rows and bytes include the joined
+tables now.
 
 | Field | Type | Meaning |
 |-------|------|---------|
@@ -91,10 +92,10 @@ parsing. The answer is the aggregate response plus:
 | `aggregates`, `groups` | As in the `prepare_aggregate` response: each aggregate's merge function and output name, and the group output names. |
 
 `{"operation":"capabilities"}` answers `structured_plan_versions: [1]`, `prepare_aggregate_version: 1`,
-`partial_aggregate_version: 1`, `partial_join_aggregate_version`, `replicated_join_max_bytes`, `aligned_join_version`,
-`part_version`, and `sql` (boolean). Builds compiled with `-Dsql=false` report `"sql": false` and refuse `sql`
-requests and SQL fan-out parts with `SqlNotCompiledIn` before opening any file. The coordinator protocol is in
-`tools/serverless/PLAN-V1.md`.
+`partial_aggregate_version: 1`, `partial_join_aggregate_version: 1`, `replicated_join_max_bytes`,
+`aligned_join_version`, `part_version`, and `sql` (boolean). Builds compiled with `-Dsql=false` report `"sql": false`
+and refuse `sql` requests and SQL fan-out parts with `SqlNotCompiledIn` before opening any file. The coordinator
+protocol is in `tools/serverless/PLAN-V1.md`.
 
 ## Responses
 

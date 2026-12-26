@@ -4,7 +4,7 @@
 //! such as `mode`. They are skipped by the scanner, never built, so a large one costs no memory.
 
 const std = @import("std");
-const RowGroupRange = @import("zpq").engine.RowGroupRange;
+pub const RowGroupRange = @import("zpq").engine.RowGroupRange;
 
 /// The version of all that a coordinator of 0.6 sends: a plan as the nested JSON of `syntax.Query`, a preparation, a
 /// partial aggregate.

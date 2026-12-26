@@ -36,6 +36,8 @@ pub const FlagQuery = struct {
     join: ?*const syntax.Join = null,
     /// Only what one range of the first join's first key has to do with counts, in both of its tables.
     range: ?*const key_ranges.Range = null,
+    /// What to read of that join's table, which is one file then, and in which version. Null: what `range` says.
+    joined: ?Piece = null,
     /// Whatever has no alias is called by its text: `sum(x)`, and `id % 2` as a key. A fan-out has always answered so.
     /// `zpq query` says `sum`, and asks for an alias if a key is no column.
     names_by_text: bool = false,

@@ -113,11 +113,10 @@ Workers refuse a coordinator built from another version or commit (`OtherProgram
 commit of `main`. With a worker of 0.6.4 it fails with `UnsupportedPartialVersion`. Worker refusals report
 `WorkerRefused: <Reason>`.
 
-A coordinator of 0.6 can use the workers of this version, except for requests with `join`. So upgrade the function first,
-then the program. Replacing all workers of a function together is the simplest. While some are of 0.6 and some of this
-version, a coordinator of 0.6 refuses two kinds of query: with `SchemaMismatch`, named files grouped by a TIME or
-TIMESTAMP, and with `WorkerRefused`, a pattern whose files store a column as different types, if a worker of
-this version prepared it.
+A coordinator of 0.6 can use the workers of this version. So upgrade the function first, then the program. Replacing all
+workers of a function together is the simplest. While some are of 0.6 and some of this version, a coordinator of 0.6
+refuses two kinds of query: with `SchemaMismatch`, named files grouped by a TIME or TIMESTAMP, and with `WorkerRefused`,
+a pattern whose files store a column as different types, if a worker of this version prepared it.
 
 If you invoke workers yourself, distinguish the two protocols. SQL and aggregate flags use `prepare_partial` and `partial`.
 `prepare_aggregate`, `plan` and `partial_aggregate` are those of 0.6

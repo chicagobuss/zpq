@@ -134,6 +134,121 @@ test "a file in a store has to be the one that the preparation saw" {
     try t.expectEqualStrings(changed, try json(a, late));
 }
 
+test "two tables that are sorted by the key of their join go to the workers in ranges of it, as 0.6 divides them" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var server: zpq.io.fake_s3.FakeS3 = undefined;
+    try server.start(t.allocator);
+    defer server.deinit();
+    const env = [_:null]?[*:0]const u8{
+        "ZPQ_ENGINE=spine",                                                                           "AWS_ACCESS_KEY_ID=fake-access",
+        "AWS_REGION=us-east-1",                                                                       "AWS_SECRET_ACCESS_KEY=sk",
+        try std.fmt.allocPrintSentinel(a, "S3_ENDPOINT_URL=http://127.0.0.1:{d}", .{server.port}, 0),
+    };
+    var pool: service.PersistentPool = .sized(256 << 20);
+    defer pool.deinit();
+    // 1600 rows in 8 row groups, `ts` and `u` from 0 up to 1599.
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(t.io, "ci/fixtures/parquet/full_match.parquet", a, .unlimited);
+    const names = [_][]const u8{ "in.parquet", "of.parquet" };
+    for (names) |name| try server.serveBytes(name, bytes);
+
+    const asked = "\"inputs\":[\"s3://bkt/in.parquet\"],\"aggregate\":\"count(*) AS n, sum(dim_u) AS s\"," ++
+        "\"join\":{\"kind\":\"inner\",\"fk\":\"ts\",\"build\":{\"path\":\"s3://bkt/of.parquet\",\"key\":\"ts\",\"columns\":[\"u\"],\"columns_as\":[\"dim_u\"]}}";
+    const made = (try askIn(a, &pool, &env, "{\"operation\":\"prepare_aggregate\",\"plan_version\":1,\"workers\":3," ++ asked ++ "}")).object;
+    try t.expectEqualStrings("1", made.get("aligned_join_version").?.number_string);
+    const parts = made.get("selections").?.array.items;
+    try t.expectEqual(3, parts.len);
+
+    const Ask = struct {
+        fn part(aa: std.mem.Allocator, own: *service.PersistentPool, vars: [:null]const ?[*:0]const u8, one: std.json.Value, alignment: []const u8) !std.json.Value {
+            const ranges = try json(aa, one.object.get("row_groups").?);
+            return askIn(aa, own, vars, try std.fmt.allocPrint(
+                aa,
+                "{{\"operation\":\"partial_aligned_join_aggregate\",\"plan_version\":1,\"partial\":{{{s},\"row_groups\":{s},\"alignment\":{s}}}}}",
+                .{ asked, ranges, alignment },
+            ));
+        }
+    };
+    var next: ?i64 = std.math.minInt(i64);
+    var rows: u64 = 0;
+    var sum: u64 = 0;
+    var print: ?[]const u8 = null;
+    for (parts) |one| {
+        // No key is between two ranges or outside of all, whatever the footers know.
+        const alignment = one.object.get("alignment").?;
+        try t.expectEqual(next.?, try std.fmt.parseInt(i64, alignment.object.get("low").?.number_string, 10));
+        const high = try std.fmt.parseInt(i64, alignment.object.get("high").?.number_string, 10);
+        next = if (high == std.math.maxInt(i64)) null else high + 1;
+        // Nobody reads all of either table.
+        const groups = one.object.get("row_groups").?.array.items[0].array.items;
+        try t.expect(!(std.mem.eql(u8, groups[0].number_string, "0") and std.mem.eql(u8, groups[1].number_string, "8")));
+
+        const got = (try Ask.part(a, &pool, &env, one, try json(a, alignment))).object;
+        const totals = got.get("agg").?.object;
+        rows += try std.fmt.parseInt(u64, totals.get("_a0").?.number_string, 10);
+        sum += try std.fmt.parseInt(u64, totals.get("_a1").?.number_string, 10);
+        const own = got.get("schema_fingerprint").?.string;
+        if (print) |other| try t.expectEqualStrings(other, own);
+        print = own;
+    }
+    try t.expectEqual(null, next);
+    try t.expectEqual(1600, rows);
+    try t.expectEqual(1599 * 1600 / 2, sum);
+
+    // With `scan_all` nobody believes that every row has a key, and each kind of join has the rows that it has whole.
+    const mix = "ci/fixtures/parquet/nullable_mix.parquet";
+    const mix_bytes = try std.Io.Dir.cwd().readFileAlloc(t.io, mix, a, .unlimited);
+    try server.serveBytes("mix.parquet", mix_bytes);
+    const mix_etag = server.object("mix.parquet").?.etag;
+    const seen = try std.fmt.allocPrint(a, "{{\"etag\":{f},\"size\":{d}}}", .{
+        std.json.fmt(std.mem.trim(u8, mix_etag, "\""), .{}), mix_bytes.len,
+    });
+    for ([_][]const u8{ "\"inner\"", "\"left\"", "\"semi\"", "\"anti\"", "\"anti\",\"not_exists\":true" }) |kind|
+        for ([_][2][]const u8{ .{ "a", "id" }, .{ "id", "a" } }) |keys| {
+            const start = try std.fmt.allocPrint(a, "\"plan_version\":1,\"scan_all\":true,\"partial\":{{\"inputs\":[\"s3://bkt/mix.parquet\"]," ++
+                "\"row_groups\":[[0,2]],\"aggregate\":\"count(*) AS n, sum(b) AS s\",\"join\":{{\"kind\":{s},\"fk\":\"{s}\"," ++
+                "\"build\":{{\"path\":\"s3://bkt/mix.parquet\",\"key\":\"{s}\"}}}}", .{ kind, keys[0], keys[1] });
+            const whole = try askIn(a, &pool, &env, try std.fmt.allocPrint(a, "{{\"operation\":\"partial_join_aggregate\",{s}}}}}", .{start}));
+            var n: u64 = 0;
+            for ([_][2]i64{ .{ std.math.minInt(i64), 2 }, .{ 3, std.math.maxInt(i64) } }) |ends| {
+                const got = try askIn(a, &pool, &env, try std.fmt.allocPrint(
+                    a,
+                    "{{\"operation\":\"partial_aligned_join_aggregate\",{s},\"alignment\":{{\"low\":{d},\"high\":{d}," ++
+                        "\"build\":{{\"start\":0,\"end\":2}},\"build_snapshot\":{s},\"probes\":[{s}]}}}}}}",
+                    .{ start, ends[0], ends[1], seen, seen },
+                ));
+                errdefer std.debug.print("{s} {s}: {s}\n", .{ kind, keys[0], json(a, got) catch "" });
+                n += try std.fmt.parseInt(u64, (got.object.get("agg") orelse return error.Refused).object.get("_a0").?.number_string, 10);
+            }
+            errdefer std.debug.print("{s} {s}: {d}, whole {s}\n", .{ kind, keys[0], n, json(a, whole) catch "" });
+            const all = whole.object.get("agg") orelse return error.Refused;
+            try t.expectEqualStrings(all.object.get("_a0").?.number_string, try std.fmt.allocPrint(a, "{d}", .{n}));
+        };
+
+    // Both files have to be the ones of the preparation, by their size too, which an ETag needn't tell.
+    const first = parts[0];
+    const good = try json(a, first.object.get("alignment").?);
+    const size = try std.fmt.allocPrint(a, "\"size\":{d}", .{bytes.len});
+    const by_size = try std.mem.replaceOwned(u8, a, good, size, "\"size\":5");
+    try t.expectEqualStrings("InputChanged", (try Ask.part(a, &pool, &env, first, by_size)).object.get("reason").?.string);
+    for ([_][]const u8{ "build_snapshot", "probes" }) |which| {
+        const start = std.mem.indexOf(u8, good, which).?;
+        const etag = std.mem.indexOfPos(u8, good, start, "\"etag\":\"").? + "\"etag\":\"".len;
+        const end = std.mem.indexOfScalarPos(u8, good, etag, '"').?;
+        const without = try std.mem.concat(a, u8, &.{ good[0..etag], good[end..] });
+        try t.expectEqualStrings("JoinBuildNoSnapshot", (try Ask.part(a, &pool, &env, first, without)).object.get("reason").?.string);
+    }
+    for (names) |name| {
+        try server.serveBytes(name, try std.mem.concat(a, u8, &.{ bytes[0..4], "more", bytes[4..] }));
+        const got = (try Ask.part(a, &pool, &env, first, good)).object;
+        try t.expectEqualStrings("InputChanged", got.get("reason").?.string);
+        try t.expect(std.mem.endsWith(u8, got.get("input").?.string, name));
+        try server.serveBytes(name, bytes);
+    }
+}
+
 test "workers agree on the types of files that store a column as different ones" {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();

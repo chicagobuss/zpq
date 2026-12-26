@@ -463,7 +463,9 @@ pub const Query = struct {
             };
             if (files.joined) |asked_for| if (asked_for.join) |join| if (std.mem.eql(u8, name, flags.joined_table)) {
                 names = try arena.dupe([]const u8, &.{join.build.path});
-                if (asked_for.range) |range| {
+                if (asked_for.joined) |own| {
+                    use.pieces = try arena.dupe(read.Piece, &.{own});
+                } else if (asked_for.range) |range| {
                     const start, const end, const of = range.groups;
                     use.pieces = try arena.dupe(read.Piece, &.{.{
                         .path = join.build.path,

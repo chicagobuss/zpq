@@ -145,7 +145,7 @@ pub fn aggregate(setting: Setting, memory: std.mem.Allocator, asked: spine.FlagQ
     writeDecimalNames(w, q) catch |err| return noRoom(err);
     writeCounts(w, s) catch |err| return noRoom(err);
     w.print(",\"row_groups_pruned\":{d},\"row_groups_full_match\":{d},\"cols_stat_pruned\":0", .{ s.row_groups_pruned, s.row_groups_full_match }) catch |err| return noRoom(err);
-    if (part) |it| it.write(q.arena.allocator(), w, q) catch |err| return noRoom(q.charged.refusal(err));
+    if (part) |it| it.write(q.arena.allocator(), w, q, setting.env) catch |err| return noRoom(q.charged.refusal(err));
     writeTimes(w, s, started, "") catch |err| return noRoom(err);
     writeReading(w, s, setting.pool) catch |err| return noRoom(err);
     return out.toOwnedSlice();

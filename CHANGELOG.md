@@ -60,7 +60,7 @@ available runs for each query.
   An OR filter can skip a group or page when every branch rules it out.
 - [Lambda fan-out](docs/lambda-and-s3.md) sizes work by the bytes to read and waits for capacity
   after throttling. Lambda also accepts `sql` requests (0.6.4 did not). **Upgrade workers first, all of a function
-  together, then coordinators.** A 0.6.4 coordinator can use new workers, except for requests with `join`
+  together, then coordinators.** A 0.6.4 coordinator can use new workers
   ([what it refuses while workers are mixed](docs/lambda-and-s3.md)). A new coordinator refuses 0.6.4 workers with
   `UnsupportedPartialVersion` and an upgrade hint.
   Worker refusals report `WorkerRefused: <Reason>`. In fan-out aggregates, `count(distinct ...)`, `stddev` and empty

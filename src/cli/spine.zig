@@ -493,7 +493,6 @@ const Aside = struct {
     in: zpq.local_fs.fd_t,
     named: ?Name = null,
 
-    const setops = zpq.engine.setops;
     const Name = struct {
         dir: []const u8,
         file: []const u8,
@@ -519,9 +518,9 @@ const Aside = struct {
 
     fn make(arena: *std.heap.ArenaAllocator, io: std.Io, parent: ?[]const u8) !Aside {
         const a = arena.allocator();
-        const dir = try setops.scratchDirPath(a, &.{}, parent, ".zpq-pipe-");
+        const dir = try zpq.engine.setops.scratchDirPath(a, &.{}, parent, ".zpq-pipe-");
         const file = try std.fs.path.join(a, &.{ dir, "out.parquet" });
-        try setops.createScratch(io, dir);
+        try zpq.engine.setops.createScratch(io, dir);
         errdefer std.Io.Dir.cwd().deleteDir(io, dir) catch {};
         const out = try zpq.local_fs.createNewFile(file);
         errdefer zpq.local_fs.removeFile(file);

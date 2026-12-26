@@ -357,26 +357,29 @@ pub fn redactQueriesBuf(buf: []u8, text: []const u8) []const u8 {
     return buf[0..len];
 }
 
-pub const ReportFn = *const fn ([]const u8) void;
+/// Where messages go. Each request has its own, so what one says never ends up with another. Without `write` they are
+/// printed to stderr.
+pub const Report = struct {
+    context: ?*anyopaque = null,
+    write: ?*const fn (context: ?*anyopaque, text: []const u8) void = null,
+
+    /// Every message goes this way, without its signatures.
+    pub fn print(to: Report, comptime fmt: []const u8, args: anytype) void {
+        redactPrintTo(to, fmt, args);
+    }
+
+    /// `text` as it stands, for whoever has redacted it.
+    pub fn pass(to: Report, text: []const u8) void {
+        if (to.write) |write| return write(to.context, text);
+        if (@import("builtin").is_test) if (test_stderr_sink) |sink| return sink(text);
+        std.debug.print("{s}", .{text});
+    }
+};
 
 const OUTLET_STACK_BYTES: usize = 16 * 1024;
 
 /// Test-only stderr hook so CLI / trace / log tests can assert on real outlet output without spawning subprocesses.
-pub threadlocal var test_stderr_sink: ?ReportFn = null;
-
-fn emitRedacted(report: ?ReportFn, text: []const u8) void {
-    if (report) |r| {
-        r(text);
-        return;
-    }
-    if (@import("builtin").is_test) {
-        if (test_stderr_sink) |sink| {
-            sink(text);
-            return;
-        }
-    }
-    std.debug.print("{s}", .{text});
-}
+pub threadlocal var test_stderr_sink: ?*const fn ([]const u8) void = null;
 
 const PrefixWriter = struct {
     buf: []u8,
@@ -434,7 +437,7 @@ const PrefixWriter = struct {
 /// Formats up to 16 KiB on the stack and redacts in place. A longer text is formatted again on the heap, so that it
 /// is printed whole. Where there is no room for that it is cut, its final token at its first `?`, so that no signature
 /// leaks at the buffer's edge. Never inlined so its 16 KiB buffer stays out of recursive callers' stack frames.
-pub noinline fn redactPrintTo(report: ?ReportFn, comptime fmt: []const u8, args: anytype) void {
+pub noinline fn redactPrintTo(report: Report, comptime fmt: []const u8, args: anytype) void {
     var stack_buf: [OUTLET_STACK_BYTES]u8 = undefined;
     var pw: PrefixWriter = undefined;
     pw.init(&stack_buf);
@@ -442,16 +445,16 @@ pub noinline fn redactPrintTo(report: ?ReportFn, comptime fmt: []const u8, args:
     pw.finish();
     if (pw.truncated) if (std.fmt.allocPrint(std.heap.page_allocator, fmt, args)) |whole| {
         defer std.heap.page_allocator.free(whole);
-        return emitRedacted(report, redactInPlace(whole));
+        return report.pass(redactInPlace(whole));
     } else |_| {};
     const raw = stack_buf[0..pw.len];
     const out = if (pw.truncated) redactTruncatedInPlace(raw) else redactInPlace(raw);
-    emitRedacted(report, out);
+    report.pass(out);
 }
 
 /// Redacting stderr print for CLI, Lambda, and runtime notices.
 pub fn stderrPrint(comptime fmt: []const u8, args: anytype) void {
-    redactPrintTo(null, fmt, args);
+    redactPrintTo(.{}, fmt, args);
 }
 
 /// Redacting `std_options.logFn` shared across binaries so every `std.log` call hides signatures automatically.
@@ -463,7 +466,7 @@ pub fn logFn(
 ) void {
     const level_txt = comptime level.asText();
     const prefix2 = if (scope == .default) ": " else "(" ++ @tagName(scope) ++ "): ";
-    redactPrintTo(null, level_txt ++ prefix2 ++ fmt ++ "\n", args);
+    redactPrintTo(.{}, level_txt ++ prefix2 ++ fmt ++ "\n", args);
 }
 
 const testing = std.testing;
@@ -713,7 +716,7 @@ test "remote URL classification covers S3 and Azure Blob schemes" {
         const Capture = struct {
             var alloc: std.mem.Allocator = undefined;
             var out: std.ArrayList(u8) = .empty;
-            fn write(s: []const u8) void {
+            fn write(_: ?*anyopaque, s: []const u8) void {
                 out.appendSlice(alloc, s) catch unreachable;
             }
         };
@@ -722,7 +725,7 @@ test "remote URL classification covers S3 and Azure Blob schemes" {
         defer Capture.out.deinit(testing.allocator);
 
         redactPrintTo(
-            Capture.write,
+            .{ .write = Capture.write },
             "{s}'az://c/edge.parquet?sv=2023-11-03&spr=https,http&sig=EDGE_MARKER' tail",
             .{pad},
         );

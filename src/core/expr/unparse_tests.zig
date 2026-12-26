@@ -17,7 +17,7 @@ const Parsed = struct {
 
 fn parseIn(lp: *c.arena_t, sql: [:0]const u8) !?*c.LpNode {
     var msg: [*c]const u8 = null;
-    const stmts = try admit.parseAll(sql.ptr, lp, &msg, null, null, 0);
+    const stmts = try admit.parseAll(sql.ptr, lp, &msg, null, .{}, 0);
     if (stmts == null or stmts.*.count != 1) return null;
     return stmts.*.items[0];
 }

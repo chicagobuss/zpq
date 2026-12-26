@@ -849,18 +849,7 @@ test "spine azure: az://, abfss://, https:// with SAS, * globs, shared connectio
         try t.expect(std.mem.indexOf(u8, ans_aw.written(), marker) == null);
 
         // Error cases with signed URL in SQL: syntax error right after URL, syntax error quoting URL, unknown column.
-        const Capture = struct {
-            var buf: [4096]u8 = undefined;
-            var len: usize = 0;
-            fn write(msg: []const u8) void {
-                const n = @min(msg.len, buf.len - len);
-                @memcpy(buf[len..][0..n], msg[0..n]);
-                len += n;
-            }
-        };
-        const saved = frontend.diagnostic_fn;
-        frontend.diagnostic_fn = Capture.write;
-        defer frontend.diagnostic_fn = saved;
+        var said: frontend.Said = .{};
 
         for ([_][]const u8{
             try std.fmt.allocPrint(a, "SELECT count(*) FROM '{s}' WHERE", .{single_url}),
@@ -873,9 +862,9 @@ test "spine azure: az://, abfss://, https:// with SAS, * globs, shared connectio
                 return error.TestUnexpectedResult
             else |e|
                 e;
-            Capture.len = 0;
-            frontend.queryError(err, &diag);
-            const msg = Capture.buf[0..Capture.len];
+            said.len = 0;
+            frontend.queryError(said.report(), err, &diag);
+            const msg = said.text();
             try t.expect(msg.len > 0);
             try t.expect(std.mem.indexOf(u8, msg, marker) == null);
         }
@@ -1099,18 +1088,7 @@ test "spine azure: percent-encoded HTTPS names, literal `?` in az:// names, and 
             dmg_clean ++ "?sv=2023-11-03&sp=&sig=" ++ dmg_marker,
             dmg_clean ++ "?sig=" ++ dmg_marker,
         };
-        const Capture = struct {
-            var buf: [4096]u8 = undefined;
-            var len: usize = 0;
-            fn write(msg: []const u8) void {
-                const n = @min(msg.len, buf.len - len);
-                @memcpy(buf[len..][0..n], msg[0..n]);
-                len += n;
-            }
-        };
-        const saved_fn = frontend.diagnostic_fn;
-        frontend.diagnostic_fn = Capture.write;
-        defer frontend.diagnostic_fn = saved_fn;
+        var said: frontend.Said = .{};
 
         const heads0 = fake.heads;
         const gets0 = fake.gets;
@@ -1123,10 +1101,10 @@ test "spine azure: percent-encoded HTTPS names, literal `?` in az:// names, and 
             const sql_open = try std.fmt.allocPrint(a, "SELECT * FROM '{s}'", .{bad_url});
             var diag: Diag = .{};
             try t.expectError(error.DamagedAzureSas, q_bad.init(t.allocator, sql_open, .{ .workers = 1 }, &sas_tr, &diag));
-            Capture.len = 0;
-            frontend.queryError(error.DamagedAzureSas, &diag);
-            try t.expect(std.mem.indexOf(u8, Capture.buf[0..Capture.len], "damaged Azure SAS") != null);
-            try t.expect(std.mem.indexOf(u8, Capture.buf[0..Capture.len], dmg_marker) == null);
+            said.len = 0;
+            frontend.queryError(said.report(), error.DamagedAzureSas, &diag);
+            try t.expect(std.mem.indexOf(u8, said.text(), "damaged Azure SAS") != null);
+            try t.expect(std.mem.indexOf(u8, said.text(), dmg_marker) == null);
 
             // Spine Explain prints the publicName (clean address), never the marker.
             var exp_aw: std.Io.Writer.Allocating = .init(t.allocator);

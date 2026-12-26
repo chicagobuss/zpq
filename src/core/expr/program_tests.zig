@@ -11,8 +11,6 @@ const sql_names = @import("sql_names.zig");
 const admit = @import("parse_admit.zig");
 const testing = std.testing;
 
-fn quiet(_: []const u8) void {}
-
 // ---------------------------------------------------------------------------------------------------------------------
 // D2: a node is shared only by uses evaluated over the same rows. Sharing and isolation, read off the program.
 
@@ -32,9 +30,6 @@ test "a default name is printed by a loop, and stops where it always stopped" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const saved = admit.diagnostic_fn;
-    admit.diagnostic_fn = quiet;
-    defer admit.diagnostic_fn = saved;
     // 65 terms nest 64 sums, the deepest leaf at the limit; one more term is one level too many. Lowering refuses an
     // expression this deep (until the computed-expression cap goes), so the printer is asked about the parse itself.
     const Shape = struct { terms: usize, nameable: bool };
@@ -52,7 +47,7 @@ test "a default name is printed by a loop, and stops where it always stopped" {
         var msg: [*c]const u8 = null;
         const text = try a.dupeSentinel(u8, sql.items, 0);
         // The text is this test's own, not a user's: nothing admits it, as at every other call that builds its own.
-        const stmts = try admit.parseAll(text.ptr, lp, &msg, null, null, 0);
+        const stmts = try admit.parseAll(text.ptr, lp, &msg, null, .{}, 0);
         const root: *c.LpNode = stmts.*.items[0].?;
         const item: *c.LpNode = root.*.u.select.result_columns.items[0].?;
         if (shape.nameable) {

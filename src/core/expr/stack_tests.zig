@@ -8,7 +8,7 @@ const admit = @import("parse_admit.zig");
 /// What a deep query may take beyond a short one: allocator and arena noise, not a frame a level.
 const chain_slack: usize = 4 << 10;
 
-fn quiet(_: []const u8) void {}
+fn quiet(_: ?*anyopaque, _: []const u8) void {}
 
 test "a parse needs a fixed stack whatever the query, within what the wrapper keeps" {
     if (!builtin.link_libc or builtin.os.tag != .linux and !builtin.os.tag.isDarwin()) return error.SkipZigTest;
@@ -18,12 +18,9 @@ test "a parse needs a fixed stack whatever the query, within what the wrapper ke
             const lp = c.arena_create(64 * 1024) orelse return;
             defer c.arena_destroy(lp);
             var msg: [*c]const u8 = null;
-            _ = admit.parseAll(sql.ptr, lp, &msg, null, null, 0) catch {};
+            _ = admit.parseAll(sql.ptr, lp, &msg, null, .{ .write = quiet }, 0) catch {};
         }
         fn marks(out: *[2]?usize) void {
-            const saved = admit.diagnostic_fn;
-            admit.diagnostic_fn = quiet;
-            defer admit.diagnostic_fn = saved;
             var arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
             defer arena.deinit();
             var text: std.ArrayList(u8) = .empty;

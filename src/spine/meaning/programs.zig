@@ -17,6 +17,7 @@ const resolver_mod = @import("../../core/resolver.zig");
 const rules_mod = @import("../../core/rules.zig");
 const types = @import("../../core/types.zig");
 const Diag = @import("../../core/diag.zig").Diag;
+const Report = @import("../../core/expr/parse_admit.zig").Report;
 const tree = @import("tree.zig");
 const shifted = @import("shifted.zig");
 const Shift = shifted.Shift;
@@ -122,6 +123,8 @@ pub const Programs = struct {
     arena: std.mem.Allocator,
     parse: *lp.arena_t,
     diag: ?*Diag = null,
+    /// Where the parser's code says what is the matter with a part of the query's text.
+    report: Report = .{},
     rules: Rules = Rules.sql,
     list: std.ArrayList(Program) = .empty,
 
@@ -841,7 +844,7 @@ pub const Programs = struct {
             return p.column(fields, reads[0]);
         }
         const rw = try p.rewriteScalars(fields, node, reads, scalar_fields);
-        var lower: Lower = .{ .arena = p.arena, .lp_arena = p.parse };
+        var lower: Lower = .{ .arena = p.arena, .lp_arena = p.parse, .report = p.report };
         const sr = resolver_mod.SchemaResolver.initSlots(try p.asConditionsSee(rw.fields), rw.reads);
         const read_meanings = try p.meaningsFor(rw.fields, rw.reads);
         const bound = try bound_expr.bindSyntaxWith(p.arena, try lower.expression(rw.node, 0), &sr, read_meanings, p.rules, p.diag, post_agg);
@@ -917,7 +920,7 @@ pub const Programs = struct {
         post_agg: []const bool,
     ) !c.ProgramId {
         const rw = try p.rewriteScalars(fields, node, reads, scalar_fields);
-        var lower: Lower = .{ .arena = p.arena, .lp_arena = p.parse };
+        var lower: Lower = .{ .arena = p.arena, .lp_arena = p.parse, .report = p.report };
         const sr = resolver_mod.SchemaResolver.initSlots(try p.asConditionsSee(rw.fields), rw.reads);
         const pred_syn = try lower.predicate(rw.node, 0);
         const read_meanings = try p.meaningsFor(fields, reads);

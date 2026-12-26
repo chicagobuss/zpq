@@ -4807,7 +4807,7 @@ test "plan: admit.parseOne reports redacted syntax errors, IN subquery coerces k
     const Capture = struct {
         var bytes: [8192]u8 = undefined;
         var len: usize = 0;
-        fn record(text: []const u8) void {
+        fn record(_: ?*anyopaque, text: []const u8) void {
             const n = @min(text.len, bytes.len - len);
             @memcpy(bytes[len..][0..n], text[0..n]);
             len += n;
@@ -4819,13 +4819,13 @@ test "plan: admit.parseOne reports redacted syntax errors, IN subquery coerces k
 
     // 1. Parser error includes line:col and token like today's engine.
     Capture.len = 0;
-    try t.expectError(error.SqlParseError, admit.parseOne(a, parse, "SELEC id FROM 'f'", .{ .report = Capture.record }));
+    try t.expectError(error.SqlParseError, admit.parseOne(a, parse, "SELEC id FROM 'f'", .{ .report = .{ .write = Capture.record } }));
     try t.expectEqualStrings("sql parse error: 1:1: near \"SELEC\": syntax error\n", Capture.get());
 
     // Without a statement there is nothing to point at.
     for ([_][]const u8{ "", "  \n", ";", "-- nothing" }) |sql| {
         Capture.len = 0;
-        try t.expectError(error.SqlParseError, admit.parseOne(a, parse, sql, .{ .report = Capture.record }));
+        try t.expectError(error.SqlParseError, admit.parseOne(a, parse, sql, .{ .report = .{ .write = Capture.record } }));
         try t.expectEqualStrings("sql: the query is empty\n", Capture.get());
     }
 
@@ -4839,7 +4839,7 @@ test "plan: admit.parseOne reports redacted syntax errors, IN subquery coerces k
     try t.expect(std.mem.indexOf(u8, std.mem.span(raw_msg), marker) != null);
 
     Capture.len = 0;
-    try t.expectError(error.SqlParseError, admit.parseOne(a, parse, sas_sql, .{ .report = Capture.record }));
+    try t.expectError(error.SqlParseError, admit.parseOne(a, parse, sas_sql, .{ .report = .{ .write = Capture.record } }));
     const redacted = Capture.get();
     try t.expect(std.mem.startsWith(u8, redacted, "sql parse error: 1:10: "));
     try t.expect(std.mem.indexOf(u8, redacted, "https://exampleaccount.blob.core.windows.net/c/a.parquet") != null);

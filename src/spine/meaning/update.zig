@@ -39,7 +39,7 @@ pub fn starts(sql: []const u8) bool {
 pub fn parse(p: *Programs, sql: []const u8, admit: admission.Admit) !?Parsed {
     var message: [*c]const u8 = null;
     const z = try p.arena.dupeSentinel(u8, sql, 0);
-    const list = try admission.parseAll(z, p.parse, &message, admit, null, lp.LP_ALL_FORMS);
+    const list = try admission.parseAll(z, p.parse, &message, admit, admit.report, lp.LP_ALL_FORMS);
     if (list == null or list.*.count != 1) return null;
     const root = list.*.items[0] orelse return null;
     if (root.*.kind != lp.LP_STMT_UPDATE) return null;
@@ -114,7 +114,7 @@ pub fn condition(p: *Programs, source: c.Source, resolver: Resolver, node: *tree
             try tree.setSlot(self.lower.arena, n, slot);
             return .skip;
         }
-    } = .{ .resolver = resolver, .lower = .{ .arena = p.arena, .lp_arena = p.parse } };
+    } = .{ .resolver = resolver, .lower = .{ .arena = p.arena, .lp_arena = p.parse, .report = p.report } };
     try tree.walk(node, &names);
     const columns = names.columns.items;
     const fields = try p.arena.alloc(c.Field, columns.len);
@@ -165,7 +165,7 @@ test "an UPDATE is told from other statements by its first word, and other error
         "-- UPDATE\n/* /* a */ comment */ ; update/**/'f' SET a = 1, b = NULL WHERE k = 2; -- SELECT",
     }) |sql| {
         try std.testing.expect(starts(sql));
-        const update = (try parse(&programs, sql, .{ .report = unexpectedDiagnostic })).?;
+        const update = (try parse(&programs, sql, .{ .report = .{ .write = unexpectedDiagnostic } })).?;
         try std.testing.expectEqualStrings("f", update.target);
         try std.testing.expectEqual(2, update.sets.len);
         try std.testing.expect(update.sets[0].assignment != null and update.sets[1].assignment == null);
@@ -180,10 +180,10 @@ test "an UPDATE is told from other statements by its first word, and other error
         "UPDATE 'f' SET a = 1 WERE k = 2",
         "UPDATE 'f' SET a = 1 WHERE k = 2; SELECT k FROM 'f'",
     }) |sql| if (starts(sql)) {
-        try std.testing.expectEqual(null, try parse(&programs, sql, .{ .report = unexpectedDiagnostic }));
+        try std.testing.expectEqual(null, try parse(&programs, sql, .{ .report = .{ .write = unexpectedDiagnostic } }));
     };
 }
 
-fn unexpectedDiagnostic(text: []const u8) void {
+fn unexpectedDiagnostic(_: ?*anyopaque, text: []const u8) void {
     std.debug.panic("nobody asked for: {s}", .{text});
 }

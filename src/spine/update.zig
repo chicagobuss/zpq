@@ -56,7 +56,7 @@ pub const Statement = struct {
         self.arena = .init(self.charged.allocator());
         const parse = lp.arena_create_counted(16384, admit.countBlock, &self.charged) orelse
             return self.charged.refusal(error.OutOfMemory);
-        self.programs = .{ .arena = self.arena.allocator(), .parse = parse };
+        self.programs = .{ .arena = self.arena.allocator(), .parse = parse, .report = policy.report };
         errdefer self.deinit();
         self.parsed = (update.parse(&self.programs, sql, policy) catch |err| return self.charged.refusal(err)) orelse {
             self.deinit();

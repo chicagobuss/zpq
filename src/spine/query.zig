@@ -166,7 +166,7 @@ pub const Query = struct {
         q.held.spare = q.endings.spare();
         q.parse = lp.arena_create_counted(16 * 1024, admit.countBlock, &q.charged) orelse return error.OutOfMemory;
         errdefer lp.arena_destroy(q.parse);
-        q.programs = .{ .arena = arena, .parse = q.parse, .diag = diag };
+        q.programs = .{ .arena = arena, .parse = q.parse, .diag = diag, .report = if (settings.admit) |a| a.report else .{} };
         q.transport = transport;
         if (transport) |t| t.profiler = profiler;
         q.open_ns = 0;
@@ -218,6 +218,7 @@ pub const Query = struct {
                 .workers = @max(1, settings.workers),
                 .all_workers = settings.all_workers,
                 .limited = settings.memory != null and !settings.memory_found,
+                .report = q.programs.report,
             },
         };
         const parse_span = profile.Span.begin(prof);

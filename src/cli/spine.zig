@@ -6,7 +6,7 @@ const writeByteCopy = @import("summary.zig").writeByteCopy;
 const spine = zpq.spine;
 const enable_sql = @import("build_options").enable_sql;
 /// Whoever calls `run` reports the error that it returns. What is said here goes into the same report.
-const diagnosticPrint = zpq.frontend.diagnosticPrint;
+const diagnosticPrint = @import("main.zig").diagnosticPrint;
 
 pub const Format = enum { jsonl, json, csv, parquet, arrow };
 

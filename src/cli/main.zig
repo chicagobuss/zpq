@@ -20,8 +20,13 @@ const Diag = zpq.core.diag.Diag;
 const help = @import("help.zig");
 
 var machine_diagnostics = false;
-var diagnostic_buffer: [16 * 1024]u8 = undefined;
-var diagnostic_len: usize = 0;
+/// What a command with `--summary=json` says: its JSON error has it.
+var said: zpq.frontend.Said = .{};
+
+/// People read messages as they come and whole.
+fn reporter() zpq.frontend.Report {
+    return if (machine_diagnostics) said.report() else .{};
+}
 
 pub const std_options: std.Options = .{ .logFn = cliLog, .signal_stack_size = zpq.core.spawn.signal_stack_size };
 fn cliLog(comptime level: std.log.Level, comptime scope: @EnumLiteral(), comptime fmt: []const u8, args: anytype) void {
@@ -51,24 +56,15 @@ fn wantsJsonSummary(args: std.process.Args, gpa: std.mem.Allocator) if (@import(
     return false;
 }
 
-fn captureSqlDiagnostic(message_in: []const u8) void {
-    // The JSON error is no command's output: as the libzpq and Lambda responses, it names none.
-    const message = zpq.frontend.withoutCommand(message_in);
-    const n = @min(message.len, diagnostic_buffer.len - diagnostic_len);
-    @memcpy(diagnostic_buffer[diagnostic_len..][0..n], message[0..n]);
-    diagnostic_len += n;
-}
-
 pub fn diagnosticPrint(comptime fmt: []const u8, args: anytype) void {
-    zpq.core.remote_url.redactPrintTo(if (machine_diagnostics) captureSqlDiagnostic else null, fmt, args);
+    reporter().print(fmt, args);
 }
 
 fn emitErrorTo(w: anytype, err: anyerror) !void {
     try w.writeAll("{\"type\":\"error\",\"ok\":false,\"code\":\"");
     try engine.writeJsonString(w, @errorName(err));
     try w.writeAll("\",\"message\":\"");
-    const said = std.mem.trimEnd(u8, diagnostic_buffer[0..diagnostic_len], "\n");
-    try engine.writeRedactedJsonString(w, if (said.len > 0) said else @errorName(err));
+    try engine.writeRedactedJsonString(w, said.textOf(err));
     try w.writeAll("\"}\n");
 }
 
@@ -100,12 +96,6 @@ fn runMain(init: std.process.Init) !void {
     local_fs.raiseOpenFileLimit();
     zpq.core.memory.fixHeapThreshold();
     machine_diagnostics = if (@import("builtin").os.tag == .windows) try wantsJsonSummary(init.minimal.args, gpa) else wantsJsonSummary(init.minimal.args, gpa);
-    // Human diagnostics print unbounded; machine ones are captured into the JSON error.
-    if (machine_diagnostics) zpq.frontend.diagnostic_fn = captureSqlDiagnostic;
-    defer zpq.frontend.diagnostic_fn = null;
-    // And the SQL parser's, before any query is read (a window query is planned before the others).
-    if (machine_diagnostics) zpq.core.expr.parse_admit.diagnostic_fn = captureSqlDiagnostic;
-    defer zpq.core.expr.parse_admit.diagnostic_fn = null;
     var iter = if (@import("builtin").os.tag == .windows) try std.process.Args.Iterator.initAllocator(init.minimal.args, gpa) else std.process.Args.Iterator.init(init.minimal.args);
     defer if (@import("builtin").os.tag == .windows) iter.deinit();
     _ = iter.next(); // skip program name
@@ -149,7 +139,7 @@ fn runMain(init: std.process.Init) !void {
         defer query_arena.deinit();
         runQuery(init, &iter, &diag, query_arena.allocator()) catch |err| {
             if (err == error.BrokenPipe) exitWith(141);
-            zpq.frontend.queryError(err, &diag);
+            zpq.frontend.queryError(reporter(), err, &diag);
             if (machine_diagnostics) try emitError(err);
             exitWith(queryExitCode(err, diag.execution_started));
         };
@@ -586,6 +576,7 @@ fn admission(options: *const QueryOptions, env: std.process.Environ) zpq.spine.A
         .limits = .{ .max_expression_depth = options.max_expression_depth },
         .max_memory = options.max_memory orelse zpq.core.system.discoverAvailableMemory(env),
         .knob = .flag,
+        .report = reporter(),
     };
 }
 
@@ -619,8 +610,7 @@ fn runQuery(
     };
     if (comptime build_options.enable_sql) if (options.query) |sql| {
         if (zpq.spine.update.Statement.starts(sql)) {
-            var admit = admission(&options, init.minimal.environ);
-            if (machine_diagnostics) admit.report = captureSqlDiagnostic;
+            const admit = admission(&options, init.minimal.environ);
             var stmt: zpq.spine.update.Statement = undefined;
             if (try stmt.init(gpa, sql, admit)) {
                 defer stmt.deinit();
@@ -639,8 +629,7 @@ fn runSpine(
     arena: std.mem.Allocator,
 ) !void {
     const env = init.minimal.environ;
-    var admit = admission(options, env);
-    admit.report = zpq.core.expr.parse_admit.diagnostic_fn;
+    const admit = admission(options, env);
     if (options.summary and options.profile_out.summary == .text) {
         diagnosticPrint("zpq query: --summary=json requires --profile-summary=json\n", .{});
         return error.BadArgs;
@@ -1334,7 +1323,7 @@ fn runInspect(init: std.process.Init, iter: *std.process.Args.Iterator) !void {
             diagnosticPrint("zpq inspect: unrecognized option: {s}; see `zpq inspect --help`\n", .{arg});
             return error.BadArgs;
         } else {
-            const expanded = try expandGlob(arena, init.io, arg, init.minimal.environ, null);
+            const expanded = try expandGlob(arena, init.io, arg, init.minimal.environ, null, reporter());
             if (expanded.len == 0) {
                 diagnosticPrint("zpq inspect: no matches for {s}; check the basename wildcard\n", .{zpq.core.remote_url.stripQuery(arg)});
                 return error.BadArgs;
@@ -1504,14 +1493,11 @@ test "CLI summary JSON and SQL diagnostics strip inline SAS query" {
         defer arena_state.deinit();
         const a = arena_state.allocator();
 
-        const saved_frontend = zpq.frontend.diagnostic_fn;
         const saved_machine = machine_diagnostics;
-        zpq.frontend.diagnostic_fn = captureSqlDiagnostic;
         machine_diagnostics = true;
         defer {
-            zpq.frontend.diagnostic_fn = saved_frontend;
             machine_diagnostics = saved_machine;
-            diagnostic_len = 0;
+            said.len = 0;
         }
 
         var tr_empty: zpq.spine.Transport = .{ .gpa = std.testing.allocator, .io = std.testing.io, .env = .empty };
@@ -1522,29 +1508,29 @@ test "CLI summary JSON and SQL diagnostics strip inline SAS query" {
             try std.fmt.allocPrint(a, "SELECT * '{s}'", .{sas_url}),
         };
         for (sql_syntax_cases) |sql_text| {
-            diagnostic_len = 0;
+            said.len = 0;
             var q: zpq.spine.Query = undefined;
             var diag: Diag = .{};
-            const err = if (q.init(std.testing.allocator, sql_text, .{ .workers = 1, .admit = .{ .report = captureSqlDiagnostic } }, &tr_empty, &diag)) |_|
+            const err = if (q.init(std.testing.allocator, sql_text, .{ .workers = 1, .admit = .{ .report = said.report() } }, &tr_empty, &diag)) |_|
                 return error.TestUnexpectedResult
             else |e|
                 e;
-            zpq.frontend.queryError(err, &diag);
-            const captured = diagnostic_buffer[0..diagnostic_len];
+            zpq.frontend.queryError(reporter(), err, &diag);
+            const captured = said.text();
             try std.testing.expect(captured.len > 0);
             try std.testing.expect(std.mem.indexOf(u8, captured, marker) == null);
         }
         for (damaged_az_urls) |bad_az| {
-            diagnostic_len = 0;
+            said.len = 0;
             const sql_text = try std.fmt.allocPrint(a, "SELECT * '{s}'", .{bad_az});
             var q: zpq.spine.Query = undefined;
             var diag: Diag = .{};
-            const err = if (q.init(std.testing.allocator, sql_text, .{ .workers = 1, .admit = .{ .report = captureSqlDiagnostic } }, &tr_empty, &diag)) |_|
+            const err = if (q.init(std.testing.allocator, sql_text, .{ .workers = 1, .admit = .{ .report = said.report() } }, &tr_empty, &diag)) |_|
                 return error.TestUnexpectedResult
             else |e|
                 e;
-            zpq.frontend.queryError(err, &diag);
-            const captured = diagnostic_buffer[0..diagnostic_len];
+            zpq.frontend.queryError(reporter(), err, &diag);
+            const captured = said.text();
             try std.testing.expect(std.mem.indexOf(u8, captured, az_clean) != null);
             try std.testing.expect(std.mem.indexOf(u8, captured, marker) == null);
         }
@@ -1570,16 +1556,16 @@ test "CLI summary JSON and SQL diagnostics strip inline SAS query" {
             },
         };
         for (punct_cases) |pc| {
-            diagnostic_len = 0;
+            said.len = 0;
             const sql_text = try std.fmt.allocPrint(a, "SELECT id FROM 'f' WHERE id = 1 '{s}'", .{pc.addr});
             var q: zpq.spine.Query = undefined;
             var diag: Diag = .{};
-            const err = if (q.init(std.testing.allocator, sql_text, .{ .workers = 1, .admit = .{ .report = captureSqlDiagnostic } }, &tr_empty, &diag)) |_|
+            const err = if (q.init(std.testing.allocator, sql_text, .{ .workers = 1, .admit = .{ .report = said.report() } }, &tr_empty, &diag)) |_|
                 return error.TestUnexpectedResult
             else |e|
                 e;
-            zpq.frontend.queryError(err, &diag);
-            const captured = diagnostic_buffer[0..diagnostic_len];
+            zpq.frontend.queryError(reporter(), err, &diag);
+            const captured = said.text();
             try std.testing.expect(std.mem.indexOf(u8, captured, pc.clean) != null);
             try std.testing.expect(std.mem.indexOf(u8, captured, marker) == null);
         }
@@ -1660,20 +1646,20 @@ test "CLI summary JSON and SQL diagnostics strip inline SAS query" {
                 },
             };
             for (failures) |failure| {
-                diagnostic_len = 0;
+                said.len = 0;
                 const sql_text = try std.fmt.allocPrint(a, "SELECT {s} FROM '{s}'", .{ failure.column, failure.input });
                 var diag: Diag = .{};
                 const err: anyerror = blk: {
                     var q: zpq.spine.Query = undefined;
-                    q.init(std.testing.allocator, sql_text, .{ .workers = 1, .admit = .{ .report = captureSqlDiagnostic } }, &tr, &diag) catch |e| break :blk e;
+                    q.init(std.testing.allocator, sql_text, .{ .workers = 1, .admit = .{ .report = said.report() } }, &tr, &diag) catch |e| break :blk e;
                     defer q.deinit();
                     var none: std.Io.Writer.Discarding = .init(&.{});
                     var sink = zpq.spine.jsonl.Sink.init(q.schema(), &none.writer, null);
                     _ = q.run(std.testing.allocator, sink.sink()) catch |e| break :blk e;
                     return error.TestUnexpectedResult;
                 };
-                zpq.frontend.queryError(err, &diag);
-                const captured = diagnostic_buffer[0..diagnostic_len];
+                zpq.frontend.queryError(reporter(), err, &diag);
+                const captured = said.text();
                 try std.testing.expect(std.mem.indexOf(u8, captured, failure.says) != null);
                 try std.testing.expect(std.mem.indexOf(u8, captured, marker) == null);
             }
@@ -1789,14 +1775,12 @@ test "CLI outlet hides SAS across spine -o, percent-encoded 404, schema, and --s
     };
 
     const saved_stderr = zpq.core.remote_url.test_stderr_sink;
-    const saved_frontend = zpq.frontend.diagnostic_fn;
     const saved_machine = machine_diagnostics;
     zpq.core.remote_url.test_stderr_sink = StderrCap.write;
     defer {
         zpq.core.remote_url.test_stderr_sink = saved_stderr;
-        zpq.frontend.diagnostic_fn = saved_frontend;
         machine_diagnostics = saved_machine;
-        diagnostic_len = 0;
+        said.len = 0;
     }
 
     // 1. `zpq query --spine -q "SELECT * FROM 'az://c/p.parquet'" -o "az://c/o.parquet?sv=...&sig=MARKER"`
@@ -1810,7 +1794,7 @@ test "CLI outlet hides SAS across spine -o, percent-encoded 404, schema, and --s
         );
         machine_diagnostics = false;
         StderrCap.len = 0;
-        zpq.frontend.queryError(error.DamagedAzureSas, &diag);
+        zpq.frontend.queryError(reporter(), error.DamagedAzureSas, &diag);
         try std.testing.expect(std.mem.indexOf(u8, StderrCap.text(), "az://c/o.parquet") != null);
         try std.testing.expect(std.mem.indexOf(u8, StderrCap.text(), marker) == null);
     }
@@ -1838,17 +1822,15 @@ test "CLI outlet hides SAS across spine -o, percent-encoded 404, schema, and --s
         else |e|
             e;
         machine_diagnostics = false;
-        zpq.frontend.diagnostic_fn = null;
         StderrCap.len = 0;
-        zpq.frontend.queryError(err, &diag);
+        zpq.frontend.queryError(reporter(), err, &diag);
         try std.testing.expect(std.mem.indexOf(u8, StderrCap.text(), "a.parquet") != null);
         try std.testing.expect(std.mem.indexOf(u8, StderrCap.text(), "404") != null);
         try std.testing.expect(std.mem.indexOf(u8, StderrCap.text(), marker) == null);
 
         machine_diagnostics = true;
-        zpq.frontend.diagnostic_fn = captureSqlDiagnostic;
-        diagnostic_len = 0;
-        zpq.frontend.queryError(err, &diag);
+        said.len = 0;
+        zpq.frontend.queryError(reporter(), err, &diag);
         var json_aw: std.Io.Writer.Allocating = .init(gpa);
         defer json_aw.deinit();
         try emitErrorTo(&json_aw.writer, err);
@@ -1878,11 +1860,10 @@ test "CLI outlet hides SAS across spine -o, percent-encoded 404, schema, and --s
 
             // And `--summary=json` error message hides it too.
             machine_diagnostics = true;
-            zpq.frontend.diagnostic_fn = captureSqlDiagnostic;
-            diagnostic_len = 0;
+            said.len = 0;
             var diag: Diag = .{};
             Diag.setInput(&diag, c.path, error.FileNotFound);
-            zpq.frontend.queryError(error.FileNotFound, &diag);
+            zpq.frontend.queryError(reporter(), error.FileNotFound, &diag);
             var json_aw: std.Io.Writer.Allocating = .init(gpa);
             defer json_aw.deinit();
             try emitErrorTo(&json_aw.writer, error.FileNotFound);
@@ -1927,7 +1908,7 @@ test "CLI outlet hides SAS across spine -o, percent-encoded 404, schema, and --s
             var diag_pct: Diag = .{};
             try std.testing.expectError(
                 error.SqlParseError,
-                q_pct.init(gpa, pct_sql, .{ .workers = 1, .admit = .{ .report = StderrCap.write } }, &tr_empty, &diag_pct),
+                q_pct.init(gpa, pct_sql, .{ .workers = 1, .admit = .{} }, &tr_empty, &diag_pct),
             );
             try std.testing.expect(std.mem.indexOf(u8, StderrCap.text(), "az://c/a.parquet") != null);
             try std.testing.expect(std.mem.indexOf(u8, StderrCap.text(), marker) == null);
@@ -2046,12 +2027,7 @@ test "UPDATE reports the same condition error and hint as SELECT" {
     try std.Io.Dir.cwd().copyFile("ci/fixtures/parquet/json_escape.parquet", tmp.dir, "bytes.parquet", t.io, .{});
     const path = try tmp.dir.realPathFileAlloc(t.io, "bytes.parquet", t.allocator);
     defer t.allocator.free(path);
-    const saved = zpq.frontend.diagnostic_fn;
-    zpq.frontend.diagnostic_fn = captureSqlDiagnostic;
-    defer {
-        zpq.frontend.diagnostic_fn = saved;
-        diagnostic_len = 0;
-    }
+    defer said.len = 0;
 
     // b is BYTE_ARRAY without a STRING annotation.
     const select = try std.fmt.allocPrint(t.allocator, "SELECT x FROM '{s}' WHERE b < 5", .{path});
@@ -2059,9 +2035,9 @@ test "UPDATE reports the same condition error and hint as SELECT" {
     var diag: Diag = .{};
     var query: zpq.spine.Query = undefined;
     try t.expectError(error.TypeMismatch, query.init(t.allocator, select, .{}, null, &diag));
-    diagnostic_len = 0;
-    zpq.frontend.queryError(error.TypeMismatch, &diag);
-    const expected = try t.allocator.dupe(u8, diagnostic_buffer[0..diagnostic_len]);
+    said.len = 0;
+    zpq.frontend.queryError(said.report(), error.TypeMismatch, &diag);
+    const expected = try t.allocator.dupe(u8, said.text());
     defer t.allocator.free(expected);
     try t.expect(std.mem.indexOf(u8, expected, "quote the number") != null);
 
@@ -2072,9 +2048,9 @@ test "UPDATE reports the same condition error and hint as SELECT" {
     defer stmt.deinit();
     diag = .{};
     try t.expectError(error.TypeMismatch, runUpdate(&stmt, t.io, &.{}, &diag));
-    diagnostic_len = 0;
-    zpq.frontend.queryError(error.TypeMismatch, &diag);
-    try t.expectEqualStrings(expected, diagnostic_buffer[0..diagnostic_len]);
+    said.len = 0;
+    zpq.frontend.queryError(said.report(), error.TypeMismatch, &diag);
+    try t.expectEqualStrings(expected, said.text());
 }
 
 test "CLI exit codes and --summary=json match S3 equivalents for Azure and gs:// errors" {
@@ -2087,12 +2063,9 @@ test "CLI exit codes and --summary=json match S3 equivalents for Azure and gs://
     try t.expectEqual(@as(u8, 1), queryExitCode(error.OpenFailed, false));
 
     const saved_machine = machine_diagnostics;
-    const saved_fn = zpq.frontend.diagnostic_fn;
     machine_diagnostics = true;
-    zpq.frontend.diagnostic_fn = captureSqlDiagnostic;
     defer {
         machine_diagnostics = saved_machine;
-        zpq.frontend.diagnostic_fn = saved_fn;
     }
 
     const secret = "CLI_SAS_SECRET_777";
@@ -2130,10 +2103,10 @@ test "CLI exit codes and --summary=json match S3 equivalents for Azure and gs://
         },
     };
     for (cases) |case| {
-        diagnostic_len = 0;
+        said.len = 0;
         var diag: Diag = .{};
         Diag.setInput(&diag, case.input, case.cause);
-        zpq.frontend.queryError(case.err, &diag);
+        zpq.frontend.queryError(reporter(), case.err, &diag);
         var buf: std.Io.Writer.Allocating = .init(t.allocator);
         defer buf.deinit();
         try emitErrorTo(&buf.writer, case.err);

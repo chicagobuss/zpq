@@ -7,6 +7,7 @@ const thrift = @import("../../core/thrift.zig");
 const column_types = @import("../../core/parquet/column_types.zig");
 const metadata = @import("../../core/parquet/metadata.zig");
 const Diag = @import("../../core/diag.zig").Diag;
+const Report = @import("../../core/remote_url.zig").Report;
 const csv = @import("../../engine/csv_write.zig");
 const csv_reader = @import("csv.zig");
 const csv_types = @import("../../core/csv/types.zig");
@@ -45,6 +46,8 @@ pub const Use = struct {
     limited: bool = false,
     /// What the bytes of a CSV file are mapped from.
     csv_file: ?Fs.Mapped = null,
+    /// Where it is said what is the matter with a name that has a `*`.
+    report: Report = .{},
     /// For whoever has only a part of a table. By name that is asked for: which part of the file is meant, and in which
     /// version. All of any if there are none. With them each name is that of a file somebody has found, not a pattern.
     pieces: []const Piece = &.{},
@@ -196,7 +199,7 @@ pub fn describeMany(
             const expanded: []const []const u8 = if (literal)
                 &.{inp}
             else
-                try @import("../../frontend.zig").expandGlob(listing.allocator(), io, inp, .empty, null);
+                try @import("../../frontend.zig").expandGlob(listing.allocator(), io, inp, .empty, null, use.report);
             if (expanded.len == 0) return error.NoFiles;
             for (expanded) |path| {
                 if (any_remote and isCsv(path, &.{}, input_format)) return error.CsvRemoteInput;

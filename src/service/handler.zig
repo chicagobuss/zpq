@@ -429,17 +429,6 @@ pub fn handleWithColumns(io: std.Io, allocator: std.mem.Allocator, env: std.proc
     return allocator.dupe(u8, "{\"error\":\"bad_json\",\"reason\":\"NotAnObject\"}");
 }
 
-// Each caller owns diagnostics and parsing state; concurrent requests must never share query state.
-threadlocal var sql_message: [16 * 1024]u8 = undefined;
-threadlocal var sql_message_len: usize = 0;
-
-fn captureSqlMessage(message_in: []const u8) void {
-    const message = zpq.frontend.withoutCommand(message_in);
-    const n = @min(message.len, sql_message.len - sql_message_len);
-    @memcpy(sql_message[sql_message_len..][0..n], message[0..n]);
-    sql_message_len += n;
-}
-
 /// Whether this program includes the SQL frontend (`-Dsql=true`, always true for libzpq).
 const has_sql = zpq.has_sql;
 const no_sql_message = "this build has no SQL frontend (built with -Dsql=false)";
@@ -478,8 +467,7 @@ fn runSpine(
     asked: ?*const worker.Asked,
 ) ![]u8 {
     const answers = @import("answer.zig");
-    const captured: Captured = .begin();
-    defer captured.end();
+    var said: zpq.frontend.Said = .{};
     var diag: Diag = .{};
     var capped: Capped = .{ .parent = allocator, .cap = result_cap.memory() };
     const setting: answers.Setting = .{
@@ -492,7 +480,7 @@ fn runSpine(
         .workers = workersOf(options.parallelism, env),
         .scan_all = options.scan_all,
         .trust_stats = options.trust_stats,
-        .admit = admission(pool, env, options.max_memory),
+        .admit = admission(pool, env, options.max_memory, said.report()),
         .profiler = options.profiler,
         .trace = trace,
         .diag = &diag,
@@ -508,7 +496,7 @@ fn runSpine(
             if (joins and no_memory and diag.detail.memory.join_table) {
                 return engineError(allocator, error.JoinBuildExceedsBudget, &diag);
             }
-            return withTypes(setting, part, err, try explained(allocator, err, &diag));
+            return withTypes(setting, part, err, try explained(allocator, err, &diag, &said));
         };
         return result_cap.admit(allocator, answer);
     }
@@ -548,7 +536,7 @@ fn runSpine(
         if (capped.hit or err == error.ResultTooLarge) return resultTooLarge(allocator, result_cap);
         if (err == error.OutOfMemory) return err;
         if (err == error.ProfileUrlConflict) return refusedTrace(allocator, err);
-        return if (asked != null) engineError(allocator, worker.nameOf(err, &diag), &diag) else explained(allocator, err, &diag);
+        return if (asked != null) engineError(allocator, worker.nameOf(err, &diag), &diag) else explained(allocator, err, &diag, &said);
     });
 }
 
@@ -683,41 +671,16 @@ fn flagsOf(req: *const request.Request, pieces: ?[]const zpq.spine.Piece) zpq.sp
     };
 }
 
-/// While it lasts, what this thread would print about a query goes into `sql_message`.
-const Captured = struct {
-    admit: @TypeOf(zpq.core.expr.parse_admit.diagnostic_fn),
-    frontend: @TypeOf(zpq.frontend.diagnostic_fn),
-
-    fn begin() Captured {
-        const before: Captured = .{
-            .admit = zpq.core.expr.parse_admit.diagnostic_fn,
-            .frontend = zpq.frontend.diagnostic_fn,
-        };
-        zpq.core.expr.parse_admit.diagnostic_fn = captureSqlMessage;
-        zpq.frontend.diagnostic_fn = captureSqlMessage;
-        sql_message_len = 0;
-        return before;
-    }
-
-    fn end(before: Captured) void {
-        zpq.core.expr.parse_admit.diagnostic_fn = before.admit;
-        zpq.frontend.diagnostic_fn = before.frontend;
-    }
-};
-
-/// `engineError` with a `"message"`: what the command line says about the same error. Only while a `Captured` lasts.
-fn explained(allocator: std.mem.Allocator, err: anyerror, diag: *const Diag) ![]u8 {
-    zpq.frontend.queryError(err, diag);
+/// `engineError` with a `"message"`: what the command line says about the same error.
+fn explained(allocator: std.mem.Allocator, err: anyerror, diag: *const Diag, said: *zpq.frontend.Said) ![]u8 {
+    zpq.frontend.queryError(said.report(), err, diag);
     const base = try engineError(allocator, err, diag);
     defer allocator.free(base);
     var out: std.Io.Writer.Allocating = .init(allocator);
     defer out.deinit();
     try out.writer.writeAll(base[0 .. base.len - 1]);
     try out.writer.writeAll(",\"message\":");
-    // A diagnostic ends with the newline the CLI prints it with; a JSON string has no use for it.
-    const said = std.mem.trimEnd(u8, sql_message[0..sql_message_len], "\n");
-    const message = if (said.len > 0) said else @errorName(err);
-    try engine.writeRedactedJsonQuoted(&out.writer, message);
+    try engine.writeRedactedJsonQuoted(&out.writer, said.textOf(err));
     try out.writer.writeByte('}');
     return out.toOwnedSlice();
 }
@@ -844,8 +807,8 @@ fn resultTooLarge(allocator: std.mem.Allocator, cap: ResultCap) ![]u8 {
     );
 }
 
-/// How far the parser may go with a request, and where its words go. Only while a `Captured` lasts.
-fn admission(pool: *const PersistentPool, env: std.process.Environ, memory: usize) zpq.spine.Admit {
+/// How far the parser may go with a request, and where its words go.
+fn admission(pool: *const PersistentPool, env: std.process.Environ, memory: usize, report: zpq.frontend.Report) zpq.spine.Admit {
     const setting = zpq.core.system.winEnvValue(env, "ZPQ_MAX_EXPRESSION_DEPTH");
     const operator = if (setting) |v| zpq.core.limits.parseDepth(v) else null;
     return .{
@@ -855,7 +818,7 @@ fn admission(pool: *const PersistentPool, env: std.process.Environ, memory: usiz
         },
         .max_memory = memory,
         .knob = if (pool.max_expression_depth != null) .option else .setting,
-        .report = zpq.core.expr.parse_admit.diagnostic_fn,
+        .report = report,
     };
 }
 
@@ -1392,6 +1355,50 @@ test "a multi-stage SQL request answers the rows the CLI prints: CTE, set operat
     try expectStringField(rows, "message", "sql: a subquery used as a value gives more than one row");
 }
 
+test "two requests at once in two threads each get their own messages" {
+    if (comptime zpq.test_skip.lacks(.posix)) return zpq.test_skip.skipNeeding(.posix, "POSIX environment fixture");
+    const Asker = struct {
+        name: []const u8,
+        pool: *PersistentPool,
+        failed: anyerror!void = {},
+
+        fn run(asker: *@This()) void {
+            asker.failed = asker.ask();
+        }
+
+        fn ask(asker: *@This()) !void {
+            var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            const file = "ci/fixtures/parquet/nullable_mix.parquet";
+            // The parser, the list of files, `sql_lower.zig` and `queryError` have a way each to the request's report.
+            const cases = [_][2][]const u8{
+                .{ "NAME", "sql parse error: 1:1: near \\\"NAME\\\": syntax error\\ninvalid SQL" },
+                .{ "SELECT * FROM '/none/NAME/*.parquet'", "cannot open dir /none/NAME\\nfailed to open input file /none/NAME/*.parquet (unknown)" },
+                .{ "SELECT id FROM '" ++ file ++ "' WHERE id < DATE 'NAME'", "sql: invalid DATE literal 'NAME'\\ninvalid value in filter" },
+                .{ "SELECT NAME FROM '" ++ file ++ "'", "unknown column `NAME`" },
+            };
+            for (0..100) |_| for (cases) |case| {
+                const text = try std.mem.replaceOwned(u8, a, case[0], "NAME", asker.name);
+                const body = try std.fmt.allocPrint(a, "{{\"sql\":\"{s}\"}}", .{text});
+                const answer = try handle(std.testing.io, a, .empty, body, asker.pool);
+                const message = try std.mem.replaceOwned(u8, a, case[1], "NAME", asker.name);
+                const begin = std.mem.indexOf(u8, answer, "\"message\":\"").? + "\"message\":\"".len;
+                try std.testing.expectEqualStrings(message, answer[begin .. answer.len - 2]);
+            };
+        }
+    };
+    var pool: PersistentPool = .sized(64 << 20);
+    defer pool.deinit();
+    var other: Asker = .{ .name = "other", .pool = &pool };
+    var one: Asker = .{ .name = "one", .pool = &pool };
+    const thread = try std.Thread.spawn(.{}, Asker.run, .{&other});
+    one.run();
+    thread.join();
+    try one.failed;
+    try other.failed;
+}
+
 test "a rejected filter echoes its expression escaped" {
     const a = std.testing.allocator;
     const expr = "\"a\".\"b\" = 'x\\y'";
@@ -1501,12 +1508,12 @@ test "the operator's ZPQ_MAX_EXPRESSION_DEPTH sets a SQL request's depth limit, 
     const Knob = zpq.spine.Admit.Knob;
     var pool: PersistentPool = .{};
     // No setting: DuckDB's 1000, named as the operator's, and the request's memory budget for the parse.
-    const none = admission(&pool, s3.testEnviron(&.{}), 123 << 20);
+    const none = admission(&pool, s3.testEnviron(&.{}), 123 << 20, .{});
     try std.testing.expectEqual(@as(u32, 1000), none.limits.max_expression_depth);
     try std.testing.expectEqual(Knob.setting, none.knob);
     try std.testing.expectEqual(@as(?usize, 123 << 20), none.max_memory);
     // The operator's setting.
-    const set = admission(&pool, s3.testEnviron(&.{"ZPQ_MAX_EXPRESSION_DEPTH=20000"}), 123 << 20);
+    const set = admission(&pool, s3.testEnviron(&.{"ZPQ_MAX_EXPRESSION_DEPTH=20000"}), 123 << 20, .{});
     try std.testing.expectEqual(@as(u32, 20000), set.limits.max_expression_depth);
     try std.testing.expectEqual(Knob.setting, set.knob);
     // A setting that is no whole number from 1 is not one: the default holds, so a typo never admits more.
@@ -1517,11 +1524,11 @@ test "the operator's ZPQ_MAX_EXPRESSION_DEPTH sets a SQL request's depth limit, 
         "ZPQ_MAX_EXPRESSION_DEPTH=",
     }) |bad| {
         const env: std.process.Environ = .{ .block = .{ .slice = &[_:null]?[*:0]const u8{bad} } };
-        try std.testing.expectEqual(@as(u32, 1000), admission(&pool, env, 123 << 20).limits.max_expression_depth);
+        try std.testing.expectEqual(@as(u32, 1000), admission(&pool, env, 123 << 20, .{}).limits.max_expression_depth);
     }
     // An embedding context's own value is the limit, whatever the environment says, and its refusal names the option.
     pool.max_expression_depth = 5000;
-    const own = admission(&pool, s3.testEnviron(&.{"ZPQ_MAX_EXPRESSION_DEPTH=20000"}), 123 << 20);
+    const own = admission(&pool, s3.testEnviron(&.{"ZPQ_MAX_EXPRESSION_DEPTH=20000"}), 123 << 20, .{});
     try std.testing.expectEqual(@as(u32, 5000), own.limits.max_expression_depth);
     try std.testing.expectEqual(Knob.option, own.knob);
 }

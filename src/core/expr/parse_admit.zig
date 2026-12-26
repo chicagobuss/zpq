@@ -10,12 +10,7 @@ const stack_guard = @import("../stack_guard.zig");
 const ledger = @import("../ledger.zig");
 const limits = @import("../limits.zig");
 const remote_url = @import("../remote_url.zig");
-
-pub threadlocal var diagnostic_fn: ?*const fn ([]const u8) void = null;
-
-pub noinline fn diagnosticPrint(comptime fmt: []const u8, args: anytype) void {
-    remote_url.redactPrintTo(diagnostic_fn, fmt, args);
-}
+pub const Report = remote_url.Report;
 
 /// Stack a parse must have left, beyond the guard's margin: the parser keeps its own stack on the heap and every walk
 /// it makes is a loop, so what it takes is a fixed number of frames whatever the query (`stack_tests.zig` measures
@@ -35,8 +30,8 @@ pub const Admit = struct {
     max_memory: ?usize = null,
     /// What raises the depth limit where the query came from, which the refusal names.
     knob: Knob = .none,
-    /// Optional diagnostic callback; when null, messages print to stderr directly.
-    report: ?*const fn ([]const u8) void = null,
+    /// Where the messages about the text go.
+    report: Report = .{},
 
     pub const Knob = enum {
         /// No way to raise it: the WASM build, a test.
@@ -50,17 +45,13 @@ pub const Admit = struct {
     };
 };
 
-pub noinline fn emitRedacted(report: ?*const fn ([]const u8) void, comptime fmt: []const u8, args: anytype) void {
+pub noinline fn emitRedacted(report: Report, comptime fmt: []const u8, args: anytype) void {
     var buffer: [8192]u8 = undefined;
     var shown: [8192]u8 = undefined;
     var fw: std.Io.Writer = .fixed(&buffer);
     fw.print(fmt, args) catch {};
     const text = remote_url.redactQueriesBuf(&shown, fw.buffered());
-    if (report) |cb| cb(text) else std.debug.print("{s}", .{text});
-}
-
-fn emit(report: ?*const fn ([]const u8) void, comptime fmt: []const u8, args: anytype) void {
-    emitRedacted(report, fmt, args);
+    report.pass(text);
 }
 
 /// The parser's memory comes and goes in blocks of its own. It can't handle a refusal, but it stops at the next
@@ -88,16 +79,15 @@ pub fn parseAll(
     lp_arena: *c.arena_t,
     error_msg: *[*c]const u8,
     admit: ?Admit,
-    report: ?*const fn ([]const u8) void,
+    report: Report,
     forms: c_int,
 ) error{ QueryTooDeep, ExceededMemoryBudget, OutOfMemory }![*c]c.LpNodeList {
     if (comptime !build_options.enable_sql) unreachable;
-    const out = report orelse if (admit) |a| a.report else null;
     // Where the thread's stack is unknown (WASI, a host's fiber), the parse's fixed need is not checked.
     if (stack_guard.stackLeft() != null) {
         const room = @frameAddress() -| stack_guard.Guard.start().floor;
         if (room < parse_stack) {
-            emit(out, "sql: this thread has too little stack left to parse the query: {d} KiB may be used, and a parse needs {d} KiB\n", .{
+            emitRedacted(report, "sql: this thread has too little stack left to parse the query: {d} KiB may be used, and a parse needs {d} KiB\n", .{
                 room / 1024, parse_stack / 1024,
             });
             return error.QueryTooDeep;
@@ -117,12 +107,12 @@ pub fn parseAll(
     var code: c_int = -1;
     const stmts = c.lp_parse_all_forms(sql, lp_arena, forms, error_msg, &code);
     if (stmts == null and code == c.LP_ERR_STACK_OVERFLOW) {
-        emit(out, "sql: the query nests deeper than the parser reads: its stack holds {d} entries, and each level of\n" ++
+        emitRedacted(report, "sql: the query nests deeper than the parser reads: its stack holds {d} entries, and each level of\n" ++
             "  parentheses, calls, CASE or subqueries takes at least one\n", .{c.LP_PARSER_STACK_LIMIT});
         return error.QueryTooDeep;
     }
     if (stmts == null and code == c.LP_ERR_MEMORY_LIMIT) return error.ExceededMemoryBudget;
-    if (stmts != null) if (admit) |a| try admitDepth(stmts, a, out);
+    if (stmts != null) if (admit) |a| try admitDepth(stmts, a, report);
     return stmts;
 }
 
@@ -130,7 +120,7 @@ pub fn parseAll(
 fn admitDepth(
     stmts: [*c]c.LpNodeList,
     admit: Admit,
-    report: ?*const fn ([]const u8) void,
+    report: Report,
 ) error{ QueryTooDeep, OutOfMemory }!void {
     const list = stmts.*;
     var deepest: u64 = 0;
@@ -151,7 +141,7 @@ fn admitDepth(
     };
     // DuckDB's own limit is the default's, and says so where it is still the one in force.
     const same = if (limit == limits.default.max_expression_depth) ", as DuckDB's is" else "";
-    emit(
+    emitRedacted(
         report,
         "sql: the query's expressions are {d} levels deep and the limit is {d}{s}{s}\n",
         .{ depth, limit, same, raise },
@@ -183,7 +173,7 @@ fn levelsOf(sql: [:0]const u8) !c_long {
     const lp_arena = c.arena_create(64 * 1024) orelse return error.OutOfMemory;
     defer c.arena_destroy(lp_arena);
     var message: [*c]const u8 = null;
-    const stmts = try parseAll(sql, lp_arena, &message, null, null, c.LP_ALL_FORMS);
+    const stmts = try parseAll(sql, lp_arena, &message, null, .{}, c.LP_ALL_FORMS);
     try std.testing.expect(stmts != null and stmts.*.count == 1);
     var levels: c_long = 0;
     try std.testing.expectEqual(@as(c_int, 0), c.lp_expr_depth(stmts.*.items[0], &levels));
@@ -198,18 +188,21 @@ fn chainSql(a: std.mem.Allocator, head: []const u8, link: []const u8, links: usi
     return out.toOwnedSliceSentinel(a, 0);
 }
 
-fn admitted(sql: [:0]const u8, admit: Admit, said: *std.ArrayList(u8)) !void {
-    const Capture = struct {
-        var out: ?*std.ArrayList(u8) = null;
-        fn take(text: []const u8) void {
-            out.?.appendSlice(std.testing.allocator, text) catch {};
+/// A report that writes to `said`.
+fn into(said: *std.ArrayList(u8)) Report {
+    return .{ .context = said, .write = struct {
+        fn write(context: ?*anyopaque, text: []const u8) void {
+            const out: *std.ArrayList(u8) = @ptrCast(@alignCast(context.?));
+            out.appendSlice(std.testing.allocator, text) catch @panic("out of memory");
         }
-    };
-    Capture.out = said;
+    }.write };
+}
+
+fn admitted(sql: [:0]const u8, admit: Admit, said: *std.ArrayList(u8)) !void {
     const lp_arena = c.arena_create(64 * 1024) orelse return error.OutOfMemory;
     defer c.arena_destroy(lp_arena);
     var message: [*c]const u8 = null;
-    const stmts = try parseAll(sql, lp_arena, &message, admit, Capture.take, c.LP_ALL_FORMS);
+    const stmts = try parseAll(sql, lp_arena, &message, admit, into(said), c.LP_ALL_FORMS);
     try std.testing.expect(stmts != null);
 }
 
@@ -225,14 +218,14 @@ test "comments are skipped, nested block comments whole, and an open one is an e
         .{ .sql = "SELECT a /*/ b */ + 1 FROM t", .plain = "SELECT a + 1 FROM t" },
     };
     for (cases) |case| {
-        const got = try parseAll(case.sql, lp_arena, &message, null, null, c.LP_ALL_FORMS);
-        const want = try parseAll(case.plain, lp_arena, &message, null, null, c.LP_ALL_FORMS);
+        const got = try parseAll(case.sql, lp_arena, &message, null, .{}, c.LP_ALL_FORMS);
+        const want = try parseAll(case.plain, lp_arena, &message, null, .{}, c.LP_ALL_FORMS);
         try std.testing.expect(got != null and want != null);
         try std.testing.expect(c.lp_node_equal(got.*.items[0], want.*.items[0]) != 0);
     }
     for ([_][:0]const u8{ "SELECT a /* x FROM t", "SELECT a /* o /* i */ FROM t" }) |sql| {
         message = null;
-        try std.testing.expect((try parseAll(sql, lp_arena, &message, null, null, c.LP_ALL_FORMS)) == null);
+        try std.testing.expect((try parseAll(sql, lp_arena, &message, null, .{}, c.LP_ALL_FORMS)) == null);
         try std.testing.expect(message != null);
     }
 }
@@ -401,7 +394,7 @@ test "a text zpq wrote itself is not held to the limit, and a user's parse draws
     const lp_arena = c.arena_create(64 * 1024) orelse return error.OutOfMemory;
     defer c.arena_destroy(lp_arena);
     var message: [*c]const u8 = null;
-    try std.testing.expect((try parseAll(sql, lp_arena, &message, null, null, c.LP_ALL_FORMS)) != null);
+    try std.testing.expect((try parseAll(sql, lp_arena, &message, null, .{}, c.LP_ALL_FORMS)) != null);
     errdefer std.debug.print("budget {d} of a text of {d}\n", .{ 64 << 20, sql.len });
     const deep: limits.Limits = .{ .max_expression_depth = 100_000 };
     try admitted(sql, .{ .limits = deep, .max_memory = 64 << 20 }, &said);
@@ -426,7 +419,7 @@ test "a text zpq wrote itself is not held to the limit, and a user's parse draws
     defer c.arena_destroy(lp_small);
     try std.testing.expectError(
         error.ExceededMemoryBudget,
-        parseAll(big, lp_small, &message, .{ .limits = deep, .max_memory = big.len + (1 << 20) }, null, c.LP_ALL_FORMS),
+        parseAll(big, lp_small, &message, .{ .limits = deep, .max_memory = big.len + (1 << 20) }, .{}, c.LP_ALL_FORMS),
     );
     var held: usize = 0;
     c.arena_stats(lp_small, &held, null, null);
@@ -440,13 +433,6 @@ test "parseAll enforces admission before evaluation while leaving syntax errors 
     const a = arena.allocator();
     var said: std.ArrayList(u8) = .empty;
     defer said.deinit(std.testing.allocator);
-    const Capture = struct {
-        var out: ?*std.ArrayList(u8) = null;
-        fn take(text: []const u8) void {
-            out.?.appendSlice(std.testing.allocator, text) catch {};
-        }
-    };
-    Capture.out = &said;
     const outer = try chainSql(a, "SELECT count(*) AS n FROM 't' WHERE id < 1", " + 1", 1_000, "");
     try std.testing.expectError(error.QueryTooDeep, admitted(outer, .{ .knob = .flag }, &said));
     try std.testing.expect(std.mem.indexOf(u8, said.items, "--max-expression-depth raises it") != null);
@@ -462,43 +448,34 @@ test "parseAll enforces admission before evaluation while leaving syntax errors 
         const lp_arena = c.arena_create(64 * 1024) orelse return error.OutOfMemory;
         defer c.arena_destroy(lp_arena);
         var message: [*c]const u8 = null;
-        try std.testing.expect((try parseAll(bad, lp_arena, &message, .{ .report = Capture.take }, null, c.LP_ALL_FORMS)) == null);
+        try std.testing.expect((try parseAll(bad, lp_arena, &message, .{}, into(&said), c.LP_ALL_FORMS)) == null);
         try std.testing.expect(message != null);
     }
     try std.testing.expectEqual(@as(usize, 0), said.items.len);
 }
 
 test "parse_admit: emitRedacted prints what fits above 8 KiB and still scrubs inline SAS (P1-1)" {
-    const Capture = struct {
-        var bytes: [8192]u8 = undefined;
-        var len: usize = 0;
-        fn write(message: []const u8) void {
-            const n = @min(message.len, bytes.len - len);
-            @memcpy(bytes[len..][0..n], message[0..n]);
-            len += n;
-        }
-    };
-
     const a = std.testing.allocator;
     const pad = try a.alloc(u8, 9000);
     defer a.free(pad);
     @memset(pad, 'x');
+    var said: std.ArrayList(u8) = .empty;
+    defer said.deinit(a);
 
     // Over-8 KiB diagnostic is truncated to what fits rather than dropped.
-    Capture.len = 0;
-    emitRedacted(Capture.write, "sql parse error: near '{s}'\n", .{pad});
-    try std.testing.expectEqual(@as(usize, 8192), Capture.len);
-    try std.testing.expect(std.mem.startsWith(u8, Capture.bytes[0..Capture.len], "sql parse error: near 'xxxx"));
+    emitRedacted(into(&said), "sql parse error: near '{s}'\n", .{pad});
+    try std.testing.expectEqual(@as(usize, 8192), said.items.len);
+    try std.testing.expect(std.mem.startsWith(u8, said.items, "sql parse error: near 'xxxx"));
 
     // Over-8 KiB diagnostic with a signed URL still strips the comma-bearing SAS query.
-    Capture.len = 0;
+    said.clearRetainingCapacity();
     const marker = "SAS_MARKER_DO_NOT_PRINT";
     emitRedacted(
-        Capture.write,
+        into(&said),
         "sql parse error: near 'https://exampleaccount.blob.core.windows.net/c/a.parquet?sv=2023-11-03&spr=https,http&sig={s}' {s}\n",
         .{ marker, pad },
     );
-    const out = Capture.bytes[0..Capture.len];
+    const out = said.items;
     try std.testing.expect(out.len > 4096);
     try std.testing.expect(std.mem.startsWith(u8, out, "sql parse error: near 'https://exampleaccount.blob.core.windows.net/c/a.parquet' xxx"));
     try std.testing.expect(std.mem.indexOf(u8, out, marker) == null);
@@ -509,8 +486,8 @@ test "the parser gives its later forms only to a caller who knows them" {
     defer c.arena_destroy(lp_arena);
     var message: [*c]const u8 = null;
     const clause = "SELECT a FROM t QUALIFY a > 1";
-    try std.testing.expect((try parseAll(clause, lp_arena, &message, null, null, 0)) == null);
-    const read = try parseAll(clause, lp_arena, &message, null, null, c.LP_ALL_FORMS);
+    try std.testing.expect((try parseAll(clause, lp_arena, &message, null, .{}, 0)) == null);
+    const read = try parseAll(clause, lp_arena, &message, null, .{}, c.LP_ALL_FORMS);
     try std.testing.expect(read.*.items[0].*.u.select.qualify != null);
     for ([_][:0]const u8{
         "SELECT * EXCLUDE (a) FROM t",
@@ -528,12 +505,12 @@ test "the parser gives its later forms only to a caller who knows them" {
         "SELECT count(*) FROM t GROUP BY ROLLUP ((a, b,))",
     }) |form| {
         errdefer std.debug.print("{s}\n", .{form});
-        try std.testing.expect((try parseAll(form, lp_arena, &message, null, null, 0)) == null);
-        const known = try parseAll(form, lp_arena, &message, null, null, c.LP_ALL_FORMS);
+        try std.testing.expect((try parseAll(form, lp_arena, &message, null, .{}, 0)) == null);
+        const known = try parseAll(form, lp_arena, &message, null, .{}, c.LP_ALL_FORMS);
         try std.testing.expect(known != null);
         const root = known.*.items[0];
         const printed = c.lp_ast_to_sql(root, lp_arena) orelse return error.OutOfMemory;
-        const again = try parseAll(printed, lp_arena, &message, null, null, c.LP_ALL_FORMS);
+        const again = try parseAll(printed, lp_arena, &message, null, .{}, c.LP_ALL_FORMS);
         try std.testing.expect(again != null and c.lp_node_equal(root, again.*.items[0]) != 0);
         try std.testing.expect(c.lp_node_equal(root, c.lp_node_clone(lp_arena, root)) != 0);
     }
@@ -547,8 +524,8 @@ test "the parser gives its later forms only to a caller who knows them" {
         "SELECT (a), ((b)), (SELECT max(a) FROM t) FROM ((SELECT a FROM t) x JOIN u ON ((x.a) = (u.a)))",
     }) |names| {
         errdefer std.debug.print("{s}\n", .{names});
-        const old = try parseAll(names, lp_arena, &message, null, null, 0);
-        const new = try parseAll(names, lp_arena, &message, null, null, c.LP_ALL_FORMS);
+        const old = try parseAll(names, lp_arena, &message, null, .{}, 0);
+        const new = try parseAll(names, lp_arena, &message, null, .{}, c.LP_ALL_FORMS);
         try std.testing.expect(old != null and new != null);
         try std.testing.expect(c.lp_node_equal(old.*.items[0], new.*.items[0]) != 0);
     }

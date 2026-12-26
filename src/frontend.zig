@@ -4,9 +4,37 @@ const zpq = @import("zpq.zig");
 const local_fs = zpq.local_fs;
 const s3 = zpq.io.s3;
 const Diag = zpq.core.diag.Diag;
-/// Receives each diagnostic, bounded to 16 KiB; a longer one is dropped, so the receiver falls back to the error
-/// name. Unset, diagnostics print to stderr whole.
-pub threadlocal var diagnostic_fn: ?*const fn ([]const u8) void = null;
+pub const Report = zpq.core.remote_url.Report;
+
+/// What one request says, for the JSON of its answer: up to 16 KiB, and no command's name.
+pub const Said = struct {
+    buffer: [16 * 1024]u8 = undefined,
+    len: usize = 0,
+
+    /// `said` has to stay where it is.
+    pub fn report(said: *Said) Report {
+        return .{ .context = said, .write = write };
+    }
+
+    fn write(context: ?*anyopaque, message_in: []const u8) void {
+        const said: *Said = @ptrCast(@alignCast(context.?));
+        const message = withoutCommand(message_in);
+        const n = @min(message.len, said.buffer.len - said.len);
+        @memcpy(said.buffer[said.len..][0..n], message[0..n]);
+        said.len += n;
+    }
+
+    /// Without the newline that a message is printed with: a JSON string has no use for it.
+    pub fn text(said: *const Said) []const u8 {
+        return std.mem.trimEnd(u8, said.buffer[0..said.len], "\n");
+    }
+
+    /// Of an error that nobody has said anything about there is at least the name.
+    pub fn textOf(said: *const Said, err: anyerror) []const u8 {
+        return if (said.text().len > 0) said.text() else @errorName(err);
+    }
+};
+
 /// `message` without the CLI's "zpq query: " prefix, for a machine-readable message: a JSON error or a response.
 pub fn withoutCommand(message: []const u8) []const u8 {
     const prefix = "zpq query: ";
@@ -94,89 +122,41 @@ test "frontend: a file on Azure or Google Cloud never asks for AWS keys" {
 }
 
 test "frontend: first-five-minutes failures explain recovery without bare error names" {
-    const Capture = struct {
-        var bytes: [2048]u8 = undefined;
-        var len: usize = 0;
-        fn write(message: []const u8) void {
-            const n = @min(message.len, bytes.len - len);
-            @memcpy(bytes[len..][0..n], message[0..n]);
-            len += n;
-        }
-    };
-    const saved = diagnostic_fn;
-    diagnostic_fn = Capture.write;
-    defer diagnostic_fn = saved;
-    Capture.len = 0;
-    queryError(error.TruncatedPage, &.{});
-    const truncated = Capture.bytes[0..Capture.len];
+    var buffer: [2048]u8 = undefined;
+    const truncated = printed(&buffer, error.TruncatedPage, &.{});
     try std.testing.expect(std.mem.indexOf(u8, truncated, "complete copy") != null);
     try std.testing.expect(std.mem.indexOf(u8, truncated, "TruncatedPage") == null);
-    Capture.len = 0;
-    queryError(error.NoCredentials, &.{});
-    const credentials = Capture.bytes[0..Capture.len];
+    const credentials = printed(&buffer, error.NoCredentials, &.{});
     try std.testing.expect(std.mem.indexOf(u8, credentials, "AWS_ACCESS_KEY_ID") != null);
     try std.testing.expect(std.mem.indexOf(u8, credentials, "S3_NO_SIGN_REQUEST=1") != null);
-    Capture.len = 0;
-    queryError(error.NoSpaceLeft, &.{});
-    const full = Capture.bytes[0..Capture.len];
+    const full = printed(&buffer, error.NoSpaceLeft, &.{});
     try std.testing.expect(std.mem.indexOf(u8, full, "free space") != null);
     try std.testing.expect(std.mem.indexOf(u8, full, "NoSpaceLeft") == null);
-    Capture.len = 0;
-    queryError(error.NoScratchDir, &.{});
-    const scratch = Capture.bytes[0..Capture.len];
+    const scratch = printed(&buffer, error.NoScratchDir, &.{});
     try std.testing.expect(std.mem.indexOf(u8, scratch, "set TMPDIR to a writable directory") != null);
     try std.testing.expect(std.mem.indexOf(u8, scratch, "NoScratchDir") == null);
 
     // What a sentence says isn't followed by the name of the error.
     var diag: Diag = .{};
     Diag.refuse(&diag, "a SELECT needs a FROM", .{});
-    Capture.len = 0;
-    queryError(error.UnsupportedQuery, &diag);
-    try std.testing.expectEqualStrings("sql: a SELECT needs a FROM\n", Capture.bytes[0..Capture.len]);
+    try std.testing.expectEqualStrings("sql: a SELECT needs a FROM\n", printed(&buffer, error.UnsupportedQuery, &diag));
     diag = .{};
     Diag.setInput(&diag, "none.parquet", error.FileNotFound);
-    Capture.len = 0;
-    queryError(error.OpenFailed, &diag);
     try std.testing.expectEqualStrings(
         "zpq query: none.parquet: file not found; check the path and spelling\n",
-        Capture.bytes[0..Capture.len],
+        printed(&buffer, error.OpenFailed, &diag),
     );
 }
 
 test "frontend: WindowArgumentType message lists FLOAT and DOUBLE for SUM and AVG" {
-    const Capture = struct {
-        var bytes: [512]u8 = undefined;
-        var len: usize = 0;
-        fn write(message: []const u8) void {
-            const n = @min(message.len, bytes.len - len);
-            @memcpy(bytes[len..][0..n], message[0..n]);
-            len += n;
-        }
-    };
-    const saved = diagnostic_fn;
-    diagnostic_fn = Capture.write;
-    defer diagnostic_fn = saved;
-    Capture.len = 0;
-    queryError(error.WindowArgumentType, &.{});
-    const msg = Capture.bytes[0..Capture.len];
+    var buffer: [512]u8 = undefined;
+    const msg = printed(&buffer, error.WindowArgumentType, &.{});
     try std.testing.expect(std.mem.indexOf(u8, msg, "signed integers, DECIMAL, FLOAT and DOUBLE") != null);
     try std.testing.expect(std.mem.indexOf(u8, msg, "TIMESTAMP, including INT96, is unsupported") != null);
 }
 
 test "frontend: an S3 refusal prints the request, status, code and message once" {
-    const Capture = struct {
-        var bytes: [2048]u8 = undefined;
-        var len: usize = 0;
-        fn write(message: []const u8) void {
-            const n = @min(message.len, bytes.len - len);
-            @memcpy(bytes[len..][0..n], message[0..n]);
-            len += n;
-        }
-    };
-    const saved = diagnostic_fn;
-    diagnostic_fn = Capture.write;
-    defer diagnostic_fn = saved;
-    Capture.len = 0;
+    var buffer: [2048]u8 = undefined;
     var failure: Diag = .{};
     failure.detail = .{ .s3_request = .{
         .op = .GetObject,
@@ -187,46 +167,54 @@ test "frontend: an S3 refusal prints the request, status, code and message once"
     failure.detail.s3_request.key.set("key");
     failure.detail.s3_request.code.set("NoSuchKey");
     failure.detail.s3_request.message.set("The specified key does not exist.");
-    queryError(error.NoSuchKey, &failure);
-    try std.testing.expectEqualStrings("zpq query: GET s3://bkt/key: 404 NoSuchKey: The specified key does not exist.\n", Capture.bytes[0..Capture.len]);
+    try std.testing.expectEqualStrings("zpq query: GET s3://bkt/key: 404 NoSuchKey: The specified key does not exist.\n", printed(&buffer, error.NoSuchKey, &failure));
 }
 
-pub fn diagnosticPrint(comptime fmt: []const u8, args: anytype) void {
-    zpq.core.remote_url.redactPrintTo(diagnostic_fn, fmt, args);
+/// What `queryError` prints, for tests.
+fn printed(buffer: []u8, err: anyerror, diag: *const Diag) []const u8 {
+    var out: std.Io.Writer = .fixed(buffer);
+    const Buffer = struct {
+        fn write(context: ?*anyopaque, text: []const u8) void {
+            const w: *std.Io.Writer = @ptrCast(@alignCast(context.?));
+            w.writeAll(text) catch {};
+        }
+    };
+    queryError(.{ .context = &out, .write = Buffer.write }, err, diag);
+    return out.buffered();
 }
 
-pub fn queryError(err: anyerror, diag: *const Diag) void {
-    if (diag.detail == .decode and zpq.core.consumer.isDecodeError(err)) return decodeError(err, diag);
-    if (csvError(err, diag)) return;
+pub fn queryError(to: Report, err: anyerror, diag: *const Diag) void {
+    if (diag.detail == .decode and zpq.core.consumer.isDecodeError(err)) return decodeError(to, err, diag);
+    if (csvError(to, err, diag)) return;
     const s3_err: ?anyerror = if (diag.detail == .s3_request) diag.detail.s3_request.err else null;
     if (err == error.NoCredentials or s3_err == @as(?anyerror, error.NoCredentials)) {
         if (isAzureDiag(diag))
-            printAzureNoCredentials(diag)
+            printAzureNoCredentials(to, diag)
         else
-            diagnosticPrint("zpq query: {s}\n", .{failureMessage(error.NoCredentials)});
+            to.print("zpq query: {s}\n", .{failureMessage(error.NoCredentials)});
         return;
     }
     if ((err == error.DnsFailed or s3_err == @as(?anyerror, error.DnsFailed)) and isAzureDiag(diag)) {
-        printAzureDnsFailed(diag);
+        printAzureDnsFailed(to, diag);
         return;
     }
     if (diag.detail == .s3_request) {
         const failure = diag.detail.s3_request;
-        diagnosticPrint("zpq query: {f}\n", .{failure});
+        to.print("zpq query: {f}\n", .{failure});
         const code = failure.code.get();
         if (std.mem.eql(u8, code, "InvalidAccessKeyId") or std.mem.eql(u8, code, "SignatureDoesNotMatch") or
             std.mem.eql(u8, code, "InvalidToken") or std.mem.eql(u8, code, "ExpiredToken"))
-            diagnosticPrint("  check AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY (or S3_ACCESS_KEY_ID and S3_SECRET_ACCESS_KEY)\n", .{});
+            to.print("  check AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY (or S3_ACCESS_KEY_ID and S3_SECRET_ACCESS_KEY)\n", .{});
         return;
     }
-    printDetail(diag);
-    if (querySetupError(err, diag)) return;
+    printDetail(to, diag);
+    if (querySetupError(to, err, diag)) return;
     switch (err) {
-        error.EmptyExpr => diagnosticPrint("zpq query: empty expression\n", .{}),
-        error.UnexpectedChar => diagnosticPrint("zpq query: unexpected character in expression\n", .{}),
-        error.ModuloNotSupported => diagnosticPrint("zpq query: operator % is not supported\n", .{}),
+        error.EmptyExpr => to.print("zpq query: empty expression\n", .{}),
+        error.UnexpectedChar => to.print("zpq query: unexpected character in expression\n", .{}),
+        error.ModuloNotSupported => to.print("zpq query: operator % is not supported\n", .{}),
         error.NestedColumnSelected => switch (diag.detail) {
-            .nested_selected => |n| diagnosticPrint(
+            .nested_selected => |n| to.print(
                 "zpq query: column `{s}` is {s}; row output takes its leaves (e.g. `{s}`){s}. A SELECT of\n" ++
                     "  bare columns in the file's order written with -o keeps it whole\n",
                 .{
@@ -236,378 +224,378 @@ pub fn queryError(err: anyerror, diag: *const Diag) void {
                     if (n.repeated) ", though not repeated ones yet" else "",
                 },
             ),
-            else => diagnosticPrint("zpq query: a nested column is selected where a value is wanted\n", .{}),
+            else => to.print("zpq query: a nested column is selected where a value is wanted\n", .{}),
         },
-        error.ExpressionInPredicate => if (diag.column.len > 0) diagnosticPrint(
+        error.ExpressionInPredicate => if (diag.column.len > 0) to.print(
             "zpq query: `{s}` is an expression; a predicate compares a column with a literal\n",
             .{diag.column.get()},
-        ) else diagnosticPrint(
+        ) else to.print(
             "zpq query: a predicate comparison over an expression is not supported; compare a column with a literal\n",
             .{},
         ),
         error.FileNotFound => if (cleanInput(diag)) |in| {
             if (zpq.core.remote_url.isGsUrl(in))
-                printGsUnsupported(in)
+                printGsUnsupported(to, in)
             else
-                diagnosticPrint("zpq query: Parquet input {s} was not found; check its path or glob pattern\n", .{in});
-        } else diagnosticPrint("zpq query: Parquet input file was not found; check its path or glob pattern\n", .{}),
-        error.UnsupportedFromClause => diagnosticPrint(
+                to.print("zpq query: Parquet input {s} was not found; check its path or glob pattern\n", .{in});
+        } else to.print("zpq query: Parquet input file was not found; check its path or glob pattern\n", .{}),
+        error.UnsupportedFromClause => to.print(
             "zpq query: this FROM clause is not supported; joins require supported table and join forms\n",
             .{},
         ),
-        error.UnexpectedEnd => diagnosticPrint("zpq query: unexpected end of expression\n", .{}),
-        error.BadNumber => diagnosticPrint("zpq query: invalid number in expression\n", .{}),
-        error.UnsupportedCodec => diagnosticPrint(
+        error.UnexpectedEnd => to.print("zpq query: unexpected end of expression\n", .{}),
+        error.BadNumber => to.print("zpq query: invalid number in expression\n", .{}),
+        error.UnsupportedCodec => to.print(
             "zpq query: input uses a compression codec zpq cannot decompress\n",
             .{},
         ),
         error.UnknownColumn => if (diag.column.len > 0)
-            diagnosticPrint("zpq query: unknown column `{s}`\n", .{diag.column.get()})
+            to.print("zpq query: unknown column `{s}`\n", .{diag.column.get()})
         else
-            diagnosticPrint("zpq query: unknown column referenced in expression\n", .{}),
+            to.print("zpq query: unknown column referenced in expression\n", .{}),
         // A parser's ambiguity was named in full by `printDetail`.
         error.AmbiguousColumn => if (diag.column.len > 0 and diag.detail != .ambiguous_column)
-            diagnosticPrint("zpq query: ambiguous column name `{s}`\n", .{diag.column.get()})
+            to.print("zpq query: ambiguous column name `{s}`\n", .{diag.column.get()})
         else
-            diagnosticPrint("zpq query: ambiguous column name\n", .{}),
-        error.UnsupportedColumnType => diagnosticPrint("zpq query: unsupported column type\n", .{}),
-        error.UnterminatedString => diagnosticPrint("zpq query: unterminated string literal in expression\n", .{}),
+            to.print("zpq query: ambiguous column name\n", .{}),
+        error.UnsupportedColumnType => to.print("zpq query: unsupported column type\n", .{}),
+        error.UnterminatedString => to.print("zpq query: unterminated string literal in expression\n", .{}),
         error.TypeMismatch, error.UnsupportedAggType => switch (diag.detail) {
-            .type_mismatch => |m| diagnosticPrint("zpq query: type mismatch in expression `{s}`:\n  {s}\n", .{
+            .type_mismatch => |m| to.print("zpq query: type mismatch in expression `{s}`:\n  {s}\n", .{
                 m.what.get(),
                 if (m.hint.len > 0) m.hint else "not supported for these types",
             }),
             .refused => {},
-            else => diagnosticPrint("zpq query: type mismatch in expression\n", .{}),
+            else => to.print("zpq query: type mismatch in expression\n", .{}),
         },
         error.UnknownFunction => switch (diag.detail) {
-            .type_mismatch => |m| diagnosticPrint("zpq query: unsupported expression `{s}`\n", .{m.what.get()}),
-            else => diagnosticPrint("zpq query: unknown scalar function in expression\n", .{}),
+            .type_mismatch => |m| to.print("zpq query: unsupported expression `{s}`\n", .{m.what.get()}),
+            else => to.print("zpq query: unknown scalar function in expression\n", .{}),
         },
         error.UnsupportedDatePart => switch (diag.detail) {
-            .type_mismatch => |m| diagnosticPrint("zpq query: unsupported part in `{s}`\n", .{m.what.get()}),
-            else => diagnosticPrint("zpq query: unsupported part for date_trunc/date_part\n", .{}),
+            .type_mismatch => |m| to.print("zpq query: unsupported part in `{s}`\n", .{m.what.get()}),
+            else => to.print("zpq query: unsupported part for date_trunc/date_part\n", .{}),
         },
-        error.DateOutOfRange => diagnosticPrint("zpq query: make_date is outside DATE's range, or not a date\n", .{}),
-        error.TimestampOutOfRange => diagnosticPrint("zpq query: timestamp outside the TIMESTAMP range\n", .{}),
-        error.InfiniteDate => diagnosticPrint("zpq query: an infinite DATE has no calendar fields\n", .{}),
-        error.InvalidRegex => diagnosticPrint("zpq query: invalid regular expression or replacement\n", .{}),
-        error.UnsupportedRegex => diagnosticPrint(
+        error.DateOutOfRange => to.print("zpq query: make_date is outside DATE's range, or not a date\n", .{}),
+        error.TimestampOutOfRange => to.print("zpq query: timestamp outside the TIMESTAMP range\n", .{}),
+        error.InfiniteDate => to.print("zpq query: an infinite DATE has no calendar fields\n", .{}),
+        error.InvalidRegex => to.print("zpq query: invalid regular expression or replacement\n", .{}),
+        error.UnsupportedRegex => to.print(
             "zpq query: regular expression uses syntax zpq does not support\n" ++
                 "(\\p classes, \\C, \\Q..\\E, backreferences, or case-insensitive\n" ++
                 "non-ASCII text)\n",
             .{},
         ),
-        error.RegexTooBig => diagnosticPrint("zpq query: regular expression is too large\n", .{}),
-        error.UnknownAggFunc => diagnosticPrint("zpq query: unknown aggregate function in expression\n", .{}),
-        error.WrongArity => diagnosticPrint("zpq query: wrong number of arguments for function\n", .{}),
-        error.BadAggArg => diagnosticPrint("zpq query: invalid argument for aggregate function\n", .{}),
-        error.ExpectedLParen => diagnosticPrint("zpq query: expected '(' in expression\n", .{}),
-        error.ExpectedRParen => diagnosticPrint("zpq query: expected ')' in expression\n", .{}),
-        error.ExpressionTooDeep => diagnosticPrint(
+        error.RegexTooBig => to.print("zpq query: regular expression is too large\n", .{}),
+        error.UnknownAggFunc => to.print("zpq query: unknown aggregate function in expression\n", .{}),
+        error.WrongArity => to.print("zpq query: wrong number of arguments for function\n", .{}),
+        error.BadAggArg => to.print("zpq query: invalid argument for aggregate function\n", .{}),
+        error.ExpectedLParen => to.print("zpq query: expected '(' in expression\n", .{}),
+        error.ExpectedRParen => to.print("zpq query: expected ')' in expression\n", .{}),
+        error.ExpressionTooDeep => to.print(
             "zpq query: expression nests too deeply (limit {d}). Each nesting level\n" ++
                 "materializes another full intermediate column, so very deep expressions\n" ++
                 "can exhaust memory; split the expression or precompute part of it.\n",
             .{zpq.core.expr.parser.MAX_EXPR_DEPTH},
         ),
-        error.Unsigned64Operand => diagnosticPrint(
+        error.Unsigned64Operand => to.print(
             "zpq query: arithmetic and functions over a UINT64 column are not\n" ++
                 "supported (values >= 2^63 do not fit the signed 64-bit expression\n" ++
                 "type). Select, filter, group by or aggregate the column directly.\n",
             .{},
         ),
-        error.ExpectedIdentifier => diagnosticPrint("zpq query: expected column identifier in expression\n", .{}),
-        error.ExpectedWhere => diagnosticPrint("zpq query: expected WHERE keyword in expression\n", .{}),
-        error.ExpectedAggFunc => diagnosticPrint("zpq query: expected aggregate function\n", .{}),
-        error.StarOnlyValidInCount => diagnosticPrint("zpq query: '*' is only valid inside count(*)\n", .{}),
-        error.TrailingTokens => diagnosticPrint("zpq query: trailing tokens after expression\n", .{}),
-        error.GroupKeyAliasRequired => diagnosticPrint("zpq query: non-trivial GROUP BY key requires AS alias\n", .{}),
-        error.BadGroupKey => diagnosticPrint("zpq query: corrupted GROUP BY key framing\n", .{}),
-        error.DuplicateBuildKey => diagnosticPrint(
+        error.ExpectedIdentifier => to.print("zpq query: expected column identifier in expression\n", .{}),
+        error.ExpectedWhere => to.print("zpq query: expected WHERE keyword in expression\n", .{}),
+        error.ExpectedAggFunc => to.print("zpq query: expected aggregate function\n", .{}),
+        error.StarOnlyValidInCount => to.print("zpq query: '*' is only valid inside count(*)\n", .{}),
+        error.TrailingTokens => to.print("zpq query: trailing tokens after expression\n", .{}),
+        error.GroupKeyAliasRequired => to.print("zpq query: non-trivial GROUP BY key requires AS alias\n", .{}),
+        error.BadGroupKey => to.print("zpq query: corrupted GROUP BY key framing\n", .{}),
+        error.DuplicateBuildKey => to.print(
             "zpq query: '{s}' holds a key of {s} twice: this build joins N:1 only\n",
             .{ diag.input orelse "the build", diag.column.get() },
         ),
-        error.JoinNonUnique => diagnosticPrint(
+        error.JoinNonUnique => to.print(
             "zpq query: join lookup keys are not unique after re-rooting; a many-to-many join takes inner joins of local files, with no subquery beside them\n",
             .{},
         ),
-        error.JoinBuildExceedsBudget => diagnosticPrint(
+        error.JoinBuildExceedsBudget => to.print(
             "zpq query: the join's build of '{s}' on {s} does not fit --max-memory\n",
             .{ diag.input orelse "the build", diag.column.get() },
         ),
-        error.JoinNotLocal => diagnosticPrint(
+        error.JoinNotLocal => to.print(
             "zpq query: a join reads local Parquet files in this release, not {s}\n",
             .{diag.input orelse "S3"},
         ),
         error.UnsupportedJoin => if (diag.detail != .refused)
-            diagnosticPrint("zpq query: this form of join isn't supported\n", .{}),
-        error.JoinTooManyTables => diagnosticPrint(
+            to.print("zpq query: this form of join isn't supported\n", .{}),
+        error.JoinTooManyTables => to.print(
             "zpq query: a join reads at most {d} tables\n",
             .{zpq.core.limits.default.join_tables},
         ),
-        error.JoinKeyNotFound => diagnosticPrint(
+        error.JoinKeyNotFound => to.print(
             "zpq query: a join needs one key equality between its tables; expression join keys are not supported\n",
             .{},
         ),
-        error.JoinMultiFileBuild => diagnosticPrint(
+        error.JoinMultiFileBuild => to.print(
             "zpq query: a glob table can only be the scanned side of a join, not a lookup build\n",
             .{},
         ),
-        error.UsingJoinNotSupported => diagnosticPrint(
+        error.UsingJoinNotSupported => to.print(
             "zpq query: JOIN USING supports one column between two tables in this release\n",
             .{},
         ),
-        error.JoinResidualNotSupported => diagnosticPrint(
+        error.JoinResidualNotSupported => to.print(
             "zpq query: a join condition reads both tables beyond its one key equality\n",
             .{},
         ),
-        error.LeftJoinOn => diagnosticPrint(
+        error.LeftJoinOn => to.print(
             "zpq query: a LEFT JOIN's ON is one key equality with the largest table the joins keep, and conditions on its own table\n",
             .{},
         ),
-        error.LeftJoinWhere => diagnosticPrint(
+        error.LeftJoinWhere => to.print(
             "zpq query: a condition outside a LEFT JOIN's ON reads its table; this release reads it only in SELECT, GROUP BY and ORDER BY\n",
             .{},
         ),
-        error.AmbiguousJoinColumn => diagnosticPrint("zpq query: a column name is in both tables of the join; qualify it\n", .{}),
-        error.JoinColumnsShareName => diagnosticPrint(
+        error.AmbiguousJoinColumn => to.print("zpq query: a column name is in both tables of the join; qualify it\n", .{}),
+        error.JoinColumnsShareName => to.print(
             "zpq query: two tables of the join have a column of one name the query reads\n" ++
                 "  (a self join's a.w < b.w); a join carries one column per name in this release\n",
             .{},
         ),
-        error.JoinRowsNotSupported => diagnosticPrint("zpq query: a join or an IN (SELECT ...) must aggregate (or GROUP BY) in this release\n", .{}),
-        error.SubqueryLimitNotSupported => diagnosticPrint(
+        error.JoinRowsNotSupported => to.print("zpq query: a join or an IN (SELECT ...) must aggregate (or GROUP BY) in this release\n", .{}),
+        error.SubqueryLimitNotSupported => to.print(
             "zpq query: an IN (SELECT ...) with LIMIT or OFFSET is not supported in this release\n",
             .{},
         ),
-        error.CorrelatedSubqueryNotSupported => diagnosticPrint(
+        error.CorrelatedSubqueryNotSupported => to.print(
             "zpq query: an IN (SELECT ...) that reads the outer query (a correlated subquery) is not supported in this release\n",
             .{},
         ),
-        error.ExistsSubquery => diagnosticPrint(
+        error.ExistsSubquery => to.print(
             "zpq query: [NOT] EXISTS takes (SELECT ... FROM one table WHERE its_column = outer_alias.column AND\n" ++
                 "  conditions on its own table): key equalities with one table of the outer query, each outer column\n" ++
                 "  qualified, and no aggregate, GROUP BY, HAVING or LIMIT\n",
             .{},
         ),
-        error.JoinColumnNeedsAlias => diagnosticPrint(
+        error.JoinColumnNeedsAlias => to.print(
             "zpq query: a select item computes over a column whose name another table of the join has too;\n" ++
                 "  name the item with AS\n",
             .{},
         ),
-        error.JoinNestedColumn => diagnosticPrint(
+        error.JoinNestedColumn => to.print(
             "zpq query: a join or an IN (SELECT ...) does not read a struct's field by a three-part name (t.s.v) in this release\n",
             .{},
         ),
-        error.JoinRowsShape => diagnosticPrint(
+        error.JoinRowsShape => to.print(
             "zpq query: the rows of a join name their columns: SELECT * is not supported in this one, and an expression needs AS\n",
             .{},
         ),
-        error.JoinRowsFloat => diagnosticPrint(
+        error.JoinRowsFloat => to.print(
             "zpq query: the rows of a join do not show a FLOAT or DOUBLE column in this release ({s}):\n" ++
                 "  that needs rows grouped by a float's exact bits. Aggregate it, CAST it to a DECIMAL, or leave it out\n",
             .{diag.column.get()},
         ),
-        error.JoinRowsExceedBudget => diagnosticPrint(
+        error.JoinRowsExceedBudget => to.print(
             "zpq query: the rows of a join are held in memory in this release, and these do not fit --max-memory;\n" ++
                 "  add a filter or a LIMIT, or aggregate\n",
             .{},
         ),
-        error.JoinKeyType => diagnosticPrint(
+        error.JoinKeyType => to.print(
             "zpq query: the join's key {s} is not an integer, DATE, TIME or TIMESTAMP column stored as INT32 or INT64,\n" ++
                 "  nor a string\n",
             .{diag.column.get()},
         ),
-        error.JoinKeyRange => diagnosticPrint(
+        error.JoinKeyRange => to.print(
             "zpq query: the join's key columns in '{s}' span more values together than fit 63 bits\n",
             .{diag.input orelse "the build"},
         ),
-        error.JoinNotInComposite => diagnosticPrint(
+        error.JoinNotInComposite => to.print(
             "zpq query: NOT IN over more than one key column is not supported; NOT EXISTS is\n",
             .{},
         ),
-        error.JoinPayloadType => diagnosticPrint(
+        error.JoinPayloadType => to.print(
             "zpq query: a column the query reads from '{s}' holds NULLs or a type a join does not carry in this release\n",
             .{diag.input orelse "the build"},
         ),
-        error.JoinIntervalUse => diagnosticPrint(
+        error.JoinIntervalUse => to.print(
             "zpq query: this join can show the INTERVAL column {s}, count it and test it for NULL, but not compare, sort,\n" ++
                 "  group or compute with it, nor hand it to an outer query\n",
             .{diag.column.get()},
         ),
-        error.JoinBytesUse => diagnosticPrint(
+        error.JoinBytesUse => to.print(
             "zpq query: this join can't compute with the UUID or fixed-length binary column {s}, nor hand it to an outer\n" ++
                 "  query; it can show, compare, sort, group and count it\n",
             .{diag.column.get()},
         ),
         error.JoinKeyTypeMismatch => switch (diag.detail) {
-            .type_mismatch => |m| diagnosticPrint("zpq query: the join compares {s} with a key of another SQL type, `{s}`:\n  {s}\n", .{
+            .type_mismatch => |m| to.print("zpq query: the join compares {s} with a key of another SQL type, `{s}`:\n  {s}\n", .{
                 diag.column.get(),
                 m.what.get(),
                 if (m.hint.len > 0) m.hint else "CAST one of them to the type of the other",
             }),
-            else => diagnosticPrint(
+            else => to.print(
                 "zpq query: the join compares {s} with a key of another SQL type; a join's keys must share one\n",
                 .{diag.column.get()},
             ),
         },
-        error.WindowTimestampDefault => diagnosticPrint("zpq query: LAG and LEAD on TIMESTAMP (including Parquet INT96) require a NULL default\n", .{}),
-        error.WindowDefaultType => diagnosticPrint("zpq query: the default of lag / lead does not fit the type of its column\n", .{}),
-        error.WindowSumOverflow => diagnosticPrint("zpq query: a window SUM is out of range for its result type\n", .{}),
-        error.WindowRangeOverflow => diagnosticPrint(
+        error.WindowTimestampDefault => to.print("zpq query: LAG and LEAD on TIMESTAMP (including Parquet INT96) require a NULL default\n", .{}),
+        error.WindowDefaultType => to.print("zpq query: the default of lag / lead does not fit the type of its column\n", .{}),
+        error.WindowSumOverflow => to.print("zpq query: a window SUM is out of range for its result type\n", .{}),
+        error.WindowRangeOverflow => to.print(
             "zpq query: an ORDER BY key plus its RANGE offset leaves the key's type\n" ++
                 "  (38 digits for a DECIMAL, the range of the days a DATE holds)\n",
             .{},
         ),
-        error.WindowRangeCast => diagnosticPrint(
+        error.WindowRangeCast => to.print(
             "zpq query: an ORDER BY key or its RANGE offset needs more than 38 digits once\n" ++
                 "  both are at one scale (DuckDB's Conversion Error)\n",
             .{},
         ),
-        error.WindowRangeOffset => diagnosticPrint(
+        error.WindowRangeOffset => to.print(
             "zpq query: a RANGE offset reaches the wrong way from the ORDER BY key\n" ++
                 "  (DuckDB's Invalid RANGE PRECEDING value)\n",
             .{},
         ),
-        error.WindowRangeKey => diagnosticPrint(
+        error.WindowRangeKey => to.print(
             "zpq query: a RANGE offset needs one ORDER BY key whose type it reaches\n" ++
                 "  (an integer, DECIMAL, DOUBLE, DATE or TIMESTAMP), and an offset that key\n" ++
                 "  takes: a number, or an INTERVAL on a DATE or TIMESTAMP\n",
             .{},
         ),
-        error.WindowColumnType => diagnosticPrint("zpq query: a column of a window query has a type zpq does not carry through a window (nested, INT96, INTERVAL)\n", .{}),
-        error.WindowTooManyRows => diagnosticPrint("zpq query: a window over more than 4294967294 rows is not supported\n", .{}),
-        error.WindowArgumentType => diagnosticPrint("zpq query: this window function does not take that type (SUM and AVG take signed integers, DECIMAL, FLOAT and DOUBLE; TIMESTAMP, including INT96, is unsupported)\n", .{}),
-        error.ForcedRowSortUnsupported => diagnosticPrint("zpq query: forced row sort cannot serve this query\n", .{}),
+        error.WindowColumnType => to.print("zpq query: a column of a window query has a type zpq does not carry through a window (nested, INT96, INTERVAL)\n", .{}),
+        error.WindowTooManyRows => to.print("zpq query: a window over more than 4294967294 rows is not supported\n", .{}),
+        error.WindowArgumentType => to.print("zpq query: this window function does not take that type (SUM and AVG take signed integers, DECIMAL, FLOAT and DOUBLE; TIMESTAMP, including INT96, is unsupported)\n", .{}),
+        error.ForcedRowSortUnsupported => to.print("zpq query: forced row sort cannot serve this query\n", .{}),
         error.ExceededMemoryBudget => {
-            diagnosticPrint("zpq query: the query needs more memory than --max-memory allows\n", .{});
-            if (diag.detail == .memory) diagnosticPrint("  {f}\n", .{diag.detail.memory});
+            to.print("zpq query: the query needs more memory than --max-memory allows\n", .{});
+            if (diag.detail == .memory) to.print("  {f}\n", .{diag.detail.memory});
         },
-        error.DecodeExceededBudget => diagnosticPrint("zpq query: column decode exceeded --max-memory budget\n", .{}),
-        error.NullableNotSupported => diagnosticPrint(
+        error.DecodeExceededBudget => to.print("zpq query: column decode exceeded --max-memory budget\n", .{}),
+        error.NullableNotSupported => to.print(
             "zpq query: nullable values are not supported in this expression\n",
             .{},
         ),
-        error.IntegerOverflowAdd => diagnosticPrint("zpq query: integer overflow in +\n", .{}),
-        error.IntegerOverflowSub => diagnosticPrint("zpq query: integer overflow in -\n", .{}),
-        error.IntegerOverflowMul => diagnosticPrint("zpq query: integer overflow in *\n", .{}),
-        error.IntegerOverflowDiv => diagnosticPrint("zpq query: integer overflow in /\n", .{}),
-        error.DecimalOverflow => diagnosticPrint(
+        error.IntegerOverflowAdd => to.print("zpq query: integer overflow in +\n", .{}),
+        error.IntegerOverflowSub => to.print("zpq query: integer overflow in -\n", .{}),
+        error.IntegerOverflowMul => to.print("zpq query: integer overflow in *\n", .{}),
+        error.IntegerOverflowDiv => to.print("zpq query: integer overflow in /\n", .{}),
+        error.DecimalOverflow => to.print(
             "zpq query: a DECIMAL value needs more digits than its type holds (at\n" ++
                 "most 38): a result, or an operand of + or - brought to their common\n" ++
                 "type; zpq stops rather than return a rounded or wrapped value\n",
             .{},
         ),
-        error.AvgDecimalOverflow => diagnosticPrint(
+        error.AvgDecimalOverflow => to.print(
             "zpq query: an expression over avg() of a DECIMAL needs more digits than its type holds (at\n" ++
                 "most 38); avg() answers its input's type widened by up to four digits. Average a DOUBLE\n" ++
                 "(avg(CAST(x AS DOUBLE))) or a DECIMAL of fewer digits (avg(CAST(x AS DECIMAL(p, s))))\n",
             .{},
         ),
-        error.AvgDecimalScaleTooLarge => diagnosticPrint(
+        error.AvgDecimalScaleTooLarge => to.print(
             "zpq query: a DECIMAL product over avg() would have more than 38 digits after the point;\n" ++
                 "average a DOUBLE (avg(CAST(x AS DOUBLE))) or a DECIMAL of fewer digits\n" ++
                 "(avg(CAST(x AS DECIMAL(p, s)))), or divide by 1.0 to compute it as a DOUBLE\n",
             .{},
         ),
-        error.TooLarge => diagnosticPrint(
+        error.TooLarge => to.print(
             "zpq query: the output would hold a value, record or footer larger\n" ++
                 "than Parquet can describe (a page holds at most 2 GiB)\n",
             .{},
         ),
-        error.TruncatedPage => diagnosticPrint("zpq query: {s}\n", .{failureMessage(err)}),
-        error.NoSpaceLeft, error.OutOfMemory, error.NoScratchDir => diagnosticPrint("zpq query: {s}\n", .{failureMessage(err)}),
-        error.SqlParseError => diagnosticPrint("zpq query: invalid SQL\n", .{}),
-        error.RowGroupTooLarge => diagnosticPrint(
+        error.TruncatedPage => to.print("zpq query: {s}\n", .{failureMessage(err)}),
+        error.NoSpaceLeft, error.OutOfMemory, error.NoScratchDir => to.print("zpq query: {s}\n", .{failureMessage(err)}),
+        error.SqlParseError => to.print("zpq query: invalid SQL\n", .{}),
+        error.RowGroupTooLarge => to.print(
             "zpq query: a row group needs more memory to decode than --max-memory\n" ++
                 "allows, even one aggregate or slice of rows at a time; raise\n" ++
                 "--max-memory or rewrite the file with smaller row groups\n",
             .{},
         ),
-        error.IntegerOverflowRound => diagnosticPrint("zpq query: integer overflow in round\n", .{}),
-        error.IntegerOverflowAbs => diagnosticPrint("zpq query: integer overflow in abs\n", .{}),
-        error.ConversionOutOfRange => diagnosticPrint("zpq query: a CAST value does not fit the type it casts to\n", .{}),
-        error.FloatArithmeticComparison => diagnosticPrint(
+        error.IntegerOverflowRound => to.print("zpq query: integer overflow in round\n", .{}),
+        error.IntegerOverflowAbs => to.print("zpq query: integer overflow in abs\n", .{}),
+        error.ConversionOutOfRange => to.print("zpq query: a CAST value does not fit the type it casts to\n", .{}),
+        error.FloatArithmeticComparison => to.print(
             "zpq query: a WHERE comparison of FLOAT arithmetic is not supported in this release: SQL rounds each\n" ++
                 "step to FLOAT, and zpq computes in DOUBLE; CAST the FLOAT column to DOUBLE to compare in DOUBLE\n",
             .{},
         ),
-        error.ConversionInvalid => diagnosticPrint(
+        error.ConversionInvalid => to.print(
             "zpq query: a text that has to be a number isn't one, or doesn't fit its type;\n" ++
                 "  quote the number to compare as text ('5'), or use TRY_CAST to get NULL\n",
             .{},
         ),
-        error.DecodeInvalidUtf8 => diagnosticPrint("zpq query: decode() input is not valid UTF-8\n", .{}),
-        error.InsufficientPadding => diagnosticPrint("zpq query: lpad/rpad needs padding and its pad text is empty\n", .{}),
-        error.PostAggTypeUnknown => diagnosticPrint(
+        error.DecodeInvalidUtf8 => to.print("zpq query: decode() input is not valid UTF-8\n", .{}),
+        error.InsufficientPadding => to.print("zpq query: lpad/rpad needs padding and its pad text is empty\n", .{}),
+        error.PostAggTypeUnknown => to.print(
             "zpq query: arithmetic on the min or max of an expression or of a FLOAT column is not supported: its\n" ++
                 "SQL type is not one zpq resolves. Use a column of another type, or sum() the expression\n",
             .{},
         ),
-        error.DecimalScaleTooLarge => diagnosticPrint(
+        error.DecimalScaleTooLarge => to.print(
             "zpq query: a DECIMAL product would have more than 38 digits after the\n" ++
                 "point; cast an operand to DOUBLE (divide by 1.0) to compute it inexactly\n",
             .{},
         ),
-        error.InvalidDecimalType => diagnosticPrint(
+        error.InvalidDecimalType => to.print(
             "zpq query: a DECIMAL column declares a precision/scale no DECIMAL can\n" ++
                 "have (precision 1..38, scale 0..precision)\n",
             .{},
         ),
-        error.NestedNotSupported => diagnosticPrint(
+        error.NestedNotSupported => to.print(
             "zpq query: nested columns are not supported in GROUP BY keys\n",
             .{},
         ),
-        error.DivisionByZero => diagnosticPrint("zpq query: division by zero\n", .{}),
-        error.LengthsOnlyColumn => diagnosticPrint(
+        error.DivisionByZero => to.print("zpq query: division by zero\n", .{}),
+        error.LengthsOnlyColumn => to.print(
             "zpq query: a string function read a column decoded to its lengths only; this is a zpq\n" ++
                 "fault, not the query's: please report it with the query (LengthsOnlyColumn)\n",
             .{},
         ),
-        error.UnbalancedParentheses => diagnosticPrint("zpq query: unbalanced parentheses in filter\n", .{}),
-        error.UnsupportedCase => diagnosticPrint(
+        error.UnbalancedParentheses => to.print("zpq query: unbalanced parentheses in filter\n", .{}),
+        error.UnsupportedCase => to.print(
             "zpq query: CASE takes the searched form (CASE WHEN cond THEN v ... END) or a column and\n" ++
                 "literals (CASE c WHEN 1 THEN v ... END), with branches of one common type (DECIMAL\n" ++
                 "branches of one DECIMAL type)\n",
             .{},
         ),
-        error.HavingTypeMismatch => diagnosticPrint(
+        error.HavingTypeMismatch => to.print(
             "zpq query: HAVING compares a result with a value of another type: a number compares with numbers, text with\n" ++
                 "text, and a date or time with one of its own type and unit, as in max(ts) > TIMESTAMP '2024-01-31 12:00:00'\n" ++
                 "or max(CAST(d AS TIMESTAMP)) = max(ts); for a TIME, count the rows instead:\n" ++
                 "count(*) FILTER (WHERE t > '12:00:00') > 0\n",
             .{},
         ),
-        error.FilterTooDeep => diagnosticPrint(
+        error.FilterTooDeep => to.print(
             "zpq query: filter parentheses nest too deeply (limit {d})\n",
             .{zpq.core.filter.parser.MAX_GROUP_DEPTH},
         ),
-        error.PostAggregateTooDeep => diagnosticPrint(
+        error.PostAggregateTooDeep => to.print(
             "zpq query: arithmetic over aggregates nests too deeply (limit {d})\n",
             .{zpq.core.limits.default.post_aggregate_depth},
         ),
-        error.BadOperator => diagnosticPrint("zpq query: invalid operator in filter\n", .{}),
-        error.BadValue => diagnosticPrint("zpq query: invalid value in filter\n", .{}),
-        error.IlikePatternNotAscii => diagnosticPrint(
+        error.BadOperator => to.print("zpq query: invalid operator in filter\n", .{}),
+        error.BadValue => to.print("zpq query: invalid value in filter\n", .{}),
+        error.IlikePatternNotAscii => to.print(
             "zpq query: ILIKE folds ASCII letters only, and the pattern for `{s}` has another character\n",
             .{diag.column.get()},
         ),
-        error.TypedLiteralColumn => diagnosticPrint(
+        error.TypedLiteralColumn => to.print(
             "zpq query: a DATE, TIMESTAMP or DECIMAL literal compares with a column of its own kind, and `{s}` is not one\n",
             .{diag.column.get()},
         ),
-        error.TemporalOutOfRange => diagnosticPrint(
+        error.TemporalOutOfRange => to.print(
             "zpq query: the DATE or TIMESTAMP literal does not convert to `{s}`'s timestamp type (TIMESTAMP reaches\n" ++
                 "year 294247, TIMESTAMP_NS year 2262), so it compares with no value\n",
             .{diag.column.get()},
         ),
-        error.UnsupportedType => diagnosticPrint("zpq query: unsupported type in filter\n", .{}),
-        error.BloomFilterUnsupportedColumn => diagnosticPrint(
+        error.UnsupportedType => to.print("zpq query: unsupported type in filter\n", .{}),
+        error.BloomFilterUnsupportedColumn => to.print(
             "zpq query: --bloom-filter cannot apply to `{s}`: BOOLEAN, INT96, repeated (LIST/MAP)\n" ++
                 "  and FIXED_LEN_BYTE_ARRAY DECIMAL columns take no Bloom filter\n",
             .{diag.column.get()},
         ),
-        error.BloomFilterNeedsRows => diagnosticPrint(
+        error.BloomFilterNeedsRows => to.print(
             "zpq query: --bloom-filter applies to written rows, not to an aggregate\n",
             .{},
         ),
@@ -615,139 +603,139 @@ pub fn queryError(err: anyerror, diag: *const Diag) void {
             .refused, .unsupported => {}, // `printDetail` has said it in a sentence
             else => if (diag.input) |in| {
                 const name = zpq.core.remote_url.stripQuery(in);
-                diagnosticPrint("zpq query: {s} (input file {s})\n", .{ @errorName(err), name });
-            } else diagnosticPrint("zpq query: {s}\n", .{@errorName(err)}),
+                to.print("zpq query: {s} (input file {s})\n", .{ @errorName(err), name });
+            } else to.print("zpq query: {s}\n", .{@errorName(err)}),
         },
     }
 }
 
 /// A column chunk that failed to decode, by where (`Diag.detail.decode`) and why, the error's name last for a script.
-fn querySetupError(err: anyerror, diag: *const Diag) bool {
+fn querySetupError(to: Report, err: anyerror, diag: *const Diag) bool {
     switch (err) {
         // RollbackFailed: UPDATE printed where the files are.
         // QueryTooDeep: the parse printed what nests too deeply and the limit.
         error.BadArgs, error.NoMatches, error.SqlNotCompiledIn, error.RollbackFailed, error.QueryTooDeep => {},
         error.BadSetting => {}, // `Diag.detail` says which
-        error.NoInputs => diagnosticPrint("zpq query: no input files specified\n", .{}),
+        error.NoInputs => to.print("zpq query: no input files specified\n", .{}),
         error.NoFiles => if (cleanInput(diag)) |pattern| {
             if (zpq.core.remote_url.isGsUrl(pattern))
-                printGsUnsupported(pattern)
+                printGsUnsupported(to, pattern)
             else
-                diagnosticPrint("zpq query: no files matched: {s}\n", .{pattern});
-        } else diagnosticPrint("zpq query: no input files specified\n", .{}),
-        error.InputOutputSame => diagnosticPrint("zpq query: input and output must be different files\n", .{}),
-        error.OutputNotRegular => diagnosticPrint("zpq query: output must be a regular file\n", .{}),
-        error.Unsigned64OutOfRange => diagnosticPrint(
+                to.print("zpq query: no files matched: {s}\n", .{pattern});
+        } else to.print("zpq query: no input files specified\n", .{}),
+        error.InputOutputSame => to.print("zpq query: input and output must be different files\n", .{}),
+        error.OutputNotRegular => to.print("zpq query: output must be a regular file\n", .{}),
+        error.Unsigned64OutOfRange => to.print(
             "zpq query: an unsigned 64-bit value of 2^63 or more cannot be used in\n" ++
                 "  integer arithmetic; mix in a float (e.g. `col * 1.0`) to compute in DOUBLE\n",
             .{},
         ),
-        error.DuplicateOutputColumn => diagnosticPrint(
+        error.DuplicateOutputColumn => to.print(
             "zpq query: output column `{s}` is defined more than once;\n" ++
                 "  give each output column (aggregate, GROUP BY key or select item) a distinct name\n",
             .{diag.column.get()},
         ),
-        error.AmbiguousOutputColumn => diagnosticPrint(
+        error.AmbiguousOutputColumn => to.print(
             "zpq query: output column `{s}` names both a GROUP BY key\n" ++
                 "  and an aggregate; rename the aggregate alias\n",
             .{diag.column.get()},
         ),
-        error.EmptyAggregate => diagnosticPrint("zpq query: empty aggregate expression\n", .{}),
-        error.EmptyColumnList => diagnosticPrint("zpq query: --columns names no column\n", .{}),
-        error.AggregateMutexWithSelect => diagnosticPrint(
+        error.EmptyAggregate => to.print("zpq query: empty aggregate expression\n", .{}),
+        error.EmptyColumnList => to.print("zpq query: --columns names no column\n", .{}),
+        error.AggregateMutexWithSelect => to.print(
             "zpq query: aggregate functions are mutually exclusive with --select / --columns\n",
             .{},
         ),
-        error.MissingOutputOrAggregate => diagnosticPrint("zpq query: missing --output or --aggregate\n", .{}),
-        error.SelectAliasRequired => diagnosticPrint("zpq query: a computed select item needs an alias (AS name)\n", .{}),
-        error.SchemaMismatch => diagnosticPrint("zpq query: schema mismatch across inputs\n", .{}),
-        error.StatisticsMismatch => diagnosticPrint(
+        error.MissingOutputOrAggregate => to.print("zpq query: missing --output or --aggregate\n", .{}),
+        error.SelectAliasRequired => to.print("zpq query: a computed select item needs an alias (AS name)\n", .{}),
+        error.SchemaMismatch => to.print("zpq query: schema mismatch across inputs\n", .{}),
+        error.StatisticsMismatch => to.print(
             "zpq query: a join key lies outside the bounds that its file's footer gives; --scan-all uses no statistics\n",
             .{},
         ),
-        error.InvalidUtf8 => diagnosticPrint(
+        error.InvalidUtf8 => to.print(
             "zpq query: column `{s}` holds a STRING value that is not valid UTF-8;\n" ++
                 "  the file is invalid (a STRING, ENUM or JSON column must be UTF-8)\n",
             .{diag.column.get()},
         ),
-        error.InvalidBinaryValue => diagnosticPrint(
+        error.InvalidBinaryValue => to.print(
             "zpq query: column `{s}` holds a UUID or INTERVAL value of the wrong width;\n" ++
                 "  the file is invalid (UUID is 16 bytes, INTERVAL 12)\n",
             .{diag.column.get()},
         ),
         error.InvalidTimeValue => switch (diag.detail) {
-            .invalid_time => |t| diagnosticPrint(
+            .invalid_time => |t| to.print(
                 "zpq query: column `{s}` holds TIME value {d}, outside 00:00:00..24:00:00;\n" ++
                     "  the file is invalid\n",
                 .{ diag.column.get(), t.value },
             ),
-            else => diagnosticPrint(
+            else => to.print(
                 "zpq query: column `{s}` holds a TIME value outside 00:00:00..24:00:00;\n" ++
                     "  the file is invalid\n",
                 .{diag.column.get()},
             ),
         },
-        error.NestedRowOutputNotSupported => if (diag.column.len > 0) diagnosticPrint(
+        error.NestedRowOutputNotSupported => if (diag.column.len > 0) to.print(
             "zpq query: column `{s}` is repeated\n" ++
                 "  (in a LIST or MAP, or a legacy REPEATED field); row output does not\n" ++
                 "  support repeated columns yet\n",
             .{diag.column.get()},
-        ) else diagnosticPrint(
+        ) else to.print(
             "zpq query: repeated columns (LIST, MAP or legacy REPEATED) are not\n" ++
                 "  supported in row output yet\n",
             .{},
         ),
-        error.NestedFilterNotSupported => diagnosticPrint(
+        error.NestedFilterNotSupported => to.print(
             "zpq query: filter column `{s}` is repeated\n" ++
                 "  (in a LIST or MAP, or a legacy REPEATED field); filtering on list\n" ++
                 "  elements is not supported\n",
             .{diag.column.get()},
         ),
-        error.NestedAggregateNotSupported => diagnosticPrint(
+        error.NestedAggregateNotSupported => to.print(
             "zpq query: aggregate argument column `{s}` is repeated\n" ++
                 "  (in a LIST or MAP, or a legacy REPEATED field); aggregating list\n" ++
                 "  elements is not supported\n",
             .{diag.column.get()},
         ),
-        error.NestedGroupKeyNotSupported => diagnosticPrint(
+        error.NestedGroupKeyNotSupported => to.print(
             "zpq query: GROUP BY key column `{s}` is repeated\n" ++
                 "  (in a LIST or MAP, or a legacy REPEATED field); grouping by list\n" ++
                 "  elements is not supported\n",
             .{diag.column.get()},
         ),
-        error.UnlabelledColumn => diagnosticPrint(
+        error.UnlabelledColumn => to.print(
             "zpq query: nested column {s} has no output name of its own:\n" ++
                 "  a top-level column is named like it; name it with --select and AS\n",
             .{diag.column.get()},
         ),
-        error.NestedReencodeNotSupported => diagnosticPrint(
+        error.NestedReencodeNotSupported => to.print(
             "zpq query: nested re-encoding is not supported yet\n",
             .{},
         ),
-        error.INT96ReencodeNotSupported => diagnosticPrint("zpq query: INT96 re-encoding is not supported yet\n", .{}),
-        error.LevelOutOfRange => diagnosticPrint(
+        error.INT96ReencodeNotSupported => to.print("zpq query: INT96 re-encoding is not supported yet\n", .{}),
+        error.LevelOutOfRange => to.print(
             "zpq query: a page holds a repetition or definition level past its\n" ++
                 "  column's maximum (corrupt file)\n",
             .{},
         ),
-        error.IntOutOfRange => diagnosticPrint(
+        error.IntOutOfRange => to.print(
             "zpq query: a page holds a value past its column's 8- or 16-bit integer\n" ++
                 "  type (corrupt file)\n",
             .{},
         ),
-        error.InputChanged, error.SourceChanged => if (diag.input) |path| diagnosticPrint(
+        error.InputChanged, error.SourceChanged => if (diag.input) |path| to.print(
             "zpq query: input '{s}' changed or its generation could not be verified while reading it\n",
             .{path},
-        ) else diagnosticPrint(
+        ) else to.print(
             "zpq query: an input file was truncated or rewritten while the query read it\n",
             .{},
         ),
-        error.Int96OutOfRange => diagnosticPrint(
+        error.Int96OutOfRange => to.print(
             "zpq query: an INT96 timestamp outside 1677-2262 cannot be written as\n" ++
                 "  64-bit nanoseconds\n",
             .{},
         ),
-        error.Int96CastDateOutOfRange => diagnosticPrint("zpq query: CAST(INT96 AS DATE) is outside the DATE range\n", .{}),
+        error.Int96CastDateOutOfRange => to.print("zpq query: CAST(INT96 AS DATE) is outside the DATE range\n", .{}),
         error.Int96CastTimestampOutOfRange,
         error.Int96CastVarcharOutOfRange,
         error.Int96DateTruncOutOfRange,
@@ -756,7 +744,7 @@ fn querySetupError(err: anyerror, diag: *const Diag) bool {
         error.Int96DateDiffOutOfRange,
         error.Int96DateNameOutOfRange,
         error.Int96EpochOutOfRange,
-        => diagnosticPrint("zpq query: {s} has an INT96 instant outside the TIMESTAMP range\n", .{switch (err) {
+        => to.print("zpq query: {s} has an INT96 instant outside the TIMESTAMP range\n", .{switch (err) {
             error.Int96CastTimestampOutOfRange => "CAST AS TIMESTAMP",
             error.Int96CastVarcharOutOfRange => "CAST AS VARCHAR",
             error.Int96DateTruncOutOfRange => "date_trunc",
@@ -767,118 +755,118 @@ fn querySetupError(err: anyerror, diag: *const Diag) bool {
             error.Int96EpochOutOfRange => "epoch, epoch_us or epoch_ms",
             else => unreachable,
         }}),
-        error.Int96EpochNsOutOfRange => diagnosticPrint("zpq query: epoch_ns(INT96) is outside the BIGINT range\n", .{}),
-        error.UnsupportedDecimalPrecision => diagnosticPrint(
+        error.Int96EpochNsOutOfRange => to.print("zpq query: epoch_ns(INT96) is outside the BIGINT range\n", .{}),
+        error.UnsupportedDecimalPrecision => to.print(
             "zpq query: column `{s}` has unsupported decimal precision (> 38)\n",
             .{diag.column.get()},
         ),
-        error.DecimalValueExceedsPrecision => diagnosticPrint(
+        error.DecimalValueExceedsPrecision => to.print(
             "zpq query: column `{s}` has a decimal value exceeding its declared precision\n",
             .{diag.column.get()},
         ),
-        error.UnsupportedLogicalTypeReencode => diagnosticPrint(
+        error.UnsupportedLogicalTypeReencode => to.print(
             "zpq query: cannot preserve the logical annotation while changing its physical type\n",
             .{},
         ),
-        error.FooterSchemaChunkMismatch => diagnosticPrint("zpq query: footer schema chunk mismatch\n", .{}),
-        error.CrossBucketNotSupported => diagnosticPrint("zpq query: cross-bucket queries are not supported\n", .{}),
+        error.FooterSchemaChunkMismatch => to.print("zpq query: footer schema chunk mismatch\n", .{}),
+        error.CrossBucketNotSupported => to.print("zpq query: cross-bucket queries are not supported\n", .{}),
         error.BadS3Url => if (cleanInput(diag)) |in| {
             if (zpq.core.remote_url.isAzureUrl(in)) {
-                printAzureInvalidUrl(in);
+                printAzureInvalidUrl(to, in);
             } else if (zpq.core.remote_url.isGsUrl(in)) {
-                printGsUnsupported(in);
+                printGsUnsupported(to, in);
             } else return false;
         } else return false,
         error.BadInputUrl => if (cleanInput(diag)) |in| {
             if (zpq.core.remote_url.isAzureUrl(in))
-                printAzureInvalidUrl(in)
+                printAzureInvalidUrl(to, in)
             else if (zpq.core.remote_url.isGsUrl(in))
-                printGsUnsupported(in)
+                printGsUnsupported(to, in)
             else
-                diagnosticPrint("zpq query: invalid input S3 URL\n", .{});
-        } else diagnosticPrint("zpq query: invalid input S3 URL\n", .{}),
+                to.print("zpq query: invalid input S3 URL\n", .{});
+        } else to.print("zpq query: invalid input S3 URL\n", .{}),
         error.BadOutputUrl => if (cleanInput(diag)) |in| {
             if (zpq.core.remote_url.isAzureUrl(in))
-                printAzureInvalidUrl(in)
+                printAzureInvalidUrl(to, in)
             else if (zpq.core.remote_url.isGsUrl(in))
-                printGsUnsupported(in)
+                printGsUnsupported(to, in)
             else
-                diagnosticPrint("zpq query: invalid output S3 URL\n", .{});
-        } else diagnosticPrint("zpq query: invalid output S3 URL\n", .{}),
-        error.DamagedAzureSas => if (diag.input) |in| diagnosticPrint(
+                to.print("zpq query: invalid output S3 URL\n", .{});
+        } else to.print("zpq query: invalid output S3 URL\n", .{}),
+        error.DamagedAzureSas => if (diag.input) |in| to.print(
             "zpq query: damaged Azure SAS query on {s} (the signature looks incomplete or contains unencoded characters)\n",
             .{zpq.core.remote_url.stripQuery(in)},
-        ) else diagnosticPrint(
+        ) else to.print(
             "zpq query: damaged Azure SAS query (the signature looks incomplete or contains unencoded characters)\n",
             .{},
         ),
-        error.NoCredentials => diagnosticPrint("zpq query: {s}\n", .{failureMessage(err)}),
-        error.NoRegion => diagnosticPrint("zpq query: no S3 region; set AWS_REGION (or S3_REGION)\n", .{}),
-        error.BadResponse => diagnosticPrint("zpq query: bad S3 HTTP response\n", .{}),
-        error.TailTooSmall => diagnosticPrint("zpq query: file footer metadata tail too small\n", .{}),
-        error.EncryptedFile => if (diag.input) |in| diagnosticPrint(
+        error.NoCredentials => to.print("zpq query: {s}\n", .{failureMessage(err)}),
+        error.NoRegion => to.print("zpq query: no S3 region; set AWS_REGION (or S3_REGION)\n", .{}),
+        error.BadResponse => to.print("zpq query: bad S3 HTTP response\n", .{}),
+        error.TailTooSmall => to.print("zpq query: file footer metadata tail too small\n", .{}),
+        error.EncryptedFile => if (diag.input) |in| to.print(
             "zpq query: input file {s}\n" ++
                 "  is encrypted Parquet; zpq does not decrypt, so it neither reads nor\n" ++
                 "  copies encrypted files\n",
             .{in},
-        ) else diagnosticPrint(
+        ) else to.print(
             "zpq query: an input file is encrypted Parquet; zpq does not decrypt,\n" ++
                 "  so it neither reads nor copies encrypted files\n",
             .{},
         ),
-        error.ExternalColumnChunk => if (diag.input) |in| diagnosticPrint(
+        error.ExternalColumnChunk => if (diag.input) |in| to.print(
             "zpq query: input file {s}\n" ++
                 "  keeps column data in another file (ColumnChunk.file_path); zpq\n" ++
                 "  reads only self-contained files and never follows such a path\n",
             .{in},
-        ) else diagnosticPrint(
+        ) else to.print(
             "zpq query: an input file keeps column data in another file\n" ++
                 "  (ColumnChunk.file_path); zpq reads only self-contained files\n",
             .{},
         ),
-        error.NotParquet, error.BadMagic => if (diag.input) |in| diagnosticPrint(
+        error.NotParquet, error.BadMagic => if (diag.input) |in| to.print(
             "zpq query: input file {s} is not a valid Parquet file ({s})\n",
             .{ in, causeName(diag) },
-        ) else diagnosticPrint("zpq query: input file is not a valid Parquet file\n", .{}),
-        error.AggSumOverflow => diagnosticPrint("zpq query: aggregate sum overflowed integer limits\n", .{}),
-        error.AggIntTooWide => diagnosticPrint(
+        ) else to.print("zpq query: input file is not a valid Parquet file\n", .{}),
+        error.AggSumOverflow => to.print("zpq query: aggregate sum overflowed integer limits\n", .{}),
+        error.AggIntTooWide => to.print(
             "zpq query: a SUM over integers exceeds INT64 (AggIntTooWide), the type of its typed output;\n" ++
                 "use SUM(CAST(x AS DECIMAL(38,0))) for a wider result.\n",
             .{},
         ),
         error.OpenFailed => if (cleanInput(diag)) |in| {
             if (zpq.core.remote_url.isGsUrl(in))
-                printGsUnsupported(in)
+                printGsUnsupported(to, in)
             else if (diag.cause != null and diag.cause.? == error.FileNotFound)
-                diagnosticPrint("zpq query: {s}: {s}\n", .{ in, failureMessage(error.FileNotFound) })
+                to.print("zpq query: {s}: {s}\n", .{ in, failureMessage(error.FileNotFound) })
             else
-                diagnosticPrint("zpq query: failed to open input file {s} ({s})\n", .{ in, causeName(diag) });
-        } else diagnosticPrint("zpq query: failed to open input file\n", .{}),
+                to.print("zpq query: failed to open input file {s} ({s})\n", .{ in, causeName(diag) });
+        } else to.print("zpq query: failed to open input file\n", .{}),
         error.EmptyFile => if (diag.input) |in|
-            diagnosticPrint("zpq query: input file {s} is empty\n", .{zpq.core.remote_url.stripQuery(in)})
+            to.print("zpq query: input file {s} is empty\n", .{zpq.core.remote_url.stripQuery(in)})
         else
-            diagnosticPrint("zpq query: input file is empty\n", .{}),
+            to.print("zpq query: input file is empty\n", .{}),
         error.PathTooLong => if (diag.input) |in|
-            diagnosticPrint("zpq query: input file path {s} too long\n", .{zpq.core.remote_url.stripQuery(in)})
+            to.print("zpq query: input file path {s} too long\n", .{zpq.core.remote_url.stripQuery(in)})
         else
-            diagnosticPrint("zpq query: input file path too long\n", .{}),
+            to.print("zpq query: input file path too long\n", .{}),
         error.RowGroupOutOfRange => if (cleanInput(diag)) |in|
-            diagnosticPrint("zpq query: row group range is past the end of {s}\n", .{in})
+            to.print("zpq query: row group range is past the end of {s}\n", .{in})
         else
-            diagnosticPrint("zpq query: row group range is past the end of the input\n", .{}),
+            to.print("zpq query: row group range is past the end of the input\n", .{}),
         else => return false,
     }
     return true;
 }
 
-fn decodeError(err: anyerror, diag: *const Diag) void {
+fn decodeError(to: Report, err: anyerror, diag: *const Diag) void {
     const at = diag.detail.decode;
     const input = zpq.core.remote_url.stripQuery(at.input);
     var page_buf: [24]u8 = undefined;
     const page = if (at.page) |p| std.fmt.bufPrint(&page_buf, ", page {d}", .{p}) catch "" else "";
     if (err == error.UnsupportedEncoding) if (at.encoding) |encoding| {
         const name = std.enums.tagName(zpq.core.schema.Encoding, encoding) orelse "UNKNOWN";
-        diagnosticPrint("zpq query: cannot decode input file {s}\n" ++
+        to.print("zpq query: cannot decode input file {s}\n" ++
             "  row group {d}, column `{s}`{s}:\n" ++
             "  unsupported encoding {s} (id {d}) (UnsupportedEncoding)\n", .{
             input, at.row_group, at.column.get(), page, name, @backingInt(encoding),
@@ -895,12 +883,12 @@ fn decodeError(err: anyerror, diag: *const Diag) void {
                 "  in its own"
         else
             null;
-        if (why) |text| return diagnosticPrint("zpq query: column `{s}` holds {d} in {s} (row group {d}),\n{s}" ++
+        if (why) |text| return to.print("zpq query: column `{s}` holds {d} in {s} (row group {d}),\n{s}" ++
             " SELECT, CAST the column to one type, and combine them with UNION ALL ({s})\n", .{
             at.column.get(), value, input, at.row_group, text, @errorName(err),
         });
     }
-    diagnosticPrint("zpq query: cannot decode input file {s}\n  row group {d}, column `{s}`{s}:\n  {s} ({s})\n", .{
+    to.print("zpq query: cannot decode input file {s}\n  row group {d}, column `{s}`{s}:\n  {s} ({s})\n", .{
         input, at.row_group, at.column.get(), page, decodeCause(err), @errorName(err),
     });
 }
@@ -938,12 +926,12 @@ fn decodeCause(err: anyerror) []const u8 {
 
 /// The line a failed query's `Diag.detail` adds before the error's own message.
 /// A CSV input's refusal: where (line, byte, column) and why, and what to do. False for any other error.
-fn csvError(err: anyerror, diag: *const Diag) bool {
+fn csvError(to: Report, err: anyerror, diag: *const Diag) bool {
     const path = diag.input orelse "the input";
     switch (err) {
         error.CsvMalformed, error.CsvFieldCount, error.CsvTypeChanged, error.CsvPinnedType => {},
         error.CsvQueryNotSupported => {
-            diagnosticPrint(
+            to.print(
                 "zpq query: a CSV input is written to Parquet: zpq query data.csv -o data.parquet,\n" ++
                     "  whole, by column, filtered or with expressions (--filter, --select, or\n" ++
                     "  SELECT a, b + 1 AS c FROM 'data.csv' WHERE ...), or aggregated, with or without\n" ++
@@ -953,7 +941,7 @@ fn csvError(err: anyerror, diag: *const Diag) bool {
             return true;
         },
         error.CsvJoinNotSupported => {
-            diagnosticPrint(
+            to.print(
                 "zpq query: a join over a CSV input is not supported ({s}); write it to Parquet first\n" ++
                     "  (zpq query data.csv -o data.parquet) and join that\n",
                 .{path},
@@ -961,19 +949,19 @@ fn csvError(err: anyerror, diag: *const Diag) bool {
             return true;
         },
         error.CsvOneInput, error.CsvMixedInputs => {
-            diagnosticPrint("zpq query: give one CSV input per query, and no other input with it\n", .{});
+            to.print("zpq query: give one CSV input per query, and no other input with it\n", .{});
             return true;
         },
         error.CsvRemoteInput => {
-            diagnosticPrint("zpq query: zpq can't read CSV from cloud storage yet; copy the file to a local disk\n", .{});
+            to.print("zpq query: zpq can't read CSV from cloud storage yet; copy the file to a local disk\n", .{});
             return true;
         },
         error.CsvUtf16 => {
-            diagnosticPrint("zpq query: {s} is UTF-16 or UTF-32 text; zpq reads UTF-8 CSV\n", .{path});
+            to.print("zpq query: {s} is UTF-16 or UTF-32 text; zpq reads UTF-8 CSV\n", .{path});
             return true;
         },
         error.CsvEmpty => {
-            diagnosticPrint("zpq query: {s} is empty; a CSV input has at least a header\n", .{path});
+            to.print("zpq query: {s} is empty; a CSV input has at least a header\n", .{path});
             return true;
         },
         else => return false,
@@ -989,26 +977,26 @@ fn csvError(err: anyerror, diag: *const Diag) bool {
         std.fmt.bufPrint(&where_buf, "{s} line {d}, byte {d}", .{ path, c.line, c.byte });
     const at = where catch path;
     switch (err) {
-        error.CsvMalformed => diagnosticPrint(
+        error.CsvMalformed => to.print(
             "zpq query: {s}: {s};\n  zpq reads RFC 4180 CSV (a quote inside a field is doubled), and refuses\n" ++
                 "  rather than guess\n",
             .{ at, c.reason },
         ),
-        error.CsvFieldCount => diagnosticPrint(
+        error.CsvFieldCount => to.print(
             "zpq query: {s}: the record has {d} fields where the first has {d}\n",
             .{ at, c.got, c.expected },
         ),
-        error.CsvTypeChanged => if (c.strict) diagnosticPrint(
+        error.CsvTypeChanged => if (c.strict) to.print(
             "zpq query: {s}: `{s}` is not a {s}, the type the sample gave the column;\n" ++
                 "  without --csv-strict the column widens and the write starts again\n",
             .{ at, c.value.get(), c.type_name.get() },
-        ) else diagnosticPrint(
+        ) else to.print(
             "zpq query: {s}: `{s}` is not a {s}, the type the sample gave the column;\n" ++
                 "  a write to a pipe cannot widen it and start again: write to a file, or give the\n" ++
                 "  column's type with --csv-types\n",
             .{ at, c.value.get(), c.type_name.get() },
         ),
-        error.CsvPinnedType => diagnosticPrint(
+        error.CsvPinnedType => to.print(
             "zpq query: {s}: `{s}` is not a {s}, the type --csv-types gives the column\n",
             .{ at, c.value.get(), c.type_name.get() },
         ),
@@ -1017,22 +1005,22 @@ fn csvError(err: anyerror, diag: *const Diag) bool {
     return true;
 }
 
-fn printDetail(diag: *const Diag) void {
+fn printDetail(to: Report, diag: *const Diag) void {
     const name = diag.column.get();
     switch (diag.detail) {
         .none => {},
-        .ambiguous_column => |a| diagnosticPrint(
+        .ambiguous_column => |a| to.print(
             "{s}: column `{s}` has a name collision: {s}\n",
             .{ @tagName(a.parser), name, a.hint },
         ),
-        .schema_mismatch => |m| diagnosticPrint("schema mismatch: file 0 ({s}) vs file {d} ({s}): '{s}' vs '{s}'\n", .{
+        .schema_mismatch => |m| to.print("schema mismatch: file 0 ({s}) vs file {d} ({s}): '{s}' vs '{s}'\n", .{
             zpq.core.remote_url.stripQuery(m.first_input), m.file, zpq.core.remote_url.stripQuery(diag.input.?), name, m.other.get(),
         }),
         .column_types => |*t| {
-            diagnosticPrint("column `{s}` is {s} in {s} but {s} in {s}", .{
+            to.print("column `{s}` is {s} in {s} but {s} in {s}", .{
                 name, t.first_type.get(), zpq.core.remote_url.stripQuery(t.first_input), t.other_type.get(), zpq.core.remote_url.stripQuery(diag.input.?),
             });
-            diagnosticPrint("{s}\n", .{switch (t.why) {
+            to.print("{s}\n", .{switch (t.why) {
                 .types => ";\n" ++
                     "  read each file in its own SELECT, CAST the column to one type, and combine them with UNION ALL",
                 .too_many_digits => ": one DECIMAL for all files needs more than 38 digits;\n" ++
@@ -1041,32 +1029,32 @@ fn printDetail(diag: *const Diag) void {
                 .over_bigint => ": a UBIGINT may hold a value over the BIGINT maximum;\n  query the files separately",
             }});
         },
-        .is_operand => diagnosticPrint("filter: only `IS NULL` / `IS NOT NULL` are supported after IS\n", .{}),
-        .like_non_string => |l| diagnosticPrint(
+        .is_operand => to.print("filter: only `IS NULL` / `IS NOT NULL` are supported after IS\n", .{}),
+        .like_non_string => |l| to.print(
             "filter: LIKE applies only to string columns (got {s} for `{s}`)\n",
             .{ l.type_name, name },
         ),
-        .non_literal_value => diagnosticPrint(
+        .non_literal_value => to.print(
             "filter: `{s}` can be compared only with a literal (not a column, an\n" ++
                 "  expression or LIKE ... ESCAPE)\n",
             .{name},
         ),
-        .unsupported_type => |ty| diagnosticPrint("column `{s}` has the type {s}, which can't be read yet\n", .{ name, ty.get() }),
-        .unsupported => |what| diagnosticPrint("zpq query: {s} can't be run here yet\n", .{what.get()}),
-        .refused => |why| diagnosticPrint("sql: {s}\n", .{why.get()}),
-        .setting => |s| diagnosticPrint(
+        .unsupported_type => |ty| to.print("column `{s}` has the type {s}, which can't be read yet\n", .{ name, ty.get() }),
+        .unsupported => |what| to.print("zpq query: {s} can't be run here yet\n", .{what.get()}),
+        .refused => |why| to.print("sql: {s}\n", .{why.get()}),
+        .setting => |s| to.print(
             "zpq query: {s} has to be a whole number from {d} to {d}\n",
             .{ s.name, s.least, s.most },
         ),
         // Printed with the error itself.
         .nested_selected, .type_mismatch, .invalid_time, .memory => {},
-        .bare_non_boolean => |b| diagnosticPrint(
+        .bare_non_boolean => |b| to.print(
             "filter: `{s}` alone is a predicate only if it is BOOLEAN (it is {s}); compare it, e.g. `{s} != 0`\n",
             .{ name, b.type_name, name },
         ),
         // The upload logged it to stderr when it happened.
         .s3_request => {},
-        .local_io => |f| diagnosticPrint("local I/O: {s}: {s}, offset {d}, errno {d}\n", .{
+        .local_io => |f| to.print("local I/O: {s}: {s}, offset {d}, errno {d}\n", .{
             diag.input orelse "(input)", @tagName(f.op), f.offset, f.errno,
         }),
         // Printed with the error itself (`csvError`).
@@ -1086,8 +1074,8 @@ fn isAzureDiag(diag: *const Diag) bool {
     return diag.detail == .s3_request and diag.detail.s3_request.provider == .azure;
 }
 
-fn printAzureInvalidUrl(in: []const u8) void {
-    diagnosticPrint(
+fn printAzureInvalidUrl(to: Report, in: []const u8) void {
+    to.print(
         "zpq query: invalid Azure URL '{s}';\n" ++
             "  an Azure URL needs an account, a container, and a blob; set\n" ++
             "  AZURE_STORAGE_ACCOUNT or write\n" ++
@@ -1096,9 +1084,9 @@ fn printAzureInvalidUrl(in: []const u8) void {
     );
 }
 
-fn printAzureNoCredentials(diag: *const Diag) void {
+fn printAzureNoCredentials(to: Report, diag: *const Diag) void {
     if (cleanInput(diag)) |in| {
-        diagnosticPrint(
+        to.print(
             "zpq query: Azure credentials are missing for {s};\n" ++
                 "  set AZURE_STORAGE_KEY, AZURE_STORAGE_SAS_TOKEN, AZURE_STORAGE_ACCESS_TOKEN,\n" ++
                 "  or AZURE_STORAGE_CONNECTION_STRING (or pass a ?sas query on the URL, or set\n" ++
@@ -1111,7 +1099,7 @@ fn printAzureNoCredentials(diag: *const Diag) void {
         const f = diag.detail.s3_request;
         if (f.bucket.len > 0) {
             if (f.key.len > 0) {
-                diagnosticPrint(
+                to.print(
                     "zpq query: Azure credentials are missing for az://{s}/{s};\n" ++
                         "  set AZURE_STORAGE_KEY, AZURE_STORAGE_SAS_TOKEN, AZURE_STORAGE_ACCESS_TOKEN,\n" ++
                         "  or AZURE_STORAGE_CONNECTION_STRING (or pass a ?sas query on the URL, or set\n" ++
@@ -1119,7 +1107,7 @@ fn printAzureNoCredentials(diag: *const Diag) void {
                     .{ f.bucket.get(), zpq.core.remote_url.stripQuery(f.key.get()) },
                 );
             } else {
-                diagnosticPrint(
+                to.print(
                     "zpq query: Azure credentials are missing for az://{s};\n" ++
                         "  set AZURE_STORAGE_KEY, AZURE_STORAGE_SAS_TOKEN, AZURE_STORAGE_ACCESS_TOKEN,\n" ++
                         "  or AZURE_STORAGE_CONNECTION_STRING (or pass a ?sas query on the URL, or set\n" ++
@@ -1130,7 +1118,7 @@ fn printAzureNoCredentials(diag: *const Diag) void {
             return;
         }
     }
-    diagnosticPrint(
+    to.print(
         "zpq query: Azure credentials are missing;\n" ++
             "  set AZURE_STORAGE_KEY, AZURE_STORAGE_SAS_TOKEN, AZURE_STORAGE_ACCESS_TOKEN,\n" ++
             "  or AZURE_STORAGE_CONNECTION_STRING (or pass a ?sas query on the URL, or set\n" ++
@@ -1139,15 +1127,15 @@ fn printAzureNoCredentials(diag: *const Diag) void {
     );
 }
 
-fn printAzureDnsFailed(diag: *const Diag) void {
+fn printAzureDnsFailed(to: Report, diag: *const Diag) void {
     if (cleanInput(diag)) |in| {
-        diagnosticPrint(
+        to.print(
             "zpq query: could not resolve the Azure storage host for {s} (DnsFailed);\n" ++
                 "  check AZURE_STORAGE_ACCOUNT (or the account in the URL) and AZURE_STORAGE_ENDPOINT\n",
             .{in},
         );
     } else {
-        diagnosticPrint(
+        to.print(
             "zpq query: could not resolve the Azure storage host (DnsFailed);\n" ++
                 "  check AZURE_STORAGE_ACCOUNT (or the account in the URL) and AZURE_STORAGE_ENDPOINT\n",
             .{},
@@ -1155,8 +1143,8 @@ fn printAzureDnsFailed(diag: *const Diag) void {
     }
 }
 
-fn printGsUnsupported(in: []const u8) void {
-    diagnosticPrint(
+fn printGsUnsupported(to: Report, in: []const u8) void {
+    to.print(
         "zpq query: gs:// URLs are not supported directly ({s}); read Google Cloud Storage\n" ++
             "  through its S3-compatible endpoint using s3://<bucket>/<key> with\n" ++
             "  S3_ENDPOINT_URL=https://storage.googleapis.com, S3_REGION=auto, and HMAC\n" ++
@@ -1166,23 +1154,7 @@ fn printGsUnsupported(in: []const u8) void {
 }
 
 test "frontend: Azure and gs:// first-impression error messages name what to set, keep typed URL, and strip SAS" {
-    const Capture = struct {
-        var bytes: [4096]u8 = undefined;
-        var len: usize = 0;
-        fn write(message: []const u8) void {
-            const n = @min(message.len, bytes.len - len);
-            @memcpy(bytes[len..][0..n], message[0..n]);
-            len += n;
-        }
-        fn run(err: anyerror, diag: *const Diag) []const u8 {
-            len = 0;
-            queryError(err, diag);
-            return bytes[0..len];
-        }
-    };
-    const saved = diagnostic_fn;
-    diagnostic_fn = Capture.write;
-    defer diagnostic_fn = saved;
+    var buffer: [4096]u8 = undefined;
 
     const secret = "TOPSECRET_SAS_MARKER_999";
 
@@ -1195,7 +1167,7 @@ test "frontend: Azure and gs:// first-impression error messages name what to set
     }) |url| {
         var d: Diag = .{};
         d.input = url;
-        const msg = Capture.run(error.BadS3Url, &d);
+        const msg = printed(&buffer, error.BadS3Url, &d);
         try std.testing.expect(std.mem.indexOf(u8, msg, "invalid Azure URL '") != null);
         try std.testing.expect(std.mem.indexOf(u8, msg, url) != null);
         try std.testing.expect(std.mem.indexOf(u8, msg, "AZURE_STORAGE_ACCOUNT") != null);
@@ -1205,7 +1177,7 @@ test "frontend: Azure and gs:// first-impression error messages name what to set
     {
         var d: Diag = .{};
         d.input = "az://my-container/file.parquet?sv=2022-11-02&sig=" ++ secret;
-        const msg = Capture.run(error.BadOutputUrl, &d);
+        const msg = printed(&buffer, error.BadOutputUrl, &d);
         try std.testing.expect(std.mem.indexOf(u8, msg, "invalid Azure URL 'az://my-container/file.parquet'") != null);
         try std.testing.expect(std.mem.indexOf(u8, msg, secret) == null);
     }
@@ -1222,7 +1194,7 @@ test "frontend: Azure and gs:// first-impression error messages name what to set
             .key = .of("file.parquet"),
             .err = error.NoCredentials,
         } };
-        const msg = Capture.run(error.NoCredentials, &d);
+        const msg = printed(&buffer, error.NoCredentials, &d);
         try std.testing.expect(std.mem.indexOf(u8, msg, "Azure credentials are missing for abfss://c@acct.dfs.core.windows.net/file.parquet;") != null);
         try std.testing.expect(std.mem.indexOf(u8, msg, "AZURE_STORAGE_KEY") != null);
         try std.testing.expect(std.mem.indexOf(u8, msg, "AZURE_STORAGE_SAS_TOKEN") != null);
@@ -1235,7 +1207,7 @@ test "frontend: Azure and gs:// first-impression error messages name what to set
     {
         var d: Diag = .{};
         d.input = "https://acct.blob.core.windows.net/c/file.parquet?sv=2022-11-02&sig=" ++ secret;
-        const msg = Capture.run(error.NoCredentials, &d);
+        const msg = printed(&buffer, error.NoCredentials, &d);
         try std.testing.expect(std.mem.indexOf(u8, msg, "Azure credentials are missing for https://acct.blob.core.windows.net/c/file.parquet;") != null);
         try std.testing.expect(std.mem.indexOf(u8, msg, secret) == null);
     }
@@ -1252,7 +1224,7 @@ test "frontend: Azure and gs:// first-impression error messages name what to set
             .key = .of("file.parquet"),
             .err = error.DnsFailed,
         } };
-        const msg = Capture.run(error.DnsFailed, &d);
+        const msg = printed(&buffer, error.DnsFailed, &d);
         try std.testing.expect(std.mem.indexOf(u8, msg, "could not resolve the Azure storage host for az://my-container/file.parquet (DnsFailed)") != null);
         try std.testing.expect(std.mem.indexOf(u8, msg, "AZURE_STORAGE_ACCOUNT") != null);
         try std.testing.expect(std.mem.indexOf(u8, msg, "AZURE_STORAGE_ENDPOINT") != null);
@@ -1260,7 +1232,7 @@ test "frontend: Azure and gs:// first-impression error messages name what to set
     {
         var d: Diag = .{};
         d.input = "abfss://c@nonexistent.dfs.core.windows.net/file.parquet?sv=2022-11-02&sig=" ++ secret;
-        const msg = Capture.run(error.DnsFailed, &d);
+        const msg = printed(&buffer, error.DnsFailed, &d);
         try std.testing.expect(std.mem.indexOf(u8, msg, "abfss://c@nonexistent.dfs.core.windows.net/file.parquet") != null);
         try std.testing.expect(std.mem.indexOf(u8, msg, secret) == null);
     }
@@ -1270,7 +1242,7 @@ test "frontend: Azure and gs:// first-impression error messages name what to set
         var d: Diag = .{};
         d.input = "gs://my-bucket/file.parquet";
         d.cause = error.FileNotFound;
-        const msg = Capture.run(err, &d);
+        const msg = printed(&buffer, err, &d);
         try std.testing.expect(std.mem.indexOf(u8, msg, "gs:// URLs are not supported directly (gs://my-bucket/file.parquet)") != null);
         try std.testing.expect(std.mem.indexOf(u8, msg, "S3_ENDPOINT_URL=https://storage.googleapis.com") != null);
         try std.testing.expect(std.mem.indexOf(u8, msg, "S3_REGION=auto") != null);
@@ -1286,11 +1258,11 @@ fn causeName(diag: *const Diag) []const u8 {
 /// Only `*` is supported as a wildcard, in the basename only — covers
 /// the duckdb-style `prefix/*.parquet` shape we want for the demo.
 /// The paths returned are in `arena`, a plain one's copy included: callers keep them in maps and diagnostics.
-pub fn expandGlob(arena: std.mem.Allocator, io: std.Io, pattern: []const u8, env: std.process.Environ, diag: ?*Diag) ![][]const u8 {
+pub fn expandGlob(arena: std.mem.Allocator, io: std.Io, pattern: []const u8, env: std.process.Environ, diag: ?*Diag, to: Report) ![][]const u8 {
     // Remote URL patterns (s3:// or Azure Blob): plain URLs pass through;
     // globbed URLs go through S3 ListObjectsV2 or Azure List Blobs.
     if (zpq.core.remote_url.isRemoteUrl(pattern)) {
-        return expandS3Glob(arena, pattern, env, diag);
+        return expandS3Glob(arena, pattern, env, diag, to);
     }
 
     if (std.mem.indexOfScalar(u8, pattern, '*') == null) {
@@ -1299,20 +1271,20 @@ pub fn expandGlob(arena: std.mem.Allocator, io: std.Io, pattern: []const u8, env
         return single;
     }
 
-    if (@import("builtin").os.tag == .windows) return expandWindowsGlob(arena, io, pattern);
+    if (@import("builtin").os.tag == .windows) return expandWindowsGlob(arena, io, pattern, to);
 
     const last_slash = std.mem.lastIndexOfScalar(u8, pattern, '/');
     const dir_path: []const u8 = if (last_slash) |i| pattern[0..i] else ".";
     const basename: []const u8 = if (last_slash) |i| pattern[i + 1 ..] else pattern;
 
     if (std.mem.indexOfScalar(u8, dir_path, '*') != null) {
-        diagnosticPrint("zpq query: glob in directory portion not supported: {s}\n", .{zpq.core.remote_url.stripQuery(pattern)});
+        to.print("zpq query: glob in directory portion not supported: {s}\n", .{zpq.core.remote_url.stripQuery(pattern)});
         return error.BadArgs;
     }
 
     const names = local_fs.listFiles(arena, io, dir_path) catch |err| {
         if (err == error.OutOfMemory) return err;
-        diagnosticPrint("zpq query: cannot open dir {s}\n", .{zpq.core.remote_url.stripQuery(dir_path)});
+        to.print("zpq query: cannot open dir {s}\n", .{zpq.core.remote_url.stripQuery(dir_path)});
         return error.OpenFailed;
     };
     var out: std.ArrayList([]const u8) = .empty;
@@ -1332,14 +1304,14 @@ pub fn expandGlob(arena: std.mem.Allocator, io: std.Io, pattern: []const u8, env
     return out.items;
 }
 
-fn expandWindowsGlob(arena: std.mem.Allocator, io: std.Io, pattern: []const u8) ![][]const u8 {
+fn expandWindowsGlob(arena: std.mem.Allocator, io: std.Io, pattern: []const u8, to: Report) ![][]const u8 {
     const dir = windowsGlobFolder(pattern) catch |err| {
-        diagnosticPrint("zpq query: glob in directory portion not supported: {s}\n", .{zpq.core.remote_url.stripQuery(pattern)});
+        to.print("zpq query: glob in directory portion not supported: {s}\n", .{zpq.core.remote_url.stripQuery(pattern)});
         return err;
     };
     const names = local_fs.listFiles(arena, io, dir) catch |err| {
         if (err == error.OutOfMemory) return err;
-        diagnosticPrint("zpq query: cannot open dir {s}\n", .{zpq.core.remote_url.stripQuery(dir)});
+        to.print("zpq query: cannot open dir {s}\n", .{zpq.core.remote_url.stripQuery(dir)});
         return error.OpenFailed;
     };
     return windowsGlobMatches(arena, pattern, names);
@@ -1389,6 +1361,7 @@ fn expandS3Glob(
     pattern: []const u8,
     env: std.process.Environ,
     diag: ?*Diag,
+    to: Report,
 ) ![][]const u8 {
     // Strict opening classification: refuse damaged SAS queries before touching Azure or expanding globs.
     const pat_path, const pat_query, const has_params = switch (zpq.core.remote_url.classifyAzureOpenQuery(pattern)) {
@@ -1397,7 +1370,7 @@ fn expandS3Glob(
         .literal => |p| .{ p, "", false },
         .damaged_sas => |clean| {
             Diag.setInput(diag, clean, error.DamagedAzureSas);
-            diagnosticPrint(
+            to.print(
                 "zpq query: damaged Azure SAS query on {s} (the signature looks incomplete or contains unencoded characters)\n",
                 .{clean},
             );
@@ -1411,7 +1384,7 @@ fn expandS3Glob(
         return single;
     }
     if (has_params) {
-        diagnosticPrint("zpq query: remote glob does not accept query parameters: {s}\n", .{zpq.core.remote_url.stripQuery(pattern)});
+        to.print("zpq query: remote glob does not accept query parameters: {s}\n", .{zpq.core.remote_url.stripQuery(pattern)});
         return error.BadS3Url;
     }
 
@@ -1419,11 +1392,11 @@ fn expandS3Glob(
     // sits before the wildcard.
     const star_pos = std.mem.indexOfScalar(u8, pat_path, '*').?;
     const last_slash = std.mem.lastIndexOfScalar(u8, pat_path[0..star_pos], '/') orelse {
-        diagnosticPrint("zpq query: remote glob needs a prefix path: {s}\n", .{zpq.core.remote_url.stripQuery(pattern)});
+        to.print("zpq query: remote glob needs a prefix path: {s}\n", .{zpq.core.remote_url.stripQuery(pattern)});
         return error.BadArgs;
     };
     if (std.mem.indexOfScalar(u8, pat_path[last_slash + 1 ..], '/') != null) {
-        diagnosticPrint("zpq query: remote glob in directory portion not supported: {s}\n", .{zpq.core.remote_url.stripQuery(pattern)});
+        to.print("zpq query: remote glob in directory portion not supported: {s}\n", .{zpq.core.remote_url.stripQuery(pattern)});
         return error.BadArgs;
     }
     const prefix_part = pat_path[0 .. last_slash + 1]; // includes trailing '/'
@@ -1431,13 +1404,13 @@ fn expandS3Glob(
 
     const url_for_prefix = try std.fmt.allocPrint(arena, "{s}placeholder{s}", .{ prefix_part, pat_query });
     const url_raw = s3.Url.parse(url_for_prefix) catch |err| {
-        diagnosticPrint("zpq query: bad remote url {s}: {s}\n", .{ zpq.core.remote_url.stripQuery(pattern), @errorName(err) });
+        to.print("zpq query: bad remote url {s}: {s}\n", .{ zpq.core.remote_url.stripQuery(pattern), @errorName(err) });
         return err;
     };
     const url = try url_raw.decode(arena);
     const basename_glob: []const u8 = if (url_raw.percent_encoded)
         zpq.io.azure_auth.decodeBlobPath(arena, raw_basename_glob) catch {
-            diagnosticPrint("zpq query: bad remote url {s}: BadS3Url\n", .{zpq.core.remote_url.stripQuery(pattern)});
+            to.print("zpq query: bad remote url {s}: BadS3Url\n", .{zpq.core.remote_url.stripQuery(pattern)});
             return error.BadS3Url;
         }
     else
@@ -1446,9 +1419,9 @@ fn expandS3Glob(
 
     const creds = s3.Credentials.fromEnvForUrl(arena, env, url) catch |err| {
         if (url.provider == .azure) {
-            diagnosticPrint("zpq query: azure glob requires Azure credentials: {s}\n", .{@errorName(err)});
+            to.print("zpq query: azure glob requires Azure credentials: {s}\n", .{@errorName(err)});
         } else {
-            diagnosticPrint("zpq query: s3 glob requires S3_*/AWS_* env vars: {s}\n", .{@errorName(err)});
+            to.print("zpq query: s3 glob requires S3_*/AWS_* env vars: {s}\n", .{@errorName(err)});
         }
         return err;
     };
@@ -1466,7 +1439,7 @@ fn expandS3Glob(
         try out.append(arena, full);
     }
     if (out.items.len == 0) {
-        diagnosticPrint("zpq query: remote glob matched no objects under prefix {s}\n", .{list_prefix});
+        to.print("zpq query: remote glob matched no objects under prefix {s}\n", .{list_prefix});
     }
     std.sort.pdq([]const u8, out.items, {}, struct {
         fn lt(_: void, a: []const u8, b: []const u8) bool {
@@ -1571,25 +1544,25 @@ test "review_windows: local glob handles backslashes" {
     const fd = try local_fs.createFile(file);
     local_fs.close(fd);
     const pattern = try std.fmt.allocPrint(arena, "{s}\\*.parquet", .{dir});
-    const files = try expandGlob(arena, std.testing.io, pattern, .empty, null);
+    const files = try expandGlob(arena, std.testing.io, pattern, .empty, null, .{});
     try std.testing.expectEqual(@as(usize, 1), files.len);
     try std.testing.expect(std.mem.endsWith(u8, files[0], "one.parquet"));
     const cwd = try std.process.currentPathAlloc(std.testing.io, arena);
     const absolute_dir = try std.fs.path.join(arena, &.{ cwd, dir });
     const absolute = try std.fmt.allocPrint(arena, "{s}\\*.parquet", .{absolute_dir});
-    try std.testing.expectEqual(@as(usize, 1), (try expandGlob(arena, std.testing.io, absolute, .empty, null)).len);
+    try std.testing.expectEqual(@as(usize, 1), (try expandGlob(arena, std.testing.io, absolute, .empty, null, .{})).len);
     const verbatim = try std.fmt.allocPrint(arena, "\\\\?\\{s}\\*.parquet", .{absolute_dir});
-    const verbatim_files = try expandGlob(arena, std.testing.io, verbatim, .empty, null);
+    const verbatim_files = try expandGlob(arena, std.testing.io, verbatim, .empty, null, .{});
     try std.testing.expectEqual(@as(usize, 1), verbatim_files.len);
     try std.testing.expect(std.mem.startsWith(u8, verbatim_files[0], "\\\\?\\"));
-    try std.testing.expectError(error.BadArgs, expandGlob(arena, std.testing.io, "C:\\dir*\\*.parquet", .empty, null));
-    try std.testing.expectError(error.BadArgs, expandGlob(arena, std.testing.io, "\\\\server\\sha*re\\*.parquet", .empty, null));
+    try std.testing.expectError(error.BadArgs, expandGlob(arena, std.testing.io, "C:\\dir*\\*.parquet", .empty, null, .{}));
+    try std.testing.expectError(error.BadArgs, expandGlob(arena, std.testing.io, "\\\\server\\sha*re\\*.parquet", .empty, null, .{}));
     const local_name = try std.fmt.allocPrint(arena, "review-{s}.parquet", .{tmp.sub_path});
     const local_fd = try local_fs.createFile(local_name);
     local_fs.close(local_fd);
     defer local_fs.removeFile(local_name);
     const relative_pattern = try std.fmt.allocPrint(arena, "{s}review-{s}*.parquet", .{ cwd[0..2], tmp.sub_path });
-    const relative = try expandGlob(arena, std.testing.io, relative_pattern, .empty, null);
+    const relative = try expandGlob(arena, std.testing.io, relative_pattern, .empty, null, .{});
     try std.testing.expectEqual(@as(usize, 1), relative.len);
     try std.testing.expectEqualStrings(try std.fmt.allocPrint(arena, "{s}{s}", .{ cwd[0..2], local_name }), relative[0]);
 }
@@ -1644,12 +1617,7 @@ test "glob: an S3 pattern names the files the same pattern names locally, and no
     }
 
     const env = try globTestEnv(a, &fake);
-    const Capture = struct {
-        fn write(_: []const u8) void {}
-    };
-    const saved = diagnostic_fn;
-    diagnostic_fn = Capture.write;
-    defer diagnostic_fn = saved;
+    var said: Said = .{};
     var diag: Diag = .{};
     const cases = [_]struct { pattern: []const u8, want: []const []const u8 }{
         .{ .pattern = "dir/p*.parquet", .want = &.{ "dir/p1.parquet", "dir/p2.parquet" } },
@@ -1664,8 +1632,8 @@ test "glob: an S3 pattern names the files the same pattern names locally, and no
     };
     const local_base = try std.fmt.allocPrint(a, "{s}/", .{tmp.path});
     for (cases) |c| {
-        const remote = try expandGlob(a, std.testing.io, try std.fmt.allocPrint(a, "s3://bkt/{s}", .{c.pattern}), env, &diag);
-        const local = try expandGlob(a, std.testing.io, try std.fmt.allocPrint(a, "{s}{s}", .{ local_base, c.pattern }), env, &diag);
+        const remote = try expandGlob(a, std.testing.io, try std.fmt.allocPrint(a, "s3://bkt/{s}", .{c.pattern}), env, &diag, said.report());
+        const local = try expandGlob(a, std.testing.io, try std.fmt.allocPrint(a, "{s}{s}", .{ local_base, c.pattern }), env, &diag, said.report());
         const remote_names = try globBelow(a, "s3://bkt/", remote);
         const local_names = try globBelow(a, local_base, local);
         try std.testing.expectEqual(c.want.len, remote_names.len);
@@ -1674,8 +1642,8 @@ test "glob: an S3 pattern names the files the same pattern names locally, and no
         for (local_names, remote_names) |l, r| try std.testing.expectEqualStrings(l, r);
     }
     for ([_][]const u8{ "d*/p*.parquet", "dir/*/p*.parquet" }) |pattern| {
-        try std.testing.expectError(error.BadArgs, expandGlob(a, std.testing.io, try std.fmt.allocPrint(a, "s3://bkt/{s}", .{pattern}), env, &diag));
-        try std.testing.expectError(error.BadArgs, expandGlob(a, std.testing.io, try std.fmt.allocPrint(a, "{s}{s}", .{ local_base, pattern }), env, &diag));
+        try std.testing.expectError(error.BadArgs, expandGlob(a, std.testing.io, try std.fmt.allocPrint(a, "s3://bkt/{s}", .{pattern}), env, &diag, said.report()));
+        try std.testing.expectError(error.BadArgs, expandGlob(a, std.testing.io, try std.fmt.allocPrint(a, "{s}{s}", .{ local_base, pattern }), env, &diag, said.report()));
     }
 }
 
@@ -1718,8 +1686,8 @@ test "glob: keys the listing escapes come back as they were written, and read" {
         .{ .pattern = "a&b/p*.parquet", .count = 2 },
     };
     for (patterns) |c| {
-        const remote = try expandGlob(a, std.testing.io, try std.fmt.allocPrint(a, "s3://bkt/{s}", .{c.pattern}), env, &diag);
-        const local = try expandGlob(a, std.testing.io, try std.fmt.allocPrint(a, "{s}{s}", .{ local_base, c.pattern }), env, &diag);
+        const remote = try expandGlob(a, std.testing.io, try std.fmt.allocPrint(a, "s3://bkt/{s}", .{c.pattern}), env, &diag, .{});
+        const local = try expandGlob(a, std.testing.io, try std.fmt.allocPrint(a, "{s}{s}", .{ local_base, c.pattern }), env, &diag, .{});
         const remote_names = try globBelow(a, "s3://bkt/", remote);
         const local_names = try globBelow(a, local_base, local);
         try std.testing.expectEqual(c.count, remote_names.len);
@@ -1727,7 +1695,7 @@ test "glob: keys the listing escapes come back as they were written, and read" {
         for (local_names, remote_names) |l, r| try std.testing.expectEqualStrings(l, r);
     }
     // Every expanded key reads back from S3 with no 404, and their footers' rows add up.
-    const matched = try expandGlob(a, std.testing.io, "s3://bkt/amp/p*.parquet", env, &diag);
+    const matched = try expandGlob(a, std.testing.io, "s3://bkt/amp/p*.parquet", env, &diag, .{});
     try std.testing.expectEqual(@as(usize, 5), matched.len);
     var total_rows: i64 = 0;
     for (matched) |url_str| {

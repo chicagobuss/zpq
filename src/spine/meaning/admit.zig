@@ -17,7 +17,7 @@ pub fn parseOne(arena: std.mem.Allocator, memory: tree.Memory, sql: []const u8, 
         _ = .{ arena, memory, sql, admit };
         return error.SqlNotCompiledIn;
     }
-    const report = if (admit) |a| a.report else null;
+    const report: parse_admit.Report = if (admit) |a| a.report else .{};
     var message: [*c]const u8 = null;
     const statements = try parse_admit.parseAll(
         try arena.dupeSentinel(u8, sql, 0),

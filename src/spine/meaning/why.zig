@@ -5,6 +5,7 @@ const c = @import("../contract.zig");
 const lp = @import("liteparser_c");
 const bind = @import("bind.zig");
 const tree = @import("tree.zig");
+const Programs = @import("programs.zig").Programs;
 const syntax = @import("../../core/expr/syntax.zig");
 const Lower = @import("../../core/expr/sql_lower.zig").Lower;
 const ast = @import("../../core/expr/ast.zig");
@@ -17,9 +18,9 @@ const Node = tree.Node;
 const Walk = tree.Walk;
 
 /// `fields` and `scalars`: what the slots in `node` stand for. Nothing is added to what `diag` already says.
-pub fn say(diag: *Diag, arena: std.mem.Allocator, memory: tree.Memory, node: *Node, fields: c.Schema, scalars: c.Schema, err: anyerror) !void {
+pub fn say(diag: *Diag, arena: std.mem.Allocator, p: *const Programs, node: *Node, fields: c.Schema, scalars: c.Schema, err: anyerror) !void {
     if (diag.detail != .none) return;
-    var look: Look = .{ .diag = diag, .arena = arena, .memory = memory, .fields = fields, .scalars = scalars, .at = switch (err) {
+    var look: Look = .{ .diag = diag, .arena = arena, .programs = p, .fields = fields, .scalars = scalars, .at = switch (err) {
         error.UnknownFunction => .function,
         error.UnexpectedChar => .condition,
         else => return,
@@ -31,14 +32,14 @@ pub fn say(diag: *Diag, arena: std.mem.Allocator, memory: tree.Memory, node: *No
 const Look = struct {
     diag: *Diag,
     arena: std.mem.Allocator,
-    memory: tree.Memory,
+    programs: *const Programs,
     fields: c.Schema,
     scalars: c.Schema,
     at: enum { function, condition },
 
     pub fn enter(l: *Look, node: *Node) anyerror!Walk {
         if (l.diag.detail != .none) return .stop;
-        var lower: Lower = .{ .arena = l.arena, .lp_arena = l.memory };
+        var lower: Lower = .{ .arena = l.arena, .lp_arena = l.programs.parse, .report = l.programs.report };
         switch (l.at) {
             .function => {
                 if (node.kind != lp.LP_EXPR_FUNCTION and node.kind != lp.LP_EXPR_CAST) return .children;
@@ -74,7 +75,7 @@ const Look = struct {
     }
 
     fn text(l: *const Look, node: *const Node) ![]const u8 {
-        return tree.readable(l.arena, l.memory, node, l.fields, l.scalars);
+        return tree.readable(l.arena, l.programs.parse, node, l.fields, l.scalars);
     }
 };
 

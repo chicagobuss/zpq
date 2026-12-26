@@ -2,7 +2,7 @@
 const std = @import("std");
 const build_options = @import("build_options");
 const ast = @import("ast.zig");
-const admit = @import("parse_admit.zig");
+const Report = @import("../remote_url.zig").Report;
 const c = @import("liteparser_c");
 const syntax = @import("syntax.zig");
 const parser = @import("parser.zig");
@@ -47,16 +47,18 @@ fn hasInterval(node: *const c.LpNode) !bool {
     return find.hit;
 }
 
-fn refuseIntervalUse() error{IntervalNotSupported} {
-    admit.diagnosticPrint("sql: INTERVAL is supported only added to or subtracted from a DATE or TIMESTAMP\n", .{});
-    return error.IntervalNotSupported;
-}
-
 pub const Lower = struct {
     arena: std.mem.Allocator,
     lp_arena: *c.arena_t,
+    /// Where it is said what is the matter, beside the error.
+    report: Report = .{},
     hidden: std.ArrayList(*const c.LpNode) = .empty,
     rows: std.ArrayList(syntax.RowKey) = .empty,
+
+    fn refuseInterval(self: *const Lower) error{IntervalNotSupported} {
+        self.report.print("sql: INTERVAL is supported only added to or subtracted from a DATE or TIMESTAMP\n", .{});
+        return error.IntervalNotSupported;
+    }
 
     fn copy(self: *Lower, text: []const u8) ![]const u8 {
         return self.arena.dupe(u8, text);
@@ -137,7 +139,7 @@ pub const Lower = struct {
                             args[0] = str;
                             break :blk .{ .call = .{ .name = "cast$timestamp", .args = args } };
                         },
-                        .interval => return refuseIntervalUse(),
+                        .interval => return self.refuseInterval(),
                         else => return error.BadValue,
                     };
                     while (frames.items.len != 0) {
@@ -237,12 +239,12 @@ pub const Lower = struct {
             c.LP_EXPR_CAST => if (numericTarget(node.u.cast.type_name, node.u.cast.is_try != 0)) |target| try self.castCall(node, target, depth) else try self.unsupportedCast(node, depth),
             c.LP_EXPR_INTERVAL => blk: {
                 const cv = self.constant(node) catch |err| switch (err) {
-                    error.NullConstant => return refuseIntervalUse(),
+                    error.NullConstant => return self.refuseInterval(),
                     error.BadValue, error.BadInterval, error.IntervalNotSupported, error.OutOfMemory => |e| return e,
                 };
                 const iv = switch (cv) {
                     .interval => |v| v,
-                    else => return refuseIntervalUse(),
+                    else => return self.refuseInterval(),
                 };
                 const args = try self.arena.alloc(*const syntax.Expr, 3);
                 for ([_]i64{ iv.months, iv.days, iv.micros }, 0..) |part, i| {
@@ -582,14 +584,14 @@ pub const Lower = struct {
                     const text = switch (amt.kind) {
                         c.LP_EXPR_LITERAL_STRING, c.LP_EXPR_LITERAL_INT, c.LP_EXPR_LITERAL_FLOAT => std.mem.span(amt.u.literal.value),
                         else => {
-                            admit.diagnosticPrint("sql: INTERVAL takes a literal amount; an expression is not folded\n", .{});
+                            self.report.print("sql: INTERVAL takes a literal amount; an expression is not folded\n", .{});
                             return error.IntervalNotSupported;
                         },
                     };
                     const unit: ?[]const u8 = if (node.u.interval.unit) |u| std.mem.span(u) else null;
                     var report: lits.Report = .{};
                     const iv = lits.parseInterval(text, unit, &report) catch |err| {
-                        if (report.len > 0) admit.diagnosticPrint("sql: {s}\n", .{report.text()});
+                        if (report.len > 0) self.report.print("sql: {s}\n", .{report.text()});
                         return err;
                     };
                     value = .{ .interval = iv };
@@ -605,7 +607,7 @@ pub const Lower = struct {
                     const inner = if (node.kind == c.LP_EXPR_CAST) node.u.cast.expr else node.u.unary.operand;
                     try waiting.append(self.arena, .{ .node = inner orelse return error.BadValue });
                 } else {
-                    value = if (node.kind == c.LP_EXPR_CAST) try castConstant(node, value) else try signed(node.u.unary.op, value);
+                    value = if (node.kind == c.LP_EXPR_CAST) try self.castConstant(node, value) else try self.signed(node.u.unary.op, value);
                     _ = waiting.pop();
                 },
                 c.LP_EXPR_BINARY_OP => switch (step) {
@@ -623,7 +625,7 @@ pub const Lower = struct {
                         try waiting.append(self.arena, .{ .node = node.u.binary.right orelse return error.BadValue });
                     },
                     else => {
-                        value = try arithmetic(node.u.binary.op, waiting.items[at].left, value);
+                        value = try self.arithmetic(node.u.binary.op, waiting.items[at].left, value);
                         _ = waiting.pop();
                     },
                 },
@@ -640,13 +642,13 @@ pub const Lower = struct {
     }
 
     /// A unary plus or minus of a folded number.
-    fn signed(op: anytype, inner: Const) ConstError!Const {
+    fn signed(self: *const Lower, op: anytype, inner: Const) ConstError!Const {
         const negate = switch (op) {
             c.LP_UOP_MINUS => true,
             c.LP_UOP_PLUS => false,
             else => return error.BadValue,
         };
-        if (inner == .interval) return refuseIntervalUse();
+        if (inner == .interval) return self.refuseInterval();
         if (!negate) return switch (inner) {
             .int, .dec, .typed_int, .typed_dec, .double => inner,
             else => error.BadValue, // DuckDB's `+` takes no text, date or timestamp
@@ -664,16 +666,16 @@ pub const Lower = struct {
     }
 
     /// `l + r`, `l - r` or `l * r` of two folded values.
-    fn arithmetic(op: anytype, l: Const, r: Const) ConstError!Const {
+    fn arithmetic(self: *const Lower, op: anytype, l: Const, r: Const) ConstError!Const {
         // `DATE - DATE` is the BIGINT number of days between them.
         if (op == c.LP_OP_SUB and l == .date and r == .date)
             return .{ .int = .{ .v = l.date.days - r.date.days, .width = .i64 } };
         if (l == .interval or r == .interval) {
-            const sign: i64 = if (op == c.LP_OP_ADD) 1 else if (op == c.LP_OP_SUB) -1 else return refuseIntervalUse();
+            const sign: i64 = if (op == c.LP_OP_ADD) 1 else if (op == c.LP_OP_SUB) -1 else return self.refuseInterval();
             if ((l == .date or l == .timestamp) and r == .interval) {
                 const base = if (l == .date) l.date else l.timestamp;
                 const moved = lits.addInterval(base, r.interval, sign) orelse {
-                    admit.diagnosticPrint("sql: the date arithmetic leaves TIMESTAMP's supported range\n", .{});
+                    self.report.print("sql: the date arithmetic leaves TIMESTAMP's supported range\n", .{});
                     return error.BadValue;
                 };
                 return .{ .timestamp = moved };
@@ -681,12 +683,12 @@ pub const Lower = struct {
             if (op == c.LP_OP_ADD and l == .interval and (r == .date or r == .timestamp)) {
                 const base = if (r == .date) r.date else r.timestamp;
                 const moved = lits.addInterval(base, l.interval, 1) orelse {
-                    admit.diagnosticPrint("sql: the date arithmetic leaves TIMESTAMP's supported range\n", .{});
+                    self.report.print("sql: the date arithmetic leaves TIMESTAMP's supported range\n", .{});
                     return error.BadValue;
                 };
                 return .{ .timestamp = moved };
             }
-            return refuseIntervalUse();
+            return self.refuseInterval();
         }
         if (typed(l) or typed(r)) return error.NullConstant;
         if (l == .int and r == .int) {
@@ -725,7 +727,7 @@ pub const Lower = struct {
     }
 
     /// `CAST(child AS type)` of the folded `child`.
-    fn castConstant(node: *const c.LpNode, child: Const) ConstError!Const {
+    fn castConstant(self: *const Lower, node: *const c.LpNode, child: Const) ConstError!Const {
         const lenient = node.u.cast.is_try != 0;
         const type_text = std.mem.trim(u8, std.mem.span(node.u.cast.type_name orelse return error.BadValue), " ");
         const open = std.mem.indexOfScalar(u8, type_text, '(');
@@ -738,7 +740,7 @@ pub const Lower = struct {
                 // A TRY_CAST of text that is no time is NULL, which no literal spells.
                 .text => |t| lits.parseMoment(t, is_date) catch {
                     if (lenient) return error.NullConstant;
-                    admit.diagnosticPrint("sql: invalid {s} literal '{s}'\n", .{ if (is_date) "DATE" else "TIMESTAMP", t });
+                    self.report.print("sql: invalid {s} literal '{s}'\n", .{ if (is_date) "DATE" else "TIMESTAMP", t });
                     return error.BadValue;
                 },
                 .date, .timestamp => |m| .{ .days = m.days, .micros = if (is_date) 0 else m.micros },
@@ -804,7 +806,7 @@ pub const Lower = struct {
                 "TIMESTAMP '{s}'",
                 .{try lits.formatTimestamp(self.arena, m)},
             ) },
-            .interval => return refuseIntervalUse(),
+            .interval => return self.refuseInterval(),
             .double => |text| .{ .sql_number = text },
             .boolean => |b| .{ .sql_bool = b },
             .text => |s| .{ .sql_string = try std.fmt.allocPrint(
@@ -913,11 +915,11 @@ pub const Lower = struct {
                     const fold = b.op == c.LP_OP_ILIKE;
                     const pattern = self.literal(right) catch |err| {
                         if (err == error.BadValue and fold)
-                            admit.diagnosticPrint("sql: ILIKE takes a string literal pattern\n", .{});
+                            self.report.print("sql: ILIKE takes a string literal pattern\n", .{});
                         return err;
                     };
                     if (fold and pattern != .sql_string) {
-                        admit.diagnosticPrint("sql: ILIKE takes a string literal pattern\n", .{});
+                        self.report.print("sql: ILIKE takes a string literal pattern\n", .{});
                         return error.BadValue;
                     }
                     if (pattern == .sql_typed) return error.BadValue;

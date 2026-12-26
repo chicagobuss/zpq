@@ -4348,7 +4348,7 @@ const Binder = struct {
     /// Where a window may be, it is a column by the time a program is made.
     fn misplaced(b: *Binder, err: anyerror, node: *Node, fields: c.Schema) anyerror {
         if (try hasWindow(node)) return b.refusedWindow("a window function in this place is not supported", .{});
-        if (b.programs.diag) |diag| try why.say(diag, b.arena, b.programs.parse, node, fields, try b.scalarFields(), err);
+        if (b.programs.diag) |diag| try why.say(diag, b.arena, b.programs, node, fields, try b.scalarFields(), err);
         return err;
     }
 

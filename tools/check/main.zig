@@ -493,9 +493,7 @@ pub fn main(init: std.process.Init) !void {
         try bindings.append(arena, try forcing.bind(gpa, &ctx, name, entry[at + 1 ..]));
     }
     zpq.core.expr.sql_parser.diagnostic_fn = captureDiag;
-    zpq.frontend.diagnostic_fn = captureDiag;
     defer zpq.core.expr.sql_parser.diagnostic_fn = null;
-    defer zpq.frontend.diagnostic_fn = null;
 
     var oracle = try oracle_mod.Oracle.init(gpa, io, duckdb, cache, tz);
     var manifest: std.ArrayList([]const u8) = .empty;
@@ -1099,7 +1097,8 @@ fn replace(arena: std.mem.Allocator, text: []const u8, key: []const u8, value: [
 threadlocal var diag_buf: [8192]u8 = undefined;
 threadlocal var diag_len: usize = 0;
 
-fn captureDiag(msg: []const u8) void {
+const check_report: zpq.frontend.Report = .{ .write = captureDiag };
+fn captureDiag(_: ?*anyopaque, msg: []const u8) void {
     const n = @min(msg.len, diag_buf.len -| diag_len);
     @memcpy(diag_buf[diag_len..][0..n], msg[0..n]);
     diag_len += n;
@@ -2008,7 +2007,7 @@ fn aggregateText(
 }
 
 fn expandInputs(arena: std.mem.Allocator, ctx: engine.Context, pattern: []const u8) ![]const []const u8 {
-    return zpq.frontend.expandGlob(arena, ctx.io, pattern, ctx.env, null);
+    return zpq.frontend.expandGlob(arena, ctx.io, pattern, ctx.env, null, check_report);
 }
 
 fn parseCaseSql(
@@ -2110,7 +2109,7 @@ fn runParity(
         if (std.Io.Dir.cwd().statFile(run.io, json_path, .{})) |st| {
             if (st.size == 0) std.Io.Dir.cwd().deleteFile(run.io, json_path) catch {};
         } else |_| {}
-        if (diag_len == 0) zpq.frontend.queryError(err, &diag);
+        if (diag_len == 0) zpq.frontend.queryError(check_report, err, &diag);
         try forcing.recordError(run.gpa, @errorName(err), diagText());
     }
     const json_proof = try std.json.Stringify.valueAlloc(arena, forcing.last_proof, .{});
@@ -2130,7 +2129,7 @@ fn runParity(
         if (std.Io.Dir.cwd().statFile(run.io, parquet_path, .{})) |st| {
             if (st.size == 0) std.Io.Dir.cwd().deleteFile(run.io, parquet_path) catch {};
         } else |_| {}
-        if (diag_len == 0) zpq.frontend.queryError(err, &diag);
+        if (diag_len == 0) zpq.frontend.queryError(check_report, err, &diag);
         try forcing.recordError(run.gpa, @errorName(err), diagText());
     }
     const proof = try std.json.Stringify.valueAlloc(arena, .{ .case_id = c.id, .fixture = fixture, .parquet = forcing.last_proof }, .{});

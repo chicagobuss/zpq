@@ -10,8 +10,7 @@
 //! This module builds a tree once at `metadata.open` time and
 //! provides the navigation and projection primitives that nested-
 //! aware code paths need. The flat thrift list (in `core/schema.zig`)
-//! stays as the on-wire serialisation; we round-trip back to it via
-//! `writeFlatThrift` at footer-write time.
+//! stays as the on-wire serialisation.
 //!
 //! Comparable implementations:
 //!   - hardwood's `dev.hardwood.schema.SchemaNode` /

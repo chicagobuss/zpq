@@ -540,7 +540,7 @@ fn valueOf(a: std.mem.Allocator, f: Statement.Filter, elem: schema.SchemaElement
                 .int32 => if (physical == .INT32 and inRange(elem, leaf.value)) .{ .i32 = leaf.value } else null,
                 .int64 => if (physical == .INT64) .{ .i64 = leaf.value } else null,
                 .uint64 => switch (physical) {
-                    .INT32 => if (std.math.cast(u32, leaf.value)) |v| (if (std.math.cast(i32, v) == null or inRange(elem, @intCast(v))) .{ .i32 = @bitCast(v) } else null) else null,
+                    .INT32 => if (std.math.cast(u32, leaf.value)) |v| (if (inRange(elem, v)) .{ .i32 = @bitCast(v) } else null) else null,
                     .INT64 => .{ .i64 = @bitCast(leaf.value) },
                     else => null,
                 },
@@ -575,7 +575,7 @@ fn valueOf(a: std.mem.Allocator, f: Statement.Filter, elem: schema.SchemaElement
 
 /// Whether `v` lies in the range an 8- or 16-bit integer annotation allows (`IntRange`): the INT32 that holds a
 /// TINYINT 128 would read back as -128.
-fn inRange(elem: schema.SchemaElement, v: i32) bool {
+fn inRange(elem: schema.SchemaElement, v: i64) bool {
     const r = @import("../core/parquet/column.zig").IntRange.of(elem) orelse return true;
     return v >= r.min and v <= r.max;
 }
@@ -2234,6 +2234,65 @@ test "UPDATE clears exactness flags for equivalent float and decimal bounds and 
             const st = meta.row_groups.items[ri].columns.items[1].meta_data.?.statistics.?;
             try std.testing.expectEqual(@as(?bool, tc.want[ri][0]), st.is_min_value_exact);
             try std.testing.expectEqual(@as(?bool, tc.want[ri][1]), st.is_max_value_exact);
+        }
+    }
+}
+
+test "UPDATE SET enforces exact integer bounds across INT_8..INT_64 and UINT_8..UINT_64" {
+    if (comptime @import("../test_skip.zig").lacks(.posix)) return @import("../test_skip.zig").skipNeeding(.posix, "POSIX file fixture");
+    const column_mod = @import("../core/parquet/column.zig");
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = @import("../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+
+    const Spec = struct { phys: schema.Type, bits: i8, signed: bool, conv: schema.ConvertedType, lo: i128, hi: i128 };
+    const specs = [_]Spec{
+        .{ .phys = .INT32, .bits = 8, .signed = true, .conv = .INT_8, .lo = -128, .hi = 127 },
+        .{ .phys = .INT32, .bits = 16, .signed = true, .conv = .INT_16, .lo = -32768, .hi = 32767 },
+        .{ .phys = .INT32, .bits = 32, .signed = true, .conv = .INT_32, .lo = -2147483648, .hi = 2147483647 },
+        .{ .phys = .INT64, .bits = 64, .signed = true, .conv = .INT_64, .lo = -9223372036854775808, .hi = 9223372036854775807 },
+        .{ .phys = .INT32, .bits = 8, .signed = false, .conv = .UINT_8, .lo = 0, .hi = 255 },
+        .{ .phys = .INT32, .bits = 16, .signed = false, .conv = .UINT_16, .lo = 0, .hi = 65535 },
+        .{ .phys = .INT32, .bits = 32, .signed = false, .conv = .UINT_32, .lo = 0, .hi = 4294967295 },
+        .{ .phys = .INT64, .bits = 64, .signed = false, .conv = .UINT_64, .lo = 0, .hi = 18446744073709551615 },
+    };
+    const common = [_]i128{ -1, 2147483648, 4294967295, 4294967296, 9223372036854775808 };
+
+    for (specs, 0..) |sp, si| {
+        const src = try std.fmt.allocPrint(a, "{s}/i{d}.parquet", .{ tmp.path, si });
+        const dst = try std.fmt.allocPrint(a, "{s}/i{d}_o.parquet", .{ tmp.path, si });
+        const elem: schema.SchemaElement = .{ .type = sp.phys, .type_length = null, .repetition_type = .REQUIRED, .name = "x", .num_children = null, .scale = null, .precision = null, .field_id = null, .converted_type = sp.conv, .logical_type = .{ .INTEGER = .{ .bitWidth = sp.bits, .isSigned = sp.signed } } };
+        const orig = try testWriteFile(a, src, .{ .elem = elem, .values = if (sp.phys == .INT32) .{ .i32 = .{ .values = &.{ 1, 2 } } } else .{ .i64 = .{ .values = &.{ 1, 2 } } } });
+        const probes = [_]i128{ sp.lo - 1, sp.lo, sp.hi, sp.hi + 1 } ++ common;
+        for (probes) |v| {
+            const set = try std.fmt.allocPrint(a, "x = {d}", .{v});
+            if (v >= sp.lo and v <= sp.hi) {
+                var meta = try testUpdateMeta(std.testing.allocator, a, std.testing.io, .{ .target = src, .output = dst, .where = "id = 0", .set = set });
+                defer meta.deinit(a);
+                const cm = meta.row_groups.items[0].columns.items[1].meta_data.?;
+                const slice = (try local_fs.readFile(a, dst))[@intCast(cm.dictionary_page_offset orelse cm.data_page_offset)..][0..@intCast(cm.total_compressed_size)];
+                const opts = column_mod.chunkOptions(.{}, &meta, cm);
+                const lvls = meta.storedLevels(cm.path_in_schema.items);
+                const actual: i128 = if (sp.phys == .INT32) blk: {
+                    var r = column_mod.ColumnChunkReader(i32).initWithOptions(slice, cm.codec, lvls, a, opts, null);
+                    const vs = (try r.readAll(2)).values;
+                    try std.testing.expectEqual(@as(i32, 2), vs[1]);
+                    break :blk if (sp.signed) vs[0] else @as(u32, @bitCast(vs[0]));
+                } else blk: {
+                    var r = column_mod.ColumnChunkReader(i64).initWithOptions(slice, cm.codec, lvls, a, opts, null);
+                    const vs = (try r.readAll(2)).values;
+                    try std.testing.expectEqual(@as(i64, 2), vs[1]);
+                    break :blk if (sp.signed) vs[0] else @as(u64, @bitCast(vs[0]));
+                };
+                try std.testing.expectEqual(v, actual);
+            } else {
+                var problem: Problem = .{};
+                try std.testing.expectError(error.UpdateRefused, testRun(std.testing.allocator, std.testing.io, .{ .target = src, .where = "id = 0", .set = set }, &problem));
+                try std.testing.expectEqualStrings("SET x: the value is not one the column's type holds exactly", problem.text());
+                try std.testing.expectEqualSlices(u8, orig, try local_fs.readFile(a, src));
+            }
         }
     }
 }

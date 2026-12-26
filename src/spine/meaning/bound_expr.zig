@@ -40,6 +40,19 @@ pub const BoundFilter = union(enum) {
     expr_in: *const ExprIn,
     expr_null_check: ExprNullCheck,
 
+    /// Whether no row passes, whatever is in it: `x = NULL`, or `x NOT IN (1, NULL)`.
+    pub fn neverTrue(f: BoundFilter) bool {
+        return switch (f) {
+            .and_filter => |all| all.neverTrue(true) or for (all.children) |child| {
+                if (child.neverTrue()) break true;
+            } else false,
+            .or_filter => |any| for (any.children) |child| {
+                if (!child.neverTrue()) break false;
+            } else true,
+            else => false,
+        };
+    }
+
     pub const Composite = struct {
         children: []const BoundFilter,
         in_set: @FieldType(filter_ast.Composite, "in_set") = null,

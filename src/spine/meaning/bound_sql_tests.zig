@@ -38,11 +38,17 @@ pub const Sql = struct {
     }
 
     pub fn condition(sql: Sql, text: []const u8) !bound_expr.BoundFilter {
-        const select = try sql.parsed("SELECT 1 FROM t WHERE {s}", text);
+        const node = try sql.where(text);
         var lower: Lower = .{ .arena = sql.arena, .lp_arena = sql.memory };
-        const pred = try lower.predicate(select.u.select.where, 0);
+        const pred = try lower.predicate(node, 0);
         const sr = try sql.resolver();
         return bound_expr.bindPredicate(sql.arena, pred, sr, sql.slots, sql.rules, sql.diag, sql.post_agg);
+    }
+
+    /// The condition as it is parsed.
+    pub fn where(sql: Sql, text: []const u8) !*const lp.LpNode {
+        const select = try sql.parsed("SELECT 1 FROM t WHERE {s}", text);
+        return select.u.select.where;
     }
 
     /// As `--filter` takes it.

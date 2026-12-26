@@ -6,6 +6,7 @@ const constants = @import("../../core/filter/constants.zig");
 const bound_expr = @import("bound_expr.zig");
 const eval_table = @import("eval_table.zig");
 const eval_tile = @import("eval_tile.zig");
+const Programs = @import("programs.zig").Programs;
 const Sql = @import("bound_sql_tests.zig").Sql;
 const Diag = @import("../../core/diag.zig").Diag;
 const t = std.testing;
@@ -591,4 +592,36 @@ test "conditions: a time and an INTERVAL compare as in DuckDB" {
         try t.expectEqual(case[2], sum);
     }
     try t.expectError(error.IntervalNotSupported, sql.condition("INTERVAL 1 DAY = INTERVAL 1 DAY"));
+}
+
+test "conditions: nothing is read for one that no row can pass" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const sql: Sql = try .init(a, &.{ c.Meaning.int64, c.Meaning.int64 });
+    defer sql.deinit();
+    for ([_]struct { bool, []const u8 }{
+        .{ true, "slot0 = NULL" },
+        .{ true, "NOT (slot0 = NULL)" },
+        .{ true, "slot0 NOT IN (2, 4, NULL)" },
+        .{ true, "slot0 > 1 AND slot1 = NULL" },
+        .{ true, "slot0 = NULL OR slot1 <> NULL" },
+        .{ true, "coalesce(slot0, slot1) = NULL" },
+        .{ false, "slot0 IN (2, 4, NULL)" },
+        .{ false, "slot0 = NULL OR slot1 > 1" },
+        .{ false, "NOT (slot0 > 1 AND slot1 = NULL)" },
+        .{ false, "slot0 IS NULL" },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[1]});
+        const never, const text = case;
+        const f = try sql.condition(text);
+        try t.expectEqual(never, f.neverTrue());
+        var programs: Programs = .{ .arena = a, .parse = sql.memory };
+        const fields: c.Schema = &.{ .{ .name = "x", .meaning = sql.slots[0] }, .{ .name = "y", .meaning = sql.slots[1] } };
+        const id = try programs.condition(fields, try sql.where(text), &.{ 0, 1 });
+        const asked = try programs.demands(a, id);
+        // No value of a column, nor a NULL.
+        const nothing = asked.list.items.len == 1 and asked.list.items[0].set == .none and !asked.list.items[0].keep_null;
+        try t.expectEqual(never, nothing);
+    }
 }

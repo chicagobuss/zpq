@@ -1186,6 +1186,10 @@ pub const Programs = struct {
             all.exact = false;
             return all;
         }
+        if (prog.does.condition.neverTrue() and prog.reads.len > 0) {
+            try all.list.append(a, .{ .slot = prog.reads[0], .set = .none, .keep_null = false });
+            return all;
+        }
         try collect(a, prog.does.condition, prog.reads, prog.read_meanings, prog.scalars, prog.scalar_meanings, &all);
         return all;
     }

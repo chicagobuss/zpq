@@ -189,9 +189,13 @@ refused with the memory diagnostic before the tree is built. Every entry names t
 `max_memory` in libzpq and the service, and the request's `max_memory` in the browser build; the unit tests' own two-argument entries alone
 name none, and a parse there is unbounded. A CTE's or a derived table's outer query and a set operation's trailing clauses are the user's own
 text, and are held to both the limit and the budget before the first stage runs.
-Remaining limits are not raised by `--max-expression-depth`: every other computed expression—in `SELECT`, `GROUP BY`, `ORDER BY`, `QUALIFY`, `HAVING`, post-aggregate arithmetic (even a constant chain such as `SELECT 1 + 1 + ...`), and any non-constant expression in `WHERE` or `CASE`—remains capped at 33 levels in the binder (`ExpressionTooDeep`, exit 2; 32 operators answer, 33 refuse); `--filter` and `HAVING` grouping parentheses cap at 33 levels (`FilterTooDeep`, exit 2), while SQL `WHERE` grouping counts against the binder's predicate-node budget (3 per group level, up to 99 bound nodes; `FilterTooDeep`, exit 2); default unaliased column-name printing caps at 64 levels (`SelectAliasRequired`, exit 2; add an `AS` alias); and grouping sets cap at 64 (`GroupingSetsTooMany`, exit 2). `a // b // c` is written as nested calls and so is
-refused as nesting, well below the limit. Past 1000, results are checked against DuckDB with its limit and stack raised, against
-PostgreSQL 16 and against exact arithmetic.
+`--max-expression-depth` does not raise the other limits. In every other computed expression at most 32 operators or
+calls can be inside each other; 33 are refused (`ExpressionTooDeep`, exit 2). That goes for `SELECT`, `GROUP BY`, `ORDER
+BY`, `QUALIFY`, `HAVING` and arithmetic on aggregates, also for a chain of constants (`SELECT 1 + 1 + ...`) or of `//`,
+and for a `WHERE` or `CASE` expression that reads a column. Groups of `AND` and `OR` inside each other can go 67 levels
+deep in a `WHERE` or `HAVING`, fewer in a `CASE`, and 33 in `--filter` (`FilterTooDeep`, exit 2). A query can have 64
+grouping sets (`GroupingSetsTooMany`, exit 2). Past 1000, results are checked against DuckDB with its limit and stack
+raised, against PostgreSQL 16 and against exact arithmetic.
 
 **More scalar functions.** A column of the query's one table may be written `t.g` (its alias, else the file's own name).
 `epoch(t)` (also `date_part('epoch', t)` and `EXTRACT(epoch FROM t)`) is a DATE's or TIMESTAMP's seconds since the epoch as a

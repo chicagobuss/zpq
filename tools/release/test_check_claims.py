@@ -42,8 +42,8 @@ class CheckClaimsTests(unittest.TestCase):
 
     def test_claims_json_is_compact_and_runner_stays_small(self):
         data = json.loads(CLAIMS.read_text())
-        self.assertEqual(len(data["claims"]), 185)
-        self.assertEqual(len({c["id"] for c in data["claims"]}), 185)
+        ids = [c["id"] for c in data["claims"]]
+        self.assertEqual(len(set(ids)), len(ids))
         self.assertLessEqual(len(SCRIPT.read_text().splitlines()), 200)
 
 

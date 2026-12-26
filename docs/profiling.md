@@ -21,8 +21,8 @@ the `summary` line).
 
 `--profile PATH` writes a [Chrome Trace Event](https://docs.google.com/document/d/1CvAClvFfyA5R-PhYUmn5OOQtYMH4h6I0nSsKchNAySU)
 JSON file. Open it at <https://ui.perfetto.dev> (Open trace file) or load it with Perfetto's trace processor
-(`pip install perfetto`). Every thread that did work has its own track (`main`, `scan N`, `fetch N`, `encode N`, `writer`,
-`upload N`, `sampler`), and the spans on a track nest.
+(`pip install perfetto`). Every thread that did work has its own track (`main`, `scan N`, `fetch N`, `encode N`,
+`writer`, `upload N`, `sampler`), and the spans on a track nest.
 
 | Span | Phase | What it covers | Arguments |
 |------|-------|----------------|-----------|
@@ -46,9 +46,9 @@ JSON file. Open it at <https://ui.perfetto.dev> (Open trace file) or load it wit
 | `footer_write` | write | Writing the output footer. | `bytes` |
 
 Counter tracks: `requests in_flight` and `bytes in_flight` (S3 requests and the bytes they move, stepped exactly where
-they change), and `rss bytes` (resident memory, sampled every 2 ms by the `sampler` thread, and at the start and end). The sampler keeps 4096 samples in a buffer of its own,
-outside the event cap; when it fills, every other sample is dropped and the period doubles, so a long query's series
-still covers the whole run.
+they change), and `rss bytes` (resident memory, sampled every 2 ms by the `sampler` thread, and at the start and end).
+The sampler keeps 4096 samples in a buffer of its own, outside the event cap; when it fills, every other sample is
+dropped and the period doubles, so a long query's series still covers the whole run.
 
 The trace ends with a `zpq` member: `event_cap`, `dropped_events` (lost to the cap during the query) and
 `omitted_events` (left out to keep the Lambda's trace under its size cap; see [What it costs](#what-it-costs)).
@@ -101,8 +101,8 @@ phase          wall ms   busy ms  share ms  alone ms    spans
 - **alone**: wall time the phase ran with no other phase running: the serial part, which more threads cannot hide.
 
 Waiting (a coordinator joining its workers, the dispatcher waiting on its window) is neither busy nor given a share of
-the wall time. Exclusive time of the container spans (`query`, `scan_worker`) is `other`: bookkeeping, thread start-up and
-the like.
+the wall time. Exclusive time of the container spans (`query`, `scan_worker`) is `other`: bookkeeping, thread start-up
+and the like.
 
 ```
 io     12 GET + 0 PUT, 45.1 MB; avg acquire 1.2 ms, ttfb 23.1 ms, body 40.2 ms
@@ -131,7 +131,7 @@ runs.
 ## On Lambda
 
 Add `"profile": true` to the request: the response gains a `"profile"` member with the JSON summary, a few KB however
-large the query (column names are cut to 128 bytes, the query to 512). Add `"profile_url": "s3://bucket/key.json"` to
+large the query, whose text is cut to 512 bytes. Add `"profile_url": "s3://bucket/key.json"` to
 also upload the full trace there (it implies `profile`); the response then carries
 `"profile_trace": {"url": ..., "bytes": N}`, or `{"url": ..., "error": ...}` if the upload failed, which does not fail
 the query. The trace replaces what is at that address, so an input or `output_url` there is refused
@@ -139,9 +139,10 @@ the query. The trace replaces what is at that address, so an input or `output_ur
 
 ## What a profile contains
 
-Treat a trace like the query that made it. Spans carry no file paths or column names; the trace records the command line as typed (CLI) or the request body (Lambda, up to 4 KB, with inline SAS tokens
-redacted), the zpq version, and the machine's CPU count and memory. It reads no credentials and no row values, but anything written into a path or the query is
-recorded as given. The Lambda's `profile` summary carries the request cut to 512 bytes. Share or upload traces only
+Treat a trace like the query that made it. Spans carry no file paths or column names; the trace records the command line
+as typed (CLI) or the request body (Lambda, up to 4 KB, with inline SAS tokens redacted), the zpq version, and the
+machine's CPU count and memory. It reads no credentials and no row values, but anything written into a path or the query
+is recorded as given. The Lambda's `profile` summary carries the request cut to 512 bytes. Share or upload traces only
 where the paths, names and query may be seen, and point `profile_url` at a bucket with the same access controls as the
 data.
 
@@ -159,20 +160,6 @@ dropped: the summary says so (`dropped` and `event_cap` in JSON), and so does th
 its file. The Lambda builds it in memory before uploading it, after the query has released its own memory, and stops
 at 1/16 of the budget (between 1 and 256 MiB); the events left out are counted. Nothing in profiling fails the query:
 a summary or upload that cannot be made is reported in the response instead.
-
-Measured 2026-10-06 on a 16-core Ryzen AI Max+ 395 (`taskset -c 0-15`, page cache warm, a shared and busy machine, so
-best-of-runs is the statistic), ReleaseFast, against the same tree without profiling:
-
-| | engine `total_ms`, all 14 scenarios | process wall, direct exec (5 small queries) |
-|---|---|---|
-| Compiled in, off | within 1 ms resolution of the baseline everywhere (best-of ratios 0.90–1.05) | 0.98–1.01× |
-| On (`--profile FILE --profile-summary`) | within 1 ms of off (ratios 0.90–1.05) | +0.5–2.4 ms (1.03–1.12×) |
-
-Switched on, a query pays a fixed few hundred microseconds (starting the sampler thread, reading the machine's
-limits) plus writing the trace and summary after the query, which is what moves the short queries most; the spans
-themselves (about 600–900 per query here) cost too little to show. The Lambda binary grows 2.8% (4.80 to 4.93 MB
-stripped, 2.16 to 2.22 MB zipped); a local exec-to-first-poll and exec-to-first-answer test showed no difference
-(0.23 ms and 0.54 ms median, both builds, profiling off).
 
 ## Reading a trace programmatically
 

@@ -80,8 +80,8 @@ Automatic dictionary Bloom filters default on; `"bloom_filters_enabled": false` 
 Explicit `bloom_filters` specifications still apply, and copied source filters are preserved.
 `parallelism` is a nonnegative integer (0 chooses automatically). Common options remain available: `max_memory`,
 `budget_wait_ms`, `ordered`, `scan_all`, `trust_stats`, `cache`, `profile`, and `profile_url`. `ordered` and
-`cache` have no effect (local reads always go through the page cache). Shutdown has the existing semantics: queued queries are refused; running
-queries finish. No per-query cancellation API exists.
+`cache` have no effect (local reads always go through the page cache). Shutdown has the existing semantics: queued
+queries are refused; running queries finish. No per-query cancellation API exists.
 
 SQL failures use the existing `ZPQ_OK` plus error envelope contract. Parser/binder/engine errors carry
 `"error":"engine"`, `"reason"`, and `"message"` with the CLI's diagnostic text; the existing column/input details
@@ -341,8 +341,8 @@ curl -s localhost:8099/query -d '{"inputs": ["data.parquet"], "aggregate": "coun
 with RSS checks, compares CLI error messages, and overlaps successful and failed SQL on 16 caller threads.
 Set `ZPQ_CLICKBENCH` to the sub1 parquet path and `ZPQ_CLICKBENCH_QUERIES` to the ClickBench queries.sql to
 include its 20-query slice alongside the 30+ (32) study shapes. `run.sh` invokes `test_abi.c`, `test_python.py`,
-`test_arrow.c`, `differential.py`, `sql_differential.py`, and `arrow_answers.py` (names, types and DuckDB's rows of Arrow
-streams, by SQL and by the fields of a request).
+`test_arrow.c`, `differential.py`, `sql_differential.py`, and `arrow_answers.py` (names, types and DuckDB's rows of
+Arrow streams, by SQL and by the fields of a request).
 
 ## Arrow C stream results
 

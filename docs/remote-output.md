@@ -61,6 +61,6 @@ Supported destination schemes:
 
 ## What differs from 0.6.4
 
-- **New query engine and Azure output:** CLI queries and structured write requests can now target Azure Blob Storage alongside S3. Diagnostics redact inline SAS tokens.
+- **Azure output:** CLI queries and structured write requests can now target Azure Blob Storage alongside S3. Diagnostics redact inline SAS tokens.
 - **Upload memory counted in `--max-memory`:** Part staging and in-flight buffers draw from `--max-memory` instead of sitting outside the query memory ledger, and memory-driven retries abort any prior uncommitted upload before the next attempt (stand-in tested).
 - **Diagnostics:** Failed control-plane and part requests report the HTTP status and store error code without leaking SAS parameters; Lambda and `libzpq` write responses include `bytes_out`, `mp_await`, and `mp_complete`.

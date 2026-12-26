@@ -102,8 +102,8 @@ protocol is in `tools/serverless/PLAN-V1.md`.
 
 Every response is one JSON object. Durations are whole milliseconds; `pool`, `wall_ms` and `worker_ms` describe this invocation only.
 
-Every field below is always there. Always 0 are `cols_stat_pruned` and all fields in `membership`
-except `bloom_pruned` and `dict_pruned`. The two `_stopped` flags are `false`.
+Every field below is always there. `cols_stat_pruned` and all fields of `membership` except `bloom_pruned` and
+`dict_pruned` are always 0, and the two `_stopped` flags are `false`.
 
 **SQL** (`sql` set): `ok`, and `ndjson`, the rows as the CLI prints them, in one string. With DECIMAL columns also
 `decimal`, their names. `sql` cannot be paired with `output_url` (`bad_request`/`AggregateOutputUrlConflict` or `ConflictingSqlFields`).
@@ -164,22 +164,17 @@ described in [profiling.md](profiling.md), as one object: `total_ns`, `idle_ns`,
 `event_cap`; `cpu` (this run's `user_ns`, `sys_ns`, `minor_faults`, `major_faults`; `peak_rss`, this invocation's peak
 resident memory, `start_rss`, the resident memory when it began, and `peak_rss_scope`, how it was measured: `run`,
 `sampled` or `process`, see [profiling.md](profiling.md); `ledger_peak` and `ledger_limit`, the most the query's memory
-ledger held at once and its limit, `--max-memory`, both 0 when no ledger ran); `meta` (`zpq_version`, `build_mode`,
+ledger held at once and its limit, `--max-memory`, each only if there is one); `meta` (`zpq_version`, `build_mode`,
 `target`, `cpu_count`, `parallelism`, `memory_bytes`, `on_lambda`, `lambda_memory_mb`, `start_unix_s`, `query`, the
 request cut to 512 bytes, `engine`, always `spine`, and once connections were
 opened ahead of the first request, `s3_preconnect_ns` and `s3_preconnect_opened`);
-`phases` (per phase: `wall_ns`, `busy_ns`, `share_ns`, `alone_ns`, `spans`); `io` (`gets`, `puts`, `bytes`, `ttfb_ns`, `body_ns`, `acquire_ns`, `reused`, `retries`,
-`errors`, `ranges`, `merged`, `fetch_jobs`, `mapped_files`, `mapped_bytes`, `peak_in_flight`, `peak_bytes_in_flight`);
-`prune` (`row_groups`, `skipped`, `full_match`, `filtered`, `pages`, `pages_skipped`, `stats_answered`, `skipped_by`:
-filter column → row groups its statistics skipped); `workers` (`count`, `user_ns`, `sys_ns`, `minor_faults`); `engine`
-(`read_ns`, `parse_ns`, `decode_ns`, `decode_wall_ns`, `eval_ns`, `agg_ns`, `encode_ns`: internal engine stage sums, in
-nanoseconds); and `peak_buffered_bytes`. Times are nanoseconds. The member's size does not grow with the query (names
-are cut to 128 bytes, and only ten chunks and five skip reasons are listed), so it stays a few KB, far under Lambda's 6
-MB response limit; the trace itself never rides in the response.
-
-`io` is there if something went to S3 or Azure Blob, `workers` and `cpu.ledger_*` if there were any. Of `prune`, the counts
-of row groups are filled in (`row_groups`, `skipped`, `full_match`, `dict_pruned`). [profiling.md](profiling.md) has the
-whole list.
+`phases` (per phase: `wall_ns`, `busy_ns`, `share_ns`, `alone_ns`, `spans`); `io`, if something went to S3 or Azure Blob
+(`gets`, `puts`, `bytes`, `ttfb_ns`, `body_ns`, `acquire_ns`, `reused`, `retries`, `errors`, `ranges`, `merged`,
+`fetch_jobs`, `peak_in_flight`, `peak_bytes_in_flight`); `prune`, if row groups were looked at (`row_groups`, `skipped`,
+`full_match`, `dict_pruned`); `workers`, if there were any (`count`, `user_ns`, `sys_ns`, `minor_faults`); and `engine`,
+the time per stage (`parse_ns`, `decode_ns`, `decode_wall_ns`, `eval_ns`, `agg_ns`, `encode_ns`). Times are nanoseconds.
+The summary stays a few KB however large the query is, far under Lambda's 6 MB response limit. The trace itself is never
+in the response.
 
 **`profile_trace`** (when the request set `profile_url`): `{"url": U, "bytes": N, "omitted_events": K}` after uploading
 the Chrome trace to `U` (an S3 or Azure Blob URL; inline SAS tokens are redacted from `url`) with one PUT over the

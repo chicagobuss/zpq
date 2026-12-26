@@ -149,8 +149,7 @@ test "frontend: first-five-minutes failures explain recovery without bare error 
     );
     Diag.set(&diag, "x", .{ .ambiguous_column = .{ .one = .of("a.x"), .other = .of("a.x") } });
     try std.testing.expectEqualStrings(
-        "zpq query: ambiguous column name `x`: two tables have `a.x`;\n" ++
-            "  give one of them another name in a subquery, (SELECT a.x AS ... FROM ...)\n",
+        "zpq query: ambiguous column name `x`: two tables have `a.x`; give one of the tables another alias\n",
         printed(&buffer, error.AmbiguousColumn, &diag),
     );
     diag = .{};
@@ -268,9 +267,8 @@ pub fn queryError(to: Report, err: anyerror, diag: *const Diag) void {
             to.print("zpq query: unknown column referenced in expression\n", .{}),
         error.AmbiguousColumn => switch (diag.detail) {
             .ambiguous_column => |*a| if (std.mem.eql(u8, a.one.get(), a.other.get())) to.print(
-                "zpq query: ambiguous column name `{s}`: two tables have `{s}`;\n" ++
-                    "  give one of them another name in a subquery, (SELECT {s} AS ... FROM ...)\n",
-                .{ diag.column.get(), a.one.get(), a.one.get() },
+                "zpq query: ambiguous column name `{s}`: two tables have `{s}`; give one of the tables another alias\n",
+                .{ diag.column.get(), a.one.get() },
             ) else to.print(
                 "zpq query: ambiguous column name `{s}`: write the one you mean in full, such as `{s}` or `{s}`\n",
                 .{ diag.column.get(), a.one.get(), a.other.get() },

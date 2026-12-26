@@ -631,7 +631,8 @@ a list in the old form, without a group around its elements, of which only one f
 field for the element. Computed columns are evaluated only for the rows the filter keeps.
 
 **Structs.** A field of a struct is a column named by its path: `SELECT st.a, st.deep.x FROM 'f.parquet' WHERE st.a > 2`.
-Its last name is enough where only one column has it, also with the table in front: `SELECT q.a FROM 'f.parquet' q`.
+Its last name is enough where only one column has it. Both forms take the table in front: `SELECT q.a, q.st.a FROM 'f.parquet' q`.
+A name has at most two dots in SQL, so quote a longer path: `q."st.deep.x"`.
 - **Whole structs are written to Parquet:** `SELECT *`, `SELECT id, st` or `SELECT st AS q` with a Parquet output keeps
   the group with all its fields, through `WHERE`, `ORDER BY`, `LIMIT`, `DISTINCT`, subqueries and joins. A struct that is
   NULL stays apart from one whose fields are all NULL.

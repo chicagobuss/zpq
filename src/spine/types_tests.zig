@@ -9673,6 +9673,14 @@ test "UPDATE changes exactly the rows that SELECT finds for each column type" {
     try std.Io.Dir.cwd().copyFile("ci/fixtures/parquet/decimal_int96_page_index.parquet", tmp.dir, "ts.parquet", futex_io, .{});
     const temporal = try tmp.dir.realPathFileAlloc(futex_io, "ts.parquet", a);
     try expectUpdateRows(a, temporal, output, "tso IS NULL", "d9 = 12345.67", null);
+    for ([_][]const u8{ "st.a = 3", "a = 3", "\"st\".\"a\" = 3", "\"st.a\" = 3", "\"a\" = 3" }) |where| {
+        errdefer std.debug.print("WHERE {s}\n", .{where});
+        const nested = "ci/fixtures/parquet/struct_fields.parquet";
+        var problem: update.Problem = .{};
+        _ = try update.testRun(t.allocator, futex_io, .{ .target = nested, .where = where, .set = "id = 1000", .output = output }, &problem);
+        const changed = try std.fmt.allocPrint(a, "SELECT st.a AS v FROM '{s}' WHERE id = 1000", .{output});
+        try t.expectEqualStrings("{\"v\":3}\n", try runJsonl(a, changed, 1));
+    }
 
     for ([_][]const u8{
         "bin = 1",

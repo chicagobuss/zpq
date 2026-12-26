@@ -84,6 +84,11 @@ available runs for each query.
   follows the largest eligible input by row count, then its matches in input order. Specify the
   order you need. Give computed and window columns explicit aliases if you depend on their spelling.
   An exact match takes precedence when column names differ only by case.
+  In a join, `p.x` is field `x` of a struct `p`, if one of the tables has one and table `p` has no column `x`. 0.6.4 took
+  field `x` of another struct in table `p`. In `ON`, `a.a.x` is field `x` of struct `a` in table `a`, where 0.6.4 took
+  column `x` of that table if there was one. If the table also has a column named `a.x`, `a.a.x` is refused as ambiguous.
+  A field of any joined table is named by its path, as in `"st.a"`, where 0.6.4 wrote `"a"` for all tables but one.
+  In `SELECT t.*`, `t` has to be the table's alias, or its name if it has none. 0.6.4 took any name there.
 - **Errors.** Unsupported queries refused before execution exit 2, including incompatible join keys,
   `FULL JOIN`, `NATURAL JOIN`, `RIGHT JOIN ... USING`, incompatible set operations, `WindowDefaultType`,
   `WindowTimestampDefault`, `BadS3Url` and `AmbiguousColumn`. File and execution errors can exit 1.

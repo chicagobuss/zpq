@@ -321,7 +321,8 @@ pub const ColumnLookupError = error{ UnknownColumn, AmbiguousColumn };
 /// A name in quoted-path form (`"a"."b"`, see `isQuotedPath`) that is not a
 /// top-level name binds by segments instead: to the leaf whose path is exactly
 /// those segments. It names a leaf that `a.b` cannot reach, such as the field
-/// `b` of a group `a` beside a top-level column named `a.b`.
+/// `b` of a group `a` beside a top-level column named `a.b`. One quoted name
+/// that is no such leaf binds as 3 and then 2 do.
 ///
 /// Two candidates at the step that decides are `AmbiguousColumn`, never a guess.
 pub fn resolveColumn(
@@ -332,7 +333,11 @@ pub fn resolveColumn(
     if (try hits.top.only()) |leaf| return leaf;
     if (isQuotedPath(column_name)) {
         const quoted: ColumnHits = .find(file, column_name, true);
-        return (try quoted.path.only()) orelse error.UnknownColumn;
+        if (try quoted.path.only()) |leaf| return leaf;
+        const one = unquoteIdent(column_name);
+        if (one.len == column_name.len) return error.UnknownColumn;
+        const nested: ColumnHits = .find(file, one, false);
+        return (try nested.leaf.only()) orelse (try nested.path.only()) orelse error.UnknownColumn;
     }
     if (try hits.path.only()) |leaf| return leaf;
     if (std.mem.indexOfScalar(u8, column_name, '.') != null) return error.UnknownColumn;
@@ -1082,6 +1087,7 @@ test "resolveColumn: an exact top-level name wins over a nested path it spells" 
     meta.schema.items[4].name = "r.key"; // the top-level `key` becomes `r.key`
 
     try testing.expectEqual(@as(usize, 2), try resolveColumn(&meta, "r.key"));
+    try testing.expectEqual(@as(usize, 2), try resolveColumn(&meta, "\"r.key\""));
     try testing.expectEqual(@as(usize, 0), try resolveColumn(&meta, "key"));
 
     try testing.expectError(error.AmbiguousColumn, resolveColumn(&meta, "x"));
@@ -1212,10 +1218,12 @@ test "quoted paths: parse, unquote, and bind by segments" {
     try testing.expectEqual(@as(usize, 0), try resolveColumn(&meta, "\"r\".\"key\""));
     try testing.expectEqual(@as(usize, 2), try resolveColumn(&meta, "\"key\""));
     try testing.expectEqual(@as(usize, 5), try resolveColumn(&meta, "\"b\".\"x\""));
-    // Exact segments only: no bare-name fallback, no partial or over-long path, no group.
-    try testing.expectError(error.UnknownColumn, resolveColumn(&meta, "\"x\""));
+    // In one pair of quotes, a nested leaf goes by its own name or by its path. No partial or over-long path, no group.
+    try testing.expectEqual(@as(usize, 1), try resolveColumn(&meta, "\"name\""));
+    try testing.expectEqual(@as(usize, 0), try resolveColumn(&meta, "\"r.key\""));
+    try testing.expectError(error.AmbiguousColumn, resolveColumn(&meta, "\"x\""));
     try testing.expectError(error.UnknownColumn, resolveColumn(&meta, "\"r\""));
-    try testing.expectError(error.UnknownColumn, resolveColumn(&meta, "\"r.key\""));
+    try testing.expectError(error.UnknownColumn, resolveColumn(&meta, "\"r.ke\""));
     try testing.expectError(error.UnknownColumn, resolveColumn(&meta, "\"r\".\"key\".\"z\""));
 }
 

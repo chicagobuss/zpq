@@ -4003,16 +4003,20 @@ const Binder = struct {
             return l.spelled(.any_case).slotOfName(node);
         }
 
-        /// The one field that is called so, whatever group it is in, of the table in front if there is one. A group
-        /// itself is no column.
+        /// The one field that is called so, whatever group it is in, of the table in front if there is one. Its whole path
+        /// in one pair of quotes comes after that, and what `slotOfName` leaves for last. A group itself is no column.
         fn fieldOf(l: Lookup, node: *Node) !?usize {
             if (tree.onlyTable(node)) |table|
                 return (try l.among(table)).fieldOf(try tree.withoutTable(l.b.programs.parse, node));
-            const names = (try l.pathOf(node)).names;
+            const path = try l.pathOf(node);
+            const names = path.names;
             for (Spelling.in_order) |spelling| if (l.spelled(spelling).groupAt(names)) |around| return l.b.isGroup(l.names, around);
             const ref = node.u.column_ref;
             if (names.len != @as(usize, if (ref.table == null) 1 else 2)) return null;
-            for (Spelling.in_order) |spelling| if (try l.spelled(spelling).only(.leaf, ref)) |slot| return slot;
+            inline for (.{ .leaf, .joined }) |how| for (Spelling.in_order) |spelling|
+                if (try l.spelled(spelling).only(how, ref)) |slot| return slot;
+            if (l.isTable(ref) and !path.quoted) for (Spelling.in_order) |spelling|
+                if (try l.spelled(spelling).only(.dotted, .{ .table = ref.schema, .names = names })) |slot| return slot;
             return null;
         }
 
@@ -4026,8 +4030,8 @@ const Binder = struct {
         }
 
         /// The column that `node` names, in the order in which names count: a column of the table in front of the
-        /// dot, a column whose one name has the dot in it, a field of a group. With quotes, `"a"."b"` can't mean
-        /// column `a.b`.
+        /// dot, a column whose one name has the dot in it, a field of a group, the same two in the table in front. With
+        /// quotes, `"a"."b"` can't mean column `a.b`. Without, it comes last if `a` is a table.
         fn slotOfName(l: Lookup, node: *Node) !?usize {
             const ref = try l.b.parts(node.u.column_ref, &.{ "schema", "table", "column", "quoted" });
             if (ref.schema == null) {
@@ -4035,8 +4039,25 @@ const Binder = struct {
             }
             const path = try l.pathOf(node);
             if (path.names.len < 2) return null;
-            const flat = if (path.quoted) try l.only(.quoted, path.names) else try l.only(.dotted, path.names);
-            return flat orelse l.only(.path, path.names);
+            const written = .{ .table = @as(@TypeOf(ref.schema), null), .names = path.names };
+            const flat = if (path.quoted) try l.only(.quoted, written) else if (l.isTable(ref)) null else try l.only(.dotted, written);
+            if (flat orelse try l.only(.path, written)) |slot| return slot;
+            if (ref.schema == null) return null;
+            const inside = .{ .table = ref.schema, .names = path.names[1..] };
+            const by_segments = ref.quoted & (lp.LP_QUOTED_TABLE | lp.LP_QUOTED_COLUMN) != 0;
+            const column = if (by_segments) null else try l.only(.dotted, inside);
+            const field = try l.only(.path, inside) orelse return column;
+            // Programs differ on which of the two it is.
+            return if (column) |slot| l.ambiguous(try std.mem.join(l.b.arena, ".", path.names), l.names[slot], l.names[field]) else field;
+        }
+
+        /// Whether what is in front of the only dot is one of the tables, in any letters.
+        fn isTable(l: Lookup, ref: anytype) bool {
+            const table = std.mem.span(ref.table orelse return false);
+            if (ref.schema != null) return false;
+            return for (l.names) |name| {
+                if (Spelling.any_case.same(name.table, table)) break true;
+            } else false;
         }
 
         /// The first column of the group that `node` names, if it names a whole one and not a group in another.
@@ -4099,12 +4120,13 @@ const Binder = struct {
             return .{ .names = names.items, .quoted = ref.quoted != 0 };
         }
 
-        const How = enum { named, dotted, quoted, path, leaf };
+        const How = enum { named, dotted, quoted, path, leaf, joined };
 
-        /// The one column that `wanted` fits. Those from `inner` on hide the others, in whatever letter case.
+        /// The one column that `wanted` fits, or fits best. Those from `inner` on hide the others, in whatever letter case.
         fn only(l: Lookup, comptime how: How, wanted: anytype) !?usize {
             for ([_][2]usize{ .{ l.inner, l.names.len }, .{ 0, l.inner } }) |range| {
                 var found: ?usize = null;
+                var other: ?usize = null;
                 var hides = false;
                 for (l.names[range[0]..range[1]], range[0]..) |name, slot| {
                     if (!try l.spelled(.any_case).fits(how, name, wanted)) continue;
@@ -4112,51 +4134,94 @@ const Binder = struct {
                         hides = true;
                         continue;
                     }
-                    if (found) |one| return l.ambiguous(switch (how) {
-                        .named, .leaf => std.mem.span(wanted.column),
-                        else => name.column,
-                    }, l.names[one], name);
-                    found = slot;
+                    const more = if (found) |one|
+                        std.math.order(try l.closeness(how, name, wanted), try l.closeness(how, l.names[one], wanted))
+                    else
+                        .gt;
+                    if (more == .eq) other = slot;
+                    if (more == .gt) {
+                        found = slot;
+                        other = null;
+                    }
                 }
+                if (other) |two| return l.ambiguous(switch (how) {
+                    .named, .leaf, .joined => std.mem.span(wanted.column),
+                    else => try std.mem.join(l.b.arena, ".", wanted.names),
+                }, l.names[found.?], l.names[two]);
                 if (found) |slot| return slot;
                 if (hides) return null;
             }
             return null;
         }
 
-        /// `said` fits both. Tell how to name either, unless one table has two columns that nothing keeps apart.
+        /// Which parts are spelled exactly, one bit each: what is in front counts more. Of two fields `a.b`, that of table
+        /// `a` is closer, and then that of table `A`.
+        fn closeness(l: Lookup, comptime how: How, name: Name, wanted: anytype) !u64 {
+            var bits: u64 = 0;
+            if (wanted.table) |table| {
+                bits = @intFromBool(Spelling.exact.same(name.table, std.mem.span(table)));
+            } else if (how == .path) for (Spelling.in_order) |spelling| {
+                bits += @intFromBool(spelling.same(name.table, wanted.names[0]));
+            };
+            if (how == .path) {
+                for (name.path, wanted.names) |own, one| bits = bits << 1 | @intFromBool(Spelling.exact.same(own, one));
+            } else {
+                var column = wanted;
+                column.table = null;
+                bits = bits << 1 | @intFromBool(try l.spelled(.exact).fits(how, name, column));
+            }
+            return bits;
+        }
+
+        /// `said` fits both. Tell how to name either, unless one table has two columns that nothing keeps apart or a
+        /// query has no name for one of them.
         fn ambiguous(l: Lookup, said: []const u8, one: Name, other: Name) error{ AmbiguousColumn, OutOfMemory } {
-            const names = [_][]const u8{ try l.inFull(one), try l.inFull(other) };
+            var names = [_][]const u8{ try l.inFull(one, false), try l.inFull(other, false) };
+            if (one.path.len == 0 or std.mem.eql(u8, names[0], names[1]))
+                names = .{ try l.inFull(one, true), try l.inFull(other, true) };
             const twins = one.origin == other.origin and std.mem.eql(u8, names[0], names[1]);
-            Diag.set(l.b.programs.diag, said, if (twins) .none else .{
+            Diag.set(l.b.programs.diag, said, if (twins or names[0].len == 0 or names[1].len == 0) .none else .{
                 .ambiguous_column = .{ .one = .of(names[0]), .other = .of(names[1]) },
             });
             return error.AmbiguousColumn;
         }
 
-        /// A field by its path, and any other column with its table, as a query has to write them.
-        fn inFull(l: Lookup, name: Name) error{OutOfMemory}![]const u8 {
-            if (name.path.len > 0 and tree.isMultiSegmentQuotedPath(name.column)) return name.column;
+        /// A field by its path, with its table only if asked for, and any other column always with it, as a query has to
+        /// write them. SQL has no more than two dots in a name, so a longer path goes in one pair of quotes. Empty if
+        /// that is another column's name, or if the table has none.
+        fn inFull(l: Lookup, name: Name, with_table: bool) error{OutOfMemory}![]const u8 {
+            const a = l.b.arena;
+            const quoted = tree.isMultiSegmentQuotedPath(name.column);
             var out: std.ArrayList(u8) = .empty;
-            for (if (name.path.len > 0) name.path else &[_][]const u8{ name.table, name.column }, 0..) |part, i| {
-                if (i > 0) try out.append(l.b.arena, '.');
-                try sql_names.writeName(l.b.arena, &out, part);
+            if (with_table or name.path.len == 0) {
+                if (name.table.len == 0 or quoted and name.path.len > 2) return "";
+                try sql_names.writeName(a, &out, name.table);
+                try out.append(a, '.');
+            }
+            if (name.path.len > 0 and quoted) {
+                try out.appendSlice(a, name.column);
+            } else if (name.path.len == 0 or with_table and name.path.len > 2) {
+                try sql_names.writeName(a, &out, name.column);
+            } else for (name.path, 0..) |part, i| {
+                if (i > 0) try out.append(a, '.');
+                try sql_names.writeName(a, &out, part);
             }
             return out.items;
         }
 
         fn fits(l: Lookup, comptime how: How, name: Name, wanted: anytype) !bool {
-            if (name.there or (name.path.len > 0) != (how == .path or how == .leaf)) return false;
+            const flat = how == .named or how == .dotted or how == .quoted;
+            if (name.there or flat != (name.path.len == 0)) return false;
+            if (wanted.table) |table| if (!l.spelling.same(name.table, std.mem.span(table))) return false;
             return switch (how) {
                 .named => (wanted.table != null or !name.using_hidden) and
-                    l.spelling.same(name.column, std.mem.span(wanted.column)) and
-                    (wanted.table == null or l.spelling.same(name.table, std.mem.span(wanted.table))),
-                .dotted => !name.using_hidden and l.spells(name.column, wanted),
+                    l.spelling.same(name.column, std.mem.span(wanted.column)),
+                .dotted => !name.using_hidden and l.spells(name.column, wanted.names),
                 .quoted => !name.using_hidden and tree.isMultiSegmentQuotedPath(name.column) and
-                    l.alike(try tree.quotedPathSegments(l.b.arena, name.column), wanted),
-                .path => l.alike(name.path, wanted),
-                .leaf => l.spelling.same(name.path[name.path.len - 1], std.mem.span(wanted.column)) and
-                    (wanted.table == null or Spelling.any_case.same(name.table, std.mem.span(wanted.table))),
+                    l.alike(try tree.quotedPathSegments(l.b.arena, name.column), wanted.names),
+                .path => l.alike(name.path, wanted.names),
+                .leaf => l.spelling.same(name.path[name.path.len - 1], std.mem.span(wanted.column)),
+                .joined => l.spells(std.mem.span(wanted.column), name.path),
             };
         }
 

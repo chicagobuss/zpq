@@ -51,6 +51,10 @@ test "names: the exact spelling comes before one that differs in letter case" {
         .{ "WITH s(q, Q) AS (SELECT a AS x, id AS y FROM 'two.csv') SELECT Q FROM s WHERE q = 1", "{\"Q\":7}" },
         // Both tables have one in some letter case, and only one of them has this one.
         .{ "SELECT ID FROM 'two.csv' AS t JOIN 'upper.csv' AS u ON id = ID WHERE a = 1", "{\"ID\":7}" },
+        // The same for tables, and the table's spelling counts before the column's.
+        .{ "SELECT p.a, P.B FROM 'two.csv' AS p JOIN 'mixed.csv' AS P ON p.a = P.a WHERE P.a > 1", "{\"a\":2,\"B\":5}" },
+        .{ "SELECT p.id AS x, P.id AS y FROM (SELECT id FROM 'two.csv' WHERE a = 1) AS p CROSS JOIN (SELECT ID + 1 AS ID FROM 'upper.csv' WHERE B = 70) AS P", "{\"x\":7,\"y\":8}" },
+        .{ "SELECT T.a AS x, T.A AS y FROM 'two.csv' AS t LIMIT 1", "{\"x\":1,\"y\":30}" },
     });
 }
 
@@ -64,6 +68,7 @@ test "names: letter case doesn't count where nothing has the exact spelling" {
         .{ "SELECT count(*) AS n FROM 'two.csv' JOIN 'upper.csv' USING (Id)", "{\"n\":3}" },
         .{ "SELECT XY FROM 'cases.csv'", "AmbiguousColumn" },
         .{ "SELECT * FROM 'cases.csv' ORDER BY xy", "AmbiguousColumn" },
+        .{ "SELECT tt.a FROM 'two.csv' AS tT JOIN 'mixed.csv' AS Tt ON tT.a = Tt.a", "AmbiguousColumn" },
         .{ "SELECT nope FROM 'two.csv'", "UnknownColumn" },
     });
 }
@@ -413,6 +418,19 @@ test "names: a field of a group is found by the same rule and shown as its file 
         const sql = try std.fmt.allocPrint(arena.allocator(), "SELECT {s} FROM '{s}' AS x WHERE ID = 1", .{ name, nested });
         const got = try answered(arena.allocator(), .{ .sql = sql });
         try t.expect(std.mem.startsWith(u8, got, "{\"st.a\":"));
+    }
+    for ([_][2][]const u8{
+        .{ "SELECT ST.xY AS a, St.Xy AS b FROM $ AS q", "{\"a\":1,\"b\":2}" },
+        .{ "SELECT Q.ST.xY AS a, q.\"st.Xy\" AS b FROM $ AS q", "{\"a\":1,\"b\":2}" },
+        .{ "SELECT Q.xY FROM $ AS q WHERE Xy = 2", "{\"st.xY\":1}" },
+        .{ "SELECT ST.Xy FROM $ AS st", "{\"st.Xy\":2}" },
+        .{ "SELECT st.xy FROM $", "AmbiguousColumn" },
+        .{ "SELECT ST.XY FROM $ AS st", "AmbiguousColumn" },
+        .{ "SELECT q.st.xy FROM $ AS q", "AmbiguousColumn" },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        const sql = try std.mem.replaceOwned(u8, arena.allocator(), case[0], "$", "'ci/fixtures/parquet/cased_fields.parquet'");
+        try t.expectEqualStrings(case[1], try answered(arena.allocator(), .{ .sql = sql }));
     }
 }
 

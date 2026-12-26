@@ -20,6 +20,8 @@ const flat = dir ++ "struct_fields_flat.parquet";
 /// Field `a` of `st` is a text here.
 const other = dir ++ "struct_fields_text.parquet";
 const twin = dir ++ "dotted_twin.parquet";
+/// Of its columns and the fields of its struct `a`, each is 1 in one row and 0 in the others, so `id` tells them apart.
+const clashing = dir ++ "clashing_names.parquet";
 
 /// What a query writes, or the name of its error.
 fn answer(a: std.mem.Allocator, source: query.Query.Source, settings: Settings, diag: ?*Diag) ![]const u8 {
@@ -87,6 +89,8 @@ test "spine nested: a field is called by its path, its group is none, and quotes
         .{ "SELECT \"st\".\"a\" FROM $ WHERE id = 2", "{\"st.a\":2}\n" },
         .{ "SELECT \"st\".a, st.\"s\" FROM $ WHERE id = 2", "{\"st.a\":2,\"st.s\":\"t2\"}\n" },
         .{ "SELECT \"st\".\"deep\".\"x\" FROM $ WHERE id = 2", "{\"st.deep.x\":20}\n" },
+        .{ "SELECT \"st.a\", \"x\" FROM $ WHERE \"St.A\" = 2", "{\"st.a\":2,\"st.deep.x\":20}\n" },
+        .{ "SELECT \"st.deep\" FROM $", "UnknownColumn" },
         .{ "SELECT a, x FROM $ WHERE s = 't2' AND id < 9", "{\"st.a\":2,\"st.deep.x\":20}\n" },
         // An alias comes before a field that is only named by its last name.
         .{ "SELECT id AS x FROM $ WHERE id < 5 ORDER BY x DESC LIMIT 1", "{\"x\":4}\n" },
@@ -100,9 +104,11 @@ test "spine nested: a field is called by its path, its group is none, and quotes
         .{ "SELECT req FROM $ UNION ALL SELECT req.n, st.a FROM $", "NestedColumnSelected" },
         .{ "SELECT req.n, st.a FROM $ UNION ALL SELECT req FROM $", "NestedColumnSelected" },
         .{ "SELECT n FROM (SELECT id AS n, req FROM $ UNION ALL SELECT id, req.n, st.a FROM $) q", "NestedColumnSelected" },
-        .{ "SELECT \"st.a\" FROM $", "UnknownColumn" },
         .{ "SELECT st.b FROM $", "UnknownColumn" },
-        .{ "SELECT q.st.a FROM $ q", "UnknownColumn" },
+        .{ "SELECT q.st.a, \"q\".\"req\".\"n\", Q.ST.S FROM $ q WHERE q.st.a = 2", "{\"st.a\":2,\"req.n\":2,\"st.s\":\"t2\"}\n" },
+        .{ "SELECT q.st.b FROM $ q", "UnknownColumn" },
+        .{ "SELECT p.st.a FROM $ q", "UnknownColumn" },
+        .{ "SELECT q.deep.x FROM $ q", "UnknownColumn" },
         .{ "SELECT st.a.b FROM $", "UnknownColumn" },
         .{ "SELECT st.a, st.a FROM $", "DuplicateOutputColumn" },
         .{ "SELECT st.a FROM $ x JOIN $ y ON x.id = y.id", "AmbiguousColumn" },
@@ -126,6 +132,14 @@ test "spine nested: a field is called by its path, its group is none, and quotes
         .{ "SELECT * FROM $", "{\"a.b\":1," ++ field ++ ":10}\n{\"a.b\":null," ++ field ++ ":20}\n{\"a.b\":3," ++ field ++ ":null}\n" },
         .{ "SELECT \"a\".\"b\" FROM (SELECT * FROM $) q LIMIT 1", "{" ++ field ++ ":10}\n" },
         .{ "SELECT a.b FROM $ WHERE \"a\".\"b\" > 10", "{\"a.b\":null}\n" },
+        // With a table `a`, `a.b` is something in it, and the column with the dot in its name only if nothing else is.
+        .{ "SELECT a.b FROM $ a LIMIT 1", "{" ++ field ++ ":10}\n" },
+        .{ "SELECT A.b, \"a.b\" FROM $ a LIMIT 1", "{" ++ field ++ ":10,\"a.b\":1}\n" },
+        .{ "SELECT a.\"a.b\" FROM $ a LIMIT 1", "{\"a.b\":1}\n" },
+        .{ "SELECT a.b FROM (SELECT \"a.b\" FROM $) a LIMIT 1", "{\"a.b\":1}\n" },
+        .{ "SELECT \"a\".\"b\" FROM (SELECT \"a.b\" FROM $) a LIMIT 1", "UnknownColumn" },
+        .{ "WITH a AS (SELECT * FROM $) SELECT a.b, count(*) AS n FROM a WHERE a.b > 10 GROUP BY a.b ORDER BY a.b", "{" ++ field ++ ":20,\"n\":1}\n" },
+        .{ "SELECT count(*) AS n FROM $ a JOIN (SELECT \"a.b\" + 9 AS k FROM $) y ON a.b = y.k", "{\"n\":1}\n" },
         .{ "SELECT a FROM $", "NestedColumnSelected" },
     }) |case| {
         errdefer std.debug.print("{s}\n", .{case[0]});
@@ -188,33 +202,50 @@ test "spine nested: a field is called by its path, its group is none, and quotes
     try t.expectEqualStrings("NestedColumnSelected", try answer(a, .{ .sql = list }, .{}, &diag));
     try t.expectEqualStrings("l.list.element", diag.detail.nested_selected.example.get());
     try t.expect(diag.detail.nested_selected.repeated);
-    // An ambiguous name comes with two that work. Where both tables have it in full, one needs another name.
+    // An ambiguous name comes with two that work, unless both tables have the same name.
     const renamed = "SELECT ? AS v FROM (SELECT * FROM $) x(i, p, r) JOIN (SELECT * FROM $) y(j, q, \"s t\") ON i = j WHERE i = 2";
     const twice = "SELECT ? AS v FROM $ x JOIN $ y ON x.id = y.id WHERE x.id = 2";
     for ([_][4][]const u8{
         .{ renamed, "a", "p.a", "q.a" },
         .{ renamed, "n", "r.n", "\"s t\".n" },
         .{ twice, "id", "x.id", "y.id" },
-        .{ twice, "a", "st.a", "st.a" },
-        .{ twice, "st.a", "st.a", "st.a" },
+        .{ twice, "a", "x.st.a", "y.st.a" },
+        .{ twice, "st.a", "x.st.a", "y.st.a" },
+        .{ twice, "st.deep.x", "x.\"st.deep.x\"", "y.\"st.deep.x\"" },
     }) |case| for (case[1..], 0..) |name, i| {
         errdefer std.debug.print("{s} in {s}\n", .{ name, case[0] });
         const sql = try over(a, try std.mem.replaceOwned(u8, a, case[0], "?", name), nested);
         const clear = i > 0 and !std.mem.eql(u8, case[2], case[3]);
-        try t.expectEqualStrings(if (clear) "{\"v\":2}\n" else "AmbiguousColumn", try answer(a, .{ .sql = sql }, .{}, &diag));
-        if (clear) continue;
+        const got = try answer(a, .{ .sql = sql }, .{}, &diag);
+        if (clear) {
+            try t.expect(std.mem.startsWith(u8, got, "{\"v\":2"));
+            continue;
+        }
+        try t.expectEqualStrings("AmbiguousColumn", got);
         try t.expectEqualStrings(name, diag.column.get());
         try t.expectEqualStrings(case[2], diag.detail.ambiguous_column.one.get());
         try t.expectEqualStrings(case[3], diag.detail.ambiguous_column.other.get());
     };
-    const apart = "SELECT mine AS v FROM (SELECT id, st.a AS mine FROM $) x JOIN $ y ON x.id = y.id WHERE x.id = 2";
-    try t.expectEqualStrings("{\"v\":2}\n", try answer(a, .{ .sql = try over(a, apart, nested) }, .{}, null));
+    try t.expectEqualStrings("AmbiguousColumn", try answer(a, .{ .sql = try over(a, "SELECT a.a.b FROM $ a", twin) }, .{}, &diag));
+    try t.expectEqualStrings("a.a.b", diag.column.get());
+    try t.expectEqualStrings("a.\"a.b\"", diag.detail.ambiguous_column.one.get());
+    try t.expectEqualStrings("a.\"a\".\"b\"", diag.detail.ambiguous_column.other.get());
+    // With two tables, SQL has no name for a field three groups deep if a column is called like its path.
+    const unnamed = try over(a, "SELECT \"a\".\"w\".\"x\" FROM $ x JOIN $ y ON x.id = y.id", clashing);
+    try t.expectEqualStrings("AmbiguousColumn", try answer(a, .{ .sql = unnamed }, .{}, &diag));
+    try t.expectEqualStrings("a.w.x", diag.column.get());
+    try t.expect(diag.detail == .none);
+    const same_name = try over(a, "SELECT x.st.a FROM $ x JOIN $ x USING (id)", nested);
+    try t.expectEqualStrings("AmbiguousColumn", try answer(a, .{ .sql = same_name }, .{}, &diag));
+    try t.expectEqualStrings("st.a", diag.column.get());
+    try t.expectEqualStrings("x.st.a", diag.detail.ambiguous_column.one.get());
+    try t.expectEqualStrings("x.st.a", diag.detail.ambiguous_column.other.get());
     // The column that USING hides isn't found by way of its dot either.
     const using = "SELECT count(a.b) AS n FROM $ x JOIN $ y USING (\"a.b\")";
     try t.expectEqualStrings("{\"n\":2}\n", try answer(a, .{ .sql = try over(a, using, twin) }, .{}, null));
 }
 
-test "spine nested: behind its table a field goes by its last name too, if nothing else is called that" {
+test "spine nested: a field goes by its last name behind its table, and by its path in one pair of quotes" {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -232,13 +263,16 @@ test "spine nested: behind its table a field goes by its last name too, if nothi
         "SELECT q.a FROM (SELECT * FROM $ WHERE id < 9) q UNION ALL SELECT q.x FROM $ q WHERE q.id < 9",
     }) |words| {
         errdefer std.debug.print("{s}\n", .{words});
-        var by_path = words;
-        for ([_][2][]const u8{ .{ "q.a", "st.a" }, .{ "q.s", "st.s" }, .{ "q.x", "st.deep.x" }, .{ "q.r", "st.deep.r" }, .{ "q.n", "req.n" } }) |one|
+        var by_path, var quoted, var behind = @as([3][]const u8, @splat(words));
+        for ([_][2][]const u8{ .{ "q.a", "st.a" }, .{ "q.s", "st.s" }, .{ "q.x", "st.deep.x" }, .{ "q.r", "st.deep.r" }, .{ "q.n", "req.n" } }) |one| {
             by_path = try std.mem.replaceOwned(u8, a, by_path, one[0], one[1]);
+            quoted = try std.mem.replaceOwned(u8, a, quoted, one[0], try std.fmt.allocPrint(a, "\"{s}\"", .{one[1]}));
+            behind = try std.mem.replaceOwned(u8, a, behind, one[0], try std.fmt.allocPrint(a, "Q.\"{s}\"", .{one[1]}));
+        }
         const want = try answer(a, .{ .sql = try over(a, by_path, nested) }, .{ .scan_all = true }, null);
         try t.expect(want.len > 0 and want[0] == '{');
-        for ([_]usize{ 1, 8 }) |workers|
-            try t.expectEqualStrings(want, try answer(a, .{ .sql = try over(a, words, nested) }, .{ .workers = workers, .all_workers = true }, null));
+        for ([_][]const u8{ words, quoted, behind }) |sql| for ([_]usize{ 1, 8 }) |workers|
+            try t.expectEqualStrings(want, try answer(a, .{ .sql = try over(a, sql, nested) }, .{ .workers = workers, .all_workers = true }, null));
     }
     const list = dir ++ "list_int64.parquet";
     const both = "SELECT ? AS v FROM (SELECT * FROM (SELECT * FROM $) x(i, p, r) JOIN (SELECT id, st FROM $) y(j, q) ON i = j) t WHERE i = 2";
@@ -246,10 +280,24 @@ test "spine nested: behind its table a field goes by its last name too, if nothi
         .{ nested, "SELECT q.a FROM $ q WHERE id = 2", "{\"st.a\":2}\n" },
         .{ nested, "SELECT Q.a, q.\"s\", \"q\".x FROM $ q WHERE id = 2", "{\"st.a\":2,\"st.s\":\"t2\",\"st.deep.x\":20}\n" },
         .{ nested, "SELECT struct_fields.a FROM $ WHERE id = 2", "{\"st.a\":2}\n" },
-        // What the name means without the rule comes first: a column with the dot in its name, and a field of a group.
-        .{ twin, "SELECT a.b FROM $ a LIMIT 1", "{\"a.b\":1}\n" },
+        // What else the name can mean comes first: a column of the table, and a field of a group.
         .{ nested, "SELECT p.a, p.id FROM (SELECT * FROM $) q(id, p, r) JOIN (SELECT id, st.deep.x AS a FROM $) p ON q.id = p.id WHERE p.id = 2", "{\"a\":20,\"id\":2}\n" },
         .{ nested, "SELECT p.a FROM (SELECT * FROM $) q(i, p, r) JOIN (SELECT id, req FROM $) p(j, s) ON i = j WHERE i = 2", "{\"p.a\":2}\n" },
+        // The table that is spelled so comes before one in other letters.
+        .{ nested, "SELECT p.a AS v, P.a AS w, P.\"st.a\" AS x FROM $ p JOIN (SELECT id + 1 AS k, st FROM $) P ON p.id = P.k WHERE k = 3", "{\"v\":3,\"w\":2,\"x\":2}\n" },
+        // Behind its table, `a.b` is a field or a column, and ambiguous if there are both.
+        .{ twin, "SELECT q.a.b FROM $ q LIMIT 1", "AmbiguousColumn" },
+        .{ twin, "SELECT \"q\".a.b FROM $ \"q\" LIMIT 1", "AmbiguousColumn" },
+        .{ twin, "SELECT q.\"a\".\"b\" AS v, q.\"a.b\" AS w FROM $ q LIMIT 1", "{\"v\":10,\"w\":1}\n" },
+        .{ twin, "SELECT q.\"a\".\"b\" AS v FROM $ q JOIN $ r ON q.\"a.b\" = r.\"a.b\" WHERE r.\"a.b\" = 1", "{\"v\":10}\n" },
+        .{ clashing, "SELECT id FROM $ a WHERE a.\"a\".\"u\" = 1", "{\"id\":8}\n" },
+        .{ twin, "SELECT q.a.b FROM (SELECT \"a.b\" FROM $) q LIMIT 1", "{\"a.b\":1}\n" },
+        .{ twin, "SELECT \"q\".a.b FROM (SELECT \"a.b\" FROM $) \"q\" LIMIT 1", "{\"a.b\":1}\n" },
+        .{ nested, "SELECT st.deep.r FROM (SELECT id, st, req AS deep FROM $) st WHERE id = 2", "{\"st.deep.r\":-2}\n" },
+        .{ nested, "SELECT st.deep.n FROM (SELECT id, st, req AS deep FROM $) st WHERE id = 2", "{\"deep.n\":2}\n" },
+        // Of two tables with a group that is called like one of them, that one is meant.
+        .{ nested, "SELECT st.a AS v, d.a AS w FROM (SELECT id + 1 AS k, st FROM $) d JOIN $ st ON st.id = d.k WHERE k = 3", "{\"v\":3,\"w\":2}\n" },
+        .{ nested, "SELECT st.a AS v, ST.a AS w FROM (SELECT id + 1 AS k, st FROM $) ST JOIN $ st ON st.id = ST.k WHERE k = 3", "{\"v\":3,\"w\":2}\n" },
         // Only another field of the same table makes it ambiguous.
         .{ nested, "SELECT x.a AS v, y.a AS w FROM $ x JOIN $ y ON x.id = y.id WHERE x.id = 2", "{\"v\":2,\"w\":2}\n" },
         .{ nested, try std.mem.replaceOwned(u8, a, both, "?", "t.a"), "AmbiguousColumn" },
@@ -257,7 +305,6 @@ test "spine nested: behind its table a field goes by its last name too, if nothi
         .{ nested, "SELECT q.b FROM $ q", "UnknownColumn" },
         .{ nested, "SELECT p.a FROM $ q", "UnknownColumn" },
         .{ nested, "SELECT q.deep FROM $ q", "UnknownColumn" },
-        .{ nested, "SELECT q.deep.x FROM $ q", "UnknownColumn" },
         .{ list, "SELECT q.element FROM $ q", "UnsupportedColumn" },
     }) |case| {
         errdefer std.debug.print("{s}\n", .{case[1]});

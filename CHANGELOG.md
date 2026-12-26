@@ -282,6 +282,10 @@ at query 0. Study names identify the dataset and query shape in [the benchmark s
   `count`, `min` and `max` were correct.
 - In an `UPDATE`, casting an unannotated `BYTE_ARRAY` column to `VARCHAR` now escapes binary bytes as in `SELECT`.
   In 0.6.4, `WHERE CAST(bin AS VARCHAR) < 'K'` compared the raw bytes and could change rows the condition excluded.
+- An `UPDATE` could change other rows than a `SELECT` with the same `WHERE` shows. In `a.parquet`, `a.v` is column `v`
+  to a `SELECT`, but to an `UPDATE` it was a column named `a.v`, or field `v` of a struct `a`. Where the two differ, the
+  `UPDATE` is now refused as ambiguous and the file stays as it was. The message says how to write either column, if
+  there is a way. A name that a `SELECT` refuses, for instance as ambiguous, is refused in an `UPDATE` as well.
 - `UPDATE ... --scan-all` now believes no statistics, Bloom filters or dictionaries when it looks for its rows. 0.6.4
   still believed them: false statistics or a false Bloom filter could leave matching rows unchanged, and false
   statistics could also change rows that don't match.

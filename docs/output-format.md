@@ -49,7 +49,8 @@ In a query, `x.y` without quotes is the first of these that exists:
 table `x`. If the table has both, it's ambiguous: write `x."y"."z"` for the field and `x."y.z"` for the column.
 If several tables have a struct `x` with a field `y`, table `x` comes first. `"x"."y"` is never the column `x.y`. `"x.y"` is
 that column, or the field with that path if there is no such column. An exact spelling comes before one that differs in
-letter case, of a table as of a column. Flags and `UPDATE` know no table names, so there the second line applies.
+letter case, of a table as of a column. Flags and `UPDATE` know no table names, so there the second line applies. An
+`UPDATE` is refused if a `SELECT` from its file would read another column by a name in its `WHERE`.
 
 A query that fails part-way can leave a partial answer on stdout, and exits non-zero. Check the exit status
 (`set -o pipefail` in a pipeline).

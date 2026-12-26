@@ -273,6 +273,7 @@ pub fn queryError(to: Report, err: anyerror, diag: *const Diag) void {
                 "zpq query: ambiguous column name `{s}`: write the one you mean in full, such as `{s}` or `{s}`\n",
                 .{ diag.column.get(), a.one.get(), a.other.get() },
             ),
+            .refused => {},
             else => if (diag.column.len > 0)
                 to.print("zpq query: ambiguous column name `{s}`\n", .{diag.column.get()})
             else

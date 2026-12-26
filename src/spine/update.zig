@@ -79,11 +79,11 @@ pub const Statement = struct {
     }
 
     pub fn bindWhere(self: *Statement, table: update.Resolver) !void {
-        self.where = try update.condition(&self.programs, self.source, table, self.parsed.where);
+        self.where = try update.condition(&self.programs, self.source, table, self.parsed.target, self.parsed.where);
     }
 
     pub fn assignment(self: *Statement, table: update.Resolver, set: Set, col: usize) !?Filter {
-        const bound = try update.condition(&self.programs, self.source, table, set.assignment.?);
+        const bound = try update.condition(&self.programs, self.source, table, null, set.assignment.?);
         if (bound.columns.len != 1 or bound.columns[0].index() != col) return null;
         return self.programs.of(bound.id).does.condition;
     }

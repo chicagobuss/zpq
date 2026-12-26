@@ -92,6 +92,55 @@ pub fn bindNode(
     };
 }
 
+/// What a SELECT from one file alone takes its names for. UPDATE has fewer ways to read a name and asks here, so that
+/// it never changes other rows than a SELECT with the same condition shows.
+pub const OneFile = struct {
+    b: Binder,
+    names: []const Name = &.{},
+
+    pub fn init(programs: *Programs, file: *const c.Source, path: []const u8) !OneFile {
+        const catalog: Catalog = .{ .ctx = @constCast(file), .describe = given };
+        var one: OneFile = .{ .b = .{ .arena = programs.arena, .programs = programs, .catalog = catalog, .as_rows = true } };
+        one.names = (try one.b.source(path, std.fs.path.stem(path))).columns;
+        return one;
+    }
+
+    fn given(file: ?*anyopaque, _: std.mem.Allocator, _: []const u8) !c.Source {
+        return @as(*const c.Source, @ptrCast(@alignCast(file.?))).*;
+    }
+
+    /// Refuse `node`, written as `said`, if it isn't `column` to a SELECT. Tell how to name either, or that there is no
+    /// way.
+    pub fn check(one: *OneFile, node: *Node, said: []const u8, column: c.ColumnId) !void {
+        const l: Binder.Lookup = .{ .b = &one.b, .names = one.names, .items = &.{} };
+        const slot = try l.find(node) orelse return;
+        if (slot == column.index()) return;
+        const names = [_][]const u8{ try nameOf(l, slot), try nameOf(l, column.index()) };
+        const diag = one.b.programs.diag;
+        if (names[0].len == 0 or names[1].len == 0) {
+            Diag.refuse(diag, "ambiguous column name `{s}`: UPDATE can't tell the columns that it fits in this file apart", .{said});
+        } else Diag.set(diag, said, .{ .ambiguous_column = .{ .one = .of(names[0]), .other = .of(names[1]) } });
+        return error.AmbiguousColumn;
+    }
+
+    /// What both statements take for the column in `slot`: its name in one piece, or else its path in up to three.
+    fn nameOf(l: Binder.Lookup, slot: usize) ![]const u8 {
+        const a = l.b.arena;
+        const path: []const []const u8 = if (l.names[slot].path.len > 0) l.names[slot].path else &.{l.names[slot].column};
+        const parts = try a.alloc([]const u8, path.len);
+        for (parts, path) |*part, name| part.* = try tree.quoted(a, name);
+        const names = [_][]const u8{ try tree.quoted(a, try std.mem.join(a, ".", path)), try std.mem.join(a, ".", parts) };
+        for (names[0..if (path.len > 3) 1 else 2]) |name| {
+            const sql = try std.mem.concat(a, u8, &.{ "SELECT ", name });
+            const select = try admit.parseOne(a, l.b.programs.parse, sql, null);
+            const node = list(select.u.select.result_columns)[0].u.result_column.expr;
+            const found = l.find(node) catch |err| if (err == error.OutOfMemory) return err else null;
+            if (found == slot) return name;
+        }
+        return "";
+    }
+};
+
 /// The same query once its joins are in their order: each now says which columns of its rows go on, so nothing is held
 /// or handed on that is only there for a key or a condition before it. The last relation keeps all its columns.
 pub fn narrowed(arena: std.mem.Allocator, programs: *Programs, bound: c.Bound) !c.Bound {

@@ -687,7 +687,7 @@ keeping its mode, and refused if the file changed while it ran; `-o` writes it e
 - If the path is a symlink, the updated file takes the link's place, and the file behind the link keeps its old values.
 - Any number of rows may match; the cost grows with the pages they touch. A statement that changes no value writes
   nothing.
-- Refused, exit 2, naming the reason: repeated (LIST/MAP) columns, INT96 and FLOAT16 columns, encrypted files, remote targets (S3 or Azure), `-o -`, `SET required_col = NULL`, duplicate `SET` columns, a page zpq cannot rewrite exactly, STRUCT fields (a leaf under a group), a value outside an 8- or 16-bit
+- Refused, exit 2, naming the reason: a name in `WHERE` that a `SELECT` from the file takes for another column, repeated (LIST/MAP) columns, INT96 and FLOAT16 columns, encrypted files, remote targets (S3 or Azure), `-o -`, `SET required_col = NULL`, duplicate `SET` columns, a page zpq cannot rewrite exactly, STRUCT fields (a leaf under a group), a value outside an 8- or 16-bit
   integer type's range, a glob, a second UPDATE of the same file while one runs, and the options that shape a result: `--format`, `--limit`,
   `--explain`, `--codec`, `--bloom-filter` and the profile options (`--select`, `--filter` and `--aggregate` cannot
   join `--query` at all). The options an UPDATE uses are `-o`, `--fsync`/`--no-fsync`, `--max-memory` and

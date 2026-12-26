@@ -85,10 +85,12 @@ pub const Condition = struct {
 };
 
 /// Preserve the single-file rules for dotted and quoted leaf names. Only columns actually
-/// mentioned in the condition take a slot, even when the file has thousands.
-pub fn condition(p: *Programs, source: c.Source, resolver: Resolver, node: *tree.Node) !Condition {
+/// mentioned in the condition take a slot, even when the file has thousands. `path`: that of the file, if a SELECT from
+/// it has to take the names for the same columns.
+pub fn condition(p: *Programs, source: c.Source, resolver: Resolver, path: ?[]const u8, node: *tree.Node) !Condition {
     var names: struct {
         resolver: Resolver,
+        select: ?bind.OneFile,
         lower: Lower,
         columns: std.ArrayList(c.ColumnId) = .empty,
 
@@ -107,6 +109,7 @@ pub fn condition(p: *Programs, source: c.Source, resolver: Resolver, node: *tree
             const col = try self.resolver.resolveName(name, null);
             if (col.repeated) return error.NestedFilterNotSupported;
             const id = c.ColumnId.of(col.slot);
+            if (self.select) |*file| try file.check(n, name, id);
             const slot = std.mem.indexOfScalar(c.ColumnId, self.columns.items, id) orelse blk: {
                 try self.columns.append(self.lower.arena, id);
                 break :blk self.columns.items.len - 1;
@@ -114,7 +117,11 @@ pub fn condition(p: *Programs, source: c.Source, resolver: Resolver, node: *tree
             try tree.setSlot(self.lower.arena, n, slot);
             return .skip;
         }
-    } = .{ .resolver = resolver, .lower = .{ .arena = p.arena, .lp_arena = p.parse, .report = p.report } };
+    } = .{
+        .resolver = resolver,
+        .select = if (path) |file| try .init(p, &source, file) else null,
+        .lower = .{ .arena = p.arena, .lp_arena = p.parse, .report = p.report },
+    };
     try tree.walk(node, &names);
     const columns = names.columns.items;
     const fields = try p.arena.alloc(c.Field, columns.len);

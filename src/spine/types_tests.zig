@@ -9705,6 +9705,55 @@ test "UPDATE changes exactly the rows that SELECT finds for each column type" {
     }
 }
 
+test "UPDATE leaves the file as it was if a SELECT from it reads another column by that name" {
+    const t = std.testing;
+    const update = @import("update.zig");
+    var tmp = @import("../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Its `id` tells which column was 1. The file is called like its struct.
+    try std.Io.Dir.cwd().copyFile("ci/fixtures/parquet/clashing_names.parquet", tmp.dir, "a.parquet", futex_io, .{});
+    const file = try tmp.dir.realPathFileAlloc(futex_io, "a.parquet", a);
+    const output = try std.fmt.allocPrint(a, "{s}.out.parquet", .{file});
+    const before = try tmp.dir.readFileAlloc(futex_io, "a.parquet", a, .unlimited);
+    const none = [2][]const u8{ "", "" };
+    for ([_]struct { []const u8, anyerror, [2][]const u8, [2][]const u8 }{
+        .{ "a.v", error.AmbiguousColumn, .{ "\"v\"", "\"a.v\"" }, .{ "{\"id\":1}\n", "{\"id\":7}\n" } },
+        .{ "\"a\".\"v\"", error.AmbiguousColumn, .{ "\"v\"", "\"a.v\"" }, .{ "{\"id\":1}\n", "{\"id\":7}\n" } },
+        .{ "a.u", error.AmbiguousColumn, .{ "\"u\"", "\"a.u\"" }, .{ "{\"id\":2}\n", "{\"id\":3}\n" } },
+        .{ "a.y", error.AmbiguousColumn, .{ "\"a\".\"y\"", "\"a.y\"" }, .{ "{\"id\":9}\n", "{\"id\":4}\n" } },
+        // UPDATE has no other name for this field.
+        .{ "\"a\".\"u\"", error.AmbiguousColumn, none, none },
+        .{ "a.w", error.NestedColumnSelected, none, none },
+    }) |case| {
+        const name, const refusal, const others, const rows = case;
+        errdefer std.debug.print("{s}\n", .{name});
+        const sql = try std.fmt.allocPrint(a, "UPDATE '{s}' SET mark = 1 WHERE mark = 0 AND {s} = 1", .{ file, name });
+        var diag: @import("../core/diag.zig").Diag = .{};
+        var problem: update.Problem = .{};
+        var stmt: update.Statement = undefined;
+        try t.expect(try stmt.init(t.allocator, sql, .{}));
+        defer stmt.deinit();
+        stmt.programs.diag = &diag;
+        try t.expectError(refusal, update.run(&stmt, futex_io, .{}, &problem));
+        try t.expectEqualSlices(u8, before, try tmp.dir.readFileAlloc(futex_io, "a.parquet", a, .unlimited));
+        if (others[0].len == 0) {
+            const told = diag.detail == .refused and std.mem.indexOf(u8, diag.detail.refused.get(), "can't tell the columns") != null;
+            try t.expectEqual(refusal == error.AmbiguousColumn, told);
+            continue;
+        }
+        try t.expectEqualStrings(name, diag.column.get());
+        try t.expectEqualStrings(others[0], diag.detail.ambiguous_column.one.get());
+        try t.expectEqualStrings(others[1], diag.detail.ambiguous_column.other.get());
+        for (others, rows) |other, row|
+            try expectUpdateRows(a, file, output, try std.fmt.allocPrint(a, "{s} = 1", .{other}), "mark = 1", row);
+    }
+    for ([_][2][]const u8{ .{ "\"a.w\"", "{\"id\":5}\n" }, .{ "a.w.x", "{\"id\":6}\n" }, .{ "\"a\".\"w\".\"x\"", "{\"id\":10}\n" } }) |case|
+        try expectUpdateRows(a, file, output, try std.fmt.allocPrint(a, "{s} = 1", .{case[0]}), "mark = 1", case[1]);
+}
+
 test "spine: written claims match decoded values across encoded, copied, coalesced, recompressed, and updated paths" {
     const t = std.testing;
     const thrift = @import("../core/thrift.zig");

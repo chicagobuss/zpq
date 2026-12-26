@@ -636,10 +636,11 @@ while the encoded pages remain unchanged. Floating-point and INT96 chunk bounds 
 merging; floating-point page indexes retain source bounds with unordered boundaries and unknown NaN counts.
 Set `--row-group-size 1` for copy-only grouping.
 
-Under a filter, a row group whose statistics prove that every row matches is copied. It keeps its place, its pages and
-their encodings, and the rows that come before it are written first, as a row group of their own. Copied pages whose codec
-isn't the output's are compressed again, on every core, without decoding a value; so are those of a copy that only changes
-the codec, which keeps the source's row groups. `--columns` can name a field of a group, also one with repeated fields
+Under a filter, a row group whose statistics prove that every row matches is copied if the output has all of the file's
+columns, in their order. It keeps its place, its pages and their encodings, and the rows that come before it are written
+first, as a row group of their own. Copied pages whose codec isn't the output's are compressed again, on every core,
+without decoding a value; so are those of a copy that only changes the codec, which keeps the source's row groups. In a
+copy without a filter, `--columns` can name a field of a group, also one with repeated fields
 (`--columns phoneNumbers.phone.number`): its chunks are copied, and the groups around it are kept. If only a part of a MAP
 or a VARIANT is left, it's written as a plain group, because without its other fields it's neither. The same goes for
 a list in the old form, without a group around its elements, of which only one field is left: readers would take that

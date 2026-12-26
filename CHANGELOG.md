@@ -178,6 +178,9 @@ available runs for each query.
 - **Parquet.** Listing every column in file order (with SQL `SELECT` or `--select`) can copy pages with their existing
   codec, encodings and missing page indexes, without adding automatic Bloom filters. Ask for `--parquet-version v1` to re-encode
   where possible. If a group’s bounds imply every row passes, zpq can omit the filter. Use `--scan-all` for suspect statistics.
+  With `--filter` and only some of the columns in `--columns`, row groups that the filter keeps whole are encoded again.
+  0.6.4 copied them if they already had the output's codec (Snappy by default). The rows are the same, but the file can
+  have another size, and it doesn't share blocks with its input on btrfs or XFS.
 - **NaN with `--trust-stats`.** If a file doesn't say how many NaN a FLOAT or DOUBLE column has,
   `ORDER BY x DESC LIMIT n` can now leave out rows with NaN, as `>` and `>=` already did. 0.6.4 kept them.
 - **False page indexes.** If a file's page index gives a false min or max for a page, `WHERE` and `--filter` can leave

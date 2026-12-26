@@ -455,7 +455,7 @@ test "row-group scratch keeps at most an eighth of the ledger it is charged to" 
     budget.limit = overhead + allowance;
     const slot = pool.checkout();
     _ = try slot.scratch.ensure(u8, 1, &slot.scratch.page, page * 4);
-    const carry = core_memory.retainedCarry(budget.limit);
+    const carry = budget.limit / 8;
     try std.testing.expect(pool.retainedBytes() > carry);
     pool.trimAbove(carry);
     try std.testing.expect(pool.retainedBytes() <= carry);

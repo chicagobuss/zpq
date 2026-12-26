@@ -121,7 +121,7 @@ test "spine read: columns settle as they would with every footer parsed whole" {
             const path = try std.fs.path.join(a, &.{ folder, name });
             meta.* = (try @import("footer_tools.zig").whole(a, path)).*;
         }
-        const want = try column_types.settle(a, metas);
+        const want = try column_types.settleAs(a, metas, &.{});
         const src = try read.describe(null, a, t.allocator, null, try std.fs.path.join(a, &.{ folder, "*.parquet" }));
         const known = try read.learn(null, a, t.allocator, src, &.{ .of(0), .of(1) }, null);
         for (want, 0..) |*meta, i| {

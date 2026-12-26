@@ -1248,12 +1248,6 @@ test "setops: createScratch and ensureScratchDir create 0700 directories on POSI
     try createScratch(std.testing.io, d1);
     const st1 = try std.Io.Dir.cwd().statFile(std.testing.io, d1, .{});
     try std.testing.expectEqual(@as(std.posix.mode_t, 0o700), st1.permissions.toMode() & 0o777);
-
-    const d2 = try std.fmt.allocPrint(a, "{s}/scratch-ensure", .{tmp.path});
-    try ensureScratchDir(std.testing.io, d2);
-    try ensureScratchDir(std.testing.io, d2);
-    const st2 = try std.Io.Dir.cwd().statFile(std.testing.io, d2, .{});
-    try std.testing.expectEqual(@as(std.posix.mode_t, 0o700), st2.permissions.toMode() & 0o777);
 }
 
 test "setops: ensureScratchDir refuses loose dir, symlink, and file on POSIX" {

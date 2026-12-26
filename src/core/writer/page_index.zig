@@ -432,8 +432,17 @@ test "placeCarried drops orphan ColumnIndex when OffsetIndex is absent" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var sink: streaming.MemorySink = .{ .arena = a };
-    var out: streaming.SinkOut = .{ .sink = sink.sink() };
+    const TestOut = struct {
+        a: std.mem.Allocator,
+        buf: std.ArrayList(u8) = .empty,
+        pub fn pos(self: *const @This()) usize {
+            return self.buf.items.len;
+        }
+        pub fn write(self: *@This(), data: []const u8) !void {
+            try self.buf.appendSlice(self.a, data);
+        }
+    };
+    var out: TestOut = .{ .a = a };
     var cols: std.ArrayList(schema.ColumnChunk) = .empty;
     try cols.append(a, .{ .file_path = null, .file_offset = 0, .meta_data = null, .column_index_out = "ci", .offset_index_out = &.{} });
     try cols.append(a, .{ .file_path = null, .file_offset = 0, .meta_data = null, .column_index_out = "ci", .offset_index_out = "oi" });

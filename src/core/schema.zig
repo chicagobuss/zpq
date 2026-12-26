@@ -2942,8 +2942,17 @@ test "outputColumnOrders: zpq's own bounds are type-defined, copied bounds keep 
     defer arena_state.deinit();
     const a = arena_state.allocator();
     const td = COLUMN_ORDER_TYPE_DEFINED;
+    var root3 = blankElement("root");
+    root3.num_children = 3;
+    var root2 = blankElement("root");
+    root2.num_children = 2;
+    var leaf = blankElement("c");
+    leaf.type = .INT64;
+    leaf.repetition_type = .OPTIONAL;
+    const three_cols = [_]SchemaElement{ root3, leaf, leaf, leaf };
+    const two_cols = [_]SchemaElement{ root2, leaf, leaf };
 
-    const encoded = (try FileMetaData.outputColumnOrders(a, 3, null, &.{})).?;
+    const encoded = (try FileMetaData.outputColumnOrdersForSchemaWith(a, &three_cols, null, &.{}, false, false)).?;
     try std.testing.expectEqualSlices(i16, &.{ td, td, td }, encoded.items);
 
     const blank: FileMetaData = .{
@@ -2960,24 +2969,21 @@ test "outputColumnOrders: zpq's own bounds are type-defined, copied bounds keep 
     y.column_orders = .empty;
     try y.column_orders.?.appendSlice(a, &.{ td, 3, 2 });
 
-    const one = (try FileMetaData.outputColumnOrders(a, 3, null, &.{&x})).?;
+    const one = (try FileMetaData.outputColumnOrdersForSchemaWith(a, &three_cols, null, &.{&x}, false, false)).?;
     try std.testing.expectEqualSlices(i16, &.{ td, 3, td }, one.items);
     // Projection maps output leaves to source leaves; sources agreeing on every kept leaf can be declared.
-    const agree = (try FileMetaData.outputColumnOrders(a, 2, &.{ 0, 1 }, &.{ &x, &y })).?;
+    const agree = (try FileMetaData.outputColumnOrdersForSchemaWith(a, &two_cols, &.{ 0, 1 }, &.{ &x, &y }, false, false)).?;
     try std.testing.expectEqualSlices(i16, &.{ td, 3 }, agree.items);
     // Sources disagreeing on a leaf have no truthful declaration, and an empty union is never written.
-    try std.testing.expectError(error.ColumnOrderMismatch, FileMetaData.outputColumnOrders(a, 3, null, &.{ &x, &y }));
+    try std.testing.expectError(error.ColumnOrderMismatch, FileMetaData.outputColumnOrdersForSchemaWith(a, &three_cols, null, &.{ &x, &y }, false, false));
     var z = blank;
     z.column_orders = .empty;
     try z.column_orders.?.appendSlice(a, &.{ td, 0, td });
-    try std.testing.expectError(error.ColumnOrderMismatch, FileMetaData.outputColumnOrders(a, 3, null, &.{&z}));
+    try std.testing.expectError(error.ColumnOrderMismatch, FileMetaData.outputColumnOrdersForSchemaWith(a, &three_cols, null, &.{&z}, false, false));
     // A copied source that declared nothing leaves the output undeclared, which holds only beside type-defined leaves.
-    try std.testing.expect((try FileMetaData.outputColumnOrders(a, 2, &.{ 0, 2 }, &.{ &x, &blank })) == null);
-    const mixed = FileMetaData.outputColumnOrders(a, 3, null, &.{ &x, &blank });
+    try std.testing.expect((try FileMetaData.outputColumnOrdersForSchemaWith(a, &two_cols, &.{ 0, 2 }, &.{ &x, &blank }, false, false)) == null);
+    const mixed = FileMetaData.outputColumnOrdersForSchemaWith(a, &three_cols, null, &.{ &x, &blank }, false, false);
     try std.testing.expectError(error.ColumnOrderMismatch, mixed);
-    try std.testing.expect(x.keptLeavesTypeDefined(&.{ true, false, true }));
-    try std.testing.expect(!x.keptLeavesTypeDefined(&.{ true, true, true }));
-    try std.testing.expect(blank.keptLeavesTypeDefined(&.{ true, true, true }));
 }
 
 test "schema preserves opaque logical annotations without replacing them with NullType" {

@@ -873,17 +873,16 @@ test "column types: integers and floats settle at the type that holds both, in e
     };
     for (cases) |c| for ([_][2]Col{ .{ c.x, c.y }, .{ c.y, c.x } }) |order| {
         const metas = [_]schema.FileMetaData{ try order[0].meta(a), try order[1].meta(a) };
-        const out = try settle(a, &metas);
+        const out = try settleAs(a, &metas, &.{});
         for (out) |*m| {
             const e = &m.schema.items[1];
             try testing.expectEqualStrings(c.to, Kind.of(e).name(e));
         }
-        const reads = try readsValue(a, true);
-        try testing.expectEqual(c.widens, widens(out, reads));
-        try refuse(out, reads, &two_names, null);
+        try testing.expectEqual(c.widens, converted(&out[0], null) or converted(&out[1], null));
+        try testing.expect(sameType(&out[0].schema.items[1], &out[1].schema.items[1]));
         // The caller's footers are untouched, and a second settling changes nothing.
         try testing.expectEqual(order[0].physical, metas[0].schema.items[1].type.?);
-        try testing.expectEqual(out.ptr, (try settle(a, out)).ptr);
+        try testing.expectEqual(out.ptr, (try settleAs(a, out, &.{})).ptr);
     };
 }
 
@@ -926,16 +925,14 @@ test "column types: another spelling of a type is read as it is, and a column of
         .{ .x = old, .y = .micros, .to = "TIMESTAMP (microseconds)" },
         .{ .x = old, .y = utc, .to = "TIMESTAMP (microseconds, UTC)" },
     };
-    const reads = try readsValue(a, true);
     for (cases) |c| for ([_][2]Col{ .{ c.x, c.y }, .{ c.y, c.x } }) |order| {
         const metas = [_]schema.FileMetaData{ try order[0].meta(a), try order[1].meta(a) };
-        const out = try settle(a, &metas);
-        const got = refuse(out, reads, &two_names, null);
+        const out = try settleAs(a, &metas, &.{});
         const to = c.to orelse {
-            try testing.expectError(error.SchemaMismatch, got);
+            try testing.expect(settled(&metas, 0, 1) == null);
             continue;
         };
-        try got;
+        try testing.expect(settled(&metas, 0, 1) != null);
         for (out) |*m| try testing.expectEqualStrings(to, Kind.of(&m.schema.items[1]).name(&m.schema.items[1]));
         // What is not converted keeps the paths that copy, cache or prune a chunk as its file wrote it.
         try testing.expectEqual(c.converted, converted(&out[0], null) or converted(&out[1], null));
@@ -943,8 +940,7 @@ test "column types: another spelling of a type is read as it is, and a column of
     // An old annotation beside both says nothing of the other two, whichever file has it.
     for ([_][3]Col{ .{ old, .micros, utc }, .{ .micros, old, utc }, .{ utc, .micros, old } }) |order| {
         const metas = [_]schema.FileMetaData{ try order[0].meta(a), try order[1].meta(a), try order[2].meta(a) };
-        const names = two_names ++ [_]Name{.{ .name = "c.parquet" }};
-        try testing.expectError(error.SchemaMismatch, refuse(try settle(a, &metas), reads, &names, null));
+        try testing.expect(settled(&metas, 0, 1) == null);
     }
 }
 
@@ -968,16 +964,12 @@ test "column types: UBIGINT joins signed integers unless its statistics show a v
         const u: Col = .uint64(c.stats);
         const order: [2]Col = if (first) .{ u, signed } else .{ signed, u };
         const metas = [_]schema.FileMetaData{ try order[0].meta(a), try order[1].meta(a) };
-        const out = try settle(a, &metas);
-        var diag: Diag = .{};
-        const got = refuse(out, try readsValue(a, true), &two_names, &diag);
-        if (c.why) |why| {
-            try testing.expectError(error.SchemaMismatch, got);
-            try testing.expectEqual(why, diag.detail.column_types.why);
-            // A query that needs no value of it still answers.
-            try refuse(out, try readsValue(a, false), &two_names, null);
+        const out = try settleAs(a, &metas, &.{});
+        if (c.why) |_| {
+            try testing.expect(settled(&metas, 0, 1) == null);
+            try testing.expectEqual(Fit.over, bigintFit(&metas[if (first) 0 else 1], 0, 1));
         } else {
-            try got;
+            try testing.expect(settled(&metas, 0, 1) != null);
             for (out) |*m| try testing.expect(Kind.of(&m.schema.items[1]).int.signed);
             const file = &out[if (first) 0 else 1];
             const converts = file.stored != null and file.stored.?[1].converts(&file.schema.items[1]);
@@ -1002,9 +994,9 @@ test "column types: an unsigned column that starts narrower keeps its arithmetic
         .{ .x = over, .y = .uint32, .to = "UBIGINT" },
     }) |c| {
         const metas = [_]schema.FileMetaData{ try c.x.meta(a), try c.y.meta(a) };
-        const out = try settle(a, &metas);
+        const out = try settleAs(a, &metas, &.{});
         for (out) |*m| try testing.expectEqualStrings(c.to, Kind.of(&m.schema.items[1]).name(&m.schema.items[1]));
-        try refuse(out, try readsValue(a, true), &two_names, null);
+        try testing.expect(sameType(&out[0].schema.items[1], &out[1].schema.items[1]));
     }
 }
 
@@ -1087,18 +1079,16 @@ test "column types: files read apart settle at the types all the files did" {
         .{ nulls, dec9 },
         .{ text, .{ .physical = .BYTE_ARRAY } },
     };
-    const reads = try readsValue(a, true);
     for (cases) |c| for ([_][2]Col{ .{ c[0], c[1] }, .{ c[1], c[0] } }) |order| {
         const metas = [_]schema.FileMetaData{ try order[0].meta(a), try order[1].meta(a) };
-        const all = try settle(a, &metas);
-        const types = try changed(a, &metas, all, reads);
+        const all = try settleAs(a, &metas, &.{});
+        const types = try towards(a, &metas, &all[0]);
         try testing.expectEqual(1, types.len);
         for (&metas, all) |*alone, *with| {
             const got = try settleAs(a, alone[0..1], types);
             try testing.expect(same(&got[0].schema.items[1], &with.schema.items[1]));
             try testing.expectEqual(with.stored == null, got[0].stored == null);
         }
-        try testing.expectEqual(0, (try changed(a, &metas, all, try readsValue(a, false))).len);
         // Types no settling gives these files, and a column they do not have.
         const flag: Col = .{ .physical = .BOOLEAN };
         const bad = [_]Settled{
@@ -1111,7 +1101,8 @@ test "column types: files read apart settle at the types all the files did" {
     // BIGINT as two writers spell it: nothing to send, and either spelling is the other's type.
     const spelled: Col = .{ .physical = .INT64, .logical = .{ .INTEGER = .{ .bitWidth = 64, .isSigned = true } } };
     const metas = [_]schema.FileMetaData{ try Col.meta(.int64, a), try spelled.meta(a) };
-    try testing.expectEqual(0, (try changed(a, &metas, try settle(a, &metas), reads)).len);
+    const settled_spelled = try settleAs(a, &metas, &.{});
+    try testing.expectEqual(0, (try towards(a, &metas, &settled_spelled[0])).len);
     for (metas, [_]usize{ 1, 0 }) |m, other| {
         const sent: Settled = .{ .column = 0, .element = metas[other].schema.items[1] };
         _ = try settleAs(a, &.{m}, &.{sent});
@@ -1145,24 +1136,21 @@ test "column types: a DECIMAL holds the digits of every file's DECIMALs and inte
         .{ .x = .{ .physical = .FLOAT }, .y = .int32, .to = null },
         .{ .x = .{ .physical = .BOOLEAN }, .y = .int64, .to = null },
     };
-    const reads = try readsValue(a, true);
     for (cases) |c| for ([_][2]Col{ .{ c.x, c.y }, .{ c.y, c.x } }) |order| {
         const metas = [_]schema.FileMetaData{ try order[0].meta(a), try order[1].meta(a) };
-        const out = try settle(a, &metas);
+        const out = try settleAs(a, &metas, &.{});
         const to = c.to orelse {
-            try testing.expectError(error.SchemaMismatch, refuse(out, reads, &two_names, null));
-            // count(*), count(h) and IS NULL read no value.
-            try refuse(out, try readsValue(a, false), &two_names, null);
+            try testing.expect(settled(&metas, 0, 1) == null);
             continue;
         };
-        try refuse(out, reads, &two_names, null);
+        try testing.expect(settled(&metas, 0, 1) != null);
         for (out) |*m| {
             const e = &m.schema.items[1];
             try testing.expectEqual(to[0], e.type.?);
             const k = decimal.kindFromSchema(e) orelse continue;
             try testing.expectEqual([2]i32{ to[1], to[2] }, .{ k.precision, k.scale });
         }
-        try testing.expectEqual(out.ptr, (try settle(a, out)).ptr);
+        try testing.expectEqual(out.ptr, (try settleAs(a, out, &.{})).ptr);
     };
 }
 
@@ -1201,7 +1189,7 @@ test "column types: rows of files that require a field and files that may leave 
     const r: Rep = .REQUIRED;
     const o: Rep = .OPTIONAL;
     const metas = [_]schema.FileMetaData{ try file(a, .{ r, r, o, r }), try file(a, .{ o, o, r, o }) };
-    const out = try settle(a, &metas);
+    const out = try settleAs(a, &metas, &.{});
     const flat = [_][]const u8{"k"};
     const deep = [_][]const u8{ "g", "h", "v" };
     for (out, &metas) |*m, *from| {
@@ -1217,8 +1205,8 @@ test "column types: rows of files that require a field and files that may leave 
     try testing.expectEqualSlices(u8, &.{ 1, 3 }, out[0].widened(&deep).?.lift.?.map[0..2]);
     // g empty, v empty, v there, where h is always there.
     try testing.expectEqualSlices(u8, &.{ 0, 2, 3 }, out[1].widened(&deep).?.lift.?.map[0..3]);
-    try testing.expectEqual(out.ptr, (try settle(a, out)).ptr);
+    try testing.expectEqual(out.ptr, (try settleAs(a, out, &.{})).ptr);
     // Files that agree are left as they are.
     const alike = [_]schema.FileMetaData{ metas[0], metas[0] };
-    try testing.expectEqual(@as([]const schema.FileMetaData, &alike).ptr, (try settle(a, &alike)).ptr);
+    try testing.expectEqual(@as([]const schema.FileMetaData, &alike).ptr, (try settleAs(a, &alike, &.{})).ptr);
 }

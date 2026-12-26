@@ -729,10 +729,10 @@ test "UNCOMPRESSED size mismatch" {
 
 test "SNAPPY round-trip" {
     const input = "Hello, World! Hello, World! Hello, World!";
-    var compressed: [128]u8 = undefined;
-    const comp_len = try snappy.compress(input, &compressed);
+    const compressed = try snappy.compressAlloc(testing.allocator, input);
+    defer testing.allocator.free(compressed);
 
-    const out = try decompress(testing.allocator, compressed[0..comp_len], .SNAPPY, input.len);
+    const out = try decompress(testing.allocator, compressed, .SNAPPY, input.len);
     defer testing.allocator.free(out);
     try testing.expectEqualStrings(input, out);
 }

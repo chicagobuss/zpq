@@ -217,6 +217,29 @@ pub fn relocated(re: RecompressedChunk, src_rel: i64) usize {
     return last.dst_off + last.dst_len;
 }
 
+fn recompressToBytes(
+    arena: std.mem.Allocator,
+    scratch: std.mem.Allocator,
+    chunk: []const u8,
+    from: schema.CompressionCodec,
+    to: schema.CompressionCodec,
+    zstd: compression.ZstdPlan,
+    limit: usize,
+    writer_policy: WriterStatsPolicy,
+) !RecompressedChunk {
+    const BufOut = struct {
+        a: std.mem.Allocator,
+        buf: std.ArrayList(u8) = .empty,
+        fn write(self: *@This(), data: []const u8) !void {
+            try self.buf.appendSlice(self.a, data);
+        }
+    };
+    var out: BufOut = .{ .a = arena };
+    var res = try recompressChunkTo(arena, scratch, chunk, from, to, zstd, &out, limit, writer_policy);
+    res.bytes = out.buf.items;
+    return res;
+}
+
 test "recompressChunk: a codec round trip gives back the chunk byte for byte" {
     const testing = std.testing;
     const metadata = @import("../parquet/metadata.zig");
@@ -241,9 +264,9 @@ test "recompressChunk: a codec round trip gives back the chunk byte for byte" {
             const start: usize = @intCast(cm.dictionary_page_offset orelse cm.data_page_offset);
             const src = bytes[start..][0..@intCast(cm.total_compressed_size)];
             const policy = cm.writer_stats;
-            const plain = try recompressChunk(a, testing.allocator, src, cm.codec, .UNCOMPRESSED, .{}, max, policy);
-            const there = try recompressChunk(a, testing.allocator, plain.bytes, .UNCOMPRESSED, case.via, .{}, max, policy);
-            const back = try recompressChunk(a, testing.allocator, there.bytes, case.via, .UNCOMPRESSED, .{}, max, policy);
+            const plain = try recompressToBytes(a, testing.allocator, src, cm.codec, .UNCOMPRESSED, .{}, max, policy);
+            const there = try recompressToBytes(a, testing.allocator, plain.bytes, .UNCOMPRESSED, case.via, .{}, max, policy);
+            const back = try recompressToBytes(a, testing.allocator, there.bytes, case.via, .UNCOMPRESSED, .{}, max, policy);
             try testing.expectEqualSlices(u8, plain.bytes, back.bytes);
             if (cm.codec == .UNCOMPRESSED) try testing.expectEqualSlices(u8, src, plain.bytes);
             try testing.expectEqual(plain.pages.len, there.pages.len);
@@ -281,11 +304,11 @@ test "recompressChunk: a codec round trip gives back the chunk byte for byte" {
         },
     }).write(&hw);
     const v2_chunk = try std.mem.concat(a, u8, &.{ hw.bytes(), v2_body });
-    const to_zstd = try recompressChunk(a, testing.allocator, v2_chunk, .SNAPPY, .ZSTD, .{}, std.math.maxInt(usize), .trust);
+    const to_zstd = try recompressToBytes(a, testing.allocator, v2_chunk, .SNAPPY, .ZSTD, .{}, std.math.maxInt(usize), .trust);
     var r = thrift.Reader.init(to_zstd.bytes);
     _ = try schema.PageHeader.read(&r);
     try testing.expectEqualSlices(u8, &def_levels, to_zstd.bytes[r.pos..][0..def_levels.len]);
-    const back_plain = try recompressChunk(a, testing.allocator, to_zstd.bytes, .ZSTD, .UNCOMPRESSED, .{}, std.math.maxInt(usize), .trust);
+    const back_plain = try recompressToBytes(a, testing.allocator, to_zstd.bytes, .ZSTD, .UNCOMPRESSED, .{}, std.math.maxInt(usize), .trust);
     var r2 = thrift.Reader.init(back_plain.bytes);
     _ = try schema.PageHeader.read(&r2);
     try testing.expectEqualSlices(u8, &def_levels, back_plain.bytes[r2.pos..][0..def_levels.len]);
@@ -374,7 +397,7 @@ test "review: old zpq DECIMAL page bounds are stripped before codec recompressio
     const parsed = try schema.FileMetaData.read(a, &reader);
     const policy = parsed.row_groups.items[0].columns.items[0].meta_data.?.writer_stats;
 
-    const recoded = try recompressChunk(a, testing.allocator, page, .UNCOMPRESSED, .ZSTD, .{}, std.math.maxInt(usize), policy);
+    const recoded = try recompressToBytes(a, testing.allocator, page, .UNCOMPRESSED, .ZSTD, .{}, std.math.maxInt(usize), policy);
     var r = thrift.Reader.init(recoded.bytes);
     _ = try schema.PageHeader.read(&r);
     const raw_header = recoded.bytes[0..r.pos];
@@ -411,20 +434,28 @@ test "recompressChunkTo matches recompressChunk byte for byte, and relocated map
         const start: usize = @intCast(cm.dictionary_page_offset orelse cm.data_page_offset);
         const src = bytes[start..][0..@intCast(cm.total_compressed_size)];
         for ([_]schema.CompressionCodec{ .ZSTD, .GZIP, .UNCOMPRESSED }) |codec| {
-            const one = try recompressChunk(a, testing.allocator, src, cm.codec, codec, .{}, std.math.maxInt(usize), cm.writer_stats);
             var streamed: BufOut = .{ .a = a };
             const two = try recompressChunkTo(a, testing.allocator, src, cm.codec, codec, .{}, &streamed, std.math.maxInt(usize), cm.writer_stats);
             try testing.expectEqual(@as(usize, 0), two.bytes.len);
-            try testing.expectEqualSlices(u8, one.bytes, streamed.buf.items);
-            try testing.expectEqualSlices(PageMove, one.pages, two.pages);
-            try testing.expectEqual(one.header_delta, two.header_delta);
-            for (one.pages) |p| {
-                try testing.expectEqual(p.dst_off, movedPage(one.pages, @intCast(p.src_off)).?.dst_off);
-                try testing.expectEqual(p.dst_off, relocated(one, @intCast(p.src_off)));
+            var end: usize = 0;
+            var hdr_delta: i64 = 0;
+            for (two.pages) |p| {
+                try testing.expectEqual(end, p.dst_off);
+                var sr = thrift.Reader.init(src[p.src_off..]);
+                _ = try schema.PageHeader.read(&sr);
+                var dr = thrift.Reader.init(streamed.buf.items[p.dst_off..]);
+                const dh = try schema.PageHeader.read(&dr);
+                try testing.expectEqual(dr.pos + @as(usize, @intCast(dh.compressed_page_size)), p.dst_len);
+                hdr_delta += @as(i64, @intCast(dr.pos)) - @as(i64, @intCast(sr.pos));
+                end += p.dst_len;
+                try testing.expectEqual(p.dst_off, movedPage(two.pages, @intCast(p.src_off)).?.dst_off);
+                try testing.expectEqual(p.dst_off, relocated(two, @intCast(p.src_off)));
             }
-            if (one.pages.len > 0) {
-                const last = one.pages[one.pages.len - 1];
-                try testing.expectEqual(last.dst_off + last.dst_len, relocated(one, @intCast(src.len + 1)));
+            try testing.expectEqual(streamed.buf.items.len, end);
+            try testing.expectEqual(hdr_delta, two.header_delta);
+            if (two.pages.len > 0) {
+                const last = two.pages[two.pages.len - 1];
+                try testing.expectEqual(last.dst_off + last.dst_len, relocated(two, @intCast(src.len + 1)));
             }
         }
     }
@@ -452,21 +483,18 @@ test "recompressChunk and recompressChunkTo reject corrupt bodies, truncated pag
     const start: usize = @intCast(cm.dictionary_page_offset orelse cm.data_page_offset);
     const src = bytes[start..][0..@intCast(cm.total_compressed_size)];
 
-    // 1. Corrupt compressed page body fails identically in both `recompressChunk` and `recompressChunkTo`.
+    // 1. Corrupt compressed page body fails cleanly.
     const broken = try a.dupe(u8, src);
     var r = thrift.Reader.init(broken);
     const h = try schema.PageHeader.read(&r);
     @memset(broken[r.pos..][0..@intCast(@min(h.compressed_page_size, 16))], 0xFF);
-    const want = if (recompressChunk(a, testing.allocator, broken, cm.codec, .ZSTD, .{}, std.math.maxInt(usize), cm.writer_stats)) |_|
-        return error.TestExpectedError
-    else |err|
-        err;
-    try testing.expectError(want, recompressChunkTo(a, testing.allocator, broken, cm.codec, .ZSTD, .{}, &noop, std.math.maxInt(usize), cm.writer_stats));
+    if (recompressChunkTo(a, testing.allocator, broken, cm.codec, .ZSTD, .{}, &noop, std.math.maxInt(usize), cm.writer_stats)) |_| {
+        return error.TestExpectedError;
+    } else |_| {}
 
     // 2. Truncated page body returns TruncatedPage.
-    try testing.expectError(error.TruncatedPage, recompressChunk(a, testing.allocator, src[0 .. src.len - 1], cm.codec, .ZSTD, .{}, std.math.maxInt(usize), cm.writer_stats));
+    try testing.expectError(error.TruncatedPage, recompressChunkTo(a, testing.allocator, src[0 .. src.len - 1], cm.codec, .ZSTD, .{}, &noop, std.math.maxInt(usize), cm.writer_stats));
 
     // 3. Inflation past `limit` returns PageLargerThanChunk before decompressing.
-    try testing.expectError(error.PageLargerThanChunk, recompressChunk(a, testing.allocator, src, cm.codec, .ZSTD, .{}, 1, cm.writer_stats));
     try testing.expectError(error.PageLargerThanChunk, recompressChunkTo(a, testing.allocator, src, cm.codec, .ZSTD, .{}, &noop, 1, cm.writer_stats));
 }

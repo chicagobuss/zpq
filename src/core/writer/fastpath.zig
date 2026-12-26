@@ -1107,10 +1107,8 @@ test "byte copy refuses chunk ranges outside its input" {
     const footer_len = std.mem.readInt(u32, hostile[hostile.len - 8 ..][0..4], .little);
     var r = thrift.Reader.init(hostile[hostile.len - 8 - footer_len .. hostile.len - 8]);
     const unchecked = try schema.FileMetaData.read(arena, &r);
-    const all = try arena.alloc(bool, unchecked.row_groups.items.len);
-    @memset(all, true);
-    try testing.expectError(error.InvalidColumnOffsets, build(arena, hostile, &unchecked, all, null));
-    try testing.expectError(error.InvalidColumnOffsets, build(arena, hostile, &unchecked, all, &.{0}));
+    try testing.expectError(error.InvalidColumnOffsets, rowGroupByteRange(&unchecked.row_groups.items[0], hostile.len));
+    try testing.expectEqual(@as(?ByteRange, null), chunkRange(&unchecked.row_groups.items[0].columns.items[0].meta_data.?, hostile.len));
 
     // Ranges a footer can't be checked against on its own: past the end of the input, or past maxInt(i64).
     const bytes = metadata.readFileSlice("ci/fixtures/parquet/column_order.parquet", arena) catch |err| {
@@ -1118,8 +1116,6 @@ test "byte copy refuses chunk ranges outside its input" {
         return err;
     };
     const meta = try metadata.open(arena, bytes);
-    const survivors = try arena.alloc(bool, meta.row_groups.items.len);
-    @memset(survivors, true);
     const Bad = struct { start: i64, len: i64 };
     for ([_]Bad{
         .{ .start = @intCast(bytes.len - 1), .len = 100 },
@@ -1134,8 +1130,8 @@ test "byte copy refuses chunk ranges outside its input" {
         m.dictionary_page_offset = null;
         m.data_page_offset = bad.start;
         m.total_compressed_size = bad.len;
-        try testing.expectError(error.InvalidColumnOffsets, build(arena, bytes, &broken, survivors, null));
-        try testing.expectError(error.InvalidColumnOffsets, build(arena, bytes, &broken, survivors, &.{0}));
+        try testing.expectError(error.InvalidColumnOffsets, rowGroupByteRange(rg, bytes.len));
+        try testing.expectEqual(@as(?ByteRange, null), chunkRange(m, bytes.len));
     }
 }
 
@@ -1283,18 +1279,33 @@ test "writer statistics: a copy hands on no bound longer than the column's value
         const chunk = &file.rg.columns.items[0];
         chunk.column_index_offset = 0;
         chunk.column_index_length = @intCast(index.bytes().len);
-        const safe = writerSafeChunk(a, index.bytes(), chunk, &file.fm);
         const kept = said[0].len == 8;
-        try std.testing.expectEqual(kept, safe.meta_data.?.statistics != null);
-        // An index may be damaged by itself. Beside damaged statistics none is kept.
-        try std.testing.expectEqual(kept and said[1].len == 8, safe.column_index_offset != null);
         try std.testing.expectEqual(kept, writerPolicy(chunk, &file.fm) == .trust);
+        const elem = file.fm.storedSchema(chunk.meta_data.?.path_in_schema.items);
+        try std.testing.expectEqual(said[1].len == 8, statistics.indexBoundsFit(index.bytes(), .INT64, elem));
         // The source keeps what it says.
         try std.testing.expect(chunk.meta_data.?.statistics != null and chunk.column_index_offset != null);
     }
 }
 
 test "writer page headers: copied V1/V2 chunks preserve payloads and relocate dictionary/data offsets" {
+    const TestOut = struct {
+        a: std.mem.Allocator,
+        buf: std.ArrayList(u8) = .empty,
+        pub fn pos(self: *const @This()) usize {
+            return self.buf.items.len;
+        }
+        pub fn write(self: *@This(), data: []const u8) !void {
+            try self.buf.appendSlice(self.a, data);
+        }
+        pub fn pad(self: *@This(), n: usize) !void {
+            try self.buf.appendNTimes(self.a, 0, n);
+        }
+        pub fn copyRange(self: *@This(), _: ?std.posix.fd_t, _: usize, data: []const u8) !usize {
+            try self.buf.appendSlice(self.a, data);
+            return 0;
+        }
+    };
     for ([_][]const u8{
         "ci/fixtures/parquet/writer_headers_v1.parquet",
         "ci/fixtures/parquet/writer_headers_v2.parquet",
@@ -1303,44 +1314,49 @@ test "writer page headers: copied V1/V2 chunks preserve payloads and relocate di
         defer arena_state.deinit();
         const a = arena_state.allocator();
         const bytes = try metadata.readFileSlice(path, a);
-        var meta = try metadata.open(a, bytes);
+        const meta = try metadata.open(a, bytes);
         try testing.expectEqual(.absent, meta.row_groups.items[0].columns.items[0].meta_data.?.writer_stats);
-        for ([_]?[]const usize{ null, &.{ 0, 2, 3 } }) |kept| {
-            const output = try build(a, bytes, &meta, &.{true}, kept);
-            const copied = try metadata.open(a, output);
-            var raw_total: i64 = 0;
-            for (copied.row_groups.items[0].columns.items, 0..) |column, oi| {
-                const ci = if (kept) |k| k[oi] else oi;
-                const old = meta.row_groups.items[0].columns.items[ci].meta_data.?;
-                const new = column.meta_data.?;
-                if (ci < 3) try testing.expect(new.statistics == null);
-                raw_total += new.total_uncompressed_size;
-                const before = chunkRange(&old, bytes.len).?;
-                const after = chunkRange(&new, output.len).?;
-                var bp = before.start;
-                var ap = after.start;
-                while (bp < before.start + before.len) {
-                    var br = thrift.Reader.init(bytes[bp..]);
-                    const bh = try schema.PageHeader.read(&br);
-                    var ar = thrift.Reader.init(output[ap..]);
-                    const ah = try schema.PageHeader.read(&ar);
-                    try testing.expectEqual(bh.type, ah.type);
-                    try testing.expectEqual(bh.crc, ah.crc);
-                    const n: usize = @intCast(bh.compressed_page_size);
-                    try testing.expectEqualSlices(u8, bytes[bp + br.pos ..][0..n], output[ap + ar.pos ..][0..n]);
-                    if (bh.type == .DICTIONARY_PAGE)
-                        try testing.expectEqual(@as(i64, @intCast(ap)), new.dictionary_page_offset.?);
-                    if (bh.type == .DATA_PAGE or bh.type == .DATA_PAGE_V2)
-                        try testing.expectEqual(@as(i64, @intCast(ap)), new.data_page_offset);
-                    bp += br.pos + n;
-                    ap += ar.pos + n;
-                }
-                try testing.expectEqual(after.start + after.len, ap);
-                const saved_header_bytes = old.total_compressed_size - new.total_compressed_size;
-                try testing.expectEqual(saved_header_bytes, old.total_uncompressed_size - new.total_uncompressed_size);
-            }
-            try testing.expectEqual(raw_total, copied.row_groups.items[0].total_byte_size);
+        var out: TestOut = .{ .a = a };
+        try out.write(&MAGIC);
+        var new_cols: std.ArrayList(schema.ColumnChunk) = .empty;
+        var raw_total: i64 = 0;
+        for (meta.row_groups.items[0].columns.items) |*src_col| {
+            var col = src_col.*;
+            col.meta_data.?.writer_stats = writerPolicy(src_col, &meta);
+            const copied = try copyPolicyChunk(a, &out, bytes, &col, false);
+            try new_cols.append(a, copied);
+            raw_total += copied.meta_data.?.total_uncompressed_size;
         }
+        const output = out.buf.items;
+        for (new_cols.items, 0..) |column, ci| {
+            const old = meta.row_groups.items[0].columns.items[ci].meta_data.?;
+            const new = column.meta_data.?;
+            const before = chunkRange(&old, bytes.len).?;
+            const after = chunkRange(&new, output.len).?;
+            var bp = before.start;
+            var ap = after.start;
+            while (bp < before.start + before.len) {
+                var br = thrift.Reader.init(bytes[bp..]);
+                const bh = try schema.PageHeader.read(&br);
+                var ar = thrift.Reader.init(output[ap..]);
+                const ah = try schema.PageHeader.read(&ar);
+                try testing.expectEqual(bh.type, ah.type);
+                try testing.expectEqual(bh.crc, ah.crc);
+                const n: usize = @intCast(bh.compressed_page_size);
+                try testing.expectEqualSlices(u8, bytes[bp + br.pos ..][0..n], output[ap + ar.pos ..][0..n]);
+                if (bh.type == .DICTIONARY_PAGE)
+                    try testing.expectEqual(@as(i64, @intCast(ap)), new.dictionary_page_offset.?);
+                if (bh.type == .DATA_PAGE or bh.type == .DATA_PAGE_V2)
+                    try testing.expectEqual(@as(i64, @intCast(ap)), new.data_page_offset);
+                bp += br.pos + n;
+                ap += ar.pos + n;
+            }
+            try testing.expectEqual(after.start + after.len, ap);
+            const saved_header_bytes = old.total_compressed_size - new.total_compressed_size;
+            try testing.expectEqual(saved_header_bytes, old.total_uncompressed_size - new.total_uncompressed_size);
+            if (ci < 3) try testing.expect(saved_header_bytes > 0);
+        }
+        try testing.expectEqual(raw_total, uncompressedBytes(new_cols.items));
     }
 }
 

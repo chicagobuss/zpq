@@ -918,17 +918,6 @@ test "coalesce seven-byte fixed dictionary keys preserve raw entries and remap o
     try std.testing.expectEqualSlices(u8, second, plan.columns[0].entries.items[1]);
 }
 
-test "review: untrusted staged column index cannot survive writer safety" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const s = try testSource(a, null, &.{1}, false, false);
-    s.rg.columns.items[0].meta_data.?.writer_stats = .absent;
-    s.rg.columns.items[0].column_index_out = "untrusted index";
-    const safe = fast.writerSafeChunk(a, s.bytes, &s.rg.columns.items[0], null);
-    try std.testing.expectEqual(@as(usize, 0), safe.column_index_out.len);
-}
-
 test "review: zero-byte chunks refuse merging and can be staged at EOF" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

@@ -1202,7 +1202,7 @@ fn checkDecimalFixture(
 
     const levels = meta.storedLevels(&path);
     const n_leaves: usize = @intCast(col.num_values);
-    const column = try decodeColumnAsF64(arena.allocator(), chunk, col.codec, levels, n_leaves, kind);
+    const column = try decodeColumnAsI128WithOptions(arena.allocator(), chunk, col.codec, levels, n_leaves, kind, .{});
 
     try testing.expectEqual(@as(usize, 24), column.values.len);
 
@@ -1214,7 +1214,7 @@ fn checkDecimalFixture(
         else
             true;
         if (!present) continue;
-        sum += column.values[i];
+        sum += applyScaleI128(column.values[i], kind.scale);
     }
     // Sum of 1..24 = 300.
     try testing.expectApproxEqAbs(@as(f64, 300.0), sum, 1e-9);
@@ -1224,8 +1224,9 @@ fn checkDecimalFixture(
     // exist — these fixtures are sequential in row order, so verify).
     i = 0;
     while (i < column.values.len) : (i += 1) {
+        try testing.expectEqual(@as(i128, @intCast((i + 1) * 100)), column.values[i]);
         const expected = @as(f64, @floatFromInt(i + 1));
-        try testing.expectApproxEqAbs(expected, column.values[i], 1e-9);
+        try testing.expectApproxEqAbs(expected, applyScaleI128(column.values[i], kind.scale), 1e-9);
     }
 }
 
@@ -1312,7 +1313,7 @@ test "decodeColumnAsI128 returns exact unscaled integers (int64 fixture)" {
     defer arena.deinit();
 
     const levels = meta.storedLevels(&path);
-    const column = try decodeColumnAsI128(arena.allocator(), chunk, col.codec, levels, @intCast(col.num_values), kind);
+    const column = try decodeColumnAsI128WithOptions(arena.allocator(), chunk, col.codec, levels, @intCast(col.num_values), kind, .{});
 
     try testing.expectEqual(@as(usize, 24), column.values.len);
     for (column.values, 0..) |v, i| {
@@ -1346,7 +1347,7 @@ test "decodeColumnAsI128 returns exact unscaled integers (byte_array fixture)" {
     defer arena.deinit();
 
     const levels = meta.storedLevels(&path);
-    const column = try decodeColumnAsI128(arena.allocator(), chunk, col.codec, levels, @intCast(col.num_values), kind);
+    const column = try decodeColumnAsI128WithOptions(arena.allocator(), chunk, col.codec, levels, @intCast(col.num_values), kind, .{});
 
     try testing.expectEqual(@as(usize, 24), column.values.len);
     for (column.values, 0..) |v, i| {
@@ -1365,7 +1366,7 @@ test "decodeColumnAsI128 rejects precision > 38" {
     const levels: schema.Levels = .{ .max_def = 0, .max_rep = 0 };
     try testing.expectError(
         error.UnsupportedDecimalPrecision,
-        decodeColumnAsI128(testing.allocator, &dummy_chunk, .UNCOMPRESSED, levels, 0, kind),
+        decodeColumnAsI128WithOptions(testing.allocator, &dummy_chunk, .UNCOMPRESSED, levels, 0, kind, .{}),
     );
 }
 
@@ -1449,13 +1450,13 @@ test "a second FLBA DECIMAL dictionary page, after data or after the first, is a
     const dict_page = .{ true, 2, @as([]const u8, &dict) };
     const data_page = .{ false, 2, @as([]const u8, &data) };
     const back_to_back = try chunkForTest(a, &.{ dict_page, dict_page, data_page });
-    const twice = decodeColumnAsI128(a, back_to_back, .UNCOMPRESSED, levels, 2, kind);
+    const twice = decodeColumnAsI128WithOptions(a, back_to_back, .UNCOMPRESSED, levels, 2, kind, .{});
     try testing.expectError(error.UnexpectedDictionaryPage, twice);
     const after_data = try chunkForTest(a, &.{ dict_page, data_page, dict_page, data_page });
-    const late = decodeColumnAsI128(a, after_data, .UNCOMPRESSED, levels, 4, kind);
+    const late = decodeColumnAsI128WithOptions(a, after_data, .UNCOMPRESSED, levels, 4, kind, .{});
     try testing.expectError(error.UnexpectedDictionaryPage, late);
     const good = try chunkForTest(a, &.{ .{ true, 2, &dict }, .{ false, 2, &data } });
-    _ = try decodeColumnAsI128(a, good, .UNCOMPRESSED, levels, 2, kind);
+    _ = try decodeColumnAsI128WithOptions(a, good, .UNCOMPRESSED, levels, 2, kind, .{});
 }
 
 test "decimal: INT32/INT64 backings decode round-trip through the encoder" {

@@ -577,18 +577,25 @@ fn expectBitEqual(want: ?f64, got: ?f64) !void {
 
 test "quantile_cont is DuckDB 2.0.0's" {
     const T = testing;
+    const one = struct {
+        fn f(xs: []f64, q: f64) ?f64 {
+            var out: [1]?f64 = undefined;
+            selectMany(xs, &.{q}, &out);
+            return out[0];
+        }
+    }.f;
     var odd = [_]f64{ 7, 1, 3, 9, 5 };
-    try T.expectEqual(@as(?f64, 5), cont(&odd, 0.5));
-    try T.expectEqual(@as(?f64, 1), cont(&odd, 0));
-    try T.expectEqual(@as(?f64, 9), cont(&odd, 1));
+    try T.expectEqual(@as(?f64, 5), one(&odd, 0.5));
+    try T.expectEqual(@as(?f64, 1), one(&odd, 0));
+    try T.expectEqual(@as(?f64, 9), one(&odd, 1));
     var even = [_]f64{ 1.1, 2.2, 7.3, 9.9 };
-    try T.expectEqual(@as(?f64, 4.75), cont(&even, 0.5));
+    try T.expectEqual(@as(?f64, 4.75), one(&even, 0.5));
     // A quantile between two values, and NaN and infinity: NaN sorts last, infinity interpolates to itself.
     var spread = [_]f64{ 1.5, std.math.nan(f64), 2.5, std.math.inf(f64) };
-    try T.expectEqual(@as(?f64, std.math.inf(f64)), cont(&spread, 0.5));
-    try T.expect(std.math.isNan(cont(&spread, 1).?));
+    try T.expectEqual(@as(?f64, std.math.inf(f64)), one(&spread, 0.5));
+    try T.expect(std.math.isNan(one(&spread, 1).?));
     var none = [_]f64{};
-    try T.expectEqual(@as(?f64, null), cont(&none, 0.5));
+    try T.expectEqual(@as(?f64, null), one(&none, 0.5));
 }
 
 test "quantile_cont quickselect is bit-identical to full sort across randomized and boundary inputs" {

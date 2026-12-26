@@ -344,6 +344,29 @@ test "plan: a cut says less than the filter where it must, and then the filter s
     );
 }
 
+test "plan: a condition that no row can pass says so, and IS NULL is not one" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+    defer lp.arena_destroy(parse);
+    // Both are cuts without a single value. Only one of them keeps the rows without one.
+    for ([_][2][]const u8{
+        .{ "a > NULL", "from [0] t (a), no row can pass; the filter asks no more than this" },
+        .{ "a IN (NULL)", "from [0] t (a), no row can pass; the filter asks no more than this" },
+        .{ "a = 5 AND b = NULL", "from [0] t (a, b), no row can pass; the filter asks no more than this" },
+        .{ "a IS NULL", "from [0] t (a), a is null; the filter asks no more than this" },
+    }) |case| {
+        const sql = try std.fmt.allocPrint(arena.allocator(), "SELECT a FROM t WHERE {s}", .{case[0]});
+        errdefer std.debug.print("{s}\n", .{sql});
+        var lines = std.mem.splitScalar(u8, try explained(arena.allocator(), parse, sql, .{}), '\n');
+        const read = while (lines.next()) |line| {
+            const from = std.mem.trimStart(u8, line, " ");
+            if (std.mem.startsWith(u8, from, "from [0]")) break from;
+        } else return error.NoRead;
+        try t.expectEqualStrings(case[1], read);
+    }
+}
+
 test "plan: a condition from outside is no cut if a step that comes before it can fail" {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();

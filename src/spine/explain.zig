@@ -350,7 +350,10 @@ pub const Explain = struct {
                 const name = source.schema[column.id.index()].name;
                 switch (column.set) {
                     .all => try e.out.print(", {s} is {s}null", .{ name, if (column.keep_null) "anything or " else "not " }),
-                    .none => try e.out.print(", {s} is null", .{name}),
+                    .none => if (column.keep_null)
+                        try e.out.print(", {s} is null", .{name})
+                    else
+                        try e.out.writeAll(", no row can pass"),
                     .membership => try e.out.print(", {s} one of a set", .{name}),
                     .keys => |keys_| switch (keys_) {
                         inline else => |all| if (all.len == 1)

@@ -519,7 +519,7 @@ const Aside = struct {
 
     fn make(arena: *std.heap.ArenaAllocator, io: std.Io, parent: ?[]const u8) !Aside {
         const a = arena.allocator();
-        const dir = try scratch.scratchDirPath(a, &.{}, parent, ".zpq-pipe-");
+        const dir = try scratch.scratchDirPath(a, parent);
         const file = try std.fs.path.join(a, &.{ dir, "out.parquet" });
         try scratch.createScratch(io, dir);
         errdefer std.Io.Dir.cwd().deleteDir(io, dir) catch {};

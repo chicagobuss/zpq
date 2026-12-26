@@ -9334,7 +9334,7 @@ fn verifyWrittenClaims(a: std.mem.Allocator, bytes: []const u8) !void {
             const cm = ch.meta_data orelse continue;
             const elem = leaves.items[j].element.*;
             const ord = elem.boundOrder();
-            const levels = meta.storedLevels(cm.path_in_schema.items);
+            const levels = meta.storedLevels(cm.leaf).?;
 
             // Paired page indexes.
             if (ch.column_index_offset != null) {

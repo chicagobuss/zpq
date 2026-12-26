@@ -33,6 +33,7 @@ pub fn decodeViaSliceReader(
     try file_meta.schema.append(arena, elem_named);
     var columns: std.ArrayList(schema.ColumnChunk) = .empty;
     try columns.append(arena, .{ .file_path = null, .file_offset = 0, .meta_data = enc.meta });
+    columns.items[0].meta_data.?.leaf = .of(0);
     try file_meta.row_groups.append(arena, .{
         .columns = columns,
         .total_byte_size = @intCast(enc.bytes.len),

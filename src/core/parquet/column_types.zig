@@ -175,7 +175,7 @@ pub fn converted(m: *const schema.FileMetaData, read: ?[]const bool) bool {
     var it: schema.LeafIterator = .init(m.schema.items);
     while (it.next()) |leaf| {
         if (read) |r| if (leaf.index >= r.len or !r[leaf.index]) continue;
-        if (m.widened(leaf.path) != null) return true;
+        if (m.widened(.of(leaf.index)) != null) return true;
     }
     return false;
 }
@@ -511,6 +511,7 @@ const Col = struct {
             .type = c.physical,
             .encodings = .empty,
             .path_in_schema = path,
+            .leaf = .of(0),
             .codec = .UNCOMPRESSED,
             .num_values = 10,
             .total_uncompressed_size = 80,
@@ -750,21 +751,22 @@ test "column types: rows of files that require a field and files that may leave 
     const o: Rep = .OPTIONAL;
     const metas = [_]schema.FileMetaData{ try file(a, .{ r, r, o, r }), try file(a, .{ o, o, r, o }) };
     const out = try settleAs(a, &metas, &.{});
-    const flat = [_][]const u8{"k"};
-    const deep = [_][]const u8{ "g", "h", "v" };
+    const flat: schema.LeafId = .of(0);
+    const deep: schema.LeafId = .of(1);
     for (out, &metas) |*m, *from| {
-        try testing.expectEqual(@as(i32, 1), m.settledLevels(&flat).max_def);
-        try testing.expectEqual(@as(i32, 3), m.settledLevels(&deep).max_def);
+        var walk: schema.LeafIterator = undefined;
+        try testing.expectEqual(1, m.leafAt(0, &walk).?.max_def);
+        try testing.expectEqual(3, m.leafAt(1, &walk).?.max_def);
         // The pages keep the levels their file declares.
-        try testing.expectEqual(from.storedLevels(&flat), m.storedLevels(&flat));
-        try testing.expectEqual(from.storedLevels(&deep), m.storedLevels(&deep));
+        try testing.expectEqual(from.storedLevels(flat), m.storedLevels(flat));
+        try testing.expectEqual(from.storedLevels(deep), m.storedLevels(deep));
     }
-    try testing.expectEqual(@as(u8, 1), out[0].widened(&flat).?.lift.?.map[0]);
-    try testing.expect(out[1].widened(&flat) == null);
+    try testing.expectEqual(@as(u8, 1), out[0].widened(flat).?.lift.?.map[0]);
+    try testing.expect(out[1].widened(flat) == null);
     // h empty: g is there all the same. v there: all three are.
-    try testing.expectEqualSlices(u8, &.{ 1, 3 }, out[0].widened(&deep).?.lift.?.map[0..2]);
+    try testing.expectEqualSlices(u8, &.{ 1, 3 }, out[0].widened(deep).?.lift.?.map[0..2]);
     // g empty, v empty, v there, where h is always there.
-    try testing.expectEqualSlices(u8, &.{ 0, 2, 3 }, out[1].widened(&deep).?.lift.?.map[0..3]);
+    try testing.expectEqualSlices(u8, &.{ 0, 2, 3 }, out[1].widened(deep).?.lift.?.map[0..3]);
     try testing.expectEqual(out.ptr, (try settleAs(a, out, &.{})).ptr);
     // Files that agree are left as they are.
     const alike = [_]schema.FileMetaData{ metas[0], metas[0] };

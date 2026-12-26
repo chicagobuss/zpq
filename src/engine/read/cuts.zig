@@ -658,7 +658,7 @@ pub const Footer = struct {
     fn isFloat16(g: Footer, id: usize) bool {
         if (id >= g.rg.columns.items.len) return false;
         const cm = g.rg.columns.items[id].meta_data orelse return false;
-        const stored = g.meta.storedSchema(cm.path_in_schema.items) orelse return false;
+        const stored = g.meta.storedSchema(cm.leaf) orelse return false;
         return schema.isFloat16(stored.element);
     }
 

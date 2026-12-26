@@ -94,7 +94,7 @@ pub fn writerPolicy(src: *const schema.ColumnChunk, file_meta: ?*const schema.Fi
 }
 
 fn storedElement(cm: *const schema.ColumnMetaData, file_meta: ?*const schema.FileMetaData) ?schema.StoredElement {
-    return (file_meta orelse return null).storedSchema(cm.path_in_schema.items);
+    return (file_meta orelse return null).storedSchema(cm.leaf);
 }
 
 /// Copy one chunk's payloads verbatim, removing only affected page-header statistics. Offsets and size totals
@@ -457,7 +457,7 @@ test "writer statistics: a copy hands on no bound longer than the column's value
         chunk.column_index_length = @intCast(index.bytes().len);
         const kept = said[0].len == 8;
         try std.testing.expectEqual(kept, writerPolicy(chunk, &file.fm) == .trust);
-        const elem = file.fm.storedSchema(chunk.meta_data.?.path_in_schema.items);
+        const elem = file.fm.storedSchema(chunk.meta_data.?.leaf);
         try std.testing.expectEqual(said[1].len == 8, statistics.indexBoundsFit(index.bytes(), .INT64, elem));
         // The source keeps what it says.
         try std.testing.expect(chunk.meta_data.?.statistics != null and chunk.column_index_offset != null);

@@ -387,6 +387,7 @@ fn footer(a: std.mem.Allocator, groups: []const schema.Statistics) !schema.FileM
             .type = .DOUBLE,
             .encodings = .empty,
             .path_in_schema = path,
+            .leaf = .of(0),
             .codec = .UNCOMPRESSED,
             .num_values = 10,
             .total_uncompressed_size = 100,

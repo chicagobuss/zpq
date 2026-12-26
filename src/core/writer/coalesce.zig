@@ -71,13 +71,13 @@ pub const Plan = struct {
         for (columns, 0..) |*col, oi| {
             const ci = if (kept) |k| k[oi] else oi;
             const cm0 = first.rg.columns.items[ci].meta_data orelse return null;
-            const elem = (first.meta.storedSchema(cm0.path_in_schema.items) orelse return null).element;
+            const elem = (first.meta.storedSchema(cm0.leaf) orelse return null).element;
             if (schema.isFloat16(elem)) return null;
             col.* = .{
                 .ci = ci,
                 .elem = elem,
                 .codec = cm0.codec,
-                .max_def = first.meta.storedLevels(cm0.path_in_schema.items).max_def,
+                .max_def = (first.meta.storedLevels(cm0.leaf) orelse return null).max_def,
                 .maps = try a.alloc([]const u32, sources.len),
             };
             @memset(col.maps, &.{});
@@ -121,16 +121,16 @@ pub const Plan = struct {
             for (sources, 0..) |s, si| {
                 const chunk = &s.rg.columns.items[ci];
                 const cm = chunk.meta_data orelse return null;
-                const se = (s.meta.storedSchema(cm.path_in_schema.items) orelse return null).element;
-                const levels = s.meta.storedLevels(cm.path_in_schema.items);
+                const se = (s.meta.storedSchema(cm.leaf) orelse return null).element;
+                const levels = s.meta.storedLevels(cm.leaf) orelse return null;
                 if (chunk.encrypted or chunk.file_path != null or levels.max_rep != 0 or
                     levels.max_def != col.max_def or cm.num_values != s.rg.num_rows or
                     cm.type != cm0.type or cm.codec != col.codec or
                     fast.writerPolicy(chunk, s.meta) != .trust or !compatible(elem, se)) return null;
-                if (s.meta.columnOrderOf(cm.path_in_schema.items)) |order| {
+                if (s.meta.columnOrderOf(cm.leaf)) |order| {
                     if (order != schema.COLUMN_ORDER_TYPE_DEFINED) bounds_usable = false;
                 }
-                if (s.meta.widened(cm.path_in_schema.items)) |w| if (w.converts()) {
+                if (s.meta.widened(cm.leaf)) |w| if (w.converts()) {
                     bounds_usable = false;
                 };
                 if (!opts.strip_carried_claims) {
@@ -272,8 +272,8 @@ pub const Plan = struct {
             if (has_filter and filters_complete) {
                 var header: [bloom.max_header_bytes]u8 = undefined;
                 col.filter = try std.mem.concat(a, u8, &.{ bloom.writeHeader(@intCast(filter_bits.?.len), &header), filter_bits.? });
-            } else if (ci < opts.filter_fpp.len) {
-                if (opts.filter_fpp[ci]) |fpp| if (elem.supportsBloom()) {
+            } else if (oi < opts.filter_fpp.len) {
+                if (opts.filter_fpp[oi]) |fpp| if (elem.supportsBloom()) {
                     if (col.has_dictionary and col.all_dictionary) {
                         var b = try bloom.Builder.init(a, col.entries.items.len, fpp);
                         defer b.deinit(a);
@@ -302,6 +302,7 @@ pub const Plan = struct {
         for (p.columns) |col| {
             var chunk = fast.shiftChunk(&p.sources[0].rg.columns.items[col.ci], 0);
             const cm = &chunk.meta_data.?;
+            cm.leaf = .none; // of the file it came from
             cm.encodings = .empty;
             cm.encoding_stats = std.ArrayList(schema.PageEncodingStats).empty;
             cm.statistics = col.statistics;
@@ -404,7 +405,7 @@ fn rebuildFilter(a: std.mem.Allocator, sources: []const Source, ci: usize, fpp: 
         const sa = scratch.allocator();
         const cm = s.rg.columns.items[ci].meta_data.?;
         const range = fast.chunkRange(&cm, s.bytes.len) orelse return error.InvalidColumnOffsets;
-        const levels = s.meta.storedLevels(cm.path_in_schema.items);
+        const levels = s.meta.storedLevels(cm.leaf) orelse return error.BadMetadata;
         switch (cm.type) {
             inline else => |tag| {
                 const T = switch (tag) {
@@ -417,7 +418,7 @@ fn rebuildFilter(a: std.mem.Allocator, sources: []const Source, ci: usize, fpp: 
                 };
                 var reader = @import("../parquet/column.zig").ColumnChunkReader(T).init(s.bytes[range.start..][0..range.len], cm.codec, levels, sa);
                 if (T == []const u8) reader.type_length = if (tag == .INT96) 12 else if (tag == .FIXED_LEN_BYTE_ARRAY)
-                    @intCast(s.meta.storedSchema(cm.path_in_schema.items).?.element.type_length.?)
+                    @intCast(s.meta.storedSchema(cm.leaf).?.element.type_length.?)
                 else
                     0;
                 const leaves = try reader.readAll(@intCast(cm.num_values));
@@ -683,7 +684,7 @@ fn testColumn(a: std.mem.Allocator, name: []const u8, dict: ?[]const i32, vals: 
     var encodings: schema.EncodingList = .empty;
     try encodings.appendSlice(a, &.{ .PLAIN, .RLE, encoding });
     var rg: schema.RowGroup = .{ .columns = .empty, .num_rows = @intCast(rows), .total_byte_size = @intCast(uncompressed) };
-    try rg.columns.append(a, .{ .file_path = null, .file_offset = @intCast(data_at), .meta_data = .{ .type = .INT32, .codec = .UNCOMPRESSED, .num_values = @intCast(rows), .encodings = encodings, .path_in_schema = path, .data_page_offset = @intCast(data_at), .dictionary_page_offset = if (dict != null) 0 else null, .index_page_offset = null, .total_compressed_size = @intCast(out.pos()), .total_uncompressed_size = @intCast(uncompressed) } });
+    try rg.columns.append(a, .{ .file_path = null, .file_offset = @intCast(data_at), .meta_data = .{ .type = .INT32, .codec = .UNCOMPRESSED, .num_values = @intCast(rows), .encodings = encodings, .path_in_schema = path, .leaf = .of(0), .data_page_offset = @intCast(data_at), .dictionary_page_offset = if (dict != null) 0 else null, .index_page_offset = null, .total_compressed_size = @intCast(out.pos()), .total_uncompressed_size = @intCast(uncompressed) } });
     try meta.row_groups.append(a, rg);
     return .{ .bytes = out.buffer.items, .meta = meta, .rg = &meta.row_groups.items[0] };
 }
@@ -903,6 +904,7 @@ test "coalesce seven-byte fixed dictionary keys preserve raw entries and remap o
         const encoded = try ep.finish(a, built);
         s.bytes = encoded.bytes;
         s.rg.columns.items[0].meta_data = encoded.meta;
+        s.rg.columns.items[0].meta_data.?.leaf = .of(0);
         // This test supplies raw entries to the low-level byte encoder, not exact-decimal statistics.
         s.rg.columns.items[0].meta_data.?.statistics = null;
         s.meta.row_groups.items[0].num_rows = values.len;
@@ -1175,7 +1177,7 @@ test "coalesce omits float ColumnIndex from page-header stats and keeps dict ind
                 var encs: schema.EncodingList = .empty;
                 try encs.append(aa, .PLAIN);
                 var rg: schema.RowGroup = .{ .columns = .empty, .num_rows = 2, .total_byte_size = @intCast(out.pos()) };
-                try rg.columns.append(aa, .{ .file_path = null, .file_offset = 0, .meta_data = .{ .type = .FLOAT, .codec = .UNCOMPRESSED, .num_values = 2, .encodings = encs, .path_in_schema = path, .data_page_offset = 0, .dictionary_page_offset = null, .index_page_offset = null, .total_compressed_size = @intCast(out.pos()), .total_uncompressed_size = @intCast(out.pos()), .statistics = .{ .min_value = &pmin, .max_value = &pmax, .null_count = 0 } } });
+                try rg.columns.append(aa, .{ .file_path = null, .file_offset = 0, .meta_data = .{ .type = .FLOAT, .codec = .UNCOMPRESSED, .num_values = 2, .encodings = encs, .path_in_schema = path, .leaf = .of(0), .data_page_offset = 0, .dictionary_page_offset = null, .index_page_offset = null, .total_compressed_size = @intCast(out.pos()), .total_uncompressed_size = @intCast(out.pos()), .statistics = .{ .min_value = &pmin, .max_value = &pmax, .null_count = 0 } } });
                 try meta.row_groups.append(aa, rg);
                 return .{ .bytes = out.buffer.items, .meta = meta, .rg = &meta.row_groups.items[0] };
             }
@@ -1288,6 +1290,7 @@ test "coalesce strips untrusted page-header stats and does not resurrect them on
                     .num_values = @intCast(vals.len),
                     .encodings = encs,
                     .path_in_schema = path,
+                    .leaf = .of(0),
                     .data_page_offset = 0,
                     .dictionary_page_offset = null,
                     .index_page_offset = null,
@@ -1328,6 +1331,7 @@ test "coalesce strips untrusted page-header stats and does not resurrect them on
         mid_meta.created_by = schema.ZPQ_CREATED_BY;
         mid_meta.row_groups = .empty;
         try mid_meta.row_groups.append(a, mid_rg);
+        mid_meta.row_groups.items[0].columns.items[0].meta_data.?.leaf = .of(0);
         const mid_src: Source = .{ .bytes = out1.buffer.items, .meta = mid_meta, .rg = &mid_meta.row_groups.items[0] };
         const f2 = try makeUtf8Src(a, &.{ "f", "g" }, schema.ZPQ_CREATED_BY, schema.COLUMN_ORDER_TYPE_DEFINED, .{ .min_value = "f", .max_value = "g", .null_count = 0 }, null);
         const plan2 = (try Plan.init(a, &.{ mid_src, f2 }, null, .{})).?;

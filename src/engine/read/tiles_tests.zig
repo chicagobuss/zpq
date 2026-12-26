@@ -151,10 +151,9 @@ pub const Text = struct {
 fn wholeColumn(a: A, f: File, g: parquet.RowGroup, id: C.ColumnId) !C.Column {
     const n = g.segment.rows;
     const cm = g.rg.columns.items[id.index()].meta_data orelse return error.BadMetadata;
-    const path = cm.path_in_schema.items;
-    const settled = g.meta.settledSchema(path) orelse return error.BadMetadata;
+    const settled = g.meta.settledSchema(cm.leaf) orelse return error.BadMetadata;
     const meaning = @import("describe.zig").meaningOf(&settled) orelse return error.UnsupportedColumn;
-    const own = g.meta.storedSchema(path) orelse return error.BadMetadata;
+    const own = g.meta.storedSchema(cm.leaf) orelse return error.BadMetadata;
     if (cm.num_values != g.rg.num_rows) return error.ColumnRowCountMismatch;
     const all: RGSrc = .{ .bytes = f.bytes, .byte_origin = 0 };
     var reader = (try SliceReader.init(a, t.allocator, g.rg, g.meta, all, id.index(), .{ .encoded = false })) orelse
@@ -562,8 +561,7 @@ test "engine read: tiles hold a column's values in the type that all files agree
         const settled = try column_types.settleAs(a, &metas, &.{});
         f.meta = &settled[0];
         for (f.columns) |slot| {
-            const path = f.meta.row_groups.items[0].columns.items[slot.column.id.index()].meta_data.?.path_in_schema.items;
-            if (f.meta.widened(path) != null) converted[@backingInt(other)] += 1;
+            if (f.meta.widened(.of(slot.column.id.index())) != null) converted[@backingInt(other)] += 1;
         }
         errdefer std.debug.print("{t}: ", .{other});
         // Values in a type that has none: decoded whole, some are taken for a page cut short.

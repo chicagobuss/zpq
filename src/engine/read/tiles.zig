@@ -1020,8 +1020,8 @@ pub const Tiles = struct {
             };
             const cm = g.rg.columns.items[id.index()].meta_data orelse return error.BadMetadata;
             if (cm.num_values != g.rg.num_rows) return error.ColumnRowCountMismatch;
-            const settled = g.meta.settledSchema(cm.path_in_schema.items) orelse return error.BadMetadata;
-            const own = g.meta.storedSchema(cm.path_in_schema.items) orelse return error.BadMetadata;
+            const settled = g.meta.settledSchema(cm.leaf) orelse return error.BadMetadata;
+            const own = g.meta.storedSchema(cm.leaf) orelse return error.BadMetadata;
             col.null_type = own.element.isNullType();
             if (slot.wants == .value) {
                 col.cast = try .init(&own.element, &settled);

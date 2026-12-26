@@ -444,7 +444,7 @@ const Written = struct {
             if (!std.mem.eql(u8, path[path.len - 1], leaf)) continue;
             const at = fast.chunkRange(cm, w.bytes.items.len).?;
             const rows: usize = @intCast(rg.num_rows);
-            return column.decodeColumnT(i64, w.a, w.bytes.items[at.start..][0..at.len], cm.codec, meta.storedLevels(path), rows);
+            return column.decodeColumnT(i64, w.a, w.bytes.items[at.start..][0..at.len], cm.codec, meta.storedLevels(cm.leaf).?, rows);
         }
         return error.UnknownColumn;
     }

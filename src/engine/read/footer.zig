@@ -115,20 +115,6 @@ pub const Footer = struct {
         return .{ .meta = meta, .kept = kept };
     }
 
-    /// What goes with the row groups of `Kept.few`, with none of them there yet: a column's order is where the column
-    /// is. Everything else about a column goes by its path. With `meta` itself beside such a row group, bounds would be
-    /// read in the order of another column.
-    pub fn forFew(f: *const Footer, a: A, columns: []const u32) !schema.FileMetaData {
-        var m = f.meta.*;
-        m.row_groups = .empty;
-        const all = (m.column_orders orelse return m).items;
-        const orders = try a.alloc(i16, columns.len);
-        // 0 is an order that nobody knows, and so is one that isn't there.
-        for (columns, orders) |id, *order| order.* = if (id < all.len) all[id] else 0;
-        m.column_orders = .fromOwnedSlice(orders);
-        return m;
-    }
-
     /// All of it in one block of `a`, but for what `described` holds. So if there is no room, nothing was taken.
     pub fn copy(f: *const Footer, a: A, described: *const schema.FileMetaData) !Footer {
         const room = try a.alignedAlloc(u8, .of(schema.FileMetaData), @sizeOf(schema.FileMetaData) + f.kept.size());
@@ -474,7 +460,7 @@ pub const Kept = struct {
     }
 
     /// Row group `n` with `columns` alone, one after another whatever their ids are: a file may have thousands of
-    /// others, and many row groups. All of them were kept, ascending. Who judges it needs `Footer.forFew` beside it.
+    /// others, and many row groups. All of them were kept, ascending.
     pub fn few(k: Kept, a: A, meta: *const schema.FileMetaData, n: usize, columns: []const u32) !schema.RowGroup {
         const own = meta.asStored();
         const chunks = try a.alloc(schema.ColumnChunk, columns.len);
@@ -496,6 +482,7 @@ pub const Kept = struct {
             chunk.nan_free = true;
         };
         const leaf = own.leaf_index.?.leaves.items[k.columns[i]];
+        cm.leaf = .of(k.columns[i]);
         // Checked when it was kept: it says the same, or may be left out.
         cm.path_in_schema = .fromOwnedSlice(@constCast(leaf.path));
         cm.writer_stats = writers.policy(k.created_by, cm.type, .{ .element = own.schema.items[leaf.element] });

@@ -133,19 +133,22 @@ test "engine: the largest groups are the same by every way, and among equal ones
         var memory: usize = 200 << 10;
         var enough = false;
         while (memory < 8 << 20) : (memory += memory / 3) {
-            var before: ?bool = null;
+            // Several workers hold some 3 KB more than one, however many they are. So they get that on top, and have to
+            // answer wherever one does.
+            var alone: ?bool = null;
             for ([_]usize{ 1, 3, 8 }) |workers| {
                 errdefer std.debug.print("{d} bytes, {d} workers\n", .{ memory, workers });
-                const said = limits.answer(a, sql, .{ .workers = workers, .memory = memory, .all_workers = true, .cells = cells });
+                const limit = if (workers == 1) memory else memory + (4 << 10);
+                const said = limits.answer(a, sql, .{ .workers = workers, .memory = limit, .all_workers = true, .cells = cells });
                 if (said) |text| try t.expectEqualStrings(want, text) else |err| try t.expectEqual(error.ExceededMemoryBudget, err);
                 const answered = if (said) |_| true else |_| false;
-                try t.expectEqual(before orelse answered, answered);
-                before = answered;
+                if (alone == null) alone = answered;
+                try t.expect(answered or !alone.?);
                 refused += @intFromBool(!answered);
             }
             // What is answered at one limit is at every higher one.
-            try t.expect(before.? or !enough);
-            enough = before.?;
+            try t.expect(alone.? or !enough);
+            enough = alone.?;
         }
     };
     // Eight queries, three numbers of workers, and with fixed sizes again.

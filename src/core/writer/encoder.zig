@@ -2643,8 +2643,7 @@ test "encodeColumn string with mixed nulls writes valid OPTIONAL page" {
     const chunk_len: usize = @intCast(col.total_compressed_size);
     const chunk = file_bytes[chunk_start .. chunk_start + chunk_len];
 
-    const path_arr: [1][]const u8 = .{"string_nullable"};
-    const levels = meta.storedLevels(&path_arr);
+    const levels = meta.storedLevels(col.leaf).?;
 
     var reader = column.ColumnChunkReader([]const u8).init(chunk, col.codec, levels, arena);
     const num_rows: usize = @intCast(col.num_values);
@@ -2668,7 +2667,7 @@ test "encodeColumn string with mixed nulls writes valid OPTIONAL page" {
             .max_def = 1,
         } },
         .schema_elem = &elem,
-        .path_in_schema = &path_arr,
+        .path_in_schema = &.{"string_nullable"},
     });
 
     // Sanity: encoded bytes are non-empty and meta has the right row count.

@@ -328,6 +328,7 @@ test "engine read: Bloom filters are asked in little memory, however many column
         for (names) |*name| {
             var chunk = rg.columns.items[2];
             chunk.meta_data.?.path_in_schema = .fromOwnedSlice(try a.dupe([]const u8, name[0..1]));
+            chunk.meta_data.?.leaf = .of(chunks.items.len);
             try chunks.append(a, chunk);
         }
         var wide = rg;

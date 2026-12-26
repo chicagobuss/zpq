@@ -321,7 +321,7 @@ pub const Chunk = struct {
         // Pre-validate column_index against writer policy (propagating OutOfMemory!).
         if (!c.strip_carried_claims) {
             if (src.column_index) |ci_bytes| {
-                const stored = meta.storedSchema(sm.path_in_schema.items);
+                const stored = meta.storedSchema(sm.leaf);
                 if (try columnIndexUsable(kept, ci_bytes, c.policy, sm.type, stored)) {
                     dst.column_index_out = (try fastpath.reserializeColumnIndex(kept, ci_bytes)) orelse &.{};
                 } else {
@@ -991,7 +991,7 @@ pub const Group = struct {
                 else => false,
             };
             const elem = g.elements[g.leaves[i].element];
-            const levels = raw.meta.storedLevels(sm.path_in_schema.items);
+            const levels = raw.meta.storedLevels(sm.leaf) orelse return error.InvalidColumnOffsets;
             if (sc.bytes.len == 0 or sc.col.encrypted or sc.col.file_path != null or levels.max_rep != 0 or
                 sm.num_values != raw.rg.num_rows or !codec_ok or
                 fastpath.writerPolicy(sc.col, raw.meta) != .trust or schema.isFloat16(elem))
@@ -1169,7 +1169,7 @@ pub const Group = struct {
             const out_elem = g.elements[g.leaves[i].element];
             if (fastpath.writerPolicy(sc.col, raw.meta) != .trust) all_trusted = false;
             if (chunkPagePolicy(out_elem, raw.meta, sc, g.strip_carried_claims, any_recompressed) != .trust) all_trusted = false;
-            if (leafColumnOrder(raw.meta, sc.leaf)) |ord| {
+            if (raw.meta.columnOrderOf(.of(sc.leaf))) |ord| {
                 if (ord != schema.COLUMN_ORDER_TYPE_DEFINED) all_trusted = false;
             }
         }
@@ -1198,7 +1198,7 @@ pub const Group = struct {
             const sc = srcs[i];
             const sm = sc.col.meta_data.?;
             const out_elem = g.elements[g.leaves[i].element];
-            const src_ord = leafColumnOrder(raw.meta, sc.leaf);
+            const src_ord = raw.meta.columnOrderOf(.of(sc.leaf));
             const ord_invalid = src_ord != null and src_ord.? == 0;
             const base_policy = fastpath.writerPolicy(sc.col, raw.meta);
             const force_policy: ?writer_statistics.Policy = if (g.strip_carried_claims or ord_invalid) .absent else null;
@@ -1363,7 +1363,7 @@ fn chunkPagePolicy(
     recompressing: bool,
 ) writer_statistics.Policy {
     if (strip_carried_claims) return .absent;
-    if (leafColumnOrder(raw_meta, sc.leaf)) |ord| {
+    if (raw_meta.columnOrderOf(.of(sc.leaf))) |ord| {
         if (ord != schema.COLUMN_ORDER_TYPE_DEFINED) return .absent;
     }
     if (!out_elem.boundOrder().hasOrder()) {
@@ -1519,7 +1519,7 @@ fn buildCopiedChunkBloom(
     fpp: f64,
 ) !?[]u8 {
     const cm = src.col.meta_data orelse return error.InvalidColumnOffsets;
-    const levels = meta.storedLevels(cm.path_in_schema.items);
+    const levels = meta.storedLevels(cm.leaf) orelse return error.InvalidColumnOffsets;
     const n: usize = std.math.cast(usize, cm.num_values) orelse return error.TooLarge;
     var sa_state = std.heap.ArenaAllocator.init(scratch);
     defer sa_state.deinit();
@@ -1532,14 +1532,14 @@ fn buildCopiedChunkBloom(
         .DOUBLE => .{ .f64 = try decodeChunkForBloom(f64, sa, src.bytes, cm.codec, levels, n, 0) },
         .BYTE_ARRAY => .{ .string = try decodeChunkForBloom([]const u8, sa, src.bytes, cm.codec, levels, n, 0) },
         .FIXED_LEN_BYTE_ARRAY => blk: {
-            const stored = meta.storedSchema(cm.path_in_schema.items) orelse return error.InvalidColumnOffsets;
+            const stored = meta.storedSchema(cm.leaf) orelse return error.InvalidColumnOffsets;
             const width = std.math.cast(usize, stored.element.type_length orelse return error.InvalidColumnOffsets) orelse
                 return error.InvalidColumnOffsets;
             break :blk .{ .string = try decodeChunkForBloom([]const u8, sa, src.bytes, cm.codec, levels, n, width) };
         },
         else => return null,
     };
-    const stored = meta.storedSchema(cm.path_in_schema.items) orelse return null;
+    const stored = meta.storedSchema(cm.leaf) orelse return null;
     if (!stored.element.supportsBloom()) return null;
     const built = try encoder.bloomFilter(sa, col, &stored.element, fpp) orelse return null;
     return try out_alloc.dupe(u8, built);
@@ -1580,17 +1580,9 @@ fn isWholeContiguous(raw: *const frame.RawRowGroup, srcs: []const SourceChunk) b
     return true;
 }
 
-fn leafColumnOrder(meta: *const schema.FileMetaData, leaf: usize) ?i16 {
-    const co = (meta.column_orders orelse return null).items;
-    return if (leaf < co.len) co[leaf] else 0;
-}
-
 fn frameColumnOrders(ea: Allocator, raw: *const frame.RawRowGroup, srcs: []const SourceChunk) !Emit.Orders {
-    const co = if (raw.meta.column_orders) |c| c.items else return .undeclared;
     const out = try ea.alloc(i16, srcs.len);
-    for (srcs, out) |sc, *dst| {
-        dst.* = if (sc.leaf < co.len) co[sc.leaf] else 0;
-    }
+    for (srcs, out) |sc, *dst| dst.* = raw.meta.columnOrderOf(.of(sc.leaf)) orelse return .undeclared;
     return .{ .declared = out };
 }
 
@@ -3167,6 +3159,7 @@ test "copied: every path checks chunk pages once and rejects damaged pages befor
     mixed_col0.meta_data.?.path_in_schema = .fromOwnedSlice(&path_a);
     var mixed_col1 = zstd_meta.row_groups.items[0].columns.items[0];
     mixed_col1.meta_data.?.path_in_schema = .fromOwnedSlice(&path_b);
+    mixed_col1.meta_data.?.leaf = .of(1);
     var mixed_cols = [_]schema.ColumnChunk{ mixed_col0, mixed_col1 };
     const mixed_meta: schema.FileMetaData = .{
         .version = 2,
@@ -3464,6 +3457,7 @@ test "copied: coalesced row groups reuse plan_arena and write_arena without repe
                         .num_values = n_rows,
                         .encodings = encs,
                         .path_in_schema = path,
+                        .leaf = .of(ci),
                         .data_page_offset = @intCast(data_off),
                         .dictionary_page_offset = @intCast(dict_off),
                         .index_page_offset = null,

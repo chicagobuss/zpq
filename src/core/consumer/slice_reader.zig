@@ -96,9 +96,9 @@ pub const SliceReader = struct {
         enterChunk(rg, ci);
         const cm = rg.columns.items[ci].meta_data orelse return error.ColumnMetaMissing;
         const decode_options = column_mod.chunkOptions(decode_options_in, meta, cm);
-        const levels = meta.storedLevels(cm.path_in_schema.items);
-        const wide = meta.widened(cm.path_in_schema.items);
-        const se = meta.storedSchema(cm.path_in_schema.items);
+        const levels = meta.storedLevels(cm.leaf) orelse return error.BadMetadata;
+        const wide = meta.widened(cm.leaf);
+        const se = meta.storedSchema(cm.leaf);
         const dec: ?decimal_mod.Kind = if (se) |e| decimal_mod.exactKind(&e.element) else null;
         if (dec) |k| {
             if (cm.type == .FIXED_LEN_BYTE_ARRAY and
@@ -231,7 +231,7 @@ pub const SliceReader = struct {
     /// Whether leaf `ci` has a sliced form (what `init` returns non-null for).
     pub fn supports(rg: *const schema.RowGroup, meta: *const schema.FileMetaData, ci: usize) bool {
         const cm = rg.columns.items[ci].meta_data orelse return false;
-        return meta.storedLevels(cm.path_in_schema.items).max_rep == 0;
+        return (meta.storedLevels(cm.leaf) orelse return false).max_rep == 0;
     }
 
     /// Read only definition levels from here on, for a column that only count(col) reads: no value is decoded, so one
@@ -850,6 +850,7 @@ fn laterNullsFixture(a: std.mem.Allocator) !struct { bytes: []u8, meta: schema.F
         const off: i64 = @intCast(bytes.items.len);
         cm.data_page_offset += off;
         if (cm.dictionary_page_offset) |*d| d.* += off;
+        cm.leaf = .of(ci);
         try bytes.appendSlice(a, encoded.bytes);
         try rg.columns.append(a, .{ .file_path = null, .file_offset = off, .meta_data = cm });
         rg.total_byte_size += cm.total_uncompressed_size;
@@ -1160,6 +1161,7 @@ test "retained delta pages reset under the decode ledger, including optional lev
     try file_meta.schema.append(arena, elem);
     var columns: std.ArrayList(schema.ColumnChunk) = .empty;
     try columns.append(arena, .{ .file_path = null, .file_offset = 0, .meta_data = enc.meta });
+    columns.items[0].meta_data.?.leaf = .of(0);
     try file_meta.row_groups.append(arena, .{
         .columns = columns,
         .total_byte_size = @intCast(enc.bytes.len),
@@ -1244,6 +1246,7 @@ fn singleChunkMeta(
             .type = elem.type.?,
             .encodings = .empty,
             .path_in_schema = path,
+            .leaf = .of(0),
             .codec = codec,
             .num_values = @intCast(num_values),
             .total_uncompressed_size = @intCast(bytes.len),
@@ -1306,8 +1309,7 @@ fn checkDecimalFixture(
     const rg0 = &meta.row_groups.items[0];
     try testing.expect(rg0.columns.items.len >= 1);
 
-    const path: [1][]const u8 = .{"value"};
-    const elem = meta.settledSchema(&path) orelse return error.SchemaLookupFailed;
+    const elem = metadata.leafSchemaElement(&meta, try metadata.resolveColumn(&meta, "value")) orelse return error.SchemaLookupFailed;
     const kind = decimal_mod.kindFromSchema(&elem) orelse return error.NotRecognisedAsDecimal;
     try testing.expectEqual(expected_physical, kind.physical);
     try testing.expectEqual(expected_precision, kind.precision);

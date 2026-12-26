@@ -89,6 +89,10 @@ pub const RawRowGroup = struct {
         const rg = try a.create(schema.RowGroup);
         rg.* = try cloneRowGroup(a, g.rg);
         for (g.rg.columns.items, rg.columns.items) |*src, *dst| {
+            if (dst.meta_data) |*cm| {
+                cm.leaf = src.meta_data.?.leaf;
+                cm.writer_stats = src.meta_data.?.writer_stats;
+            }
             if (src.bloom_out.len > 0) dst.bloom_out = try a.dupe(u8, src.bloom_out);
             if (src.column_index_out.len > 0) dst.column_index_out = try a.dupe(u8, src.column_index_out);
             if (src.offset_index_out.len > 0) dst.offset_index_out = try a.dupe(u8, src.offset_index_out);
@@ -142,7 +146,8 @@ pub fn cloneSchema(a: Allocator, from: []const schema.SchemaElement) ![]schema.S
     return all;
 }
 
-/// What a footer has of a row group. The Bloom filters and indexes that go with it are left behind.
+/// What a footer has of a row group. Left behind are the Bloom filters and indexes that go with it, and what only holds
+/// for the file it is from: the numbers of its leaves and how far its writer's statistics are trusted.
 pub fn cloneRowGroup(a: Allocator, from: *const schema.RowGroup) !schema.RowGroup {
     var writer: thrift.Writer = .init(a);
     try from.write(&writer);
@@ -168,7 +173,20 @@ test "frame: cloneWithSpan owns metadata, reslices shared span, keeps stamp, and
     try elems.append(sa, .{ .name = "schema", .type = null, .type_length = null, .repetition_type = null, .num_children = 1, .scale = null, .precision = null, .field_id = null });
     try elems.append(sa, .{ .name = "a", .type = .INT64, .type_length = null, .repetition_type = .REQUIRED, .num_children = null, .scale = null, .precision = null, .field_id = null });
     var cols: std.ArrayList(schema.ColumnChunk) = .empty;
-    try cols.append(sa, .{ .file_path = null, .file_offset = 4, .meta_data = null, .bloom_out = bl });
+    try cols.append(sa, .{ .file_path = null, .file_offset = 4, .bloom_out = bl, .meta_data = .{
+        .type = .INT64,
+        .encodings = .empty,
+        .path_in_schema = .empty,
+        .leaf = .of(0),
+        .writer_stats = .absent,
+        .codec = .UNCOMPRESSED,
+        .num_values = 10,
+        .total_uncompressed_size = 12,
+        .total_compressed_size = 12,
+        .data_page_offset = 4,
+        .index_page_offset = null,
+        .dictionary_page_offset = null,
+    } });
     const src_meta: schema.FileMetaData = .{
         .version = 2,
         .schema = elems,
@@ -213,6 +231,9 @@ test "frame: cloneWithSpan owns metadata, reslices shared span, keeps stamp, and
     try t.expectEqual(RawRowGroup.Next{ .known = .{ .rows = 20, .uncompressed_bytes = 128 } }, cloned.next);
     try t.expectEqualSlices(i16, &.{ 1, 1 }, cloned.meta.column_orders.?.items);
     try t.expectEqualStrings("bloom-bits", cloned.rg.columns.items[0].bloom_out);
+    // Of the same file, so its column has the same number, and its writer is trusted as far.
+    try t.expectEqual(schema.LeafId.of(0), cloned.rg.columns.items[0].meta_data.?.leaf);
+    try t.expectEqual(.absent, cloned.rg.columns.items[0].meta_data.?.writer_stats);
     try t.expectEqual(@as(usize, 2), cloned.chunks.len);
     // Chunk 0 was inside old_span -> re-sliced directly into new_span without a second copy.
     try t.expectEqual(@intFromPtr(new_span.ptr), @intFromPtr(cloned.chunks[0].bytes.ptr));

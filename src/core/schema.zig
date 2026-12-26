@@ -1157,12 +1157,28 @@ pub const PageEncodingStats = struct {
     }
 };
 
+/// A column of a file by the order of the leaves in its schema. Not its place in a list of some of them.
+pub const LeafId = enum(u32) {
+    /// Nobody has said which.
+    none = std.math.maxInt(u32),
+    _,
+
+    pub fn of(i: usize) LeafId {
+        return @fromBackingInt(@intCast(i));
+    }
+};
+
 pub const ColumnMetaData = struct {
     /// Runtime source-writer policy. Copy/recompression preserves it; newly encoded columns start trusted.
     writer_stats: @import("parquet/writer_statistics.zig").Policy = .trust,
     type: Type,
     encodings: EncodingList,
     path_in_schema: StringList,
+    /// Which column of its file this is. Whoever matches a footer's chunks with its schema says so
+    /// (`metadata.LeafPaths.reconcile`, `Kept.entry`), and what the schema says of the chunk is found by nothing else:
+    /// two columns may have the same path, files may spell one in other letters, and a short list of chunks has others
+    /// at each place. Not in the file.
+    leaf: LeafId = .none,
     codec: CompressionCodec,
     num_values: i64,
     total_uncompressed_size: i64,
@@ -1940,8 +1956,8 @@ pub const FileMetaData = struct {
     column_orders: ?std.ArrayList(i16) = null,
     /// Fields 8/9 (encryption_algorithm, footer_signing_key_metadata): a plaintext footer over encrypted columns.
     encrypted: bool = false,
-    /// Each leaf's element and levels, and the first leaf of each path, from one schema walk at footer open
-    /// (`indexLeaves`), so a chunk resolves its leaf by a hash probe: a walk over every leaf per column per row group
+    /// Each leaf's element and levels, from one schema walk at footer open (`indexLeaves`), so a chunk finds its leaf
+    /// at once: a walk over every leaf per column per row group
     /// made row output and re-encoded writes quadratic in the column count. Null on a footer built in memory; lookups
     /// then walk the schema. Indexed schemas must keep their shape.
     leaf_index: ?*const LeafIndex = null,
@@ -1953,17 +1969,6 @@ pub const FileMetaData = struct {
     /// `schema` as the footer spells it, so files written alike compare in one step (`sameSchemaBytes`). Empty once
     /// `schema` is edited.
     schema_bytes: []const u8 = &.{},
-    /// The leaf of every path that is asked for, in `schema` and in `stored`: see `ofLeaf`.
-    only: ?struct { settled: LeafIterator.Leaf, own: LeafIterator.Leaf } = null,
-
-    /// This footer for somebody who asks for nothing but the leaf at `path`, and asks often: it is looked up here.
-    pub fn ofLeaf(self: *const FileMetaData, path: []const []const u8) FileMetaData {
-        var m = self.*;
-        const settled = self.leafAtPath(path) orelse return m;
-        const own = self.asStored().leafAtPath(path) orelse return m;
-        m.only = .{ .settled = settled, .own = own };
-        return m;
-    }
 
     /// Whether the two footers spell their schemas alike. False says nothing: alike schemas can be spelled differently.
     pub fn sameSchemaBytes(self: *const FileMetaData, other: *const FileMetaData) bool {
@@ -1978,7 +1983,6 @@ pub const FileMetaData = struct {
             m.stored = null;
             if (self.stored_index) |ix| m.leaf_index = ix;
             m.stored_index = null;
-            if (m.only) |*one| one.settled = one.own;
         }
         return m;
     }
@@ -1996,13 +2000,13 @@ pub const FileMetaData = struct {
 
     pub const Lift = struct { max_def: u8, map: [max_schema_depth + 2]u8 };
 
-    /// The file's own element of the leaf at `path` and the one it was settled at, when its values must convert from
+    /// The file's own element of leaf `id` and the one it was settled at, when its values must convert from
     /// the one to the other (`SchemaElement.converts`) or its levels must.
-    pub fn widened(self: *const FileMetaData, path: []const []const u8) ?Widened {
+    pub fn widened(self: *const FileMetaData, id: LeafId) ?Widened {
         if (self.stored == null) return null;
         const own = self.asStored();
-        const to = self.leafAtPath(path) orelse return null;
-        const from = own.leafAtPath(path) orelse return null;
+        const to = self.leafOf(id) orelse return null;
+        const from = own.leafOf(id) orelse return null;
         // Settling only ever makes a field OPTIONAL, so equal depths are equal levels.
         const lift = if (from.max_def == to.max_def) null else self.liftOf(from, to);
         if (lift == null and !from.element.converts(to.element)) return null;
@@ -2256,39 +2260,29 @@ pub const FileMetaData = struct {
         return out;
     }
 
-    /// The declared `ColumnOrder` union member for the file's own leaf at `path`, or `null` when the file omits
-    /// `column_orders` altogether (read as `TYPE_DEFINED_ORDER`). Returns `0` when the list is too short.
-    pub fn columnOrderOf(self: *const FileMetaData, path: []const []const u8) ?i16 {
+    /// The `ColumnOrder` union member that the file declares for leaf `id`, or null when it omits `column_orders`
+    /// altogether (read as `TYPE_DEFINED_ORDER`). 0, which nobody knows, when the list is too short.
+    pub fn columnOrderOf(self: *const FileMetaData, id: LeafId) ?i16 {
         const co = (self.column_orders orelse return null).items;
-        const own = self.asStored();
-        const leaf = own.leafAtPath(path) orelse return 0;
-        return if (leaf.index < co.len) co[leaf.index] else 0;
+        return if (@backingInt(id) < co.len) co[@backingInt(id)] else 0;
     }
 
-    /// The file's own levels of the first leaf whose path is exactly `path`, or {0, 0} when no leaf has it.
-    pub fn storedLevels(self: *const FileMetaData, path: []const []const u8) Levels {
-        // Pages hold the file's own levels, whatever the schema was settled at.
-        if (self.stored != null) if (self.asStored().leafAtPath(path)) |leaf|
-            return .{ .max_def = leaf.max_def, .max_rep = leaf.max_rep };
-        const alike = self.settledLevels(path);
-        return .{ .max_def = alike.max_def, .max_rep = alike.max_rep };
-    }
-
-    /// The levels of `path` in `schema`, which a query's output declares.
-    pub fn settledLevels(self: *const FileMetaData, path: []const []const u8) SettledLevels {
-        const leaf = self.leafAtPath(path) orelse return .{ .max_def = 0, .max_rep = 0 };
+    /// The file's own levels of leaf `id`, which its pages hold whatever the schema was settled at. Null, as for the
+    /// others here, if the file has no such leaf.
+    pub fn storedLevels(self: *const FileMetaData, id: LeafId) ?Levels {
+        const leaf = (if (self.stored == null) self.leafOf(id) else self.asStored().leafOf(id)) orelse return null;
         return .{ .max_def = leaf.max_def, .max_rep = leaf.max_rep };
     }
 
-    /// The file's own element of the first leaf whose path is exactly `path`.
-    pub fn storedSchema(self: *const FileMetaData, path: []const []const u8) ?StoredElement {
-        const own = if (self.stored == null) self.settledSchema(path) else self.asStored().settledSchema(path);
+    /// The file's own element of leaf `id`.
+    pub fn storedSchema(self: *const FileMetaData, id: LeafId) ?StoredElement {
+        const own = if (self.stored == null) self.settledSchema(id) else self.asStored().settledSchema(id);
         return .{ .element = own orelse return null };
     }
 
     /// What the query reads that leaf as: the type all its files settled on, or the file's own when they agree.
-    pub fn settledSchema(self: *const FileMetaData, path: []const []const u8) ?SchemaElement {
-        const leaf = self.leafAtPath(path) orelse return null;
+    pub fn settledSchema(self: *const FileMetaData, id: LeafId) ?SchemaElement {
+        const leaf = self.leafOf(id) orelse return null;
         return leaf.element.*;
     }
 
@@ -2310,8 +2304,6 @@ pub const FileMetaData = struct {
                 allocator.free(path);
                 return err;
             };
-            const gop = try ix.first_by_path.getOrPut(allocator, path);
-            if (!gop.found_existing) gop.value_ptr.* = @intCast(leaf.index);
         }
         self.leaf_index = ix;
     }
@@ -2329,29 +2321,17 @@ pub const FileMetaData = struct {
         return null;
     }
 
-    /// The first leaf whose path is `path`. Callers read its element and levels only: without an index its path
-    /// borrows a walk that ends here.
-    fn leafAtPath(self: *const FileMetaData, path: []const []const u8) ?LeafIterator.Leaf {
-        if (self.only) |one| return one.settled;
-        if (self.leaf_index) |ix| if (ix.schema_len == self.schema.items.len) {
-            return ix.leaf(self, ix.first_by_path.get(path) orelse return null);
-        };
-        var it: LeafIterator = .init(self.schema.items);
-        while (it.next()) |leaf| {
-            if (pathEql(leaf.path, path)) return leaf;
-        }
-        return null;
+    /// For callers that read a leaf's element and levels only: without an index its path borrows a walk that ends here.
+    fn leafOf(self: *const FileMetaData, id: LeafId) ?LeafIterator.Leaf {
+        var walk: LeafIterator = undefined;
+        return self.leafAt(@backingInt(id), &walk);
     }
 };
 
-/// `FileMetaData.leaf_index`: leaf `i` of the schema walk is `leaves[i]`; `first_by_path` maps a path to the first
-/// leaf with it, as the walk would find it.
+/// `FileMetaData.leaf_index`: leaf `i` of the schema walk is `leaves[i]`.
 pub const LeafIndex = struct {
     schema_len: usize,
     leaves: std.ArrayList(Entry) = .empty,
-    first_by_path: PathMap = .empty,
-
-    const PathMap = std.HashMapUnmanaged([]const []const u8, u32, PathContext, std.hash_map.default_max_load_percentage);
 
     pub const Entry = struct {
         /// Schema index of the leaf's element.
@@ -2361,21 +2341,6 @@ pub const LeafIndex = struct {
         max_rep: u8,
         /// Owned copy of the path; its names borrow the schema.
         path: []const []const u8,
-    };
-
-    const PathContext = struct {
-        pub fn hash(_: PathContext, path: []const []const u8) u64 {
-            var h: std.hash.Wyhash = .init(0);
-            // Lengths first, so `a.b` and the field `b` of a group `a` hash apart.
-            for (path) |name| {
-                h.update(std.mem.asBytes(&name.len));
-                h.update(name);
-            }
-            return h.final();
-        }
-        pub fn eql(_: PathContext, a: []const []const u8, b: []const []const u8) bool {
-            return pathEql(a, b);
-        }
     };
 
     fn leaf(self: *const LeafIndex, file: *const FileMetaData, i: u32) LeafIterator.Leaf {
@@ -2394,7 +2359,6 @@ pub const LeafIndex = struct {
         var ix = self.*;
         for (ix.leaves.items) |e| allocator.free(e.path);
         ix.leaves.deinit(allocator);
-        ix.first_by_path.deinit(allocator);
         allocator.destroy(self);
     }
 };
@@ -2502,13 +2466,6 @@ pub fn pathEql(a: []const []const u8, b: []const []const u8) bool {
 
 /// A leaf's greatest levels in its own file, which its pages are decoded by.
 pub const Levels = struct {
-    max_def: i32,
-    max_rep: i32,
-};
-
-/// Those of the schema a query settled on, which a chunk's levels are converted to once decoded (`Lift`): a type apart,
-/// so that no page is read by them.
-pub const SettledLevels = struct {
     max_def: i32,
     max_rep: i32,
 };

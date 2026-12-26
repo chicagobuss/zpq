@@ -102,8 +102,8 @@ fn ofColumn(
         return it;
     const rows = try indexOf(schema.OffsetIndex, a, file, chunk.offset_index_offset, chunk.offset_index_length) orelse
         return it;
-    const element = g.meta.storedSchema(cm.path_in_schema.items);
-    const levels = g.meta.storedLevels(cm.path_in_schema.items);
+    const element = g.meta.storedSchema(cm.leaf);
+    const levels = g.meta.storedLevels(cm.leaf) orelse return it;
     if (levels.max_rep > 0) return it;
     if (!stats.pageIndexWriterUsable(&values, cm, element, g.meta.created_by)) return it;
     if (!stats.pageIndexIsPlausible(&values, &rows, cm, element, levels, g.rg.num_rows, .corroborated)) return it;
@@ -115,7 +115,6 @@ fn ofColumn(
     one.* = chunk;
     var page: schema.RowGroup = .{ .columns = .fromOwnedSlice(all), .total_byte_size = 0, .num_rows = 0 };
     const whole: schema.Statistics = cm.statistics orelse .{};
-    const meta = g.meta.ofLeaf(cm.path_in_schema.items);
     const pages = rows.page_locations.items;
     const begins = try a.alloc(usize, pages.len);
     for (begins, pages) |*row, at| row.* = @intCast(at.first_row_index);
@@ -135,7 +134,7 @@ fn ofColumn(
             .null_count = if (nothing) page.num_rows else if (values.null_counts) |each| each.items[i] else null,
             .nan_count = if (whole.nan_count == 0) 0 else if (values.nan_counts) |each| each.items[i] else null,
         };
-        const small: Segment = .{ .n = 0, .rows = to - from, .footer = .{ .meta = &meta, .rg = &page } };
+        const small: Segment = .{ .n = 0, .rows = to - from, .footer = .{ .meta = g.meta, .rg = &page } };
         if (small.judge(own.items) == .none) try out.append(a, .{ .from = from, .to = to }) else it.last = to;
     }
     it.rows = begins;

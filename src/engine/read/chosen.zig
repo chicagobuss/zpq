@@ -305,7 +305,7 @@ fn pagesOf(
     asked: bool,
 ) !?[]Located {
     const cm = chunk.meta_data orelse return null;
-    if (cm.num_values != g.rg.num_rows or g.meta.storedLevels(cm.path_in_schema.items).max_rep > 0) return null;
+    if (cm.num_values != g.rg.num_rows or (g.meta.storedLevels(cm.leaf) orelse return null).max_rep > 0) return null;
     const at, const long = .{ chunk.offset_index_offset, chunk.offset_index_length };
     const index = try page_index.indexOf(schema.OffsetIndex, a, file, at, long) orelse return null;
     const places = index.page_locations.items;

@@ -45,6 +45,7 @@ pub const StatsColumn = struct {
             .type = elem.type.?,
             .encodings = .empty,
             .path_in_schema = path,
+            .leaf = .of(0),
             .codec = .UNCOMPRESSED,
             .num_values = 100,
             .total_uncompressed_size = 0,

@@ -65,6 +65,7 @@ pub fn write(a: A, dir: std.Io.Dir, name: []const u8, x: Kind, groups: []const M
                 .type = if (n == 4) .INT32 else .INT64,
                 .encodings = .empty,
                 .path_in_schema = path,
+                .leaf = .of(i),
                 .codec = .UNCOMPRESSED,
                 .num_values = 10,
                 .total_uncompressed_size = 100,

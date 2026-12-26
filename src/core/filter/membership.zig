@@ -79,11 +79,11 @@ fn chunkSlot(rg: *const schema.RowGroup, col: usize, fm: *const schema.FileMetaD
     const chunk = &rg.columns.items[col];
     if (chunk.encrypted or chunk.file_path != null) return null;
     const cm = &(chunk.meta_data orelse return null);
-    const elem = fm.settledSchema(cm.path_in_schema.items) orelse return null;
+    const elem = fm.settledSchema(cm.leaf) orelse return null;
     if (elem.type == null or elem.type.? != cm.type) return null;
     // A literal has the settled type's bytes, not those of a chunk stored as another.
-    if (fm.widened(cm.path_in_schema.items)) |w| if (w.converts()) return null;
-    if (fm.storedLevels(cm.path_in_schema.items).max_rep != 0) return null;
+    if (fm.widened(cm.leaf)) |w| if (w.converts()) return null;
+    if ((fm.storedLevels(cm.leaf) orelse return null).max_rep != 0) return null;
     return .{ .physical = cm.type, .type_length = elem.type_length };
 }
 
@@ -2415,6 +2415,7 @@ const SynthFile = struct {
                 .type = .BYTE_ARRAY,
                 .encodings = .empty,
                 .path_in_schema = path,
+                .leaf = .of(rg.columns.items.len),
                 .codec = .UNCOMPRESSED,
                 .num_values = @intCast(per_rg),
                 .total_uncompressed_size = 1000,
@@ -2456,6 +2457,7 @@ const SynthFile = struct {
                 .type = .BYTE_ARRAY,
                 .encodings = .empty,
                 .path_in_schema = path,
+                .leaf = .of(rg.columns.items.len),
                 .codec = .UNCOMPRESSED,
                 .num_values = 1,
                 .total_uncompressed_size = 64,
@@ -2513,6 +2515,7 @@ const SynthFile = struct {
                     .type = .BYTE_ARRAY,
                     .encodings = .empty,
                     .path_in_schema = path,
+                    .leaf = .of(rg.columns.items.len),
                     .codec = .UNCOMPRESSED,
                     .num_values = 1,
                     .total_uncompressed_size = 64,
@@ -3202,6 +3205,7 @@ fn appendBloomRg(a: std.mem.Allocator, meta: *schema.FileMetaData, off: u64, fle
         .type = .BYTE_ARRAY,
         .encodings = .empty,
         .path_in_schema = path,
+        .leaf = .of(rg.columns.items.len),
         .codec = .UNCOMPRESSED,
         .num_values = 1,
         .total_uncompressed_size = 64,

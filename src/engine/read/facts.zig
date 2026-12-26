@@ -151,7 +151,7 @@ const Told = struct {
         const st = stats.chunkStats(rg, id, &own, .plausible);
         const said: schema.Statistics = cm.statistics orelse .{};
         // In this file each row has a value then. A footer that counts NULLs all the same isn't one to answer with.
-        const always = own.storedLevels(cm.path_in_schema.items).max_def == 0;
+        const always = (own.storedLevels(cm.leaf) orelse return error.BadMetadata).max_def == 0;
         const nulls: ?u64 = if (always) 0 else if (st.null_count) |n| std.math.cast(u64, n) else null;
         const present = if (nulls) |n| rows - @min(n, rows) else rows;
         // Whoever gave a bound saw a value, whether we can read that bound or not.
@@ -288,9 +288,8 @@ pub fn exactRange(
         const own = m.asStored();
         break :blk stats.chunkStats(rg, id, &own, .corroborated).bounds orelse return null;
     };
-    const path = cm.path_in_schema.items;
-    const settled_elem = m.settledSchema(path) orelse return null;
-    const stored = m.storedSchema(path) orelse return null;
+    const settled_elem = m.settledSchema(cm.leaf) orelse return null;
+    const stored = m.storedSchema(cm.leaf) orelse return null;
     const raw = storedExactRange(cm, stored.element, b) orelse return null;
 
     if (decimal.kindFromSchema(&settled_elem)) |to_dec| {
@@ -364,7 +363,7 @@ fn range(
         },
         .double => {
             const b = st.bounds orelse return null;
-            const stored = m.storedSchema(cm.path_in_schema.items);
+            const stored = m.storedSchema(cm.leaf);
             const is_f16 = stored != null and schema.isFloat16(stored.?.element);
             const lo = number(cm.type, is_f16, b.min) orelse return null;
             const hi = number(cm.type, is_f16, b.max) orelse return null;
@@ -373,7 +372,7 @@ fn range(
         },
         .bytes => {
             const b = st.bounds orelse return null;
-            if (m.widened(cm.path_in_schema.items) != null) return null;
+            if (m.widened(cm.leaf) != null) return null;
             return .{ .bytes = .{ .lower = b.min, .upper = b.max } };
         },
     }

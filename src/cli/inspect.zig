@@ -458,7 +458,7 @@ pub fn inspect(arena: std.mem.Allocator, env: std.process.Environ, path: []const
         const cols = try arena.alloc(Column, rg.columns.items.len);
         for (rg.columns.items, cols, 0..) |chunk, *out, ci| {
             const cm = chunk.meta_data orelse return error.EncryptedMetadataUnsupported;
-            const elem = (meta.storedSchema(cm.path_in_schema.items) orelse return error.BadMetadata).element;
+            const elem = (meta.storedSchema(cm.leaf) orelse return error.BadMetadata).element;
             const encs = try arena.alloc([]const u8, cm.encodings.items.len);
             for (cm.encodings.items, encs) |e, *name| name.* = try encodingName(arena, e);
             const st = cm.statistics;
@@ -520,10 +520,9 @@ pub fn inspect(arena: std.mem.Allocator, env: std.process.Environ, path: []const
                 .nan_count = if (st) |s| s.nan_count else null,
                 .min = lo,
                 .max = hi,
-                .column_order = if (meta.column_orders) |co| blk: {
-                    if (ci >= co.items.len) break :blk "unsupported";
+                .column_order = if (meta.columnOrderOf(cm.leaf)) |order| blk: {
                     const float = cm.type == .FLOAT or cm.type == .DOUBLE;
-                    break :blk switch (co.items[ci]) {
+                    break :blk switch (order) {
                         schema.COLUMN_ORDER_TYPE_DEFINED => "type-defined",
                         // Read like type-defined float bounds (see `statistics.boundsReadable`).
                         schema.COLUMN_ORDER_IEEE_754_TOTAL => if (float) "ieee754-total" else "unsupported",

@@ -213,12 +213,12 @@ pub const RowGroup = struct {
             if (own.wants != .value) n +|= g.segment.rows / 8; // the bits that are its answer
             if (id >= g.rg.columns.items.len or (g.reads(plan, i) catch null) != i) continue;
             const cm = g.rg.columns.items[id].meta_data orelse continue;
-            const se = g.meta.settledSchema(cm.path_in_schema.items);
+            const se = g.meta.settledSchema(cm.leaf);
             const value: usize = if (own.wants != .value) 0 else if (se != null and decimal.kindFromSchema(&se.?) != null) blk: {
                 const k = decimal.kindFromSchema(&se.?).?;
                 const narrow = k.precision <= 18;
                 const dst: usize = if (narrow) 8 else @sizeOf(i128);
-                if (g.meta.widened(cm.path_in_schema.items) != null) {
+                if (g.meta.widened(cm.leaf) != null) {
                     // Widened/rescaled decimals keep f64 view + exact i128 + tile storage.
                     break :blk 8 + @sizeOf(i128) + dst;
                 }
@@ -423,7 +423,7 @@ pub const RowGroup = struct {
         const names = switch (slot.wants) {
             .value, .presence => {
                 const cm = g.rg.columns.items[id].meta_data orelse return error.BadMetadata;
-                return @intCast(g.meta.storedLevels(cm.path_in_schema.items).max_def);
+                return @intCast((g.meta.storedLevels(cm.leaf) orelse return error.BadMetadata).max_def);
             },
             .group => |names| names,
         };

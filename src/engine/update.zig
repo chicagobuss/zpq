@@ -498,15 +498,14 @@ fn bindSets(stmt: *Statement, names: resolver.Resolver, problem: *Problem) ![]As
             return error.UpdateRefused;
         };
         const elem = metadata.leafSchemaElement(meta, col) orelse return error.BadMetadata;
-        const path = (try metadata.leafPathSegments(a, meta, col)) orelse return error.BadMetadata;
-        const levels = meta.storedLevels(path);
+        const levels = meta.storedLevels(.of(col)) orelse return error.BadMetadata;
         if (levels.max_rep > 0) {
             problem.set("SET {s}: UPDATE of a repeated (LIST/MAP) column is not supported", .{s.column});
             return error.UpdateRefused;
         }
         // A leaf under a group shares the group's definition levels with its siblings: setting one alone could
         // contradict them (a NULL struct with a value in one field), which readers resolve differently.
-        if (path.len > 1) {
+        if ((try metadata.leafPathSegments(a, meta, col) orelse return error.BadMetadata).len > 1) {
             problem.set("SET {s}: UPDATE of a field inside a STRUCT is not supported", .{s.column});
             return error.UpdateRefused;
         }
@@ -629,7 +628,7 @@ fn editChunk(
 ) !?ChunkEdit {
     const c = &rg.columns.items[as.col];
     const cm = c.meta_data orelse return error.ColumnMetaMissing;
-    const elem = (meta.storedSchema(cm.path_in_schema.items) orelse return error.BadMetadata).element;
+    const elem = (meta.storedSchema(cm.leaf) orelse return error.BadMetadata).element;
     const start: u64 = @intCast(cm.dictionary_page_offset orelse cm.data_page_offset);
     const pages = page_edit.walkPages(a, file, start, @intCast(cm.total_compressed_size)) catch |err| {
         if (err == error.UnsupportedPage) problem.set("SET {s}: a page of row group {d} cannot be read", .{ as.name, rgi });
@@ -641,7 +640,7 @@ fn editChunk(
         fastpath.writerPolicy(c, meta) == .trust;
     const chunk: page_edit.Chunk = .{
         .elem = elem_ptr,
-        .levels = meta.storedLevels(cm.path_in_schema.items),
+        .levels = meta.storedLevels(cm.leaf) orelse return error.BadMetadata,
         .codec = cm.codec,
         .type_length = if (elem.type_length) |t| @intCast(t) else 0,
         .omit_bounds = !bounds_ok,
@@ -879,7 +878,7 @@ fn entriesInPlace(
                 },
                 .offset_index => try patchOffsetIndex(a, raw, e, layout),
                 .bloom => blk: {
-                    const elem = meta.storedSchema(cm.path_in_schema.items) orelse return null;
+                    const elem = meta.storedSchema(cm.leaf) orelse return null;
                     if (!elem.element.supportsBloom()) return null;
                     break :blk try insertIntoBloom(a, raw, e.assignment.value);
                 },
@@ -956,7 +955,7 @@ fn placeIndexesAndFilters(
         const cm = rg.columns.items[ci].meta_data orelse continue;
         const raw = bloomBytes(file, cm) orelse continue;
         const bytes = if (editOf(edits, ri, ci)) |e| blk: {
-            const elem = meta.storedSchema(cm.path_in_schema.items) orelse continue;
+            const elem = meta.storedSchema(cm.leaf) orelse continue;
             if (!elem.element.supportsBloom()) continue;
             break :blk try insertIntoBloom(a, raw, e.assignment.value);
         } else raw;
@@ -1072,7 +1071,7 @@ fn readI64s(a: std.mem.Allocator, raw: []const u8) ![]i64 {
 fn patchColumnIndex(a: std.mem.Allocator, raw: []const u8, meta: *const schema.FileMetaData, rg: *const schema.RowGroup, e: *const ChunkEdit) !?[]const u8 {
     const c = rg.columns.items[e.col];
     const cm = c.meta_data.?;
-    const elem = meta.storedSchema(cm.path_in_schema.items) orelse return null;
+    const elem = meta.storedSchema(cm.leaf) orelse return null;
     if (c.offset_index_offset == null or c.offset_index_length == null) return null;
     if (!elem.element.boundOrder().hasOrder() or !statistics.boundsReadable(rg, e.col, meta)) return null;
     if (fastpath.writerPolicy(&c, meta) != .trust or !statistics.indexBoundsFit(raw, cm.type, elem)) return null;
@@ -1277,7 +1276,7 @@ fn patchColumnMeta(
     if (patch.find(fields, 7)) |f| try b.putInt(7, i64, (try patch.int(i64, f)) + e.compressed_delta);
     const cm = rg.columns.items[ci].meta_data.?;
     if (cm.statistics) |st| {
-        const elem = meta.storedSchema(cm.path_in_schema.items);
+        const elem = meta.storedSchema(cm.leaf);
         const bounds_ok = if (elem) |el| el.element.boundOrder().hasOrder() and statistics.boundsReadable(rg, ci, meta) and
             fastpath.writerPolicy(&rg.columns.items[ci], meta) == .trust else false;
         var w = thrift.Writer.init(a);
@@ -1789,7 +1788,7 @@ fn testDecodeColumn(
     const cm = rg.columns.items[ci].meta_data orelse return error.ColumnMetaMissing;
     const start: usize = @intCast(cm.dictionary_page_offset orelse cm.data_page_offset);
     const len: usize = @intCast(cm.total_compressed_size);
-    const levels = meta.storedLevels(cm.path_in_schema.items);
+    const levels = meta.storedLevels(cm.leaf).?;
     return consumer_column.decodeColumnT(T, a, bytes[start .. start + len], cm.codec, levels, @intCast(cm.num_values));
 }
 
@@ -2320,7 +2319,7 @@ test "UPDATE SET enforces exact integer bounds across INT_8..INT_64 and UINT_8..
                 const cm = meta.row_groups.items[0].columns.items[1].meta_data.?;
                 const slice = (try local_fs.readFile(a, dst))[@intCast(cm.dictionary_page_offset orelse cm.data_page_offset)..][0..@intCast(cm.total_compressed_size)];
                 const opts = column_mod.chunkOptions(.{}, &meta, cm);
-                const lvls = meta.storedLevels(cm.path_in_schema.items);
+                const lvls = meta.storedLevels(cm.leaf).?;
                 const actual: i128 = if (sp.phys == .INT32) blk: {
                     var r = column_mod.ColumnChunkReader(i32).initWithOptions(slice, cm.codec, lvls, a, opts, null);
                     const vs = (try r.readAll(2)).values;

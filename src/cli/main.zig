@@ -1092,16 +1092,13 @@ fn tryDecodeColumn(
     if (start + len > file_bytes.len) return "out_of_range";
     const chunk_bytes = file_bytes[start .. start + len];
 
-    // Use the full path_in_schema (multi-element for nested columns)
-    // so storedLevels walks the tree and computes max_def/max_rep
-    // correctly, instead of treating every column as flat.
-    const levels = meta.storedLevels(cm.path_in_schema.items);
+    const levels = meta.storedLevels(cm.leaf) orelse return "bad_schema";
     const num_rows: usize = @intCast(cm.num_values);
 
     // FIXED_LEN_BYTE_ARRAY needs its fixed width so the reader uses the
     // fixed-len (not length-prefixed) decoder. 0 for everything else.
     const flba_tl: usize = if (cm.type == .FIXED_LEN_BYTE_ARRAY) blk: {
-        const se = meta.storedSchema(cm.path_in_schema.items);
+        const se = meta.storedSchema(cm.leaf);
         break :blk if (se) |s| (if (s.element.type_length) |t| @intCast(t) else 0) else 0;
     } else 0;
 

@@ -89,7 +89,7 @@ fn widenedRange(
     const fm = file_meta orelse return null;
     if (fm.stored == null or col_idx >= rg.columns.items.len) return null;
     const cm = rg.columns.items[col_idx].meta_data orelse return null;
-    const w = fm.widened(cm.path_in_schema.items) orelse return null;
+    const w = fm.widened(cm.leaf) orelse return null;
     const from = w.from.element;
     if (cm.type != .INT32 or w.to.type != .INT64) return null;
     if (decimal_mod.kindFromSchema(&from) != null or decimal_mod.kindFromSchema(&w.to) != null) return null;
@@ -165,10 +165,9 @@ fn flatLeaf(rg: *const schema.RowGroup, col_idx: usize, file_meta: ?*const schem
     const fm = file_meta orelse return null;
     if (col_idx >= rg.columns.items.len) return null;
     const cm = rg.columns.items[col_idx].meta_data orelse return null;
-    // storedLevels reports {0, 0} for a path it cannot find; resolve the element first so that can't pass as flat.
-    const elem = fm.settledSchema(cm.path_in_schema.items) orelse return null;
+    const elem = fm.settledSchema(cm.leaf) orelse return null;
     if (elem.type == null or elem.type.? != cm.type) return null;
-    if (fm.storedLevels(cm.path_in_schema.items).max_rep != 0) return null;
+    if ((fm.storedLevels(cm.leaf) orelse return null).max_rep != 0) return null;
     if (cm.num_values != rg.num_rows) return null;
     return elem;
 }
@@ -223,7 +222,7 @@ fn pruneNullCheck(
 fn isFloat16Col(rg: *const schema.RowGroup, col_idx: usize, file_meta: ?*const schema.FileMetaData) bool {
     const fm = file_meta orelse return false;
     const meta = rg.columns.items[col_idx].meta_data orelse return false;
-    const elem = fm.storedSchema(meta.path_in_schema.items) orelse return false;
+    const elem = fm.storedSchema(meta.leaf) orelse return false;
     return schema.isFloat16(elem.element);
 }
 
@@ -318,7 +317,7 @@ fn decimalKind(rg: *const schema.RowGroup, col_idx: usize, file_meta: ?*const sc
     const fm = file_meta orelse return null;
     if (col_idx >= rg.columns.items.len) return null;
     const meta = rg.columns.items[col_idx].meta_data orelse return null;
-    const elem = fm.storedSchema(meta.path_in_schema.items) orelse return null;
+    const elem = fm.storedSchema(meta.leaf) orelse return null;
     return decimal_mod.kindFromSchema(&elem.element);
 }
 
@@ -398,6 +397,7 @@ fn synthRowGroupWithStats(
         .type = parquet_type,
         .encodings = .empty,
         .path_in_schema = .empty,
+        .leaf = .of(0),
         .codec = .UNCOMPRESSED,
         .num_values = 0,
         .total_uncompressed_size = 0,
@@ -518,6 +518,7 @@ test "pruneRowGroup uses DECIMAL stat decoding when file_meta provided" {
             .type = .INT64,
             .encodings = .empty,
             .path_in_schema = path,
+            .leaf = .of(0),
             .codec = .UNCOMPRESSED,
             .num_values = 24,
             .total_uncompressed_size = 0,

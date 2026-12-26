@@ -102,6 +102,7 @@ const File = struct {
             const at: i64 = @intCast(f.bytes.items.len);
             cm.data_page_offset += at;
             if (cm.dictionary_page_offset) |*offset| offset.* += at;
+            cm.leaf = .of(i);
             try rg.columns.append(a, .{ .file_path = null, .file_offset = 0, .meta_data = cm });
             rg.total_byte_size += cm.total_uncompressed_size;
             try f.bytes.appendSlice(a, encoded.bytes);

@@ -102,5 +102,20 @@ and `csv.types` for inferred CSV types. Compared with 0.6.4, these fields have g
   `dict_stopped`, `bloom_skipped_oversize`, `request_kb` and `us`.
 - From `csv`, `read`, `chunks`, `restarts`, `narrowed` and `widened`.
 
+`--profile-summary=json` has lost more, because zpq no longer times single column chunks or the steps of reading a local
+file. These fields of 0.6.4 have gone away:
+
+- `chunks`, `chunk_ns`, `top_chunks` and `peak_buffered_bytes`.
+- From `phases`, `open`, `footer`, `prune`, `decompress` and `project`. Decompression is part of `decode` now.
+- From `prune`, `pages`, `pages_skipped`, `skipped_by`, `stats_answered` and `filtered`. New is `dict_pruned`: how many of
+  the `skipped` row groups a dictionary ruled out.
+- From `io`, `mapped_files`, `mapped_bytes`, `why` and every field that begins with `local_` or `io_`. A query that reads
+  only local files has no `io` at all.
+- From `engine`, `read_ns`.
+
+`meta` has `s3_preconnect_ns` and `s3_preconnect_opened` only if zpq opened connections ahead of the first request.
+Before, they were always there, as `null` and `0` if it hadn't. The text form of `--profile-summary` has lost the same
+details, among them the list of the slowest column chunks. [Profiling](profiling.md) describes what it has now.
+
 Keep the `--profile` file separate from every input, the output and any file receiving the answer on stdout.
 The CLI refuses a collision with exit 2. A shell can truncate a file named after `>` before zpq starts.

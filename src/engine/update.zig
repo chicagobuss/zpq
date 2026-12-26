@@ -305,6 +305,11 @@ fn runCharged(stmt: *Statement, io: std.Io, options: Options, problem: *Problem)
         return err;
     };
 
+    if (stmt.source.same_path) |same| {
+        problem.set("two columns of {s} are both called `{s}`, and UPDATE can't tell them apart", .{ remote.stripQuery(req.target), same.path });
+        return error.UpdateRefused;
+    }
+
     const description = snapshot.file(stmt.source, 0).?.format.parquet.meta;
     const table: resolver.SingleTableResolver = .init(description);
     const names = table.resolver();
@@ -2379,6 +2384,21 @@ test "UPDATE adjusts FLOAT and DOUBLE chunk nan_count and leaves absent or impos
             try std.testing.expectEqual(tc.want[ri], meta.row_groups.items[ri].columns.items[1].meta_data.?.statistics.?.nan_count);
         }
     }
+}
+
+test "UPDATE refuses a file with two columns of the same path" {
+    const same = "ci/fixtures/parquet/same_path.parquet";
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const len = try tmp.dir.realPathFile(std.testing.io, ".", &buf);
+    const out = try std.fs.path.join(std.testing.allocator, &.{ buf[0..len], "out.parquet" });
+    defer std.testing.allocator.free(out);
+    var problem: Problem = .{};
+    const req: TestRequest = .{ .target = same, .where = "n = 3", .set = "n = 4", .output = out };
+    try std.testing.expectError(error.UpdateRefused, testRun(std.testing.allocator, std.testing.io, req, &problem));
+    try std.testing.expect(std.mem.indexOf(u8, problem.text(), "`a.b`") != null);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "out.parquet", .{}));
 }
 
 test "UPDATE refuses a non-NULL value on a Parquet NULL (UNKNOWN) column and leaves SET NULL unchanged" {

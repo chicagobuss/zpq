@@ -379,6 +379,11 @@ fn prune(
                 };
                 src.columns = columns;
                 const from = sources[src.id.index()];
+                if (from.same_path) |same| for (columns) |slot| if (slot.physical() != null) {
+                    Diag.setColumn(programs.diag, same.path);
+                    if (from.paths.len > 0) Diag.keepInput(programs.diag, from.paths[same.file], null);
+                    return error.DuplicatePath;
+                };
                 belowGroups(from.nested, columns);
                 for (from.unsupported) |one| for (columns) |slot| {
                     if (!slot.reads(one.column) or slot.column.wants == .group) continue;

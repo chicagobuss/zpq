@@ -176,17 +176,6 @@ test "engine nested: a field is called by its path, its group is none, and quote
         try t.expectEqualStrings(case[1], try answer(a, .{ .sql = try over(a, case[0], quotes) }, .{}, &said));
         if (case[1][0] == 'U') try t.expectEqualStrings("\"\"\"a\"\"\".\"\"\"b\"\"\"", said.column.get());
     }
-    // Here two fields have the same path and nobody else is called that, so they are told apart like two such columns
-    // at the top.
-    const same = dir ++ "same_path.parquet";
-    for ([_][2][]const u8{
-        .{ "SELECT * FROM $", "{\"a.b\":1,\"a.b_1\":2,\"n\":3}\n" },
-        .{ "SELECT n FROM (SELECT * FROM $) q", "{\"n\":3}\n" },
-        .{ "SELECT b FROM $", "AmbiguousColumn" },
-    }) |case| {
-        errdefer std.debug.print("{s}\n", .{case[0]});
-        try t.expectEqualStrings(case[1], try answer(a, .{ .sql = try over(a, case[0], same) }, .{}, null));
-    }
     // A Parquet file has the field in its group, so there it needs no other name.
     var q: query.Query = undefined;
     try q.init(t.allocator, "SELECT * FROM '" ++ nameless ++ "'", .{ .copies = true }, null, null);
@@ -1245,5 +1234,38 @@ test "engine nested: name refusals explain what failed and every suggested repla
             }.put }, err, &diag);
             try t.expect(std.mem.indexOf(u8, w.buffered(), "if it is a subquery over tables `x` and `y`") != null);
         }
+    }
+}
+
+test "engine nested: a file with two columns of the same path answers only what reads no column" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const same = dir ++ "same_path.parquet";
+    for ([_][2][]const u8{
+        .{ "SELECT count(*) AS n FROM $", "{\"n\":1}\n" },
+        .{ "SELECT 1 AS one FROM $", "{\"one\":1}\n" },
+        .{ "SELECT count(*) AS n FROM (SELECT * FROM $) q", "{\"n\":1}\n" },
+        .{ "SELECT b FROM $", "AmbiguousColumn" },
+        // Without the refusal the first one's type, levels and bounds would go for both.
+        .{ "SELECT * FROM $", "DuplicatePath" },
+        .{ "SELECT n FROM $", "DuplicatePath" },
+        .{ "SELECT max(n) AS n FROM $", "DuplicatePath" },
+        .{ "SELECT count(n) AS n FROM $", "DuplicatePath" },
+        .{ "SELECT count(*) AS n FROM $ WHERE n = 3", "DuplicatePath" },
+        .{ "SELECT n FROM (SELECT * FROM $) q", "DuplicatePath" },
+        .{ "SELECT x.id FROM '" ++ nested ++ "' x JOIN $ y ON x.id = y.n", "DuplicatePath" },
+    }) |case| for ([_]Settings{ .{}, .{ .scan_all = true } }) |settings| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        var diag: Diag = .{};
+        try t.expectEqualStrings(case[1], try answer(a, .{ .sql = try over(a, case[0], same) }, settings, &diag));
+        if (!std.mem.eql(u8, case[1], "DuplicatePath")) continue;
+        try t.expectEqualStrings("a.b", diag.column.get());
+        try t.expectEqualStrings(same, diag.input.?);
+    };
+    // Nor is it copied, alone or with another file.
+    for ([_][]const []const u8{ &.{same}, &.{ same, same } }) |inputs| {
+        var q: query.Query = undefined;
+        try t.expectError(error.DuplicatePath, q.initSource(t.allocator, .{ .flags = .{ .inputs = inputs } }, null, .{ .copies = true }, null, null));
     }
 }

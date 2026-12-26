@@ -112,6 +112,10 @@ pub const Source = struct {
     /// Whether that is so too if all that is asked of such a column is which
     /// rows have a value. In a CSV file each value is looked at then as well.
     checks_presence: bool = false,
+    /// A path that two columns of a file share. What the footer says of a
+    /// column is found by its path, so one of them would be read as the other.
+    /// Whoever reads or copies any column of this source refuses that.
+    same_path: ?SamePath = null,
     /// Bound owns these facts and any borrowed text for the query lifetime.
     facts: ?Facts = null,
     replayable: bool = false,
@@ -143,6 +147,8 @@ pub const Source = struct {
     /// What the column is in the first file, and in the first other one that
     /// disagrees. `other` counts `paths`.
     pub const Conflict = struct { type: Meaning, other: usize, other_type: Meaning };
+    /// `file` counts `paths`.
+    pub const SamePath = struct { file: usize, path: []const u8 };
     /// `path` has the names from the top level down, at least two. A column in
     /// a LIST or MAP is listed too, and it is in `unsupported` as well.
     pub const Nested = struct {

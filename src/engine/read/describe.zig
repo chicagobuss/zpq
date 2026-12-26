@@ -371,6 +371,9 @@ fn finishDescribe(
     for (all.may_not_fit, 0..) |may_not, id| if (may_not) try may_not_fit.append(arena, .of(id));
     source.may_not_fit = may_not_fit.items;
     source.checks_presence = !footers;
+    source.same_path = for (columns, 0..) |own, i| {
+        if (own.same_path) |path| break .{ .file = i, .path = path };
+    } else null;
     return source;
 }
 
@@ -415,6 +418,8 @@ const Columns = struct {
     /// Which of them `C.Source.may_not_fit` is about.
     may_not_fit: []bool,
     nested: []const C.Source.Nested = &.{},
+    /// The path of the first column that has it in common with another one.
+    same_path: ?[]const u8 = null,
 
     /// The files' own may be shared.
     fn dupe(c: Columns, a: A) !Columns {
@@ -504,7 +509,6 @@ fn parquetColumns(a: A, meta: *const schema.FileMetaData) !Columns {
         // A repeated field has several values in a row, so its own type doesn't matter.
         const repeated = leaf.max_rep > 0;
         const meaning: ?C.Meaning = if (repeated) null else meaningOf(leaf.element);
-        // Two columns with the same path have no name of their own, and naming either is ambiguous.
         const label = labels.names[i] orelse try std.mem.join(a, ".", leaf.path);
         out.fields[i] = .{
             .name = try a.dupe(u8, label),
@@ -512,6 +516,7 @@ fn parquetColumns(a: A, meta: *const schema.FileMetaData) !Columns {
             // NULL if it or any group around it is.
             .nullable = leaf.max_def > 0,
         };
+        if (labels.same_path[i] and out.same_path == null) out.same_path = out.fields[i].name;
         const own = &stored[leaves.pos - 1];
         out.may_not_fit[i] = meaning != null and (try Cast.init(own, leaf.element)).canFail(own);
         out.unsupported[i] = if (meaning == null) try nameOf(a, if (repeated) top else leaf.element) else null;
@@ -525,7 +530,7 @@ fn parquetColumns(a: A, meta: *const schema.FileMetaData) !Columns {
                 may_lack.* = depth > level;
                 level = depth;
             }
-            const nameless = if (labels.names[i] == null and !labels.repeated[i]) try metadata.quotePath(a, leaf.path) else null;
+            const nameless = if (labels.names[i] == null and !labels.same_path[i]) try metadata.quotePath(a, leaf.path) else null;
             try nested.append(a, .{ .column = .of(i), .path = path, .optional = optional, .repeated = repeated, .nameless = nameless });
         }
     }

@@ -537,6 +537,11 @@ fn querySetupError(to: Report, err: anyerror, diag: *const Diag) bool {
         ),
         error.SelectAliasRequired => to.print("zpq query: a computed select item needs an alias (AS name)\n", .{}),
         error.SchemaMismatch => to.print("zpq query: schema mismatch across inputs\n", .{}),
+        error.DuplicatePath => to.print(
+            "zpq query: two columns of {s} are both called `{s}`, and zpq can't tell them apart;\n" ++
+                "  give each a name of its own when you write the file\n",
+            .{ diag.input orelse "a file", diag.column.get() },
+        ),
         error.StatisticsMismatch => to.print(
             "zpq query: a join key lies outside the bounds that its file's footer gives; --scan-all uses no statistics\n",
             .{},

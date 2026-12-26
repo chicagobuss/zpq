@@ -204,8 +204,8 @@ When `fsync` is enabled, the parent directory is also synced after the atomic re
   1. `zpq_shutdown` refuses new calls and wakes the queries still waiting for their memory budget; both return
      `ZPQ_ECLOSED`. The context stays valid, so threads that are about to call get that status instead of touching
      freed memory. It returns at once, and may be called again.
-  2. Once the host's own calls have all returned, `zpq_close` waits for any query still running and frees the
-     context.
+  2. Once the host's own calls have all returned, `zpq_close` ends the open Arrow streams, waits for any query still
+     running and frees the context.
 
   The Python binding's `close` does both for its callers.
 - Neither step cancels a running query: it runs to its end. One stalled on S3 ends only by the S3 timeouts
@@ -214,12 +214,14 @@ When `fsync` is enabled, the parent directory is also synced after the atomic re
   or more. A host that needs a faster shutdown can lower those timeouts.
 - One context per process is the intended use. Several work: SIGPIPE/SIGIO handler installation is reference-counted,
   so contexts can close in any order.
+- Open the context after a `fork`, not before: its threads don't exist in the child process.
 
 ## Memory
 
 A context's `max_memory` is a ceiling on the **budgets its queries declare**, not on the memory they use. Each query
 reserves its budget before it starts: its request's `max_memory`, else the whole ceiling (so one query alone runs as
-`zpq query` would, and queries that name no budget run one at a time). It returns the budget when it ends.
+`zpq query` would, and queries that name no budget run one at a time). It returns the budget when it ends. Arrow streams
+share the ceiling: see [their memory](#memory-for-streams).
 
 - Reservations are granted in arrival order: a query waits while any query that arrived before it is still waiting,
   so a large query is never starved by small ones.
@@ -227,6 +229,8 @@ reserves its budget before it starts: its request's `max_memory`, else the whole
   A `max_memory` of 0 is refused as a bad request.
 - A wait longer than `budget_wait_ms` (the request's, else the context's) ends with
   `{"error":"budget","reason":"WaitTimeout",...}`.
+- Without a `budget_wait_ms`, a query waits as long as it takes for others that run, but not for Arrow streams that
+  nobody reads: after 30 s it ends with `{"error":"budget","reason":"StreamsHoldMemory",...}`.
 
 **What a budget limits.** Queries use the CLI's working-memory budget: decoded row groups, GROUP BY tables,
 read-ahead, merge and answer buffers, and encoded output draw from one ledger. A query that does not fit retries
@@ -256,7 +260,8 @@ Outside the ceiling altogether:
 ## What libzpq does to the process
 
 - **Signals.** While a context is open, SIGPIPE and SIGIO have no-op handlers (Zig's `std.Io.Threaded`), so a
-  closed socket fails a write instead of killing the process; the previous handlers are restored when the last context closes.
+  closed socket fails a write instead of killing the process; the previous handlers are restored when the last context
+  closes. If the host installs its own while a context is open, they stay, also when more contexts open or close.
 - **Alternate signal stack.** In `Debug` and `ReleaseSafe` builds, threads zpq starts install Zig's alternate signal stack (256 KiB each). Under
   AddressSanitizer, set `ASAN_OPTIONS=use_sigaltstack=0`, or ASan tries to unmap that stack as its own when the
   thread exits.
@@ -299,7 +304,8 @@ A process loads libzpq once: `library`, the path to it, counts for the first `Zp
 a refused call raises `ValueError`, `MemoryError`, `zpq.ZpqClosed` or `RuntimeError` with its reason. ctypes releases
 the GIL during the call, so threads run queries in parallel. `close` refuses new calls and ends those still waiting
 for their memory budget (both `zpq.ZpqClosed`), then waits for the running ones, so the C context is never freed
-under a running query.
+under a running query. It ends the Arrow streams that are still open, so an exception inside `with zpq.Zpq() as z:`
+always gets out.
 
 `python/zpq_service.py` is a stdlib HTTP service: one process and one context, with a thread per request. Its
 `--max-expression-depth N` is the operator's setting for how deep a SQL query's expressions may nest (the context's
@@ -366,16 +372,39 @@ callbacks, including errors before the first batch. Call-level errors use `zpq_s
 by success and a null array release callback. Failure after a batch leaves that batch valid.
 
 Serialize all callbacks on one stream. Separate streams run concurrently on libzpq threads with 8 MiB stacks.
-Release each stream before closing its context. Early release cancels production and joins the producer; active
-I/O still obeys the normal S3 timeouts. Schemas and batches have independent storage and release callbacks and may
-outlive the stream and context. They can be moved, and their release callbacks may run on another thread. Keep the
-library loaded until the last callback has run. Never pass an Arrow structure to `zpq_free`.
+Release each stream, before or after closing its context. Closing the context ends the streams whose last batch isn't
+made yet: reading on is an error then (`"reason":"Closed"`), never an early end, and what you have read stays valid.
+Early release cancels production and joins the producer. While the engine computes, as in a sort before its first batch,
+releasing and closing wait until it has a batch or is done, and active I/O still obeys the normal S3 timeouts.
+
+Schemas and batches have independent storage and release callbacks and may outlive the stream and context. They can be
+moved, and their release callbacks may run on another thread. Keep the library loaded until the last callback has run.
+Never pass an Arrow structure to `zpq_free`.
 
 `max_result_bytes` caps the cumulative sizes of exported validity, offset, and value buffers, excluding schema and
-structure bookkeeping. The default remains max(query memory budget, 1 GiB). A batch that would exceed the cap
-fails before it is handed out. Retaining batches holds caller-owned memory; the producer has one pending batch
-slot. A batch ends with 65,536 rows, or with the row that brings its values to 1 MiB, so one with long texts can be
-larger than that. `max_memory` keeps its existing declared query-budget meaning.
+structure bookkeeping. The default is the larger of `max_memory` (the request's, else the context's) and 1 GiB. A batch
+that would exceed the cap fails before it is handed out. Retaining batches holds caller-owned memory; the producer has
+one pending batch slot. A batch ends with 65,536 rows, or with the row that brings its values to 1 MiB, so one with
+long texts can be larger than that. Operations that answer with JSON of their own (`capabilities`, `prepare_aggregate`,
+`partial`, `prepare_partial`) are refused with `ArrowOperationConflict`.
+
+### Memory for streams
+
+A stream holds its memory until its last batch is made or it's released, also while it waits for you to read. So a
+request without `max_memory` doesn't get all of the context's: the first stream gets half of it, the next one half of
+what is left, and so on, but at least 16 MB. If less is left, it waits until an earlier stream ends. That way you can
+open several streams and read them in any order, for example to join them in DuckDB. A JSON request beside open streams
+gets all that they leave.
+
+Name `max_memory` in a request that needs more than its share, or to give several streams equal parts. In our tests with
+4 million rows, reading and filtering ran with 16 MB, a join with 1 million rows with 32 MB, a GROUP BY with 4 million
+groups with 128 MB, and a sort of whole rows with 256 MB. If a query can't run with what it has, its error says so. More
+than half rarely makes a stream that's alone faster: with 60 million rows and a context of 6 GiB, only a GROUP BY with
+15 million groups was slower with half, 0.48 s instead of 0.39 s.
+
+`StreamsHoldMemory` means that a request needs memory that open streams hold, and nobody has read from any of them for
+30 s. (With a `budget_wait_ms`, that is how long it waits at most.) The error says how much they hold and how many they
+are. Read or release them first, or give each request a smaller `max_memory`.
 
 | Source/result type | Arrow type |
 |---|---|
@@ -403,7 +432,7 @@ flattens strings into offsets and data. It does not claim zero-copy from the eng
 buffers without serializing rows. A future transfer path must detach the owning engine allocation first.
 
 With optional PyArrow installed, `python/zpq_arrow.py` imports the stream with
-`pa.RecordBatchReader._import_from_c`. The Python wrapper keeps the context call alive until reader close/EOF:
+`pa.RecordBatchReader._import_from_c`:
 
 ```python
 with zpq.Zpq(max_memory="2GB") as z:
@@ -414,12 +443,13 @@ with zpq.Zpq(max_memory="2GB") as z:
 The reader also speaks the [Arrow PyCapsule stream protocol](https://arrow.apache.org/docs/format/CDataInterface/PyCapsuleInterface.html)
 (`__arrow_c_stream__`), so a consumer takes it as it is: `duckdb.register("t", reader)`,
 `pa.RecordBatchReader.from_stream(reader)`, DataFusion's `from_arrow(reader)`, Polars' `pl.DataFrame(reader)`. The
-consumer reads the batches not yet read, and its EOF or release ends the context call, as `close()` does. Polars'
+consumer reads the batches not yet read, and its EOF or release ends the stream, as `close()` does. Polars'
 `pl.from_arrow` reads any stream that is not a PyArrow object as one Series of structs.
 
 `python3 python/check_arrow.py --out /tmp/zpq-arrow-check --clickbench CLICKBENCH_DIRECTORY` checks typed PyArrow results and
 NDJSON values at the schema's numeric width, plus retention and refusal behavior. `src/libzpq/test_arrow.c` exercises
-early release, partial reads, moved structures, independent result lifetimes, and a mid-stream result-cap error;
+early release, partial reads, moved structures, independent result lifetimes, a mid-stream result-cap error, and
+closing a context under its streams;
 compile it against the built library with `gcc -fsanitize=address`, and run it with the generated
 `/tmp/zpq-arrow-check/all_types.parquet`. Use `ASAN_OPTIONS=detect_leaks=1:abort_on_error=1:use_sigaltstack=0`, following
 the existing C ABI test's signal-stack convention.

@@ -2,6 +2,7 @@
 const std = @import("std");
 const zpq = @import("zpq");
 const Batch = zpq.engine.arrow.Batch;
+const budgets = @import("budget.zig");
 const gpa = std.heap.c_allocator;
 const c = std.c;
 
@@ -115,7 +116,8 @@ fn cloneSchema(src: Schema) !Schema {
 
 pub const Charge = struct {
     bytes: usize = 0,
-    cap: usize,
+    /// Set by the service once it has read the request.
+    cap: usize = 0,
     fn add(self: *Charge, n: usize) !void {
         if (n > self.cap -| self.bytes) return error.ResultTooLarge;
         self.bytes += n;
@@ -176,10 +178,16 @@ pub fn copyOf(batch: Batch, charge: *Charge) !Array {
 }
 
 /// One bounded producer slot. Exported batches own their storage, so retaining one never stalls the next pull.
+///
+/// The host may hold a stream for longer than its context. So `context` and `budget` are there only until `done`, and
+/// the context waits for the producer until then.
 pub const State = struct {
     context: *anyopaque,
+    budget: *budgets.Budget,
+    claim: budgets.Claim = .{ .stream = true },
+    /// Its place among the context's streams.
+    node: std.DoublyLinkedList.Node = .{},
     body: []u8,
-    producer: *const fn (*State) void,
     thread: ?std.Thread = null,
     lock: c.pthread_mutex_t = .{},
     cond: c.pthread_cond_t = .{},
@@ -187,9 +195,14 @@ pub const State = struct {
     pending: ?Array = null,
     done: bool = false,
     cancelled: bool = false,
+    /// The context was closed before the stream was done: it ends with an error, whatever became of the query.
+    closed: bool = false,
     failure: ?[:0]u8 = null,
     code: c_int = 0,
-    charge: Charge,
+    charge: Charge = .{},
+
+    const closed_text = "{\"error\":\"closed\",\"reason\":\"Closed\"," ++
+        "\"message\":\"the context was closed before the stream's end\"}";
 
     pub fn batches(self: *State) zpq.engine.arrow.Out {
         return .{ .ctx = self, .schema = fieldsFn, .batch = lentFn };
@@ -220,7 +233,11 @@ pub const State = struct {
     fn awaitRoom(self: *State) !void {
         _ = c.pthread_mutex_lock(&self.lock);
         defer _ = c.pthread_mutex_unlock(&self.lock);
-        while (self.pending != null and !self.cancelled) _ = c.pthread_cond_wait(&self.cond, &self.lock);
+        if (self.pending != null and !self.cancelled) {
+            self.budget.park(&self.claim, true);
+            defer self.budget.park(&self.claim, false);
+            while (self.pending != null and !self.cancelled) _ = c.pthread_cond_wait(&self.cond, &self.lock);
+        }
         if (self.cancelled) return error.Cancelled;
     }
     fn offer(self: *State, made: Array) !void {
@@ -234,14 +251,27 @@ pub const State = struct {
         self.pending = array;
         _ = c.pthread_cond_broadcast(&self.cond);
     }
+    /// The producer's last word. It doesn't touch the context's budget after this.
     pub fn finish(self: *State, message: ?[]const u8, oom: bool) void {
         _ = c.pthread_mutex_lock(&self.lock);
         defer _ = c.pthread_mutex_unlock(&self.lock);
-        if (message) |m| {
+        if (if (self.closed) closed_text else message) |m| {
             self.failure = dupeZ(gpa, m) catch null;
             self.code = if (oom) @backingInt(c.E.NOMEM) else @backingInt(c.E.IO);
         }
         self.done = true;
+        _ = c.pthread_cond_broadcast(&self.cond);
+    }
+    /// Ends the stream because its context goes. What has not been handed out is dropped, and reading on is an error, so
+    /// that nobody takes a part of an answer for all of it. The reader keeps the stream, and releases it when it likes.
+    pub fn close(self: *State) void {
+        _ = c.pthread_mutex_lock(&self.lock);
+        defer _ = c.pthread_mutex_unlock(&self.lock);
+        if (self.done) return;
+        self.closed = true;
+        self.cancelled = true;
+        if (self.pending) |*array| releaseArray(array);
+        self.pending = null;
         _ = c.pthread_cond_broadcast(&self.cond);
     }
     fn get(s: *Stream) *State {
@@ -274,15 +304,26 @@ pub const State = struct {
         return self.code;
     }
     fn lastError(s: *Stream) callconv(.c) ?[*:0]const u8 {
-        return if (get(s).failure) |v| v.ptr else null;
+        const self = get(s);
+        _ = c.pthread_mutex_lock(&self.lock);
+        defer _ = c.pthread_mutex_unlock(&self.lock);
+        return if (self.failure) |v| v.ptr else null;
     }
     fn release(s: *Stream) callconv(.c) void {
         const self = get(s);
         _ = c.pthread_mutex_lock(&self.lock);
         self.cancelled = true;
+        // It may still wait for its memory.
+        if (!self.done) self.budget.cancel(&self.claim);
         _ = c.pthread_cond_broadcast(&self.cond);
         _ = c.pthread_mutex_unlock(&self.lock);
         if (self.thread) |t| t.join();
+        self.destroy();
+        s.release = null;
+        s.private_data = null;
+    }
+    /// Once there's no producer, or not yet.
+    pub fn destroy(self: *State) void {
         if (self.schema) |*schema| releaseSchema(schema);
         if (self.pending) |*array| releaseArray(array);
         if (self.failure) |v| gpa.free(v);
@@ -290,8 +331,6 @@ pub const State = struct {
         _ = c.pthread_cond_destroy(&self.cond);
         _ = c.pthread_mutex_destroy(&self.lock);
         gpa.destroy(self);
-        s.release = null;
-        s.private_data = null;
     }
 };
 

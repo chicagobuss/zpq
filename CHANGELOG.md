@@ -245,6 +245,9 @@ versions. Its steady runs took about 2.2 s with a build a few hours older, again
   would be longer, the request fails with `ResultTooLarge` and an earlier file of that name stays. 0.6.4 ignored the
   limit there. In a Lambda request, a `*` in `inputs` or `s3_url` is a pattern, as on the command line. 0.6.4 looked for
   a file with that name.
+  An Arrow stream from libzpq (experimental) whose request names no `max_memory` now gets half of what the context has
+  left, not all of it, so that several streams work side by side. Name `max_memory` if a large sort or GROUP BY needs
+  more ([memory for streams](docs/libzpq.md#memory-for-streams)).
   Many refused requests have another `reason` in their JSON error, such as `AmbiguousColumn` instead of
   `AmbiguousJoinColumn`, `UnsupportedQuery` instead of `UnsupportedStatement`, or `NestedColumnSelected` instead of
   `UnknownColumn` for a struct or a list in a condition (`WHERE a = 1`). If your code goes by these names, compare it
@@ -395,6 +398,13 @@ starts at query 0. Study names identify the dataset and query shape in [the benc
 - If files store a TIMESTAMP or TIME column in different units, 0.6.4 mixed the numbers: after a file in milliseconds, a
   date of 2025 in microseconds was taken for one in the year 56973. So `min`, `max`, groups and `WHERE` could be
   incorrect. A query that uses such a column is now refused with a message that names the files.
+- Arrow streams from libzpq could hang the program in 0.6.4: if an exception left `with zpq.Zpq() as z:` while a stream
+  was open, if two streams on one context were joined in DuckDB, or if a stream was released while it waited for memory.
+  Closing a context now ends its streams, streams share its memory, and a request that would wait for a stream that
+  nobody reads ends with `StreamsHoldMemory` after 30 s. Operations without rows, such as `capabilities`, are refused
+  there. In 0.6.4 a stream of one ended without rows or an explanation.
+- In 0.6.4, opening a second libzpq context replaced a SIGPIPE or SIGIO handler that the program had installed after
+  opening the first.
 - Fixed a hang on threaded WebAssembly reads of Snappy data and a failure in libzpq on macOS
   caller threads with 4 MiB of free stack.
 

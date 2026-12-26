@@ -9,7 +9,9 @@
 const std = @import("std");
 const zpq = @import("zpq");
 const service = @import("service");
+const Admission = service.Admission;
 const Budget = @import("budget.zig").Budget;
+const Claim = @import("budget.zig").Claim;
 const c = std.c;
 const arrow = @import("arrow.zig");
 
@@ -41,15 +43,21 @@ const signals = struct {
     var host_pipe: Saved = undefined;
     var ours: Saved = undefined;
 
-    fn adopt(t: std.Io.Threaded) std.Io.Threaded {
-        var out = t;
-        if (Saved == void or !out.have_signal_handler) return out;
+    /// A new executor. It installs its handlers under the lock: another open or close at the same time would take them
+    /// for the host's.
+    fn init() std.Io.Threaded {
         _ = c.pthread_mutex_lock(&lock);
         defer _ = c.pthread_mutex_unlock(&lock);
+        var out: std.Io.Threaded = .init(gpa, .{});
+        if (Saved == void or !out.have_signal_handler) return out;
         if (count == 0) {
             if (@TypeOf(out.old_sig_io) != void) host_io = out.old_sig_io;
             if (@TypeOf(out.old_sig_pipe) != void) host_pipe = out.old_sig_pipe;
             posix.sigaction(.PIPE, null, &ours);
+        } else {
+            // The host may have installed its own since the first open.
+            if (@TypeOf(out.old_sig_io) != void) posix.sigaction(.IO, &out.old_sig_io, null);
+            if (@TypeOf(out.old_sig_pipe) != void) posix.sigaction(.PIPE, &out.old_sig_pipe, null);
         }
         count += 1;
         out.have_signal_handler = false;
@@ -79,24 +87,29 @@ pub const Ctx = struct {
     pool: service.PersistentPool,
     /// The ceiling every query's budget is reserved from.
     budget: Budget,
-    /// How long a query waits for its budget when its request does not say; null: as long as it takes.
+    /// How long a query waits for its budget when its request does not say; null: as long as it takes, but see
+    /// `Budget.patience_ms`.
     budget_wait_ms: ?u64,
-    /// Guards `inflight` and `closing`.
+    /// Guards `inflight`, `streams` and `closing`.
     lock: c.pthread_mutex_t = .{},
     cond: c.pthread_cond_t = .{},
-    /// `zpq_run` calls between their admission and their return.
+    /// `zpq_run` calls between their admission and their return, and streams until their last batch is made.
     inflight: usize = 0,
+    /// The `arrow.State` of those streams.
+    streams: std.DoublyLinkedList = .{},
     runners: Runners = .{},
     /// Set by `zpq_shutdown` (and so by `zpq_close`): new calls are refused with ZPQ_ECLOSED.
     closing: bool = false,
 
-    fn admission(self: *Ctx) service.Admission {
+    fn admission(self: *Ctx) Admission {
         return .{ .ctx = self, .acquireFn = admit, .releaseFn = release, .ceiling = self.budget.ceiling };
     }
 
-    fn admit(ptr: *anyopaque, bytes: usize, wait_ms: ?u64) service.Admission.Refusal!void {
+    fn admit(ptr: *anyopaque, asked: ?usize, wait_ms: ?u64, held: *Admission.Held) Admission.Refusal!usize {
         const self: *Ctx = @ptrCast(@alignCast(ptr));
-        return self.budget.acquire(bytes, wait_ms orelse self.budget_wait_ms);
+        var claim: Claim = .{};
+        self.budget.enqueue(&claim);
+        return self.budget.acquire(&claim, asked, wait_ms orelse self.budget_wait_ms, held);
     }
 
     fn release(ptr: *anyopaque, bytes: usize) void {
@@ -104,12 +117,24 @@ pub const Ctx = struct {
         self.budget.release(bytes);
     }
 
-    /// Count a call in, unless the context is closing.
-    fn enter(self: *Ctx) bool {
+    fn admitStream(ptr: *anyopaque, asked: ?usize, wait_ms: ?u64, held: *Admission.Held) Admission.Refusal!usize {
+        const state: *arrow.State = @ptrCast(@alignCast(ptr));
+        const self: *Ctx = @ptrCast(@alignCast(state.context));
+        return self.budget.acquire(&state.claim, asked, wait_ms orelse self.budget_wait_ms, held);
+    }
+
+    fn releaseStream(ptr: *anyopaque, _: usize) void {
+        const state: *arrow.State = @ptrCast(@alignCast(ptr));
+        state.budget.leave(&state.claim);
+    }
+
+    /// Count a call in, with its stream if it has one, unless the context is closing.
+    fn enter(self: *Ctx, stream: ?*arrow.State) bool {
         _ = c.pthread_mutex_lock(&self.lock);
         defer _ = c.pthread_mutex_unlock(&self.lock);
         if (self.closing) return false;
         self.inflight += 1;
+        if (stream) |state| self.streams.append(&state.node);
         return true;
     }
 
@@ -122,9 +147,10 @@ pub const Ctx = struct {
         self.budget.close();
     }
 
-    fn leave(self: *Ctx) void {
+    fn leave(self: *Ctx, stream: ?*arrow.State) void {
         _ = c.pthread_mutex_lock(&self.lock);
         defer _ = c.pthread_mutex_unlock(&self.lock);
+        if (stream) |state| self.streams.remove(&state.node);
         self.inflight -= 1;
         if (self.inflight == 0) _ = c.pthread_cond_broadcast(&self.cond);
     }
@@ -199,7 +225,7 @@ export fn zpq_open(options_json: ?[*:0]const u8, out_ctx: ?*?*Ctx, out_error: ?*
     const ceiling = opts.ceiling orelse zpq.core.system.discoverAvailableMemory(env);
     const ctx = gpa.create(Ctx) catch return fail(out_error, .enomem, "OutOfMemory");
     ctx.* = .{
-        .threaded = signals.adopt(std.Io.Threaded.init(gpa, .{})),
+        .threaded = signals.init(),
         .pool = .sized(ceiling),
         .budget = .init(ceiling),
         .budget_wait_ms = opts.budget_wait_ms,
@@ -242,8 +268,8 @@ export fn zpq_run(
     if (len > std.math.maxInt(isize)) return fail(out_json, .einval, "BadLength");
     const request = request_json orelse if (len == 0) "" else return fail(out_json, .einval, "NullRequest");
     const body: []const u8 = request[0..len];
-    if (!self.enter()) return fail(out_json, .eclosed, "Closed");
-    defer self.leave();
+    if (!self.enter(null)) return fail(out_json, .eclosed, "Closed");
+    defer self.leave(null);
 
     var call: Call = .{ .ctx = self, .body = body };
     defer call.publication.abort();
@@ -277,7 +303,7 @@ export fn zpq_run(
     return @backingInt(Status.ok);
 }
 
-/// The request selects Arrow by this entry point. The producer holds context admission until it finishes.
+/// The request selects Arrow by this entry point. The context counts the producer until it finishes.
 export fn zpq_run_arrow(ctx: ?*Ctx, request_json: ?[*]const u8, len: usize, out_stream: ?*arrow.Stream, out_error: ?*?[*:0]u8) c_int {
     if (out_error) |out| out.* = null;
     if (out_stream) |out| out.* = .{};
@@ -285,38 +311,22 @@ export fn zpq_run_arrow(ctx: ?*Ctx, request_json: ?[*]const u8, len: usize, out_
     const out = out_stream orelse return fail(out_error, .einval, "NullStream");
     if (len > std.math.maxInt(isize)) return fail(out_error, .einval, "BadLength");
     const req = request_json orelse if (len == 0) "" else return fail(out_error, .einval, "NullRequest");
-    if (!self.enter()) return fail(out_error, .eclosed, "Closed");
+    const body = gpa.dupe(u8, req[0..len]) catch return @backingInt(Status.enomem);
     const state = gpa.create(arrow.State) catch {
-        self.leave();
-        return @backingInt(Status.enomem);
-    };
-    const body = gpa.dupe(u8, req[0..len]) catch {
-        gpa.destroy(state);
-        self.leave();
-        return @backingInt(Status.enomem);
-    };
-    var cap = @max(self.budget.ceiling, 1 << 30);
-    if (std.json.parseFromSlice(std.json.Value, gpa, body, .{})) |parsed| {
-        defer parsed.deinit();
-        if (parsed.value == .object) {
-            if (parsed.value.object.get("max_memory")) |v| {
-                const budget: usize = switch (v) {
-                    .integer => |n| std.math.cast(usize, n) orelse 0,
-                    .string => |s| zpq.core.system.parseSizeString(s) catch 0,
-                    else => 0,
-                };
-                cap = @max(budget, 1 << 30);
-            }
-            if (parsed.value.object.get("max_result_bytes")) |v| if (v == .integer and v.integer >= 0) {
-                cap = @intCast(v.integer);
-            };
-        }
-    } else |_| {}
-    state.* = .{ .context = self, .body = body, .producer = arrowProducer, .charge = .{ .cap = cap } };
-    state.thread = zpq.core.spawn.spawn(.{ .stack_size = request_stack_size }, arrowProducer, .{state}) catch {
         gpa.free(body);
-        gpa.destroy(state);
-        self.leave();
+        return @backingInt(Status.enomem);
+    };
+    state.* = .{ .context = self, .budget = &self.budget, .body = body };
+    if (!self.enter(state)) {
+        state.destroy();
+        return fail(out_error, .eclosed, "Closed");
+    }
+    // In line from now on, whenever its thread gets to run: streams get their memory in the order they're opened.
+    self.budget.enqueue(&state.claim);
+    state.thread = zpq.core.spawn.spawn(.{ .stack_size = request_stack_size }, arrowProducer, .{state}) catch {
+        self.budget.leave(&state.claim);
+        self.leave(state);
+        state.destroy();
         return fail(out_error, .einternal, "ThreadSpawnFailed");
     };
     out.* = state.stream();
@@ -325,18 +335,23 @@ export fn zpq_run_arrow(ctx: ?*Ctx, request_json: ?[*]const u8, len: usize, out_
 
 fn arrowProducer(state: *arrow.State) void {
     const ctx: *Ctx = @ptrCast(@alignCast(state.context));
-    defer ctx.leave();
-    const response = service.handleWithColumns(ctx.threaded.io(), gpa, processEnviron(), state.body, &ctx.pool, null, state.batches()) catch |err| {
-        state.finish(@errorName(err), err == error.OutOfMemory);
-        return;
-    };
+    defer ctx.leave(state);
+    const answer = service.handleWithColumns(ctx.threaded.io(), gpa, processEnviron(), state.body, &ctx.pool, null, .{
+        .out = state.batches(),
+        .limit = &state.charge.cap,
+        .admission = .{
+            .ctx = state,
+            .acquireFn = Ctx.admitStream,
+            .releaseFn = Ctx.releaseStream,
+            .ceiling = ctx.budget.ceiling,
+        },
+    });
+    // Before the reader sees the end. A request that is refused by name is still in line.
+    ctx.budget.leave(&state.claim);
+    const response = answer catch |err| return state.finish(@errorName(err), err == error.OutOfMemory);
     defer gpa.free(response);
-    const parsed = std.json.parseFromSlice(std.json.Value, gpa, response, .{}) catch |err| {
-        state.finish(@errorName(err), err == error.OutOfMemory);
-        return;
-    };
-    defer parsed.deinit();
-    if (parsed.value == .object and parsed.value.object.contains("error")) state.finish(response, false) else state.finish(null, false);
+    // Rows go out by the stream, and what is left to answer is an empty object or an error.
+    state.finish(if (std.mem.eql(u8, response, "{}")) null else response, false);
 }
 
 /// The stack a request runs on: the CLI's main-thread default, which the parser depth caps (`MAX_GROUP_DEPTH`,
@@ -464,9 +479,12 @@ export fn zpq_shutdown(ctx: ?*Ctx) void {
 
 export fn zpq_close(ctx: ?*Ctx) void {
     const self = ctx orelse return;
-    // Queries waiting for their budget leave first, with ZPQ_ECLOSED; then the running ones finish.
+    // Queries waiting for their budget leave first, with ZPQ_ECLOSED; then the running ones finish. Streams end where
+    // they are, since they may wait for a reader who is waiting for this.
     self.shutdown();
     _ = c.pthread_mutex_lock(&self.lock);
+    var next = self.streams.first;
+    while (next) |node| : (next = node.next) @as(*arrow.State, @fieldParentPtr("node", node)).close();
     while (self.inflight > 0) _ = c.pthread_cond_wait(&self.cond, &self.lock);
     _ = c.pthread_mutex_unlock(&self.lock);
     self.runners.stop();
@@ -889,9 +907,30 @@ test "regression: contexts that overlap leave SIGPIPE as the host had it, and ke
     const mine: posix.Sigaction = .{ .handler = .{ .handler = Host.on }, .mask = posix.sigemptyset(), .flags = 0 };
     try testing.expectEqual(@as(c_int, 0), zpq_open(null, &a, null));
     posix.sigaction(.PIPE, &mine, null);
+    // Another context doesn't replace it.
+    try testing.expectEqual(@as(c_int, 0), zpq_open(null, &b, null));
+    posix.sigaction(.PIPE, null, &cur);
+    try testing.expect(cur.handler.handler == mine.handler.handler);
+    zpq_close(b);
     zpq_close(a);
     posix.sigaction(.PIPE, null, &cur);
     try testing.expect(cur.handler.handler == mine.handler.handler);
+
+    // Contexts that open and close at the same time leave what the host had.
+    posix.sigaction(.PIPE, &dfl, null);
+    const Opens = struct {
+        fn run() void {
+            for (0..200) |_| {
+                var ctx: ?*Ctx = null;
+                if (zpq_open("{\"max_memory\":\"16MB\"}", &ctx, null) == 0) zpq_close(ctx);
+            }
+        }
+    };
+    var threads: [4]std.Thread = undefined;
+    for (&threads) |*thread| thread.* = try .spawn(.{}, Opens.run, .{});
+    for (threads) |thread| thread.join();
+    posix.sigaction(.PIPE, null, &cur);
+    try testing.expect(cur.handler.handler == posix.SIG.DFL);
 }
 
 test "regression: a filter nested near the depth cap runs from a host thread with a small stack" {

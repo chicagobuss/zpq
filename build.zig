@@ -293,7 +293,6 @@ fn artifacts(b: *std.Build, cfg: Config, optimize: std.lang.Optimize) Artifacts 
     var cli_deps = deps;
     if (cfg.cli_boringssl_from_source) cli_deps.boring_tls = libzpq_deps.boring_tls;
     const cli_zpq = addBinaryModules(b, cli_deps, target, optimize, .cli, cfg.sql, cfg.strip, cfg.check_build, cfg.revision);
-    cli_zpq.root.addImport("arrow_data", b.createModule(.{ .root_source_file = srcFile(b, "libzpq/arrow.zig"), .imports = &.{.{ .name = "zpq", .module = cli_zpq.zpq }} }));
     const cli_version = b.addOptions();
     cli_version.addOption([]const u8, "revision", cfg.revision);
     const cpu_query = std.Target.Query.fromTarget(&target.result);

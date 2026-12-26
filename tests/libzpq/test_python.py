@@ -1,6 +1,7 @@
 """libzpq's Python binding (python/zpq.py) and service (python/zpq_service.py), end to end. Run from the repo root
 with ZPQ_LIB pointing at libzpq.so (tests/libzpq/run.sh does)."""
 
+import faulthandler
 import json
 import os
 import socket
@@ -566,9 +567,9 @@ def test_arrow_consumers(z):
             con.close()
         r = z.arrow({"sql": sql})
         capsule = r.__arrow_c_stream__()
-        del capsule  # released unread
-        with z._cond:
-            check(z._inflight == 0, f"a released stream ends the call: {z._inflight} in flight")
+        del capsule  # released unread, so all of the memory is free again
+        n = z.run({"sql": f"SELECT count(*) AS n FROM '{src}'", "max_memory": "512MB", "budget_wait_ms": 0})
+        check(n["ndjson"] == '{"n":3}\n', f"a released stream gives back its memory {n}")
         r.close()
 
         def read_once(_):
@@ -588,6 +589,82 @@ def test_arrow_consumers(z):
             pass
         except BaseException as e:
             check(False, f"arrow() on a closed Zpq raised {type(e).__name__}: {e}")
+
+
+@contextmanager
+def time_limit(seconds, what):
+    """A hang fails: every thread's stack is printed, and the process ends."""
+    print(what, flush=True)
+    faulthandler.dump_traceback_later(seconds, exit=True)
+    try:
+        yield
+    finally:
+        faulthandler.cancel_dump_traceback_later()
+
+
+def test_arrow_streams():
+    """Several streams on one context, in any order and in any number, and a context that is closed under them. The file
+    has more than two batches, so a stream that nobody reads keeps its memory."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    try:
+        import duckdb
+    except ImportError:
+        duckdb = None
+    rows = 300000
+    with tempfile.TemporaryDirectory(dir=os.environ.get("ZPQ_TEST_PARQUET_DIR")) as d:
+        src = os.path.join(d, "t.parquet")
+        pq.write_table(pa.table({"k": pa.array(range(rows), pa.int64())}), src, row_group_size=100000)
+        every = {"sql": f"SELECT k FROM '{src}'"}
+
+        with time_limit(30, "an exception while a stream is open"):
+            try:
+                with zpq.Zpq(max_memory="512MB") as z:
+                    reader = z.arrow(every)
+                    first = reader.read_next_batch()
+                    raise KeyError("the user's own")
+            except KeyError:
+                pass
+            check(first.column(0)[65535].as_py() == 65535, "a batch outlives its context")
+            try:
+                reader.read_next_batch()
+                check(False, "a stream was read on after its context was closed")
+            except OSError as e:
+                check("the context was closed before the stream's end" in str(e), f"reading after close: {e}")
+
+        with time_limit(30, "streams read in another order than they were opened"), zpq.Zpq(max_memory="512MB") as z:
+            readers = [z.arrow(every) for _ in range(6)]
+            for reader in reversed(readers):
+                check(reader.read_all().num_rows == rows, "a stream opened before others")
+
+        with time_limit(60, "more threads than there are shares"), zpq.Zpq(max_memory="64MB") as z:
+            with ThreadPoolExecutor(10) as ex:
+                got = list(ex.map(lambda _: z.arrow(every).read_all().num_rows, range(30)))
+            check(got == [rows] * 30, f"ten threads with a stream each {got}")
+
+        with time_limit(30, "a query beside a stream"), zpq.Zpq(max_memory="512MB", budget_wait_ms=2000) as z:
+            with z.arrow(every) as reader:
+                reader.read_next_batch()
+                n = z.query(f"SELECT count(*) AS n FROM '{src}'")
+                check(n == [{"n": rows}], f"a query makes do with what a stream leaves {n}")
+                try:
+                    z.run({**every, "max_memory": "300MB"})
+                    check(False, "a query got memory that a stream holds")
+                except zpq.ZpqError as e:
+                    said = e.response
+                    check(said.get("reason") == "StreamsHoldMemory" and said["streams"] == 1 and
+                          said["held"] == 256 << 20 and "max_memory" in said["message"], f"held by a stream {said}")
+            check(z.run({**every, "max_memory": "300MB"})["ok"], "the memory is free after the stream")
+
+        if duckdb is not None:
+            with time_limit(30, "DuckDB joins two streams"), zpq.Zpq(max_memory="512MB") as z:
+                con = duckdb.connect(config={"memory_limit": "1GB"})
+                con.register("a", z.arrow(every))
+                con.register("b", z.arrow(every))
+                n = con.execute("SELECT count(*), sum(a.k + b.k) FROM a JOIN b USING (k)").fetchall()
+                check(n == [(rows, rows * (rows - 1))], f"DuckDB joins two streams {n}")
+                con.register("unread", z.arrow(every))
+            con.close()
 
 
 def test_options_and_budget():
@@ -623,6 +700,7 @@ def main():
         test_binary_text(z)
         test_arrow_types(z)
         test_arrow_consumers(z)
+    test_arrow_streams()
     test_close_drains()
     test_close_ends_waiters()
     test_service_shutdown()

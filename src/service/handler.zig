@@ -145,13 +145,16 @@ pub fn preconnectS3(
 /// Admits a query's memory budget before it runs and takes it back after: libzpq's context budget.
 pub const Admission = struct {
     ctx: *anyopaque,
-    /// Reserve `bytes`, waiting at most `wait_ms` (null: the gate's own default).
-    acquireFn: *const fn (ctx: *anyopaque, bytes: usize, wait_ms: ?u64) Refusal!void,
+    /// Reserves `asked` bytes, or as many as the gate gives a query that names none, and returns how many. Waits at
+    /// most `wait_ms` (null: the gate's own default). `held` is set with `error.StreamsHoldMemory`.
+    acquireFn: *const fn (ctx: *anyopaque, asked: ?usize, wait_ms: ?u64, held: *Held) Refusal!usize,
     releaseFn: *const fn (ctx: *anyopaque, bytes: usize) void,
     /// The gate's ceiling, for the error response that names it.
     ceiling: usize,
 
-    pub const Refusal = error{ OverCeiling, WaitTimeout, Closed };
+    pub const Refusal = error{ OverCeiling, WaitTimeout, StreamsHoldMemory, Closed };
+    /// What open streams hold, and how many of them.
+    pub const Held = struct { bytes: usize = 0, count: usize = 0 };
 };
 
 /// Answer one JSON request with a JSON response, an `{"error":...}` one for a request or query that fails. The same
@@ -181,7 +184,14 @@ pub fn handleStaged(
 }
 
 /// Who takes an answer in columns as they come.
-pub const Columns = zpq.engine.arrow.Out;
+pub const Columns = struct {
+    out: zpq.engine.arrow.Out,
+    /// Gets the most bytes that they may come to, all of them together, before the first comes. Whoever takes them
+    /// counts them and ends the query with `error.ResultTooLarge`.
+    limit: ?*usize = null,
+    /// Admits this request, not its pool's gate. Null: nothing does.
+    admission: ?Admission = null,
+};
 
 pub fn handleWithColumns(io: std.Io, allocator: std.mem.Allocator, env: std.process.Environ, body: []const u8, pool: *PersistentPool, staged: ?*zpq.output_publication.OutputPublication, columns: ?Columns) ![]u8 {
     if (body.len == 0) {
@@ -230,7 +240,8 @@ pub fn handleWithColumns(io: std.Io, allocator: std.mem.Allocator, env: std.proc
             .bytes => |n| n,
             .text => |t| zpq.core.system.parseSizeString(t) catch 0,
         } else null;
-        const budget = max_memory orelse pool.query_memory orelse
+        // What the query gets if nothing else runs.
+        const alone = max_memory orelse pool.query_memory orelse
             pool.queryMemory(zpq.core.system.discoverAvailableMemory(env));
 
         // Output codec: "snappy", "zstd", "gzip", "lz4"/"lz4_raw" (both LZ4_RAW;
@@ -283,27 +294,35 @@ pub fn handleWithColumns(io: std.Io, allocator: std.mem.Allocator, env: std.proc
         for (req.bloom_filters, bloom_filters) |text, *spec| spec.* = zpq.engine.parquet.BloomSpec.parse(text) catch
             return rejectResponse(allocator, "bad_json", "BadBloomFilter", "bloom_filters", text);
 
-        // The profile's buffers come out of the query's budget, sized to it (`profile.Options.forBudget`).
-        const prof_opts = zpq.profile.Options.forBudget(budget);
         // A query that aggregates or writes holds its whole budget while it runs, where a gate is set.
         const runs = columns != null or req.sql != null or req.aggregate != null or req.group_by != null or req.output_url != null or
             req.plan != null or req.part != null;
-        const gate: ?Admission = if (runs) pool.admission else null;
-        if (gate) |g| g.acquireFn(g.ctx, budget, req.budget_wait_ms) catch |err| switch (err) {
+        const gate: ?Admission = if (columns) |it| it.admission else if (runs) pool.admission else null;
+        var held: Admission.Held = .{};
+        const budget = if (gate) |g| g.acquireFn(g.ctx, max_memory, req.budget_wait_ms, &held) catch |err| switch (err) {
             // The caller's handle is going away: no response, the ABI reports it.
             error.Closed => return error.ContextClosed,
             error.OverCeiling => return std.fmt.allocPrint(
                 allocator,
                 "{{\"error\":\"budget\",\"reason\":\"OverCeiling\",\"max_memory\":{d},\"ceiling\":{d}}}",
-                .{ budget, g.ceiling },
+                .{ alone, g.ceiling },
             ),
             error.WaitTimeout => return std.fmt.allocPrint(
                 allocator,
                 "{{\"error\":\"budget\",\"reason\":\"WaitTimeout\",\"max_memory\":{d},\"ceiling\":{d}}}",
-                .{ budget, g.ceiling },
+                .{ alone, g.ceiling },
             ),
-        };
+            error.StreamsHoldMemory => return std.fmt.allocPrint(
+                allocator,
+                "{{\"error\":\"budget\",\"reason\":\"StreamsHoldMemory\",\"held\":{d},\"streams\":{d},\"ceiling\":{d}," ++
+                    "\"message\":\"open Arrow streams hold the memory that this request needs, and wait to be read: " ++
+                    "read or release them first, or give each request a max_memory of its own\"}}",
+                .{ held.bytes, held.count, g.ceiling },
+            ),
+        } else alone;
         defer if (gate) |g| g.releaseFn(g.ctx, budget);
+        // The profile's buffers come out of the query's budget, sized to it (`profile.Options.forBudget`).
+        const prof_opts = zpq.profile.Options.forBudget(budget);
 
         var profiler: ?*zpq.profile.Profiler = null;
         defer if (profiler) |p| p.destroy();
@@ -381,10 +400,11 @@ pub fn handleWithColumns(io: std.Io, allocator: std.mem.Allocator, env: std.proc
         }
 
         const can_output = columns == null and req.sql == null and req.plan == null and req.operation == .query;
-        const result_cap: ResultCap = if (columns != null)
-            .{ .bytes = std.math.maxInt(usize) / 3, .lambda = false, .can_output = false }
-        else
-            .of(req.max_result_bytes, budget, zpq.core.system.onLambda(env), can_output);
+        // By `alone`, so that open streams don't lower it.
+        const result_cap: ResultCap = .of(req.max_result_bytes, alone, columns == null and zpq.core.system.onLambda(env), can_output);
+        if (columns) |it| if (it.limit) |limit| {
+            limit.* = result_cap.bytes;
+        };
         if (runs or req.operation == .prepare_aggregate) {
             const whole = zpq.profile.Span.begin(zpq.profile.threadOf(profiler, .main));
             const response = try runEngine(io, allocator, env, pool, options, &req, result_cap, columns, staged, if (trace) |*to| to else null, if (asked) |*it| it else null);
@@ -482,7 +502,7 @@ fn runEngine(
     const answer = if (grouped and options.bloom_filters.len > 0)
         error.BloomFilterNeedsRows
     else if (columns) |taker|
-        answers.arrow(setting, capped.allocator(), if (req.sql) |text| .{ .sql = text } else .{ .flags = flags }, taker)
+        answers.arrow(setting, allocator, if (req.sql) |text| .{ .sql = text } else .{ .flags = flags }, taker.out)
     else if (req.sql) |text|
         answers.sql(setting, capped.allocator(), text)
     else if (options.output) |path|
@@ -510,12 +530,14 @@ fn runEngine(
         }
     else
         answers.aggregate(setting, capped.allocator(), flags, asked);
-    return result_cap.admit(allocator, answer catch |err| {
+    const response = answer catch |err| {
         if (capped.hit or err == error.ResultTooLarge) return resultTooLarge(allocator, result_cap);
         if (err == error.OutOfMemory) return err;
         if (err == error.ProfileUrlConflict) return refusedTrace(allocator, err);
         return if (asked != null) engineError(allocator, worker.nameOf(err, &diag), &diag) else explained(allocator, err, &diag, &said);
-    });
+    };
+    // Columns have been counted by whoever took them.
+    return if (columns == null) result_cap.admit(allocator, response) else response;
 }
 
 /// Where the trace of a query is to go. An upload replaces what is there, so none begins before it's known that the query
@@ -667,6 +689,9 @@ fn explained(allocator: std.mem.Allocator, err: anyerror, diag: *const Diag, sai
 /// other request with one of them is refused by name before anything is opened, so nobody gets an answer without the
 /// file, or a file and an error. (`sql` and coordinator requests have their own fields and cannot take `output_url`.)
 fn misplaced(req: *const request.Request, columns: bool) ?struct { reason: []const u8, field: []const u8 } {
+    // These answer with JSON of their own, not with rows.
+    if (columns and (req.operation == .capabilities or req.operation == .prepare_aggregate or req.part != null))
+        return .{ .reason = "ArrowOperationConflict", .field = "operation" };
     const folds = req.aggregate != null or req.group_by != null or req.plan != null;
     if (req.output_url != null) {
         if (columns) return .{ .reason = "ArrowOutputUrlConflict", .field = "output_url" };

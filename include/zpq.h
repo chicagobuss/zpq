@@ -20,6 +20,7 @@
  * zpq_close must be called once per context, and no call on the context may start once zpq_close has begun: it frees
  * the context. To close a context other threads may still be calling, call zpq_shutdown (new calls, and queries
  * waiting for their budget, get ZPQ_ECLOSED), wait until the host's own calls have returned, then call zpq_close.
+ * Open Arrow streams don't hold up zpq_close: it ends them (see zpq_run_arrow).
  * zpq_run runs on the calling thread when its stack has at least 4 MiB available on Linux or macOS, and otherwise
  * on one of the context's own threads with an 8 MiB stack. Signals: libzpq's sockets never raise SIGPIPE. While any context is open, SIGIO and SIGPIPE
  * have a do-nothing handler unless the host installs its own; closing the last context restores what the host had.
@@ -90,9 +91,10 @@ typedef enum zpq_status {
  * Open a context. options_json may be NULL or "" for the defaults, else a JSON object:
  *   "max_memory":     the context's ceiling on its queries' declared budgets: bytes, or a size string ("2GB").
  *                     Default: the memory available, as the CLI's default budget, so one query alone runs as it would
- *                     under `zpq query`. A request that names no "max_memory" takes the whole ceiling.
+ *                     under `zpq query`. A request that names no "max_memory" takes the whole ceiling, or what open
+ *                     Arrow streams leave of it; a stream takes half of that.
  *   "budget_wait_ms": how long a query waits for its memory budget when its request names no "budget_wait_ms".
- *                     Default: as long as it takes.
+ *                     Default: as long as it takes, but only 30 s for Arrow streams that nobody reads.
  *   "max_expression_depth": how deep a SQL query's expressions may nest, as DuckDB counts them (its
  *                     max_expression_depth, default 1000): a whole number from 1. A deeper query's response is a
  *                     QueryTooDeep error. It lengthens only constant value chains in WHERE, HAVING, QUALIFY, and ON
@@ -117,11 +119,12 @@ int zpq_open(const char *options_json, zpq_ctx **out_ctx, char **out_error);
  * large), ZPQ_ECLOSED (the context is shutting down; a query waiting for its budget is woken with it), ZPQ_ENOMEM,
  * ZPQ_EINTERNAL. With those, *out_json is an {"error", "reason"} message to free with zpq_free when one could be
  * built (never for ZPQ_ENOMEM), else NULL.
- * Memory: the query reserves its budget (its "max_memory", else the ceiling) from the context's ceiling before it
- * starts, in arrival order, waiting while it does not fit; "budget_wait_ms" in the request bounds that wait. A
- * budget larger than the ceiling, or a wait that runs out, is an {"error":"budget", ...} response, and a budget of 0
- * a bad request. The ceiling bounds declared budgets, not memory: the engine sizes GROUP BY state and read-ahead
- * against a query's budget but not every allocation, so a query can use more than it declared (docs/libzpq.md).
+ * Memory: the query reserves its budget (its "max_memory", else the ceiling less what open Arrow streams hold) from
+ * the context's ceiling before it starts, in arrival order, waiting while it does not fit; "budget_wait_ms" in the
+ * request bounds that wait. A budget larger than the ceiling, a wait that runs out, or one for streams that nobody
+ * reads ("StreamsHoldMemory") is an {"error":"budget", ...} response, and a budget of 0 a bad request. The ceiling
+ * bounds declared budgets, not memory: the engine sizes GROUP BY state and read-ahead against a query's budget but not
+ * every allocation, so a query can use more than it declared (docs/libzpq.md).
  */
 int zpq_run(zpq_ctx *ctx, const char *request_json, size_t len, char **out_json, size_t *out_len);
 
@@ -133,13 +136,17 @@ int zpq_run(zpq_ctx *ctx, const char *request_json, size_t len, char **out_json,
  * Call failures use zpq_status and an optional zpq_free-owned *out_error. Failure clears out_stream. Stream errors
  * are sticky; get_last_error returns a NUL-terminated message valid until the next stream callback.
  * The caller allocates the stream and calls its release callback exactly once on success. Serialize callbacks on
- * one stream; separate streams may run concurrently. Each producer borrows ctx on a libzpq-owned thread. Release
- * the stream before zpq_close; early release cancels production and joins its producer. Each returned schema/batch
- * owns independent storage, can be moved, survives stream/context release and is freed by its own release callback,
- * on any thread. Release callbacks do not free the caller's base structure. Keep libzpq loaded until all releases.
+ * one stream; separate streams may run concurrently. Each producer borrows ctx on a libzpq-owned thread.
+ * zpq_close ends the streams whose last batch isn't made yet: reading on is an error, never an early end. The host may
+ * release a stream before or after zpq_close, but still has to. Early release cancels production and joins its
+ * producer. While the engine computes, as in a sort before its first batch, both wait until it has a batch or is done.
+ * A request that names no "max_memory" gets half of what the open streams leave of the ceiling, and at least 16 MB;
+ * until so much is free, it waits. Each returned schema/batch owns independent storage, can be moved, survives
+ * stream/context release and is freed by its own release callback, on any thread. Release callbacks do not free the
+ * caller's base structure. Keep libzpq loaded until all releases.
  * max_result_bytes caps cumulative Arrow buffer bytes, excluding schemas/structures, before handing out a batch.
- * Its default is max(request budget, 1 GiB). Earlier batches remain valid on error. Retained arrays are caller-held
- * memory; the bounded producer queue is separate from them. max_memory retains the existing query-budget meaning.
+ * Its default is the larger of "max_memory" (the request's, else the context's) and 1 GiB. Earlier batches remain
+ * valid on error. Retained arrays are caller-held memory; the bounded producer queue is separate from them.
  */
 int zpq_run_arrow(zpq_ctx *ctx, const char *request_json, size_t len,
                   struct ArrowArrayStream *out_stream, char **out_error);
@@ -157,9 +164,10 @@ void zpq_free(char *json);
 void zpq_shutdown(zpq_ctx *ctx);
 
 /*
- * Close a context: zpq_shutdown, then wait for the running queries to finish, join any pre-connect handshakes still
- * in flight (up to about one second), and free the context. Call it once, when no other call on the context can
- * still start (see Threads); the context is gone when it returns. NULL is a no-op.
+ * Close a context: zpq_shutdown, then end the open Arrow streams (the host still releases each of them), wait for the
+ * running queries to finish, join any pre-connect handshakes still in flight (up to about one second), and free the
+ * context. Call it once, when no other call on the context can still start (see Threads); the context is gone when it
+ * returns. NULL is a no-op.
  */
 void zpq_close(zpq_ctx *ctx);
 

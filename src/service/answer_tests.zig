@@ -471,7 +471,7 @@ const Taken = struct {
     room: usize = std.math.maxInt(usize),
 
     fn columns(taken: *Taken) service.Columns {
-        return .{ .ctx = taken, .schema = begin, .batch = more };
+        return .{ .out = .{ .ctx = taken, .schema = begin, .batch = more } };
     }
 
     fn begin(ctx: *anyopaque, schema: zpq.engine.contract.Schema) anyerror!void {
@@ -499,6 +499,46 @@ test "an answer in columns that is too large hears nothing of a file" {
     const got = try service.handleWithColumns(t.io, a, .empty, body, &pool, null, taken.columns());
     try t.expectStringEndsWith(got, "\"hint\":\"raise the request's max_result_bytes (a byte count) " ++
         "past this answer\"}");
+}
+
+test "whoever takes columns is told how large they may be, and an operation without rows is refused" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var pool: service.PersistentPool = .sized(256 << 20);
+    defer pool.deinit();
+    pool.query_memory = 3 << 30;
+    for ([_]struct { []const u8, usize }{
+        .{ "", 3 << 30 },
+        .{ ",\"max_memory\":null", 3 << 30 },
+        .{ ",\"max_memory\":\"64MB\"", 1 << 30 },
+        .{ ",\"max_memory\":2147483648.0", 2 << 30 },
+        .{ ",\"max_memory\":\"64MB\",\"max_result_bytes\":1", 1 },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        var taken: Taken = .{ .arena = a };
+        var limit: usize = 0;
+        var columns = taken.columns();
+        columns.limit = &limit;
+        const body = try std.fmt.allocPrint(a, "{{\"sql\":\"SELECT id FROM {s}\"{s}}}", .{ f, case[0] });
+        try t.expectEqualStrings("{}", try service.handleWithColumns(t.io, a, .empty, body, &pool, null, columns));
+        try t.expectEqual(case[1], limit);
+        try t.expect(taken.rows > 0);
+    }
+    for ([_][]const u8{
+        "{\"operation\":\"capabilities\"}",
+        "{\"operation\":\"prepare_aggregate\",\"plan_version\":1,\"inputs\":[\"ci/fixtures/parquet/nullable_mix.parquet\"],\"aggregate\":\"count(*) AS n\"}",
+        worker_part ++ "}",
+        prepare_part ++ "}",
+    }) |body| {
+        errdefer std.debug.print("{s}\n", .{body});
+        var taken: Taken = .{ .arena = a };
+        try t.expectEqualStrings(
+            "{\"error\":\"bad_request\",\"reason\":\"ArrowOperationConflict\",\"field\":\"operation\"}",
+            try service.handleWithColumns(t.io, a, .empty, body, &pool, null, taken.columns()),
+        );
+        try t.expectEqual(0, taken.names.len);
+    }
 }
 
 test "answers in columns without SQL too" {
@@ -882,7 +922,7 @@ test "service arrow refuses colliding avg_state names while NDJSON succeeds" {
         }
     };
     var never: Never = .{};
-    const got = try service.handleWithColumns(t.io, a, .empty, "{\"sql\":\"" ++ sql_text ++ "\"}", &pool, null, .{ .ctx = &never, .schema = Never.schema, .batch = Never.batch });
+    const got = try service.handleWithColumns(t.io, a, .empty, "{\"sql\":\"" ++ sql_text ++ "\"}", &pool, null, .{ .out = .{ .ctx = &never, .schema = Never.schema, .batch = Never.batch } });
     errdefer std.debug.print("{s}\n", .{got});
     try t.expect(!never.called);
     try t.expect(std.mem.indexOf(u8, got, "\"reason\":\"DuplicateOutputColumn\"") != null);

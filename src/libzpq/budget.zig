@@ -6,10 +6,15 @@
 //! overtaken forever by small ones. A query asking for more than the ceiling is refused at once. `close` wakes every
 //! waiter with `error.Closed`.
 //!
+//! An Arrow stream keeps its budget while it waits for its reader, who may be about to start another query on the same
+//! thread. So a query that names no budget makes do with what the streams leave, a stream with half of that (`share`),
+//! and nobody waits forever for streams that nobody reads (`patience_ms`).
+//!
 //! Evictable bytes (cached footers and ETags) will live inside the same ceiling. The head waiter asks `reclaimer`,
 //! when one is set, to free what it is short of before it blocks; nothing sets one yet.
 
 const std = @import("std");
+const Held = @import("service").Admission.Held;
 const c = std.c;
 
 pub const Error = error{
@@ -17,7 +22,9 @@ pub const Error = error{
     OverCeiling,
     /// `wait_ms` passed before the reservation could be granted.
     WaitTimeout,
-    /// `close` has begun.
+    /// The time to wait passed, and all that is reserved is held by streams waiting for their readers.
+    StreamsHoldMemory,
+    /// `close` has begun, or this query's own `cancel`.
     Closed,
 };
 
@@ -28,6 +35,18 @@ pub const Reclaimer = struct {
     reclaimFn: *const fn (ctx: *anyopaque, need: usize) usize,
 };
 
+/// A query's place in line, and what a stream holds once it has had its turn.
+pub const Claim = struct {
+    node: std.DoublyLinkedList.Node = .{},
+    stream: bool = false,
+    in_line: bool = false,
+    /// Whether it's known yet what it asks for. A stream takes its place before its request is read.
+    asked: bool = false,
+    cancelled: bool = false,
+    /// What a stream holds.
+    bytes: usize = 0,
+};
+
 pub const Budget = struct {
     lock: c.pthread_mutex_t = .{},
     cond: c.pthread_cond_t = .{},
@@ -36,49 +55,79 @@ pub const Budget = struct {
     reserved: usize = 0,
     /// The highest `reserved` has been; for tests and stats.
     peak: usize = 0,
+    /// What streams hold of `reserved`.
+    streams: Held = .{},
+    /// What is held by streams that wait for their readers, and when a reader last let one go on or had it wait.
+    parked: usize = 0,
+    moved_ms: u64 = 0,
     closed: bool = false,
     /// Waiters in arrival order; only the first may be granted.
     queue: std.DoublyLinkedList = .{},
     reclaimer: ?Reclaimer = null,
+    /// How long a query without a `wait_ms` waits for streams that nobody reads.
+    patience_ms: u64 = 30 * std.time.ms_per_s,
 
-    const Waiter = struct { node: std.DoublyLinkedList.Node = .{} };
+    /// The least that a query gets if it names no budget: enough to read or filter a file.
+    const least = 16 << 20;
 
     pub fn init(ceiling: usize) Budget {
         return .{ .ceiling = ceiling };
     }
 
-    /// Reserve `bytes`, waiting at most `wait_ms` (null: as long as it takes) behind the queries that arrived first.
-    pub fn acquire(self: *Budget, bytes: usize, wait_ms: ?u64) Error!void {
-        if (bytes > self.ceiling) return error.OverCeiling;
-        const deadline: ?u64 = if (wait_ms) |ms| monoMs() +| ms else null;
+    /// Takes the last place in line for `claim`, which must stay where it is until `leave`.
+    pub fn enqueue(self: *Budget, claim: *Claim) void {
         _ = c.pthread_mutex_lock(&self.lock);
         defer _ = c.pthread_mutex_unlock(&self.lock);
-        if (self.closed) return error.Closed;
+        self.queue.append(&claim.node);
+        claim.in_line = true;
+    }
 
-        var me: Waiter = .{};
-        self.queue.append(&me.node);
-        defer {
-            self.queue.remove(&me.node);
-            // The next waiter may now be first, or may fit in what this one did not take.
-            _ = c.pthread_cond_broadcast(&self.cond);
-        }
+    /// Reserves `asked` bytes, or a `share` if that's null, and returns how many. Waits for its turn, at most
+    /// `wait_ms` (null: as long as it takes, but see `patience_ms`). `held`: what is in the way of
+    /// `error.StreamsHoldMemory`.
+    pub fn acquire(self: *Budget, claim: *Claim, asked: ?usize, wait_ms: ?u64, held: *Held) Error!usize {
+        const began = monoMs();
+        _ = c.pthread_mutex_lock(&self.lock);
+        defer _ = c.pthread_mutex_unlock(&self.lock);
+        defer self.step(claim);
+        claim.asked = true;
+        if (asked) |bytes| if (bytes > self.ceiling) return error.OverCeiling;
         while (true) {
-            if (self.closed) return error.Closed;
-            if (self.queue.first == &me.node) {
-                if (self.fits(bytes)) {
-                    self.reserved += bytes;
-                    self.peak = @max(self.peak, self.reserved);
-                    return;
+            if (self.closed or claim.cancelled) return error.Closed;
+            const first = self.queue.first == &claim.node;
+            const bytes = asked orelse self.share(claim.stream);
+            if (first and self.fits(bytes)) {
+                self.reserved += bytes;
+                self.peak = @max(self.peak, self.reserved);
+                if (claim.stream) {
+                    claim.bytes = bytes;
+                    self.streams.bytes += bytes;
+                    self.streams.count += 1;
                 }
+                return bytes;
             }
-            if (deadline) |d| {
-                const now = monoMs();
-                if (now >= d) return error.WaitTimeout;
-                waitSlice(&self.cond, &self.lock, @min(d - now, slice_ms));
-            } else {
-                waitSlice(&self.cond, &self.lock, slice_ms);
-            }
+            const unread = self.parked > 0 and self.parked == self.reserved;
+            const deadline: ?u64 = if (wait_ms) |ms|
+                began +| ms
+            else if (first and unread)
+                @max(began, self.moved_ms) + self.patience_ms
+            else
+                null;
+            const now = monoMs();
+            const head: *const Claim = @fieldParentPtr("node", self.queue.first.?);
+            if (deadline) |at| if (now >= at and head.asked) {
+                if (!unread) return error.WaitTimeout;
+                held.* = self.streams;
+                return error.StreamsHoldMemory;
+            };
+            waitSlice(&self.cond, &self.lock, if (deadline) |at| std.math.clamp(at -| now, 1, slice_ms) else slice_ms);
         }
+    }
+
+    /// What a query gets that names no budget: all that streams leave, and a stream half of that.
+    fn share(self: *const Budget, stream: bool) usize {
+        const left = self.ceiling - self.streams.bytes;
+        return @max(if (stream) left / 2 else left, @min(least, self.ceiling));
     }
 
     /// Whether `bytes` more fit, after asking the reclaimer for any shortfall. Called with the lock held.
@@ -91,10 +140,48 @@ pub const Budget = struct {
         return bytes <= self.ceiling - self.reserved;
     }
 
+    /// Out of the line, if it's in it: the next one may now be first, or may fit in what this one didn't take. Called
+    /// with the lock held.
+    fn step(self: *Budget, claim: *Claim) void {
+        if (claim.in_line) self.queue.remove(&claim.node);
+        claim.in_line = false;
+        _ = c.pthread_cond_broadcast(&self.cond);
+    }
+
+    /// Gives back what a query other than a stream has reserved.
     pub fn release(self: *Budget, bytes: usize) void {
         _ = c.pthread_mutex_lock(&self.lock);
         defer _ = c.pthread_mutex_unlock(&self.lock);
         self.reserved -= bytes;
+        _ = c.pthread_cond_broadcast(&self.cond);
+    }
+
+    /// The end of a stream: it gives back what it holds, and its place if it never had its turn. Idempotent.
+    pub fn leave(self: *Budget, claim: *Claim) void {
+        _ = c.pthread_mutex_lock(&self.lock);
+        defer _ = c.pthread_mutex_unlock(&self.lock);
+        if (claim.bytes > 0) {
+            self.reserved -= claim.bytes;
+            self.streams.bytes -= claim.bytes;
+            self.streams.count -= 1;
+            claim.bytes = 0;
+        }
+        self.step(claim);
+    }
+
+    /// A stream begins to wait for its reader, or goes on.
+    pub fn park(self: *Budget, claim: *const Claim, waits: bool) void {
+        _ = c.pthread_mutex_lock(&self.lock);
+        defer _ = c.pthread_mutex_unlock(&self.lock);
+        if (waits) self.parked += claim.bytes else self.parked -= claim.bytes;
+        self.moved_ms = monoMs();
+    }
+
+    /// Wakes a stream that waits for its turn with `error.Closed`.
+    pub fn cancel(self: *Budget, claim: *Claim) void {
+        _ = c.pthread_mutex_lock(&self.lock);
+        defer _ = c.pthread_mutex_unlock(&self.lock);
+        claim.cancelled = true;
         _ = c.pthread_cond_broadcast(&self.cond);
     }
 
@@ -137,19 +224,27 @@ fn monoMs() u64 {
 
 const testing = std.testing;
 
+/// `acquire` for a query that isn't a stream.
+fn take(b: *Budget, asked: ?usize, wait_ms: ?u64) Error!usize {
+    var claim: Claim = .{};
+    var held: Held = .{};
+    b.enqueue(&claim);
+    return b.acquire(&claim, asked, wait_ms, &held);
+}
+
 test "a reservation over the ceiling is refused at once" {
     var b: Budget = .init(100);
-    try testing.expectError(error.OverCeiling, b.acquire(101, null));
-    try b.acquire(100, 0);
+    try testing.expectError(error.OverCeiling, take(&b, 101, null));
+    _ = try take(&b, 100, 0);
     b.release(100);
     try testing.expectEqual(@as(usize, 0), b.reserved);
 }
 
 test "a waiter times out when nothing is released, and the queue it leaves lets the next one in" {
     var b: Budget = .init(100);
-    try b.acquire(80, null);
-    try testing.expectError(error.WaitTimeout, b.acquire(50, 30));
-    try b.acquire(20, 0);
+    _ = try take(&b, 80, null);
+    try testing.expectError(error.WaitTimeout, take(&b, 50, 30));
+    _ = try take(&b, 20, 0);
     b.release(20);
     b.release(80);
     try testing.expect(b.queue.first == null);
@@ -165,7 +260,7 @@ const Order = struct {
     err: ?Error = null,
 
     fn run(o: *Order) void {
-        o.budget.acquire(o.bytes, null) catch |e| {
+        _ = take(o.budget, o.bytes, null) catch |e| {
             o.err = e;
             return;
         };
@@ -183,7 +278,7 @@ fn sleepMs(ms: u64) void {
 test "reservations are granted in arrival order, and never exceed the ceiling" {
     var b: Budget = .init(100);
     // Hold the whole ceiling so every later thread queues, in a known order.
-    try b.acquire(100, null);
+    _ = try take(&b, 100, null);
     var grants = std.atomic.Value(u32).init(0);
     // Any pair exceeds the ceiling, so a later acquire cannot return before the preceding caller records its grant.
     const sizes = [_]usize{ 60, 55, 70, 80, 100, 65 };
@@ -216,7 +311,7 @@ test "reservations are granted in arrival order, and never exceed the ceiling" {
 
 test "close wakes every waiter with Closed and refuses new reservations" {
     var b: Budget = .init(100);
-    try b.acquire(100, null);
+    _ = try take(&b, 100, null);
     var grants = std.atomic.Value(u32).init(0);
     var slots: [3]u32 = @splat(0);
     var orders: [3]Order = undefined;
@@ -236,7 +331,7 @@ test "close wakes every waiter with Closed and refuses new reservations" {
     b.drainWaiters();
     for (threads) |t| t.join();
     for (orders) |o| try testing.expectEqual(@as(?Error, error.Closed), o.err);
-    try testing.expectError(error.Closed, b.acquire(1, null));
+    try testing.expectError(error.Closed, take(&b, 1, null));
     b.release(100);
 }
 
@@ -254,7 +349,114 @@ test "the head waiter reclaims evictable bytes before it blocks" {
     var b: Budget = .init(100);
     b.reserved = 40; // the cache's evictable bytes, charged inside the ceiling
     b.reclaimer = .{ .ctx = &cache, .reclaimFn = Cache.reclaim };
-    try b.acquire(90, 0);
+    _ = try take(&b, 90, 0);
     try testing.expectEqual(@as(usize, 10), cache.held);
     try testing.expectEqual(@as(usize, 100), b.reserved);
+}
+
+/// A stream on a thread of its own, as its producer asks.
+const Streaming = struct {
+    budget: *Budget,
+    claim: Claim = .{ .stream = true },
+    asked: ?usize = null,
+    wait_ms: ?u64 = null,
+    held: Held = .{},
+    got: Error!usize = 0,
+
+    fn run(s: *Streaming) void {
+        s.got = s.budget.acquire(&s.claim, s.asked, s.wait_ms, &s.held);
+    }
+};
+
+test "streams get half of what is left in the order they were opened, and a query all that they leave" {
+    const mb = 1 << 20;
+    var b: Budget = .init(512 * mb);
+    var streams: [7]Streaming = @splat(.{ .budget = &b, .wait_ms = 0 });
+    for (&streams) |*s| b.enqueue(&s.claim);
+    // The last one asks first. It waits for those before it to ask, and doesn't take that for its time to wait.
+    const last = try std.Thread.spawn(.{}, Streaming.run, .{&streams[6]});
+    while (true) {
+        _ = c.pthread_mutex_lock(&b.lock);
+        const asked = streams[6].claim.asked;
+        _ = c.pthread_mutex_unlock(&b.lock);
+        if (asked) break;
+        sleepMs(1);
+    }
+    for (streams[0..6]) |*s| s.run();
+    last.join();
+    for (streams[0..6], [_]usize{ 256, 128, 64, 32, 16, 16 }) |s, want| try testing.expectEqual(want * mb, try s.got);
+    try testing.expectError(error.WaitTimeout, streams[6].got);
+    try testing.expectEqual(b.ceiling, b.reserved);
+
+    for (streams[1..]) |*s| b.leave(&s.claim);
+    try testing.expectEqual(256 * mb, try take(&b, null, 0));
+    b.release(256 * mb);
+    b.leave(&streams[0].claim);
+    try testing.expectEqual(b.ceiling, try take(&b, null, 0));
+    b.release(b.ceiling);
+    // Whoever names a budget gets that. One stream alone has the least it needs, if there is so much.
+    var named: Streaming = .{ .budget = &b, .asked = 500 * mb };
+    b.enqueue(&named.claim);
+    named.run();
+    try testing.expectEqual(500 * mb, try named.got);
+    b.leave(&named.claim);
+    b.leave(&named.claim);
+    try testing.expectEqual(0, b.reserved);
+    for ([_]usize{ 40, 20, 10 }, [_]usize{ 20, 16, 10 }) |ceiling, want| {
+        var small: Budget = .init(ceiling * mb);
+        var alone: Streaming = .{ .budget = &small };
+        small.enqueue(&alone.claim);
+        alone.run();
+        try testing.expectEqual(want * mb, try alone.got);
+    }
+}
+
+test "a query waits for a stream as long as somebody reads it, and not forever" {
+    var b: Budget = .init(100);
+    b.patience_ms = 60;
+    var stream: Streaming = .{ .budget = &b, .asked = 80 };
+    b.enqueue(&stream.claim);
+    stream.run();
+    // It works on its next batch: that's an ordinary wait.
+    try testing.expectError(error.WaitTimeout, take(&b, 50, 0));
+    b.park(&stream.claim, true);
+    var other: Streaming = .{ .budget = &b, .asked = 50, .wait_ms = 0 };
+    b.enqueue(&other.claim);
+    other.run();
+    try testing.expectError(error.StreamsHoldMemory, other.got);
+    try testing.expectEqual(Held{ .bytes = 80, .count = 1 }, other.held);
+
+    // Each batch that is read starts its patience anew.
+    other = .{ .budget = &b, .asked = 50 };
+    b.enqueue(&other.claim);
+    const waiting = try std.Thread.spawn(.{}, Streaming.run, .{&other});
+    for (0..10) |_| {
+        sleepMs(20);
+        b.park(&stream.claim, false);
+        b.park(&stream.claim, true);
+    }
+    b.park(&stream.claim, false);
+    b.leave(&stream.claim);
+    waiting.join();
+    try testing.expectEqual(50, try other.got);
+    b.park(&other.claim, true);
+    const began = monoMs();
+    try testing.expectError(error.StreamsHoldMemory, take(&b, 60, null));
+    try testing.expect(monoMs() - began >= 60);
+}
+
+test "a stream that is released while it waits for memory leaves the line, and those behind it move up" {
+    var b: Budget = .init(100);
+    _ = try take(&b, 60, null);
+    var large: Streaming = .{ .budget = &b, .asked = 90 };
+    var small: Streaming = .{ .budget = &b, .asked = 40 };
+    b.enqueue(&large.claim);
+    b.enqueue(&small.claim);
+    const first = try std.Thread.spawn(.{}, Streaming.run, .{&large});
+    const second = try std.Thread.spawn(.{}, Streaming.run, .{&small});
+    b.cancel(&large.claim);
+    first.join();
+    second.join();
+    try testing.expectError(error.Closed, large.got);
+    try testing.expectEqual(40, try small.got);
 }

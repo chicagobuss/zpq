@@ -434,6 +434,13 @@ pub const Report = struct {
     }
 };
 
+/// Report a refused glob pattern with one wording across local files, S3 and Azure.
+pub fn reportUnsupportedGlob(to: Report, command: []const u8, pattern: []const u8) void {
+    to.print("{s}: unsupported glob pattern {s}: only one `*` is allowed, and only in the file name\n", .{
+        command, stripQuery(pattern),
+    });
+}
+
 const OUTLET_STACK_BYTES: usize = 16 * 1024;
 
 /// Test-only stderr hook so CLI / trace / log tests can assert on real outlet output without spawning subprocesses.

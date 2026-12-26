@@ -7,7 +7,8 @@ const thrift = @import("../../core/thrift.zig");
 const column_types = @import("../../core/parquet/column_types.zig");
 const metadata = @import("../../core/parquet/metadata.zig");
 const Diag = @import("../../core/diag.zig").Diag;
-const Report = @import("../../core/remote_url.zig").Report;
+const remote_url = @import("../../core/remote_url.zig");
+const Report = remote_url.Report;
 const csv = @import("../../core/csv/plan.zig");
 const csv_reader = @import("csv.zig");
 const csv_types = @import("../../core/csv/types.zig");
@@ -186,7 +187,10 @@ pub fn describeMany(
             const expanded: []const store.Address = if (literal)
                 &.{try store.literal(listing.allocator(), inp)}
             else
-                try store.expand(cloud.?, listing.allocator(), inp);
+                store.expand(cloud.?, listing.allocator(), inp) catch |err| {
+                    if (err == error.BadArgs) remote_url.reportUnsupportedGlob(use.report, "zpq query", inp);
+                    return err;
+                };
             if (expanded.len == 0) return error.NoFiles;
             for (expanded) |found| {
                 const addr = try found.dupe(arena);
@@ -847,5 +851,32 @@ test "engine read: a name in other letters is the same column, unless another co
         const next = try made(a, case[1]);
         try t.expectEqual(case[2], first.apart(next));
         if (case[2] == null) first.merge(next, 1);
+    }
+}
+
+test "engine read: refused S3, Azure and local glob patterns report one plain reason without leaking SAS" {
+    const t = std.testing;
+    const frontend = @import("../../frontend.zig");
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    var tr: store.Transport = .{ .gpa = t.allocator, .io = t.io, .env = .empty };
+    defer tr.deinit();
+    const sas = "sv=2022-11-02&ss=b&srt=o&sp=r&se=2099-01-01T00:00:00Z&sig=SECRET_GLOB_SIG";
+    const cases = [_][]const u8{
+        "s3://b/d/**/*.parquet",
+        "az://b/d/**/*.parquet",
+        "az://b/d/0**.parquet",
+        "https://acct.blob.core.windows.net/ctr/d/p**.parquet?" ++ sas,
+        "d*/p*.parquet",
+    };
+    for (cases) |pat| {
+        var said: frontend.Said = .{};
+        try t.expectError(
+            error.BadArgs,
+            describeMany(&tr, arena.allocator(), t.allocator, null, &.{pat}, .{ .report = said.report() }, null),
+        );
+        const msg = said.text();
+        try t.expect(std.mem.indexOf(u8, msg, "only one `*` is allowed, and only in the file name") != null);
+        try t.expect(std.mem.indexOf(u8, msg, "SECRET_GLOB_SIG") == null);
     }
 }

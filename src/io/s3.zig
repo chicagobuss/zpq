@@ -1854,7 +1854,7 @@ pub fn parseListV2Body(arena: std.mem.Allocator, body: []const u8) Error!ListPag
 }
 
 const ListXmlKind = enum { s3, azure };
-const XmlStartTag = struct { name: []const u8, self_closing: bool };
+const XmlStartTag = struct { name: []const u8, attrs: []const u8, self_closing: bool };
 
 fn xmlLocalName(tag: []const u8) []const u8 {
     return if (std.mem.lastIndexOfScalar(u8, tag, ':')) |i| tag[i + 1 ..] else tag;
@@ -1889,6 +1889,7 @@ fn xmlReadStartTag(s: []const u8, pos: *usize) ?XmlStartTag {
     }
     const name = s[name_start..i];
     if (name.len == 0) return null;
+    const attrs_start = i;
     var quote: u8 = 0;
     while (i < s.len) : (i += 1) {
         const ch = s[i];
@@ -1900,9 +1901,36 @@ fn xmlReadStartTag(s: []const u8, pos: *usize) ?XmlStartTag {
             return null;
         } else if (ch == '>') {
             const self_closing = i > name_start and s[i - 1] == '/';
+            const attrs_end = if (self_closing) i - 1 else i;
             pos.* = i + 1;
-            return .{ .name = name, .self_closing = self_closing };
+            return .{ .name = name, .attrs = s[attrs_start..attrs_end], .self_closing = self_closing };
         }
+    }
+    return null;
+}
+
+fn xmlAttrValue(attrs: []const u8, want: []const u8) Error!?[]const u8 {
+    var i: usize = 0;
+    while (i < attrs.len) {
+        while (i < attrs.len and std.ascii.isWhitespace(attrs[i])) : (i += 1) {}
+        if (i >= attrs.len) break;
+        const name_start = i;
+        while (i < attrs.len and !std.ascii.isWhitespace(attrs[i]) and attrs[i] != '=') : (i += 1) {}
+        const attr_name = attrs[name_start..i];
+        if (attr_name.len == 0) return error.BadResponse;
+        while (i < attrs.len and std.ascii.isWhitespace(attrs[i])) : (i += 1) {}
+        if (i >= attrs.len or attrs[i] != '=') return error.BadResponse;
+        i += 1;
+        while (i < attrs.len and std.ascii.isWhitespace(attrs[i])) : (i += 1) {}
+        if (i >= attrs.len or (attrs[i] != '"' and attrs[i] != '\'')) return error.BadResponse;
+        const quote = attrs[i];
+        i += 1;
+        const val_start = i;
+        while (i < attrs.len and attrs[i] != quote) : (i += 1) {}
+        if (i >= attrs.len) return error.BadResponse;
+        const val = attrs[val_start..i];
+        i += 1;
+        if (std.mem.eql(u8, attr_name, want)) return val;
     }
     return null;
 }
@@ -1997,10 +2025,9 @@ fn xmlSkipTag(body: []const u8, pos: *usize, tag: XmlStartTag) Error!void {
 
 /// Shared list-page completion rule for S3 (`IsTruncated` + `NextContinuationToken`) and Azure
 /// (`NextMarker`, no `IsTruncated`):
-/// - `<IsTruncated>true</IsTruncated>` requires a usable (non-empty) token; missing or empty is `BadResponse`.
-/// - `<IsTruncated>false</IsTruncated>` ends the list even if an empty token element is present.
-/// - Any other `<IsTruncated>` value is `BadResponse`.
-/// - When `<IsTruncated>` is absent, a non-empty token continues and an absent or empty token ends the list.
+/// - A non-empty token always continues to the next page, whatever `<IsTruncated>` says.
+/// - An absent or empty token ends the list unless `<IsTruncated>` is `true`, in which case it is `BadResponse`.
+/// - Any `<IsTruncated>` value other than `true` or `false` is `BadResponse`.
 fn nextListToken(arena: std.mem.Allocator, truncated_raw: ?[]const u8, token_raw: ?[]const u8) Error!?[]const u8 {
     const is_truncated: ?bool = if (truncated_raw) |raw| blk: {
         const t = std.mem.trim(u8, raw, " \t\r\n");
@@ -2014,10 +2041,9 @@ fn nextListToken(arena: std.mem.Allocator, truncated_raw: ?[]const u8, token_raw
         break :blk if (t.len > 0) try arena.dupe(u8, t) else null;
     } else null;
 
-    return if (is_truncated) |more|
-        if (more) token orelse return error.BadResponse else null
-    else
-        token;
+    if (token) |tok| return tok;
+    if (is_truncated == true) return error.BadResponse;
+    return null;
 }
 
 /// Parse one S3 `ListBucketResult` or Azure `EnumerationResults` page: requires a well-formed root
@@ -2044,7 +2070,8 @@ fn parseListBody(arena: std.mem.Allocator, body: []const u8, kind: ListXmlKind) 
             switch (kind) {
                 .s3 => {
                     if (std.mem.eql(u8, local, "Contents")) {
-                        if (!child.self_closing) try parseS3Contents(arena, body, &pos, child.name, &entries);
+                        if (child.self_closing) return error.BadResponse;
+                        try parseS3Contents(arena, body, &pos, child.name, &entries);
                     } else if (std.mem.eql(u8, local, "IsTruncated")) {
                         if (truncated_raw != null) return error.BadResponse;
                         truncated_raw = try xmlLeafText(arena, body, &pos, child);
@@ -2078,18 +2105,22 @@ fn parseS3Contents(arena: std.mem.Allocator, body: []const u8, pos: *usize, end_
     while (try xmlNextChild(body, pos, end_tag)) |child| {
         const local = xmlLocalName(child.name);
         if (std.mem.eql(u8, local, "Key")) {
+            if (key != null) return error.BadResponse;
             key = try arena.dupe(u8, try xmlLeafText(arena, body, pos, child));
         } else if (std.mem.eql(u8, local, "Size")) {
             size = std.fmt.parseInt(u64, std.mem.trim(u8, try xmlLeafText(arena, body, pos, child), " \t\r\n"), 10) catch 0;
         } else try xmlSkipTag(body, pos, child);
     }
-    if (key) |k| try entries.append(arena, .{ .key = k, .size = size });
+    const k = key orelse return error.BadResponse;
+    if (k.len == 0) return error.BadResponse;
+    try entries.append(arena, .{ .key = k, .size = size });
 }
 
 fn parseAzureBlobs(arena: std.mem.Allocator, body: []const u8, pos: *usize, end_tag: []const u8, entries: *std.ArrayList(ListEntry)) Error!void {
     while (try xmlNextChild(body, pos, end_tag)) |child| {
         if (std.mem.eql(u8, xmlLocalName(child.name), "Blob")) {
-            if (!child.self_closing) try parseAzureBlob(arena, body, pos, child.name, entries);
+            if (child.self_closing) return error.BadResponse;
+            try parseAzureBlob(arena, body, pos, child.name, entries);
         } else try xmlSkipTag(body, pos, child);
     }
 }
@@ -2100,7 +2131,18 @@ fn parseAzureBlob(arena: std.mem.Allocator, body: []const u8, pos: *usize, end_t
     while (try xmlNextChild(body, pos, end_tag)) |child| {
         const local = xmlLocalName(child.name);
         if (std.mem.eql(u8, local, "Name")) {
-            name = try arena.dupe(u8, try xmlLeafText(arena, body, pos, child));
+            if (name != null) return error.BadResponse;
+            const raw_name = try xmlLeafText(arena, body, pos, child);
+            const encoded = if (try xmlAttrValue(child.attrs, "Encoded")) |v| blk: {
+                const t = std.mem.trim(u8, v, " \t\r\n");
+                if (std.ascii.eqlIgnoreCase(t, "true")) break :blk true;
+                if (std.ascii.eqlIgnoreCase(t, "false")) break :blk false;
+                return error.BadResponse;
+            } else false;
+            name = if (encoded)
+                azure_auth.decodeBlobPath(arena, raw_name) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.BadResponse
+            else
+                try arena.dupe(u8, raw_name);
         } else if (std.mem.eql(u8, local, "Properties")) {
             if (!child.self_closing) {
                 while (try xmlNextChild(body, pos, child.name)) |prop| {
@@ -2111,7 +2153,9 @@ fn parseAzureBlob(arena: std.mem.Allocator, body: []const u8, pos: *usize, end_t
             }
         } else try xmlSkipTag(body, pos, child);
     }
-    if (name) |n| try entries.append(arena, .{ .key = n, .size = size });
+    const n = name orelse return error.BadResponse;
+    if (n.len == 0) return error.BadResponse;
+    try entries.append(arena, .{ .key = n, .size = size });
 }
 
 fn extractTag(haystack: []const u8, open_tag: []const u8, close_tag: []const u8) ?[]const u8 {
@@ -3191,10 +3235,14 @@ test "list XML parser: refuses cut-off pages, IsTruncated without token, and mal
         "<ListBucketResult><Contents><Key>a</Key></Contents><Error><Code>InternalError</Code></Error></ListBucketResult>",
         "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult><Extra/>",
         "<ListBucketResult><Contents><Key>a</Key></Contents><!-- </ListBucketResult> -->",
+        "<ListBucketResult><Contents/></ListBucketResult>",
+        "<ListBucketResult><Contents><Size>1</Size></Contents></ListBucketResult>",
+        "<ListBucketResult><Contents><Key></Key><Size>1</Size></Contents></ListBucketResult>",
+        "<ListBucketResult><Contents><Key/><Size>1</Size></Contents></ListBucketResult>",
     };
     for (bad_s3) |body| try testing.expectError(error.BadResponse, parseListV2Body(a, body));
 
-    // Azure cut-off, wrong root, Error, trailing garbage.
+    // Azure cut-off, wrong root, Error, trailing garbage, missing/empty name, unreadable Encoded="true".
     const bad_az = [_][]const u8{
         "",
         "<?xml version=\"1.0\"?><EnumerationResults><Blobs><Blob><Name>dir/01.parquet</Name><Properties><Content-Length>10</Content-Length></Properties></Blob><Blob><Name>dir/02.par",
@@ -3202,11 +3250,25 @@ test "list XML parser: refuses cut-off pages, IsTruncated without token, and mal
         "<Error><Code>ServerBusy</Code></Error>",
         "<EnumerationResults><Blobs/><Error><Code>InternalError</Code></Error></EnumerationResults>",
         "<EnumerationResults><Blobs/></EnumerationResults><Extra/>",
+        "<EnumerationResults><Blobs><Blob/></Blobs></EnumerationResults>",
+        "<EnumerationResults><Blobs><Blob><Properties><Content-Length>1</Content-Length></Properties></Blob></Blobs></EnumerationResults>",
+        "<EnumerationResults><Blobs><Blob><Name></Name></Blob></Blobs></EnumerationResults>",
+        "<EnumerationResults><Blobs><Blob><Name/></Blob></Blobs></EnumerationResults>",
+        "<EnumerationResults><Blobs><Blob><Name Encoded=\"true\">d/c%252B%01.parquet</Name></Blob></Blobs></EnumerationResults>",
+        "<EnumerationResults><Blobs><Blob><Name Encoded=\"true\">d/bad%ZZ.parquet</Name></Blob></Blobs></EnumerationResults>",
+        "<EnumerationResults><Blobs><Blob><Name Encoded=\"yes\">d/a.parquet</Name></Blob></Blobs></EnumerationResults>",
     };
     for (bad_az) |body| try testing.expectError(error.BadResponse, parseAzureListBody(a, body));
 
-    // Valid S3 variants: empty token with and without IsTruncated, no IsTruncated, namespaced & spaced closing tags, empty bucket.
+    // Valid S3 variants: empty token with and without IsTruncated, non-empty token with IsTruncated=false,
+    // no IsTruncated, namespaced & spaced closing tags, empty bucket.
     const ok_s3 = [_]struct { body: []const u8, count: usize, next: ?[]const u8 }{
+        // Non-empty token with IsTruncated=false -> still follows the token.
+        .{
+            .body = "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>a.parquet</Key><Size>5</Size></Contents><NextContinuationToken>p2</NextContinuationToken></ListBucketResult>",
+            .count = 1,
+            .next = "p2",
+        },
         // Empty token with IsTruncated=false -> end of list.
         .{
             .body = "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>a.parquet</Key><Size>5</Size></Contents><NextContinuationToken></NextContinuationToken></ListBucketResult>",
@@ -3282,6 +3344,20 @@ test "list XML parser: refuses cut-off pages, IsTruncated without token, and mal
         }
     }
 
+    // Azure Encoded="true" decodes valid percent-encoded names; Encoded="false" keeps literal text.
+    {
+        const page = try parseAzureListBody(a, "<EnumerationResults><Blobs>" ++
+            "<Blob><Name Encoded=\"true\">d/b%EF%BF%BE.parquet</Name><Properties><Content-Length>3</Content-Length></Properties></Blob>" ++
+            "<Blob><Name Encoded=\"true\">d%2Fa%20b.parquet</Name></Blob>" ++
+            "<Blob><Name Encoded=\"false\">d/a%20b.parquet</Name></Blob>" ++
+            "</Blobs><NextMarker /></EnumerationResults>");
+        try testing.expectEqual(@as(usize, 3), page.entries.len);
+        try testing.expectEqualStrings("d/b\xef\xbf\xbe.parquet", page.entries[0].key);
+        try testing.expectEqualStrings("d/a b.parquet", page.entries[1].key);
+        try testing.expectEqualStrings("d/a%20b.parquet", page.entries[2].key);
+        try testing.expect(page.next_token == null);
+    }
+
     // Shared ListCursor: distinct tokens advance, null stops, immediate repeats and cycles are refused.
     var cursor: ListCursor = .{};
     try testing.expect(try cursor.advance(a, "t1"));
@@ -3335,6 +3411,22 @@ test "S3 list pagination: multi-page succeeds once per key; cut-off, missing tok
         const none = try listViaPool(testing.io, &pool, a, creds, "bkt", "none/", &failure);
         try testing.expectEqual(@as(usize, 0), none.len);
         try testing.expectEqual(@as(u32, 1), fake.lists);
+
+        // IsTruncated=false with a non-empty NextContinuationToken still follows all pages.
+        fake.list_false_with_token = true;
+        fake.lists = 0;
+        const pooled_false = try listViaPool(testing.io, &pool, a, creds, "bkt", "dir/", &failure);
+        try testing.expectEqual(@as(u32, 3), fake.lists);
+        try testing.expectEqual(keys.len, pooled_false.len);
+        for (keys, pooled_false) |want, got| try testing.expectEqualStrings(want, got.key);
+
+        fake.lists = 0;
+        var client2 = try Client.init(a, creds, "bkt");
+        defer client2.deinit();
+        const direct_false = try listAll(a, &client2, "dir/");
+        try testing.expectEqual(@as(u32, 3), fake.lists);
+        try testing.expectEqual(keys.len, direct_false.len);
+        for (keys, direct_false) |want, got| try testing.expectEqualStrings(want, got.key);
     }
 
     // 2. Fault cases over loopback HTTP: unframed truncation, IsTruncated without token, repeated token, and empty token.

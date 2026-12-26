@@ -105,6 +105,7 @@ pub const FakeS3 = struct {
     list_page_size: usize = 0,
     list_body: ?[]const u8 = null,
     list_unframed: bool = false,
+    list_false_with_token: bool = false,
     sessions: u32 = 0,
     session_bad_signature: bool = false,
     hold_session: bool = false,
@@ -511,7 +512,7 @@ pub const FakeS3 = struct {
                     matched.items.len;
                 const truncated = end_idx < matched.items.len;
                 var out: std.ArrayList(u8) = .empty;
-                try out.print(a, "<ListBucketResult><IsTruncated>{s}</IsTruncated>", .{if (truncated) "true" else "false"});
+                try out.print(a, "<ListBucketResult><IsTruncated>{s}</IsTruncated>", .{if (truncated and !self.list_false_with_token) "true" else "false"});
                 for (matched.items[start_idx..end_idx]) |o| {
                     try out.print(a, "<Contents><Key>{s}</Key><Size>{d}</Size></Contents>", .{ try xmlEscape(a, o.key), o.len });
                 }

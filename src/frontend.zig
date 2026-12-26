@@ -1101,7 +1101,7 @@ pub fn expandGlob(arena: std.mem.Allocator, io: std.Io, pattern: []const u8, env
     const basename: []const u8 = if (last_slash) |i| pattern[i + 1 ..] else pattern;
 
     if (std.mem.indexOfScalar(u8, dir_path, '*') != null) {
-        to.print("zpq query: glob in directory portion not supported: {s}\n", .{zpq.core.remote_url.stripQuery(pattern)});
+        zpq.core.remote_url.reportUnsupportedGlob(to, "zpq query", pattern);
         return error.BadArgs;
     }
 
@@ -1129,7 +1129,7 @@ pub fn expandGlob(arena: std.mem.Allocator, io: std.Io, pattern: []const u8, env
 
 fn expandWindowsGlob(arena: std.mem.Allocator, io: std.Io, pattern: []const u8, to: Report) ![][]const u8 {
     const dir = windowsGlobFolder(pattern) catch |err| {
-        to.print("zpq query: glob in directory portion not supported: {s}\n", .{zpq.core.remote_url.stripQuery(pattern)});
+        zpq.core.remote_url.reportUnsupportedGlob(to, "zpq query", pattern);
         return err;
     };
     const names = local_fs.listFiles(arena, io, dir) catch |err| {
@@ -1215,11 +1215,11 @@ fn expandS3Glob(
     // sits before the wildcard.
     const star_pos = std.mem.indexOfScalar(u8, pat_path, '*').?;
     const last_slash = std.mem.lastIndexOfScalar(u8, pat_path[0..star_pos], '/') orelse {
-        to.print("zpq query: remote glob needs a prefix path: {s}\n", .{zpq.core.remote_url.stripQuery(pattern)});
+        zpq.core.remote_url.reportUnsupportedGlob(to, "zpq query", pattern);
         return error.BadArgs;
     };
     if (std.mem.indexOfScalar(u8, pat_path[last_slash + 1 ..], '/') != null) {
-        to.print("zpq query: remote glob in directory portion not supported: {s}\n", .{zpq.core.remote_url.stripQuery(pattern)});
+        zpq.core.remote_url.reportUnsupportedGlob(to, "zpq query", pattern);
         return error.BadArgs;
     }
     const prefix_part = pat_path[0 .. last_slash + 1]; // includes trailing '/'

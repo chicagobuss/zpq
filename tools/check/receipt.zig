@@ -20,6 +20,16 @@ pub const Counts = struct {
     skips: []const Skip = &.{},
     /// Cases that passed against pinned rows rather than an oracle's answer (`PINNED` lines), named in the verdict.
     pinned: []const []const u8 = &.{},
+    /// Contracts excused by named need (`contracts: P passed, M skipped by named need, F failed`).
+    /// Null when unrecorded; a `.contracts` receipt missing this field is rejected as stale/unknown, never as 0 not run.
+    not_run_count: ?u64 = null,
+    not_run: []const NotRun = &.{},
+};
+
+/// A contract check that did not run because the host lacked its named need (`SKIP <name>: <need>`).
+pub const NotRun = struct {
+    name: []const u8,
+    need: []const u8,
 };
 
 /// A unit test that skipped. `need` is the host capability its own `test_skip.skipNeeding` named, as the runner's
@@ -86,6 +96,7 @@ pub fn parseCounts(arena: Allocator, kind: Kind, log: []const u8, rc: u8) !Count
     var c: Counts = .{};
     var skips: std.ArrayList(Skip) = .empty;
     var pinned: std.ArrayList([]const u8) = .empty;
+    var not_run: std.ArrayList(NotRun) = .empty;
     var lines = std.mem.splitScalar(u8, log, '\n');
     while (lines.next()) |raw| {
         const line = std.mem.trim(u8, raw, " \r");
@@ -117,16 +128,19 @@ pub fn parseCounts(arena: Allocator, kind: Kind, log: []const u8, rc: u8) !Count
                 const t = try std.fmt.parseInt(u64, body[slash + 1 ..], 10);
                 c = .{ .total = t, .passed = m, .failed = t -| m };
             },
-            .contracts => if (std.mem.startsWith(u8, line, "contracts: ")) {
+            .contracts => if (std.mem.startsWith(u8, line, "SKIP ")) {
+                const body = line["SKIP ".len..];
+                const colon = std.mem.indexOf(u8, body, ": ") orelse continue;
+                try not_run.append(arena, .{ .name = body[0..colon], .need = body[colon + 2 ..] });
+            } else if (std.mem.startsWith(u8, line, "contracts: ")) {
                 var it = std.mem.tokenizeAny(u8, line["contracts: ".len..], " ,");
                 const p = try std.fmt.parseInt(u64, it.next() orelse continue, 10);
                 _ = it.next();
                 const s = try std.fmt.parseInt(u64, it.next() orelse continue, 10);
                 for (0..4) |_| _ = it.next();
                 const f = try std.fmt.parseInt(u64, it.next() orelse continue, 10);
-                // Contracts skip only by a named need (tools/check/contracts.py); those are not unit skips.
-                c = .{ .total = p + f, .passed = p, .failed = f };
-                _ = s;
+                // Contracts skip only by a named need (tools/check/contracts.py); record them as not run, not unit skips.
+                c = .{ .total = p + f, .passed = p, .failed = f, .not_run_count = s };
             },
             .plain => {},
         }
@@ -134,6 +148,7 @@ pub fn parseCounts(arena: Allocator, kind: Kind, log: []const u8, rc: u8) !Count
     if (kind == .plain) c = .{ .total = 1, .passed = @intFromBool(rc == 0), .failed = @intFromBool(rc != 0) };
     c.skips = skips.items;
     c.pinned = pinned.items;
+    c.not_run = not_run.items;
     return c;
 }
 
@@ -149,10 +164,13 @@ pub fn judge(arena: Allocator, io: std.Io, dir: []const u8, name: []const u8, sh
 }
 
 /// `why` as `judge`; `note` names a pass's hardware and platform skips, which a tier reports apart from its passes;
-/// `pinned` the cases it checked against pinned rows, which ran and are no skips.
+/// `not_run` names contract checks excused by named need (including "0 not run" when all ran); `pinned` the cases it
+/// checked against pinned rows, which ran and are no skips.
 pub const Assessment = struct {
     why: ?[]const u8 = null,
     note: ?[]const u8 = null,
+    not_run: ?[]const u8 = null,
+    not_run_count: ?u64 = null,
     pinned: ?[]const u8 = null,
 };
 
@@ -174,6 +192,26 @@ pub fn assess(arena: Allocator, io: std.Io, dir: []const u8, name: []const u8, s
     if (c.total == 0) return .{ .why = "ran nothing" };
     if (c.failed != 0 or c.passed + c.skipped != c.total) return .{ .why = try std.fmt.allocPrint(arena, "{d} of {d} failed", .{ c.total - c.passed, c.total }) };
     if (c.skipped != c.skips.len) return .{ .why = try std.fmt.allocPrint(arena, "{d} skipped, {d} by name", .{ c.skipped, c.skips.len }) };
+    var not_run_text: ?[]const u8 = null;
+    var not_run_count: ?u64 = null;
+    if (r.kind == .contracts) {
+        const nr = c.not_run_count orelse
+            return .{ .why = "stale receipt: not_run_count missing (not-run contracts unknown)" };
+        if (nr != c.not_run.len)
+            return .{ .why = try std.fmt.allocPrint(arena, "{d} not run, {d} named in receipt", .{ nr, c.not_run.len }) };
+        not_run_count = nr;
+        if (nr == 0) {
+            not_run_text = "0 not run";
+        } else {
+            var nr_buf: std.ArrayList(u8) = .empty;
+            try nr_buf.print(arena, "{d} not run: ", .{nr});
+            for (c.not_run, 0..) |item, idx| {
+                if (idx != 0) try nr_buf.appendSlice(arena, "; ");
+                try nr_buf.print(arena, "{s} ({s})", .{ item.name, item.need });
+            }
+            not_run_text = nr_buf.items;
+        }
+    }
     var by_hardware: usize = 0;
     var lacking = std.EnumSet(CpuFeature).empty;
     var by_os: usize = 0;
@@ -203,7 +241,11 @@ pub fn assess(arena: Allocator, io: std.Io, dir: []const u8, name: []const u8, s
         unmet.insert(named);
     }
     const pinned = if (c.pinned.len == 0) null else try std.mem.join(arena, ", ", c.pinned);
-    if (by_hardware == 0 and by_os == 0) return .{ .pinned = pinned };
+    if (by_hardware == 0 and by_os == 0) return .{
+        .not_run = not_run_text,
+        .not_run_count = not_run_count,
+        .pinned = pinned,
+    };
     var note: std.ArrayList(u8) = .empty;
     if (by_hardware != 0) {
         try note.print(arena, "{d} skipped on {s}, which lacks", .{ by_hardware, r.header.host });
@@ -216,7 +258,37 @@ pub fn assess(arena: Allocator, io: std.Io, dir: []const u8, name: []const u8, s
         var it = unmet.iterator();
         while (it.next()) |n| try note.print(arena, " {t}", .{n});
     }
-    return .{ .note = note.items, .pinned = pinned };
+    return .{ .note = note.items, .not_run = not_run_text, .not_run_count = not_run_count, .pinned = pinned };
+}
+
+fn formatVerdict(arena: Allocator, io: std.Io, dir: []const u8, expect: []const u8, want: []const u8) !struct { rc: u8, text: []const u8 } {
+    var out: std.ArrayList(u8) = .empty;
+    var failed: usize = 0;
+    var noted: usize = 0;
+    var has_not_run = false;
+    var not_run_total: u64 = 0;
+    var n: usize = 0;
+    var it = std.mem.tokenizeScalar(u8, expect, ',');
+    while (it.next()) |name| : (n += 1) {
+        const v = try assess(arena, io, dir, name, want);
+        if (v.why) |why| {
+            failed += 1;
+            try out.print(arena, "FAIL {s}: {s}\n", .{ name, why });
+        } else if (v.not_run) |nr_text| {
+            has_not_run = true;
+            not_run_total += v.not_run_count orelse 0;
+            try out.print(arena, "PASS {s} ({s})\n", .{ name, nr_text });
+        } else if (v.note) |note| {
+            noted += 1;
+            try out.print(arena, "PASS {s} (skips: {s})\n", .{ name, note });
+        } else try out.print(arena, "PASS {s}\n", .{name});
+        if (v.why == null) if (v.pinned) |cases| try out.print(arena, "     {s} pinned: {s}\n", .{ name, cases });
+    }
+    const hw = if (noted == 0) "" else try std.fmt.allocPrint(arena, ", {d} with named skips", .{noted});
+    const nr = if (!has_not_run) "" else try std.fmt.allocPrint(arena, ", {d} not run", .{not_run_total});
+    const result = if (failed == 0 and n != 0) "pass" else "fail";
+    try out.print(arena, "verdict: {s} ({d} stages, {d} failed{s}{s}) for {s}\n", .{ result, n, failed, hw, nr, want });
+    return .{ .rc = if (failed == 0 and n != 0) 0 else 1, .text = out.items };
 }
 
 /// `zpq-check verdict --dir DIR --expect a,b,c [--sha SHA]`: every expected stage judged; exit 1 on any failure.
@@ -232,25 +304,9 @@ pub fn verdictMain(arena: Allocator, io: std.Io, args: []const []const u8) !u8 {
         if (std.mem.eql(u8, a, "--dir")) dir = args[i] else if (std.mem.eql(u8, a, "--expect")) expect = args[i] else if (std.mem.eql(u8, a, "--sha")) sha = args[i] else return error.BadArgs;
     }
     const want = sha orelse (try gitHead(arena, io)) orelse return error.NoSha;
-    var failed: usize = 0;
-    var noted: usize = 0;
-    var n: usize = 0;
-    var it = std.mem.tokenizeScalar(u8, expect orelse return error.BadArgs, ',');
-    while (it.next()) |name| : (n += 1) {
-        const v = try assess(arena, io, dir orelse return error.BadArgs, name, want);
-        if (v.why) |why| {
-            failed += 1;
-            std.debug.print("FAIL {s}: {s}\n", .{ name, why });
-        } else if (v.note) |note| {
-            noted += 1;
-            std.debug.print("PASS {s} (skips: {s})\n", .{ name, note });
-        } else std.debug.print("PASS {s}\n", .{name});
-        if (v.why == null) if (v.pinned) |cases| std.debug.print("     {s} pinned: {s}\n", .{ name, cases });
-    }
-    const hw = if (noted == 0) "" else try std.fmt.allocPrint(arena, ", {d} with named skips", .{noted});
-    const result = if (failed == 0 and n != 0) "pass" else "fail";
-    std.debug.print("verdict: {s} ({d} stages, {d} failed{s}) for {s}\n", .{ result, n, failed, hw, want });
-    return if (failed == 0 and n != 0) 0 else 1;
+    const res = try formatVerdict(arena, io, dir orelse return error.BadArgs, expect orelse return error.BadArgs, want);
+    std.debug.print("{s}", .{res.text});
+    return res.rc;
 }
 
 /// `zpq-check stage --name N --dir D --kind K [--tier T] [--timeout S] [--sha S] [--zig PATH]
@@ -338,7 +394,7 @@ pub fn stageMain(arena: Allocator, io: std.Io, gpa: Allocator, args: []const []c
     const v = try assess(arena, io, out_dir, stage_name, receipt.header.sha);
     const verdict = v.why;
     std.debug.print("{s}: {s} ({d:.0}s; {s})\n", .{
-        stage_name, if (verdict == null) "pass" else "FAIL", seconds, verdict orelse v.note orelse "ok",
+        stage_name, if (verdict == null) "pass" else "FAIL", seconds, verdict orelse v.not_run orelse v.note orelse "ok",
     });
     if (verdict != null) {
         std.debug.print("{s}\n", .{log[log.len -| 3000..]});
@@ -694,4 +750,111 @@ test "hosts agree only on the same answers to every reference case" {
     try testing.expect(try manifestDiff(a, ref, "a\t11\nb\t22\nc\t33\n") != null);
     try testing.expect(try manifestDiff(a, "", "") != null);
     try testing.expect(try manifestDiff(a, ref, "") != null);
+}
+
+test "contracts receipts report not-run checks with names and needs, show 0 not run, and reject old receipts missing the field" {
+    const io = testing.io;
+    var tmp = @import("zpq").test_scratch.tmpDir(.{});
+    defer tmp.cleanup();
+    var state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer state.deinit();
+    const a = state.allocator();
+    const dir = try std.fmt.allocPrint(a, "{s}", .{tmp.path});
+    const sha = "1111111111111111111111111111111111111111";
+
+    var rec: Receipt = .{
+        .header = .{
+            .sha = sha,
+            .tree_clean = true,
+            .host = "h",
+            .kernel = "k",
+            .os = "Linux",
+            .zig = "0.17.1",
+            .duckdb_sha256 = "d",
+            .artifacts = &.{},
+            .cases_sha256 = "c",
+            .fixtures = "f",
+        },
+        .stage = "contracts",
+        .tier = "full",
+        .kind = .contracts,
+        .argv = &.{"contracts.py"},
+        .rc = 0,
+        .timed_out = false,
+        .seconds = 2.5,
+        .log_sha256 = "",
+        .counts = .{},
+    };
+
+    // Case 1: four contracts excused by named need -> passes, names all four + needs on stage and summary.
+    const log_four =
+        "PASS refused_queries_keep_the_earlier_target\n" ++
+        "SKIP a_full_filesystem_keeps_the_earlier_target: run with --privileged\n" ++
+        "SKIP a_read_only_filesystem_keeps_the_earlier_target: run with --privileged\n" ++
+        "SKIP a_failing_device_keeps_the_earlier_target: run with --privileged\n" ++
+        "SKIP a_byte_copy_shares_its_input_blocks_on_a_cow_filesystem: needs ZPQ_TEST_COW_DIR\n" ++
+        "contracts: 14 passed, 4 skipped by named need, 0 failed\n";
+    rec.counts = try parseCounts(a, .contracts, log_four, 0);
+    try testing.expectEqual(@as(u64, 14), rec.counts.total);
+    try testing.expectEqual(@as(u64, 14), rec.counts.passed);
+    try testing.expectEqual(@as(?u64, 4), rec.counts.not_run_count);
+    try testing.expectEqual(@as(usize, 4), rec.counts.not_run.len);
+    try writeReceipt(io, a, dir, rec, log_four);
+    const a4 = try assess(a, io, dir, "contracts", sha);
+    try testing.expect(a4.why == null);
+    try testing.expectEqual(@as(?u64, 4), a4.not_run_count);
+    try testing.expect(std.mem.startsWith(u8, a4.not_run.?, "4 not run: "));
+    try testing.expect(std.mem.indexOf(u8, a4.not_run.?, "a_full_filesystem_keeps_the_earlier_target (run with --privileged)") != null);
+    try testing.expect(std.mem.indexOf(u8, a4.not_run.?, "a_byte_copy_shares_its_input_blocks_on_a_cow_filesystem (needs ZPQ_TEST_COW_DIR)") != null);
+    const v4 = try formatVerdict(a, io, dir, "contracts", sha);
+    try testing.expectEqual(@as(u8, 0), v4.rc);
+    try testing.expect(std.mem.indexOf(u8, v4.text, "PASS contracts (4 not run: ") != null);
+    try testing.expect(std.mem.indexOf(u8, v4.text, "verdict: pass (1 stages, 0 failed, 4 not run)") != null);
+
+    // Case 2: none not run (--privileged + COW ran all 18) -> passes and prints "0 not run".
+    const log_zero = "PASS all_18\ncontracts: 18 passed, 0 skipped by named need, 0 failed\n";
+    rec.counts = try parseCounts(a, .contracts, log_zero, 0);
+    try testing.expectEqual(@as(?u64, 0), rec.counts.not_run_count);
+    try testing.expectEqual(@as(usize, 0), rec.counts.not_run.len);
+    try writeReceipt(io, a, dir, rec, log_zero);
+    const a0 = try assess(a, io, dir, "contracts", sha);
+    try testing.expect(a0.why == null);
+    try testing.expectEqualStrings("0 not run", a0.not_run.?);
+    const v0 = try formatVerdict(a, io, dir, "contracts", sha);
+    try testing.expectEqual(@as(u8, 0), v0.rc);
+    try testing.expect(std.mem.indexOf(u8, v0.text, "PASS contracts (0 not run)\n") != null);
+    try testing.expect(std.mem.indexOf(u8, v0.text, "verdict: pass (1 stages, 0 failed, 0 not run)") != null);
+
+    // Case 3: old receipt JSON missing not_run_count -> rejected as stale/unknown, never read as "0 not run".
+    const log_old = "contracts: 14 passed, 4 skipped by named need, 0 failed\n";
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(log_old, &digest, .{});
+    const hex = std.fmt.bytesToHex(digest, .lower);
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = try std.fmt.allocPrint(a, "{s}/contracts.log", .{dir}),
+        .data = log_old,
+    });
+    const old_json = try std.fmt.allocPrint(
+        a,
+        "{{\"version\":1,\"header\":{{\"sha\":\"{s}\",\"tree_clean\":true,\"host\":\"h\",\"kernel\":\"k\",\"os\":\"Linux\",\"zig\":\"0.17.1\",\"duckdb_sha256\":\"d\",\"artifacts\":[],\"cases_sha256\":\"c\",\"fixtures\":\"f\"}},\"stage\":\"contracts\",\"tier\":\"full\",\"kind\":\"contracts\",\"argv\":[\"contracts.py\"],\"rc\":0,\"timed_out\":false,\"seconds\":1.0,\"log_sha256\":\"{s}\",\"counts\":{{\"total\":14,\"passed\":14,\"failed\":0,\"skipped\":0,\"skips\":[],\"pinned\":[]}}}}",
+        .{ sha, hex },
+    );
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = try std.fmt.allocPrint(a, "{s}/contracts.json", .{dir}),
+        .data = old_json,
+    });
+    const a_old = try assess(a, io, dir, "contracts", sha);
+    try testing.expect(a_old.why != null);
+    try testing.expect(std.mem.indexOf(u8, a_old.why.?, "stale receipt") != null);
+    try testing.expect(a_old.not_run == null);
+    const v_old = try formatVerdict(a, io, dir, "contracts", sha);
+    try testing.expectEqual(@as(u8, 1), v_old.rc);
+    try testing.expect(std.mem.indexOf(u8, v_old.text, "FAIL contracts: stale receipt") != null);
+
+    // Case 4: inconsistent not_run_count vs named entries -> rejected.
+    rec.counts = .{ .total = 14, .passed = 14, .not_run_count = 4, .not_run = &.{.{ .name = "only_one", .need = "privileged" }} };
+    try writeReceipt(io, a, dir, rec, log_four);
+    const a_bad = try assess(a, io, dir, "contracts", sha);
+    try testing.expect(a_bad.why != null);
+    try testing.expect(std.mem.indexOf(u8, a_bad.why.?, "4 not run, 1 named") != null);
 }

@@ -437,6 +437,7 @@ const Taken = struct {
     arena: std.mem.Allocator,
     names: []const u8 = "",
     rows: usize = 0,
+    room: usize = std.math.maxInt(usize),
 
     fn columns(taken: *Taken) service.Columns {
         return .{ .ctx = taken, .schema = begin, .batch = more };
@@ -451,9 +452,23 @@ const Taken = struct {
 
     fn more(ctx: *anyopaque, batch: spine.arrow.Batch) anyerror!void {
         const taken: *Taken = @ptrCast(@alignCast(ctx));
+        if (batch.rows > taken.room - taken.rows) return error.ResultTooLarge;
         taken.rows += batch.rows;
     }
 };
+
+test "an answer in columns that is too large hears nothing of a file" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var pool: service.PersistentPool = .sized(256 << 20);
+    defer pool.deinit();
+    var taken: Taken = .{ .arena = a, .room = 1 };
+    const body = "{\"sql\":\"SELECT id FROM " ++ f ++ "\"}";
+    const got = try service.handleWithColumns(t.io, a, .empty, body, &pool, null, taken.columns());
+    try t.expectStringEndsWith(got, "\"hint\":\"raise the request's max_result_bytes (a byte count) " ++
+        "past this answer, or write the answer to output_url\"}");
+}
 
 test "answers in columns without SQL too" {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);

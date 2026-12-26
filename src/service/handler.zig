@@ -528,18 +528,20 @@ fn runSpine(
             .fsync = options.fsync,
             .staged = staged,
             .max_result_bytes = result_cap.bytes,
-        })
+        }) catch |err| switch (err) {
+            // This answer is in a file already, so the general hint, to write it to one, doesn't help.
+            error.ResultTooLarge => return tooLarge(
+                allocator,
+                result_cap.bytes,
+                "the limit is for this response, not for the file, which wasn't written: " ++
+                    "raise the request's max_result_bytes (a byte count) or leave it out",
+            ),
+            else => err,
+        }
     else
         answers.aggregate(setting, capped.allocator(), flags, asked);
     return result_cap.admit(allocator, answer catch |err| {
-        if (capped.hit) return resultTooLarge(allocator, result_cap);
-        // Only a write says so itself: it knows how long its response is before the file gets its name.
-        if (err == error.ResultTooLarge) return tooLarge(
-            allocator,
-            result_cap.bytes,
-            "the limit is for this response, not for the file, which wasn't written: " ++
-                "raise the request's max_result_bytes (a byte count) or leave it out",
-        );
+        if (capped.hit or err == error.ResultTooLarge) return resultTooLarge(allocator, result_cap);
         if (err == error.OutOfMemory) return err;
         if (err == error.ProfileUrlConflict) return refusedTrace(allocator, err);
         return if (asked != null) engineError(allocator, worker.nameOf(err, &diag), &diag) else explained(allocator, err, &diag, &said);

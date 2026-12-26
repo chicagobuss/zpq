@@ -3,6 +3,7 @@
 const std = @import("std");
 const lp = @import("liteparser_c");
 const regex = @import("../../core/expr/regex.zig");
+const sql_names = @import("../../core/expr/sql_names.zig");
 const Diag = @import("../../core/diag.zig").Diag;
 const tree = @import("tree.zig");
 const Name = @import("bind.zig").Name;
@@ -15,13 +16,22 @@ pub const Star = struct {
     table: ?[]const u8,
     exclude: []const *Node,
 
-    /// `diag` says which column in EXCLUDE there isn't.
-    pub fn of(node: *Node, names: []const Name, diag: ?*Diag) !Star {
+    /// `diag` says which table or column in EXCLUDE there isn't.
+    pub fn of(arena: std.mem.Allocator, node: *Node, names: []const Name, diag: ?*Diag) !Star {
         for (list(node.u.star.changes)) |change| return unsupported(diag, std.mem.span(change.u.function.name));
         const star: Star = .{
             .table = if (node.u.star.table) |table| std.mem.span(table) else null,
             .exclude = list(node.u.star.exclude),
         };
+        if (star.table) |table| {
+            const exists = table.len > 0 and for (names) |name| {
+                if (!name.there and std.ascii.eqlIgnoreCase(table, name.table)) break true;
+            } else false;
+            if (!exists) {
+                try noTable(arena, diag, table, names);
+                return error.ColumnsNoMatch;
+            }
+        }
         for (star.exclude) |one| {
             const ref = one.u.column_ref;
             for (names) |name| {
@@ -120,7 +130,10 @@ const Pick = union(enum) {
         const args = list(call.u.function.args);
         if (tree.unread(call.u.function, &.{ "name", "args" }) != null or args.len != 1) return refused(diag);
         return switch (args[0].kind) {
-            lp.LP_EXPR_STAR => if (args[0].u.star.changes.count > 0) refused(diag) else .{ .star = try .of(args[0], names, diag) },
+            lp.LP_EXPR_STAR => if (args[0].u.star.changes.count > 0)
+                refused(diag)
+            else
+                .{ .star = try .of(arena, args[0], names, diag) },
             lp.LP_EXPR_LITERAL_STRING => .{ .like = .{
                 .pattern = try .compile(arena, std.mem.span(args[0].u.literal.value), ""),
                 .scratch = .init(arena),
@@ -162,4 +175,39 @@ fn topOf(name: Name) []const u8 {
 fn unsupported(diag: ?*Diag, what: []const u8) error{UnsupportedQuery} {
     Diag.set(diag, "", .{ .unsupported = .of(what) });
     return error.UnsupportedQuery;
+}
+
+fn noTable(arena: std.mem.Allocator, diag: ?*Diag, missing: []const u8, names: []const Name) error{OutOfMemory}!void {
+    var miss: std.ArrayList(u8) = .empty;
+    try sql_names.writeName(arena, &miss, missing);
+    var seen: [16][]const u8 = undefined;
+    var count: usize = 0;
+    for (names) |name| {
+        if (name.there or name.table.len == 0) continue;
+        const dup = for (seen[0..count]) |one| {
+            if (std.mem.eql(u8, one, name.table)) break true;
+        } else false;
+        if (!dup and count < seen.len) {
+            seen[count] = name.table;
+            count += 1;
+        }
+    }
+    if (count == 0) {
+        Diag.refuse(diag, "`{s}.*` names no column", .{miss.items});
+        return;
+    }
+    if (count == 1) {
+        var one: std.ArrayList(u8) = .empty;
+        try sql_names.writeName(arena, &one, seen[0]);
+        Diag.refuse(diag, "`{s}.*` names no column; the table with columns here is `{s}`", .{ miss.items, one.items });
+        return;
+    }
+    var list_buf: std.ArrayList(u8) = .empty;
+    for (seen[0..count], 0..) |one, i| {
+        if (i > 0) try list_buf.appendSlice(arena, ", ");
+        try list_buf.append(arena, '`');
+        try sql_names.writeName(arena, &list_buf, one);
+        try list_buf.append(arena, '`');
+    }
+    Diag.refuse(diag, "`{s}.*` names no column; the tables with columns here are {s}", .{ miss.items, list_buf.items });
 }

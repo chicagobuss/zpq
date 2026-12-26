@@ -906,3 +906,116 @@ test "spine nested: some leaves of a group are copied, and what is left of a MAP
         };
     }
 }
+
+test "spine nested: a star for an unknown table is refused and names quoted tables that work" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const sample = try std.Io.Dir.cwd().readFileAlloc(io, nested, a, .limited(1 << 20));
+    const files = [_][]const u8{
+        "f.parquet",
+        "part-00000.parquet",
+        "what?.parquet",
+        "two.dots.parquet",
+        "select.parquet",
+    };
+    for (files) |name| try tmp.dir.writeFile(io, .{ .sub_path = name, .data = sample });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+
+    const expectBad = struct {
+        fn run(sql: []const u8, want_msg: ?[]const u8) !void {
+            var diag: Diag = .{};
+            var q: query.Query = undefined;
+            if (q.initSource(t.allocator, .{ .sql = sql }, null, .{}, null, &diag)) {
+                q.deinit();
+                return error.TestUnexpectedResult;
+            } else |err| {
+                try t.expectEqual(error.ColumnsNoMatch, err);
+                if (want_msg) |msg| try t.expectEqualStrings(msg, diag.detail.refused.get());
+            }
+        }
+    }.run;
+
+    const f_path = try std.fmt.allocPrint(a, "{s}/f.parquet", .{root});
+    // `f.*` beside `id` with alias `q` must be refused, never silently dropped; EXCLUDE checks table first.
+    try expectBad(
+        try std.fmt.allocPrint(a, "SELECT id, f.* FROM '{s}' q", .{f_path}),
+        "`f.*` names no column; the table with columns here is `q`",
+    );
+    try expectBad(
+        try std.fmt.allocPrint(a, "SELECT zz.* EXCLUDE (id) FROM '{s}'", .{f_path}),
+        "`zz.*` names no column; the table with columns here is `f`",
+    );
+    try expectBad(
+        try std.fmt.allocPrint(a, "SELECT zz.* FROM (SELECT id FROM '{s}')", .{f_path}),
+        "`zz.*` names no column",
+    );
+    try expectBad(
+        try std.fmt.allocPrint(a, "SELECT zz.* FROM '{s}' x JOIN '{s}' y ON x.id = y.id", .{ f_path, f_path }),
+        "`zz.*` names no column; the tables with columns here are `x`, `y`",
+    );
+
+    // A file without any column has no columns to expand; the message stays true there too.
+    const zero_path = zero: {
+        var meta = try metadata.open(a, sample);
+        meta.schema.shrinkRetainingCapacity(1);
+        meta.schema.items[0].num_children = 0;
+        meta.row_groups.clearRetainingCapacity();
+        meta.num_rows = 0;
+        var footer: thrift.Writer = .init(a);
+        try meta.write(&footer);
+        var len: [4]u8 = undefined;
+        std.mem.writeInt(u32, &len, @intCast(footer.bytes().len), .little);
+        try tmp.dir.writeFile(io, .{
+            .sub_path = "zero.parquet",
+            .data = try std.mem.concat(a, u8, &.{ "PAR1", footer.bytes(), &len, "PAR1" }),
+        });
+        break :zero try tmp.dir.realPathFileAlloc(io, "zero.parquet", a);
+    };
+    try expectBad(
+        try std.fmt.allocPrint(a, "SELECT b.* FROM '{s}' a CROSS JOIN '{s}' b", .{ f_path, zero_path }),
+        "`b.*` names no column; the table with columns here is `a`",
+    );
+    try expectBad(
+        try std.fmt.allocPrint(a, "SELECT b.* FROM '{s}' b", .{zero_path}),
+        "`b.*` names no column",
+    );
+
+    // Long missing names and table aliases (129 and 3,000 chars, plain and with quotes) refuse cleanly.
+    const a129: [129]u8 = @splat('a');
+    const a3000: [3000]u8 = @splat('a');
+    const long_names = [_][]const u8{
+        &a129,
+        &a3000,
+        try std.fmt.allocPrint(a, "\"a\"\"{s}\"", .{a129[0..126]}),
+        try std.fmt.allocPrint(a, "\"a\"\"{s}\"", .{a3000[0..2997]}),
+    };
+    for (long_names) |name| {
+        try expectBad(try std.fmt.allocPrint(a, "SELECT {s}.* FROM '{s}'", .{ name, f_path }), null);
+        try expectBad(try std.fmt.allocPrint(a, "SELECT zz.* FROM '{s}' {s}", .{ f_path, name }), null);
+    }
+
+    // Every suggested table name works when typed back with `.*`.
+    const cases = [_]struct { from: []const u8, shown: []const u8 }{
+        .{ .from = try std.fmt.allocPrint(a, "'{s}/part-00000.parquet'", .{root}), .shown = "\"part-00000\"" },
+        .{ .from = try std.fmt.allocPrint(a, "'{s}/what?.parquet'", .{root}), .shown = "\"what?\"" },
+        .{ .from = try std.fmt.allocPrint(a, "'{s}/two.dots.parquet'", .{root}), .shown = "\"two.dots\"" },
+        .{ .from = try std.fmt.allocPrint(a, "'{s}/select.parquet'", .{root}), .shown = "\"select\"" },
+        .{ .from = try std.fmt.allocPrint(a, "'{s}' \"my t\"", .{f_path}), .shown = "\"my t\"" },
+    };
+    for (cases) |case| {
+        const bad = try std.fmt.allocPrint(a, "SELECT zz.* FROM {s}", .{case.from});
+        const msg = try std.fmt.allocPrint(
+            a,
+            "`zz.*` names no column; the table with columns here is `{s}`",
+            .{case.shown},
+        );
+        try expectBad(bad, msg);
+        const good = try std.fmt.allocPrint(a, "SELECT {s}.* FROM {s} LIMIT 1", .{ case.shown, case.from });
+        const out = try answer(a, .{ .sql = good }, .{}, null);
+        try t.expect(std.mem.indexOf(u8, out, "\"id\":") != null);
+    }
+}

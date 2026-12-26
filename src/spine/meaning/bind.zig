@@ -3689,7 +3689,7 @@ const Binder = struct {
             const node = expression(column);
             if (node.kind == lp.LP_EXPR_STAR) {
                 _ = try b.parts(node.u.star, &.{ "table", "exclude", "changes" });
-                const star: stars.Star = try .of(node, input.columns, b.programs.diag);
+                const star: stars.Star = try .of(b.arena, node, input.columns, b.programs.diag);
                 // The columns of one table keep their names, also two that only letter case tells apart.
                 const own: ?usize = if (select_.joined) null else items.items.len;
                 for (input.columns, 0..) |name, slot| {

@@ -58,6 +58,7 @@ pub const Entry = struct {
     before: []u8 = &.{},
     /// Other parts of the object, by where they begin: whole Bloom filters. They are spare too.
     parts: std.AutoHashMapUnmanaged(u64, []u8) = .empty,
+    parts_bytes: usize = 0,
     node: std.DoublyLinkedList.Node = .{},
     /// While something of it is spare.
     spare_node: std.DoublyLinkedList.Node = .{},
@@ -72,6 +73,11 @@ pub const Entry = struct {
 
     fn hasSpare(e: *const Entry) bool {
         return !e.isWhole() and (e.before.len > 0 or e.parts.count() > 0);
+    }
+
+    /// Spare bytes held by this entry (`before` and `parts`).
+    fn spareBytes(e: *const Entry) usize {
+        return if (e.isWhole()) 0 else e.before.len + e.parts_bytes;
     }
 
     /// What it takes beside its spare bytes.
@@ -162,6 +168,7 @@ pub const MetaCache = struct {
         }
         e.parts.deinit(self.allocator);
         e.parts = .empty;
+        e.parts_bytes = 0;
         self.held.getPtr(.spare).* -= n;
     }
 
@@ -169,8 +176,11 @@ pub const MetaCache = struct {
     fn makeRoom(self: *MetaCache, bytes: usize, worth: Worth, mine: ?*Entry) bool {
         var staying: usize = bytes;
         for (std.enums.values(Worth)) |one| {
-            if (@backingInt(one) > @backingInt(worth)) staying += self.held.get(one);
+            if (@backingInt(one) > @backingInt(worth)) staying +|= self.held.get(one);
         }
+        if (worth == .spare) if (mine) |e| {
+            staying +|= e.spareBytes();
+        };
         if (bytes > self.budget / 4 or staying > self.budget) return false;
         while (self.size() + bytes > self.budget) {
             if (self.whole.first) |node| {
@@ -395,6 +405,7 @@ pub const MetaCache = struct {
         const own = self.allocator.dupe(u8, bytes) catch return;
         const listed = e.hasSpare();
         e.parts.put(self.allocator, offset, own) catch return self.allocator.free(own);
+        e.parts_bytes += own.len;
         self.held.getPtr(.spare).* += own.len;
         if (!listed) self.spare.append(&e.spare_node);
     }
@@ -668,4 +679,37 @@ test "MetaCache: nobody is asked for memory while the cache is locked" {
         try testing.expectEqual(expected[1], got.?.total_size);
         for (got.?.block[got.?.etag_len..]) |byte| try testing.expectEqual(expected[2], byte);
     }
+}
+
+test "MetaCache: an entry's part that cannot fit beside its own spare bytes evicts nothing else" {
+    var cache: MetaCache = .init(testing.allocator, 100_000);
+    defer cache.deinit();
+    const whole_bytes: [5_000]u8 = @splat(0);
+    const whole: End = .{ .etag = "one", .total_size = 5_000, .bytes = &whole_bytes, .footer = 10, .lasting = 0 };
+    const large_bytes: [500]u8 = @splat(2);
+    const large: End = .{ .etag = "one", .total_size = 1 << 20, .bytes = &large_bytes, .footer = 10, .lasting = 400 };
+    const part: [20_000]u8 = @splat(1);
+
+    try cache.put(tio, "b", "small", whole);
+    try cache.put(tio, "b", "other", large);
+    try cache.put(tio, "b", "mine", large);
+    cache.keep(tio, "b", "other", "one", 0, part[0..10_000]);
+    for (0..4) |i| cache.keep(tio, "b", "mine", "one", i * 20_000, &part);
+    // `mine` holds 100 (`before`) + 80,000 (`parts`) = 80,100 spare bytes; adding 20,000 cannot fit in 100,000
+    // even if `small` and `other`'s spare bytes were evicted, so neither may be touched.
+    const size_before = cache.size();
+    const evictions_before = cache.snapshotStats().evictions;
+    cache.keep(tio, "b", "mine", "one", 80_000, &part);
+
+    try testing.expect(!cache.has(tio, "b", "mine", "one", 80_000, part.len));
+    try testing.expectEqual(size_before, cache.size());
+    try testing.expectEqual(evictions_before, cache.snapshotStats().evictions);
+    try testing.expect(cache.has(tio, "b", "small", "one", 0, whole_bytes.len));
+    try testing.expect(cache.has(tio, "b", "other", "one", 0, 10_000));
+    try testing.expect(cache.has(tio, "b", "other", "one", large.total_size - 500, 100));
+    for (0..4) |i| try testing.expect(cache.has(tio, "b", "mine", "one", i * 20_000, part.len));
+
+    // A smaller part that DOES fit once `small` and `other`'s spare bytes go still succeeds.
+    cache.keep(tio, "b", "mine", "one", 80_000, part[0..10_000]);
+    try testing.expect(cache.has(tio, "b", "mine", "one", 80_000, 10_000));
 }

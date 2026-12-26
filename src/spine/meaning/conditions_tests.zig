@@ -308,6 +308,8 @@ const in_sql =
     \\TIMESTAMP_MS
     \\  ? = '2024-01-02 03:04:05.1234' => never
     \\  ? >= '2024-01-02 03:04:05.1234' => int64 > 1704164645123
+    \\  ? IN ('2024-01-02', '2024-01-02 03:04:05.1234') => i64 (int64 = 1704153600000 OR never)
+    \\  ? NOT IN ('2024-01-02', '2024-01-02 03:04:05.1234') => i64 (int64 <> 1704153600000 AND always)
     \\TIMESTAMP
     \\  ? = '2024-01-02 03:04:05' => int64 = 1704164645000000
     \\  ? = '2024-01-02' => int64 = 1704153600000000
@@ -343,6 +345,11 @@ const in_flags =
     \\  ? < 5.5 => int32 <= 5
     \\  ? = make => BadValue
     \\  ? = 5e0 => int32 = 5
+    \\  (? + 1) = 2 => BadOperator
+    \\  nope = 1 => UnknownColumn
+    \\  ? BETWEEN 5 AND NULL => (int32 >= 5 AND (NULL))
+    \\  NOT ? BETWEEN 5 AND NULL => (int32 < 5 OR (NULL))
+    \\  NOT ? IN (1, NULL) => (int32 <> 1 AND NULL)
     \\UBIGINT
     \\  ? < 0 => never
     \\FLOAT
@@ -366,6 +373,17 @@ const in_flags =
     \\  ? = 'col0' => string = 'col0'
     \\  ? IN (a, 5, 'b') => string (string = 'a' OR string = '5' OR string = 'b')
     \\  ? LIKE a% => LIKE prefix 'a'
+    \\  ? LIKE 'a%' AND ? != '100%' => (string <> '100%' AND LIKE prefix 'a')
+    \\  NOT ? LIKE NULL => (NULL)
+    \\  ? = 'it''s' => string = 'it's'
+    \\  ? = 'a || b' => string = 'a || b'
+    \\  ? = 'ab' || 'c' => BadValue
+    \\  ? = 'a' 'b' => BadValue
+    \\  ? = upper('abc') => BadValue
+    \\  ? LIKE 'a%' ESCAPE '!' => BadValue
+    \\  ? LIKE col0 => BadValue
+    \\  ? IN ('a', col0) => BadValue
+    \\  ? BETWEEN 'a' AND col0 => BadValue
     \\UUID
     \\  ? = a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11 => string = '\xa0\xee\xbc\x99\x9c\x0bN\xf8\xbbmk\xb9\xbd8\x0a\x11'
     \\DATE

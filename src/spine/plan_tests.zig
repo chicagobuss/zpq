@@ -1321,6 +1321,15 @@ test "plan: what several sets are made of is read once if it could change" {
 
 test "plan: the sets of a GROUP BY multiply, and each comes out in its turn" {
     for ([_][3][]const u8{
+        .{ "a", "GROUPING SETS ((a),)", "a; " },
+        .{ "a", "GROUPING SETS ((a,))", "a; " },
+        .{ "a, b", "GROUPING SETS (a, b,)", "a; b; " },
+        .{ "a", "ROLLUP (a,)", "a; -; " },
+        .{ "a", "GROUPING SETS ((a), ())", "a; -; " },
+        .{ "a", "ROLLUP (a),", "a; -; " },
+        .{ "a", "cube (a),", "a; -; " },
+        .{ "a, b", "ROLLUP (a), b,", "a b; b; " },
+        .{ "a", "GROUPING SETS ((a), ()),", "a; -; " },
         .{ "a, b", "ROLLUP (a, b)", "a b; a; -; " },
         .{ "a, b", "CUBE (a, b)", "a b; b; a; -; " },
         .{ "a, b, d", "a, ROLLUP (b, d)", "a b d; a b; a; " },
@@ -1353,6 +1362,30 @@ test "plan: the sets of a GROUP BY multiply, and each comes out in its turn" {
             try got.append(a, ' ');
         }
         try t.expectEqualStrings(case[2], got.items[0..last]);
+    }
+}
+
+test "plan: only a list with grouping sets allows a final comma in GROUP BY" {
+    for ([_][]const u8{
+        "GROUPING SETS ()",
+        "GROUPING SETS ((a),,(b))",
+        "GROUPING SETS (,(a))",
+        "GROUPING SETS ((,a))",
+        "ROLLUP ()",
+        "CUBE ()",
+        "ROLLUP (a,,b)",
+        "ROLLUP (,a)",
+        "ROLLUP (a),,",
+        "a,",
+        "abs(a),",
+    }) |group| {
+        var arena: std.heap.ArenaAllocator = .init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+        defer lp.arena_destroy(parse);
+        const sql = try std.fmt.allocPrint(a, "SELECT a, count(*) FROM t GROUP BY {s}", .{group});
+        try t.expectError(error.SqlParseError, explained(a, parse, sql, .{}));
     }
 }
 

@@ -1084,6 +1084,7 @@ static int lp_parse_internal(const char *sql, arena_t *arena,
     ctx->error_code = -1;
     ctx->arena = arena;
     ctx->tolerant = tolerant;
+    ctx->forms = forms;
     ctx->sql_start = sql;
     ctx->cur_pos.offset = 0;
     ctx->cur_pos.line = 1;

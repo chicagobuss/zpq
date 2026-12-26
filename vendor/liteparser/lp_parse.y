@@ -26,16 +26,7 @@
 // Syntax error handler
 %syntax_error {
   UNUSED_PARAMETER(yymajor);
-  if( TOKEN.z[0] ){
-    LpSrcPos end = TOKEN.pos;
-    end.col += TOKEN.n;
-    end.offset += TOKEN.n;
-    lp_error(ctx, LP_ERR_SYNTAX, end, "%u:%u: near \"%.*s\": syntax error",
-             TOKEN.pos.line, TOKEN.pos.col, TOKEN.n, TOKEN.z);
-  }else{
-    lp_error(ctx, LP_ERR_INCOMPLETE, ctx->cur_pos, "%u:%u: incomplete input",
-             ctx->cur_pos.line, ctx->cur_pos.col);
-  }
+  lp_unexpected(ctx, TOKEN);
 }
 
 %stack_overflow {
@@ -60,6 +51,19 @@
 #define yytestcase(X)
 #define YYPARSEFREENEVERNULL 1
 #define YYMALLOCARGTYPE size_t
+
+static void lp_unexpected(LpParseContext *ctx, LpToken TOKEN){
+  if( TOKEN.z[0] ){
+    LpSrcPos end = TOKEN.pos;
+    end.col += TOKEN.n;
+    end.offset += TOKEN.n;
+    lp_error(ctx, LP_ERR_SYNTAX, end, "%u:%u: near \"%.*s\": syntax error",
+             TOKEN.pos.line, TOKEN.pos.col, TOKEN.n, TOKEN.z);
+  }else{
+    lp_error(ctx, LP_ERR_INCOMPLETE, ctx->cur_pos, "%u:%u: incomplete input",
+             ctx->cur_pos.line, ctx->cur_pos.col);
+  }
+}
 
 static void *lp_parser_stack_realloc(void *pOld, size_t newSize, LpParseContext *ctx){
   (void)ctx;
@@ -793,6 +797,22 @@ nulls(A) ::= .                  {A = LP_SORT_UNDEFINED;}
 %type groupby_opt {struct {LpNodeList *list; int all;}}
 groupby_opt(A) ::= .                       {A.list = 0; A.all = 0;}
 groupby_opt(A) ::= GROUP BY nexprlist(X).  {A.list = X; A.all = 0;}
+// Only lists with grouping sets have allowed a final comma.
+group_comma ::= COMMA.
+group_comma ::= LAST_COMMA.
+groupby_opt(A) ::= GROUP BY nexprlist(X) group_comma. {
+  A.list = X; A.all = 0;
+  int sets = 0;
+  for(int i=0; (ctx->forms & LP_ALL_FORMS) && X && i<X->count; ++i){
+    LpNode *key = X->items[i];
+    if( !key || key->kind!=LP_EXPR_FUNCTION ) continue;
+    const char *name = key->u.function.name;
+    sets = name && (!strcasecmp(name,"ROLLUP") || !strcasecmp(name,"CUBE") ||
+                    !strcasecmp(name,"GROUPING SETS"));
+    if( sets ) break;
+  }
+  if( !sets ) lp_unexpected(ctx, yyLookaheadToken);
+}
 groupby_opt(A) ::= GROUP BY ALL.           {A.list = 0; A.all = 1;}
 
 %type having_opt {LpNode*}

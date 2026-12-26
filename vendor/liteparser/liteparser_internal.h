@@ -112,6 +112,7 @@ typedef struct LpParseContext {
 
     /* Tolerant mode (error recovery) */
     int         tolerant;      /* if non-zero, continue past errors */
+    int         forms;         /* extra syntax accepted by this caller */
     LpErrorList all_errors;    /* accumulated errors in tolerant mode */
 } LpParseContext;
 

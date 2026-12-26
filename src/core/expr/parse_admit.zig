@@ -502,6 +502,8 @@ test "the parser gives its later forms only to a caller who knows them" {
         "SELECT x.a FROM t, LATERAL (SELECT t.a) x",
         "SELECT count(*) FROM t GROUP BY GROUPING SETS (a, ())",
         "SELECT sum(a,) FROM t",
+        "SELECT count(*) FROM t GROUP BY ROLLUP (a), HAVING count(*) > 0",
+        "SELECT * FROM (SELECT a FROM t GROUP BY CUBE (a),)",
         "SELECT count(*) FROM t GROUP BY ROLLUP ((a, b,))",
     }) |form| {
         errdefer std.debug.print("{s}\n", .{form});

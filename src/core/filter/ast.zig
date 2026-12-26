@@ -263,6 +263,29 @@ pub const NullCheck = struct {
 /// the fast kinds (prefix/suffix/contains/exact) or the raw pattern for
 /// `.general`. No ESCAPE clause: `%`/`_` are always wildcards.
 pub const LikeKind = enum { exact, prefix, suffix, contains, general };
+/// Classify a LIKE pattern into a fast kind + its literal operand, or
+/// `.general` (raw pattern) when `_` or interior `%` are present.
+pub fn classifyLike(pat: []const u8) struct { kind: LikeKind, operand: []const u8 } {
+    const has_pct = std.mem.indexOfScalar(u8, pat, '%') != null;
+    const has_us = std.mem.indexOfScalar(u8, pat, '_') != null;
+    if (!has_pct and !has_us) return .{ .kind = .exact, .operand = pat };
+    if (!has_us) {
+        // prefix `abc%`: trailing % is the only %, doesn't lead with %.
+        if (pat.len >= 1 and pat[pat.len - 1] == '%' and pat[0] != '%' and
+            std.mem.indexOfScalar(u8, pat[0 .. pat.len - 1], '%') == null)
+            return .{ .kind = .prefix, .operand = pat[0 .. pat.len - 1] };
+        // suffix `%abc`: leading % is the only %.
+        if (pat.len >= 1 and pat[0] == '%' and
+            std.mem.indexOfScalar(u8, pat[1..], '%') == null)
+            return .{ .kind = .suffix, .operand = pat[1..] };
+        // contains `%abc%`: % at both ends, none between.
+        if (pat.len >= 2 and pat[0] == '%' and pat[pat.len - 1] == '%' and
+            std.mem.indexOfScalar(u8, pat[1 .. pat.len - 1], '%') == null)
+            return .{ .kind = .contains, .operand = pat[1 .. pat.len - 1] };
+    }
+    return .{ .kind = .general, .operand = pat };
+}
+
 pub const LikeMatch = struct {
     col_idx: usize,
     kind: LikeKind,

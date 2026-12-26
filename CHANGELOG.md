@@ -13,42 +13,44 @@ carry incorrect statistics. [Which files, and what to do](docs/statistics-trust.
 
 ### How much faster?
 
-With 16 workers and warm inputs, 0.7.0 was faster on 373 of 464 cases, including
+With 16 workers and warm inputs, 0.7.0 was faster on 369 of 464 cases, including
 40 of 43 ClickBench queries. The geometric mean of the per-query time ratios
-(0.7.0 ÷ 0.6.4) was 0.714 overall and 0.575 on ClickBench.
+(0.7.0 ÷ 0.6.4) was 0.72 overall and 0.58 on ClickBench.
 
 The table sums wall times in seconds, so long queries count for more. A speedup of 2×
 means 0.7.0 took half as long. Ratios use the unrounded times.
 
 | Suite | Faster on 0.7.0 | 0.7.0 | 0.6.4 | Speedup |
 |---|---:|---:|---:|---:|
-| ClickBench | 40/43 | 8.352 | 12.920 | 1.55× |
-| Study | 310/390 | 27.513 | 37.413 | 1.36× |
-| Local reads | 9/14 | 0.198 | 0.204 | 1.03× |
-| PDS-H | 7/8 | 0.810 | 1.011 | 1.25× |
-| Votes | 1/1 | 0.065 | 0.070 | 1.08× |
-| All reads | 367/456 | 36.937 | 51.618 | 1.40× |
-| Disk writes | 6/8 | 0.617 | 0.666 | 1.08× |
+| ClickBench | 40/43 | 8.37 | 12.92 | 1.54× |
+| Study | 307/390 | 27.67 | 37.41 | 1.35× |
+| Local reads | 7/14 | 0.207 | 0.204 | 0.99× |
+| PDS-H | 7/8 | 0.802 | 1.01 | 1.26× |
+| Votes | 1/1 | 0.066 | 0.070 | 1.07× |
+| All reads | 362/456 | 37.11 | 51.62 | 1.39× |
+| Disk writes | 7/8 | 0.611 | 0.666 | 1.09× |
 
 Study runs 15 query shapes across 26 datasets. PDS-H runs Q1 and Q6 on four versions of the
 lineitem table. The eight disk writes are separate from the read totals.
 
 Each query ran in a fresh process after warm-up. Wall time includes startup and excludes answer
 checking. The input was in the page cache (for ClickBench, the pages needed by the query).
-The comparison uses saved 0.6.4 medians from three runs on the same machine on 13 December.
-For 0.7.0 we ran 79 previously slow or borderline cases three times. The rest ran once, with two
-more runs for the nine that took over 5% and over 2 ms longer than 0.6.4 at first. That makes 88
-cases with three runs. We used the median of the available runs for each query. The 0.7.0 runs
-used a build from 26 December. The fixes made after it weren't meant to change speed, but single
-times can differ in the released program.
+Times are medians of three runs on the same machine, 0.6.4 on 13 December and 0.7.0 on
+26 December. For 19 cases of 0.7.0 we took five, because the slowest of the first three took over
+20% longer than the fastest. In 0.6.4 that was so for 24 cases, which we didn't run again. The
+same query typically varies by about 4% from run to run. A few fixes came after these runs and
+haven't been timed. They change copies that put small row groups together, how zpq skips row groups
+in files with Bloom filters and in remote files with dictionaries, and a check of the columns'
+paths when a file is opened.
 
 When the files have to come from disk, the gain is much smaller. With none of the input in the page
-cache, 0.7.0 was faster on 285 of 463 cases, including 32 of 42 ClickBench queries, and took 66.5 s
-in total instead of 73.8 s (medians of three runs each). The geometric mean was 0.923 overall and
-0.799 on ClickBench. 57 cases were slower by more than 10% and more than 5 ms, the worst by 1.56×
-(Study `rg64k_10m/q09_grp_cd`, from 191 to 298 ms). ClickBench 22 isn't counted, because our check
-for disturbed runs rejected it for both versions. Its steady runs took about 2.2 s, against 1.8 s
-in 0.6.4.
+cache, 0.7.0 was faster on 285 of 463 cases, including 32 of 42 ClickBench queries, and took 66.6 s
+in total instead of 73.8 s (medians of three runs each, or five for 19 cases of 0.7.0). In 13 cases
+of 0.7.0 the disk had slowed down to about 60 MB/s in some runs. We left those out and ran 11 of
+the cases again. The geometric mean was 0.93 overall and 0.82 on ClickBench. 59 cases were slower
+by more than 10% and more than 5 ms, the worst by 1.6× (Study `rg64k_10m/q09_grp_cd`, from 191 to
+301 ms). ClickBench 22 isn't counted, because our check for disturbed runs rejected it for both
+versions. Its steady runs took about 2.2 s with a build a few hours older, against 1.8 s in 0.6.4.
 
 ### What's new
 
@@ -260,55 +262,57 @@ in 0.6.4.
 
 ### Where queries took longer
 
-With warm inputs, 91 cases took longer than in 0.6.4, 40 of them by more than 10% and more than 5 ms.
-Most of the 40 are from Study: 14 look for the ten groups with the most rows, and 16 count distinct values, as
-ClickBench 8 does. The largest slowdown is 1.82×, from 29.5 to 53.8 ms.
+With warm inputs, 95 cases took longer than in 0.6.4, 42 of them by more than 10% and more than 5 ms.
+Most of the 42 are from Study: 15 look for the ten groups with the most rows, and 14 count distinct values, as
+ClickBench 8 does. The largest slowdown is 1.8×, from 30 to 54 ms.
 
-The table gives wall times in milliseconds, largest relative slowdown first. ClickBench starts
-at query 0. Study names identify the dataset and query shape in [the benchmark suite](bench/suites.py).
+The table gives wall times in milliseconds, largest relative slowdown first (by the unrounded times). ClickBench
+starts at query 0. Study names identify the dataset and query shape in [the benchmark suite](bench/suites.py).
 
 | Query | 0.7.0 | 0.6.4 |
 |---|---:|---:|
-| Study `i32_100k/q02_topc_w30` | 53.77 | 29.51 |
-| Study `carduniq/q09_grp_cd` | 261.22 | 152.64 |
-| Study `card100k/q02_topc_w30` | 52.07 | 30.61 |
-| Study `compzipf/q01_topc` | 110.34 | 68.59 |
-| Study `lstr100k/q07_cd_x` | 16.36 | 10.23 |
-| Study `lstr1m/q07_cd_x` | 15.94 | 10.24 |
-| Study `card10m/q07_cd_x` | 24.25 | 15.77 |
-| Study `comp100k/q01_topc` | 35.03 | 22.93 |
-| Study `sorted10m/q01_topc` | 78.49 | 52.62 |
-| ClickBench 8 | 318.83 | 216.52 |
-| Study `comp100k/q06_grp_full` | 96.56 | 67.42 |
-| Study `card10m/q09_grp_cd` | 222.02 | 157.76 |
-| Study `sstr10m/q07_cd_x` | 20.73 | 15.22 |
-| Study `sstr100k/q02_topc_w30` | 86.77 | 64.19 |
-| Study `files50_100k/q01_topc` | 42.69 | 31.66 |
-| Study `rg64k_10m/q09_grp_cd` | 220.38 | 163.94 |
-| Study `sorted10m/q09_grp_cd` | 191.93 | 144.47 |
-| Study `nulls100k/q09_grp_cd` | 251.97 | 191.72 |
-| Study `sstr10m/q02_topc_w30` | 87.80 | 66.94 |
-| Study `files50_100k/q02_topc_w30` | 48.76 | 37.22 |
-| Study `comp100k/q14_topsum` | 72.94 | 57.06 |
-| Study `nulls100k/q02_topc_w30` | 54.84 | 43.26 |
-| Study `plainsstr100k/q07_cd_x` | 44.91 | 35.57 |
-| Study `plainsstr100k/q02_topc_w30` | 82.32 | 65.25 |
-| Study `sorted10m/q02_topc_w30` | 44.95 | 36.00 |
-| Study `plain100k/q07_cd_x` | 45.42 | 36.66 |
-| Study `sstr10m/q14_topsum` | 232.48 | 188.81 |
-| Study `i32_100k/q09_grp_cd` | 169.75 | 140.28 |
-| Study `sorted10m/q08_cd_k` | 67.92 | 57.48 |
-| Study `sstr100k/q03_topc_w1` | 36.59 | 31.17 |
-| Study `card100k/q09_grp_cd` | 165.87 | 142.85 |
-| Study `files50_100k/q09_grp_cd` | 168.60 | 146.36 |
-| Study `compzipf/q14_topsum` | 119.61 | 104.42 |
-| Study `sstr100k/q14_topsum` | 210.75 | 186.25 |
-| ClickBench 22 | 499.30 | 441.38 |
-| Study `compzipf/q02_topc_w30` | 66.31 | 58.70 |
-| Study `compzipf/q06_grp_full` | 152.19 | 135.11 |
-| PDS-H `ours-snappy-sf10/1` | 88.26 | 78.45 |
-| Study `plain100k/q09_grp_cd` | 151.13 | 134.54 |
-| Study `nullszipf/q14_topsum` | 106.54 | 96.69 |
+| Study `i32_100k/q02_topc_w30` | 54 | 30 |
+| Study `card100k/q02_topc_w30` | 53 | 31 |
+| Study `carduniq/q09_grp_cd` | 264 | 153 |
+| Study `compzipf/q01_topc` | 115 | 69 |
+| Study `sorted10m/q01_topc` | 82 | 53 |
+| Study `comp100k/q01_topc` | 36 | 23 |
+| ClickBench 8 | 316 | 217 |
+| Study `comp100k/q06_grp_full` | 97 | 67 |
+| Study `card10m/q09_grp_cd` | 223 | 158 |
+| Study `sstr100k/q02_topc_w30` | 88 | 64 |
+| Study `files50_100k/q01_topc` | 43 | 32 |
+| Study `rg64k_10m/q09_grp_cd` | 223 | 164 |
+| Study `sstr10m/q07_cd_x` | 21 | 15 |
+| Study `sorted10m/q09_grp_cd` | 195 | 144 |
+| Study `nulls100k/q09_grp_cd` | 257 | 192 |
+| Study `sstr10m/q02_topc_w30` | 89 | 67 |
+| Study `files50_100k/q02_topc_w30` | 49 | 37 |
+| Local reads `bench100/B1_fullscan` | 34 | 26 |
+| Study `sorted10m/q02_topc_w30` | 46 | 36 |
+| Study `plainsstr100k/q07_cd_x` | 45 | 36 |
+| Study `sstr10m/q14_topsum` | 240 | 189 |
+| Study `comp100k/q14_topsum` | 72 | 57 |
+| Study `plain100k/q07_cd_x` | 46 | 37 |
+| Study `nulls100k/q02_topc_w30` | 54 | 43 |
+| Study `plainsstr100k/q02_topc_w30` | 81 | 65 |
+| Study `sorted10m/q08_cd_k` | 70 | 57 |
+| Study `i32_100k/q09_grp_cd` | 169 | 140 |
+| Study `sstr10m/q03_topc_w1` | 39 | 32 |
+| Study `sstr100k/q03_topc_w1` | 37 | 31 |
+| Study `card100k/q09_grp_cd` | 170 | 143 |
+| Study `plain100k/q09_grp_cd` | 155 | 135 |
+| ClickBench 22 | 509 | 441 |
+| Study `sstr10m/q09_grp_cd` | 393 | 342 |
+| Study `files50_100k/q09_grp_cd` | 168 | 146 |
+| Study `compzipf/q02_topc_w30` | 67 | 59 |
+| Study `nullszipf/q14_topsum` | 110 | 97 |
+| Study `heavy/q14_topsum` | 145 | 127 |
+| Study `compzipf/q06_grp_full` | 153 | 135 |
+| Study `sstr100k/q14_topsum` | 211 | 186 |
+| Study `compzipf/q14_topsum` | 118 | 104 |
+| Study `carduniq/q14_topsum` | 161 | 143 |
+| PDS-H `ours-snappy-sf10/1` | 88 | 78 |
 
 ### Fixed
 
@@ -361,6 +365,11 @@ at query 0. Study names identify the dataset and query shape in [the benchmark s
 - An S3-compatible store could return HTTP 200 with a namespaced XML error while completing a
   multipart upload. 0.6.4 could report success without writing the object. zpq now checks the
   completion body and never guesses another writer's upload ID.
+- Copying several small Parquet files into one could fail in 0.6.4 if the files spell a nullable column differently,
+  such as `s` and `S`: `SELECT *` over them with `-o` ended with an error such as `ShortDecode`, though the files are
+  valid. In rare cases it ended with exit 0 and a file that nothing can read. If you have combined such files with
+  0.6.4, read the result once to check it. 0.7.0 copies all rows and NULLs, and the column is called as in the first
+  file. Only dictionary-coded columns in data pages of version 1 were affected.
 - Repeated or joined columns no longer produce duplicate Parquet field IDs. Copying part of a MAP
   or VARIANT drops the annotation that made some outputs unreadable. Integer `round(max(x), -1)`
   keeps the integer type. Unsigned arithmetic over extrema checks the unsigned range.

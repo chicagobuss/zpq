@@ -478,7 +478,7 @@ pub const ParquetSink = struct {
             .elements = self.out_elems.?,
             .leaves = self.leaves,
             .options = self.settled(),
-        }, lease, workers, on, if (on) &self.encode_ns else null, self.profiler);
+        }, lease, workers, on, if (on) &self.encode_ns else null, self.profiler, self.ensureFdCache());
     }
 
     fn writeFn(ctx: *anyopaque, offer: C.Offer) anyerror!void {

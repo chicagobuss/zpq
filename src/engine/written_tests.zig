@@ -867,3 +867,180 @@ test "written files: a row group isn't given back while a helper has some of its
         } else return error.HelperNeverCame;
     }
 }
+
+test "written files: filtered whole row groups with two workers keep descriptors for block sharing" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const file_bytes = try fileOf(a, &.{ 2000, 2000, 2000, 2000, 2000, 2000, 2000, 2000 });
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.parquet", .data = file_bytes });
+
+    const ShareTarget = struct {
+        file_bytes: []const u8,
+        out: std.ArrayList(u8) = .empty,
+        share_enabled: bool = true,
+        dup_succeeds: bool = true,
+        dups: std.atomic.Value(usize) = .init(0),
+        closes: std.atomic.Value(usize) = .init(0),
+        kernel_calls: usize = 0,
+
+        fn write(ctx: *anyopaque, bytes: []const u8) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            try self.out.appendSlice(t.allocator, bytes);
+        }
+        fn reset(ctx: *anyopaque) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.out.clearRetainingCapacity();
+        }
+        fn copyRange(
+            ctx: *anyopaque,
+            _: std.posix.fd_t,
+            offset: u64,
+            len: usize,
+            st: ?frame.RawRowGroup.Stamp,
+        ) anyerror!usize {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (st == null) return error.MissingStamp;
+            self.kernel_calls += 1;
+            const off: usize = @intCast(offset);
+            try self.out.appendSlice(t.allocator, self.file_bytes[off..][0..len]);
+            return len;
+        }
+        fn dupFd(ctx: *anyopaque, fd: std.posix.fd_t) ?std.posix.fd_t {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (!self.dup_succeeds) return null;
+            _ = self.dups.fetchAdd(1, .monotonic);
+            return fd;
+        }
+        fn closeFd(ctx: *anyopaque, _: std.posix.fd_t) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            _ = self.closes.fetchAdd(1, .monotonic);
+        }
+        fn target(self: *@This()) parquet.Target {
+            return .{
+                .ctx = self,
+                .write = write,
+                .reset = reset,
+                .copy_range = if (self.share_enabled) copyRange else null,
+                .dup_fd = if (self.share_enabled) dupFd else null,
+                .close_fd = if (self.share_enabled) closeFd else null,
+            };
+        }
+    };
+
+    // 1. Deterministic out-of-order keeper path: segment 3 arrives while segment 0 is still open,
+    //    so `parquet_keeper.Store.wholeOf` retains the frame before `ParquetSink` sees it.
+    {
+        var hands: Hands = undefined;
+        try hands.init(a);
+        const fake_fd: std.posix.fd_t = @import("std").mem.zeroes(std.posix.fd_t);
+        const stamp: frame.RawRowGroup.Stamp = .{
+            .dev = 1,
+            .ino = 2,
+            .size = hands.source.len,
+            .mtime_sec = 3,
+            .mtime_nsec = 4,
+        };
+        var share: ShareTarget = .{ .file_bytes = hands.source, .share_enabled = true };
+        defer share.out.deinit(t.allocator);
+        {
+            var sink = parquet.ParquetSink.initTarget(fields, null, share.target());
+            defer sink.deinit();
+            sink.options = .{ .cuts = .{ .rows = 2000 }, .recoded_at_once = 1 };
+            const to = sink.sink();
+            try to.begin.?(to.ctx, .{ .allocator = t.allocator, .bytes = 1 << 20 });
+            const own = (try to.keep.?(to.ctx, .{ .allocator = t.allocator, .bytes = 1 << 20 }, 3)).?;
+            defer own.step.deinit(own.step.ctx);
+            var workers: [3]c.StepWorker = undefined;
+            for (&workers, 0..) |*w, n| w.* = own.step.worker(own.step.ctx, n);
+            for (Hands.turns, hands.tiles) |turn, tile| switch (turn) {
+                .rows => |rows| {
+                    const w = workers[rows.worker];
+                    try Hands.follow(w, to, try w.tile(w.ctx, tile));
+                },
+                .whole => |one| {
+                    const w = workers[one.worker];
+                    const wf = try hands.whole();
+                    hands.raw.fd = fake_fd;
+                    hands.raw.stamp = stamp;
+                    try Hands.follow(w, to, try w.frame(w.ctx, wf));
+                },
+                .end => |end| {
+                    const w = workers[end.worker];
+                    try Hands.follow(w, to, try w.endSegment(w.ctx, end.segment, null));
+                    try Hands.follow(w, to, try w.more(w.ctx));
+                },
+            };
+            for (workers) |w| try t.expectEqual(c.Drained.done, try w.drain(w.ctx));
+            while (try own.nextFrame(own.step.ctx)) |next| try to.write(to.ctx, .{ .frame = next });
+            try t.expectEqual(c.Outcome.streamed, try own.step.seal(own.step.ctx));
+            try to.commit(to.ctx);
+            try t.expect(sink.byte_copy.copied > 0);
+            try t.expectEqual(sink.byte_copy.copied, sink.byte_copy.kernel);
+            try t.expectEqual(@as(usize, 1), share.dups.load(.monotonic));
+        }
+        try t.expectEqual(share.dups.load(.monotonic), share.closes.load(.monotonic));
+    }
+
+    // 2. End-to-end filtered query with 1 and 2 workers (all 8 row groups kept whole).
+    if (@import("builtin").os.tag != .windows) {
+        const sql = try replaced(a, "SELECT * FROM {a} WHERE id >= 0", dir);
+        const runFiltered = struct {
+            fn go(
+                alloc: std.mem.Allocator,
+                src_bytes: []const u8,
+                qsql: []const u8,
+                workers: usize,
+                share_on: bool,
+                dup_ok: bool,
+            ) !struct { bytes: []u8, copied: usize, kernel: usize, dups: usize, closes: usize } {
+                var target_ctx: ShareTarget = .{
+                    .file_bytes = src_bytes,
+                    .share_enabled = share_on,
+                    .dup_succeeds = dup_ok,
+                };
+                defer target_ctx.out.deinit(t.allocator);
+                var q: query.Query = undefined;
+                try q.init(t.allocator, qsql, .{ .workers = workers, .all_workers = true, .copies = true }, null, null);
+                defer q.deinit();
+                var copied_bytes: usize = 0;
+                var kernel_bytes: usize = 0;
+                {
+                    var sink = parquet.ParquetSink.initTarget(q.schema(), q.parquetLayout(), target_ctx.target());
+                    defer sink.deinit();
+                    sink.options.cuts = .{ .rows = 1000 };
+                    _ = try q.run(t.allocator, sink.sink());
+                    copied_bytes = sink.byte_copy.copied;
+                    kernel_bytes = sink.byte_copy.kernel;
+                }
+                return .{
+                    .bytes = try alloc.dupe(u8, target_ctx.out.items),
+                    .copied = copied_bytes,
+                    .kernel = kernel_bytes,
+                    .dups = target_ctx.dups.load(.monotonic),
+                    .closes = target_ctx.closes.load(.monotonic),
+                };
+            }
+        }.go;
+
+        const r1 = try runFiltered(a, file_bytes, sql, 1, true, true);
+        const r2 = try runFiltered(a, file_bytes, sql, 2, true, true);
+        const r2_off = try runFiltered(a, file_bytes, sql, 2, false, true);
+        const r2_nodup = try runFiltered(a, file_bytes, sql, 2, true, false);
+
+        try t.expect(r1.copied > 0);
+        try t.expectEqual(r1.copied, r1.kernel);
+        try t.expectEqual(r1.copied, r2.copied);
+        try t.expectEqual(r2.copied, r2.kernel);
+        try t.expect(r2.dups <= 1);
+        try t.expectEqual(r2.dups, r2.closes);
+        try t.expectEqual(@as(usize, 0), r2_nodup.dups);
+        try t.expectEqual(@as(usize, 0), r2_nodup.closes);
+        try t.expectEqualSlices(u8, r1.bytes, r2.bytes);
+        try t.expectEqualSlices(u8, r1.bytes, r2_off.bytes);
+        try t.expectEqualSlices(u8, r1.bytes, r2_nodup.bytes);
+    }
+}

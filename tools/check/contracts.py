@@ -545,8 +545,8 @@ def a_full_filesystem_keeps_the_earlier_target(root, clean, corrupt, distinct, s
         st = os.statvfs(fs.mnt)
         (fs.mnt / "fill.bin").write_bytes(b"\0" * max(0, st.f_bavail * st.f_frsize - (1 << 20)))
         for j in ("1", "16"):
-            refused_write(fs.mnt / "out.parquet", clean, "-j", j, "--codec", "uncompressed", needle=b"NoSpaceLeft",
-                          mode=0o640)
+            refused_write(fs.mnt / "out.parquet", clean, "-j", j, "--codec", "uncompressed",
+                          needle=b"output storage is full", mode=0o640)
 
 
 @contract
@@ -617,9 +617,12 @@ def a_byte_copy_shares_its_input_blocks_on_a_cow_filesystem(root, clean, corrupt
                 raise Skip("cow_dir")
         # Snappy, the codec a filtered write keeps, so its fully matching row groups are copied too.
         src = d / "clean.parquet"
-        pq.write_table(pq.read_table(clean), src, compression="snappy", row_group_size=25_000)
-        ref = pq.read_table(clean, columns=["k", "s"])
-        for args in (["--columns", "k,s"], ["--columns", "k,s", "--filter", "k >= 0"]):
+        full = pq.read_table(clean)
+        pq.write_table(full, src, compression="snappy", row_group_size=100_000)
+        for args, ref in (
+            (["--columns", "k,s"], full.select(["k", "s"])),
+            (["--filter", "k >= 0"], full),
+        ):
             out = d / "out.parquet"
             p = run(src, *args, "-o", out, "--summary=json")
             summary = json.loads(p.stderr.decode().strip().splitlines()[-1])

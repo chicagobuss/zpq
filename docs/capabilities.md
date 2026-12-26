@@ -662,7 +662,9 @@ only whether there is a value, so they work, also through a subquery or a join.
 
 **Copies share blocks.** A copied run of input bytes (a whole row group, or one projected column chunk) is placed at
 the same offset modulo 4 KiB as in its input, after up to 4,095 zero bytes no footer offset points at, whenever the
-run holds at least one whole 4 KiB block; a run that holds none goes where it is. When the output is a local file
+run holds at least one whole 4 KiB block; a run that holds none goes where it is. Small row groups that zpq merges into
+a larger output row group have their pages assembled in memory and written out, so they are not shared as a whole. When
+the output is a local file
 zpq made on the inputs' filesystem and that filesystem shares blocks (btrfs, XFS with reflink, ZFS block cloning, an
 NFS 4.2 or SMB server that clones), which zpq asks it by cloning one block into the still-empty output, each run goes
 by `copy_file_range`: its whole blocks are shared with the input instead of written, in almost no time and no new

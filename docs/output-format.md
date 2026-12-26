@@ -264,8 +264,8 @@ worker's run fits. `--explain` lists both attempts, and the most workers that ea
 
 ### Byte copy
 
-A write that copied input bytes as they are (a plain copy, or row groups that a filter keeps whole) adds `byte_copy`;
-other answers have no such field.
+A write that copied input bytes as they are (a plain copy, or row groups that a filter keeps whole when all columns
+are kept) adds `byte_copy`; other answers have no such field.
 
 | Field | Counts |
 |---|---|

@@ -54,13 +54,23 @@ pub fn start(
     timed: bool,
     encode_ns: ?*u64,
     profiler: ?*profile.Profiler,
+    fds: ?*copied.FdCache,
 ) !C.OutputKeeper {
     const a = lease.allocator;
     const store = try a.create(Store);
     errdefer a.destroy(store);
     const all = try a.alloc(Store.Worker, workers);
     for (all) |*w| w.* = .{ .store = store, .scratch = .of(a, lease.bytes, workers) };
-    store.* = .{ .a = a, .file = file, .workers = all, .room = lease.bytes / 2, .timed = timed, .encode_into = encode_ns, .profiler = profiler };
+    store.* = .{
+        .a = a,
+        .file = file,
+        .workers = all,
+        .room = lease.bytes / 2,
+        .timed = timed,
+        .encode_into = encode_ns,
+        .profiler = profiler,
+        .fds = fds,
+    };
     return .{ .step = stage.running(Store, store), .nextFrame = Store.nextFrame, .wait = Store.wait, .wake = Store.wake };
 }
 
@@ -185,6 +195,7 @@ const Store = struct {
     /// Where the summed encode time goes when the keeper is sealed. Null if clocks are off.
     encode_into: ?*u64 = null,
     profiler: ?*profile.Profiler = null,
+    fds: ?*copied.FdCache = null,
 
     /// For all that follows, and for `Piece.users`.
     lock: std.Io.Mutex = .init,
@@ -264,6 +275,7 @@ const Store = struct {
             if (try copied.Recoded.plan(s.a, input, s.file)) |row_group| {
                 const group = group: {
                     errdefer row_group.deinit();
+                    if (s.fds) |fds| try fds.pinFrame(input);
                     try w.recompress(row_group);
                     const group = try s.a.create(Group);
                     group.* = .{ .recoded = row_group };
@@ -566,6 +578,7 @@ const Store = struct {
             if (group.waits > s.room -| s.waiting) return error.OutOfMemory;
             s.waiting += group.waits;
         }
+        if (s.fds) |fds| try fds.pinFrame(input);
         group.whole = try input.retain(input, group.copy.?.allocator());
         return group;
     }

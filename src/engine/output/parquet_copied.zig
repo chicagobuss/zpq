@@ -30,6 +30,7 @@ const writer_statistics = @import("../../core/parquet/writer_statistics.zig");
 const Allocator = std.mem.Allocator;
 const clock = @import("../../clock.zig");
 const profile = @import("../../profile.zig");
+const futex_io = std.Io.Threaded.global_single_threaded.io();
 
 /// Byte-copy accounting for future `--summary=json` reporting (`byte_copy`).
 pub const ByteCopyStats = struct {
@@ -46,10 +47,12 @@ pub const FdOps = struct {
 };
 
 /// Per-attempt cache of duplicated source file descriptors for retained frames, scoped by
-/// `(source_id, file_id, stamp)`. Closed on both `commit` and `abort`.
+/// `(source_id, file_id, stamp)`. Closed on both `commit` and `abort`. Guarded by `lock` because
+/// worker threads in `parquet_keeper` may pin descriptors concurrently with `ParquetSink` writes.
 pub const FdCache = struct {
     allocator: Allocator,
     ops: ?FdOps,
+    lock: std.Io.Mutex = .init,
     map: std.AutoHashMapUnmanaged(Key, ?std.posix.fd_t) = .empty,
 
     const Key = struct {
@@ -63,6 +66,8 @@ pub const FdCache = struct {
     }
 
     pub fn deinit(self: *FdCache) void {
+        self.lock.lockUncancelable(futex_io);
+        defer self.lock.unlock(futex_io);
         if (self.ops) |ops| {
             var it = self.map.valueIterator();
             while (it.next()) |slot| if (slot.*) |fd| ops.close(ops.ctx, fd);
@@ -78,17 +83,28 @@ pub const FdCache = struct {
         const fd = g.fd orelse return;
         const stamp = g.stamp orelse return;
         const key: Key = .{ .source_id = g.source_id, .file_id = g.file_id, .stamp = stamp };
+        self.lock.lockUncancelable(futex_io);
+        defer self.lock.unlock(futex_io);
         const gop = try self.map.getOrPut(self.allocator, key);
         if (!gop.found_existing) {
             gop.value_ptr.* = ops.dup(ops.ctx, fd);
         }
     }
 
+    /// Pin the borrowed descriptor of a raw Parquet frame before retaining or cloning it.
+    pub fn pinFrame(self: *FdCache, f: C.Frame) Allocator.Error!void {
+        if (!std.mem.eql(u8, f.format, frame.format)) return;
+        const raw: *const frame.RawRowGroup = @ptrCast(@alignCast(f.metadata orelse return));
+        try self.pin(raw);
+    }
+
     /// Resolve the descriptor for `g`: uses the live borrowed `fd` during a synchronous loan without duping,
     /// otherwise looks up a previously pinned descriptor for a retained frame.
-    pub fn lookup(self: *const FdCache, g: *const frame.RawRowGroup) ?std.posix.fd_t {
+    pub fn lookup(self: *FdCache, g: *const frame.RawRowGroup) ?std.posix.fd_t {
         if (g.fd) |fd| return fd;
         const stamp = g.stamp orelse return null;
+        self.lock.lockUncancelable(futex_io);
+        defer self.lock.unlock(futex_io);
         return self.map.get(.{ .source_id = g.source_id, .file_id = g.file_id, .stamp = stamp }) orelse null;
     }
 };

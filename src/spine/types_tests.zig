@@ -4848,6 +4848,101 @@ test "spine types: an expression may be as deep as the limit, and not one deeper
     }
 }
 
+test "spine types: two parts that share the depth limit are answered up to it, and refused one level deeper" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ints = [_]i64{ 1, 2 };
+    var texts = [_][]const u8{ "s", "x" };
+    const fields: C.Schema = &.{ .{ .name = "a", .meaning = .int64 }, .{ .name = "s", .meaning = .text } };
+    try writeParquetFile(a, tmp.dir, "t.parquet", fields, .{
+        .len = 2,
+        .columns = &.{ .{ .data = .{ .int = &ints } }, .{ .data = .{ .bytes = &texts } } },
+    });
+    const dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+
+    const limit = @import("../core/limits.zig").default.expression_depth;
+    const count = "SELECT count(*) AS v FROM '{s}/t.parquet' WHERE ";
+    // `before`, then `lead` as often as it goes, `value`, `tail` as often, and `after`.
+    const Shape = struct {
+        before: []const u8 = "SELECT ",
+        lead: []const u8 = "a + (",
+        value: []const u8,
+        tail: []const u8 = ")",
+        after: []const u8 = " AS v FROM '{s}/t.parquet' ORDER BY a DESC LIMIT 1",
+        most: usize,
+        want: []const u8,
+
+        /// A sum of `value`s that ends the condition `before` begins.
+        fn sum(before: []const u8, after: []const u8, want: []const u8) @This() {
+            return .{
+                .before = before,
+                .lead = "a + ",
+                .value = "a",
+                .tail = "",
+                .after = after,
+                .most = limit - 1,
+                .want = want,
+            };
+        }
+        /// 1 or 0 below arithmetic, by a condition that is `deep` levels itself.
+        fn when(comptime condition: []const u8, deep: usize, want: []const u8) @This() {
+            return .{ .value = "CASE WHEN " ++ condition ++ " THEN 1 ELSE 0 END", .most = limit - deep, .want = want };
+        }
+    };
+    for ([_]Shape{
+        // A flat condition beside a comparison of an expression: neither side takes a level from the other.
+        .sum(count ++ "a > 0 AND ", " > 0", "2"),
+        .sum(count ++ "a > 9 OR ", " > 0", "2"),
+        .sum(count ++ "a > 9 OR (a > 1 AND ", " > 0)", "1"),
+        .{
+            .before = count ++ "a > 0 AND starts_with(",
+            .lead = "s || ",
+            .value = "s",
+            .tail = "",
+            .after = ", 's')",
+            .most = limit - 2,
+            .want = "1",
+        },
+        // A CASE, or what is one: an AND or an OR in its condition takes no level.
+        .when("a > 1 AND a > 2", 2, "62"),
+        .when("a > 1 OR a > 2", 2, "63"),
+        .{ .value = "nullif(a, 1)", .most = limit - 2, .want = "64" },
+        .{ .value = "strlen(nullif(s, 's'))", .most = limit - 3, .want = "61" },
+        // A CASE inside the condition of another.
+        .when("starts_with(CASE WHEN a > 1 AND a > 2 THEN 's' ELSE 'b' END, 's')", 4, "58"),
+        .when("starts_with(CASE WHEN a > 1 OR a > 2 THEN 's' ELSE 'b' END, 's')", 4, "59"),
+        .when("starts_with(CAST(nullif(a, 1) AS VARCHAR), '2')", 5, "57"),
+        .when("starts_with(nullif(s, 'y'), 's')", 4, "58"),
+        // Three levels for each: the condition, the call, the call's argument.
+        .{
+            .lead = "CASE WHEN starts_with(",
+            .value = "s",
+            .tail = ", 's') THEN 's' ELSE 'b' END",
+            .most = limit / 3,
+            .want = "\"b\"",
+        },
+    }) |shape| for ([_]usize{ shape.most, shape.most + 1 }) |times| {
+        var sql: std.ArrayList(u8) = .empty;
+        try sql.appendSlice(a, shape.before);
+        for (0..times) |_| try sql.appendSlice(a, shape.lead);
+        try sql.appendSlice(a, shape.value);
+        for (0..times) |_| try sql.appendSlice(a, shape.tail);
+        try sql.appendSlice(a, shape.after);
+        const text = try std.mem.replaceOwned(u8, a, sql.items, "{s}", dir);
+        errdefer std.debug.print("{s}\n", .{text});
+        if (times > shape.most) {
+            try t.expectError(error.ExpressionTooDeep, runJsonl(a, text, 1));
+        } else {
+            const want = try std.fmt.allocPrint(a, "{{\"v\":{s}}}\n", .{shape.want});
+            try t.expectEqualStrings(want, try runJsonl(a, text, 1));
+        }
+    };
+}
+
 test "spine types: uncorrelated scalar subqueries cover all lanes, cardinality, order, cuts, retries, and TPC-H shapes" {
     const t = std.testing;
     const a = t.allocator;

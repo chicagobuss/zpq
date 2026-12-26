@@ -607,7 +607,7 @@ digits stops the query with an error rather than wrapping or rounding, but only 
 compare a DECIMAL column with a literal exactly, at the column's scale. Arithmetic over a NULL is NULL, for every type,
 as in SQL: `x * 2` is NULL where `x` is, aggregates skip it, and a NULL row raises no overflow or division by zero.
 
-**Arrow IPC output** (`--format arrow`): streams query results as uncompressed Arrow IPC record batches (up to 65,536 rows or 1 MiB of values per batch) to stdout or a local `-o` file over the same flat column types as `libzpq`'s Arrow C stream (nullable integers, floats, `decimal128`, temporal types, UTF-8, and binary); repeated `LIST`/`MAP` leaves, `DECIMAL` precision above 38, and unsupported types refuse before writing. See [output-format.md](output-format.md).
+**Arrow IPC output** (`--format arrow`): streams query results as uncompressed Arrow IPC record batches (each ends with 65,536 rows, or with the row that brings its values to 1 MiB) to stdout or a local `-o` file over the same flat column types as `libzpq`'s Arrow C stream (nullable integers, floats, `decimal128`, temporal types, UTF-8, and binary); repeated `LIST`/`MAP` leaves, `DECIMAL` precision above 38, and unsupported types refuse before writing. See [output-format.md](output-format.md).
 
 **Parquet version.** `--parquet-version v1|v2` chooses a value-encoding profile; v2 is the default.
 v2 writes a version 2 footer, V1 data pages, PLAIN dictionary pages and RLE_DICTIONARY dictionary data pages;

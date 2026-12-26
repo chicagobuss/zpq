@@ -65,10 +65,11 @@ versions. Its steady runs took about 2.2 s with a build a few hours older, again
   non-equality conditions. CTEs, windows and grouping sets run in memory. A scalar subquery can
   supply a value in a join condition. See [SQL support and limits](docs/capabilities.md).
 - Add an INTERVAL to a DATE or TIMESTAMP column in a condition too: `WHERE due + INTERVAL 1 MONTH < DATE '2026-01-31'`.
-- Stream Arrow IPC to stdout or a local file with `--format arrow`. Buffers are 64-byte aligned. A batch ends with 65,536 rows or
-  1 MiB of values (batch cut boundaries can differ from 0.6.4), so the stream has the same bytes for every `-j` and `--max-memory`. Read whole
-  Parquet structs or name nested fields with `--columns`. Across different Parquet schemas, counts and NULL tests can
-  work even when a column's values have incompatible types.
+- Stream Arrow IPC to stdout or a local file with `--format arrow`. Buffers are 64-byte aligned. A batch ends
+  with 65,536 rows, or with the row that brings its values to 1 MiB (batch cut boundaries can differ from
+  0.6.4), so the stream has the same bytes for every `-j` and `--max-memory`. Read whole Parquet structs or
+  name nested fields with `--columns`. Across different Parquet schemas, counts and NULL tests can work even
+  when a column's values have incompatible types.
 - Use `sum`, `avg` and `avg_state` on BOOLEAN. Several quantiles of the same column share work.
   An OR filter can skip a group or page when every branch rules it out.
 - [Lambda fan-out](docs/lambda-and-s3.md) sizes work by the bytes to read and waits for capacity

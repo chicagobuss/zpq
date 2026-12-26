@@ -374,7 +374,8 @@ library loaded until the last callback has run. Never pass an Arrow structure to
 `max_result_bytes` caps the cumulative sizes of exported validity, offset, and value buffers, excluding schema and
 structure bookkeeping. The default remains max(query memory budget, 1 GiB). A batch that would exceed the cap
 fails before it is handed out. Retaining batches holds caller-owned memory; the producer has one pending batch
-slot, with batches of at most 65,536 rows or 1 MiB of values. `max_memory` keeps its existing declared query-budget meaning.
+slot. A batch ends with 65,536 rows, or with the row that brings its values to 1 MiB, so one with long texts can be
+larger than that. `max_memory` keeps its existing declared query-budget meaning.
 
 | Source/result type | Arrow type |
 |---|---|

@@ -57,9 +57,10 @@ and `force` (environment overrides) apply at every point.
 
 `axes` is a list of points (`jobs`, `max_memory` with `""` for none, `force`), or the name of a file preset; with
 none, the file's `jobs` are the points. Every point must produce identical bytes, or the same refusal and message.
-`force` takes two names, and a file or a `--force` with any other is refused: `ZPQ_HW_L2_BYTES`, the size of the cache a
-worker plans for, which every program reads, and `ZPQ_TILE_ROWS`, a power of two up to 16384, the most rows the engine
-works on in one step. Only a program built with `-Dcheck-build` listens to the second; the stage `corpus-odd` sets 4.
+`force` takes two names, and a file or a `--force` with any other is refused. `ZPQ_HW_L2_BYTES` is the size of the cache
+that a worker plans its groups for: every program reads it, and it changes nothing in a query without groups.
+`ZPQ_TILE_ROWS`, a power of two up to 16384, is the most rows the engine works on in one step: only a program built with
+`-Dcheck-build` listens to it, and the stage `corpus-odd` sets 4.
 
 Then exactly one expectation, checked at the first point (a case with none, two, or an empty one is rejected
 when the file loads, as is a file with no cases):

@@ -7466,16 +7466,7 @@
      "jobs": 3
     },
     {
-     "jobs": 3,
-     "force": {
-      "ZPQ_HW_L2_BYTES": "64K"
-     }
-    },
-    {
-     "jobs": 16,
-     "force": {
-      "ZPQ_HW_L2_BYTES": "64K"
-     }
+     "jobs": 16
     }
    ],
    "oracle": {
@@ -7500,12 +7491,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_HW_L2_BYTES": "64K"
-     }
     }
    ],
    "oracle": {
@@ -7530,12 +7515,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_HW_L2_BYTES": "64K"
-     }
     }
    ],
    "oracle": {
@@ -7590,12 +7569,6 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_HW_L2_BYTES": "64K"
-     }
     }
    ],
    "oracle": {

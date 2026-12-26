@@ -202,9 +202,10 @@ raised, against PostgreSQL 16 and against exact arithmetic.
 DOUBLE, `epoch_ms`, `epoch_us` and `epoch_ns` of one count that unit as a BIGINT (milliseconds rounded half away from zero), all
 NULL for an infinite time and an error where DuckDB's overflow; a TIMESTAMP WITH TIME ZONE is computed as DuckDB does, which is
 not the same double as a TIMESTAMP's. `cbrt`, `asin`, `acos`, `atan`, `sinh`, `cosh`, `tanh`, `degrees`, `radians` and `atan2` of
-numbers are DOUBLEs through the C library, `sign(x)` is -1, 0 or 1, and `trunc(x)` rounds toward zero (a DECIMAL(p, s) to
-DECIMAL(p, 0)). `ln`, `log2`, `log10`, `exp`, `sin`, `cos`, `tan` and `pow` are not offered: DuckDB's binary carries an older math
-library whose results differ from a current one's in the last digit for 1 to 50 percent of inputs (and in the sign of a NaN),
+numbers are DOUBLEs through the C library, whose last digit can differ between macOS and Linux. `sign(x)` is -1, 0 or 1,
+and `trunc(x)` rounds toward zero (a DECIMAL(p, s) to DECIMAL(p, 0)). `ln`, `log2`, `log10`, `exp`, `sin`, `cos`, `tan`
+and `pow` are not offered: DuckDB's binary carries an older math library whose results differ from a current one's in
+the last digit for 1 to 50 percent of inputs (and in the sign of a NaN),
 so they stay unknown functions. `starts_with` (`prefix`), `ends_with` (`suffix`), `contains` and `regexp_matches(s, 'pattern'
 [, 'options'])` of a text against a constant are BOOLEANs in a SELECT, an aggregate argument (`bool_or`, `count`), a GROUP BY
 key, under `coalesce` and `CASE`, and in WHERE (alone, under NOT, AND, OR, and in an aggregate's FILTER). `dayname`,
@@ -513,10 +514,10 @@ from one budget before they are allocated:
   worker and the smallest pieces, and leaves out the rows that it has already given. Only if that doesn't fit either is
   it refused, with the step that asked for more and how much it held by then.
 - **The least that a query needs** is one page and one dictionary of every column it reads, and the groups, tables or
-  rows it has to keep. That's nearly the same for any number of workers. We test limits from 40 MB on; below that, a
-  query runs if it can. Very wide tables can need more than 40 MB. A GROUP BY with 100 groups and a sum for each of
-  1,024 columns needed a limit of 55 MB with pages of 17 KB, and 208 MB with pages of 160 KB. For 2,048 columns with the
-  small pages it was 104 MB.
+  rows it has to keep. A subselect with a `LIMIT` keeps the rows it lets through. The need is nearly the same for any
+  number of workers. We test limits from 40 MB on; below that, a query runs if it can. Very wide tables can need more
+  than 40 MB. A GROUP BY with 100 groups and a sum for each of 1,024 columns needed a limit of 55 MB with pages of 17
+  KB, and 208 MB with pages of 160 KB. For 2,048 columns with the small pages it was 104 MB.
 - **Input larger than memory:** files are read a row group per worker and a few thousand rows at a time. From S3 and
   Azure, the [read-ahead window](execution_knobs.md) depends on available memory and the plan.
 - **Parquet output:** a row group that zpq encodes takes at most a sixteenth of the limit. That is the one thing

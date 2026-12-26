@@ -173,10 +173,9 @@ fn planFrom(
     // that only after the usual way. If the cells tell too little apart, the others with cells aren't tried by all
     // workers: they come again with fixed sizes.
     //
-    // The most different values are found in the same way, since no group has more of them than rows. But what makes all
-    // of these groups is slow only where neither the rows nor what says which values have been there fits into the memory.
-    // So there the cells come first, and otherwise only after it. No other way to count is any use: rows that are left
-    // have to wait with their values, so many of them have to go.
+    // A group has no more different values than rows. Count rows first if the values may not fit, or
+    // if another read of the key costs little beside keeping all the texts. In the latter case count by
+    // dictionary code where possible and keep the usual attempts in case too many texts repeat.
     //
     // If a key of a join can fail on a row, there is also the form in which only pairs of rows are tested with it. It
     // has the same rows in the same order, but can be much slower, so it isn't tried unless that has happened. All of
@@ -190,6 +189,7 @@ fn planFrom(
     var spare: std.ArrayList(Way) = .empty; // the same with fixed sizes
     var counts = false;
     var splits = false;
+    var text_counts = false;
     if (!p.scan_all and !p.sends) {
         const cells = try p.topCells();
         const values = if (cells) |top| top.loop.cells.values != null else false;
@@ -212,8 +212,11 @@ fn planFrom(
         if (counts or quick.items.len == 0) if (cells) |top| {
             // If the groups may be few, making them says so, and that they are the answer. But with the values of
             // count(DISTINCT x) in sets that takes long, and to count the rows of each key doesn't.
+            text_counts = !quickly and values and quick.items.len == 0 and
+                p.readsQuickly(top.group) and p.countBeforeTexts(top);
             if (quickly and !values and !splits) try quick.append(arena, .{ .root = bound.root, .top = .{ .group = top.group, .loop = .{ .few = top.loop.cells } } });
-            if (twice and p.writesInRoom(top.group)) try quick.append(arena, .{ .root = bound.root, .top = top });
+            if ((twice or text_counts) and p.writesInRoom(top.group))
+                try quick.append(arena, .{ .root = bound.root, .top = top });
             // Cells take the least memory, but tell too little apart if hardly any key has more rows than others. How many
             // there are must not depend on the limit, so whoever has no room for the first ones tries again with fewer.
             // That is also where a failed proof leads, though fewer hardly prove more: what these can answer at a small
@@ -236,8 +239,8 @@ fn planFrom(
     // Where the DISTINCT values of a group can wait for each other, that is the least work, unless few groups have most of
     // the rows. Only the rows say that. So it comes first where they can be read twice for little, and before it takes
     // long it gives way to the usual one, in which all workers tell the values of one group apart. It has the same rows
-    // in the same order. Nothing leads to it, so no query tries it again.
-    if (quick.items.len == 0 and !p.sends and bound.on_pairs == null and p.allReadQuickly())
+    // in the same order. It can also follow a count of the keys before distinct texts.
+    if ((quick.items.len == 0 or text_counts) and !p.sends and bound.on_pairs == null and p.allReadQuickly())
         try quick.append(arena, .{ .root = bound.root, .tries = true });
     try quick.append(arena, usual);
     try quick.appendSlice(arena, later.items);
@@ -2186,6 +2189,29 @@ const Planner = struct {
             } } };
         }
         return null;
+    }
+
+    /// A short last row group can be plain even when all earlier ones have dictionaries. Compare
+    /// unpacked sizes across the file. Look for keys cheap to read twice and texts that take at
+    /// least the four bytes of a PLAIN length per row. Only the second pass can prove the cut.
+    fn countBeforeTexts(p: *const Planner, top: Top) bool {
+        const cells = top.loop.cells;
+        const value = cells.values.?.of;
+        if (cells.keys.len != 1 or p.programs.of(value).field.lane() != .bytes) return false;
+        const under = p.relationAt(top.group).inputs[0];
+        const rows = p.allRowsOf(under) orelse return false;
+        const facts, const key = p.storedAs(under, cells.keys[0]) orelse return false;
+        const source, const column = p.storedAs(under, value) orelse return false;
+        if (key >= facts.unpacked.len or column >= source.unpacked.len) return false;
+        const keys = facts.unpacked[key] orelse return false;
+        const texts = source.unpacked[column] orelse return false;
+        if (texts < rows *| 4 or keys > texts / 2) return false;
+        // Estimate four bytes per dictionary entry, as in setsPay. With few keys compared
+        // with the limit almost all of them may have to keep their texts anyway.
+        if (key < facts.dictionaries.len) if (facts.dictionaries[key]) |bytes| {
+            if (bytes < cells.wanted *| 4 *| (facts.segments orelse return false)) return false;
+        };
+        return true;
     }
 
     /// Whether the rows of these groups can wait in so much memory until each group has all of its values, or whatever

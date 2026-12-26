@@ -449,3 +449,40 @@ test "spine: the groups with the most different values are the same by every way
         }
     }
 }
+
+test "spine: row counts can rule out keys for distinct texts only if enough texts remain" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const all = try a.alloc(Row, 4096);
+    for ([_]bool{ false, true }) |repeated| {
+        var tmp = @import("../test_scratch.zig").tmpDir(.{});
+        defer tmp.cleanup();
+        // Key 0 has the most rows. When its texts repeat, key 1 wins despite missing the row cut.
+        for (all, 0..) |*row, i| {
+            const key = if (i % 8 == 0) 0 else if (i % 16 == 1) 1 else 2 + i % 61;
+            const number: u32 = @intCast(i);
+            row.* = .{
+                .v = @intCast(key),
+                .s = if (key == 0 and repeated) "same" else try std.fmt.allocPrint(a, "{x}", .{@bitReverse(number)}),
+            };
+        }
+        try writeFile(a, tmp.dir, all, 1024, null);
+        const stmt = "SELECT v, count(DISTINCT s) AS n FROM '{s}/x.parquet' GROUP BY v ORDER BY n DESC, v LIMIT 1";
+        const sql = try std.fmt.allocPrint(a, stmt, .{tmp.path});
+        const settings: @import("choose.zig").Settings = .{ .workers = 3, .memory = 1 << 30, .all_workers = true };
+        var q: query.Query = undefined;
+        try q.init(t.allocator, sql, settings, null, null);
+        defer q.deinit();
+        shapes.forget();
+        const first = limits.alone(a, &q, 0, 1 << 30).text;
+        if (repeated) {
+            try t.expectError(error.NotProven, first);
+            try t.expectEqualStrings("{\"v\":1,\"n\":256}\n", try limits.answer(a, sql, settings));
+        } else {
+            try t.expectEqualStrings("{\"v\":0,\"n\":512}\n", try first);
+            try t.expectEqual(all.len, shapes.rowsBy(.cells_by_code));
+            try t.expect(shapes.rowsBy(.group_leaves_out) > all.len / 2);
+        }
+    }
+}

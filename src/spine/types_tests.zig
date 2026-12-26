@@ -10108,3 +10108,176 @@ test "spine: scan_all drops carried claims, page headers strip unordered and dep
     try verifyWrittenClaims(a, out_iv_v1);
     try t.expectEqualSlices(i16, &.{1}, (try metadata.open(a, out_iv_v1)).column_orders.?.items);
 }
+
+test "spine: tracked fixture regressions (V2 miscounted nulls, empty-first multi-file, DBA budgets/lengths, dict decimals, INT96 root names)" {
+    const t = std.testing;
+    const a = t.allocator;
+    const dir = "ci/fixtures/parquet/";
+    std.Io.Dir.cwd().access(t.io, dir ++ "v2_num_nulls_lies.parquet", .{}) catch return error.SkipZigTest;
+
+    const runFlags = struct {
+        fn jsonlOut(alloc: std.mem.Allocator, flags: @import("query.zig").FlagQuery, workers: usize, mem: ?usize) ![]u8 {
+            var q: Query = undefined;
+            try q.initSource(alloc, .{ .flags = flags }, null, .{ .workers = workers, .all_workers = true, .memory = mem }, null, null);
+            defer q.deinit();
+            var aw: std.Io.Writer.Allocating = .init(alloc);
+            errdefer aw.deinit();
+            var sink = jsonl.Sink.init(q.schema(), &aw.writer, null);
+            _ = try q.run(alloc, sink.sink());
+            return try aw.toOwnedSlice();
+        }
+        fn parquetOut(alloc: std.mem.Allocator, flags: @import("query.zig").FlagQuery) ![]u8 {
+            var q: Query = undefined;
+            try q.initSource(alloc, .{ .flags = flags }, null, .{ .workers = 1, .all_workers = true, .copies = true }, null, null);
+            defer q.deinit();
+            const ps = try parquet_out.ParquetSink.init(alloc, q.schema(), q.parquetLayout());
+            defer ps.deinit();
+            _ = try q.run(alloc, ps.sink());
+            return try alloc.dupe(u8, ps.committed);
+        }
+    };
+
+    // 1. V2 page header miscounting nulls reads by its definition levels (core/parquet/column.zig).
+    // Use scan_all plus sum(i64) and PLAIN BOOLEAN decoding so footer null_counts cannot answer the query.
+    {
+        var q: Query = undefined;
+        try q.init(a, "SELECT count(i64) AS c64, sum(i64) AS s64, count(b) AS cb, sum(CASE WHEN b THEN 1 ELSE 0 END) AS bt FROM '" ++ dir ++ "v2_num_nulls_lies.parquet'", .{ .workers = 1, .all_workers = true, .scan_all = true }, null, null);
+        defer q.deinit();
+        var aw: std.Io.Writer.Allocating = .init(a);
+        defer aw.deinit();
+        var sink = jsonl.Sink.init(q.schema(), &aw.writer, null);
+        _ = try q.run(a, sink.sink());
+        try t.expectEqualStrings("{\"c64\":271,\"s64\":878400061488,\"cb\":271,\"bt\":139}\n", aw.written());
+    }
+
+    // 2. Empty-first multi-file filtered copy keeps re-encode guards for LIST and FLOAT16 inputs behind it.
+    {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        try t.expectError(error.NestedReencodeNotSupported, runFlags.parquetOut(a, .{
+            .inputs = &.{ dir ++ "empty_first.parquet", dir ++ "empty_first_list.parquet" },
+            .filter = "id > 2",
+        }));
+        const f16_pq = try runFlags.parquetOut(a, .{
+            .inputs = &.{ dir ++ "empty_first_f16.parquet", dir ++ "float16_rows.parquet" },
+            .filter = "id > 2",
+        });
+        defer a.free(f16_pq);
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "f16_out.parquet", .data = f16_pq });
+        const out_path = try tmp.dir.realPathFileAlloc(t.io, "f16_out.parquet", a);
+        defer a.free(out_path);
+        const sum_sql = try std.fmt.allocPrint(a, "SELECT sum(h) AS s FROM '{s}'", .{out_path});
+        defer a.free(sum_sql);
+        const got_sum = try runJsonl(a, sum_sql, 1);
+        defer a.free(got_sum);
+        try t.expectEqualStrings("{\"s\":45.5}\n", got_sum);
+    }
+
+    // 3. DELTA_BYTE_ARRAY budget charging (`dba_pages`, `dba_expand`) and inflate cap (`page_bomb`).
+    {
+        for ([_]usize{ 1, 3 }) |w| {
+            for ([_]usize{ 2 << 20, 8 << 20 }) |mem| {
+                const counted = try runFlags.jsonlOut(a, .{
+                    .inputs = &.{dir ++ "dba_pages.parquet"},
+                    .aggregate = "count(s) AS n",
+                }, w, mem);
+                defer a.free(counted);
+                try t.expectEqualStrings("{\"n\":1500}\n", counted);
+            }
+            if (runFlags.jsonlOut(a, .{
+                .inputs = &.{dir ++ "dba_pages.parquet"},
+                .aggregate = "count(*) AS n",
+                .filter = "s = 'x'",
+            }, w, 2 << 20)) |ok| {
+                a.free(ok);
+                return error.TestUnexpectedResult;
+            } else |err| try t.expect(err == error.DecodeExceededBudget or err == error.ExceededMemoryBudget);
+
+            // 1500 x 100 kB = 150 MB decoded; 128 MiB (below whole-chunk decode) proves streaming; tighter cap deferred to January.
+            const ok_big = try runFlags.jsonlOut(a, .{
+                .inputs = &.{dir ++ "dba_pages.parquet"},
+                .aggregate = "count(*) AS n",
+                .filter = "s = 'x'",
+            }, w, 128 << 20);
+            defer a.free(ok_big);
+            try t.expectEqualStrings("{\"n\":0}\n", ok_big);
+        }
+
+        try t.expectError(error.PageLargerThanChunk, runFlags.jsonlOut(a, .{
+            .inputs = &.{dir ++ "page_bomb.parquet"},
+            .aggregate = "count(*) AS n",
+            .filter = "x = 1",
+        }, 1, 16 << 20));
+
+        if (runFlags.jsonlOut(a, .{
+            .inputs = &.{dir ++ "dba_expand.parquet"},
+            .aggregate = "count(*) AS n",
+            .filter = "s = 'x'",
+        }, 1, 1 << 20)) |ok| {
+            a.free(ok);
+            return error.TestUnexpectedResult;
+        } else |err| try t.expect(err == error.DecodeExceededBudget or err == error.ExceededMemoryBudget);
+
+        const dba_ok = try runFlags.jsonlOut(a, .{
+            .inputs = &.{dir ++ "dba_expand.parquet"},
+            .aggregate = "count(*) AS n",
+            .filter = "s = 'x'",
+        }, 1, null);
+        defer a.free(dba_ok);
+        try t.expectEqualStrings("{\"n\":0}\n", dba_ok);
+    }
+
+    // 4. DELTA_BYTE_ARRAY value length mismatch against FLBA(4) is refused.
+    try t.expectError(error.UnexpectedPage, runFlags.jsonlOut(a, .{
+        .inputs = &.{dir ++ "dba_flba_len6.parquet"},
+        .aggregate = "count(*) AS n",
+        .filter = "fb != 'abcd'",
+    }, 1, null));
+
+    // 5. Dictionary-encoded INT32/INT64 DECIMAL grouping (coded and uncoded paths agree with exact answers).
+    {
+        const f = "'" ++ dir ++ "decimal_int_dictionary.parquet'";
+        const got_p4 = try runJsonl(a, "SELECT p4s4, count(*) AS n, sum(p9s2) AS s FROM " ++ f ++ " GROUP BY p4s4 ORDER BY p4s4", 2);
+        defer a.free(got_p4);
+        try t.expectEqualStrings(
+            \\{"p4s4":-0.9999,"n":1230,"s":-156520.91}
+            \\{"p4s4":-0.0001,"n":1162,"s":-142547.98}
+            \\{"p4s4":0.0000,"n":1212,"s":-153394.64}
+            \\{"p4s4":0.0001,"n":1195,"s":-143510.20}
+            \\{"p4s4":0.9999,"n":1201,"s":-126015.61}
+            \\
+        , got_p4);
+
+        const got_p18 = try runJsonl(a, "SELECT p18s4, count(*) AS n, sum(p9s2) AS s FROM " ++ f ++ " GROUP BY p18s4 ORDER BY p18s4", 2);
+        defer a.free(got_p18);
+        try t.expectEqualStrings(
+            \\{"p18s4":-9999999999999.9999,"n":796,"s":-92832.90}
+            \\{"p18s4":-900719925474.0993,"n":835,"s":-84932.59}
+            \\{"p18s4":-0.0005,"n":769,"s":-120957.20}
+            \\{"p18s4":0.0000,"n":804,"s":-103642.38}
+            \\{"p18s4":0.0005,"n":828,"s":-90311.50}
+            \\{"p18s4":900719925474.0993,"n":837,"s":-106578.99}
+            \\{"p18s4":9999999999999.9999,"n":815,"s":-84257.90}
+            \\{"p18s4":null,"n":316,"s":-38475.88}
+            \\
+        , got_p18);
+
+        // Filtered p9s2 grouping: coded path (`GROUP BY p9s2`) matches uncoded expression path (`GROUP BY p9s2 + 0`).
+        const coded_p9 = try runJsonl(a, "SELECT p9s2 AS k, count(*) AS n, sum(p9s2) AS s FROM " ++ f ++ " WHERE id > 100 GROUP BY p9s2 ORDER BY k", 2);
+        defer a.free(coded_p9);
+        const plain_p9 = try runJsonl(a, "SELECT p9s2 + 0 AS k, count(*) AS n, sum(p9s2) AS s FROM " ++ f ++ " WHERE id > 100 GROUP BY p9s2 + 0 ORDER BY k", 2);
+        defer a.free(plain_p9);
+        try t.expectEqualStrings(plain_p9, coded_p9);
+        try t.expectStringStartsWith(coded_p9, "{\"k\":-1005.01,\"n\":247,\"s\":-248237.47}\n");
+    }
+
+    // 6. INT96 files with different root element names (`spark_schema` vs `schema`) read together cleanly.
+    {
+        const got = try runFlags.jsonlOut(a, .{
+            .inputs = &.{ dir ++ "int96_from_spark.parquet", dir ++ "int96_pyarrow_root.parquet" },
+            .aggregate = "count(*) AS n, count(a) AS m",
+        }, 2, null);
+        defer a.free(got);
+        try t.expectEqualStrings("{\"n\":8,\"m\":6}\n", got);
+    }
+}

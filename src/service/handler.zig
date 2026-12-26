@@ -1503,3 +1503,270 @@ test "capabilities advertises whether SQL is compiled in" {
     defer parsed.deinit();
     try std.testing.expectEqual(has_sql, parsed.value.object.get("sql").?.bool);
 }
+
+test "the operator's ZPQ_MAX_EXPRESSION_DEPTH sets a SQL request's depth limit, and a context's own outranks it" {
+    if (comptime zpq.test_skip.lacks(.posix)) return zpq.test_skip.skipNeeding(.posix, "POSIX environment fixture");
+    const Knob = zpq.spine.Admit.Knob;
+    var pool: PersistentPool = .{};
+    // No setting: DuckDB's 1000, named as the operator's, and the request's memory budget for the parse.
+    const none = admission(&pool, s3.testEnviron(&.{}), 123 << 20);
+    try std.testing.expectEqual(@as(u32, 1000), none.limits.max_expression_depth);
+    try std.testing.expectEqual(Knob.setting, none.knob);
+    try std.testing.expectEqual(@as(?usize, 123 << 20), none.max_memory);
+    // The operator's setting.
+    const set = admission(&pool, s3.testEnviron(&.{"ZPQ_MAX_EXPRESSION_DEPTH=20000"}), 123 << 20);
+    try std.testing.expectEqual(@as(u32, 20000), set.limits.max_expression_depth);
+    try std.testing.expectEqual(Knob.setting, set.knob);
+    // A setting that is no whole number from 1 is not one: the default holds, so a typo never admits more.
+    for ([_][*:0]const u8{
+        "ZPQ_MAX_EXPRESSION_DEPTH=0",
+        "ZPQ_MAX_EXPRESSION_DEPTH=-1",
+        "ZPQ_MAX_EXPRESSION_DEPTH=lots",
+        "ZPQ_MAX_EXPRESSION_DEPTH=",
+    }) |bad| {
+        const env: std.process.Environ = .{ .block = .{ .slice = &[_:null]?[*:0]const u8{bad} } };
+        try std.testing.expectEqual(@as(u32, 1000), admission(&pool, env, 123 << 20).limits.max_expression_depth);
+    }
+    // An embedding context's own value is the limit, whatever the environment says, and its refusal names the option.
+    pool.max_expression_depth = 5000;
+    const own = admission(&pool, s3.testEnviron(&.{"ZPQ_MAX_EXPRESSION_DEPTH=20000"}), 123 << 20);
+    try std.testing.expectEqual(@as(u32, 5000), own.limits.max_expression_depth);
+    try std.testing.expectEqual(Knob.option, own.knob);
+}
+
+test "Azure Blob: SAS marker never appears in query, write, damaged page, schema mismatch, profile, or unrecognized https output (P1-1)" {
+    if (comptime zpq.test_skip.lacks(.posix)) return zpq.test_skip.skipNeeding(.posix, "POSIX environment fixture");
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const Helpers = struct {
+        const thrift = zpq.core.thrift;
+        const encoder = zpq.core.writer.encoder;
+
+        fn encodeChunk(alloc: std.mem.Allocator, in: encoder.ColumnInput) !encoder.EncodedColumn {
+            const p = try encoder.plan(alloc, in);
+            const built = try alloc.alloc(encoder.BuiltPage, p.pageCount());
+            for (built, 0..) |*pg, i| pg.* = try p.page(alloc, i);
+            return p.finish(alloc, built);
+        }
+
+        fn makeParquet(alloc: std.mem.Allocator, col2_name: []const u8, col2_string: bool) ![]u8 {
+            const id_elem: schema.SchemaElement = .{
+                .type = .INT64,
+                .type_length = null,
+                .repetition_type = .REQUIRED,
+                .name = "id",
+                .num_children = null,
+                .scale = null,
+                .precision = null,
+                .field_id = null,
+            };
+            const col2_elem: schema.SchemaElement = .{
+                .type = if (col2_string) .BYTE_ARRAY else .INT64,
+                .type_length = null,
+                .repetition_type = .REQUIRED,
+                .name = col2_name,
+                .num_children = null,
+                .converted_type = if (col2_string) .UTF8 else null,
+                .scale = null,
+                .precision = null,
+                .field_id = null,
+            };
+            var root = id_elem;
+            root.type = null;
+            root.repetition_type = null;
+            root.name = "root";
+            root.num_children = 2;
+
+            var meta: schema.FileMetaData = .{
+                .version = 1,
+                .schema = .empty,
+                .num_rows = 4,
+                .row_groups = .empty,
+                .created_by = null,
+            };
+            try meta.schema.append(alloc, root);
+            try meta.schema.append(alloc, id_elem);
+            try meta.schema.append(alloc, col2_elem);
+
+            var out: std.ArrayList(u8) = .empty;
+            try out.appendSlice(alloc, "PAR1");
+
+            const ids = [_]i64{ 1, 2, 3, 4 };
+            const id_enc = try encodeChunk(alloc, .{
+                .values = .{ .i64 = .{ .values = &ids } },
+                .schema_elem = &id_elem,
+                .path_in_schema = &.{"id"},
+                .codec = .UNCOMPRESSED,
+            });
+            const col2_enc = if (col2_string) blk: {
+                const strs = [_][]const u8{ "a", "b", "c", "d" };
+                break :blk try encodeChunk(alloc, .{
+                    .values = .{ .string = .{ .values = &strs } },
+                    .schema_elem = &col2_elem,
+                    .path_in_schema = &.{col2_name},
+                    .codec = .UNCOMPRESSED,
+                });
+            } else blk: {
+                const vals = [_]i64{ 10, 20, 30, 40 };
+                break :blk try encodeChunk(alloc, .{
+                    .values = .{ .i64 = .{ .values = &vals } },
+                    .schema_elem = &col2_elem,
+                    .path_in_schema = &.{col2_name},
+                    .codec = .UNCOMPRESSED,
+                });
+            };
+
+            var rg: schema.RowGroup = .{ .columns = .empty, .total_byte_size = 0, .num_rows = 4 };
+            const id_off = out.items.len;
+            try out.appendSlice(alloc, id_enc.bytes);
+            var id_cm = id_enc.meta;
+            id_cm.path_in_schema = .empty;
+            try id_cm.path_in_schema.append(alloc, "id");
+            id_cm.data_page_offset += @intCast(id_off);
+            try rg.columns.append(alloc, .{ .file_path = null, .file_offset = id_cm.data_page_offset, .meta_data = id_cm });
+            rg.total_byte_size += id_cm.total_uncompressed_size;
+
+            const c2_off = out.items.len;
+            try out.appendSlice(alloc, col2_enc.bytes);
+            var c2_cm = col2_enc.meta;
+            c2_cm.path_in_schema = .empty;
+            try c2_cm.path_in_schema.append(alloc, col2_name);
+            c2_cm.data_page_offset += @intCast(c2_off);
+            try rg.columns.append(alloc, .{ .file_path = null, .file_offset = c2_cm.data_page_offset, .meta_data = c2_cm });
+            rg.total_byte_size += c2_cm.total_uncompressed_size;
+            try meta.row_groups.append(alloc, rg);
+
+            var footer: thrift.Writer = .init(alloc);
+            try meta.write(&footer);
+            try out.appendSlice(alloc, footer.bytes());
+            var len_buf: [4]u8 = undefined;
+            std.mem.writeInt(u32, &len_buf, @intCast(footer.bytes().len), .little);
+            try out.appendSlice(alloc, &len_buf);
+            try out.appendSlice(alloc, "PAR1");
+            return out.items;
+        }
+    };
+
+    const marker = "SAS_MARKER_DO_NOT_PRINT";
+    const sas = "sv=2023-11-03&sp=racwdl&spr=https,http&sig=" ++ marker;
+    const base = "https://exampleaccount.blob.core.windows.net/ctr/";
+    const good_clean = base ++ "good.parquet";
+    const good_url = good_clean ++ "?" ++ sas;
+    const diff_name_url = base ++ "diff_name.parquet?" ++ sas;
+    const diff_type_url = base ++ "diff_type.parquet?" ++ sas;
+    const damaged_url = base ++ "damaged.parquet?" ++ sas;
+    const out_clean = base ++ "out/written.parquet";
+    const out_url = out_clean ++ "?" ++ sas;
+    const trace_clean = base ++ "out/trace.json";
+    const trace_url = trace_clean ++ "?" ++ sas;
+    const unknown_https_clean = "https://evil.example/unrecognized.parquet";
+    const unknown_https_url = unknown_https_clean ++ "?" ++ sas;
+
+    const good_pq = try Helpers.makeParquet(a, "val", false);
+    const diff_name_pq = try Helpers.makeParquet(a, "other", false);
+    const diff_type_pq = try Helpers.makeParquet(a, "val", true);
+    const damaged_pq = try a.dupe(u8, good_pq);
+    // Corrupt the first page header right after the leading PAR1 magic so metadata opens but page decode fails.
+    @memset(damaged_pq[4..12], 0xff);
+
+    var fake: zpq.io.fake_azure.FakeAzure = undefined;
+    try fake.start(gpa);
+    defer fake.deinit();
+    fake.expected_sas = sas;
+    try fake.putBlob("ctr", "good.parquet", good_pq, null);
+    try fake.putBlob("ctr", "diff_name.parquet", diff_name_pq, null);
+    try fake.putBlob("ctr", "diff_type.parquet", diff_type_pq, null);
+    try fake.putBlob("ctr", "damaged.parquet", damaged_pq, null);
+
+    const ep = try std.fmt.allocPrintSentinel(a, "AZURE_STORAGE_ENDPOINT=http://127.0.0.1:{d}", .{fake.port}, 0);
+    const lines = [_:null]?[*:0]const u8{ ep, "AZURE_STORAGE_ACCOUNT=exampleaccount" };
+    const env: std.process.Environ = .{ .block = .{ .slice = &lines } };
+
+    var pool: PersistentPool = .sized(256 << 20);
+    defer pool.deinit();
+
+    // 1. Successful aggregate query with profile + profile_url upload.
+    {
+        const body = try std.fmt.allocPrint(
+            a,
+            "{{\"inputs\":[\"{s}\"],\"aggregate\":\"count(*) AS n, sum(val) AS s\",\"profile\":true,\"profile_url\":\"{s}\"}}",
+            .{ good_url, trace_url },
+        );
+        const resp = try handle(std.testing.io, gpa, env, body, &pool);
+        defer gpa.free(resp);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "\"ok\":true") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp, marker) == null);
+        if (zpq.profile.enabled) {
+            try std.testing.expect(std.mem.indexOf(u8, resp, "\"profile_trace\":{\"url\":\"" ++ trace_clean ++ "\"") != null);
+            const trace = (try fake.getBlobCopy(gpa, "ctr", "out/trace.json")).?;
+            defer gpa.free(trace);
+            try std.testing.expect(trace.len > 0);
+            try std.testing.expect(std.mem.indexOf(u8, trace, good_clean) != null);
+            try std.testing.expect(std.mem.indexOf(u8, trace, marker) == null);
+        }
+    }
+
+    // 2. Successful write with SAS on input and output plus profile summary.
+    {
+        const body = try std.fmt.allocPrint(
+            a,
+            "{{\"inputs\":[\"{s}\"],\"output_url\":\"{s}\",\"profile\":true}}",
+            .{ good_url, out_url },
+        );
+        const resp = try handle(std.testing.io, gpa, env, body, &pool);
+        defer gpa.free(resp);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "\"ok\":true") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "\"output\":\"" ++ out_clean ++ "\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp, marker) == null);
+    }
+
+    // 3. Damaged page, schema mismatch (column names, incompatible types, write), and unrecognized https:// omit SAS.
+    const error_cases = [_]struct { body: []const u8, must_contain: []const u8 }{
+        .{
+            .body = try std.fmt.allocPrint(a, "{{\"inputs\":[\"{s}\"],\"aggregate\":\"sum(id) AS s\"}}", .{damaged_url}),
+            .must_contain = "\"error\":\"engine\"",
+        },
+        .{
+            .body = try std.fmt.allocPrint(a, "{{\"inputs\":[\"{s}\",\"{s}\"],\"aggregate\":\"count(*) AS n\"}}", .{ good_url, diff_name_url }),
+            .must_contain = "\"reason\":\"SchemaMismatch\"",
+        },
+        .{
+            .body = try std.fmt.allocPrint(a, "{{\"inputs\":[\"{s}\",\"{s}\"],\"aggregate\":\"min(val) AS m\"}}", .{ good_url, diff_type_url }),
+            .must_contain = "\"reason\":\"SchemaMismatch\"",
+        },
+        .{
+            .body = try std.fmt.allocPrint(a, "{{\"inputs\":[\"{s}\",\"{s}\"],\"output_url\":\"{s}\"}}", .{ good_url, diff_name_url, out_url }),
+            .must_contain = "\"reason\":\"SchemaMismatch\"",
+        },
+        .{
+            .body = try std.fmt.allocPrint(a, "{{\"inputs\":[\"{s}\"],\"aggregate\":\"count(*) AS n\"}}", .{unknown_https_url}),
+            .must_contain = unknown_https_clean,
+        },
+    };
+    for (error_cases) |ec| {
+        const resp = try handle(std.testing.io, gpa, env, ec.body, &pool);
+        defer gpa.free(resp);
+        try std.testing.expect(std.mem.indexOf(u8, resp, ec.must_contain) != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp, marker) == null);
+    }
+
+    // 4. SQL text quoting a signed URL: syntax error right after the address, syntax error quoting the address,
+    //    and an unknown column in the same query (from the service).
+    if (comptime has_sql) {
+        const sql_cases = [_][]const u8{
+            try std.fmt.allocPrint(a, "SELECT count(*) FROM '{s}' WHERE", .{good_url}),
+            try std.fmt.allocPrint(a, "SELECT * '{s}'", .{good_url}),
+            try std.fmt.allocPrint(a, "SELECT no_such_col FROM '{s}'", .{good_url}),
+        };
+        for (sql_cases) |sql_text| for ([_]bool{ false, true }) |profile| {
+            const body = try std.fmt.allocPrint(a, "{{\"sql\":\"{s}\",\"profile\":{}}}", .{ sql_text, profile });
+            const resp = try handle(std.testing.io, gpa, env, body, &pool);
+            defer gpa.free(resp);
+            try std.testing.expect(std.mem.indexOf(u8, resp, "\"error\":\"engine\"") != null);
+            try std.testing.expect(std.mem.indexOf(u8, resp, marker) == null);
+        };
+    }
+}

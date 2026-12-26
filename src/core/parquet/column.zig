@@ -4110,3 +4110,39 @@ test "regression: a short PLAIN payload on a bitmap page reports an out-of-range
         try testing.expectError(error.IntOutOfRange, reader.readAll(3));
     }
 }
+
+test "PLAIN lengths and values both reject a page past the chunk's inflate cap" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // Header claims 4 KiB behind a 4-byte body. Under the cap both paths refuse before inflating it; without the
+    // cap the length reader would accept a page the value reader rejects.
+    const body = [_]u8{ 0, 0, 0, 0 };
+    const header: schema.PageHeader = .{
+        .type = .DATA_PAGE,
+        .uncompressed_page_size = 4096,
+        .compressed_page_size = @intCast(body.len),
+        .crc = null,
+        .data_page_header = .{
+            .num_values = 1,
+            .encoding = .PLAIN,
+            .definition_level_encoding = .RLE,
+            .repetition_level_encoding = .RLE,
+        },
+        .dictionary_page_header = null,
+        .data_page_header_v2 = null,
+    };
+    var chunk: std.ArrayList(u8) = .empty;
+    var w = thrift.Writer.init(arena);
+    try header.write(&w);
+    try chunk.appendSlice(arena, w.bytes());
+    try chunk.appendSlice(arena, &body);
+
+    const levels: schema.Levels = .{ .max_def = 0, .max_rep = 0 };
+    const options: DecodeOptions = .{ .page_bytes_limit = 32 };
+    var lengths = ColumnChunkReader([]const u8).initWithOptions(chunk.items, .UNCOMPRESSED, levels, arena, options, null);
+    try testing.expectError(error.PageLargerThanChunk, lengths.readPlainLengths(1));
+    var values = ColumnChunkReader([]const u8).initWithOptions(chunk.items, .UNCOMPRESSED, levels, arena, options, null);
+    var dest: [1][]const u8 = undefined;
+    try testing.expectError(error.PageLargerThanChunk, values.decode(&dest));
+}

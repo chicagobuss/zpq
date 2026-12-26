@@ -841,6 +841,35 @@ test "column types: another spelling of a type is read as it is, and a column of
     }
 }
 
+test "column types: integers and floats settle at the type that holds both, in either file order" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const a = state.allocator();
+    const cases = [_]struct { x: Col, y: Col, to: []const u8, converts: bool }{
+        .{ .x = .int32, .y = .int64, .to = "BIGINT", .converts = true },
+        .{ .x = .uint32, .y = .int64, .to = "BIGINT", .converts = true },
+        .{ .x = .uint32, .y = .int32, .to = "BIGINT", .converts = true },
+        .{ .x = .signed16, .y = .int32, .to = "INTEGER", .converts = false },
+        .{ .x = .signed16, .y = .uint16, .to = "BIGINT", .converts = true },
+        .{ .x = .uint16, .y = .int64, .to = "BIGINT", .converts = true },
+        .{ .x = .uint32, .y = .uint64(null), .to = "UBIGINT", .converts = true },
+        .{ .x = .{ .physical = .FLOAT }, .y = .{ .physical = .DOUBLE }, .to = "DOUBLE", .converts = true },
+    };
+    for (cases) |c| for ([_][2]Col{ .{ c.x, c.y }, .{ c.y, c.x } }) |order| {
+        const metas = [_]schema.FileMetaData{ try order[0].meta(a), try order[1].meta(a) };
+        const out = try settleAs(a, &metas, &.{});
+        try testing.expect(settled(&metas, 0, 1) != null);
+        for (out) |*m| {
+            const e = &m.schema.items[1];
+            try testing.expectEqualStrings(c.to, Kind.of(e).name(e));
+        }
+        try testing.expectEqual(c.converts, converted(&out[0], &.{true}) or converted(&out[1], &.{true}));
+        // The caller's footers are untouched, and a second settling changes nothing.
+        try testing.expectEqual(order[0].physical, metas[0].schema.items[1].type.?);
+        try testing.expectEqual(out.ptr, (try settleAs(a, out, &.{})).ptr);
+    };
+}
+
 test "column types: UBIGINT joins signed integers unless its statistics show a value that does not fit" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();

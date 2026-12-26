@@ -83,3 +83,92 @@ fn tag(out: anytype, t: thrift.Type, id: i16, previous: *i16, replacement: ?i32)
     try out.write(w.bytes());
     previous.* = id;
 }
+
+test "writer page headers: both versions remove affected statistics and preserve payload checksums on copies" {
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |v2| {
+        var w = thrift.Writer.init(a);
+        defer w.deinit();
+        w.writeStructBegin();
+        try w.writeFieldI32(1, if (v2) 3 else 0);
+        try w.writeFieldI32(2, 16);
+        try w.writeFieldI32(3, 8);
+        try w.writeFieldI32(4, 123);
+        try w.writeFieldBegin(.Struct, if (v2) 8 else 5);
+        w.writeStructBegin();
+        try w.writeFieldI32(1, 3);
+        try w.writeFieldBegin(.Struct, if (v2) 8 else 5);
+        const stats: schema.Statistics = .{ .min_value = "a", .max_value = "b", .null_count = 0 };
+        try stats.write(&w);
+        // Unknown fields and boolean values must survive the changed compact field deltas.
+        try w.writeFieldBool(10, true);
+        try w.writeStructEnd();
+        try w.writeStructEnd();
+        for ([_]Policy{ .trust, .equal_only, .absent }) |policy| {
+            for ([_]?i32{ null, 7 }) |compressed| {
+                const rewritten = try rewrite(a, w.bytes(), compressed, policy);
+                defer a.free(rewritten);
+                var r = thrift.Reader.init(rewritten);
+                r.readStructBegin();
+                var found_crc = false;
+                var found_stats = false;
+                var found_bool = false;
+                while (true) {
+                    const f = try r.readFieldBegin();
+                    if (f.type == .Stop) break;
+                    if (f.id == 4) found_crc = true;
+                    if (f.id == (if (v2) @as(i16, 8) else 5)) {
+                        const saved = r.last_field_id;
+                        r.readStructBegin();
+                        while (true) {
+                            const nested = try r.readFieldBegin();
+                            if (nested.type == .Stop) break;
+                            if (nested.id == (if (v2) @as(i16, 8) else 5)) found_stats = true;
+                            if (nested.id == 10) found_bool = nested.type == .True;
+                            try r.skip(nested.type);
+                        }
+                        r.last_field_id = saved;
+                    } else try r.skip(f.type);
+                }
+                try std.testing.expectEqual(compressed == null, found_crc);
+                try std.testing.expectEqual(policy == .trust, found_stats);
+                try std.testing.expect(found_bool);
+            }
+        }
+    }
+}
+
+test "writer page headers: equal extrema survive ordering policy and allocation refusals leak nothing" {
+    const a = std.testing.allocator;
+    var w = thrift.Writer.init(a);
+    defer w.deinit();
+    w.writeStructBegin();
+    try w.writeFieldI32(1, 0);
+    try w.writeFieldI32(2, 4);
+    try w.writeFieldI32(3, 4);
+    try w.writeFieldBegin(.Struct, 5);
+    w.writeStructBegin();
+    try w.writeFieldI32(1, 1);
+    try w.writeFieldBegin(.Struct, 5);
+    // Larger than the stack tag buffer: the raw statistics payload must be borrowed, never copied there.
+    const value = try a.alloc(u8, 8192);
+    defer a.free(value);
+    @memset(value, 'x');
+    const stats: schema.Statistics = .{ .min_value = value, .max_value = value, .null_count = 0 };
+    try stats.write(&w);
+    try w.writeStructEnd();
+    try w.writeStructEnd();
+    const kept = try rewrite(a, w.bytes(), null, .equal_only);
+    defer a.free(kept);
+    try std.testing.expectEqualSlices(u8, w.bytes(), kept);
+    const stripped = try rewrite(a, w.bytes(), null, .absent);
+    defer a.free(stripped);
+    try std.testing.expect(stripped.len < 32);
+    const Check = struct {
+        fn run(alloc: std.mem.Allocator, bytes: []const u8) !void {
+            const result = try rewrite(alloc, bytes, 8, .equal_only);
+            defer alloc.free(result);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{w.bytes()});
+}

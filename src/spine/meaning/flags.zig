@@ -187,6 +187,8 @@ fn within(a: std.mem.Allocator, side: key_ranges.Side, column: []const u8) !?syn
 }
 
 fn fromFile(arena: std.mem.Allocator, mem: Memory, name: []const u8, alias: ?[]const u8) !*Node {
+    // The tree's names end at a NUL, and what stands before it can be the name of another file.
+    if (std.mem.indexOfScalar(u8, name, 0) != null) return error.OpenFailed;
     const from = try allocNode(mem, lp.LP_FROM_TABLE);
     from.u = .{ .from_table = .{
         .name = (try arena.dupeSentinel(u8, name, 0)).ptr,

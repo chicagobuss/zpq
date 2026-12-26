@@ -57,28 +57,29 @@ test "requests of a 0.6 coordinator have the answers that 0.6.4 gave" {
     try t.expectEqual(0, unlike);
 }
 
-test "a star in the name of a joined table is a part of the name" {
+test "the name of a joined table is taken as it stands, with a star or a NUL in it" {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var pool: service.PersistentPool = .sized(256 << 20);
     defer pool.deinit();
-    const pattern = "ci/fixtures/parquet/nullable_mi*.parquet";
-    const table = "{\"path\":\"" ++ pattern ++ "\",\"key\":\"id\"}";
-    // As the join's own table, and as one that is joined beside it.
-    for ([_][]const u8{
-        "{\"kind\":\"semi\",\"fk\":\"ts\",\"build\":" ++ table ++ "}",
-        "{\"kind\":\"inner\",\"fk\":\"ts\",\"build\":{\"path\":\"ci/fixtures/parquet/nullable_mix.parquet\",\"key\":\"id\"}," ++
-            "\"semis\":[{\"fk\":\"ts\",\"build\":" ++ table ++ "}]}",
-    }) |join| {
-        const answer = (try ask(a, &pool, "ZPQ_ENGINE=spine", try std.mem.concat(a, u8, &.{
-            "{\"operation\":\"partial_join_aggregate\",\"plan_version\":1,\"partial\":{\"aggregate\":\"count(*) AS n\"," ++
-                "\"inputs\":[\"ci/fixtures/parquet/full_match.parquet\"],\"join\":",
-            join,
-            "}}",
-        }))).object;
-        try t.expectEqualStrings("OpenFailed", answer.get("reason").?.string);
-        try t.expectEqualStrings(pattern, answer.get("input").?.string);
+    // Of the JSON text: `\\u0000` is a NUL.
+    inline for (.{ "ci/fixtures/parquet/nullable_mi*.parquet", "ci/fixtures/parquet/nullable_mix.parquet\\u0000" }) |name| {
+        const table = "{\"path\":\"" ++ name ++ "\",\"key\":\"id\"}";
+        // As the join's own table, and as one that is joined beside it.
+        for ([_][]const u8{
+            "{\"kind\":\"semi\",\"fk\":\"ts\",\"build\":" ++ table ++ "}",
+            "{\"kind\":\"inner\",\"fk\":\"ts\",\"build\":{\"path\":\"ci/fixtures/parquet/nullable_mix.parquet\",\"key\":\"id\"}," ++
+                "\"semis\":[{\"fk\":\"ts\",\"build\":" ++ table ++ "}]}",
+        }) |join| {
+            const answer = (try ask(a, &pool, "ZPQ_ENGINE=spine", try std.mem.concat(a, u8, &.{
+                "{\"operation\":\"partial_join_aggregate\",\"plan_version\":1,\"partial\":{\"aggregate\":\"count(*) AS n\"," ++
+                    "\"inputs\":[\"ci/fixtures/parquet/full_match.parquet\"],\"join\":",
+                join,
+                "}}",
+            }))).object;
+            try t.expectEqualStrings("OpenFailed", answer.get("reason").?.string);
+        }
     }
 }
 

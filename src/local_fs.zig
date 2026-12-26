@@ -1058,6 +1058,8 @@ fn statStamp(st: posix.system.Stat) Stamp {
 
 /// Opens `path` without blocking (a FIFO would wait for a writer forever), checks it is a regular file, and maps it.
 pub fn mapFile(path: []const u8) !Mapped {
+    // A request in JSON can hold such a name, but no file has it, and std ends the process for it.
+    if (std.mem.indexOfScalar(u8, path, 0) != null) return error.FileNotFound;
     if (builtin.os.tag == .windows) {
         const fd = try openRead(path);
         errdefer close(fd);

@@ -1489,15 +1489,8 @@ fn runCli(
         "signal"
     else if (out.code == oracle_mod.timed_out_code)
         "timeout"
-    else if (jsonField(arena, diag, "code")) |code| code else named: {
-        const fallback = try std.fmt.allocPrint(arena, "exit {d}", .{out.code});
-        const open = std.mem.lastIndexOfScalar(u8, diag, '(') orelse break :named fallback;
-        const close = std.mem.indexOfScalarPos(u8, diag, open, ')') orelse break :named fallback;
-        const name = diag[open + 1 .. close];
-        if (name.len == 0 or !std.ascii.isUpper(name[0])) break :named fallback;
-        for (name) |ch| if (!std.ascii.isAlphanumeric(ch)) break :named fallback;
-        break :named name;
-    };
+    else
+        jsonField(arena, diag, "code") orelse errorNameAtEnd(diag) orelse try std.fmt.allocPrint(arena, "exit {d}", .{out.code});
     const wrote = if (std.Io.Dir.cwd().access(run.io, target, .{})) |_| true else |_| false;
     return .{ .refused = .{
         .kind = if (moreThanOneError(diag)) "more on stderr than one JSON error" else kind,
@@ -1507,6 +1500,24 @@ fn runCli(
         .wrote = wrote,
         .code = out.code,
     } };
+}
+
+/// The name in the `(ErrorName)` that ends a line of `diag`, the last one. `(LIST)` inside a sentence is a type.
+fn errorNameAtEnd(diag: []const u8) ?[]const u8 {
+    const open = std.mem.lastIndexOfScalar(u8, diag, '(') orelse return null;
+    const close = std.mem.indexOfScalarPos(u8, diag, open, ')') orelse return null;
+    if (close + 1 < diag.len and diag[close + 1] != '\n') return null;
+    const name = diag[open + 1 .. close];
+    if (name.len == 0 or !std.ascii.isUpper(name[0])) return null;
+    for (name) |ch| if (!std.ascii.isAlphanumeric(ch)) return null;
+    return name;
+}
+
+test "an error's name ends its line" {
+    try std.testing.expectEqualStrings("BadArgs", errorNameAtEnd("zpq query: no input (BadArgs)").?);
+    try std.testing.expectEqualStrings("BadArgs", errorNameAtEnd("zpq query: no input (BadArgs)\n  name a file").?);
+    try std.testing.expectEqual(null, errorNameAtEnd("zpq query: column `l` can't be read yet (LIST); name the others"));
+    try std.testing.expectEqual(null, errorNameAtEnd("zpq query: no input"));
 }
 
 /// Whether stderr has a JSON error for a program to read, and a second one or a line for people beside it.

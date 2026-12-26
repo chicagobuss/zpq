@@ -107,7 +107,9 @@ with `LIMIT`, and a correlated value in the SELECT list (`SubqueryNotSupported` 
 query of its own (a scan, an aggregate, a GROUP BY, a DISTINCT, `SELECT *`), grouped as DuckDB groups them (`INTERSECT` first, then
 `UNION` and `EXCEPT` left to right, parentheses honoured), with trailing `ORDER BY`, `LIMIT`, and `OFFSET` applying to the whole result
 and a parenthesized SELECT keeping its own. The result is named by the first SELECT. NULLs are equal in `UNION`, `INTERSECT` and
-`EXCEPT`, as are all NaNs and the two zeros (which one is printed is arbitrary, as in DuckDB). Set operations run directly inside the
+`EXCEPT`, as are all NaNs and the two zeros (which one is printed is arbitrary, as in DuckDB). An INT96 column beside a
+TIMESTAMP in nanoseconds is refused; `epoch_ns(t)` in every SELECT combines them exactly, as BIGINT.
+Set operations run directly inside the
 query engine without staging branches to a scratch Parquet directory (`UNION ALL` streams arms in order; `UNION`, `INTERSECT`, and
 `EXCEPT` deduplicate within `--max-memory`). The output may not be a file any branch reads (`InputOutputSame`, exit 2; hard links and symlinks included).
 Branch column counts and types are checked from branch schemas at bind time (before any branch runs, including for empty branches): the

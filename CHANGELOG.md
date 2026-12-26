@@ -343,6 +343,10 @@ at query 0. Study names identify the dataset and query shape in [the benchmark s
   lists or maps, first write the file again with another tool, so that each DECIMAL has at most 38 digits and is stored
   as `INT32`, `INT64` or up to 16 bytes, and the NULL column as `INT32`. DuckDB and PyArrow do that for most files, but
   DuckDB turns a DECIMAL with more than 38 digits into a DOUBLE.
+- `UNION`, `UNION ALL`, `INTERSECT` and `EXCEPT` refuse an INT96 column beside a TIMESTAMP in nanoseconds. 0.6.4
+  answered them. Write `epoch_ns(t)` in every SELECT to combine the exact nanoseconds as a BIGINT.
+  `CAST(t AS TIMESTAMP)` in every SELECT gives a TIMESTAMP in microseconds. It cuts INT96 but rounds the other type, so
+  the same moment can come out one microsecond apart and count as two.
 
 ## 0.6.4 — 2026-12-13
 

@@ -4815,6 +4815,7 @@ test "plan: admit.parseOne reports redacted syntax errors, IN subquery coerces k
     try t.expectError(error.UnsupportedAggType, bind.bind(a, &programs, .{ .describe = describe }, "SELECT sum(b) FROM t", .{}));
     try t.expectError(error.SelectAliasRequired, bind.bind(a, &programs, .{ .describe = describe }, "SELECT CASE WHEN a > 1 THEN 1 ELSE 0 END FROM t", .{}));
     try t.expectError(error.SelectAliasRequired, bind.bind(a, &programs, .{ .describe = describe }, "SELECT t.a + 1 FROM t", .{}));
+    try t.expectError(error.SqlParseError, bind.bind(a, &programs, .{ .describe = describe }, "SELECT CAST(a AS ) FROM t", .{}));
 
     // BOOLEAN supports sum/avg/avg_state in aggregates (matching today's engine), while window sum/avg keep refusing.
     var p_bool: Programs = .{ .arena = a, .parse = parse };

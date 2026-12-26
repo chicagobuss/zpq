@@ -185,7 +185,7 @@ fn print(
         c.LP_EXPR_CAST => {
             // A TRY_CAST is named `TRY_CAST(...)`, which no caller of this builds.
             if (node.u.cast.is_try != 0) return error.Unnameable;
-            const written = std.mem.span(node.u.cast.type_name);
+            const written = std.mem.span(node.u.cast.type_name orelse return error.Unnameable);
             try out.appendSlice(allocator, "CAST(");
             try after(allocator, work, ")");
             switch (try castTarget(allocator, written)) {

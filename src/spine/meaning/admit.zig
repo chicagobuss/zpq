@@ -1,7 +1,7 @@
 //! Query text admission and single-statement parsing for `spine/meaning`.
 //!
-//! Uses `core/expr/parse_admit.zig` directly (without pulling in `sql_parser.zig`) so thread stack headroom,
-//! C-arena memory budget, and expression nesting depth are enforced once at entry.
+//! `core/expr/parse_admit.zig` holds the text to the thread's stack, the memory of its parse and the depth of its
+//! expressions, once, at the entry.
 
 const std = @import("std");
 const build_options = @import("build_options");

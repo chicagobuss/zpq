@@ -223,7 +223,6 @@ fn printHelp(page: help.Page) !void {
 const CliFormat = enum { csv, jsonl, json, parquet, arrow };
 
 const QueryOptions = struct {
-    stage_timestamps: bool = false,
     inputs_raw: std.ArrayList([]const u8) = .empty,
     output: ?[]const u8 = null,
     filter: ?[]const u8 = null,
@@ -253,13 +252,8 @@ const QueryOptions = struct {
     max_memory: ?usize = null,
     /// How deep the query's expressions may nest, as DuckDB counts them (`core/limits`); stage queries inherit it.
     max_expression_depth: u32 = zpq.core.limits.default.max_expression_depth,
-    /// The query's text is zpq's own, written from queries already admitted (a set operation's combining query): it is
-    /// not held to the depth limit again.
-    internal_text: bool = false,
     row_group: engine.RowGroupTarget = .{},
     group_by: ?[]const u8 = null,
-    select_cols: ?[]const zpq.core.expr.ast.SelectColumn = null,
-    result_order: zpq.core.expr.ast.ResultOrder = .{},
     column_order: ?[]const u8 = null,
     profile_out: ProfileOut = .{},
     bloom_filters_enabled: bool = true,
@@ -585,10 +579,9 @@ const QueryOptions = struct {
     }
 };
 
-/// How the query's text is admitted (`sql_parser.Admit`): the depth limit and the memory its parse may hold, which is
-/// the query's `--max-memory`. A query of zpq's own writing (a set operation's combining query) is held to neither.
+/// How the query's text is admitted: the depth limit and the memory its parse may hold, which is the query's
+/// `--max-memory`.
 fn admission(options: *const QueryOptions, env: std.process.Environ) zpq.spine.Admit {
-    if (options.internal_text) return .{ .limits = .{ .max_expression_depth = std.math.maxInt(u32) } };
     return .{
         .limits = .{ .max_expression_depth = options.max_expression_depth },
         .max_memory = options.max_memory orelse zpq.core.system.discoverAvailableMemory(env),
@@ -635,10 +628,6 @@ fn runQuery(
             }
         }
     };
-    if (options.stage_timestamps) {
-        Diag.set(diag, "", .{ .unsupported = .of("The option stage-timestamps") });
-        return error.UnsupportedQuery;
-    }
     return runSpine(init, gpa, &options, diag, arena);
 }
 

@@ -557,7 +557,7 @@ fn buildAggregate(
     return out;
 }
 
-/// Mirror `core/scan/binding.zig:nameUnaliasedAggs`: an unaliased aggregate uses its function name (`sum`, `count`, ...)
+/// An unaliased aggregate uses its function name (`sum`, `count`, ...)
 /// unless another aggregate or a group key already claims that name case-insensitively, then uses its call text.
 fn resolveUnaliasedAggNames(
     arena: std.mem.Allocator,

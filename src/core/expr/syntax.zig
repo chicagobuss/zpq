@@ -184,9 +184,8 @@ pub const PostOp = enum { add, sub, mul, div };
 
 pub const RowKey = struct { expr: Expr, display: []const u8, descending: bool, nulls_first: bool = false };
 
-/// A two-table N:1 equi-join as the SQL frontend resolved it (`sql_join.zig`), by name: the query's own inputs are the
-/// probe side, and the engine reads each build (`engine/join.zig`). Schema-independent, so it travels with the rest of
-/// the query to a worker.
+/// A two-table N:1 equi-join by name, as `--join` or a worker's request has it: the query's own inputs are the probe
+/// side. Schema-independent, so it travels with the rest of the query to a worker.
 pub const Join = struct {
     kind: JoinKind,
     /// The query as written. A name made up for a build column is one it does not spell (`spells`).

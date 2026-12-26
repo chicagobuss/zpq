@@ -6,9 +6,6 @@ const schema = @import("../schema.zig");
 const decimal = @import("decimal.zig");
 const metadata = @import("metadata.zig");
 const statistics = @import("statistics.zig");
-const expr_ast = @import("../expr/ast.zig");
-const filter_ast = @import("../filter/ast.zig");
-const Diag = @import("../diag.zig").Diag;
 
 const Unit = std.meta.Tag(schema.TimeUnit);
 
@@ -110,7 +107,7 @@ const Kind = union(enum) {
 /// all. Integers: the wider where the signs agree, else BIGINT; unless the footers show that every UBIGINT value
 /// fits, each is checked as it decodes. Integers and floats: DOUBLE. DECIMALs, with integers or without: the DECIMAL
 /// of enough digits on both sides of the point, up to 38 in all. A column that has no such type stays as it is, for
-/// `refuse`. A field some file may leave empty is OPTIONAL in them all (`settleLevels`). Returns `metas` itself when
+/// the binder to refuse. A field some file may leave empty is OPTIONAL in them all (`settleLevels`). Returns `metas` itself when
 /// the files agree; settling twice changes nothing.
 pub fn settle(arena: std.mem.Allocator, metas: []const schema.FileMetaData) ![]const schema.FileMetaData {
     return settleAs(arena, metas, &.{});
@@ -128,30 +125,8 @@ pub fn settleAs(
     return settleLevels(arena, try settleTypes(arena, metas, types));
 }
 
-/// What `metas`, `declared` once settled, say of the columns whose values the query reads and some file declares
-/// otherwise.
-pub fn changed(
-    arena: std.mem.Allocator,
-    declared: []const schema.FileMetaData,
-    metas: []const schema.FileMetaData,
-    reads: Reads,
-) ![]const Settled {
-    var out: std.ArrayList(Settled) = .empty;
-    if (agree(declared)) return out.items;
-    var it: schema.LeafIterator = .init(metas[0].schema.items);
-    while (it.next()) |leaf| {
-        if (leaf.index >= reads.values.len or !reads.values[leaf.index]) continue;
-        for (declared) |*m| {
-            if (sameType(&m.schema.items[it.pos - 1], leaf.element)) continue;
-            try out.append(arena, .{ .column = leaf.index, .element = leaf.element.* });
-            break;
-        }
-    }
-    return out.items;
-}
-
 /// What `metas` have to settle at if they are only some of a query's files, and all of them settled at the schema of `to`:
-/// its types, where one of these stores another. A column that can't be read as that stays, for `refuse`.
+/// its types, where one of these stores another. A column that can't be read as that stays, and the binder refuses it.
 pub fn towards(arena: std.mem.Allocator, metas: []const schema.FileMetaData, to: *const schema.FileMetaData) ![]const Settled {
     var out: std.ArrayList(Settled) = .empty;
     for (metas) |*m| if (m.schema.items.len != to.schema.items.len) return out.items;
@@ -512,195 +487,6 @@ fn bigintFit(m: *const schema.FileMetaData, leaf: usize, at: usize) Fit {
         if (std.mem.readInt(u64, max[0..8], .little) > std.math.maxInt(i64)) return .over;
     }
     return .fits;
-}
-
-/// The leaves a query reads, and those whose values it reads: count(x) and IS [NOT] NULL need no value.
-pub const Reads = struct {
-    any: []const bool,
-    values: []const bool,
-
-    /// `bound` is the whole bound aggregate: a column read only by the WHERE clause counts too.
-    pub fn init(arena: std.mem.Allocator, leaves: usize, bound: anytype) !Reads {
-        const r: Marks = .{ .any = try arena.alloc(bool, leaves), .values = try arena.alloc(bool, leaves) };
-        @memset(r.any, false);
-        @memset(r.values, false);
-        for (bound.calls) |call| {
-            if (call.arg) |e| if (call.func == .count and e == .col_ref) {
-                e.collectColumns(r.any);
-            } else r.expr(e);
-            if (call.arg2) |e| r.expr(e);
-            if (call.where) |f| r.predicate(f);
-        }
-        if (bound.keys) |ks| for (ks) |k| r.expr(k);
-        if (bound.filter) |f| r.predicate(f);
-        return .{ .any = r.any, .values = r.values };
-    }
-};
-
-const Marks = struct {
-    any: []bool,
-    values: []bool,
-
-    fn expr(r: Marks, e: expr_ast.Expr) void {
-        e.collectColumns(r.any);
-        switch (e) {
-            .literal => {},
-            .col_ref => e.collectColumns(r.values),
-            .binop => |b| {
-                r.expr(b.left.*);
-                r.expr(b.right.*);
-            },
-            .call => |c| for (c.args) |arg| r.expr(arg.*),
-            .case_ => |c| {
-                for (c.whens) |w| {
-                    r.predicate(w.cond);
-                    if (w.then) |t| r.expr(t.*);
-                }
-                if (c.else_) |x| r.expr(x.*);
-            },
-        }
-    }
-
-    fn predicate(r: Marks, f: filter_ast.Filter) void {
-        filter_ast.markColumns(f, r.any);
-        switch (f) {
-            .null_check => {},
-            .and_filter, .or_filter => |c| for (c.children) |child| r.predicate(child),
-            .expr => |e| {
-                r.expr(e.left.*);
-                r.expr(e.right.*);
-            },
-            .expr_like => |m| r.expr(m.expr.*),
-            .expr_in => |e| r.expr(e.expr.*),
-            .expr_null_check => |m| r.expr(m.expr.*),
-            else => filter_ast.markColumns(f, r.values),
-        }
-    }
-};
-
-/// Whether some file stores a column the query reads as another type than it was settled at, so that its chunks convert
-/// as they decode (`FileMetaData.widened`).
-pub fn widens(metas: []const schema.FileMetaData, reads: Reads) bool {
-    for (metas) |*m| {
-        const stored = m.stored orelse continue;
-        var it: schema.LeafIterator = .init(m.schema.items);
-        while (it.next()) |leaf| {
-            if (leaf.index >= reads.any.len or it.pos > stored.len) break;
-            if (reads.any[leaf.index] and stored[it.pos - 1].converts(leaf.element)) return true;
-        }
-    }
-    return false;
-}
-
-/// What fan-out partials of a column can merge with, as a byte to compare. Each worker binds the query to its own
-/// files, and an expression overflows, a filter compares and a value prints by the type it finds there. Types that
-/// differ are settled by a preparation, which reads every footer (`changed`). A join has none, so under one (`joined`)
-/// integers merge whatever their width, as whole numbers do.
-fn mergeClass(e: *const schema.SchemaElement, joined: bool) u8 {
-    const k = Kind.of(e);
-    return switch (k) {
-        .int => |i| if (joined) 0 else 10 + i.bits / 4 + @intFromBool(i.signed),
-        .unknown => if (joined) 0 else @backingInt(std.meta.activeTag(k)),
-        .float => if (e.type == .FLOAT) 'f' else if (e.type == .DOUBLE or joined) 'd' else 'h',
-        // The old annotation alone is UTC by the format: `sameAnnotation` takes it for that.
-        .time, .timestamp => |t| @as(u8, if (k == .time) 130 else 140) + 2 * @as(u8, @backingInt(t.unit)) +
-            @intFromBool(t.utc orelse true),
-        .bytes => |b| switch (b) {
-            .text => 't',
-            .blob => 'b',
-            .uuid => 'x',
-            .interval => 'y',
-        },
-        .boolean, .decimal, .date, .int96 => @backingInt(std.meta.activeTag(k)),
-    };
-}
-
-/// `base` with the types of the columns whose values the query reads, so that workers whose partials would merge two
-/// types as one answer different fingerprints.
-pub fn fingerprint(base: [16]u8, meta: *const schema.FileMetaData, reads: Reads, joined: bool) [16]u8 {
-    var h = std.crypto.hash.sha2.Sha256.init(.{});
-    h.update(&base);
-    var it: schema.LeafIterator = .init(meta.schema.items);
-    while (it.next()) |leaf| if (leaf.index < reads.values.len and reads.values[leaf.index]) {
-        h.update(&.{mergeClass(leaf.element, joined)});
-        if (decimal.kindFromSchema(leaf.element)) |k| {
-            const digits = [_]i32{ k.scale, if (joined) 0 else k.precision };
-            for (digits) |d| h.update(std.mem.asBytes(&std.mem.nativeToLittle(i32, d)));
-        }
-    };
-    return h.finalResult()[0..16].*;
-}
-
-/// Refuses a query that reads the values of a column two files store as types it cannot read as one: one file's values
-/// would be taken for another type's.
-pub fn refuse(
-    metas: []const schema.FileMetaData,
-    reads: Reads,
-    names: anytype,
-    diag: ?*Diag,
-) error{SchemaMismatch}!void {
-    if (agree(metas)) return;
-    var it: schema.LeafIterator = .init(metas[0].schema.items);
-    while (it.next()) |leaf| {
-        if (leaf.index >= reads.values.len or !reads.values[leaf.index]) continue;
-        const at = it.pos - 1;
-        var known: ?usize = null;
-        for (metas, 0..) |*m, file| {
-            const e = &m.schema.items[at];
-            const k = Kind.of(e);
-            if (k == .unknown) continue;
-            const first = known orelse {
-                known = file;
-                continue;
-            };
-            const e0 = &metas[first].schema.items[at];
-            const k0 = Kind.of(e0);
-            // Types that differ still were not settled; of two integers, one is a UBIGINT that may not fit.
-            const alike = if (k == .decimal and k0 == .decimal)
-                k.decimal == k0.decimal
-            else switch (k) {
-                .int, .bytes => std.meta.eql(k, k0),
-                inline .time, .timestamp => |t, tag| k0 == tag and t.alike(@field(k0, @tagName(tag))),
-                else => std.meta.activeTag(k) == std.meta.activeTag(k0),
-            };
-            if (alike) {
-                // The next file's times are compared with one that says whether its own are in UTC.
-                switch (k0) {
-                    .time, .timestamp => |t| if (t.utc == null) {
-                        known = file;
-                    },
-                    else => {},
-                }
-                continue;
-            }
-            const why: @FieldType(@FieldType(@import("../diag.zig").Detail, "column_types"), "why") = why: {
-                if (k == .time and k0 == .time) break :why .times;
-                if (decimals(metas, at)) break :why .too_many_digits;
-                if (k != .int or k0 != .int) break :why .types;
-                for (metas) |*u| if (bigintFit(u, leaf.index, at) == .over) break :why .over_bigint;
-                break :why .types;
-            };
-            Diag.setInput(diag, names[file].name, null);
-            Diag.set(diag, leaf.element.name, .{ .column_types = .{
-                .first_input = @import("../remote_url.zig").stripQuery(names[first].name),
-                .first_type = .of(k0.name(e0)),
-                .other_type = .of(k.name(e)),
-                .why = why,
-            } });
-            return error.SchemaMismatch;
-        }
-    }
-}
-
-/// Whether the column's files store DECIMALs, with or without integers, which only too many digits keep apart.
-fn decimals(metas: []const schema.FileMetaData, at: usize) bool {
-    var any = false;
-    for (metas) |*m| switch (Kind.of(&m.schema.items[at])) {
-        .decimal => any = true,
-        .int, .unknown => {},
-        else => return false,
-    };
-    return any;
 }
 
 const testing = std.testing;

@@ -2971,8 +2971,8 @@ test "spine types: tile-native dictionary filters and mixed AND short-circuit" {
     // Pin BOTH orders of an overflowing/div-by-zero predicate AND a rejecting comparison.
     // `rankConjuncts` orders `.fixed` (`y = 999`) before `.like_search` (`x // 0 > 0`), so both orders of
     // `y = 999` with `x // 0 > 0` drop all rows without faulting. For two `.like_search` predicates
-    // (`x // 0 > 0` and `s LIKE '%zzz%'`), `rankConjuncts` preserves input order, so leading-prefix
-    // `narrowMixedAnd` keeps the order of the conditions:
+    // (`x // 0 > 0` and `s LIKE '%zzz%'`), `rankConjuncts` preserves input order, so they
+    // are tested in the order of the query:
     //   - `s LIKE '%zzz%' AND x // 0 > 0` -> leading native leaf drops all rows (no error),
     //   - `x // 0 > 0 AND s LIKE '%zzz%'` -> computed predicate stays first -> `DivisionByZero` at lane 0.
     {

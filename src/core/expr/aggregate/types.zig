@@ -23,7 +23,7 @@ pub const AggFunc = enum {
     /// the constant `AggCall.sep`; NULL over none.
     string_agg,
     /// `arg_max(arg, val)` and `arg_min(arg, val)` (also `max_by`, `min_by`): the `arg` of the first row with the
-    /// greatest or least `val` (`AggCall.arg2`), rows with either NULL ignored; `argminmax.zig`.
+    /// greatest or least `val` (`AggCall.arg2`), rows with either NULL ignored.
     arg_max,
     arg_min,
 };
@@ -127,18 +127,6 @@ test "DecSum.meanAt rounds half away from zero at up to 4 more digits, past 192-
         try testing.expectEqual(@as(?i128, want), try d.meanAt(shift));
     }
 }
-
-pub const Error = error{
-    BadAggArg,
-    UnsupportedAggType,
-    EmptyAggregate,
-    DivideByZero,
-    ExceededMemoryBudget,
-    /// An integer aggregate result (i128 internally) exceeds the i64 range of
-    /// the 1-row result *parquet* column. The JSON output path has no such
-    /// limit; this only affects `--aggregate -o out.parquet`.
-    AggIntTooWide,
-} || std.mem.Allocator.Error;
 
 /// Neumaier compensated IEEE-754 binary64 running sum (`sum + comp`).
 /// Preserves lost low-order bits across catastrophic cancellation (e.g. `1e16 + 1.0 + (-1e16) + 2.5 == 3.5`)

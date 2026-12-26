@@ -85,19 +85,6 @@ pub inline fn floatOp(op: Operator, comptime T: type, a: T, b: T) @TypeOf(a == b
     return cmp.floatOp(op.toCmp(), T, a, b);
 }
 
-/// String comparison via lexicographic byte order, with length-checked vector equality for `=` / `!=`
-/// and 8-byte word-wise prefix skipping for range comparisons.
-pub inline fn applyOpStrComptime(comptime op: Operator, a: []const u8, b: []const u8) bool {
-    return cmp.evalOp(comptime op.toCmp(), []const u8, a, b);
-}
-
-/// String comparison via lexicographic byte order.
-pub fn applyOpStr(a: []const u8, op: Operator, b: []const u8) bool {
-    return switch (op) {
-        inline else => |o| applyOpStrComptime(o, a, b),
-    };
-}
-
 pub const Composite = struct {
     /// The operands, two or more. Chains are flat: no operand is a composite of the same kind, except an IN list's,
     /// which keeps its `in_set`. Only grouping parentheses deepen a tree, and the parser bounds their nesting
@@ -445,19 +432,6 @@ pub const Filter = union(enum) {
     }
 };
 
-/// The column a leaf reads; null for a composite.
-pub fn leafColumn(f: Filter) ?usize {
-    return switch (f) {
-        .and_filter, .or_filter => null,
-        inline else => |leaf| leaf.col_idx,
-    };
-}
-
-/// Mark every column a leaf of `f` reads.
-pub fn markColumns(f: Filter, cols: []bool) void {
-    markAllColumns(f, cols, true);
-}
-
 /// Whether two trees are the same predicate as bound: the same shape, columns, operators and literal values. An IN
 /// list's set is derived from its leaves, so it is not compared.
 pub fn eql(a: Filter, b: Filter) bool {
@@ -515,16 +489,6 @@ pub fn exactLeaf(comptime T: type, col_idx: usize, op: Operator, floor: i256, in
         .Gt, .GtEq, .NotEq => always,
     };
     return .{ .col_idx = col_idx, .op = o, .value = @intCast(floor) };
-}
-
-/// Set every column a leaf of `f` reads (including composite join keys and residual reads) to `v` in `cols`.
-pub fn markAllColumns(f: Filter, cols: []bool, v: bool) void {
-    switch (f) {
-        .and_filter, .or_filter => |c| for (c.children) |child| markAllColumns(child, cols, v),
-        else => if (leafColumn(f)) |ci| if (ci < cols.len) {
-            cols[ci] = v;
-        },
-    }
 }
 
 /// `operands` joined by AND (OR when `!conjunction`) into one flat node: an operand that is itself a node of the same
@@ -632,14 +596,6 @@ test "applyOp on integers" {
     try testing.expect(applyOp(i32, 5, .GtEq, 5));
     try testing.expect(applyOp(i32, 5, .Gt, 4));
     try testing.expect(applyOp(i32, -3, .Lt, 0));
-}
-
-test "applyOpStr lexicographic" {
-    try testing.expect(applyOpStr("abc", .Eq, "abc"));
-    try testing.expect(applyOpStr("abc", .Lt, "abd"));
-    try testing.expect(applyOpStr("abc", .LtEq, "abc"));
-    try testing.expect(!applyOpStr("abc", .Gt, "abc"));
-    try testing.expect(applyOpStr("alpha", .Lt, "beta"));
 }
 
 test "Filter.collectColumns" {

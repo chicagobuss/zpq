@@ -55,9 +55,6 @@ fn refuseIntervalUse() error{IntervalNotSupported} {
 pub const Lower = struct {
     arena: std.mem.Allocator,
     lp_arena: *c.arena_t,
-    /// The string the rewrite gave the ESCAPE of an ILIKE (`Markers.ilikeEscape`); a user's own ESCAPE is no such
-    /// string, whatever it spells, and is refused.
-    ilike_escape: []const u8 = "",
     hidden: std.ArrayList(*const c.LpNode) = .empty,
     rows: std.ArrayList(syntax.RowKey) = .empty,
 
@@ -593,10 +590,7 @@ pub const Lower = struct {
                     var report: lits.Report = .{};
                     const iv = lits.parseInterval(text, unit, &report) catch |err| {
                         if (report.len > 0) admit.diagnosticPrint("sql: {s}\n", .{report.text()});
-                        return switch (err) {
-                            error.BadValue, error.BadInterval, error.IntervalNotSupported, error.OutOfMemory => |e| e,
-                            error.DistinctNotSupported => error.BadInterval,
-                        };
+                        return err;
                     };
                     value = .{ .interval = iv };
                     _ = waiting.pop();
@@ -915,17 +909,8 @@ pub const Lower = struct {
                     break :blk .{ .expr_null_check = .{ .expr = lhs_expr, .is_not = b.op == c.LP_OP_ISNOT } };
                 }
                 if (b.op == c.LP_OP_LIKE or b.op == c.LP_OP_ILIKE) {
-                    // ILIKE arrives natively as `LP_OP_ILIKE` or, from today's `sql_literals` rewrite, as
-                    // `LIKE .. ESCAPE '<marker>'`; any other ESCAPE is refused.
-                    var fold = b.op == c.LP_OP_ILIKE;
-                    if (b.escape != null) {
-                        if (fold) return error.BadValue;
-                        const esc: *const c.LpNode = b.escape;
-                        if (self.ilike_escape.len == 0 or esc.kind != c.LP_EXPR_LITERAL_STRING or
-                            !std.mem.eql(u8, std.mem.span(esc.u.literal.value), self.ilike_escape))
-                            return error.BadValue;
-                        fold = true;
-                    }
+                    if (b.escape != null) return error.BadValue;
+                    const fold = b.op == c.LP_OP_ILIKE;
                     const pattern = self.literal(right) catch |err| {
                         if (err == error.BadValue and fold)
                             admit.diagnosticPrint("sql: ILIKE takes a string literal pattern\n", .{});
@@ -1345,4 +1330,56 @@ test "a deep constant tree folds from a worklist, left operand first, with the s
     // The left operand is read first, so its NULL (a TRY_CAST that is no date) answers before the right operand's refusal.
     try std.testing.expectEqual(@as(?[]const u8, null), try foldedFirst(a, lp_arena, "SELECT TRY_CAST('x' AS DATE) + (1 || 2)"));
     try std.testing.expectError(error.BadValue, foldedFirst(a, lp_arena, "SELECT (1 || 2) + TRY_CAST('x' AS DATE)"));
+}
+
+test "sql_lower: constant date arithmetic is DuckDB's, and what has no such value is a named error" {
+    if (comptime !build_options.enable_sql) return error.SkipZigTest;
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const lp_arena = c.arena_create(64 * 1024) orelse return error.OutOfMemory;
+    defer c.arena_destroy(lp_arena);
+    // A DATE and an interval make a TIMESTAMP: the months first with the day clamped, then the days, then the rest.
+    for ([_][2][:0]const u8{
+        .{ "DATE '1994-01-01' + INTERVAL '1' YEAR", "1995-01-01 00:00:00" },
+        .{ "date '1998-12-01' - interval '90' day (3)", "1998-09-02 00:00:00" },
+        .{ "DATE '2000-01-31' + INTERVAL 1 MONTH", "2000-02-29 00:00:00" },
+        .{ "DATE '2000-03-31' - INTERVAL '1' MONTH", "2000-02-29 00:00:00" },
+        .{ "DATE '2000-02-29' + INTERVAL '1' YEAR", "2001-02-28 00:00:00" },
+        .{ "DATE '1999-12-31' + INTERVAL '1 year 2 months 3 days'", "2001-03-03 00:00:00" },
+        .{ "DATE '2020-01-01' + INTERVAL '36' HOUR", "2020-01-02 12:00:00" },
+        .{ "TIMESTAMP '2020-01-01 00:00:00' - INTERVAL '1.5' SECOND", "2019-12-31 23:59:58.500000" },
+        .{ "DATE '1994-01-01' + INTERVAL '1' YEAR - INTERVAL '1' DAY", "1994-12-31 00:00:00" },
+        .{ "CAST('1994-01-01' AS date) + INTERVAL '2' WEEK", "1994-01-15 00:00:00" },
+        .{ "'1994-01-01'::DATE + INTERVAL '3' MONTH", "1994-04-01 00:00:00" },
+        // The last microsecond that a TIMESTAMP has.
+        .{ "TIMESTAMP '294247-01-10 04:00:54.775805' + INTERVAL 1 MICROSECOND", "294247-01-10 04:00:54.775806" },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        const text = try std.fmt.allocPrintSentinel(a, "SELECT {s}", .{case[0]}, 0);
+        const want = try std.fmt.allocPrint(a, "TIMESTAMP '{s}'", .{case[1]});
+        try std.testing.expectEqualStrings(want, (try foldedFirst(a, lp_arena, text)).?);
+    }
+    for ([_]struct { [:0]const u8, anyerror }{
+        .{ "DATE '2020-01-01' + INTERVAL '1.5' DAY", error.BadInterval },
+        .{ "DATE '2020-01-01' + INTERVAL '5'", error.BadInterval },
+        .{ "DATE '2020-01-01' + INTERVAL (1 + 1) DAY", error.IntervalNotSupported },
+        // Each part has the width of DuckDB's field and is checked as it is read: no later part can cancel it.
+        .{ "DATE '2024-01-01' + INTERVAL '9223372036854775807' DAY", error.BadInterval },
+        .{ "DATE '2024-01-01' + INTERVAL '9223372036854775807 days 1 day'", error.BadInterval },
+        .{ "DATE '2024-01-01' + INTERVAL '2147483648 days -2147483648 days'", error.BadInterval },
+        .{ "DATE '2024-01-01' + INTERVAL '2147483647 days 1 day'", error.BadInterval },
+        .{ "DATE '2024-01-01' + INTERVAL '178956971 years'", error.BadInterval },
+        .{ "DATE '2024-01-01' + INTERVAL '2562047789 hours'", error.BadInterval },
+        // An interval that there is, but no TIMESTAMP that far away.
+        .{ "DATE '2024-01-01' + INTERVAL '2147483647 days'", error.BadValue },
+        .{ "DATE '2024-01-01' + INTERVAL '178956970 years'", error.BadValue },
+        .{ "DATE '294247-01-01' + INTERVAL '1' YEAR", error.BadValue },
+        .{ "TIMESTAMP '294247-01-10 04:00:54.775806' + INTERVAL '1' MICROSECOND", error.BadValue },
+        .{ "TIMESTAMP '294247-01-10 04:00:54.775807' + INTERVAL '0' DAY", error.BadValue },
+        .{ "DATE '1998-13-02' + INTERVAL '1' DAY", error.BadValue },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        try std.testing.expectError(case[1], foldedFirst(a, lp_arena, try std.fmt.allocPrintSentinel(a, "SELECT {s}", .{case[0]}, 0)));
+    }
 }

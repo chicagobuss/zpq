@@ -29,6 +29,8 @@ pub const FlagQuery = struct {
     aggregate: ?[]const u8 = null,
     column_order: ?[]const u8 = null,
     limit: ?usize = null,
+    /// Other tables that the inputs are joined to, each from one name, which may have a glob in it.
+    join: ?*const syntax.Join = null,
     /// Whatever has no alias is called by its text: `sum(x)`, and `id % 2` as a key. A fan-out has always answered so.
     /// `zpq query` says `sum`, and asks for an alias if a key is no column.
     names_by_text: bool = false,
@@ -46,6 +48,9 @@ pub const FlagQuery = struct {
     };
 };
 
+/// What the inputs are called beside tables that they are joined to. One of those may be the same file.
+pub const joined_inputs = "(inputs)";
+
 pub const Built = struct {
     node: *Node,
     /// Set for `--columns`: settled against the source's full schema in file order (deduplicated) inside `bind`.
@@ -62,17 +67,7 @@ pub fn build(arena: std.mem.Allocator, mem: Memory, q: FlagQuery, diag: ?*Diag) 
     if (q.inputs.len == 0) return error.NoInputs;
 
     const sel = try allocNode(mem, lp.LP_STMT_SELECT);
-    const from = try allocNode(mem, lp.LP_FROM_TABLE);
-    from.u = .{ .from_table = .{
-        .name = (try arena.dupeSentinel(u8, q.inputs[0], 0)).ptr,
-        .schema = null,
-        .alias = null,
-        .indexed_by = null,
-        .not_indexed = 0,
-        .func_args = emptyList(),
-        .single_quoted = 1,
-    } };
-    sel.u.select.from = from;
+    sel.u.select.from = try fromFile(arena, mem, if (q.join != null) joined_inputs else q.inputs[0]);
 
     const condition: ?syntax.Predicate = if (q.parsed) |parsed|
         parsed.filter
@@ -81,6 +76,10 @@ pub fn build(arena: std.mem.Allocator, mem: Memory, q: FlagQuery, diag: ?*Diag) 
     else
         null;
     if (condition) |predicate| sel.u.select.where = try fromPredicate(arena, mem, predicate);
+    if (q.join) |join| {
+        var joined: Joined = .{ .arena = arena, .mem = mem };
+        try joined.addTo(&sel.u.select, join);
+    }
 
     var column_set: ?[]const []const u8 = null;
     if (folds) {
@@ -145,6 +144,204 @@ const Fold = struct {
         }
         fold.calls = try arena.dupe(syntax.Aggregate, parsed.calls);
         return fold;
+    }
+};
+
+fn fromFile(arena: std.mem.Allocator, mem: Memory, name: []const u8) !*Node {
+    const from = try allocNode(mem, lp.LP_FROM_TABLE);
+    from.u = .{ .from_table = .{
+        .name = (try arena.dupeSentinel(u8, name, 0)).ptr,
+        .schema = null,
+        .alias = null,
+        .indexed_by = null,
+        .not_indexed = 0,
+        .func_args = emptyList(),
+        .single_quoted = 1,
+    } };
+    return from;
+}
+
+/// Puts a `syntax.Join` into a query. Each table comes as a subquery that has only what the join says of it: its keys,
+/// under names that nobody can write by accident, and the columns that the query may name. So the conditions on a table
+/// see that table alone, and none of its other columns gets in the way of a name that means one of the inputs'.
+const Joined = struct {
+    arena: std.mem.Allocator,
+    mem: Memory,
+    /// How many tables and keys have a name.
+    named: usize = 0,
+
+    const Select = @FieldType(@FieldType(Node, "u"), "select");
+    const Keys = struct { from: []const []const u8, to: []const []const u8 };
+
+    fn addTo(j: *Joined, to: *Select, join: *const syntax.Join) !void {
+        const keys = try j.keysOf(join.fk, join.fk_more, join.key_more, join.build);
+        switch (join.kind) {
+            .inner, .left => _ = try j.beside(to, keys, join.build, join.kind == .left),
+            .semi => try j.keep(to, keys, join.build, .there),
+            .anti => try j.keep(to, keys, join.build, if (join.not_exists) .not_there else .not_in),
+        }
+        for (join.dims) |dim| {
+            _ = try j.beside(to, try j.keysOf(dim.fk, dim.fk_more, dim.key_more, dim.build), dim.build, dim.left);
+        }
+        for (join.semis) |semi| try j.asked(to, semi);
+    }
+
+    fn asked(j: *Joined, to: *Select, semi: syntax.Semi) !void {
+        const keys = try j.keysOf(semi.fk, semi.fk_more, semi.key_more, semi.build);
+        if (semi.anti) return j.keep(to, keys, semi.build, if (semi.not_exists) .not_there else .not_in);
+        if (!semi.unique) return j.keep(to, keys, semi.build, .there);
+        // An inner join that nobody reads a column of, so its keys have to be unique too.
+        var side = semi.build;
+        side.columns = &.{};
+        side.columns_as = &.{};
+        _ = try j.beside(to, keys, side, false);
+    }
+
+    fn keysOf(j: *Joined, fk: []const u8, fk_more: []const []const u8, key_more: []const []const u8, side: syntax.Build) !Keys {
+        const more = if (side.key_more.len == 0) key_more else side.key_more;
+        if (more.len != fk_more.len) return error.JoinKeyNotFound;
+        return .{
+            .from = try std.mem.concat(j.arena, []const u8, &.{ &.{fk}, fk_more }),
+            .to = try std.mem.concat(j.arena, []const u8, &.{ &.{side.key}, more }),
+        };
+    }
+
+    /// Joins the table to what is in FROM already, and says what it is called there.
+    fn beside(j: *Joined, to: *Select, keys: Keys, side: syntax.Build, keeps_left: bool) anyerror![*c]const u8 {
+        const table, const names = try j.tableOf(keys, side);
+        to.from = try tree.uniqueJoin(j.mem, keeps_left, to.from, table, try j.equal(keys.from, names));
+        return table.u.from_subquery.alias;
+    }
+
+    /// Which rows stay by whether their key is in the table.
+    fn keep(j: *Joined, to: *Select, keys: Keys, side: syntax.Build, when: enum { there, not_there, not_in }) anyerror!void {
+        if (when == .not_in and keys.from.len > 1) return error.JoinNotInComposite;
+        const table, const names = try j.tableOf(keys, .{
+            .path = side.path,
+            .key = side.key,
+            .filter = side.filter,
+            .semis = side.semis,
+            .dims = side.dims,
+        });
+        const sub = try allocNode(j.mem, lp.LP_STMT_SELECT);
+        sub.u.select.from = table;
+        const node = try allocNode(j.mem, if (when == .not_in) lp.LP_EXPR_IN else lp.LP_EXPR_EXISTS);
+        if (when == .not_in) {
+            sub.u.select.result_columns = try makeList(j.arena, &.{try makeResultCol(j.arena, j.mem, try j.own(names[0]), null)});
+            node.u = .{ .in = .{
+                .expr = try makeColumnRef(j.arena, j.mem, keys.from[0]),
+                .values = emptyList(),
+                .select = sub,
+                .is_not = 1,
+            } };
+        } else {
+            const one = try allocNode(j.mem, lp.LP_EXPR_LITERAL_INT);
+            one.u = .{ .literal = .{ .value = (try cstr(j.arena, "1")).ptr } };
+            sub.u.select.result_columns = try makeList(j.arena, &.{try makeResultCol(j.arena, j.mem, one, null)});
+            sub.u.select.where = try j.equal(keys.from, names);
+            node.u = .{ .exists = .{ .select = sub } };
+        }
+        const condition = if (when != .not_there) node else not: {
+            const not = try allocNode(j.mem, lp.LP_EXPR_UNARY_OP);
+            not.u = .{ .unary = .{ .op = lp.LP_UOP_NOT, .operand = node } };
+            break :not not;
+        };
+        to.where = try tree.both(j.mem, to.where, condition);
+    }
+
+    /// `(SELECT key AS name, ..., columns FROM 'path' WHERE filter)`, and the names of its keys. Tables that are joined to
+    /// this one stand around it, so that their columns aren't in the way of its own names either.
+    fn tableOf(j: *Joined, keys: Keys, side: syntax.Build) anyerror!struct { *Node, []const []const u8 } {
+        if (side.columns_as.len != 0 and side.columns_as.len != side.columns.len) return error.InvalidBoundPlan;
+        const sel = try allocNode(j.mem, lp.LP_STMT_SELECT);
+        sel.u.select.from = try fromFile(j.arena, j.mem, side.path);
+        if (side.filter) |filter| sel.u.select.where = try fromPredicate(j.arena, j.mem, filter);
+        for (side.semis) |semi| try j.asked(&sel.u.select, semi);
+
+        var shown: std.ArrayList(*Node) = .empty;
+        const names = try j.arena.alloc([]const u8, keys.to.len);
+        for (keys.to, names) |key, *name| {
+            name.* = try j.newName("key");
+            try shown.append(j.arena, try makeResultCol(j.arena, j.mem, try makeColumnRef(j.arena, j.mem, key), name.*));
+        }
+        const published: []const []const u8 = if (side.columns_as.len == 0) side.columns else side.columns_as;
+        for (side.columns, published) |column, name|
+            try shown.append(j.arena, try makeResultCol(j.arena, j.mem, try makeColumnRef(j.arena, j.mem, column), name));
+        const dim_keys = try j.arena.alloc(Keys, side.dims.len);
+        for (side.dims, dim_keys) |dim, *own_keys| {
+            const written = try j.keysOf(dim.fk, dim.fk_more, dim.key_more, dim.build);
+            const from = try j.arena.alloc([]const u8, written.from.len);
+            for (from, written.from) |*name, column| {
+                name.* = try j.newName("key");
+                try shown.append(j.arena, try makeResultCol(j.arena, j.mem, try makeColumnRef(j.arena, j.mem, column), name.*));
+            }
+            own_keys.* = .{ .from = from, .to = written.to };
+        }
+        sel.u.select.result_columns = try makeList(j.arena, shown.items);
+        const table = try j.subquery(sel);
+        if (side.dims.len == 0) return .{ table, names };
+
+        // Once more, without the keys that only its own joins need.
+        const all = try allocNode(j.mem, lp.LP_STMT_SELECT);
+        all.u.select.from = table;
+        shown.clearRetainingCapacity();
+        for ([_][]const []const u8{ names, published }) |some| try j.passOn(table.u.from_subquery.alias, some, &shown);
+        for (side.dims, dim_keys) |dim, own_keys| {
+            const called = try j.beside(&all.u.select, own_keys, dim.build, false);
+            try j.publishedBy(dim.build, called, &shown);
+        }
+        all.u.select.result_columns = try makeList(j.arena, shown.items);
+        return .{ try j.subquery(all), names };
+    }
+
+    /// The columns that a table has for the query, with those of the tables that are joined to it.
+    fn publishedBy(j: *Joined, side: syntax.Build, table: [*c]const u8, out: *std.ArrayList(*Node)) anyerror!void {
+        try j.passOn(table, if (side.columns_as.len == 0) side.columns else side.columns_as, out);
+        for (side.dims) |dim| try j.publishedBy(dim.build, table, out);
+    }
+
+    fn passOn(j: *Joined, table: [*c]const u8, names: []const []const u8, out: *std.ArrayList(*Node)) !void {
+        for (names) |name| {
+            const column = try j.own(name);
+            column.u.column_ref.table = @constCast(table);
+            try out.append(j.arena, try makeResultCol(j.arena, j.mem, column, name));
+        }
+    }
+
+    fn subquery(j: *Joined, select: *Node) !*Node {
+        const node = try allocNode(j.mem, lp.LP_FROM_SUBQUERY);
+        node.u = .{ .from_subquery = .{
+            .select = select,
+            .alias = (try cstr(j.arena, try j.newName("table"))).ptr,
+            .columns = emptyList(),
+            .lateral = 0,
+        } };
+        return node;
+    }
+
+    fn newName(j: *Joined, what: []const u8) ![]const u8 {
+        j.named += 1;
+        return std.fmt.allocPrint(j.arena, "({s} {d})", .{ what, j.named });
+    }
+
+    /// A column by the name that it was given here.
+    fn own(j: *Joined, name: []const u8) !*Node {
+        return tree.columnRef(j.mem, j.arena, name);
+    }
+
+    fn equal(j: *Joined, from: []const []const u8, names: []const []const u8) !*Node {
+        var all: ?*Node = null;
+        for (from, names) |fk, name| {
+            const node = try allocNode(j.mem, lp.LP_EXPR_BINARY_OP);
+            node.u = .{ .binary = .{
+                .op = lp.LP_OP_EQ,
+                .left = try makeColumnRef(j.arena, j.mem, fk),
+                .right = try j.own(name),
+                .escape = null,
+            } };
+            all = try tree.both(j.mem, all, node);
+        }
+        return all.?;
     }
 };
 

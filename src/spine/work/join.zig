@@ -103,6 +103,8 @@ const BuildStore = struct {
     finished: bool = false,
     /// Whether it is of no use if a key is there twice.
     once: bool,
+    /// Whether that is an error.
+    unique: bool,
     /// Whether the keys are handed out as a list, and the list that they have to be.
     listed: bool,
     expects: ?[]const i64,
@@ -356,6 +358,7 @@ const BuildStore = struct {
                     // One more that is there twice, or one without a key, is one too many.
                     if (s.held.len != expected.len or !std.mem.eql(i64, try s.numbers(), expected)) return error.SourceChanged;
                 };
+                if (s.unique and !sealed.once) return error.DuplicateBuildKey;
                 return if (s.once and !sealed.once) .{ .not_proven = .proof } else .{ .sealed = .{ .matches = sealed } };
             },
         }
@@ -415,6 +418,7 @@ pub fn startBuild(
         .schema = step.schema,
         .holds = if (wants == .keys) &.{} else step.op.build.holds,
         .once = wants != .keys and step.op.build.once,
+        .unique = wants != .keys and step.op.build.unique,
         .listed = wants == .keys and step.op.keys.listed,
         .expects = if (wants == .keys) null else if (step.op.build.expects) |sealed|
             try (try sealed.from(step, products)).key_set.numbers()

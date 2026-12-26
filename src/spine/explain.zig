@@ -297,7 +297,7 @@ pub const Explain = struct {
                     for (build.holds, 0..) |slot, i| {
                         try e.out.print("{s}{s}", .{ if (i > 0) ", " else " with ", one.schema[slot].name });
                     }
-                    if (build.once) try e.out.writeAll("; each key has to be there once");
+                    if (build.once or build.unique) try e.out.writeAll("; each key has to be there once");
                     if (build.expects) |found| try e.out.print("; it has to have every row of [{d}]", .{found.step.index()});
                 },
                 .probe => |probe| {

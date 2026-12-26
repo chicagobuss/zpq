@@ -41,6 +41,7 @@ pub const core = struct {
     };
     pub const expr = struct {
         pub const syntax = @import("core/expr/syntax.zig");
+        pub const syntax_json = @import("core/expr/syntax_json.zig");
         pub const key_pack = @import("core/expr/key_pack.zig");
         pub const ast = @import("core/expr/ast.zig");
         pub const program = @import("core/expr/program.zig");

@@ -54,7 +54,12 @@ pub const Part = struct {
     /// What all files of the table settled at, as `prepare_partial` answered it.
     settled: ?[]const u8 = null,
 
-    pub const Flags = struct { aggregate: ?[]const u8 = null, filter: ?[]const u8 = null, group_by: ?[]const u8 = null };
+    pub const Flags = struct {
+        aggregate: ?[]const u8 = null,
+        filter: ?[]const u8 = null,
+        group_by: ?[]const u8 = null,
+        join: ?std.json.Value = null,
+    };
     /// From `start` up to `end` of `of` parts of a file, in the version that somebody saw before.
     pub const File = struct { path: []const u8, start: u32 = 0, end: u32 = 1, of: u32 = 1, version: ?[]const u8 = null };
 

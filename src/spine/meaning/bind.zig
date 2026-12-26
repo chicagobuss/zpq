@@ -1330,6 +1330,16 @@ const Binder = struct {
             },
             lp.LP_JOIN_CLAUSE => {
                 if (try b.isCluster(node)) return b.cluster(node, where_conj, used_where);
+                if (tree.joinsUnique(node)) {
+                    const j = node.u.join;
+                    const left = try b.fromWithWhere(j.left, where_conj, used_where);
+                    const right = try b.fromWithWhere(j.right, &.{}, &.{});
+                    var on: Nodes = .empty;
+                    try b.conjuncts(j.on_expr, &on);
+                    const joined = try b.join(if (j.join_type & lp.LP_JOIN_LEFT != 0) .left else .inner, left, right, on.items, null, &.{});
+                    b.relations.items[joined.relation.index()].does.join.unique = true;
+                    return joined;
+                }
                 const j = try b.parts(node.u.join, &.{ "left", "right", "join_type", "on_expr", "using_columns" });
                 const is_right = j.join_type == lp.LP_JOIN_RIGHT or j.join_type == (lp.LP_JOIN_RIGHT | lp.LP_JOIN_OUTER);
                 const kind: c.Join.Kind = switch (j.join_type) {

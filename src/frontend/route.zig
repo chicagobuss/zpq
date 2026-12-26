@@ -24,7 +24,7 @@ pub const default: Engine = .spine;
 /// What can be asked for beside the query itself that the new engine can't do yet, or not in full. What it can't do of
 /// a query's own meaning it refuses by name where it finds that out.
 pub const Gap = enum {
-    fanout_json_join,
+    fanout_key_ranges,
     legacy_worker,
     stage_timestamps,
     parquet_output,
@@ -32,7 +32,7 @@ pub const Gap = enum {
     /// The same words for a flag of the command line and a field of a request.
     pub fn name(gap: Gap) []const u8 {
         return switch (gap) {
-            .fanout_json_join => "A JSON join in a fanout request",
+            .fanout_key_ranges => "A JSON join in a fanout request without \"join_strategy\":\"replicated\"",
             .legacy_worker => "A request with a join as JSON",
             .stage_timestamps => "The option stage-timestamps",
             .parquet_output => "Parquet output",
@@ -51,7 +51,7 @@ const Exceptions = struct {
 
 /// These are all of them: nothing else gets to today's engine by another way. They are the joins that a request has as
 /// JSON, for a fan-out and for one worker. Any other name here has to be an exception that somebody decided on.
-const kept: Exceptions = .{ .gaps = .initMany(&.{ .fanout_json_join, .legacy_worker }) };
+const kept: Exceptions = .{ .gaps = .initMany(&.{ .fanout_key_ranges, .legacy_worker }) };
 
 comptime {
     for (kept.forms) |form| if (!form.missing())
@@ -94,13 +94,13 @@ pub fn choose(gpa: std.mem.Allocator, asked: ?Engine, gaps: Gaps, statement: ?St
 }
 
 /// Fan-out has its own request forms. Choose once, before opening a connection.
-pub fn fanout(gpa: std.mem.Allocator, env: std.process.Environ, json_join: bool) !Engine {
+pub fn fanout(gpa: std.mem.Allocator, env: std.process.Environ, key_ranges: bool) !Engine {
     const asked = try forTests(env);
-    const gaps: Gaps = if (json_join) .initOne(.fanout_json_join) else .empty;
+    const gaps: Gaps = if (key_ranges) .initOne(.fanout_key_ranges) else .empty;
     return (try choose(gpa, asked, gaps, null, null)).engine;
 }
 
-test "fanout chooses the original protocol only for a JSON join" {
+test "fanout chooses the original protocol only for a JSON join by key ranges" {
     try std.testing.expectEqual(Engine.today, try fanout(std.testing.allocator, .empty, true));
     try std.testing.expectEqual(default, try fanout(std.testing.allocator, .empty, false));
 }
@@ -169,7 +169,7 @@ fn expect(want: union(enum) { choice: Choice, refused: Gap }, exceptions: Except
 
 test "the new engine runs what it can do, and the rest is refused by name" {
     // Another name takes a decision first.
-    try t.expect(kept.gaps.eql(.initMany(&.{ .fanout_json_join, .legacy_worker })));
+    try t.expect(kept.gaps.eql(.initMany(&.{ .fanout_key_ranges, .legacy_worker })));
     try t.expectEqual(0, kept.forms.len);
 
     try expect(.{ .choice = spine }, .{}, .empty, null);

@@ -15,15 +15,18 @@ const people = 700;
 /// `rows` finds many people more than once, some never, and has rows without any. Each person is there once in `people`,
 /// and in `twice` too but for one: that one is in the first row group and with another name in the last. Some have no
 /// name and no place, and one has no key. Two have zeros of both signs in `d`.
-const Files = struct {
+pub const Files = struct {
     arena: std.heap.ArenaAllocator,
     tmp: Tmp,
 
+    /// Without any file yet.
+    pub fn empty() Files {
+        return .{ .arena = .init(t.allocator), .tmp = @import("../test_scratch.zig").tmpDir(.{}) };
+    }
+
     fn init(f: *Files) !void {
-        f.arena = .init(t.allocator);
-        errdefer f.arena.deinit();
-        f.tmp = @import("../test_scratch.zig").tmpDir(.{});
-        errdefer f.tmp.cleanup();
+        f.* = .empty();
+        errdefer f.deinit();
         const a = f.arena.allocator();
         var prng: std.Random.DefaultPrng = .init(11);
         const r = prng.random();
@@ -72,12 +75,12 @@ const Files = struct {
         }, 100);
     }
 
-    fn deinit(f: *Files) void {
+    pub fn deinit(f: *Files) void {
         f.tmp.cleanup();
         f.arena.deinit();
     }
 
-    fn write(f: *Files, name: []const u8, names: []const []const u8, meanings: []const c.Meaning, columns: anytype, group: usize) !void {
+    pub fn write(f: *Files, name: []const u8, names: []const []const u8, meanings: []const c.Meaning, columns: anytype, group: usize) !void {
         const a = f.arena.allocator();
         const fields = try a.alloc(c.Field, names.len);
         for (fields, names, meanings) |*field, its, meaning| field.* = .{ .name = its, .meaning = meaning, .nullable = true };
@@ -112,13 +115,18 @@ const Files = struct {
         try f.tmp.dir.writeFile(t.io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}.parquet", .{name}), .data = out.committed });
     }
 
+    pub fn path(f: *Files, name: []const u8) ![]const u8 {
+        const a = f.arena.allocator();
+        return std.fs.path.join(a, &.{ f.tmp.path, try std.fmt.allocPrint(a, "{s}.parquet", .{name}) });
+    }
+
     /// Each `{name}` in the query is a file.
     fn sql(f: *Files, form: []const u8) ![]const u8 {
         const a = f.arena.allocator();
         var out = form;
         for ([_][]const u8{ "rows", "people", "twice", "places", "ring" }) |name| {
-            const path = try std.fmt.allocPrint(a, "'{s}'", .{try std.fs.path.join(a, &.{ f.tmp.path, try std.fmt.allocPrint(a, "{s}.parquet", .{name}) })});
-            out = try std.mem.replaceOwned(u8, a, out, try std.fmt.allocPrint(a, "{{{s}}}", .{name}), path);
+            const quoted = try std.fmt.allocPrint(a, "'{s}'", .{try f.path(name)});
+            out = try std.mem.replaceOwned(u8, a, out, try std.fmt.allocPrint(a, "{{{s}}}", .{name}), quoted);
         }
         return out;
     }

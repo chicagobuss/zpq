@@ -1134,6 +1134,7 @@ const Planner = struct {
             .holds = holds.items,
             .key_slots = try p.slotsOf(join.right_keys, needed),
             .once = join.once,
+            .unique = join.unique,
             // What the SEMI JOIN below has asked with.
             .expects = if (join.complete) .{ .step = p.held[id.index()].? } else null,
         };

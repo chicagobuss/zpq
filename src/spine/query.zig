@@ -28,6 +28,7 @@ pub const contract = c;
 pub const partial = @import("partial.zig");
 pub const Admit = admit.Admit;
 pub const FlagQuery = flags.FlagQuery;
+pub const joined_inputs = flags.joined_inputs;
 pub const Explain = explain.Explain;
 pub const Transport = read.Transport;
 pub const MemoryFile = read.MemoryFile;
@@ -221,7 +222,8 @@ pub const Query = struct {
             .flags => |given| text: {
                 files.inputs = given.inputs;
                 files.pieces = given.pieces;
-                files.use.settled = given.settled;
+                files.settled = given.settled;
+                if (given.join != null) files.inputs_of = flags.joined_inputs;
                 break :text .{ .flags = given };
             },
             .memory => |m| text: {
@@ -406,6 +408,10 @@ pub const Query = struct {
         inputs: ?[]const []const u8 = null,
         /// `FlagQuery.pieces`
         pieces: ?[]const read.Piece = null,
+        /// The inputs' column types, as `partial.Question.settled` has them. Another table has its own.
+        settled: ?[]const u8 = null,
+        /// With a join only the table of this name consists of them. Any other one is its own file.
+        inputs_of: ?[]const u8 = null,
         /// Caller-owned in-memory files (e.g. WASI). Null for filesystem/remote sources.
         memory: ?[]const MemoryFile = null,
         /// One table is only a part of what its name says.
@@ -435,9 +441,11 @@ pub const Query = struct {
                 sum.* += since(began);
             };
             var use = files.use;
-            var names: []const []const u8 = files.inputs orelse &.{name};
-            if (files.pieces) |given| {
-                use.pieces = given;
+            var names: []const []const u8 = &.{name};
+            if (files.inputs_of == null or std.mem.eql(u8, files.inputs_of.?, name)) {
+                if (files.inputs) |inputs| names = inputs;
+                if (files.settled) |types| use.settled = types;
+                if (files.pieces) |given| use.pieces = given;
             }
             if (files.split) |split| if (split.question.split) |own_name| if (std.mem.eql(u8, name, own_name)) {
                 const own = try arena.alloc([]const u8, split.files.len);
@@ -780,6 +788,7 @@ pub const Query = struct {
                 .doing = if (at.step) |id| explain.doing(last.steps[id.index()].op) else "",
                 .row_groups = if (at.through) |through| .{ .done = through.segments, .of = through.of } else null,
                 .whole = if (at.step) |id| q.takesWhole(last.steps[id.index()].op) else false,
+                .join_table = if (at.step) |id| last.makesTable(id) else false,
                 .page = if (state.failed) |failed| blk: {
                     const other = if (at.step) |sid| switch (last.steps[sid.index()].op) {
                         .read => |r| if (r.source == failed.source) at.held -| at.own else at.held,

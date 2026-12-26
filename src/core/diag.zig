@@ -212,6 +212,8 @@ pub const MemoryStop = struct {
     row_groups: ?struct { done: u64, of: u64 } = null,
     /// It copies row groups of a remote file as they are, and holds each of them whole.
     whole: bool = false,
+    /// It was making the table of a join, or reading what goes into one. A JSON join has its own name for that.
+    join_table: bool = false,
     page: ?Page = null,
 
     /// The page of a column that there was no room for, and a limit that has room for a page of each column as well.

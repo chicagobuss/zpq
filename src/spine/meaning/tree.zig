@@ -16,6 +16,27 @@ const slot_mark: c_uint = 1 << 16;
 /// Marks a column of a filter in flags whose name has an operator in it, and has that operator in the low bits.
 const operator_mark: c_uint = 1 << 17;
 
+/// Marks a join whose right side has each key once, or the query fails. The parser sets only the low bits.
+const unique_mark: c_int = 1 << 16;
+
+/// `left JOIN right ON on` that fails if two rows of `right` have the same keys. See `Join.unique`.
+pub fn uniqueJoin(memory: Memory, keeps_left: bool, left: *Node, right: *Node, on: *Node) !*Node {
+    const node: *Node = lp.lp_node_alloc(memory, lp.LP_JOIN_CLAUSE) orelse return error.OutOfMemory;
+    const kind: c_int = if (keeps_left) lp.LP_JOIN_LEFT else lp.LP_JOIN_INNER;
+    node.u.join = .{
+        .left = left,
+        .right = right,
+        .join_type = kind | unique_mark,
+        .on_expr = on,
+        .using_columns = .{ .items = null, .count = 0, .capacity = 0 },
+    };
+    return node;
+}
+
+pub fn joinsUnique(node: *const Node) bool {
+    return node.kind == lp.LP_JOIN_CLAUSE and node.u.join.join_type & unique_mark != 0;
+}
+
 /// Distinguishes scalar subquery slots from real input slots and grouped slots during binding.
 pub const scalar_slot: usize = 1 << 22;
 

@@ -986,11 +986,13 @@ test "fanout joins: bounded replicated S3 dimensions, inner left semi anti, gene
     const dim = try zpq.test_scratch.filePath(scratch, "zig-out/fanout-join-dimension.parquet");
     defer std.Io.Dir.cwd().deleteFile(io, fact) catch {};
     defer std.Io.Dir.cwd().deleteFile(io, dim) catch {};
-    _ = try duckdb(scratch, try std.mem.concat(scratch, u8, &.{ "COPY (SELECT i::BIGINT AS id, CASE WHEN i%64=0 THEN NULL ELSE (i%4)::BIGINT END AS fk, i::BIGINT AS amount FROM range(8192) t(i)) TO '", fact, "' (FORMAT parquet, ROW_GROUP_SIZE 2048); COPY (SELECT k::BIGINT AS dim_key, 'r'||k AS region FROM range(3) t(k)) TO '", dim, "' (FORMAT parquet);" }));
+    const large = try zpq.test_scratch.filePath(scratch, "zig-out/fanout-join-large.parquet");
+    defer std.Io.Dir.cwd().deleteFile(io, large) catch {};
+    _ = try duckdb(scratch, try std.mem.concat(scratch, u8, &.{ "COPY (SELECT i::BIGINT AS id, CASE WHEN i%64=0 THEN NULL ELSE (i%4)::BIGINT END AS fk, i::BIGINT AS amount FROM range(8192) t(i)) TO '", fact, "' (FORMAT parquet, ROW_GROUP_SIZE 2048); COPY (SELECT k::BIGINT AS dim_key, 'r'||k AS region FROM range(3) t(k)) TO '", dim, "' (FORMAT parquet); COPY (SELECT k::BIGINT AS dim_key, 'a label that is its own ' || k AS region FROM range(400000) t(k)) TO '", large, "' (FORMAT parquet);" }));
     const fact_bytes = try fake.paddedParquet(scratch, fact, 2 << 20);
     const dim_bytes = try std.Io.Dir.cwd().readFileAlloc(io, dim, scratch, .limited(64 << 20));
     var store: fake.FakeS3 = undefined;
-    try store.startPair(fact_bytes, dim_bytes, 0);
+    try store.startTriple(fact_bytes, dim_bytes, try std.Io.Dir.cwd().readFileAlloc(io, large, scratch, .limited(64 << 20)), 0);
     defer store.deinit();
     var fixture: Fixture = undefined;
     try fixture.startS3(scratch, &store);
@@ -1009,13 +1011,7 @@ test "fanout joins: bounded replicated S3 dimensions, inner left semi anti, gene
                 .columns = if (simple) @as([]const []const u8, &.{}) else @as([]const []const u8, &.{"region"}),
             } },
         }, .{}));
-        const parts = try zpq.engine.fanout.split(scratch, &.{4}, null, 1);
-        const probe = try zpq.engine.fanout.parse(scratch, try client.transport().invoke(client.transport().ctx, scratch, 0, try zpq.engine.fanout.partialPayload(scratch, req, parts[0])));
-        if (probe.object.get("error") != null) {
-            std.debug.print("join {s} worker: {s}\n", .{ kind, try std.json.Stringify.valueAlloc(scratch, probe, .{}) });
-            return error.WorkerJoinFailed;
-        }
-        const out = try throughHandler(&fixture, scratch, .empty, req, .today);
+        const out = try throughHandler(&fixture, scratch, .empty, req, .spine);
         for ((try get(out, "worker_stats")).array.items) |stat| {
             const pool = try get(stat, "pool");
             try std.testing.expect(try numeric(try get(pool, "get_requests")) > 0);
@@ -1034,7 +1030,7 @@ test "fanout joins: bounded replicated S3 dimensions, inner left semi anti, gene
             var filtered = req;
             filtered.object = try req.object.clone(scratch);
             try filtered.object.put(scratch, "filter", .{ .string = "region = 'r1'" });
-            const filtered_out = try zpq.engine.fanout.run(scratch, a, client.transport(), filtered, .{ .workers = 4, .concurrency = 4 });
+            const filtered_out = try coordinate(scratch, &client, filtered, .{ .workers = 4 });
             const filtered_sql = try std.fmt.allocPrint(scratch, "SELECT region,count(*) AS c,sum(amount) AS s,avg(amount) AS a FROM read_parquet('{s}') f {s} JOIN read_parquet('{s}') d ON f.fk=d.dim_key WHERE region='r1' GROUP BY ALL;", .{ fact, kind, dim });
             try std.testing.expect(same(try get(filtered_out, "agg"), try zpq.engine.fanout.parse(scratch, try duckdb(scratch, filtered_sql))));
         }
@@ -1054,7 +1050,7 @@ test "fanout joins: bounded replicated S3 dimensions, inner left semi anti, gene
             try twice.append(.{ .string = "s3://test/fact.parquet" });
             try twice.append(.{ .string = "s3://test/fact.parquet" });
             try compact.object.put(scratch, "inputs", .{ .array = twice });
-            const compact_out = try zpq.engine.fanout.run(scratch, a, client.transport(), compact, .{ .workers = 3, .concurrency = 3, .counts = &.{ 4, 4 } });
+            const compact_out = try coordinate(scratch, &client, compact, .{ .workers = 3 });
             try std.testing.expectEqual((try get(out, "agg")).array.items.len, (try get(compact_out, "agg")).array.items.len);
             for ((try get(compact_out, "agg")).array.items) |row| {
                 const key = try get(row, "region");
@@ -1078,21 +1074,23 @@ test "fanout joins: bounded replicated S3 dimensions, inner left semi anti, gene
             try star_join.object.put(scratch, "build", star_build);
             try star_join.object.put(scratch, "dims", try zpq.engine.fanout.parse(scratch, "[{\"fk\":\"fk\",\"build\":{\"path\":\"s3://test/dimension.parquet\",\"key\":\"dim_key\",\"columns\":[\"region\"]}}]"));
             try star.object.put(scratch, "join", star_join);
-            const star_out = try zpq.engine.fanout.run(scratch, a, client.transport(), star, .{ .workers = 4, .concurrency = 4 });
+            const star_out = try coordinate(scratch, &client, star, .{ .workers = 4 });
             try std.testing.expect(same(try get(out, "agg"), try get(star_out, "agg")));
+            // Refused by the memory that the request allows, while the rows of a joined table still arrive.
             var tiny = req;
             tiny.object = try req.object.clone(scratch);
-            try tiny.object.put(scratch, "max_memory", .{ .integer = 32 * 1024 });
-            const tiny_probe = try zpq.engine.fanout.parse(scratch, try client.transport().invoke(client.transport().ctx, scratch, 0, try zpq.engine.fanout.partialPayload(scratch, tiny, parts[0])));
-            if (!std.mem.eql(u8, (try get(tiny_probe, "reason")).string, "JoinBuildExceedsBudget")) {
-                std.debug.print("replica budget refusal: {s}\n", .{try std.json.Stringify.valueAlloc(scratch, tiny_probe, .{})});
-                return error.UnexpectedReplicaBudgetRefusal;
-            }
-            try std.testing.expectError(error.JoinBuildExceedsBudget, zpq.engine.fanout.run(scratch, a, client.transport(), tiny, .{ .workers = 1, .concurrency = 1 }));
+            var large_join = try get(req, "join");
+            large_join.object = try large_join.object.clone(scratch);
+            try large_join.object.put(scratch, "build", try zpq.engine.fanout.parse(scratch, "{\"path\":\"s3://test/small.parquet\",\"key\":\"dim_key\",\"columns\":[\"region\"]}"));
+            try tiny.object.put(scratch, "join", large_join);
+            try tiny.object.put(scratch, "max_memory", .{ .string = "16MB" });
+            try std.testing.expectError(error.JoinBuildExceedsBudget, coordinate(scratch, &client, tiny, .{ .workers = 1 }));
+            try tiny.object.put(scratch, "max_memory", .{ .string = "256MB" });
+            _ = try coordinate(scratch, &client, tiny, .{ .workers = 1 });
             store.changing_dimension.store(true, .release);
-            const changed = zpq.engine.fanout.run(scratch, a, client.transport(), req, .{ .workers = 4, .concurrency = 4 });
+            const changed = coordinate(scratch, &client, req, .{ .workers = 4 });
             store.changing_dimension.store(false, .release);
-            try std.testing.expectError(error.InputChanged, changed);
+            try std.testing.expectError(error.SourceChanged, changed);
         }
     }
     const dim_null = try zpq.test_scratch.filePath(scratch, "zig-out/fanout-join-dimension-null.parquet");
@@ -1105,8 +1103,8 @@ test "fanout joins: bounded replicated S3 dimensions, inner left semi anti, gene
     try null_fixture.startS3(scratch, &null_store);
     defer null_fixture.stop();
     var null_client = null_fixture.client();
-    const null_req = try zpq.engine.fanout.parse(scratch, "{\"inputs\":[\"s3://test/fact.parquet\"],\"aggregate\":\"count(*) AS n\",\"group_by\":\"fk\",\"join\":{\"kind\":\"anti\",\"fk\":\"fk\",\"build\":{\"path\":\"s3://test/dimension.parquet\",\"key\":\"dim_key\"}}}");
-    const null_out = try zpq.engine.fanout.run(scratch, a, null_client.transport(), null_req, .{ .workers = 4, .concurrency = 4 });
+    const null_req = try zpq.engine.fanout.parse(scratch, "{\"inputs\":[\"s3://test/fact.parquet\"],\"aggregate\":\"count(*) AS n\",\"group_by\":\"fk\",\"join_strategy\":\"replicated\",\"join\":{\"kind\":\"anti\",\"fk\":\"fk\",\"build\":{\"path\":\"s3://test/dimension.parquet\",\"key\":\"dim_key\"}}}");
+    const null_out = try coordinate(scratch, &null_client, null_req, .{ .workers = 4 });
     try std.testing.expectEqual(0, (try get(null_out, "agg")).array.items.len);
     const null_reference = try zpq.engine.fanout.parse(scratch, try duckdb(scratch, try std.mem.concat(scratch, u8, &.{ "SELECT count(*) AS n FROM read_parquet('", fact, "') WHERE fk NOT IN (SELECT dim_key FROM read_parquet('", dim_null, "'));" })));
     try std.testing.expectEqual(@as(f64, 0), try numeric(try get(null_reference.array.items[0], "n")));

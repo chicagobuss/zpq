@@ -67,7 +67,8 @@ available runs for each query.
   files now work; integer counts and sums print as integers instead of `2000.0`; `--group-by "(g)"` names the key `g`;
   an unknown `--order-by` without groups is refused (`UnknownOrderColumn`); and a duplicate key, two aggregates with the
   same name (0.6.4 returned only the last) or an aggregate colliding with a group key is refused
-  (`DuplicateOutputColumn`).
+  (`DuplicateOutputColumn`). A JSON join with `"join_strategy":"replicated"` also takes globs, local files, text keys,
+  and a joined table larger than 64 MiB if it fits into the worker's memory.
   SQL fan-out has its own protocol. If workers share a remote
   path, the store must supply a strong ETag. Otherwise use `--workers 1` or separate files.
 - Build both the CLI and `zpq-lambda` with `-Dsql=false` on the single engine without the SQL grammar and tokenizer.

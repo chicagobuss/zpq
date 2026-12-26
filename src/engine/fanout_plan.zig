@@ -5,6 +5,7 @@ const plans = @import("bound_plan.zig");
 const meaning_plan = @import("meaning_plan.zig");
 const meaning = @import("../core/meaning.zig");
 const syntax = @import("../core/expr/syntax.zig");
+const syntax_json = @import("../core/expr/syntax_json.zig");
 const plan_flat = @import("plan_flat.zig");
 const parser = @import("../core/expr/parser.zig");
 const filters = @import("../core/filter/parser.zig");
@@ -278,7 +279,7 @@ pub fn decode(arena: std.mem.Allocator, value: std.json.Value, version: u32) !sy
         return query;
     }
     if (version != plan_v1) return error.UnsupportedPlanVersion;
-    try checkDepth(value, 0);
+    try syntax_json.checkDepth(value, 0);
     const query = std.json.parseFromValueLeaky(syntax.Query, arena, value, .{}) catch |err| {
         if (err == error.OutOfMemory) return err;
         return error.InvalidBoundPlan;
@@ -288,29 +289,13 @@ pub fn decode(arena: std.mem.Allocator, value: std.json.Value, version: u32) !sy
     return query;
 }
 
-fn checkDepth(value: std.json.Value, depth: usize) error{PlanTooDeep}!void {
-    // Tagged nodes add object/array wrappers around the bounded expression and predicate trees.
-    if (depth > limits.default.planJsonDepth()) return error.PlanTooDeep;
-    switch (value) {
-        .array => |array| for (array.items) |v| try checkDepth(v, depth + 1),
-        .object => |object| for (object.values()) |v| try checkDepth(v, depth + 1),
-        else => {},
-    }
-}
-
 /// Only the join engine binds the name-based build/probe description.
-pub fn decodeJoin(a: std.mem.Allocator, value: std.json.Value) !syntax.Join {
-    try checkDepth(value, 0);
-    return std.json.parseFromValueLeaky(syntax.Join, a, value, .{}) catch |err| {
-        if (err == error.OutOfMemory) return err;
-        return error.InvalidBoundPlan;
-    };
-}
+pub const decodeJoin = syntax_json.join;
 
 pub const KeySpan = struct { low: i64, high: i64 };
 
 pub fn decodeAlignment(a: std.mem.Allocator, value: std.json.Value) !types.AlignedJoin {
-    try checkDepth(value, 0);
+    try syntax_json.checkDepth(value, 0);
     const s = std.json.parseFromValueLeaky(types.AlignedJoin, a, value, .{}) catch |err| {
         if (err == error.OutOfMemory) return err;
         return error.AlignedJoinBadRange;

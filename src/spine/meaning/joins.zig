@@ -250,8 +250,11 @@ fn inOrder(arena: std.mem.Allocator, programs: *Programs, bound: c.Bound, form: 
     return out;
 }
 
+/// Whether this join may change places with others.
 fn joins(relation: c.Bound.Relation) bool {
-    return relation.does == .join and (relation.does.join.kind == .inner or relation.does.join.kind == .left);
+    if (relation.does != .join) return false;
+    const join = relation.does.join;
+    return !join.unique and (join.kind == .inner or join.kind == .left);
 }
 
 /// What inner and left joins put together, one after the other. In a row of the last one the columns of the members

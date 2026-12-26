@@ -346,6 +346,17 @@ pub const Attempt = struct {
     /// It answers `Bound.on_pairs`.
     on_pairs: bool = false,
 
+    /// Whether this step has a part in making the table of a join.
+    pub fn makesTable(a: *const Attempt, id: StepId) bool {
+        for (a.phases) |phase| {
+            const op = a.steps[phase.into.index()].op;
+            if (op != .build and op != .keys) continue;
+            if (phase.into == id) return true;
+            for (phase.arms) |arm| if (arm.read == id or std.mem.indexOfScalar(StepId, arm.steps, id) != null) return true;
+        }
+        return false;
+    }
+
     /// The driver releases a product after a phase if no remaining phase reads it.
     /// The planner checks the same decision against the actual references in each operation.
     pub fn neededFrom(a: *const Attempt, at: usize, id: StepId) bool {
@@ -958,6 +969,9 @@ pub const Join = struct {
     /// The query is put together as if no two rows of the right side had the same keys. If two have, that is no proof of
     /// anything, and `Bound.root` has to be made instead.
     once: bool = false,
+    /// Whoever asked says that no two rows of the right side have the same keys, and wants to be told if two have. So
+    /// this join stays where it was written: its right side is always the one that is held.
+    unique: bool = false,
     /// In the form for rows that something fails on: this join has more keys in the query, and here pairs are tested with
     /// them. The usual form doesn't look for these keys in the footers, so this one mustn't either.
     had_more_keys: bool = false,
@@ -1066,6 +1080,8 @@ pub const BuildPlan = struct {
     key_slots: []const ?usize,
     /// If a complete key is there twice, it seals nothing and reports a failed proof.
     once: bool = false,
+    /// If a complete key is there twice, the query fails with `error.DuplicateBuildKey`. See `Join.unique`.
+    unique: bool = false,
     /// The rows' only key has to be each of these once, and nothing else. If it isn't, their source has changed since
     /// the keys were read there, and that ends the query. The keys are `KeysPlan.listed`.
     expects: ?Sealed(Keys) = null,

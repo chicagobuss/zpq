@@ -648,6 +648,11 @@ fn runSpine(
                 if (capped.hit) return resultTooLarge(allocator, result_cap);
                 if (err == error.OutOfMemory) return err;
                 if (err == error.ProfileUrlConflict) return refusedTrace(allocator, err);
+                // A request with a join in JSON has always been told so by this name.
+                const joins = if (part.flags) |flags| flags.join != null else false;
+                if (joins and err == error.ExceededMemoryBudget and diag.detail == .memory and diag.detail.memory.join_table) {
+                    return engineError(allocator, error.JoinBuildExceedsBudget, &diag);
+                }
                 return withTypes(setting, part, err, try explained(allocator, err, &diag));
             };
             return result_cap.admit(allocator, answer);
@@ -715,7 +720,10 @@ fn refusedTrace(allocator: std.mem.Allocator, err: anyerror) ![]u8 {
 fn filesNamed(arena: std.mem.Allocator, req: *const request.Request) ![]const []const u8 {
     var files: std.ArrayList([]const u8) = .empty;
     try files.appendSlice(arena, req.inputs);
-    if (req.part) |part| for (part.files) |file| try files.append(arena, file.path);
+    if (req.part) |part| {
+        for (part.files) |file| try files.append(arena, file.path);
+        if (part.flags) |flags| if (flags.join) |value| if (value != .null) try addTables(arena, &files, try zpq.core.expr.syntax_json.join(arena, value));
+    }
     if (req.output_url) |output| try files.append(arena, output);
     if (req.join) |value| try addTables(arena, &files, try engine.fanout_plan.decodeJoin(arena, value));
     return files.items;
@@ -735,12 +743,17 @@ fn runPart(setting: @import("answer.zig").Setting, memory: std.mem.Allocator, op
     if (!std.mem.eql(u8, part.program, zpq.program)) return error.OtherProgram;
     var arena: std.heap.ArenaAllocator = .init(setting.gpa);
     defer arena.deinit();
+    const join: ?zpq.core.expr.syntax.Join = if (part.flags) |flags| if (flags.join) |value| switch (value) {
+        .null => null,
+        else => try zpq.core.expr.syntax_json.join(arena.allocator(), value),
+    } else null else null;
     const question: zpq.spine.partial.Question = .{
         .text = if (part.sql) |text| .{ .sql = text } else .{ .flags = .{
             .inputs = &.{part.name.?},
             .aggregate = part.flags.?.aggregate,
             .filter = part.flags.?.filter,
             .group_by = part.flags.?.group_by,
+            .join = if (join) |*it| it else null,
             .names_by_text = true,
         } },
         .split = part.name,

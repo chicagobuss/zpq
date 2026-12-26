@@ -6,6 +6,7 @@ const invoke = @import("io/invoke.zig");
 const shares = @import("fanout_split.zig");
 const ledger = @import("core/ledger.zig");
 const clock = @import("clock.zig");
+const syntax_json = @import("core/expr/syntax_json.zig");
 const A = std.mem.Allocator;
 const V = std.json.Value;
 
@@ -25,6 +26,8 @@ const Request = struct {
     aggregate: ?[]const u8 = null,
     group_by: ?[]const u8 = null,
     filter: ?[]const u8 = null,
+    join: ?V = null,
+    join_strategy: ?[]const u8 = null,
     max_memory: ?V = null,
     parallelism: ?V = null,
     max_result_bytes: ?V = null,
@@ -44,13 +47,16 @@ const Request = struct {
     output_url: ?V = null,
 };
 
+/// Which of the tables of a join the workers divide among themselves: the inputs, or the first table beside them too.
+const Strategy = enum { auto, aligned, replicated };
+
 const Message = struct {
     operation: enum { prepare_partial, partial },
     partial_version: u32 = 1,
     round: []const u8 = "",
     program: []const u8,
     sql: ?[]const u8 = null,
-    flags: ?struct { aggregate: []const u8, group_by: ?[]const u8, filter: ?[]const u8 } = null,
+    flags: ?struct { aggregate: []const u8, group_by: ?[]const u8, filter: ?[]const u8, join: ?V } = null,
     limit: ?usize = null,
     max_memory: ?V,
     parallelism: ?V,
@@ -170,6 +176,14 @@ fn refusal(v: V) ?anyerror {
             error.UnsupportedPlanVersion,
             error.SchemaMismatch,
             error.SqlNotCompiledIn,
+            error.DuplicateBuildKey,
+            error.JoinNotInComposite,
+            error.JoinKeyNotFound,
+            error.JoinKeyType,
+            error.JoinBuildExceedsBudget,
+            error.InexactSourceVersion,
+            error.InvalidBoundPlan,
+            error.PlanTooDeep,
         }) |err| {
             if (std.mem.eql(u8, name.string, @errorName(err))) return err;
         }
@@ -438,9 +452,15 @@ pub fn run(a: A, charged: *ledger.Charged, client: *invoke.Client, request: V, o
         .split = null,
         .limit = if (orders.len == 0) opts.limit else null,
     };
+    const join: ?V = if (req.join) |value| if (value == .null) null else value else null;
+    if (req.join_strategy) |strategy| switch (std.meta.stringToEnum(Strategy, strategy) orelse return error.UnsupportedJoinStrategy) {
+        .auto => {},
+        .aligned => return if (join == null) error.AlignedJoinNeedsJoin else error.UnsupportedJoinStrategy,
+        .replicated => if (join == null) return error.AlignedJoinNeedsJoin,
+    };
     if (req.sql) |sql| {
         if (req.inputs != null or req.aggregate != null or req.filter != null or req.group_by != null or
-            opts.order_by != null) return error.ConflictingSqlFields;
+            join != null or opts.order_by != null) return error.ConflictingSqlFields;
         if (try spine.splitTable(a, charged, sql)) |name| {
             msg.split = .{ .name = name, .files = try a.dupe([]const u8, &.{name}) };
         }
@@ -450,10 +470,10 @@ pub fn run(a: A, charged: *ledger.Charged, client: *invoke.Client, request: V, o
         if (paths.len == 0) return error.NoWorkersOrInputs;
         const agg = req.aggregate orelse return error.MissingAggregate;
         if (std.mem.trim(u8, agg, " \r\n\t").len == 0) return error.EmptyAggregate;
-        msg.split = .{ .name = paths[0], .files = paths };
-        msg.flags = .{ .aggregate = agg, .group_by = req.group_by, .filter = req.filter };
+        msg.split = .{ .name = if (join != null) spine.joined_inputs else paths[0], .files = paths };
+        msg.flags = .{ .aggregate = agg, .group_by = req.group_by, .filter = req.filter, .join = join };
     }
-    const prepare = msg.split == null or for (msg.split.?.files) |name| {
+    const prepare = msg.split == null or join != null or for (msg.split.?.files) |name| {
         if (std.mem.indexOfScalar(u8, name, '*') != null) break true;
     } else false;
     const began = clock.monoNs();
@@ -490,12 +510,14 @@ fn round(
     const token = std.fmt.bytesToHex(id, .lower);
     var msg = message;
     msg.round = &token;
+    const join = if (msg.flags) |flags| if (flags.join) |value| try syntax_json.join(tmp, value) else null else null;
     var question: partial.Question = .{
         .text = if (msg.sql) |sql| .{ .sql = sql } else .{ .flags = .{
-            .inputs = msg.split.?.files[0..1],
+            .inputs = &.{msg.split.?.name},
             .aggregate = msg.flags.?.aggregate,
             .filter = msg.flags.?.filter,
             .group_by = msg.flags.?.group_by,
+            .join = if (join) |*it| it else null,
             .names_by_text = true,
         } },
         .program = opts.program,

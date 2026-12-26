@@ -186,19 +186,19 @@ ordered without strict overlaps; an equal key at adjacent boundaries is supporte
 selections from real footers rather than count hints. Degenerate repeated keys can yield fewer workers than requested.
 If alignment is unprovable, auto mode falls back to a replicated build. Set `"join_strategy":"aligned"` to require
 alignment and receive `AlignedJoinUnordered`, `AlignedJoinMissingStats`, `AlignedJoinKeyType`, `AlignedJoinNoKeys` or `AlignedJoinNeedsS3`.
-Set `"join_strategy":"replicated"` for a known small side, skipping alignment preparation. Queries that prepare
-alignment report `footer_ms:null`. Direct replicated splits report `footer_ms:0`.
+Set `"join_strategy":"replicated"` for a known small side, skipping alignment preparation. Then the inputs and the
+joined tables may be S3 paths, globs or files that every worker has, and keys may have any type that SQL can join.
+Queries that prepare alignment report `footer_ms:null`.
 
-For a JSON join the fact inputs must be explicit S3 paths. SQL fan-out can use globs. Every build input must also be S3.
-Inner and left joins require unique build keys; semi joins test membership, and anti joins use `NOT IN` NULL
-semantics. Keys must use the engine's integer-compatible key types; string and composite keys are not supported.
-Stars and nested dimensions are accepted, and each auxiliary replicated build must fit its cap even beside an aligned
-main edge.
+Inner and left joins require unique build keys, after the build's own `filter`, and fail with `DuplicateBuildKey`
+otherwise. Semi joins test membership. Anti joins use `NOT IN` NULL semantics and take one key; with
+`"not_exists":true` a NULL matches nothing, and `fk_more` and `key_more` can name further keys. Stars and nested
+dimensions are accepted.
 
-The worker fetches only the build columns it needs. Replicated source buffers and lookup storage together share the
-smaller of 64 MiB and one eighth of its query memory budget, counted in retained projected bytes rather than the
-object's size. The aligned main slice uses the query budget. A build that does not fit fails with
-`JoinBuildExceedsBudget`.
+The worker fetches only the build columns it needs, and holds them within its memory budget (`max_memory`). A build
+that does not fit fails with `JoinBuildExceedsBudget` while it is read. Of an aligned join, the replicated tables
+beside the main one share the smaller of 64 MiB and one eighth of that budget; the main slice uses the rest. Its fact
+inputs and builds must be explicit S3 paths, with integer keys.
 
 Each source needs a strong ETag. Planned generations are checked before column fetching and pinned with `If-Match`
 on ranged reads; a mismatch fails with `InputChanged`. Workers also agree on build snapshots, fact

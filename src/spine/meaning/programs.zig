@@ -35,7 +35,7 @@ comptime {
     std.debug.assert(@typeInfo(c.WindowPlan).@"struct".field_names.len == 2);
     std.debug.assert(@typeInfo(c.SortPlan).@"struct".field_names.len == 4);
     std.debug.assert(@typeInfo(c.SortKey).@"struct".field_names.len == 3);
-    std.debug.assert(@typeInfo(c.ReadPlan).@"struct".field_names.len == 14);
+    std.debug.assert(@typeInfo(c.ReadPlan).@"struct".field_names.len == 15);
     std.debug.assert(@typeInfo(c.GroupPlan).@"struct".field_names.len == 13);
     std.debug.assert(@typeInfo(c.Regrouping).@"struct".field_names.len == 2);
     std.debug.assert(@typeInfo(c.RegroupPlan).@"struct".field_names.len == 4);
@@ -1046,7 +1046,13 @@ pub const Programs = struct {
         /// Every row that passes the condition meets all demands. If this is set, every other row fails one.
         exact: bool = true,
     };
-    pub const Demand = struct { slot: usize, set: c.KeySet, keep_null: bool, from_or: bool = false };
+    pub const Demand = struct {
+        slot: usize,
+        set: c.KeySet,
+        keep_null: bool,
+        from_or: bool = false,
+        stored_keys: bool = false,
+    };
     pub const DemandNode = union(enum) {
         column: Demand,
         any: []const []const DemandNode,
@@ -1147,7 +1153,7 @@ pub const Programs = struct {
         scalar_meanings: []const c.Meaning,
         all: *Demands,
     ) !void {
-        const one: Demand = switch (filter) {
+        var one: Demand = switch (filter) {
             .and_filter => |every| {
                 for (every.children) |child| try collect(a, child, reads, meanings, scalars, scalar_meanings, all);
                 if (every.null_member) all.exact = false;
@@ -1156,7 +1162,11 @@ pub const Programs = struct {
             .or_filter => |any| {
                 if (any.null_member) all.exact = false;
                 if (try oneOf(a, any, reads, meanings)) |single| {
-                    try all.list.append(a, single);
+                    var d = single;
+                    d.stored_keys = !d.keep_null and for (any.children) |child| {
+                        if (!storedKey(child)) break false;
+                    } else true;
+                    try all.list.append(a, d);
                     return;
                 }
                 var leaves: usize = 0;
@@ -1256,7 +1266,15 @@ pub const Programs = struct {
                 return;
             },
         };
+        one.stored_keys = storedKey(filter);
         try all.list.append(a, one);
+    }
+
+    fn storedKey(filter: bound_expr.BoundFilter) bool {
+        return switch (filter) {
+            inline .int32, .int64, .uint64, .float, .double, .string => |leaf| leaf.op == .Eq and leaf.stored,
+            else => false,
+        };
     }
 
     fn comparedDecimal(a: std.mem.Allocator, leaf: filter_ast.Leaf(i128), lane: c.Lane) !c.KeySet {

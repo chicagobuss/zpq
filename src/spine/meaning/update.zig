@@ -142,7 +142,11 @@ pub fn positions(p: *Programs, source: c.Source, where: Condition) !c.Bound {
     return .{
         .sources = try a.dupe(c.Source, &.{source}),
         .relations = try a.dupe(c.Bound.Relation, &.{
-            .{ .inputs = &.{}, .schema = fields, .does = .{ .source = .{ .id = .of(0), .columns = columns } } },
+            .{ .inputs = &.{}, .schema = fields, .does = .{ .source = .{
+                .id = .of(0),
+                .columns = columns,
+                .pruning = .row_groups,
+            } } },
             .{
                 .inputs = &.{.of(0)},
                 .schema = fields[where.columns.len..],

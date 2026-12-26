@@ -117,6 +117,7 @@ pub fn ask(
     for (cuts, 0..) |cut, i| {
         // Keys of a join can be very many, and no file was written for them to be looked up in it.
         if (cut != .column or i < plan.cuts.len and plan.cuts[i] == .keys_of) continue;
+        if (!plan.pruning.membership(cut.column)) continue;
         const id: u32 = @intCast(cut.column.id.index());
         const any = pages != null or for (footers) |f| {
             if (f) |one| if (one.kept.hasBloom(id)) break true;

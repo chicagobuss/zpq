@@ -208,7 +208,7 @@ pub fn choose(
     looks: *Looks,
 ) !?Chosen {
     // A copy takes all pages as they are.
-    if (plan.mode == .raw or g.passed != null or g.size() < 2 *| fewest()) return null;
+    if (plan.pruning != .full or plan.mode == .raw or g.passed != null or g.size() < 2 *| fewest()) return null;
     const kept = object.kept orelse return null;
     var tail: Tail = .{ .a = brief, .kept = kept };
     for (cuts) |cut| if (cut == .column) {

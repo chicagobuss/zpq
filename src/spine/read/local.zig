@@ -394,7 +394,7 @@ const Local = struct {
             }
             if (cold) r.tellAhead(w);
         } else w.told = true;
-        if (!nothing and w.group.passed == null and
+        if (r.plan.pruning == .full and !nothing and w.group.passed == null and
             try nans.ruleOut(w.scratch.allocator(), w.segment, r.cuts, p.file.backing.slice()))
         {
             // That has to be true of the file that was opened.
@@ -644,7 +644,7 @@ const Local = struct {
                 const g = r.groupOf(group_arena.allocator(), p, large) catch |err|
                     if (err == error.OutOfMemory) return error.OutOfMemory else break :starts &.{};
                 // Whoever has all of it looks for a NaN once.
-                if (nans.mayRuleOut(g.segment, r.cuts)) break :starts &.{};
+                if (r.plan.pruning == .full and nans.mayRuleOut(g.segment, r.cuts)) break :starts &.{};
                 if (whole and tiles.Tiles.inDictionaries(g, r.plan)) break :starts &.{};
                 break :starts try split.starts(a, brief, g, p.file.backing.slice(), mappedOf(p), r.plan, each);
             };

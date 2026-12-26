@@ -1184,6 +1184,7 @@ const Planner = struct {
         const source = p.relationAt(id).does.source;
         return p.step(id, &.{}, .{ .read = .{
             .source = source.id,
+            .pruning = if (p.scan_all) .none else source.pruning,
             .columns = source.columns,
             .window = if (!p.sourceAt(source.id).remote) .{} else if (p.fixed) .{
                 .segments = 1,
@@ -1536,7 +1537,12 @@ const Planner = struct {
 
     fn cutOf(p: *const Planner, id: c.RelationId, from: c.RelationId, d: Programs.Demand) ?c.Cut {
         const own = p.columnOf(id, from, d.slot) orelse return null;
-        return .{ .column = .{ .id = own, .set = d.set, .keep_null = d.keep_null } };
+        return .{ .column = .{
+            .id = own,
+            .set = d.set,
+            .keep_null = d.keep_null,
+            .stored_keys = d.stored_keys,
+        } };
     }
 
     /// The cut that says these sides of an OR. Nothing can be said if one side has no demand on this read. If a side has
@@ -1639,7 +1645,7 @@ const Planner = struct {
                 .reads = reads,
                 .only = only.items,
                 .implied = implied,
-                .by_rows = p.scan_all,
+                .by_rows = target.op.read.pruning != .full,
                 .parts = parts,
             };
         }

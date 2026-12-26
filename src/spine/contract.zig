@@ -316,7 +316,11 @@ pub const Bound = struct {
             /// Each schema slot maps to one original source column. An empty
             /// projection still preserves row counts. A slot that only asks
             /// for presence is BOOLEAN here, whatever the source's type.
-            source: struct { id: SourceId, columns: []const ReadSlot },
+            source: struct {
+                id: SourceId,
+                columns: []const ReadSlot,
+                pruning: ReadPlan.Pruning = .full,
+            },
             rows: RowsPlan,
             group: Grouping,
             regroup: Regrouping,
@@ -1177,6 +1181,28 @@ pub const ReadSlot = union(enum) {
     }
 };
 pub const ReadPlan = struct {
+    /// What the file may rule out. Row groups can use footer statistics and membership
+    /// of stored equality literals. Full pruning can also use page indexes, test other
+    /// predicates on dictionaries and rule out a group by looking for NaNs.
+    pub const Pruning = enum {
+        full,
+        row_groups,
+        none,
+
+        pub fn membership(self: Pruning, column: @FieldType(Cut, "column")) bool {
+            return switch (self) {
+                .full => true,
+                .row_groups => column.stored_keys,
+                .none => false,
+            };
+        }
+
+        pub fn dictionary(self: Pruning, column: @FieldType(Cut, "column"), has_bloom: bool) bool {
+            return self.membership(column) and (self != .row_groups or !has_bloom);
+        }
+    };
+
+    pruning: Pruning = .full,
     source: SourceId,
     /// Preserve bound slot order.
     columns: []const ReadSlot,
@@ -1616,6 +1642,8 @@ pub const Cut = union(enum) {
         id: ColumnId,
         set: KeySet,
         keep_null: bool, // none + true means IS NULL
+        /// Only equalities to literals stored in the column's physical type.
+        stored_keys: bool = false,
         /// The keys were found by reading this very column. A footer that says
         /// a chunk has none of them can only be wrong, so the values decide.
         seen: bool = false,

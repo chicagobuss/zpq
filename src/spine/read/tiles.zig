@@ -839,10 +839,10 @@ pub const Tiles = struct {
         try t.begin(g, file, plan, from);
         t.hits = try .init(t.group.allocator(), cuts.len);
         if (from == g.from) for (t.columns, plan.columns) |*col, slot| {
-            if (col.turn <= t.tests.len and try ruledOut(scratch, col, slot.column.id, g, cuts)) return false;
+            if (col.turn <= t.tests.len and try ruledOut(scratch, col, slot.column.id, g, cuts, plan.pruning)) return false;
         };
         if (t.left) |left| left.call(left.ctx);
-        if (file == .parts and g.passed == null and t.contradicted != g.segment.n) {
+        if (plan.pruning == .full and file == .parts and g.passed == null and t.contradicted != g.segment.n) {
             defer scratch.clear();
             t.out = try page_index.ruledOut(t.group.allocator(), scratch.allocator(), g, file.parts, cuts, &t.told);
         }
@@ -967,17 +967,20 @@ pub const Tiles = struct {
         id: C.ColumnId,
         g: parquet.RowGroup,
         cuts: []const C.Cut,
+        pruning: C.ReadPlan.Pruning,
     ) !bool {
         if (col.wants != .value or col.null_type) return false;
         const r = if (col.reader) |*r| r else return false;
+        const cm = &(g.rg.columns.items[id.index()].meta_data orelse return false);
         defer scratch.clear();
         const a = scratch.allocator();
         var sets: std.ArrayList(C.KeySet) = .empty;
         for (cuts) |cut| if (cut == .column and cut.column.id == id) {
             // A dictionary has no NULLs, and keys that were found by reading this column are in it.
-            if (!cut.column.keep_null and !cut.column.seen) try sets.append(a, cut.column.set);
+            if (!cut.column.keep_null and !cut.column.seen and pruning.dictionary(cut.column, cm.bloom_filter_offset != null))
+                try sets.append(a, cut.column.set);
         };
-        if (sets.items.len == 0 or !covers(&g.rg.columns.items[id.index()].meta_data.?)) return false;
+        if (sets.items.len == 0 or !covers(cm)) return false;
         r.enter();
         if (!try r.takeDictionary()) return false;
         const entries = switch (r.raw.*) {

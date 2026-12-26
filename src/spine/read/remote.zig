@@ -730,7 +730,7 @@ pub const Remote = struct {
     fn columnFirst(r: *const Remote, g: RowGroup, size: usize, len: usize) !?First {
         if (r.plan.mode == .raw or g.passed != null or r.plan.first_rows != null) return null;
         // With fixed sizes the memory that a query takes may not depend on the values.
-        if (r.plan.window.jobs == 0) return null;
+        if (r.plan.pruning != .full or r.plan.window.jobs == 0) return null;
         const id = nans.deciding(g.segment, r.cuts) orelse return null;
         for (r.plan.columns, 0..) |slot, i| {
             if (!slot.reads(.of(@intCast(id)))) continue;

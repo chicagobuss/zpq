@@ -1339,22 +1339,44 @@ pub fn testRun(gpa: std.mem.Allocator, io: std.Io, req: TestRequest, problem: *P
 
 test "UPDATE can rule out every row group from NULL alone" {
     const t = std.testing;
-    const fixture = "ci/fixtures/parquet/false_bounds.parquet";
     var tmp = @import("../test_scratch.zig").tmpDir(.{});
     defer tmp.cleanup();
-    const out = try std.fmt.allocPrint(t.allocator, "{s}/edited.parquet", .{tmp.path});
-    defer t.allocator.free(out);
+    // Concurrent tests must not lock the same input for UPDATE.
+    try std.Io.Dir.cwd().copyFile("ci/fixtures/parquet/false_bounds.parquet", tmp.dir, "input.parquet", t.io, .{});
+    const fixture = try std.fmt.allocPrint(t.allocator, "{s}/input.parquet", .{tmp.path});
+    defer t.allocator.free(fixture);
     var problem: Problem = .{};
     for ([_][]const u8{ "x = NULL", "x NOT IN (1, 2, NULL)" }) |where| {
         const result = try testRun(t.allocator, t.io, .{
             .target = fixture,
-            .output = out,
             .where = where,
             .set = "v = 99",
         }, &problem);
         try t.expect(result.unchanged);
         try t.expect(result.rows_in > 0 and result.rows_matched == 0);
         try t.expect(result.row_groups_pruned > 0);
+    }
+}
+
+test "UPDATE finds all matching rows behind an incorrect page index bound" {
+    const t = std.testing;
+    var tmp = @import("../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    // The middle page has keys from 20000.5 to 39999.5. Its index claims a maximum of 30000.5.
+    const sql = "UPDATE 'ci/fixtures/parquet/false_page_bound.parquet' SET v = 1 WHERE k >= 30001.5 AND k <= 39999.5";
+    for ([_]bool{ false, true }) |scan_all| {
+        const out = try std.fmt.allocPrint(t.allocator, "{s}/edited-{d}.parquet", .{ tmp.path, @intFromBool(scan_all) });
+        defer t.allocator.free(out);
+        var stmt: Statement = undefined;
+        try t.expect(try stmt.init(t.allocator, sql, .{ .max_memory = 40_000_000 }));
+        defer stmt.deinit();
+        var problem: Problem = .{};
+        const result = try run(&stmt, t.io, .{ .output = out, .scan_all = scan_all }, &problem);
+        try t.expectEqual(@as(u64, 9999), result.rows_matched);
+        try t.expectEqual(result.rows_matched, result.values_changed);
+        const again = try testRun(t.allocator, t.io, .{ .target = out, .set = "v = 1", .where = "v = 1" }, &problem);
+        try t.expectEqual(result.values_changed, again.rows_matched);
+        try t.expect(again.unchanged);
     }
 }
 

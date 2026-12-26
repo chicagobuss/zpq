@@ -19,7 +19,7 @@ const Belief = struct {
         /// A value of a subquery. That is all of a query, so it is the same one however it is worked out.
         value: struct { column: c.ColumnId, op: c.KeySet.Cmp },
         /// The filter that the read may evaluate, and whether the footers can answer for it.
-        filter: struct { implied: bool },
+        filter: struct { implied: bool, pruning: c.ReadPlan.Pruning },
         /// The keys that a join holds, asked for by the read. A row that has none never comes to a join before that one,
         /// so nothing fails on it there.
         keys_held: []const c.ColumnId,
@@ -84,7 +84,10 @@ fn of(arena: std.mem.Allocator, programs: *const Programs, attempt: c.Attempt) !
             if (!its.seen) try all.append(arena, .{ .source = read.source, .by = .{ .keys_held = its.columns } }) else found = true;
         }
         if (read.filter) |its| if (!found or its.implied) {
-            try all.append(arena, .{ .source = read.source, .by = .{ .filter = .{ .implied = its.implied } } });
+            try all.append(arena, .{ .source = read.source, .by = .{ .filter = .{
+                .implied = its.implied,
+                .pruning = read.pruning,
+            } } });
         };
         if (read.best_first) |best| try all.append(arena, .{ .source = read.source, .by = .{ .best_first = best } });
         if (read.first_rows) |n| try all.append(arena, .{ .source = read.source, .by = .{ .first_rows = n } });

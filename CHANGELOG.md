@@ -328,6 +328,11 @@ at query 0. Study names identify the dataset and query shape in [the benchmark s
   milliseconds and others in microseconds or nanoseconds: the workers' answers are compared as bare numbers. 0.6.4's own
   workers do the same. A coordinator of 0.7.0 refuses such a query with `SchemaMismatch`. Query the files of each unit
   separately.
+- A subselect with a large `LIMIT` holds the rows that it lets through if it also has a `WHERE` or an `OFFSET`. 0.6.4
+  passed them on. Only the columns that the query uses count: two BIGINT columns take about 17 MB for a million rows. So
+  `SELECT k, sum(v) FROM (SELECT * FROM t WHERE v > 0 LIMIT 10000000) GROUP BY k` over 4 million rows needs 66 MB, where
+  0.6.4 needed 2. With less it's refused with `ExceededMemoryBudget`. Raise `--max-memory`, or leave out a `LIMIT` that
+  keeps every row anyway.
 
 ## 0.6.4 — 2026-12-13
 

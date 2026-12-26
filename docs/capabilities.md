@@ -521,10 +521,10 @@ from one budget before they are allocated:
   worker and the smallest pieces, and leaves out the rows that it has already given. Only if that doesn't fit either is
   it refused, with the step that asked for more and how much it held by then.
 - **The least that a query needs** is one page and one dictionary of every column it reads, and the groups, tables or
-  rows it has to keep. That's nearly the same for any number of workers. We test limits from 40 MB on; below that, a
-  query runs if it can. Very wide tables can need more than 40 MB. A GROUP BY with 100 groups and a sum for each of
-  1,024 columns needed a limit of 55 MB with pages of 17 KB, and 208 MB with pages of 160 KB. For 2,048 columns with the
-  small pages it was 104 MB.
+  rows it has to keep. A subselect with a `LIMIT` and a `WHERE` or an `OFFSET` keeps the rows it lets through. The need
+  is nearly the same for any number of workers. We test limits from 40 MB on; below that, a query runs if it can. Very
+  wide tables can need more than 40 MB. A GROUP BY with 100 groups and a sum for each of 1,024 columns needed a limit of
+  55 MB with pages of 17 KB, and 208 MB with pages of 160 KB. For 2,048 columns with the small pages it was 104 MB.
 - **Input larger than memory:** files are read a row group per worker and a few thousand rows at a time. From S3 and
   Azure, the [read-ahead window](execution_knobs.md) depends on available memory and the plan.
 - **Parquet output:** a row group that zpq encodes takes at most a sixteenth of the limit. That is the one thing

@@ -42,6 +42,14 @@ cases with three runs. We used the median of the available runs for each query. 
 used a build from 26 December. The fixes made after it weren't meant to change speed, but single
 times can differ in the released program.
 
+When the files have to come from disk, the gain is much smaller. With none of the input in the page
+cache, 0.7.0 was faster on 285 of 463 cases, including 32 of 42 ClickBench queries, and took 66.5 s
+in total instead of 73.8 s (medians of three runs each). The geometric mean was 0.923 overall and
+0.799 on ClickBench. 57 cases were slower by more than 10% and more than 5 ms, the worst by 1.56×
+(Study `rg64k_10m/q09_grp_cd`, from 191 to 298 ms). ClickBench 22 isn't counted, because our check
+for disturbed runs rejected it for both versions. Its steady runs took about 2.2 s, against 1.8 s
+in 0.6.4.
+
 ### What's new
 
 - Read and write Parquet on Azure Blob Storage, including `az://container/path`, ABFS and Blob HTTPS
@@ -245,8 +253,8 @@ times can differ in the released program.
 
 ### Where queries took longer
 
-Of the 91 cases that took longer than in 0.6.4, 40 were slower by more than 10% and more than 5 ms.
-Most of them are from Study: 14 look for the ten groups with the most rows, and 16 count distinct values, as
+With warm inputs, 91 cases took longer than in 0.6.4, 40 of them by more than 10% and more than 5 ms.
+Most of the 40 are from Study: 14 look for the ten groups with the most rows, and 16 count distinct values, as
 ClickBench 8 does. The largest slowdown is 1.82×, from 29.5 to 53.8 ms.
 
 The table gives wall times in milliseconds, largest relative slowdown first. ClickBench starts

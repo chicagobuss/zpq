@@ -522,6 +522,8 @@ def op_choose(c, cols, rng):
         if c.kind != "bool":
             forms += ["least({0}, {1})", "greatest({0}, {1})"]
         form = rng.choice(forms)
+        if c.kind == other.kind == "f32":  # FLOATs alone stay FLOAT
+            x, y = x._replace(d=x.z), y._replace(d=y.z)
         items.append(E(form.format(x.z, y.z), form.format(x.d, y.d), t))
     return rows_of(items) if items else None
 

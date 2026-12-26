@@ -94,6 +94,10 @@ available runs for each query.
   around 164 levels. The binder limits computed expressions to 33 levels (depth 33 is accepted; 0.6.4 refused at 33).
   Use a separate subquery to project a nested field before referring to it in a join. `EXISTS` with `LIMIT` or under
   `OR` is refused.
+- **Stray commas beside ROLLUP, CUBE and GROUPING SETS.** 0.6.4 let two of them pass that are refused now, as they
+  always were in other queries: one before `FROM` (`SELECT i, FROM t GROUP BY CUBE (i)`) and one before an `OFFSET`
+  without `LIMIT` (`GROUP BY ROLLUP (i), OFFSET 1`). Take the comma out. One after the last key still works at the end
+  of the query and before `HAVING`, `ORDER BY` and `LIMIT`.
 - **Lambda requests that ask for nothing.** A request with inputs but without `sql`, `aggregate`, `group_by` or
   `output_url` is refused with `NoOperation`, as libzpq always did. 0.6.4 scanned the first file for a column named `int8`.
   It did the same with an event that was a Parquet file itself; that's `bad_json` (`NotAnObject`) now.

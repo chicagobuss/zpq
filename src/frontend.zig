@@ -1531,3 +1531,50 @@ test "glob: keys the listing escapes come back as they were written, and read" {
     }
     try std.testing.expectEqual(5 * rows, total_rows);
 }
+
+test "glob: paginated Azure listing preserves inline SAS, unescapes XML names, and refuses non-SAS params" {
+    const test_skip = @import("test_skip.zig");
+    if (comptime test_skip.lacks(.posix)) return test_skip.skipNeeding(.posix, "POSIX environment fixture");
+    var fake: zpq.io.fake_azure.FakeAzure = undefined;
+    try fake.start(std.testing.allocator);
+    defer fake.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const sas = "sv=2023-11-03&sp=rl&sig=LIST_SAS_TOKEN";
+    fake.account = "exampleaccount";
+    fake.auth_mode = .sas;
+    fake.expected_sas = sas;
+    fake.list_page_size = 2;
+    try fake.putBlob("ctr", "dir/a&b.parquet", "ab", null);
+    try fake.putBlob("ctr", "dir/p1.parquet", "p1", null);
+    try fake.putBlob("ctr", "dir/p2.parquet", "p2", null);
+    try fake.putBlob("ctr", "dir/sub/skip.parquet", "sub", null);
+    try fake.putBlob("ctr", "other/x.parquet", "other", null);
+
+    const ep = try std.fmt.allocPrintSentinel(a, "AZURE_STORAGE_ENDPOINT=http://127.0.0.1:{d}", .{fake.port}, 0);
+    const lines = [_:null]?[*:0]const u8{ ep, "AZURE_STORAGE_ACCOUNT=exampleaccount" };
+    const env: std.process.Environ = .{ .block = .{ .slice = &lines } };
+    var diag: Diag = .{};
+
+    const base = "https://exampleaccount.blob.core.windows.net/ctr/dir/";
+    const pat = try std.fmt.allocPrint(a, "{s}*.parquet?{s}", .{ base, sas });
+    const matched = try expandGlob(a, std.testing.io, pat, env, &diag, .{});
+    try std.testing.expectEqual(@as(usize, 2), fake.lists);
+    const want = [_][]const u8{ "a%26b.parquet", "p1.parquet", "p2.parquet" };
+    try std.testing.expectEqual(want.len, matched.len);
+    for (want, matched) |name, got| {
+        try std.testing.expectEqualStrings(try std.fmt.allocPrint(a, "{s}{s}?{s}", .{ base, name, sas }), got);
+    }
+
+    // The percent-encoded `&` blob URL returned by glob expansion reads back cleanly with its SAS intact.
+    const parsed = try (try s3.Url.parse(matched[0])).decode(a);
+    const creds = try s3.Credentials.fromEnvForUrl(a, env, parsed);
+    const resp = try s3.get(a, creds, parsed, null);
+    try std.testing.expectEqual(@as(u16, 200), resp.status);
+    try std.testing.expectEqualStrings("ab", resp.body);
+
+    const snap_pat = try std.fmt.allocPrint(a, "{s}*.parquet?snapshot=2026-01-01T00:00:00.0000000Z", .{base});
+    try std.testing.expectError(error.BadS3Url, expandGlob(a, std.testing.io, snap_pat, env, &diag, .{}));
+}

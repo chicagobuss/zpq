@@ -3578,3 +3578,125 @@ test "copied: coalesced row groups reuse plan_arena and write_arena without repe
         try t.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
     }
 }
+
+test "copied: two small dictionary-coded row groups coalesce with merged statistics and exact readback" {
+    const t = std.testing;
+    const a = t.allocator;
+    const out_schema = [_]C.Field{
+        .{ .name = "k", .meaning = C.Meaning.int64, .nullable = false },
+        .{ .name = "s", .meaning = .text, .nullable = false },
+    };
+    const n_rows: usize = 64;
+    var k0: [n_rows]i64 = undefined;
+    var k1: [n_rows]i64 = undefined;
+    var s0: [n_rows][]const u8 = undefined;
+    var s1: [n_rows][]const u8 = undefined;
+    const k0_vals = [_]i64{ 20, 10 };
+    const k1_vals = [_]i64{ 30, 10, 20 };
+    const s0_vals = [_][]const u8{ "pear", "apple" };
+    const s1_vals = [_][]const u8{ "plum", "apple", "pear" };
+    for (0..n_rows) |i| {
+        k0[i] = k0_vals[i % k0_vals.len];
+        k1[i] = k1_vals[i % k1_vals.len];
+        s0[i] = s0_vals[i % s0_vals.len];
+        s1[i] = s1_vals[i % s1_vals.len];
+    }
+
+    const writeGroup = struct {
+        fn go(alloc: Allocator, fields: C.Schema, ks: []const i64, ss: []const []const u8) ![]u8 {
+            const ps = try parquet_sink.ParquetSink.init(alloc, fields, null);
+            defer ps.deinit();
+            ps.options.codec = .SNAPPY;
+            const s = ps.sink();
+            try s.begin.?(s.ctx, .{ .allocator = alloc, .bytes = 16 << 20 });
+            try s.write(s.ctx, .{ .tile = .{
+                .columns = &.{ .{ .data = .{ .int = ks } }, .{ .data = .{ .bytes = ss } } },
+                .len = ks.len,
+            } });
+            try s.commit(s.ctx);
+            return try alloc.dupe(u8, ps.committed);
+        }
+    }.go;
+
+    const b0 = try writeGroup(a, &out_schema, &k0, &s0);
+    defer a.free(b0);
+    const b1 = try writeGroup(a, &out_schema, &k1, &s1);
+    defer a.free(b1);
+
+    var m0 = try metadata_mod.open(a, b0);
+    defer m0.deinit(a);
+    var m1 = try metadata_mod.open(a, b1);
+    defer m1.deinit(a);
+    for ([_]*const schema.FileMetaData{ &m0, &m1 }) |m| {
+        for (m.row_groups.items[0].columns.items) |col| {
+            const cm = col.meta_data.?;
+            try t.expect(cm.dictionary_page_offset != null);
+            try t.expectEqual(schema.CompressionCodec.SNAPPY, cm.codec);
+            try t.expect(cm.statistics != null and cm.statistics.?.min_value != null);
+            try t.expect(col.column_index_offset != null);
+        }
+    }
+
+    var setup = std.heap.ArenaAllocator.init(a);
+    defer setup.deinit();
+    const sa = setup.allocator();
+    var f0 = try buildChunksFrame(sa, b0, &m0, 0, null, null, 0, 0, null);
+    var f1 = try buildChunksFrame(sa, b1, &m1, 0, null, null, 0, 1, null);
+    f0.frame.metadata = &f0.desc;
+    f1.frame.metadata = &f1.desc;
+
+    const ps = try parquet_sink.ParquetSink.init(a, &out_schema, null);
+    defer ps.deinit();
+    const sink = ps.sink();
+    try sink.begin.?(sink.ctx, .{ .allocator = a, .bytes = 16 << 20 });
+    try sink.write(sink.ctx, .{ .frame = f0.frame });
+    try sink.write(sink.ctx, .{ .frame = f1.frame });
+    try sink.commit(sink.ctx);
+
+    var dm = try metadata_mod.open(a, ps.committed);
+    defer dm.deinit(a);
+    try t.expectEqual(@as(usize, 1), dm.row_groups.items.len);
+    try t.expectEqual(@as(i64, @intCast(n_rows * 2)), dm.num_rows);
+
+    const k_col = dm.row_groups.items[0].columns.items[0];
+    const s_col = dm.row_groups.items[0].columns.items[1];
+    const k_cm = k_col.meta_data.?;
+    const s_cm = s_col.meta_data.?;
+    try t.expectEqual(@as(i64, 10), std.mem.readInt(i64, k_cm.statistics.?.min_value.?[0..8], .little));
+    try t.expectEqual(@as(i64, 30), std.mem.readInt(i64, k_cm.statistics.?.max_value.?[0..8], .little));
+    try t.expectEqualStrings("apple", s_cm.statistics.?.min_value.?);
+    try t.expectEqualStrings("plum", s_cm.statistics.?.max_value.?);
+
+    const ci_raw = fastpath.sliceInBounds(ps.committed, s_col.column_index_offset.?, s_col.column_index_length.?).?;
+    var cir = thrift.Reader.init(ci_raw);
+    const ci = try schema.ColumnIndex.read(sa, &cir);
+    try t.expectEqual(@as(usize, 2), ci.min_values.items.len);
+    try t.expectEqualStrings("apple", ci.min_values.items[0]);
+    try t.expectEqualStrings("pear", ci.max_values.items[0]);
+    try t.expectEqualStrings("apple", ci.min_values.items[1]);
+    try t.expectEqualStrings("plum", ci.max_values.items[1]);
+
+    const k_rng = fastpath.chunkRange(&k_cm, ps.committed.len).?;
+    var kr = column_mod.ColumnChunkReader(i64).init(
+        ps.committed[k_rng.start..][0..k_rng.len],
+        k_cm.codec,
+        .{ .max_def = 0, .max_rep = 0 },
+        sa,
+    );
+    const got_k = try kr.readAll(n_rows * 2);
+    try t.expectEqualSlices(i64, &k0, got_k.values[0..n_rows]);
+    try t.expectEqualSlices(i64, &k1, got_k.values[n_rows..]);
+
+    const s_rng = fastpath.chunkRange(&s_cm, ps.committed.len).?;
+    var sr = column_mod.ColumnChunkReader([]const u8).init(
+        ps.committed[s_rng.start..][0..s_rng.len],
+        s_cm.codec,
+        .{ .max_def = 0, .max_rep = 0 },
+        sa,
+    );
+    const got_s = try sr.readAll(n_rows * 2);
+    for (0..n_rows) |i| {
+        try t.expectEqualStrings(s0[i], got_s.values[i]);
+        try t.expectEqualStrings(s1[i], got_s.values[n_rows + i]);
+    }
+}

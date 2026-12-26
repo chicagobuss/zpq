@@ -505,8 +505,17 @@ pub const FakeAzure = struct {
         var xml: std.ArrayList(u8) = .empty;
         xml.appendSlice(a, "<?xml version=\"1.0\" encoding=\"utf-8\"?><EnumerationResults><Blobs>") catch return false;
         for (matched.items[start_idx..end_idx]) |it| {
-            xml.print(a, "<Blob><Name>{s}</Name><Properties><Content-Length>{d}</Content-Length></Properties></Blob>", .{
-                it.name,
+            xml.appendSlice(a, "<Blob><Name>") catch return false;
+            for (it.name) |c| {
+                const esc: []const u8 = switch (c) {
+                    '&' => "&amp;",
+                    '<' => "&lt;",
+                    '>' => "&gt;",
+                    else => &.{c},
+                };
+                xml.appendSlice(a, esc) catch return false;
+            }
+            xml.print(a, "</Name><Properties><Content-Length>{d}</Content-Length></Properties></Blob>", .{
                 it.len,
             }) catch return false;
         }

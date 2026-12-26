@@ -1454,16 +1454,33 @@ test "engine azure: same-blob snapshots and current version do not collide acros
 
         // 4. Two versions of the same blob happen to share an ETag. What is kept of one isn't the other's.
         if (pad_bytes > 0) {
+            const ver1_ts = "2026-01-03T00:00:00.0000000Z";
             try fake.putBlob("ctr", "dir/plain.parquet", cur_bytes, "\"0xSHARED_ETAG\"");
             try fake.putBlob("ctr", "dir/plain.parquet?snapshot=" ++ snap1_ts, snap1_bytes, "\"0xSHARED_ETAG\"");
+            try fake.putBlob("ctr", "dir/plain.parquet?versionid=" ++ ver1_ts, snap2_bytes, "\"0xSHARED_ETAG\"");
             fake.auth_mode = .sas;
             fake.expected_sas = sas;
             const sas_env = [_:null]?[*:0]const u8{ ep, "AZURE_STORAGE_ACCOUNT=exampleaccount" };
-            var tr: read.Transport = .{ .gpa = t.allocator, .io = t.io, .env = .{ .block = .{ .slice = &sas_env } } };
+            var mc: @import("../../io/meta_cache.zig").MetaCache = .init(t.allocator, 16 << 20);
+            defer mc.deinit();
+            var tr: read.Transport = .{
+                .gpa = t.allocator,
+                .io = t.io,
+                .env = .{ .block = .{ .slice = &sas_env } },
+                .known = &mc,
+            };
             defer tr.deinit();
 
             const cur_url = try std.fmt.allocPrint(a, "{s}?{s}", .{ base, sas });
             const snap1_url = try std.fmt.allocPrint(a, "{s}?snapshot={s}&{s}", .{ base, snap1_ts, sas });
+            const ver1_url = try std.fmt.allocPrint(a, "{s}?versionid={s}&{s}", .{ base, ver1_ts, sas });
+            const only_1 = try std.fmt.allocPrint(a, "SELECT v FROM '{s}' WHERE v = 1", .{cur_url});
+            try t.expectEqualStrings("{\"v\":1}\n", try runEngineJsonl(a, &tr, only_1, marker));
+            const only_7 = try std.fmt.allocPrint(a, "SELECT v FROM '{s}' WHERE v = 7", .{snap1_url});
+            try t.expectEqualStrings("{\"v\":7}\n", try runEngineJsonl(a, &tr, only_7, marker));
+            const only_13 = try std.fmt.allocPrint(a, "SELECT v FROM '{s}' WHERE v = 13", .{ver1_url});
+            try t.expectEqualStrings("{\"v\":13}\n", try runEngineJsonl(a, &tr, only_13, marker));
+            try t.expectEqual(@as(usize, 3), mc.by_key.count());
             const q_same_etag = try std.fmt.allocPrint(a, "SELECT a.v AS a, b.v AS b FROM '{s}' a JOIN '{s}' b ON a.k = b.k", .{ snap1_url, cur_url });
             try t.expectEqualStrings("{\"a\":7,\"b\":1}\n", try runEngineJsonl(a, &tr, q_same_etag, marker));
 

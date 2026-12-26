@@ -157,3 +157,64 @@ pub fn inputPaths(gpa: std.mem.Allocator, sources: anytype) !std.ArrayList([]con
     }
     return list;
 }
+
+test "output file: copyRange copies exact bytes through copy_file_range" {
+    const test_skip = @import("../../test_skip.zig");
+    if (comptime test_skip.lacks(.linux)) return test_skip.skipNeeding(.linux, "copy_file_range");
+    const t = std.testing;
+    const a = t.allocator;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir);
+    const in_path = try std.fs.path.join(a, &.{ dir, "in.bin" });
+    defer a.free(in_path);
+    const out_path = try std.fs.path.join(a, &.{ dir, "out.bin" });
+    defer a.free(out_path);
+
+    var payload: [12345]u8 = undefined;
+    for (&payload, 0..) |*b, i| b.* = @truncate((i *% 37) ^ (i >> 5));
+    try tmp.dir.writeFile(io, .{ .sub_path = "in.bin", .data = &payload });
+
+    const in_fd = try local_fs.openRead(in_path);
+    defer local_fs.close(in_fd);
+    const out_fd = try local_fs.createFile(out_path);
+    defer local_fs.close(out_fd);
+
+    const st = try local_fs.fdStamp(in_fd);
+    const stamp: parquet.RawRowGroup.Stamp = .{
+        .dev = st.dev,
+        .ino = st.ino,
+        .size = st.size,
+        .mtime_sec = st.mtime_sec,
+        .mtime_nsec = @intCast(st.mtime_nsec),
+    };
+    var dst: Target = .{ .fd = out_fd, .seekable = true, .share = true };
+    const tgt = dst.target();
+    const head = "HEAD-13-BYTES";
+    const tail = "TAIL-07";
+    try tgt.write(tgt.ctx, head);
+    const copied = try tgt.copy_range.?(tgt.ctx, in_fd, 17, 9000, stamp);
+    try t.expect(copied <= 9000);
+    try tgt.write(tgt.ctx, tail);
+
+    const got = try tmp.dir.readFileAlloc(io, "out.bin", a, .limited(32 << 10));
+    defer a.free(got);
+    try t.expectEqual(head.len + copied + tail.len, got.len);
+    try t.expectEqualSlices(u8, head, got[0..head.len]);
+    try t.expectEqualSlices(u8, payload[17 .. 17 + copied], got[head.len .. head.len + copied]);
+    try t.expectEqualSlices(u8, tail, got[head.len + copied ..]);
+    if (copied < 9000) {
+        var in_off: std.os.linux.off_t = @intCast(17 + copied);
+        var out_off: std.os.linux.off_t = @intCast(head.len + copied);
+        const err = while (true) {
+            const e = std.os.linux.errno(std.os.linux.copy_file_range(in_fd, &in_off, out_fd, &out_off, 1, 0));
+            if (e != .INTR) break e;
+        };
+        switch (err) {
+            .XDEV, .OPNOTSUPP, .INVAL, .NOSYS, .PERM => {},
+            else => return error.TestExpectedEqual,
+        }
+    }
+}

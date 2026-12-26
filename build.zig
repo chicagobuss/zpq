@@ -526,14 +526,17 @@ const StepMemory = struct { unstripped: LlvmMemory, stripped: LlvmMemory, debug_
 //   cli:        6.98 GiB cold, ReleaseFast on x86_64, with both query engines -> 8.4 GiB stripped
 //               11.45 GiB unstripped, ReleaseFast on x86_64, with both query engines -> 13.8 GiB
 //   check:      4.90 GiB cold -> 5.9 GiB stripped
+//               10.02 GiB unstripped, ReleaseSafe on aarch64 -> 12.1 GiB
 //   lambda:     7.07 GiB cold, ReleaseFast on aarch64, with both query engines -> 8.5 GiB stripped
+//               13.03 GiB unstripped, ReleaseFast on aarch64 -> 13.8 GiB
+//               (1.06x, so that it still runs under 14 GiB and fits 15.57 GiB runners)
 //   libzpq:     6.87 GiB cold, ReleaseFast on x86_64, with both query engines -> 8.3 GiB stripped
 //   core_tests: 12.94 GiB cold, ReleaseFast, with both query engines -> 15.5 GiB stripped, and no less unstripped
 //               10.19 GiB cold, Debug, with both query engines -> 12.3 GiB
 //   Debug bin:  6.28 GiB cold (`test-bin` largest LLVM Debug step) -> 7.6 GiB
 const mem_cli: StepMemory = .{ .unstripped = .{ .x86_64 = 8.9, .aarch64 = 13.8 }, .stripped = .{ .x86_64 = 5.7, .aarch64 = 8.4 }, .debug_aarch64 = 7.6 };
-const mem_check: StepMemory = .{ .unstripped = .{ .x86_64 = 7.3, .aarch64 = 8.7 }, .stripped = .{ .x86_64 = 4.4, .aarch64 = 5.9 }, .debug_aarch64 = 7.6 };
-const mem_lambda: StepMemory = .{ .unstripped = .{ .x86_64 = 8.9, .aarch64 = 10.4 }, .stripped = .{ .x86_64 = 5.3, .aarch64 = 8.5 }, .debug_aarch64 = 7.6 };
+const mem_check: StepMemory = .{ .unstripped = .{ .x86_64 = 7.3, .aarch64 = 12.1 }, .stripped = .{ .x86_64 = 4.4, .aarch64 = 5.9 }, .debug_aarch64 = 7.6 };
+const mem_lambda: StepMemory = .{ .unstripped = .{ .x86_64 = 8.9, .aarch64 = 13.8 }, .stripped = .{ .x86_64 = 5.3, .aarch64 = 8.5 }, .debug_aarch64 = 7.6 };
 const mem_libzpq_shared: StepMemory = .{ .unstripped = .{ .x86_64 = 8.5, .aarch64 = 10.0 }, .stripped = .{ .x86_64 = 5.6, .aarch64 = 8.3 }, .debug_aarch64 = 7.6 };
 const mem_libzpq_static = mem_libzpq_shared;
 const mem_core_tests: StepMemory = .{ .unstripped = .{ .x86_64 = 13.9, .aarch64 = 15.5 }, .stripped = .{ .x86_64 = 9.3, .aarch64 = 15.5 }, .debug_aarch64 = 12.3 };

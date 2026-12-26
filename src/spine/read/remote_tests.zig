@@ -2209,3 +2209,227 @@ test "spine read: joined GETs stop at LIMIT and keep fixed-size least memory unc
         if (ok) try res else try t.expectError(error.OutOfMemory, res);
     }
 }
+
+fn writeManyGroups(a: std.mem.Allocator, groups: usize, per_group: usize) ![]u8 {
+    const parquet = @import("../output/parquet.zig");
+    const fields_two = [_]C.Field{
+        .{ .name = "id", .meaning = .{ .int = .{} }, .nullable = false },
+        .{ .name = "v", .meaning = .{ .int = .{} }, .nullable = false },
+    };
+    const out: *parquet.ParquetSink = try .init(t.allocator, &fields_two, null);
+    defer out.deinit();
+    out.options.codec = .UNCOMPRESSED;
+    out.options.cuts.rows = per_group;
+    const sink = out.sink();
+    const ids = try a.alloc(i64, per_group);
+    const vals = try a.alloc(i64, per_group);
+    for (0..groups) |g| {
+        for (0..per_group) |i| {
+            const x: i64 = @intCast(g * per_group + i);
+            ids[i] = x;
+            vals[i] = x;
+        }
+        try sink.write(sink.ctx, .{ .tile = .{
+            .len = per_group,
+            .columns = &.{
+                .{ .data = .{ .int = ids } },
+                .{ .data = .{ .int = vals } },
+            },
+        } });
+    }
+    try sink.commit(sink.ctx);
+    return a.dupe(u8, out.committed);
+}
+
+fn countsOf(server: *FakeS3) struct { u32, u64 } {
+    server.lock();
+    defer server.unlock();
+    return .{ server.gets, server.get_bytes };
+}
+
+test "spine read: best-first and first_rows reads hold at most window.segments ahead" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const groups = 48;
+    const per_group = 16;
+    const file_bytes = try writeManyGroups(a, groups, per_group);
+    const group_bytes = file_bytes.len / groups;
+
+    var f: Fixture = undefined;
+    try f.start();
+    defer f.deinit();
+    try f.server.serveBytes("obj", file_bytes);
+    const src = try read.describe(&f.transport, a, t.allocator, &f.endings, url);
+    const all_cols = [_]C.ReadSlot{ .of(0), .of(1) };
+    const lease: C.Lease = .{ .allocator = t.allocator, .bytes = 4 << 20 };
+
+    // 1. Best-first read (plan.best_first != null, wanted = null -> r.ahead = maxInt): pump stops at window.segments.
+    {
+        const p: C.ReadPlan = .{
+            .source = .of(0),
+            .columns = &all_cols,
+            .best_first = .{ .column = .of(1), .direction = .asc, .nulls = .last },
+            .window = .{ .bytes = 1 << 20, .segments = 4, .jobs = 2, .part = 1 << 20 },
+        };
+        const r = try read.open(&f.transport, lease, src, p, 1, &.{}, none, .{});
+        defer r.deinit();
+        const before = countsOf(&f.server);
+        const pump = try std.Thread.spawn(.{}, C.Reader.pump, .{r});
+        var joined = false;
+        errdefer {
+            r.close();
+            if (!joined) pump.join();
+        }
+        var waited: usize = 0;
+        while (countsOf(&f.server)[0] - before[0] < 4 and waited < 100) : (waited += 1) {
+            std.Io.sleep(t.io, .fromMilliseconds(2), .awake) catch {};
+        }
+        std.Io.sleep(t.io, .fromMilliseconds(20), .awake) catch {};
+        r.close();
+        pump.join();
+        joined = true;
+        try t.expectEqual(@as(u32, 4), countsOf(&f.server)[0] - before[0]);
+    }
+
+    // 2. first_rows read: holds at most window.segments even when a larger window is given.
+    {
+        const p: C.ReadPlan = .{
+            .source = .of(0),
+            .columns = &all_cols,
+            .first_rows = 500,
+            .window = .{ .bytes = 1 << 20, .segments = 4, .jobs = 2, .part = 1 << 20 },
+        };
+        const r = try read.open(&f.transport, lease, src, p, 1, &.{}, none, .{});
+        defer r.deinit();
+        const before = countsOf(&f.server);
+        const pump = try std.Thread.spawn(.{}, C.Reader.pump, .{r});
+        var joined = false;
+        errdefer {
+            r.close();
+            if (!joined) pump.join();
+        }
+        var waited: usize = 0;
+        while (countsOf(&f.server)[0] == before[0] and waited < 100) : (waited += 1) {
+            std.Io.sleep(t.io, .fromMilliseconds(2), .awake) catch {};
+        }
+        std.Io.sleep(t.io, .fromMilliseconds(20), .awake) catch {};
+        r.close();
+        pump.join();
+        joined = true;
+        const after = countsOf(&f.server);
+        try t.expectEqual(@as(u32, 1), after[0] - before[0]);
+        try t.expect(after[1] - before[1] <= 4 * group_bytes + 512);
+    }
+
+    // 3. End-to-end ORDER BY ... LIMIT with a filter over 48 small row groups stays within the window.
+    {
+        var env_in_flight: [5:null]?[*:0]const u8 = .{
+            f.env[0], f.env[1], f.env[2], f.env[3], "ZPQ_S3_IN_FLIGHT=4",
+        };
+        var transport: read.Transport = .{
+            .gpa = t.allocator,
+            .io = t.io,
+            .env = .{ .block = .{ .slice = &env_in_flight } },
+        };
+        defer transport.deinit();
+        transport.tail = 8;
+        var q: query.Query = undefined;
+        const sql = "SELECT id, v FROM '" ++ url ++ "' WHERE v >= 0 ORDER BY v DESC LIMIT 5";
+        const opts: @import("../choose.zig").Settings = .{ .workers = 1, .memory = 64 << 20 };
+        try q.init(t.allocator, sql, opts, &transport, null);
+        defer q.deinit();
+        const segs = q.plan.attempts[0].steps[0].op.read.window.segments;
+        try t.expectEqual(@as(usize, 5), segs);
+        const before = countsOf(&f.server);
+        var out: std.Io.Writer.Allocating = .init(a);
+        var sink: query.jsonl.Sink = .init(q.schema(), &out.writer, null);
+        _ = try q.run(t.allocator, sink.sink());
+        try t.expectEqual(@as(usize, 5), std.mem.countScalar(u8, out.written(), '\n'));
+        try t.expect(std.mem.startsWith(u8, out.written(), "{\"id\":767,\"v\":767}\n"));
+        try t.expect(countsOf(&f.server)[0] - before[0] <= segs + 1);
+    }
+}
+
+test "spine read: filtered LIMIT holds at most window.segments after openAhead while still joining within it" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const groups = 48;
+    const per_group = 16;
+    const file_bytes = try writeManyGroups(a, groups, per_group);
+    const group_bytes = file_bytes.len / groups;
+
+    var f: Fixture = undefined;
+    try f.start();
+    defer f.deinit();
+    try f.server.serveBytes("obj", file_bytes);
+    const src = try read.describe(&f.transport, a, t.allocator, &f.endings, url);
+    const all_cols = [_]C.ReadSlot{ .of(0), .of(1) };
+    const lease: C.Lease = .{ .allocator = t.allocator, .bytes = 4 << 20 };
+
+    // 1. After segment 0 fails to satisfy LIMIT 1, segment 1 opens r.ahead. Pump must hold at most window.segments (4)
+    // and join those four touching groups into one GET instead of fetching all 47 remaining groups.
+    {
+        const p: C.ReadPlan = .{
+            .source = .of(0),
+            .columns = &all_cols,
+            .wanted = .{ .rows = 1, .keeps_all = false },
+            .window = .{ .bytes = 1 << 20, .segments = 4, .jobs = 2, .part = 1 << 20 },
+        };
+        const r = try read.open(&f.transport, lease, src, p, 1, &.{}, none, .{});
+        defer r.deinit();
+        try t.expect(try r.segment(0, 0));
+        try t.expectEqual(@as(usize, per_group), (try r.nextTile(0, .{})).?.offer.tile.len);
+        try t.expectEqual(@as(?C.Next, null), try r.nextTile(0, .{}));
+        // Entering segment 1 opens r.ahead; the pump then fetches groups 1..4 in one joined GET and stops.
+        const before = countsOf(&f.server);
+        try t.expect(try r.segment(0, 1));
+        const pump = try std.Thread.spawn(.{}, C.Reader.pump, .{r});
+        var joined = false;
+        errdefer {
+            r.close();
+            if (!joined) pump.join();
+        }
+        var waited: usize = 0;
+        while (countsOf(&f.server)[0] == before[0] and waited < 100) : (waited += 1) {
+            std.Io.sleep(t.io, .fromMilliseconds(2), .awake) catch {};
+        }
+        std.Io.sleep(t.io, .fromMilliseconds(20), .awake) catch {};
+        r.close();
+        pump.join();
+        joined = true;
+        const after = countsOf(&f.server);
+        try t.expectEqual(@as(u32, 1), after[0] - before[0]);
+        try t.expect(after[1] - before[1] <= 4 * group_bytes + 512);
+    }
+
+    // 2. End-to-end filtered LIMIT 1 whose first match is in group 1 stays bounded in bytes and requests.
+    {
+        var env_in_flight: [5:null]?[*:0]const u8 = .{
+            f.env[0], f.env[1], f.env[2], f.env[3], "ZPQ_S3_IN_FLIGHT=4",
+        };
+        var transport: read.Transport = .{
+            .gpa = t.allocator,
+            .io = t.io,
+            .env = .{ .block = .{ .slice = &env_in_flight } },
+        };
+        defer transport.deinit();
+        transport.tail = 8;
+        var q: query.Query = undefined;
+        const sql = "SELECT id, v FROM '" ++ url ++ "' WHERE id % 1000000 = 17 LIMIT 1";
+        const opts: @import("../choose.zig").Settings = .{ .workers = 1, .memory = 64 << 20 };
+        try q.init(t.allocator, sql, opts, &transport, null);
+        defer q.deinit();
+        const segs = q.plan.attempts[0].steps[0].op.read.window.segments;
+        try t.expectEqual(@as(usize, 5), segs);
+        const before = countsOf(&f.server);
+        var out: std.Io.Writer.Allocating = .init(a);
+        var sink: query.jsonl.Sink = .init(q.schema(), &out.writer, null);
+        _ = try q.run(t.allocator, sink.sink());
+        try t.expectEqualStrings("{\"id\":17,\"v\":17}\n", out.written());
+        const after = countsOf(&f.server);
+        try t.expect(after[0] - before[0] <= segs + 2);
+        try t.expect(after[1] - before[1] <= (segs + 2) * group_bytes + 4096);
+    }
+}

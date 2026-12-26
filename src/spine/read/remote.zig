@@ -252,7 +252,10 @@ pub const Remote = struct {
         // of it. It comes alone, once a worker wants it. Until then nothing passes it.
         const alone = n > window.bytes or p.share != null and n == window.bytes;
         if (alone and (!wanted or r.held > 0)) return false;
-        const most_held = if (r.part > 0 and window.segments > 1) window.segments *| most_joined else window.segments;
+        const most_held = if (r.joins() and r.readsAll() and window.segments > 1)
+            window.segments *| most_joined
+        else
+            window.segments;
         if (!alone and (r.held >= most_held or n > window.bytes -| r.paid)) return false;
         // A tile has to fit beside all that is held. Otherwise what comes ahead of time takes the room of the one that
         // is due, and all of it was fetched for nothing.
@@ -613,7 +616,22 @@ pub const Remote = struct {
 
     // What the transitions are used for.
 
-    /// The next request to send, or null if there is none now. A worker that waits for piece `mine` asks for no other.
+    /// Whether touching spans of consecutive pieces can share one GET.
+    fn joins(r: *const Remote) bool {
+        return r.plan.window.jobs > 0 and r.part > 0 and r.visits == null;
+    }
+
+    /// Whether this read is certain to take every remaining piece. A read that can stop early (`wanted`,
+    /// `best_first`, or `first_rows`) keeps `window.segments` as its held-piece cap so pumps do not fetch far ahead;
+    /// it may still join touching ranges within that cap when `joins()` holds.
+    fn readsAll(r: *const Remote) bool {
+        return r.plan.wanted == null and r.plan.best_first == null and r.plan.first_rows == null;
+    }
+
+    /// The next request to send, or null if there is none now. A worker waiting for piece `mine` starts only at `mine`
+    /// (never skipping earlier pieces), and when `r.joins()` may append consecutive touching whole pieces of the same
+    /// file up to `r.part` bytes; each added piece is admitted with `wanted = false` under `r.ahead`, `r.failed.n`,
+    /// and the window, so workers that start before pumps still join leading small row groups safely.
     fn claim(r: *Remote, mine: ?usize) ?Request {
         if (r.requests >= r.parallel()) return null;
         var node = if (mine == null) r.loads.first else null;
@@ -640,7 +658,7 @@ pub const Remote = struct {
             p.asked += len;
             p.active += 1;
             r.requests += 1;
-            if (r.plan.window.jobs > 0 and r.part > 0 and r.visits == null) {
+            if (r.joins()) {
                 const limit = r.part;
                 var end = first.start + len;
                 var total = len;

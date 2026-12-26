@@ -731,3 +731,44 @@ test "join: all that is asked of a joined column has the same answer by codes an
         try t.expectEqualStrings(want, got);
     };
 }
+
+test "join: an all-NULL SUM group wins ORDER BY SUM DESC NULLS FIRST LIMIT 1 (review R12)" {
+    const a: Table = .{ .name = "a", .k = &.{ 1, 2, 3, 3 }, .v = &.{ 10, 20, 30, 40 } };
+    const b: Table = .{ .name = "b", .k = &.{ 2, 3 }, .v = &.{ 5, 15 } };
+    // LEFT JOIN: group k=1 has no right match so sum(b.v) is NULL; k=2 has 5; k=3 has 30.
+    try expect(
+        &.{ a, b },
+        "SELECT a.k, sum(b.v) AS s FROM $a LEFT JOIN $b ON a.k = b.k GROUP BY a.k ORDER BY s DESC NULLS FIRST LIMIT 1",
+        "{\"k\":1,\"s\":null}\n",
+    );
+    try expect(
+        &.{ a, b },
+        "SELECT a.k, sum(b.v) AS s FROM $a LEFT JOIN $b ON a.k = b.k GROUP BY a.k ORDER BY s DESC NULLS LAST LIMIT 1",
+        "{\"k\":3,\"s\":30}\n",
+    );
+    // INNER JOIN: every group matches right rows, and group k=1's summed column c.k is all-NULL (0 encodes NULL in Table).
+    const c_tbl: Table = .{ .name = "c", .k = &.{ 0, 10, 20 }, .v = &.{ 1, 2, 3 } };
+    try expect(
+        &.{ a, c_tbl },
+        "SELECT a.k, sum(c.k) AS s FROM $a JOIN $c ON a.k = c.v GROUP BY a.k ORDER BY s DESC NULLS FIRST LIMIT 1",
+        "{\"k\":1,\"s\":null}\n",
+    );
+    try expect(
+        &.{ a, c_tbl },
+        "SELECT a.k, sum(c.k) AS s FROM $a JOIN $c ON a.k = c.v GROUP BY a.k ORDER BY s DESC NULLS LAST LIMIT 1",
+        "{\"k\":3,\"s\":40}\n",
+    );
+}
+
+test "regression: HAVING literal operands evaluate as literals, not SELECT column positions" {
+    // Keys 2 and 3 would both match `k BETWEEN 2 AND 3` and `k IN (2, 3)` if `1` were misbound as SELECT position 1.
+    const tbl: Table = .{ .name = "t", .k = &.{ 2, 3 }, .v = &.{ 10, 20 } };
+    try expect(&.{tbl}, "SELECT k, count(*) AS c FROM $t GROUP BY k HAVING 1 BETWEEN 2 AND 3", "");
+    try expect(&.{tbl}, "SELECT k, count(*) AS c FROM $t GROUP BY k HAVING 1 IN (2, 3)", "");
+    try expect(&.{tbl}, "SELECT k, count(*) AS c FROM $t GROUP BY k HAVING 9 IS NULL", "");
+    // Positive controls confirm the rows survive when the literal predicate is true.
+    const both = "{\"k\":2,\"c\":1}\n{\"k\":3,\"c\":1}\n";
+    try expect(&.{tbl}, "SELECT k, count(*) AS c FROM $t GROUP BY k HAVING 1 BETWEEN 1 AND 2 ORDER BY k", both);
+    try expect(&.{tbl}, "SELECT k, count(*) AS c FROM $t GROUP BY k HAVING 1 IN (1, 2) ORDER BY k", both);
+    try expect(&.{tbl}, "SELECT k, count(*) AS c FROM $t GROUP BY k HAVING 9 IS NOT NULL ORDER BY k", both);
+}

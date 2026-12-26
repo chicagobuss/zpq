@@ -11,8 +11,8 @@ text when UTF-8, else `{"base64":...}`; UUIDs and INTERVALs in their own forms
 ([docs/binary-output.md](binary-output.md)).
 Encrypted Parquet is refused: zpq does not decrypt.
 
-Read Parquet locally, on S3 or on Azure Blob Storage. [CSV input](csv.md) is local only. The same SELECT
-can read both formats. NDJSON (JSONL) is an output format.
+Read Parquet locally, on S3 or on Azure Blob Storage. [CSV input](csv.md) is local only, and zpq does not read standard
+input. The same SELECT can read both formats; every SELECT needs a FROM. NDJSON (JSONL) is an output format.
 
 **Filter** with `= != <> < <= > >=`, `IN` / `NOT IN`, `[NOT] BETWEEN x AND y`, `[NOT] LIKE`, `[NOT] ILIKE` (in SQL only),
 `IS [NOT] NULL`, `AND` / `OR` / `NOT` and grouping parentheses (`--filter`: at most 33 deep), plus row-group stat pruning
@@ -298,9 +298,9 @@ Refused by name: the window functions zpq does not have (`WindowNotSupported`), 
 
 **Project** by column name, nested-aware: `events` resolves to every `events.list.element.*` leaf.
 
-**Compute** new columns via `--select`: arithmetic on numerics with promotion (`i32 + f64 → f64`; FLOAT arithmetic in a SELECT, an aggregate argument or a GROUP BY
+**Compute** new columns in SQL `SELECT` and with `--select`: arithmetic on numerics with promotion (`i32 + f64 → f64`; FLOAT arithmetic in a SELECT, an aggregate argument or a GROUP BY
 key is computed and answered in DOUBLE, where DuckDB's is FLOAT, rounded at each step), string concat (`||`),
-`coalesce(a, b, ...)` over any expressions, `nullif(a, b)` (NULL where `a` equals `b`, over columns or expressions), `IF(cond, a, b)` (two-branch `CASE`), `CAST(x AS BOOLEAN)`, 1-arg `make_date(days)` (accepts `i8`/`i16`/`i32`/`u8`/`u16` columns or `i32`-range literals, not `BIGINT` columns), `epoch_ms(integer)`, 0-arg `count()`, `ucase`/`lcase`/`datepart`, `regexp_replace(s, pattern, replacement [, options])` (constant pattern, replacement and options), `EXISTS` with `GROUP BY`/`HAVING`, and `abs(x)` of an integer, DOUBLE or DECIMAL expression (the magnitude in the argument's type:
+`coalesce(a, b, ...)` over any expressions, `nullif(a, b)` (NULL where `a` equals `b`, over columns or expressions), `IF(cond, a, b)` (two-branch `CASE`), `CAST(x AS BOOLEAN)` (and `TRY_CAST` / `::`, for `BOOLEAN` or `NULL` values only; integers, floats, decimals and text are refused as `TypeMismatch`), 1-arg `make_date(days)` (accepts `i8`/`i16`/`i32`/`u8`/`u16` columns or `i32`-range literals, not `BIGINT` columns), `epoch_ms(integer)`, 0-arg `count()`, `ucase`/`lcase`/`datepart`, `regexp_replace(s, pattern, replacement [, options])` (constant pattern, replacement and options), `EXISTS` with `GROUP BY`/`HAVING`, and `abs(x)` of an integer, DOUBLE or DECIMAL expression (the magnitude in the argument's type:
 the minimum of an integer column's SQL type, `abs(-2147483648)` of an INTEGER, is an overflow error, as DuckDB's),
 `CAST(x AS TINYINT | SMALLINT | INTEGER | BIGINT | DOUBLE | DECIMAL(p, s))` and `x::TYPE` of a number (a DECIMAL
 rounds half away from zero to an integer or to fewer places, a DOUBLE half to even to an integer and as `round(x * 10^s)`
@@ -414,6 +414,11 @@ A DECIMAL used as a DOUBLE (an operand of `/`, of a DOUBLE `%` when the DECIMAL 
 digits, a `CAST AS DOUBLE`) converts to the nearest double, as DuckDB's cast does, for any scale. A block comment nests
 (`/* a /* b */ c */` is one comment) and one that is never closed is an error, as in DuckDB; comments are blanked before
 any other reading of the query.
+With `--select` instead of SQL `--query`, computed items need `AS`, and these forms belong to `--query` alone:
+`CAST` / `TRY_CAST` / `::`, `IF`, `nullif`, `ifnull`, `concat`, `mod`, the date-part shorthands (`year`, `quarter`,
+`month`, `week`, `weekofyear`, `day`/`dayofmonth`, `hour`, `minute`, `second`, `dayofweek`, `isodow`, `dayofyear`;
+use `date_part` in `--select`), `EXTRACT`, `POSITION`, `substring(x FROM ...)`, simple `CASE c WHEN v`, bare
+`TRUE`/`FALSE`/`NULL` literals, and typed `DATE`/`TIMESTAMP`/`INTERVAL` literals.
 
 **Aggregate** with `sum / count / min / max / avg / avg_state`, `sum`, `avg`, and `avg_state` over `BOOLEAN` (`sum(b)` counts
 true values as `INT64` in Parquet and arbitrary-precision integer in JSON, `avg(b)` is their share as `DOUBLE`, and
@@ -440,7 +445,9 @@ NaN sorted last, `-0` before `+0`, and deterministic NaN bit preservation across
 every `-j`; the quantile is a constant from 0 to 1. A FLOAT (a column, or an expression that reads one), DECIMAL, date,
 BOOLEAN or text argument, a negative or non-constant quantile, and `DISTINCT` are refused by name. The values are held in
 memory, 8 bytes each, against `--max-memory`), `approx_count_distinct(col)` (DuckDB's HyperLogLog
-register for register, so the estimate is DuckDB's own and the same at every `-j`; a BIGINT, 0 over no values; a bare
+register for register, so the estimate is DuckDB's own and the same at every `-j`, except for `INT96`, which hashes
+exact 128-bit nanoseconds rather than DuckDB's microsecond TIMESTAMP, and `FLOAT16`, which hashes as DOUBLE rather
+than DuckDB's FLOAT; a BIGINT, 0 over no values; a bare
 column of an integer, DECIMAL, DOUBLE/FLOAT/FLOAT16, DATE, timestamp of any unit (including `INT96`; a millisecond one hashes as the microsecond TIMESTAMP DuckDB reads it as), BOOLEAN or text/BLOB type: an expression, a TIME,
 UUID, INTERVAL or `null_only` column is refused; each
 group's sketch is 1 KB, held against `--max-memory`), conditional `agg(...) FILTER (WHERE ...)`, and
@@ -640,9 +647,10 @@ A name has at most two dots in SQL, so quote a longer path: `q."st.deep.x"`.
 - **Elsewhere a struct is no value:** `SELECT st` as text, `count(st)` and `WHERE st = 1` are refused
   (`NestedColumnSelected`). Name a field instead.
 
-**Parquet files that disagree on a column's type.** A query over several files refuses a column that has types which don't go
-together, but only if it needs the column's values. `count(h)`, `h IS NULL` and `h IS NOT NULL` ask only whether there is
-a value, so they work, also through a subquery or a join. A column that one of the files lacks is refused in any case.
+**Parquet files that disagree on a column's type.** Every file in a glob or file list must have the same columns in the
+same order; a missing or reordered column is refused in any case. A query over several files refuses a column that has
+types which don't go together, but only if it needs the column's values. `count(h)`, `h IS NULL` and `h IS NOT NULL` ask
+only whether there is a value, so they work, also through a subquery or a join.
 
 **Copies share blocks.** A copied run of input bytes (a whole row group, or one projected column chunk) is placed at
 the same offset modulo 4 KiB as in its input, after up to 4,095 zero bytes no footer offset points at, whenever the

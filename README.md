@@ -33,7 +33,10 @@ with DuckDB, Polars or Spark, and let zpq do the Parquet part.
 
 - A query's groups, its rows to sort and all but one of the tables it joins have to fit into memory. `--max-memory` sets how
   much that may be. If a query runs out, zpq tries again in smaller pieces, and only then gives up with an error.
-- There's no `FULL JOIN`, `NATURAL JOIN` or `LATERAL`. [What zpq can do](docs/capabilities.md) lists all the SQL.
+- Every `SELECT` needs a `FROM`, and there's no `FULL JOIN`, `NATURAL JOIN` or `LATERAL`.
+  [What zpq can do](docs/capabilities.md) lists all the SQL.
+- Inputs are files, globs or URLs. zpq doesn't read standard input, and all the files of a glob or a list need the same
+  columns in the same order.
 - JSON has no dates, so it gets the integers that the file stores. CSV gets dates as text.
 - zpq believes a file's metadata about what it can skip, but doesn't take its statistics as an answer. `--scan-all` turns
   the first off, and `--trust-stats` turns the second on. With `--trust-stats`, `>`, `>=` and

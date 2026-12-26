@@ -196,6 +196,9 @@ test "names: in HAVING and QUALIFY, an ungrouped column that is an alias means t
         .{ "SELECT g, sum(amount) AS amount FROM 'amount.csv' GROUP BY g HAVING amount > 20", "{\"g\":1,\"amount\":25}" },
         .{ "SELECT x + 1 AS x, sum(x) s FROM 'one.csv' GROUP BY x + 1 HAVING x = 2", "{\"x\":2,\"s\":1}" },
         .{ "SELECT count(*) AS x FROM 'one.csv' HAVING x = 1", "{\"x\":1}" },
+        // A space in a name counts.
+        .{ "SELECT x % 2 AS \" k\", sum(x) AS s FROM 'one.csv' GROUP BY \" k\" HAVING \" k\" = 1", "{\" k\":1,\"s\":1}" },
+        .{ "SELECT x % 2 AS \" k\", sum(x) AS s FROM 'one.csv' GROUP BY k", "UnknownColumn" },
         .{ "SELECT sum(x) x FROM 'one.csv' HAVING x > 1", "" },
         .{ "SELECT x % 2 AS k, sum(x) x FROM 'multi.csv' GROUP BY k HAVING max(x) = 1 AND x = 2", "{\"k\":1,\"x\":2}" },
         // HAVING: grouped columns, key expressions, aggregate inputs/filters, and qualified names stay columns.

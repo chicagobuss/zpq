@@ -624,6 +624,8 @@ test "spine nested: a file with lists is written as it is, and only as a whole" 
             "SELECT * FROM $ UNION ALL SELECT * FROM $",
             "SELECT x.* FROM $ x CROSS JOIN $ y",
             "SELECT * FROM $ LIMIT 0",
+            // Not even where a count of its NULLs would do.
+            try std.fmt.allocPrint(a, "SELECT count(*) FROM $ WHERE {s} IS NULL", .{first}),
         }) |words| {
             errdefer std.debug.print("{s} over {s}\n", .{ words, file });
             var diag: Diag = .{};

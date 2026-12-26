@@ -240,6 +240,20 @@ pub const SliceReader = struct {
         if (self.levels.max_def > 0 and self.levels.max_rep == 0) self.levels_only = true;
     }
 
+    /// Only these rows of the next flat slice will be used. The mask lives for this call alone.
+    pub fn nextKept(self: *SliceReader, a: std.mem.Allocator, n: usize, keep: []const u64) !column_view.Column {
+        if (keep.len == 0) return self.next(a, n);
+        switch (self.raw.*) {
+            inline else => |*r| {
+                // An empty byte string cannot stand in for a required fixed-width value during conversion.
+                if (r.type_length != 0 and self.levels.max_def == 0) return self.next(a, n);
+                r.selection = .{ .keep = keep, .len = n, .left = self.left };
+                defer r.selection = null;
+                return self.next(a, n);
+            },
+        }
+    }
+
     /// The next `n` rows (fewer only at the chunk's end), on `a`.
     pub fn next(self: *SliceReader, a: std.mem.Allocator, n_want: usize) !column_view.Column {
         const col = try self.nextStored(a, n_want);

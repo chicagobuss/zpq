@@ -593,6 +593,51 @@ pub fn page(f: File, g: parquet.RowGroup, plan: C.ReadPlan, slot: usize, n: usiz
     }
 }
 
+test "spine read: a page between wanted rows stays closed, but the next tile can need the last page" {
+    const Few = struct {
+        fn evaluate(_: *const anyopaque, _: C.ProgramId, tile: C.Tile, lease: C.Lease) !C.Column {
+            const keep = try lease.allocator.alloc(bool, tile.len);
+            @memset(keep, false);
+            keep[0] = true;
+            keep[350] = true;
+            return .{ .data = .{ .boolean = keep } };
+        }
+    };
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // The first file has 128-row pages spanning two mask words. In the second, a 40-row page
+    // starts at 480 and holds the first wanted row of the second tile.
+    for ([_]struct { []const u8, usize, usize }{
+        .{ "filtered_records_ordered.parquet", 2, 1281 },
+        .{ "topn_gather_a.parquet", 0, 1000 },
+    }) |case| {
+        const name, const slot, const base = case;
+        const f: File = try .open(a, name);
+        const plan: C.ReadPlan = .{
+            .source = .of(0),
+            .columns = f.columns[slot..][0..1],
+            .filter = .{ .program = .of(0), .reads = &.{}, .only = &.{}, .implied = false },
+        };
+        const g = try f.group(a, plan, 1);
+        var x: Tiles = .init(.{ .allocator = a, .bytes = 64 << 20, .rows = 512 }, 1, .{
+            .ctx = undefined,
+            .evaluate = Few.evaluate,
+        });
+        defer x.deinit();
+        var scratch: Scratch = .of(a, 64 << 20, 1);
+        defer scratch.deinit();
+        for ([_]usize{ 0, 512 }) |from| {
+            scratch.clear();
+            const tile = (try x.offer(&scratch, g, f.parts(), plan, from, &.{})).next.offer.tile;
+            const id = tile.columns[0];
+            // The optional id has no NULLs. Only an unopened page supplies one.
+            try t.expect(rows.value(id, 200) == null);
+            for ([_]usize{ 0, 350 }) |i| try t.expectEqual(@as(i64, @intCast(base + from + i)), rows.value(id, i).?.int);
+        }
+    }
+}
+
 test "spine read: the rows before a damaged page come out, and the error only when it is asked for" {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();

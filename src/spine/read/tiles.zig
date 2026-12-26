@@ -625,7 +625,7 @@ pub const Tiles = struct {
         const chunk = t.group.allocator();
         const cols = try a.alloc(C.Column, plan.columns.len);
         @memset(cols, .{ .data = .omitted });
-        try t.fill(cols, 0, a, chunk, g.segment.n, from, n);
+        try t.fill(cols, 0, a, chunk, g.segment.n, from, n, &.{});
         const first_row = if (g.segment.first) |first| first + @as(i64, @intCast(from)) else null;
         var out: C.Tile = .{
             .columns = cols,
@@ -691,7 +691,7 @@ pub const Tiles = struct {
         for (t.tests) |i| {
             if (!any) break;
             const one, const lookup = .{ plan.tests[i], t.lookups[i] };
-            try t.fill(cols, turn, a, chunk, g.segment.n, from, n);
+            try t.fill(cols, turn, a, chunk, g.segment.n, from, n, &.{});
             turn += 1;
             const keys = try a.alloc(C.Column, one.columns.len);
             for (keys, one.columns) |*key, id| key.* = for (plan.columns, cols) |slot, col| {
@@ -729,7 +729,7 @@ pub const Tiles = struct {
                 out.len = some.to - some.from;
                 counts.add(.stretches);
             }
-            try t.fill(cols, turn, a, chunk, g.segment.n, from + some.from, out.len);
+            try t.fill(cols, turn, a, chunk, g.segment.n, from + some.from, out.len, out.keep);
             for (t.columns) |*col| if (col.turn >= turn) {
                 col.behind += n - some.to;
             };
@@ -813,9 +813,24 @@ pub const Tiles = struct {
     };
 
     /// The columns whose turn it is.
-    fn fill(t: *Tiles, cols: []C.Column, turn: usize, a: A, chunk: A, segment: usize, from: usize, n: usize) !void {
+    fn fill(
+        t: *Tiles,
+        cols: []C.Column,
+        turn: usize,
+        a: A,
+        chunk: A,
+        segment: usize,
+        from: usize,
+        n: usize,
+        keep: []const u64,
+    ) !void {
+        // With a wanted row in every word, only tiny pages could be skipped.
+        const sparse = if (std.mem.indexOfScalar(u64, keep, 0) != null) keep else &.{};
         for (cols, t.columns) |*to, *col| if (col.turn == turn and col.leader == null) {
-            to.* = if (col.first) |first| try positions(a, first + @as(i64, @intCast(from)), n) else try col.next(a, chunk, segment, n);
+            to.* = if (col.first) |first|
+                try positions(a, first + @as(i64, @intCast(from)), n)
+            else
+                try col.next(a, chunk, segment, n, sparse);
         };
         for (cols, t.columns) |*to, *col| if (col.turn == turn) if (col.leader) |leader| {
             to.* = .{
@@ -1241,14 +1256,14 @@ const Column = struct {
     }
 
     /// `a` is for the tile, `chunk` for as long as the reader lives.
-    fn next(col: *Column, a: A, chunk: A, segment: usize, n: usize) !C.Column {
+    fn next(col: *Column, a: A, chunk: A, segment: usize, n: usize, keep: []const u64) !C.Column {
         const r = if (col.reader) |*r| r else return .{ .data = if (col.full) .{ .boolean = parquet.trues(n) } else .omitted };
         if (col.behind > 0) {
             r.enter();
             try r.skip(a, col.behind);
             col.behind = 0;
         }
-        switch (try r.next(a, n)) {
+        switch (try r.nextKept(a, n, keep)) {
             inline else => |got| {
                 const levels = if (got.has_nulls or col.null_type) got.def_levels else null;
                 col.levels = levels;

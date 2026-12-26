@@ -81,6 +81,7 @@ fn ActiveDecoder(comptime T: type) type {
     const bytes = T == []const u8;
     return union(enum) {
         idle,
+        skipped,
         plain: PlainDecoderFor(T),
         /// BOOLEAN never gets dictionary encoding: the type's cardinality makes it pointless.
         rle_dict: if (T == bool) void else rle_dict.Decoder(T),
@@ -93,6 +94,27 @@ fn ActiveDecoder(comptime T: type) type {
         bool_rle: if (T == bool) hybrid_rle.BooleanRleDecoder else void,
     };
 }
+
+/// A flat slice counts from the first row the reader still owes, including the tail of an open page.
+const Selection = struct {
+    keep: []const u64,
+    len: usize,
+    left: usize,
+
+    fn canPass(s: Selection, remaining: usize, rows: usize) bool {
+        const from = s.left - remaining;
+        // A page that crosses the slice boundary can hold rows the next slice needs.
+        if (rows > s.len - from) return false;
+        const end = from + rows;
+        var at = from;
+        while (at < end) {
+            const bits = s.keep[at / 64] >> @intCast(at % 64);
+            if (bits != 0 and at + @ctz(bits) < end) return false;
+            at += 64 - at % 64;
+        }
+        return true;
+    }
+};
 
 /// Bits needed to encode 0..max inclusive. Used for def/rep-level
 /// RLE/bit-packed-hybrid decoding (parquet uses ceil(log2(max+1))).
@@ -490,6 +512,7 @@ pub fn ColumnChunkReader(comptime T: type) type {
         dictionary_at: ?struct { pos: usize, ordinal: u32 } = null,
 
         active: ActiveDecoder(T) = .idle,
+        selection: ?Selection = null,
 
         /// Decoded definition / repetition levels for the current
         /// data page, when `levels.max_def > 0` / `levels.max_rep > 0`.
@@ -1332,6 +1355,7 @@ pub fn ColumnChunkReader(comptime T: type) type {
                         @intCast(h.num_values)
                     else if (p.header.data_page_header_v2) |h| @intCast(h.num_values) else return error.UnexpectedPage;
                     if (rows > max_rows) return null;
+                    if (self.selection) |s| if (!s.canPass(self.value_budget, rows)) return null;
                     try self.chargePage(rows);
                     self.data_page_seen = true;
                     self.pages.pass(p);
@@ -1494,6 +1518,10 @@ pub fn ColumnChunkReader(comptime T: type) type {
             if (self.pending_expansion > 0) try self.chargeExpansion();
             const got = switch (self.active) {
                 .idle => 0,
+                .skipped => blk: {
+                    @memset(dest, defaultValue());
+                    break :blk dest.len;
+                },
                 inline else => |*d| if (@TypeOf(d.*) == void)
                     unreachable
                 else
@@ -1601,6 +1629,19 @@ pub fn ColumnChunkReader(comptime T: type) type {
         /// was set up for use; false if the chunk is exhausted.
         pub fn advancePage(self: *Self) Error!bool {
             try self.holdScratch();
+            if (self.selection != null) {
+                if (try self.passPageWithin(std.math.maxInt(usize))) |rows| {
+                    // Keep the slice aligned. Rows nobody uses read as NULL or the required type's default.
+                    self.current_page_num_values = rows;
+                    self.active = .skipped;
+                    if (self.levels.max_def > 0) {
+                        const levels = try self.levelBuffer(.def, rows);
+                        @memset(levels, 0);
+                        self.current_def_levels = levels;
+                    }
+                    return true;
+                }
+            }
             if (self.dictionary_at) |at| {
                 const here = .{ self.pages.pos, self.pages.ordinal };
                 self.pages.pos = at.pos;

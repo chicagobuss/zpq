@@ -152,6 +152,12 @@ test "frontend: first-five-minutes failures explain recovery without bare error 
         "zpq query: ambiguous column name `x`: two tables have `a.x`; give one of the tables another alias\n",
         printed(&buffer, error.AmbiguousColumn, &diag),
     );
+    Diag.set(&diag, "a.v", .{ .ambiguous_column = .{ .one = .of("a.v"), .other = .of("a.v"), .same_table = true } });
+    try std.testing.expectEqualStrings(
+        "zpq query: ambiguous column name `a.v`: one table has `a.v` twice;\n" ++
+            "  if it is a subquery over tables `x` and `y`, name the fields in it: `SELECT x.a.v AS f1, y.a.v AS f2`\n",
+        printed(&buffer, error.AmbiguousColumn, &diag),
+    );
     diag = .{};
     Diag.setInput(&diag, "none.parquet", error.FileNotFound);
     try std.testing.expectEqualStrings(
@@ -266,7 +272,16 @@ pub fn queryError(to: Report, err: anyerror, diag: *const Diag) void {
         else
             to.print("zpq query: unknown column referenced in expression\n", .{}),
         error.AmbiguousColumn => switch (diag.detail) {
-            .ambiguous_column => |*a| if (std.mem.eql(u8, a.one.get(), a.other.get())) to.print(
+            .ambiguous_column => |*a| if (a.same_table) {
+                to.print("zpq query: ambiguous column name `{s}`: one table has `{s}` twice;\n", .{
+                    diag.column.get(), a.one.get(),
+                });
+                if (a.other.len > 0) to.print(
+                    "  if it is a subquery over tables `x` and `y`, name the fields in it: " ++
+                        "`SELECT x.{s} AS f1, y.{s} AS f2`\n",
+                    .{ a.other.get(), a.other.get() },
+                ) else to.print("  if it is a subquery, name the fields in it with AS\n", .{});
+            } else if (std.mem.eql(u8, a.one.get(), a.other.get())) to.print(
                 "zpq query: ambiguous column name `{s}`: two tables have `{s}`; give one of the tables another alias\n",
                 .{ diag.column.get(), a.one.get() },
             ) else to.print(

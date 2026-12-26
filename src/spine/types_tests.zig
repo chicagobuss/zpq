@@ -9757,6 +9757,18 @@ test "UPDATE leaves the file as it was if a SELECT from it reads another column 
     }
     for ([_][2][]const u8{ .{ "\"a.w\"", "{\"id\":5}\n" }, .{ "a.w.x", "{\"id\":6}\n" }, .{ "\"a\".\"w\".\"x\"", "{\"id\":10}\n" } }) |case|
         try expectUpdateRows(a, file, output, try std.fmt.allocPrint(a, "{s} = 1", .{case[0]}), "mark = 1", case[1]);
+    // An unknown column in WHERE names the column, as SELECT does.
+    {
+        const sql = try std.fmt.allocPrint(a, "UPDATE '{s}' SET mark = 1 WHERE zz = 2", .{file});
+        var diag: @import("../core/diag.zig").Diag = .{};
+        var problem: update.Problem = .{};
+        var stmt: update.Statement = undefined;
+        try t.expect(try stmt.init(t.allocator, sql, .{}));
+        defer stmt.deinit();
+        stmt.programs.diag = &diag;
+        try t.expectError(error.UnknownColumn, update.run(&stmt, futex_io, .{}, &problem));
+        try t.expectEqualStrings("zz", diag.column.get());
+    }
 }
 
 test "spine: written claims match decoded values across encoded, copied, coalesced, recompressed, and updated paths" {

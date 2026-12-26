@@ -1019,3 +1019,231 @@ test "spine nested: a star for an unknown table is refused and names quoted tabl
         try t.expect(std.mem.indexOf(u8, out, "\"id\":") != null);
     }
 }
+
+test "spine nested: name refusals explain what failed and every suggested replacement runs" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const list_file = dir ++ "list_int64.parquet";
+
+    // 1. Nested struct path `st.deep` (with and without an alias, and in WHERE): reports `st.deep` and a working field.
+    for ([_][]const u8{
+        "SELECT st.deep FROM '" ++ nested ++ "'",
+        "SELECT q.st.deep FROM '" ++ nested ++ "' q",
+        "SELECT id FROM '" ++ nested ++ "' q WHERE q.st.deep = 1",
+    }) |sql| {
+        var diag: Diag = .{};
+        var q: query.Query = undefined;
+        if (q.initSource(t.allocator, .{ .sql = sql }, null, .{}, null, &diag)) {
+            q.deinit();
+            return error.TestUnexpectedResult;
+        } else |err| {
+            try t.expectEqual(error.NestedColumnSelected, err);
+            try t.expectEqualStrings("st.deep", diag.column.get());
+            try t.expectEqualStrings("st.deep.x", diag.detail.nested_selected.example.get());
+            const ok = try std.fmt.allocPrint(a, "SELECT {s} FROM '{s}' q LIMIT 1", .{
+                diag.detail.nested_selected.example.get(), nested,
+            });
+            const out = try answer(a, .{ .sql = ok }, .{}, null);
+            try t.expect(std.mem.indexOf(u8, out, "st.deep.x") != null);
+        }
+    }
+
+    // 1b. Table-qualified struct (`q.st`) and list (`q.l`) keep NestedColumnSelected in expressions, clauses, and aggs.
+    for ([_]struct { file: []const u8, col: []const u8, repeated: bool }{
+        .{ .file = nested, .col = "st", .repeated = false },
+        .{ .file = list_file, .col = "l", .repeated = true },
+    }) |src| {
+        const queries = [_][]const u8{
+            try std.fmt.allocPrint(a, "SELECT count(q.{s}) FROM '{s}' q", .{ src.col, src.file }),
+            try std.fmt.allocPrint(a, "SELECT sum(q.{s}) FROM '{s}' q", .{ src.col, src.file }),
+            try std.fmt.allocPrint(a, "SELECT max(q.{s}) FROM '{s}' q", .{ src.col, src.file }),
+            try std.fmt.allocPrint(a, "SELECT count(*) FROM '{s}' q GROUP BY q.{s}", .{ src.file, src.col }),
+            try std.fmt.allocPrint(a, "SELECT id FROM '{s}' q ORDER BY q.{s}", .{ src.file, src.col }),
+            try std.fmt.allocPrint(a, "SELECT row_number() OVER (ORDER BY q.{s}) AS r FROM '{s}' q", .{
+                src.col, src.file,
+            }),
+            try std.fmt.allocPrint(a, "SELECT q.{s} + 1 AS v FROM '{s}' q", .{ src.col, src.file }),
+            try std.fmt.allocPrint(a, "SELECT id FROM '{s}' q WHERE q.{s} = 1", .{ src.file, src.col }),
+            try std.fmt.allocPrint(a, "SELECT id FROM '{s}' q WHERE q.{s} IS NULL", .{ src.file, src.col }),
+        };
+        for (queries) |sql| {
+            var diag: Diag = .{};
+            var q: query.Query = undefined;
+            if (q.initSource(t.allocator, .{ .sql = sql }, null, .{}, null, &diag)) {
+                q.deinit();
+                return error.TestUnexpectedResult;
+            } else |err| {
+                try t.expectEqual(error.NestedColumnSelected, err);
+                try t.expectEqualStrings(src.col, diag.column.get());
+                try t.expectEqual(src.repeated, diag.detail.nested_selected.repeated);
+            }
+        }
+    }
+
+    // 1c. `SELECT st AS g` names `st` (`st.a`); over a subquery `SELECT g FROM (SELECT st AS g) t`, `g` (`g.a`).
+    for ([_]struct { sql: []const u8, col: []const u8, example: []const u8 }{
+        .{ .sql = "SELECT st AS g FROM '" ++ nested ++ "'", .col = "st", .example = "st.a" },
+        .{ .sql = "SELECT g FROM (SELECT st AS g FROM '" ++ nested ++ "') t", .col = "g", .example = "g.a" },
+    }) |case| {
+        var diag: Diag = .{};
+        var q: query.Query = undefined;
+        if (q.initSource(t.allocator, .{ .sql = case.sql }, null, .{}, null, &diag)) {
+            q.deinit();
+            return error.TestUnexpectedResult;
+        } else |err| {
+            try t.expectEqual(error.NestedColumnSelected, err);
+            try t.expectEqualStrings(case.col, diag.column.get());
+            try t.expectEqualStrings(case.example, diag.detail.nested_selected.example.get());
+        }
+    }
+
+    // 2. Three dots behind a table (`q.st.deep.r`) or without one (`st.deep.r`): quoted replacement runs.
+    {
+        const out = try answer(a, .{ .sql = "SELECT q.\"st.deep.r\" FROM '" ++ nested ++ "' q LIMIT 1" }, .{}, null);
+        try t.expect(std.mem.indexOf(u8, out, "st.deep.r") != null);
+    }
+
+    // 3. Struct in two joined tables suggests qualified fields that run; LIST in two tables suggests nothing bad.
+    {
+        var diag: Diag = .{};
+        var q: query.Query = undefined;
+        const sql = "SELECT st FROM '" ++ nested ++ "' x JOIN '" ++ nested ++ "' y ON x.id = y.id";
+        if (q.initSource(t.allocator, .{ .sql = sql }, null, .{}, null, &diag)) {
+            q.deinit();
+            return error.TestUnexpectedResult;
+        } else |err| {
+            try t.expectEqual(error.AmbiguousColumn, err);
+            const amb = diag.detail.ambiguous_column;
+            try t.expect(!amb.same_table);
+            for ([_][]const u8{ amb.one.get(), amb.other.get() }) |col| {
+                const ok = try std.fmt.allocPrint(
+                    a,
+                    "SELECT {s} FROM '{s}' x JOIN '{s}' y ON x.id = y.id LIMIT 1",
+                    .{ col, nested, nested },
+                );
+                const out = try answer(a, .{ .sql = ok }, .{}, null);
+                try t.expect(out.len > 0 and out[0] == '{');
+            }
+        }
+    }
+    {
+        var diag: Diag = .{};
+        var q: query.Query = undefined;
+        const sql = "SELECT l FROM '" ++ list_file ++ "' x JOIN '" ++ list_file ++ "' y ON x.id = y.id";
+        if (q.initSource(t.allocator, .{ .sql = sql }, null, .{}, null, &diag)) {
+            q.deinit();
+            return error.TestUnexpectedResult;
+        } else |err| {
+            try t.expectEqual(error.AmbiguousColumn, err);
+            try t.expectEqualStrings("l", diag.column.get());
+            try t.expect(diag.detail == .none);
+        }
+    }
+
+    // 4. Duplicate path in a subquery (two-part `st.a` and three-part `st.deep.r`): suggested alias form runs.
+    for ([_]struct { ref: []const u8, col: []const u8, other: []const u8 }{
+        .{ .ref = "st.a", .col = "st.a", .other = "st.a" },
+        .{ .ref = "st.deep.r", .col = "st.deep.r", .other = "\"st.deep.r\"" },
+    }) |case| {
+        var diag: Diag = .{};
+        var q: query.Query = undefined;
+        const sql = try std.fmt.allocPrint(
+            a,
+            "SELECT {s} FROM (SELECT * FROM '{s}' x JOIN '{s}' y ON x.id = y.id) t",
+            .{ case.ref, nested, nested },
+        );
+        if (q.initSource(t.allocator, .{ .sql = sql }, null, .{}, null, &diag)) {
+            q.deinit();
+            return error.TestUnexpectedResult;
+        } else |err| {
+            try t.expectEqual(error.AmbiguousColumn, err);
+            const amb = diag.detail.ambiguous_column;
+            try t.expect(amb.same_table);
+            try t.expectEqualStrings(case.col, amb.one.get());
+            try t.expectEqualStrings(case.other, amb.other.get());
+            const ok = try std.fmt.allocPrint(
+                a,
+                "SELECT t.f1, t.f2 FROM (SELECT x.{s} AS f1, y.{s} AS f2 " ++
+                    "FROM '{s}' x JOIN '{s}' y ON x.id = y.id) t LIMIT 1",
+                .{ amb.other.get(), amb.other.get(), nested, nested },
+            );
+            const out = try answer(a, .{ .sql = ok }, .{}, null);
+            try t.expect(std.mem.indexOf(u8, out, "\"f1\":") != null);
+        }
+    }
+
+    // 5. Case-folding column behind a table (`q.st.deep` -> flat `"ST.DEEP"`) still answers instead of hitting struct.
+    // 6. A single file with two columns of the same name uses the conditional subquery wording.
+    {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, nested, a, .limited(1 << 20));
+        const body = bytes[0 .. bytes.len - 8 - std.mem.readInt(u32, bytes[bytes.len - 8 ..][0..4], .little)];
+        const writeMeta = struct {
+            const Meta = @import("../core/schema.zig").FileMetaData;
+            fn save(
+                alloc: std.mem.Allocator,
+                tmp_dir: std.Io.Dir,
+                io_: std.Io,
+                sub: []const u8,
+                b: []const u8,
+                m: *const Meta,
+            ) ![]u8 {
+                var footer: thrift.Writer = .init(alloc);
+                try m.write(&footer);
+                var len: [4]u8 = undefined;
+                std.mem.writeInt(u32, &len, @intCast(footer.bytes().len), .little);
+                try tmp_dir.writeFile(io_, .{
+                    .sub_path = sub,
+                    .data = try std.mem.concat(alloc, u8, &.{ b, footer.bytes(), &len, "PAR1" }),
+                });
+                return tmp_dir.realPathFileAlloc(io_, sub, alloc);
+            }
+        }.save;
+
+        // mix1: flat column "ST.DEEP" beside struct `st{deep{x, r}}`.
+        var mix_meta = try metadata.open(a, bytes);
+        mix_meta.schema.items[1].name = "ST.DEEP";
+        for (mix_meta.row_groups.items) |*rg| rg.columns.items[0].meta_data.?.path_in_schema.items[0] = "ST.DEEP";
+        const mix_path = try writeMeta(a, tmp.dir, io, "mix1.parquet", body, &mix_meta);
+        const mix_out = try answer(
+            a,
+            .{ .sql = try std.fmt.allocPrint(a, "SELECT q.st.deep FROM '{s}' q LIMIT 1", .{mix_path}) },
+            .{},
+            null,
+        );
+        try t.expect(std.mem.indexOf(u8, mix_out, "\"ST.DEEP\":") != null);
+
+        // dupcol: two flat columns named `id` in one file.
+        const flat_bytes = try std.Io.Dir.cwd().readFileAlloc(io, flat, a, .limited(1 << 20));
+        const flat_flen = std.mem.readInt(u32, flat_bytes[flat_bytes.len - 8 ..][0..4], .little);
+        const flat_body = flat_bytes[0 .. flat_bytes.len - 8 - flat_flen];
+        var dup_meta = try metadata.open(a, flat_bytes);
+        const first_name = dup_meta.schema.items[1].name;
+        dup_meta.schema.items[2].name = first_name;
+        for (dup_meta.row_groups.items) |*rg| rg.columns.items[1].meta_data.?.path_in_schema.items[0] = first_name;
+        const dup_path = try writeMeta(a, tmp.dir, io, "dupcol.parquet", flat_body, &dup_meta);
+        var diag: Diag = .{};
+        var q: query.Query = undefined;
+        const dup_sql = try std.fmt.allocPrint(a, "SELECT {s} FROM '{s}'", .{ first_name, dup_path });
+        if (q.initSource(t.allocator, .{ .sql = dup_sql }, null, .{}, null, &diag)) {
+            q.deinit();
+            return error.TestUnexpectedResult;
+        } else |err| {
+            try t.expectEqual(error.AmbiguousColumn, err);
+            try t.expect(diag.detail.ambiguous_column.same_table);
+            var buf: [512]u8 = undefined;
+            var w: std.Io.Writer = .fixed(&buf);
+            const frontend = @import("../frontend.zig");
+            frontend.queryError(.{ .context = &w, .write = struct {
+                fn put(ctx: ?*anyopaque, text: []const u8) void {
+                    const out_w: *std.Io.Writer = @ptrCast(@alignCast(ctx.?));
+                    out_w.writeAll(text) catch {};
+                }
+            }.put }, err, &diag);
+            try t.expect(std.mem.indexOf(u8, w.buffered(), "if it is a subquery over tables `x` and `y`") != null);
+        }
+    }
+}

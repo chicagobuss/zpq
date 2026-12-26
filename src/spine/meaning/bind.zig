@@ -533,6 +533,8 @@ pub const Name = struct {
     there: bool = false,
     /// The SELECT that made this table named the whole group.
     whole: bool = false,
+    /// Original top group name when `whole` was aliased (`SELECT a AS g`), cleared once exposed as a FROM table.
+    was: ?[]const u8 = null,
     /// See `Source.Nested.nameless`.
     nameless: ?[]const u8 = null,
     /// It was in a group, but those that UNION ALL put together had different ones.
@@ -1744,6 +1746,7 @@ const Binder = struct {
             column.table = called;
             column.origin = origin;
             column.optional = false;
+            column.was = null;
         }
         return .{ .relation = table.relation, .columns = columns };
     }
@@ -3636,6 +3639,7 @@ const Binder = struct {
             var name = g.input.columns[slot];
             if (own) |one| {
                 if (!std.mem.eql(u8, one.top, name.path[0])) {
+                    name.was = name.path[0];
                     name.path = try g.b.under(one.top, name.path);
                     name.column = try std.mem.join(g.b.arena, ".", name.path);
                     name.nameless = null;
@@ -4048,7 +4052,7 @@ const Binder = struct {
                 return (try l.among(table)).columnOf(try tree.withoutTable(l.b.programs.parse, node));
             const exact = l.spelled(.exact);
             if (try exact.slotOfName(node)) |slot| return slot;
-            if (exact.groupAt((try l.pathOf(node)).names) != null) return null;
+            if (exact.groupAt(null, (try l.pathOf(node)).names) != null) return null;
             return l.spelled(.any_case).slotOfName(node);
         }
 
@@ -4059,22 +4063,36 @@ const Binder = struct {
                 return (try l.among(table)).fieldOf(try tree.withoutTable(l.b.programs.parse, node));
             const path = try l.pathOf(node);
             const names = path.names;
-            for (Spelling.in_order) |spelling| if (l.spelled(spelling).groupAt(names)) |around| return l.b.isGroup(l.names, around);
+            for (Spelling.in_order) |spelling| if (l.spelled(spelling).groupAt(null, names)) |around| {
+                return l.b.isGroup(l.names, around);
+            };
             const ref = node.u.column_ref;
-            if (names.len != @as(usize, if (ref.table == null) 1 else 2)) return null;
-            inline for (.{ .leaf, .joined }) |how| for (Spelling.in_order) |spelling|
-                if (try l.spelled(spelling).only(how, ref)) |slot| return slot;
-            if (l.isTable(ref) and !path.quoted) for (Spelling.in_order) |spelling|
-                if (try l.spelled(spelling).only(.dotted, .{ .table = ref.schema, .names = names })) |slot| return slot;
+            if (names.len == @as(usize, if (ref.table == null) 1 else 2)) {
+                inline for (.{ .leaf, .joined }) |how| for (Spelling.in_order) |spelling|
+                    if (try l.spelled(spelling).only(how, ref)) |slot| return slot;
+                if (l.isTable(ref) and !path.quoted) for (Spelling.in_order) |spelling| {
+                    const dotted = .{ .table = ref.schema, .names = names };
+                    if (try l.spelled(spelling).only(.dotted, dotted)) |slot| return slot;
+                };
+            }
+            // Behind its table (`q.a` or `q.a.b`): last, so any matching column or leaf still wins.
+            if (ref.schema orelse ref.table) |table| if (names.len > 1) for (Spelling.in_order) |spelling| {
+                if (l.spelled(spelling).groupAt(std.mem.span(table), names[1..])) |around| {
+                    return l.b.isGroup(l.names, around);
+                }
+            };
             return null;
         }
 
-        fn groupAt(l: Lookup, names: []const []const u8) ?Name {
-            for (l.names) |name| if (!name.there and name.path.len > names.len and l.alike(name.path[0..names.len], names)) {
+        fn groupAt(l: Lookup, table: ?[]const u8, names: []const []const u8) ?Name {
+            for (l.names) |name| {
+                if (name.there or name.path.len <= names.len) continue;
+                if (table) |one| if (!l.spelling.same(name.table, one)) continue;
+                if (!l.alike(name.path[0..names.len], names)) continue;
                 var around = name;
                 around.path = name.path[0..names.len];
                 return around;
-            };
+            }
             return null;
         }
 
@@ -4129,12 +4147,20 @@ const Binder = struct {
                 if (name.there or name.path.len == 0 or !l.spelling.same(name.path[0], wanted)) continue;
                 if (table) |one| if (!l.spelling.same(name.table, std.mem.span(one))) continue;
                 if (found) |one| if (!one.isIn(name, 1)) {
+                    if (l.firstReadable(one)) |first| if (l.firstReadable(name)) |second| {
+                        return l.ambiguousOf(wanted, first, second, one.origin != name.origin);
+                    };
                     Diag.setColumn(l.b.programs.diag, wanted);
                     return error.AmbiguousColumn;
                 };
                 if (found == null) found = name;
             }
             return found;
+        }
+
+        fn firstReadable(l: Lookup, around: Name) ?Name {
+            for (l.names) |name| if (!name.there and name.isIn(around, 1) and name.readable()) return name;
+            return null;
         }
 
         /// It is called as the query has it, with the table or the group in front.
@@ -4222,16 +4248,34 @@ const Binder = struct {
             return bits;
         }
 
-        /// `said` fits both. Tell how to name either, unless one table has two columns that nothing keeps apart or a
-        /// query has no name for one of them.
+        /// `said` fits both. Tell how to name either, or that one subquery holds both under the same path.
         fn ambiguous(l: Lookup, said: []const u8, one: Name, other: Name) error{ AmbiguousColumn, OutOfMemory } {
-            var names = [_][]const u8{ try l.inFull(one, false), try l.inFull(other, false) };
-            if (one.path.len == 0 or std.mem.eql(u8, names[0], names[1]))
-                names = .{ try l.inFull(one, true), try l.inFull(other, true) };
+            return l.ambiguousOf(said, one, other, false);
+        }
+
+        fn ambiguousOf(
+            l: Lookup,
+            said: []const u8,
+            one: Name,
+            other: Name,
+            qualify: bool,
+        ) error{ AmbiguousColumn, OutOfMemory } {
+            const bare = [_][]const u8{ try l.inFull(one, false), try l.inFull(other, false) };
+            const names = if (qualify or one.path.len == 0 or std.mem.eql(u8, bare[0], bare[1]))
+                [_][]const u8{ try l.inFull(one, true), try l.inFull(other, true) }
+            else
+                bare;
             const twins = one.origin == other.origin and std.mem.eql(u8, names[0], names[1]);
-            Diag.set(l.b.programs.diag, said, if (twins or names[0].len == 0 or names[1].len == 0) .none else .{
-                .ambiguous_column = .{ .one = .of(names[0]), .other = .of(names[1]) },
-            });
+            Diag.set(l.b.programs.diag, said, if (twins)
+                (if (bare[0].len > 0) .{ .ambiguous_column = .{
+                    .one = .of(bare[0]),
+                    .other = .of(try l.fieldPart(one)),
+                    .same_table = true,
+                } } else .none)
+            else if (names[0].len == 0 or names[1].len == 0)
+                .none
+            else
+                .{ .ambiguous_column = .{ .one = .of(names[0]), .other = .of(names[1]) } });
             return error.AmbiguousColumn;
         }
 
@@ -4247,15 +4291,37 @@ const Binder = struct {
                 try sql_names.writeName(a, &out, name.table);
                 try out.append(a, '.');
             }
+            try l.appendField(a, &out, name, with_table, quoted);
+            return out.items;
+        }
+
+        /// How `name` is written behind a table alias (`a.v` or `"a.b.v"`), empty if SQL has no such form.
+        fn fieldPart(l: Lookup, name: Name) error{OutOfMemory}![]const u8 {
+            const quoted = tree.isMultiSegmentQuotedPath(name.column);
+            if (quoted and name.path.len > 2) return "";
+            var out: std.ArrayList(u8) = .empty;
+            try l.appendField(l.b.arena, &out, name, true, quoted);
+            return out.items;
+        }
+
+        fn appendField(
+            _: Lookup,
+            a: std.mem.Allocator,
+            out: *std.ArrayList(u8),
+            name: Name,
+            with_table: bool,
+            quoted: bool,
+        ) error{OutOfMemory}!void {
             if (name.path.len > 0 and quoted) {
                 try out.appendSlice(a, name.column);
-            } else if (name.path.len == 0 or with_table and name.path.len > 2) {
-                try sql_names.writeName(a, &out, name.column);
+            } else if (name.path.len == 0) {
+                try sql_names.writeName(a, out, name.column);
+            } else if (name.path.len > @as(usize, if (with_table) 2 else 3)) {
+                try sql_names.writeName(a, out, try std.mem.join(a, ".", name.path));
             } else for (name.path, 0..) |part, i| {
                 if (i > 0) try out.append(a, '.');
-                try sql_names.writeName(a, &out, part);
+                try sql_names.writeName(a, out, part);
             }
-            return out.items;
         }
 
         fn fits(l: Lookup, comptime how: How, name: Name, wanted: anytype) !bool {
@@ -4315,12 +4381,27 @@ const Binder = struct {
     fn isGroup(b: *Binder, columns: []const Name, around: Name) error{NestedColumnSelected} {
         const path = if (around.whole) around.path[0..1] else around.path;
         var example: ?Name = null;
+        var shared = false;
         for (columns) |name| if (!name.there and name.path.len > path.len and samePath(name.path[0..path.len], path)) {
-            if (example == null or (!example.?.readable() and name.readable())) example = name;
+            if (name.isIn(around, path.len)) {
+                if (example == null or (!example.?.readable() and name.readable())) example = name;
+            } else shared = true;
         };
-        Diag.set(b.programs.diag, path[path.len - 1], .{ .nested_selected = .{
-            .example = .of(example.?.column),
-            .repeated = example.?.repeated,
+        var label: diag_mod.Text = .{};
+        for (path, 0..) |part, i| {
+            if (i > 0) label.append(".");
+            label.append(if (i == 0 and around.was != null) around.was.? else part);
+        }
+        var one = example.?;
+        if (around.was) |was| if (b.under(was, one.path)) |orig| {
+            one.path = orig;
+        } else |_| {};
+        const l: Lookup = .{ .b = b, .names = columns, .items = &.{} };
+        const full = l.inFull(one, shared and one.table.len > 0) catch "";
+        const shown: diag_mod.Text = .of(if (full.len > 0) full else one.column);
+        Diag.set(b.programs.diag, label.get(), .{ .nested_selected = .{
+            .example = shown,
+            .repeated = one.repeated,
         } });
         return error.NestedColumnSelected;
     }

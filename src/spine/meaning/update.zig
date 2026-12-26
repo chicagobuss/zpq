@@ -7,6 +7,7 @@ const Programs = @import("programs.zig").Programs;
 const bind = @import("bind.zig");
 const tree = @import("tree.zig");
 const admission = @import("../../core/expr/parse_admit.zig");
+const Diag = @import("../../core/diag.zig").Diag;
 const Lower = @import("../../core/expr/sql_lower.zig").Lower;
 pub const Resolver = @import("../../core/resolver.zig").Resolver;
 
@@ -92,6 +93,8 @@ pub fn condition(p: *Programs, source: c.Source, resolver: Resolver, path: ?[]co
         resolver: Resolver,
         select: ?bind.OneFile,
         lower: Lower,
+        diag: ?*Diag,
+        schema: c.Schema,
         columns: std.ArrayList(c.ColumnId) = .empty,
 
         pub fn enter(self: *@This(), n: *tree.Node) !tree.Walk {
@@ -106,8 +109,11 @@ pub fn condition(p: *Programs, source: c.Source, resolver: Resolver, path: ?[]co
                 else => return .children,
             }
             const name = try self.lower.name(n);
-            const col = try self.resolver.resolveName(name, null);
-            if (col.repeated) return error.NestedFilterNotSupported;
+            const col = try self.resolver.resolveName(name, self.diag);
+            if (col.repeated) {
+                Diag.setColumn(self.diag, self.schema[col.slot].name);
+                return error.NestedFilterNotSupported;
+            }
             const id = c.ColumnId.of(col.slot);
             if (self.select) |*file| try file.check(n, name, id);
             const slot = std.mem.indexOfScalar(c.ColumnId, self.columns.items, id) orelse blk: {
@@ -121,13 +127,18 @@ pub fn condition(p: *Programs, source: c.Source, resolver: Resolver, path: ?[]co
         .resolver = resolver,
         .select = if (path) |file| try .init(p, &source, file) else null,
         .lower = .{ .arena = p.arena, .lp_arena = p.parse, .report = p.report },
+        .diag = p.diag,
+        .schema = source.schema,
     };
     try tree.walk(node, &names);
     const columns = names.columns.items;
     const fields = try p.arena.alloc(c.Field, columns.len);
     const reads = try p.arena.alloc(usize, columns.len);
     for (columns, fields, reads, 0..) |col, *field, *slot, i| {
-        for (source.unsupported) |bad| if (bad.column == col) return error.UnsupportedColumn;
+        for (source.unsupported) |bad| if (bad.column == col) {
+            Diag.set(p.diag, source.schema[col.index()].name, .{ .unsupported_type = .of(bad.type) });
+            return error.UnsupportedColumn;
+        };
         field.* = source.schema[col.index()];
         slot.* = i;
     }

@@ -39,11 +39,17 @@ pub const SingleTableResolver = struct {
         return .{ .ctx = self, .resolve_fn = resolveImpl, .meta = self.meta };
     }
 
-    fn resolveImpl(ctx: *const anyopaque, name: []const u8, _: ?*Diag) anyerror!ResolvedColumn {
+    fn resolveImpl(ctx: *const anyopaque, name: []const u8, diag: ?*Diag) anyerror!ResolvedColumn {
         const self: *const SingleTableResolver = @ptrCast(@alignCast(ctx));
-        const col_idx = try metadata.resolveColumn(self.meta, name);
+        const col_idx = metadata.resolveColumn(self.meta, name) catch |err| {
+            Diag.setColumn(diag, metadata.unquoteIdent(name));
+            return err;
+        };
         var walk: schema.LeafIterator = undefined;
-        const leaf = self.meta.leafAt(col_idx, &walk) orelse return error.UnknownColumn;
+        const leaf = self.meta.leafAt(col_idx, &walk) orelse {
+            Diag.setColumn(diag, metadata.unquoteIdent(name));
+            return error.UnknownColumn;
+        };
         const field: ?types.Field = if (parquet_meaning.meaningOf(leaf.element)) |m|
             .{ .name = leaf.element.name, .meaning = m, .nullable = leaf.max_def > 0 }
         else

@@ -247,7 +247,8 @@ at query 0. Study names identify the dataset and query shape in [the benchmark s
   frame doesn't have were affected: on 29, 30 and 31 March such a frame starts on 28 February again.
   `count`, `min` and `max` were correct.
 - `UPDATE ... --scan-all` now believes no statistics, Bloom filters or dictionaries when it looks for its rows. 0.6.4
-  still believed them, and a false min, max or Bloom filter could leave matching rows unchanged.
+  still believed them: false statistics or a false Bloom filter could leave matching rows unchanged, and false
+  statistics could also change rows that don't match.
 - In 0.6.4, `--profile` or `profile_url` naming an input or output could replace the data with a
   trace, even on a failed request. zpq now checks named and expanded inputs and the destination,
   including redirected stdout when it carries the answer. The CLI exits 2. Requests report

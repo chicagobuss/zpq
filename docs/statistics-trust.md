@@ -53,8 +53,8 @@ and text bounds may be cut short. One by one:
   Lambda or libzpq, where it also holds for the workers of a fan-out.
 - **Dictionaries.** If every page of a column uses the dictionary, zpq skips the row group when no value in it can match.
   `--scan-all` tests the rows instead.
-- **`UPDATE`** uses footer statistics, Bloom filters and dictionaries to find its rows, but never the page index. With
-  `--scan-all` it uses none of them.
+- **`UPDATE`** uses footer statistics, Bloom filters and dictionaries to find its rows, but never the page index. False
+  statistics can make it miss a matching row or change one that doesn't match. With `--scan-all` it uses none of them.
 
 Floats compare in total order, as they sort: NaN equals NaN and lies above every number, so `x > 5` and `NOT (x < 5)`
 keep NaN rows. Float bounds leave NaN out, so a chunk whose max is below 5 can still hold rows passing `x > 5`. zpq

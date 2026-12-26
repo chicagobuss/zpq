@@ -3,7 +3,7 @@ const std = @import("std");
 const metadata = @import("../parquet/metadata.zig");
 const schema = @import("../schema.zig");
 const column_mod = @import("../parquet/column.zig");
-const filter_eval = @import("../filter/eval.zig");
+const column_view = @import("../parquet/column_view.zig");
 const filter_ast = @import("../filter/ast.zig");
 const filter_selection = @import("../filter/selection.zig");
 const keyEql = @import("../bytes.zig").keyEql;
@@ -89,7 +89,7 @@ pub const SliceReader = struct {
     /// How its values widen to the type the query reads (`FileMetaData.widened`).
     wide: ?schema.FileMetaData.Widened = null,
     /// The chunk's dictionary widened, on `held`: slices share it, as they share the stored one.
-    wide_dict: ?filter_eval.Batch.Column = null,
+    wide_dict: ?column_view.Column = null,
     left: usize,
     /// Data pages `skip` passed over without decompressing them.
     pages_passed: usize = 0,
@@ -395,13 +395,13 @@ pub const SliceReader = struct {
         };
     }
 
-    pub fn next(self: *SliceReader, a: std.mem.Allocator, n_want: usize) !filter_eval.Batch.Column {
+    pub fn next(self: *SliceReader, a: std.mem.Allocator, n_want: usize) !column_view.Column {
         const col = try self.nextStored(a, n_want);
         const w = self.wide orelse return col;
         const wide = if (w.converts()) try self.widened(a, col, w) else col;
         switch (wide) {
             inline else => |c, tag| return @unionInit(
-                filter_eval.Batch.Column,
+                column_view.Column,
                 @tagName(tag),
                 try liftLevels(a, c, w.lift),
             ),
@@ -411,9 +411,9 @@ pub const SliceReader = struct {
     fn widened(
         self: *SliceReader,
         a: std.mem.Allocator,
-        col: filter_eval.Batch.Column,
+        col: column_view.Column,
         widening: schema.FileMetaData.Widened,
-    ) !filter_eval.Batch.Column {
+    ) !column_view.Column {
         var w = widening;
         w.lift = null;
         if (w.from.element.isNullType()) return widen(a, col, w);
@@ -423,13 +423,13 @@ pub const SliceReader = struct {
                 if (self.wide_dict == null) {
                     var whole: @TypeOf(c) = .{ .values = &.{}, .dict = c.dict };
                     whole.dict_unscaled = c.dict_unscaled;
-                    const entries = @unionInit(filter_eval.Batch.Column, @tagName(tag), whole);
+                    const entries = @unionInit(column_view.Column, @tagName(tag), whole);
                     self.wide_dict = try widen(self.held, entries, w);
                 }
                 var rows = c;
                 rows.dict = &.{};
                 rows.dict_unscaled = null;
-                var out = try widen(a, @unionInit(filter_eval.Batch.Column, @tagName(tag), rows), w);
+                var out = try widen(a, @unionInit(column_view.Column, @tagName(tag), rows), w);
                 switch (out) {
                     inline .i64, .f32, .f64 => |*o, lane| {
                         const entries = @field(self.wide_dict.?, @tagName(lane));
@@ -446,7 +446,7 @@ pub const SliceReader = struct {
         }
     }
 
-    fn nextStored(self: *SliceReader, a: std.mem.Allocator, n_want: usize) !filter_eval.Batch.Column {
+    fn nextStored(self: *SliceReader, a: std.mem.Allocator, n_want: usize) !column_view.Column {
         enterChunk(self.site.rg, self.site.column);
         const n = @min(n_want, self.left);
         self.left -= n;
@@ -515,7 +515,7 @@ pub const SliceReader = struct {
                         break;
                     }
                 };
-                const col: filter_eval.ColumnT(T) = .{
+                const col: column_view.ColumnT(T) = .{
                     .values = values,
                     .def_levels = def,
                     .max_def = max_def,
@@ -524,8 +524,8 @@ pub const SliceReader = struct {
                 if (self.dec) |k| {
                     if (self.exact_only and (T == i32 or T == i64)) {
                         var exact = col;
-                        exact.unscaled = @unionInit(filter_eval.Exact, @typeName(T), col.values);
-                        return @unionInit(filter_eval.Batch.Column, @typeName(T), exact);
+                        exact.unscaled = @unionInit(column_view.Exact, @typeName(T), col.values);
+                        return @unionInit(column_view.Column, @typeName(T), exact);
                     }
                     return .{ .f64 = try exactSlice(T, a, col, k) };
                 }
@@ -535,7 +535,7 @@ pub const SliceReader = struct {
                         try int96_mod.int96ToEpochNanos(b)
                     else
                         0;
-                    const nanos: filter_eval.ColumnT(i64) = .{
+                    const nanos: column_view.ColumnT(i64) = .{
                         .values = out,
                         .def_levels = def,
                         .max_def = max_def,
@@ -549,7 +549,7 @@ pub const SliceReader = struct {
                         @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, b[0..2], .little))))
                     else
                         0;
-                    const half: filter_eval.ColumnT(f64) = .{
+                    const half: column_view.ColumnT(f64) = .{
                         .values = out,
                         .def_levels = def,
                         .max_def = max_def,
@@ -559,7 +559,7 @@ pub const SliceReader = struct {
                 }
                 return switch (tag) {
                     .bytes => .{ .string = col },
-                    else => @unionInit(filter_eval.Batch.Column, @tagName(tag), col),
+                    else => @unionInit(column_view.Column, @tagName(tag), col),
                 };
             },
         }
@@ -599,7 +599,7 @@ pub const SliceReader = struct {
         r: *column_mod.ColumnChunkReader(T),
         a: std.mem.Allocator,
         n: usize,
-    ) !filter_eval.Batch.Column {
+    ) !column_view.Column {
         r.options.fast_levels = true;
         // A page is opened only when the decoder is between pages, so the first
         // slice of a long all-present dictionary page streams too.
@@ -615,7 +615,7 @@ pub const SliceReader = struct {
         if (self.armCodeStream(r, n)) {
             const dict = r.dictionary orelse return error.DictionaryMissing;
             const col = codedCol(T, .{ .codes = null, .def_levels = null, .has_nulls = false }, dict, self.levels);
-            return @unionInit(filter_eval.Batch.Column, if (T == []const u8) "string" else @typeName(T), col);
+            return @unionInit(column_view.Column, if (T == []const u8) "string" else @typeName(T), col);
         }
         const codes = try a.alloc(u32, n);
         const max_def: u32 = @intCast(self.levels.max_def);
@@ -651,7 +651,7 @@ pub const SliceReader = struct {
                     .def_levels = def,
                     .has_nulls = def != null and r.has_nulls,
                 }, self.levels);
-                return @unionInit(filter_eval.Batch.Column, if (T == []const u8) "string" else @typeName(T), col);
+                return @unionInit(column_view.Column, if (T == []const u8) "string" else @typeName(T), col);
             }
             got += want;
         }
@@ -662,16 +662,16 @@ pub const SliceReader = struct {
             const values = try a.alloc(T, n);
             @memset(values, if (T == []const u8) "" else 0);
             const col = valuesCol(T, .{ .values = values, .def_levels = def, .has_nulls = def != null and r.has_nulls }, self.levels);
-            return @unionInit(filter_eval.Batch.Column, if (T == []const u8) "string" else @typeName(T), col);
+            return @unionInit(column_view.Column, if (T == []const u8) "string" else @typeName(T), col);
         }
         const col = codedCol(T, .{ .codes = codes, .def_levels = def, .has_nulls = def != null and r.has_nulls }, dict, self.levels);
-        return @unionInit(filter_eval.Batch.Column, if (T == []const u8) "string" else @typeName(T), col);
+        return @unionInit(column_view.Column, if (T == []const u8) "string" else @typeName(T), col);
     }
 
     /// `nextCoded`'s column as a DECIMAL: codes keep the scaled dictionary a whole coded chunk carries
     /// (`decodeAggColumnCoded`) and the exact one beside it; values that fell back from the dictionary mid-slice take
     /// the lanes `next` gives a DECIMAL page.
-    fn decimalCoded(self: *SliceReader, comptime T: type, col: filter_eval.Batch.Column, a: std.mem.Allocator) !filter_eval.Batch.Column {
+    fn decimalCoded(self: *SliceReader, comptime T: type, col: column_view.Column, a: std.mem.Allocator) !column_view.Column {
         const k = self.dec.?;
         const c = @field(col, @typeName(T));
         if (c.codes == null and self.stream_left != 0 and c.dict.len != 0) {
@@ -683,20 +683,20 @@ pub const SliceReader = struct {
                 self.dec_dict = .{ .src = id, .len = c.dict.len, .scaled = d };
                 break :blk d;
             };
-            var out: filter_eval.ColumnT(f64) = .{
+            var out: column_view.ColumnT(f64) = .{
                 .values = &.{},
                 .dict = view,
                 .max_def = c.max_def,
                 .has_nulls = false,
             };
-            out.dict_unscaled = @unionInit(filter_eval.Exact, @typeName(T), c.dict);
+            out.dict_unscaled = @unionInit(column_view.Exact, @typeName(T), c.dict);
             return .{ .f64 = out };
         }
         if (c.codes == null) {
             if (self.exact_only) {
                 var exact = c;
-                exact.unscaled = @unionInit(filter_eval.Exact, @typeName(T), c.values);
-                return @unionInit(filter_eval.Batch.Column, @typeName(T), exact);
+                exact.unscaled = @unionInit(column_view.Exact, @typeName(T), c.values);
+                return @unionInit(column_view.Column, @typeName(T), exact);
             }
             return .{ .f64 = try exactSlice(T, a, c, k) };
         }
@@ -708,7 +708,7 @@ pub const SliceReader = struct {
             self.dec_dict = .{ .src = id, .len = c.dict.len, .scaled = d };
             break :blk d;
         };
-        var out: filter_eval.ColumnT(f64) = .{
+        var out: column_view.ColumnT(f64) = .{
             .values = &.{},
             .codes = c.codes,
             .dict = view,
@@ -716,7 +716,7 @@ pub const SliceReader = struct {
             .max_def = c.max_def,
             .has_nulls = c.has_nulls,
         };
-        out.dict_unscaled = @unionInit(filter_eval.Exact, @typeName(T), c.dict);
+        out.dict_unscaled = @unionInit(column_view.Exact, @typeName(T), c.dict);
         return .{ .f64 = out };
     }
 
@@ -1059,7 +1059,7 @@ pub const SliceReader = struct {
 
     /// The next `n` rows of what a first pass kept: those rows' values, a NULL for each NULL it kept, an empty string
     /// for every other.
-    fn replayWindow(self: *SliceReader, f: *Fused, kept: *Kept, a: std.mem.Allocator, n: usize) !filter_eval.Batch.Column {
+    fn replayWindow(self: *SliceReader, f: *Fused, kept: *Kept, a: std.mem.Allocator, n: usize) !column_view.Column {
         _ = test_replays.fetchAdd(1, .monotonic);
         const lo = f.row0;
         const values = try a.alloc([]const u8, n);
@@ -1086,11 +1086,11 @@ pub const SliceReader = struct {
     fn exactSlice(
         comptime T: type,
         a: std.mem.Allocator,
-        col: filter_eval.ColumnT(T),
+        col: column_view.ColumnT(T),
         k: decimal_mod.Kind,
-    ) !filter_eval.ColumnT(f64) {
+    ) !column_view.ColumnT(f64) {
         const out = try a.alloc(f64, col.values.len);
-        var view: filter_eval.ColumnT(f64) = .{
+        var view: column_view.ColumnT(f64) = .{
             .values = out,
             .def_levels = col.def_levels,
             .max_def = col.max_def,
@@ -1099,7 +1099,7 @@ pub const SliceReader = struct {
         switch (T) {
             i32, i64 => {
                 decimal_mod.applyScaleSimd(T, col.values, k.scale, out);
-                view.unscaled = @unionInit(filter_eval.Exact, @typeName(T), col.values);
+                view.unscaled = @unionInit(column_view.Exact, @typeName(T), col.values);
             },
             []const u8 => {
                 const u = try a.alloc(i128, col.values.len);

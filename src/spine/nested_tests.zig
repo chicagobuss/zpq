@@ -6,7 +6,7 @@ const t = std.testing;
 const query = @import("query.zig");
 const parquet = @import("output/parquet.zig");
 const column = @import("../core/consumer/column.zig");
-const filter_eval = @import("../core/filter/eval.zig");
+const column_view = @import("../core/parquet/column_view.zig");
 const fast = @import("../core/writer/fastpath.zig");
 const metadata = @import("../core/parquet/metadata.zig");
 const schema = @import("../core/schema.zig");
@@ -329,7 +329,7 @@ const Written = struct {
         return out.items;
     }
 
-    fn decode(w: Written, meta: *const schema.FileMetaData, rg: anytype, leaf: []const u8) !filter_eval.ColumnT(i64) {
+    fn decode(w: Written, meta: *const schema.FileMetaData, rg: anytype, leaf: []const u8) !column_view.ColumnT(i64) {
         for (rg.columns.items) |one| {
             const cm = &one.meta_data.?;
             const path = cm.path_in_schema.items;

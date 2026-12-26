@@ -25,7 +25,7 @@
 
 const std = @import("std");
 const schema = @import("../schema.zig");
-const filter_eval = @import("../filter/eval.zig");
+const column_view = @import("column_view.zig");
 const page_mod = @import("page.zig");
 const plain = @import("encoding/plain.zig");
 const rle_dict = @import("encoding/rle_dict.zig");
@@ -241,7 +241,7 @@ pub fn decodeColumnAsF64(
     levels: schema.Levels,
     num_leaves: usize,
     kind: Kind,
-) Error!filter_eval.ColumnT(f64) {
+) Error!column_view.ColumnT(f64) {
     return decodeColumnAsF64WithOptions(arena, chunk, codec, levels, num_leaves, kind, .{}, null);
 }
 
@@ -254,7 +254,7 @@ pub fn decodeColumnAsF64WithOptions(
     kind: Kind,
     decode_options: column_mod.DecodeOptions,
     scratch: ?*column_mod.DecodeScratch,
-) Error!filter_eval.ColumnT(f64) {
+) Error!column_view.ColumnT(f64) {
     return switch (kind.physical) {
         .INT32 => try decodeIntBacked(
             i32,
@@ -294,7 +294,7 @@ pub fn decodeColumnAsF64WithOptions(
 }
 
 /// A DECIMAL column as `decodeColumnAsF64WithOptions` decodes it, plus its exact unscaled integers in `unscaled`
-/// (see `filter_eval.ColumnT.unscaled`). The f64 view converts those same integers the same way, so it is bit for bit
+/// (see `column_view.ColumnT.unscaled`). The f64 view converts those same integers the same way, so it is bit for bit
 /// what the f64 decode gives and filters see no change. A nested column gets no exact view: nothing exact reads one.
 /// Consumer-selected exact physical view. Other consumers retain the established scaled/exact pair.
 pub fn decodeAggregateColumn(
@@ -306,18 +306,18 @@ pub fn decodeAggregateColumn(
     kind: Kind,
     options: column_mod.DecodeOptions,
     scratch: ?*column_mod.DecodeScratch,
-) Error!filter_eval.Batch.Column {
+) Error!column_view.Column {
     if (options.decimal_exact_only and levels.max_rep == 0) switch (kind.physical) {
         inline .INT32, .INT64 => |phys| {
             const T = if (phys == .INT32) i32 else i64;
             var reader = column_mod.ColumnChunkReader(T).initWithOptions(chunk, codec, levels, arena, options, scratch);
             const raw = try readAll(T, &reader, num_leaves);
-            return @unionInit(filter_eval.Batch.Column, @typeName(T), .{
+            return @unionInit(column_view.Column, @typeName(T), .{
                 .values = raw.values,
                 .def_levels = raw.def_levels,
                 .max_def = @intCast(levels.max_def),
                 .has_nulls = raw.has_nulls,
-                .unscaled = @unionInit(filter_eval.Exact, @typeName(T), raw.values),
+                .unscaled = @unionInit(column_view.Exact, @typeName(T), raw.values),
             });
         },
         else => {},
@@ -334,7 +334,7 @@ pub fn decodeColumnExact(
     kind: Kind,
     decode_options: column_mod.DecodeOptions,
     scratch: ?*column_mod.DecodeScratch,
-) Error!filter_eval.ColumnT(f64) {
+) Error!column_view.ColumnT(f64) {
     if (levels.max_rep > 0) {
         return decodeColumnAsF64WithOptions(arena, chunk, codec, levels, num_leaves, kind, decode_options, scratch);
     }
@@ -351,7 +351,7 @@ pub fn decodeColumnExact(
                 .def_levels = raw.def_levels,
                 .max_def = @intCast(levels.max_def),
                 .has_nulls = raw.has_nulls,
-                .unscaled = @unionInit(filter_eval.Exact, @typeName(T), raw.values),
+                .unscaled = @unionInit(column_view.Exact, @typeName(T), raw.values),
             };
         },
         .INT96, .FIXED_LEN_BYTE_ARRAY => {
@@ -425,7 +425,7 @@ pub fn scaledF64FromInt(
     arena: std.mem.Allocator,
     col: anytype,
     scale: i32,
-) Error!filter_eval.ColumnT(f64) {
+) Error!column_view.ColumnT(f64) {
     // The values came from i32/i64, so they convert through i64: an i128 conversion is a library call per value.
     const values = try arena.alloc(f64, col.values.len);
     var i: usize = 0;
@@ -457,7 +457,7 @@ pub fn decodeColumnAsI128(
     levels: schema.Levels,
     num_leaves: usize,
     kind: Kind,
-) Error!filter_eval.ColumnT(i128) {
+) Error!column_view.ColumnT(i128) {
     return decodeColumnAsI128WithOptions(arena, chunk, codec, levels, num_leaves, kind, .{});
 }
 
@@ -469,7 +469,7 @@ pub fn decodeColumnAsI128WithOptions(
     num_leaves: usize,
     kind: Kind,
     decode_options: column_mod.DecodeOptions,
-) Error!filter_eval.ColumnT(i128) {
+) Error!column_view.ColumnT(i128) {
     if (kind.precision > 38) return error.UnsupportedDecimalPrecision;
     return switch (kind.physical) {
         .INT32 => try decodeIntBackedI128(i32, arena, chunk, codec, levels, num_leaves, decode_options),
@@ -504,7 +504,7 @@ fn decodeIntBackedI128(
     levels: schema.Levels,
     num_leaves: usize,
     decode_options: column_mod.DecodeOptions,
-) Error!filter_eval.ColumnT(i128) {
+) Error!column_view.ColumnT(i128) {
     // The lossless lane carries no repetition levels.
     if (levels.max_rep > 0) return error.ShortDecode;
     // Decode the raw ints exactly as the f64 path does, but keep them as
@@ -551,7 +551,7 @@ fn decodeIntBacked(
     scale: i32,
     decode_options: column_mod.DecodeOptions,
     scratch: ?*column_mod.DecodeScratch,
-) Error!filter_eval.ColumnT(f64) {
+) Error!column_view.ColumnT(f64) {
     var reader = column_mod.ColumnChunkReader(T).initWithOptions(chunk, codec, levels, arena, decode_options, scratch);
     const raw = try readAll(T, &reader, num_leaves);
 
@@ -587,7 +587,7 @@ fn decodeByteArrayBacked(
     scale: i32,
     decode_options: column_mod.DecodeOptions,
     scratch: ?*column_mod.DecodeScratch,
-) Error!filter_eval.ColumnT(f64) {
+) Error!column_view.ColumnT(f64) {
     var reader = column_mod.ColumnChunkReader([]const u8).initWithOptions(
         chunk,
         codec,
@@ -630,7 +630,7 @@ fn decodeByteArrayBackedI128(
     num_leaves: usize,
     decode_options: column_mod.DecodeOptions,
     scratch: ?*column_mod.DecodeScratch,
-) Error!filter_eval.ColumnT(i128) {
+) Error!column_view.ColumnT(i128) {
     if (levels.max_rep > 0) return error.ShortDecode;
     var reader = column_mod.ColumnChunkReader([]const u8).initWithOptions(
         chunk,
@@ -678,7 +678,7 @@ fn decodeFlbaBackedI128(
     num_leaves: usize,
     kind: Kind,
     byte_limit: usize,
-) Error!filter_eval.ColumnT(i128) {
+) Error!column_view.ColumnT(i128) {
     if (kind.byte_width == 0 or kind.byte_width > MAX_FLBA_BYTE_WIDTH) {
         return error.DecimalByteWidthTooLarge;
     }
@@ -757,7 +757,7 @@ fn decodeFlbaBacked(
     levels: schema.Levels,
     num_leaves: usize,
     kind: Kind,
-) Error!filter_eval.ColumnT(f64) {
+) Error!column_view.ColumnT(f64) {
     const raw = try decodeFlbaBackedI128(arena, chunk, codec, levels, num_leaves, kind, std.math.maxInt(usize));
     const out = try arena.alloc(f64, raw.values.len);
     for (raw.values, 0..) |v, i| out[i] = applyScaleI128(v, kind.scale);
@@ -1399,7 +1399,7 @@ test "scaledF64FromInt matches decodeColumnAsF64 bit for bit" {
             applyScaleSimd(T, &raw, scale, &want);
             var wide: [1000]i128 = undefined;
             for (raw, &wide) |v, *w| w.* = v;
-            const got = try scaledF64FromInt(testing.allocator, filter_eval.ColumnT(i128){ .values = &wide }, scale);
+            const got = try scaledF64FromInt(testing.allocator, column_view.ColumnT(i128){ .values = &wide }, scale);
             defer testing.allocator.free(got.values);
             for (want, got.values) |a, b| try testing.expectEqual(@as(u64, @bitCast(a)), @as(u64, @bitCast(b)));
         }

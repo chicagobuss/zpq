@@ -20,7 +20,7 @@ const schema = @import("../../core/schema.zig");
 const thrift = @import("../../core/thrift.zig");
 const fastpath = @import("../../core/writer/fastpath.zig");
 const encoder = @import("../../core/writer/encoder.zig");
-const filter_eval = @import("../../core/filter/eval.zig");
+const column_view = @import("../../core/parquet/column_view.zig");
 const recompress = @import("../../core/writer/recompress.zig");
 const compression = @import("../../core/parquet/compression.zig");
 const column_mod = @import("../../core/parquet/column.zig");
@@ -1506,7 +1506,7 @@ fn buildCopiedChunkBloom(
     defer sa_state.deinit();
     const sa = sa_state.allocator();
 
-    const col: filter_eval.Batch.Column = switch (cm.type) {
+    const col: column_view.Column = switch (cm.type) {
         .INT32 => .{ .i32 = try decodeChunkForBloom(i32, sa, src.bytes, cm.codec, levels, n, 0) },
         .INT64 => .{ .i64 = try decodeChunkForBloom(i64, sa, src.bytes, cm.codec, levels, n, 0) },
         .FLOAT => .{ .f32 = try decodeChunkForBloom(f32, sa, src.bytes, cm.codec, levels, n, 0) },
@@ -1541,7 +1541,7 @@ fn decodeChunkForBloom(
     levels: schema.Levels,
     n: usize,
     flba_width: usize,
-) !filter_eval.ColumnT(T) {
+) !column_view.ColumnT(T) {
     var reader = column_mod.ColumnChunkReader(T).init(bytes, codec, levels, sa);
     if (T == []const u8 and flba_width > 0) reader.type_length = flba_width;
     const leaves = try reader.readAll(n);

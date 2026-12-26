@@ -11,7 +11,7 @@ const encoder = @import("encoder.zig");
 const compression = @import("../parquet/compression.zig");
 const column_mod = @import("../parquet/column.zig");
 const hybrid_rle = @import("../parquet/encoding/hybrid_rle.zig");
-const filter_eval = @import("../filter/eval.zig");
+const column_view = @import("../parquet/column_view.zig");
 const patch = @import("thrift_patch.zig");
 const fastpath = @import("fastpath.zig");
 const decimal_mod = @import("../parquet/decimal.zig");
@@ -223,7 +223,7 @@ fn writeVarint(out: []u8, n: usize) usize {
 pub const Dictionary = struct {
     page: ?SourcePage,
     /// The entries, in the column's lane; null until a page decode supplies them.
-    entries: ?filter_eval.Batch.Column = null,
+    entries: ?column_view.Column = null,
     /// Entries before any append.
     source_len: usize = 0,
 
@@ -259,7 +259,7 @@ pub const Dictionary = struct {
     }
 };
 
-fn lenOf(c: filter_eval.Batch.Column) usize {
+fn lenOf(c: column_view.Column) usize {
     return switch (c) {
         inline else => |x| x.values.len,
     };
@@ -354,7 +354,7 @@ fn plainOf(comptime T: type, v: T, buf: *[8]u8) []const u8 {
 
 fn editTyped(
     comptime T: type,
-    comptime tag: std.meta.Tag(filter_eval.Batch.Column),
+    comptime tag: std.meta.Tag(column_view.Column),
     arena: std.mem.Allocator,
     chunk: Chunk,
     dict: *Dictionary,
@@ -386,7 +386,7 @@ fn editTyped(
         defs = got.codes.def_levels;
         if (dict.entries == null) {
             const entries = try arena.dupe(T, got.codes.dict);
-            dict.entries = @unionInit(filter_eval.Batch.Column, @tagName(tag), .{ .values = entries });
+            dict.entries = @unionInit(column_view.Column, @tagName(tag), .{ .values = entries });
             dict.source_len = entries.len;
         }
     } else {
@@ -394,7 +394,7 @@ fn editTyped(
         values = got.values;
         defs = got.def_levels;
     }
-    const entries_ptr: ?*filter_eval.ColumnT(T) = if (coded) &@field(dict.entries.?, @tagName(tag)) else null;
+    const entries_ptr: ?*column_view.ColumnT(T) = if (coded) &@field(dict.entries.?, @tagName(tag)) else null;
     if (max_def > 0 and defs == null) {
         const d = try arena.alloc(u32, n);
         @memset(d, max_def);
@@ -485,7 +485,7 @@ fn editTyped(
     if (!coded) for (0..n) |i| if (!present(defs, max_def, i)) {
         values[i] = zero(T);
     };
-    const col = @unionInit(filter_eval.Batch.Column, @tagName(tag), .{
+    const col = @unionInit(column_view.Column, @tagName(tag), .{
         .values = page_values,
         .def_levels = defs,
         .max_def = max_def,
@@ -544,14 +544,14 @@ inline fn present(defs: ?[]const u32, max_def: u32, i: usize) bool {
     return if (defs) |d| d[i] == max_def else true;
 }
 
-fn rowValue(comptime T: type, values: []const T, codes: []const u32, entries: ?*const filter_eval.ColumnT(T), i: usize) T {
+fn rowValue(comptime T: type, values: []const T, codes: []const u32, entries: ?*const column_view.ColumnT(T), i: usize) T {
     return if (entries) |e| e.values[codes[i]] else values[i];
 }
 
 /// `col`'s present values in `encoding`, which a page of the source already used.
 fn encodeAs(
     arena: std.mem.Allocator,
-    col: filter_eval.Batch.Column,
+    col: column_view.Column,
     defs: ?[]const u32,
     max_def: u32,
     encoding: schema.Encoding,
@@ -603,7 +603,7 @@ fn bitPackedBools(arena: std.mem.Allocator, bits: []const bool) ![]u8 {
 }
 
 /// BYTE_STREAM_SPLIT: byte k of every present value, for each k in turn.
-fn byteStreamSplit(arena: std.mem.Allocator, col: filter_eval.Batch.Column, defs: ?[]const u32, max_def: u32) Error![]const u8 {
+fn byteStreamSplit(arena: std.mem.Allocator, col: column_view.Column, defs: ?[]const u32, max_def: u32) Error![]const u8 {
     var plain: std.ArrayList(u8) = .empty;
     var width: usize = 0;
     switch (col) {

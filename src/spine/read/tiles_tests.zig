@@ -8,7 +8,7 @@ const rows = @import("../work/rows.zig");
 const schema = @import("../../core/schema.zig");
 const ledger = @import("../../core/ledger.zig");
 const decimal = @import("../../core/parquet/decimal.zig");
-const filter_eval = @import("../../core/filter/eval.zig");
+const column_view = @import("../../core/parquet/column_view.zig");
 const decode = @import("../../core/consumer/column.zig");
 const RGSrc = @import("../../core/consumer/types.zig").RGSrc;
 const Page = @import("feed.zig").Page;
@@ -156,7 +156,7 @@ fn wholeColumn(a: A, f: File, g: parquet.RowGroup, id: C.ColumnId) !C.Column {
     const meaning = @import("describe.zig").meaningOf(&settled) orelse return error.UnsupportedColumn;
     const own = g.meta.storedSchema(path) orelse return error.BadMetadata;
     if (cm.num_values != g.rg.num_rows) return error.ColumnRowCountMismatch;
-    const col: filter_eval.Batch.Column = if (cm.type == .INT96 and !own.element.isNullType()) blk: {
+    const col: column_view.Column = if (cm.type == .INT96 and !own.element.isNullType()) blk: {
         const limits = @import("../../core/parquet/column.zig").chunkOptions(.{}, g.meta, cm);
         const span = @import("../../core/writer/fastpath.zig").chunkRange(&cm, f.bytes.len) orelse return error.BadRange;
         const bytes = f.bytes[span.start..][0..span.len];
@@ -189,7 +189,7 @@ fn wholeColumn(a: A, f: File, g: parquet.RowGroup, id: C.ColumnId) !C.Column {
     }
 }
 
-fn decimalPlain(a: A, narrow: bool, exact: filter_eval.Exact, valid: []const u64) !C.Plain {
+fn decimalPlain(a: A, narrow: bool, exact: column_view.Exact, valid: []const u64) !C.Plain {
     if (narrow) {
         return switch (exact) {
             .i64 => |vals| .{ .int = vals },

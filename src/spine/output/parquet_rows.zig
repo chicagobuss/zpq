@@ -8,7 +8,7 @@ const encoder = @import("../../core/writer/encoder.zig");
 const compression = @import("../../core/parquet/compression.zig");
 const dec_sum = @import("../../core/dec_sum.zig");
 /// Some values of a column, as the encoder takes them.
-pub const Encoded = @import("../../core/filter/eval.zig").Batch.Column;
+pub const Encoded = @import("../../core/parquet/column_view.zig").Column;
 const Allocator = std.mem.Allocator;
 const Lanes = work.Lanes;
 

@@ -14,7 +14,7 @@
 
 const std = @import("std");
 const schema = @import("../schema.zig");
-const filter_eval = @import("../filter/eval.zig");
+const column_view = @import("column_view.zig");
 const page_mod = @import("page.zig");
 const hybrid_rle = @import("encoding/hybrid_rle.zig");
 
@@ -69,7 +69,7 @@ pub fn decodeColumnAsI128Nanos(
     levels: schema.Levels,
     num_leaves: usize,
     byte_limit: usize,
-) Error!filter_eval.ColumnT(i128) {
+) Error!column_view.ColumnT(i128) {
     return decodeColumnNanos(i128, arena, chunk, codec, levels, num_leaves, byte_limit);
 }
 
@@ -82,7 +82,7 @@ pub fn decodeColumnAsI64Nanos(
     num_leaves: usize,
     /// `DecodeOptions.page_bytes_limit`.
     byte_limit: usize,
-) Error!filter_eval.ColumnT(i64) {
+) Error!column_view.ColumnT(i64) {
     return decodeColumnNanos(i64, arena, chunk, codec, levels, num_leaves, byte_limit);
 }
 
@@ -95,7 +95,7 @@ fn decodeColumnNanos(
     num_leaves: usize,
     /// `DecodeOptions.page_bytes_limit`.
     byte_limit: usize,
-) Error!filter_eval.ColumnT(T) {
+) Error!column_view.ColumnT(T) {
     const values = try arena.alloc(T, num_leaves);
 
     var def_levels_buf: ?[]u32 = null;

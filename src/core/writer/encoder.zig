@@ -114,7 +114,7 @@ test "a proven unique short byte column skips only a declined dictionary attempt
     };
 }
 const thrift = @import("../thrift.zig");
-const filter_eval = @import("../filter/eval.zig");
+const column_view = @import("../parquet/column_view.zig");
 const filter_selection = @import("../filter/selection.zig");
 const hybrid_rle = @import("../parquet/encoding/hybrid_rle.zig");
 const snappy = @import("../parquet/snappy.zig");
@@ -184,7 +184,7 @@ pub const default_page_rows: usize = 20_000;
 pub const ColumnInput = struct {
     /// Decoded values for this column. Caller pre-applies any filter
     /// SelectionVector before calling encodeColumn.
-    values: filter_eval.Batch.Column,
+    values: column_view.Column,
     /// Schema element for this column (used for type, name, options).
     schema_elem: *const schema.SchemaElement,
     /// path_in_schema for the resulting ColumnMetaData. Typically a
@@ -272,7 +272,7 @@ pub const Plan = struct {
         values,
         /// Indices into the dictionary page, one per present value; `present_before[i]` of them precede page i.
         dict: struct {
-            entries: filter_eval.Batch.Column,
+            entries: column_view.Column,
             indices: []const u32,
             bit_width: u8,
             present_before: []const usize,
@@ -484,7 +484,7 @@ pub const Plan = struct {
 /// `elem`'s stored form, or for any element `elem.supportsBloom()` refuses.
 pub fn bloomFilter(
     arena: std.mem.Allocator,
-    col: filter_eval.Batch.Column,
+    col: column_view.Column,
     elem: *const schema.SchemaElement,
     fpp: f64,
 ) Error!?[]u8 {
@@ -678,7 +678,7 @@ pub fn plan(arena: std.mem.Allocator, in: ColumnInput) Error!Plan {
 
 /// Rows `lo..hi` of a flat column: values, levels and codes cut alike. A repeated column is passed whole (it is one
 /// page).
-fn sliceRows(c: filter_eval.Batch.Column, lo: usize, hi: usize) filter_eval.Batch.Column {
+fn sliceRows(c: column_view.Column, lo: usize, hi: usize) column_view.Column {
     switch (c) {
         inline else => |x, tag| {
             if (x.max_rep > 0) return c;
@@ -686,7 +686,7 @@ fn sliceRows(c: filter_eval.Batch.Column, lo: usize, hi: usize) filter_eval.Batc
             if (x.values.len > 0) out.values = x.values[lo..hi];
             if (x.def_levels) |d| out.def_levels = d[lo..hi];
             if (x.codes) |k| out.codes = k[lo..hi];
-            return @unionInit(filter_eval.Batch.Column, @tagName(tag), out);
+            return @unionInit(column_view.Column, @tagName(tag), out);
         },
     }
 }
@@ -705,7 +705,7 @@ fn countNulls(def_levels: ?[]const u32, max_def: u32, rows: usize) i64 {
 /// rows. From the values alone, never the encoding chosen, so a chunk's pages are the same however it is encoded.
 fn pageEnds(
     arena: std.mem.Allocator,
-    c: filter_eval.Batch.Column,
+    c: column_view.Column,
     def_levels: ?[]const u32,
     max_def: u32,
     fixed_width: ?usize,
@@ -769,7 +769,7 @@ fn dictionaryPageEnds(
     value_size: usize,
     page_bytes: usize,
     page_rows: usize,
-    strings: ?filter_eval.ColumnT([]const u8),
+    strings: ?column_view.ColumnT([]const u8),
     fixed: bool,
 ) Error![]const usize {
     const row_limit = @min(pageLimit(), if (page_rows == default_page_rows)
@@ -951,7 +951,7 @@ fn integerSampleLength(a: std.mem.Allocator, in: ColumnInput, rows: usize, encod
 /// `c`'s present values in `encoding` (as `planValues` chose it).
 pub fn encodeValuesAs(
     arena: std.mem.Allocator,
-    c: filter_eval.Batch.Column,
+    c: column_view.Column,
     def_levels: ?[]const u32,
     max_def: u32,
     encoding: schema.Encoding,
@@ -974,7 +974,7 @@ pub fn encodeValuesAs(
 /// gives them for those values in a column.
 fn entryStats(
     arena: std.mem.Allocator,
-    entries: filter_eval.Batch.Column,
+    entries: column_view.Column,
     indices: []const u32,
     elem: *const schema.SchemaElement,
 ) Error!?schema.Statistics {
@@ -987,7 +987,7 @@ fn entryStats(
             const T = @typeInfo(@TypeOf(e.values)).pointer.child;
             const vals = try arena.alloc(T, indices.len);
             for (vals, indices) |*v, k| v.* = e.values[k];
-            const col = @unionInit(filter_eval.Batch.Column, @tagName(tag), .{ .values = vals });
+            const col = @unionInit(column_view.Column, @tagName(tag), .{ .values = vals });
             return computeStats(arena, col, null, 0, elem);
         },
     }
@@ -1006,7 +1006,7 @@ fn planDecimal(arena: std.mem.Allocator, in: ColumnInput) Error!Plan {
             const vals = try arena.alloc(T, c.values.len);
             for (c.values, vals) |v, *o| o.* = std.math.cast(T, v) orelse return error.UnsupportedType;
             var narrowed = in;
-            const col: filter_eval.ColumnT(T) = .{
+            const col: column_view.ColumnT(T) = .{
                 .values = vals,
                 .def_levels = c.def_levels,
                 .max_def = c.max_def,
@@ -1022,7 +1022,7 @@ fn planDecimal(arena: std.mem.Allocator, in: ColumnInput) Error!Plan {
 /// Encode an FLBA-backed DECIMAL column from its unscaled values (`planDecimal`).
 pub fn encodeDecimalFlba(
     arena: std.mem.Allocator,
-    col: filter_eval.ColumnT(i128),
+    col: column_view.ColumnT(i128),
     schema_elem: *const schema.SchemaElement,
     path_in_schema: []const []const u8,
     codec: schema.CompressionCodec,
@@ -1205,7 +1205,7 @@ fn planCoded(arena: std.mem.Allocator, in: ColumnInput) Error!Plan {
                     }
                     break :blk out;
                 };
-                const dict_col = @unionInit(filter_eval.Batch.Column, @tagName(tag), .{ .values = used });
+                const dict_col = @unionInit(column_view.Column, @tagName(tag), .{ .values = used });
                 if (try planDictionary(arena, in, @intCast(n), dict_plain, dict_col, indices)) |p| return p;
             }
             var vals = c;
@@ -1214,7 +1214,7 @@ fn planCoded(arena: std.mem.Allocator, in: ColumnInput) Error!Plan {
             vals.codes = null;
             vals.dict = &.{};
             var plain = in;
-            plain.values = @unionInit(filter_eval.Batch.Column, @tagName(tag), vals);
+            plain.values = @unionInit(column_view.Column, @tagName(tag), vals);
             return plan(arena, plain);
         },
     }
@@ -1319,7 +1319,7 @@ fn tryEncodeDictBytes(arena: std.mem.Allocator, in: ColumnInput, num_values: i64
     // `max_bytes` never exceeds `dictPageMaxBytes`, so this PLAIN length is within u32 and `planDictionary` takes the
     // page: a dictionary is never built here only to be refused for its size and left on the arena.
     const dict_plain = try encodePlainBytes(arena, dict_values.items, null, 0, fixed);
-    const dict_col: filter_eval.Batch.Column = .{ .string = .{ .values = dict_values.items } };
+    const dict_col: column_view.Column = .{ .string = .{ .values = dict_values.items } };
     return try planDictionary(arena, in, num_values, dict_plain, dict_col, indices);
 }
 
@@ -1472,8 +1472,8 @@ fn tryEncodeDictInt(
     for (dict_values, 0..) |v, i| {
         std.mem.writeInt(T, dict_plain[i * value_size ..][0..value_size], v, .little);
     }
-    const dict_col: filter_eval.Batch.Column = @unionInit(
-        filter_eval.Batch.Column,
+    const dict_col: column_view.Column = @unionInit(
+        column_view.Column,
         if (T == i32) "i32" else "i64",
         .{ .values = dict_values },
     );
@@ -1526,8 +1526,8 @@ fn tryEncodeDictFloat(
         std.mem.writeInt(KeyT, dict_plain[i * value_size ..][0..value_size], k, .little);
     }
     const dict_floats: []const T = @ptrCast(dict_values.items);
-    const dict_col: filter_eval.Batch.Column = @unionInit(
-        filter_eval.Batch.Column,
+    const dict_col: column_view.Column = @unionInit(
+        column_view.Column,
         if (T == f32) "f32" else "f64",
         .{ .values = dict_floats },
     );
@@ -1545,7 +1545,7 @@ fn planDictionary(
     num_values: i64,
     dict_plain: []const u8,
     /// The entries in first-occurrence order, every one present at least once.
-    dict: filter_eval.Batch.Column,
+    dict: column_view.Column,
     indices: []const u32,
 ) Error!?Plan {
     const def_levels = sourceDefLevels(in.values);
@@ -1681,9 +1681,9 @@ fn pageHeaderBytes(arena: std.mem.Allocator, header: schema.PageHeader) Error![]
 ///   default (0 / false / "") — they're never written to PLAIN bytes.
 pub fn applySelection(
     arena: std.mem.Allocator,
-    c: filter_eval.Batch.Column,
+    c: column_view.Column,
     sel: *const filter_selection.SelectionVector,
-) Error!filter_eval.Batch.Column {
+) Error!column_view.Column {
     const surviving = sel.count();
     return switch (c) {
         .i32 => |col| .{ .i32 = try filterColumn(i32, arena, col, sel, surviving) },
@@ -1700,19 +1700,19 @@ pub fn applySelection(
 /// which lives outside `Batch.Column`). Reuses the generic compactor.
 pub fn applySelectionI128(
     arena: std.mem.Allocator,
-    col: filter_eval.ColumnT(i128),
+    col: column_view.ColumnT(i128),
     sel: *const filter_selection.SelectionVector,
-) Error!filter_eval.ColumnT(i128) {
+) Error!column_view.ColumnT(i128) {
     return filterColumn(i128, arena, col, sel, sel.count());
 }
 
 fn filterColumn(
     comptime T: type,
     arena: std.mem.Allocator,
-    col: filter_eval.ColumnT(T),
+    col: column_view.ColumnT(T),
     sel: *const filter_selection.SelectionVector,
     surviving: usize,
-) Error!filter_eval.ColumnT(T) {
+) Error!column_view.ColumnT(T) {
     if (col.max_rep > 0) return filterColumnNested(T, arena, col, sel);
 
     // Flat / struct path: each value is one logical row, 1:1 with sel.
@@ -1796,9 +1796,9 @@ pub fn compactByMask(
 fn filterColumnNested(
     comptime T: type,
     arena: std.mem.Allocator,
-    col: filter_eval.ColumnT(T),
+    col: column_view.ColumnT(T),
     sel: *const filter_selection.SelectionVector,
-) Error!filter_eval.ColumnT(T) {
+) Error!column_view.ColumnT(T) {
     const rep = col.rep_levels.?;
     const dl = col.def_levels.?;
 
@@ -1851,7 +1851,7 @@ fn filterColumnNested(
 // ============================================================
 
 /// Get the column's def_levels slice (null when REQUIRED / no nulls).
-fn sourceDefLevels(c: filter_eval.Batch.Column) ?[]const u32 {
+fn sourceDefLevels(c: column_view.Column) ?[]const u32 {
     return switch (c) {
         .i32 => |x| x.def_levels,
         .i64 => |x| x.def_levels,
@@ -1863,7 +1863,7 @@ fn sourceDefLevels(c: filter_eval.Batch.Column) ?[]const u32 {
     };
 }
 
-fn sourceMaxDef(c: filter_eval.Batch.Column) u32 {
+fn sourceMaxDef(c: column_view.Column) u32 {
     return switch (c) {
         .i32 => |x| x.max_def,
         .i64 => |x| x.max_def,
@@ -1875,7 +1875,7 @@ fn sourceMaxDef(c: filter_eval.Batch.Column) u32 {
     };
 }
 
-fn sourceRepLevels(c: filter_eval.Batch.Column) ?[]const u32 {
+fn sourceRepLevels(c: column_view.Column) ?[]const u32 {
     return switch (c) {
         .i32 => |x| x.rep_levels,
         .i64 => |x| x.rep_levels,
@@ -1887,7 +1887,7 @@ fn sourceRepLevels(c: filter_eval.Batch.Column) ?[]const u32 {
     };
 }
 
-fn sourceMaxRep(c: filter_eval.Batch.Column) u32 {
+fn sourceMaxRep(c: column_view.Column) u32 {
     return switch (c) {
         .i32 => |x| x.max_rep,
         .i64 => |x| x.max_rep,
@@ -1916,7 +1916,7 @@ inline fn isPresent(def_levels: ?[]const u32, max_def: u32, i: usize) bool {
 
 pub fn encodeValuesPlain(
     arena: std.mem.Allocator,
-    vals: filter_eval.Batch.Column,
+    vals: column_view.Column,
     def_levels: ?[]const u32,
     max_def: u32,
     fixed: bool,
@@ -1940,7 +1940,7 @@ pub fn encodeValuesPlain(
 /// to PLAIN.
 fn tryEncodeValuesDelta(
     arena: std.mem.Allocator,
-    vals: filter_eval.Batch.Column,
+    vals: column_view.Column,
     def_levels: ?[]const u32,
     max_def: u32,
 ) Error!?[]u8 {
@@ -2259,7 +2259,7 @@ fn encodePlainBool(
     return out;
 }
 
-fn valueCount(c: filter_eval.Batch.Column) usize {
+fn valueCount(c: column_view.Column) usize {
     return switch (c) {
         .i32 => |x| x.values.len,
         .i64 => |x| x.values.len,
@@ -2356,7 +2356,7 @@ fn statsFloat16(
 
 pub fn computeStats(
     arena: std.mem.Allocator,
-    c: filter_eval.Batch.Column,
+    c: column_view.Column,
     def_levels: ?[]const u32,
     max_def: u32,
     elem: *const schema.SchemaElement,
@@ -2792,7 +2792,7 @@ test "both string layouts round-trip through their decoders (incl. nulls), chose
         .{ .vals = shared, .want = .DELTA_BYTE_ARRAY },
         .{ .vals = short, .want = .DELTA_LENGTH_BYTE_ARRAY },
     }) |case| {
-        const col: filter_eval.Batch.Column = .{ .string = .{ .values = case.vals, .def_levels = dls, .max_def = 1 } };
+        const col: column_view.Column = .{ .string = .{ .values = case.vals, .def_levels = dls, .max_def = 1 } };
         const in: ColumnInput = .{ .values = col, .schema_elem = &elem, .path_in_schema = &.{"s"}, .codec = .UNCOMPRESSED };
         const enc = (try encodeValuesStrings(a, in, dls, 1, false)) orelse return error.ExpectedEncoding;
         try testing.expectEqual(case.want, enc.encoding);
@@ -2934,19 +2934,19 @@ test "encodeDecimalFlba refuses values exceeding declared precision" {
 
     // 100000.00 is 10^7 unscaled, which requires 6 digits (bound is 10^5 = 100000)
     const bad_values = [_]i128{10_000_000};
-    const col_bad: filter_eval.ColumnT(i128) = .{ .values = &bad_values };
+    const col_bad: column_view.ColumnT(i128) = .{ .values = &bad_values };
     const err = encodeDecimalFlba(arena, col_bad, &elem, &.{}, .UNCOMPRESSED, .{});
     try testing.expectError(error.DecimalValueExceedsPrecision, err);
 
     // Negative overflow: -100000.00 (-10^7)
     const neg_bad_values = [_]i128{-10_000_000};
-    const col_neg_bad: filter_eval.ColumnT(i128) = .{ .values = &neg_bad_values };
+    const col_neg_bad: column_view.ColumnT(i128) = .{ .values = &neg_bad_values };
     const neg_err = encodeDecimalFlba(arena, col_neg_bad, &elem, &.{}, .UNCOMPRESSED, .{});
     try testing.expectError(error.DecimalValueExceedsPrecision, neg_err);
 
     // Within bounds: 999.99 (99999 unscaled)
     const ok_values = [_]i128{ 99_999, -99_999 };
-    const col_ok: filter_eval.ColumnT(i128) = .{ .values = &ok_values };
+    const col_ok: column_view.ColumnT(i128) = .{ .values = &ok_values };
     const ok_res = try encodeDecimalFlba(arena, col_ok, &elem, &.{}, .UNCOMPRESSED, .{});
     try testing.expect(ok_res.bytes.len > 0);
 }
@@ -3032,7 +3032,7 @@ test "encodeDecimalFlba round-trips i128 through decodeColumnAsI128 (DECIMAL(38,
         -5555555555555555555500000001,
         std.math.maxInt(i128) >> 4,
     };
-    const col = filter_eval.ColumnT(i128){ .values = &vals };
+    const col = column_view.ColumnT(i128){ .values = &vals };
     const enc = try encodeDecimalFlba(arena, col, &elem, &[_][]const u8{"cost"}, .UNCOMPRESSED, .{});
     try testing.expectEqual(schema.Type.FIXED_LEN_BYTE_ARRAY, enc.meta.type);
 
@@ -3073,7 +3073,7 @@ test "a dictionary chunk's statistics, taken over its entries, equal those of a 
     opt_i.type = .INT64;
     var opt_f = opt;
     opt_f.type = .DOUBLE;
-    const Case = struct { col: filter_eval.Batch.Column, elem: *const schema.SchemaElement };
+    const Case = struct { col: column_view.Column, elem: *const schema.SchemaElement };
     for ([_]Case{
         .{ .col = .{ .string = .{ .values = strs, .def_levels = defs, .max_def = 1 } }, .elem = &opt },
         .{ .col = .{ .i64 = .{ .values = ints, .def_levels = defs, .max_def = 1 } }, .elem = &opt_i },
@@ -3123,7 +3123,7 @@ test "a coded column encodes to the same bytes as its values, over and past the 
         for (big_codes, 0..) |*c, i| c.* = @intCast(i % distinct_rows);
         const big_vals = try a.alloc([]const u8, n);
         for (big_vals, defs, big_codes) |*x, d, c| x.* = if (d == 1) big_dict[c] else "";
-        const Pair = struct { coded: filter_eval.Batch.Column, plain: filter_eval.Batch.Column };
+        const Pair = struct { coded: column_view.Column, plain: column_view.Column };
         for ([_]Pair{
             .{
                 .coded = .{ .string = .{
@@ -3712,7 +3712,7 @@ test "float statistics leave NaN out of the bounds, count it, and write a zero m
         var vals: [200]T = undefined;
         for (&vals, 0..) |*v, i| v.* = ([_]T{ nan, 0.0, 2.5 })[i % 3];
         const enc = try encodeColumn(a, .{
-            .values = @unionInit(filter_eval.Batch.Column, if (T == f32) "f32" else "f64", .{ .values = &vals }),
+            .values = @unionInit(column_view.Column, if (T == f32) "f32" else "f64", .{ .values = &vals }),
             .schema_elem = &elem,
             .path_in_schema = &.{"f"},
         });
@@ -3722,7 +3722,7 @@ test "float statistics leave NaN out of the bounds, count it, and write a zero m
         // A dictionary without NaN counts none.
         for (&vals, 0..) |*v, i| v.* = ([_]T{ 1.5, 0.0, 2.5 })[i % 3];
         const clean = try encodeColumn(a, .{
-            .values = @unionInit(filter_eval.Batch.Column, if (T == f32) "f32" else "f64", .{ .values = &vals }),
+            .values = @unionInit(column_view.Column, if (T == f32) "f32" else "f64", .{ .values = &vals }),
             .schema_elem = &elem,
             .path_in_schema = &.{"f"},
         });
@@ -3776,7 +3776,7 @@ test "a chunk is cut into pages at the page target, decodes whole, and pages bui
         r.bytes(s);
         strs[i] = s;
     }
-    const Case = struct { values: filter_eval.Batch.Column, t: schema.Type, want: schema.Encoding };
+    const Case = struct { values: column_view.Column, t: schema.Type, want: schema.Encoding };
     const cases = [_]Case{
         .{
             .values = .{ .i64 = .{ .values = ints, .def_levels = defs, .max_def = 1 } },
@@ -3965,9 +3965,9 @@ test "dictionary page boundaries agree for coded and materialized values" {
         .field_id = null,
     };
     const path: []const []const u8 = &.{"s"};
-    const coded_col: filter_eval.Batch.Column = .{ .string = .{ .values = &.{}, .codes = codes, .dict = &dict } };
+    const coded_col: column_view.Column = .{ .string = .{ .values = &.{}, .codes = codes, .dict = &dict } };
     const coded = try encodeColumn(a, .{ .values = coded_col, .schema_elem = &elem, .path_in_schema = path });
-    const plain_col: filter_eval.Batch.Column = .{ .string = .{ .values = vals } };
+    const plain_col: column_view.Column = .{ .string = .{ .values = vals } };
     const plain = try encodeColumn(a, .{ .values = plain_col, .schema_elem = &elem, .path_in_schema = path });
     try testing.expectEqualSlices(u8, plain.bytes, coded.bytes);
     // Long repeated strings still respect the decoded-byte limit used for pruning.
@@ -4000,15 +4000,15 @@ test "a coded column whose dictionary repeats a value encodes to its values' byt
         .field_id = null,
     };
     const path: []const []const u8 = &.{"s"};
-    const coded_col: filter_eval.Batch.Column = .{ .string = .{ .values = &.{}, .codes = &codes, .dict = &dict } };
+    const coded_col: column_view.Column = .{ .string = .{ .values = &.{}, .codes = &codes, .dict = &dict } };
     const coded = try encodeColumn(a, .{ .values = coded_col, .schema_elem = &elem, .path_in_schema = path });
-    const plain_col: filter_eval.Batch.Column = .{ .string = .{ .values = &vals } };
+    const plain_col: column_view.Column = .{ .string = .{ .values = &vals } };
     const plain = try encodeColumn(a, .{ .values = plain_col, .schema_elem = &elem, .path_in_schema = path });
     try testing.expectEqualSlices(u8, plain.bytes, coded.bytes);
     elem.type = .DOUBLE;
-    const fcoded_col: filter_eval.Batch.Column = .{ .f64 = .{ .values = &.{}, .codes = &codes, .dict = &fdict } };
+    const fcoded_col: column_view.Column = .{ .f64 = .{ .values = &.{}, .codes = &codes, .dict = &fdict } };
     const fcoded = try encodeColumn(a, .{ .values = fcoded_col, .schema_elem = &elem, .path_in_schema = path });
-    const fplain_col: filter_eval.Batch.Column = .{ .f64 = .{ .values = &fvals } };
+    const fplain_col: column_view.Column = .{ .f64 = .{ .values = &fvals } };
     const fplain = try encodeColumn(a, .{ .values = fplain_col, .schema_elem = &elem, .path_in_schema = path });
     try testing.expectEqualSlices(u8, fplain.bytes, fcoded.bytes);
 }
@@ -4017,7 +4017,7 @@ const split_path = [_][]const u8{"c"};
 
 /// `values` under a page target small enough (100 rows, 300 bytes) to cut a test-sized chunk into many pages.
 fn splitInput(
-    values: filter_eval.Batch.Column,
+    values: column_view.Column,
     elem: *const schema.SchemaElement,
     codec: schema.CompressionCodec,
 ) ColumnInput {
@@ -4107,7 +4107,7 @@ test "a chunk under a small page target splits into pages that read back as the 
             d.* = @intFromBool(i % 3 != 0);
             v.* = if (d.* == 1) @intCast(i % 20) else 0;
         }
-        const col: filter_eval.Batch.Column = .{ .i64 = .{ .values = vals, .def_levels = defs, .max_def = 1 } };
+        const col: column_view.Column = .{ .i64 = .{ .values = vals, .def_levels = defs, .max_def = 1 } };
         const enc = try encodeColumn(a, splitInput(col, &optional, .UNCOMPRESSED));
         try testing.expect(enc.meta.dictionary_page_offset != null and enc.pages.len > 1);
         try testing.expectEqual(@as(usize, n), try expectPagesWithin(a, enc, limit));
@@ -4124,7 +4124,7 @@ test "a chunk under a small page target splits into pages that read back as the 
             d.* = @intFromBool(i % 7 != 0);
             v.* = if (d.* == 1) try std.fmt.allocPrint(a, "value-{d}-{d}", .{ i, i * i }) else "";
         }
-        const col: filter_eval.Batch.Column = .{ .string = .{ .values = vals, .def_levels = defs, .max_def = 1 } };
+        const col: column_view.Column = .{ .string = .{ .values = vals, .def_levels = defs, .max_def = 1 } };
         const enc = try encodeColumn(a, splitInput(col, &optional, .SNAPPY));
         try testing.expect(enc.pages.len > n / 100);
         const back = try readBack([]const u8, a, enc, .{ .max_def = 1, .max_rep = 0 }, n);
@@ -4181,7 +4181,7 @@ test "a page no page header holds is TooLarge, and a dictionary page none holds 
         d.* = 2;
         v.* = @intCast(i * 1_000_003);
     }
-    const nested: filter_eval.Batch.Column = .{ .i64 = .{
+    const nested: column_view.Column = .{ .i64 = .{
         .values = rvals,
         .def_levels = defs,
         .max_def = 2,
@@ -4319,7 +4319,7 @@ test "numeric dictionaries admit a tenth of present rows in hashed and coded col
                 .precision = null,
                 .field_id = null,
             };
-            const Col = filter_eval.ColumnT(T);
+            const Col = column_view.ColumnT(T);
             const common: Col = .{
                 .values = values,
                 .def_levels = if (nullable) defs else null,
@@ -4330,12 +4330,12 @@ test "numeric dictionaries admit a tenth of present rows in hashed and coded col
             coded.codes = codes;
             coded.dict = dict;
             const plain = try encodeColumn(a, .{
-                .values = @unionInit(filter_eval.Batch.Column, tag, common),
+                .values = @unionInit(column_view.Column, tag, common),
                 .schema_elem = &elem,
                 .path_in_schema = &.{"v"},
             });
             const got = try encodeColumn(a, .{
-                .values = @unionInit(filter_eval.Batch.Column, tag, coded),
+                .values = @unionInit(column_view.Column, tag, coded),
                 .schema_elem = &elem,
                 .path_in_schema = &.{"v"},
             });
@@ -4372,7 +4372,7 @@ test "dictionary Bloom defaults use the entries and an explicit probability wins
     opts.bloom_fpp = 0.000001;
     const explicit = try encodeColumn(a, opts);
     try testing.expect(explicit.bloom.len > enc.bloom.len);
-    const entries: filter_eval.Batch.Column = .{ .i64 = .{ .values = values[0..100] } };
+    const entries: column_view.Column = .{ .i64 = .{ .values = values[0..100] } };
     const expected = (try bloomFilter(a, entries, &elem, 0.01)).?;
     try testing.expectEqualSlices(u8, expected, enc.bloom);
 }
@@ -4390,7 +4390,7 @@ test "dictionary Bloom construction releases every failed allocation" {
                 .precision = null,
                 .field_id = null,
             };
-            const entries: filter_eval.Batch.Column = .{ .i64 = .{ .values = &.{ 1, 4, 9 } } };
+            const entries: column_view.Column = .{ .i64 = .{ .values = &.{ 1, 4, 9 } } };
             const bytes = (try bloomFilter(a, entries, &elem, 0.01)).?;
             defer a.free(bytes);
         }
@@ -4530,7 +4530,7 @@ test "integer samples choose compressed plain or delta with bounded scratch and 
                 elem.repetition_type = if (nullable) .OPTIONAL else .REQUIRED;
                 for ([_]bool{ false, true }) |random_values| {
                     const values = if (random_values) random else ordered;
-                    const col: filter_eval.ColumnT(T) = .{
+                    const col: column_view.ColumnT(T) = .{
                         .values = values,
                         .def_levels = if (nullable) defs else null,
                         .max_def = @intFromBool(nullable),
@@ -4667,7 +4667,7 @@ test "a chunk's statistics merged from its pages are the ones a scan of the whol
         3 => try std.fmt.allocPrint(a, "{d}", .{r.int(u16)}),
         else => "",
     };
-    const Case = struct { col: filter_eval.Batch.Column, elem: schema.SchemaElement };
+    const Case = struct { col: column_view.Column, elem: schema.SchemaElement };
     var u32_elem = base;
     u32_elem.type = .INT32;
     u32_elem.logical_type = .{ .INTEGER = .{ .bitWidth = 32, .isSigned = false } };
@@ -4683,7 +4683,7 @@ test "a chunk's statistics merged from its pages are the ones a scan of the whol
     var bytes_elem = base;
     bytes_elem.type = .BYTE_ARRAY;
     const opt = struct {
-        fn of(comptime T: type, values: []const T, levels: []const u32) filter_eval.ColumnT(T) {
+        fn of(comptime T: type, values: []const T, levels: []const u32) column_view.ColumnT(T) {
             return .{ .values = values, .def_levels = levels, .max_def = 1, .has_nulls = true };
         }
     }.of;

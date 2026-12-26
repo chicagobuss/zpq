@@ -123,37 +123,6 @@ pub const Taken = struct {
     }
 };
 
-/// Marks made where no worker's counters are at hand (a filter leaf), on the thread that ran it. The row-group scan
-/// that called it moves them into its worker's `Timings` (`drain`) before it returns, on the same thread.
-threadlocal var pending: Taken = .{};
-
-pub fn note(p: Path) void {
-    pending.mark(p);
-}
-
-pub fn drain() Taken {
-    const t = pending;
-    pending = .{};
-    return t;
-}
-
-test "taken paths print by name in declaration order, once each" {
-    var t: Taken = .{};
-    t.mark(.ordered_parts);
-    t.mark(.hash_group_by);
-    t.mark(.ordered_parts);
-    var other: Taken = .{};
-    other.mark(.entry_keys);
-    t.merge(other);
-    var buf: [128]u8 = undefined;
-    var w: std.Io.Writer = .fixed(&buf);
-    try t.writeJson(&w);
-    try std.testing.expectEqualStrings("[\"hash_group_by\",\"entry_keys\",\"ordered_parts\"]", w.buffered());
-    note(.dict_filter);
-    try std.testing.expect(drain().has(.dict_filter));
-    try std.testing.expect(drain().bits == 0);
-}
-
 test "taken paths pin u6/u64 mask, row_run_recovered at ordinal 26 and keyed_fold at 27" {
     try std.testing.expect(@typeInfo(Path).@"enum".tag_type == u6);
     try std.testing.expectEqual(@as(u6, 0), @backingInt(Path.hash_group_by));

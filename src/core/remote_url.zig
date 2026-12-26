@@ -430,16 +430,6 @@ const PrefixWriter = struct {
     }
 };
 
-/// Redact already-formatted `text` and emit what fits in the outlet buffer (never unredacted, never edge-leaked).
-pub noinline fn redactEmit(report: ?ReportFn, text: []const u8) void {
-    var stack_buf: [OUTLET_STACK_BYTES]u8 = undefined;
-    const truncated = text.len > stack_buf.len;
-    const take = @min(text.len, stack_buf.len);
-    @memcpy(stack_buf[0..take], text[0..take]);
-    const out = if (truncated) redactTruncatedInPlace(stack_buf[0..take]) else redactInPlace(stack_buf[0..take]);
-    emitRedacted(report, out);
-}
-
 /// The single redacting diagnostic / stderr / trace / log outlet.
 /// Formats up to 16 KiB on the stack and redacts in place. A longer text is formatted again on the heap, so that it
 /// is printed whole. Where there is no room for that it is cut, its final token at its first `?`, so that no signature

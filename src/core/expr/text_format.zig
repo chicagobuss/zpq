@@ -12,10 +12,6 @@ pub fn writeInt(out: *std.ArrayList(u8), gpa: std.mem.Allocator, v: i128) std.me
     try out.appendSlice(gpa, std.fmt.bufPrint(&buf, "{d}", .{v}) catch unreachable);
 }
 
-pub fn writeBool(out: *std.ArrayList(u8), gpa: std.mem.Allocator, v: bool) std.mem.Allocator.Error!void {
-    try out.appendSlice(gpa, if (v) "true" else "false");
-}
-
 /// A DECIMAL's unscaled value at `scale` digits after the point (none, and no point, at scale 0): `0.05`, `-12345.60`, `0.00`.
 pub fn writeDecimal(out: *std.ArrayList(u8), gpa: std.mem.Allocator, unscaled: i128, scale: u8) std.mem.Allocator.Error!void {
     var buf: [48]u8 = undefined;

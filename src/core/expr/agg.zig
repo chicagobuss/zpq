@@ -22,19 +22,8 @@
 
 pub const types = @import("aggregate/types.zig");
 pub const AggFunc = types.AggFunc;
-pub const AggCall = types.AggCall;
-pub const ResultShape = types.ResultShape;
-pub const F64Sum = types.F64Sum;
-pub const resolveResult = types.resolveResult;
-
 pub const scalar_mod = @import("aggregate/scalar.zig");
 pub const prefix16 = scalar_mod.prefix16;
-pub const OutputCol = types.OutputCol;
-pub const u64Lane = scalar_mod.u64Lane;
-
 // ============================================================
 // Tests
 // ============================================================
-
-pub const keys_mod = @import("aggregate/keys.zig");
-pub const KeyArena = keys_mod.KeyArena;

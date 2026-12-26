@@ -37,13 +37,6 @@ pub const Markers = struct {
         self.span_count += 1;
     }
 
-    /// Whether a rewrite of that kind touched `start..end` of the output.
-    pub fn touches(self: *const Markers, start: usize, end: usize) bool {
-        if (self.spans_lost) return true;
-        for (self.spans[0..self.span_count]) |s| if (s[0] < end and start < s[1]) return true;
-        return false;
-    }
-
     pub fn choose(sql: []const u8) error{BadValue}!Markers {
         var m: Markers = .{};
         m.group_len = try pick(&m.group, "__zpq_group_all", sql);

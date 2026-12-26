@@ -1,9 +1,7 @@
 const std = @import("std");
-const schema = @import("../../schema.zig");
 const testing = std.testing;
 const expr_ast = @import("../ast.zig");
 const expr_eval = @import("../eval.zig");
-const filter_ast = @import("../../filter/ast.zig");
 const filter_eval = @import("../../filter/eval.zig");
 
 pub const AggFunc = enum {
@@ -30,67 +28,6 @@ pub const AggFunc = enum {
     /// greatest or least `val` (`AggCall.arg2`), rows with either NULL ignored; `argminmax.zig`.
     arg_max,
     arg_min,
-
-    /// A function only the generic fold and merge (`foldGroupedOne`, `scalar.zig`) run: the specialized strategies
-    /// (dense, coded, owner records, partitioned, sketch) know the original six and decline a query that has one of
-    /// these, so none can reach an arm it was not written for.
-    pub fn extended(f: AggFunc) bool {
-        return switch (f) {
-            .count, .count_distinct, .sum, .min, .max, .avg => false,
-            .var_samp, .var_pop, .stddev_samp, .stddev_pop, .approx_count_distinct, .quantile_cont, .string_agg, .arg_max, .arg_min => true,
-        };
-    }
-};
-
-/// One aggregate call. `arg` is null only for `count(*)`. `where` is
-/// null when there's no FILTER clause (apply to all surviving rows).
-pub const AggCall = struct {
-    func: AggFunc,
-    /// Value expression. Null iff `func == .count` and the source
-    /// was `count(*)`. For other funcs, must be present and resolve
-    /// to a numeric type (i64 / f64).
-    arg: ?expr_ast.Expr,
-    /// Optional FILTER (WHERE ...) predicate. Null = no per-agg gate.
-    where: ?filter_ast.Filter,
-    /// User-supplied alias (or auto-generated if AS was omitted).
-    alias: []const u8,
-    /// Set when AS was omitted: the call's source text (`sum(x)`, `count(*)`), the output name to fall back on when
-    /// the bare function name `alias` defaults to would clash with another output column.
-    default_name: ?[]const u8 = null,
-    /// Result lane resolved at parse time.
-    result: ResultShape,
-    /// Added to every value `sum` folds: `sum(x + c)` folds `x` and adds `c` per value, as many times as there are
-    /// values, so the constant is never materialized per row (see the parser's `sumOffset`).
-    offset: i64 = 0,
-    /// `avg_state(x)`: an avg that answers its mergeable sum and count instead of the mean. It folds exactly as
-    /// `avg(x)` does (same `func` and `result`); only what it answers differs.
-    state: bool = false,
-    /// `min`/`max` of `make_date(col)`, folded over `col` itself (`arg`): the answer is the DATE those days are.
-    as_date: bool = false,
-    /// The quantile `quantile_cont` takes (`median` is 0.5), a constant in [0, 1].
-    q: f64 = 0.5,
-    /// The text `string_agg` puts between values.
-    sep: []const u8 = ",",
-    /// The values `arg_max` and `arg_min` order by; `arg` is what they return.
-    arg2: ?expr_ast.Expr = null,
-};
-
-/// How an aggregate folds, and what it emits in the final 1-row parquet:
-///   - single i64: count, sum/min/max of integer columns
-///   - single f64: sum/min/max of float columns, avg's mean of a non-DECIMAL argument
-///   - exact DECIMAL sum/min/max, and avg's mean of a DECIMAL argument (`Dec.avg`)
-///   - avg_state's pair: `<alias>__sum` (f64, or DECIMAL(38, s)) + `<alias>__count: i64`
-pub const ResultShape = enum {
-    i64,
-    f64,
-    /// avg over a non-DECIMAL argument: a DOUBLE mean, or avg_state's f64 sum and count.
-    avg_f64,
-    /// String (BYTE_ARRAY/UTF8) min/max — bytewise/unsigned order.
-    bytes,
-    /// DECIMAL sum (DECIMAL(38, s)), min or max (the argument's type): exact. See `resultDec`.
-    dec,
-    /// avg over a DECIMAL: the exact sum and count, folded to the mean (`Dec.avg`) or answered as avg_state's pair.
-    avg_dec,
 };
 
 const dec_sum = @import("../../dec_sum.zig");
@@ -302,11 +239,6 @@ pub const AvgState = struct {
         }
         dst.count += src.count;
     }
-
-    pub inline fn sumValue(self: AvgState) ?f64 {
-        if (self.count == 0) return null;
-        return if (self.is_int) @as(f64, @floatFromInt(unpackInt(self.bits))) else unpackFloat(self.bits).result();
-    }
 };
 
 test "F64Sum: Neumaier cancellation, partial-merge correction, signed zero, infinities, NaN" {
@@ -359,104 +291,3 @@ comptime {
     std.debug.assert(@sizeOf(F64Sum) == 16 and @alignOf(F64Sum) == 8);
     std.debug.assert(@sizeOf(AvgState) == 32 and @alignOf(AvgState) == 8);
 }
-
-pub const ResolveError = error{ BadAggArg, UnsupportedAggType };
-
-/// Determine the result shape of an agg call from its function and
-/// arg type. Called at parse time so the AST carries the result
-/// shape forward to accumulator init + finalization.
-pub fn resolveResult(func: AggFunc, arg: ?expr_ast.Expr) ResolveError!ResultShape {
-    if (func != .count) if (arg) |e| if (e.isInterval()) return error.UnsupportedAggType;
-    return switch (func) {
-        .count => .i64,
-        .count_distinct => blk: {
-            _ = arg orelse return error.BadAggArg;
-            break :blk .i64;
-        },
-        .avg => if (arg != null and arg.?.typeOf() == .dec) .avg_dec else .avg_f64,
-        // A DOUBLE whatever the numeric argument (a DECIMAL or an integer is read as one); dates, booleans and text
-        // are DuckDB's binder errors.
-        .var_samp, .var_pop, .stddev_samp, .stddev_pop => blk: {
-            const e = arg orelse return error.BadAggArg;
-            if (e.temporal() != null or e.isBoolean() or e.typeOf() == .str) return error.UnsupportedAggType;
-            break :blk .f64;
-        },
-        // A column only: DuckDB hashes a value at the width its type has there, which an expression's SQL type may not
-        // tell (the parser checks the column's own type against the file).
-        // A DOUBLE whatever the integer or DOUBLE argument; a DECIMAL, a FLOAT (whose answer DuckDB types FLOAT), a date,
-        // a BOOLEAN and text are other types' quantiles.
-        .quantile_cont => blk: {
-            const e = arg orelse return error.BadAggArg;
-            if (e.temporal() != null or e.isBoolean() or e.typeOf() == .str or e.typeOf() == .dec) return error.UnsupportedAggType;
-            if (e.involvesFloat()) return error.UnsupportedAggType;
-            break :blk .f64;
-        },
-        // The argument's own type, as min and max have it: an integer or date or time, a DOUBLE, text. A DECIMAL, a
-        // BOOLEAN and an unsigned 64-bit column are other shapes.
-        .arg_max, .arg_min => blk: {
-            const e = arg orelse return error.BadAggArg;
-            if (e.isBoolean() or e.typeOf() == .dec) return error.UnsupportedAggType;
-            if (e == .col_ref and e.col_ref.unsigned_64) return error.UnsupportedAggType;
-            // A FLOAT computed from a column would come back typed DOUBLE; a bare column keeps its type.
-            if (e != .col_ref and e.involvesFloat()) return error.UnsupportedAggType;
-            break :blk switch (e.typeOf()) {
-                .i64 => .i64,
-                .f64 => .f64,
-                .str => .bytes,
-                .dec => unreachable,
-            };
-        },
-        // Text only: DuckDB casts anything else to text, which zpq has no spelling of that it can match.
-        .string_agg => blk: {
-            const e = arg orelse return error.BadAggArg;
-            if (e.typeOf() != .str or e.isUuid()) return error.UnsupportedAggType;
-            break :blk .bytes;
-        },
-        .approx_count_distinct => blk: {
-            const e = arg orelse return error.BadAggArg;
-            if (e != .col_ref) return error.UnsupportedAggType;
-            break :blk .i64;
-        },
-        .sum => blk: {
-            const e = arg orelse return error.BadAggArg;
-            break :blk switch (e.typeOf()) {
-                .i64 => .i64,
-                .f64 => .f64,
-                .dec => .dec,
-                .str => error.UnsupportedAggType, // sum of strings is meaningless
-            };
-        },
-        .min, .max => blk: {
-            const e = arg orelse return error.BadAggArg;
-            break :blk switch (e.typeOf()) {
-                .i64 => .i64,
-                .f64 => .f64,
-                .dec => .dec,
-                .str => .bytes, // bytewise/unsigned min/max over BYTE_ARRAY
-            };
-        },
-    };
-}
-
-/// Materialize one agg's accumulator into one or two `Batch.Column`s
-/// for the final 1-row output. Allocates from `arena`. Returns a
-/// slice of `OutputCol` (length 1 for every agg but avg_state, length 2
-/// for its split-output shape).
-pub const OutputCol = struct {
-    name: []const u8,
-    col: filter_eval.Batch.Column,
-    /// Parquet physical type — used by the caller to synthesize a
-    /// SchemaElement for the output leaf.
-    parquet_type: schema.Type,
-    type_length: ?i32 = null,
-    /// OPTIONAL in the output schema. Set by the aggregate kind, not by whether this result happens to be NULL, so
-    /// per-file outputs of one query share a schema and re-aggregate together.
-    nullable: bool,
-    distinct: bool = false,
-    /// Annotations carried from a source column whose values pass through unchanged (see `engine.retypeOutputCol`).
-    logical_type: ?schema.LogicalType = null,
-    logical_type_raw: []const u8 = &.{},
-    converted_type: ?schema.ConvertedType = null,
-    /// An exact DECIMAL output: `col` is `.i128` (unscaled) and the leaf is DECIMAL(precision, scale).
-    dec: ?expr_ast.Dec = null,
-};

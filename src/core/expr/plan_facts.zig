@@ -94,19 +94,6 @@ pub fn filterCannotFail(f: filter_ast.Filter) bool {
     };
 }
 
-/// The program a plan of kind `walker` (`float_plan`, `exact_plan`, `exact_tiles`) is made from: the one `e` is tied
-/// to. Null where the plan flattens the tree: `e` has no program, which is a gap the check counts, or the reference is
-/// asked for (`Program.tree_plans`), which is not. A leaf is tied to nothing and a plan of one reads its tree.
-pub fn planFrom(e: Expr, walker: check.Walker) ?*const ast.Ref {
-    if (e.ref()) |r| {
-        if (r.program.tree_plans) return null;
-        check.answered(walker);
-        return r;
-    }
-    check.fallback(e, walker);
-    return null;
-}
-
 /// The interval `e` spans if it is a fault-free integer tree each of whose columns is a bare key of `keys`.
 pub fn range(e: Expr, keys: []const Expr) ?program.Range {
     if (e.ref()) |r| {
@@ -122,77 +109,6 @@ pub fn range(e: Expr, keys: []const Expr) ?program.Range {
 fn keyOf(ci: usize, keys: []const Expr) ?usize {
     for (keys, 0..) |k, i| if (k == .col_ref and k.col_ref.col_idx == ci) return i;
     return null;
-}
-
-/// The lone column `e` reads, if every column reference in `e` targets that column (excluding CASE).
-pub fn singleColRef(e: Expr) ?ast.ColRef {
-    var ref: ?ast.ColRef = null;
-    return if (collectCol(e, &ref)) ref else null;
-}
-
-/// The one column `e` reads, in CASE conditions too; null when it reads none or several.
-pub fn soleColumn(e: Expr) ?usize {
-    var found: ?usize = null;
-    return if (readsOnly(e, &found)) found else null;
-}
-
-fn readsOnly(e: Expr, found: *?usize) bool {
-    return switch (e) {
-        .literal => true,
-        .col_ref => |c| sameColumn(found, c.col_idx),
-        .binop => |b| readsOnly(b.left.*, found) and readsOnly(b.right.*, found),
-        .call => |c| for (c.args) |a| {
-            if (!readsOnly(a.*, found)) break false;
-        } else true,
-        .case_ => |c| for (c.whens) |w| {
-            if (!filterReadsOnly(w.cond, found)) break false;
-            if (w.then) |t| if (!readsOnly(t.*, found)) break false;
-        } else if (c.else_) |x| readsOnly(x.*, found) else true,
-    };
-}
-
-fn filterReadsOnly(f: filter_ast.Filter, found: *?usize) bool {
-    return switch (f) {
-        .and_filter, .or_filter => |c| for (c.children) |child| {
-            if (!filterReadsOnly(child, found)) break false;
-        } else true,
-        .expr => |x| readsOnly(x.left.*, found) and readsOnly(x.right.*, found),
-        .expr_like => |m| readsOnly(m.expr.*, found),
-        .expr_in => |e| readsOnly(e.expr.*, found),
-        .expr_null_check => |m| readsOnly(m.expr.*, found),
-        .lookup => false,
-        inline else => |leaf| sameColumn(found, leaf.col_idx),
-    };
-}
-
-fn sameColumn(found: *?usize, ci: usize) bool {
-    if (found.*) |first| return first == ci;
-    found.* = ci;
-    return true;
-}
-
-/// The lone column index `x` reads across both sides, if any (excluding CASE).
-pub fn singleCompareCol(x: filter_ast.ExprCompare) ?usize {
-    var ref: ?ast.ColRef = null;
-    return if (collectCol(x.left.*, &ref) and collectCol(x.right.*, &ref))
-        (if (ref) |c| c.col_idx else null)
-    else
-        null;
-}
-
-fn collectCol(e: Expr, ref: *?ast.ColRef) bool {
-    return switch (e) {
-        .literal => true,
-        .col_ref => |c| if (ref.*) |p| p.col_idx == c.col_idx else blk: {
-            ref.* = c;
-            break :blk true;
-        },
-        .binop => |b| collectCol(b.left.*, ref) and collectCol(b.right.*, ref),
-        .call => |c| for (c.args) |a| {
-            if (!collectCol(a.*, ref)) break false;
-        } else true,
-        .case_ => false,
-    };
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

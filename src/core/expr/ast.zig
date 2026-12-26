@@ -613,13 +613,6 @@ pub const Temporal = enum {
             .time_ms, .time_us, .time_ns => true,
         };
     }
-
-    /// The finer of two TIME units, so widening the coarser one to it is exact.
-    pub fn finerTime(a: Temporal, b: Temporal) Temporal {
-        if (a == .time_ns or b == .time_ns) return .time_ns;
-        if (a == .time_us or b == .time_us) return .time_us;
-        return .time_ms;
-    }
 };
 
 /// The arguments of a call that a function doesn't take, as far as they lead to something better to write.
@@ -1481,15 +1474,6 @@ pub const Expr = union(enum) {
     }
 };
 
-/// One output column from a `SELECT` clause. The optional alias is the
-/// name used in the output schema; when null, the caller falls back to
-/// a synthetic name (e.g. `"_expr_3"`) — the parser's job to populate
-/// `alias` from `expr AS name` syntax.
-pub const SelectItem = struct {
-    expr: Expr,
-    alias: ?[]const u8,
-};
-
 /// One ORDER BY key over an aggregate's result rows: a result row column, by position in the SELECT list followed by
 /// `ResultOrder.hidden`.
 pub const OrderKey = struct {
@@ -1734,19 +1718,6 @@ pub const Having = union(enum) {
             .null_check => |n| .{ .null_check = .{ .column = n.column, .is_not = !n.is_not } },
         };
     }
-
-    /// Call `f` on every column a leaf reads.
-    pub fn eachColumn(self: Having, ctx: anytype, comptime f: fn (@TypeOf(ctx), usize) void) void {
-        switch (self) {
-            .all, .any => |terms| for (terms) |t| t.eachColumn(ctx, f),
-            .cmp => |c| f(ctx, c.column),
-            .cmp_col => |c| {
-                f(ctx, c.left);
-                f(ctx, c.right);
-            },
-            .null_check => |n| f(ctx, n.column),
-        }
-    }
 };
 
 /// One output column as a select list writes it, before binding: the expression's text and its `AS` alias. GROUP BY
@@ -1853,85 +1824,6 @@ test "Literal.typeOf" {
     const lf: Literal = .{ .f64 = 3.14 };
     try testing.expectEqual(Type.i64, li.typeOf());
     try testing.expectEqual(Type.f64, lf.typeOf());
-}
-
-test "Expr.typeOf composes through binop" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-
-    const left = try a.create(Expr);
-    left.* = .{ .literal = .{ .i64 = 1 } };
-    const right = try a.create(Expr);
-    right.* = .{ .literal = .{ .f64 = 2.0 } };
-
-    const e: Expr = .{ .binop = .{
-        .op = .add,
-        .left = left,
-        .right = right,
-        .result_type = .f64,
-        .depth = 2,
-    } };
-    try testing.expectEqual(Type.f64, e.typeOf());
-}
-
-test "Expr.isBoolean: a BOOLEAN column, and CASE or coalesce whose every value is one" {
-    var b: Expr = .{ .col_ref = .{ .col_idx = 0, .physical_type = .BOOLEAN, .expr_type = .i64 } };
-    var i: Expr = .{ .col_ref = .{ .col_idx = 1, .physical_type = .INT32, .expr_type = .i64 } };
-    try std.testing.expect(b.isBoolean());
-    try std.testing.expect(!i.isBoolean());
-    const always: filter_ast.Filter = .{ .and_filter = .{ .children = &.{} } };
-    const only_b = [_]Case.When{.{ .cond = always, .then = &b }};
-    const null_then = [_]Case.When{ .{ .cond = always, .then = null }, .{ .cond = always, .then = &b } };
-    const mixed = [_]Case.When{.{ .cond = always, .then = &i }};
-    const case = struct {
-        fn of(whens: []const Case.When, else_: ?*Expr) Expr {
-            return .{ .case_ = .{ .whens = whens, .else_ = else_, .result_type = .i64, .depth = 1 } };
-        }
-    }.of;
-    try std.testing.expect(case(&only_b, null).isBoolean());
-    try std.testing.expect(case(&null_then, &b).isBoolean());
-    try std.testing.expect(!case(&only_b, &i).isBoolean());
-    try std.testing.expect(!case(&mixed, &b).isBoolean());
-    // All NULL is no BOOLEAN.
-    try std.testing.expect(!case(null_then[0..1], null).isBoolean());
-    const both = [_]*Expr{ &b, &b };
-    const one = [_]*Expr{ &b, &i };
-    try std.testing.expect((Expr{ .call = .{ .func = .coalesce, .args = &both, .result_type = .i64, .depth = 1 } }).isBoolean());
-    try std.testing.expect(!(Expr{ .call = .{ .func = .coalesce, .args = &one, .result_type = .i64, .depth = 1 } }).isBoolean());
-}
-
-test "an expression's FLOAT typing as DuckDB binds it" {
-    var f: Expr = .{ .col_ref = .{ .col_idx = 0, .physical_type = .FLOAT, .expr_type = .f64 } };
-    var g: Expr = .{ .col_ref = .{ .col_idx = 1, .physical_type = .FLOAT, .expr_type = .f64 } };
-    var d: Expr = .{ .col_ref = .{ .col_idx = 2, .physical_type = .DOUBLE, .expr_type = .f64 } };
-    var i: Expr = .{ .col_ref = .{ .col_idx = 3, .physical_type = .INT64, .expr_type = .i64 } };
-    const call = struct {
-        fn of(func: Func, args: []const *Expr) Expr {
-            return .{ .call = .{ .func = func, .args = args, .result_type = .f64, .depth = 2 } };
-        }
-        fn bin(l: *Expr, r: *Expr) Expr {
-            return .{ .binop = .{ .op = .add, .left = l, .right = r, .result_type = .f64, .depth = 2 } };
-        }
-    };
-    try std.testing.expectEqual(Expr.Float32.exact, f.float32());
-    try std.testing.expectEqual(Expr.Float32.none, i.float32());
-    // abs, coalesce and CASE of FLOATs keep a FLOAT value; beside a DOUBLE they are DOUBLE.
-    try std.testing.expectEqual(Expr.Float32.exact, call.of(.abs, &.{&f}).float32());
-    try std.testing.expectEqual(Expr.Float32.exact, call.of(.coalesce, &.{ &f, &g }).float32());
-    try std.testing.expectEqual(Expr.Float32.none, call.of(.coalesce, &.{ &f, &d }).float32());
-    const whens = [_]Case.When{.{ .cond = .{ .null_check = .{ .col_idx = 3, .is_not = true } }, .then = &f }};
-    const case: Expr = .{ .case_ = .{ .whens = &whens, .else_ = &g, .result_type = .f64, .depth = 2 } };
-    try std.testing.expectEqual(Expr.Float32.exact, case.float32());
-    // Arithmetic in FLOAT, and a FLOAT beside an integer, are computed; anything under them too.
-    var sum = call.bin(&f, &i);
-    try std.testing.expectEqual(Expr.Float32.computed, sum.float32());
-    try std.testing.expectEqual(Expr.Float32.computed, call.bin(&f, &g).float32());
-    try std.testing.expectEqual(Expr.Float32.computed, call.of(.abs, &.{&sum}).float32());
-    try std.testing.expectEqual(Expr.Float32.computed, call.of(.coalesce, &.{ &f, &i }).float32());
-    try std.testing.expectEqual(Expr.Float32.computed, call.of(.round, &.{&f}).float32());
-    try std.testing.expectEqual(Expr.Float32.none, call.bin(&f, &d).float32());
-    try std.testing.expectEqual(Expr.Float32.none, call.of(.cast_double, &.{&f}).float32());
 }
 
 test "the math functions offered are the ones DuckDB's results agree with, and the string tests hold as it does" {

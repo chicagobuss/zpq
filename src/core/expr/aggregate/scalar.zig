@@ -1,13 +1,5 @@
 const text_order = @import("../../bytes.zig");
 pub const prefix16 = text_order.prefix16;
-/// The INT64 lane's form of an unsigned 64-bit value `x` (0 <= x < 2^64): its low 64 bits. By truncation, never an
-/// `@intCast` to u64: that narrowing of an unwrapped `?i128`, bit-cast and widened back, was folded to `x` itself by
-/// the optimizer (ReleaseFast and ReleaseSafe; Debug was right), so a value of 2^63 and up reached an INT64 column
-/// unconverted. No range assertion either: it would hand the optimizer the same fact.
-pub fn u64Lane(x: i128) i64 {
-    return @bitCast(@as(u64, @truncate(@as(u128, @bitCast(x)))));
-}
-
 // ============================================================
 // SIMD inner loops (C4.y).
 //

@@ -160,61 +160,6 @@ fn fallbackChecked(e: ast.Expr, walker: Walker) void {
     }
 }
 
-/// This process's account in the log: 0 not opened, 1 open, 2 closed.
-var account: Atomic(u8) = .init(0);
-
-/// Open this process's account in the log (`open`): the gate expects a `close` for it. A process calls it as it starts.
-pub inline fn begin() void {
-    if (comptime !enabled) return;
-    if (!engaged()) return;
-    if (account.fetchMax(1, .monotonic) == 0) appendLog("open\n");
-}
-
-/// Write this process's counts to the log, `questions walker=answered_by_program/answered_by_tree` and
-/// `deferred reason=count`, and close its account (`close`). A process calls it as it ends, whichever way it ends: a
-/// refusal that exits early is the path a query's answers are most easily lost on. Once only.
-pub inline fn flush() void {
-    if (comptime enabled) flushChecked();
-}
-
-fn flushChecked() void {
-    if (!engaged()) return;
-    if (injected("unclosed")) return;
-    if (account.fetchMax(2, .monotonic) != 1) return;
-    var buf: [512]u8 = undefined;
-    var w: std.Io.Writer = .fixed(&buf);
-    w.writeAll("questions") catch return;
-    var any = false;
-    inline for (@typeInfo(Walker).@"enum".field_names, 0..) |name, i| {
-        const by_program = program_counts[i].load(.monotonic);
-        const by_tree = tree_counts[i].load(.monotonic);
-        if (by_program != 0 or by_tree != 0) {
-            any = true;
-            w.print(" {s}={d}/{d}", .{ name, by_program, by_tree }) catch return;
-        }
-    }
-    if (any) {
-        w.writeAll("\n") catch return;
-        appendLog(w.buffered());
-    }
-    var dbuf: [192]u8 = undefined;
-    var d: std.Io.Writer = .fixed(&dbuf);
-    d.writeAll("deferred") catch return;
-    var any_deferred = false;
-    inline for (@typeInfo(Deferral).@"enum".field_names, 0..) |name, i| {
-        const n = deferred_counts[i].load(.monotonic);
-        if (n != 0) {
-            any_deferred = true;
-            d.print(" {s}={d}", .{ name, n }) catch return;
-        }
-    }
-    if (any_deferred) {
-        d.writeAll("\n") catch return;
-        appendLog(d.buffered());
-    }
-    appendLog("close\n");
-}
-
 /// Whether `ZPQ_EXPR_PARITY_INJECT` names `what`: a negative control for the gate.
 fn injected(comptime what: []const u8) bool {
     const v = getenv("ZPQ_EXPR_PARITY_INJECT") orelse return false;
@@ -707,72 +652,6 @@ pub fn inject(prog: *const program.Program) void {
 
 // ---------------------------------------------------------------------------------------------------------------------
 // The roots a query should have, and what a bind that cannot be checked says
-
-/// The residual filters of the lookups in `f`, then those of theirs: the order the builder makes them roots in.
-fn appendResiduals(
-    a: std.mem.Allocator,
-    out: *std.ArrayList(Expected),
-    f: *const filter_ast.Filter,
-) std.mem.Allocator.Error!void {
-    var queue: std.ArrayList(*const filter_ast.Filter) = .empty;
-    try lookupResiduals(a, &queue, f);
-    var at: usize = 0;
-    while (at < queue.items.len) : (at += 1) {
-        const r = queue.items[at];
-        try out.append(a, .{ .kind = .residual, .index = 0, .tree = .{ .filter = r } });
-        try lookupResiduals(a, &queue, r);
-    }
-}
-
-fn lookupResiduals(
-    a: std.mem.Allocator,
-    queue: *std.ArrayList(*const filter_ast.Filter),
-    f: *const filter_ast.Filter,
-) std.mem.Allocator.Error!void {
-    switch (f.*) {
-        .and_filter, .or_filter => |c| for (c.children) |*child| try lookupResiduals(a, queue, child),
-        .lookup => |l| if (l.residual) |r| try queue.append(a, &r.filter),
-        else => {},
-    }
-}
-
-/// An aggregate's roots as the query holds them (`AggregateRoots.expected`).
-pub fn aggregateExpected(self: program.AggregateRoots, a: std.mem.Allocator) std.mem.Allocator.Error![]const Expected {
-    var out: std.ArrayList(Expected) = .empty;
-    for (self.calls, 0..) |*call, i| {
-        if (call.where) |*w| {
-            try out.append(a, .{ .kind = .agg_where, .index = @intCast(i), .tree = .{ .filter = w } });
-            try appendResiduals(a, &out, w);
-        }
-        const at: u32 = @intCast(i);
-        if (call.arg) |*arg| try out.append(a, .{ .kind = .agg_arg, .index = at, .tree = .{ .expr = arg } });
-        if (call.arg2) |*arg| try out.append(a, .{ .kind = .agg_arg2, .index = at, .tree = .{ .expr = arg } });
-    }
-    for (self.keys, 0..) |*key, i| {
-        try out.append(a, .{ .kind = .key, .index = @intCast(i), .tree = .{ .expr = key } });
-    }
-    if (self.filter) |f| {
-        try out.append(a, .{ .kind = .filter, .index = 0, .tree = .{ .filter = f } });
-        try appendResiduals(a, &out, f);
-    }
-    return out.items;
-}
-
-/// A row query's roots as the query holds them (`RowRoots.expected`).
-pub fn rowExpected(self: program.RowRoots, a: std.mem.Allocator) std.mem.Allocator.Error![]const Expected {
-    var out: std.ArrayList(Expected) = .empty;
-    for (self.items, 0..) |*item, i| {
-        try out.append(a, .{ .kind = .select, .index = @intCast(i), .tree = .{ .expr = &item.expr } });
-    }
-    if (self.filter) |f| {
-        try out.append(a, .{ .kind = .filter, .index = 0, .tree = .{ .filter = f } });
-        try appendResiduals(a, &out, f);
-    }
-    for (self.sort_keys, 0..) |key, i| {
-        try out.append(a, .{ .kind = .row_key, .index = @intCast(i), .tree = .{ .expr = key } });
-    }
-    return out.items;
-}
 
 /// Why a bind did not end with its trees tied to a program.
 pub const Skip = enum { refused, unsupported, tied, unbudgeted };

@@ -166,11 +166,6 @@ pub const SelectionVector = struct {
         return ones << @intCast(shift);
     }
 
-    /// Deselect every row.
-    pub fn clearAll(self: *SelectionVector) void {
-        @memset(self.mask, 0);
-    }
-
     /// Replace this bitmask with `mask AND other`.
     pub fn intersect(self: *SelectionVector, other: *const SelectionVector) void {
         std.debug.assert(self.len == other.len);
@@ -181,19 +176,6 @@ pub const SelectionVector = struct {
     pub fn unionWith(self: *SelectionVector, other: *const SelectionVector) void {
         std.debug.assert(self.len == other.len);
         for (0..self.mask.len) |i| self.mask[i] |= other.mask[i];
-    }
-
-    /// Snapshot the current mask into a fresh copy. Used by OR
-    /// evaluation to save / restore state across two child filters.
-    pub fn cloneAlloc(self: SelectionVector, allocator: std.mem.Allocator) !SelectionVector {
-        const words = try allocator.dupe(u64, self.mask);
-        return .{ .allocator = allocator, .len = self.len, .mask = words };
-    }
-
-    /// Restore from a snapshot (in-place).
-    pub fn copyFrom(self: *SelectionVector, other: *const SelectionVector) void {
-        std.debug.assert(self.len == other.len);
-        @memcpy(self.mask, other.mask);
     }
 };
 

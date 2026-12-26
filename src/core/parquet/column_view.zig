@@ -159,52 +159,9 @@ pub const Column = union(enum) {
         };
     }
 
-    /// The dictionary as a column of its own (one row per entry, no nulls), for evaluating per entry.
-    pub fn dictColumn(self: Column) Column {
-        return switch (self) {
-            inline else => |c, tag| @unionInit(
-                Column,
-                @tagName(tag),
-                .{ .values = c.dict, .unscaled = c.dict_unscaled },
-            ),
-        };
-    }
-
-    /// The dictionary as a column of `dict.len + 1` rows with a trailing null entry, preserving exact DECIMALs.
-    pub fn dictColumnWithNull(self: Column, ra: std.mem.Allocator) !Column {
-        const n = self.dictLen();
-        const dl = try ra.alloc(u32, n + 1);
-        @memset(dl[0..n], 1);
-        dl[n] = 0;
-        return switch (self) {
-            inline else => |cc, tag| blk: {
-                const T = @TypeOf(cc.dict[0]);
-                const vals = try ra.alloc(T, n + 1);
-                @memcpy(vals[0..n], cc.dict);
-                vals[n] = std.mem.zeroes(T);
-                var ext_col: @TypeOf(cc) = .{ .values = vals, .def_levels = dl, .max_def = 1, .has_nulls = true };
-                if (cc.dict_unscaled) |du| ext_col.unscaled = switch (du) {
-                    inline else => |d, dtag| ext: {
-                        const u = try ra.alloc(@TypeOf(d[0]), n + 1);
-                        @memcpy(u[0..n], d);
-                        u[n] = 0;
-                        break :ext @unionInit(Exact, @tagName(dtag), u);
-                    },
-                };
-                break :blk @unionInit(Column, @tagName(tag), ext_col);
-            },
-        };
-    }
-
     pub fn dictLen(self: Column) usize {
         return switch (self) {
             inline else => |c| c.dict.len,
-        };
-    }
-
-    pub fn nullInfo(self: Column) struct { def_levels: ?[]const u32, max_def: u32, max_rep: u32 } {
-        return switch (self) {
-            inline else => |c| .{ .def_levels = c.def_levels, .max_def = c.max_def, .max_rep = c.max_rep },
         };
     }
 };

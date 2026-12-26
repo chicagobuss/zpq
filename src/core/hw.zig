@@ -65,12 +65,6 @@ pub fn forCpu(id: usize) *const Cpu {
     };
 }
 
-/// Diagnostics only: the CPU on which this caller happens to execute can change between calls.
-pub fn current() *const Cpu {
-    if (test_cpu) |*cpu| return cpu;
-    return forCpu(currentId());
-}
-
 /// Stable L1 share and widest cache line in the captured affinity; zero L1 means unknown.
 pub fn l1dBytesPerWorker() usize {
     if (test_cpu) |cpu| return cpu.l1d.bytesPerWorker();
@@ -118,15 +112,6 @@ pub const default_l2_bytes_per_worker: usize = switch (builtin.target.cpu.arch) 
     else => 256 << 10,
 };
 
-/// Shared L3 domain size assumed only when discovery found neither L2 nor L3 (16 MiB typical x86_64/aarch64 server
-/// domain; 4 MiB elsewhere). On hosts that discover L2 without L3 (such as Apple Silicon), the discovered L2 already
-/// represents the last-level cache and this fallback is not substituted. Performance assumption only.
-pub const default_l3_bytes: usize = switch (builtin.target.cpu.arch) {
-    .x86, .x86_64 => 16 << 20,
-    .aarch64, .aarch64_be => 16 << 20,
-    else => 4 << 20,
-};
-
 /// Discovered per-worker L1d size, or `default_l1d_bytes_per_worker` when unknown (`0`).
 pub fn l1dBytesPerWorkerOrDefault() usize {
     const bytes = l1dBytesPerWorker();
@@ -137,15 +122,6 @@ pub fn l1dBytesPerWorkerOrDefault() usize {
 pub fn l2BytesPerWorkerOrDefault() usize {
     const bytes = l2BytesPerWorker();
     return if (bytes == 0) default_l2_bytes_per_worker else bytes;
-}
-
-/// Discovered per-active-worker L3 size, or `default_l3_bytes / @max(1, workers)` when neither L2 nor L3
-/// could be discovered. Discovered L2 with L3 = 0 keeps `0` (Apple Silicon and tight no-L3 test fixtures).
-pub fn l3BytesPerActiveWorkerOrDefault(workers: usize) usize {
-    const l3 = l3BytesPerActiveWorker(workers);
-    if (l3 != 0) return l3;
-    if (l2BytesPerWorker() == 0) return default_l3_bytes / @max(1, workers);
-    return 0;
 }
 
 /// Canonical x86_64 server-like cache fixture (48 KiB L1d / 1 MiB L2 shared by 2 SMT siblings / 32 MiB L3)

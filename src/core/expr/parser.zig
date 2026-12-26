@@ -704,12 +704,6 @@ pub fn isBooleanAggName(name: []const u8) bool {
     return asciiEqIgnoreCase(name, "bool_or") or asciiEqIgnoreCase(name, "bool_and");
 }
 
-/// The aggregate functions SQL names (the ones `resolveAggFunc` knows but `count_distinct`, which SQL spells
-/// `count(DISTINCT x)`, and `avg_state`, which is added here): the one list the SQL front end reads.
-pub fn isSqlAggName(name: []const u8) bool {
-    return !asciiEqIgnoreCase(name, "count_distinct") and (resolveAggFunc(name) != null or asciiEqIgnoreCase(name, "avg_state"));
-}
-
 /// Whether an aggregate takes a second argument after the first: `quantile_cont` needs it, `string_agg` may.
 pub const Second = enum { none, required, optional };
 

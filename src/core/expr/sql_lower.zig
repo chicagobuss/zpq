@@ -778,27 +778,6 @@ pub const Lower = struct {
         return if (ast.Dec.valid(t.precision, t.scale)) .{ .precision = t.precision, .scale = t.scale } else null;
     }
 
-    /// `CAST(<number or NULL> AS <numeric type>)` as a constant of an expression over results; null for anything else.
-    pub fn resultNumber(self: *Lower, node: *const c.LpNode) error{OutOfMemory}!?syntax.PostExpr {
-        if (node.kind != c.LP_EXPR_CAST or node.u.cast.is_try != 0) return null;
-        const type_text = std.mem.trim(u8, std.mem.span(node.u.cast.type_name orelse return null), " ");
-        if (constantIsNull(node) == true) {
-            if (intTarget(type_text)) |t| return .{ .typed = .{ .type = .{ .int = t }, .v = null } };
-            if (decTarget(type_text)) |d| return .{ .typed = .{ .type = .{ .dec = d }, .v = null } };
-            return if (std.ascii.eqlIgnoreCase(type_text, "DOUBLE")) .{ .typed = .{ .type = .float, .v = null } } else null;
-        }
-        const value = self.constant(node) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else null;
-        return switch (value) {
-            .typed_int => |i| .{ .typed = .{ .type = .{ .int = i.type }, .v = i.v } },
-            .typed_dec => |d| .{ .typed = .{
-                .type = .{ .dec = .{ .precision = d.precision, .scale = @intCast(d.v.scale) } },
-                .v = @intCast(d.v.mant),
-            } },
-            .double => |text| .{ .number = text },
-            else => null,
-        };
-    }
-
     fn intTarget(type_text: []const u8) ?IntType {
         const names = .{
             .{ "TINYINT", .i8 },  .{ "SMALLINT", .i16 }, .{ "INTEGER", .i32 },   .{ "INT", .i32 },

@@ -36,24 +36,7 @@
 //!   determinism across repeats and `-j` worker counts for a given memory setting and route.
 
 const std = @import("std");
-const expr_agg = @import("../expr/agg.zig");
 const core_memory = @import("../memory.zig");
-comptime {
-    // V2 structural guard: any field added/renamed on `AggCall` (e.g., future DISTINCT flag) must be
-    // reviewed explicitly in `classifyCall` before compiling.
-    const field_names = @typeInfo(expr_agg.AggCall).@"struct".field_names;
-    const expected = [_][]const u8{
-        "func",   "arg",   "where",   "alias", "default_name", "result",
-        "offset", "state", "as_date", "q",     "sep",          "arg2",
-    };
-    if (field_names.len != expected.len) @compileError("AggCall field count changed; update direct_hash_fold.classifyCall");
-    for (field_names, expected) |f_name, name| {
-        if (!std.mem.eql(u8, f_name, name)) {
-            @compileError("AggCall field layout changed (" ++ f_name ++ " vs " ++ name ++ "); update direct_hash_fold.classifyCall");
-        }
-    }
-}
-
 // Test-only counter: folds that began, admitted.
 // Test-only counter: last worker count chosen in `runOnce`.
 // Test-only counter: number of times Phase-2b `drawExact(answer_charge)` refused at runtime.

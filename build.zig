@@ -486,69 +486,61 @@ fn artifacts(b: *std.Build, cfg: Config, optimize: std.lang.Optimize) Artifacts 
 }
 
 /// Declares what an optimized build of zpq takes from the host, so Zig's scheduler starts such a compile only while the
-/// declared sizes of those running fit the host's memory (`--maxrss`, physical memory by default): on a 16 GB CI runner
-/// all four at once peaked past 20 GB and killed the runner. A host with memory to spare still runs them all together.
-/// Each declares its cold peak resident set plus a fifth: a compile that exceeds its declaration fails its step, so a
-/// declaration at the peak fails builds by chance. The peaks differ by architecture (in GiB, zpq-lambda, zpq-check, zpq
-/// in ReleaseSafe or ReleaseFast, the core tests): 5.8, 6.3, 6.7 and 8.6 on x86_64 (the largest of several cold runs, which
-/// differ by 3%; the figures of an older toolchain and tree were 4.8, 5.1, 5.2 and 7.0, and the core tests then
-/// overshot their declaration), 6.8, 7.5, 7.8 and 11.7 on aarch64, last measured before the x86_64 ones were. They were
-/// measured with the host's architecture the target's, so an aarch64 host or target takes the aarch64 figure, and with
-/// debug info, which a stripped release build leaves out. In 16 GiB, any two x86_64 compiles run together except one
-/// with the core tests, and no three; on a runner that reports 15.6 GiB for its 16 GB, the CLI and zpq-check do not
-/// run together either. aarch64 ones run one at a time. Debug builds skip LLVM and take far less, and macOS hosts keep
-/// the scheduler's default, so neither declares.
+/// declared sizes of those running fit the host's memory (`--maxrss`, physical memory by default). Each declares its
+/// cold peak resident set plus a fifth (`ceil_0.1 GiB`): a compile that exceeds its declaration fails its step, so a
+/// value at the peak fails builds by chance. Values are measured per architecture on Linux with the host's architecture
+/// matching the target's, so an aarch64 host or target takes the aarch64 figure. Steps not yet re-measured keep their
+/// earlier conservative bounds. Debug builds skip LLVM on x86_64 and take far less, and macOS hosts keep the
+/// scheduler's default, so neither declares.
 const LlvmMemory = struct { x86_64: f64, aarch64: f64 };
 const StepMemory = struct { unstripped: LlvmMemory, stripped: LlvmMemory, debug_aarch64: f64 = 0 };
 
-// Measured cold peaks on Linux (Zig 0.17.1) multiplied by 1.20x headroom (`ceil_0.1 GiB`);
+// Measured cold peaks on Linux (Zig 0.17.1, `-j1`) multiplied by 1.20x headroom (`ceil_0.1 GiB`).
+// For slots measured in both ReleaseFast and ReleaseSafe (or parts=1 and parts=8), the larger peak governs.
 // x86_64 measured (unstripped / stripped):
-//   cli:        6.96 unstripped / 3.49 stripped GiB -> 8.4 / 4.2 GiB
-//               4.72 GiB stripped, ReleaseSafe, with both query engines -> 5.7 GiB
-//               8.42 GiB unstripped, ReleaseFast, with both query engines -> 8.9 GiB (1.06x, so that it still runs under 9 GiB)
-//   check:      6.08 unstripped / 3.63 stripped GiB -> 7.3 / 4.4 GiB
-//   lambda:     6.18 unstripped / 3.42 stripped GiB -> 7.5 / 4.2 GiB
-//               4.42 GiB stripped, ReleaseSafe, with both query engines -> 5.3 GiB
-//               8.02 GiB unstripped, ReleaseSafe, with both query engines -> 8.9 GiB (1.11x, so that it still runs under 9 GiB)
-//   libzpq:     7.02 unstripped / 3.80 stripped GiB (ReleaseFast, with both query engines) -> 8.5 / 4.6 GiB
-//               4.66 GiB stripped, ReleaseSafe, with both query engines -> 5.6 GiB
-//   units of the service and of libzpq: 8.86 unstripped GiB, ReleaseSafe, with both query engines -> 10.7 GiB
-//   core_tests: 12.99 GiB unstripped, ReleaseSafe, with both query engines -> 13.9 GiB (1.07x, so that it still runs
-//               under 14 GiB); 7.75 stripped GiB -> 9.3 GiB
-//   fanout:     3.07 unstripped / 1.67 stripped GiB with the coordinator and planner -> 3.7 / 2.1 GiB
-// aarch64 stripped and Debug peaks measured on aarch64-linux (23 GB VM, cold `-j1`; unstripped keeps provisional multipliers):
-//   cli:        6.98 GiB cold, ReleaseFast on x86_64, with both query engines -> 8.4 GiB stripped
-//               11.45 GiB unstripped, ReleaseFast on x86_64, with both query engines -> 13.8 GiB
-//   check:      4.90 GiB cold -> 5.9 GiB stripped
-//               10.02 GiB unstripped, ReleaseSafe on aarch64 -> 12.1 GiB
-//   lambda:     7.07 GiB cold, ReleaseFast on aarch64, with both query engines -> 8.5 GiB stripped
-//               13.03 GiB unstripped, ReleaseFast on aarch64 -> 13.8 GiB
-//               (1.06x, so that it still runs under 14 GiB and fits 15.57 GiB runners)
-//   libzpq:     6.87 GiB cold, ReleaseFast on x86_64, with both query engines -> 8.3 GiB stripped
-//   core_tests: 12.94 GiB cold, ReleaseFast, with both query engines -> 15.5 GiB stripped, and no less unstripped
-//               10.19 GiB cold, Debug, with both query engines -> 12.3 GiB
-//   Debug bin:  6.28 GiB cold (`test-bin` largest LLVM Debug step) -> 7.6 GiB
-const mem_cli: StepMemory = .{ .unstripped = .{ .x86_64 = 8.9, .aarch64 = 13.8 }, .stripped = .{ .x86_64 = 5.7, .aarch64 = 8.4 }, .debug_aarch64 = 7.6 };
-const mem_check: StepMemory = .{ .unstripped = .{ .x86_64 = 7.3, .aarch64 = 12.1 }, .stripped = .{ .x86_64 = 4.4, .aarch64 = 5.9 }, .debug_aarch64 = 7.6 };
-const mem_lambda: StepMemory = .{ .unstripped = .{ .x86_64 = 8.9, .aarch64 = 13.8 }, .stripped = .{ .x86_64 = 5.3, .aarch64 = 8.5 }, .debug_aarch64 = 7.6 };
-const mem_libzpq_shared: StepMemory = .{ .unstripped = .{ .x86_64 = 8.5, .aarch64 = 10.0 }, .stripped = .{ .x86_64 = 5.6, .aarch64 = 8.3 }, .debug_aarch64 = 7.6 };
+//   cli:        4.415 unstripped (RF) / 2.189 stripped (RF; RS 2.173) GiB -> 5.3 / 2.7 GiB
+//   check:      0.951 unstripped (974M) / 0.594 stripped (608M) GiB -> 1.2 / 0.8 GiB
+//   lambda:     4.262 unstripped (RF; RS 3.982) / 2.195 stripped (RS; RF 2.152) GiB -> 5.2 / 2.7 GiB
+//   libzpq:     4.316 unstripped (RF) / 2.186 stripped (RS; RF 2.092) GiB -> 5.2 / 2.7 GiB
+//   core_tests: 7.172 unstripped (RS parts=1) / 3.882 stripped (RS parts=1; parts=8 3.828) GiB -> 8.7 / 4.7 GiB
+//   fanout:     earlier 3.07 unstripped / 1.67 stripped GiB -> 3.7 / 2.1 GiB (test-fanout MaxRSS:3G / 1G)
+// aarch64 measured on Linux (`-j1`; unmeasured slots keep their earlier bounds):
+//   cli:        5.764 unstripped (RF) / 3.510 stripped (RS; RF 3.138) GiB -> 7.0 / 4.3 GiB
+//   check:      1.502 unstripped (RS) / 1.474 stripped (RS) GiB -> 1.9 / 1.8 GiB
+//   lambda:     5.624 unstripped (RF) / 3.492 stripped (RS; RF 3.122) GiB -> 6.8 / 4.2 GiB
+//   libzpq:     5.584 unstripped (RF) / 3.294 stripped (RS; RF 3.038) GiB -> 6.8 / 4.0 GiB
+//   Debug bin:  4.983 GiB (`test-bin` largest LLVM Debug step) -> 6.0 GiB
+//   core_tests (ReleaseSafe) and fanout keep earlier bounds until re-measured on aarch64.
+const mem_cli: StepMemory = .{ .unstripped = .{ .x86_64 = 5.3, .aarch64 = 7.0 }, .stripped = .{ .x86_64 = 2.7, .aarch64 = 4.3 }, .debug_aarch64 = 6.0 };
+const mem_check: StepMemory = .{ .unstripped = .{ .x86_64 = 1.2, .aarch64 = 1.9 }, .stripped = .{ .x86_64 = 0.8, .aarch64 = 1.8 }, .debug_aarch64 = 6.0 };
+const mem_lambda: StepMemory = .{ .unstripped = .{ .x86_64 = 5.2, .aarch64 = 6.8 }, .stripped = .{ .x86_64 = 2.7, .aarch64 = 4.2 }, .debug_aarch64 = 6.0 };
+const mem_libzpq_shared: StepMemory = .{ .unstripped = .{ .x86_64 = 5.2, .aarch64 = 6.8 }, .stripped = .{ .x86_64 = 2.7, .aarch64 = 4.0 }, .debug_aarch64 = 6.0 };
 const mem_libzpq_static = mem_libzpq_shared;
-const mem_core_tests: StepMemory = .{ .unstripped = .{ .x86_64 = 13.9, .aarch64 = 15.5 }, .stripped = .{ .x86_64 = 9.3, .aarch64 = 15.5 }, .debug_aarch64 = 12.3 };
-const mem_fuzz_tests = mem_core_tests;
-// The fan-out tests now link the planner. Use the CLI bounds on aarch64 until measured there.
+const mem_core_tests: StepMemory = .{ .unstripped = .{ .x86_64 = 8.7, .aarch64 = 15.5 }, .stripped = .{ .x86_64 = 4.7, .aarch64 = 15.5 }, .debug_aarch64 = 6.0 };
+// The fuzz build adds LLVM's coverage instrumentation to the core tests, also in Debug: earlier bounds until measured.
+const mem_fuzz_tests: StepMemory = .{
+    .unstripped = .{ .x86_64 = 13.9, .aarch64 = 15.5 },
+    .stripped = .{ .x86_64 = 9.3, .aarch64 = 15.5 },
+    .debug_aarch64 = 12.3,
+};
+// Fan-out tests link the coordinator and planner; keep earlier bounds until re-measured.
 const mem_fanout: StepMemory = .{
-    .unstripped = .{ .x86_64 = 3.7, .aarch64 = mem_cli.unstripped.aarch64 },
-    .stripped = .{ .x86_64 = 2.1, .aarch64 = mem_cli.stripped.aarch64 },
-    .debug_aarch64 = mem_cli.debug_aarch64,
+    .unstripped = .{ .x86_64 = 3.7, .aarch64 = 13.8 },
+    .stripped = .{ .x86_64 = 2.1, .aarch64 = 8.4 },
+    .debug_aarch64 = 7.6,
 };
 const mem_units_core = mem_core_tests;
-// Borrowed provisional ReleaseSafe unit-test bounds (used only with -Dunits-optimize=ReleaseSafe).
+// Unit-test bounds (used only with -Dunits-optimize=ReleaseSafe).
 const mem_units_lambda = mem_lambda;
-const mem_units_cli = mem_cli;
+const mem_units_cli: StepMemory = .{
+    .unstripped = .{ .x86_64 = 8.9, .aarch64 = 13.8 },
+    .stripped = .{ .x86_64 = 5.7, .aarch64 = 8.4 },
+    .debug_aarch64 = 6.0,
+};
 const mem_units_service: StepMemory = .{
-    .unstripped = .{ .x86_64 = 10.7, .aarch64 = mem_libzpq_shared.unstripped.aarch64 },
-    .stripped = mem_libzpq_shared.stripped,
-    .debug_aarch64 = mem_libzpq_shared.debug_aarch64,
+    .unstripped = .{ .x86_64 = 10.7, .aarch64 = 10.0 },
+    .stripped = .{ .x86_64 = 5.6, .aarch64 = 8.3 },
+    .debug_aarch64 = 6.0,
 };
 const mem_units_libzpq = mem_units_service;
 const mem_check_tests = mem_check;
@@ -578,7 +570,8 @@ fn declareLlvmMemory(exe: *std.Build.Step.Compile, optimize: std.lang.Optimize, 
     if (@import("builtin").os.tag != .linux) return;
     const arm = @import("builtin").cpu.arch.isAarch64() or exe.rootModuleTarget().cpu.arch.isAarch64();
     if (optimize == .debug and !always_llvm) {
-        // x86_64 Debug uses the self-hosted backend and skips LLVM; aarch64 Debug uses LLVM (measured 6.28 GiB on test-bin).
+        // x86_64 Debug uses the self-hosted backend and skips LLVM; aarch64 Debug uses LLVM
+        // (measured 4.98 GiB on test-bin).
         if (!arm or mem.debug_aarch64 == 0) return;
         exe.step.max_rss = @intFromFloat(mem.debug_aarch64 * (1 << 30));
         return;

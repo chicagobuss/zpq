@@ -1474,3 +1474,198 @@ test "SliceReader borrow_page skips slice copies inside a page and copies across
         if (!null_want) try testing.expectEqualStrings(want.values[i], v);
     }
 }
+
+fn expectSameColumn(want: filter_eval.Batch.Column, got: filter_eval.Batch.Column) !void {
+    const testing = std.testing;
+    try testing.expectEqual(std.meta.activeTag(want), std.meta.activeTag(got));
+    switch (want) {
+        inline else => |w, tag| {
+            const g = @field(got, @tagName(tag));
+            const T = @typeInfo(@TypeOf(w.values)).pointer.child;
+            try testing.expectEqual(w.values.len, g.values.len);
+            if (T == []const u8) {
+                for (w.values, g.values) |x, y| try testing.expectEqualStrings(x, y);
+                try testing.expectEqual(w.dict.len, g.dict.len);
+                for (w.dict, g.dict) |x, y| try testing.expectEqualStrings(x, y);
+            } else {
+                try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(w.values), std.mem.sliceAsBytes(g.values));
+                try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(w.dict), std.mem.sliceAsBytes(g.dict));
+            }
+            if (w.codes) |c| try testing.expectEqualSlices(u32, c, g.codes.?) else try testing.expect(g.codes == null);
+            if (w.def_levels) |d|
+                try testing.expectEqualSlices(u32, d, g.def_levels.?)
+            else
+                try testing.expect(g.def_levels == null);
+        },
+    }
+}
+
+test "a pooled slice reader reuses its page and decodes the same rows" {
+    const testing = std.testing;
+    const bytes = try metadata.readFileSlice("ci/fixtures/parquet/topn_gather_a.parquet", testing.allocator);
+    defer testing.allocator.free(bytes);
+    var meta = try metadata.open(testing.allocator, bytes);
+    defer meta.deinit(testing.allocator);
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const src: RGSrc = .{ .bytes = bytes, .byte_origin = 0 };
+    const rg = &meta.row_groups.items[1];
+    var pool = SliceScratch.init(testing.allocator);
+    defer pool.deinit();
+    try pool.reserve(1);
+    for (0..rg.columns.items.len) |ci| {
+        var owned = (try SliceReader.init(a, testing.allocator, rg, &meta, src, ci, .{})).?;
+        defer owned.deinit();
+        const n: usize = @intCast(rg.num_rows);
+        const want = try owned.next(a, n);
+        pool.rewind();
+        var pooled = (try SliceReader.initPooled(a, testing.allocator, rg, &meta, src, ci, .{}, &pool)).?;
+        const got = try pooled.next(a, n);
+        try expectSameColumn(want, got);
+        const page_ptr = pooled.scratch.page.ptr;
+        const page_len = pooled.scratch.page.len;
+        pooled.deinit();
+        pool.rewind();
+        if (page_len > 0) {
+            const slot = pool.checkout();
+            try testing.expectEqual(page_ptr, slot.scratch.page.ptr);
+            if (std.debug.runtime_safety) try testing.expectEqual(SliceScratch.reuse_poison, slot.scratch.page[0]);
+            pool.rewind();
+        }
+        var again = (try SliceReader.initPooled(a, testing.allocator, rg, &meta, src, ci, .{}, &pool)).?;
+        defer again.deinit();
+        try expectSameColumn(want, try again.next(a, n));
+    }
+}
+
+test "retained delta pages reset under the decode ledger, including optional levels" {
+    const testing = std.testing;
+    const encoder = @import("../writer/encoder.zig");
+    var build = std.heap.ArenaAllocator.init(testing.allocator);
+    defer build.deinit();
+    const arena = build.allocator();
+    const value_len = 2048;
+    const prefix_len = 2000;
+    const per_page = (1 << 20) / (value_len + 4);
+    const n = per_page * 40 * 5 / 4;
+    const prefix = try arena.alloc(u8, prefix_len);
+    @memset(prefix, 'p');
+    const values = try arena.alloc([]const u8, n);
+    const defs = try arena.alloc(u32, n);
+    for (values, defs, 0..) |*v, *d, i| {
+        const present = i % 5 != 0;
+        d.* = @intFromBool(present);
+        if (!present) {
+            v.* = "";
+            continue;
+        }
+        const buf = try arena.alloc(u8, value_len);
+        @memcpy(buf[0..prefix_len], prefix);
+        _ = std.fmt.bufPrint(buf[prefix_len..], "{d:0>48}", .{i}) catch unreachable;
+        v.* = buf;
+    }
+    const elem: schema.SchemaElement = .{
+        .name = "s",
+        .type = .BYTE_ARRAY,
+        .repetition_type = .OPTIONAL,
+        .type_length = null,
+        .num_children = 0,
+        .scale = null,
+        .precision = null,
+        .field_id = null,
+    };
+    const enc = try encoder.encodeColumn(arena, .{
+        .values = .{ .string = .{
+            .values = values,
+            .def_levels = defs,
+            .max_def = 1,
+            .has_nulls = true,
+        } },
+        .schema_elem = &elem,
+        .path_in_schema = &.{"s"},
+        .codec = .UNCOMPRESSED,
+        .distinct = true,
+        .dictionary_bloom = false,
+        .page_bytes = 1 << 20,
+    });
+    var delta = false;
+    for (enc.meta.encodings.items) |e| if (e == .DELTA_BYTE_ARRAY) {
+        delta = true;
+    };
+    try testing.expect(delta);
+    try testing.expect(enc.pages.len >= 8);
+    var present_bytes: usize = 0;
+    for (values, defs) |v, d| if (d == 1) {
+        present_bytes += v.len;
+    };
+    try testing.expect(present_bytes > core_memory.lean_decode);
+
+    var file_meta = schema.FileMetaData{
+        .version = 2,
+        .schema = .empty,
+        .num_rows = @intCast(n),
+        .created_by = null,
+        .row_groups = .empty,
+    };
+    try file_meta.schema.append(arena, .{
+        .type = null,
+        .type_length = null,
+        .repetition_type = .REQUIRED,
+        .name = "schema",
+        .num_children = 1,
+        .scale = null,
+        .precision = null,
+        .field_id = null,
+    });
+    try file_meta.schema.append(arena, elem);
+    var columns: std.ArrayList(schema.ColumnChunk) = .empty;
+    try columns.append(arena, .{ .file_path = null, .file_offset = 0, .meta_data = enc.meta });
+    try file_meta.row_groups.append(arena, .{
+        .columns = columns,
+        .total_byte_size = @intCast(enc.bytes.len),
+        .num_rows = @intCast(n),
+    });
+
+    var budget: core_memory.SharedBudget = .{ .limit = core_memory.lean_decode };
+    var charged: core_memory.Charged = .{ .child = testing.allocator, .budget = &budget };
+    var pool = SliceScratch.init(charged.allocator());
+    var pool_live = true;
+    defer if (pool_live) pool.deinit();
+    try pool.reserve(1);
+    const src: RGSrc = .{ .bytes = enc.bytes, .byte_origin = 0 };
+    const rg = &file_meta.row_groups.items[0];
+    var reader = (try SliceReader.initPooled(arena, testing.allocator, rg, &file_meta, src, 0, .{}, &pool)).?;
+    var reader_live = true;
+    defer if (reader_live) reader.deinit();
+    const first: usize = @intCast(enc.pages[0].rows);
+    var at: usize = 0;
+    var after_one: usize = 0;
+    const mid = n / 2;
+    while (at < n) {
+        const k = @min(n - at, first);
+        const got = try reader.next(arena, k);
+        if (at == 0) {
+            try testing.expect(got.string.has_nulls);
+            try testing.expectEqual(@as(u32, 1), got.string.max_def);
+            try testing.expectEqual(@as(u32, 0), got.string.def_levels.?[0]);
+            try testing.expectEqualStrings(values[1], got.string.values[1]);
+            after_one = reader.pages.queryCapacity();
+            try testing.expect(after_one > 0);
+        }
+        if (at <= mid and at + k > mid and defs[mid] == 1) {
+            try testing.expectEqualStrings(values[mid], got.string.values[mid - at]);
+        }
+        at += k;
+    }
+    const after_all = reader.pages.queryCapacity();
+    try testing.expect(after_all <= after_one * 2);
+    try testing.expect(after_all < core_memory.lean_decode / 2);
+    try testing.expect(reader.dict_store.?.queryCapacity() < core_memory.lean_decode / 8);
+    try testing.expect(budget.used.load(.monotonic) <= core_memory.lean_decode);
+    reader.deinit();
+    reader_live = false;
+    pool.deinit();
+    pool_live = false;
+    try testing.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
+}

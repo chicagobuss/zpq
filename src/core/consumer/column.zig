@@ -1246,3 +1246,311 @@ test "a widened column keeps every value, or names the first it cannot" {
     try std.testing.expectError(error.DecimalOverflow, scaleUp(i128, a, huge, 100, false, null, 0));
     try expectEqualSlices(i128, &.{0}, try scaleUp(i128, a, huge, 100, false, &.{0}, 1));
 }
+
+fn testPageBytes(arena: std.mem.Allocator, header: schema.PageHeader, body: []const u8) ![]u8 {
+    const thrift = @import("../thrift.zig");
+    var w = thrift.Writer.init(arena);
+    try header.write(&w);
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(arena, w.bytes());
+    try out.appendSlice(arena, body);
+    return out.items;
+}
+
+const fl_test_elem = schema.SchemaElement{
+    .type = .INT32,
+    .type_length = null,
+    .repetition_type = .OPTIONAL,
+    .name = "v",
+    .num_children = 0,
+    .converted_type = null,
+    .logical_type = null,
+    .scale = null,
+    .precision = null,
+    .field_id = null,
+};
+
+fn flEncodePage(arena: std.mem.Allocator, values: []const i32, def: ?[]const u32) ![]u8 {
+    const encoder = @import("../writer/encoder.zig");
+    const enc = try encoder.encodeColumn(arena, .{
+        .values = .{ .i32 = .{ .values = values, .def_levels = def, .max_def = 1 } },
+        .schema_elem = &fl_test_elem,
+        .path_in_schema = &[_][]const u8{"v"},
+        .codec = .UNCOMPRESSED,
+    });
+    return enc.bytes;
+}
+
+const fl_levels = schema.Levels{ .max_def = 1, .max_rep = 0 };
+
+test "a page claiming more values than its chunk is rejected before sizing buffers from the claim" {
+    const testing = std.testing;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const claimed: u32 = 1 << 24;
+    var body: std.ArrayList(u8) = .empty;
+    var run: [8]u8 = undefined; // ULEB128 run header (claimed << 1), then the 1-byte value
+    var n: u32 = claimed << 1;
+    var len: usize = 0;
+    while (true) : (len += 1) {
+        run[len] = @truncate(n & 0x7f);
+        n >>= 7;
+        if (n == 0) break;
+        run[len] |= 0x80;
+    }
+    len += 1;
+    run[len] = 1;
+    len += 1;
+    var prefix: [4]u8 = undefined;
+    std.mem.writeInt(u32, &prefix, @intCast(len), .little);
+    try body.appendSlice(a, &prefix);
+    try body.appendSlice(a, run[0..len]);
+    try body.appendSlice(a, &[_]u8{ 42, 0, 0, 0 });
+    const page = try testPageBytes(a, .{
+        .type = .DATA_PAGE,
+        .uncompressed_page_size = @intCast(body.items.len),
+        .compressed_page_size = @intCast(body.items.len),
+        .crc = null,
+        .data_page_header = .{ .num_values = claimed, .encoding = .PLAIN, .definition_level_encoding = .RLE, .repetition_level_encoding = .RLE },
+        .dictionary_page_header = null,
+        .data_page_header_v2 = null,
+    }, body.items);
+    const optional: schema.Levels = .{ .max_def = 1, .max_rep = 0 };
+    try testing.expectError(error.PageValueCountExceedsChunk, decodeColumnT(i32, a, page, .UNCOMPRESSED, optional, 1));
+
+    const dict_body = [_]u8{ 1, 0, 0, 0, 'a' };
+    const dict_page = try testPageBytes(a, .{
+        .type = .DICTIONARY_PAGE,
+        .uncompressed_page_size = dict_body.len,
+        .compressed_page_size = dict_body.len,
+        .crc = null,
+        .data_page_header = null,
+        .dictionary_page_header = .{ .num_values = 1 << 20, .encoding = .PLAIN, .is_sorted = null },
+        .data_page_header_v2 = null,
+    }, &dict_body);
+    const required: schema.Levels = .{ .max_def = 0, .max_rep = 0 };
+    try testing.expectError(error.DictionaryLargerThanPage, decodeColumnT([]const u8, a, dict_page, .UNCOMPRESSED, required, 1));
+}
+
+test "a required row gate skips an unread page and defaults the unselected slots of a partial page" {
+    const testing = std.testing;
+    const encoder = @import("../writer/encoder.zig");
+    const filter_selection = @import("../filter/selection.zig");
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const levels = schema.Levels{ .max_def = 0, .max_rep = 0 };
+
+    const req_f64 = schema.SchemaElement{
+        .type = .DOUBLE,
+        .type_length = null,
+        .repetition_type = .REQUIRED,
+        .name = "v",
+        .num_children = 0,
+        .converted_type = null,
+        .logical_type = null,
+        .scale = null,
+        .precision = null,
+        .field_id = null,
+    };
+    var one_page: [32]f64 = undefined;
+    for (&one_page, 0..) |*v, i| v.* = @floatFromInt(i + 1);
+    const whole = try encoder.encodeColumn(arena, .{
+        .values = .{ .f64 = .{ .values = &one_page } },
+        .schema_elem = &req_f64,
+        .path_in_schema = &.{"v"},
+        .codec = .UNCOMPRESSED,
+        .dictionary_bloom = false,
+        .distinct = true,
+        .page_rows = 64,
+    });
+    var saw_plain = false;
+    for (whole.meta.encodings.items) |enc_kind| {
+        if (enc_kind == .PLAIN) saw_plain = true;
+        try testing.expect(enc_kind != .RLE_DICTIONARY and enc_kind != .PLAIN_DICTIONARY);
+    }
+    try testing.expect(saw_plain);
+    const full = try decodeColumnT(f64, arena, whole.bytes, .UNCOMPRESSED, levels, one_page.len);
+    var odds_off = try filter_selection.SelectionVector.init(arena, one_page.len);
+    for (0..one_page.len) |i| if (i % 2 == 1) odds_off.set(i, false);
+    const gathered = try decodeColumnTWithOptions(f64, arena, whole.bytes, .UNCOMPRESSED, levels, one_page.len, .{
+        .row_gate = &odds_off,
+    });
+    for (full.values, gathered.values, 0..) |want, got, i| {
+        try testing.expectEqual(if (i % 2 == 0) want else 0, got);
+    }
+
+    const req_i32 = schema.SchemaElement{
+        .type = .INT32,
+        .type_length = null,
+        .repetition_type = .REQUIRED,
+        .name = "v",
+        .num_children = 0,
+        .converted_type = null,
+        .logical_type = null,
+        .scale = null,
+        .precision = null,
+        .field_id = null,
+    };
+    var paged: [32]i32 = undefined;
+    for (&paged, 0..) |*v, i| v.* = @intCast(i + 1);
+    const pages = try encoder.encodeColumn(arena, .{
+        .values = .{ .i32 = .{ .values = &paged } },
+        .schema_elem = &req_i32,
+        .path_in_schema = &.{"v"},
+        .codec = .UNCOMPRESSED,
+        .dictionary_bloom = false,
+        .distinct = true,
+        .page_rows = 16,
+    });
+    const clean = try decodeColumnT(i32, arena, pages.bytes, .UNCOMPRESSED, levels, paged.len);
+    var corrupt = try arena.dupe(u8, pages.bytes);
+    var walker = page_mod.PageReader.init(corrupt, .UNCOMPRESSED, arena);
+    const first = (try walker.peek()) orelse return error.UnexpectedPage;
+    const header_len = first.size - @as(usize, @intCast(first.header.compressed_page_size));
+    try testing.expect(first.header.compressed_page_size > 4);
+    corrupt[walker.pos + header_len + 4] ^= 0xff;
+    const page_rows: usize = @intCast(first.header.data_page_header.?.num_values);
+    var tail = try filter_selection.SelectionVector.init(arena, paged.len);
+    for (0..page_rows) |i| tail.set(i, false);
+    const skipped = try decodeColumnTWithOptions(i32, arena, corrupt, .UNCOMPRESSED, levels, paged.len, .{
+        .row_gate = &tail,
+    });
+    for (clean.values, skipped.values, 0..) |want, got, i| {
+        try testing.expectEqual(if (i < page_rows) 0 else want, got);
+    }
+}
+
+test "fast-levels: all-present OPTIONAL column decodes identically with the flag on" {
+    const testing = std.testing;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var vals: [512]i32 = undefined;
+    for (&vals, 0..) |*v, i| v.* = @intCast(i * 7919);
+    const chunk = try flEncodePage(arena, &vals, null);
+
+    const off = try decodeColumnT(i32, arena, chunk, .UNCOMPRESSED, fl_levels, vals.len);
+    const on = try decodeColumnTWithOptions(i32, arena, chunk, .UNCOMPRESSED, fl_levels, vals.len, .{ .fast_levels = true });
+
+    try testing.expectEqualSlices(i32, &vals, off.values);
+    try testing.expectEqualSlices(i32, &vals, on.values);
+    try testing.expect(off.def_levels != null);
+    for (off.def_levels.?) |d| try testing.expectEqual(@as(u32, 1), d);
+    try testing.expect(on.def_levels == null);
+    try testing.expectEqual(@as(u32, 1), on.max_def);
+    try testing.expect(!on.has_nulls);
+}
+
+test "fast-levels: a page with real nulls still decodes through the ordinary path" {
+    const testing = std.testing;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const n = 300;
+    var vals: [n]i32 = undefined;
+    var def: [n]u32 = undefined;
+    for (0..n) |i| {
+        const is_null = (i % 5) == 0;
+        def[i] = if (is_null) 0 else 1;
+        vals[i] = if (is_null) 0 else @intCast(i * 31 + 1);
+    }
+    const chunk = try flEncodePage(arena, &vals, &def);
+
+    const off = try decodeColumnT(i32, arena, chunk, .UNCOMPRESSED, fl_levels, n);
+    const on = try decodeColumnTWithOptions(i32, arena, chunk, .UNCOMPRESSED, fl_levels, n, .{ .fast_levels = true });
+
+    try testing.expectEqualSlices(i32, &vals, off.values);
+    try testing.expectEqualSlices(i32, &vals, on.values);
+    try testing.expect(on.def_levels != null);
+    try testing.expectEqualSlices(u32, &def, on.def_levels.?);
+    try testing.expect(on.has_nulls);
+}
+
+test "fast-levels: chunk that turns null part-way hands back to the level path" {
+    const testing = std.testing;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const per_page = 256;
+    var p1: [per_page]i32 = undefined;
+    for (&p1, 0..) |*v, i| v.* = @intCast(i * 7919 + 3);
+
+    var p2: [per_page]i32 = undefined;
+    var p2_def: [per_page]u32 = undefined;
+    for (0..per_page) |i| {
+        const is_null = (i % 2) == 1;
+        p2_def[i] = if (is_null) 0 else 1;
+        p2[i] = if (is_null) 0 else @intCast(1_000_000 + i * 13);
+    }
+
+    const page1 = try flEncodePage(arena, &p1, null);
+    const page2 = try flEncodePage(arena, &p2, &p2_def);
+    const chunk = try arena.alloc(u8, page1.len + page2.len);
+    @memcpy(chunk[0..page1.len], page1);
+    @memcpy(chunk[page1.len..], page2);
+
+    const total = per_page * 2;
+    var want_vals: [total]i32 = undefined;
+    var want_def: [total]u32 = undefined;
+    @memcpy(want_vals[0..per_page], &p1);
+    @memcpy(want_vals[per_page..], &p2);
+    @memset(want_def[0..per_page], 1);
+    @memcpy(want_def[per_page..], &p2_def);
+
+    const off = try decodeColumnT(i32, arena, chunk, .UNCOMPRESSED, fl_levels, total);
+    const on = try decodeColumnTWithOptions(i32, arena, chunk, .UNCOMPRESSED, fl_levels, total, .{ .fast_levels = true });
+
+    try testing.expectEqualSlices(i32, &want_vals, off.values);
+    try testing.expectEqualSlices(i32, &want_vals, on.values);
+    try testing.expect(on.def_levels != null);
+    try testing.expectEqualSlices(u32, &want_def, on.def_levels.?);
+    try testing.expect(on.has_nulls);
+}
+
+test "fast-levels: all-present pages on both sides of a null page" {
+    const testing = std.testing;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const per_page = 128;
+    var present: [per_page]i32 = undefined;
+    for (&present, 0..) |*v, i| v.* = @intCast(i * 104729 + 5);
+
+    var mid: [per_page]i32 = undefined;
+    var mid_def: [per_page]u32 = undefined;
+    for (0..per_page) |i| {
+        const is_null = i < 4;
+        mid_def[i] = if (is_null) 0 else 1;
+        mid[i] = if (is_null) 0 else @intCast(500 + i);
+    }
+
+    const pages = [_][]u8{
+        try flEncodePage(arena, &present, null),
+        try flEncodePage(arena, &mid, &mid_def),
+        try flEncodePage(arena, &present, null),
+    };
+    var total_len: usize = 0;
+    for (pages) |p| total_len += p.len;
+    const chunk = try arena.alloc(u8, total_len);
+    var at: usize = 0;
+    for (pages) |p| {
+        @memcpy(chunk[at .. at + p.len], p);
+        at += p.len;
+    }
+
+    const total = per_page * 3;
+    const off = try decodeColumnT(i32, arena, chunk, .UNCOMPRESSED, fl_levels, total);
+    const on = try decodeColumnTWithOptions(i32, arena, chunk, .UNCOMPRESSED, fl_levels, total, .{ .fast_levels = true });
+
+    try testing.expectEqualSlices(i32, off.values, on.values);
+    try testing.expectEqualSlices(u32, off.def_levels.?, on.def_levels.?);
+    try testing.expectEqualSlices(i32, &present, on.values[per_page * 2 ..]);
+    for (on.def_levels.?[per_page * 2 ..]) |d| try testing.expectEqual(@as(u32, 1), d);
+}

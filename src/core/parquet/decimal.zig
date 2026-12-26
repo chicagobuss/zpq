@@ -1457,3 +1457,64 @@ test "a second FLBA DECIMAL dictionary page, after data or after the first, is a
     const good = try chunkForTest(a, &.{ .{ true, 2, &dict }, .{ false, 2, &data } });
     _ = try decodeColumnAsI128(a, good, .UNCOMPRESSED, levels, 2, kind);
 }
+
+test "decimal: INT32/INT64 backings decode round-trip through the encoder" {
+    const encoder = @import("../writer/encoder.zig");
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    { // INT32-backed, scale 2 -> raw / 100
+        const raw = [_]i32{ 12345, -6789, 100, 0, 999999 };
+        const elem = schema.SchemaElement{
+            .type = .INT32,
+            .type_length = null,
+            .repetition_type = .REQUIRED,
+            .name = "value",
+            .num_children = 0,
+            .converted_type = .DECIMAL,
+            .logical_type = null,
+            .scale = 2,
+            .precision = 9,
+            .field_id = null,
+        };
+        const enc = try encoder.encodeColumn(arena, .{
+            .values = .{ .i32 = .{ .values = &raw } },
+            .schema_elem = &elem,
+            .path_in_schema = &[_][]const u8{"value"},
+            .codec = .UNCOMPRESSED,
+        });
+        const kind = kindFromSchema(&elem).?;
+        const col = try decodeColumnAsF64(arena, enc.bytes, .UNCOMPRESSED, .{ .max_def = 0, .max_rep = 0 }, raw.len, kind);
+        const want = [_]f64{ 123.45, -67.89, 1.00, 0.0, 9999.99 };
+        try testing.expectEqual(want.len, col.values.len);
+        for (want, col.values) |w, g| try testing.expectApproxEqAbs(w, g, 1e-9);
+    }
+
+    { // INT64-backed, scale 3
+        const raw = [_]i64{ 1000, -250, 0, 123456789 };
+        const elem = schema.SchemaElement{
+            .type = .INT64,
+            .type_length = null,
+            .repetition_type = .REQUIRED,
+            .name = "value",
+            .num_children = 0,
+            .converted_type = .DECIMAL,
+            .logical_type = null,
+            .scale = 3,
+            .precision = 18,
+            .field_id = null,
+        };
+        const enc = try encoder.encodeColumn(arena, .{
+            .values = .{ .i64 = .{ .values = &raw } },
+            .schema_elem = &elem,
+            .path_in_schema = &[_][]const u8{"value"},
+            .codec = .UNCOMPRESSED,
+        });
+        const kind = kindFromSchema(&elem).?;
+        const col = try decodeColumnAsF64(arena, enc.bytes, .UNCOMPRESSED, .{ .max_def = 0, .max_rep = 0 }, raw.len, kind);
+        const want = [_]f64{ 1.0, -0.25, 0.0, 123456.789 };
+        try testing.expectEqual(want.len, col.values.len);
+        for (want, col.values) |w, g| try testing.expectApproxEqAbs(w, g, 1e-6);
+    }
+}

@@ -775,7 +775,7 @@ pub const ParquetSink = struct {
             try self.emitBytesKind(&magic, .footer_write);
         }
         self.settleCodec();
-        if (profile.enabled) if (self.profiler) |p| p.noteSinkClocks(self.encode_ns, self.sink_ns);
+        if (profile.enabled) if (self.profiler) |p| p.noteSinkEncode(self.encode_ns);
 
         if (self.ext_target == null) {
             self.committed = self.mem_buf.items;

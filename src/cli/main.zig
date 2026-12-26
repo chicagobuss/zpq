@@ -649,7 +649,6 @@ fn runSpine(
         }
         try profile_out.open(init.io);
         var meta = zpq.profile.Meta.discover(env);
-        meta.engine = "spine";
         meta.parallelism = eff_workers;
         meta.query = try commandLine(arena, init.minimal.args);
         const max_mem_limit = options.max_memory orelse zpq.core.system.discoverAvailableMemory(env);

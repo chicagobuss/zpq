@@ -2233,7 +2233,7 @@ test "profile: retry records max failed ledger peak, logical prune once, and pro
         const attempts = [_]c.Attempt{ a0, a1 };
         const plan: c.Plan = .{ .bound = &profiled_bound, .attempts = &attempts };
 
-        const p = try profile.Profiler.create(t.allocator, .{ .sample_interval_ns = 0 }, .{ .engine = "spine", .query = "q" });
+        const p = try profile.Profiler.create(t.allocator, .{ .sample_interval_ns = 0 }, .{ .query = "q" });
         defer p.destroy();
         var bench: Bench = .{ .disk = .{ .files = &.{numbers} } };
         defer bench.out.rows.deinit(t.allocator);
@@ -2259,7 +2259,7 @@ test "profile: retry records max failed ledger peak, logical prune once, and pro
     {
         const attempts = [_]c.Attempt{attemptOf(in_order, 2, &.{})};
         const plan: c.Plan = .{ .bound = &profiled_bound, .attempts = &attempts };
-        const p = try profile.Profiler.create(t.allocator, .{ .sample_interval_ns = 0 }, .{ .engine = "spine", .query = "q" });
+        const p = try profile.Profiler.create(t.allocator, .{ .sample_interval_ns = 0 }, .{ .query = "q" });
         defer p.destroy();
         var bench: Bench = .{ .disk = .{ .files = &.{numbers} } };
         defer bench.out.rows.deinit(t.allocator);

@@ -392,7 +392,6 @@ fn arrowTo(gpa: std.mem.Allocator, q: *const spine.Query, fd: zpq.local_fs.fd_t,
     var state = try q.runIntoProfiled(gpa, out.sink(), timed, profiler);
     try stream.finish();
     state.summary.sink_ns += stream.sink_ns;
-    if (zpq.profile.enabled) if (profiler) |p| p.noteSinkClocks(0, stream.sink_ns);
     return .{
         .state = state,
         .bytes_out = stream.writer.bytes_written,
@@ -444,7 +443,7 @@ fn parquetTo(
     defer file.deinit();
     var state = try q.runIntoProfiled(gpa, file.sink(), timed, profiler);
     file.addTo(&state.summary);
-    if (zpq.profile.enabled) if (profiler) |p| p.noteSinkClocks(file.encode_ns, file.sink_ns);
+    if (zpq.profile.enabled) if (profiler) |p| p.noteSinkEncode(file.encode_ns);
     const output_ns: u64 = if (!timed) 0 else blk: {
         const started = if (file.output_started_ns != 0) file.output_started_ns else @as(i64, @intCast(monoNs()));
         break :blk @intCast(monoNs() - started);
@@ -558,7 +557,6 @@ fn textTo(gpa: std.mem.Allocator, q: *const spine.Query, format: Format, fd: zpq
         return if (err == error.WriteFailed) out.err orelse err else err;
     try out.interface.flush();
     state.summary.sink_ns += out.sink_ns;
-    if (zpq.profile.enabled) if (profiler) |p| p.noteSinkClocks(0, out.sink_ns);
     const output_ns: u64 = if (!timed) 0 else blk: {
         const started = if (out.first_ns != 0) out.first_ns else @as(i64, @intCast(monoNs()));
         break :blk @intCast(monoNs() - started);
@@ -626,7 +624,7 @@ fn toRemote(
     defer file.deinit();
     var state = try q.runIntoProfiled(gpa, file.sink(), options.summary, options.profiler);
     file.addTo(&state.summary);
-    if (zpq.profile.enabled) if (options.profiler) |p| p.noteSinkClocks(file.encode_ns, file.sink_ns);
+    if (zpq.profile.enabled) if (options.profiler) |p| p.noteSinkEncode(file.encode_ns);
     const output_ns: u64 = if (!options.summary) 0 else blk: {
         const started = if (file.output_started_ns != 0) file.output_started_ns else @as(i64, @intCast(monoNs()));
         break :blk @intCast(monoNs() - started);
@@ -4134,7 +4132,6 @@ test "spine cli: --explain with -j 16 and -o emits one JSON object and leaves ou
         const obj = parsed.value.object;
         try std.testing.expectEqual(true, obj.get("ok").?.bool);
         try std.testing.expectEqual(true, obj.get("explain").?.bool);
-        try std.testing.expectEqualStrings("spine", obj.get("engine").?.string);
         try std.testing.expectEqual(@as(i64, 16), obj.get("workers").?.integer);
     }
 }
@@ -5539,7 +5536,7 @@ test "spine cli: --profile and --profile-summary cover SQL, pruning, Parquet, CS
     {
         const sql = try std.fmt.allocPrint(a, "SELECT count(*) AS n, sum(x) AS s FROM '{s}' WHERE g >= 2", .{pq_in});
         defer a.free(sql);
-        const p = try zpq.profile.Profiler.create(a, .{ .sample_interval_ns = 0 }, .{ .engine = "spine", .parallelism = 2, .query = sql });
+        const p = try zpq.profile.Profiler.create(a, .{ .sample_interval_ns = 0 }, .{ .parallelism = 2, .query = sql });
         defer p.destroy();
         var tr: spine.Transport = .{ .gpa = a, .io = io, .env = .empty };
         defer tr.deinit();
@@ -5565,7 +5562,6 @@ test "spine cli: --profile and --profile-summary cover SQL, pruning, Parquet, CS
         try p.writeTrace(a, &trace_aw.writer);
         const trace = try std.json.parseFromSlice(std.json.Value, a, trace_aw.written(), .{});
         defer trace.deinit();
-        try std.testing.expectEqualStrings("spine", trace.value.object.get("otherData").?.object.get("engine").?.string);
         try std.testing.expect(std.mem.indexOf(u8, trace_aw.written(), "\"name\":\"parse_query\"") != null);
         try std.testing.expect(std.mem.indexOf(u8, trace_aw.written(), "\"name\":\"plan\"") != null);
         try std.testing.expect(std.mem.indexOf(u8, trace_aw.written(), "\"name\":\"scan\"") != null);
@@ -5580,7 +5576,6 @@ test "spine cli: --profile and --profile-summary cover SQL, pruning, Parquet, CS
         const parsed = try std.json.parseFromSlice(std.json.Value, a, json_aw.written(), .{});
         defer parsed.deinit();
         const obj = parsed.value.object;
-        try std.testing.expectEqualStrings("spine", obj.get("meta").?.object.get("engine").?.string);
         try std.testing.expect(obj.get("meta").?.object.get("s3_preconnect_ns") == null);
         try std.testing.expect(obj.get("meta").?.object.get("s3_preconnect_opened") == null);
         try std.testing.expect(obj.get("cpu").?.object.get("ledger_peak").?.integer > 0);
@@ -5614,7 +5609,7 @@ test "spine cli: --profile and --profile-summary cover SQL, pruning, Parquet, CS
         defer a.free(sql);
         const pq_out = try std.fmt.allocPrint(a, "{s}/out_{d}.parquet", .{ dir_path, workers });
         defer a.free(pq_out);
-        const p = try zpq.profile.Profiler.create(a, .{ .sample_interval_ns = 0 }, .{ .engine = "spine", .parallelism = workers, .query = sql });
+        const p = try zpq.profile.Profiler.create(a, .{ .sample_interval_ns = 0 }, .{ .parallelism = workers, .query = sql });
         defer p.destroy();
         var tr: spine.Transport = .{ .gpa = a, .io = io, .env = .empty };
         defer tr.deinit();
@@ -5649,7 +5644,7 @@ test "spine cli: --profile and --profile-summary cover SQL, pruning, Parquet, CS
         defer a.free(csv_in);
         const sql = try std.fmt.allocPrint(a, "SELECT count(*) AS n FROM '{s}'", .{csv_in});
         defer a.free(sql);
-        const p = try zpq.profile.Profiler.create(a, .{ .sample_interval_ns = 0 }, .{ .engine = "spine", .parallelism = 1, .query = sql });
+        const p = try zpq.profile.Profiler.create(a, .{ .sample_interval_ns = 0 }, .{ .parallelism = 1, .query = sql });
         defer p.destroy();
         var tr: spine.Transport = .{ .gpa = a, .io = io, .env = .empty };
         defer tr.deinit();
@@ -5683,7 +5678,7 @@ test "spine cli: --profile and --profile-summary cover SQL, pruning, Parquet, CS
         defer a.free(sql);
         const untouched = try std.fmt.allocPrint(a, "{s}/must_not_exist.parquet", .{dir_path});
         defer a.free(untouched);
-        const p = try zpq.profile.Profiler.create(a, .{ .sample_interval_ns = 0 }, .{ .engine = "spine", .parallelism = 2, .query = sql });
+        const p = try zpq.profile.Profiler.create(a, .{ .sample_interval_ns = 0 }, .{ .parallelism = 2, .query = sql });
         defer p.destroy();
         var called = false;
         const Hook = struct {
@@ -5729,7 +5724,7 @@ test "spine cli: --profile and --profile-summary cover SQL, pruning, Parquet, CS
     {
         const bad_sql = try std.fmt.allocPrint(a, "SELECT missing_col FROM '{s}'", .{pq_in});
         defer a.free(bad_sql);
-        const p = try zpq.profile.Profiler.create(a, .{ .sample_interval_ns = 0 }, .{ .engine = "spine", .parallelism = 1, .query = bad_sql });
+        const p = try zpq.profile.Profiler.create(a, .{ .sample_interval_ns = 0 }, .{ .parallelism = 1, .query = bad_sql });
         defer p.destroy();
         var called = false;
         const Hook = struct {
@@ -5769,7 +5764,7 @@ test "spine cli: --profile and --profile-summary cover SQL, pruning, Parquet, CS
         defer a.free(t2);
         const sql = try std.fmt.allocPrint(a, "SELECT id, count(*) AS n FROM (SELECT id FROM '{s}' UNION ALL SELECT id FROM '{s}') WHERE id > 0 GROUP BY id ORDER BY id", .{ t1, t2 });
         defer a.free(sql);
-        const p = try zpq.profile.Profiler.create(a, .{ .sample_interval_ns = 0 }, .{ .engine = "spine", .parallelism = 1, .query = sql });
+        const p = try zpq.profile.Profiler.create(a, .{ .sample_interval_ns = 0 }, .{ .parallelism = 1, .query = sql });
         defer p.destroy();
         var tr: spine.Transport = .{ .gpa = a, .io = io, .env = .empty };
         defer tr.deinit();
@@ -5818,7 +5813,7 @@ test "spine cli: --profile and --profile-summary cover SQL, pruning, Parquet, CS
         defer a.free(sql);
         const out_arrow = try std.fmt.allocPrint(a, "{s}/out.arrow", .{dir_path});
         defer a.free(out_arrow);
-        const p = try zpq.profile.Profiler.create(a, .{ .sample_interval_ns = 0 }, .{ .engine = "spine", .parallelism = 1, .query = sql });
+        const p = try zpq.profile.Profiler.create(a, .{ .sample_interval_ns = 0 }, .{ .parallelism = 1, .query = sql });
         defer p.destroy();
         var tr: spine.Transport = .{ .gpa = a, .io = io, .env = .empty };
         defer tr.deinit();
@@ -5920,7 +5915,7 @@ test "spine cli: --profile and --profile-summary cover SQL, pruning, Parquet, CS
     // 9. One-worker slow-sink GZIP recompression matches file.encode_ns while keeping nested encode/write spans.
     {
         const sql = "SELECT * FROM 'packaging/fixtures/tiny.parquet'";
-        const p = try zpq.profile.Profiler.create(a, .{ .sample_interval_ns = 0 }, .{ .engine = "spine", .parallelism = 1, .query = sql });
+        const p = try zpq.profile.Profiler.create(a, .{ .sample_interval_ns = 0 }, .{ .parallelism = 1, .query = sql });
         defer p.destroy();
         var q: spine.Query = undefined;
         const source: spine.Query.Source = if (enable_sql) .{ .sql = sql } else .{

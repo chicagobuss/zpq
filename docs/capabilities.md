@@ -542,7 +542,6 @@ UPDATE refuses `--explain`.
 |---|---|
 | `ok` | `true` |
 | `explain` | `true` |
-| `engine` | `"spine"` |
 | `workers` | how many workers `-j` allows. A phase uses fewer if its input isn't worth them |
 | `max_memory` | the limit the query would run with, in bytes |
 | `plan` | the plan in lines for people: the operations, and then each attempt with its phases, their workers, what the reader checks of the filter, and the steps. The words can change with every release |

@@ -71,7 +71,6 @@ pub fn run(host: Host, r: *c.Run, sink: c.Sink) !void {
                     .filter_ns = r.summary.filter_ns,
                     .fold_ns = r.summary.fold_ns,
                     .encode_ns = r.summary.encode_ns,
-                    .sink_ns = r.summary.sink_ns,
                 });
                 if (r.summary.row_groups_in > 0) {
                     p.notePrune(.{

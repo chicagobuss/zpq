@@ -434,7 +434,7 @@ test "spine azure: a profile counts the requests and bytes that the store saw" {
     var f: Fixture = undefined;
     try f.start();
     defer f.deinit();
-    const p = try profile.Profiler.create(t.allocator, .{ .sample_interval_ns = 0 }, .{ .engine = "spine" });
+    const p = try profile.Profiler.create(t.allocator, .{ .sample_interval_ns = 0 }, .{});
     defer p.destroy();
     var q: query.Query = undefined;
     try q.initSourceProfiled(t.allocator, .{ .sql = "SELECT count(DISTINCT id) AS n FROM '" ++ az_url ++ "'" }, null, .{ .workers = 2 }, &f.transport, null, p);

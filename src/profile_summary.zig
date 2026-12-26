@@ -613,7 +613,7 @@ test "the text summary says busy, not CPU, and leaves out pruning a write does n
 
 test "the summary omits unmeasured fields and keeps text within 80 columns" {
     if (!profile.enabled) return error.SkipZigTest;
-    const p = try profile.Profiler.create(testing.allocator, .{ .sample_interval_ns = 0 }, .{ .engine = "spine", .query = "SELECT 1" });
+    const p = try profile.Profiler.create(testing.allocator, .{ .sample_interval_ns = 0 }, .{ .query = "SELECT 1" });
     defer p.destroy();
     const t0 = p.epoch_ns;
     const main = p.thread(.main).?;
@@ -643,7 +643,6 @@ test "the summary omits unmeasured fields and keeps text within 80 columns" {
         defer parsed.deinit();
         const obj = parsed.value.object;
         const meta = obj.get("meta").?.object;
-        try testing.expectEqualStrings("spine", meta.get("engine").?.string);
         try testing.expect(meta.get("s3_preconnect_ns") == null);
         try testing.expect(meta.get("s3_preconnect_opened") == null);
         try testing.expect(obj.get("cpu").?.object.get("ledger_peak") != null);

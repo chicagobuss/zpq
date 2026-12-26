@@ -58,6 +58,6 @@
   {"id": "sql_values:refuse:type-tz", "fixture": "sv_mixed", "cli": ["query", "--query", "SELECT count(*) AS n FROM '{path}' WHERE tz = (SELECT tz FROM '{path}' WHERE id = 3)", "--summary=json"], "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS n FROM '{path}' WHERE tz = (SELECT tz FROM '{path}' WHERE id = 3)"}},
   {"id": "sql_values:refuse:type-tn", "fixture": "sv_mixed", "cli": ["query", "--query", "SELECT count(*) AS n FROM '{path}' WHERE tn = (SELECT tn FROM '{path}' WHERE id = 3)", "--summary=json"], "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS n FROM '{path}' WHERE tn = (SELECT tn FROM '{path}' WHERE id = 3)"}},
   {"id": "sql_values:refuse:type-far", "fixture": "sv_mixed", "cli": ["query", "--query", "SELECT count(*) AS n FROM '{path}' WHERE far = (SELECT far FROM '{path}' WHERE id = 3)", "--summary=json"], "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS n FROM '{path}' WHERE far = (SELECT far FROM '{path}' WHERE id = 3)"}},
-  {"id": "sql_values:refuse:explain", "fixture": "sv_mixed", "cli": ["query", "--query", "SELECT id FROM '{path}' WHERE b > (SELECT b FROM '{path}' WHERE id = 3)", "--explain"], "oracle": {"compare": "plan", "holds": {"explain": true, "engine": "spine"}}}
+  {"id": "sql_values:refuse:explain", "fixture": "sv_mixed", "cli": ["query", "--query", "SELECT id FROM '{path}' WHERE b > (SELECT b FROM '{path}' WHERE id = 3)", "--explain"], "oracle": {"compare": "plan", "holds": {"explain": true}}}
  ]
 }

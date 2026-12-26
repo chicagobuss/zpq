@@ -342,7 +342,6 @@ pub const EngineClocks = struct {
     filter_ns: u64 = 0,
     fold_ns: u64 = 0,
     encode_ns: u64 = 0,
-    sink_ns: u64 = 0,
 };
 
 pub const LogicalPrune = struct {
@@ -353,7 +352,6 @@ pub const LogicalPrune = struct {
 };
 
 pub const Meta = struct {
-    engine: ?[]const u8 = null,
     version: []const u8 = build_options.version,
     build_mode: []const u8 = @tagName(builtin.mode),
     target: []const u8 = @tagName(builtin.target.cpu.arch) ++ "-" ++ @tagName(builtin.target.os.tag) ++ "-" ++ @tagName(builtin.target.abi),
@@ -524,9 +522,8 @@ pub const Profiler = struct {
     logical_prune: ?LogicalPrune = null,
     /// Answering-attempt summary clocks (set by `src/spine/drive.zig`).
     engine_clocks: ?EngineClocks = null,
-    /// Sink encode/write clocks from the answering run (set by `ParquetSink.commitFn` / CLI output helpers).
+    /// What the answering run spent on encoding a Parquet file.
     sink_encode_ns: u64 = 0,
-    sink_write_ns: u64 = 0,
     sampler: ?std.Thread = null,
     /// Nonzero once `finish` runs; the sampler sleeps on it as a futex so finishing never waits out a period.
     stop: std.atomic.Value(u32) = .init(0),
@@ -626,9 +623,8 @@ pub const Profiler = struct {
         self.engine_clocks = clocks;
     }
 
-    pub fn noteSinkClocks(self: *Profiler, encode_ns: u64, sink_ns: u64) void {
+    pub fn noteSinkEncode(self: *Profiler, encode_ns: u64) void {
         self.sink_encode_ns = encode_ns;
-        self.sink_write_ns = sink_ns;
     }
 
     pub fn peak(self: *const Profiler, g: Gauge) i64 {
@@ -789,11 +785,6 @@ pub const Profiler = struct {
     pub fn writeMetaJson(self: *const Profiler, w: *std.Io.Writer, max_query: usize) !void {
         const m = self.meta;
         try w.writeByte('{');
-        if (m.engine) |eng| {
-            try w.writeAll("\"engine\":");
-            try writeJsonString(w, eng);
-            try w.writeByte(',');
-        }
         try w.writeAll("\"zpq_version\":");
         try writeJsonString(w, m.version);
         try w.print(",\"build_mode\":\"{s}\",\"target\":\"{s}\",\"cpu_count\":{d},\"parallelism\":{d}," ++
@@ -1099,7 +1090,7 @@ test "a capped trace stops near its cap, stays valid JSON and counts what it lef
 
 test "a trace omits what was not measured and names a plan's attempts" {
     if (!enabled) return error.SkipZigTest;
-    const p = try Profiler.create(testing.allocator, .{ .sample_interval_ns = 0 }, .{ .engine = "spine", .query = "q" });
+    const p = try Profiler.create(testing.allocator, .{ .sample_interval_ns = 0 }, .{ .query = "q" });
     defer p.destroy();
     const t = p.thread(.main).?;
     const t0 = p.epoch_ns;

@@ -938,7 +938,7 @@ test "spine read: a profile counts the requests and bytes that the store saw, an
         f.server.get_bytes = 0;
         f.server.fail = if (fails > 0) "GET /bkt/obj" else null;
         f.server.fails_left = fails;
-        const p = try profile.Profiler.create(t.allocator, .{ .sample_interval_ns = 0 }, .{ .engine = "spine" });
+        const p = try profile.Profiler.create(t.allocator, .{ .sample_interval_ns = 0 }, .{});
         defer p.destroy();
         var q: query.Query = undefined;
         try q.initSourceProfiled(t.allocator, .{ .sql = "SELECT sum(id) AS s FROM '" ++ url ++ "'" }, null, .{ .workers = 2 }, &f.transport, null, p);

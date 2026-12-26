@@ -168,7 +168,9 @@ available runs for each query.
 - **Copies.** A plain copy can keep the statistics of the original file, also those in the page headers. With `--scan-all`
   it leaves them out, and page indexes and copied Bloom filters too.
 - **Diagnostics.** Join summaries count all inputs, printed rows report input file sizes, and some
-  [summary fields](docs/cli-output-contract.md#changes-to-diagnostics-in-070) and [profile details](docs/profiling.md) have changed.
+  [summary and profile fields](docs/cli-output-contract.md#changes-to-diagnostics-in-070) have changed or gone away.
+  A [profile](docs/profiling.md) has the phases, the workers and every request to a store, but no longer single column
+  chunks and pages, the opening of local files, or how many pages zstd compressed at which level.
   `zpq inspect` names a file that it can't read only on stderr, no longer on stdout too. With `--format json` it's still in both.
 - **`--explain`.** It works for every query zpq runs now, not only for aggregates, and prints other fields: `workers`,
   `max_memory` and `plan`, a list of lines for people that can change with every release. `strategy`, `winner`,

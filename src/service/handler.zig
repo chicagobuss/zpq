@@ -346,7 +346,6 @@ pub fn handleWithColumns(io: std.Io, allocator: std.mem.Allocator, env: std.proc
             var query_buf: [MAX_PROFILE_QUERY]u8 = undefined;
             meta.query = zpq.profile.utf8Prefix(zpq.core.remote_url.redactQueriesBuf(&query_buf, trimmed), MAX_PROFILE_QUERY);
             meta.s3_preconnect_ns = pool.preconnect_ns;
-            meta.engine = "spine";
             meta.parallelism = workersOf(req.parallelism, env);
             // Read, not stored: requests on one pool may run at once (libzpq).
             if (pool.initialized.load(.acquire))

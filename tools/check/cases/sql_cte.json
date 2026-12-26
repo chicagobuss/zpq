@@ -3123,7 +3123,7 @@
     "sql": "SELECT id FROM '{fixture:cf}' WHERE g IN (SELECT pk FROM '{fixture:cd}' WHERE pk > 2) ORDER BY id LIMIT 40 OFFSET 5"
    }
   },
-  {"id": "sql_cte:refuse:explain", "fixture": "cf", "cli": ["query", "--query", "WITH c AS (SELECT g FROM '{fixture:cf}') SELECT count(*) AS n FROM c", "--summary=json", "--explain"], "oracle": {"compare": "plan", "holds": {"explain": true, "engine": "spine"}}},
+  {"id": "sql_cte:refuse:explain", "fixture": "cf", "cli": ["query", "--query", "WITH c AS (SELECT g FROM '{fixture:cf}') SELECT count(*) AS n FROM c", "--summary=json", "--explain"], "oracle": {"compare": "plan", "holds": {"explain": true}}},
   {
    "id": "sql_cte:scalar-subquery",
    "fixture": "cf",

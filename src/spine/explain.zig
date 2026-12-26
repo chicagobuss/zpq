@@ -66,7 +66,6 @@ pub const Explain = struct {
         inline for (.{
             .{ "ok", true },
             .{ "explain", true },
-            .{ "engine", "spine" },
             .{ "workers", first.workers },
             .{ "max_memory", if (first.budget.peak == std.math.maxInt(usize)) null else @as(?usize, first.budget.peak) },
         }) |field| {

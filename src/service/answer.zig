@@ -288,7 +288,7 @@ pub fn write(setting: Setting, memory: std.mem.Allocator, asked: spine.FlagQuery
 
         try q.runIntoAt(setting.gpa, file.sink(), true, setting.profiler, &state);
         file.addTo(&state.summary);
-        if (setting.profiler) |p| p.noteSinkClocks(file.encode_ns, file.sink_ns);
+        if (setting.profiler) |p| p.noteSinkEncode(file.encode_ns);
         return prepared.finish();
     }
 
@@ -316,7 +316,7 @@ pub fn write(setting: Setting, memory: std.mem.Allocator, asked: spine.FlagQuery
     defer file.deinit();
     var state = try running.run(setting, file.sink(), true);
     file.addTo(&state.summary);
-    if (setting.profiler) |p| p.noteSinkClocks(file.encode_ns, file.sink_ns);
+    if (setting.profiler) |p| p.noteSinkEncode(file.encode_ns);
 
     // The response is built and size-checked before the file gets its name: if memory or max_result_bytes
     // fails, an earlier file stays untouched.

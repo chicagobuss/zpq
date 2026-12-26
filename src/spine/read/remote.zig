@@ -1063,13 +1063,14 @@ pub fn open(
         const seen = if (pinned != null) snapshot.file(src, i) else null;
         // With the footer at hand no request is due: each range asks for the footer's own version.
         if (seen) |one| {
-            f.object = try .open(t, addr, pinned.?, one.len, one.kept);
-            const ids = try footers.wanted(brief, plan, cuts, one.meta.?);
-            const ready = one.footer != null and one.footer.?.has(ids);
+            const its = try one.afar();
+            f.object = try .open(t, addr, pinned.?, one.len, its.kept);
+            const ids = try footers.wanted(brief, plan, cuts, its.meta);
+            const ready = its.footer != null and its.footer.?.has(ids);
             const bytes: []const u8 = if (ready) &.{} else try learn.remoteBytes(ctx, lease.allocator, src, i);
             defer lease.allocator.free(bytes);
-            f.footer = try footers.forOpen(a, lease.allocator, one, bytes, f.object.len, plan, cuts, src.trusted);
-            f.footer_at = one.len - 8 - one.footer_len;
+            f.footer = try footers.forOpen(a, lease.allocator, its, bytes, f.object.len, plan, cuts, src.trusted);
+            f.footer_at = one.len - 8 - its.footer_len;
         } else {
             var end: store.End = try .fetch(t, lease.allocator, addr, lease.bytes / 8, pinned);
             defer end.deinit();

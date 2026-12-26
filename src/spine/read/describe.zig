@@ -88,16 +88,17 @@ pub fn describeMemory(arena: A, brief: A, entries: []const MemoryFile, name: []c
     const files = try arena.alloc(Snapshot.File, 1);
     const metas = try arena.alloc(schema.FileMetaData, 1);
     const columns = try arena.alloc(Columns, 1);
-    files[0] = .{ .len = found.bytes.len, .whole = found.bytes };
     const footers = !isCsv(name, found.bytes, .auto);
-    if (!footers) {
-        columns[0] = try describeCsvBytes(arena, brief, found.bytes, .{}, use, &files[0], null);
-    } else {
+    const format: Snapshot.Format = if (footers) parquet: {
         const bytes = try metadata.footerOf(found.bytes);
         metas[0] = try footer.schemaOf(arena, bytes, null);
-        files[0].meta = &metas[0];
-        files[0].footer_len = bytes.len;
-    }
+        break :parquet .{ .parquet = .{ .meta = &metas[0], .footer_len = bytes.len } };
+    } else csv: {
+        var cfg: Snapshot.CsvConfig = undefined;
+        columns[0] = try describeCsvBytes(arena, brief, found.bytes, .{}, use, &cfg, null);
+        break :csv .{ .csv = cfg };
+    };
+    files[0] = .{ .format = format, .len = found.bytes.len, .whole = found.bytes };
     var file_arena: std.heap.ArenaAllocator = .init(brief);
     defer file_arena.deinit();
     return finishDescribe(null, arena, &file_arena, paths[0], paths, versions, files, metas, columns, footers, false, true, use.settled, 1, null);
@@ -106,7 +107,10 @@ pub fn describeMemory(arena: A, brief: A, entries: []const MemoryFile, name: []c
 /// A Parquet file without rows, with the columns that all files of `src` settled on. So whoever has it knows the table
 /// as if it had the files. Null for CSV.
 pub fn withoutRows(a: A, src: C.Source) !?[]const u8 {
-    var meta = ((Snapshot.file(src, 0) orelse return null).meta orelse return null).*;
+    var meta = switch ((Snapshot.file(src, 0) orelse return null).format) {
+        .parquet => |its| its.meta.*,
+        .csv => return null,
+    };
     meta.num_rows = 0;
     meta.row_groups = .empty;
     meta.created_by = null;
@@ -124,11 +128,11 @@ fn describeCsvBytes(
     bytes: []const u8,
     csv_opts: csv.Options,
     use: Use,
-    kept: *Snapshot.File,
+    cfg: *Snapshot.CsvConfig,
     diag: ?*Diag,
 ) !Columns {
     const described = try csvFields(arena, brief, bytes, csv_opts, use, diag);
-    kept.csv = described.cfg;
+    cfg.* = described.cfg;
     const types = try arena.alloc(?[]const u8, described.fields.len);
     @memset(types, null);
     const conflicts = try arena.alloc(?C.Source.Conflict, described.fields.len);
@@ -228,7 +232,10 @@ pub fn describeMany(
     for (paths, files, metas, columns, 0..) |path, *kept, *meta, *own, i| {
         _ = file_arena.reset(.free_all);
         errdefer if (diag) |d| if (d.input == null) Diag.keepInput(d, path, null);
-        const like: ?*const schema.FileMetaData = if (i > 0 and files[i - 1].meta != null) &metas[i - 1] else null;
+        const like: ?*const schema.FileMetaData = if (i == 0) null else switch (files[i - 1].format) {
+            .parquet => |its| its.meta,
+            .csv => null,
+        };
         const place: ?Endings.Kept = if (endings) |all| .{ .endings = all, .ending = &places[i] } else null;
         if (cloud != null) {
             var end = (ahead.take(i) catch |err| return switch (err) {
@@ -245,11 +252,13 @@ pub fn describeMany(
             end.trim();
             meta.* = footer.schemaOf(arena, end.footer(), like) catch |err| return footer.invalid(diag, path, err);
             kept.* = .{
-                .meta = meta,
+                .format = .{ .parquet = .{
+                    .meta = meta,
+                    .footer_len = end.footer_len,
+                    .span = pieces.items[i].span,
+                    .kept = place,
+                } },
                 .len = end.len(),
-                .footer_len = end.footer_len,
-                .span = pieces.items[i].span,
-                .kept = place,
                 .address = all_addrs.items[i],
             };
             continue;
@@ -259,23 +268,24 @@ pub fn describeMany(
         defer file.unmap();
         versions[i] = try arena.dupe(u8, &@import("local.zig").version(file.stamp));
         if (pieces.items[i].version) |want| if (!std.mem.eql(u8, want, versions[i])) return error.SourceChanged;
-        kept.* = .{ .len = file.bytes.len, .span = pieces.items[i].span };
         if (isCsv(path, file.bytes, input_format)) {
             footers = false;
             var its_use = use;
             its_use.csv_file = file;
-            own.* = try describeCsvBytes(arena, brief, file.bytes, csv_opts, its_use, kept, diag);
+            var cfg: Snapshot.CsvConfig = undefined;
+            own.* = try describeCsvBytes(arena, brief, file.bytes, csv_opts, its_use, &cfg, diag);
+            kept.* = .{ .format = .{ .csv = cfg }, .len = file.bytes.len };
         } else {
             const bytes = metadata.footerOf(file.bytes) catch |err| return footer.invalid(diag, path, err);
             meta.* = footer.schemaOf(arena, bytes, like) catch |err| return footer.invalid(diag, path, err);
-            kept.meta = meta;
-            kept.footer_len = bytes.len;
+            var its: Snapshot.Parquet = .{ .meta = meta, .footer_len = bytes.len, .span = pieces.items[i].span };
             // Opening the file again costs more than a copy, but not than one of any size.
             if (place != null and bytes.len <= 64 << 10) {
                 const at = file.bytes.len - 8 - bytes.len;
                 place.?.endings.keep(place.?.ending, bytes, at, at);
-                kept.kept = place;
+                its.kept = place;
             }
+            kept.* = .{ .format = .{ .parquet = its }, .len = file.bytes.len };
         }
         file.intact(path) catch return error.SourceChanged;
         warm.described(i);
@@ -324,9 +334,13 @@ fn finishDescribe(
     };
     // Parquet files may each store a column their own way. A CSV file has only the types we inferred.
     if (footers) snapshot.apart = try settle(transport, arena, file_arena, source, metas, settled, diag);
-    for (metas, files, columns, 0..) |*meta, *kept, *own, i| if (kept.meta != null) {
-        const same = i > 0 and files[i - 1].meta != null and meta.schema.items.ptr == metas[i - 1].schema.items.ptr;
-        own.* = if (same) columns[i - 1] else try parquetColumns(arena, meta);
+    for (metas, files, columns, 0..) |*meta, *kept, *own, i| switch (kept.format) {
+        .parquet => {
+            const same = i > 0 and files[i - 1].format == .parquet and
+                meta.schema.items.ptr == metas[i - 1].schema.items.ptr;
+            own.* = if (same) columns[i - 1] else try parquetColumns(arena, meta);
+        },
+        .csv => {},
     };
     const all = try columns[0].dupe(arena);
     for (columns[1..], columns[0 .. columns.len - 1], 1..) |next, last, i| {

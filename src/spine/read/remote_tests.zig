@@ -484,7 +484,7 @@ test "spine read: a remote footer takes little more memory than it has bytes" {
         budget.spare = endings.spare();
         budget.limit = footer + footer / 8;
         const src = try read.describe(&f.transport, a, charged.allocator(), if (kept) &endings else null, url);
-        try t.expectEqual(footer, snapshot.file(src, 0).?.footer_len);
+        try t.expectEqual(footer, snapshot.file(src, 0).?.format.parquet.footer_len);
         const known = try read.learn(&f.transport, a, charged.allocator(), src, &.{.of(0)}, null);
         try t.expectEqual(groups.len, known.facts.?.segments.?);
         try t.expect(footer > 200 << 10);

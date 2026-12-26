@@ -848,7 +848,7 @@ fn unlike(a: A, dir: []const u8, used: bool) !struct { bytes: []u8, group: parqu
     }
     const src = try read.describe(null, a, t.allocator, null, try std.fmt.allocPrint(a, "{s}/*.parquet", .{dir}));
     const meta = try a.create(@import("../../core/schema.zig").FileMetaData);
-    meta.* = @import("snapshot.zig").file(src, 0).?.meta.?.*;
+    meta.* = @import("snapshot.zig").file(src, 0).?.format.parquet.meta.*;
     const whole = try @import("footer_tools.zig").whole(a, src.paths[0]);
     meta.row_groups = whole.row_groups;
     const plan: C.ReadPlan = .{

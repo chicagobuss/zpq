@@ -126,7 +126,7 @@ test "spine read: columns settle as they would with every footer parsed whole" {
         const known = try read.learn(null, a, t.allocator, src, &.{ .of(0), .of(1) }, null);
         for (want, 0..) |*meta, i| {
             for ([_]C.Source{ src, known }) |one| {
-                const got = snapshot.file(one, i).?.meta.?;
+                const got = snapshot.file(one, i).?.format.parquet.meta;
                 try t.expectEqualDeep(meta.schema.items, got.schema.items);
                 try t.expectEqualDeep(meta.stored, got.stored);
             }
@@ -149,9 +149,9 @@ test "spine read: files that spell their schema alike have it once" {
     }
     const folder = try tmp.dir.realPathFileAlloc(t.io, ".", a);
     const src = try read.describe(null, a, t.allocator, null, try std.fs.path.join(a, &.{ folder, "*.parquet" }));
-    const first = snapshot.file(src, 0).?.meta.?;
+    const first = snapshot.file(src, 0).?.format.parquet.meta;
     for (1..4) |i| {
-        const meta = snapshot.file(src, i).?.meta.?;
+        const meta = snapshot.file(src, i).?.format.parquet.meta;
         try t.expectEqual(first.schema.items.ptr, meta.schema.items.ptr);
         try t.expectEqual(first.leaf_index, meta.leaf_index);
     }
@@ -304,7 +304,7 @@ test "spine read: learning from a local file takes far less memory than its foot
     try write(a, tmp.dir, "0.parquet", .signed, &groups);
     const path = try std.fs.path.join(a, &.{ try tmp.dir.realPathFileAlloc(t.io, ".", a), "0.parquet" });
     const src = try read.describe(null, a, t.allocator, null, path);
-    const footer = snapshot.file(src, 0).?.footer_len;
+    const footer = snapshot.file(src, 0).?.format.parquet.footer_len;
     const room = try a.alloc(u8, footer / 4);
     var brief: std.heap.FixedBufferAllocator = .init(room);
     const known = try read.learn(null, a, brief.allocator(), src, &.{.of(0)}, null);
@@ -436,7 +436,7 @@ test "spine read: with several threads for the footers of many files all is as w
                 try t.expectEqual(one.facts.?.segments, known.facts.?.segments);
                 try t.expectEqualSlices(?u64, one.facts.?.unpacked, known.facts.?.unpacked);
                 for (snapshot.all(one).?.files, snapshot.all(known).?.files) |x, y| {
-                    try t.expectEqualDeep(x.footer.?.kept, y.footer.?.kept);
+                    try t.expectEqualDeep(x.format.parquet.footer.?.kept, y.format.parquet.footer.?.kept);
                 }
             } else want = known;
             // The least memory that is enough for one thread is enough for several, and so is any more.

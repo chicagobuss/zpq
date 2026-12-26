@@ -908,13 +908,17 @@ pub const Query = struct {
         const weights = try arena.alloc(u64, files.len);
         const versions = try arena.alloc(?[]const u8, files.len);
         for (files, 0..) |file, i| {
-            const kept = (file.footer orelse return error.CannotSplit).kept;
+            const its = switch (file.format) {
+                .parquet => |its| its,
+                .csv => return error.CannotSplit,
+            };
+            const kept = (its.footer orelse return error.CannotSplit).kept;
             counts[i] = kept.groups.len;
             weights[i] = 0;
             for (0..kept.groups.len) |n| {
                 var scratch = std.heap.ArenaAllocator.init(brief);
                 defer scratch.deinit();
-                const group = try kept.few(scratch.allocator(), file.meta.?, n, kept.columns);
+                const group = try kept.few(scratch.allocator(), its.meta, n, kept.columns);
                 for (group.columns.items) |chunk| {
                     const meta = chunk.meta_data orelse return error.BadMetadata;
                     weights[i] +|= std.math.cast(u64, meta.total_compressed_size) orelse return error.BadMetadata;

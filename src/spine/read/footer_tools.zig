@@ -26,9 +26,9 @@ pub fn learned(ctx: ?*anyopaque, a: A, src: C.Source) !C.Source {
 /// Change what the footer of the first file says of column `id`, for everyone who has `src`. `how.change` is called
 /// with each row group's number and the column's statistics there.
 pub fn restate(ctx: ?*anyopaque, a: A, src: C.Source, id: usize, how: anytype) !void {
-    const file = @constCast(&snapshot.all(src).?.files[0]);
+    const file = &@constCast(&snapshot.all(src).?.files[0]).format.parquet;
     if (file.footer == null or !file.footer.?.has(&.{@intCast(id)}))
-        file.footer = snapshot.file(try learned(ctx, a, src), 0).?.footer;
+        file.footer = snapshot.file(try learned(ctx, a, src), 0).?.format.parquet.footer;
     const footer = &file.footer.?;
     const groups = try a.dupe(@TypeOf(footer.kept.groups[0]), footer.kept.groups);
     for (groups, 0..) |*group, n| {

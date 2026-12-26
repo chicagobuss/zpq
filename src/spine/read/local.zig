@@ -50,7 +50,10 @@ pub fn map(path: []const u8, seen: ?[]const u8) !fs.Mapped {
 
 /// Say what is wrong in a CSV file that couldn't be read to its end: it is read again up to there.
 pub fn explainCsv(a: std.mem.Allocator, source: C.Source, at: C.Place, err: anyerror, diag: *Diag) void {
-    const cfg = (snapshot.file(source, at.file) orelse return).csv orelse return;
+    const cfg = switch ((snapshot.file(source, at.file) orelse return).format) {
+        .csv => |cfg| cfg,
+        .parquet => return,
+    };
     const file = map(if (source.paths.len == 0) source.name else source.paths[at.file], snapshot.version(source, at.file)) catch return;
     defer file.unmap();
     const failure = csv.firstFailure(a, file.bytes, source.schema, cfg, at.column) orelse return;
@@ -75,14 +78,20 @@ fn askBloom(
     const bytes = try lease.allocator.alloc([]const u8, files.len);
     defer lease.allocator.free(bytes);
     for (files, feet, bytes) |*f, *foot, *all| {
-        foot.* = if (f.csv == null) &f.footer else null;
+        foot.* = switch (f.format) {
+            .parquet => |*footer| footer,
+            .csv => null,
+        };
         all.* = f.backing.slice();
     }
     var from: bloom.Local = .{ .files = bytes };
     const out = try bloom.ask(a, lease.allocator, feet, plan, cuts, lease.bytes, &from, null);
-    if (out.asked) for (files, 0..) |*f, i| if (f.csv == null) f.backing.intact(f.path) catch |err| {
-        lent.fail(0, .{ .file = i });
-        return err;
+    if (out.asked) for (files, 0..) |*f, i| switch (f.format) {
+        .parquet => f.backing.intact(f.path) catch |err| {
+            lent.fail(0, .{ .file = i });
+            return err;
+        },
+        .csv => {},
     };
     return out;
 }
@@ -121,24 +130,47 @@ const Backing = union(enum) {
 const File = struct {
     path: []const u8,
     backing: Backing,
-    footer: footers.Footer = undefined,
-    /// Only of a CSV file.
-    csv: ?csv.Reading = null,
+    format: union(snapshot.Kind) { parquet: footers.Footer, csv: csv.Reading },
 };
-/// Segment `n` of the source: row group `at` of its file, or some of its rows, or a part of a CSV file.
+/// Segment `n` of the source.
 const Piece = struct {
     file: *const File,
     n: usize,
-    at: usize,
-    csv: ?csv.Part = null,
-    /// The position of its row group's first row, if the rows before that are known and can be counted.
-    first: ?i64 = null,
-    /// The cuts leave no row, as far as its footer says, or a Bloom filter of its columns.
-    nothing: bool = false,
-    /// It was the Bloom filter.
-    by_bloom: bool = false,
-    /// If it is one of several of its row group.
-    part: ?Part = null,
+    /// The cuts leave no row, as far as is known before any of it is read.
+    nothing: bool,
+    /// Of the file's own format.
+    format: union(snapshot.Kind) { parquet: Group, csv: Lines },
+
+    /// A row group, or some of its rows.
+    const Group = struct {
+        footer: *const footers.Footer,
+        at: usize,
+        /// The position of its first row, if the rows before that are known and can be counted.
+        first: ?i64 = null,
+        /// It was a Bloom filter that said that the cuts leave no row.
+        by_bloom: bool = false,
+        /// If this is one of several pieces of it.
+        part: ?Part = null,
+
+        /// How many of the row group's rows are the piece's own.
+        fn rows(g: Group) !usize {
+            const all = try g.footer.kept.groups[g.at].count();
+            return if (g.part) |part| (part.to orelse all) - part.from else all;
+        }
+
+        /// Whether the row group began in an earlier piece.
+        fn goesOn(g: Group) bool {
+            return if (g.part) |part| part.from > 0 else false;
+        }
+
+        /// Whether it has rows enough for two pieces. This takes none of its columns' entries.
+        fn isLarge(g: Group) bool {
+            return split.isLarge(g.footer.kept.groups[g.at].count() catch return false);
+        }
+    };
+
+    /// A part of a CSV file.
+    const Lines = struct { reading: *const csv.Reading, part: csv.Part };
 
     const Part = struct {
         from: usize,
@@ -153,17 +185,6 @@ const Piece = struct {
     /// No row of a row group is wanted, says its dictionary: `ruled_out` before any was looked at, which doesn't count
     /// as scanned, or as soon as the WHERE was worked out for all that is in it.
     const Found = enum(u8) { nothing_yet, ruled_out, none_passes };
-
-    /// How many of its row group's rows are its own.
-    fn rows(p: Piece) !usize {
-        const all = try p.file.footer.kept.groups[p.at].count();
-        return if (p.part) |part| (part.to orelse all) - part.from else all;
-    }
-
-    /// Whether its row group began in an earlier piece.
-    fn goesOn(p: Piece) bool {
-        return if (p.part) |part| part.from > 0 else false;
-    }
 };
 const Worker = struct {
     scratch: Scratch,
@@ -225,11 +246,25 @@ const Worker = struct {
         w.tiles.close();
         w.idle = true;
     }
-    /// Whether its readers are just where `p` begins, since it has read the piece before.
-    fn isAt(w: *const Worker, p: *const Piece) bool {
-        const part = p.part orelse return false;
+    /// Whether its readers are just where `g` begins, since it has read the piece before.
+    fn isAt(w: *const Worker, g: *const Piece.Group) bool {
+        const part = g.part orelse return false;
         const at = w.tiles.at orelse return false;
-        return part.from > 0 and at == part.from and w.piece.file == p.file and w.piece.at == p.at;
+        return part.from > 0 and at == part.from and switch (w.piece.format) {
+            .parquet => |*before| before.footer == g.footer and before.at == g.at,
+            .csv => false,
+        };
+    }
+    /// It has a new piece, of which it hands out rows `from` to `to`.
+    fn begin(w: *Worker, segment: Segment, from: usize, to: usize) void {
+        w.segment = segment;
+        w.from = from;
+        w.to = to;
+        w.len = 0;
+        w.offered = false;
+        w.idle = false;
+        w.seen = 0;
+        w.left = 0;
     }
     fn release(w: *Worker) void {
         w.scratch.release();
@@ -278,16 +313,19 @@ const Local = struct {
             else => if (p.file.backing.intact(p.file.path)) why else |changed| changed,
         };
         const file = r.origin(p.file).file;
-        r.lent.fail(id, if (p.csv) |part| .{
-            .file = file,
-            .column = if (err == error.CsvTypeChanged or err == error.CsvPinnedType)
-                p.file.csv.?.unfitColumn(r.arena.child_allocator, part)
+        r.lent.fail(id, switch (p.format) {
+            .parquet => |g| if (w.idle)
+                P.placeOf(err, file, g.at)
             else
-                null,
-        } else if (w.idle)
-            P.placeOf(err, file, p.at)
-        else
-            P.placeIn(w.group, r.plan, w.tiles.most, err, file, p.at, .nothing));
+                P.placeIn(w.group, r.plan, w.tiles.most, err, file, g.at, .nothing),
+            .csv => |lines| .{
+                .file = file,
+                .column = if (err == error.CsvTypeChanged or err == error.CsvPinnedType)
+                    lines.reading.unfitColumn(r.arena.child_allocator, lines.part)
+                else
+                    null,
+            },
+        });
         return err;
     }
     fn enter(r: *Local, id: usize, n: usize) !bool {
@@ -298,62 +336,65 @@ const Local = struct {
             return false;
         }
         const p = &r.pieces[n];
-        const stays = w.isAt(p);
+        const g = switch (p.format) {
+            .parquet => |*g| g,
+            .csv => |lines| {
+                w.letGo();
+                w.piece = p;
+                const rows = if (p.nothing) 0 else lines.part.rows;
+                w.records = lines.reading.records(lines.part);
+                w.begin(.{ .n = p.n, .rows = rows }, 0, rows);
+                w.told = true;
+                _ = r.coming.begin(n);
+                return true;
+            },
+        };
+        const stays = w.isAt(g);
         if (!stays) w.letGo();
         w.piece = p;
-        const found: Piece.Found = if (p.part) |part| part.found.load(.acquire) else .nothing_yet;
+        const found: Piece.Found = if (g.part) |part| part.found.load(.acquire) else .nothing_yet;
         const nothing = p.nothing or found != .nothing_yet;
         if (nothing) {
             w.letGo();
-            w.segment = .{ .n = p.n, .rows = 0 };
             // What has been ruled out since is counted by whoever found it.
-            if (p.nothing and p.csv == null) segments.count(.none, p.by_bloom, r.lent, id);
-            if (found == .none_passes) (tiles.Step{ .next = .passed, .rows = try p.rows() }).count(r.lent, id);
-        } else if (p.csv) |part| {
-            w.segment = .{ .n = p.n, .rows = part.rows };
-            w.records = p.file.csv.?.records(part);
-        } else if (stays) {
-            w.group.segment.n = p.n;
-            w.segment = w.group.segment;
+            if (p.nothing) segments.count(.none, g.by_bloom, r.lent, id);
+            if (found == .none_passes) (tiles.Step{ .next = .passed, .rows = try g.rows() }).count(r.lent, id);
+            w.begin(.{ .n = p.n, .rows = 0 }, 0, 0);
         } else {
-            _ = w.group_arena.reset(.free_all);
-            w.group = try r.groupOf(w.group_arena.allocator(), p);
-            w.segment = w.group.segment;
-            if (!p.goesOn()) segments.count(if (w.group.passed != null) .every else .some, false, r.lent, id);
+            if (stays) {
+                w.group.segment.n = p.n;
+            } else {
+                _ = w.group_arena.reset(.free_all);
+                w.group = try r.groupOf(w.group_arena.allocator(), p, g);
+                if (!g.goesOn()) segments.count(if (w.group.passed != null) .every else .some, false, r.lent, id);
+            }
+            const all = w.group.segment;
+            if (g.part) |part| {
+                w.group.from = part.from;
+                w.group.to = part.to orelse all.rows;
+                w.begin(all, w.group.from, w.group.to);
+            } else w.begin(all, 0, all.rows);
         }
-        w.from = 0;
-        w.to = w.segment.rows;
-        if (p.part) |part| if (!nothing) {
-            w.from = part.from;
-            w.to = part.to orelse w.to;
-            w.group.from = w.from;
-            w.group.to = w.to;
-        };
-        w.len = 0;
-        w.offered = false;
-        w.idle = false;
-        w.seen = 0;
-        w.left = 0;
         // Looking ahead costs the next row groups' footer entries, so it takes a sign that they aren't in memory.
         const again = r.coming.begin(n);
         var cold = again;
-        if (p.csv == null and p.file.backing != .bytes) {
+        if (p.file.backing != .bytes) {
             const file = mappedOf(p);
             // Whoever took the row group's first piece tells of all of it, but may not have known yet that rows stay.
-            w.told = r.coming.stays.load(.monotonic) and !p.goesOn();
+            w.told = r.coming.stays.load(.monotonic) and !g.goesOn();
             w.asks = !nothing and !stays and r.coming.asksFirst(w.group.spans);
             if (w.asks) {
                 if (r.coming.now(file.?, w.group.spans, .asked, again)) cold = true;
                 w.asks = cold;
                 if (cold) w.told = true; // the others are for `isLeft`
             }
-            if (!nothing and !w.asks and !p.goesOn()) {
+            if (!nothing and !w.asks and !g.goesOn()) {
                 if (r.coming.now(file.?, w.group.spans, .deciding, again)) cold = true;
                 if (w.told and r.coming.now(file.?, w.group.spans, .others, again)) cold = true;
             }
             if (cold) r.tellAhead(w);
         } else w.told = true;
-        if (p.csv == null and !nothing and w.group.passed == null and
+        if (!nothing and w.group.passed == null and
             try nans.ruleOut(w.scratch.allocator(), w.segment, r.cuts, p.file.backing.slice()))
         {
             // That has to be true of the file that was opened.
@@ -371,14 +412,17 @@ const Local = struct {
         defer w.scratch.clear();
         while (look.segment()) |n| {
             const p = &r.pieces[n];
-            if (p.nothing or p.goesOn() or p.csv != null or p.file.backing != .mapped) {
+            const own = switch (p.format) {
+                .parquet => |*own| if (p.nothing or own.goesOn() or p.file.backing != .mapped) null else own,
+                .csv => null,
+            } orelse {
                 look.pass();
                 continue;
-            }
+            };
             w.scratch.clear();
             const file = p.file.backing.mapped;
             // Whoever reads it says what is the matter with it.
-            const g = p.file.footer.group(w.scratch.allocator(), p.at, p.n, file.bytes.len, r.plan) catch return;
+            const g = own.footer.group(w.scratch.allocator(), own.at, p.n, file.bytes.len, r.plan) catch return;
             if (!look.tell(file, g.spans)) return;
         }
     }
@@ -419,10 +463,13 @@ const Local = struct {
         // And what has been counted says so of all rows at once, so it is asked before anybody has it.
         if (step.next != .offer) try file.backing.intact(file.path);
         // Of several workers that find it at once, the first one counts it.
-        const again = step.none and if (w.piece.part) |part|
-            part.found.swap(if (step.ruled_out) .ruled_out else .none_passes, .acq_rel) == .ruled_out
-        else
-            false;
+        const again = step.none and switch (w.piece.format) {
+            .parquet => |*g| if (g.part) |part|
+                part.found.swap(if (step.ruled_out) .ruled_out else .none_passes, .acq_rel) == .ruled_out
+            else
+                false,
+            .csv => false,
+        };
         w.len = step.rows;
         w.seen += 1;
         w.left += @intFromBool(step.next != .passed);
@@ -433,23 +480,35 @@ const Local = struct {
     /// Whether a tile may take any byte from the file: not if no column is wanted or tested. Then the footer has said all
     /// there is, and that was the footer of the file that was opened.
     fn reads(r: *const Local, w: *const Worker) bool {
-        return w.piece.csv != null or r.plan.mode == .raw or w.group.spans.len > 0 or r.cuts.len > 0 or r.plan.cuts.len > 0;
+        return switch (w.piece.format) {
+            .parquet => r.plan.mode == .raw or w.group.spans.len > 0 or r.cuts.len > 0 or r.plan.cuts.len > 0,
+            .csv => true,
+        };
     }
     /// The worker is through with its piece. If that was the last one of the row group, nobody needs its chunks any more.
     fn giveBack(r: *Local, w: *Worker) void {
         const p = w.piece;
         // What is copied as it is may still have to be written.
         if (p.file.backing != .mapped or w.segment.rows == 0 or r.plan.mode == .raw) return;
-        if (p.csv) |part|
-            return Coming.over(p.file.backing.mapped, &.{.{ .start = part.start, .len = part.end - part.start }});
-        if (p.part) |part| if (part.open.fetchSub(1, .acq_rel) != 1) return;
-        Coming.over(p.file.backing.mapped, w.group.spans);
+        switch (p.format) {
+            .parquet => |*g| {
+                if (g.part) |part| if (part.open.fetchSub(1, .acq_rel) != 1) return;
+                Coming.over(p.file.backing.mapped, w.group.spans);
+            },
+            .csv => |lines| {
+                const part = lines.part;
+                Coming.over(p.file.backing.mapped, &.{.{ .start = part.start, .len = part.end - part.start }});
+            },
+        }
     }
     /// Whether the segment is a whole row group, none of which is ruled out by more than the plan's filter.
     fn mayCount(r: *const Local, w: *const Worker) bool {
         // The cuts of the plan ask no more than its filter does, and that is asked of every value.
         if (r.cuts.len != r.plan.cuts.len or r.plan.filter == null and r.cuts.len > 0) return false;
-        return !r.copies and w.piece.csv == null and w.piece.part == null and w.from == 0;
+        return !r.copies and w.from == 0 and switch (w.piece.format) {
+            .parquet => |*g| g.part == null,
+            .csv => false,
+        };
     }
     /// What the rows of the segment can have, once, if the plan asks which values there are.
     fn valuesOf(r: *Local, w: *Worker) !?C.Values {
@@ -476,9 +535,12 @@ const Local = struct {
     }
     fn decode(r: *Local, w: *Worker) !tiles.Step {
         const left = w.to - w.from;
-        if (w.piece.file.csv) |*reading| {
-            const offer = try reading.offer(w.scratch.allocator(), &w.records, w.from, left, r.rows, r.cuts);
-            return .{ .next = .{ .offer = offer }, .rows = offer.tile.len };
+        switch (w.piece.format) {
+            .parquet => {},
+            .csv => |lines| {
+                const offer = try lines.reading.offer(w.scratch.allocator(), &w.records, w.from, left, r.rows, r.cuts);
+                return .{ .next = .{ .offer = offer }, .rows = offer.tile.len };
+            },
         }
         const bytes = w.piece.file.backing.slice();
         const all: P.Parts = .{ .spans = &.{.{ .start = 0, .len = bytes.len }}, .bytes = bytes };
@@ -499,13 +561,16 @@ const Local = struct {
         const idx = (@intFromPtr(current) - @intFromPtr(r.pieces.ptr)) / @sizeOf(Piece);
         for (r.pieces[idx + 1 ..]) |*p| {
             if (p.nothing) continue;
-            if (p.csv != null) return .none;
-            if (p.part != null) return .unknown;
-            const grp = p.file.footer.kept.groups[p.at];
+            const own = switch (p.format) {
+                .parquet => |*own| own,
+                .csv => return .none,
+            };
+            if (own.part != null) return .unknown;
+            const grp = own.footer.kept.groups[own.at];
             const rows = grp.count() catch return .unknown;
             if (rows == 0) continue; // ParquetSink skips 0-row frames
-            if (!P.canCopyMeta(p.file.footer.meta)) return .none; // emits tiles, flushing copied_group
-            const unpacked: u64 = if (P.keptMatchesCopied(r.plan, p.file.footer.kept.columns)) grp.kept_unpacked else 0;
+            if (!P.canCopyMeta(own.footer.meta)) return .none; // emits tiles, flushing copied_group
+            const unpacked: u64 = if (P.keptMatchesCopied(r.plan, own.footer.kept.columns)) grp.kept_unpacked else 0;
             return .{ .known = .{ .rows = rows, .uncompressed_bytes = unpacked } };
         }
         return .none;
@@ -526,7 +591,10 @@ const Local = struct {
         @memset(some, null);
         var groups: usize = 0;
         for (r.pieces) |*p| {
-            if (p.csv != null) return;
+            switch (p.format) {
+                .parquet => {},
+                .csv => return,
+            }
             groups += @intFromBool(!p.nothing);
             if (groups == split.enough) return;
         }
@@ -535,9 +603,9 @@ const Local = struct {
         const whole = wanted == null and (r.plan.counts != .none or r.plan.which != .none) and workers <= r.pieces.len;
         var all: u64 = 0;
         for (r.pieces) |*p| {
-            if (p.nothing or !isLarge(p)) continue;
+            const own = largeOf(p) orelse continue;
             _ = group_arena.reset(.free_all);
-            const g = r.groupOf(group_arena.allocator(), p) catch |err|
+            const g = r.groupOf(group_arena.allocator(), p, own) catch |err|
                 return if (err == error.OutOfMemory) error.OutOfMemory;
             const n = split.work(g, r.plan);
             all +|= n;
@@ -547,13 +615,13 @@ const Local = struct {
         if (wanted) |rows| {
             all = 0;
             for (r.pieces, some) |*p, *one| {
-                if (p.nothing or !isLarge(p)) continue;
+                const own = largeOf(p) orelse continue;
                 _ = group_arena.reset(.free_all);
-                const g = r.groupOf(group_arena.allocator(), p) catch |err|
+                const g = r.groupOf(group_arena.allocator(), p, own) catch |err|
                     return if (err == error.OutOfMemory) error.OutOfMemory;
-                const first = p.first orelse return;
-                const own = segments.theirs(rows, first, g.segment.rows);
-                one.* = try split.Some.of(kept.allocator(), g, p.file.backing.slice(), mappedOf(p), r.plan, own, first);
+                const first = own.first orelse return;
+                const its = segments.theirs(rows, first, g.segment.rows);
+                one.* = try split.Some.of(kept.allocator(), g, p.file.backing.slice(), mappedOf(p), r.plan, its, first);
                 if (one.*) |found| all +|= found.work();
             }
         }
@@ -562,11 +630,18 @@ const Local = struct {
         var pieces: std.ArrayList(Piece) = .empty;
         var before: std.ArrayList(u64) = .empty;
         for (r.pieces, 0..) |*p, nth| {
-            const starts: []const usize = if (p.nothing or !isLarge(p)) &.{} else if (wanted != null)
+            const large = largeOf(p) orelse {
+                var one = p.*;
+                one.n = pieces.items.len;
+                try pieces.append(a, one);
+                try before.append(a, nth);
+                continue;
+            };
+            const starts: []const usize = if (wanted != null)
                 if (some[nth]) |one| try one.starts(a, each) else &.{}
             else starts: {
                 _ = group_arena.reset(.free_all);
-                const g = r.groupOf(group_arena.allocator(), p) catch |err|
+                const g = r.groupOf(group_arena.allocator(), p, large) catch |err|
                     if (err == error.OutOfMemory) return error.OutOfMemory else break :starts &.{};
                 // Whoever has all of it looks for a NaN once.
                 if (nans.mayRuleOut(g.segment, r.cuts)) break :starts &.{};
@@ -578,15 +653,20 @@ const Local = struct {
             const left: ?*std.atomic.Value(usize) = if (starts.len == 0) null else try a.create(std.atomic.Value(usize));
             if (left) |own| own.* = .init(starts.len + 1);
             for (0..starts.len + 1) |i| {
-                var one = p.*;
-                one.n = pieces.items.len;
+                var one = large.*;
                 if (found) |own| one.part = .{
                     .from = if (i == 0) 0 else starts[i - 1],
                     .to = if (i == starts.len) null else starts[i],
                     .found = own,
                     .open = left.?,
                 };
-                try pieces.append(a, one);
+                const piece: Piece = .{
+                    .file = p.file,
+                    .n = pieces.items.len,
+                    .nothing = false,
+                    .format = .{ .parquet = one },
+                };
+                try pieces.append(a, piece);
                 try before.append(a, nth);
             }
         }
@@ -616,14 +696,17 @@ const Local = struct {
     fn mappedOf(p: *const Piece) ?fs.Mapped {
         return if (p.file.backing == .mapped) p.file.backing.mapped else null;
     }
-    /// Whether the row group has rows enough for two pieces. This takes none of its columns' entries.
-    fn isLarge(p: *const Piece) bool {
-        return split.isLarge(p.file.footer.kept.groups[p.at].count() catch return false);
+    /// The row group of a piece that may be worth dividing.
+    fn largeOf(p: *const Piece) ?*const Piece.Group {
+        return switch (p.format) {
+            .parquet => |*g| if (!p.nothing and g.isLarge()) g else null,
+            .csv => null,
+        };
     }
-    /// What the footer says of a piece's row group, all of it in `a`.
-    fn groupOf(r: *const Local, a: std.mem.Allocator, p: *const Piece) !P.RowGroup {
-        var g = try p.file.footer.group(a, p.at, p.n, p.file.backing.len(), r.plan);
-        g.segment.first = p.first;
+    /// What the footer says of `p`'s row group `own`, all of it in `a`.
+    fn groupOf(r: *const Local, a: std.mem.Allocator, p: *const Piece, own: *const Piece.Group) !P.RowGroup {
+        var g = try own.footer.group(a, own.at, p.n, p.file.backing.len(), r.plan);
+        g.segment.first = own.first;
         return g;
     }
     fn origin(r: *const Local, file: *const File) P.Origin {
@@ -700,10 +783,12 @@ pub fn open(
     for (files, paths, 0..) |*f, path, i| {
         _ = brief.reset(.retain_capacity);
         errdefer lent.fail(0, .{ .file = i });
-        f.csv = null;
         f.path = path;
         const snap = snapshot.file(source, i);
-        const known = if (snap) |s| try footers.known(brief.allocator(), s, plan, cuts) else null;
+        const known = if (snap) |s| switch (s.format) {
+            .parquet => |its| try footers.known(brief.allocator(), its, plan, cuts),
+            .csv => null,
+        } else null;
         if (snap != null and snap.?.whole != null) {
             f.backing = .{ .bytes = snap.?.whole.? };
         } else if (known != null and snapshot.version(source, i) != null and !bloom.mayAsk(&known.?, cuts)) {
@@ -713,24 +798,33 @@ pub fn open(
         }
         r.files = files[0 .. i + 1];
         if (known) |footer| {
-            f.footer = footer;
+            f.format = .{ .parquet = footer };
             total += footer.kept.groups.len;
             continue;
         }
         const bytes = f.backing.slice();
-        const is_csv = if (snap) |s| s.csv != null else blk: {
+        const What = union(snapshot.Kind) { parquet: ?snapshot.Parquet, csv: snapshot.CsvConfig };
+        const what: What = if (snap) |s| switch (s.format) {
+            .parquet => |its| .{ .parquet = its },
+            .csv => |cfg| .{ .csv = cfg },
+        } else blk: {
             const fmt = if (ctx) |p| @as(*const host.Transport, @ptrCast(@alignCast(p))).input_format else .auto;
-            break :blk @import("describe.zig").isCsv(path, bytes, fmt);
+            if (!@import("describe.zig").isCsv(path, bytes, fmt)) break :blk .{ .parquet = null };
+            break :blk .{ .csv = try csv.framed(a, lease.allocator, bytes, source.schema.len, .{}) };
         };
-        if (is_csv) {
-            const cfg = if (snap) |s| s.csv.? else try csv.framed(a, lease.allocator, bytes, source.schema.len, .{});
-            if (cfg.broken) |err| return err;
-            f.csv = try .init(a, bytes, source.schema, cfg, plan);
-            total += cfg.parts.?.len;
-            continue;
+        switch (what) {
+            .parquet => |its| {
+                const end = metadata.footerOf(bytes);
+                const footer = try footers.forOpen(a, lease.allocator, its, end, bytes.len, plan, cuts, source.trusted);
+                f.format = .{ .parquet = footer };
+                total += footer.kept.groups.len;
+            },
+            .csv => |cfg| {
+                if (cfg.broken) |err| return err;
+                f.format = .{ .csv = try .init(a, bytes, source.schema, cfg, plan) };
+                total += cfg.parts.?.len;
+            },
         }
-        f.footer = try footers.forOpen(a, lease.allocator, snap, metadata.footerOf(bytes), bytes.len, plan, cuts, source.trusted);
-        total += f.footer.kept.groups.len;
     }
     const ruled_out = try askBloom(a, lease, files, plan, cuts, lent);
     r.pieces = try a.alloc(Piece, total);
@@ -748,29 +842,37 @@ pub fn open(
     // Arm-local index + 1 of the first surviving nonempty piece (for local filtered/joined `first_tile` LIMITs).
     var first_nonempty: ?usize = null;
     for (files, 0..) |*f, path| {
-        if (f.csv) |reading| {
-            places.next = null;
-            for (reading.cfg.parts.?, 0..) |part, at| {
-                // CSV has no footers to go by.
-                const segment: Segment = .{ .n = i, .rows = part.rows };
-                r.pieces[i] = .{ .file = f, .n = i, .at = at, .csv = part, .nothing = segment.judge(cuts) == .none };
-                if (by) |one| looks[i] = try .at(a, one, source.schema, segment, cuts);
-                i += 1;
-                if (plan.reaches(before)) end = i;
-                if (!r.pieces[i - 1].nothing) {
-                    before +|= part.rows;
-                    if (first_nonempty == null and part.rows > 0) first_nonempty = i;
+        const footer = switch (f.format) {
+            .parquet => |*footer| footer,
+            .csv => |*reading| {
+                places.next = null;
+                for (reading.cfg.parts.?) |part| {
+                    // CSV has no footers to go by.
+                    const segment: Segment = .{ .n = i, .rows = part.rows };
+                    r.pieces[i] = .{
+                        .file = f,
+                        .n = i,
+                        .nothing = segment.judge(cuts) == .none,
+                        .format = .{ .csv = .{ .reading = reading, .part = part } },
+                    };
+                    if (by) |one| looks[i] = try .at(a, one, source.schema, segment, cuts);
+                    i += 1;
+                    if (plan.reaches(before)) end = i;
+                    if (!r.pieces[i - 1].nothing) {
+                        before +|= part.rows;
+                        if (first_nonempty == null and part.rows > 0) first_nonempty = i;
+                    }
+                    if (sufficient == null and plan.satisfied(before)) sufficient = i;
                 }
-                if (sufficient == null and plan.satisfied(before)) sufficient = i;
-            }
-            continue;
-        }
-        const look = try f.footer.lookAhead(lease.allocator, plan, cuts);
+                continue;
+            },
+        };
+        const look = try footer.lookAhead(lease.allocator, plan, cuts);
         defer look.deinit(lease.allocator);
-        for (0..f.footer.kept.groups.len) |at| {
+        for (0..footer.kept.groups.len) |at| {
             // Whoever reads it parses it. What is wrong with any that is read is said before the first row.
             _ = group_arena.reset(.free_all);
-            const kept = f.footer.kept.groups[at];
+            const kept = footer.kept.groups[at];
             const rows = kept.count() catch |err| {
                 lent.fail(0, P.placeOf(err, path, at));
                 return err;
@@ -780,14 +882,24 @@ pub fn open(
                 if (cut == .positions and (Segment{ .n = i, .rows = rows, .first = first }).judge(&.{cut}) == .none) break true;
             } else false;
             // If an entry is damaged, that is an error here too.
-            const by_footer = if (none and kept.sound) null else f.footer.ahead(look, group_arena.allocator(), at, i, f.backing.len(), plan, cuts) catch |err| {
-                lent.fail(0, P.placeOf(err, path, at));
-                return err;
-            };
+            const len = f.backing.len();
+            const own = group_arena.allocator();
+            const by_footer = if (none and kept.sound)
+                null
+            else
+                footer.ahead(look, own, at, i, len, plan, cuts) catch |err| {
+                    lent.fail(0, P.placeOf(err, path, at));
+                    return err;
+                };
             const by_bloom = !none and by_footer != null and ruled_out.has(path, at);
             if (by_bloom) counts.add(.ruled_out_by_bloom);
             const left = if (none or by_bloom) null else by_footer;
-            r.pieces[i] = .{ .file = f, .n = i, .at = at, .first = first, .nothing = left == null, .by_bloom = by_bloom };
+            r.pieces[i] = .{
+                .file = f,
+                .n = i,
+                .nothing = left == null,
+                .format = .{ .parquet = .{ .footer = footer, .at = at, .first = first, .by_bloom = by_bloom } },
+            };
             if (by) |one| looks[i] = if (left) |segment| try .at(a, one, source.schema, segment, cuts) else .nothing;
             i += 1;
             if (plan.reaches(before)) end = i;

@@ -102,21 +102,29 @@ pub fn explainCsv(a: std.mem.Allocator, source: C.Source, at: C.Place, err: anye
 }
 
 pub fn isCsv(src: C.Source) bool {
-    return (@import("read/snapshot.zig").file(src, 0) orelse return false).csv != null;
+    return switch ((@import("read/snapshot.zig").file(src, 0) orelse return false).format) {
+        .parquet => false,
+        .csv => true,
+    };
 }
 
 /// The types found in the columns of a CSV file, by place in the schema of its source. Null if the source is anything but
 /// one CSV file, and for a column that the query doesn't use.
 pub fn csvType(src: C.Source, column: usize) ?@import("../core/csv/types.zig").Type {
     if (src.paths.len != 1) return null;
-    const csv = (@import("read/snapshot.zig").file(src, 0) orelse return null).csv orelse return null;
+    const csv = switch ((@import("read/snapshot.zig").file(src, 0) orelse return null).format) {
+        .parquet => return null,
+        .csv => |cfg| cfg,
+    };
     if (csv.asked) |asked| if (!asked[column]) return null;
     return csv.types[column];
 }
 
 /// Root schema element name of file 0 of a Parquet source (e.g. `"duckdb_schema"` or `"schema"`), or null.
 pub fn rootName(src: C.Source) ?[]const u8 {
-    const f = @import("read/snapshot.zig").file(src, 0) orelse return null;
-    const meta = f.meta orelse return null;
+    const meta = switch ((@import("read/snapshot.zig").file(src, 0) orelse return null).format) {
+        .parquet => |its| its.meta,
+        .csv => return null,
+    };
     return if (meta.schema.items.len > 0) meta.schema.items[0].name else null;
 }

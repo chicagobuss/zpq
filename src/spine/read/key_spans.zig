@@ -21,7 +21,10 @@ pub fn of(a: A, brief: A, source: c.Source, key: c.ColumnId) ![]const []const Sp
     var arena: std.heap.ArenaAllocator = .init(brief);
     defer arena.deinit();
     for (files, out) |file, *all| {
-        const footer = file.footer orelse return error.AlignedJoinMissingStats;
+        const footer = switch (file.format) {
+            .parquet => |its| its.footer,
+            .csv => null,
+        } orelse return error.AlignedJoinMissingStats;
         const table = try Kept.table(brief, footer.meta);
         defer brief.free(table);
         const spans = try a.alloc(Span, footer.kept.groups.len);

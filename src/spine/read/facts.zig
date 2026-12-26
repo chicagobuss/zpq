@@ -53,14 +53,20 @@ pub const About = struct {
     fn workOut(s: *const About, id: u32) !C.ColumnFacts {
         // Its statistics are in an order that we don't know either.
         for (s.source.unsupported) |one| if (one.column.index() == id) return .{};
-        for (s.files) |f| if (!f.footer.?.has(&.{id})) return .{};
+        for (s.files) |f| switch (f.format) {
+            .parquet => |its| if (!its.footer.?.has(&.{id})) return .{},
+            .csv => return .{},
+        };
         counts.add(.columns_asked_about);
         var arena: std.heap.ArenaAllocator = .init(s.brief);
         defer arena.deinit();
         var sum: Sum = .{};
         var told: Told = .{};
         for (s.files) |f| {
-            const footer = f.footer.?;
+            const footer = switch (f.format) {
+                .parquet => |its| its.footer.?,
+                .csv => return .{},
+            };
             const table = try Kept.table(s.brief, footer.meta);
             defer s.brief.free(table);
             for (0..footer.kept.groups.len) |n| {
@@ -98,12 +104,18 @@ pub const About = struct {
         };
         const columns = ids[0..n];
         for (s.source.unsupported) |one| for (columns) |id| if (one.column.index() == id) return unknown;
-        for (s.files) |f| if (!f.footer.?.has(columns)) return unknown;
+        for (s.files) |f| switch (f.format) {
+            .parquet => |its| if (!its.footer.?.has(columns)) return unknown,
+            .csv => return unknown,
+        };
         var arena: std.heap.ArenaAllocator = .init(s.brief);
         defer arena.deinit();
         var out: C.Facts.Left = .{ .least = 0, .most = 0 };
         for (s.files) |f| {
-            const footer = f.footer.?;
+            const footer = switch (f.format) {
+                .parquet => |its| its.footer.?,
+                .csv => return unknown,
+            };
             const table = try Kept.table(s.brief, footer.meta);
             defer s.brief.free(table);
             for (0..footer.kept.groups.len) |at| {

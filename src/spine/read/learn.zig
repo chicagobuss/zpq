@@ -36,7 +36,7 @@ pub fn learn(ctx: ?*anyopaque, a: A, brief: A, source: C.Source, columns: []cons
     var rows: ?u64 = 0;
     var segments: u64 = 0;
     var pieces: u64 = 0;
-    const kept = if (source.remote) files[0].kept else null;
+    const kept = if (source.remote) (try files[0].afar()).kept else null;
     const wanted = if (kept != null) try missing(brief, source, files) else &.{};
     defer brief.free(wanted);
     var ahead: host.Ahead = .{ .brief = brief };
@@ -46,23 +46,27 @@ pub fn learn(ctx: ?*anyopaque, a: A, brief: A, source: C.Source, columns: []cons
     defer early.deinit(brief);
     if (!source.remote) early.read(ctx, brief, source, files, seen.workers, ids);
     for (files, 0..) |*f, i| {
-        const described = f.meta orelse {
-            rows = null; // a CSV file says nothing about itself
-            // Every name in a query is asked for, so this can't happen. A type that not all values have would be worse.
-            if (f.csv) |cfg| if (cfg.asked) |asked| for (ids) |id| if (!asked[id]) return error.BadColumn;
-            continue;
+        const its = switch (f.format) {
+            .parquet => |*its| its,
+            .csv => |cfg| {
+                rows = null; // it says nothing about itself
+                // Every name in a query is asked for, so this can't happen. A type that not all values have would be
+                // worse.
+                if (cfg.asked) |asked| for (ids) |id| if (!asked[id]) return error.BadColumn;
+                continue;
+            },
         };
         errdefer if (diag) |d| if (d.input == null) Diag.keepInput(d, source.paths[i], null);
         const end = if (wanted.len > 0) try ahead.take(i) else null;
         defer if (end) |one| one.deinit();
-        f.footer = if (end) |one|
-            Footer.read(a, brief, described, one.footer(), one.len(), ids, f.span) catch |err|
+        its.footer = if (end) |one|
+            Footer.read(a, brief, its.meta, one.footer(), one.len(), ids, its.span) catch |err|
                 return invalid(diag, source.paths[i], err)
         else
-            early.take(brief, a, i, described) orelse try footerOf(ctx, a, brief, source, i, described, ids, diag);
-        f.footer.?.kept.trusted = source.trusted;
-        if (f.kept) |own| own.endings.footerRead(own.ending);
-        const entries = f.footer.?.kept;
+            early.take(brief, a, i, its.meta) orelse try footerOf(ctx, a, brief, source, i, its.meta, ids, diag);
+        its.footer.?.kept.trusted = source.trusted;
+        if (its.kept) |own| own.endings.footerRead(own.ending);
+        const entries = its.footer.?.kept;
         for (ids, entries.unpacked, entries.dictionaries) |id, bytes, dictionary| {
             unpacked[id] = both(unpacked[id], bytes);
             dictionaries[id] = both(dictionaries[id], dictionary);
@@ -118,7 +122,10 @@ const Early = struct {
             while (true) {
                 const i = s.next.fetchAdd(1, .monotonic);
                 if (i >= s.files.len) return;
-                const described = s.files[i].meta orelse continue;
+                const described = switch (s.files[i].format) {
+                    .parquet => |its| its.meta,
+                    .csv => continue,
+                };
                 r.brief.reset();
                 const a = r.stays.allocator();
                 const brief = r.brief.allocator();
@@ -140,8 +147,12 @@ const Early = struct {
         var bytes: usize = 0;
         var largest: usize = 0;
         for (files) |f| {
-            bytes = std.math.add(usize, bytes, f.footer_len) catch return;
-            largest = @max(largest, f.footer_len);
+            const len = switch (f.format) {
+                .parquet => |its| its.footer_len,
+                .csv => continue,
+            };
+            bytes = std.math.add(usize, bytes, len) catch return;
+            largest = @max(largest, len);
         }
         const n = @min(workers, files.len, bytes / least);
         if (n < 2) return;
@@ -215,15 +226,20 @@ const Early = struct {
 /// What to ask for if the footers aren't all here any more. Nothing if they are, or if nothing was ever kept.
 fn missing(brief: A, source: C.Source, files: []const snapshot.File) ![]const host.Ahead.Wanted {
     const all_here = for (files) |f| {
-        if (!f.kept.?.endings.has(f.kept.?.ending)) break false;
+        const kept = (try f.afar()).kept.?;
+        if (!kept.endings.has(kept.ending)) break false;
     } else true;
     if (all_here) return &.{};
     const wanted = try brief.alloc(host.Ahead.Wanted, files.len);
-    for (wanted, files, source.versions, 0..) |*one, f, version, i| one.* = .{
-        .address = snapshot.address(source, i),
-        .known = .{ .version = version, .len = f.len, .footer_len = f.footer_len },
-        .here = f.kept.?.endings.has(f.kept.?.ending),
-    };
+    errdefer brief.free(wanted);
+    for (wanted, files, source.versions, 0..) |*one, f, version, i| {
+        const its = try f.afar();
+        one.* = .{
+            .address = snapshot.address(source, i),
+            .known = .{ .version = version, .len = f.len, .footer_len = its.footer_len },
+            .here = its.kept.?.endings.has(its.kept.?.ending),
+        };
+    }
     return wanted;
 }
 
@@ -240,22 +256,28 @@ pub fn footerOf(
     diag: ?*Diag,
 ) !Footer {
     const path = source.paths[i];
-    const span: snapshot.Span = if (snapshot.file(source, i)) |seen| seen.span else .{};
+    const seen = snapshot.file(source, i);
+    const its: ?snapshot.Parquet = if (seen) |f| switch (f.format) {
+        .parquet => |its| its,
+        .csv => return error.BadMagic,
+    } else null;
+    const span: snapshot.Span = if (its) |one| one.span else .{};
     errdefer if (diag) |d| if (d.input == null) Diag.keepInput(d, path, null);
     if (source.remote) {
         const bytes = try remoteBytes(ctx, brief, source, i);
         defer brief.free(bytes);
-        return Footer.read(a, brief, described, bytes, snapshot.file(source, i).?.len, columns, span) catch |err|
+        return Footer.read(a, brief, described, bytes, seen.?.len, columns, span) catch |err|
             invalid(diag, path, err);
     }
-    if (snapshot.file(source, i)) |seen| {
-        if (seen.whole) |bytes|
+    if (seen) |f| {
+        if (f.whole) |bytes|
             return readMapped(a, brief, described, bytes, columns, span) catch |err| invalid(diag, path, err);
-        if (seen.kept) |kept| {
+        if (its.?.kept) |kept| {
             const bytes = kept.endings.take(kept.ending);
             defer kept.endings.free(bytes);
             if (bytes.len > 0)
-                return Footer.read(a, brief, described, bytes, seen.len, columns, span) catch |err| invalid(diag, path, err);
+                return Footer.read(a, brief, described, bytes, f.len, columns, span) catch |err|
+                    invalid(diag, path, err);
         }
     }
     // A footer can be larger than all the memory a query may use, so a local one is read where it is. If the file
@@ -285,12 +307,13 @@ pub fn remoteBytes(ctx: ?*anyopaque, brief: A, source: C.Source, i: usize) ![]co
     const addr = snapshot.address(source, i);
     const version = source.versions[i];
     const seen = snapshot.file(source, i).?;
-    const obj: host.Object = try .open(try .of(ctx), addr, version, seen.len, seen.kept);
-    const bytes = try brief.alloc(u8, seen.footer_len);
+    const its = try seen.afar();
+    const obj: host.Object = try .open(try .of(ctx), addr, version, seen.len, its.kept);
+    const bytes = try brief.alloc(u8, its.footer_len);
     errdefer brief.free(bytes);
     var arena: std.heap.ArenaAllocator = .init(brief);
     defer arena.deinit();
-    return obj.fetch(arena.allocator(), seen.len - 8 - seen.footer_len, bytes);
+    return obj.fetch(arena.allocator(), seen.len - 8 - its.footer_len, bytes);
 }
 
 fn idsOf(a: A, columns: []const C.ColumnId, len: usize) ![]const u32 {

@@ -12,6 +12,8 @@ const Address = @import("host.zig").Address;
 const Endings = @import("endings.zig").Endings;
 
 pub const InputFormat = enum { auto, parquet, csv };
+/// What a file is, once somebody has looked.
+pub const Kind = enum { parquet, csv };
 
 /// Resolved CSV dialect and header settings carried from `describe` to `local.open`.
 pub const CsvConfig = struct {
@@ -49,13 +51,15 @@ pub const Snapshot = struct {
         var rows: u64 = 0;
         var groups: u64 = 0;
         for (snap.files) |one| {
-            if (one.csv) |cfg| for (cfg.parts orelse &.{}) |part| {
-                rows +|= part.rows;
-            };
-            if (one.footer) |footer| for (footer.kept.groups) |group| {
-                rows +|= group.count() catch 0;
-                groups += 1;
-            };
+            switch (one.format) {
+                .csv => |cfg| for (cfg.parts orelse &.{}) |part| {
+                    rows +|= part.rows;
+                },
+                .parquet => |its| if (its.footer) |footer| for (footer.kept.groups) |group| {
+                    rows +|= group.count() catch 0;
+                    groups += 1;
+                },
+            }
         }
         return .{ .rows = rows, .groups = groups };
     }
@@ -63,23 +67,40 @@ pub const Snapshot = struct {
 
 pub const Span = C.Piece.Span;
 
-/// `meta` is null for CSV, which has no footer. It holds the schema alone, settled with those of the other files. What
-/// a query needs of the row groups is in `footer`, once learn.zig knows which columns that is. `csv` is there for CSV
-/// files only. `whole` is a file that the caller holds in memory.
-pub const File = struct {
-    meta: ?*const schema.FileMetaData = null,
+/// What is known of a file because of its format. Whoever wants any of it has to say what to do with each.
+pub const Format = union(Kind) {
+    parquet: Parquet,
+    csv: CsvConfig,
+};
+
+pub const Parquet = struct {
+    /// The schema alone, settled with those of the other files.
+    meta: *const schema.FileMetaData,
+    /// What a query needs of the row groups, once learn.zig knows which columns that is.
     footer: ?Footer = null,
-    csv: ?CsvConfig = null,
-    len: usize,
     /// The footer's bytes, without the trailer.
-    footer_len: usize = 0,
+    footer_len: usize,
     /// Only these of its row groups belong to the source. For everybody else it has no others.
     span: Span = .{},
-    whole: ?[]const u8 = null,
     /// Its end, for as long as there is room for that.
     kept: ?Endings.Kept = null,
+};
+
+pub const File = struct {
+    format: Format,
+    len: usize,
+    /// A file that the caller holds in memory.
+    whole: ?[]const u8 = null,
     /// Remote open address (may carry SAS or snapshot/version query); stays private to `src/spine/read/`.
     address: ?Address = null,
+
+    /// What is known of a file of a remote source: describe takes no CSV file from afar.
+    pub fn afar(f: *const File) error{CsvRemoteInput}!Parquet {
+        return switch (f.format) {
+            .parquet => |its| its,
+            .csv => error.CsvRemoteInput,
+        };
+    }
 };
 
 /// Null for a source that describe didn't make.
@@ -108,8 +129,10 @@ pub fn address(src: C.Source, i: usize) Address {
 /// Settled Parquet `SchemaElement`s of source column `col` and before it of the groups around it, from the outermost
 /// (file 0, already settled across all files by `describe`). None for CSV or sources without a Parquet snapshot.
 pub fn sourceElements(a: std.mem.Allocator, src: C.Source, col: C.ColumnId) ![]const schema.SchemaElement {
-    const f = file(src, 0) orelse return &.{};
-    const meta = f.meta orelse return &.{};
+    const meta = switch ((file(src, 0) orelse return &.{}).format) {
+        .parquet => |its| its.meta,
+        .csv => return &.{},
+    };
     const items = meta.schema.items;
     var walk: schema.LeafIterator = undefined;
     const leaf = meta.leafAt(col.index(), &walk) orelse return &.{};

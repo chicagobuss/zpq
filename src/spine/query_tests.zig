@@ -224,7 +224,7 @@ test "spine query: wherever a query names a column of a CSV file, all of its val
         var q: query.Query = undefined;
         try q.initMemory(t.allocator, case[0], &files, .{}, null);
         defer q.deinit();
-        const asked = @import("read/snapshot.zig").file(q.bound.sources[0], 0).?.csv.?.asked;
+        const asked = @import("read/snapshot.zig").file(q.bound.sources[0], 0).?.format.csv.asked;
         const letters = "kvwb2";
         for (letters[0..q.bound.sources[0].schema.len], 0..) |letter, i|
             try t.expectEqual(std.mem.indexOfScalar(u8, case[1], letter) != null, if (asked) |some| some[i] else true);

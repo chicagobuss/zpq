@@ -501,7 +501,7 @@ test "spine azure: tail read, small object kept whole (< t.tail), and empty blob
         try t.expectEqual(@as(u32, 1), f.server.gets);
         try t.expectEqual(@as(u64, f.bytes.len), f.server.get_bytes);
         const snap = @import("snapshot.zig").file(far, 0).?;
-        try t.expectEqual(f.bytes.len, snap.kept.?.ending.bytes.len);
+        try t.expectEqual(f.bytes.len, snap.format.parquet.kept.?.ending.bytes.len);
 
         const cols = try a.alloc(C.ReadSlot, near.schema.len);
         for (cols, 0..) |*id, i| id.* = .of(i);

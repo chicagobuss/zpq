@@ -516,7 +516,10 @@ fn fingerprint(
     keys: usize,
 ) ?[16]u8 {
     var h: std.crypto.hash.sha2.Sha256 = .init(.{});
-    const elements = (spine.snapshot.all(inputs.*).?.files[0].meta orelse return null).schema.items;
+    const elements = switch (spine.snapshot.all(inputs.*).?.files[0].format) {
+        .parquet => |its| its.meta.schema.items,
+        .csv => return null,
+    };
     word(&h, elements.len + joined.len);
     for ([_][]const schema.SchemaElement{ elements, joined }, 0..) |some, part| for (some, 0..) |*element, i| {
         const root = part == 0 and i == 0;
@@ -559,7 +562,10 @@ fn addColumns(
     all: *std.ArrayList(schema.SchemaElement),
 ) !void {
     const metadata = zpq.core.parquet.metadata;
-    const meta = spine.snapshot.all(tableOf(q, &.{build.path}).*).?.files[0].meta orelse return;
+    const meta = switch (spine.snapshot.all(tableOf(q, &.{build.path}).*).?.files[0].format) {
+        .parquet => |its| its.meta,
+        .csv => return,
+    };
     for (build.columns, 0..) |name, i| {
         var element = metadata.leafSchemaElement(meta, try metadata.resolveColumn(meta, name)).?;
         element.name = if (build.columns_as.len > 0) build.columns_as[i] else metadata.unquoteIdent(name);

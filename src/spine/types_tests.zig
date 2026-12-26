@@ -9694,7 +9694,6 @@ test "spine: scan_all drops carried claims, page headers strip unordered and dep
     const page_index = @import("../core/writer/page_index.zig");
     const bloom = @import("../core/parquet/bloom.zig");
     const fastpath_mod = @import("../core/writer/fastpath.zig");
-    const local_fs = @import("../local_fs.zig");
     var arena_state = std.heap.ArenaAllocator.init(t.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
@@ -10006,8 +10005,8 @@ test "spine: scan_all drops carried claims, page headers strip unordered and dep
     try expectNoCarriedClaims(a, f16_strip, false);
     try verifyWrittenClaims(a, f16_strip);
 
-    // 4. INTERVAL with fake DataPageHeader.statistics: recompress strips page-header stats (bcb9c407 #2b),
-    // and legacy engine.runWrite drops ColumnIndex BEFORE placeCarried when copied beside an encoded RG (bcb9c407 #2a).
+    // 4. INTERVAL with fake DataPageHeader.statistics: recompress strips page-header stats, and filtered output
+    // copying RG 0 beside an encoded RG 1 drops ColumnIndex and never emits column_orders 0.
     const iv_vals: [24]u8 = @splat(0);
     const iv_bad_st: schema.Statistics = .{ .min_value = iv_vals[0..12], .max_value = iv_vals[12..24], .null_count = 0 };
     const iv_page = try makePlainV1PageWithStats(a, &iv_vals, 2, iv_bad_st);
@@ -10071,19 +10070,13 @@ test "spine: scan_all drops carried claims, page headers strip unordered and dep
         try verifyWrittenClaims(a, iv_zstd);
     }
 
-    const legacy_out = try std.fmt.allocPrint(a, "{s}.legacy.parquet", .{iv_file});
-    const engine_write = @import("../engine/write.zig");
-    var leg_ctx: @import("../engine/types.zig").Context = .{ .gpa = t.allocator, .env = .empty, .io = futex_io };
-    _ = try engine_write.runWrite(leg_ctx, .{
-        .inputs = &.{iv_file},
-        .filter = "id > 5",
-        .max_memory = 64 << 20,
-    }, legacy_out);
-    const leg_meta = try metadata.open(a, try local_fs.readFile(a, legacy_out));
-    for (leg_meta.row_groups.items) |rg| {
+    const iv_filtered = try runOpts(a, try std.fmt.allocPrint(a, "SELECT * FROM '{s}' WHERE id > 5", .{iv_file}), .{});
+    try verifyWrittenClaims(a, iv_filtered);
+    const iv_flt_meta = try metadata.open(a, iv_filtered);
+    for (iv_flt_meta.row_groups.items) |rg| {
         try t.expect(rg.columns.items[1].column_index_offset == null);
     }
-    if (leg_meta.column_orders) |co| for (co.items) |ord| try t.expect(ord != 0);
+    if (iv_flt_meta.column_orders) |co| for (co.items) |ord| try t.expect(ord != 0);
 
     // 5. All four shapes from b4e08f3a:
     // Shape 1: merge WITHOUT coalescing of column_orders [1, 1] (SNAPPY) and [1, 99] (ZSTD) -> [1, 1].
@@ -10114,6 +10107,4 @@ test "spine: scan_all drops carried claims, page headers strip unordered and dep
     const out_iv_v1 = try runOpts(a, "SELECT * FROM 'ci/fixtures/parquet/format_interval.parquet'", .{ .encodes = true, .version = .v1 });
     try verifyWrittenClaims(a, out_iv_v1);
     try t.expectEqualSlices(i16, &.{1}, (try metadata.open(a, out_iv_v1)).column_orders.?.items);
-
-    _ = &leg_ctx;
 }

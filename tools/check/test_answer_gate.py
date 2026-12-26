@@ -45,10 +45,6 @@ class TPC(unittest.TestCase):
                 tpc.shown_reason(CompletedProcess([], 0, "check: 1/1 checks match", ""))
 
     def test_full_refusals(self):
-        a = "sql: HAVING x FROM '/tmp/.zpq-cte-1/cte0.parquet' not supported\nzpq query: HavingNotSupported"
-        b = a.replace("cte-1", "cte-2")
-        self.assertEqual(tpc.reason_of(a, ""), tpc.reason_of(b, ""))
-        self.assertNotEqual(tpc.reason_of(a, ""), tpc.reason_of(b.replace("not supported", "new error"), ""))
         # The position moves with the length of the data paths.
         a = 'sql parse error: 1:765: near "SELECT": syntax error\nzpq query: invalid SQL'
         self.assertEqual(tpc.reason_of(a, ""), tpc.reason_of(a.replace("765", "829"), ""))

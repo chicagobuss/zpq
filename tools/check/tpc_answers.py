@@ -432,19 +432,7 @@ def reason_of(msg, sql, jobs=None, memory=None):
     # A parse error's position counts bytes of the text zpq parsed, which holds
     # the data paths and, after a rewrite, isn't the query's own text.
     msg = re.sub(r"sql parse error: \d+:\d+:", "sql parse error:", msg)
-    # Preserve the original 180-byte SQL excerpt. Its first data root
-    # occupied 48 bytes.
-    delta = 48 - len(DATA.encode())
-    if "HAVING " in msg and DATA in msg and ".zpq-cte-" not in msg:
-        msg = msg.encode()[:180 - delta].decode(errors="ignore")
-    text = re.sub(r"/[^'\n]*?/\.zpq-cte-[0-9a-f-]+/[^'\s]+'?", "<path>", msg)
-    if "HAVING " in msg and ".zpq-cte-" in msg:
-        # Preserve only the two historical labels. A different suffix
-        # (including the final error tag) must change the comparison.
-        text = " ".join(text.split()).removeprefix("sql: ")
-        for alias in ("avg_sales", "ssales"):
-            text = text.removesuffix(f" AS {alias}) is not supported yet (compare an aggregate or key with a literal or another) zpq query: HavingNotSupported")
-        return text
+    text = msg
     for root in (DATA, OUT):
         text = re.sub(re.escape(root) + r"/\S*", "<path>", text)
     text = " ".join(text.split())

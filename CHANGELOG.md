@@ -72,8 +72,10 @@ available runs for each query.
   and a joined table larger than 64 MiB if it fits into the worker's memory.
   An aligned join with `scan_all` now fails with `DuplicateBuildKey` for a repeated key outside the inputs' keys too:
   0.6 never read such rows, because it believed the inputs' footers even then.
-  SQL fan-out has its own protocol. If workers share a remote
-  path, the store must supply a strong ETag. Otherwise use `--workers 1` or separate files.
+  SQL, aggregate flags and JSON joins share one protocol (`prepare_partial` and `partial`). If workers share a remote
+  path, the store must supply a strong ETag. Otherwise use `--workers 1` or separate files. An Azure SAS in a URL is
+  part of what the workers get and send back, and patterns and joins can't use it. Set `AZURE_STORAGE_SAS_TOKEN` for
+  the functions instead.
 - Build both the CLI and `zpq-lambda` with `-Dsql=false` on the single engine without the SQL grammar and tokenizer.
   Flag, `row_groups`, JSON join, and worker requests continue to run; SQL requests and SQL fan-out parts are refused
   with `SqlNotCompiledIn`, and `capabilities` reports `"sql": false` (`libzpq` still includes SQL).
@@ -220,6 +222,7 @@ available runs for each query.
   single query can send several times as many (finding one row by its id in a 169 MB file written by pyarrow took 43
   requests instead of 7, in about half the time). If your store charges per request, set `ZPQ_S3_IN_FLIGHT=8` to get
   fewer and larger parts: that query then sends 9, though queries that read a lot can take longer.
+  Close to the bucket, 16 is often as fast as the default of 64 ([settings](docs/execution_knobs.md)).
   A large LIMIT or OFFSET without a filter now reads ahead. In our measurements it never read more bytes than 0.6.4, and
   it was faster where a file has large row groups.
 - **Settings.** `--cache`, `--fast-levels` and `--unordered` are accepted but have no effect.

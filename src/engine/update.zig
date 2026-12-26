@@ -518,6 +518,10 @@ fn bindSets(stmt: *Statement, names: resolver.Resolver, problem: *Problem) ![]As
             }
             continue;
         }
+        if (elem.isNullType()) {
+            problem.set("SET {s}: UPDATE of a NULL column is not supported", .{s.column});
+            return error.UpdateRefused;
+        }
         const bound = stmt.assignment(names, s, col) catch |err| {
             switch (err) {
                 error.OutOfMemory, error.WindowNotSupported, error.AggregateInWhere, error.SubqueryNotSupported => return err,
@@ -2354,4 +2358,31 @@ test "UPDATE adjusts FLOAT and DOUBLE chunk nan_count and leaves absent or impos
             try std.testing.expectEqual(tc.want[ri], meta.row_groups.items[ri].columns.items[1].meta_data.?.statistics.?.nan_count);
         }
     }
+}
+
+test "UPDATE refuses a non-NULL value on a Parquet NULL (UNKNOWN) column and leaves SET NULL unchanged" {
+    if (comptime @import("../test_skip.zig").lacks(.posix)) return @import("../test_skip.zig").skipNeeding(.posix, "POSIX file fixture");
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = @import("../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+
+    const elem: schema.SchemaElement = .{ .type = .INT32, .type_length = null, .repetition_type = .OPTIONAL, .name = "h", .num_children = null, .scale = null, .precision = null, .field_id = null, .logical_type = .{ .UNKNOWN = .{} } };
+    const src = try std.fmt.allocPrint(a, "{s}/null_col.parquet", .{tmp.path});
+    const orig = try testWriteFile(a, src, .{ .elem = elem, .values = .{ .i32 = .{ .values = &.{ 0, 0 }, .def_levels = &.{ 0, 0 }, .max_def = 1, .has_nulls = true } } });
+    var problem: Problem = .{};
+    try std.testing.expectError(error.UpdateRefused, testRun(std.testing.allocator, std.testing.io, .{ .target = src, .where = "id = 0", .set = "h = 42" }, &problem));
+    try std.testing.expectEqualStrings("SET h: UPDATE of a NULL column is not supported", problem.text());
+    try std.testing.expectEqualSlices(u8, orig, try local_fs.readFile(a, src));
+    const noop = try testRun(std.testing.allocator, std.testing.io, .{ .target = src, .where = "id = 0", .set = "h = NULL" }, &problem);
+    try std.testing.expect(noop.unchanged);
+
+    // Dictionary-encoded NULL column (PyArrow shape) gets the same refusal before touching pages.
+    try std.Io.Dir.cwd().copyFile("ci/fixtures/parquet/mixed_null_type.parquet", tmp.dir, "pa_null.parquet", std.testing.io, .{});
+    const pa = try std.fmt.allocPrint(a, "{s}/pa_null.parquet", .{tmp.path});
+    const pa_orig = try local_fs.readFile(a, pa);
+    try std.testing.expectError(error.UpdateRefused, testRun(std.testing.allocator, std.testing.io, .{ .target = pa, .where = "h IS NULL", .set = "h = 42" }, &problem));
+    try std.testing.expectEqualStrings("SET h: UPDATE of a NULL column is not supported", problem.text());
+    try std.testing.expectEqualSlices(u8, pa_orig, try local_fs.readFile(a, pa));
 }

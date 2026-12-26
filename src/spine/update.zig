@@ -1921,7 +1921,7 @@ test "UPDATE drops uncuttable bounds, invalid ColumnIndex entries, stale geospat
     };
     const defs_present = [_]u32{ 1, 1 };
 
-    // The bytes "01" compare numerically to 1 in an UPDATE over an unannotated BYTE_ARRAY.
+    // Read numeric text in an unannotated BYTE_ARRAY through decode before casting it.
     {
         const src = try std.fmt.allocPrint(a, "{s}/bytes.parquet", .{tmp.path});
         var bytes = str_elem;
@@ -1934,7 +1934,7 @@ test "UPDATE drops uncuttable bounds, invalid ColumnIndex entries, stale geospat
             .has_nulls = false,
         } }, schema.COLUMN_ORDER_TYPE_DEFINED, false);
         var problem: Problem = .{};
-        const result = try testRun(gpa, io, .{ .target = src, .where = "b = 1", .set = "id = 7" }, &problem);
+        const result = try testRun(gpa, io, .{ .target = src, .where = "CAST(decode(b) AS BIGINT) = 1", .set = "id = 7" }, &problem);
         try std.testing.expectEqual(@as(u64, 1), result.values_changed);
     }
 

@@ -122,10 +122,6 @@ pub fn condition(p: *Programs, source: c.Source, resolver: Resolver, node: *tree
     for (columns, fields, reads, 0..) |col, *field, *slot, i| {
         for (source.unsupported) |bad| if (bad.column == col) return error.UnsupportedColumn;
         field.* = source.schema[col.index()];
-        // UPDATE has always allowed a numeric comparison on unannotated BYTE_ARRAY.
-        // Bind it as text. Both use byte lanes and the reader keeps the file's type.
-        if (field.meaning == .binary and field.meaning.binary.fixed_len == null and
-            !field.meaning.binary.always_base64) field.meaning = .text;
         slot.* = i;
     }
     return .{ .columns = columns, .fields = fields, .id = try p.condition(fields, node, reads) };

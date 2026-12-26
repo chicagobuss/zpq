@@ -112,10 +112,12 @@ available runs for each query.
   `CAST(u AS VARCHAR) = s`.
 - **Text that isn't marked as text.** Many Parquet files don't say that a column holds text, ClickBench's public files
   among them. `zpq schema` shows such a column as `BYTE_ARRAY` without `STRING`. In SQL, its type is BLOB.
-  In a SELECT, a CAST or TRY_CAST of it to a number and a comparison with one (`n = 10`) are refused with exit 2; 0.6.4
-  answered. Write `CAST(decode(n) AS INTEGER)`, or quote the number to compare as text: `n = '10'`. In a script that
-  also runs on 0.6.4, write `CAST(CAST(n AS VARCHAR) AS INTEGER)`. `--filter` and `--select` still take `n = 10`.
-  So does UPDATE, but it ends with exit 1 if a value isn't a number.
+  In both `SELECT` and `UPDATE`, comparing the column with a number (`bin = 1`, `bin < 5`) or casting it to a number
+  with `CAST` or `TRY_CAST` is refused with exit 2. 0.6.4 answered some of these queries.
+  To compare as text, quote the number (`bin = '1'`). For numbers stored as text, write
+  `CAST(decode(bin) AS BIGINT) = 1`. If the text also contains other values, use
+  `TRY_CAST(decode(bin) AS BIGINT) = 1` to skip them. In a script that also runs on 0.6.4, write
+  `CAST(CAST(bin AS VARCHAR) AS BIGINT) = 1` for numeric text. `--filter` and `--select` still take `bin = 1`.
 - **TIME columns.** `median`, `quantile_cont`, `stddev`, `variance` and arithmetic such as `t + 1` on a TIME are refused
   with exit 2. In SQL, so are `sum`, `avg`, `avg_state` and casts to a number. 0.6.4 used the stored integers, so the
   `avg` of a TIME in milliseconds came out as 2500 for 2.5 seconds. In `--aggregate`, `sum`, `avg` and `avg_state`
@@ -246,6 +248,8 @@ at query 0. Study names identify the dataset and query shape in [the benchmark s
   are ordered by a TIMESTAMP with times of day. Rows on days that the month at the other end of the
   frame doesn't have were affected: on 29, 30 and 31 March such a frame starts on 28 February again.
   `count`, `min` and `max` were correct.
+- In an `UPDATE`, casting an unannotated `BYTE_ARRAY` column to `VARCHAR` now escapes binary bytes as in `SELECT`.
+  In 0.6.4, `WHERE CAST(bin AS VARCHAR) < 'K'` compared the raw bytes and could change rows the condition excluded.
 - `UPDATE ... --scan-all` now believes no statistics, Bloom filters or dictionaries when it looks for its rows. 0.6.4
   still believed them: false statistics or a false Bloom filter could leave matching rows unchanged, and false
   statistics could also change rows that don't match.

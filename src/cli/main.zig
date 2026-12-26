@@ -930,7 +930,7 @@ fn runQuery(
             var stmt: zpq.spine.update.Statement = undefined;
             if (try stmt.init(gpa, sql, admit)) {
                 defer stmt.deinit();
-                return runUpdate(&stmt, init.io, &options);
+                return runUpdate(&stmt, init.io, &options, diag);
             }
         }
     };
@@ -1565,7 +1565,7 @@ fn parseCsvTypes(
     if (out.items.len == 0) return error.BadArgs;
 }
 
-fn runUpdate(stmt: *zpq.spine.update.Statement, io: std.Io, options: *const QueryOptions) !void {
+fn runUpdate(stmt: *zpq.spine.update.Statement, io: std.Io, options: *const QueryOptions, diag: *Diag) !void {
     const started = nowMonoNs();
     if (options.format != null or options.limit != null or options.explain or options.codec != null or
         options.bloom_filters.items.len > 0 or options.profile_out.wanted())
@@ -1579,6 +1579,7 @@ fn runUpdate(stmt: *zpq.spine.update.Statement, io: std.Io, options: *const Quer
         return error.BadArgs;
     };
     var problem: zpq.spine.update.Problem = .{};
+    stmt.programs.diag = diag;
     const s = zpq.spine.update.run(stmt, io, .{
         .output = output,
         .fsync = options.fsync,
@@ -3281,6 +3282,45 @@ test "ProfileOut checkCollisions rejects literal, ./, absent -o, and resolved gl
     while (try it.next(t.io)) |entry| {
         try t.expect(!std.mem.endsWith(u8, entry.name, ".zpq-tmp"));
     }
+}
+
+test "UPDATE reports the same condition error and hint as SELECT" {
+    if (comptime !build_options.enable_sql) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try std.Io.Dir.cwd().copyFile("ci/fixtures/parquet/json_escape.parquet", tmp.dir, "bytes.parquet", t.io, .{});
+    const path = try tmp.dir.realPathFileAlloc(t.io, "bytes.parquet", t.allocator);
+    defer t.allocator.free(path);
+    const saved = zpq.frontend.diagnostic_fn;
+    zpq.frontend.diagnostic_fn = captureSqlDiagnostic;
+    defer {
+        zpq.frontend.diagnostic_fn = saved;
+        diagnostic_len = 0;
+    }
+
+    // b is BYTE_ARRAY without a STRING annotation.
+    const select = try std.fmt.allocPrint(t.allocator, "SELECT x FROM '{s}' WHERE b < 5", .{path});
+    defer t.allocator.free(select);
+    var diag: Diag = .{};
+    var query: zpq.spine.Query = undefined;
+    try t.expectError(error.TypeMismatch, query.init(t.allocator, select, .{}, null, &diag));
+    diagnostic_len = 0;
+    zpq.frontend.queryError(error.TypeMismatch, &diag);
+    const expected = try t.allocator.dupe(u8, diagnostic_buffer[0..diagnostic_len]);
+    defer t.allocator.free(expected);
+    try t.expect(std.mem.indexOf(u8, expected, "quote the number") != null);
+
+    const sql = try std.fmt.allocPrint(t.allocator, "UPDATE '{s}' SET x = 1 WHERE b < 5", .{path});
+    defer t.allocator.free(sql);
+    var stmt: zpq.spine.update.Statement = undefined;
+    try t.expect(try stmt.init(t.allocator, sql, .{}));
+    defer stmt.deinit();
+    diag = .{};
+    try t.expectError(error.TypeMismatch, runUpdate(&stmt, t.io, &.{}, &diag));
+    diagnostic_len = 0;
+    zpq.frontend.queryError(error.TypeMismatch, &diag);
+    try t.expectEqualStrings(expected, diagnostic_buffer[0..diagnostic_len]);
 }
 
 test "CLI exit codes and --summary=json match S3 equivalents for Azure and gs:// errors" {

@@ -9371,6 +9371,134 @@ fn verifyWrittenClaims(a: std.mem.Allocator, bytes: []const u8) !void {
     }
 }
 
+fn expectUpdateRows(a: std.mem.Allocator, source: []const u8, output: []const u8, where: []const u8, mark: []const u8, saved: ?[]const u8) !void {
+    const t = std.testing;
+    const update = @import("update.zig");
+    errdefer std.debug.print("WHERE {s}\n", .{where});
+    const select = try std.fmt.allocPrint(a, "SELECT id FROM '{s}' WHERE {s} ORDER BY id", .{ source, where });
+    const expected = try runJsonl(a, select, 1);
+    if (saved) |rows| try t.expectEqualStrings(rows, expected);
+    var problem: update.Problem = .{};
+    const result = try update.testRun(t.allocator, futex_io, .{
+        .target = source,
+        .where = where,
+        .set = mark,
+        .output = output,
+    }, &problem);
+    try t.expectEqual(std.mem.countScalar(u8, expected, '\n'), result.rows_matched);
+    try t.expectEqual(result.rows_matched, result.values_changed);
+    const written = if (result.unchanged) source else output;
+    const check = try std.fmt.allocPrint(a, "SELECT id FROM '{s}' WHERE {s} ORDER BY id", .{ written, mark });
+    try t.expectEqualStrings(expected, try runJsonl(a, check, 1));
+}
+
+test "UPDATE changes exactly the rows that SELECT finds for each column type" {
+    const t = std.testing;
+    const update = @import("update.zig");
+    var tmp = @import("../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ints: C.Column = .{ .data = .{ .int = &.{ 1, 2, 3, 4 } } };
+    const wide: C.Column = .{ .data = .{ .wide = &.{ 1, 2, 3, 4 } } };
+    const floats: C.Column = .{ .data = .{ .double = &.{ 1.25, 2, 3, 4 } } };
+    const bytes: C.Column = .{ .data = .{ .bytes = &.{ "\x03\xfc", "ab", "01", "" } } };
+    const cases = [_]struct { []const u8, C.Meaning, C.Column, []const u8 }{
+        .{ "bin", C.Meaning.bytes, bytes, "CAST(bin AS VARCHAR) < 'K'" },
+        .{ "fixed", .{ .binary = .{ .fixed_len = 2 } }, bytes, "CAST(fixed AS VARCHAR) < 'K'" },
+        .{ "txt", .text, .{ .data = .{ .bytes = &.{ "ABC", "ab", "01", "" } } }, "CAST(txt AS VARCHAR) < 'K'" },
+        .{ "bson", .{ .binary = .{ .always_base64 = true } }, bytes, "bson IS NULL" },
+        .{ "js", .json, .{ .data = .{ .bytes = &.{ "1", "2", "3", "" } } }, "js IS NOT NULL" },
+        .{ "uid", .uuid, .{ .data = .{ .bytes = &.{ "aaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb", "cccccccccccccccc", "" } } }, "uid IS NULL" },
+        .{ "iv", .interval, .{ .data = .{ .bytes = &.{ "000000000000", "111111111111", "222222222222", "" } } }, "iv IS NULL" },
+        .{ "flag", .boolean, .{ .data = .{ .boolean = &.{ true, false, true, false } } }, "flag = true" },
+        .{ "i8", C.Meaning.int8, ints, "i8 = 1" },
+        .{ "i16", C.Meaning.int16, ints, "i16 != 1" },
+        .{ "i32", C.Meaning.int32, ints, "i32 IN (1, 3)" },
+        .{ "i64", C.Meaning.int64, ints, "i64 >= 2" },
+        .{ "u8", C.Meaning.uint8, ints, "u8 < 2" },
+        .{ "u16", C.Meaning.uint16, ints, "u16 <= 2" },
+        .{ "u32", C.Meaning.uint32, ints, "u32 > 2" },
+        .{ "u64", C.Meaning.uint64, wide, "u64 = 2" },
+        .{ "f16", C.Meaning.float16, floats, "f16 > 1.5" },
+        .{ "f32", C.Meaning.float32, floats, "f32 = 1.25" },
+        .{ "f64", C.Meaning.float64, floats, "f64 < 2.5" },
+        .{ "d9", .{ .decimal = .{ .precision = 9, .scale = 2 } }, ints, "d9 >= 0.02" },
+        .{ "d18", .{ .decimal = .{ .precision = 18, .scale = 2 } }, ints, "d18 = 0.02" },
+        .{ "d38", .{ .decimal = .{ .precision = 38, .scale = 2 } }, wide, "d38 < 0.03" },
+        .{ "day_col", .date, ints, "day_col >= DATE '1970-01-03'" },
+        .{ "clock_col", .{ .time = .{ .unit = .micros } }, ints, "clock_col IS NOT NULL" },
+        .{ "ts", .{ .timestamp = .{ .unit = .micros } }, ints, "ts IS NULL" },
+        .{ "absent", .null_only, .{ .data = .{ .boolean = &.{ false, false, false, false } } }, "absent IS NULL" },
+    };
+    var fields: [cases.len + 3]C.Field = undefined;
+    var columns: [fields.len]C.Column = undefined;
+    fields[0] = .{ .name = "id", .meaning = C.Meaning.int64 };
+    columns[0] = ints;
+    fields[1] = .{ .name = "marker", .meaning = C.Meaning.int64 };
+    columns[1] = .{ .data = .{ .int = &.{ 0, 0, 0, 0 } } };
+    // Some writers store text without a STRING annotation. Pin the 0.6.4 answers too.
+    fields[2] = .{ .name = "raw", .meaning = C.Meaning.bytes };
+    columns[2] = .{ .data = .{ .bytes = &.{ "abc", "x", "B", "z" } } };
+    for (cases, fields[3..], columns[3..]) |case, *field, *col| {
+        field.* = .{ .name = case[0], .meaning = case[1], .nullable = true };
+        col.* = case[2];
+        col.valid = if (case[1] == .null_only) &.{0} else &.{0b0111};
+    }
+    try writeParquetFile(a, tmp.dir, "source.parquet", &fields, .{ .len = 4, .columns = &columns });
+    const source = try tmp.dir.realPathFileAlloc(futex_io, "source.parquet", a);
+    const output = try std.fmt.allocPrint(a, "{s}.out.parquet", .{source});
+    const more = [_][]const u8{
+        "CAST(bin AS VARCHAR) = '\\x03\\xFC'",
+        "length(CAST(bin AS VARCHAR)) = 8",
+        "CAST(coalesce(bin, 'a') AS VARCHAR) < 'K'",
+        "bin::VARCHAR LIKE '%x03%'",
+        "bin = 'ab'",
+        "bin IN ('ab', '01')",
+        "bin LIKE 'a%'",
+        "fixed = 'ab'",
+        "txt LIKE 'a%'",
+    };
+    const quoted = [_]struct { where: []const u8, rows: []const u8 }{
+        .{ .where = "raw = 'abc'", .rows = "{\"id\":1}\n" },
+        .{ .where = "raw < 'K'", .rows = "{\"id\":3}\n" },
+        .{ .where = "raw IN ('abc', 'x')", .rows = "{\"id\":1}\n{\"id\":2}\n" },
+        .{ .where = "raw LIKE 'a%'", .rows = "{\"id\":1}\n" },
+    };
+    const mark = "marker = 1";
+    for (cases) |case| try expectUpdateRows(a, source, output, case[3], mark, null);
+    for (more) |where| try expectUpdateRows(a, source, output, where, mark, null);
+    for (quoted) |case| try expectUpdateRows(a, source, output, case.where, mark, case.rows);
+
+    // The writer emits TIMESTAMP as INT64. Use a file from another writer for INT96.
+    try std.Io.Dir.cwd().copyFile("ci/fixtures/parquet/decimal_int96_page_index.parquet", tmp.dir, "ts.parquet", futex_io, .{});
+    const temporal = try tmp.dir.realPathFileAlloc(futex_io, "ts.parquet", a);
+    try expectUpdateRows(a, temporal, output, "tso IS NULL", "d9 = 12345.67", null);
+
+    for ([_][]const u8{
+        "bin = 1",
+        "bin < 5",
+        "bin IN (1, 2)",
+        "CAST(bin AS BIGINT) = 1",
+        "CAST(bin AS DOUBLE) = 1.0",
+        "TRY_CAST(bin AS BIGINT) IS NULL",
+        "TRY_CAST(bin AS DOUBLE) < 5",
+        "decode(bin) < 'K'",
+    }) |where| {
+        errdefer std.debug.print("WHERE {s}\n", .{where});
+        const select = try std.fmt.allocPrint(a, "SELECT id FROM '{s}' WHERE {s}", .{ source, where });
+        const refusal = if (runJsonl(a, select, 1)) |_| return error.TestExpectedError else |err| err;
+        var problem: update.Problem = .{};
+        try t.expectError(refusal, update.testRun(t.allocator, futex_io, .{
+            .target = source,
+            .where = where,
+            .set = "marker = 1",
+            .output = output,
+        }, &problem));
+    }
+}
+
 test "spine: written claims match decoded values across encoded, copied, coalesced, recompressed, and updated paths" {
     const t = std.testing;
     const thrift = @import("../core/thrift.zig");

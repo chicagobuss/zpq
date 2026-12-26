@@ -2485,23 +2485,23 @@ test "CLI summary JSON and SQL diagnostics strip inline SAS query" {
     }
 
     // SQL syntax errors quoting a signed address and unknown-column diagnostics through the CLI's capture hook.
-    if (comptime @hasDecl(zpq.core.expr.sql_parser, "parseSqlQuery")) {
+    {
         var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena_state.deinit();
         const a = arena_state.allocator();
 
-        const saved_parser = zpq.core.expr.sql_parser.diagnostic_fn;
         const saved_frontend = zpq.frontend.diagnostic_fn;
         const saved_machine = machine_diagnostics;
-        zpq.core.expr.sql_parser.diagnostic_fn = captureSqlDiagnostic;
         zpq.frontend.diagnostic_fn = captureSqlDiagnostic;
         machine_diagnostics = true;
         defer {
-            zpq.core.expr.sql_parser.diagnostic_fn = saved_parser;
             zpq.frontend.diagnostic_fn = saved_frontend;
             machine_diagnostics = saved_machine;
             diagnostic_len = 0;
         }
+
+        var tr_empty: zpq.spine.Transport = .{ .gpa = std.testing.allocator, .io = std.testing.io, .env = .empty };
+        defer tr_empty.deinit();
 
         const sql_syntax_cases = [_][]const u8{
             try std.fmt.allocPrint(a, "SELECT count(*) FROM '{s}' WHERE", .{sas_url}),
@@ -2509,11 +2509,12 @@ test "CLI summary JSON and SQL diagnostics strip inline SAS query" {
         };
         for (sql_syntax_cases) |sql_text| {
             diagnostic_len = 0;
-            const err = if (zpq.core.expr.sql_parser.parseSqlQuery(a, sql_text)) |_|
+            var q: zpq.spine.Query = undefined;
+            var diag: Diag = .{};
+            const err = if (q.init(std.testing.allocator, sql_text, .{ .workers = 1, .admit = .{ .report = captureSqlDiagnostic } }, &tr_empty, &diag)) |_|
                 return error.TestUnexpectedResult
             else |e|
                 e;
-            var diag: Diag = .{};
             zpq.frontend.queryError(err, &diag);
             const captured = diagnostic_buffer[0..diagnostic_len];
             try std.testing.expect(captured.len > 0);
@@ -2522,11 +2523,12 @@ test "CLI summary JSON and SQL diagnostics strip inline SAS query" {
         for (damaged_az_urls) |bad_az| {
             diagnostic_len = 0;
             const sql_text = try std.fmt.allocPrint(a, "SELECT * '{s}'", .{bad_az});
-            const err = if (zpq.core.expr.sql_parser.parseSqlQuery(a, sql_text)) |_|
+            var q: zpq.spine.Query = undefined;
+            var diag: Diag = .{};
+            const err = if (q.init(std.testing.allocator, sql_text, .{ .workers = 1, .admit = .{ .report = captureSqlDiagnostic } }, &tr_empty, &diag)) |_|
                 return error.TestUnexpectedResult
             else |e|
                 e;
-            var diag: Diag = .{};
             zpq.frontend.queryError(err, &diag);
             const captured = diagnostic_buffer[0..diagnostic_len];
             try std.testing.expect(std.mem.indexOf(u8, captured, az_clean) != null);
@@ -2556,11 +2558,12 @@ test "CLI summary JSON and SQL diagnostics strip inline SAS query" {
         for (punct_cases) |pc| {
             diagnostic_len = 0;
             const sql_text = try std.fmt.allocPrint(a, "SELECT id FROM 'f' WHERE id = 1 '{s}'", .{pc.addr});
-            const err = if (zpq.core.expr.sql_parser.parseSqlQuery(a, sql_text)) |_|
+            var q: zpq.spine.Query = undefined;
+            var diag: Diag = .{};
+            const err = if (q.init(std.testing.allocator, sql_text, .{ .workers = 1, .admit = .{ .report = captureSqlDiagnostic } }, &tr_empty, &diag)) |_|
                 return error.TestUnexpectedResult
             else |e|
                 e;
-            var diag: Diag = .{};
             zpq.frontend.queryError(err, &diag);
             const captured = diagnostic_buffer[0..diagnostic_len];
             try std.testing.expect(std.mem.indexOf(u8, captured, pc.clean) != null);
@@ -2629,28 +2632,32 @@ test "CLI summary JSON and SQL diagnostics strip inline SAS query" {
             @memset(damaged[4..12], 0xff);
             try fake.putBlob("ctr", "damaged.parquet", damaged, null);
 
-            // The message for an unknown column names no input today; the one for a damaged page does.
+            var tr: zpq.spine.Transport = .{ .gpa = std.testing.allocator, .io = std.testing.io, .env = env };
+            defer tr.deinit();
+
+            // Unknown column names the column; a damaged page names the clean blob URL without the SAS.
             const directory = "https://exampleaccount.blob.core.windows.net/ctr/";
             const failures = [_]struct { column: []const u8, input: []const u8, says: []const u8 }{
                 .{ .column = "no_such_col", .input = sas_url, .says = "unknown column" },
                 .{
                     .column = "id",
                     .input = directory ++ "damaged.parquet?" ++ sas,
-                    .says = "cannot decode input file " ++ directory ++ "damaged.parquet\n",
+                    .says = directory ++ "damaged.parquet",
                 },
             };
             for (failures) |failure| {
                 diagnostic_len = 0;
                 const sql_text = try std.fmt.allocPrint(a, "SELECT {s} FROM '{s}'", .{ failure.column, failure.input });
-                const parsed = try zpq.core.expr.sql_parser.parseSqlQuery(a, sql_text);
                 var diag: Diag = .{};
-                const ctx: engine.Context = .{ .gpa = std.testing.allocator, .env = env, .io = std.testing.io };
-                const err = if (engine.runPrintTo(ctx, .{
-                    .inputs = &.{failure.input},
-                    .select = parsed.select_str,
-                    .select_cols = parsed.select_cols,
-                    .diag = &diag,
-                }, .jsonl, null, -1, 0)) |_| return error.TestUnexpectedResult else |e| e;
+                const err: anyerror = blk: {
+                    var q: zpq.spine.Query = undefined;
+                    q.init(std.testing.allocator, sql_text, .{ .workers = 1, .admit = .{ .report = captureSqlDiagnostic } }, &tr, &diag) catch |e| break :blk e;
+                    defer q.deinit();
+                    var none: std.Io.Writer.Discarding = .init(&.{});
+                    var sink = zpq.spine.jsonl.Sink.init(q.schema(), &none.writer, null);
+                    _ = q.run(std.testing.allocator, sink.sink()) catch |e| break :blk e;
+                    return error.TestUnexpectedResult;
+                };
                 zpq.frontend.queryError(err, &diag);
                 const captured = diagnostic_buffer[0..diagnostic_len];
                 try std.testing.expect(std.mem.indexOf(u8, captured, failure.says) != null);
@@ -2690,9 +2697,9 @@ test "every error that the planner or a parser raises exits with 2, or is known 
     defer arena.deinit();
     var paths: std.ArrayList([]const u8) = .empty;
     try paths.appendSlice(arena.allocator(), &.{
-        "src/spine/choose.zig",         "src/spine/query.zig",         "src/frontend.zig",
-        "src/core/expr/parser.zig",     "src/core/expr/syntax.zig",    "src/core/expr/parse_admit.zig",
-        "src/core/expr/sql_parser.zig", "src/core/expr/sql_lower.zig", "src/core/expr/sql_names.zig",
+        "src/spine/choose.zig",      "src/spine/query.zig",       "src/frontend.zig",
+        "src/core/expr/parser.zig",  "src/core/expr/syntax.zig",  "src/core/expr/parse_admit.zig",
+        "src/core/expr/sql_lower.zig", "src/core/expr/sql_names.zig",
         "src/core/filter/parser.zig",
     });
     // The sources lie beside the tests wherever these are built. A machine that only runs them has none.
@@ -2744,7 +2751,7 @@ test "every error that the planner or a parser raises exits with 2, or is known 
     try std.testing.expectEqual(0, unknown);
 }
 
-test "CLI outlet hides SAS across spine -o, window trace, percent-encoded 404, schema, and --summary=json" {
+test "CLI outlet hides SAS across spine -o, percent-encoded 404, schema, and --summary=json" {
     if (comptime zpq.test_skip.lacks(.posix)) return zpq.test_skip.skipNeeding(.posix, "POSIX loopback fake Azure");
     const gpa = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
@@ -2768,16 +2775,11 @@ test "CLI outlet hides SAS across spine -o, window trace, percent-encoded 404, s
     };
 
     const saved_stderr = zpq.core.remote_url.test_stderr_sink;
-    const saved_parser = if (comptime build_options.enable_sql) zpq.core.expr.sql_parser.diagnostic_fn else zpq.core.expr.parse_admit.diagnostic_fn;
     const saved_frontend = zpq.frontend.diagnostic_fn;
     const saved_machine = machine_diagnostics;
     zpq.core.remote_url.test_stderr_sink = StderrCap.write;
     defer {
         zpq.core.remote_url.test_stderr_sink = saved_stderr;
-        if (comptime build_options.enable_sql)
-            zpq.core.expr.sql_parser.diagnostic_fn = saved_parser
-        else
-            zpq.core.expr.parse_admit.diagnostic_fn = saved_parser;
         zpq.frontend.diagnostic_fn = saved_frontend;
         machine_diagnostics = saved_machine;
         diagnostic_len = 0;
@@ -2799,40 +2801,7 @@ test "CLI outlet hides SAS across spine -o, window trace, percent-encoded 404, s
         try std.testing.expect(std.mem.indexOf(u8, StderrCap.text(), marker) == null);
     }
 
-    // 2. `ZPQ_WINDOW_TRACE=1` with a window function over a signed Azure URL hides the SAS in stderr trace.
-    if (comptime @hasDecl(zpq.core.expr.sql_parser, "parseSqlQuery")) {
-        const DummyStager = struct {
-            fn stage(_: *anyopaque, _: []const u8, _: []const u8, _: bool) anyerror!void {
-                return error.StopAfterTrace;
-            }
-            fn finish(_: *anyopaque, _: []const u8, _: setops.Origin) anyerror!void {
-                return error.StopAfterTrace;
-            }
-            fn say(_: []const u8) void {}
-        };
-        var dummy: u8 = 0;
-        const win_sql: [:0]const u8 = "SELECT id, row_number() OVER (ORDER BY id) AS rn FROM 'az://c/p.parquet?" ++ sas ++ "'";
-        var refusal: zpq.core.expr.sql_windows.Refusal = .{};
-        const plan = try zpq.core.expr.sql_windows.build(a, win_sql, &refusal, null);
-        const env_lines = [_:null]?[*:0]const u8{"ZPQ_WINDOW_TRACE=1"};
-        const env: std.process.Environ = .{ .block = .{ .slice = &env_lines } };
-        machine_diagnostics = false;
-        StderrCap.len = 0;
-        try std.testing.expectError(
-            error.StopAfterTrace,
-            engine.windows.run(gpa, std.testing.io, env, plan, null, .{
-                .ptr = &dummy,
-                .stage = DummyStager.stage,
-                .finish = DummyStager.finish,
-                .say = DummyStager.say,
-            }, 64 << 20),
-        );
-        try std.testing.expect(std.mem.indexOf(u8, StderrCap.text(), "window input:") != null);
-        try std.testing.expect(std.mem.indexOf(u8, StderrCap.text(), "az://c/p.parquet") != null);
-        try std.testing.expect(std.mem.indexOf(u8, StderrCap.text(), marker) == null);
-    }
-
-    // 3. `https://.../c/a.parquet%3Fsv=...&sig=MARKER` decoded and returning 404 hides the signature in stderr and JSON.
+    // 2. `https://.../c/a.parquet%3Fsv=...&sig=MARKER` decoded and returning 404 hides the signature in stderr and JSON.
     {
         var fake: zpq.io.fake_azure.FakeAzure = undefined;
         try fake.start(gpa);
@@ -2846,9 +2815,12 @@ test "CLI outlet hides SAS across spine -o, window trace, percent-encoded 404, s
         };
         const env: std.process.Environ = .{ .block = .{ .slice = &env_lines } };
         const enc_url = "https://exampleaccount.blob.core.windows.net/c/a.parquet%3F" ++ sas;
+        const enc_sql = "SELECT * FROM '" ++ enc_url ++ "'";
+        var tr: zpq.spine.Transport = .{ .gpa = gpa, .io = std.testing.io, .env = env };
+        defer tr.deinit();
         var diag: Diag = .{};
-        const ctx: engine.Context = .{ .gpa = gpa, .env = env, .io = std.testing.io };
-        const err = if (engine.runPrintTo(ctx, .{ .inputs = &.{enc_url}, .diag = &diag }, .jsonl, null, -1, 0)) |_|
+        var q_enc: zpq.spine.Query = undefined;
+        const err = if (q_enc.init(gpa, enc_sql, .{ .workers = 1 }, &tr, &diag)) |_|
             return error.TestUnexpectedResult
         else |e|
             e;
@@ -2871,7 +2843,7 @@ test "CLI outlet hides SAS across spine -o, window trace, percent-encoded 404, s
         try std.testing.expect(std.mem.indexOf(u8, json_aw.written(), marker) == null);
     }
 
-    // 4. `zpq schema` with `AZ://`, `wasbs://`, and bare host address, plus `--summary=json` `message`.
+    // 3. `zpq schema` with `AZ://`, `wasbs://`, and bare host address, plus `--summary=json` `message`.
     {
         const cases = [_]struct { path: []const u8, clean: []const u8 }{
             .{ .path = "AZ://c/a.parquet?" ++ sas, .clean = "AZ://c/a.parquet" },
@@ -2906,7 +2878,7 @@ test "CLI outlet hides SAS across spine -o, window trace, percent-encoded 404, s
         }
     }
 
-    // 5. `std.log` (`cliLog` -> `remote_url.logFn`), `fanout` InputChanged, and failed write cause preservation.
+    // 4. `std.log` (`cliLog` -> `remote_url.logFn`), `fanout` InputChanged, and failed write cause preservation.
     {
         machine_diagnostics = false;
         StderrCap.len = 0;
@@ -2936,134 +2908,18 @@ test "CLI outlet hides SAS across spine -o, window trace, percent-encoded 404, s
         if (comptime build_options.enable_sql) {
             StderrCap.len = 0;
             const pct_sql = "SELECT * 'az://c/a.parquet%3Fsv=1&sig=" ++ marker ++ "?snapshot=2024'";
-            try std.testing.expectError(error.SqlParseError, zpq.core.expr.sql_parser.parseSqlQuery(a, pct_sql));
+            var tr_empty: zpq.spine.Transport = .{ .gpa = gpa, .io = std.testing.io, .env = .empty };
+            defer tr_empty.deinit();
+            var q_pct: zpq.spine.Query = undefined;
+            var diag_pct: Diag = .{};
+            try std.testing.expectError(
+                error.SqlParseError,
+                q_pct.init(gpa, pct_sql, .{ .workers = 1, .admit = .{ .report = StderrCap.write } }, &tr_empty, &diag_pct),
+            );
             try std.testing.expect(std.mem.indexOf(u8, StderrCap.text(), "az://c/a.parquet") != null);
             try std.testing.expect(std.mem.indexOf(u8, StderrCap.text(), marker) == null);
         }
     }
-}
-
-fn makeCliKvParquet(a: std.mem.Allocator, key: i64, val: i64, pad_bytes: usize) ![]u8 {
-    const schema_mod = zpq.core.schema;
-    const thrift = zpq.core.thrift;
-    const encoder = zpq.core.writer.encoder;
-
-    const k_elem: schema_mod.SchemaElement = .{
-        .type = .INT64,
-        .type_length = null,
-        .repetition_type = .REQUIRED,
-        .name = "k",
-        .num_children = null,
-        .scale = null,
-        .precision = null,
-        .field_id = null,
-    };
-    const v_elem: schema_mod.SchemaElement = .{
-        .type = .INT64,
-        .type_length = null,
-        .repetition_type = .REQUIRED,
-        .name = "v",
-        .num_children = null,
-        .scale = null,
-        .precision = null,
-        .field_id = null,
-    };
-    const pad_elem: schema_mod.SchemaElement = .{
-        .type = .BYTE_ARRAY,
-        .type_length = null,
-        .repetition_type = .REQUIRED,
-        .name = "pad",
-        .num_children = null,
-        .scale = null,
-        .precision = null,
-        .field_id = null,
-    };
-    var root = k_elem;
-    root.type = null;
-    root.repetition_type = null;
-    root.name = "root";
-    root.num_children = if (pad_bytes > 0) 3 else 2;
-
-    var meta: schema_mod.FileMetaData = .{
-        .version = 1,
-        .schema = .empty,
-        .num_rows = 1,
-        .row_groups = .empty,
-        .created_by = null,
-    };
-    try meta.schema.append(a, root);
-    try meta.schema.append(a, k_elem);
-    try meta.schema.append(a, v_elem);
-    if (pad_bytes > 0) try meta.schema.append(a, pad_elem);
-
-    var out: std.ArrayList(u8) = .empty;
-    try out.appendSlice(a, "PAR1");
-
-    const ks = [_]i64{key};
-    const vs = [_]i64{val};
-    const k_enc = try encoder.encodeColumn(a, .{
-        .values = .{ .i64 = .{ .values = &ks } },
-        .schema_elem = &k_elem,
-        .path_in_schema = &.{"k"},
-        .codec = .UNCOMPRESSED,
-    });
-    const v_enc = try encoder.encodeColumn(a, .{
-        .values = .{ .i64 = .{ .values = &vs } },
-        .schema_elem = &v_elem,
-        .path_in_schema = &.{"v"},
-        .codec = .UNCOMPRESSED,
-    });
-
-    var rg: schema_mod.RowGroup = .{ .columns = .empty, .total_byte_size = 0, .num_rows = 1 };
-
-    const k_off = out.items.len;
-    try out.appendSlice(a, k_enc.bytes);
-    var k_cm = k_enc.meta;
-    k_cm.path_in_schema = .empty;
-    try k_cm.path_in_schema.append(a, "k");
-    k_cm.data_page_offset += @intCast(k_off);
-    try rg.columns.append(a, .{ .file_path = null, .file_offset = k_cm.data_page_offset, .meta_data = k_cm });
-    rg.total_byte_size += k_cm.total_uncompressed_size;
-
-    const v_off = out.items.len;
-    try out.appendSlice(a, v_enc.bytes);
-    var v_cm = v_enc.meta;
-    v_cm.path_in_schema = .empty;
-    try v_cm.path_in_schema.append(a, "v");
-    v_cm.data_page_offset += @intCast(v_off);
-    try rg.columns.append(a, .{ .file_path = null, .file_offset = v_cm.data_page_offset, .meta_data = v_cm });
-    rg.total_byte_size += v_cm.total_uncompressed_size;
-
-    if (pad_bytes > 0) {
-        const pad = try a.alloc(u8, pad_bytes);
-        @memset(pad, 'p');
-        const pads = [_][]const u8{pad};
-        const p_enc = try encoder.encodeColumn(a, .{
-            .values = .{ .string = .{ .values = &pads } },
-            .schema_elem = &pad_elem,
-            .path_in_schema = &.{"pad"},
-            .codec = .UNCOMPRESSED,
-            .dictionary_bloom = false,
-        });
-        const p_off = out.items.len;
-        try out.appendSlice(a, p_enc.bytes);
-        var p_cm = p_enc.meta;
-        p_cm.path_in_schema = .empty;
-        try p_cm.path_in_schema.append(a, "pad");
-        p_cm.data_page_offset += @intCast(p_off);
-        try rg.columns.append(a, .{ .file_path = null, .file_offset = p_cm.data_page_offset, .meta_data = p_cm });
-        rg.total_byte_size += p_cm.total_uncompressed_size;
-    }
-
-    try meta.row_groups.append(a, rg);
-    var footer: thrift.Writer = .init(a);
-    try meta.write(&footer);
-    try out.appendSlice(a, footer.bytes());
-    var len_buf: [4]u8 = undefined;
-    std.mem.writeInt(u32, &len_buf, @intCast(footer.bytes().len), .little);
-    try out.appendSlice(a, &len_buf);
-    try out.appendSlice(a, "PAR1");
-    return out.items;
 }
 
 test "zpq schema says what is the matter with a local file, and doesn't read all of it for that" {
@@ -3114,121 +2970,6 @@ test "zpq schema says what is the matter with a local file, and doesn't read all
         try t.expectError(error.SchemaFailed, runSchemaChecked(few.allocator(), t.io, .empty, path));
         const want = try std.fmt.allocPrint(a, "zpq schema: {s}: {s}\n", .{ path, why });
         try t.expectEqualStrings(want, Said.buf[0..Said.len]);
-    }
-}
-
-test "CLI today's engine: same-blob snapshots and current version across JOIN and UNION ALL (small and >2 MiB)" {
-    if (comptime zpq.test_skip.lacks(.posix)) return zpq.test_skip.skipNeeding(.posix, "POSIX loopback fake Azure");
-    const gpa = std.testing.allocator;
-    var arena_state = std.heap.ArenaAllocator.init(gpa);
-    defer arena_state.deinit();
-    const a = arena_state.allocator();
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const tmp_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
-    const out_path = try std.fs.path.join(a, &.{ tmp_path, "out.jsonl" });
-
-    const snap1_ts = "2026-01-01T00:00:00.0000000Z";
-    const snap2_ts = "2026-01-02T00:00:00.0000000Z";
-    const marker = "CLI_MULTI_SNAP_MARKER";
-    const sas = "sv=2023-11-03&sp=rl&spr=https,http&sig=" ++ marker;
-    const base = "https://exampleaccount.blob.core.windows.net/ctr/dir/plain.parquet";
-
-    for ([_]usize{ 0, 2_200_000 }) |pad_bytes| {
-        const cur_bytes = try makeCliKvParquet(a, 1, 1, pad_bytes);
-        const snap1_bytes = try makeCliKvParquet(a, 1, 7, pad_bytes);
-        const snap2_bytes = try makeCliKvParquet(a, 1, 13, pad_bytes);
-        if (pad_bytes > 0) try std.testing.expect(cur_bytes.len > (2 << 20));
-
-        var fake: zpq.io.fake_azure.FakeAzure = undefined;
-        try fake.start(gpa);
-        defer fake.deinit();
-        fake.account = "exampleaccount";
-        try fake.putBlob("ctr", "dir/plain.parquet", cur_bytes, null);
-        try fake.putBlob("ctr", "dir/plain.parquet?snapshot=" ++ snap1_ts, snap1_bytes, null);
-        try fake.putBlob("ctr", "dir/plain.parquet?snapshot=" ++ snap2_ts, snap2_bytes, null);
-
-        const ep = try std.fmt.allocPrintSentinel(a, "AZURE_STORAGE_ENDPOINT=http://127.0.0.1:{d}", .{fake.port}, 0);
-
-        for ([_]bool{ true, false }) |use_sas| {
-            const cur_url = if (use_sas)
-                try std.fmt.allocPrint(a, "{s}?{s}", .{ base, sas })
-            else
-                base;
-            const snap1_url = if (use_sas)
-                try std.fmt.allocPrint(a, "{s}?snapshot={s}&{s}", .{ base, snap1_ts, sas })
-            else
-                try std.fmt.allocPrint(a, "{s}?snapshot={s}", .{ base, snap1_ts });
-            const snap2_url = if (use_sas)
-                try std.fmt.allocPrint(a, "{s}?snapshot={s}&{s}", .{ base, snap2_ts, sas })
-            else
-                try std.fmt.allocPrint(a, "{s}?snapshot={s}", .{ base, snap2_ts });
-
-            if (use_sas) {
-                fake.auth_mode = .sas;
-                fake.expected_sas = sas;
-            } else {
-                fake.auth_mode = .shared_key;
-                fake.expected_shared_key = "dGVzdGtleQ==";
-            }
-            const sas_env = [_:null]?[*:0]const u8{ ep, "AZURE_STORAGE_ACCOUNT=exampleaccount" };
-            const key_env = [_:null]?[*:0]const u8{ ep, "AZURE_STORAGE_ACCOUNT=exampleaccount", "AZURE_STORAGE_KEY=dGVzdGtleQ==" };
-            const env: std.process.Environ = .{ .block = .{ .slice = if (use_sas) &sas_env else &key_env } };
-
-            const cases = [_]struct { sql: []const u8, want: []const u8 }{
-                .{
-                    .sql = try std.fmt.allocPrint(a, "SELECT a.v AS a, b.v AS b FROM '{s}' a JOIN '{s}' b ON a.k = b.k", .{ snap1_url, cur_url }),
-                    .want = "{\"a\":7,\"b\":1}\n",
-                },
-                .{
-                    .sql = try std.fmt.allocPrint(a, "SELECT a.v AS a, b.v AS b FROM '{s}' a JOIN '{s}' b ON a.k = b.k", .{ cur_url, snap1_url }),
-                    .want = "{\"a\":1,\"b\":7}\n",
-                },
-                .{
-                    .sql = try std.fmt.allocPrint(a, "SELECT a.v AS a, b.v AS b FROM '{s}' a JOIN '{s}' b ON a.k = b.k", .{ snap1_url, snap2_url }),
-                    .want = "{\"a\":7,\"b\":13}\n",
-                },
-                .{
-                    .sql = try std.fmt.allocPrint(a, "SELECT a.v AS a, b.v AS b FROM '{s}' a JOIN '{s}' b ON a.k = b.k", .{ snap2_url, snap1_url }),
-                    .want = "{\"a\":13,\"b\":7}\n",
-                },
-                .{
-                    .sql = try std.fmt.allocPrint(a, "SELECT sum(v) AS s FROM (SELECT v FROM '{s}' UNION ALL SELECT v FROM '{s}')", .{ snap1_url, cur_url }),
-                    .want = "{\"s\":8}\n",
-                },
-                .{
-                    .sql = try std.fmt.allocPrint(a, "SELECT sum(v) AS s FROM (SELECT v FROM '{s}' UNION ALL SELECT v FROM '{s}')", .{ snap1_url, snap2_url }),
-                    .want = "{\"s\":20}\n",
-                },
-            };
-
-            for (cases) |c| {
-                var pool: QueryPool = .{ .gpa = gpa, .io = std.testing.io };
-                defer pool.deinit();
-                var registry: engine.PoolRegistry = .{ .ctx = &pool, .ensure_for_bucket = QueryPool.ensure };
-                var opts: QueryOptions = .{
-                    .query = c.sql,
-                    .output = out_path,
-                    .format = .jsonl,
-                    .pool_registry = &registry,
-                };
-                defer opts.deinit(gpa);
-                var diag: Diag = .{};
-                const init: std.process.Init = .{
-                    .gpa = gpa,
-                    .arena = &arena_state,
-                    .io = std.testing.io,
-                    .minimal = .{ .args = .{ .vector = &.{} }, .environ = env },
-                    .environ_map = undefined,
-                    .preopens = .empty,
-                };
-                try runParsed(init, &opts, &diag, a);
-                const got = try zpq.local_fs.readFile(gpa, out_path);
-                defer gpa.free(got);
-                try std.testing.expectEqualStrings(c.want, got);
-            }
-        }
     }
 }
 

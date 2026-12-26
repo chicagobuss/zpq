@@ -148,3 +148,23 @@ fn admitDepth(
     );
     return error.QueryTooDeep;
 }
+
+/// Past the comment that starts at `sql[at]`: `at` itself if none does, null if it is never closed.
+pub fn commentEnd(sql: []const u8, at: usize) ?usize {
+    const rest = sql[at..];
+    if (std.mem.startsWith(u8, rest, "--")) return std.mem.indexOfScalarPos(u8, sql, at, '\n') orelse sql.len;
+    if (!std.mem.startsWith(u8, rest, "/*")) return at;
+    var depth: usize = 1;
+    var i = at + 2;
+    while (i + 1 < sql.len) {
+        if (sql[i] == '/' and sql[i + 1] == '*') {
+            depth += 1;
+            i += 2;
+        } else if (sql[i] == '*' and sql[i + 1] == '/') {
+            depth -= 1;
+            i += 2;
+            if (depth == 0) return i;
+        } else i += 1;
+    }
+    return null;
+}

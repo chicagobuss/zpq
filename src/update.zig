@@ -7,48 +7,37 @@
 //! the file; with an output path the file is left as it is.
 
 const std = @import("std");
-const schema = @import("../core/schema.zig");
-const thrift = @import("../core/thrift.zig");
-const metadata = @import("../core/parquet/metadata.zig");
-const statistics = @import("../core/parquet/statistics.zig");
-const decimal_mod = @import("../core/parquet/decimal.zig");
-const bloom = @import("../core/parquet/bloom.zig");
-const filter_ast = @import("../core/filter/ast.zig");
-const program = @import("../core/expr/program.zig");
-const filter_parser = @import("../core/filter/parser.zig");
-const syntax = @import("../core/expr/syntax.zig");
-const filter_eval = @import("../core/filter/eval.zig");
-const filter_prune = @import("../core/filter/prune.zig");
-const membership = @import("../core/filter/membership.zig");
-const selection = @import("../core/filter/selection.zig");
-const consumer_column = @import("../core/consumer/column.zig");
-const fastpath = @import("../core/writer/fastpath.zig");
-const page_edit = @import("../core/writer/page_edit.zig");
-const patch = @import("../core/writer/thrift_patch.zig");
-const streaming = @import("../core/writer/streaming.zig");
-const local_fs = @import("../local_fs.zig");
-const memory = @import("../core/memory.zig");
-const OutputPublication = @import("../output_publication.zig").OutputPublication;
-const FdSink = @import("write.zig").FdSink;
+const schema = @import("core/schema.zig");
+const thrift = @import("core/thrift.zig");
+const metadata = @import("core/parquet/metadata.zig");
+const statistics = @import("core/parquet/statistics.zig");
+const decimal_mod = @import("core/parquet/decimal.zig");
+const bloom = @import("core/parquet/bloom.zig");
+const query = @import("spine/query.zig");
+const contract = query.contract;
+pub const Statement = query.Update;
+const resolver = @import("core/resolver.zig");
+const consumer_column = @import("core/consumer/column.zig");
+const fastpath = @import("core/writer/fastpath.zig");
+const page_edit = @import("core/writer/page_edit.zig");
+const patch = @import("core/writer/thrift_patch.zig");
+const parquet = query.parquet;
+const remote = @import("core/remote_url.zig");
+const local_fs = @import("local_fs.zig");
+const OutputPublication = @import("output_publication.zig").OutputPublication;
+const Target = query.output_file.Target;
 
-/// One `SET column = value`: the assignment as a filter comparison (`column = literal`), which binds the literal to
-/// the column's type exactly as a WHERE comparison would, or NULL.
-pub const Set = struct {
-    column: []const u8,
-    /// Null: SET column = NULL.
-    assignment: ?syntax.Predicate,
-};
-
-pub const Request = struct {
-    target: []const u8,
-    /// Null: in place.
+pub const Options = struct {
     output: ?[]const u8 = null,
-    where: syntax.Predicate,
-    sets: []const Set,
     fsync: bool = true,
-    /// The query's memory budget (`--max-memory`, or what the host has).
-    max_memory: usize = std.math.maxInt(usize),
+    scan_all: bool = false,
+    fail: if (@import("builtin").is_test) enum { none, write, directory_sync } else void =
+        if (@import("builtin").is_test) .none else {},
 };
+
+pub fn run(stmt: *Statement, io: std.Io, options: Options, problem: *Problem) !Summary {
+    return runCharged(stmt, io, options, problem) catch |err| return stmt.charged.refusal(err);
+}
 
 pub const Summary = struct {
     rows_in: u64 = 0,
@@ -82,9 +71,6 @@ pub const Problem = struct {
     }
 };
 
-/// Refusals: an UPDATE zpq will not run on this file. Exit 2.
-pub const Refused = error{UpdateRefused};
-
 const Assignment = struct {
     col: usize,
     value: page_edit.Value,
@@ -117,24 +103,54 @@ const ChunkEdit = struct {
     replaced_max: bool = false,
 };
 
-pub fn run(gpa: std.mem.Allocator, io: std.Io, req: Request, problem: *Problem) !Summary {
-    // Everything UPDATE holds is drawn from the query's budget, as a SELECT's is; a refusal is the budget's error.
-    var budget: memory.SharedBudget = .{ .limit = req.max_memory };
-    var charged: memory.Charged = .{ .child = gpa, .budget = &budget };
-    return runCharged(gpa, charged.allocator(), io, req, problem) catch |err| return charged.refusal(err);
-}
+/// The reader may split a row group or skip whole groups. Its position column
+/// still counts from the start of the file, independently of tile boundaries.
+const Matches = struct {
+    allocator: std.mem.Allocator,
+    sizes: []const usize,
+    rows: []std.ArrayList(u32),
+    group: usize = 0,
+    first: u64 = 0,
+    count: u64 = 0,
 
-/// `footers` holds the file's parsed footer, outside the budget as a SELECT's footers are; everything else is
-/// drawn through `gpa`, the charged allocator.
-fn runCharged(footers: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, req: Request, problem: *Problem) !Summary {
-    var arena_state = std.heap.ArenaAllocator.init(gpa);
-    defer arena_state.deinit();
-    const a = arena_state.allocator();
-    var footer_state = std.heap.ArenaAllocator.init(footers);
-    defer footer_state.deinit();
+    fn write(ctx: *anyopaque, offer: contract.Offer) !void {
+        const self: *Matches = @ptrCast(@alignCast(ctx));
+        const tile = offer.tile;
+        for (tile.columns[0].data.int[0..tile.len], 0..) |value, lane| {
+            if (!contract.isSet(tile.keep, lane)) continue;
+            const pos = std.math.cast(u64, value) orelse return error.BadMetadata;
+            while (self.group < self.sizes.len) : (self.group += 1) {
+                const n = self.sizes[self.group];
+                if (pos -| self.first < n) break;
+                self.first += n;
+            }
+            if (self.group == self.sizes.len or pos < self.first) return error.BadMetadata;
+            const row = std.math.cast(u32, pos - self.first) orelse return error.Overflow;
+            const hits = &self.rows[self.group];
+            if (hits.getLastOrNull()) |last| if (row <= last) return error.BadMetadata;
+            try hits.append(self.allocator, row);
+            self.count += 1;
+        }
+    }
+
+    fn commit(_: *anyopaque) !void {}
+
+    fn abort(ctx: *anyopaque) void {
+        const self: *Matches = @ptrCast(@alignCast(ctx));
+        for (self.rows) |*rows| rows.clearAndFree(self.allocator);
+        self.group = 0;
+        self.first = 0;
+        self.count = 0;
+    }
+};
+
+fn runCharged(stmt: *Statement, io: std.Io, options: Options, problem: *Problem) !Summary {
+    const req = stmt.parsed;
+    const gpa = stmt.charged.allocator();
+    const a = stmt.arena.allocator();
     var summary: Summary = .{};
 
-    if (@import("../core/remote_url.zig").isRemoteUrl(req.target) or (req.output != null and @import("../core/remote_url.zig").isRemoteUrl(req.output.?))) {
+    if (remote.isRemoteUrl(req.target) or (options.output != null and remote.isRemoteUrl(options.output.?))) {
         problem.set("UPDATE needs a local file; S3 objects cannot be renamed over", .{});
         return error.UpdateRefused;
     }
@@ -142,7 +158,7 @@ fn runCharged(footers: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, re
     // result over the path the file this one would read is no longer the one there (checked before publishing).
     const lock_fd = local_fs.openRead(req.target) catch |err| {
         if (err == error.FileNotFound and std.mem.indexOfAny(u8, req.target, "*?[") != null) {
-            problem.set("UPDATE takes one file, not a pattern: {s}", .{@import("../core/remote_url.zig").stripQuery(req.target)});
+            problem.set("UPDATE takes one file, not a pattern: {s}", .{remote.stripQuery(req.target)});
             return error.UpdateRefused;
         }
         return err;
@@ -150,12 +166,12 @@ fn runCharged(footers: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, re
     defer local_fs.close(lock_fd);
     if (@import("builtin").os.tag == .windows) {
         if (!try local_fs.tryWindowsUpdateLock(lock_fd)) {
-            problem.set("another UPDATE of {s} is running", .{@import("../core/remote_url.zig").stripQuery(req.target)});
+            problem.set("another UPDATE of {s} is running", .{remote.stripQuery(req.target)});
             return error.UpdateRefused;
         }
     } else {
         if (std.posix.errno(std.posix.system.flock(lock_fd, std.posix.LOCK.EX | std.posix.LOCK.NB)) != .SUCCESS) {
-            problem.set("another UPDATE of {s} is running", .{@import("../core/remote_url.zig").stripQuery(req.target)});
+            problem.set("another UPDATE of {s} is running", .{remote.stripQuery(req.target)});
             return error.UpdateRefused;
         }
     }
@@ -164,7 +180,8 @@ fn runCharged(footers: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, re
     const locked = try local_fs.fdStamp(lock_fd);
     if (locked.dev != map.stamp.dev or locked.ino != map.stamp.ino) return error.InputChanged;
     const file: []const u8 = map.bytes;
-    var meta = metadata.open(footer_state.allocator(), file) catch |err| {
+    // Read the locked mapping. Opening the path again could see another file.
+    stmt.describe(file) catch |err| {
         if (err == error.EncryptedFile) {
             problem.set("UPDATE of an encrypted file is not supported", .{});
             return error.UpdateRefused;
@@ -172,61 +189,51 @@ fn runCharged(footers: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, re
         return err;
     };
 
-    const filter = try filter_parser.bindSyntax(a, req.where, &meta, null);
-    // No ledger reaches this bind: in production the tree answers, and the check holds the program to it all the same.
-    const roots: program.RowRoots = .{ .filter = &filter };
-    _ = try roots.attach(a, &meta, null);
-    // Bloom filters, then dictionaries, rule row groups out of an `=` as they do for a SELECT: `load` records what they
-    // prove on the chunks, which `pruneRowGroup` reads.
-    const mapped: membership.MappedSource = .{ .files = &.{file} };
-    _ = try membership.load(a, gpa, filter, @as(*const [1]schema.FileMetaData, &meta), mapped.source(), .{});
-    const assignments = try bindSets(a, &meta, req.sets, problem);
+    const description = query.snapshot.file(stmt.source, 0).?.format.parquet.meta;
+    const table: resolver.SingleTableResolver = .init(description);
+    const names = table.resolver();
+    try stmt.bindWhere(names);
+    const assignments = try bindSets(stmt, names, problem);
 
-    // The rows each row group's WHERE matches, ascending.
-    const n_rg = meta.row_groups.items.len;
-    const matches = try a.alloc([]const u32, n_rg);
-    const n_leaves = metadata.leafCount(&meta);
-    const src: @import("../core/consumer/types.zig").RGSrc = .{ .bytes = file, .byte_origin = 0, .fd = map.fd, .file_offsets = true };
-    for (meta.row_groups.items, matches) |*rg, *m| {
-        m.* = &.{};
-        const rows: usize = @intCast(rg.num_rows);
-        summary.rows_in += rows;
-        const decision = filter_prune.pruneRowGroup(rg, filter, &meta);
-        if (decision == .skip) {
-            summary.row_groups_pruned += 1;
-            continue;
-        }
-        var rg_arena = std.heap.ArenaAllocator.init(gpa);
-        defer rg_arena.deinit();
-        const ra = rg_arena.allocator();
-        var sel = try selection.SelectionVector.init(ra, rows);
-        if (decision != .always_match) {
-            var cols: std.ArrayList(usize) = .empty;
-            try filter.collectColumns(&cols, ra);
-            const lookup = try ra.alloc(?usize, n_leaves);
-            @memset(lookup, null);
-            var batch_cols: std.ArrayList(filter_eval.Batch.Column) = .empty;
-            for (cols.items) |ci| {
-                if (lookup[ci] != null) continue;
-                lookup[ci] = batch_cols.items.len;
-                try batch_cols.append(ra, try consumer_column.decodeWriteColumn(ra, rg, &meta, src, ci, .{}, null));
-            }
-            const batch: filter_eval.Batch = .{ .cols = batch_cols.items, .num_rows = rows };
-            try filter_eval.evaluate(filter, &batch, &sel, lookup, ra);
-        }
-        var hit: std.ArrayList(u32) = .empty;
-        var it = sel.iterator();
-        while (it.next()) |r| try hit.append(a, @intCast(r));
-        m.* = hit.items;
-        summary.rows_matched += hit.items.len;
+    // Read only the columns the condition needs. Release their entries and the plan
+    // before opening the full footer for editing. A miss never needs that footer.
+    var sink: Matches = undefined;
+    {
+        var scratch = std.heap.ArenaAllocator.init(gpa);
+        defer scratch.deinit();
+        const source = try stmt.learn(scratch.allocator());
+        const groups = query.snapshot.file(source, 0).?.format.parquet.footer.?.kept.groups;
+        const sizes = try a.alloc(usize, groups.len);
+        for (sizes, groups) |*size, group| size.* = try group.count();
+        const rows = try a.alloc(std.ArrayList(u32), groups.len);
+        @memset(rows, .empty);
+        sink = .{ .allocator = gpa, .sizes = sizes, .rows = rows };
+        errdefer Matches.abort(&sink);
+        const result = try stmt.positions(scratch.allocator(), source, options.scan_all, .{
+            .ctx = &sink,
+            .mode = .staged,
+            .write = Matches.write,
+            .commit = Matches.commit,
+            .abort = Matches.abort,
+        });
+        summary.rows_in = result.rows_in;
+        summary.rows_matched = sink.count;
+        summary.row_groups_pruned = result.row_groups_pruned;
     }
+    defer Matches.abort(&sink);
+    if (sink.count == 0) return summary;
+    const meta = try metadata.open(a, file);
+    if (meta.row_groups.items.len != sink.rows.len) return error.BadMetadata;
 
     // Each matched chunk's pages, edited.
     var replacements: std.ArrayList(Replacement) = .empty;
     var edits: std.ArrayList(ChunkEdit) = .empty;
-    for (matches, 0..) |rows, rgi| {
+    for (sink.rows, 0..) |*hits, rgi| {
+        defer hits.clearAndFree(gpa);
+        const rows = hits.items;
         if (rows.len == 0) continue;
         const rg = &meta.row_groups.items[rgi];
+        if (rg.num_rows != sink.sizes[rgi]) return error.BadMetadata;
         for (assignments) |*as| {
             if (try editChunk(a, file, &meta, rg, rgi, as, rows, &replacements, &summary, problem)) |e|
                 try edits.append(a, e);
@@ -272,14 +279,30 @@ fn runCharged(footers: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, re
         };
     }
 
-    var publication: OutputPublication = .{ .fsync = req.fsync };
+    var publication: OutputPublication = .{ .fsync = options.fsync };
     defer publication.abort();
-    const in_place = if (req.output) |o| local_fs.sameFile(o, req.target) catch false else true;
-    _ = try publication.prepare(io, if (in_place) req.target else req.output.?, &.{});
+    const in_place = if (options.output) |o| local_fs.sameFile(o, req.target) catch false else true;
+    _ = try publication.prepare(io, if (in_place) req.target else options.output.?, &.{});
     const out_fd = publication.fd.?;
     const share = if (map.fd) |in_fd| try local_fs.sharesBlocks(in_fd, out_fd) else false;
-    var fd_sink: FdSink = .{ .fd = out_fd, .share = share };
-    var out: streaming.SinkOut = .{ .sink = fd_sink.sink() };
+    var target: Target = .{ .fd = out_fd, .share = share, .seekable = true };
+    var destination = target.target();
+    if (@import("builtin").is_test) switch (options.fail) {
+        .none => {},
+        .write => {
+            destination.copy_range = null;
+            destination.write = struct {
+                fn partial(ctx: *anyopaque, bytes: []const u8) !void {
+                    const output: *Target = @ptrCast(@alignCast(ctx));
+                    try local_fs.writeAll(output.fd, bytes[0..@min(bytes.len, 3)]);
+                    return error.NoSpaceLeft;
+                }
+            }.partial;
+        },
+        .directory_sync => publication.fail_parent_sync = error.InputOutput,
+    };
+    var writer = parquet.ParquetSink.initTarget(&.{}, null, destination);
+    var out: parquet.SinkOut = .{ .sink = &writer };
 
     // A moved chunk's old bytes stay where they were, unreferenced, and its replacements go with it.
     try copyWithReplacements(&out, map.fd, file, layout, 0, copy_end, true, &summary);
@@ -292,7 +315,7 @@ fn runCharged(footers: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, re
     const placed: Placed = if (kept != null) .{ .keep = true } else try placeIndexesAndFilters(a, &out, file, &meta, edits.items, layout);
     // The footer goes where its first bytes keep the source footer's offset modulo the block, and the bytes it shares
     // with it (everything before the first row group edited) are range-copied from it.
-    const footer = try patchFooter(a, file, &meta, edits.items, layout, placed);
+    const footer = try patchFooter(a, gpa, file, &meta, edits.items, layout, placed);
     const old_footer = file[@intCast(footer_start)..][0..footer_len];
     const common = std.mem.indexOfDiff(u8, footer, old_footer) orelse footer.len;
     if (common >= fastpath_block) {
@@ -307,38 +330,45 @@ fn runCharged(footers: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, re
     try out.write(&tail);
     summary.bytes_out = out.pos();
 
-    // The file must be what was read, and still the file its path names: a write under it, or another file renamed
-    // over it or its removal since, would be lost to the rename.
     // The file must still be what was read: a write under it shows in the mapping and its stamp, and another file
     // renamed over its path, or its removal, in the exchange that publishes over it (`commitReplacing`).
     try map.intact(req.target);
-    if (in_place) {
-        if (@import("builtin").is_test) {
-            publication.before_rename = before_publish;
-            publication.hook_at = if (publish_hook_at_sync) .sync else .close;
-            publication.fail_rollback = fail_rollback;
+    if (@import("builtin").is_test and in_place) {
+        publication.before_rename = before_publish;
+        publication.hook_at = if (publish_hook_at_sync) .sync else .close;
+        publication.fail_rollback = fail_rollback;
+    }
+    const commit = if (in_place) publication.commitReplacing(io, map.stamp) else publication.commit(io);
+    commit catch |err| {
+        if (publication.target == null and err != error.RollbackFailed) {
+            problem.set("UPDATE replaced {s}, but syncing its directory failed. Durability is unconfirmed.", .{
+                if (in_place) req.target else options.output.?,
+            });
+            return error.UpdateDirectorySyncFailed;
         }
-        publication.commitReplacing(io, map.stamp) catch |err| {
-            if (@import("builtin").os.tag == .windows) {
-                if (err == error.BackupRecoveryFailed) problem.set(
-                    "{s} could not be restored after UPDATE failed; the original remains at {s}.backup",
-                    .{ req.target, publication.path() },
-                );
-            }
-            if (err == error.RollbackFailed) problem.set(
-                "{s} was replaced while UPDATE ran and could not be put back: that file is now {s}, and {s} holds this UPDATE's result",
-                .{ req.target, publication.path(), req.target },
+
+        if (@import("builtin").os.tag == .windows) {
+            if (err == error.BackupRecoveryFailed) problem.set(
+                "{s} could not be restored after UPDATE failed; the original remains at {s}.backup",
+                .{ req.target, publication.path() },
             );
-            return err;
-        };
-    } else try publication.commit(io);
+        }
+        if (err == error.RollbackFailed) problem.set(
+            "{s} was replaced while UPDATE ran and could not be put back: that file is now {s}, and {s} holds this UPDATE's result",
+            .{ req.target, publication.path(), req.target },
+        );
+        return err;
+    };
     return summary;
 }
 
-fn bindSets(a: std.mem.Allocator, meta: *const schema.FileMetaData, sets: []const Set, problem: *Problem) ![]Assignment {
+fn bindSets(stmt: *Statement, names: resolver.Resolver, problem: *Problem) ![]Assignment {
+    const sets = stmt.parsed.sets;
+    const a = stmt.arena.allocator();
+    const meta = names.meta.?;
     const out = try a.alloc(Assignment, sets.len);
     for (sets, out, 0..) |s, *as, i| {
-        const col = filter_parser.resolveCol(meta, s.column, null) catch |err| {
+        const col = metadata.resolveColumn(meta, metadata.unquoteIdent(s.column)) catch |err| {
             problem.set("SET {s}: no such column", .{s.column});
             return err;
         };
@@ -365,18 +395,23 @@ fn bindSets(a: std.mem.Allocator, meta: *const schema.FileMetaData, sets: []cons
             return error.UpdateRefused;
         }
         as.* = .{ .col = col, .value = .null, .name = s.column };
-        const assignment = s.assignment orelse {
+        if (s.assignment == null) {
             if (levels.max_def == 0) {
                 problem.set("SET {s} = NULL: the column is REQUIRED", .{s.column});
                 return error.UpdateRefused;
             }
             continue;
-        };
-        const bound = filter_parser.bindSyntax(a, assignment, meta, null) catch {
+        }
+        const bound = stmt.assignment(names, s, col) catch |err| {
+            switch (err) {
+                error.OutOfMemory, error.WindowNotSupported, error.AggregateInWhere, error.SubqueryNotSupported => return err,
+                else => {},
+            }
             problem.set("SET {s}: the value is not one the column's type holds", .{s.column});
             return error.UpdateRefused;
         };
-        as.value = (try valueOf(a, bound, col, elem)) orelse {
+        const value = if (bound) |f| try valueOf(a, f, elem) else null;
+        as.value = value orelse {
             problem.set("SET {s}: the value is not one the column's type holds exactly", .{s.column});
             return error.UpdateRefused;
         };
@@ -384,12 +419,12 @@ fn bindSets(a: std.mem.Allocator, meta: *const schema.FileMetaData, sets: []cons
     return out;
 }
 
-/// The physical value an `col = literal` comparison bound to, when it is exactly one the column stores.
-fn valueOf(a: std.mem.Allocator, f: filter_ast.Filter, col: usize, elem: schema.SchemaElement) !?page_edit.Value {
+/// The physical value a `col = literal` comparison bound to, when it is exactly one the column stores.
+fn valueOf(a: std.mem.Allocator, f: Statement.Filter, elem: schema.SchemaElement) !?page_edit.Value {
     const physical = elem.type.?;
     switch (f) {
         inline .int32, .int64, .uint64, .float, .double, .string, .boolean => |leaf, tag| {
-            if (leaf.col_idx != col or leaf.op != .Eq or !leaf.stored) return null;
+            if (leaf.col_idx != 0 or leaf.op != .Eq or !leaf.stored) return null;
             return switch (tag) {
                 .int32 => if (physical == .INT32 and inRange(elem, leaf.value)) .{ .i32 = leaf.value } else null,
                 .int64 => if (physical == .INT64) .{ .i64 = leaf.value } else null,
@@ -412,7 +447,7 @@ fn valueOf(a: std.mem.Allocator, f: filter_ast.Filter, col: usize, elem: schema.
             };
         },
         .decimal => |leaf| {
-            if (leaf.col_idx != col or leaf.op != .Eq) return null;
+            if (leaf.col_idx != 0 or leaf.op != .Eq) return null;
             const kind = decimal_mod.kindFromSchema(&elem) orelse return null;
             const bound = std.math.powi(i128, 10, @intCast(kind.precision)) catch return null;
             if (leaf.value >= bound or leaf.value <= -bound) return null;
@@ -430,7 +465,7 @@ fn valueOf(a: std.mem.Allocator, f: filter_ast.Filter, col: usize, elem: schema.
 /// Whether `v` lies in the range an 8- or 16-bit integer annotation allows (`IntRange`): the INT32 that holds a
 /// TINYINT 128 would read back as -128.
 fn inRange(elem: schema.SchemaElement, v: i32) bool {
-    const r = @import("../core/parquet/column.zig").IntRange.of(elem) orelse return true;
+    const r = @import("core/parquet/column.zig").IntRange.of(elem) orelse return true;
     return v >= r.min and v <= r.max;
 }
 
@@ -645,7 +680,7 @@ fn sourceBytes(file: []const u8, off: ?i64, len: ?i32) ?[]const u8 {
 
 /// `file[lo..hi]` as it lies but the replacements inside it, which `skip_relocated` leaves out for chunks that moved.
 fn copyWithReplacements(
-    out: *streaming.SinkOut,
+    out: *parquet.SinkOut,
     fd: ?local_fs.fd_t,
     file: []const u8,
     layout: Layout,
@@ -753,7 +788,7 @@ fn entriesInPlace(
 /// Every ColumnIndex (by column, then row group), then every OffsetIndex, then every Bloom filter, after the data.
 fn placeIndexesAndFilters(
     a: std.mem.Allocator,
-    out: *streaming.SinkOut,
+    out: *parquet.SinkOut,
     file: []const u8,
     meta: *const schema.FileMetaData,
     edits: []const ChunkEdit,
@@ -973,6 +1008,7 @@ fn stillOrdered(
 /// The footer, every field as the source wrote it but the offsets the edits moved and what they changed.
 fn patchFooter(
     a: std.mem.Allocator,
+    gpa: std.mem.Allocator,
     file: []const u8,
     meta: *const schema.FileMetaData,
     edits: []const ChunkEdit,
@@ -988,7 +1024,15 @@ fn patchFooter(
     const rg_elems = try patch.structElements(a, rg_field.raw);
     if (rg_elems.len != meta.row_groups.items.len) return error.BadMetadata;
     const new_rgs = try a.alloc([]const u8, rg_elems.len);
-    for (rg_elems, new_rgs, 0..) |raw, *new, ri| new.* = try patchRowGroup(a, raw, meta, ri, edits, layout, placed);
+    // The builders for one row group can hold many times its encoded size.
+    // Keep just the finished bytes while the next group is patched.
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    for (rg_elems, new_rgs, 0..) |raw, *new, ri| {
+        const group = try patchRowGroup(scratch.allocator(), raw, meta, ri, edits, layout, placed);
+        new.* = try a.dupe(u8, group);
+        _ = scratch.reset(.retain_capacity);
+    }
     try b.putStructList(4, new_rgs);
     return b.encode();
 }
@@ -1184,6 +1228,119 @@ fn patchSizeStatistics(a: std.mem.Allocator, raw: []const u8, e: *const ChunkEdi
     return try b.encode();
 }
 
+const TestRequest = struct {
+    target: []const u8,
+    set: []const u8,
+    where: []const u8,
+    output: ?[]const u8 = null,
+};
+
+pub fn testRun(gpa: std.mem.Allocator, io: std.Io, req: TestRequest, problem: *Problem) !Summary {
+    const sql = try std.fmt.allocPrint(gpa, "UPDATE '{s}' SET {s} WHERE {s}", .{ req.target, req.set, req.where });
+    defer gpa.free(sql);
+    var stmt: Statement = undefined;
+    if (!try stmt.init(gpa, sql, .{})) return error.SqlParseError;
+    defer stmt.deinit();
+    return run(&stmt, io, .{ .output = req.output }, problem);
+}
+
+test "UPDATE can rule out every row group from NULL alone" {
+    const t = std.testing;
+    const fixture = "ci/fixtures/parquet/false_bounds.parquet";
+    var tmp = @import("test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    const out = try std.fmt.allocPrint(t.allocator, "{s}/edited.parquet", .{tmp.path});
+    defer t.allocator.free(out);
+    var problem: Problem = .{};
+    for ([_][]const u8{ "x = NULL", "x NOT IN (1, 2, NULL)" }) |where| {
+        const result = try testRun(t.allocator, t.io, .{
+            .target = fixture,
+            .output = out,
+            .where = where,
+            .set = "v = 99",
+        }, &problem);
+        try t.expect(result.unchanged);
+        try t.expect(result.rows_in > 0 and result.rows_matched == 0);
+        try t.expect(result.row_groups_pruned > 0);
+    }
+}
+
+test "UPDATE --scan-all finds a row outside the bounds recorded in the footer" {
+    const t = std.testing;
+    const fixture = "ci/fixtures/parquet/false_bounds.parquet";
+    try std.Io.Dir.cwd().access(t.io, fixture, .{});
+    var tmp = @import("test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const output = try std.fmt.allocPrint(a, "{s}/edited.parquet", .{tmp.path});
+    const sql = "UPDATE '" ++ fixture ++ "' SET v = 99 WHERE x = 100001";
+    for ([_]bool{ false, true }) |scan_all| {
+        var stmt: Statement = undefined;
+        try t.expect(try stmt.init(t.allocator, sql, .{ .max_memory = 40_000_000 }));
+        defer stmt.deinit();
+        var problem: Problem = .{};
+        const result = try run(&stmt, t.io, .{ .output = output, .scan_all = scan_all }, &problem);
+        try t.expectEqual(!scan_all, result.unchanged);
+        try t.expectEqual(@as(u64, @intFromBool(scan_all)), result.rows_matched);
+        try t.expectEqual(result.rows_matched, result.values_changed);
+    }
+    // A second pass setting the same value finds the row but has nothing left to change.
+    const again = try std.fmt.allocPrint(a, "UPDATE '{s}' SET v = 99 WHERE x = 100001", .{output});
+    var stmt: Statement = undefined;
+    try t.expect(try stmt.init(t.allocator, again, .{}));
+    defer stmt.deinit();
+    var problem: Problem = .{};
+    const result = try run(&stmt, t.io, .{ .scan_all = true }, &problem);
+    try t.expectEqual(@as(u64, 1), result.rows_matched);
+    try t.expect(result.unchanged);
+}
+
+test "UPDATE preserves the input on refusal and short write, and the whole result on directory sync failure" {
+    const t = std.testing;
+    const fixture = "ci/fixtures/parquet/filtered_records_ordered.parquet";
+    std.Io.Dir.cwd().access(t.io, fixture, .{}) catch return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = @import("test_scratch.zig").tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const target = try std.fmt.allocPrint(a, "{s}/original.parquet", .{tmp.path});
+    const original = try local_fs.readFile(a, fixture);
+    const fd = try local_fs.createFile(target);
+    try local_fs.writeAll(fd, original);
+    local_fs.close(fd);
+    const sql = try std.fmt.allocPrint(a, "UPDATE '{s}' SET f = 42 WHERE rid = 100", .{target});
+    var problem: Problem = .{};
+    const bad: TestRequest = .{ .target = target, .set = "f = f + 1", .where = "rid = 100" };
+    try t.expectError(error.UpdateRefused, testRun(t.allocator, t.io, bad, &problem));
+    try t.expectEqualSlices(u8, original, try local_fs.readFile(a, target));
+    var stmt: Statement = undefined;
+    try t.expect(try stmt.init(t.allocator, sql, .{ .max_memory = 40_000_000 }));
+    defer stmt.deinit();
+    try t.expectError(error.NoSpaceLeft, run(&stmt, t.io, .{ .fail = .write }, &problem));
+    try t.expectEqualSlices(u8, original, try local_fs.readFile(a, target));
+    var files = tmp.dir.iterate();
+    try t.expectEqualStrings("original.parquet", (try files.next(t.io)).?.name);
+    try t.expect(try files.next(t.io) == null);
+
+    if (comptime @import("builtin").os.tag == .windows) return;
+    const copy = try std.fmt.allocPrint(a, "{s}/expected.parquet", .{tmp.path});
+    _ = try testRun(t.allocator, t.io, .{
+        .target = target,
+        .output = copy,
+        .set = "f = 42",
+        .where = "rid = 100",
+    }, &problem);
+    var after: Statement = undefined;
+    try t.expect(try after.init(t.allocator, sql, .{ .max_memory = 40_000_000 }));
+    defer after.deinit();
+    try t.expectError(error.UpdateDirectorySyncFailed, run(&after, t.io, .{ .fail = .directory_sync }, &problem));
+    try t.expect(std.mem.indexOf(u8, problem.text(), "replaced") != null);
+    try t.expectEqualSlices(u8, try local_fs.readFile(a, copy), try local_fs.readFile(a, target));
+}
+
 test "UPDATE rewrites only the pages it changes, keeps every other byte at its offset modulo the block, and reads back" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -1192,7 +1349,7 @@ test "UPDATE rewrites only the pages it changes, keeps every other byte at its o
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const a = arena_state.allocator();
-    var tmp = @import("../test_scratch.zig").tmpDir(.{});
+    var tmp = @import("test_scratch.zig").tmpDir(.{});
     defer tmp.cleanup();
     const src_bytes = try local_fs.readFile(a, fixture);
     const target = try std.fmt.allocPrint(a, "{s}/t.parquet", .{tmp.path});
@@ -1202,13 +1359,9 @@ test "UPDATE rewrites only the pages it changes, keeps every other byte at its o
     local_fs.close(fd);
 
     // One value in place, and ten NULLs, whose levels change the page's size: its pad keeps the rest in place.
-    const sets = [_]Set{
-        .{ .column = "f", .assignment = try filter_parser.parseSyntax(a, "f = 42") },
-        .{ .column = "k", .assignment = null },
-    };
-    const req: Request = .{ .target = target, .where = try filter_parser.parseSyntax(a, "rid >= 5000 AND rid < 5010"), .sets = &sets };
+    const req: TestRequest = .{ .target = target, .set = "f = 42, k = NULL", .where = "rid >= 5000 AND rid < 5010" };
     var problem: Problem = .{};
-    const s = try run(gpa, io, req, &problem);
+    const s = try testRun(gpa, io, req, &problem);
     try std.testing.expectEqual(@as(u64, 10), s.rows_matched);
     try std.testing.expect(s.pages_rewritten >= 2 and s.pad_bytes > 0);
     const got = try local_fs.readFile(a, target);
@@ -1218,7 +1371,7 @@ test "UPDATE rewrites only the pages it changes, keeps every other byte at its o
     local_fs.close(fd2);
     var req2 = req;
     req2.target = again;
-    _ = try run(gpa, io, req2, &problem);
+    _ = try testRun(gpa, io, req2, &problem);
     try std.testing.expectEqualSlices(u8, got, try local_fs.readFile(a, again));
 
     const before = try metadata.open(a, src_bytes);
@@ -1257,8 +1410,8 @@ test "UPDATE rewrites only the pages it changes, keeps every other byte at its o
     };
 
     // Every value equals the source's, but the rows matched: f 42 and k NULL there.
-    const src: @import("../core/consumer/types.zig").RGSrc = .{ .bytes = got, .byte_origin = 0 };
-    const ref: @import("../core/consumer/types.zig").RGSrc = .{ .bytes = src_bytes, .byte_origin = 0 };
+    const src: @import("core/consumer/types.zig").RGSrc = .{ .bytes = got, .byte_origin = 0 };
+    const ref: @import("core/consumer/types.zig").RGSrc = .{ .bytes = src_bytes, .byte_origin = 0 };
     for (before.row_groups.items, after.row_groups.items) |*rb, *ra| {
         const rid = (try consumer_column.decodeWriteColumn(a, ra, &after, src, 2, .{}, null)).i64;
         const f_new = (try consumer_column.decodeWriteColumn(a, ra, &after, src, 1, .{}, null)).i32;
@@ -1285,9 +1438,9 @@ test "UPDATE rewrites only the pages it changes, keeps every other byte at its o
     }
 
     // A value the column's type does not hold exactly is refused before anything is written.
-    const bad = [_]Set{.{ .column = "f", .assignment = try filter_parser.parseSyntax(a, "f = 1.5") }};
     var refused: Problem = .{};
-    try std.testing.expectError(error.UpdateRefused, run(gpa, io, .{ .target = target, .where = req.where, .sets = &bad }, &refused));
+    const inexact: TestRequest = .{ .target = target, .where = req.where, .set = "f = 1.5" };
+    try std.testing.expectError(error.UpdateRefused, testRun(gpa, io, inexact, &refused));
     try std.testing.expect(std.mem.indexOf(u8, refused.text(), "exactly") != null or std.mem.indexOf(u8, refused.text(), "holds") != null);
 }
 
@@ -1313,12 +1466,11 @@ test "UPDATE refuses a target replaced or removed while it ran, even after its s
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const a = arena_state.allocator();
-    var tmp = @import("../test_scratch.zig").tmpDir(.{});
+    var tmp = @import("test_scratch.zig").tmpDir(.{});
     defer tmp.cleanup();
     const src_bytes = try local_fs.readFile(a, fixture);
     const target = try std.fmt.allocPrint(a, "{s}/t.parquet", .{tmp.path});
-    const sets = [_]Set{.{ .column = "f", .assignment = try filter_parser.parseSyntax(a, "f = 42") }};
-    const req: Request = .{ .target = target, .where = try filter_parser.parseSyntax(a, "rid = 100"), .sets = &sets };
+    const req: TestRequest = .{ .target = target, .where = "rid = 100", .set = "f = 42" };
     const Hooks = struct {
         var replacement: []const u8 = "";
         fn replace(path: []const u8) void {
@@ -1346,7 +1498,7 @@ test "UPDATE refuses a target replaced or removed while it ran, even after its s
         local_fs.close(fd);
         before_publish = hook;
         var problem: Problem = .{};
-        try std.testing.expectError(error.InputChanged, run(gpa, io, req, &problem));
+        try std.testing.expectError(error.InputChanged, testRun(gpa, io, req, &problem));
         // Whatever the other writer left at the path stays: the replacement, or nothing.
         if (hook == Hooks.replace) {
             try std.testing.expectEqualStrings(Hooks.replacement, try local_fs.readFile(a, target));
@@ -1367,7 +1519,7 @@ test "UPDATE refuses a target replaced or removed while it ran, even after its s
     else
         std.posix.errno(std.posix.system.flock(held, std.posix.LOCK.EX | std.posix.LOCK.NB)) == .SUCCESS);
     var problem: Problem = .{};
-    try std.testing.expectError(error.UpdateRefused, run(gpa, io, req, &problem));
+    try std.testing.expectError(error.UpdateRefused, testRun(gpa, io, req, &problem));
     try std.testing.expect(std.mem.indexOf(u8, problem.text(), "another UPDATE") != null);
     try std.testing.expectEqualSlices(u8, src_bytes, try local_fs.readFile(a, target));
 }
@@ -1382,16 +1534,19 @@ test "UPDATE that grows a page moves only its chunk, at its offset modulo the bl
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const a = arena_state.allocator();
-    var tmp = @import("../test_scratch.zig").tmpDir(.{});
+    var tmp = @import("test_scratch.zig").tmpDir(.{});
     defer tmp.cleanup();
     const src_bytes = try local_fs.readFile(a, fixture);
     const target = try std.fmt.allocPrint(a, "{s}/t.parquet", .{tmp.path});
     const fd = try local_fs.createFile(target);
     try local_fs.writeAll(fd, src_bytes);
     local_fs.close(fd);
-    const sets = [_]Set{.{ .column = "cat", .assignment = try filter_parser.parseSyntax(a, "cat = 'a value no dictionary holds yet, long enough to grow its page'") }};
     var problem: Problem = .{};
-    const s = try run(gpa, io, .{ .target = target, .where = try filter_parser.parseSyntax(a, "id = 1234"), .sets = &sets }, &problem);
+    const s = try testRun(gpa, io, .{
+        .target = target,
+        .where = "id = 1234",
+        .set = "cat = 'a value no dictionary holds yet, long enough to grow its page'",
+    }, &problem);
     try std.testing.expectEqual(@as(u64, 1), s.values_changed);
     const got = try local_fs.readFile(a, target);
     const before = try metadata.open(a, src_bytes);
@@ -1418,8 +1573,8 @@ test "UPDATE that grows a page moves only its chunk, at its offset modulo the bl
     };
     try std.testing.expectEqual(@as(usize, 1), moved);
     // The values: the matched row holds the new one, every other the source's.
-    const src: @import("../core/consumer/types.zig").RGSrc = .{ .bytes = got, .byte_origin = 0 };
-    const ref: @import("../core/consumer/types.zig").RGSrc = .{ .bytes = src_bytes, .byte_origin = 0 };
+    const src: @import("core/consumer/types.zig").RGSrc = .{ .bytes = got, .byte_origin = 0 };
+    const ref: @import("core/consumer/types.zig").RGSrc = .{ .bytes = src_bytes, .byte_origin = 0 };
     var found = false;
     for (before.row_groups.items, after.row_groups.items) |*rb, *ra| {
         const ids = (try consumer_column.decodeWriteColumn(a, ra, &after, src, 0, .{}, null)).i64;
@@ -1436,7 +1591,7 @@ test "UPDATE that grows a page moves only its chunk, at its offset modulo the bl
 }
 
 test "UPDATE keeps a replaced target when putting it back fails, and says where it is" {
-    if (comptime @import("../test_skip.zig").lacks(.posix)) return @import("../test_skip.zig").skipNeeding(.posix, "POSIX file fixture or UPDATE locking");
+    if (comptime @import("test_skip.zig").lacks(.posix)) return @import("test_skip.zig").skipNeeding(.posix, "POSIX file fixture or UPDATE locking");
     // REVIEW v6: ENOSPC or EIO on the exchange back made the abort unlink the other writer's file.
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -1445,13 +1600,12 @@ test "UPDATE keeps a replaced target when putting it back fails, and says where 
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const a = arena_state.allocator();
-    var tmp = @import("../test_scratch.zig").tmpDir(.{});
+    var tmp = @import("test_scratch.zig").tmpDir(.{});
     defer tmp.cleanup();
     const src_bytes = try local_fs.readFile(a, fixture);
     const target = try std.fmt.allocPrint(a, "{s}/t.parquet", .{tmp.path});
     const dir = try std.fmt.allocPrint(a, "{s}", .{tmp.path});
-    const sets = [_]Set{.{ .column = "f", .assignment = try filter_parser.parseSyntax(a, "f = 42") }};
-    const req: Request = .{ .target = target, .where = try filter_parser.parseSyntax(a, "rid = 100"), .sets = &sets };
+    const req: TestRequest = .{ .target = target, .where = "rid = 100", .set = "f = 42" };
     const Hooks = struct {
         const other = "another writer's file, committed while UPDATE synced";
         fn replace(path: []const u8) void {
@@ -1479,13 +1633,13 @@ test "UPDATE keeps a replaced target when putting it back fails, and says where 
         var problem: Problem = .{};
         if (@import("builtin").os.tag != .linux) {
             // Without exchange the changed target is refused before publishing, so no rollback can fail.
-            try std.testing.expectError(error.InputChanged, run(gpa, io, req, &problem));
+            try std.testing.expectError(error.InputChanged, testRun(gpa, io, req, &problem));
             try std.testing.expectEqualStrings(Hooks.other, try local_fs.readFile(a, target));
             const files = try local_fs.listFiles(a, io, dir);
             try std.testing.expectEqual(@as(usize, 1), files.len);
             continue;
         }
-        try std.testing.expectError(error.RollbackFailed, run(gpa, io, req, &problem));
+        try std.testing.expectError(error.RollbackFailed, testRun(gpa, io, req, &problem));
         // The other writer's bytes still exist, at the name the message gives; the target holds this UPDATE's result.
         const kept = for (try local_fs.listFiles(a, io, dir)) |name| {
             if (std.mem.indexOf(u8, name, "zpq-tmp") != null) break name;
@@ -1499,15 +1653,15 @@ test "UPDATE keeps a replaced target when putting it back fails, and says where 
 }
 
 test "UPDATE drops uncuttable bounds, invalid ColumnIndex entries, stale geospatial_statistics, and foreign-ordered bounds" {
-    if (comptime @import("../test_skip.zig").lacks(.posix)) return @import("../test_skip.zig").skipNeeding(.posix, "POSIX file fixture");
-    const encoder = @import("../core/writer/encoder.zig");
-    const page_index = @import("../core/writer/page_index.zig");
+    if (comptime @import("test_skip.zig").lacks(.posix)) return @import("test_skip.zig").skipNeeding(.posix, "POSIX file fixture");
+    const encoder = @import("core/writer/encoder.zig");
+    const page_index = @import("core/writer/page_index.zig");
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const a = arena_state.allocator();
-    var tmp = @import("../test_scratch.zig").tmpDir(.{});
+    var tmp = @import("test_scratch.zig").tmpDir(.{});
     defer tmp.cleanup();
 
     const writeFixture = struct {
@@ -1515,7 +1669,7 @@ test "UPDATE drops uncuttable bounds, invalid ColumnIndex entries, stale geospat
             aa: std.mem.Allocator,
             path: []const u8,
             col_elem: schema.SchemaElement,
-            col_vals: @import("../core/filter/eval.zig").Batch.Column,
+            col_vals: @FieldType(encoder.ColumnInput, "values"),
             col_order: i16,
             geo_field17: bool,
         ) !void {
@@ -1652,6 +1806,23 @@ test "UPDATE drops uncuttable bounds, invalid ColumnIndex entries, stale geospat
     };
     const defs_present = [_]u32{ 1, 1 };
 
+    // The bytes "01" compare numerically to 1 in an UPDATE over an unannotated BYTE_ARRAY.
+    {
+        const src = try std.fmt.allocPrint(a, "{s}/bytes.parquet", .{tmp.path});
+        var bytes = str_elem;
+        bytes.logical_type = null;
+        bytes.converted_type = null;
+        try writeFixture(a, src, bytes, .{ .string = .{
+            .values = &.{ "01", "2" },
+            .def_levels = &defs_present,
+            .max_def = 1,
+            .has_nulls = false,
+        } }, schema.COLUMN_ORDER_TYPE_DEFINED, false);
+        var problem: Problem = .{};
+        const result = try testRun(gpa, io, .{ .target = src, .where = "b = 1", .set = "id = 7" }, &problem);
+        try std.testing.expectEqual(@as(u64, 1), result.values_changed);
+    }
+
     // 1. Uncuttable STRING (17 x U+10FFFF): max_value becomes null and ColumnIndex is dropped.
     {
         const src = try std.fmt.allocPrint(a, "{s}/u1.parquet", .{tmp.path});
@@ -1660,9 +1831,8 @@ test "UPDATE drops uncuttable bounds, invalid ColumnIndex entries, stale geospat
         var max_utf8: [68]u8 = undefined;
         for (0..17) |k| @memcpy(max_utf8[k * 4 ..][0..4], "\xf4\x8f\xbf\xbf");
         const set_sql = try std.fmt.allocPrint(a, "b = '{s}'", .{max_utf8});
-        const sets = [_]Set{.{ .column = "b", .assignment = try filter_parser.parseSyntax(a, set_sql) }};
         var problem: Problem = .{};
-        _ = try run(gpa, io, .{ .target = src, .output = dst, .where = try filter_parser.parseSyntax(a, "id = 2"), .sets = &sets }, &problem);
+        _ = try testRun(gpa, io, .{ .target = src, .output = dst, .where = "id = 2", .set = set_sql }, &problem);
         const got = try local_fs.readFile(a, dst);
         var meta = try metadata.open(a, got);
         defer meta.deinit(a);
@@ -1678,9 +1848,8 @@ test "UPDATE drops uncuttable bounds, invalid ColumnIndex entries, stale geospat
         const src = try std.fmt.allocPrint(a, "{s}/u2.parquet", .{tmp.path});
         const dst = try std.fmt.allocPrint(a, "{s}/u2_out.parquet", .{tmp.path});
         try writeFixture(a, src, dbl_elem, .{ .f64 = .{ .values = &.{ 5.0, std.math.nan(f64) }, .def_levels = &defs_present, .max_def = 1, .has_nulls = false } }, schema.COLUMN_ORDER_TYPE_DEFINED, false);
-        const sets = [_]Set{.{ .column = "f", .assignment = null }};
         var problem: Problem = .{};
-        _ = try run(gpa, io, .{ .target = src, .output = dst, .where = try filter_parser.parseSyntax(a, "id = 1"), .sets = &sets }, &problem);
+        _ = try testRun(gpa, io, .{ .target = src, .output = dst, .where = "id = 1", .set = "f = NULL" }, &problem);
         const got = try local_fs.readFile(a, dst);
         var meta = try metadata.open(a, got);
         defer meta.deinit(a);
@@ -1692,9 +1861,8 @@ test "UPDATE drops uncuttable bounds, invalid ColumnIndex entries, stale geospat
         const src = try std.fmt.allocPrint(a, "{s}/u3.parquet", .{tmp.path});
         const dst = try std.fmt.allocPrint(a, "{s}/u3_out.parquet", .{tmp.path});
         try writeFixture(a, src, str_elem, .{ .string = .{ .values = &.{ "a", "c" }, .def_levels = &defs_present, .max_def = 1, .has_nulls = false } }, 99, true);
-        const sets = [_]Set{.{ .column = "b", .assignment = try filter_parser.parseSyntax(a, "b = 'z'") }};
         var problem: Problem = .{};
-        _ = try run(gpa, io, .{ .target = src, .output = dst, .where = try filter_parser.parseSyntax(a, "id = 2"), .sets = &sets }, &problem);
+        _ = try testRun(gpa, io, .{ .target = src, .output = dst, .where = "id = 2", .set = "b = 'z'" }, &problem);
         const got = try local_fs.readFile(a, dst);
         var meta = try metadata.open(a, got);
         defer meta.deinit(a);
@@ -1749,9 +1917,8 @@ test "UPDATE drops uncuttable bounds, invalid ColumnIndex entries, stale geospat
             defer local_fs.close(fd);
             try local_fs.writeAll(fd, try std.mem.concat(a, u8, &.{ pages, index.bytes(), footer.bytes(), &len_le, "PAR1" }));
         }
-        const sets = [_]Set{.{ .column = "v", .assignment = try filter_parser.parseSyntax(a, "v = 100") }};
         var problem: Problem = .{};
-        _ = try run(gpa, io, .{ .target = src, .output = dst, .where = try filter_parser.parseSyntax(a, "id = 2"), .sets = &sets }, &problem);
+        _ = try testRun(gpa, io, .{ .target = src, .output = dst, .where = "id = 2", .set = "v = 100" }, &problem);
         const meta = try metadata.open(a, try local_fs.readFile(a, dst));
         const ch = meta.row_groups.items[0].columns.items[1];
         try std.testing.expect(ch.column_index_offset == null);

@@ -1001,111 +1001,6 @@ fn peelSemis(a: std.mem.Allocator, sql: []const u8, schemas: Schemas, markers: l
     return .{ .semis = semis.items, .rest = rest };
 }
 
-/// `UPDATE 'file' SET col = literal [, ...] WHERE predicate`, read into what the engine's UPDATE binds: the WHERE
-/// and each assignment as filter text, lowered the way a SELECT's WHERE is (`col = literal` binds the literal to the
-/// column's type exactly as a comparison does).
-pub const ParsedUpdate = struct {
-    table: []const u8,
-    where: syntax.Predicate,
-    sets: []const SetClause,
-};
-
-pub const SetClause = struct {
-    column: []const u8,
-    /// `column = literal`; null for NULL.
-    assignment: ?syntax.Predicate,
-};
-
-/// Null for what doesn't start with UPDATE, and for what does but is no single statement: an engine says what is wrong
-/// with that. `allocator` must be an arena: everything returned lives on it.
-pub fn parseSqlUpdate(allocator: std.mem.Allocator, sql: []const u8, admit: Admit) !?ParsedUpdate {
-    if (!startsWith(sql, "update")) return null;
-    var report: literals.Report = .{};
-    const folded = try fold(allocator, sql, &report);
-    const lp_arena = c.arena_create(64 * 1024) orelse return error.OutOfMemory;
-    defer c.arena_destroy(lp_arena);
-    var error_msg: [*c]const u8 = null;
-    const z = try allocator.dupeSentinel(u8, folded, 0);
-    const stmts = try parseAll(z, lp_arena, &error_msg, admit);
-    if (stmts == null or stmts.*.count != 1) return null;
-    const root = stmts.*.items[0] orelse return null;
-    if (root.*.kind != c.LP_STMT_UPDATE) return null;
-    const u = root.*.u.update;
-    if (u.from != null or u.order_by.count > 0 or u.limit != null or u.returning.count > 0 or u.or_conflict != 0) {
-        diagnosticPrint("sql: UPDATE takes SET and WHERE only (no FROM, ORDER BY, LIMIT, RETURNING or OR ...)\n", .{});
-        return error.UnsupportedStatement;
-    }
-    if (u.table == null) return error.MissingTableName;
-    const where = u.where orelse {
-        diagnosticPrint("sql: UPDATE needs a WHERE clause; to rewrite a whole column, use a SELECT written with -o\n", .{});
-        return error.UpdateWithoutWhere;
-    };
-    const where_c = c.lp_ast_to_sql(where, lp_arena);
-    if (where_c == null) return error.UnparseError;
-    const sets = try allocator.alloc(SetClause, @intCast(u.set_clauses.count));
-    for (sets, 0..) |*set, i| {
-        const node = u.set_clauses.items[i] orelse return error.SqlParseError;
-        const sc = node.*.u.set_clause;
-        if (sc.column == null) {
-            diagnosticPrint("sql: UPDATE sets one column per assignment\n", .{});
-            return error.UnsupportedStatement;
-        }
-        const expr = sc.expr orelse return error.SqlParseError;
-        const column = try allocator.dupe(u8, std.mem.span(sc.column));
-        if (expr.*.kind == c.LP_EXPR_LITERAL_NULL) {
-            set.* = .{ .column = column, .assignment = null };
-            continue;
-        }
-        const expr_c = c.lp_ast_to_sql(expr, lp_arena);
-        if (expr_c == null) return error.UnparseError;
-        const text = try std.fmt.allocPrint(allocator, "{s} = {s}", .{ column, std.mem.span(expr_c) });
-        set.* = .{ .column = column, .assignment = try updatePredicate(allocator, text, report.markers) };
-    }
-    return .{
-        .table = try allocator.dupe(u8, stripQuotes(std.mem.span(u.table))),
-        .where = try updatePredicate(allocator, std.mem.span(where_c), report.markers),
-        .sets = sets,
-    };
-}
-
-test "an UPDATE is told from other statements by its first word, and what is wrong with those is left to others" {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    const saved = diagnostic_fn;
-    diagnostic_fn = unexpectedDiagnostic;
-    defer diagnostic_fn = saved;
-    for ([_][]const u8{
-        "UPDATE 'f' SET a = 1, b = NULL WHERE k = 2",
-        "-- UPDATE\n/* /* a */ comment */ ; update/**/'f' SET a = 1, b = NULL WHERE k = 2; -- SELECT",
-    }) |sql| {
-        const update = (try parseSqlUpdate(arena.allocator(), sql, .{})).?;
-        try std.testing.expectEqualStrings("f", update.table);
-        try std.testing.expectEqual(2, update.sets.len);
-        try std.testing.expect(update.sets[0].assignment != null and update.sets[1].assignment == null);
-    }
-    for ([_][]const u8{
-        "",
-        "/* never closed: UPDATE 'f' SET a = 1 WHERE k = 2",
-        "SELECT update FROM 'f' /* never closed",
-        "SELECT INTERVAL '1' nothing FROM 'update'",
-        "update_id",
-        "'UPDATE'",
-        "UPDATE 'f' SET a = 1 WERE k = 2",
-        "UPDATE 'f' SET a = 1 WHERE k = 2; SELECT k FROM 'f'",
-    }) |sql| try std.testing.expectEqual(null, try parseSqlUpdate(arena.allocator(), sql, .{}));
-}
-
-fn unexpectedDiagnostic(text: []const u8) void {
-    std.debug.panic("nobody asked for: {s}", .{text});
-}
-
-/// A predicate of an UPDATE as filter text: read as the WHERE of a SELECT, under that SELECT's rules.
-fn updatePredicate(allocator: std.mem.Allocator, predicate: []const u8, markers: literals.Markers) !syntax.Predicate {
-    const select = try std.fmt.allocPrint(allocator, "SELECT * FROM 'update_target' WHERE {s}", .{predicate});
-    const pq = try parseFolded(true, allocator, select, markers, null, .none);
-    return pq.syntax.?.filter orelse error.SqlParseError;
-}
-
 /// Reads `sql` as `parseSqlPlanWith` would, only to admit it: a query too deep or too big for `admit` is refused, and
 /// anything else (a syntax error, a shape the planners refuse) is left for the real parse to report. A staged query
 /// calls it on the text it will run before its first stage does, so a refusal costs no stage's work.
@@ -1185,7 +1080,7 @@ pub fn stripComments(allocator: std.mem.Allocator, sql: []const u8) ![]u8 {
         if (ch == '\'' or ch == '"') {
             i = quotedForward(sql, i) orelse sql.len;
         } else {
-            const end = commentEnd(sql, i) orelse {
+            const end = parse_admit.commentEnd(sql, i) orelse {
                 diagnosticPrint("sql parse error: unterminated /* comment\n", .{});
                 return error.SqlParseError;
             };
@@ -1196,37 +1091,6 @@ pub fn stripComments(allocator: std.mem.Allocator, sql: []const u8) ![]u8 {
         }
     }
     return out;
-}
-
-/// Past the comment that starts at `sql[at]`: `at` itself if none does, null if it is never closed.
-fn commentEnd(sql: []const u8, at: usize) ?usize {
-    const rest = sql[at..];
-    if (std.mem.startsWith(u8, rest, "--")) return std.mem.indexOfScalarPos(u8, sql, at, '\n') orelse sql.len;
-    if (!std.mem.startsWith(u8, rest, "/*")) return at;
-    var depth: usize = 1;
-    var i = at + 2;
-    while (i + 1 < sql.len) {
-        if (sql[i] == '/' and sql[i + 1] == '*') {
-            depth += 1;
-            i += 2;
-        } else if (sql[i] == '*' and sql[i + 1] == '/') {
-            depth -= 1;
-            i += 2;
-            if (depth == 0) return i;
-        } else i += 1;
-    }
-    return null;
-}
-
-/// Whether `word` is the first word of `sql`. Comments and empty statements before it are passed over.
-fn startsWith(sql: []const u8, comptime word: []const u8) bool {
-    var i: usize = 0;
-    while (i < sql.len) {
-        const end = commentEnd(sql, i) orelse return false;
-        if (end == i and !std.ascii.isWhitespace(sql[i]) and sql[i] != ';') break;
-        i = @max(end, i + 1);
-    }
-    return sql_setops.eql(sql_setops.wordAt(sql, i), word);
 }
 
 test "comments are written over by spaces, nested block comments whole, and an open one is an error" {

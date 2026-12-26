@@ -923,10 +923,17 @@ fn runQuery(
         diagnosticPrint("zpq: this build has no SQL frontend — `query` ({s}) needs a build with -Dsql=true\n", .{sql});
         return error.SqlNotCompiledIn;
     };
-    // An UPDATE is no query. It changes values where they are in the file, and neither engine has a part in that.
-    if (comptime build_options.enable_sql) if (options.query) |sql|
-        if (try zpq.core.expr.sql_parser.parseSqlUpdate(arena, sql, admission(&options, init.minimal.environ))) |update|
-            return runUpdate(init, gpa, arena, update, &options);
+    if (comptime build_options.enable_sql) if (options.query) |sql| {
+        if (zpq.update.Statement.starts(sql)) {
+            var admit = admission(&options, init.minimal.environ);
+            if (machine_diagnostics) admit.report = captureSqlDiagnostic;
+            var stmt: zpq.update.Statement = undefined;
+            if (try stmt.init(gpa, sql, admit)) {
+                defer stmt.deinit();
+                return runUpdate(&stmt, init.io, &options);
+            }
+        }
+    };
     const asked: ?zpq.route.Engine = if (options.spine) .spine else try zpq.route.forTests(init.minimal.environ);
     const statement: zpq.route.Statement = options.statement(init.minimal.environ);
     const choice = try zpq.route.choose(gpa, asked, options.gaps(), statement, diag);
@@ -1558,14 +1565,7 @@ fn parseCsvTypes(
     if (out.items.len == 0) return error.BadArgs;
 }
 
-/// `UPDATE 'file' SET ... WHERE ...` (`engine.update`): in place unless `-o` names another file.
-fn runUpdate(
-    init: std.process.Init,
-    gpa: std.mem.Allocator,
-    arena: std.mem.Allocator,
-    up: zpq.core.expr.sql_parser.ParsedUpdate,
-    options: *const QueryOptions,
-) !void {
+fn runUpdate(stmt: *zpq.update.Statement, io: std.Io, options: *const QueryOptions) !void {
     const started = nowMonoNs();
     if (options.format != null or options.limit != null or options.explain or options.codec != null or
         options.bloom_filters.items.len > 0 or options.profile_out.wanted())
@@ -1578,21 +1578,25 @@ fn runUpdate(
         diagnosticPrint("zpq query: UPDATE writes a file; -o - names none\n", .{});
         return error.BadArgs;
     };
-    const sets = try arena.alloc(engine.update.Set, up.sets.len);
-    for (sets, up.sets) |*s, u| s.* = .{ .column = u.column, .assignment = u.assignment };
-    var problem: engine.update.Problem = .{};
-    const s = engine.update.run(gpa, init.io, .{
-        .target = up.table,
+    var problem: zpq.update.Problem = .{};
+    const s = zpq.update.run(stmt, io, .{
         .output = output,
-        .where = up.where,
-        .sets = sets,
         .fsync = options.fsync,
-        .max_memory = options.max_memory orelse zpq.core.system.discoverAvailableMemory(init.minimal.environ),
+        .scan_all = options.scan_all,
     }, &problem) catch |err| {
+        switch (err) {
+            error.SubqueryNotSupported => diagnosticPrint("sql: subqueries are not supported yet\n", .{}),
+            error.WindowNotSupported => diagnosticPrint("sql: window functions are not supported yet\n", .{}),
+            error.AggregateInWhere => diagnosticPrint("sql: aggregates are not allowed in WHERE\n", .{}),
+            else => {},
+        }
         if (problem.len > 0) {
             diagnosticPrint("zpq query: {s}\n", .{problem.text()});
             // A refusal is a usage error (exit 2); a publication that failed half-way is not, and says where things are.
-            return if (err == error.RollbackFailed) err else error.BadArgs;
+            return switch (err) {
+                error.RollbackFailed, error.UpdateDirectorySyncFailed => err,
+                else => error.BadArgs,
+            };
         }
         return err;
     };
@@ -1602,7 +1606,7 @@ fn runUpdate(
     try w.writeAll("{\"type\":\"summary\",\"ok\":true,\"statement\":\"update\",\"output\":");
     if (s.unchanged) try w.writeAll("null") else {
         try w.writeByte('"');
-        try engine.writeRedactedJsonString(&w, zpq.core.remote_url.stripQuery(output orelse up.table));
+        try engine.writeRedactedJsonString(&w, zpq.core.remote_url.stripQuery(output orelse stmt.parsed.target));
         try w.writeByte('"');
     }
     try w.print(",\"rows_in\":{d},\"row_groups_pruned\":{d},\"rows_matched\":{d},\"values_changed\":{d},\"pages_rewritten\":{d},\"bytes_out\":{d}", .{

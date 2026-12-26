@@ -9504,8 +9504,7 @@ test "spine: written claims match decoded values across encoded, copied, coalesc
 
     // 5. Updated path (only on POSIX where UPDATE locking works).
     if (comptime !@import("../test_skip.zig").lacks(.posix)) {
-        const update = @import("../engine/update.zig");
-        const filter_parser = @import("../core/filter/parser.zig");
+        const update = @import("../update.zig");
         const local_fs = @import("../local_fs.zig");
         const s_opt: schema.SchemaElement = .{ .type = .BYTE_ARRAY, .type_length = null, .repetition_type = .OPTIONAL, .name = "s", .num_children = null, .scale = null, .precision = null, .field_id = null, .logical_type = .{ .STRING = .{} }, .converted_type = .UTF8 };
         const defs = [_]u32{ 1, 1 };
@@ -9516,9 +9515,13 @@ test "spine: written claims match decoded values across encoded, copied, coalesc
         var max_utf8: [68]u8 = undefined;
         for (0..17) |k| @memcpy(max_utf8[k * 4 ..][0..4], "\xf4\x8f\xbf\xbf");
         const set_sql = try std.fmt.allocPrint(a, "s = '{s}'", .{max_utf8});
-        const sets = [_]update.Set{.{ .column = "s", .assignment = try filter_parser.parseSyntax(a, set_sql) }};
         var prob: update.Problem = .{};
-        _ = try update.run(t.allocator, futex_io, .{ .target = u_in, .output = u_out, .where = try filter_parser.parseSyntax(a, "id = 2"), .sets = &sets }, &prob);
+        _ = try update.testRun(t.allocator, futex_io, .{
+            .target = u_in,
+            .output = u_out,
+            .where = "id = 2",
+            .set = set_sql,
+        }, &prob);
         try verifyWrittenClaims(a, try local_fs.readFile(a, u_out));
     }
 }

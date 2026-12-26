@@ -58,6 +58,92 @@ test {
     _ = @import("meaning/eval_shapes_tests.zig");
 }
 
+const update = @import("meaning/update.zig");
+
+/// The result of an UPDATE query is a stream of file positions and one constant per SET column.
+/// The caller keeps the mapping locked until it has published the edits.
+pub const Update = struct {
+    pub const starts = update.starts;
+    pub const Set = update.Set;
+    pub const Filter = @import("meaning/bound_expr.zig").BoundFilter;
+
+    budget: ledger.SharedBudget,
+    charged: ledger.Charged,
+    arena: std.heap.ArenaAllocator,
+    programs: Programs,
+    parsed: update.Parsed,
+    source: c.Source,
+    where: update.Condition,
+
+    pub fn init(self: *Update, gpa: std.mem.Allocator, sql: []const u8, policy: Programs.Admit) !bool {
+        self.budget = .{ .limit = policy.max_memory orelse std.math.maxInt(usize) };
+        self.charged = .{ .child = gpa, .budget = &self.budget };
+        self.arena = .init(self.charged.allocator());
+        const parse = lp.arena_create_counted(16384, Query.countBlock, &self.charged) orelse
+            return self.charged.refusal(error.OutOfMemory);
+        self.programs = .{ .arena = self.arena.allocator(), .parse = parse };
+        errdefer self.deinit();
+        self.parsed = (update.parse(&self.programs, sql, policy) catch |err| return self.charged.refusal(err)) orelse {
+            self.deinit();
+            return false;
+        };
+        return true;
+    }
+
+    pub fn deinit(self: *Update) void {
+        lp.arena_destroy(self.programs.parse);
+        self.arena.deinit();
+    }
+
+    pub fn describe(self: *Update, file: []const u8) !void {
+        // The caller holds one Parquet file. Its path may have a CSV extension.
+        const name = "update.parquet";
+        self.source = try read.describeMemory(self.arena.allocator(), self.charged.allocator(), &.{
+            .{ .name = name, .bytes = file },
+        }, name, .{});
+    }
+
+    pub fn bindWhere(self: *Update, table: update.Resolver) !void {
+        self.where = try update.condition(&self.programs, self.source, table, self.parsed.where);
+    }
+
+    pub fn assignment(self: *Update, table: update.Resolver, set: Set, col: usize) !?Filter {
+        const bound = try update.condition(&self.programs, self.source, table, set.assignment.?);
+        if (bound.columns.len != 1 or bound.columns[0].index() != col) return null;
+        return self.programs.of(bound.id).does.condition;
+    }
+
+    pub fn learn(self: *Update, a: std.mem.Allocator) !c.Source {
+        return read.learn(null, a, self.charged.allocator(), self.source, self.where.columns, null);
+    }
+
+    pub fn positions(
+        self: *Update,
+        a: std.mem.Allocator,
+        source: c.Source,
+        scan_all: bool,
+        sink: c.Sink,
+    ) !c.Summary {
+        const gpa = self.charged.allocator();
+        const facts = source.facts orelse return error.BadMetadata;
+        const rows = facts.rows orelse return error.BadMetadata;
+        const bound = try update.positions(&self.programs, source, self.where);
+        const plan = try choose.choose(a, &bound, &self.programs, .{
+            .memory = self.budget.limit,
+            .scan_all = scan_all,
+        });
+        var state: c.Run = .{ .plan = &plan };
+        try drive.run(.{
+            .allocator = gpa,
+            .held = self.budget.used.load(.monotonic),
+            .open = read.open,
+            .start = work.start,
+        }, &state, sink);
+        state.summary.rows_in = rows;
+        return state.summary;
+    }
+};
+
 /// A query that is bound and planned, and can run as often as you like. It has to stay where it is.
 pub const Query = struct {
     pub const Source = union(enum) {

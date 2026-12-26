@@ -246,6 +246,8 @@ at query 0. Study names identify the dataset and query shape in [the benchmark s
   are ordered by a TIMESTAMP with times of day. Rows on days that the month at the other end of the
   frame doesn't have were affected: on 29, 30 and 31 March such a frame starts on 28 February again.
   `count`, `min` and `max` were correct.
+- UPDATE now honors `--scan-all`. If the file's statistics are incorrect, the flag lets UPDATE find matching rows
+  that the statistics would have ruled out.
 - In 0.6.4, `--profile` or `profile_url` naming an input or output could replace the data with a
   trace, even on a failed request. zpq now checks named and expanded inputs and the destination,
   including redirected stdout when it carries the answer. The CLI exits 2. Requests report

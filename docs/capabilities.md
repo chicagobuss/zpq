@@ -22,7 +22,9 @@ passes neither `p` nor `NOT p`. `ILIKE` takes a literal ASCII pattern and folds 
 `k` and `i`: KELVIN SIGN and I WITH DOT ABOVE) as DuckDB's `lower` does; a pattern with another non-ASCII character is refused
 (`IlikePatternNotAscii`). DATE / TIME / TIMESTAMP columns take quoted literals
 (`'2024-01-01'`, `'2024-01-01 12:00:00.25'`, `'12:00:00'`) compared exactly: a literal finer than the column's unit is
-not rounded to it. In SQL a literal may be typed and a constant folded: `DATE '1998-09-02'`, `TIMESTAMP '1998-09-02
+not rounded to it. The exception is a DATE column, where a quoted literal's time of day is dropped, as in DuckDB; a
+typed `TIMESTAMP '...'` is compared with its time. In SQL a literal may be typed and a constant folded:
+`DATE '1998-09-02'`, `TIMESTAMP '1998-09-02
 10:00:00'`, `CAST('1998-09-02' AS date)`, `'1998-09-02'::DATE`, `CAST('0.055' AS DECIMAL(15,2))` (0.06: ties round away
 from zero, as in DuckDB; works in `WHERE` predicates — in `SELECT`, use numeric `CAST(0.055 AS DECIMAL(15,2))`, since
 `CAST(VARCHAR AS DECIMAL)` is unsupported in expressions), `DATE '1998-12-01' - INTERVAL '90' DAY` (DuckDB adds an interval to a DATE as a TIMESTAMP,

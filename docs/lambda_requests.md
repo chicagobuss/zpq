@@ -34,7 +34,7 @@ tables now.
 | `profile_url` | string | Also upload the full profile trace to this S3 or Azure Blob URL, as `--profile`. For a local path, the answer comes with `BadProfileUrl` in `profile_trace`, and no trace is written. Implies `profile`. It can be neither an input nor `output_url` (`bad_request`/`ProfileUrlConflict`), and a request for neither rows nor groups can't have it (`NothingToProfile`). `prepare_aggregate` and `capabilities` pass over it. |
 | `fsync` | bool | Sync local output data before rename, on by default; `false` opts out. No effect on remote output. |
 | `bloom_filters_enabled` | bool | Automatic dictionary filters, on by default; `false` disables creation. Explicit `bloom_filters` still apply. |
-| `bloom_filters` | array of strings | As `--bloom-filter`, one `"col"` or `"col:fpp"` per entry; only with `output_url`. |
+| `bloom_filters` | array of strings | As `--bloom-filter`, one `"col"` or `"col:fpp"` per entry; only with `output_url`, and not with `aggregate` or `group_by` (`BloomFilterNeedsRows`). |
 | `row_group_size` | positive integer | As `--row-group-size`: rows per re-encoded output row group (default 131072). |
 | `row_group_bytes` | positive integer, or size string | As `--row-group-bytes`: uncompressed bytes per re-encoded output row group (default 64MB); JSON floats are refused. A `max_memory` the request names caps it at a sixteenth of that. |
 | `row_groups` | array, one per input, of `[start, end]`, `[start, end, of]` or `null` | Read only row groups `start` up to but not including `end` of that input, or that fraction of them; `null` reads every row group. See below. |
@@ -113,7 +113,8 @@ Every field below is always there. `cols_stat_pruned` and all fields of `members
 **SQL** (`sql` set): `ok`, and `ndjson`, the rows as the CLI prints them, in one string. With DECIMAL columns also
 `decimal`, their names. `sql` cannot be paired with `output_url` (`bad_json`/`ConflictingSqlFields`).
 The Lambda handler caps responses at `5,934,464` bytes (6 MB minus 64 KiB envelope; the runtime POST limit is `6,291,556` bytes)
-and answers `result_too_large` past that. Write a larger result to a file instead, with `select`, `aggregate` or `group_by` and `output_url`.
+and answers `result_too_large` past that. Write a larger result to a file instead: `output_url` with `select`,
+`aggregate` or `group_by`.
 
 **Aggregate** (`aggregate` or `group_by` set):
 
@@ -237,6 +238,7 @@ as a refusal. `error` is `engine` unless it says otherwise.
 | `aggregate` over the elements of a list | `NestedAggregateNotSupported` | `UnsupportedColumn` |
 | `group_by` the elements of a list | `NestedGroupKeyNotSupported` | `UnsupportedColumn` |
 | An aggregate with the name of a `group_by` column | `AmbiguousOutputColumn` | `DuplicateOutputColumn` |
+| `plan` with `output_url` | answered, and also wrote the result as Parquet if it was a local path; `BadOutputUrl` for `s3://` | `bad_request`/`AggregateOutputUrlConflict` |
 | `inputs` with a pattern that matches no file | `OpenFailed` | `NoFiles` |
 
 These are for `sql`, which 0.6.4 had in libzpq but not in the Lambda:

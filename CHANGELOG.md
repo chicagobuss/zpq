@@ -218,14 +218,15 @@ times can differ in the released program.
 - **`--explain`.** It works for every query zpq runs now, not only for aggregates, and prints other fields: `workers`,
   `max_memory` and `plan`, a list of lines for people that can change with every release. `strategy`, `winner`,
   `candidates`, `ndv`, `facts` and the other fields about 0.6's strategies are gone.
-- **Lambda and libzpq.** `aggregate` and `group_by` requests can write to a local path, S3 or Azure via `output_url`,
-  and answer with `"output"` and the counts without `"agg"`. 0.6.4 wrote only to a local path and also sent `"agg"`.
-  `sql` and `plan` requests refuse `output_url`. A request that returns an Arrow stream,
-  or asks for neither rows nor groups, refuses `profile_url`. Oversized profiles are omitted with
-  `"profile_omitted": true` instead of exceeding the response limit. `max_result_bytes` also limits the response to a
-  request with `output_url`: if it would be longer, the request fails with `ResultTooLarge` and an earlier file of that
-  name stays. 0.6.4 ignored the limit there. In a Lambda request, a `*` in `inputs` or
-  `s3_url` is a pattern, as on the command line. 0.6.4 looked for a file with that name.
+- **Lambda and libzpq.** A request with `aggregate` or `group_by` can now write its result to S3 or Azure with
+  `output_url`, not only to a local path. The response to any such request is now that of a write: it has `"output"` and
+  the counts, but no longer the result in `"agg"`. A request with a `plan` refuses `output_url`. With a local path,
+  0.6.4 answered it and also wrote the result there as Parquet. A request that returns an Arrow stream, or asks for
+  neither rows nor groups, refuses `profile_url`. Oversized profiles are omitted with `"profile_omitted": true` instead
+  of exceeding the response limit. `max_result_bytes` also limits the response to a request with `output_url`: if it
+  would be longer, the request fails with `ResultTooLarge` and an earlier file of that name stays. 0.6.4 ignored the
+  limit there. In a Lambda request, a `*` in `inputs` or `s3_url` is a pattern, as on the command line. 0.6.4 looked for
+  a file with that name.
   Many refused requests have another `reason` in their JSON error, such as `AmbiguousColumn` instead of
   `AmbiguousJoinColumn`, `UnsupportedQuery` instead of `UnsupportedStatement`, or `NestedColumnSelected` instead of
   `UnknownColumn` for a struct or a list in a condition (`WHERE a = 1`). If your code goes by these names, compare it

@@ -182,9 +182,9 @@ Every output pointer given is cleared before anything else. On a non-OK status `
 
 **Requests and responses.** The Lambda's request (see [lambda_requests.md](lambda_requests.md)): `inputs`, `filter`,
 `aggregate`, `group_by`, `select`, `columns`, `output_url`, `output_codec`, `max_memory`, `budget_wait_ms`,
-`bloom_filters`, `profile` and the rest. Inputs and `output_url` may be local paths as well as `s3://` URLs. A request
-must aggregate (`aggregate` / `group_by`), write (`output_url`) or run a query ([`sql`](#sql), instead of `inputs`).
-With an input alone, it answers `{"error":"bad_request","reason":"NoOperation"}`.
+`bloom_filters`, `profile` and the rest. Inputs and `output_url` may be local paths, S3 URLs or Azure Blob
+URLs. A request must aggregate (`aggregate` / `group_by`), write (`output_url`) or run a query ([`sql`](#sql), instead
+of `inputs`). With an input alone, it answers `{"error":"bad_request","reason":"NoOperation"}`.
 
 Local `output_url` files are staged in an exclusive sibling temporary file and renamed only after a successful write.
 Failures preserve an existing target and remove staging files. The JSON request accepts `"fsync": true` or
@@ -251,7 +251,7 @@ Outside the ceiling altogether:
   does not refuse an answer the host can take. A profile that doesn't fit beside the answer is left out
   (`"profile_omitted":true`). Past it the response is
   `{"error":"result_too_large","reason":"ResultTooLarge","max_result_bytes":N,"hint":...}`: raise
-  `max_result_bytes`, or write the answer to `output_url`.
+  `max_result_bytes` or, for a request without `sql`, write the answer to `output_url`.
 
 ## What libzpq does to the process
 

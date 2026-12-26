@@ -22,20 +22,14 @@ const queries = [_][]const u8{
     "SELECT k, i, count(*) AS n, sum(i * 0.1) AS s FROM " ++ F ++ "group_order.parquet' GROUP BY k, i",
 };
 
-const machines = [_]struct { []const u8, hw.Cpu }{
-    .{ "a typical one", hw.test_x86_typical },
-    .{ "a very small cache", of(1 << 10, 8 << 10, 64 << 10) },
-    .{ "a very large one", of(1 << 20, 256 << 20, 4 << 30) },
-    .{ "nobody knows", .{} },
+/// And what each worker has of the L2 cache.
+const machines = [_]struct { []const u8, usize }{
+    .{ "a typical one", typical },
+    .{ "a very small cache", 8 << 10 },
+    .{ "a very large one", 256 << 20 },
+    .{ "nobody knows", 0 },
 };
-
-fn of(l1d: usize, l2: usize, l3: usize) hw.Cpu {
-    return .{
-        .l1d = .{ .bytes = l1d, .line_bytes = 64, .max_sharing = 1 },
-        .l2 = .{ .bytes = l2, .line_bytes = 64, .max_sharing = 1 },
-        .l3 = .{ .bytes = l3, .line_bytes = 64, .max_sharing = 1 },
-    };
-}
+const typical = 512 << 10;
 
 fn answer(a: std.mem.Allocator, sql: []const u8, workers: usize, memory: ?usize) ![]const u8 {
     var q: query.Query = undefined;
@@ -49,7 +43,7 @@ fn answer(a: std.mem.Allocator, sql: []const u8, workers: usize, memory: ?usize)
 
 test "spine: an answer has the same bytes whatever the machine's caches are" {
     // Of this thread, on which steps are started. That is where they ask.
-    defer hw.test_cpu = null;
+    defer hw.test_l2 = null;
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     for (queries) |sql| {
@@ -57,7 +51,7 @@ test "spine: an answer has the same bytes whatever the machine's caches are" {
         var want: ?[]const u8 = null;
         for (machines) |machine| for ([_]usize{ 1, 8 }) |workers| for ([_]?usize{ null, 40 << 20 }) |memory| {
             errdefer std.debug.print("{s}\n{s}, {d} workers, {?d} bytes\n", .{ sql, machine[0], workers, memory });
-            hw.test_cpu = machine[1];
+            hw.test_l2 = machine[1];
             const got = try answer(arena.allocator(), sql, workers, memory);
             try t.expect(got.len > 0);
             try t.expectEqualStrings(want orelse got, got);
@@ -78,7 +72,7 @@ fn fits(sql: []const u8, workers: usize, memory: usize) !bool {
 }
 
 test "spine: a query that just fits into its memory does so whatever the caches are, and so does one that just doesn't" {
-    defer hw.test_cpu = null;
+    defer hw.test_l2 = null;
     const a = t.allocator;
     // Groups of some hundred bytes, more of them than there is room for. In the order they appear all have to be there at
     // once. For a sort they needn't be, but what one attempt can do without must not decide.
@@ -111,7 +105,7 @@ test "spine: a query that just fits into its memory does so whatever the caches 
 
 /// `of.at(n)` is false for `least` and true for `most`. It has to turn at the same `n` on all machines.
 fn expectEdge(of_n: anytype, least: usize, most: usize) !void {
-    hw.test_cpu = hw.test_x86_typical;
+    hw.test_l2 = typical;
     var low = least;
     var high = most;
     try t.expect(!try of_n.at(low, 1) and try of_n.at(high, 1));
@@ -121,7 +115,7 @@ fn expectEdge(of_n: anytype, least: usize, most: usize) !void {
     }
     for (machines) |machine| for ([_]usize{ 1, 8 }) |workers| {
         errdefer std.debug.print("{s}, {d} workers: turns at {d} on a typical one\n", .{ machine[0], workers, high });
-        hw.test_cpu = machine[1];
+        hw.test_l2 = machine[1];
         try t.expect(!try of_n.at(low, workers));
         try t.expect(try of_n.at(high, workers));
     };

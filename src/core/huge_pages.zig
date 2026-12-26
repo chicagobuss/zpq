@@ -362,14 +362,9 @@ fn policyFile(path: [:0]const u8, buf: []u8) ?[]const u8 {
 
 /// Whether to advise blocks totalling `bytes` for huge pages: the host's THP policy, and free huge blocks that cover
 /// them, sampled now. A host without them compacts synchronously on the first touches (374 stalls and 1.85 s of
-/// system time in one measured run). ZPQ_HUGEPAGE=on/off overrides the decision for experiments.
+/// system time in one measured run).
 pub fn worthAdvising(bytes: u64) bool {
     if (builtin.target.os.tag != .linux) return false;
-    if (std.c.getenv("ZPQ_HUGEPAGE")) |raw| {
-        const value = std.mem.span(raw);
-        if (std.mem.eql(u8, value, "on")) return true;
-        if (std.mem.eql(u8, value, "off")) return false;
-    }
     var mode_buf: [512]u8 = undefined;
     const modes = policyFile("/sys/kernel/mm/transparent_hugepage/defrag", &mode_buf) orelse return false;
     const start = (std.mem.indexOfScalar(u8, modes, '[') orelse return false) + 1;

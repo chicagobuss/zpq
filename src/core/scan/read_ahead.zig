@@ -33,9 +33,9 @@
 //!   the other workers start; the claimed items' bytes are given back at the next advance. Left to their own faults,
 //!   the first claims read their items one read-around at a time: on a cold 29-row-group scan with 16 workers and a
 //!   128 KiB device read-ahead, majflt rose from about 220-280 to about 366 and the scan took about 15% longer.
-//!   (0.5.2 reached the fast case only some of the time: a 0.5.2-era build with its THP gate's file reads turned off,
-//!   `ZPQ_HUGEPAGE=off`, ran slow every time. The likely mechanism, not measured directly, is that the gate's stall
-//!   let this advice get ahead of the decoders.) The burst stops at those first claims, not at the lookahead: it runs
+//!   (0.5.2 reached the fast case only some of the time: a 0.5.2-era build with its THP gate's file reads turned off
+//!   ran slow every time. The likely mechanism, not measured directly, is that the gate's stall let this advice get
+//!   ahead of the decoders.) The burst stops at those first claims, not at the lookahead: it runs
 //!   before any gated reader has said whether its gate keeps every page (`kept`), so it advises only the ungated
 //!   columns, and items it passes are never revisited. Run through the lookahead, a selective filter's scan (29 row
 //!   groups, 16 workers) had the filter column of every row group advised and its payload, which the gate then kept

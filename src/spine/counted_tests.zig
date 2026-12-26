@@ -729,8 +729,8 @@ test "counts by dictionary: a value that no row has isn't one, whether it is kno
 
 test "counts by dictionary: more groups than a worker keeps apart, with any memory limit" {
     // With 128 KiB for a worker, as on some laptops, the shares get them all and nothing is set aside.
-    defer hw.test_cpu = null;
-    hw.test_cpu = hw.test_x86_typical;
+    defer hw.test_l2 = null;
+    hw.test_l2 = 512 << 10;
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -846,9 +846,7 @@ test "counts by dictionary: groups that a worker's cache has no room for go to t
         group.* = some;
     }
     const from = try made(a, &tmp, "x", &groups, 1);
-    var small = hw.test_x86_typical;
-    small.l2.bytes = 32 << 10;
-    defer hw.test_cpu = null;
+    defer hw.test_l2 = null;
     for ([_][]const u8{ "l", "s" }) |name| for ([_][]const u8{
         "SELECT {c}, count(*) AS n FROM {f} GROUP BY {c}",
         "SELECT {c}, count(*) AS n FROM {f} GROUP BY {c} ORDER BY n DESC LIMIT 700",
@@ -857,16 +855,16 @@ test "counts by dictionary: groups that a worker's cache has no room for go to t
         var sql = try std.mem.replaceOwned(u8, a, query_text, "{c}", name);
         sql = try std.mem.replaceOwned(u8, a, sql, "{f}", from);
         const right = (try ask(a, sql, .{ .scan_all = true })).text;
-        for ([_]?hw.Cpu{ null, small }) |machine| for ([_]usize{ 1, 3, 8 }) |workers| for ([_]?usize{ null, 2 << 20 }) |memory| {
-            errdefer std.debug.print("{d} workers, {?d} bytes, small: {}: {s}\n", .{ workers, memory, machine != null, sql });
-            hw.test_cpu = machine orelse hw.test_x86_typical;
+        for ([_]bool{ false, true }) |small| for ([_]usize{ 1, 3, 8 }) |workers| for ([_]?usize{ null, 2 << 20 }) |memory| {
+            errdefer std.debug.print("{d} workers, {?d} bytes, small: {}: {s}\n", .{ workers, memory, small, sql });
+            hw.test_l2 = if (small) 16 << 10 else 512 << 10;
             const got = try ask(a, sql, .{ .workers = workers, .memory = memory, .all_workers = true });
             try t.expectEqualStrings(right, got.text);
             if (memory == null) try t.expect(got.counted > 0);
             // One worker has all groups anyway, and nobody looks for theirs again. And where all that the dictionaries can
             // bring isn't little beside the memory, a worker sees first how many it gets.
             if (shapes.rowsBy(.group_hands_over) > 0) continue;
-            const for_all = machine != null and workers > 1 and memory == null;
+            const for_all = small and workers > 1 and memory == null;
             try t.expectEqual(for_all, shapes.rowsBy(.group_shared_by_key) > 0);
         };
     };

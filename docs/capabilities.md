@@ -660,6 +660,9 @@ A name has at most two dots in SQL, so quote a longer path: `q."st.deep.x"`.
 same order; a missing or reordered column is refused in any case. A query over several files refuses a column that has
 types which don't go together, but only if it needs the column's values. `count(h)`, `h IS NULL` and `h IS NOT NULL` ask
 only whether there is a value, so they work, also through a subquery or a join.
+Integer columns get the widest of the files' types. Signed beside unsigned gives BIGINT, and a UINT64 value past its
+maximum ends the query with `IntegerNotBigint` (exit 1). UINT64 beside other unsigned types gives UINT64. zpq has no
+arithmetic over a UINT64 column, so write `CAST(x AS DECIMAL(20, 0)) + 1` there.
 
 **Copies share blocks.** A copied run of input bytes (a whole row group, or one projected column chunk) is placed at
 the same offset modulo 4 KiB as in its input, after up to 4,095 zero bytes no footer offset points at, whenever the

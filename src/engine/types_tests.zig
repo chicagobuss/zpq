@@ -105,8 +105,12 @@ pub fn writeParquetFile(a: std.mem.Allocator, dir: std.Io.Dir, name: []const u8,
 }
 
 fn runJsonl(a: std.mem.Allocator, sql: []const u8, workers: usize) ![]u8 {
+    return runJsonlWith(a, sql, .{ .workers = workers, .all_workers = true });
+}
+
+fn runJsonlWith(a: std.mem.Allocator, sql: []const u8, settings: @import("choose.zig").Settings) ![]u8 {
     var q: Query = undefined;
-    try q.init(a, sql, .{ .workers = workers, .all_workers = true }, null, null);
+    try q.init(a, sql, settings, null, null);
     defer q.deinit();
     var aw: std.Io.Writer.Allocating = .init(a);
     errdefer aw.deinit();
@@ -1213,47 +1217,43 @@ test "engine types: UINT8/16/32/64 order, filter cuts, GROUP BY/SUM, JOIN/UNION,
         try t.expectEqual(schema.ConvertedType.UINT_64, meta.schema.items[4].converted_type.?);
     }
 
-    // 6. Drifted glob: UINT32 + UINT64 settles to UINT64; UINT64 (holding 2^63) + INT64 refuses IntegerNotBigint.
-    {
-        try tmp.dir.createDir(futex_io, "u32_u64", .default_dir);
-        var d = try tmp.dir.openDir(futex_io, "u32_u64", .{});
+    // 6. Files with other integer types beside a UINT64: only their types decide, not the maximum in a footer, which can
+    // be false. Beside a UINT32 the column is a UINT64, beside an INT64 a BIGINT, with every value checked.
+    const large: u64 = 10_000_000_000_000_000_000;
+    for ([_]C.Meaning{ .uint32, .int64 }, [_][]const u8{ "beside_u32", "beside_i64" }) |narrow, folder| {
+        try tmp.dir.createDir(futex_io, folder, .default_dir);
+        var d = try tmp.dir.openDir(futex_io, folder, .{});
         defer d.close(futex_io);
-        const s0 = [_]C.Field{.{ .name = "v", .meaning = C.Meaning.uint32 }};
-        const s1 = [_]C.Field{.{ .name = "v", .meaning = C.Meaning.uint64 }};
-        const v0 = [_]i64{std.math.maxInt(u32)};
-        const v1 = [_]i128{u64_max};
-        try writeParquetFile(a, d, "0.parquet", &s0, .{ .len = 1, .columns = &.{.{ .data = .{ .int = &v0 } }} });
-        try writeParquetFile(a, d, "1.parquet", &s1, .{ .len = 1, .columns = &.{.{ .data = .{ .wide = &v1 } }} });
-        const dir_path = try tmp.dir.realPathFileAlloc(futex_io, "u32_u64", a);
-        defer a.free(dir_path);
-        const sql = try std.fmt.allocPrint(a, "SELECT v FROM '{s}/*.parquet' ORDER BY v", .{dir_path});
-        defer a.free(sql);
-        const got = try runJsonl(a, sql, 2);
-        defer a.free(got);
-        try t.expectEqualStrings("{\"v\":4294967295}\n{\"v\":18446744073709551615}\n", got);
-    }
-    {
-        try tmp.dir.createDir(futex_io, "u64_i64", .default_dir);
-        var d = try tmp.dir.openDir(futex_io, "u64_i64", .{});
-        defer d.close(futex_io);
-        const s0 = [_]C.Field{.{ .name = "v", .meaning = C.Meaning.uint64 }};
-        const s1 = [_]C.Field{.{ .name = "v", .meaning = C.Meaning.int64 }};
-        const v0 = [_]i128{hi63};
-        const v1 = [_]i64{-5};
-        try writeParquetFile(a, d, "0.parquet", &s0, .{ .len = 1, .columns = &.{.{ .data = .{ .wide = &v0 } }} });
-        try writeParquetFile(a, d, "1.parquet", &s1, .{ .len = 1, .columns = &.{.{ .data = .{ .int = &v1 } }} });
-        const dir_path = try tmp.dir.realPathFileAlloc(futex_io, "u64_i64", a);
-        defer a.free(dir_path);
-        const sql = try std.fmt.allocPrint(a, "SELECT v FROM '{s}/*.parquet'", .{dir_path});
-        defer a.free(sql);
-        // Unsettled UINT64 (with stats >= 2^63) beside INT64 marks `v` mismatched: reading it refuses,
-        // while a query that does not touch `v` still answers.
-        try t.expectError(error.SchemaMismatch, runJsonl(a, sql, 1));
-        const sql_cnt = try std.fmt.allocPrint(a, "SELECT count(*) AS c FROM '{s}/*.parquet'", .{dir_path});
-        defer a.free(sql_cnt);
-        const got_cnt = try runJsonl(a, sql_cnt, 2);
-        defer a.free(got_cnt);
-        try t.expectEqualStrings("{\"c\":2}\n", got_cnt);
+        try writeParquetFile(a, d, "0.parquet", &.{.{ .name = "v", .meaning = narrow }}, .{ .len = 1, .columns = &.{.{ .data = .{ .int = &.{5} } }} });
+        try writeParquetFile(a, d, "1.parquet", &.{.{ .name = "v", .meaning = C.Meaning.uint64 }}, .{ .len = 2, .columns = &.{.{ .data = .{ .wide = &.{ 10, large } } }} });
+        const where = try tmp.dir.realPathFileAlloc(futex_io, folder, a);
+        defer a.free(where);
+        for ([_]bool{ false, true }) |lies| {
+            if (lies) {
+                const bytes = try d.readFileAlloc(futex_io, "1.parquet", a, .unlimited);
+                defer a.free(bytes);
+                const footer = bytes[bytes.len - 8 - std.mem.readInt(u32, bytes[bytes.len - 8 ..][0..4], .little) ..];
+                try t.expect(std.mem.replace(u8, footer, &std.mem.toBytes(large), &std.mem.toBytes(@as(u64, 100)), footer) > 0);
+                try d.writeFile(futex_io, .{ .sub_path = "1.parquet", .data = bytes });
+            }
+            for ([_]bool{ false, true }) |scan_all| for ([_]struct { []const u8, []const u8 }{
+                .{ "SELECT v FROM '{s}/*.parquet' ORDER BY v", "{\"v\":5}\n{\"v\":10}\n{\"v\":10000000000000000000}\n" },
+                .{ "SELECT sum(v) AS v FROM '{s}/*.parquet'", "{\"v\":10000000000000000015}\n" },
+                .{ "SELECT count(*) AS v FROM '{s}/*.parquet'", "{\"v\":3}\n" },
+            }, 0..) |case, i| {
+                const sql = try std.mem.replaceOwned(u8, a, case[0], "{s}", where);
+                defer a.free(sql);
+                errdefer std.debug.print("{s}, false maximum: {}, scan_all: {}\n", .{ sql, lies, scan_all });
+                const got = runJsonlWith(a, sql, .{ .workers = 2, .all_workers = true, .scan_all = scan_all }) catch |err| {
+                    try t.expect(narrow.eql(.int64) and i < 2);
+                    try t.expectEqual(error.IntegerNotBigint, err);
+                    continue;
+                };
+                defer a.free(got);
+                try t.expect(narrow.eql(.uint32) or i == 2);
+                try t.expectEqualStrings(case[1], got);
+            };
+        }
     }
 }
 

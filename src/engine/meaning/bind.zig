@@ -5034,8 +5034,6 @@ fn disagree(diag: ?*Diag, name: []const u8, paths: []const []const u8, conflict:
             .times
         else if (isExact(x) and isExact(y) and commonMeaning(x, y) == null)
             .too_many_digits
-        else if (x == .int and y == .int and commonMeaning(x, y).?.eql(.int128))
-            .over_bigint
         else
             .types,
     } }) else Diag.setColumn(diag, name);

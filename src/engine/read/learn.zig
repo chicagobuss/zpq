@@ -245,7 +245,7 @@ fn missing(brief: A, source: C.Source, files: []const snapshot.File) ![]const ho
 
 /// What path `i` says of the row groups of `columns`, in the version that describe saw. `described` is its schema. All
 /// that is taken from `brief` is given back.
-pub fn footerOf(
+fn footerOf(
     ctx: ?*anyopaque,
     a: A,
     brief: A,

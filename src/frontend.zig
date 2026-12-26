@@ -846,7 +846,6 @@ fn printDetail(to: Report, diag: *const Diag) void {
                 .too_many_digits => ": one DECIMAL for all files needs more than 38 digits;\n" ++
                     "  read each file in its own SELECT, CAST the column to one type, and combine them with UNION ALL",
                 .times => ": one query cannot read both as one type;\n  query the files separately",
-                .over_bigint => ": a UBIGINT may hold a value over the BIGINT maximum;\n  query the files separately",
             }});
         },
         .is_operand => to.print("filter: only `IS NULL` / `IS NOT NULL` are supported after IS\n", .{}),

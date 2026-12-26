@@ -128,14 +128,13 @@ pub const Detail = union(enum) {
     /// Input `file` (`Diag.input`) has `other` where input 0, `first_input`, has `Diag.column`.
     schema_mismatch: struct { file: usize, first_input: []const u8, other: Text },
     /// `Diag.column` is `first_type` in `first_input` and `other_type` in `Diag.input`, which one query cannot read as
-    /// one column: two unlike types; TIME in two units, which no CAST brings together; or a UBIGINT beside signed
-    /// integers that holds a value over the BIGINT maximum, or has no statistics to show that it holds none.
+    /// one column: two unlike types, or TIME in two units, which no CAST brings together.
     /// `fanout`: workers print the two types' values unlike.
     column_types: struct {
         first_input: []const u8,
         first_type: Text,
         other_type: Text,
-        why: enum { types, times, too_many_digits, over_bigint },
+        why: enum { types, times, too_many_digits },
     },
     /// A filter follows IS with something other than NULL or NOT NULL.
     is_operand,

@@ -101,9 +101,7 @@ pub fn describeMemory(arena: A, brief: A, entries: []const MemoryFile, name: []c
         break :csv .{ .csv = cfg };
     };
     files[0] = .{ .format = format, .len = found.bytes.len, .whole = found.bytes };
-    var file_arena: std.heap.ArenaAllocator = .init(brief);
-    defer file_arena.deinit();
-    return finishDescribe(null, arena, &file_arena, paths[0], paths, versions, files, metas, columns, footers, false, true, use.settled, 1, null);
+    return finishDescribe(arena, paths[0], paths, versions, files, metas, columns, footers, false, true, use.settled, 1, null);
 }
 
 /// A Parquet file without rows, with the columns that all files of `src` settled on. So whoever has it knows the table
@@ -292,7 +290,7 @@ pub fn describeMany(
         file.intact(path) catch return error.SourceChanged;
         warm.described(i);
     }
-    return finishDescribe(transport, arena, &file_arena, try arena.dupe(u8, store.publicName(name)), paths, versions, files, metas, columns, footers, cloud != null, exact, use.settled, if (use.limited) 1 else use.workers, diag);
+    return finishDescribe(arena, try arena.dupe(u8, store.publicName(name)), paths, versions, files, metas, columns, footers, cloud != null, exact, use.settled, if (use.limited) 1 else use.workers, diag);
 }
 
 /// A local file that can't be opened, by the few names that frontends know. `Diag.cause` says why.
@@ -306,9 +304,7 @@ fn unopened(diag: ?*Diag, path: []const u8, err: anyerror) anyerror {
 }
 
 fn finishDescribe(
-    transport: ?*anyopaque,
     arena: A,
-    file_arena: *std.heap.ArenaAllocator,
     public_name: []const u8,
     paths: []const []const u8,
     versions: []const []const u8,
@@ -335,7 +331,7 @@ fn finishDescribe(
         .remote = remote,
     };
     // Parquet files may each store a column their own way. A CSV file has only the types we inferred.
-    if (footers) snapshot.apart = try settle(transport, arena, file_arena, source, metas, settled, diag);
+    if (footers) snapshot.apart = try settle(arena, metas, settled);
     for (metas, files, columns, 0..) |*meta, *kept, *own, i| switch (kept.format) {
         .parquet => {
             const same = i > 0 and files[i - 1].format == .parquet and
@@ -385,19 +381,9 @@ fn isRepeated(meta: *const schema.FileMetaData, id: usize) bool {
     return leaf.max_rep > 0;
 }
 
-/// Give every column the one type its files settle on. That can depend on more than their schemas: a UINT64 beside
-/// another integer type becomes a BIGINT if the row groups' bounds show that all of its values fit. Only then, and only
-/// for such columns, are the row groups looked at here. Says whether the files' own types differed.
-fn settle(
-    transport: ?*anyopaque,
-    arena: A,
-    brief_arena: *std.heap.ArenaAllocator,
-    source: C.Source,
-    metas: []schema.FileMetaData,
-    /// `Use.settled`
-    given: ?[]const u8,
-    diag: ?*Diag,
-) !bool {
+/// Give every column the one type its files settle on (`Use.settled` if they are only some of a query's files). Only
+/// their schemas decide. Says whether the files' own types differed.
+fn settle(arena: A, metas: []schema.FileMetaData, given: ?[]const u8) !bool {
     const first = &metas[0];
     const to: ?schema.FileMetaData = if (given) |bytes| try footer.schemaOf(arena, try metadata.footerOf(bytes), null) else null;
     if (to == null) for (metas[1..]) |*m| {
@@ -413,34 +399,9 @@ fn settle(
         } else false) break true;
     } else false;
     if (to) |*whole| if (whole.schema.items.len != first.schema.items.len) return error.SourceChanged;
-    _ = brief_arena.reset(.free_all);
-    const brief = brief_arena.allocator();
-
-    var ids: std.ArrayList(u32) = .empty;
-    var leaves: schema.LeafIterator = .init(first.schema.items);
-    while (leaves.next()) |leaf| {
-        var unsigned: usize = 0;
-        for (metas) |*m| unsigned += @intFromBool(schema.isUnsignedInt64(m.schema.items[leaves.pos - 1]));
-        const other = if (to) |*whole| !schema.isUnsignedInt64(whole.schema.items[leaves.pos - 1]) else false;
-        if (unsigned > 0 and (unsigned < metas.len or other)) try ids.append(brief, @intCast(leaf.index));
-    }
-    const own = try brief.dupe(schema.FileMetaData, metas);
-    if (ids.items.len > 0) for (own, 0..) |*m, i| {
-        if (metadata.leafCount(m) <= ids.items[ids.items.len - 1]) continue;
-        const known = try learn.footerOf(transport, brief, brief_arena.child_allocator, source, i, m, ids.items, diag);
-        m.* = known.meta.*;
-        const groups = try brief.alloc(schema.RowGroup, known.kept.groups.len);
-        for (groups, 0..) |*rg, n| rg.* = try known.kept.group(brief, m, n, known.kept.columns);
-        m.row_groups = .fromOwnedSlice(groups);
-    };
-    const types = if (to) |*whole| try column_types.towards(arena, own, whole) else &.{};
-    for (try column_types.settleAs(arena, own, types), metas) |*settled, *m| {
-        m.* = settled.*;
-        // These were for settling alone, and go.
-        m.row_groups = .empty;
-        m.created_by = null;
-        m.column_orders = null;
-    }
+    const types = if (to) |*whole| try column_types.towards(arena, metas, whole) else &.{};
+    const all = try column_types.settleAs(arena, metas, types);
+    if (all.ptr != metas.ptr) @memcpy(metas, all);
     return apart;
 }
 

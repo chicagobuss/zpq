@@ -5,7 +5,6 @@ const std = @import("std");
 const schema = @import("../schema.zig");
 const decimal = @import("decimal.zig");
 const metadata = @import("metadata.zig");
-const statistics = @import("statistics.zig");
 
 const Unit = std.meta.Tag(schema.TimeUnit);
 
@@ -74,12 +73,12 @@ const Kind = union(enum) {
 pub const Settled = struct { column: usize, element: schema.SchemaElement };
 
 /// `metas` with every column whose files store unlike numbers declared at the one type that holds every value of them
-/// all. Integers: the wider where the signs agree, else BIGINT; unless the footers show that every UBIGINT value
-/// fits, each is checked as it decodes. Integers and floats: DOUBLE. DECIMALs, with integers or without: the DECIMAL
-/// of enough digits on both sides of the point, up to 38 in all. A column that has no such type stays as it is, for
-/// the binder to refuse. A field some file may leave empty is OPTIONAL in them all (`settleLevels`). Returns `metas`
-/// itself when the files agree; settling twice changes nothing. If they are only some of a query's files, `types` has
-/// what all of them settled at.
+/// all. Integers: the wider where the signs agree, else BIGINT, and each UBIGINT value is checked as it decodes: only
+/// the types decide, never what a footer says of the values. Integers and floats: DOUBLE. DECIMALs, with integers or
+/// without: the DECIMAL of enough digits on both sides of the point, up to 38 in all. A column that has no such type
+/// stays as it is, for the binder to refuse. A field some file may leave empty is OPTIONAL in them all
+/// (`settleLevels`). Returns `metas` itself when the files agree; settling twice changes nothing. If they are only some
+/// of a query's files, `types` has what all of them settled at.
 pub fn settleAs(
     arena: std.mem.Allocator,
     metas: []const schema.FileMetaData,
@@ -122,12 +121,8 @@ fn given(
     other.row_groups = .empty;
     other.schema = .fromOwnedSlice(try arena.dupe(schema.SchemaElement, metas[0].schema.items));
     retype(&other.schema.items[at], &to);
-    const k = Kind.of(&to);
     for (metas) |*m| {
-        const own = Kind.of(&m.schema.items[at]);
-        // Alone with it, a narrower unsigned type would settle at BIGINT.
-        if (k == .int and own == .int and !k.int.signed and !own.int.signed and own.int.bits <= k.int.bits) continue;
-        const both = settled(&.{ m.*, other }, leaf, at) orelse return error.SchemaMismatch;
+        const both = settled(&.{ m.*, other }, at) orelse return error.SchemaMismatch;
         if (!sameType(&both, &to)) return error.SchemaMismatch;
     }
     return other.schema.items[at];
@@ -149,7 +144,7 @@ fn settleTypes(
     var it: schema.LeafIterator = .init(metas[0].schema.items);
     while (it.next()) |leaf| {
         const at = it.pos - 1;
-        const to = try given(arena, metas, types, leaf.index, at) orelse settled(metas, leaf.index, at) orelse continue;
+        const to = try given(arena, metas, types, leaf.index, at) orelse settled(metas, at) orelse continue;
         for (out, metas) |*m, *from| {
             const e = &from.schema.items[at];
             if (same(e, &to)) continue;
@@ -158,10 +153,8 @@ fn settleTypes(
                 m.schema_bytes = &.{};
             }
             retype(&m.schema.items[at], &to);
-            // Another spelling of one type, or a UBIGINT chunk whose values all fit BIGINT, is read as it is.
-            if (m.stored == null and readsApart(e, &to) and
-                (e.type != to.type or bigintFit(from, leaf.index, at) != .fits or !schema.isUnsignedInt64(e.*)))
-                m.stored = from.schema.items;
+            // Another spelling of one type is read as it is.
+            if (m.stored == null and readsApart(e, &to)) m.stored = from.schema.items;
         }
     }
     return out;
@@ -271,7 +264,7 @@ fn sameType(a: *const schema.SchemaElement, b: *const schema.SchemaElement) bool
         std.meta.eql(k, Kind.of(b));
 }
 
-fn settled(metas: []const schema.FileMetaData, leaf: usize, at: usize) ?schema.SchemaElement {
+fn settled(metas: []const schema.FileMetaData, at: usize) ?schema.SchemaElement {
     var widest: [2]?struct { bits: u8, elem: schema.SchemaElement } = .{ null, null };
     var float: ?schema.SchemaElement = null;
     var dec: ?Digits = null;
@@ -314,15 +307,7 @@ fn settled(metas: []const schema.FileMetaData, leaf: usize, at: usize) ?schema.S
         return bare(f, .DOUBLE);
     }
     const unsigned = widest[0] orelse return (widest[1] orelse return null).elem;
-    if (widest[1] == null) {
-        // Expressions read every integer type but UBIGINT, so a query bound to a narrower first file keeps its
-        // arithmetic when the values fit BIGINT.
-        const first = Kind.of(&metas[0].schema.items[at]);
-        if (unsigned.bits < 64 or first != .int or first.int.bits == 64) return unsigned.elem;
-        for (metas) |*m| if (bigintFit(m, leaf, at) != .fits) return unsigned.elem;
-        return bare(unsigned.elem, .INT64);
-    }
-    if (unsigned.bits == 64) for (metas) |*m| if (bigintFit(m, leaf, at) == .over) return null;
+    if (widest[1] == null) return unsigned.elem;
     // Also for the narrow ones, which decode to 64 bits where they are unsigned.
     return bare(unsigned.elem, .INT64);
 }
@@ -434,24 +419,6 @@ fn bare(e: schema.SchemaElement, physical: schema.Type) schema.SchemaElement {
     return out;
 }
 
-const Fit = enum { fits, over, unproven };
-
-/// Whether a file's UBIGINT chunks hold no value over the BIGINT maximum. Only bounds in the type's own order can show
-/// it: `chunkStats` never reads the deprecated `min`/`max` of an unsigned column.
-fn bigintFit(m: *const schema.FileMetaData, leaf: usize, at: usize) Fit {
-    if (!schema.isUnsignedInt64(m.schema.items[at])) return .fits;
-    for (m.row_groups.items) |*rg| {
-        if (leaf >= rg.columns.items.len) return .unproven;
-        const cm = rg.columns.items[leaf].meta_data orelse return .unproven;
-        const st = statistics.chunkStats(rg, leaf, m, .corroborated);
-        if (cm.num_values == 0 or st.null_count == cm.num_values) continue;
-        const max = (st.bounds orelse return .unproven).max;
-        if (max.len != 8) return .unproven;
-        if (std.mem.readInt(u64, max[0..8], .little) > std.math.maxInt(i64)) return .over;
-    }
-    return .fits;
-}
-
 const testing = std.testing;
 
 fn nameOf(k: Kind, e: *const schema.SchemaElement) []const u8 {
@@ -491,7 +458,6 @@ const Col = struct {
     physical: schema.Type,
     width: ?i32 = null,
     logical: ?schema.LogicalType = null,
-    stats: ?schema.Statistics = null,
     converted: ?schema.ConvertedType = null,
 
     const signed16: Col = .{ .physical = .INT32, .logical = .{ .INTEGER = .{ .bitWidth = 16, .isSigned = true } } };
@@ -508,13 +474,7 @@ const Col = struct {
         .unit = .{ .MICROS = .{} },
     } } };
 
-    fn uint64(stats: ?schema.Statistics) Col {
-        return .{
-            .physical = .INT64,
-            .logical = .{ .INTEGER = .{ .bitWidth = 64, .isSigned = false } },
-            .stats = stats,
-        };
-    }
+    const uint64: Col = .{ .physical = .INT64, .logical = .{ .INTEGER = .{ .bitWidth = 64, .isSigned = false } } };
 
     /// A footer of one column `h` and one row group of 10 rows.
     fn meta(c: Col, a: std.mem.Allocator) !schema.FileMetaData {
@@ -558,7 +518,7 @@ const Col = struct {
             .data_page_offset = 4,
             .index_page_offset = null,
             .dictionary_page_offset = null,
-            .statistics = c.stats,
+            .statistics = null,
         } });
         try m.row_groups.append(a, .{ .columns = columns, .total_byte_size = 80, .num_rows = 10 });
         return m;
@@ -608,10 +568,10 @@ test "column types: another spelling of a type is read as it is, and a column of
         const metas = [_]schema.FileMetaData{ try order[0].meta(a), try order[1].meta(a) };
         const out = try settleAs(a, &metas, &.{});
         const to = c.to orelse {
-            try testing.expect(settled(&metas, 0, 1) == null);
+            try testing.expect(settled(&metas, 1) == null);
             continue;
         };
-        try testing.expect(settled(&metas, 0, 1) != null);
+        try testing.expect(settled(&metas, 1) != null);
         for (out) |*m| try testing.expectEqualStrings(to, nameOf(.of(&m.schema.items[1]), &m.schema.items[1]));
         // What is not converted keeps the paths that copy, cache or prune a chunk as its file wrote it.
         try testing.expectEqual(c.converted, converted(&out[0], null) or converted(&out[1], null));
@@ -619,7 +579,7 @@ test "column types: another spelling of a type is read as it is, and a column of
     // An old annotation beside both says nothing of the other two, whichever file has it.
     for ([_][3]Col{ .{ old, .micros, utc }, .{ .micros, old, utc }, .{ utc, .micros, old } }) |order| {
         const metas = [_]schema.FileMetaData{ try order[0].meta(a), try order[1].meta(a), try order[2].meta(a) };
-        try testing.expect(settled(&metas, 0, 1) == null);
+        try testing.expect(settled(&metas, 1) == null);
     }
 }
 
@@ -634,13 +594,15 @@ test "column types: integers and floats settle at the type that holds both, in e
         .{ .x = .signed16, .y = .int32, .to = "INTEGER", .converts = false },
         .{ .x = .signed16, .y = .uint16, .to = "BIGINT", .converts = true },
         .{ .x = .uint16, .y = .int64, .to = "BIGINT", .converts = true },
-        .{ .x = .uint32, .y = .uint64(null), .to = "UBIGINT", .converts = true },
+        .{ .x = .uint32, .y = .uint64, .to = "UBIGINT", .converts = true },
+        .{ .x = .uint64, .y = .int32, .to = "BIGINT", .converts = true },
+        .{ .x = .uint64, .y = .int64, .to = "BIGINT", .converts = true },
         .{ .x = .{ .physical = .FLOAT }, .y = .{ .physical = .DOUBLE }, .to = "DOUBLE", .converts = true },
     };
     for (cases) |c| for ([_][2]Col{ .{ c.x, c.y }, .{ c.y, c.x } }) |order| {
         const metas = [_]schema.FileMetaData{ try order[0].meta(a), try order[1].meta(a) };
         const out = try settleAs(a, &metas, &.{});
-        try testing.expect(settled(&metas, 0, 1) != null);
+        try testing.expect(settled(&metas, 1) != null);
         for (out) |*m| {
             const e = &m.schema.items[1];
             try testing.expectEqualStrings(c.to, nameOf(.of(e), e));
@@ -650,62 +612,6 @@ test "column types: integers and floats settle at the type that holds both, in e
         try testing.expectEqual(order[0].physical, metas[0].schema.items[1].type.?);
         try testing.expectEqual(out.ptr, (try settleAs(a, out, &.{})).ptr);
     };
-}
-
-test "column types: UBIGINT joins signed integers unless its statistics show a value that does not fit" {
-    var state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer state.deinit();
-    const a = state.allocator();
-    const zero: [8]u8 = @splat(0);
-    const top = std.mem.toBytes(std.mem.nativeToLittle(u64, std.math.maxInt(i64)));
-    const past = std.mem.toBytes(std.mem.nativeToLittle(u64, @as(u64, std.math.maxInt(i64)) + 1));
-    const Why = @FieldType(@FieldType(@import("../diag.zig").Detail, "column_types"), "why");
-    const cases = [_]struct { stats: ?schema.Statistics, why: ?Why = null, checked: bool = false }{
-        .{ .stats = .{ .min_value = &zero, .max_value = &top, .null_count = 0 } },
-        .{ .stats = .{ .min_value = &zero, .max_value = &past, .null_count = 0 }, .why = .over_bigint },
-        .{ .stats = .{ .null_count = 10 } }, // nothing but NULLs
-        .{ .stats = null, .checked = true },
-        // The deprecated pair was written in signed order, which says nothing of an unsigned column.
-        .{ .stats = .{ .min = &zero, .max = &top, .null_count = 0 }, .checked = true },
-    };
-    for (cases) |c| for ([_]Col{ .int32, .int64 }) |signed| for ([_]bool{ true, false }) |first| {
-        const u: Col = .uint64(c.stats);
-        const order: [2]Col = if (first) .{ u, signed } else .{ signed, u };
-        const metas = [_]schema.FileMetaData{ try order[0].meta(a), try order[1].meta(a) };
-        const out = try settleAs(a, &metas, &.{});
-        if (c.why) |_| {
-            try testing.expect(settled(&metas, 0, 1) == null);
-            try testing.expectEqual(Fit.over, bigintFit(&metas[if (first) 0 else 1], 0, 1));
-        } else {
-            try testing.expect(settled(&metas, 0, 1) != null);
-            for (out) |*m| try testing.expect(Kind.of(&m.schema.items[1]).int.signed);
-            const file = &out[if (first) 0 else 1];
-            const converts = file.stored != null and file.stored.?[1].converts(&file.schema.items[1]);
-            try testing.expectEqual(c.checked, converts);
-        }
-    };
-}
-
-test "column types: an unsigned column that starts narrower keeps its arithmetic while UBIGINT values fit BIGINT" {
-    var state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer state.deinit();
-    const a = state.allocator();
-    const zero: [8]u8 = @splat(0);
-    const top = std.mem.toBytes(std.mem.nativeToLittle(u64, std.math.maxInt(i64)));
-    const past = std.mem.toBytes(std.mem.nativeToLittle(u64, @as(u64, std.math.maxInt(i64)) + 1));
-    const fits: Col = .uint64(.{ .min_value = &zero, .max_value = &top, .null_count = 0 });
-    const over: Col = .uint64(.{ .min_value = &zero, .max_value = &past, .null_count = 0 });
-    for ([_]struct { x: Col, y: Col, to: []const u8 }{
-        .{ .x = .uint32, .y = fits, .to = "BIGINT" },
-        .{ .x = fits, .y = .uint32, .to = "UBIGINT" },
-        .{ .x = .uint32, .y = over, .to = "UBIGINT" },
-        .{ .x = over, .y = .uint32, .to = "UBIGINT" },
-    }) |c| {
-        const metas = [_]schema.FileMetaData{ try c.x.meta(a), try c.y.meta(a) };
-        const out = try settleAs(a, &metas, &.{});
-        for (out) |*m| try testing.expectEqualStrings(c.to, nameOf(.of(&m.schema.items[1]), &m.schema.items[1]));
-        try testing.expect(sameType(&out[0].schema.items[1], &out[1].schema.items[1]));
-    }
 }
 
 test "column types: files read apart settle at the types all the files did" {
@@ -720,12 +626,10 @@ test "column types: files read apart settle at the types all the files did" {
     };
     const nulls: Col = .{ .physical = .INT32, .logical = .{ .UNKNOWN = .{} } };
     const text: Col = .{ .physical = .BYTE_ARRAY, .logical = .{ .STRING = .{} } };
-    const past = std.mem.toBytes(std.mem.nativeToLittle(u64, std.math.maxInt(u64)));
-    const over: Col = .uint64(.{ .min_value = &past, .max_value = &past, .null_count = 0 });
     const cases = [_][2]Col{
         .{ .int32, .int64 },
         .{ .signed16, .uint16 },
-        .{ .uint32, over },
+        .{ .uint32, .uint64 },
         .{ .{ .physical = .FLOAT }, .{ .physical = .DOUBLE } },
         .{ .int64, .{ .physical = .DOUBLE } },
         .{ dec9, dec22 },
@@ -784,7 +688,7 @@ test "column types: a DECIMAL holds the digits of every file's DECIMALs and inte
         .{ .x = dec(.INT32, 4, 2), .y = .signed16, .to = .{ .INT64, 7, 2 } },
         .{ .x = dec(.INT32, 9, 2), .y = .uint32, .to = .{ .INT64, 12, 2 } },
         .{ .x = dec(.INT32, 9, 2), .y = .int64, .to = .{ bytes, 21, 2 } },
-        .{ .x = dec(.INT32, 9, 2), .y = .uint64(null), .to = .{ bytes, 22, 2 } },
+        .{ .x = dec(.INT32, 9, 2), .y = .uint64, .to = .{ bytes, 22, 2 } },
         .{ .x = dec(bytes, 38, 2), .y = dec(bytes, 38, 3), .to = null },
         .{ .x = dec(.INT32, 9, 2), .y = .{ .physical = .DOUBLE }, .to = null },
         .{ .x = .{ .physical = .DOUBLE }, .y = .int64, .to = .{ .DOUBLE, 0, 0 } },
@@ -796,10 +700,10 @@ test "column types: a DECIMAL holds the digits of every file's DECIMALs and inte
         const metas = [_]schema.FileMetaData{ try order[0].meta(a), try order[1].meta(a) };
         const out = try settleAs(a, &metas, &.{});
         const to = c.to orelse {
-            try testing.expect(settled(&metas, 0, 1) == null);
+            try testing.expect(settled(&metas, 1) == null);
             continue;
         };
-        try testing.expect(settled(&metas, 0, 1) != null);
+        try testing.expect(settled(&metas, 1) != null);
         for (out) |*m| {
             const e = &m.schema.items[1];
             try testing.expectEqual(to[0], e.type.?);

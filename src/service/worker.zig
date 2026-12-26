@@ -290,7 +290,7 @@ pub fn prepare(
     defer running.deinit();
     const q = &running.q;
     const split = q.cut.?.split;
-    const found = q.splitFiles(split) catch |err| return q.charged.refusal(err);
+    const found = q.splitFiles(split, null) catch |err| return q.charged.refusal(err);
     const files = spine.snapshot.all(q.bound.sources[split.index()]).?;
     const plan: Plan = .of(merge.fold, if (files.apart) try spine.partial.settled(q, arena) else null);
     var out: std.Io.Writer.Allocating = .init(memory);

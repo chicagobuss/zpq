@@ -72,6 +72,8 @@ const Message = struct {
         row_groups: ?[]const [3]u32 = null,
         share: ?[2]u32 = null,
         schema: ?[]const u8 = null,
+        by_key: ?partial.ByKey = null,
+        range: ?spine.key_ranges.Range = null,
     },
     versions: ?[]const ?[]const u8 = null,
 
@@ -181,6 +183,10 @@ fn refusal(v: V) ?anyerror {
             error.JoinKeyNotFound,
             error.JoinKeyType,
             error.JoinBuildExceedsBudget,
+            error.AlignedJoinUnordered,
+            error.AlignedJoinMissingStats,
+            error.AlignedJoinKeyType,
+            error.AlignedJoinNoKeys,
             error.InexactSourceVersion,
             error.InvalidBoundPlan,
             error.PlanTooDeep,
@@ -221,6 +227,8 @@ const Scatter = struct {
     limit: ?usize,
     versions: ?[]const ?[]const u8 = null,
     parts: []const shares.Split,
+    /// By part, if they go by the keys of a join.
+    by_key: ?[]const spine.key_ranges.Share = null,
     stats: []Stat,
     totals: Totals = .{},
     failures: []?anyerror,
@@ -304,11 +312,18 @@ const Scatter = struct {
                 .version = if (s.versions) |all| all[span.input] else null,
             };
         }
-        const share: partial.Share = .{ .round = s.round_id, .index = @intCast(index), .of = @intCast(s.parts.len), .files = files };
+        const share: partial.Share = .{
+            .round = s.round_id,
+            .index = @intCast(index),
+            .of = @intCast(s.parts.len),
+            .files = files,
+            .range = if (s.by_key) |all| all[index].range else null,
+        };
         var msg = s.msg;
         msg.split.?.files = paths;
         msg.split.?.row_groups = ranges;
         msg.split.?.share = .{ share.index, share.of };
+        msg.split.?.range = share.range;
         msg.versions = pins;
         const payload = try msg.bytes(a);
         var reply = invoke.Reply.init(io, &s.slots, s.charged.allocator());
@@ -453,11 +468,11 @@ pub fn run(a: A, charged: *ledger.Charged, client: *invoke.Client, request: V, o
         .limit = if (orders.len == 0) opts.limit else null,
     };
     const join: ?V = if (req.join) |value| if (value == .null) null else value else null;
-    if (req.join_strategy) |strategy| switch (std.meta.stringToEnum(Strategy, strategy) orelse return error.UnsupportedJoinStrategy) {
-        .auto => {},
-        .aligned => return if (join == null) error.AlignedJoinNeedsJoin else error.UnsupportedJoinStrategy,
-        .replicated => if (join == null) return error.AlignedJoinNeedsJoin,
-    };
+    const strategy: Strategy = if (req.join_strategy) |name|
+        std.meta.stringToEnum(Strategy, name) orelse return error.UnsupportedJoinStrategy
+    else
+        .auto;
+    if (join == null and strategy != .auto) return error.AlignedJoinNeedsJoin;
     if (req.sql) |sql| {
         if (req.inputs != null or req.aggregate != null or req.filter != null or req.group_by != null or
             join != null or opts.order_by != null) return error.ConflictingSqlFields;
@@ -471,6 +486,11 @@ pub fn run(a: A, charged: *ledger.Charged, client: *invoke.Client, request: V, o
         const agg = req.aggregate orelse return error.MissingAggregate;
         if (std.mem.trim(u8, agg, " \r\n\t").len == 0) return error.EmptyAggregate;
         msg.split = .{ .name = if (join != null) spine.joined_inputs else paths[0], .files = paths };
+        if (join != null and strategy != .replicated)
+            msg.split.?.by_key = .{
+                .workers = @intCast(opts.workers orelse shares.few_workers),
+                .must = strategy == .aligned,
+            };
         msg.flags = .{ .aggregate = agg, .group_by = req.group_by, .filter = req.filter, .join = join };
     }
     const prepare = msg.split == null or join != null or for (msg.split.?.files) |name| {
@@ -486,6 +506,22 @@ pub fn run(a: A, charged: *ledger.Charged, client: *invoke.Client, request: V, o
         try next.stats.object.put(a, "prepare_reason", .{ .string = @errorName(err) });
         return next;
     };
+}
+
+/// The row groups of each share. Its range of the key says which of their rows are its own.
+fn byKey(a: A, all: []const spine.key_ranges.Share, inputs: usize) ![]const shares.Split {
+    const parts = try a.alloc(shares.Split, all.len);
+    for (parts, all) |*part, share| {
+        if (share.files.len != inputs) return error.InvalidPreparation;
+        var runs: std.ArrayList(shares.Run) = .empty;
+        for (share.files, 0..) |groups, input| {
+            const start, const end, const of = groups;
+            if (start < end) try runs.append(a, .{ .input = input, .start = start, .end = end, .of = of });
+        }
+        if (runs.items.len == 0) return error.InvalidPreparation;
+        part.* = .{ .runs = runs.items };
+    }
+    return parts;
 }
 
 /// One round is one snapshot. If settlement is needed, begin again using only the original
@@ -527,6 +563,7 @@ fn round(
     var versions: ?[]const ?[]const u8 = null;
     var prepared: ?[]const spine.MemoryFile = null;
     var replicas: ?[]const spine.Query.SplitFiles.Other = null;
+    var by_key: ?[]const spine.key_ranges.Share = null;
     const parts = if (prepare) parts: {
         var prep = msg;
         prep.operation = .prepare_partial;
@@ -550,6 +587,7 @@ fn round(
             .cache = prep.cache,
             .scan_all = prep.scan_all,
             .trust_stats = prep.trust_stats,
+            .by_key = if (prep.split) |split| split.by_key else null,
         }, files);
         if (!std.mem.eql(u8, files.seal, &std.fmt.bytesToHex(seal, .lower))) return error.InvalidPreparation;
         if (!std.mem.eql(u8, files.program, opts.program)) return error.UnsupportedPartialVersion;
@@ -577,6 +615,11 @@ fn round(
             weight.* +|= shares.file_bytes;
         }
         versions = pins;
+        if (files.shares) |all| {
+            if (prep.split.?.by_key == null or all.len == 0) return error.InvalidPreparation;
+            by_key = all;
+            break :parts try byKey(tmp, all, n);
+        }
         const workers = opts.workers orelse shares.width(try shares.totalOf(weights, 0), opts.concurrency);
         break :parts try shares.split(tmp, files.row_group_counts, weights, workers);
     } else parts: {
@@ -606,6 +649,7 @@ fn round(
         .limit = opts.limit,
         .versions = versions,
         .parts = parts,
+        .by_key = by_key,
         .stats = try tmp.alloc(Stat, parts.len),
         .failures = try tmp.alloc(?anyerror, parts.len),
         .reasons = try tmp.alloc([]const u8, parts.len),
@@ -645,7 +689,7 @@ fn round(
         .engine = route.nameForTests(.spine),
         .worker_stats = s.stats,
         .worker_totals = s.totals,
-        .protocol = "partial",
+        .protocol = if (by_key == null) "partial" else "aligned",
         // Includes the sealed groups, any waiting replies and the last sort. The envelope is made afterwards.
         .coordinator_limit_bytes = charged.budget.limit,
         .coordinator_peak_bytes = charged.budget.peak.load(.monotonic),

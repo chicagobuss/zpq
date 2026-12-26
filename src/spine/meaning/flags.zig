@@ -14,9 +14,12 @@ const filter_parser = @import("../../core/filter/parser.zig");
 const syntax = @import("../../core/expr/syntax.zig");
 const Piece = @import("../contract.zig").Piece;
 const tree = @import("tree.zig");
+const key_ranges = @import("key_ranges.zig");
 
 const Node = tree.Node;
 const Memory = tree.Memory;
+
+pub const Join = syntax.Join;
 
 pub const FlagQuery = struct {
     inputs: []const []const u8,
@@ -31,6 +34,8 @@ pub const FlagQuery = struct {
     limit: ?usize = null,
     /// Other tables that the inputs are joined to, each from one name, which may have a glob in it.
     join: ?*const syntax.Join = null,
+    /// Only what one range of the first join's first key has to do with counts, in both of its tables.
+    range: ?*const key_ranges.Range = null,
     /// Whatever has no alias is called by its text: `sum(x)`, and `id % 2` as a key. A fan-out has always answered so.
     /// `zpq query` says `sum`, and asks for an alias if a key is no column.
     names_by_text: bool = false,
@@ -50,6 +55,8 @@ pub const FlagQuery = struct {
 
 /// What the inputs are called beside tables that they are joined to. One of those may be the same file.
 pub const joined_inputs = "(inputs)";
+/// And what the first of those tables is called: only a part of it may be meant, but all of it where it stands again.
+pub const joined_table = "(joined)";
 
 pub const Built = struct {
     node: *Node,
@@ -78,7 +85,18 @@ pub fn build(arena: std.mem.Allocator, mem: Memory, q: FlagQuery, diag: ?*Diag) 
     if (condition) |predicate| sel.u.select.where = try fromPredicate(arena, mem, predicate);
     if (q.join) |join| {
         var joined: Joined = .{ .arena = arena, .mem = mem };
-        try joined.addTo(&sel.u.select, join);
+        var first = join.*;
+        first.build.path = joined_table;
+        if (q.range) |range| {
+            if (try within(arena, range.inputs, join.fk)) |own|
+                sel.u.select.where = try tree.both(mem, sel.u.select.where, try fromPredicate(arena, mem, own));
+            if (try within(arena, range.joined, join.build.key)) |own|
+                first.build.filter = if (join.build.filter) |filter|
+                    .{ .and_ = try arena.dupe(syntax.Predicate, &.{ filter, own }) }
+                else
+                    own;
+        }
+        try joined.addTo(&sel.u.select, &first);
     }
 
     var column_set: ?[]const []const u8 = null;
@@ -147,6 +165,22 @@ const Fold = struct {
     }
 };
 
+/// Which rows of a table a worker answers for, or null if that is all of them.
+fn within(a: std.mem.Allocator, side: key_ranges.Side, column: []const u8) !?syntax.Predicate {
+    var terms: std.ArrayList(syntax.Predicate) = .empty;
+    for ([_]?i64{ side.from, side.to }, [_]filter_ast.Operator{ .GtEq, .LtEq }) |end, op| if (end) |key| {
+        try terms.append(a, .{ .comparison = .{
+            .operand = .{ .column = column },
+            .op = op,
+            .value = .{ .flag = try std.fmt.allocPrint(a, "{d}", .{key}) },
+        } });
+    };
+    const missing: syntax.Predicate = .{ .null_check = .{ .column = column, .is_not = !side.nulls } };
+    if (terms.items.len == 0) return if (side.nulls) null else missing;
+    const between: syntax.Predicate = .{ .and_ = terms.items };
+    return if (side.nulls) .{ .or_ = try a.dupe(syntax.Predicate, &.{ missing, between }) } else between;
+}
+
 fn fromFile(arena: std.mem.Allocator, mem: Memory, name: []const u8) !*Node {
     const from = try allocNode(mem, lp.LP_FROM_TABLE);
     from.u = .{ .from_table = .{
@@ -197,7 +231,13 @@ const Joined = struct {
         _ = try j.beside(to, keys, side, false);
     }
 
-    fn keysOf(j: *Joined, fk: []const u8, fk_more: []const []const u8, key_more: []const []const u8, side: syntax.Build) !Keys {
+    fn keysOf(
+        j: *Joined,
+        fk: []const u8,
+        fk_more: []const []const u8,
+        key_more: []const []const u8,
+        side: syntax.Build,
+    ) !Keys {
         const more = if (side.key_more.len == 0) key_more else side.key_more;
         if (more.len != fk_more.len) return error.JoinKeyNotFound;
         return .{
@@ -214,7 +254,13 @@ const Joined = struct {
     }
 
     /// Which rows stay by whether their key is in the table.
-    fn keep(j: *Joined, to: *Select, keys: Keys, side: syntax.Build, when: enum { there, not_there, not_in }) anyerror!void {
+    fn keep(
+        j: *Joined,
+        to: *Select,
+        keys: Keys,
+        side: syntax.Build,
+        when: enum { there, not_there, not_in },
+    ) anyerror!void {
         if (when == .not_in and keys.from.len > 1) return error.JoinNotInComposite;
         const table, const names = try j.tableOf(keys, .{
             .path = side.path,
@@ -227,7 +273,8 @@ const Joined = struct {
         sub.u.select.from = table;
         const node = try allocNode(j.mem, if (when == .not_in) lp.LP_EXPR_IN else lp.LP_EXPR_EXISTS);
         if (when == .not_in) {
-            sub.u.select.result_columns = try makeList(j.arena, &.{try makeResultCol(j.arena, j.mem, try j.own(names[0]), null)});
+            const only = try makeResultCol(j.arena, j.mem, try j.own(names[0]), null);
+            sub.u.select.result_columns = try makeList(j.arena, &.{only});
             node.u = .{ .in = .{
                 .expr = try makeColumnRef(j.arena, j.mem, keys.from[0]),
                 .values = emptyList(),
@@ -249,8 +296,8 @@ const Joined = struct {
         to.where = try tree.both(j.mem, to.where, condition);
     }
 
-    /// `(SELECT key AS name, ..., columns FROM 'path' WHERE filter)`, and the names of its keys. Tables that are joined to
-    /// this one stand around it, so that their columns aren't in the way of its own names either.
+    /// `(SELECT key AS name, ..., columns FROM 'path' WHERE filter)`, and the names of its keys. Tables that are joined
+    /// to this one stand around it, so that their columns aren't in the way of its own names either.
     fn tableOf(j: *Joined, keys: Keys, side: syntax.Build) anyerror!struct { *Node, []const []const u8 } {
         if (side.columns_as.len != 0 and side.columns_as.len != side.columns.len) return error.InvalidBoundPlan;
         const sel = try allocNode(j.mem, lp.LP_STMT_SELECT);
@@ -262,18 +309,18 @@ const Joined = struct {
         const names = try j.arena.alloc([]const u8, keys.to.len);
         for (keys.to, names) |key, *name| {
             name.* = try j.newName("key");
-            try shown.append(j.arena, try makeResultCol(j.arena, j.mem, try makeColumnRef(j.arena, j.mem, key), name.*));
+            try shown.append(j.arena, try j.columnAs(key, name.*));
         }
         const published: []const []const u8 = if (side.columns_as.len == 0) side.columns else side.columns_as;
         for (side.columns, published) |column, name|
-            try shown.append(j.arena, try makeResultCol(j.arena, j.mem, try makeColumnRef(j.arena, j.mem, column), name));
+            try shown.append(j.arena, try j.columnAs(column, name));
         const dim_keys = try j.arena.alloc(Keys, side.dims.len);
         for (side.dims, dim_keys) |dim, *own_keys| {
             const written = try j.keysOf(dim.fk, dim.fk_more, dim.key_more, dim.build);
             const from = try j.arena.alloc([]const u8, written.from.len);
             for (from, written.from) |*name, column| {
                 name.* = try j.newName("key");
-                try shown.append(j.arena, try makeResultCol(j.arena, j.mem, try makeColumnRef(j.arena, j.mem, column), name.*));
+                try shown.append(j.arena, try j.columnAs(column, name.*));
             }
             own_keys.* = .{ .from = from, .to = written.to };
         }
@@ -327,6 +374,11 @@ const Joined = struct {
     /// A column by the name that it was given here.
     fn own(j: *Joined, name: []const u8) !*Node {
         return tree.columnRef(j.mem, j.arena, name);
+    }
+
+    /// `column AS name`
+    fn columnAs(j: *Joined, column: []const u8, name: []const u8) !*Node {
+        return makeResultCol(j.arena, j.mem, try makeColumnRef(j.arena, j.mem, column), name);
     }
 
     fn equal(j: *Joined, from: []const []const u8, names: []const []const u8) !*Node {

@@ -28,7 +28,9 @@ pub const contract = c;
 pub const partial = @import("partial.zig");
 pub const Admit = admit.Admit;
 pub const FlagQuery = flags.FlagQuery;
+pub const FlagJoin = flags.Join;
 pub const joined_inputs = flags.joined_inputs;
+pub const key_ranges = @import("meaning/key_ranges.zig");
 pub const Explain = explain.Explain;
 pub const Transport = read.Transport;
 pub const MemoryFile = read.MemoryFile;
@@ -224,6 +226,7 @@ pub const Query = struct {
                 files.pieces = given.pieces;
                 files.settled = given.settled;
                 if (given.join != null) files.inputs_of = flags.joined_inputs;
+                files.joined = given;
                 break :text .{ .flags = given };
             },
             .memory => |m| text: {
@@ -233,6 +236,7 @@ pub const Query = struct {
             .part => |part| text: {
                 if (limit != null) return error.LimitConflict;
                 files.split = part;
+                if (part.question.text == .flags) files.joined = part.question.text.flags;
                 break :text part.question.text;
             },
         };
@@ -412,6 +416,8 @@ pub const Query = struct {
         settled: ?[]const u8 = null,
         /// With a join only the table of this name consists of them. Any other one is its own file.
         inputs_of: ?[]const u8 = null,
+        /// Whose join says which file `flags.joined_table` is, and whose range which part of it.
+        joined: ?FlagQuery = null,
         /// Caller-owned in-memory files (e.g. WASI). Null for filesystem/remote sources.
         memory: ?[]const MemoryFile = null,
         /// One table is only a part of what its name says.
@@ -454,6 +460,16 @@ pub const Query = struct {
                 // Whoever only wants to know what there is to split may name patterns.
                 if (!split.only_cut) use.pieces = split.files;
                 use.settled = split.question.settled;
+            };
+            if (files.joined) |asked_for| if (asked_for.join) |join| if (std.mem.eql(u8, name, flags.joined_table)) {
+                names = try arena.dupe([]const u8, &.{join.build.path});
+                if (asked_for.range) |range| {
+                    const start, const end, const of = range.groups;
+                    use.pieces = try arena.dupe(read.Piece, &.{.{
+                        .path = join.build.path,
+                        .span = .{ .start = start, .end = end, .of = of },
+                    }});
+                }
             };
             if (files.memory) |mem| return read.describeMemory(arena, files.brief, mem, name, files.use);
             return read.describeMany(
@@ -543,7 +559,7 @@ pub const Query = struct {
     /// Unlike `choose.Planner.origin`, which follows only the left side of a join because it uses the result to skip
     /// rows, this follows both sides because it only looks up physical storage and annotations; nullability still comes
     /// from the plan's schema.
-    fn originOf(
+    pub fn originOf(
         bound: *const c.Bound,
         programs: *const Programs,
         id: c.RelationId,
@@ -871,22 +887,19 @@ pub const Query = struct {
         read_bytes: []const u64,
         versions: []const ?[]const u8,
         others: []const Other,
+        /// Set if the shares go by the keys of a join, and then these are all of them.
+        shares: ?[]const key_ranges.Share = null,
         pub const Other = struct { name: []const u8, schema: []const u8, snapshot: []const u8 };
     };
 
+    /// Whether to share a JSON join by its key. If the footers don't allow that, it fails if it `must`.
+    pub const ByKey = struct { join: *const flags.Join, workers: usize, must: bool, scan_all: bool };
+
     /// For glob preparation. Learn only the split table, retaining the columns that binding found in use.
-    pub fn splitFiles(q: *Query, split: c.SourceId) !SplitFiles {
+    pub fn splitFiles(q: *Query, split: c.SourceId, by_key: ?ByKey) !SplitFiles {
         const arena = q.arena.allocator();
         const brief = q.charged.allocator();
-        var source = q.bound.sources[split.index()];
-        if (source.facts == null) {
-            var columns: std.ArrayList(c.ColumnId) = .empty;
-            for (q.bound.relations) |rel| {
-                if (rel.does != .source or rel.does.source.id != split) continue;
-                for (rel.does.source.columns) |slot| if (slot.physical()) |col| try columns.append(arena, col.id);
-            }
-            source = try read.learn(q.transport, arena, brief, source, columns.items, q.programs.diag);
-        }
+        const source = try q.withFooters(split);
         const files = (snapshot.all(source) orelse return error.CannotSplit).files;
         if (files.len == 0 or files.len != source.paths.len) return error.NoInputs;
         const counts = try arena.alloc(u64, files.len);
@@ -922,7 +935,82 @@ pub const Query = struct {
                 .snapshot = try arena.dupe(u8, &partial.snapshotOf(other)),
             });
         }
-        return .{ .inputs = source.paths, .row_group_counts = counts, .read_bytes = weights, .versions = versions, .others = others.items };
+        const shares = if (by_key) |want| q.keyShares(source, want) catch |err| switch (err) {
+            error.AlignedJoinUnordered,
+            error.AlignedJoinMissingStats,
+            error.AlignedJoinKeyType,
+            error.AlignedJoinNoKeys,
+            error.InexactSourceVersion,
+            => if (want.must) return err else null,
+            else => return err,
+        } else null;
+        return .{
+            .inputs = source.paths,
+            .row_group_counts = counts,
+            .read_bytes = weights,
+            .versions = versions,
+            .others = others.items,
+            .shares = shares,
+        };
+    }
+
+    fn withFooters(q: *Query, id: c.SourceId) !c.Source {
+        const source = q.bound.sources[id.index()];
+        if (source.facts != null) return source;
+        const arena = q.arena.allocator();
+        var columns: std.ArrayList(c.ColumnId) = .empty;
+        for (q.bound.relations) |rel| {
+            if (rel.does != .source or rel.does.source.id != id) continue;
+            for (rel.does.source.columns) |slot| if (slot.physical()) |col| try columns.append(arena, col.id);
+        }
+        return read.learn(q.transport, arena, q.charged.allocator(), source, columns.items, q.programs.diag);
+    }
+
+    /// How workers can share the first join of a request in JSON by the first of its keys. Null if each of them needs
+    /// the whole joined table. `inputs`: the split table with its footers.
+    fn keyShares(q: *Query, inputs: c.Source, want: ByKey) !?[]const key_ranges.Share {
+        const arena = q.arena.allocator();
+        const brief = q.charged.allocator();
+        const cut = &q.cut.?;
+        const join = want.join;
+        const joined: c.SourceId = for (cut.tables, 0..) |table, i| {
+            if (std.mem.eql(u8, table.name, flags.joined_table)) break .of(i);
+        } else return error.InvalidPlan;
+        const table = try q.withFooters(joined);
+        // Which columns they are is the binder's to say. A key that it had to work out from a column isn't one.
+        const left, const right = for (q.bound.relations) |relation| {
+            if (relation.does != .join) continue;
+            const does = relation.does.join;
+            const left = q.columnOf(relation.inputs[0], does.left_keys[0]) orelse continue;
+            const right = q.columnOf(relation.inputs[1], does.right_keys[0]) orelse continue;
+            if (left.source == cut.split and right.source == joined) break .{ left.column, right.column };
+        } else return error.AlignedJoinKeyType;
+        for ([_]c.Source{ inputs, table }) |source| for (source.paths, 0..) |path, i| {
+            if (!read.exactVersion(path, snapshot.version(source, i) orelse "")) return error.InexactSourceVersion;
+        };
+        const spans = try read.keySpans(arena, brief, inputs, left);
+        const others = try read.keySpans(arena, brief, table, right);
+        if (others.len != 1) return error.AlignedJoinUnordered;
+
+        var how: key_ranges.How = .{ .workers = want.workers, .scan_all = want.scan_all };
+        const not_in = join.kind == .anti and !join.not_exists;
+        if (want.scan_all) if (not_in) {
+            // One row without a key anywhere in the table, and the answer is empty. Whether the inputs' own rows
+            // without a key stay goes by whether the table has any row, and only all of it can say that once some are
+            // dropped.
+            if (join.build.filter != null or join.build.semis.len > 0 or join.build.dims.len > 0) return null;
+            how.joined_nulls = true;
+            how.input_nulls = (table.facts orelse return null).rows == 0;
+        } else {
+            how.input_nulls = true;
+        };
+        return try key_ranges.cut(arena, spans, others[0], how);
+    }
+
+    fn columnOf(q: *const Query, input: c.RelationId, key: c.ProgramId) ?Origin {
+        const program = q.programs.of(key);
+        if (program.does != .column) return null;
+        return originOf(&q.bound, &q.programs, input, program.does.column);
     }
 };
 
@@ -1323,7 +1411,7 @@ test "fanout preparation weighs only columns read in the expanded files" {
         const name = "ci/fixtures/parquet/full_matc*.parquet";
         try q.initCut(t.allocator, .{ .text = .{ .sql = sql }, .split = name, .program = "test" }, &.{name}, .{}, null, null);
         defer q.deinit();
-        const files = try q.splitFiles(q.cut.?.split);
+        const files = try q.splitFiles(q.cut.?.split, null);
         try t.expectEqual(1, files.inputs.len);
         try t.expect(files.row_group_counts[0] > 0);
         try t.expectEqual(i == 1, files.read_bytes[0] > 0);

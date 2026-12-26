@@ -174,8 +174,10 @@ partial rows are consumed by the coordinator and omitted from its response.
 Pass a join description in `--request` (or the coordinator event's `request`). By default the coordinator tries
 aligned splits: a worker prepares disjoint key ranges from the fact and build footers, then each worker reads and
 joins the row groups overlapping its range. Both sides filter to that range, so keys shared at row-group boundaries
-belong to one worker and no rows move between workers. This permits ordered fact/fact joins such as PDS-H
-lineitem/orders on orderkey, with replicated small dimensions beside the aligned build.
+belong to one worker and no rows move between workers. The footers' bounds and NULL counts are trusted here as
+elsewhere, for `LEFT` and `NOT IN` too; with `scan_all` every worker reads all row groups and tests each key.
+This permits ordered fact/fact joins such as PDS-H lineitem/orders on orderkey, with replicated small dimensions
+beside the aligned build.
 
 ```json
 {"inputs":["s3://bucket/facts.parquet"],"aggregate":"count(*) AS n, sum(amount) AS total","group_by":"region","join":{"kind":"inner","fk":"customer_id","build":{"path":"s3://bucket/customers.parquet","key":"id","columns":["region"]}}}
@@ -185,26 +187,26 @@ Alignment currently takes signed integer keys with complete, non-null footer bou
 ordered without strict overlaps; an equal key at adjacent boundaries is supported. The planner derives physical
 selections from real footers rather than count hints. Degenerate repeated keys can yield fewer workers than requested.
 If alignment is unprovable, auto mode falls back to a replicated build. Set `"join_strategy":"aligned"` to require
-alignment and receive `AlignedJoinUnordered`, `AlignedJoinMissingStats`, `AlignedJoinKeyType`, `AlignedJoinNoKeys` or `AlignedJoinNeedsS3`.
+alignment and receive `AlignedJoinUnordered`, `AlignedJoinMissingStats`, `AlignedJoinKeyType` or `AlignedJoinNoKeys`.
+Only a `NOT IN` whose build has a filter or joins of its own reads that build whole under `scan_all`.
 Set `"join_strategy":"replicated"` for a known small side, skipping alignment preparation. Then the inputs and the
 joined tables may be S3 paths, globs or files that every worker has, and keys may have any type that SQL can join.
-Queries that prepare alignment report `footer_ms:null`.
+The response's `protocol` says `aligned` or `partial`.
 
 Inner and left joins require unique build keys, after the build's own `filter`, and fail with `DuplicateBuildKey`
-otherwise. Semi joins test membership. Anti joins use `NOT IN` NULL semantics and take one key; with
-`"not_exists":true` a NULL matches nothing, and `fk_more` and `key_more` can name further keys. Stars and nested
-dimensions are accepted.
+otherwise. An aligned join looks for repeated keys only between the lowest and the highest key that the inputs'
+footers have; with `scan_all` no footer is believed, so a repeated key anywhere in the build is refused. Semi joins
+test membership. Anti joins use `NOT IN` NULL semantics and take one key; with `"not_exists":true` a NULL matches
+nothing, and `fk_more` and `key_more` can name further keys. Stars and nested dimensions are accepted.
 
 The worker fetches only the build columns it needs, and holds them within its memory budget (`max_memory`). A build
-that does not fit fails with `JoinBuildExceedsBudget` while it is read. Of an aligned join, the replicated tables
-beside the main one share the smaller of 64 MiB and one eighth of that budget; the main slice uses the rest. Its fact
-inputs and builds must be explicit S3 paths, with integer keys.
+that does not fit fails with `JoinBuildExceedsBudget` while it is read.
+Of an aligned join each worker holds its own range of the main build, and the tables beside it whole.
 
-Each source needs a strong ETag. Planned generations are checked before column fetching and pinned with `If-Match`
-on ranged reads; a mismatch fails with `InputChanged`. Workers also agree on build snapshots, fact
-schema and the common query before physical key restrictions. The versioned `partial_join_aggregate` and
-`partial_aligned_join_aggregate` operations make older workers refuse before input I/O. Immutable qualified workers
-cache positive capability acknowledgements. There is no shuffle or exchange pass.
+Every response says which version of a source it is of, and all of a query's have to be of the same one: a source that
+is replaced meanwhile fails with `SourceChanged`. With more than one worker that takes exact versions, such as strong
+ETags (`InexactSourceVersion`). Workers also agree on the inputs' schema and the common query. A worker of another
+version refuses before input I/O. There is no shuffle or exchange pass.
 
 For S3 and Azure Blob Storage, zpq checks the version of each remote file as it reads. If it detects a
 change during the query, it fails with `SourceChanged`. The

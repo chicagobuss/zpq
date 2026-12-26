@@ -216,8 +216,8 @@ pub const FakeS3 = struct {
     object: []const u8,
     secondary: ?[]const u8 = null,
     tertiary: ?[]const u8 = null,
-    change_on_match: std.atomic.Value(bool) = .init(false),
-    matched_requests: std.atomic.Value(u32) = .init(0),
+    /// The secondary object's data is of another version than its footer, as if it had been replaced in between.
+    changing_data: std.atomic.Value(bool) = .init(false),
     changing_dimension: std.atomic.Value(bool) = .init(false),
     dimension_generation: std.atomic.Value(u32) = .init(0),
     idle_close_ms: i32,
@@ -364,7 +364,7 @@ pub const FakeS3 = struct {
         const obj = if (dimension) self.secondary orelse self.object else if (small) self.tertiary orelse self.object else self.object;
         const total_size = obj.len;
         var etag_buffer: [64]u8 = undefined;
-        const etag = if (dimension and self.changing_dimension.load(.acquire))
+        var etag = if (dimension and self.changing_dimension.load(.acquire))
             try std.fmt.bufPrint(&etag_buffer, "generation-{d}", .{self.dimension_generation.fetchAdd(1, .monotonic)})
         else
             self.etag;
@@ -381,12 +381,10 @@ pub const FakeS3 = struct {
             if (std.ascii.eqlIgnoreCase(line[0..colon], "if-match")) if_match = value;
         }
         var hdr_buf: [512]u8 = undefined;
-        if (if_match) |v| {
-            _ = self.matched_requests.fetchAdd(1, .monotonic);
-            const data_range = if (range) |r| !std.mem.startsWith(u8, r, "bytes=-") else false;
-            if ((dimension and data_range and self.change_on_match.load(.acquire)) or !std.mem.eql(u8, std.mem.trim(u8, v, "\""), etag))
-                return writeAllFd(fd, "HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\n\r\n");
-        }
+        const data_range = if (range) |r| !std.mem.startsWith(u8, r, "bytes=-") else false;
+        if (dimension and data_range and self.changing_data.load(.acquire)) etag = "replaced";
+        if (if_match) |v| if (!std.mem.eql(u8, std.mem.trim(u8, v, "\""), etag))
+            return writeAllFd(fd, "HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\n\r\n");
         if (if_none_match) |v| if (std.mem.eql(u8, std.mem.trim(u8, v, "\""), etag)) {
             return writeAllFd(fd, try std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 304 Not Modified\r\nETag: \"{s}\"\r\n\r\n", .{etag}));
         };

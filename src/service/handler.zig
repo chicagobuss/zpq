@@ -650,7 +650,8 @@ fn runSpine(
                 if (err == error.ProfileUrlConflict) return refusedTrace(allocator, err);
                 // A request with a join in JSON has always been told so by this name.
                 const joins = if (part.flags) |flags| flags.join != null else false;
-                if (joins and err == error.ExceededMemoryBudget and diag.detail == .memory and diag.detail.memory.join_table) {
+                const no_memory = err == error.ExceededMemoryBudget and diag.detail == .memory;
+                if (joins and no_memory and diag.detail.memory.join_table) {
                     return engineError(allocator, error.JoinBuildExceedsBudget, &diag);
                 }
                 return withTypes(setting, part, err, try explained(allocator, err, &diag));
@@ -722,7 +723,8 @@ fn filesNamed(arena: std.mem.Allocator, req: *const request.Request) ![]const []
     try files.appendSlice(arena, req.inputs);
     if (req.part) |part| {
         for (part.files) |file| try files.append(arena, file.path);
-        if (part.flags) |flags| if (flags.join) |value| if (value != .null) try addTables(arena, &files, try zpq.core.expr.syntax_json.join(arena, value));
+        if (part.flags) |flags| if (flags.join) |value| if (value != .null)
+            try addTables(arena, &files, try zpq.core.expr.syntax_json.join(arena, value));
     }
     if (req.output_url) |output| try files.append(arena, output);
     if (req.join) |value| try addTables(arena, &files, try engine.fanout_plan.decodeJoin(arena, value));
@@ -754,6 +756,7 @@ fn runPart(setting: @import("answer.zig").Setting, memory: std.mem.Allocator, op
             .filter = part.flags.?.filter,
             .group_by = part.flags.?.group_by,
             .join = if (join) |*it| it else null,
+            .range = if (part.range) |*it| it else null,
             .names_by_text = true,
         } },
         .split = part.name,
@@ -768,7 +771,13 @@ fn runPart(setting: @import("answer.zig").Setting, memory: std.mem.Allocator, op
         return answers.preparePartial(setting, memory, question, names, part.round, part.options);
     }
     const files = try piecesOf(arena.allocator(), part);
-    return answers.partial(setting, memory, question, .{ .round = part.round, .index = part.index, .of = part.of, .files = files }, result_cap.bytes);
+    return answers.partial(setting, memory, question, .{
+        .round = part.round,
+        .index = part.index,
+        .of = part.of,
+        .files = files,
+        .range = part.range,
+    }, result_cap.bytes);
 }
 
 fn piecesOf(arena: std.mem.Allocator, part: *const request.Part) ![]const zpq.spine.partial.Piece {

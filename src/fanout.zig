@@ -34,15 +34,6 @@ pub fn handle(io: std.Io, gpa: std.mem.Allocator, env: std.process.Environ, pool
 }
 
 /// Use the Lambda allowance from discoverAvailableMemory. The coordinator opens no files and needs no footer cache.
-/// Whether this is a join whose workers may each take a range of its keys. That is so unless the request says that every
-/// worker reads the other tables whole.
-fn byKeyRanges(request: std.json.Value) bool {
-    const join = request.object.get("join") orelse return false;
-    if (join == .null) return false;
-    const strategy = request.object.get("join_strategy") orelse return true;
-    return strategy != .string or !std.mem.eql(u8, strategy.string, "replicated");
-}
-
 fn coordinatorLimit(env: std.process.Environ, maximum: ?usize) usize {
     if (@import("core/system.zig").getLambdaMemory(env)) |bytes| return @min(bytes, maximum orelse bytes);
     return maximum orelse 384 << 20;
@@ -83,7 +74,7 @@ fn handleOver(
     const a = arena.allocator();
     const event = try std.json.parseFromSliceLeaky(Event, a, body, .{ .parse_numbers = false });
     if (event.request != .object) return error.UnsupportedFanoutQuery;
-    const engine = try route.fanout(a, env, byKeyRanges(event.request));
+    const engine = try route.fanout(a, env);
     if (engine == .today) {
         // Keep the original coordinator's fixed allowance and diagnostics.
         fixed_limit = true;

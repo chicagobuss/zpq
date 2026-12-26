@@ -93,6 +93,7 @@ pub fn explain(transport: ?*anyopaque, err: anyerror, diag: ?*Diag) void {
     if (comptime !has_host) return;
     if (diag) |d| if (transport) |ctx| (Transport.of(ctx) catch return).explain(err, d);
 }
+pub const keySpans = @import("read/key_spans.zig").of;
 pub const sourceElements = @import("read/snapshot.zig").sourceElements;
 
 /// Which record of a CSV file is wrong, for `Diag`. Nothing for other files.

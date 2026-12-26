@@ -15,6 +15,7 @@ const Programs = @import("meaning/programs.zig").Programs;
 const choose = @import("choose.zig");
 const compression = @import("../core/parquet/compression.zig");
 const joining = @import("meaning/joins.zig");
+const key_ranges = @import("meaning/key_ranges.zig");
 const read = @import("read.zig");
 const sent = @import("work/sent.zig");
 const wire = @import("work/wire.zig");
@@ -236,7 +237,7 @@ fn fingerprint(programs: *const Programs, cut: *const Cut, question: Question) [
     var h: Hash = .init(.{});
     mix(&h, @as([]const u8, "zpq partial 1"));
     mix(&h, question.program);
-    mix(&h, question.text);
+    mix(&h, withoutRange(question.text));
     mix(&h, question.limit);
     mix(&h, question.split.?);
     for (cut.bound.relations) |relation| if (relation.does == .source) {
@@ -255,6 +256,13 @@ fn fingerprint(programs: *const Programs, cut: *const Cut, question: Question) [
     return h.finalResult();
 }
 
+/// Which range of a join's key a worker has is no part of the question. `Share.digest` has it.
+fn withoutRange(text: Text) Text {
+    var all = text;
+    if (all == .flags) all.flags.range = null;
+    return all;
+}
+
 /// The answer to a preparation. Both sides seal the same typed values, independent of JSON layout.
 pub const Preparation = struct {
     partial_version: u32 = 1,
@@ -266,11 +274,16 @@ pub const Preparation = struct {
     versions: []const ?[]const u8,
     others: []const Query.SplitFiles.Other,
     schema: []const u8,
+    /// See `Query.SplitFiles`.
+    shares: ?[]const key_ranges.Share = null,
     round: []const u8,
     seal: []const u8 = "",
 };
 
-pub const ReadOptions = struct { cache: ?bool, scan_all: ?bool, trust_stats: ?bool };
+pub const ReadOptions = struct { cache: ?bool, scan_all: ?bool, trust_stats: ?bool, by_key: ?ByKey = null };
+
+/// Asks a preparation to share a join by its key. If the footers don't allow that, it fails if it `must`.
+pub const ByKey = struct { workers: u32, must: bool };
 
 /// Include the original patterns in order as well as every field of the expanded manifest.
 /// Resource limits, admission and parallelism can refuse a query but never change its answer.
@@ -323,6 +336,7 @@ fn mix(h: *Hash, value: anytype) void {
             if (@TypeOf(value) == []const u8) return h.update(value);
             for (value) |one| mix(h, one);
         },
+        .array => for (value) |one| mix(h, one),
         .@"struct" => |it| inline for (it.field_names) |name| mix(h, @field(value, name)),
         .@"union" => switch (value) {
             inline else => |it, tag| {
@@ -356,11 +370,14 @@ pub const Share = struct {
     index: u32 = 0,
     of: u32 = 1,
     files: []const read.Piece,
+    /// Which keys of a join it has, if the joined table is shared as well.
+    range: ?key_ranges.Range = null,
 
     fn digest(share: *const Share) [32]u8 {
         var h: Hash = .init(.{});
         h.update(&share.round);
         mix(&h, share.files);
+        mix(&h, share.range);
         return h.finalResult();
     }
 };
@@ -700,7 +717,8 @@ pub const Merger = struct {
                     if (at >= others.len or !std.mem.eql(u8, others[at].name, table.name)) return error.OtherQuery;
                     var h: Hash = .init(.{});
                     for (table.files) |file| for (file) |value| mix(&h, value);
-                    if (!std.mem.eql(u8, others[at].snapshot, &std.fmt.bytesToHex(h.finalResult(), .lower))) return m.sourceChanged(table.name);
+                    if (!std.mem.eql(u8, others[at].snapshot, &std.fmt.bytesToHex(h.finalResult(), .lower)))
+                        return m.sourceChanged(if (table.files.len == 1) table.files[0][0] else table.name);
                     at += 1;
                 }
                 if (at != others.len) return error.OtherQuery;

@@ -69,6 +69,8 @@ available runs for each query.
   same name (0.6.4 returned only the last) or an aggregate colliding with a group key is refused
   (`DuplicateOutputColumn`). A JSON join with `"join_strategy":"replicated"` also takes globs, local files, text keys,
   and a joined table larger than 64 MiB if it fits into the worker's memory.
+  An aligned join with `scan_all` now fails with `DuplicateBuildKey` for a repeated key outside the inputs' keys too:
+  0.6 never read such rows, because it believed the inputs' footers even then.
   SQL fan-out has its own protocol. If workers share a remote
   path, the store must supply a strong ETag. Otherwise use `--workers 1` or separate files.
 - Build both the CLI and `zpq-lambda` with `-Dsql=false` on the single engine without the SQL grammar and tokenizer.

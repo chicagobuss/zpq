@@ -1038,11 +1038,11 @@ test "fanout joins: bounded replicated S3 dimensions, inner left semi anti, gene
             var automatic = req;
             automatic.object = try req.object.clone(scratch);
             _ = automatic.object.swapRemove("join_strategy");
-            const automatic_out = try zpq.engine.fanout.run(scratch, a, client.transport(), automatic, .{ .workers = 3, .concurrency = 3 });
+            const automatic_out = try coordinate(scratch, &client, automatic, .{ .workers = 3 });
             try std.testing.expectEqualStrings("partial", (try get(automatic_out, "protocol")).string);
             try std.testing.expect(same(try get(automatic_out, "agg"), try get(out, "agg")));
             try automatic.object.put(scratch, "join_strategy", .{ .string = "aligned" });
-            try std.testing.expectError(error.AlignedJoinMissingStats, zpq.engine.fanout.run(scratch, a, client.transport(), automatic, .{ .workers = 3 }));
+            try std.testing.expectError(error.AlignedJoinMissingStats, coordinate(scratch, &client, automatic, .{ .workers = 3 }));
             var compact = req;
             compact.object = try req.object.clone(scratch);
             try compact.object.put(scratch, "aggregate", .{ .string = "count(*) AS c, sum(amount) AS s" });
@@ -1193,7 +1193,7 @@ test "fanout aligned joins: boundaries, both sides split, oversized source, smal
         const reference = try duckdb(scratch, sql);
         const expected = try zpq.engine.fanout.parse(scratch, reference);
         for ([_]usize{ 1, 3, 8 }) |workers| {
-            const out = try zpq.engine.fanout.run(scratch, a, client.transport(), req, .{ .workers = workers, .concurrency = 4, .counts = &.{1} });
+            const out = try coordinate(scratch, &client, req, .{ .workers = workers, .concurrency = 4 });
             try std.testing.expectEqualStrings("aligned", (try get(out, "protocol")).string);
             if (!same(try get(out, "agg"), expected)) {
                 std.debug.print("aligned {s} N{d}: {s}\nexpected: {s}\n", .{ kind, workers, try std.json.Stringify.valueAlloc(scratch, out, .{}), reference });
@@ -1206,7 +1206,7 @@ test "fanout aligned joins: boundaries, both sides split, oversized source, smal
             _ = automatic.object.swapRemove("join_strategy");
             // Its preparation gets this too, but only the workers write something there.
             try automatic.object.put(scratch, "profile_url", .{ .string = "s3://test/trace.json" });
-            const auto_out = try zpq.engine.fanout.run(scratch, a, client.transport(), automatic, .{ .workers = 3 });
+            const auto_out = try coordinate(scratch, &client, automatic, .{ .workers = 3 });
             try std.testing.expectEqualStrings("aligned", (try get(auto_out, "protocol")).string);
             try std.testing.expect(same(try get(auto_out, "agg"), expected));
             try std.testing.expectEqual((try get(auto_out, "worker_stats")).array.items.len, store.written.load(.monotonic));
@@ -1216,20 +1216,19 @@ test "fanout aligned joins: boundaries, both sides split, oversized source, smal
             joined.object = try joined.object.clone(scratch);
             try joined.object.put(scratch, "dims", try zpq.engine.fanout.parse(scratch, "[{\"fk\":\"fk\",\"build\":{\"path\":\"s3://test/small.parquet\",\"key\":\"dim_key\",\"columns\":[]}}]"));
             try star.object.put(scratch, "join", joined);
-            const star_out = try zpq.engine.fanout.run(scratch, a, client.transport(), star, .{ .workers = 3 });
+            const star_out = try coordinate(scratch, &client, star, .{ .workers = 3 });
             try std.testing.expect(same(try get(star_out, "agg"), expected));
-            store.change_on_match.store(true, .release);
-            const changed = zpq.engine.fanout.run(scratch, a, client.transport(), req, .{ .workers = 3 });
-            store.change_on_match.store(false, .release);
-            try std.testing.expectError(error.InputChanged, changed);
+            store.changing_data.store(true, .release);
+            const changed = coordinate(scratch, &client, req, .{ .workers = 3 });
+            store.changing_data.store(false, .release);
+            try std.testing.expectError(error.SourceChanged, changed);
             var replica = req;
             replica.object = try req.object.clone(scratch);
             try replica.object.put(scratch, "join_strategy", .{ .string = "replicated" });
-            const replica_out = try zpq.engine.fanout.run(scratch, a, client.transport(), replica, .{ .workers = 1 });
+            const replica_out = try coordinate(scratch, &client, replica, .{ .workers = 1 });
             try std.testing.expect(same(try get(replica_out, "agg"), expected));
         }
     }
-    try std.testing.expect(store.matched_requests.load(.acquire) > 0);
 }
 
 test "fanout fixture: CLI joins S3 and local tables and an S3 glob" {

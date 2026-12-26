@@ -1336,7 +1336,8 @@ const Binder = struct {
                     const right = try b.fromWithWhere(j.right, &.{}, &.{});
                     var on: Nodes = .empty;
                     try b.conjuncts(j.on_expr, &on);
-                    const joined = try b.join(if (j.join_type & lp.LP_JOIN_LEFT != 0) .left else .inner, left, right, on.items, null, &.{});
+                    const kind: c.Join.Kind = if (j.join_type & lp.LP_JOIN_LEFT != 0) .left else .inner;
+                    const joined = try b.join(kind, left, right, on.items, null, &.{});
                     b.relations.items[joined.relation.index()].does.join.unique = true;
                     return joined;
                 }

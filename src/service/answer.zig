@@ -517,7 +517,12 @@ pub fn preparePartial(
     } }, null);
     defer running.deinit();
     const q = &running.q;
-    const prepared = q.splitFiles(q.cut.?.split) catch |err| return q.charged.refusal(err);
+    const prepared = q.splitFiles(q.cut.?.split, if (options.by_key) |by| .{
+        .join = question.text.flags.join.?,
+        .workers = by.workers,
+        .must = by.must,
+        .scan_all = options.scan_all orelse false,
+    } else null) catch |err| return q.charged.refusal(err);
     const arena = q.arena.allocator();
     const schema = spine.partial.settled(q, arena) catch |err| return q.charged.refusal(err);
     const enc = std.base64.standard.Encoder;
@@ -532,6 +537,7 @@ pub fn preparePartial(
         .read_bytes = prepared.read_bytes,
         .versions = prepared.versions,
         .others = prepared.others,
+        .shares = prepared.shares,
         .schema = enc.encode(encoded, schema),
     };
     const seal = std.fmt.bytesToHex(spine.partial.sealOf(question, files, options, reply), .lower);

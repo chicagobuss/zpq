@@ -38,7 +38,9 @@ checking. The input was in the page cache (for ClickBench, the pages needed by t
 The comparison uses saved 0.6.4 medians from three runs on the same machine on 13 December.
 For 0.7.0 we ran 79 previously slow or borderline cases three times. The rest ran once, with two
 more runs for the nine that took over 5% and over 2 ms longer than 0.6.4 at first. That makes 88
-cases with three runs. We used the median of the available runs for each query.
+cases with three runs. We used the median of the available runs for each query. The 0.7.0 runs
+used a build from 26 December. The fixes made after it weren't meant to change speed, but single
+times can differ in the released program.
 
 ### What's new
 

@@ -108,7 +108,8 @@ phase          wall ms   busy ms  share ms  alone ms    spans
 - **alone**: wall time the phase ran with no other phase running: the serial part, which more threads cannot hide.
 
 Waiting (`scan`, `phase_wait`, `upload_wait`) is neither busy nor given a share of the wall time. What `query` and
-`scan_worker` spend outside the spans within them is `other`: bookkeeping, thread start-up and the like.
+`scan_worker` spend outside the spans within them is `other`: bookkeeping, thread start-up and the like. When a query
+writes a file, `other` also has the wait for the disk before the finished file gets its name (`--no-fsync` skips it).
 
 ```
 io     200 GET + 0 PUT, 45.7 MB; avg acquire 0.0 ms, ttfb 22.5 ms, body 0.3 ms

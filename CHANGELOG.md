@@ -92,8 +92,7 @@ available runs for each query.
   reads errors, use the `code` that `--summary=json` gives.
   `WITH … UPDATE` is refused instead of ignoring the WITH. Deeply nested FROM subqueries can reach the parser limit
   around 164 levels. The binder limits computed expressions to 33 levels (depth 33 is accepted; 0.6.4 refused at 33).
-  Use a separate subquery to project a nested field before referring to it in a join. `EXISTS` with `LIMIT` or under
-  `OR` is refused.
+  `EXISTS` with `LIMIT` or under `OR` is refused.
 - **Stray commas beside ROLLUP, CUBE and GROUPING SETS.** 0.6.4 let two of them pass that are refused now, as they
   always were in other queries: one before `FROM` (`SELECT i, FROM t GROUP BY CUBE (i)`) and one before an `OFFSET`
   without `LIMIT` (`GROUP BY ROLLUP (i), OFFSET 1`). Take the comma out. One after the last key still works at the end

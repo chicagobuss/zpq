@@ -214,6 +214,57 @@ test "spine nested: a field is called by its path, its group is none, and quotes
     try t.expectEqualStrings("{\"n\":2}\n", try answer(a, .{ .sql = try over(a, using, twin) }, .{}, null));
 }
 
+test "spine nested: behind its table a field goes by its last name too, if nothing else is called that" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // The same as by its path.
+    for ([_][]const u8{
+        "SELECT q.a, q.s, q.r FROM $ q WHERE q.a > 250 AND q.s LIKE '%1' ORDER BY q.r DESC, q.a LIMIT 9",
+        "SELECT q.s, count(*) AS n, sum(q.a) FILTER (WHERE q.x > 9) AS f FROM $ q GROUP BY q.s HAVING max(q.a) > 280 ORDER BY q.s",
+        "SELECT DISTINCT q.s FROM $ q ORDER BY q.s NULLS FIRST",
+        "SELECT q.a + q.n AS both, sum(q.n) OVER (PARTITION BY q.s ORDER BY q.id) AS w FROM $ q ORDER BY q.id",
+        "SELECT v.id, q.a FROM $ q JOIN (SELECT id, id + 1 AS k FROM $) v ON v.k = q.a ORDER BY v.id",
+        "SELECT v.id, q.a FROM (SELECT id, id + 1 AS k FROM $) v JOIN $ q ON q.a = v.k ORDER BY v.id",
+        "SELECT v.id FROM (SELECT id FROM $) v WHERE v.id IN (SELECT q.a FROM $ q WHERE q.n < 90) ORDER BY v.id",
+        "SELECT count(*) AS n FROM (SELECT id FROM $) v WHERE EXISTS (SELECT 1 FROM $ q WHERE q.a = v.id)",
+        "WITH q AS (SELECT * FROM $) SELECT q.a, q.x FROM q WHERE q.x > 2900",
+        "SELECT q.a FROM (SELECT * FROM $ WHERE id < 9) q UNION ALL SELECT q.x FROM $ q WHERE q.id < 9",
+    }) |words| {
+        errdefer std.debug.print("{s}\n", .{words});
+        var by_path = words;
+        for ([_][2][]const u8{ .{ "q.a", "st.a" }, .{ "q.s", "st.s" }, .{ "q.x", "st.deep.x" }, .{ "q.r", "st.deep.r" }, .{ "q.n", "req.n" } }) |one|
+            by_path = try std.mem.replaceOwned(u8, a, by_path, one[0], one[1]);
+        const want = try answer(a, .{ .sql = try over(a, by_path, nested) }, .{ .scan_all = true }, null);
+        try t.expect(want.len > 0 and want[0] == '{');
+        for ([_]usize{ 1, 8 }) |workers|
+            try t.expectEqualStrings(want, try answer(a, .{ .sql = try over(a, words, nested) }, .{ .workers = workers, .all_workers = true }, null));
+    }
+    const list = dir ++ "list_int64.parquet";
+    const both = "SELECT ? AS v FROM (SELECT * FROM (SELECT * FROM $) x(i, p, r) JOIN (SELECT id, st FROM $) y(j, q) ON i = j) t WHERE i = 2";
+    for ([_][3][]const u8{
+        .{ nested, "SELECT q.a FROM $ q WHERE id = 2", "{\"st.a\":2}\n" },
+        .{ nested, "SELECT Q.a, q.\"s\", \"q\".x FROM $ q WHERE id = 2", "{\"st.a\":2,\"st.s\":\"t2\",\"st.deep.x\":20}\n" },
+        .{ nested, "SELECT struct_fields.a FROM $ WHERE id = 2", "{\"st.a\":2}\n" },
+        // What the name means without the rule comes first: a column with the dot in its name, and a field of a group.
+        .{ twin, "SELECT a.b FROM $ a LIMIT 1", "{\"a.b\":1}\n" },
+        .{ nested, "SELECT p.a, p.id FROM (SELECT * FROM $) q(id, p, r) JOIN (SELECT id, st.deep.x AS a FROM $) p ON q.id = p.id WHERE p.id = 2", "{\"a\":20,\"id\":2}\n" },
+        .{ nested, "SELECT p.a FROM (SELECT * FROM $) q(i, p, r) JOIN (SELECT id, req FROM $) p(j, s) ON i = j WHERE i = 2", "{\"p.a\":2}\n" },
+        // Only another field of the same table makes it ambiguous.
+        .{ nested, "SELECT x.a AS v, y.a AS w FROM $ x JOIN $ y ON x.id = y.id WHERE x.id = 2", "{\"v\":2,\"w\":2}\n" },
+        .{ nested, try std.mem.replaceOwned(u8, a, both, "?", "t.a"), "AmbiguousColumn" },
+        .{ nested, try std.mem.replaceOwned(u8, a, both, "?", "t.n"), "{\"v\":2}\n" },
+        .{ nested, "SELECT q.b FROM $ q", "UnknownColumn" },
+        .{ nested, "SELECT p.a FROM $ q", "UnknownColumn" },
+        .{ nested, "SELECT q.deep FROM $ q", "UnknownColumn" },
+        .{ nested, "SELECT q.deep.x FROM $ q", "UnknownColumn" },
+        .{ list, "SELECT q.element FROM $ q", "UnsupportedColumn" },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[1]});
+        try t.expectEqualStrings(case[2], try answer(a, .{ .sql = try over(a, case[1], case[0]) }, .{}, null));
+    }
+}
+
 test "spine nested: flags name fields as SQL does, and a group in --columns is all its fields" {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();

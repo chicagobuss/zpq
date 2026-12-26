@@ -4003,14 +4003,16 @@ const Binder = struct {
             return l.spelled(.any_case).slotOfName(node);
         }
 
-        /// The one field that is called so, whatever group it is in. A group itself is no column.
+        /// The one field that is called so, whatever group it is in, of the table in front if there is one. A group
+        /// itself is no column.
         fn fieldOf(l: Lookup, node: *Node) !?usize {
             if (tree.onlyTable(node)) |table|
                 return (try l.among(table)).fieldOf(try tree.withoutTable(l.b.programs.parse, node));
             const names = (try l.pathOf(node)).names;
             for (Spelling.in_order) |spelling| if (l.spelled(spelling).groupAt(names)) |around| return l.b.isGroup(l.names, around);
-            if (names.len != 1) return null;
-            for (Spelling.in_order) |spelling| if (try l.spelled(spelling).only(.leaf, names[0])) |slot| return slot;
+            const ref = node.u.column_ref;
+            if (names.len != @as(usize, if (ref.table == null) 1 else 2)) return null;
+            for (Spelling.in_order) |spelling| if (try l.spelled(spelling).only(.leaf, ref)) |slot| return slot;
             return null;
         }
 
@@ -4111,8 +4113,7 @@ const Binder = struct {
                         continue;
                     }
                     if (found) |one| return l.ambiguous(switch (how) {
-                        .named => std.mem.span(wanted.column),
-                        .leaf => wanted,
+                        .named, .leaf => std.mem.span(wanted.column),
                         else => name.column,
                     }, l.names[one], name);
                     found = slot;
@@ -4154,7 +4155,8 @@ const Binder = struct {
                 .quoted => !name.using_hidden and tree.isMultiSegmentQuotedPath(name.column) and
                     l.alike(try tree.quotedPathSegments(l.b.arena, name.column), wanted),
                 .path => l.alike(name.path, wanted),
-                .leaf => l.spelling.same(name.path[name.path.len - 1], wanted),
+                .leaf => l.spelling.same(name.path[name.path.len - 1], std.mem.span(wanted.column)) and
+                    (wanted.table == null or Spelling.any_case.same(name.table, std.mem.span(wanted.table))),
             };
         }
 

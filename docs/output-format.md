@@ -38,9 +38,9 @@ The JSON output has no whitespace between tokens. Each row object has one key pe
 - for an aggregate, the GROUP BY keys and then the aggregates, in the order given, or in SQL's SELECT order.
 
 A key is the column's name or its alias. A STRUCT leaf is named by its dotted path (`"st.a"`). In a query, `x.y` without
-quotes is, in this order, column `y` of table `x`, a column whose own name is `x.y`, or field `y` of struct `x`. `"x"."y"`
-is never the column `x.y`, and `"x.y"` always is. Repeated columns (LIST,
-MAP) are refused in row output.
+quotes is, in this order, column `y` of table `x`, a column whose own name is `x.y`, field `y` of struct `x`, or field `y`
+of any struct in table `x`. `"x"."y"` is never the column `x.y`, and `"x.y"` always is. Repeated columns (LIST, MAP) are
+refused in row output.
 
 A query that fails part-way can leave a partial answer on stdout, and exits non-zero. Check the exit status
 (`set -o pipefail` in a pipeline).

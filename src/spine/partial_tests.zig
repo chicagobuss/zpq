@@ -578,12 +578,14 @@ test "partial: a file can be split by its row groups" {
     var table: Table = undefined;
     try table.init("u");
     defer table.deinit();
-    const file = "ci/fixtures/parquet/census_topk.parquet"; // 8 row groups
-    for ([_][]const u8{
-        "SELECT count(*) AS n, sum(u) AS a FROM $",
-        "SELECT u % 100 AS k, count(*) AS n, min(s) AS a, arg_min(u, n) AS b FROM $ GROUP BY 1",
-        "SELECT s, max(u) AS a FROM $ WHERE u % 3 = 0 GROUP BY s",
-    }) |sql| {
+    const flat = "ci/fixtures/parquet/census_topk.parquet"; // 8 row groups
+    for ([_][2][]const u8{
+        .{ flat, "SELECT count(*) AS n, sum(u) AS a FROM $" },
+        .{ flat, "SELECT u % 100 AS k, count(*) AS n, min(s) AS a, arg_min(u, n) AS b FROM $ GROUP BY 1" },
+        .{ flat, "SELECT s, max(u) AS a FROM $ WHERE u % 3 = 0 GROUP BY s" },
+        .{ "ci/fixtures/parquet/struct_fields.parquet", "SELECT q.s, sum(q.a) AS n FROM $ q WHERE q.x > 9 GROUP BY q.s" },
+    }) |case| {
+        const file, const sql = case;
         errdefer std.debug.print("{s}\n", .{sql});
         const question = asked(try table.over(sql, "t"));
         const want = try table.aloneOver(file, sql);
@@ -600,7 +602,7 @@ test "partial: a file can be split by its row groups" {
             try t.expectEqualStrings(want, try table.merged(question, answers, order));
         }
     }
-    const beyond: []const read.Piece = &.{.{ .path = file, .span = .{ .start = 2, .end = 4, .of = 3 } }};
+    const beyond: []const read.Piece = &.{.{ .path = flat, .span = .{ .start = 2, .end = 4, .of = 3 } }};
     try t.expectError(error.InvalidPlan, table.answeredBy(asked("SELECT count(*) FROM t"), &.{beyond}, .{ .workers = 1 }));
 }
 

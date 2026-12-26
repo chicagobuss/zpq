@@ -42,6 +42,14 @@ pub fn describe(
     return describeMany(transport, arena, brief, endings, &.{name}, .{}, null);
 }
 
+/// All that the footer of an object says, for who wants nothing else of it.
+pub fn remoteFooter(t: *Transport, a: std.mem.Allocator, path: []const u8) !@import("../core/schema.zig").FileMetaData {
+    if (comptime !has_host) return error.UnsupportedSource;
+    const store = @import("read/object.zig");
+    const end: store.End = try .fetch(t, a, try store.literal(a, path), std.math.maxInt(usize), null);
+    return @import("../core/parquet/metadata.zig").openFooter(a, end.footer());
+}
+
 /// `endings` keeps what later looks at the same files want too. Without it they ask again. `diag` hears which of the
 /// files an error is about.
 pub fn describeMany(

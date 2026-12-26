@@ -35,6 +35,7 @@ pub const key_ranges = @import("meaning/key_ranges.zig");
 pub const Explain = explain.Explain;
 pub const Transport = read.Transport;
 pub const MemoryFile = read.MemoryFile;
+pub const remoteFooter = read.remoteFooter;
 pub const Piece = read.Piece;
 pub const jsonl = @import("output/jsonl.zig");
 pub const json = @import("output/json.zig");

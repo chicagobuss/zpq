@@ -13,13 +13,12 @@ const schema = zpq.core.schema;
 const column = zpq.core.parquet.column;
 const schema_tree = zpq.core.parquet.schema_tree;
 const engine = zpq.engine;
+const Stdout = @import("stdout.zig").Stdout;
 const s3 = zpq.io.s3;
 const local_fs = zpq.local_fs;
 const Diag = zpq.core.diag.Diag;
 
 const help = @import("help.zig");
-const setops = engine.setops;
-const stages = engine.stages;
 
 var machine_diagnostics = false;
 var diagnostic_buffer: [16 * 1024]u8 = undefined;
@@ -75,7 +74,7 @@ fn emitErrorTo(w: anytype, err: anyerror) !void {
 }
 
 fn emitError(err: anyerror) !void {
-    var w: StdoutWriter = .{ .fd = std.Io.File.stderr().handle };
+    var w: Stdout = .{ .fd = std.Io.File.stderr().handle };
     try emitErrorTo(&w, err);
     try w.flush();
 }
@@ -132,7 +131,7 @@ fn runMain(init: std.process.Init) !void {
             return err;
         };
         defer gpa.free(result);
-        var out: StdoutWriter = .{};
+        var out: Stdout = .{};
         try out.writeAll(result);
         try out.writeAll("\n");
         try out.flush();
@@ -143,7 +142,7 @@ fn runMain(init: std.process.Init) !void {
         return;
     }
     if (std.mem.eql(u8, cmd, "--version") or std.mem.eql(u8, cmd, "-V") or std.mem.eql(u8, cmd, "version")) {
-        var ws: StdoutWriter = .{};
+        var ws: Stdout = .{};
         defer ws.flush() catch {};
         const info = @import("cli_version");
         try ws.print("zpq {s} ({s})\n", .{ build_options.version, info.revision });
@@ -226,7 +225,7 @@ fn exists(io: std.Io, path: []const u8) bool {
 }
 
 fn printHelp(page: help.Page) !void {
-    var ws: StdoutWriter = .{};
+    var ws: Stdout = .{};
     try ws.writeAll(help.text(page));
     try ws.flush();
 }
@@ -279,26 +278,6 @@ const QueryOptions = struct {
     csv: engine.csv_write.Options = .{},
     csv_nulls: std.ArrayList([]const u8) = .empty,
     csv_types: std.ArrayList(engine.csv_write.Options.Pinned) = .empty,
-    /// False for a query after which the process goes on (a set operation's branches): its tables and mappings are
-    /// released, not left for the process to drop at exit.
-    exit_after: bool = true,
-    pool_registry: ?*engine.PoolRegistry = null,
-    /// A set operation's final query: the branches' own input files, which its output may not name (its inputs are
-    /// scratch files, so the ordinary check alone would not see them).
-    protect: []const []const u8 = &.{},
-    /// A set operation's branch: refuses an input that is this output, before it reads anything.
-    refuse_output: ?[]const u8 = null,
-    /// Internal stage-rewrite flags set by `stages.zig` across lowered multi-stage dispatches.
-    preserve_required_i64: bool = false,
-    in_stage_rewrite: bool = false,
-    /// A plan a stage rule built from the parse tree: it runs as parsed, with no stage dispatch and no parse.
-    prebuilt: ?*const zpq.core.expr.sql_parser.ParsedQuery = null,
-    /// A set operation's branch: receives the input files the query expanded to.
-    collect_inputs: ?*std.ArrayList([]const u8) = null,
-    /// Query-owned in-memory stage store shared across staged subqueries/CTEs/windows.
-    mem_store: ?*engine.mem_stage.Store = null,
-    /// When set, this staged invocation attempts to capture its output into `mem_store` under this key.
-    mem_capture_key: ?[]const u8 = null,
 
     fn deinit(self: *QueryOptions, gpa: std.mem.Allocator) void {
         self.bloom_filters.deinit(gpa);
@@ -647,19 +626,6 @@ fn admission(options: *const QueryOptions, env: std.process.Environ) zpq.spine.A
     };
 }
 
-test "a set operation's scratch queries release their resources and name the output they must not read" {
-    const base: QueryOptions = .{ .output = "result.parquet", .limit = 5, .summary = true };
-    const leaf = stageOptions(base, "SELECT 1", "scratch/raw1.parquet", true);
-    try std.testing.expect(!leaf.exit_after);
-    try std.testing.expect(leaf.limit == null and !leaf.summary and leaf.format.? == .parquet);
-    try std.testing.expectEqualStrings("scratch/raw1.parquet", leaf.output.?);
-    try std.testing.expectEqualStrings("result.parquet", leaf.refuse_output.?);
-    const over = stageOptions(base, "SELECT 1", "scratch/p2.parquet", false);
-    try std.testing.expect(!over.exit_after and over.refuse_output == null);
-    // The user's own query is still the one that ends the process.
-    try std.testing.expect(base.exit_after);
-}
-
 fn runQuery(
     init: std.process.Init,
     iter: *std.process.Args.Iterator,
@@ -670,10 +636,6 @@ fn runQuery(
     var options: QueryOptions = .{};
     defer options.deinit(gpa);
     if (!try options.parse(gpa, init.io, iter)) return;
-    var pool: QueryPool = .{ .gpa = gpa, .io = init.io };
-    defer pool.deinit();
-    var registry: engine.PoolRegistry = .{ .ctx = &pool, .ensure_for_bucket = QueryPool.ensure };
-    if (options.query != null) options.pool_registry = &registry;
     if (options.output) |out_path| {
         switch (zpq.core.remote_url.classifyAzureOpenQuery(out_path)) {
             .damaged_sas => {
@@ -877,7 +839,7 @@ fn runUpdate(stmt: *zpq.spine.update.Statement, io: std.Io, options: *const Quer
     };
     if (!options.summary) return;
     const elapsed = nowMonoNs() - started;
-    var w: StdoutWriter = .{ .fd = std.Io.File.stderr().handle };
+    var w: Stdout = .{ .fd = std.Io.File.stderr().handle };
     try w.writeAll("{\"type\":\"summary\",\"ok\":true,\"statement\":\"update\",\"output\":");
     if (s.unchanged) try w.writeAll("null") else {
         try w.writeByte('"');
@@ -1045,7 +1007,7 @@ const ProfileOut = struct {
                     try aw.writer.writeByte('\n');
                 },
             }
-            var w: StdoutWriter = .{ .fd = std.Io.File.stderr().handle };
+            var w: Stdout = .{ .fd = std.Io.File.stderr().handle };
             defer w.flush() catch {};
             if (machine_diagnostics and fmt == .json) {
                 try w.writeAll("{\"type\":\"profile\",");
@@ -1114,7 +1076,7 @@ fn runConform(gpa: std.mem.Allocator, path: []const u8) !bool {
         return false;
     };
 
-    var w: StdoutWriter = .{};
+    var w: Stdout = .{};
     defer w.flush() catch {};
 
     try w.writeAll("{\"path\":\"");
@@ -1240,7 +1202,7 @@ fn decodeOne(
 }
 
 fn jsonFatal(gpa: std.mem.Allocator, kind: []const u8, err: anyerror) !void {
-    var w: StdoutWriter = .{};
+    var w: Stdout = .{};
     defer w.flush() catch {};
     _ = gpa;
     try w.writeAll("{\"error\":\"");
@@ -1253,37 +1215,9 @@ fn jsonFatal(gpa: std.mem.Allocator, kind: []const u8, err: anyerror) !void {
     try w.flush();
 }
 
-fn writeJsonString(w: *StdoutWriter, s: []const u8) !void {
+fn writeJsonString(w: *Stdout, s: []const u8) !void {
     try engine.writeJsonString(w, s);
 }
-
-const StdoutWriter = struct {
-    fd: if (@import("builtin").os.tag == .windows) ?local_fs.fd_t else local_fs.fd_t = if (@import("builtin").os.tag == .windows) null else 1,
-    inner: ?engine.StdoutWriter = null,
-
-    fn getInner(self: *StdoutWriter) *engine.StdoutWriter {
-        if (self.inner == null) {
-            self.inner = .{ .fd = self.fd };
-        }
-        return &self.inner.?;
-    }
-
-    pub fn writeAll(self: *StdoutWriter, bytes: []const u8) !void {
-        try self.getInner().writeAll(bytes);
-    }
-
-    pub fn print(self: *StdoutWriter, comptime fmt: []const u8, args: anytype) !void {
-        try self.getInner().print(fmt, args);
-    }
-
-    pub fn writeByte(self: *StdoutWriter, c: u8) !void {
-        try self.getInner().writeByte(c);
-    }
-
-    pub fn flush(self: *StdoutWriter) !void {
-        if (self.inner) |*in| try in.flush();
-    }
-};
 
 fn readFile(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
     return local_fs.readFile(allocator, path) catch |err| switch (err) {
@@ -1293,7 +1227,7 @@ fn readFile(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
     };
 }
 
-fn printLogicalType(ws: *StdoutWriter, lt: schema.LogicalType) !void {
+fn printLogicalType(ws: *Stdout, lt: schema.LogicalType) !void {
     switch (lt) {
         .STRING => try ws.writeAll("STRING"),
         .MAP => try ws.writeAll("MAP"),
@@ -1312,7 +1246,7 @@ fn printLogicalType(ws: *StdoutWriter, lt: schema.LogicalType) !void {
     }
 }
 
-fn printLogicalOrConverted(ws: *StdoutWriter, leaf: schema_tree.PrimitiveNode) !void {
+fn printLogicalOrConverted(ws: *Stdout, leaf: schema_tree.PrimitiveNode) !void {
     if (leaf.logical_type) |lt| {
         try ws.writeAll(" [Logical: ");
         try printLogicalType(ws, lt);
@@ -1371,11 +1305,9 @@ fn runSchemaChecked(gpa: std.mem.Allocator, io: std.Io, env: std.process.Environ
     const display_path = zpq.core.remote_url.stripQuery(path);
     var meta: schema.FileMetaData = undefined;
     if (zpq.core.remote_url.isRemoteUrl(path)) {
-        meta = engine.fetchS3Schema(.{
-            .gpa = gpa,
-            .env = env,
-            .io = io,
-        }, path, arena) catch |err| {
+        var transport: zpq.spine.Transport = .{ .gpa = gpa, .io = io, .env = env };
+        defer transport.deinit();
+        meta = zpq.spine.remoteFooter(&transport, arena, path) catch |err| {
             diagnosticPrint("zpq schema: {s}: {s}\n", .{ display_path, zpq.frontend.failureMessageFor(display_path, err) });
             return error.SchemaFailed;
         };
@@ -1393,7 +1325,7 @@ fn runSchemaChecked(gpa: std.mem.Allocator, io: std.Io, env: std.process.Environ
         };
     }
 
-    var ws: StdoutWriter = .{};
+    var ws: Stdout = .{};
     defer ws.flush() catch {};
 
     var codec_name: []const u8 = "UNCOMPRESSED";
@@ -1453,7 +1385,7 @@ fn runInspect(init: std.process.Init, iter: *std.process.Args.Iterator) !void {
         }
     }
     if (paths.items.len == 0) return error.NoInputs;
-    var ws: StdoutWriter = .{};
+    var ws: Stdout = .{};
     if (json) try ws.writeAll("{\"schema_version\":1,\"files\":[");
     var failures: usize = 0;
     for (paths.items, 0..) |path, i| {

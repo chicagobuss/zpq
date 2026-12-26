@@ -6791,7 +6791,7 @@ test "regression: spine cli: standard output goes on behind what the file alread
                         .output = null,
                         .format = format,
                         .workers = 2,
-                        .memory = null,
+                        .memory = 1 << 30, // --explain prints it, and free memory changes between two runs
                         .explain = explain,
                         .summary = false,
                     }, &transport, &diag)) false else |_| true;

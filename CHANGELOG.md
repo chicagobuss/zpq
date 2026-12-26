@@ -96,10 +96,12 @@ available runs for each query.
   `OR` is refused.
 - **Lambda requests that ask for nothing.** A request with inputs but without `sql`, `aggregate`, `group_by` or
   `output_url` is refused with `NoOperation`, as libzpq always did. 0.6.4 scanned the first file for a column named `int8`.
+  It did the same with an event that was a Parquet file itself; that's `bad_json` (`NotAnObject`) now.
 - **Help.** `zpq --help` now fits on a screen, and each command has its own: `zpq query --help`. The details are in `man zpq`.
-- **Types.** Boolean arithmetic such as `flag + 1` is refused. Comparing text to an unquoted number converts the text
-  for `=` (`ConversionInvalid`, exit 1 if non-numeric); `<` and `>` are refused with exit 2 advising to quote the
-  number. `s = '1'` is unchanged. In SQL, comparing a DATE, TIMESTAMP or TIME to a number, quoted or not, is refused
+- **Types.** Boolean arithmetic such as `flag + 1` is refused. Comparing text to an unquoted whole number
+  with `=`, `<>` or `IN` converts the text (`ConversionInvalid`, exit 1 if non-numeric), so `s = 1` finds `01` too.
+  0.6.4 compared the texts. `<` and `>`, and a number such as `1.0` or `1e0`, are refused with exit 2, advising to quote
+  the number. `s = '1'` is unchanged. In SQL, comparing a DATE, TIMESTAMP or TIME to a number, quoted or not, is refused
   with exit 2: write `d > DATE '2026-01-31'`, and `t > '12:00:00'` for a TIME. `--filter` and `--select` still compare
   with the stored number. In SQL, comparing text to TRUE or FALSE is refused with exit 2 as well: write `s = 'true'`.
   An empty integer UNION branch may
@@ -143,6 +145,11 @@ available runs for each query.
   `0.10000000149011612`. `-f`, `round(f)` and arithmetic such as `f + 1` still return a DOUBLE. In HAVING,
   arithmetic on an unsigned 64-bit aggregate beside a FLOAT compares as FLOAT, as in WHERE and in DuckDB:
   `max(u) - 1 = max(f)` holds for 16777217 and 16777216.0. 0.6.4 compared them as DOUBLE.
+  In SQL, a number with an exponent is a DOUBLE, as in DuckDB: `f = 0.1` still finds a stored 0.1, but `f = 1e-1` no
+  longer does.
+- **Column types in Parquet results.** The keys of `ROLLUP`, `CUBE` and `GROUPING SETS` keep their column's type. 0.6.4
+  wrote INT8, INT16 and INT32 keys as INT64. Arithmetic on a CSV file's decimal numbers gives a smaller precision: for a
+  column with 1.2 and 1.3, `x * 2` is DECIMAL(12,1), where 0.6.4 wrote DECIMAL(28,1).
 - **Average state.** In outer JSON and NDJSON results, `avg_state(x) AS a` gives a sum and count.
   CSV, Parquet, Arrow, derived tables, CTEs and UNION arms expose `a__sum` and `a__count`. Avoid
   names that collide even after ASCII case folding. HAVING and ORDER BY read the mean.
@@ -168,6 +175,8 @@ available runs for each query.
 - **Damaged statistics.** A bound that is longer or shorter than the column's values, such as 9 bytes for an INT64, is no
   longer used or copied. 0.6.4 read its first bytes, so filters on DECIMAL columns could miss rows and `--trust-stats`
   could give an incorrect `min` or `max`. No writer that we know of makes such files.
+- **Damaged pages in joins.** A join can now stop at a damaged page of its key column although a condition on another
+  column rules out every row of that page. 0.6.4 skipped the page and answered.
 - **Copies.** A plain copy can keep the statistics of the original file, also those in the page headers. With `--scan-all`
   it leaves them out, and page indexes and copied Bloom filters too.
 - **Diagnostics.** Join summaries count all inputs, printed rows report input file sizes, and some
@@ -180,7 +189,9 @@ available runs for each query.
   `candidates`, `ndv`, `facts` and the other fields about 0.6's strategies are gone.
 - **Lambda and libzpq.** SQL and aggregate requests refuse `output_url`. A request that returns an Arrow stream,
   or asks for neither rows nor groups, refuses `profile_url`. Oversized profiles are omitted with
-  `"profile_omitted": true` instead of exceeding the response limit. In a Lambda request, a `*` in `inputs` or
+  `"profile_omitted": true` instead of exceeding the response limit. `max_result_bytes` also limits the response to a
+  request with `output_url`: if it would be longer, the request fails with `ResultTooLarge` and an earlier file of that
+  name stays. 0.6.4 ignored the limit there. In a Lambda request, a `*` in `inputs` or
   `s3_url` is a pattern, as on the command line. 0.6.4 looked for a file with that name.
   Six JSON error `reason` values changed: `NestedRowOutputNotSupported` to `UnsupportedColumn`, `AmbiguousJoinColumn` to
   `AmbiguousColumn`, `AmbiguousOutputColumn` to `DuplicateOutputColumn`, `ColumnMustBeGrouped` to `UnknownColumn`,

@@ -5579,7 +5579,8 @@ test "spine cli: post-agg u64 and round survive HAVING pushdown, windows, HAVING
         try std.testing.expectError(error.IntegerOverflowAdd, Helpers.runSpineJsonl(a, io, sql, 1));
     }
 
-    // NULL comparisons, IN/NOT IN (NULL), and LIKE NULL must evaluate operands before returning UNKNOWN (workers 1 and 3, scan_all).
+    // A comparison with a bare NULL is NULL whatever stands beside it, so that isn't worked out and can't fail, in HAVING,
+    // WHERE and FILTER alike. Beside a value, or a NULL with a type, it is worked out, and does (workers 1 and 3, scan_all).
     {
         const null_cmp_schema: spine.contract.Schema = &.{
             .{ .name = "g", .meaning = spine.contract.Meaning.int32, .nullable = false },
@@ -5598,18 +5599,12 @@ test "spine cli: post-agg u64 and round survive HAVING pushdown, windows, HAVING
         defer a.free(null_cmp);
 
         for ([_][]const u8{
-            "SELECT g FROM '{s}' GROUP BY g HAVING max(u)+1 = NULL OR g=2",
-            "SELECT g FROM '{s}' GROUP BY g HAVING max(u)+1 = NULL",
-            "SELECT g FROM '{s}' GROUP BY g HAVING NULL = max(u)+1",
-            "SELECT g FROM '{s}' GROUP BY g HAVING NOT (max(u)+1 = NULL)",
             "SELECT g FROM '{s}' GROUP BY g HAVING max(u)+1 = CAST(NULL AS BIGINT)",
-            "SELECT g FROM '{s}' GROUP BY g HAVING (CASE WHEN max(u)+1>0 THEN 'a' ELSE 'b' END) LIKE NULL",
-            "SELECT g FROM '{s}' GROUP BY g HAVING (max(u)+1) IN (NULL)",
-            "SELECT g FROM '{s}' GROUP BY g HAVING (max(u)+1) NOT IN (NULL)",
             "SELECT g FROM '{s}' GROUP BY g HAVING (max(u)+1) IN (11, NULL)",
             "SELECT g FROM '{s}' GROUP BY g HAVING (max(u)+1) NOT IN (11, NULL)",
             "SELECT g FROM '{s}' GROUP BY g HAVING NOT ((max(u)+1) IN (1, NULL))",
-            "SELECT g FROM '{s}' GROUP BY g HAVING NULL IN (max(u)+1)",
+            "SELECT g FROM '{s}' WHERE g + 9223372036854775807 IN (1, NULL)",
+            "SELECT count(*) FILTER (WHERE g + 9223372036854775807 IN (1, NULL)) AS n FROM '{s}'",
         }) |tmpl| {
             const sql = try std.mem.replaceOwned(u8, a, tmpl, "{s}", null_cmp);
             defer a.free(sql);
@@ -5619,6 +5614,18 @@ test "spine cli: post-agg u64 and round survive HAVING pushdown, windows, HAVING
         }
 
         for ([_]struct { tmpl: []const u8, want: []const u8 }{
+            .{ .tmpl = "SELECT g FROM '{s}' GROUP BY g HAVING max(u)+1 = NULL OR g=2", .want = "{\"g\":2}\n" },
+            .{ .tmpl = "SELECT g FROM '{s}' GROUP BY g HAVING max(u)+1 = NULL", .want = "" },
+            .{ .tmpl = "SELECT g FROM '{s}' GROUP BY g HAVING NULL = max(u)+1", .want = "" },
+            .{ .tmpl = "SELECT g FROM '{s}' GROUP BY g HAVING NOT (max(u)+1 = NULL)", .want = "" },
+            .{ .tmpl = "SELECT g FROM '{s}' GROUP BY g HAVING (CASE WHEN max(u)+1>0 THEN 'a' ELSE 'b' END) LIKE NULL", .want = "" },
+            .{ .tmpl = "SELECT g FROM '{s}' GROUP BY g HAVING (max(u)+1) IN (NULL)", .want = "" },
+            .{ .tmpl = "SELECT g FROM '{s}' GROUP BY g HAVING (max(u)+1) NOT IN (NULL)", .want = "" },
+            .{ .tmpl = "SELECT g FROM '{s}' GROUP BY g HAVING NULL IN (max(u)+1)", .want = "" },
+            .{ .tmpl = "SELECT g FROM '{s}' GROUP BY g HAVING max(g) + 9223372036854775807 = NULL OR g=2", .want = "{\"g\":2}\n" },
+            .{ .tmpl = "SELECT g FROM '{s}' WHERE g + 9223372036854775807 = NULL OR g=2", .want = "{\"g\":2}\n" },
+            .{ .tmpl = "SELECT g FROM '{s}' WHERE g + 9223372036854775807 NOT IN (NULL)", .want = "" },
+            .{ .tmpl = "SELECT count(*) FILTER (WHERE g + 9223372036854775807 = NULL OR g=2) AS n FROM '{s}'", .want = "{\"n\":1}\n" },
             .{ .tmpl = "SELECT g FROM '{s}' GROUP BY g HAVING max(u)-1 = NULL", .want = "" },
             .{ .tmpl = "SELECT g FROM '{s}' GROUP BY g HAVING NULL = max(u)-1", .want = "" },
             .{ .tmpl = "SELECT g FROM '{s}' GROUP BY g HAVING NOT (max(u)-1 = NULL)", .want = "" },
@@ -5640,8 +5647,8 @@ test "spine cli: post-agg u64 and round survive HAVING pushdown, windows, HAVING
         }
     }
 
-    // Mixed FLOAT (f32) vs post-agg UINT64 promotes to f64 (16777217 != 16777216f32), coalesce(f32, f32) works,
-    // and post-agg UINT64 compared to BOOLEAN remains TypeMismatch.
+    // Beside a FLOAT an integer is a FLOAT, as in DuckDB and in WHERE: 16777217 rounds to 16777216. Beside a DOUBLE it isn't.
+    // Beside a number a BOOLEAN is 1 or 0.
     {
         const f32_schema: spine.contract.Schema = &.{
             .{ .name = "g", .meaning = spine.contract.Meaning.int32, .nullable = false },
@@ -5663,24 +5670,22 @@ test "spine cli: post-agg u64 and round survive HAVING pushdown, windows, HAVING
         defer a.free(f32_cmp);
 
         for ([_]struct { tmpl: []const u8, want: []const u8 }{
-            .{ .tmpl = "SELECT g FROM '{s}' GROUP BY g HAVING max(u)-1 = max(f)", .want = "" },
-            .{ .tmpl = "SELECT g FROM '{s}' GROUP BY g HAVING max(f) = max(u)-1", .want = "" },
-            .{ .tmpl = "SELECT g FROM '{s}' GROUP BY g HAVING max(u)-1 > max(f)", .want = "{\"g\":1}\n" },
-            .{ .tmpl = "SELECT g FROM '{s}' GROUP BY g HAVING max(f) < max(u)-1", .want = "{\"g\":1}\n" },
-            .{ .tmpl = "SELECT g FROM '{s}' GROUP BY g HAVING (max(u)-1) IN (max(f), 1)", .want = "" },
-            .{ .tmpl = "SELECT g FROM '{s}' GROUP BY g HAVING max(u)-1 = coalesce(max(f), max(f))", .want = "" },
-            .{ .tmpl = "SELECT g FROM '{s}' GROUP BY g HAVING max(u)-1 > coalesce(max(f), max(f))", .want = "{\"g\":1}\n" },
+            .{ .tmpl = "SELECT g FROM '{s}' GROUP BY g HAVING max(u)-1 = max(f)", .want = "{\"g\":1}\n" },
+            .{ .tmpl = "SELECT g FROM '{s}' GROUP BY g HAVING max(f) = max(u)-1", .want = "{\"g\":1}\n" },
+            .{ .tmpl = "SELECT g FROM '{s}' GROUP BY g HAVING max(u)-1 > max(f)", .want = "" },
+            .{ .tmpl = "SELECT g FROM '{s}' GROUP BY g HAVING max(f) < max(u)-1", .want = "" },
+            .{ .tmpl = "SELECT g FROM '{s}' GROUP BY g HAVING (max(u)-1) IN (max(f), 1)", .want = "{\"g\":1}\n" },
+            .{ .tmpl = "SELECT g FROM '{s}' GROUP BY g HAVING max(u)-1 = coalesce(max(f), max(f))", .want = "{\"g\":1}\n" },
+            .{ .tmpl = "SELECT g FROM '{s}' GROUP BY g HAVING max(u)-1 > coalesce(max(f), max(f))", .want = "" },
+            .{ .tmpl = "SELECT g FROM '{s}' GROUP BY g HAVING max(u)-1 > CAST(max(f) AS DOUBLE)", .want = "{\"g\":1}\n" },
+            .{ .tmpl = "SELECT g FROM '{s}' GROUP BY g HAVING max(u)-1 = true", .want = "" },
+            .{ .tmpl = "SELECT g FROM '{s}' GROUP BY g HAVING max(u)-16777217 = true", .want = "{\"g\":1}\n" },
         }) |tc| {
             const sql = try std.mem.replaceOwned(u8, a, tc.tmpl, "{s}", f32_cmp);
             defer a.free(sql);
             const got = try Helpers.runSpineJsonl(a, io, sql, 1);
             defer a.free(got);
             try std.testing.expectEqualStrings(tc.want, got);
-        }
-        {
-            const sql = try std.fmt.allocPrint(a, "SELECT g FROM '{s}' GROUP BY g HAVING max(u)-1 = true", .{f32_cmp});
-            defer a.free(sql);
-            try std.testing.expectError(error.TypeMismatch, Helpers.runSpineJsonl(a, io, sql, 1));
         }
     }
     // Negative tests: window outputs, group keys, and derived-table columns are never marked `from_agg`.

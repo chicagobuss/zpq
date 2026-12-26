@@ -133,7 +133,9 @@ available runs for each query.
   but `-0.0` is now `-0`, where 0.6.4 gave `0`.
 - **FLOAT.** Grouping keys, `min` and `max` print at FLOAT precision. `abs`, `floor`, `ceil`, `coalesce`, `greatest`,
   `least` and `CASE` of FLOATs alone now return a FLOAT, as in DuckDB. 0.6.4 returned a DOUBLE and printed `0.1` as
-  `0.10000000149011612`. `-f`, `round(f)` and arithmetic such as `f + 1` still return a DOUBLE.
+  `0.10000000149011612`. `-f`, `round(f)` and arithmetic such as `f + 1` still return a DOUBLE. In HAVING,
+  arithmetic on an unsigned 64-bit aggregate beside a FLOAT compares as FLOAT, as in WHERE and in DuckDB:
+  `max(u) - 1 = max(f)` holds for 16777217 and 16777216.0. 0.6.4 compared them as DOUBLE.
 - **Average state.** In outer JSON and NDJSON results, `avg_state(x) AS a` gives a sum and count.
   CSV, Parquet, Arrow, derived tables, CTEs and UNION arms expose `a__sum` and `a__count`. Avoid
   names that collide even after ASCII case folding. HAVING and ORDER BY read the mean.

@@ -610,7 +610,7 @@ pub fn queryError(to: Report, err: anyerror, diag: *const Diag) void {
             "zpq query: arithmetic over aggregates nests too deeply (limit {d})\n",
             .{zpq.core.limits.default.post_aggregate_depth},
         ),
-        error.BadOperator => to.print("zpq query: invalid operator in filter\n", .{}),
+        error.BadOperator => if (diag.detail != .refused) to.print("zpq query: invalid operator in filter\n", .{}),
         error.BadValue => to.print("zpq query: invalid value in filter\n", .{}),
         error.IlikePatternNotAscii => to.print(
             "zpq query: ILIKE folds ASCII letters only, and the pattern for `{s}` has another character\n",

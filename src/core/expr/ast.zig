@@ -573,6 +573,8 @@ pub const Comparand = enum {
                 "and for `=` and `<>` with a BLOB; with a text column, write `CAST(u AS VARCHAR) = s`";
         if (a.isTime() and b.isTime()) return if (a.isTimeOfDay() or b.isTimeOfDay())
             "a TIME compares only with another TIME or a time literal (`t > '12:00:00'`)"
+        else if (a == .ts_ns or b == .ts_ns)
+            "to compare calendar dates, cast both sides to DATE"
         else
             "times compare only in one unit; cast both sides to DATE or both to TIMESTAMP";
         return if (a.isTime() or b.isTime()) hint else "";

@@ -157,6 +157,14 @@ pub const Problem = struct {
         return self.buf[0..self.len];
     }
 
+    fn badValue(self: *Problem, s: Statement.Set, exact: bool) error{UpdateRefused} {
+        if (s.readsColumn())
+            self.set("SET {s} takes only a constant value", .{s.column})
+        else
+            self.set("SET {s}: the value is not one the column's type holds{s}", .{ s.column, if (exact) " exactly" else "" });
+        return error.UpdateRefused;
+    }
+
     fn set(self: *Problem, comptime fmt: []const u8, args: anytype) void {
         const written: []const u8 = std.fmt.bufPrint(&self.buf, fmt, args) catch self.buf[0..];
         self.len = written.len;
@@ -498,7 +506,7 @@ fn bindSets(stmt: *Statement, names: resolver.Resolver, problem: *Problem) ![]As
         }
         const physical = elem.type orelse return error.BadMetadata;
         if (physical == .INT96 or schema.isFloat16(elem)) {
-            problem.set("SET {s}: UPDATE of an {s} column is not supported", .{ s.column, if (physical == .INT96) "INT96" else "FLOAT16" });
+            problem.set("SET {s}: UPDATE of {s} column is not supported", .{ s.column, if (physical == .INT96) "an INT96" else "a FLOAT16" });
             return error.UpdateRefused;
         }
         as.* = .{ .col = col, .value = .null, .name = s.column };
@@ -514,14 +522,10 @@ fn bindSets(stmt: *Statement, names: resolver.Resolver, problem: *Problem) ![]As
                 error.OutOfMemory, error.WindowNotSupported, error.AggregateInWhere, error.SubqueryNotSupported => return err,
                 else => {},
             }
-            problem.set("SET {s}: the value is not one the column's type holds", .{s.column});
-            return error.UpdateRefused;
+            return problem.badValue(s, false);
         };
         const value = if (bound) |f| try valueOf(a, f, elem) else null;
-        as.value = value orelse {
-            problem.set("SET {s}: the value is not one the column's type holds exactly", .{s.column});
-            return error.UpdateRefused;
-        };
+        as.value = value orelse return problem.badValue(s, true);
     }
     return out;
 }
@@ -1468,6 +1472,7 @@ test "UPDATE preserves the input on refusal and short write, and the whole resul
     var problem: Problem = .{};
     const bad: TestRequest = .{ .target = target, .set = "f = f + 1", .where = "rid = 100" };
     try t.expectError(error.UpdateRefused, testRun(t.allocator, t.io, bad, &problem));
+    try t.expectEqualStrings("SET f takes only a constant value", problem.text());
     try t.expectEqualSlices(u8, original, try local_fs.readFile(a, target));
     var stmt: Statement = undefined;
     try t.expect(try stmt.init(t.allocator, sql, .{ .max_memory = 40_000_000 }));

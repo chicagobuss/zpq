@@ -839,7 +839,7 @@ pub const Programs = struct {
             return p.column(fields, reads[0]);
         }
         const rw = try p.rewriteScalars(fields, node, reads, scalar_fields);
-        var lower: Lower = .{ .arena = p.arena, .lp_arena = p.parse, .report = p.report };
+        var lower: Lower = .{ .arena = p.arena, .lp_arena = p.parse, .report = p.report, .diag = p.diag };
         const sr = resolver_mod.SchemaResolver.initSlots(try p.asConditionsSee(rw.fields), rw.reads);
         const read_meanings = try p.meaningsFor(rw.fields, rw.reads);
         const bound = try bound_expr.bindSyntaxWith(p.arena, try lower.expression(rw.node, 0), &sr, read_meanings, p.rules, p.diag, post_agg);
@@ -915,7 +915,7 @@ pub const Programs = struct {
         post_agg: []const bool,
     ) !c.ProgramId {
         const rw = try p.rewriteScalars(fields, node, reads, scalar_fields);
-        var lower: Lower = .{ .arena = p.arena, .lp_arena = p.parse, .report = p.report };
+        var lower: Lower = .{ .arena = p.arena, .lp_arena = p.parse, .report = p.report, .diag = p.diag };
         const sr = resolver_mod.SchemaResolver.initSlots(try p.asConditionsSee(rw.fields), rw.reads);
         const pred_syn = try lower.predicate(rw.node, 0);
         const read_meanings = try p.meaningsFor(fields, reads);

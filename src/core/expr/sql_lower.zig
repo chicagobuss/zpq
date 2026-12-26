@@ -3,6 +3,7 @@ const std = @import("std");
 const build_options = @import("build_options");
 const ast = @import("ast.zig");
 const Report = @import("../remote_url.zig").Report;
+const Diag = @import("../diag.zig").Diag;
 const c = @import("liteparser_c");
 const syntax = @import("syntax.zig");
 const parser = @import("parser.zig");
@@ -14,7 +15,7 @@ const lits = @import("sql_literals.zig");
 const Error = parser.Error || error{ SqlParseError, UnparseError, BadInterval, IntervalNotSupported, ExpressionInPredicate, WrongArity, UnsupportedColumnType, ModuloNotSupported };
 
 /// Whether `node` reads a column anywhere beneath it.
-fn readsColumn(node: *const c.LpNode) !bool {
+pub fn readsColumn(node: *const c.LpNode) !bool {
     const Find = struct {
         hit: bool = false,
         fn enter(v: [*c]c.LpVisitor, x: [*c]c.LpNode) callconv(.c) c_int {
@@ -52,6 +53,7 @@ pub const Lower = struct {
     lp_arena: *c.arena_t,
     /// Where it is said what is the matter, beside the error.
     report: Report = .{},
+    diag: ?*Diag = null,
     hidden: std.ArrayList(*const c.LpNode) = .empty,
     rows: std.ArrayList(syntax.RowKey) = .empty,
 
@@ -959,7 +961,12 @@ pub const Lower = struct {
                 const left: *const c.LpNode = b.left orelse return error.BadOperator;
                 const right: *const c.LpNode = b.right orelse return error.BadOperator;
                 if (b.op == c.LP_OP_IS or b.op == c.LP_OP_ISNOT) {
-                    if (right.kind != c.LP_EXPR_LITERAL_NULL) return error.BadOperator;
+                    if (right.kind != c.LP_EXPR_LITERAL_NULL) {
+                        // The parser gives each pair of spellings the same operator.
+                        const op = if (b.op == c.LP_OP_IS) "IS NOT DISTINCT FROM (or IS)" else "IS DISTINCT FROM (or IS NOT)";
+                        Diag.refuse(self.diag, "{s} requires NULL on the right", .{op});
+                        return error.BadOperator;
+                    }
                     const is_null = constantIsNull(left) orelse if (try self.foldsToValue(left)) false else null;
                     if (is_null) |yes| break :blk try self.always(yes == (b.op == c.LP_OP_IS));
                     if (left.kind == c.LP_EXPR_COLUMN_REF)

@@ -2041,6 +2041,8 @@ const Binder = struct {
 
     /// What to write if a condition can compare two types, but the keys of a join can't have them.
     fn asKeys(left: c.Meaning, right: c.Meaning) []const u8 {
+        if (left == .null_only or right == .null_only) return "an equality join cannot match a NULL key";
+        if ((left == .json and isBytes(right)) or (right == .json and isBytes(left))) return "cast the JSON key to VARCHAR";
         for ([_]c.Meaning{ left, right }) |one| if (one == .boolean)
             return "for the BOOLEAN, write CASE WHEN x THEN 1 WHEN NOT x THEN 0 END";
         if (left == .time and right == .time) return if (left.time.utc == right.time.utc)
@@ -2052,7 +2054,8 @@ const Binder = struct {
         // TIMESTAMP has microseconds, and one of nanoseconds with a zone has no CAST.
         for ([_]c.Meaning{ left, right }) |one| if (one == .timestamp and one.timestamp.unit == .nanos)
             return "in place of x = y, write x <= y AND x >= y";
-        return "cast both sides to TIMESTAMP";
+        if (left == .int96 or right == .int96 or (left == .timestamp and right == .timestamp)) return "cast both sides to TIMESTAMP";
+        return "join keys must have compatible types";
     }
 
     /// `a = b` where one reads the left side only and the other the right side only, in that order.
@@ -4760,6 +4763,11 @@ const Binder = struct {
         return std.mem.eql(u8, try b.textOf(x), try b.textOf(y));
     }
 
+    fn noDistinct(b: *Binder, name: []const u8) error{DistinctNotSupported} {
+        Diag.refuse(b.programs.diag, "{s} does not support DISTINCT", .{name});
+        return error.DistinctNotSupported;
+    }
+
     fn aggregate(b: *Binder, node: *const Node) !?Aggregate {
         if (node.kind != lp.LP_EXPR_FUNCTION or node.u.function.over != null) return null;
         const name = std.mem.span(node.u.function.name);
@@ -4781,7 +4789,7 @@ const Binder = struct {
                 }
                 break :blk if (val == 0) 0.0 else val;
             };
-            if (is_distinct) return error.DistinctNotSupported;
+            if (is_distinct) return b.noDistinct(name);
             return .{
                 .kind = .quantile_cont,
                 .arg = args[0],
@@ -4793,7 +4801,7 @@ const Binder = struct {
         if (entry.kind == .string_agg) {
             if (args.len == 1 and args[0].kind == lp.LP_EXPR_STAR) return error.StarOnlyValidInCount;
             if (args.len < 1 or args.len > 2) return error.WrongArity;
-            if (is_distinct) return error.DistinctNotSupported;
+            if (is_distinct) return b.noDistinct(name);
             const sep: []const u8 = if (args.len == 1) "," else blk: {
                 if (args[1].kind != lp.LP_EXPR_LITERAL_STRING) {
                     Diag.refuse(b.programs.diag, "the separator of {s} has to be a text in quotes", .{name});
@@ -4812,7 +4820,7 @@ const Binder = struct {
         if (entry.kind == .var_samp or entry.kind == .var_pop or entry.kind == .stddev_samp or entry.kind == .stddev_pop) {
             if (args.len == 1 and args[0].kind == lp.LP_EXPR_STAR) return error.StarOnlyValidInCount;
             if (args.len != 1) return error.WrongArity;
-            if (is_distinct) return error.DistinctNotSupported;
+            if (is_distinct) return b.noDistinct(name);
             return .{
                 .kind = entry.kind,
                 .arg = args[0],
@@ -4823,7 +4831,7 @@ const Binder = struct {
         if (entry.kind == .approx_count_distinct) {
             if (args.len == 1 and args[0].kind == lp.LP_EXPR_STAR) return error.StarOnlyValidInCount;
             if (args.len != 1) return error.WrongArity;
-            if (is_distinct) return error.DistinctNotSupported;
+            if (is_distinct) return b.noDistinct(name);
             return .{
                 .kind = .approx_count_distinct,
                 .arg = args[0],
@@ -4834,7 +4842,7 @@ const Binder = struct {
         if (entry.kind == .arg_min or entry.kind == .arg_max) {
             if (args.len != 2 or args[0].kind == lp.LP_EXPR_STAR or args[1].kind == lp.LP_EXPR_STAR)
                 return error.WrongArity;
-            if (is_distinct) return error.DistinctNotSupported;
+            if (is_distinct) return b.noDistinct(name);
             return .{
                 .kind = entry.kind,
                 .arg = args[0],

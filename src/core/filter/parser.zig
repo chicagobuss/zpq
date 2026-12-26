@@ -328,7 +328,16 @@ fn parseLeafBody(
     if (try topLevelIndexOf(expr, " BETWEEN ")) |i| {
         return parseBetween(expr, i, " BETWEEN ".len);
     }
-    return parseComparisonLeaf(arena, expr);
+    return parseComparisonLeaf(arena, expr) catch |err| {
+        if (err == error.BadOperator and diag != null) {
+            var cur: Cursor = .{ .src = expr };
+            while (cur.nextWord() catch null) |w| if (w.start > 0 and isKeyword(expr, w, "ILIKE")) {
+                Diag.refuse(diag, "--filter does not support ILIKE. For an ASCII pattern, use ILIKE in a SQL WHERE clause with -q", .{});
+                break;
+            };
+        }
+        return err;
+    };
 }
 
 /// Recognise a trailing ` IS NULL` / ` IS NOT NULL` (case-insensitive).

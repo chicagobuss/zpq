@@ -439,6 +439,10 @@ test "bind: types that don't go together are named, the innermost first" {
             .{ .name = "tm", .meaning = .{ .time = .{ .unit = .micros, .utc = false } } },
             .{ .name = "ts", .meaning = .{ .timestamp = .{ .unit = .micros, .utc = false } } },
             .{ .name = "t96", .meaning = .int96 },
+            .{ .name = "js", .meaning = .json },
+            .{ .name = "nil", .meaning = .null_only, .nullable = true },
+            .{ .name = "ms", .meaning = .{ .timestamp = .{ .unit = .millis, .utc = false } } },
+            .{ .name = "ns", .meaning = .{ .timestamp = .{ .unit = .nanos, .utc = true } } },
         };
         fn desc(_: ?*anyopaque, _: std.mem.Allocator, _: []const u8) !c.Source {
             return .{ .name = "f", .schema = schema, .versions = &.{"1"}, .replayable = true };
@@ -491,6 +495,22 @@ test "bind: types that don't go together are named, the innermost first" {
         const sql = try std.fmt.allocPrint(a, "SELECT {s} AS v FROM f", .{expr});
         try t.expectError(error.IntervalNotSupported, bind.bind(a, &programs, .{ .describe = Files.desc }, sql, .{}));
         try t.expect(std.mem.startsWith(u8, diag.detail.refused.get(), "INTERVAL is supported only"));
+    }
+    const join = "SELECT x.i FROM f x JOIN f y ON ";
+    for ([_][3][]const u8{
+        .{ "x.s = y.js", "cast the JSON key to VARCHAR", "x.s = CAST(y.js AS VARCHAR)" },
+        .{ "x.js = y.b", "cast the JSON key to VARCHAR", "CAST(x.js AS VARCHAR) = y.b" },
+        .{ "x.nil = y.i", "an equality join cannot match a NULL key", "" },
+        .{ "x.d = y.ns", "to compare calendar dates, cast both sides to DATE", "CAST(x.d AS DATE) = CAST(y.ns AS DATE)" },
+        .{ "x.ns = y.ms", "to compare calendar dates, cast both sides to DATE", "CAST(x.ns AS DATE) = CAST(y.ms AS DATE)" },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        diag = .{};
+        const sql = try std.mem.concat(a, u8, &.{ join, case[0] });
+        try t.expectError(error.JoinKeyTypeMismatch, bind.bind(a, &programs, .{ .describe = Files.desc }, sql, .{}));
+        try t.expect(diag.detail == .type_mismatch);
+        try t.expectEqualStrings(case[1], diag.detail.type_mismatch.hint);
+        if (case[2].len > 0) _ = try bind.bind(a, &programs, .{ .describe = Files.desc }, try std.mem.concat(a, u8, &.{ join, case[2] }), .{});
     }
 }
 
@@ -2130,6 +2150,14 @@ test "plan: a form of SQL that says something in another way means the same" {
 test "plan: a form of SQL that can't be run says which one it is" {
     for ([_]struct { []const u8, anyerror, []const u8 }{
         .{ "SELECT DISTINCT ON (a) a, b FROM t", error.DistinctNotSupported, "DISTINCT ON" },
+        .{ "SELECT string_agg(DISTINCT b) FROM t", error.DistinctNotSupported, "string_agg does not support DISTINCT" },
+        .{ "SELECT median(DISTINCT a) FROM t", error.DistinctNotSupported, "median does not support DISTINCT" },
+        .{ "SELECT var_samp(DISTINCT d) FROM t", error.DistinctNotSupported, "var_samp does not support DISTINCT" },
+        .{ "SELECT arg_min(DISTINCT a, d) FROM t", error.DistinctNotSupported, "arg_min does not support DISTINCT" },
+        .{ "SELECT arg_max(DISTINCT a, d) FROM t", error.DistinctNotSupported, "arg_max does not support DISTINCT" },
+        .{ "SELECT approx_count_distinct(DISTINCT a) FROM t", error.DistinctNotSupported, "approx_count_distinct does not support DISTINCT" },
+        .{ "SELECT a FROM t WHERE a IS DISTINCT FROM 1", error.BadOperator, "IS DISTINCT FROM" },
+        .{ "SELECT a FROM t WHERE a IS NOT DISTINCT FROM 1", error.BadOperator, "IS NOT DISTINCT FROM" },
         .{ "WITH RECURSIVE x AS (SELECT a FROM t) SELECT a FROM x", error.CteRecursive, "WITH RECURSIVE" },
         .{ "SELECT a FROM t LIMIT -1", error.LimitNotSupported, "LIMIT and OFFSET" },
         .{ "SELECT a FROM t LIMIT 1 + 1", error.LimitNotSupported, "LIMIT and OFFSET" },
@@ -5463,6 +5491,10 @@ test "plan: native ILIKE and NOT ILIKE parse, bind, keep ilike usable as name, a
     try t.expectEqualStrings("SELECT s FROM t WHERE NOT s ILIKE 'bar_'", std.mem.span(lp.lp_ast_to_sql(r2, parse)));
 
     // 2. Bind through engine, plus `ilike` / `ILIKE` as column name, table alias, and column alias.
+    var flag_diag: Diag = .{};
+    try t.expectError(error.BadOperator, filter_parser.parseSyntaxWithDiag(a, "s ILIKE 'a%'", &flag_diag));
+    try t.expect(flag_diag.detail == .refused);
+    try t.expectEqualStrings("--filter does not support ILIKE. For an ASCII pattern, use ILIKE in a SQL WHERE clause with -q", flag_diag.detail.refused.get());
     const Il = struct {
         const schema: c.Schema = &.{
             .{ .name = "s", .meaning = .text },
@@ -5478,6 +5510,8 @@ test "plan: native ILIKE and NOT ILIKE parse, bind, keep ilike usable as name, a
     for ([_][]const u8{
         "SELECT s FROM t WHERE s ILIKE 'a%'",
         "SELECT s FROM t WHERE s NOT ILIKE 'b%'",
+        "SELECT s FROM t WHERE n IS DISTINCT FROM NULL",
+        "SELECT s FROM t WHERE n IS NOT DISTINCT FROM NULL",
         "SELECT s FROM t WHERE upper(s) ILIKE 'a%'",
         "SELECT s FROM t WHERE CASE WHEN s ILIKE 'a%' THEN 1 ELSE 0 END = 1",
         "SELECT ilike AS ILIKE FROM t ilike WHERE ilike = 'x'",

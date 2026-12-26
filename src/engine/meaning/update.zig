@@ -8,7 +8,7 @@ const bind = @import("bind.zig");
 const tree = @import("tree.zig");
 const admission = @import("../../core/expr/parse_admit.zig");
 const Diag = @import("../../core/diag.zig").Diag;
-const Lower = @import("../../core/expr/sql_lower.zig").Lower;
+const sql_lower = @import("../../core/expr/sql_lower.zig");
 pub const Resolver = @import("../../core/resolver.zig").Resolver;
 
 pub const Parsed = struct {
@@ -20,6 +20,12 @@ pub const Parsed = struct {
 pub const Set = struct {
     column: []const u8,
     assignment: ?*tree.Node,
+
+    /// For the message when SET fails. The left side always names a column.
+    pub fn readsColumn(s: Set) bool {
+        const eq = s.assignment orelse return false;
+        return sql_lower.readsColumn(eq.u.binary.right) catch false;
+    }
 };
 
 /// Leave other statements, including malformed ones, to the ordinary SQL entry point.
@@ -92,7 +98,7 @@ pub fn condition(p: *Programs, source: c.Source, resolver: Resolver, path: ?[]co
     var names: struct {
         resolver: Resolver,
         select: ?bind.OneFile,
-        lower: Lower,
+        lower: sql_lower.Lower,
         diag: ?*Diag,
         schema: c.Schema,
         columns: std.ArrayList(c.ColumnId) = .empty,

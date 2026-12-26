@@ -20,30 +20,19 @@ pub const core = struct {
     pub const spawn = @import("core/spawn.zig");
     pub const stack_guard = @import("core/stack_guard.zig");
     pub const limits = @import("core/limits.zig");
-    pub const rules = @import("core/rules.zig");
-    pub const resolver = @import("core/resolver.zig");
-    pub const huge_pages = @import("core/huge_pages.zig");
     pub const memory = @import("core/memory.zig");
     pub const filter = struct {
-        pub const ast = @import("core/filter/ast.zig");
-        pub const encoded = @import("core/filter/encoded.zig");
         pub const parser = @import("core/filter/parser.zig");
-        pub const prune = @import("core/filter/prune.zig");
         pub const membership = @import("core/filter/membership.zig");
-        pub const in_set = @import("core/filter/in_set.zig");
     };
     pub const expr = struct {
         pub const syntax = @import("core/expr/syntax.zig");
         pub const syntax_json = @import("core/expr/syntax_json.zig");
-        pub const ast = @import("core/expr/ast.zig");
         pub const parser = @import("core/expr/parser.zig");
-        pub const parse_admit = @import("core/expr/parse_admit.zig");
         pub const agg = @import("core/expr/aggregate/types.zig");
     };
     pub const system = @import("core/system.zig");
-    pub const bytes = @import("core/bytes.zig");
     pub const csv = struct {
-        pub const scan = @import("core/csv/scan.zig");
         pub const types = @import("core/csv/types.zig");
         pub const plan = @import("core/csv/plan.zig");
     };
@@ -55,21 +44,11 @@ pub const core = struct {
     pub const parquet = struct {
         pub const metadata = @import("core/parquet/metadata.zig");
         pub const schema_tree = @import("core/parquet/schema_tree.zig");
-        pub const snappy = @import("core/parquet/snappy.zig");
-        pub const lz4 = @import("core/parquet/lz4.zig");
         pub const compression = @import("core/parquet/compression.zig");
-        pub const page = @import("core/parquet/page.zig");
         pub const column = @import("core/parquet/column.zig");
         pub const decimal = @import("core/parquet/decimal.zig");
         pub const statistics = @import("core/parquet/statistics.zig");
         pub const bloom = @import("core/parquet/bloom.zig");
-        pub const int96 = @import("core/parquet/int96.zig");
-        pub const encoding = struct {
-            pub const plain = @import("core/parquet/encoding/plain.zig");
-            pub const hybrid_rle = @import("core/parquet/encoding/hybrid_rle.zig");
-            pub const rle_dict = @import("core/parquet/encoding/rle_dict.zig");
-            pub const delta_byte_array = @import("core/parquet/encoding/delta_byte_array.zig");
-        };
     };
 };
 
@@ -88,12 +67,10 @@ pub const io = struct {
     pub const azure_auth = @import("io/azure_auth.zig");
     pub const fake_azure = if (@import("builtin").is_test) @import("io/fake_azure.zig") else struct {};
     pub const fake_s3 = if (@import("builtin").is_test) @import("io/fake_s3.zig") else struct {};
-    pub const http = @import("io/http.zig");
     pub const s3 = @import("io/s3.zig");
     pub const same_object = @import("io/same_object.zig");
     pub const pool = @import("io/pool.zig");
     pub const invoke = @import("io/invoke.zig");
-    pub const multipart_sink = @import("io/multipart_sink.zig");
     pub const meta_cache = @import("io/meta_cache.zig");
     pub const retry = @import("io/retry.zig");
 };

@@ -133,4 +133,5 @@ by them. For correct statistics, add `--parquet-version v1` to this command. zpq
 can. Files with nested columns, INT96 timestamps or FLOAT16 it still copies, without their statistics.
 
 Any plain copy can keep the statistics of the original file, also those in the page headers. If they are incorrect, they
-stay so. With `--scan-all` the copy leaves them out.
+stay so. With `--scan-all` the copy leaves them out, and also the footer's `encoding_stats`, which count how the pages
+are encoded.

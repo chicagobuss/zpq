@@ -758,8 +758,6 @@ pub const Client = struct {
     host: []u8, // owned, in client_arena
     addrs: []const tls.Ipv4, // owned, in client_arena
     conn: ?tls.Connection,
-    /// Receives a failed LIST's S3 answer; null when the caller has no diagnostic.
-    diag: ?*diag_mod.Diag = null,
 
     pub fn init(
         client_arena: std.mem.Allocator,
@@ -836,29 +834,6 @@ pub const Client = struct {
         if (response.body_failure != null) self.deinit();
         return response;
     }
-
-    /// One ListObjectsV2 page. Reuses the cached TLS connection.
-    /// Caller drives pagination — pass the previous response's
-    /// `next_token` back in to fetch the next page; null = first page.
-    /// `prefix` is sent verbatim (URL-encoded by us); empty string lists
-    /// the whole bucket (bounded by max_keys).
-    pub fn list(
-        self: *Client,
-        req_arena: std.mem.Allocator,
-        prefix: []const u8,
-        max_keys: u32,
-        continuation_token: ?[]const u8,
-    ) Error!ListPage {
-        if (self.creds.azure == null and directoryBucketZone(self.bucket) != null and prefix.len != 0 and !std.mem.endsWith(u8, prefix, "/")) {
-            diag_mod.setS3Failure(self.diag, transportFailure(.ListObjectsV2, self.bucket, prefix, error.DirectoryBucketInvalidPrefix));
-            return error.DirectoryBucketInvalidPrefix;
-        }
-        if (self.conn == null) {
-            self.conn = try connect(self.client_arena, self.creds, self.addrs, self.host);
-        }
-        if (self.creds.azure != null) return try sendAzureList(req_arena, self, prefix, max_keys, continuation_token);
-        return try sendListV2(req_arena, self, prefix, max_keys, continuation_token);
-    }
 };
 
 pub const ListEntry = struct {
@@ -868,8 +843,7 @@ pub const ListEntry = struct {
 
 pub const ListPage = struct {
     entries: []const ListEntry,
-    /// Set when the response had `<IsTruncated>true</IsTruncated>` —
-    /// pass back to `Client.list` for the next page.
+    /// Non-empty continuation token or marker for the next page, or null when the list ends.
     next_token: ?[]const u8,
 };
 
@@ -891,36 +865,6 @@ pub const ListCursor = struct {
         return true;
     }
 };
-
-/// List every key under `prefix`. Drives pagination internally; for
-/// prefixes with > 1000 keys this issues multiple round-trips.
-pub fn listAll(
-    req_arena: std.mem.Allocator,
-    client: *Client,
-    prefix: []const u8,
-) Error![]const ListEntry {
-    var all: std.ArrayList(ListEntry) = .empty;
-    var cursor: ListCursor = .{};
-    while (true) {
-        const page = try client.list(req_arena, prefix, 1000, cursor.token);
-        try all.appendSlice(req_arena, page.entries);
-        const more = cursor.advance(req_arena, page.next_token) catch |err| {
-            if (err != error.OutOfMemory) {
-                diag_mod.setS3Failure(client.diag, transportFailureFor(.ListObjectsV2, client.creds.provider(), client.bucket, prefix, err));
-            }
-            return err;
-        };
-        if (!more) break;
-    }
-    if (directoryBucketZone(client.bucket) != null) {
-        std.sort.pdq(ListEntry, all.items, {}, struct {
-            fn less(_: void, a: ListEntry, b: ListEntry) bool {
-                return std.mem.lessThan(u8, a.key, b.key);
-            }
-        }.less);
-    }
-    return all.items;
-}
 
 /// Single-shot S3 GET. Convenience wrapper for one-off fetches.
 /// For multiple GETs against the same bucket, use Client which keeps
@@ -1184,7 +1128,7 @@ pub fn requestViaPool(
     }
 }
 
-/// Every key under `prefix`, as `listAll` finds them, over connections from the supplied pool and under the retry
+/// Every key under `prefix`, over connections from the supplied pool and under the retry
 /// policy of `requestViaPool`. A directory bucket gives its keys in no particular order. `failure` says why there is no
 /// list, if a request was refused or got no answer.
 pub fn listViaPool(
@@ -1670,122 +1614,6 @@ fn buildAndSend(
     else
         http.sendRequest(req_arena, conn, request);
     return withRequestSecrets(try response, creds);
-}
-
-/// Issue a ListObjectsV2 request and parse one page of `<Contents>`
-/// entries plus an optional `<NextContinuationToken>`. Pagination
-/// driver lives in `listAll`; this is the single-RT primitive.
-fn sendListV2(
-    req_arena: std.mem.Allocator,
-    client: *Client,
-    prefix: []const u8,
-    max_keys: u32,
-    continuation_token: ?[]const u8,
-) Error!ListPage {
-    const creds = try sessionCredentials(req_arena, client.creds, client.bucket, .read_only);
-    const host = client.host;
-    const bucket = client.bucket;
-    // Path: virtual-hosted is "/"; path-style (R2 / endpoint override /
-    // dotted bucket) is "/<bucket>". Same logic as `pathFor` for an empty key.
-    const list_path: []const u8 = if (virtualHosted(creds, bucket))
-        "/"
-    else
-        try std.fmt.allocPrint(req_arena, "/{s}", .{bucket});
-
-    // SigV4 canonical query string: params URL-encoded, sorted by key.
-    // Three params (continuation-token, list-type, max-keys, prefix —
-    // sorted: c, l, m, p). Prefix encoded; the rest are tokens.
-    const encoded_prefix = try urlEncodeForQuery(req_arena, prefix);
-    const max_keys_str = try std.fmt.allocPrint(req_arena, "{d}", .{max_keys});
-    const query = if (continuation_token) |tok| blk: {
-        const enc = try urlEncodeForQuery(req_arena, tok);
-        break :blk try std.fmt.allocPrint(req_arena, "continuation-token={s}&list-type=2&max-keys={s}&prefix={s}", .{ enc, max_keys_str, encoded_prefix });
-    } else try std.fmt.allocPrint(req_arena, "list-type=2&max-keys={s}&prefix={s}", .{ max_keys_str, encoded_prefix });
-
-    const signer = creds.signer();
-    const signed = signer.sign(
-        req_arena,
-        "GET",
-        host,
-        list_path,
-        query,
-        &.{},
-        "",
-        .{ .use_unsigned_payload = true },
-    ) catch |err| return signFailure(err);
-
-    var req_headers: std.ArrayList(http.Header) = .empty;
-    defer req_headers.deinit(req_arena);
-    for (signed) |h| try req_headers.append(req_arena, .{ .name = h.name, .value = h.value });
-
-    const path_with_query = try std.fmt.allocPrint(req_arena, "{s}?{s}", .{ list_path, query });
-
-    const resp = try http.sendRequest(req_arena, &client.conn.?, .{
-        .method = .GET,
-        .host = host,
-        .path = path_with_query,
-        .headers = req_headers.items,
-    });
-    if (resp.status != 200) {
-        const r = refusal(.ListObjectsV2, bucket, prefix, resp, creds);
-        diag_mod.setS3Failure(client.diag, r.failure);
-        return r.err;
-    }
-
-    return parseListV2Body(req_arena, resp.body) catch |err| {
-        if (err != error.OutOfMemory) diag_mod.setS3Failure(client.diag, transportFailure(.ListObjectsV2, bucket, prefix, err));
-        return err;
-    };
-}
-
-/// Issue an Azure Blob `List Blobs` request (`?comp=list&restype=container`) and parse `<Blob>` entries plus `<NextMarker>`.
-fn sendAzureList(
-    req_arena: std.mem.Allocator,
-    client: *Client,
-    prefix: []const u8,
-    max_keys: u32,
-    marker: ?[]const u8,
-) Error!ListPage {
-    const az = client.creds.azure.?;
-    const host = client.host;
-    const bucket = client.bucket;
-    const list_path: []const u8 = if (az.path_prefix.len > 0)
-        try std.fmt.allocPrint(req_arena, "{s}/{s}", .{ az.path_prefix, bucket })
-    else
-        try std.fmt.allocPrint(req_arena, "/{s}", .{bucket});
-
-    // Query params sorted alphabetically by key (comp, marker, maxresults, prefix, restype).
-    var q: std.ArrayList(u8) = .empty;
-    try q.appendSlice(req_arena, "comp=list");
-    if (marker) |tok| {
-        try q.appendSlice(req_arena, "&marker=");
-        try q.appendSlice(req_arena, try urlEncodeForQuery(req_arena, tok));
-    }
-    try q.print(req_arena, "&maxresults={d}", .{@min(max_keys, 5000)});
-    if (prefix.len > 0) {
-        try q.appendSlice(req_arena, "&prefix=");
-        try q.appendSlice(req_arena, try urlEncodeForQuery(req_arena, prefix));
-    }
-    try q.appendSlice(req_arena, "&restype=container");
-
-    const auth = azure_auth.authorizeRequest(req_arena, null, az, "GET", list_path, q.items, &.{}, 0, .{}) catch |err|
-        return mapAzureAuthError(err);
-
-    const resp = withAzureSecret(try http.sendRequest(req_arena, &client.conn.?, .{
-        .method = .GET,
-        .host = host,
-        .path = auth.target,
-        .headers = auth.headers,
-    }), auth.secret);
-    if (resp.status != 200) {
-        const r = refusal(.ListObjectsV2, bucket, prefix, resp, client.creds);
-        diag_mod.setS3Failure(client.diag, r.failure);
-        return r.err;
-    }
-    return parseAzureListBody(req_arena, resp.body) catch |err| {
-        if (err != error.OutOfMemory) diag_mod.setS3Failure(client.diag, transportFailureFor(.ListObjectsV2, .azure, bucket, prefix, err));
-        return err;
-    };
 }
 
 /// Parse one Azure Blob `List Blobs` XML page under the shared list-completeness rule.
@@ -2585,7 +2413,12 @@ test "S3 Express session shared by concurrent callers and survives cancellation"
     const head = try client.head(a, "dir/file");
     try testing.expectEqual(@as(u16, 200), head.status);
     try testing.expectEqualStrings("8", head.header("Content-Length").?);
-    const entries = try listAll(a, &client, "dir/");
+    var pool: Pool(4) = undefined;
+    try pool.init(testing.allocator);
+    defer pool.deinit();
+    var failure: ?S3Failure = null;
+    const entries = try listViaPool(testing.io, &pool, a, creds, bucket, "dir/", &failure);
+    try testing.expect(failure == null);
     try testing.expectEqual(@as(usize, 1), entries.len);
     try testing.expectEqualStrings("dir/file", entries[0].key);
     session_mutex.lockUncancelable(session_io);
@@ -2598,9 +2431,6 @@ test "S3 Express session shared by concurrent callers and survives cancellation"
     while (current.refreshing) current.done.waitUncancelable(session_io, &session_mutex);
     session_mutex.unlock(session_io);
     _ = try sessionCredentials(a, creds, bucket, .read_write);
-    var pool: Pool(4) = undefined;
-    try pool.init(testing.allocator);
-    defer pool.deinit();
     const response = try putViaPool(testing.io, &pool, a, creds, .{ .bucket = bucket, .key = "dir/new" }, "data");
     try testing.expectEqual(@as(u16, 200), response.status);
     fake.lock();
@@ -2609,7 +2439,7 @@ test "S3 Express session shared by concurrent callers and survives cancellation"
     try testing.expect(!fake.session_bad_signature);
 }
 
-test "S3 Express listing sorts keys and rejects a non-directory prefix" {
+test "S3 Express listViaPool rejects a non-directory prefix" {
     var fake: fake_s3.FakeS3 = undefined;
     try fake.start(testing.allocator);
     defer fake.deinit();
@@ -2620,12 +2450,16 @@ test "S3 Express listing sorts keys and rejects a non-directory prefix" {
     const creds: Credentials = .{ .access_key = "ak", .secret_key = "sk", .region = "us-west-2", .endpoint = try std.fmt.bufPrint(&endpoint_buf, "http://127.0.0.1:{d}", .{fake.port}) };
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    var client = try Client.init(arena.allocator(), creds, "test--usw2-az1--x-s3");
-    defer client.deinit();
-    try testing.expectError(error.DirectoryBucketInvalidPrefix, client.list(arena.allocator(), "dir/prefix", 100, null));
-    const entries = try listAll(arena.allocator(), &client, "dir/");
-    try testing.expectEqualStrings("dir/a", entries[0].key);
-    try testing.expectEqualStrings("dir/z", entries[1].key);
+    var pool: Pool(4) = undefined;
+    try pool.init(testing.allocator);
+    defer pool.deinit();
+    var failure: ?S3Failure = null;
+    try testing.expectError(error.DirectoryBucketInvalidPrefix, listViaPool(testing.io, &pool, arena.allocator(), creds, "test--usw2-az1--x-s3", "dir/prefix", &failure));
+    const entries = try listViaPool(testing.io, &pool, arena.allocator(), creds, "test--usw2-az1--x-s3", "dir/", &failure);
+    try testing.expect(failure == null);
+    try testing.expectEqual(@as(usize, 2), entries.len);
+    try testing.expectEqualStrings("dir/z", entries[0].key);
+    try testing.expectEqualStrings("dir/a", entries[1].key);
 }
 
 test "S3 Express errors redact the session used by the request" {
@@ -3228,7 +3062,7 @@ test "S3 list pagination: multi-page succeeds once per key; cut-off, missing tok
     defer arena_state.deinit();
     const a = arena_state.allocator();
 
-    // 1. Multi-page ordinary list (5 keys, 2 per page -> 3 requests, every file once) via both listViaPool and listAll.
+    // 1. Multi-page ordinary list (5 keys, 2 per page -> 3 requests, every file once) via listViaPool.
     {
         var fake: fake_s3.FakeS3 = undefined;
         try fake.start(gpa);
@@ -3251,14 +3085,6 @@ test "S3 list pagination: multi-page succeeds once per key; cut-off, missing tok
         try testing.expectEqual(keys.len, pooled.len);
         for (keys, pooled) |want, got| try testing.expectEqualStrings(want, got.key);
 
-        fake.lists = 0;
-        var client = try Client.init(a, creds, "bkt");
-        defer client.deinit();
-        const direct = try listAll(a, &client, "dir/");
-        try testing.expectEqual(@as(u32, 3), fake.lists);
-        try testing.expectEqual(keys.len, direct.len);
-        for (keys, direct) |want, got| try testing.expectEqualStrings(want, got.key);
-
         // Empty match returns 0 entries cleanly in 1 request.
         fake.lists = 0;
         const none = try listViaPool(testing.io, &pool, a, creds, "bkt", "none/", &failure);
@@ -3272,14 +3098,6 @@ test "S3 list pagination: multi-page succeeds once per key; cut-off, missing tok
         try testing.expectEqual(@as(u32, 3), fake.lists);
         try testing.expectEqual(keys.len, pooled_false.len);
         for (keys, pooled_false) |want, got| try testing.expectEqualStrings(want, got.key);
-
-        fake.lists = 0;
-        var client2 = try Client.init(a, creds, "bkt");
-        defer client2.deinit();
-        const direct_false = try listAll(a, &client2, "dir/");
-        try testing.expectEqual(@as(u32, 3), fake.lists);
-        try testing.expectEqual(keys.len, direct_false.len);
-        for (keys, direct_false) |want, got| try testing.expectEqualStrings(want, got.key);
     }
 
     // 2. Fault cases over loopback HTTP: unframed truncation, IsTruncated without token, repeated token, and empty token.
@@ -3343,25 +3161,9 @@ test "S3 list pagination: multi-page succeeds once per key; cut-off, missing tok
             try testing.expect(failure != null);
             try testing.expectEqual(want_err, failure.?.err.?);
             try testing.expectEqual(case.want_calls, fake.lists);
-
-            fake.lists = 0;
-            var diag: diag_mod.Diag = .{};
-            var client = try Client.init(a, creds, "bkt");
-            defer client.deinit();
-            client.diag = &diag;
-            try testing.expectError(want_err, listAll(a, &client, "dir/"));
-            try testing.expectEqual(case.want_calls, fake.lists);
-            try testing.expect(diag.detail == .s3_request);
         } else {
             const got = try listViaPool(testing.io, &pool, a, creds, "bkt", "dir/", &failure);
             try testing.expectEqual(case.want_entries, got.len);
-            try testing.expectEqual(case.want_calls, fake.lists);
-
-            fake.lists = 0;
-            var client = try Client.init(a, creds, "bkt");
-            defer client.deinit();
-            const direct = try listAll(a, &client, "dir/");
-            try testing.expectEqual(case.want_entries, direct.len);
             try testing.expectEqual(case.want_calls, fake.lists);
         }
     }

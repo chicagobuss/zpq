@@ -2016,7 +2016,7 @@ test "Azure list pagination: multi-page returns every blob once; cut-off reply a
         try t.expectEqual(@as(u32, 1), f.server.lists);
     }
 
-    // 2. Cut-off unframed reply and repeated <NextMarker> both fail with BadResponse on pooled and Client.listAll paths.
+    // 2. Cut-off unframed reply and repeated <NextMarker> both fail with BadResponse on the pooled path.
     const cases = [_]struct { body: []const u8, unframed: bool, want_calls: u32 }{
         .{
             .body = "<?xml version=\"1.0\"?><EnumerationResults><Blobs><Blob><Name>d/01.parquet</Name><Properties><Content-Length>10</Content-Length></Properties></Blob><Blob><Name>d/02.par",
@@ -2045,14 +2045,5 @@ test "Azure list pagination: multi-page returns every blob once; cut-off reply a
         try t.expectEqual(case.want_calls, f.server.lists);
         try t.expect(dg.detail == .s3_request);
         try t.expectEqual(error.BadResponse, dg.detail.s3_request.err.?);
-
-        f.server.lists = 0;
-        const s3 = @import("../../io/s3.zig");
-        const parsed = try s3.Url.parse("az://ctr/d/placeholder");
-        const creds = try s3.Credentials.fromEnvForUrl(a, f.transport.env, parsed);
-        var client = try s3.Client.init(a, creds, parsed.bucket);
-        defer client.deinit();
-        try t.expectError(error.BadResponse, s3.listAll(a, &client, "d/"));
-        try t.expectEqual(case.want_calls, f.server.lists);
     }
 }

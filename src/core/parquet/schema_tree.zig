@@ -539,101 +539,218 @@ fn readFile(arena: std.mem.Allocator, path: []const u8) ![]u8 {
     return metadata.readFileSlice(path, arena);
 }
 
-test "build tree from flat fixture (benchmark_100mb.parquet)" {
+/// In-memory LIST<STRUCT{ts, code}> schema beside flat leaves (`id`, `score`):
+/// `events.list.element.{ts,code}` has two repeated siblings with max_def=4, max_rep=1, and 4-part paths.
+fn listOfStructSchema() [8]schema.SchemaElement {
+    const base: schema.SchemaElement = .{
+        .type = null,
+        .type_length = null,
+        .repetition_type = null,
+        .name = "",
+        .num_children = null,
+        .scale = null,
+        .precision = null,
+        .field_id = null,
+    };
+    var root = base;
+    root.name = "schema";
+    root.num_children = 3;
+
+    var id = base;
+    id.type = .INT64;
+    id.repetition_type = .OPTIONAL;
+    id.name = "id";
+
+    var score = base;
+    score.type = .DOUBLE;
+    score.repetition_type = .OPTIONAL;
+    score.name = "score";
+
+    var events = base;
+    events.repetition_type = .OPTIONAL;
+    events.name = "events";
+    events.converted_type = .LIST;
+    events.num_children = 1;
+
+    var list = base;
+    list.repetition_type = .REPEATED;
+    list.name = "list";
+    list.num_children = 1;
+
+    var element = base;
+    element.repetition_type = .OPTIONAL;
+    element.name = "element";
+    element.num_children = 2;
+
+    var ts = base;
+    ts.type = .INT64;
+    ts.repetition_type = .OPTIONAL;
+    ts.name = "ts";
+
+    var code = base;
+    code.type = .INT32;
+    code.repetition_type = .OPTIONAL;
+    code.name = "code";
+
+    return .{ root, id, score, events, list, element, ts, code };
+}
+
+test "build tree from flat fixture (nullable_mix.parquet)" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const file_bytes = readFile(arena, "data/benchmark_100mb.parquet") catch |err| {
-        if (err == error.FileNotFound) return error.SkipZigTest;
-        return err;
-    };
+    const file_bytes = try readFile(arena, "ci/fixtures/parquet/nullable_mix.parquet");
     const meta = try metadata.open(arena, file_bytes);
     const tree = try SchemaTree.build(arena, meta.schema.items);
 
-    // Flat fixture: 27 leaves, all top-level, max_def == 1, max_rep == 0.
-    try testing.expectEqual(@as(usize, 27), tree.leaves.len);
-    try testing.expectEqual(@as(usize, 27), tree.root.children.len);
+    // Flat fixture: 11 leaves, all top-level OPTIONAL, max_def == 1, max_rep == 0.
+    try testing.expectEqual(@as(usize, 11), tree.leaves.len);
+    try testing.expectEqual(@as(usize, 11), tree.root.children.len);
     for (tree.leaves) |leaf| {
-        try testing.expectEqual(@as(u8, 1), leaf.max_def); // Polars writes everything OPTIONAL
+        try testing.expectEqual(@as(u8, 1), leaf.max_def);
         try testing.expectEqual(@as(u8, 0), leaf.max_rep);
         try testing.expectEqual(@as(usize, 1), leaf.path.len);
     }
 }
 
-test "build tree from nested fixture (nested_edges.parquet)" {
+test "build tree from nested fixtures (LIST, STRUCT, and MAP)" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const file_bytes = readFile(arena, "data/nested_edges.parquet") catch |err| {
-        if (err == error.FileNotFound) {
-            std.debug.print("skipping: data/nested_edges.parquet not present\n", .{});
-            return error.SkipZigTest;
+
+    // null_pages.parquet: flat (id, v), STRUCT (s.a, s.b), LIST (l.list.element).
+    {
+        const file_bytes = try readFile(arena, "ci/fixtures/parquet/null_pages.parquet");
+        const meta = try metadata.open(arena, file_bytes);
+        const tree = try SchemaTree.build(arena, meta.schema.items);
+        try testing.expectEqual(@as(usize, 5), tree.leaves.len);
+        try testing.expectEqual(@as(usize, 4), tree.root.children.len);
+
+        const id = tree.leaves[0];
+        try testing.expectEqualStrings("id", id.name);
+        try testing.expectEqual(@as(u8, 1), id.max_def);
+        try testing.expectEqual(@as(u8, 0), id.max_rep);
+        try testing.expectEqual(@as(usize, 1), id.path.len);
+
+        const s_a = tree.leaves[2];
+        try testing.expectEqualStrings("a", s_a.name);
+        try testing.expectEqual(@as(u8, 2), s_a.max_def);
+        try testing.expectEqual(@as(u8, 0), s_a.max_rep);
+        try testing.expectEqual(@as(usize, 2), s_a.path.len);
+        try testing.expectEqualStrings("s", s_a.path[0]);
+
+        const list_leaf = tree.leaves[4];
+        try testing.expectEqual(@as(u8, 3), list_leaf.max_def);
+        try testing.expectEqual(@as(u8, 1), list_leaf.max_rep);
+        try testing.expectEqual(@as(usize, 3), list_leaf.path.len);
+        try testing.expectEqualStrings("l", list_leaf.path[0]);
+    }
+
+    // nested_key_shape.parquet: MAP (tags.key_value.{key REQUIRED, value OPTIONAL}) + 4 flat leaves.
+    {
+        const file_bytes = try readFile(arena, "ci/fixtures/parquet/nested_key_shape.parquet");
+        const meta = try metadata.open(arena, file_bytes);
+        const tree = try SchemaTree.build(arena, meta.schema.items);
+        try testing.expectEqual(@as(usize, 6), tree.leaves.len);
+        try testing.expectEqual(@as(usize, 5), tree.root.children.len);
+
+        const map_key = tree.leaves[0];
+        try testing.expectEqualStrings("key", map_key.name);
+        try testing.expectEqual(@as(u8, 2), map_key.max_def);
+        try testing.expectEqual(@as(u8, 1), map_key.max_rep);
+        try testing.expectEqualStrings("tags", map_key.path[0]);
+
+        const map_val = tree.leaves[1];
+        try testing.expectEqualStrings("value", map_val.name);
+        try testing.expectEqual(@as(u8, 3), map_val.max_def);
+        try testing.expectEqual(@as(u8, 1), map_val.max_rep);
+    }
+
+    // struct_fields.parquet: REQUIRED top-level, nested OPTIONAL struct (st.deep.{x,r}), REQUIRED struct (req.{n,o}).
+    {
+        const file_bytes = try readFile(arena, "ci/fixtures/parquet/struct_fields.parquet");
+        const meta = try metadata.open(arena, file_bytes);
+        const tree = try SchemaTree.build(arena, meta.schema.items);
+        try testing.expectEqual(@as(usize, 8), tree.leaves.len);
+        try testing.expectEqual(@as(usize, 3), tree.root.children.len);
+
+        try testing.expectEqual(@as(u8, 0), tree.leaves[0].max_def); // id REQUIRED
+        try testing.expectEqual(@as(u8, 3), tree.leaves[3].max_def); // st.deep.x OPTIONAL
+        try testing.expectEqual(@as(u8, 2), tree.leaves[4].max_def); // st.deep.r REQUIRED inside optional groups
+        try testing.expectEqual(@as(u8, 0), tree.leaves[6].max_def); // req.n REQUIRED inside REQUIRED group
+        try testing.expectEqual(@as(u8, 1), tree.leaves[7].max_def); // req.o OPTIONAL inside REQUIRED group
+    }
+
+    // In-memory LIST<STRUCT{ts, code}>: two repeated siblings with max_def=4, max_rep=1, and 4-part paths.
+    {
+        const elems = listOfStructSchema();
+        const tree = try SchemaTree.build(arena, &elems);
+        try testing.expectEqual(@as(usize, 4), tree.leaves.len);
+        try testing.expectEqual(@as(usize, 3), tree.root.children.len);
+
+        for ([_]struct { usize, []const u8 }{ .{ 2, "ts" }, .{ 3, "code" } }) |pair| {
+            const leaf = tree.leaves[pair[0]];
+            try testing.expectEqualStrings(pair[1], leaf.name);
+            try testing.expectEqual(@as(u8, 4), leaf.max_def);
+            try testing.expectEqual(@as(u8, 1), leaf.max_rep);
+            try testing.expectEqual(@as(usize, 4), leaf.path.len);
+            try testing.expectEqualStrings("events", leaf.path[0]);
+            try testing.expectEqualStrings(pair[1], leaf.path[3]);
         }
-        return err;
-    };
-    const meta = try metadata.open(arena, file_bytes);
-    const tree = try SchemaTree.build(arena, meta.schema.items);
-
-    // 9 column chunks total: id, score, tags.list.element,
-    // meta.k, meta.v, events.list.element.ts, events.list.element.code,
-    // counts.key_value.key, counts.key_value.value.
-    try testing.expectEqual(@as(usize, 9), tree.leaves.len);
-    try testing.expectEqual(@as(usize, 6), tree.root.children.len);
-
-    // Verify a flat leaf: id (max_def=1, max_rep=0).
-    const id = tree.leaves[0];
-    try testing.expectEqualStrings("id", id.name);
-    try testing.expectEqual(@as(u8, 1), id.max_def);
-    try testing.expectEqual(@as(u8, 0), id.max_rep);
-    try testing.expectEqual(@as(usize, 1), id.path.len);
-
-    // Verify tags.list.element (LIST<string>, max_def=3, max_rep=1).
-    const tags_leaf = tree.leaves[2];
-    try testing.expectEqual(@as(u8, 3), tags_leaf.max_def);
-    try testing.expectEqual(@as(u8, 1), tags_leaf.max_rep);
-    try testing.expectEqual(@as(usize, 3), tags_leaf.path.len);
-    try testing.expectEqualStrings("tags", tags_leaf.path[0]);
-
-    // Verify events.list.element.ts (LIST<struct{ts,code}>, max_def=4, max_rep=1).
-    const ev_ts = tree.leaves[5];
-    try testing.expectEqual(@as(u8, 4), ev_ts.max_def);
-    try testing.expectEqual(@as(u8, 1), ev_ts.max_rep);
-    try testing.expectEqual(@as(usize, 4), ev_ts.path.len);
-    try testing.expectEqualStrings("events", ev_ts.path[0]);
-    try testing.expectEqualStrings("ts", ev_ts.path[3]);
-
-    // Verify counts.key_value.key (MAP, key REQUIRED, max_def=2, max_rep=1).
-    const counts_key = tree.leaves[7];
-    try testing.expectEqual(@as(u8, 2), counts_key.max_def);
-    try testing.expectEqual(@as(u8, 1), counts_key.max_rep);
+    }
 }
 
 test "resolveProjection returns set of leaves under top-level group" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const file_bytes = readFile(arena, "data/nested_edges.parquet") catch return;
-    const meta = try metadata.open(arena, file_bytes);
 
-    // Top-level "events" should yield two leaves (ts, code).
-    const events_leaves = try metadata.resolveProjection(arena, &meta, "events");
-    try testing.expectEqualSlices(u32, &.{ 5, 6 }, events_leaves);
+    {
+        const file_bytes = try readFile(arena, "ci/fixtures/parquet/null_pages.parquet");
+        const meta = try metadata.open(arena, file_bytes);
 
-    // Top-level "id" is a single primitive leaf.
-    const id_leaves = try metadata.resolveProjection(arena, &meta, "id");
-    try testing.expectEqualSlices(u32, &.{0}, id_leaves);
+        // Top-level struct "s" yields both leaves (a, b); top-level "id" is one leaf; "l" (LIST) yields its element.
+        try testing.expectEqualSlices(u32, &.{ 2, 3 }, try metadata.resolveProjection(arena, &meta, "s"));
+        try testing.expectEqualSlices(u32, &.{0}, try metadata.resolveProjection(arena, &meta, "id"));
+        try testing.expectEqualSlices(u32, &.{4}, try metadata.resolveProjection(arena, &meta, "l"));
+        // Dotted full paths resolve to a single leaf.
+        try testing.expectEqualSlices(u32, &.{2}, try metadata.resolveProjection(arena, &meta, "s.a"));
+        try testing.expectEqualSlices(u32, &.{4}, try metadata.resolveProjection(arena, &meta, "l.list.element"));
+        // Unknown path → empty.
+        try testing.expectEqual(@as(usize, 0), (try metadata.resolveProjection(arena, &meta, "nonexistent")).len);
+    }
 
-    // Top-level "counts" (MAP) yields key + value.
-    const counts_leaves = try metadata.resolveProjection(arena, &meta, "counts");
-    try testing.expectEqualSlices(u32, &.{ 7, 8 }, counts_leaves);
+    // Top-level MAP ("tags") yields key + value; dotted path yields one leaf.
+    {
+        const file_bytes = try readFile(arena, "ci/fixtures/parquet/nested_key_shape.parquet");
+        const meta = try metadata.open(arena, file_bytes);
+        try testing.expectEqualSlices(u32, &.{ 0, 1 }, try metadata.resolveProjection(arena, &meta, "tags"));
+        try testing.expectEqualSlices(u32, &.{0}, try metadata.resolveProjection(arena, &meta, "tags.key_value.key"));
+    }
 
-    // Dotted full path resolves to a single leaf.
-    const ts_leaves = try metadata.resolveProjection(arena, &meta, "events.list.element.ts");
-    try testing.expectEqualSlices(u32, &.{5}, ts_leaves);
+    // Deeply nested struct ("st") yields all 5 leaves; dotted path resolves st.deep.x.
+    {
+        const file_bytes = try readFile(arena, "ci/fixtures/parquet/struct_fields.parquet");
+        const meta = try metadata.open(arena, file_bytes);
+        try testing.expectEqualSlices(u32, &.{ 1, 2, 3, 4, 5 }, try metadata.resolveProjection(arena, &meta, "st"));
+        try testing.expectEqualSlices(u32, &.{3}, try metadata.resolveProjection(arena, &meta, "st.deep.x"));
+    }
 
-    // Unknown path → empty.
-    const empty = try metadata.resolveProjection(arena, &meta, "nonexistent");
-    try testing.expectEqual(@as(usize, 0), empty.len);
+    // LIST<STRUCT{ts, code}>: top-level "events" yields both repeated siblings; dotted paths yield one leaf each.
+    {
+        var elems: std.ArrayList(schema.SchemaElement) = .empty;
+        try elems.appendSlice(arena, &listOfStructSchema());
+        const meta: schema.FileMetaData = .{
+            .version = 2,
+            .schema = elems,
+            .num_rows = 0,
+            .created_by = null,
+            .row_groups = .empty,
+        };
+        try testing.expectEqualSlices(u32, &.{ 2, 3 }, try metadata.resolveProjection(arena, &meta, "events"));
+        try testing.expectEqualSlices(u32, &.{2}, try metadata.resolveProjection(arena, &meta, "events.list.element.ts"));
+        try testing.expectEqualSlices(u32, &.{3}, try metadata.resolveProjection(arena, &meta, "events.list.element.code"));
+    }
 }
 
 test "leaf paths that join to the same dotted name" {
@@ -676,55 +793,118 @@ test "projectSubset preserves group ancestors and reindexes leaves" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const file_bytes = readFile(arena, "data/nested_edges.parquet") catch return;
-    const meta = try metadata.open(arena, file_bytes);
-    const tree = try SchemaTree.build(arena, meta.schema.items);
 
-    // Project [id, both events leaves] → expect output with [id, events]
-    // top-level children. events keeps its LIST/REPEATED ancestor structure.
-    const projected = try tree.projectSubset(arena, &.{ 0, 5, 6 });
-    try testing.expectEqual(@as(usize, 3), projected.leaves.len);
-    try testing.expectEqual(@as(usize, 2), projected.root.children.len);
-    try testing.expectEqualStrings("id", projected.root.children[0].name());
-    try testing.expectEqualStrings("events", projected.root.children[1].name());
+    // Project [id, s.a, l.list.element] from null_pages.parquet: keeps STRUCT and LIST ancestors and reindexes 0..2.
+    {
+        const file_bytes = try readFile(arena, "ci/fixtures/parquet/null_pages.parquet");
+        const meta = try metadata.open(arena, file_bytes);
+        const tree = try SchemaTree.build(arena, meta.schema.items);
 
-    // events should still be a LIST.
-    try testing.expectEqual(GroupKind.list, projected.root.children[1].group.kind);
+        const projected = try tree.projectSubset(arena, &.{ 0, 2, 4 });
+        try testing.expectEqual(@as(usize, 3), projected.leaves.len);
+        try testing.expectEqual(@as(usize, 3), projected.root.children.len);
+        try testing.expectEqualStrings("id", projected.root.children[0].name());
+        try testing.expectEqualStrings("s", projected.root.children[1].name());
+        try testing.expectEqualStrings("l", projected.root.children[2].name());
+        try testing.expectEqual(GroupKind.struct_, projected.root.children[1].group.kind);
+        try testing.expectEqual(GroupKind.list, projected.root.children[2].group.kind);
 
-    // Reindexed leaves: id=0, events.list.element.ts=1, events...code=2.
-    try testing.expectEqual(@as(u32, 0), projected.leaves[0].column_index);
-    try testing.expectEqualStrings("id", projected.leaves[0].name);
-    try testing.expectEqual(@as(u32, 1), projected.leaves[1].column_index);
-    try testing.expectEqualStrings("ts", projected.leaves[1].name);
-    try testing.expectEqual(@as(u32, 2), projected.leaves[2].column_index);
-    try testing.expectEqualStrings("code", projected.leaves[2].name);
+        try testing.expectEqual(@as(u32, 0), projected.leaves[0].column_index);
+        try testing.expectEqualStrings("id", projected.leaves[0].name);
+        try testing.expectEqual(@as(u32, 1), projected.leaves[1].column_index);
+        try testing.expectEqualStrings("a", projected.leaves[1].name);
+        try testing.expectEqual(@as(u32, 2), projected.leaves[2].column_index);
+        try testing.expectEqualStrings("element", projected.leaves[2].name);
+    }
+
+    // Project [tags.key, tags.value, name] from nested_key_shape.parquet: preserves MAP group kind and reindexes 0..2.
+    {
+        const file_bytes = try readFile(arena, "ci/fixtures/parquet/nested_key_shape.parquet");
+        const meta = try metadata.open(arena, file_bytes);
+        const tree = try SchemaTree.build(arena, meta.schema.items);
+
+        const projected = try tree.projectSubset(arena, &.{ 0, 1, 4 });
+        try testing.expectEqual(@as(usize, 3), projected.leaves.len);
+        try testing.expectEqual(@as(usize, 2), projected.root.children.len);
+        try testing.expectEqualStrings("tags", projected.root.children[0].name());
+        try testing.expectEqual(GroupKind.map, projected.root.children[0].group.kind);
+        try testing.expectEqualStrings("name", projected.root.children[1].name());
+        try testing.expectEqual(@as(u32, 2), projected.leaves[2].column_index);
+    }
+
+    // Project [id, events.list.element.{ts, code}] (dropping `score`): keeps LIST<STRUCT> and reindexes 0, 2, 3 -> 0..2.
+    {
+        const elems = listOfStructSchema();
+        const tree = try SchemaTree.build(arena, &elems);
+
+        const projected = try tree.projectSubset(arena, &.{ 0, 2, 3 });
+        try testing.expectEqual(@as(usize, 3), projected.leaves.len);
+        try testing.expectEqual(@as(usize, 2), projected.root.children.len);
+        try testing.expectEqualStrings("id", projected.root.children[0].name());
+        try testing.expectEqualStrings("events", projected.root.children[1].name());
+        try testing.expectEqual(GroupKind.list, projected.root.children[1].group.kind);
+
+        try testing.expectEqual(@as(u32, 0), projected.leaves[0].column_index);
+        try testing.expectEqualStrings("id", projected.leaves[0].name);
+        try testing.expectEqual(@as(u32, 1), projected.leaves[1].column_index);
+        try testing.expectEqualStrings("ts", projected.leaves[1].name);
+        try testing.expectEqual(@as(u8, 4), projected.leaves[1].max_def);
+        try testing.expectEqual(@as(u8, 1), projected.leaves[1].max_rep);
+        try testing.expectEqual(@as(u32, 2), projected.leaves[2].column_index);
+        try testing.expectEqualStrings("code", projected.leaves[2].name);
+        try testing.expectEqual(@as(u8, 4), projected.leaves[2].max_def);
+        try testing.expectEqual(@as(u8, 1), projected.leaves[2].max_rep);
+    }
 }
 
 test "writeFlatThrift round-trips through metadata.open" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const file_bytes = readFile(arena, "data/nested_edges.parquet") catch return;
-    const meta = try metadata.open(arena, file_bytes);
-    const tree = try SchemaTree.build(arena, meta.schema.items);
 
-    const re_flat = try tree.writeFlatThrift(arena);
+    for ([_][]const u8{
+        "ci/fixtures/parquet/null_pages.parquet",
+        "ci/fixtures/parquet/nested_key_shape.parquet",
+        "ci/fixtures/parquet/struct_fields.parquet",
+    }) |path| {
+        const file_bytes = try readFile(arena, path);
+        const meta = try metadata.open(arena, file_bytes);
+        const tree = try SchemaTree.build(arena, meta.schema.items);
 
-    // Same number of elements, same leaf paths.
-    try testing.expectEqual(meta.schema.items.len, re_flat.items.len);
-    for (meta.schema.items, re_flat.items) |orig, dup| {
-        try testing.expectEqualStrings(orig.name, dup.name);
-        try testing.expectEqual(orig.repetition_type, dup.repetition_type);
-        try testing.expectEqual(orig.num_children, dup.num_children);
+        const re_flat = try tree.writeFlatThrift(arena);
+
+        // Same number of elements, same leaf paths.
+        try testing.expectEqual(meta.schema.items.len, re_flat.items.len);
+        for (meta.schema.items, re_flat.items) |orig, dup| {
+            try testing.expectEqualStrings(orig.name, dup.name);
+            try testing.expectEqual(orig.repetition_type, dup.repetition_type);
+            try testing.expectEqual(orig.num_children, dup.num_children);
+        }
+
+        // Build a tree from the round-tripped list and check leaf parity.
+        const tree2 = try SchemaTree.build(arena, re_flat.items);
+        try testing.expectEqual(tree.leaves.len, tree2.leaves.len);
+        for (tree.leaves, tree2.leaves) |a, b| {
+            try testing.expectEqualStrings(a.name, b.name);
+            try testing.expectEqual(a.max_def, b.max_def);
+            try testing.expectEqual(a.max_rep, b.max_rep);
+            try testing.expectEqual(a.column_index, b.column_index);
+        }
     }
 
-    // Build a tree from the round-tripped list and check leaf parity.
-    const tree2 = try SchemaTree.build(arena, re_flat.items);
-    try testing.expectEqual(tree.leaves.len, tree2.leaves.len);
-    for (tree.leaves, tree2.leaves) |a, b| {
-        try testing.expectEqualStrings(a.name, b.name);
-        try testing.expectEqual(a.max_def, b.max_def);
-        try testing.expectEqual(a.max_rep, b.max_rep);
-        try testing.expectEqual(a.column_index, b.column_index);
+    // Round-trip the 4-deep LIST<STRUCT{ts, code}> schema as well.
+    {
+        const elems = listOfStructSchema();
+        const tree = try SchemaTree.build(arena, &elems);
+        const re_flat = try tree.writeFlatThrift(arena);
+        try testing.expectEqual(elems.len, re_flat.items.len);
+        const tree2 = try SchemaTree.build(arena, re_flat.items);
+        try testing.expectEqual(tree.leaves.len, tree2.leaves.len);
+        for (tree.leaves, tree2.leaves) |a, b| {
+            try testing.expectEqualStrings(a.name, b.name);
+            try testing.expectEqual(a.max_def, b.max_def);
+            try testing.expectEqual(a.max_rep, b.max_rep);
+            try testing.expectEqual(a.column_index, b.column_index);
+        }
     }
 }

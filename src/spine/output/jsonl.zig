@@ -89,7 +89,7 @@ test "jsonl: invalid UTF-8 fails, frames and schema mismatches are refused with 
     // Wrong column count refused cleanly
     try std.testing.expectError(error.SchemaMismatch, s.write(s.ctx, .{ .tile = .{ .columns = &.{}, .len = 1 } }));
 
-    // Invalid UTF-8 in text value fails with InvalidUtf8 (matching engine/json_string.writeJsonText)
+    // Invalid UTF-8 in text value fails with InvalidUtf8 (matching core/json_string.writeJsonText)
     const bad = [_]C.Text{"\xff"};
     try std.testing.expectError(error.InvalidUtf8, s.write(s.ctx, .{ .tile = .{
         .columns = &.{.{ .data = .{ .bytes = &bad } }},

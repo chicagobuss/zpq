@@ -60,7 +60,7 @@ pub fn explainCsv(a: std.mem.Allocator, source: C.Source, at: C.Place, err: anye
     const names = a.alloc([]const u8, source.schema.len) catch return;
     defer a.free(names);
     for (names, source.schema) |*name, field| name.* = field.name;
-    @import("../../engine/csv_write.zig").explain(diag, err, &failure, names, cfg.strict);
+    @import("../../core/csv/plan.zig").explain(diag, err, &failure, names, cfg.strict);
 }
 
 /// The filters of a file that changed meanwhile say nothing, whatever they said.

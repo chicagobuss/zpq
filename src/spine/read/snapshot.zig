@@ -81,7 +81,7 @@ pub const Parquet = struct {
     /// The footer's bytes, without the trailer.
     footer_len: usize,
     /// Only these of its row groups belong to the source. For everybody else it has no others.
-    span: Span = .{},
+    span: Span = .all,
     /// Its end, for as long as there is room for that.
     kept: ?Endings.Kept = null,
 };

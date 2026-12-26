@@ -16,6 +16,7 @@ pub const core = struct {
     pub const consumer = @import("core/consumer.zig");
     pub const diag = @import("core/diag.zig");
     pub const remote_url = @import("core/remote_url.zig");
+    pub const json_string = @import("core/json_string.zig");
     pub const spawn = @import("core/spawn.zig");
     pub const stack_guard = @import("core/stack_guard.zig");
     pub const limits = @import("core/limits.zig");
@@ -38,13 +39,13 @@ pub const core = struct {
         pub const parser = @import("core/expr/parser.zig");
         pub const parse_admit = @import("core/expr/parse_admit.zig");
         pub const agg = @import("core/expr/agg.zig");
-        pub const sql_setops = @import("core/expr/sql_setops.zig");
     };
     pub const system = @import("core/system.zig");
     pub const bytes = @import("core/bytes.zig");
     pub const csv = struct {
         pub const scan = @import("core/csv/scan.zig");
         pub const types = @import("core/csv/types.zig");
+        pub const plan = @import("core/csv/plan.zig");
     };
     pub const writer = struct {
         pub const fastpath = @import("core/writer/fastpath.zig");
@@ -73,7 +74,6 @@ pub const core = struct {
 };
 
 pub const frontend = @import("frontend.zig");
-pub const engine = @import("engine.zig");
 pub const spine = @import("spine/query.zig");
 pub const clock = @import("clock.zig");
 pub const profile = @import("profile.zig");

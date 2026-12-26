@@ -11,7 +11,6 @@ src/
   spine/                 The query engine: SQL to an answer. See "How a query runs" below
   service/               JSON requests of the Lambda and libzpq (`handler.zig`), answered by the engine (`answer.zig`)
   core/                  Parquet and CSV formats, codecs, expressions' syntax, statistics rules, memory ledger
-  engine.zig, engine/    Small parts that the programs share: JSON text, CSV options, set operations, limits
   fanout.zig             Distributed Lambda fanout coordinator and partial-state merge
   frontend.zig           Shared CLI / in-process SQL path expansion and diagnostics
   wasm.zig               Browser WASI reactor entry point

@@ -2,9 +2,8 @@
 
 const std = @import("std");
 const zpq = @import("zpq");
-const engine = zpq.engine;
 
-/// A writer that writes what it is given into `inner` as the body of a JSON string (`engine.writeJsonString`). A
+/// A writer that writes what it is given into `inner` as the body of a JSON string (`zpq.core.json_string.writeJsonString`). A
 /// UTF-8 sequence split between two writes is held until it is whole, so it is not read as two invalid ones.
 pub const JsonQuoting = struct {
     inner: *std.Io.Writer,
@@ -19,7 +18,7 @@ pub const JsonQuoting = struct {
     /// Flush, and write a sequence the input ended inside of as the invalid bytes it is.
     pub fn finish(self: *JsonQuoting) std.Io.Writer.Error!void {
         try self.writer.flush();
-        try engine.writeJsonString(self.inner, self.carry[0..self.carry_len]);
+        try zpq.core.json_string.writeJsonString(self.inner, self.carry[0..self.carry_len]);
         self.carry_len = 0;
     }
 
@@ -46,11 +45,11 @@ pub const JsonQuoting = struct {
             self.carry_len += take;
             s = s[take..];
             if (take < want) return;
-            try engine.writeJsonString(self.inner, self.carry[0..self.carry_len]);
+            try zpq.core.json_string.writeJsonString(self.inner, self.carry[0..self.carry_len]);
             self.carry_len = 0;
         }
         const whole = wholePrefix(s);
-        try engine.writeJsonString(self.inner, s[0..whole]);
+        try zpq.core.json_string.writeJsonString(self.inner, s[0..whole]);
         @memcpy(self.carry[0 .. s.len - whole], s[whole..]);
         self.carry_len = s.len - whole;
     }

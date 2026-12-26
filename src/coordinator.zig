@@ -16,7 +16,7 @@ pub const Options = struct {
     counts: ?[]const u64 = null,
     order_by: ?[]const u8 = null,
     limit: ?usize = null,
-    program: []const u8 = @import("zpq.zig").program,
+    program: []const u8 = @import("build_options").program,
 };
 
 /// What a fan-out over one table reads of a worker's request. As a worker does, it passes over any other field.

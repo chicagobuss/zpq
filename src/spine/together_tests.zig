@@ -21,7 +21,7 @@ const Asked = struct {
 };
 
 const F = "'ci/fixtures/parquet/";
-const T = "'src/engine/rebuild/testdata/seven/";
+const T = "'ci/fixtures/seven/";
 
 /// Those that go through every fast loop there is, and some that fail: while they are read, bound, planned and run.
 fn everything(a: std.mem.Allocator) ![]Asked {

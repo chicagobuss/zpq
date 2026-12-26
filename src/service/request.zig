@@ -4,7 +4,7 @@
 //! such as `mode`. They are skipped by the scanner, never built, so a large one costs no memory.
 
 const std = @import("std");
-pub const RowGroupRange = @import("zpq").engine.RowGroupRange;
+pub const RowGroupRange = @import("zpq").spine.Piece.Span;
 
 /// The version of all that a coordinator of 0.6 sends: a plan as the nested JSON of `syntax.Query`, a preparation, a
 /// partial aggregate.
@@ -492,7 +492,7 @@ pub const Request = struct {
                             .integer => |n| std.math.cast(u32, n) orelse return f.bad("row_groups"),
                             else => return f.bad("row_groups"),
                         };
-                        if (r.resolve(0) == null and r.of != null) return f.bad("row_groups");
+                        if (r.among(0) == null and r.of != null) return f.bad("row_groups");
                         if (r.of == null and r.start > r.end) return f.bad("row_groups");
                         break :range r;
                     },
@@ -960,12 +960,12 @@ test "RowGroupRange fractions of one footer share boundaries and cover it" {
     var prev: usize = 0;
     for (0..3) |k| {
         const ku: u32 = @intCast(k);
-        const got = (RowGroupRange{ .start = ku, .end = ku + 1, .of = 3 }).resolve(n).?;
+        const got = (RowGroupRange{ .start = ku, .end = ku + 1, .of = 3 }).among(n).?;
         try std.testing.expectEqual(prev, got[0]);
         prev = got[1];
     }
     try std.testing.expectEqual(n, prev);
     // A zero-count input assigned whole ([0, 1, 1]) still opens: the range is empty, not refused.
-    try std.testing.expectEqual([2]usize{ 0, 0 }, (RowGroupRange{ .start = 0, .end = 1, .of = 1 }).resolve(0).?);
-    try std.testing.expectEqual([2]usize{ 0, 5 }, (RowGroupRange{ .start = 0, .end = 1, .of = 1 }).resolve(5).?);
+    try std.testing.expectEqual([2]usize{ 0, 0 }, (RowGroupRange{ .start = 0, .end = 1, .of = 1 }).among(0).?);
+    try std.testing.expectEqual([2]usize{ 0, 5 }, (RowGroupRange{ .start = 0, .end = 1, .of = 1 }).among(5).?);
 }

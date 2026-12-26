@@ -6,9 +6,9 @@
 //! refused at its line, byte and column; no value is ever rounded, truncated, coerced or dropped.
 
 const std = @import("std");
-const csv_scan = @import("../core/csv/scan.zig");
-const csv_types = @import("../core/csv/types.zig");
-const Diag = @import("../core/diag.zig").Diag;
+const csv_scan = @import("scan.zig");
+const csv_types = @import("types.zig");
+const Diag = @import("../diag.zig").Diag;
 pub const Type = csv_types.Type;
 /// What a CSV source is told; every field has a default that sniffs or detects it.
 pub const Options = struct {

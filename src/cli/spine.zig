@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const zpq = @import("zpq");
+const scratch = @import("scratch.zig");
 const writeByteCopy = @import("summary.zig").writeByteCopy;
 const spine = zpq.spine;
 const enable_sql = @import("build_options").enable_sql;
@@ -19,10 +20,10 @@ pub const Options = struct {
     format: Format = .jsonl,
     codec: ?zpq.core.schema.CompressionCodec = null,
     parquet_version: zpq.core.schema.ParquetVersion = .v2,
-    compress_priority: zpq.engine.CompressPriority = .size,
-    row_group: zpq.engine.RowGroupTarget = .{},
+    compress_priority: zpq.core.parquet.compression.CompressPriority = .size,
+    row_group: zpq.spine.parquet.Cuts = .{},
     bloom_filters_enabled: bool = true,
-    bloom_filters: []const zpq.engine.BloomSpec = &.{},
+    bloom_filters: []const zpq.spine.parquet.BloomSpec = &.{},
     /// Optional multipart part/block size override for remote `-o` uploads (0 uses default 8 MiB).
     remote_part_size: usize = 0,
     fsync: bool = zpq.output_publication.default_fsync,
@@ -270,7 +271,7 @@ fn writeSummary(q: *const spine.Query, output: ?[]const u8, ran: Ran, memory: us
 pub fn writeOutputName(w: *std.Io.Writer, output: ?[]const u8) !void {
     const path = output orelse return w.writeAll("null");
     try w.writeByte('"');
-    try zpq.engine.json_string.writeRedactedJsonString(w, zpq.core.remote_url.stripQuery(path));
+    try zpq.core.json_string.writeRedactedJsonString(w, zpq.core.remote_url.stripQuery(path));
     try w.writeByte('"');
 }
 
@@ -280,7 +281,7 @@ fn writeCsvTypes(w: *std.Io.Writer, q: *const spine.Query) !void {
     for (q.bound.sources[0].schema, 0..) |field, column| {
         const its = q.csvType(column) orelse continue;
         try w.writeAll(between);
-        try zpq.engine.json_string.writeJsonString(w, field.name);
+        try zpq.core.json_string.writeJsonString(w, field.name);
         var buffer: [64]u8 = undefined;
         try w.print("\":\"{s}\"", .{its.name(&buffer)});
         between = ",\"";
@@ -518,9 +519,9 @@ const Aside = struct {
 
     fn make(arena: *std.heap.ArenaAllocator, io: std.Io, parent: ?[]const u8) !Aside {
         const a = arena.allocator();
-        const dir = try zpq.engine.setops.scratchDirPath(a, &.{}, parent, ".zpq-pipe-");
+        const dir = try scratch.scratchDirPath(a, &.{}, parent, ".zpq-pipe-");
         const file = try std.fs.path.join(a, &.{ dir, "out.parquet" });
-        try zpq.engine.setops.createScratch(io, dir);
+        try scratch.createScratch(io, dir);
         errdefer std.Io.Dir.cwd().deleteDir(io, dir) catch {};
         const out = try zpq.local_fs.createNewFile(file);
         errdefer zpq.local_fs.removeFile(file);
@@ -4243,7 +4244,7 @@ test "spine cli: Bloom filters (auto dictionary, --no-bloom-filters, --bloom-fil
             .explain = false,
             .summary = false,
         }, &transport, &diag);
-        const specs = [_]zpq.engine.BloomSpec{.{ .column = "K", .fpp = 0.05 }};
+        const specs = [_]zpq.spine.parquet.BloomSpec{.{ .column = "K", .fpp = 0.05 }};
         try run(a, io, .{
             .flags = .{ .inputs = &.{src_path} },
             .output = exp1,
@@ -4401,7 +4402,7 @@ test "spine cli: Bloom filters (auto dictionary, --no-bloom-filters, --bloom-fil
         }) |bc| {
             if (!enable_sql and bc.sql != null) continue;
             diag = .{};
-            const spec = [_]zpq.engine.BloomSpec{.{ .column = bc.col }};
+            const spec = [_]zpq.spine.parquet.BloomSpec{.{ .column = bc.col }};
             errdefer std.debug.print("bloom refusal '{s}' failed (want error.{s})\n", .{ bc.label, @errorName(bc.err) });
             try t.expectError(bc.err, run(a, io, CliTest.opts(.{
                 .sql = bc.sql,
@@ -5097,14 +5098,14 @@ test "spine cli: twelve written Parquet queries preserve schema, codec, bloom, a
         columns: ?[]const []const u8 = null,
         codec: ?S.CompressionCodec = null,
         bloom_filters_enabled: bool = true,
-        bloom_filters: []const zpq.engine.BloomSpec = &.{},
+        bloom_filters: []const zpq.spine.parquet.BloomSpec = &.{},
         want_root: []const u8,
         want_rows: i64,
         want_cols: []const ColSpec,
         want_bloom_mask: u16 = 0,
     };
     const col_subset = [_][]const u8{ "i32_col", "ts_local", "s" };
-    const bf_i32 = [_]zpq.engine.BloomSpec{.{ .column = "i32_col", .fpp = 0.05 }};
+    const bf_i32 = [_]zpq.spine.parquet.BloomSpec{.{ .column = "i32_col", .fpp = 0.05 }};
     const cases = [_]Case{
         .{ .label = "01_plain_copy", .sql = "SELECT * FROM '{s}'", .want_root = "duckdb_schema", .want_rows = 200, .want_cols = &all_src_cols },
         .{ .label = "02_recompress_zstd", .sql = "SELECT * FROM '{s}'", .codec = .ZSTD, .want_root = "duckdb_schema", .want_rows = 200, .want_cols = &all_src_cols },
@@ -5449,7 +5450,7 @@ test "spine cli: --row-group-size, --row-group-bytes, --parquet-version, and --c
         const p_sz1 = try std.fs.path.join(a, &.{ dir_path, "zstd_spine_size1.parquet" });
         defer a.free(p_sz1);
         var dg: zpq.core.diag.Diag = .{};
-        for ([_]struct { path: []const u8, w: usize, prio: zpq.engine.CompressPriority }{
+        for ([_]struct { path: []const u8, w: usize, prio: zpq.core.parquet.compression.CompressPriority }{
             .{ .path = p_sp1, .w = 1, .prio = .speed },
             .{ .path = p_sp4, .w = 4, .prio = .speed },
             .{ .path = p_sz1, .w = 1, .prio = .size },

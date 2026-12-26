@@ -261,7 +261,7 @@ pub fn footerOf(
         .parquet => |its| its,
         .csv => return error.BadMagic,
     } else null;
-    const span: snapshot.Span = if (its) |one| one.span else .{};
+    const span: snapshot.Span = if (its) |one| one.span else .all;
     errdefer if (diag) |d| if (d.input == null) Diag.keepInput(d, path, null);
     if (source.remote) {
         const bytes = try remoteBytes(ctx, brief, source, i);

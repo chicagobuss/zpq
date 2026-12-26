@@ -10,7 +10,7 @@ pub fn writeJsonString(writer: anytype, s: []const u8) !void {
 
 /// The body of a JSON string with embedded URL queries / signatures redacted through `remote_url.RedactedSlices`.
 pub fn writeRedactedJsonString(writer: anytype, s: []const u8) !void {
-    var it: @import("../core/remote_url.zig").RedactedSlices = .{ .text = s };
+    var it: @import("remote_url.zig").RedactedSlices = .{ .text = s };
     while (it.next()) |chunk| try writeJsonString(writer, chunk);
 }
 
@@ -18,6 +18,13 @@ pub fn writeRedactedJsonString(writer: anytype, s: []const u8) !void {
 pub fn writeRedactedJsonQuoted(writer: anytype, s: []const u8) !void {
     try writer.writeByte('"');
     try writeRedactedJsonString(writer, s);
+    try writer.writeByte('"');
+}
+
+/// `s` as a quoted, escaped JSON string.
+pub fn writeJsonQuoted(writer: anytype, s: []const u8) !void {
+    try writer.writeByte('"');
+    try writeJsonString(writer, s);
     try writer.writeByte('"');
 }
 

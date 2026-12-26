@@ -12,7 +12,6 @@ const metadata = zpq.core.parquet.metadata;
 const schema = zpq.core.schema;
 const column = zpq.core.parquet.column;
 const schema_tree = zpq.core.parquet.schema_tree;
-const engine = zpq.engine;
 const Stdout = @import("stdout.zig").Stdout;
 const local_fs = zpq.local_fs;
 const Diag = zpq.core.diag.Diag;
@@ -62,9 +61,9 @@ pub fn diagnosticPrint(comptime fmt: []const u8, args: anytype) void {
 
 fn emitErrorTo(w: anytype, err: anyerror) !void {
     try w.writeAll("{\"type\":\"error\",\"ok\":false,\"code\":\"");
-    try engine.writeJsonString(w, @errorName(err));
+    try zpq.core.json_string.writeJsonString(w, @errorName(err));
     try w.writeAll("\",\"message\":\"");
-    try engine.writeRedactedJsonString(w, said.textOf(err));
+    try zpq.core.json_string.writeRedactedJsonString(w, said.textOf(err));
     try w.writeAll("\"}\n");
 }
 
@@ -227,7 +226,7 @@ const QueryOptions = struct {
     fsync: bool = zpq.output_publication.default_fsync,
     codec: ?schema.CompressionCodec = null,
     parquet_version: schema.ParquetVersion = .v2,
-    compress_priority: engine.CompressPriority = .size,
+    compress_priority: zpq.core.parquet.compression.CompressPriority = .size,
     parallelism: usize = 0,
     scan_all: bool = false,
     trust_stats: bool = false,
@@ -240,16 +239,16 @@ const QueryOptions = struct {
     max_memory: ?usize = null,
     /// How deep the query's expressions may nest, as DuckDB counts them (`core/limits`); stage queries inherit it.
     max_expression_depth: u32 = zpq.core.limits.default.max_expression_depth,
-    row_group: engine.RowGroupTarget = .{},
+    row_group: zpq.spine.parquet.Cuts = .{},
     group_by: ?[]const u8 = null,
     column_order: ?[]const u8 = null,
     profile_out: ProfileOut = .{},
     bloom_filters_enabled: bool = true,
-    bloom_filters: std.ArrayList(engine.BloomSpec) = .empty,
-    input_format: engine.types.InputFormat = .auto,
-    csv: engine.csv_write.Options = .{},
+    bloom_filters: std.ArrayList(zpq.spine.parquet.BloomSpec) = .empty,
+    input_format: zpq.spine.InputFormat = .auto,
+    csv: zpq.core.csv.plan.Options = .{},
     csv_nulls: std.ArrayList([]const u8) = .empty,
-    csv_types: std.ArrayList(engine.csv_write.Options.Pinned) = .empty,
+    csv_types: std.ArrayList(zpq.core.csv.plan.Options.Pinned) = .empty,
 
     fn deinit(self: *QueryOptions, gpa: std.mem.Allocator) void {
         self.bloom_filters.deinit(gpa);
@@ -385,7 +384,7 @@ const QueryOptions = struct {
                     diagnosticPrint("zpq query: --compress-priority requires a value\n", .{});
                     return error.BadArgs;
                 };
-                self.compress_priority = std.meta.stringToEnum(engine.CompressPriority, v) orelse {
+                self.compress_priority = std.meta.stringToEnum(zpq.core.parquet.compression.CompressPriority, v) orelse {
                     diagnosticPrint("zpq query: invalid compress priority: {s} (size or speed)\n", .{v});
                     return error.BadArgs;
                 };
@@ -400,7 +399,7 @@ const QueryOptions = struct {
                 };
             } else if (std.mem.eql(u8, tok, "--input-format")) {
                 const v = iter.next() orelse "";
-                self.input_format = std.meta.stringToEnum(engine.types.InputFormat, v) orelse {
+                self.input_format = std.meta.stringToEnum(zpq.spine.InputFormat, v) orelse {
                     diagnosticPrint("zpq query: --input-format takes parquet or csv\n", .{});
                     return error.BadArgs;
                 };
@@ -439,7 +438,7 @@ const QueryOptions = struct {
                     diagnosticPrint("zpq query: --bloom-filter requires a value\n", .{});
                     return error.BadArgs;
                 };
-                try self.bloom_filters.append(gpa, engine.BloomSpec.parse(v) catch {
+                try self.bloom_filters.append(gpa, zpq.spine.parquet.BloomSpec.parse(v) catch {
                     diagnosticPrint("zpq query: invalid --bloom-filter: {s} (want COL or COL:FPP, 0 < FPP < 1)\n", .{v});
                     return error.BadArgs;
                 });
@@ -734,7 +733,7 @@ fn runSpine(
 fn parseCsvTypes(
     gpa: std.mem.Allocator,
     spec: []const u8,
-    out: *std.ArrayList(engine.csv_write.Options.Pinned),
+    out: *std.ArrayList(zpq.core.csv.plan.Options.Pinned),
 ) !void {
     var depth: usize = 0;
     var start: usize = 0;
@@ -795,7 +794,7 @@ fn runUpdate(stmt: *zpq.spine.update.Statement, io: std.Io, options: *const Quer
     try w.writeAll("{\"type\":\"summary\",\"ok\":true,\"statement\":\"update\",\"output\":");
     if (s.unchanged) try w.writeAll("null") else {
         try w.writeByte('"');
-        try engine.writeRedactedJsonString(&w, zpq.core.remote_url.stripQuery(output orelse stmt.parsed.target));
+        try zpq.core.json_string.writeRedactedJsonString(&w, zpq.core.remote_url.stripQuery(output orelse stmt.parsed.target));
         try w.writeByte('"');
     }
     try w.print(",\"rows_in\":{d},\"row_groups_pruned\":{d},\"rows_matched\":{d},\"values_changed\":{d},\"pages_rewritten\":{d},\"bytes_out\":{d}", .{
@@ -1158,7 +1157,7 @@ fn jsonFatal(gpa: std.mem.Allocator, kind: []const u8, err: anyerror) !void {
 }
 
 fn writeJsonString(w: *Stdout, s: []const u8) !void {
-    try engine.writeJsonString(w, s);
+    try zpq.core.json_string.writeJsonString(w, s);
 }
 
 fn readFile(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
@@ -1400,7 +1399,7 @@ test "what can't be asked for together is refused before an engine is chosen" {
     try flags.inputs_raw.append(gpa, "a.parquet");
     var bloom = sql;
     defer bloom.bloom_filters.deinit(gpa);
-    try bloom.bloom_filters.append(gpa, try engine.BloomSpec.parse("k"));
+    try bloom.bloom_filters.append(gpa, try zpq.spine.parquet.BloomSpec.parse("k"));
 
     const Case = struct { base: QueryOptions, set: []const []const u8, fails: ?anyerror = null };
     for ([_]Case{

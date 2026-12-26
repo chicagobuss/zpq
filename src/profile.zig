@@ -18,7 +18,7 @@ const builtin = @import("builtin");
 const test_skip = @import("test_skip.zig");
 const build_options = @import("build_options");
 const clock = @import("clock.zig");
-const json_string = @import("engine/json_string.zig");
+const json_string = @import("core/json_string.zig");
 const schema = @import("core/schema.zig");
 const system = @import("core/system.zig");
 

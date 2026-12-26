@@ -4,7 +4,6 @@
 const std = @import("std");
 const zpq = @import("zpq");
 const spine = zpq.spine;
-const engine = zpq.engine;
 const Diag = zpq.core.diag.Diag;
 const Response = @import("quoting.zig").Response;
 const handler = @import("handler.zig");
@@ -207,10 +206,10 @@ pub const Written = struct {
     limit: ?usize,
     /// Whether columns with a dictionary get a Bloom filter by themselves, and those that get one because they are named.
     parquet_version: zpq.core.schema.ParquetVersion,
-    compress_priority: engine.CompressPriority,
-    row_group: engine.RowGroupTarget,
+    compress_priority: zpq.core.parquet.compression.CompressPriority,
+    row_group: zpq.spine.parquet.Cuts,
     dictionary_blooms: bool,
-    blooms: []const engine.BloomSpec,
+    blooms: []const zpq.spine.parquet.BloomSpec,
     fsync: bool,
     /// The file of whoever gives it its name later, or null to do that here.
     staged: ?*zpq.output_publication.OutputPublication,
@@ -418,7 +417,7 @@ fn writeWrittenBody(
     started: i64,
 ) !void {
     try w.writeAll("{\"ok\":true,\"output\":");
-    try engine.writeRedactedJsonQuoted(w, zpq.core.remote_url.stripQuery(path));
+    try zpq.core.json_string.writeRedactedJsonQuoted(w, zpq.core.remote_url.stripQuery(path));
     try writeCounts(w, s);
     try w.print(",\"bytes_out\":{d},\"row_groups_kept\":{d}", .{ bytes, s.row_groups_in - s.row_groups_pruned });
     var mp_buf: [96]u8 = undefined;
@@ -459,10 +458,25 @@ fn writeTimes(w: *std.Io.Writer, s: spine.contract.Summary, started: i64, more_w
     });
 }
 
+/// One aggregate result as a JSON value. The CLI and Lambda responses both go through here so they escape strings and
+/// spell NULL and NaN the same way.
+/// `"membership":{...}`: what Bloom filter and dictionary probing read, and the row groups each ruled out beyond
+/// statistics (already counted in `row_groups_pruned`).
+fn writeMembershipJson(writer: anytype, s: zpq.core.filter.membership.Stats) !void {
+    try writer.print(
+        "\"membership\":{{\"bloom_pruned\":{d},\"dict_pruned\":{d},\"filters\":{d},\"dictionaries\":{d},\"requests\":{d},\"bytes\":{d},\"suffix_bytes\":{d},\"bloom_stopped\":{},\"dict_stopped\":{},\"bloom_skipped_oversize\":{d},\"request_kb\":{d},\"us\":{d}}}",
+        .{
+            s.row_groups_bloom, s.row_groups_dict,        s.filters,              s.dictionaries,
+            s.requests,         s.bytes,                  s.suffix_bytes,         s.bloom_stopped,
+            s.dict_stopped,     s.bloom_skipped_oversize, s.request_bytes / 1024, s.ns / std.time.ns_per_us,
+        },
+    );
+}
+
 /// The end of a response: what dictionaries and Bloom filters saved, and what the connections did.
 fn writeReading(w: *std.Io.Writer, s: spine.contract.Summary, pool: *handler.PersistentPool) !void {
     try w.writeByte(',');
-    try engine.writeMembershipJson(w, .{ .row_groups_bloom = s.bloom_pruned, .row_groups_dict = s.dict_pruned });
+    try writeMembershipJson(w, .{ .row_groups_bloom = s.bloom_pruned, .row_groups_dict = s.dict_pruned });
     try w.writeByte(',');
     try handler.writePoolStats(w, pool.stats());
     try w.writeByte('}');
@@ -489,7 +503,7 @@ fn writeDecimalNames(w: *std.Io.Writer, q: *const spine.Query) !void {
 fn name(w: *std.Io.Writer, between: *[]const u8, text: []const u8) !void {
     try w.writeAll(between.*);
     between.* = ",";
-    try engine.writeJsonQuoted(w, text);
+    try zpq.core.json_string.writeJsonQuoted(w, text);
 }
 
 const noRoom = Response.noRoom;

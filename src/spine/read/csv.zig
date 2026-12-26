@@ -11,7 +11,7 @@ const Coming = @import("coming.zig");
 const trues = @import("parquet.zig").trues;
 const Span = @import("parquet.zig").Span;
 const lanesKept = @import("cuts.zig").lanesKept;
-const Failure = @import("../../engine/csv_write.zig").Failure;
+const Failure = @import("../../core/csv/plan.zig").Failure;
 const CsvConfig = @import("snapshot.zig").CsvConfig;
 const A = std.mem.Allocator;
 

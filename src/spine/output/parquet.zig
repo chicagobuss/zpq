@@ -86,6 +86,28 @@ pub const BloomStats = struct {
     built: usize = 0,
 };
 
+/// One `--bloom-filter col[:fpp]`: a written column and its filter's false-positive probability.
+pub const BloomSpec = struct {
+    column: []const u8,
+    fpp: f64 = default_fpp,
+
+    /// What parquet-java, Arrow and Hardwood default to.
+    pub const default_fpp = 0.01;
+
+    /// `col`, or `col:fpp` with fpp strictly between 0 and 1. A suffix that is no number is part of the name.
+    pub fn parse(text: []const u8) error{BadBloomFilter}!BloomSpec {
+        const name = std.mem.trim(u8, text, " ");
+        if (std.mem.lastIndexOfScalar(u8, name, ':')) |colon| {
+            if (std.fmt.parseFloat(f64, name[colon + 1 ..])) |fpp| {
+                if (!(fpp > 0 and fpp < 1) or colon == 0) return error.BadBloomFilter;
+                return .{ .column = name[0..colon], .fpp = fpp };
+            } else |_| {}
+        }
+        if (name.len == 0) return error.BadBloomFilter;
+        return .{ .column = name };
+    }
+};
+
 /// Resolve `--bloom-filter` column names against the settled Parquet `layout`, refusing unknown columns
 /// (`error.UnknownColumn`) and unsupported column types (`BOOLEAN`, `INT96`, `INTERVAL`, `DECIMAL` on bytes,
 /// unknown/extension logical types, and repeated/nested columns) with `error.BloomFilterUnsupportedColumn`.
@@ -2702,6 +2724,16 @@ test "parquet: avg_state expanded name collision refuses before writing header" 
     try t.expectError(error.DuplicateOutputColumn, s.commit(s.ctx));
     try t.expectEqualStrings("a__count", diag.column.get());
     try t.expectEqual(@as(usize, 0), ps.committed.len);
+}
+
+test "BloomSpec.parse: a column, optionally with a probability" {
+    try std.testing.expectEqualDeep(BloomSpec{ .column = "id" }, try BloomSpec.parse("id"));
+    try std.testing.expectEqualDeep(BloomSpec{ .column = "id", .fpp = 0.05 }, try BloomSpec.parse(" id:0.05 "));
+    // A suffix that is no number belongs to the name.
+    try std.testing.expectEqualDeep(BloomSpec{ .column = "a:b" }, try BloomSpec.parse("a:b"));
+    for ([_][]const u8{ "", "id:0", "id:1", "id:-0.1", "id:1.5", ":0.1" }) |bad| {
+        try std.testing.expectError(error.BadBloomFilter, BloomSpec.parse(bad));
+    }
 }
 
 test "parquet output: BloomStats, held filters are charged, and resolveBlooms refusals" {

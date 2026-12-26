@@ -202,7 +202,7 @@ test "spine read: what is wrong first in a CSV file is found with its line, and 
         .{ .name = "k", .meaning = .int64, .nullable = true },
         .{ .name = "n", .meaning = .{ .decimal = .{ .precision = 3, .scale = 1 } }, .nullable = true },
     };
-    const Kind = @import("../../engine/csv_write.zig").Failure.Kind;
+    const Kind = @import("../../core/csv/plan.zig").Failure.Kind;
     for ([_]struct { []const u8, ?usize, ?Kind, u64, u64, usize }{
         .{ "k,n\n1,2\n", 1, null, 0, 0, 0 },
         .{ "k,n\n1,2\n\n3\n", null, .field_count, 4, 9, 1 },

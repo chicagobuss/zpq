@@ -7536,7 +7536,7 @@ test "spine types: predicate pushdown avoids errors in dropped groups, preserves
     }
 
     // 9. Single-use CTE, derived GROUP BY, HAVING, and UNION ALL key pushdown skip faulting expressions in
-    //    eliminated groups (matching shipping engine and DuckDB).
+    //    eliminated groups (matching 0.6.4 and DuckDB).
     {
         const fg = [_]C.Field{
             .{ .name = "tenant_shard", .meaning = C.Meaning.int64, .nullable = false },

@@ -4,7 +4,7 @@ const std = @import("std");
 const c = @import("../contract.zig");
 const Diag = @import("../../core/diag.zig").Diag;
 const dec_sum = @import("../../core/dec_sum.zig");
-const json_string = @import("../../engine/json_string.zig");
+const json_string = @import("../../core/json_string.zig");
 
 /// Read a non-NULL byte slice from a `.bytes` or dictionary-encoded `.bytes` column.
 pub fn bytesAt(column: c.Column, row: usize) !c.Text {

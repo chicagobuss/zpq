@@ -858,7 +858,7 @@ pub const Mapped = struct {
     }
 };
 
-/// Mappings a query left for the process exit to take (`engine.Context.exit_after`), until `releaseLeft`. Only the
+/// Mappings left for the process exit to take, until `releaseLeft`. Only the
 /// thread that runs the query adds to it.
 var left: std.ArrayList([]align(std.heap.page_size_min) const u8) = .empty;
 

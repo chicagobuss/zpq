@@ -16,6 +16,10 @@ fn number(comptime T: type, option: []const u8, value: []const u8) error{BadArgs
 }
 
 /// The answer as JSON. `error.BadArgs` has been explained on stderr.
+fn parse(a: std.mem.Allocator, bytes: []const u8) !std.json.Value {
+    return std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{ .parse_numbers = false });
+}
+
 pub fn run(init: std.process.Init, iter: *std.process.Args.Iterator, gpa: std.mem.Allocator) ![]u8 {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
@@ -80,16 +84,16 @@ pub fn run(init: std.process.Init, iter: *std.process.Args.Iterator, gpa: std.me
         filter != null or group_by != null or order_by != null))
         return wrong("--sql names its files and says everything itself; leave out --request, --input, --aggregate, --filter, --group-by and --order-by", .{});
     var request = if (raw_request) |text|
-        zpq.engine.fanout.parse(a, text) catch |err| switch (err) {
+        parse(a, text) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return wrong("--request is no JSON", .{}),
         }
     else if (sql) |text|
-        try zpq.engine.fanout.parse(a, try std.json.Stringify.valueAlloc(a, .{ .sql = text }, .{}))
+        try parse(a, try std.json.Stringify.valueAlloc(a, .{ .sql = text }, .{}))
     else blk: {
         if (aggregate == null) return wrong("give --sql, or --input and --aggregate", .{});
         if (inputs.items.len == 0) return wrong("--aggregate needs at least one --input", .{});
-        break :blk try zpq.engine.fanout.parse(a, try std.json.Stringify.valueAlloc(a, .{
+        break :blk try parse(a, try std.json.Stringify.valueAlloc(a, .{
             .inputs = inputs.items,
             .aggregate = aggregate,
             .group_by = group_by,

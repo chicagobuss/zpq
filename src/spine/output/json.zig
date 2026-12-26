@@ -1,6 +1,6 @@
 //! JSON: one array of objects, `[{...},{...}]\n`, or `[]\n` if there are no rows.
 //!
-//! `engine/json_string.zig` escapes names and strings and writes non-finite floats as `null` (matching 0.6.4).
+//! `core/json_string.zig` escapes names and strings and writes non-finite floats as `null` (matching 0.6.4).
 const std = @import("std");
 const C = @import("../contract.zig");
 const Diag = @import("../../core/diag.zig").Diag;

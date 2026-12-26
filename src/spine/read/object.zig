@@ -32,7 +32,7 @@ pub const Transport = struct {
     /// Local input format hint (`--input-format`).
     input_format: @import("snapshot.zig").InputFormat = .auto,
     /// Local CSV reader options (`--csv-*`).
-    csv: @import("../../engine/csv_write.zig").Options = .{},
+    csv: @import("../../core/csv/plan.zig").Options = .{},
     /// How much of an object's end to ask for at first, if nothing is known about it. One request brings the footer of
     /// most files up to a few GB, and a small object as a whole. A longer footer costs a second request, and that takes
     /// longer than all of this.

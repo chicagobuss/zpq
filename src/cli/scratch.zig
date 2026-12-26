@@ -1,16 +1,21 @@
-//! `SELECT ... UNION [ALL] | INTERSECT | EXCEPT SELECT ...` for the CLI. Each branch runs as an ordinary query into a
-//! Parquet file in a scratch directory, a pass over it names its columns `__zs_c0`, `__zs_c1`, ... and gives them the types the
-//! two sides of the operator share, and the operator is an ordinary query over those files: UNION ALL reads them
-//! together, UNION is a DISTINCT, INTERSECT and EXCEPT group the rows of both sides by every column and keep the groups
-//! that have rows on the sides the operator asks for. The query's own ORDER BY / LIMIT / OFFSET, output format and
-//! flags belong to the last query, which also gives the columns back the first branch's names.
-//!
-//! The branches' types are unified as DuckDB does for the combinations zpq knows (integers of any width are BIGINT,
-//! integers with a DOUBLE are DOUBLE); any other difference between two branches' column types is refused by name.
+//! Temporary scratch directories for CLI queries that spill intermediate files.
 const std = @import("std");
-const zpq = @import("../zpq.zig");
-const sql_setops = zpq.core.expr.sql_setops;
+const zpq = @import("zpq");
 const local_fs = zpq.local_fs;
+
+/// Index right past the SQL single-quoted string starting at `sql[start]`.
+fn quotedEnd(sql: []const u8, start: usize) usize {
+    var i = start + 1;
+    while (i < sql.len) : (i += 1) {
+        if (sql[i] != '\'') continue;
+        if (i + 1 < sql.len and sql[i + 1] == '\'') {
+            i += 1;
+            continue;
+        }
+        return i + 1;
+    }
+    return sql.len;
+}
 
 fn scratchParentWith(leaves: []const []const u8, dir_hint: ?[]const u8, env_tmp: []const u8) ?[]const u8 {
     if (dir_hint) |hint| if (!readsFrom(leaves, hint)) return hint;
@@ -230,7 +235,7 @@ fn readsFrom(leaves: []const []const u8, dir: []const u8) bool {
                 i += 1;
                 continue;
             }
-            const end = sql_setops.quotedEnd(sql, i);
+            const end = quotedEnd(sql, i);
             const text = sql[i + 1 .. @max(i + 1, end -| 1)];
             i = end;
             if (std.mem.indexOfScalar(u8, text, '/') == null and
@@ -294,7 +299,7 @@ extern "c" fn chmod(path: [*:0]const u8, mode: c_uint) c_int;
 
 test "scratch goes in TMPDIR, not beside a read-only input, when there is no output directory" {
     if (comptime @import("builtin").os.tag == .windows) return;
-    var tmp = @import("../zpq.zig").test_scratch.tmpDir(.{});
+    var tmp = zpq.test_scratch.tmpDir(.{});
     defer tmp.cleanup();
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -388,7 +393,7 @@ test "review_windows: scratch uses the Windows temporary directory" {
     const parent = try scratchParentWindows(arena.allocator(), &.{}, null);
     try std.testing.expect(!std.mem.eql(u8, parent, "/tmp"));
     const a = arena.allocator();
-    var tmp = @import("../zpq.zig").test_scratch.tmpDir(.{});
+    var tmp = zpq.test_scratch.tmpDir(.{});
     defer tmp.cleanup();
     const dir = try std.fmt.allocPrint(a, "{s}", .{tmp.path});
     const sql = try std.fmt.allocPrint(a, "SELECT * FROM '{s}\\no_extension'", .{dir});

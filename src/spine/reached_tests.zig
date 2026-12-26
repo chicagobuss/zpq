@@ -30,7 +30,7 @@ pub const Reached = union(enum) {
 };
 
 const F = "'ci/fixtures/parquet/";
-const T = "'src/engine/rebuild/testdata/seven/";
+const T = "'ci/fixtures/seven/";
 const a_month = "(ORDER BY due RANGE BETWEEN INTERVAL 1 MONTH PRECEDING AND CURRENT ROW)";
 
 pub fn reached(path: shapes.Path) Reached {

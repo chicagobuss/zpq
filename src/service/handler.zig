@@ -8,18 +8,17 @@ const request = @import("request.zig");
 const worker = @import("worker.zig");
 const JsonQuoting = @import("quoting.zig").JsonQuoting;
 const Diag = zpq.core.diag.Diag;
-const engine = zpq.engine;
 const schema = zpq.core.schema;
 const s3 = zpq.io.s3;
 
-pub const POOL_SIZE: usize = engine.POOL_SIZE;
+pub const POOL_SIZE: usize = zpq.spine.output_remote.POOL_SIZE;
 
 /// Persistent state that lives for the lifetime of one Lambda
 /// container (across invocations): connection pool + metadata cache.
 /// `s3.Pool` keeps a bounded request permit queue plus a host-keyed
 /// idle LRU, so changing input/output buckets no longer tears down
 /// the whole warm pool. Output uploads take permits of their own over
-/// the same connections (`engine.OutputLane`). `meta_cache` caches
+/// the same connections (`zpq.spine.output_remote.OutputLane`). `meta_cache` caches
 /// parquet footers keyed by (bucket, key) and revalidates with
 /// `If-None-Match`.
 pub const PersistentPool = struct {
@@ -32,7 +31,7 @@ pub const PersistentPool = struct {
     /// Set, with a release store, once `inner` and `cache` are; read with acquire loads, so a query that finds it set
     /// on another thread's first call also sees what it publishes. Written only under `lock`.
     initialized: std.atomic.Value(bool) = .init(false),
-    output: engine.OutputLane = undefined,
+    output: zpq.spine.output_remote.OutputLane = undefined,
     output_initialized: bool = false,
     /// Set when init tried to pre-connect. Null when it did not (no S3 config, or the count is 0).
     preconnect_ns: ?u64 = null,
@@ -98,7 +97,7 @@ pub const PersistentPool = struct {
         gpa: std.mem.Allocator,
         creds: s3.Credentials,
         bucket: []const u8,
-    ) !*engine.OutputLane {
+    ) !*zpq.spine.output_remote.OutputLane {
         _ = creds;
         _ = bucket;
         _ = std.c.pthread_mutex_lock(&self.lock);
@@ -273,8 +272,8 @@ pub fn handleWithColumns(io: std.Io, allocator: std.mem.Allocator, env: std.proc
             .v2;
 
         // How hard zstd works on the output, as the CLI's --compress-priority. Absent: size (level 3).
-        const compress_priority: engine.CompressPriority = if (req.compress_priority) |s|
-            std.meta.stringToEnum(engine.CompressPriority, s) orelse
+        const compress_priority: zpq.core.parquet.compression.CompressPriority = if (req.compress_priority) |s|
+            std.meta.stringToEnum(zpq.core.parquet.compression.CompressPriority, s) orelse
                 return rejectResponse(allocator, "bad_json", "BadCompressPriority", "compress_priority", s)
         else
             .size;
@@ -285,7 +284,7 @@ pub fn handleWithColumns(io: std.Io, allocator: std.mem.Allocator, env: std.proc
             .{},
         );
 
-        var row_group: engine.RowGroupTarget = .{};
+        var row_group: zpq.spine.parquet.Cuts = .{};
         if (req.row_group_size) |n| row_group.rows = n;
         if (req.row_group_bytes) |b| row_group.bytes = switch (b) {
             .bytes => |n| n,
@@ -297,17 +296,11 @@ pub fn handleWithColumns(io: std.Io, allocator: std.mem.Allocator, env: std.proc
             .{},
         );
 
-        const bloom_filters = try allocator.alloc(engine.BloomSpec, req.bloom_filters.len);
+        const bloom_filters = try allocator.alloc(zpq.spine.parquet.BloomSpec, req.bloom_filters.len);
         defer allocator.free(bloom_filters);
-        for (req.bloom_filters, bloom_filters) |text, *spec| spec.* = engine.BloomSpec.parse(text) catch
+        for (req.bloom_filters, bloom_filters) |text, *spec| spec.* = zpq.spine.parquet.BloomSpec.parse(text) catch
             return rejectResponse(allocator, "bad_json", "BadBloomFilter", "bloom_filters", text);
 
-        // Single source of query options: the JSON event maps onto the
-        // SAME `engine.QueryArgs` the CLI's flags populate (src/cli/main.zig).
-        // Convention: CLI `--scan-all` ↔ JSON `"scan_all"` ↔ field `scan_all`.
-        // A new option is one field on QueryArgs + one parse line on each
-        // surface — the handlers below pass `qa` straight through to the
-        // engine, so options like `scan_all` flow without touching them.
         // The profile's buffers come out of the query's budget, sized to it (`profile.Options.forBudget`).
         const prof_opts = zpq.profile.Options.forBudget(budget);
         // A query that aggregates or writes holds its whole budget while it runs, where a gate is set.
@@ -434,13 +427,13 @@ const Options = struct {
     fsync: bool,
     codec: ?schema.CompressionCodec,
     parquet_version: schema.ParquetVersion,
-    compress_priority: engine.CompressPriority,
+    compress_priority: zpq.core.parquet.compression.CompressPriority,
     scan_all: bool,
     trust_stats: bool,
     max_memory: usize,
     max_memory_explicit: ?usize,
-    row_group: engine.RowGroupTarget,
-    bloom_filters: []const engine.BloomSpec,
+    row_group: zpq.spine.parquet.Cuts,
+    bloom_filters: []const zpq.spine.parquet.BloomSpec,
     bloom_filters_enabled: bool,
     profiler: ?*zpq.profile.Profiler,
 };
@@ -682,7 +675,7 @@ fn explained(allocator: std.mem.Allocator, err: anyerror, diag: *const Diag, sai
     defer out.deinit();
     try out.writer.writeAll(base[0 .. base.len - 1]);
     try out.writer.writeAll(",\"message\":");
-    try engine.writeRedactedJsonQuoted(&out.writer, said.textOf(err));
+    try zpq.core.json_string.writeRedactedJsonQuoted(&out.writer, said.textOf(err));
     try out.writer.writeByte('}');
     return out.toOwnedSlice();
 }
@@ -885,7 +878,7 @@ fn writeProfiled(
     if (trace) |to| {
         const w = &traced.writer;
         try w.writeAll(",\"profile_trace\":{\"url\":");
-        try engine.writeRedactedJsonQuoted(w, zpq.core.remote_url.stripQuery(to.url));
+        try zpq.core.json_string.writeRedactedJsonQuoted(w, zpq.core.remote_url.stripQuery(to.url));
         const most = comptime std.fmt.count(",\"bytes\":{d},\"omitted_events\":{d}}}", .{ std.math.maxInt(u64), std.math.maxInt(u64) });
         // No upload without room to tell of it.
         if (body.len + omitted.len + traced.written().len + most > cap.bytes) {
@@ -1041,11 +1034,11 @@ fn engineError(allocator: std.mem.Allocator, err: anyerror, diag: *const Diag) !
     try w.print("{{\"error\":\"engine\",\"reason\":\"{s}\"", .{@errorName(public_err)});
     if (diag.column.len > 0) {
         try w.writeAll(",\"column\":");
-        try engine.writeRedactedJsonQuoted(w, diag.column.get());
+        try zpq.core.json_string.writeRedactedJsonQuoted(w, diag.column.get());
     }
     if (diag.input) |input| {
         try w.writeAll(",\"input\":");
-        try engine.writeRedactedJsonQuoted(w, zpq.core.remote_url.stripQuery(input));
+        try zpq.core.json_string.writeRedactedJsonQuoted(w, zpq.core.remote_url.stripQuery(input));
         if (diag.cause) |cause| try w.print(",\"cause\":\"{s}\"", .{@errorName(cause)});
     }
     if (diag.detail == .s3_request) try writeS3Failure(w, diag.detail.s3_request);
@@ -1065,23 +1058,23 @@ fn writeS3Failure(w: *std.Io.Writer, f: zpq.core.diag.S3Failure) !void {
     });
     if (f.bucket.len > 0) {
         try w.writeAll(",\"bucket\":");
-        try engine.writeRedactedJsonQuoted(w, f.bucket.get());
+        try zpq.core.json_string.writeRedactedJsonQuoted(w, f.bucket.get());
     }
     if (f.key.len > 0) {
         try w.writeAll(",\"key\":");
-        try engine.writeRedactedJsonQuoted(w, zpq.core.remote_url.stripQuery(f.key.get()));
+        try zpq.core.json_string.writeRedactedJsonQuoted(w, zpq.core.remote_url.stripQuery(f.key.get()));
     }
     if (f.err) |e| try w.print(",\"error\":\"{s}\"", .{@errorName(e)});
     if (f.phase == .response) {
         try w.print(",\"status\":{d},\"code\":", .{f.status});
-        try engine.writeRedactedJsonQuoted(w, f.code.get());
+        try zpq.core.json_string.writeRedactedJsonQuoted(w, f.code.get());
         if (f.message.len > 0) {
             try w.writeAll(",\"message\":");
-            try engine.writeRedactedJsonQuoted(w, f.message.get());
+            try zpq.core.json_string.writeRedactedJsonQuoted(w, f.message.get());
         }
         if (f.region.len > 0) {
             try w.writeAll(",\"region\":");
-            try engine.writeRedactedJsonQuoted(w, f.region.get());
+            try zpq.core.json_string.writeRedactedJsonQuoted(w, f.region.get());
         }
     }
     try w.writeByte('}');
@@ -1134,7 +1127,7 @@ pub fn rejectResponse(
     defer aw.deinit();
     const w = &aw.writer;
     try w.print("{{\"error\":\"{s}\",\"reason\":\"{s}\",\"{s}\":", .{ kind, reason, key });
-    try engine.writeRedactedJsonQuoted(w, value);
+    try zpq.core.json_string.writeRedactedJsonQuoted(w, value);
     try w.writeByte('}');
     return aw.toOwnedSlice();
 }
@@ -1170,7 +1163,7 @@ test "uploads take permits of their own over the warm pool's connections" {
     // Reads holding every input permit leave every upload permit free.
     var permits: [PersistentPool.Inner.capacity]usize = undefined;
     try std.testing.expectEqual(permits.len, try pool.inner.permits.get(io, &permits, 0));
-    var up: [engine.OutputLane.capacity]usize = undefined;
+    var up: [zpq.spine.output_remote.OutputLane.capacity]usize = undefined;
     try std.testing.expectEqual(up.len, try out.permits.get(io, &up, 0));
 }
 
@@ -1235,7 +1228,7 @@ test "JsonQuoting escapes as writeJsonString does, a UTF-8 sequence split betwee
     const text = "a\"b\\ \xc3\xa9 \xe2\x82\xac \xf0\x9f\x98\x80 \xff end \xe2\x82";
     var want: std.Io.Writer.Allocating = .init(a);
     defer want.deinit();
-    try engine.writeJsonString(&want.writer, text);
+    try zpq.core.json_string.writeJsonString(&want.writer, text);
     for ([_]usize{ 0, 1, 3 }) |buffer_len| {
         var got: std.Io.Writer.Allocating = .init(a);
         defer got.deinit();

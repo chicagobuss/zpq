@@ -46,15 +46,17 @@ pub const Schema = types.Schema;
 /// A part of a file.
 pub const Piece = struct {
     path: []const u8,
-    span: Span = .{},
+    span: Span = .all,
     version: ?[]const u8 = null,
 
     /// From `start` up to `end` of `of` parts of a file that have about as many row groups, or (when `of` is null) row
     /// groups `start` up to `end` themselves. Whoever has the next part begins where this one ends.
     pub const Span = struct {
-        start: u32 = 0,
-        end: u32 = 1,
-        of: ?u32 = 1,
+        start: u32,
+        end: u32,
+        of: ?u32 = null,
+
+        pub const all: Span = .{ .start = 0, .end = 1, .of = 1 };
 
         /// Of `n` row groups, the first and the one behind the last; null when the span does not fit `n`.
         pub fn among(span: Span, n: usize) ?[2]usize {

@@ -266,7 +266,7 @@ pub fn forOpen(
     };
     const ids = try wanted(a, plan, cuts, described);
     if (seen) |f| if (f.footer) |footer| if (footer.has(ids)) return footer;
-    var footer: Footer = try .read(a, brief, described, try bytes, len, ids, if (seen) |f| f.span else .{});
+    var footer: Footer = try .read(a, brief, described, try bytes, len, ids, if (seen) |f| f.span else .all);
     footer.kept.trusted = trusted;
     return footer;
 }
@@ -687,7 +687,7 @@ const footerOf = metadata.footerOf;
 
 fn expectSame(a: A, footer: []const u8, which: enum { all, even, none }) !bool {
     const whole = metadata.openFooter(a, footer) catch |err| {
-        const got = Kept.read(a, t.allocator, footer, 1 << 40, &.{}, .{});
+        const got = Kept.read(a, t.allocator, footer, 1 << 40, &.{}, .all);
         if (err == error.OutOfMemory) return err;
         try t.expectError(err, got);
         return false;
@@ -698,7 +698,7 @@ fn expectSame(a: A, footer: []const u8, which: enum { all, even, none }) !bool {
     }
     // A copy that goes at once: nothing kept may point into it.
     const brief = try t.allocator.dupe(u8, footer);
-    const kept = Kept.read(a, t.allocator, brief, 1 << 40, ids.items, .{}) catch |err| {
+    const kept = Kept.read(a, t.allocator, brief, 1 << 40, ids.items, .all) catch |err| {
         t.allocator.free(brief);
         return err;
     };
@@ -764,7 +764,7 @@ fn expectBothSame(a: A, footer: []const u8) !bool {
     var arena: std.heap.ArenaAllocator = .init(a);
     var p: [2]Pass = undefined;
     for (&p) |*one| one.* = .{
-        .span = .{},
+        .span = .all,
         .a = a,
         .arena = &arena,
         .len = 1 << 40,
@@ -853,7 +853,7 @@ test "spine read: a damaged footer is refused with the columns nobody reads" {
         if (harm == .encrypted) footer = try std.mem.concat(a, u8, &.{ footer[0 .. footer.len - 1], secret });
         const want = if (metadata.openFooter(a, footer)) |_| return error.TestUnexpectedResult else |err| err;
         for ([_][]const u32{ &.{}, &.{0} }) |columns| {
-            try t.expectError(want, Kept.read(a, t.allocator, footer, 1 << 40, columns, .{}));
+            try t.expectError(want, Kept.read(a, t.allocator, footer, 1 << 40, columns, .all));
         }
     }
 }
@@ -866,7 +866,7 @@ test "spine read: a footer cut short anywhere is refused, and gives back all it 
     const footer = try footerOf(bytes);
     for (0..footer.len) |n| {
         const want = if (metadata.openFooter(a, footer[0..n])) |_| return error.TestUnexpectedResult else |err| err;
-        try t.expectError(want, Kept.read(a, t.allocator, footer[0..n], 1 << 40, &.{0}, .{}));
+        try t.expectError(want, Kept.read(a, t.allocator, footer[0..n], 1 << 40, &.{0}, .all));
     }
 }
 

@@ -697,9 +697,9 @@ test "join: all that is asked of a joined column has the same answer by codes an
     // A key made of two columns has no codes, so with such a one each row is looked up. Two of the 22 suppliers of the
     // lines aren't there.
     const slowly = " + l.l_orderkey * 0";
-    const lines = "'src/engine/rebuild/testdata/seven/lineitem.parquet' l";
-    const suppliers = "'src/engine/rebuild/testdata/seven/supplier.parquet'";
-    const nations = "'src/engine/rebuild/testdata/seven/nation.parquet'";
+    const lines = "'ci/fixtures/seven/lineitem.parquet' l";
+    const suppliers = "'ci/fixtures/seven/supplier.parquet'";
+    const nations = "'ci/fixtures/seven/nation.parquet'";
     const by_all = " JOIN " ++ suppliers ++ " s ON l.l_suppkey{s} = s.s_suppkey";
     const by_some = " JOIN (SELECT * FROM " ++ suppliers ++ " WHERE s_suppkey BETWEEN 4 AND 9) s ON l.l_suppkey{s} = s.s_suppkey";
     const by_missing = " LEFT JOIN (SELECT s_suppkey, CASE WHEN s_suppkey % 3 = 0 THEN NULL ELSE s_name END AS s_name, s_nationkey FROM " ++

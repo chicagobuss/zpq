@@ -18,6 +18,7 @@ const choose = @import("choose.zig");
 const drive = @import("drive.zig");
 const read = @import("read.zig");
 pub const snapshot = @import("read/snapshot.zig");
+pub const InputFormat = snapshot.InputFormat;
 pub const publicName = read.publicName;
 const work = @import("work.zig");
 const explain = @import("explain.zig");

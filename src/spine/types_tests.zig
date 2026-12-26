@@ -22,6 +22,77 @@ const Diag = @import("../core/diag.zig").Diag;
 
 const futex_io = std.Io.Threaded.global_single_threaded.io();
 
+/// The first column of SELECT `expr` over the rows `keep` has of `columns`, as text: its type and its values, or
+/// the name of the error.
+fn shown(
+    a: std.mem.Allocator,
+    parse: *lp.arena_t,
+    fields: C.Schema,
+    columns: []const C.Column,
+    keep: u64,
+    expr: []const u8,
+) ![]const u8 {
+    const Table = struct {
+        fn describe(at: ?*anyopaque, _: std.mem.Allocator, name: []const u8) !C.Source {
+            const schema_of: *const C.Schema = @ptrCast(@alignCast(at));
+            return .{ .name = name, .versions = &.{"1"}, .replayable = true, .schema = schema_of.* };
+        }
+    };
+    var table = fields;
+    const sql = try std.fmt.allocPrint(a, "SELECT {s} AS r FROM t", .{expr});
+    var p: Programs = .{ .arena = a, .parse = parse };
+    const bound = try bind.bind(a, &p, .{ .ctx = @ptrCast(&table), .describe = Table.describe }, sql, .{});
+    const pid = bound.relations[1].does.rows.project.?[0];
+    const reads = bound.relations[0].does.source.columns;
+    const tile = try a.alloc(C.Column, reads.len);
+    for (reads, tile) |read_col, *dst| dst.* = columns[read_col.column.id.index()];
+    var out: std.Io.Writer.Allocating = .init(a);
+    const w = &out.writer;
+    try w.print("{f}", .{p.of(pid).field.meaning});
+    const col = p.evaluator().eval(pid, .{ .len = 4, .keep = &.{keep}, .columns = tile }, .{ .allocator = a, .bytes = 1 << 20 }) catch |err| {
+        try w.print(" {s}", .{@errorName(err)});
+        return out.written();
+    };
+    for (0..4) |row| {
+        if (keep >> @intCast(row) & 1 == 0) continue;
+        const value = @import("work/rows.zig").value(col, row) orelse {
+            try w.writeAll(" NULL");
+            continue;
+        };
+        switch (value) {
+            .bytes => |text| if (std.unicode.Utf8View.init(text)) |view| {
+                try w.writeAll(" '");
+                var points = view.iterator();
+                while (points.nextCodepointSlice()) |point| switch (std.unicode.utf8Decode(point) catch unreachable) {
+                    0xa0, 0x3000 => |space| try w.print("\\u{{{x}}}", .{space}),
+                    else => try w.writeAll(point),
+                };
+                try w.writeAll("'");
+            } else |_| try w.print(" x'{x}'", .{text}),
+            .double => |v| if (std.math.isNan(v)) try w.writeAll(" nan") else try w.print(" {any}", .{v}),
+            inline else => |v| try w.print(" {any}", .{v}),
+        }
+    }
+    return out.written();
+}
+
+/// `table` has a line for each expression: EXPRESSION => what `shown` says of it.
+fn expectShown(
+    a: std.mem.Allocator,
+    parse: *lp.arena_t,
+    fields: C.Schema,
+    columns: []const C.Column,
+    keep: u64,
+    table: []const u8,
+) !void {
+    var lines = std.mem.splitScalar(u8, table, '\n');
+    while (lines.next()) |line| {
+        errdefer std.debug.print("{s}\n", .{line});
+        const at = std.mem.lastIndexOf(u8, line, " => ").?;
+        try std.testing.expectEqualStrings(line[at + 4 ..], try shown(a, parse, fields, columns, keep, line[0..at]));
+    }
+}
+
 pub fn writeParquetFile(a: std.mem.Allocator, dir: std.Io.Dir, name: []const u8, fields: C.Schema, tile: C.Tile) !void {
     const ps = try parquet_out.ParquetSink.init(a, fields, null);
     defer ps.deinit();
@@ -4237,22 +4308,14 @@ test "spine types: BoundExpr CASE, COALESCE, LEAST/GREATEST, booleans, precision
     try t.expectEqual(false, cmp_out.data.boolean[1]);
 }
 
-test "spine types: integer width edges across all widths, operators, and legacy boundaries match legacy engine" {
+test "spine types: the width of an integer is its limit in every operator, and around ABS, CAST, COALESCE and CASE" {
     const t = std.testing;
-    const expr_eval = @import("../core/expr/eval.zig");
-    const expr_parser = @import("../core/expr/parser.zig");
-    const Lower = @import("../core/expr/sql_lower.zig").Lower;
-    const admit_mod = @import("meaning/admit.zig");
-    const resolver_mod = @import("../core/resolver.zig");
-    const filter_eval = @import("../core/filter/eval.zig");
-    const rows_mod = @import("work/rows.zig");
 
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const aa = arena.allocator();
     const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
     defer lp.arena_destroy(parse);
-    const scratch: C.Lease = .{ .allocator = aa, .bytes = 1 << 20 };
 
     const fields: C.Schema = &.{
         .{ .name = "i8_max", .meaning = C.Meaning.int8, .nullable = true },
@@ -4289,143 +4352,66 @@ test "spine types: integer width edges across all widths, operators, and legacy 
         0,
     };
 
-    const opened = struct {
-        fn describe(_: ?*anyopaque, _: std.mem.Allocator, name: []const u8) !C.Source {
-            return .{ .name = name, .versions = &.{"1"}, .replayable = true, .schema = fields };
-        }
-    };
-
-    // Build legacy 1-row Batch matching `fields` + `vals`.
-    var legacy_cols: [fields.len]filter_eval.Batch.Column = undefined;
-    var i32_cells: [fields.len][1]i32 = undefined;
-    var i64_cells: [fields.len][1]i64 = undefined;
-    var lookup: [fields.len]?usize = undefined;
-    for (fields, vals, 0..) |f, v, idx| {
-        lookup[idx] = idx;
-        if (f.meaning.int.bits <= 32) {
-            i32_cells[idx][0] = if (f.meaning.int.signed) @intCast(v) else @bitCast(@as(u32, @intCast(v)));
-            legacy_cols[idx] = .{ .i32 = .{ .values = &i32_cells[idx] } };
-        } else {
-            i64_cells[idx][0] = v;
-            legacy_cols[idx] = .{ .i64 = .{ .values = &i64_cells[idx] } };
-        }
-    }
-    const legacy_batch: filter_eval.Batch = .{ .cols = &legacy_cols, .num_rows = 1 };
-    const sr = resolver_mod.SchemaResolver.init(fields);
-
-    // Table covering every integer width's edge across +, -, *, //, %, unary -,
-    // plus bare and nested ABS, CAST, TRY_CAST, COALESCE, CASE.
-    const exprs = [_][]const u8{
-        // All 7 integer widths across +, -, *, //, %, unary -
-        "i8_max + 1",
-        "i8_min - 1",
-        "i8_max * 2",
-        "i8_min // -1",
-        "i8_min % -1",
-        "-i8_min",
-        "i16_max + 1",
-        "i16_min - 1",
-        "i16_max * 2",
-        "i16_min // -1",
-        "i16_min % -1",
-        "-i16_min",
-        "i32_max + 1",
-        "i32_min - 1",
-        "i32_max * 2",
-        "i32_min // -1",
-        "i32_min % -1",
-        "-i32_min",
-        "i64_max + 1",
-        "i64_min - 1",
-        "i64_max * 2",
-        "i64_min // -1",
-        "i64_min % -1",
-        "-i64_min",
-        "u8_max + 1",
-        "u8_zero - 1",
-        "u8_max * 2",
-        "u8_max // 1",
-        "u8_max % 2",
-        "u16_max + 1",
-        "u16_zero - 1",
-        "u16_max * 2",
-        "u16_max // 1",
-        "u16_max % 2",
-        "u32_max + 1",
-        "u32_zero - 1",
-        "u32_max * 2",
-        "u32_max // 1",
-        "u32_max % 2",
-        // Bare and nested ABS, CAST, TRY_CAST across the legacy boundary
-        "ABS(i8_max)",
-        "ABS(i8_min)",
-        "ABS(i8_max) + 1",
-        "ABS(i16_max) + 1",
-        "ABS(i32_max) + 1",
-        "CAST(127 AS TINYINT)",
-        "CAST(127 AS TINYINT) + 1",
-        "TRY_CAST(127 AS TINYINT)",
-        "TRY_CAST(127 AS TINYINT) + 1",
-        "TRY_CAST('bad' AS TINYINT) + 1",
-        "CAST(32767 AS SMALLINT) + 1",
-        "CAST(2147483647 AS INTEGER) + 1",
-        "COALESCE(CAST(i8_max AS TINYINT), 0) + 1",
-        "COALESCE(TRY_CAST(i8_max AS TINYINT), 0) + 1",
-        "CASE WHEN z = 0 THEN CAST(i8_max AS TINYINT) ELSE 0 END + 1",
-        "CASE WHEN z = 0 THEN TRY_CAST(i8_max AS TINYINT) ELSE 0 END + 1",
-        "CASE WHEN z = 0 THEN ABS(i8_max) ELSE 0 END + 1",
-    };
-
-    for (exprs) |expr_sql| {
-        errdefer std.debug.print("integer width edge failed for: {s}\n", .{expr_sql});
-        const sql = try std.fmt.allocPrint(aa, "SELECT {s} AS r FROM t", .{expr_sql});
-
-        // 1. Bind & evaluate with spine (`BoundExpr`).
-        var p: Programs = .{ .arena = aa, .parse = parse };
-        const b = try bind.bind(aa, &p, .{ .describe = opened.describe }, sql, .{});
-        const scan_cols = b.relations[0].does.source.columns;
-        const tile_cols = try aa.alloc(C.Column, scan_cols.len);
-        for (scan_cols, tile_cols) |cid, *dst| {
-            const cell = try aa.dupe(i64, &.{vals[cid.column.id.index()]});
-            dst.* = .{ .data = .{ .int = cell } };
-        }
-        const tile: C.Tile = .{ .len = 1, .columns = tile_cols };
-        const pid = b.relations[1].does.rows.project.?[0];
-        const spine_res = p.evaluator().eval(pid, tile, scratch);
-
-        // 2. Bind & evaluate with legacy `core/expr` through the same SQL lowering path.
-        const root = try admit_mod.parseOne(aa, parse, sql, .{});
-        const col_node = root.u.select.result_columns.items[0];
-        const expr_node = if (col_node.*.kind == lp.LP_RESULT_COLUMN) col_node.*.u.result_column.expr else col_node;
-        var lower: Lower = .{ .arena = aa, .lp_arena = parse };
-        const leg_ast = try expr_parser.bindSyntaxWith(aa, try lower.expression(expr_node, 0), sr.resolver(), .sql, null);
-        // Shipping computes ROUND(FLOAT) in DOUBLE (ast.Expr.meaning() checks float32 != .none, while
-        // shipping Parquet output and parser.zig:1682 only keep FLOAT for float32() == .exact).
-        const leg_m = try leg_ast.meaning();
-        const want_m = if (leg_ast.float32() == .computed) C.Meaning.float64 else leg_m;
-        try t.expectEqual(want_m, p.of(pid).field.meaning);
-        const leg_res = expr_eval.evalGroupKeyExpr(aa, &legacy_batch, &lookup, leg_ast);
-
-        if (leg_res) |lcol| {
-            const scol = try spine_res;
-            const sv = rows_mod.value(scol, 0);
-            const l_null = switch (lcol) {
-                inline else => |flat| flat.def_levels != null and flat.def_levels.?[0] < flat.max_def,
-            };
-            if (l_null) {
-                try t.expectEqual(@as(?rows_mod.Value, null), sv);
-            } else {
-                const lv: i64 = switch (lcol) {
-                    .i64 => |fl| fl.values[0],
-                    .i32 => |fl| fl.values[0],
-                    else => return error.TestUnexpectedResult,
-                };
-                try t.expectEqual(lv, sv.?.int);
-            }
-        } else |lerr| {
-            try t.expectError(lerr, spine_res);
-        }
-    }
+    var columns: [fields.len]C.Column = undefined;
+    for (vals, &columns) |v, *column| column.* = .{ .data = .{ .int = try aa.dupe(i64, &.{ v, v, v, v }) } };
+    try expectShown(aa, parse, fields, &columns, 0b0001,
+        \\i8_max + 1 => BIGINT IntegerOverflowAdd
+        \\i8_min - 1 => BIGINT IntegerOverflowSub
+        \\i8_max * 2 => BIGINT IntegerOverflowMul
+        \\i8_min // -1 => BIGINT IntegerOverflowDiv
+        \\i8_min % -1 => BIGINT 0
+        \\-i8_min => BIGINT IntegerOverflowSub
+        \\i16_max + 1 => BIGINT IntegerOverflowAdd
+        \\i16_min - 1 => BIGINT IntegerOverflowSub
+        \\i16_max * 2 => BIGINT IntegerOverflowMul
+        \\i16_min // -1 => BIGINT IntegerOverflowDiv
+        \\i16_min % -1 => BIGINT 0
+        \\-i16_min => BIGINT IntegerOverflowSub
+        \\i32_max + 1 => BIGINT IntegerOverflowAdd
+        \\i32_min - 1 => BIGINT IntegerOverflowSub
+        \\i32_max * 2 => BIGINT IntegerOverflowMul
+        \\i32_min // -1 => BIGINT IntegerOverflowDiv
+        \\i32_min % -1 => BIGINT 0
+        \\-i32_min => BIGINT IntegerOverflowSub
+        \\i64_max + 1 => BIGINT IntegerOverflowAdd
+        \\i64_min - 1 => BIGINT IntegerOverflowSub
+        \\i64_max * 2 => BIGINT IntegerOverflowMul
+        \\i64_min // -1 => BIGINT IntegerOverflowDiv
+        \\i64_min % -1 => BIGINT 0
+        \\-i64_min => BIGINT IntegerOverflowSub
+        \\u8_max + 1 => BIGINT IntegerOverflowAdd
+        \\u8_zero - 1 => BIGINT IntegerOverflowSub
+        \\u8_max * 2 => BIGINT IntegerOverflowMul
+        \\u8_max // 1 => BIGINT 255
+        \\u8_max % 2 => BIGINT 1
+        \\u16_max + 1 => BIGINT IntegerOverflowAdd
+        \\u16_zero - 1 => BIGINT IntegerOverflowSub
+        \\u16_max * 2 => BIGINT IntegerOverflowMul
+        \\u16_max // 1 => BIGINT 65535
+        \\u16_max % 2 => BIGINT 1
+        \\u32_max + 1 => BIGINT IntegerOverflowAdd
+        \\u32_zero - 1 => BIGINT IntegerOverflowSub
+        \\u32_max * 2 => BIGINT IntegerOverflowMul
+        \\u32_max // 1 => BIGINT 4294967295
+        \\u32_max % 2 => BIGINT 1
+        \\ABS(i8_max) => BIGINT 127
+        \\ABS(i8_min) => BIGINT IntegerOverflowAbs
+        \\ABS(i8_max) + 1 => BIGINT IntegerOverflowAdd
+        \\ABS(i16_max) + 1 => BIGINT IntegerOverflowAdd
+        \\ABS(i32_max) + 1 => BIGINT IntegerOverflowAdd
+        \\CAST(127 AS TINYINT) => BIGINT 127
+        \\CAST(127 AS TINYINT) + 1 => BIGINT IntegerOverflowAdd
+        \\TRY_CAST(127 AS TINYINT) => BIGINT 127
+        \\TRY_CAST(127 AS TINYINT) + 1 => BIGINT IntegerOverflowAdd
+        \\TRY_CAST('bad' AS TINYINT) + 1 => BIGINT NULL
+        \\CAST(32767 AS SMALLINT) + 1 => BIGINT IntegerOverflowAdd
+        \\CAST(2147483647 AS INTEGER) + 1 => BIGINT IntegerOverflowAdd
+        \\COALESCE(CAST(i8_max AS TINYINT), 0) + 1 => BIGINT IntegerOverflowAdd
+        \\COALESCE(TRY_CAST(i8_max AS TINYINT), 0) + 1 => BIGINT IntegerOverflowAdd
+        \\CASE WHEN z = 0 THEN CAST(i8_max AS TINYINT) ELSE 0 END + 1 => BIGINT IntegerOverflowAdd
+        \\CASE WHEN z = 0 THEN TRY_CAST(i8_max AS TINYINT) ELSE 0 END + 1 => BIGINT IntegerOverflowAdd
+        \\CASE WHEN z = 0 THEN ABS(i8_max) ELSE 0 END + 1 => BIGINT IntegerOverflowAdd
+    );
 }
 
 test "spine types: strict NULL propagation evaluates faulting siblings, pins row 64, and LIMIT 64 succeeds" {
@@ -4544,15 +4530,8 @@ test "spine types: LegacyBridge slices oversized dictionary codes to tile.len" {
     for (0..65) |row| try t.expectEqual(@as(i64, 1), rows_mod.value(out, row).?.int);
 }
 
-test "spine types: Step B numeric functions and DECIMAL / // % match legacy core/expr" {
+test "spine types: numeric functions, and /, // and % of a DECIMAL" {
     const t = std.testing;
-    const expr_eval = @import("../core/expr/eval.zig");
-    const expr_parser = @import("../core/expr/parser.zig");
-    const Lower = @import("../core/expr/sql_lower.zig").Lower;
-    const admit_mod = @import("meaning/admit.zig");
-    const resolver_mod = @import("../core/resolver.zig");
-    const filter_eval = @import("../core/filter/eval.zig");
-    const rows_mod = @import("work/rows.zig");
 
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
@@ -4593,169 +4572,79 @@ test "spine types: Step B numeric functions and DECIMAL / // % match legacy core
         .{ .data = .{ .wide = &.{ -12550, 4000, 0, 1500 } } }, // d20: -12.550, 4.000, 0.000, 1.500
         .{ .data = .{ .wide = &.{ max38, -25, 0, 15 } } }, // d38 (scale 1)
     };
-    const keep_safe = [_]u64{0b0001}; // row 0 only for non-faulting checks
     const keep_all = [_]u64{0b1111};
 
-    var legacy_i32_0 = [_]i32{-127};
-    var legacy_i32_1 = [_]i32{-7};
-    var legacy_i64_2 = [_]i64{-100};
-    var legacy_i128_3 = [_]i128{-50};
-    var legacy_f32_4 = [_]f32{-2.5};
-    var legacy_f64_5 = [_]f64{-2.5};
-    var legacy_i128_6 = [_]i128{-1235};
-    var legacy_i128_7 = [_]i128{max18};
-    var legacy_i128_8 = [_]i128{-12550};
-    var legacy_i128_9 = [_]i128{max38};
-    var legacy_cols = [_]filter_eval.Batch.Column{
-        .{ .i32 = .{ .values = &legacy_i32_0 } },
-        .{ .i32 = .{ .values = &legacy_i32_1 } },
-        .{ .i64 = .{ .values = &legacy_i64_2 } },
-        .{ .i128 = .{ .values = &legacy_i128_3 } },
-        .{ .f32 = .{ .values = &legacy_f32_4 } },
-        .{ .f64 = .{ .values = &legacy_f64_5 } },
-        .{ .i128 = .{ .values = &legacy_i128_6 } },
-        .{ .i128 = .{ .values = &legacy_i128_7 } },
-        .{ .i128 = .{ .values = &legacy_i128_8 } },
-        .{ .i128 = .{ .values = &legacy_i128_9 } },
-    };
-    var lookup: [fields.len]?usize = undefined;
-    for (&lookup, 0..) |*slot, idx| slot.* = idx;
-    const legacy_batch: filter_eval.Batch = .{ .cols = &legacy_cols, .num_rows = 1 };
-    const sr = resolver_mod.SchemaResolver.init(fields);
-
-    const cases = [_][]const u8{
-        // DECIMAL /, //, %, DECIMAL op DOUBLE
-        "d9 / 2",
-        "d9 // 2",
-        "d9 % 2.50",
-        "d20 % d9",
-        "d9 + f8_v",
-        "f8_v - d20",
-        "d9 * f8_v",
-        "d9 % f8_v",
-        "d38 % 0.01", // overflows 38 digits -> f64
-        // ABS across all numeric types
-        "ABS(i8_v)",
-        "ABS(i32_v)",
-        "ABS(i64_v)",
-        "ABS(i128_v)",
-        "ABS(f4_v)",
-        "ABS(f8_v)",
-        "ABS(d9)",
-        "ABS(d20)",
-        // FLOOR, CEIL, TRUNC
-        "FLOOR(f4_v)",
-        "CEIL(f4_v)",
-        "FLOOR(i32_v)",
-        "CEIL(i128_v)",
-        "FLOOR(d9)",
-        "CEIL(d9)",
-        "FLOOR(d20)",
-        "CEIL(d20)",
-        "TRUNC(i32_v)",
-        "TRUNC(f8_v)",
-        "TRUNC(d9)",
-        "TRUNC(d20)",
-        // ROUND (default, positive, negative digits, cross-lane DEC(18,0)->DEC(19,0), 38-digit overflow)
-        "ROUND(i32_v)",
-        "ROUND(i32_v, 2)",
-        "ROUND(i8_v) + ROUND(1, 4)",
-        "COALESCE(ROUND(1, 0), d9)",
-        "ROUND(i8_v, 20) * d20",
-        "ROUND(f4_v, 1)",
-        "ROUND(f8_v, 0)",
-        "ROUND(f8_v, -1)",
-        "ROUND(d9)",
-        "ROUND(d9, 1)",
-        "ROUND(d9, -1)",
-        "ROUND(d18, -1)", // 10^18 - 1 -> 10^18 in DECIMAL(19, 0) (.wide!)
-        "ROUND(d20, 1)",
-        "ROUND(d20, -1)",
-        "ROUND(d38, 0)", // 10^38 - 0.1 -> 10^38 -> DecimalOverflow!
-        // SQRT, SIGN, MathFn (unary + atan2)
-        "SQRT(9)",
-        "SQRT(ABS(d9))",
-        "SQRT(ABS(d20))",
-        "SQRT(f8_v)",
-        "SIGN(i8_v)",
-        "SIGN(i128_v)",
-        "SIGN(d9)",
-        "SIGN(d20)",
-        "SIGN(f8_v)",
-        "CBRT(d9)",
-        "ASIN(0.5)",
-        "ACOS(0.5)",
-        "ATAN(d9)",
-        "SINH(0.5)",
-        "COSH(0.5)",
-        "TANH(d9)",
-        "DEGREES(f8_v)",
-        "RADIANS(d9)",
-        "ATAN2(d9, d20)",
-        "ATAN2(i32_v, f8_v)",
-        // NULL literal handling (ABS(NULL) is rejected as TypeMismatch by today's binder; checked below)
-        "FLOOR(NULL)",
-        "ROUND(NULL, 2)",
-        "SQRT(NULL)",
-        "SIGN(NULL)",
-        "ATAN2(NULL, d9)",
-    };
-
-    for (cases) |expr_sql| {
-        errdefer std.debug.print("Step B parity failed for: {s}\n", .{expr_sql});
-        const sql = try std.fmt.allocPrint(aa, "SELECT {s} AS r FROM t", .{expr_sql});
-        var p: Programs = .{ .arena = aa, .parse = parse };
-        const b = try bind.bind(aa, &p, .{ .describe = opened.describe }, sql, .{});
-        const pid = b.relations[1].does.rows.project.?[0];
-        try t.expect(p.of(pid).does == .value);
-
-        const scan_cols = b.relations[0].does.source.columns;
-        const tile_cols = try aa.alloc(C.Column, scan_cols.len);
-        for (scan_cols, tile_cols) |cid, *dst| dst.* = tile_all[cid.column.id.index()];
-        const tile: C.Tile = .{ .len = 4, .keep = &keep_safe, .columns = tile_cols };
-        const spine_res = p.evaluator().eval(pid, tile, scratch);
-
-        const root = try admit_mod.parseOne(aa, parse, sql, .{});
-        const col_node = root.u.select.result_columns.items[0];
-        const expr_node = if (col_node.*.kind == lp.LP_RESULT_COLUMN) col_node.*.u.result_column.expr else col_node;
-        var lower: Lower = .{ .arena = aa, .lp_arena = parse };
-        const leg_ast = try expr_parser.bindSyntaxWith(aa, try lower.expression(expr_node, 0), sr.resolver(), .sql, null);
-        // Shipping computes ROUND(FLOAT) in DOUBLE (ast.Expr.meaning() checks float32 != .none, while
-        // shipping Parquet output and parser.zig:1682 only keep FLOAT for float32() == .exact).
-        const leg_m = try leg_ast.meaning();
-        const want_m = if (leg_ast.float32() == .computed) C.Meaning.float64 else leg_m;
-        try t.expectEqual(want_m, p.of(pid).field.meaning);
-        const leg_res = expr_eval.evalGroupKeyExpr(aa, &legacy_batch, &lookup, leg_ast);
-
-        if (leg_res) |lcol| {
-            const scol = try spine_res;
-            const sv = rows_mod.value(scol, 0);
-            const l_null = switch (lcol) {
-                inline else => |flat| flat.def_levels != null and flat.def_levels.?[0] < flat.max_def,
-            };
-            if (l_null) {
-                try t.expectEqual(@as(?rows_mod.Value, null), sv);
-            } else switch (lcol) {
-                .i64 => |fl| try t.expectEqual(fl.values[0], sv.?.int),
-                .i32 => |fl| try t.expectEqual(@as(i64, fl.values[0]), sv.?.int),
-                .i128 => |fl| if (sv.? == .int)
-                    try t.expectEqual(@as(i128, sv.?.int), fl.values[0])
-                else
-                    try t.expectEqual(fl.values[0], sv.?.wide),
-                .f64 => |fl| {
-                    const lv = fl.values[0];
-                    const got = sv.?.double;
-                    if (std.math.isNan(lv))
-                        try t.expect(std.math.isNan(got))
-                    else
-                        try t.expectEqual(@as(u64, @bitCast(lv)), @as(u64, @bitCast(got)));
-                },
-                else => return error.TestUnexpectedResult,
-            }
-        } else |lerr| {
-            try t.expectError(lerr, spine_res);
-        }
-    }
+    try expectShown(aa, parse, fields, &tile_all, 0b0001,
+        \\d9 / 2 => DOUBLE -6.175
+        \\d9 // 2 => DOUBLE -6.175
+        \\d9 % 2.50 => DECIMAL(9, 2) -235
+        \\d20 % d9 => DECIMAL(20, 3) -200
+        \\d9 + f8_v => DOUBLE -14.85
+        \\f8_v - d20 => DOUBLE 10.05
+        \\d9 * f8_v => DOUBLE 30.875
+        \\d9 % f8_v => DOUBLE -2.3499999999999996
+        \\d38 % 0.01 => DOUBLE 0.0023748712803793003
+        \\ABS(i8_v) => BIGINT 127
+        \\ABS(i32_v) => BIGINT 7
+        \\ABS(i64_v) => BIGINT 100
+        \\ABS(i128_v) => HUGEINT 50
+        \\ABS(f4_v) => FLOAT 2.5
+        \\ABS(f8_v) => DOUBLE 2.5
+        \\ABS(d9) => DECIMAL(9, 2) 1235
+        \\ABS(d20) => DECIMAL(20, 3) 12550
+        \\FLOOR(f4_v) => FLOAT -3
+        \\CEIL(f4_v) => FLOAT -2
+        \\FLOOR(i32_v) => DOUBLE -7
+        \\CEIL(i128_v) => DOUBLE -50
+        \\FLOOR(d9) => DECIMAL(9, 0) -13
+        \\CEIL(d9) => DECIMAL(9, 0) -12
+        \\FLOOR(d20) => DECIMAL(20, 0) -13
+        \\CEIL(d20) => DECIMAL(20, 0) -12
+        \\TRUNC(i32_v) => BIGINT -7
+        \\TRUNC(f8_v) => DOUBLE -2
+        \\TRUNC(d9) => DECIMAL(9, 0) -12
+        \\TRUNC(d20) => DECIMAL(20, 0) -12
+        \\ROUND(i32_v) => BIGINT -7
+        \\ROUND(i32_v, 2) => BIGINT -7
+        \\ROUND(i8_v) + ROUND(1, 4) => BIGINT -126
+        \\COALESCE(ROUND(1, 0), d9) => DECIMAL(21, 2) 100
+        \\ROUND(i8_v, 20) * d20 => DECIMAL(38, 3) 1593850
+        \\ROUND(f4_v, 1) => DOUBLE -2.5
+        \\ROUND(f8_v, 0) => DOUBLE -3
+        \\ROUND(f8_v, -1) => DOUBLE -0
+        \\ROUND(d9) => DECIMAL(9, 0) -12
+        \\ROUND(d9, 1) => DECIMAL(9, 1) -124
+        \\ROUND(d9, -1) => DECIMAL(9, 0) -10
+        \\ROUND(d18, -1) => DECIMAL(19, 0) 1000000000000000000
+        \\ROUND(d20, 1) => DECIMAL(20, 1) -126
+        \\ROUND(d20, -1) => DECIMAL(20, 0) -10
+        \\ROUND(d38, 0) => DECIMAL(38, 0) 10000000000000000000000000000000000000
+        \\SQRT(9) => DOUBLE 3
+        \\SQRT(ABS(d9)) => DOUBLE 3.5142566781611158
+        \\SQRT(ABS(d20)) => DOUBLE 3.5425979167836705
+        \\SQRT(f8_v) => DOUBLE nan
+        \\SIGN(i8_v) => BIGINT -1
+        \\SIGN(i128_v) => BIGINT -1
+        \\SIGN(d9) => BIGINT -1
+        \\SIGN(d20) => BIGINT -1
+        \\SIGN(f8_v) => BIGINT -1
+        \\CBRT(d9) => DOUBLE -2.3114738568790876
+        \\ASIN(0.5) => DOUBLE 0.5235987755982989
+        \\ACOS(0.5) => DOUBLE 1.0471975511965979
+        \\ATAN(d9) => DOUBLE -1.4900009351074408
+        \\SINH(0.5) => DOUBLE 0.5210953054937474
+        \\COSH(0.5) => DOUBLE 1.1276259652063807
+        \\TANH(d9) => DOUBLE -0.9999999999625064
+        \\DEGREES(f8_v) => DOUBLE -143.2394487827058
+        \\RADIANS(d9) => DOUBLE -0.2155481626212997
+        \\ATAN2(d9, d20) => DOUBLE -2.3642264459819264
+        \\ATAN2(i32_v, f8_v) => DOUBLE -1.9138202672156
+        \\FLOOR(NULL) => DOUBLE NULL
+        \\ROUND(NULL, 2) => BIGINT NULL
+        \\SQRT(NULL) => DOUBLE NULL
+        \\SIGN(NULL) => BIGINT NULL
+        \\ATAN2(NULL, d9) => DOUBLE NULL
+    );
 
     // ABS(NULL) stays rejected as TypeMismatch (matching today's binder).
     var p_abs_null: Programs = .{ .arena = aa, .parse = parse };
@@ -4783,12 +4672,8 @@ test "spine types: Step B numeric functions and DECIMAL / // % match legacy core
     }
 }
 
-test "spine types: expression depth limit matches legacy at 32 ok / 33 refused across native and legacy boundaries" {
+test "spine types: an expression may be as deep as the limit, and not one deeper" {
     const t = std.testing;
-    const admit_mod = @import("meaning/admit.zig");
-    const Lower = @import("../core/expr/sql_lower.zig").Lower;
-    const expr_parser = @import("../core/expr/parser.zig");
-    const SchemaResolver = @import("../core/resolver.zig").SchemaResolver;
 
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
@@ -4805,36 +4690,18 @@ test "spine types: expression depth limit matches legacy at 32 ok / 33 refused a
             return .{ .name = name, .versions = &.{"1"}, .replayable = true, .schema = fields };
         }
     };
-    const sr = SchemaResolver.init(fields);
 
     const checkBorder = struct {
         fn run(
             a: std.mem.Allocator,
             p_arena: *lp.arena_t,
-            resolver: SchemaResolver,
             expr_sql: []const u8,
             expect_err: ?anyerror,
         ) !void {
             const sql = try std.fmt.allocPrint(a, "SELECT {s} AS r FROM t", .{expr_sql});
             var p: Programs = .{ .arena = a, .parse = p_arena };
             const spine_res = bind.bind(a, &p, .{ .describe = opened.describe }, sql, .{});
-
-            const root = try admit_mod.parseOne(a, p_arena, sql, .{});
-            const col_node = root.u.select.result_columns.items[0];
-            const expr_node = if (col_node.*.kind == lp.LP_RESULT_COLUMN) col_node.*.u.result_column.expr else col_node;
-            var lower: Lower = .{ .arena = a, .lp_arena = p_arena };
-            const leg_res = if (lower.expression(expr_node, 0)) |syn|
-                expr_parser.bindSyntaxWith(a, syn, resolver.resolver(), .sql, null)
-            else |err|
-                err;
-
-            if (expect_err) |want| {
-                try t.expectError(want, spine_res);
-                try t.expectError(want, leg_res);
-            } else {
-                _ = try spine_res;
-                _ = try leg_res;
-            }
+            if (expect_err) |want| try t.expectError(want, spine_res) else _ = try spine_res;
         }
     }.run;
 
@@ -4846,12 +4713,12 @@ test "spine types: expression depth limit matches legacy at 32 ok / 33 refused a
         var ok_buf: std.ArrayList(u8) = .empty;
         try ok_buf.appendSlice(aa, "a");
         for (0..max_depth - 1) |_| try ok_buf.appendSlice(aa, " + 1");
-        try checkBorder(aa, parse, sr, ok_buf.items, null);
+        try checkBorder(aa, parse, ok_buf.items, null);
 
         var bad_buf: std.ArrayList(u8) = .empty;
         try bad_buf.appendSlice(aa, ok_buf.items);
         try bad_buf.appendSlice(aa, " + 1");
-        try checkBorder(aa, parse, sr, bad_buf.items, error.ExpressionTooDeep);
+        try checkBorder(aa, parse, bad_buf.items, error.ExpressionTooDeep);
 
         // Filter & GROUP BY key at the same boundary.
         for ([_][]const u8{
@@ -4878,37 +4745,37 @@ test "spine types: expression depth limit matches legacy at 32 ok / 33 refused a
         for (0..max_depth - 1) |_| {
             expr = try std.fmt.allocPrint(aa, "CASE WHEN a > 0 {s} a < 100 THEN {s} ELSE 0 END", .{ op_word, expr });
         }
-        try checkBorder(aa, parse, sr, expr, null);
+        try checkBorder(aa, parse, expr, null);
         const too_deep = try std.fmt.allocPrint(aa, "CASE WHEN a > 0 {s} a < 100 THEN {s} ELSE 0 END", .{ op_word, expr });
-        try checkBorder(aa, parse, sr, too_deep, error.ExpressionTooDeep);
+        try checkBorder(aa, parse, too_deep, error.ExpressionTooDeep);
 
         var expr2: []const u8 = "a + 1";
         for (0..max_depth - 2) |_| {
             expr2 = try std.fmt.allocPrint(aa, "CASE WHEN a > 0 {s} a < 100 THEN {s} ELSE 0 END", .{ op_word, expr2 });
         }
-        try checkBorder(aa, parse, sr, expr2, null);
+        try checkBorder(aa, parse, expr2, null);
         const too_deep2 = try std.fmt.allocPrint(aa, "CASE WHEN a > 0 {s} a < 100 THEN {s} ELSE 0 END", .{ op_word, expr2 });
-        try checkBorder(aa, parse, sr, too_deep2, error.ExpressionTooDeep);
+        try checkBorder(aa, parse, too_deep2, error.ExpressionTooDeep);
     }
 
     // 3. NULLIF lowering (`CASE WHEN x = v THEN NULL ELSE x END`):
     //    - max_depth - 2 adds inside NULLIF answers; max_depth - 1 refuses.
-    //    - Nested NULLIF through WHEN condition (`filter_parser.bindSyntaxInWith`): max_depth levels answer; max_depth + 1 refuse.
+    //    - Nested NULLIF through WHEN condition: max_depth levels answer; max_depth + 1 refuse.
     {
         var inner_ok: std.ArrayList(u8) = .empty;
         try inner_ok.appendSlice(aa, "a");
         for (0..max_depth - 2) |_| try inner_ok.appendSlice(aa, " + 1");
-        try checkBorder(aa, parse, sr, try std.fmt.allocPrint(aa, "NULLIF({s}, 0)", .{inner_ok.items}), null);
+        try checkBorder(aa, parse, try std.fmt.allocPrint(aa, "NULLIF({s}, 0)", .{inner_ok.items}), null);
         try inner_ok.appendSlice(aa, " + 1");
-        try checkBorder(aa, parse, sr, try std.fmt.allocPrint(aa, "NULLIF({s}, 0)", .{inner_ok.items}), error.ExpressionTooDeep);
+        try checkBorder(aa, parse, try std.fmt.allocPrint(aa, "NULLIF({s}, 0)", .{inner_ok.items}), error.ExpressionTooDeep);
 
         var expr: []const u8 = "a";
         for (0..max_depth) |k| {
             expr = try std.fmt.allocPrint(aa, "NULLIF({d}, {s})", .{ k + 1, expr });
         }
-        try checkBorder(aa, parse, sr, expr, null);
+        try checkBorder(aa, parse, expr, null);
         const too_deep = try std.fmt.allocPrint(aa, "NULLIF(99, {s})", .{expr});
-        try checkBorder(aa, parse, sr, too_deep, error.ExpressionTooDeep);
+        try checkBorder(aa, parse, too_deep, error.ExpressionTooDeep);
     }
 
     // 4. `strlen(s)` (height 2) inside arithmetic (`+ 1`) and `COALESCE`:
@@ -4917,15 +4784,15 @@ test "spine types: expression depth limit matches legacy at 32 ok / 33 refused a
         var add_ok: std.ArrayList(u8) = .empty;
         try add_ok.appendSlice(aa, "strlen(s)");
         for (0..max_depth - 2) |_| try add_ok.appendSlice(aa, " + 1");
-        try checkBorder(aa, parse, sr, add_ok.items, null);
+        try checkBorder(aa, parse, add_ok.items, null);
         try add_ok.appendSlice(aa, " + 1");
-        try checkBorder(aa, parse, sr, add_ok.items, error.ExpressionTooDeep);
+        try checkBorder(aa, parse, add_ok.items, error.ExpressionTooDeep);
 
         var coal: []const u8 = "strlen(s)";
         for (0..max_depth - 2) |_| coal = try std.fmt.allocPrint(aa, "COALESCE(a, {s})", .{coal});
-        try checkBorder(aa, parse, sr, coal, null);
+        try checkBorder(aa, parse, coal, null);
         const coal_deep = try std.fmt.allocPrint(aa, "COALESCE(a, {s})", .{coal});
-        try checkBorder(aa, parse, sr, coal_deep, error.ExpressionTooDeep);
+        try checkBorder(aa, parse, coal_deep, error.ExpressionTooDeep);
     }
 
     // 5. Expression (`a + 1 + ...`) inside outer call (`upper(CAST(... AS VARCHAR))`):
@@ -4936,16 +4803,16 @@ test "spine types: expression depth limit matches legacy at 32 ok / 33 refused a
         try inner.appendSlice(aa, "a");
         for (0..max_depth - 3) |_| try inner.appendSlice(aa, " + 1");
         const ok_leg = try std.fmt.allocPrint(aa, "upper(CAST({s} AS VARCHAR))", .{inner.items});
-        try checkBorder(aa, parse, sr, ok_leg, null);
+        try checkBorder(aa, parse, ok_leg, null);
         try inner.appendSlice(aa, " + 1");
         const bad_leg = try std.fmt.allocPrint(aa, "upper(CAST({s} AS VARCHAR))", .{inner.items});
-        try checkBorder(aa, parse, sr, bad_leg, error.ExpressionTooDeep);
+        try checkBorder(aa, parse, bad_leg, error.ExpressionTooDeep);
 
         const ok_cast = try std.fmt.allocPrint(aa, "CAST({s} AS VARCHAR)", .{inner.items});
-        try checkBorder(aa, parse, sr, ok_cast, null);
+        try checkBorder(aa, parse, ok_cast, null);
         try inner.appendSlice(aa, " + 1");
         const bad_cast = try std.fmt.allocPrint(aa, "CAST({s} AS VARCHAR)", .{inner.items});
-        try checkBorder(aa, parse, sr, bad_cast, error.ExpressionTooDeep);
+        try checkBorder(aa, parse, bad_cast, error.ExpressionTooDeep);
     }
 }
 
@@ -5745,14 +5612,8 @@ test "spine types: DECIMAL modulo follows result type on zero divisor (exact rai
     }
 }
 
-test "spine types: Step C native CAST and TRY_CAST parity across all targets, UINT64, INT96, dict NULLs, and OOM" {
+test "spine types: CAST and TRY_CAST to every type, what they refuse, and OOM" {
     const t = std.testing;
-    const expr_eval = @import("../core/expr/eval.zig");
-    const expr_parser = @import("../core/expr/parser.zig");
-    const Lower = @import("../core/expr/sql_lower.zig").Lower;
-    const admit_mod = @import("meaning/admit.zig");
-    const resolver_mod = @import("../core/resolver.zig");
-    const filter_eval = @import("../core/filter/eval.zig");
     const rows_mod = @import("work/rows.zig");
 
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
@@ -5816,164 +5677,78 @@ test "spine types: Step C native CAST and TRY_CAST parity across all targets, UI
     };
     const keep_row0 = [_]u64{0b0001};
 
-    var leg_i32 = [_]i32{42};
-    var leg_i64 = [_]i64{-123456};
-    var leg_u64 = [_]i64{@bitCast(@as(u64, std.math.maxInt(u64)))};
-    var leg_f4 = [_]f32{2.5};
-    var leg_f8 = [_]f64{2.5};
-    var leg_d9 = [_]i128{-1255};
-    var leg_d20 = [_]i128{-12550};
-    var leg_b = [_]bool{true};
-    var leg_s = [_][]const u8{"  +42 "};
-    var leg_blob = [_][]const u8{blob_bytes};
-    var leg_uuid = [_][]const u8{uuid_bytes};
-    var leg_dt = [_]i32{19723};
-    var leg_ts_ms = [_]i64{1_700_000_000_123};
-    var leg_ts_us = [_]i64{1_700_000_000_123_456};
-    var leg_ts_ns = [_]i64{1_700_000_000_123_456_789};
-    var leg_ts_ns_utc = [_]i64{1_700_000_000_123_456_789};
-    var leg_tm_us = [_]i64{3_661_000_500};
-    var leg_i96 = [_]i128{i96_ok};
-    var legacy_cols = [_]filter_eval.Batch.Column{
-        .{ .i32 = .{ .values = &leg_i32 } },
-        .{ .i64 = .{ .values = &leg_i64 } },
-        .{ .i64 = .{ .values = &leg_u64 } },
-        .{ .f32 = .{ .values = &leg_f4 } },
-        .{ .f64 = .{ .values = &leg_f8 } },
-        .{ .i128 = .{ .values = &leg_d9 } },
-        .{ .i128 = .{ .values = &leg_d20 } },
-        .{ .boolean = .{ .values = &leg_b } },
-        .{ .string = .{ .values = &leg_s } },
-        .{ .string = .{ .values = &leg_blob } },
-        .{ .string = .{ .values = &leg_uuid } },
-        .{ .i32 = .{ .values = &leg_dt } },
-        .{ .i64 = .{ .values = &leg_ts_ms } },
-        .{ .i64 = .{ .values = &leg_ts_us } },
-        .{ .i64 = .{ .values = &leg_ts_ns } },
-        .{ .i64 = .{ .values = &leg_ts_ns_utc } },
-        .{ .i64 = .{ .values = &leg_tm_us } },
-        .{ .i128 = .{ .values = &leg_i96 } },
-    };
-    var lookup: [fields.len]?usize = undefined;
-    for (&lookup, 0..) |*slot, idx| slot.* = idx;
-    const legacy_batch: filter_eval.Batch = .{ .cols = &legacy_cols, .num_rows = 1 };
-    const sr = resolver_mod.SchemaResolver.init(fields);
-
-    const cases = [_][]const u8{
-        "CAST(i32_v AS TINYINT)",
-        "CAST(i32_v AS SMALLINT)",
-        "CAST(i32_v AS INTEGER)",
-        "CAST(i32_v AS BIGINT)",
-        "CAST(i32_v AS DOUBLE)",
-        "CAST(i32_v AS DECIMAL(10, 2))",
-        "CAST(i32_v AS DECIMAL(22, 3))",
-        "CAST(i32_v AS VARCHAR)",
-        "CAST(i64_v AS INTEGER)",
-        "CAST(i64_v AS DECIMAL(20, 2))",
-        "CAST(i64_v AS VARCHAR)",
-        "CAST(u64_v AS DECIMAL(20, 0))",
-        "CAST(u64_v AS DECIMAL(22, 2))",
-        "TRY_CAST(u64_v AS DECIMAL(10, 0))",
-        "CAST(f4_v AS INTEGER)",
-        "CAST(f4_v AS DOUBLE)",
-        "CAST(f4_v AS DECIMAL(10, 2))",
-        "CAST(f4_v AS VARCHAR)",
-        "CAST(f8_v AS TINYINT)",
-        "CAST(f8_v AS BIGINT)",
-        "CAST(f8_v AS DECIMAL(10, 2))",
-        "CAST(f8_v AS DECIMAL(25, 4))",
-        "CAST(f8_v AS VARCHAR)",
-        "CAST(d9 AS TINYINT)",
-        "CAST(d9 AS BIGINT)",
-        "CAST(d9 AS DOUBLE)",
-        "CAST(d9 AS DECIMAL(10, 1))",
-        "CAST(d9 AS DECIMAL(22, 4))",
-        "CAST(d9 AS VARCHAR)",
-        "CAST(d20 AS INTEGER)",
-        "CAST(d20 AS DOUBLE)",
-        "CAST(d20 AS DECIMAL(10, 1))",
-        "CAST(d20 AS DECIMAL(24, 5))",
-        "CAST(d20 AS VARCHAR)",
-        "CAST(b_v AS BOOLEAN)",
-        "CAST(b_v AS VARCHAR)",
-        "CAST(s_v AS TINYINT)",
-        "CAST(s_v AS BIGINT)",
-        "CAST(s_v AS DOUBLE)",
-        "CAST(s_v AS VARCHAR)",
-        "TRY_CAST(s_v AS INTEGER)",
-        "TRY_CAST(s_v AS DOUBLE)",
-        "CAST(blob_v AS VARCHAR)",
-        "CAST(uuid_v AS VARCHAR)",
-        "CAST(dt_v AS DATE)",
-        "CAST(dt_v AS TIMESTAMP)",
-        "CAST(dt_v AS VARCHAR)",
-        "CAST(ts_ms AS DATE)",
-        "CAST(ts_ms AS TIMESTAMP)",
-        "CAST(ts_ms AS VARCHAR)",
-        "CAST(ts_us AS DATE)",
-        "CAST(ts_us AS TIMESTAMP)",
-        "CAST(ts_us AS VARCHAR)",
-        "CAST(ts_ns AS DATE)",
-        "CAST(ts_ns AS TIMESTAMP)",
-        "CAST(ts_ns AS VARCHAR)",
-        "CAST(ts_ns_utc AS DATE)",
-        "CAST(ts_ns_utc AS VARCHAR)",
-        "CAST(tm_us AS VARCHAR)",
-        "CAST(i96_v AS DATE)",
-        "CAST(i96_v AS TIMESTAMP)",
-        "CAST(i96_v AS VARCHAR)",
-        "CAST(NULL AS TINYINT)",
-        "CAST(NULL AS DOUBLE)",
-        "CAST(NULL AS DECIMAL(10, 2))",
-        "CAST(NULL AS DATE)",
-        "CAST(NULL AS TIMESTAMP)",
-        "CAST(NULL AS BOOLEAN)",
-        "CAST(NULL AS VARCHAR)",
-        "CAST(CAST(f4_v AS DOUBLE) AS VARCHAR)",
-    };
-
-    for (cases) |expr_sql| {
-        errdefer std.debug.print("Step C cast parity failed for: {s}\n", .{expr_sql});
-        const sql = try std.fmt.allocPrint(aa, "SELECT {s} AS r FROM t", .{expr_sql});
-        var p: Programs = .{ .arena = aa, .parse = parse };
-        const b = try bind.bind(aa, &p, .{ .describe = opened.describe }, sql, .{});
-        const pid = b.relations[1].does.rows.project.?[0];
-        try t.expect(p.of(pid).does == .value);
-
-        const scan_cols = b.relations[0].does.source.columns;
-        const tile_cols = try aa.alloc(C.Column, scan_cols.len);
-        for (scan_cols, tile_cols) |cid, *dst| dst.* = tile_all[cid.column.id.index()];
-        const scol = try p.evaluator().eval(pid, .{ .len = 4, .keep = &keep_row0, .columns = tile_cols }, scratch);
-
-        const root = try admit_mod.parseOne(aa, parse, sql, .{});
-        const col_node = root.u.select.result_columns.items[0];
-        const expr_node = if (col_node.*.kind == lp.LP_RESULT_COLUMN) col_node.*.u.result_column.expr else col_node;
-        var lower: Lower = .{ .arena = aa, .lp_arena = parse };
-        const leg_ast = try expr_parser.bindSyntaxWith(aa, try lower.expression(expr_node, 0), sr.resolver(), .sql, null);
-        try t.expectEqual(try leg_ast.meaning(), p.of(pid).field.meaning);
-        const lcol = try expr_eval.evalGroupKeyExpr(aa, &legacy_batch, &lookup, leg_ast);
-
-        const sv = rows_mod.value(scol, 0);
-        const l_null = switch (lcol) {
-            inline else => |flat| flat.def_levels != null and flat.def_levels.?[0] < flat.max_def,
-        };
-        if (l_null) {
-            try t.expectEqual(@as(?rows_mod.Value, null), sv);
-        } else switch (lcol) {
-            .i64 => |fl| if (sv.? == .boolean)
-                try t.expectEqual(fl.values[0] != 0, sv.?.boolean)
-            else
-                try t.expectEqual(fl.values[0], sv.?.int),
-            .i32 => |fl| try t.expectEqual(@as(i64, fl.values[0]), sv.?.int),
-            .i128 => |fl| if (sv.? == .int)
-                try t.expectEqual(@as(i128, sv.?.int), fl.values[0])
-            else
-                try t.expectEqual(fl.values[0], sv.?.wide),
-            .f64 => |fl| try t.expectEqual(@as(u64, @bitCast(fl.values[0])), @as(u64, @bitCast(sv.?.double))),
-            .string => |fl| try t.expectEqualStrings(fl.values[0], sv.?.bytes),
-            else => return error.TestUnexpectedResult,
-        }
-    }
+    try expectShown(aa, parse, fields, &tile_all, 0b0001,
+        \\CAST(i32_v AS TINYINT) => BIGINT 42
+        \\CAST(i32_v AS SMALLINT) => BIGINT 42
+        \\CAST(i32_v AS INTEGER) => BIGINT 42
+        \\CAST(i32_v AS BIGINT) => BIGINT 42
+        \\CAST(i32_v AS DOUBLE) => DOUBLE 42
+        \\CAST(i32_v AS DECIMAL(10, 2)) => DECIMAL(10, 2) 4200
+        \\CAST(i32_v AS DECIMAL(22, 3)) => DECIMAL(22, 3) 42000
+        \\CAST(i32_v AS VARCHAR) => VARCHAR '42'
+        \\CAST(i64_v AS INTEGER) => BIGINT -123456
+        \\CAST(i64_v AS DECIMAL(20, 2)) => DECIMAL(20, 2) -12345600
+        \\CAST(i64_v AS VARCHAR) => VARCHAR '-123456'
+        \\CAST(u64_v AS DECIMAL(20, 0)) => DECIMAL(20, 0) 18446744073709551615
+        \\CAST(u64_v AS DECIMAL(22, 2)) => DECIMAL(22, 2) 1844674407370955161500
+        \\TRY_CAST(u64_v AS DECIMAL(10, 0)) => DECIMAL(10, 0) NULL
+        \\CAST(f4_v AS INTEGER) => BIGINT 2
+        \\CAST(f4_v AS DOUBLE) => DOUBLE 2.5
+        \\CAST(f4_v AS DECIMAL(10, 2)) => DECIMAL(10, 2) 250
+        \\CAST(f4_v AS VARCHAR) => VARCHAR '2.5'
+        \\CAST(f8_v AS TINYINT) => BIGINT 2
+        \\CAST(f8_v AS BIGINT) => BIGINT 2
+        \\CAST(f8_v AS DECIMAL(10, 2)) => DECIMAL(10, 2) 250
+        \\CAST(f8_v AS DECIMAL(25, 4)) => DECIMAL(25, 4) 25000
+        \\CAST(f8_v AS VARCHAR) => VARCHAR '2.5'
+        \\CAST(d9 AS TINYINT) => BIGINT -13
+        \\CAST(d9 AS BIGINT) => BIGINT -13
+        \\CAST(d9 AS DOUBLE) => DOUBLE -12.55
+        \\CAST(d9 AS DECIMAL(10, 1)) => DECIMAL(10, 1) -126
+        \\CAST(d9 AS DECIMAL(22, 4)) => DECIMAL(22, 4) -125500
+        \\CAST(d9 AS VARCHAR) => VARCHAR '-12.55'
+        \\CAST(d20 AS INTEGER) => BIGINT -13
+        \\CAST(d20 AS DOUBLE) => DOUBLE -12.55
+        \\CAST(d20 AS DECIMAL(10, 1)) => DECIMAL(10, 1) -126
+        \\CAST(d20 AS DECIMAL(24, 5)) => DECIMAL(24, 5) -1255000
+        \\CAST(d20 AS VARCHAR) => VARCHAR '-12.550'
+        \\CAST(b_v AS BOOLEAN) => BOOLEAN true
+        \\CAST(b_v AS VARCHAR) => VARCHAR 'true'
+        \\CAST(s_v AS TINYINT) => BIGINT 42
+        \\CAST(s_v AS BIGINT) => BIGINT 42
+        \\CAST(s_v AS DOUBLE) => DOUBLE 42
+        \\CAST(s_v AS VARCHAR) => VARCHAR '  +42 '
+        \\TRY_CAST(s_v AS INTEGER) => BIGINT 42
+        \\TRY_CAST(s_v AS DOUBLE) => DOUBLE 42
+        \\CAST(blob_v AS VARCHAR) => VARCHAR 'A\x00\xFFz'
+        \\CAST(uuid_v AS VARCHAR) => VARCHAR '01234567-89ab-cdef-1032-547698badcfe'
+        \\CAST(dt_v AS DATE) => DATE 19723
+        \\CAST(dt_v AS TIMESTAMP) => TIMESTAMP(micros) 1704067200000000
+        \\CAST(dt_v AS VARCHAR) => VARCHAR '2024-01-01'
+        \\CAST(ts_ms AS DATE) => DATE 19675
+        \\CAST(ts_ms AS TIMESTAMP) => TIMESTAMP(micros) 1700000000123000
+        \\CAST(ts_ms AS VARCHAR) => VARCHAR '2023-11-14 22:13:20.123'
+        \\CAST(ts_us AS DATE) => DATE 19675
+        \\CAST(ts_us AS TIMESTAMP) => TIMESTAMP(micros) 1700000000123456
+        \\CAST(ts_us AS VARCHAR) => VARCHAR '2023-11-14 22:13:20.123456'
+        \\CAST(ts_ns AS DATE) => DATE 19675
+        \\CAST(ts_ns AS TIMESTAMP) => TIMESTAMP(micros) 1700000000123457
+        \\CAST(ts_ns AS VARCHAR) => VARCHAR '2023-11-14 22:13:20.123456789'
+        \\CAST(ts_ns_utc AS DATE) => DATE 19675
+        \\CAST(ts_ns_utc AS VARCHAR) => VARCHAR '2023-11-14 22:13:20.123456789+00'
+        \\CAST(tm_us AS VARCHAR) => VARCHAR '01:01:01.0005'
+        \\CAST(i96_v AS DATE) => DATE 19675
+        \\CAST(i96_v AS TIMESTAMP) => TIMESTAMP(micros) 1700000000123456
+        \\CAST(i96_v AS VARCHAR) => VARCHAR '2023-11-14 22:13:20.123456'
+        \\CAST(NULL AS TINYINT) => BIGINT NULL
+        \\CAST(NULL AS DOUBLE) => DOUBLE NULL
+        \\CAST(NULL AS DECIMAL(10, 2)) => DECIMAL(10, 2) NULL
+        \\CAST(NULL AS DATE) => DATE NULL
+        \\CAST(NULL AS TIMESTAMP) => TIMESTAMP(micros) NULL
+        \\CAST(NULL AS BOOLEAN) => BOOLEAN NULL
+        \\CAST(NULL AS VARCHAR) => VARCHAR NULL
+        \\CAST(CAST(f4_v AS DOUBLE) AS VARCHAR) => VARCHAR '2.5'
+    );
 
     // Bind-time refusals preserved identically (FLOAT expression -> VARCHAR, TIMESTAMPTZ_NS -> TIMESTAMP, UINT64 -> BIGINT).
     for ([_][]const u8{
@@ -6733,17 +6508,12 @@ test "spine types: UNION ALL bare NULL adopts sibling type and strict type pairs
     }
 }
 
-test "spine types: native temporal functions, DATE +/- int, Column +/- INTERVAL, and INT96 parity" {
+test "spine types: functions of time, DATE +/- int, Column +/- INTERVAL, and INT96" {
     const t = std.testing;
     const a = t.allocator;
     const eval_table = @import("meaning/eval_table.zig");
     const calendar = @import("../core/expr/calendar.zig");
     const rows_mod = @import("work/rows.zig");
-    const expr_eval = @import("../core/expr/eval.zig");
-    const expressions = @import("../core/expr/parser.zig");
-    const Lower = @import("../core/expr/sql_lower.zig").Lower;
-    const resolver_mod = @import("../core/resolver.zig");
-    const filter_eval = @import("../core/filter/eval.zig");
 
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
@@ -6823,125 +6593,66 @@ test "spine types: native temporal functions, DATE +/- int, Column +/- INTERVAL,
     const keep_all = [_]u64{0b1111};
     const scratch: C.Lease = .{ .allocator = aa, .bytes = 1 << 20 };
 
-    // 1. Native temporal parity against core/expr/eval on rows 0, 1, 2 (infinities), 3 (NULL).
-    const parity_sqls = [_]struct { sql: []const u8, mask: u64 }{
-        .{ .sql = "SELECT DATE '2024-02-29' AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT TIMESTAMP '2024-02-29 12:34:56.789012' AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT TRY_CAST('not-a-date' AS DATE) AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT TRY_CAST('not-a-ts' AS TIMESTAMP) AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT make_date(i32_v) AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT make_date(yr, mo, dy) AS r FROM t", .mask = 0b1011 },
-        .{ .sql = "SELECT make_date(2024, 2, 29) AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT make_date(yr, NULL, dy) AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT epoch_ms(i64_v) AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT epoch(d) AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT epoch(ts) AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT epoch(tz) AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT epoch(ts_ms) AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT epoch(ts_ns) AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT epoch(i96) AS r FROM t", .mask = 0b1011 },
-        .{ .sql = "SELECT epoch_ms(d) AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT epoch_us(d) AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT epoch_ns(d) AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT epoch_ms(ts_ns) AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT epoch_us(ts_ns) AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT epoch_ns(ts_ns) AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT epoch_ms(i96) AS r FROM t", .mask = 0b1011 },
-        .{ .sql = "SELECT epoch_us(i96) AS r FROM t", .mask = 0b1011 },
-        .{ .sql = "SELECT epoch_ns(i96) AS r FROM t", .mask = 0b1011 },
-        .{ .sql = "SELECT date_part('year', d) AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT date_part('epoch', tz) AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT year(ts) AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT EXTRACT(week FROM d) AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT date_part('nanosecond', ts_ns) AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT date_part('nanosecond', i96) AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT date_part('microsecond', ts_ns) AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT date_part('doy', i96) AS r FROM t", .mask = 0b1011 },
-        .{ .sql = "SELECT date_trunc('month', d) AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT date_trunc('week', ts) AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT date_trunc('hour', tz) AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT date_trunc('second', ts_ns) AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT date_trunc('day', i96) AS r FROM t", .mask = 0b1011 },
-        .{ .sql = "SELECT date_diff('day', d, d2) AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT date_diff('month', d, ts) AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT date_diff('second', ts, ts_ns) AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT date_diff('hour', i96, ts) AS r FROM t", .mask = 0b1011 },
-        .{ .sql = "SELECT dayname(d) AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT monthname(ts) AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT dayname(i96) AS r FROM t", .mask = 0b1011 },
-        .{ .sql = "SELECT last_day(d) AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT last_day(tz) AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT last_day(i96) AS r FROM t", .mask = 0b1011 },
-        .{ .sql = "SELECT strftime(d, '%Y-%m-%d %a %B %V %G') AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT strftime(tz, '%Y-%m-%d %H:%M:%S.%f %Z') AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT strftime(i96, '%Y-%m-%d %T.%n') AS r FROM t", .mask = 0b1011 },
-        .{ .sql = "SELECT d + 5 AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT 5 + d AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT d - 5 AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT d2 - d AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT d + NULL AS r FROM t", .mask = 0b1111 },
-    };
-
-    for (parity_sqls) |tc| {
-        var p: Programs = .{ .arena = aa, .parse = parse };
-        const bound = try bind.bind(aa, &p, .{ .describe = Opened.describe }, tc.sql, .{});
-        const pid = bound.relations[1].does.rows.project.?[0];
-        const prog = p.of(pid);
-        try t.expect(prog.does == .value);
-
-        const src_cols = bound.relations[0].does.source.columns;
-        const tile_cols = try aa.alloc(C.Column, src_cols.len);
-        for (src_cols, tile_cols) |cid, *dst| dst.* = tile_all[cid.column.id.index()];
-        const keep_mask = [_]u64{tc.mask};
-        const scol = try p.evaluator().eval(pid, .{ .len = 4, .keep = &keep_mask, .columns = tile_cols }, scratch);
-
-        // Compare against core/expr/eval across every active row.
-        const parsed = try @import("meaning/admit.zig").parseOne(aa, parse, tc.sql, .{});
-        const expr_node = parsed.u.select.result_columns.items[0].*.u.result_column.expr;
-        var lower: Lower = .{ .arena = aa, .lp_arena = parse };
-        const syn = try lower.expression(expr_node, 0);
-        const sr = resolver_mod.SchemaResolver.init(&fields);
-        const leg_ast = try expressions.bindSyntaxWith(aa, syn, sr.resolver(), .sql, null);
-        try t.expectEqual(try leg_ast.meaning(), prog.field.meaning);
-
-        const def3 = [_]u32{ 1, 1, 1, 0 };
-        const bcols = [_]filter_eval.Batch.Column{
-            .{ .i64 = .{ .values = &d_vals, .def_levels = &def3, .max_def = 1, .has_nulls = true } },
-            .{ .i64 = .{ .values = &d2_vals, .def_levels = &def3, .max_def = 1, .has_nulls = true } },
-            .{ .i64 = .{ .values = &ts_vals, .def_levels = &def3, .max_def = 1, .has_nulls = true } },
-            .{ .i64 = .{ .values = &tz_vals, .def_levels = &def3, .max_def = 1, .has_nulls = true } },
-            .{ .i64 = .{ .values = &ts_ms_vals, .def_levels = &def3, .max_def = 1, .has_nulls = true } },
-            .{ .i64 = .{ .values = &ts_ns_vals, .def_levels = &def3, .max_def = 1, .has_nulls = true } },
-            .{ .i64 = .{ .values = &tz_ns_vals, .def_levels = &def3, .max_def = 1, .has_nulls = true } },
-            .{ .i128 = .{ .values = &i96_vals, .def_levels = &def3, .max_def = 1, .has_nulls = true } },
-            .{ .i64 = .{ .values = &i32_vals, .def_levels = &def3, .max_def = 1, .has_nulls = true } },
-            .{ .i64 = .{ .values = &i64_vals, .def_levels = &def3, .max_def = 1, .has_nulls = true } },
-            .{ .i64 = .{ .values = &yr_vals, .def_levels = &def3, .max_def = 1, .has_nulls = true } },
-            .{ .i64 = .{ .values = &mo_vals, .def_levels = &def3, .max_def = 1, .has_nulls = true } },
-            .{ .i64 = .{ .values = &dy_vals, .def_levels = &def3, .max_def = 1, .has_nulls = true } },
-        };
-        const lookup = [_]?usize{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
-        var sel = try @import("../core/filter/selection.zig").SelectionVector.init(aa, 4);
-        sel.mask[0] = tc.mask;
-        const batch: filter_eval.Batch = .{ .cols = &bcols, .num_rows = 4, .sel = &sel };
-        const lcol = try expr_eval.evalGroupKeyExpr(aa, &batch, &lookup, leg_ast);
-
-        for (0..4) |row| {
-            if ((tc.mask & (@as(u64, 1) << @intCast(row))) == 0) continue;
-            const sv = rows_mod.value(scol, row);
-            const l_null = switch (lcol) {
-                inline else => |flat| flat.def_levels != null and flat.def_levels.?[row] < flat.max_def,
-            };
-            if (l_null) {
-                try t.expectEqual(@as(?rows_mod.Value, null), sv);
-            } else switch (lcol) {
-                .i64 => |fl| try t.expectEqual(fl.values[row], sv.?.int),
-                .f64 => |fl| try t.expectEqual(@as(u64, @bitCast(fl.values[row])), @as(u64, @bitCast(sv.?.double))),
-                .string => |fl| try t.expectEqualStrings(fl.values[row], sv.?.bytes),
-                else => return error.TestUnexpectedResult,
-            }
-        }
-    }
+    // 1. The values of rows 0 to 3, and of all but row 2 where that is an error.
+    try expectShown(aa, parse, &fields, &tile_all, 0b1111,
+        \\DATE '2024-02-29' => DATE 19782 19782 19782 19782
+        \\TIMESTAMP '2024-02-29 12:34:56.789012' => TIMESTAMP(micros) 1709210096789012 1709210096789012 1709210096789012 1709210096789012
+        \\TRY_CAST('not-a-date' AS DATE) => DATE NULL NULL NULL NULL
+        \\TRY_CAST('not-a-ts' AS TIMESTAMP) => TIMESTAMP(micros) NULL NULL NULL NULL
+        \\make_date(i32_v) => DATE 18292 -1 0 NULL
+        \\make_date(2024, 2, 29) => DATE 19782 19782 19782 19782
+        \\make_date(yr, NULL, dy) => DATE NULL NULL NULL NULL
+        \\epoch_ms(i64_v) => TIMESTAMP(micros) 1580474096789000 -1000 0 NULL
+        \\epoch(d) => DOUBLE 1580428800 951782400 NULL NULL
+        \\epoch(ts) => DOUBLE 1580474096.789012 -0.000001 NULL NULL
+        \\epoch(tz) => DOUBLE 1580474096.789012 -0.0000009999999999999159 NULL NULL
+        \\epoch(ts_ms) => DOUBLE 1580474096.789 -0.001 NULL NULL
+        \\epoch(ts_ns) => DOUBLE 1580474096.789012 -0.000001 NULL NULL
+        \\epoch_ms(d) => BIGINT 1580428800000 951782400000 NULL NULL
+        \\epoch_us(d) => BIGINT 1580428800000000 951782400000000 NULL NULL
+        \\epoch_ns(d) => BIGINT 1580428800000000000 951782400000000000 NULL NULL
+        \\epoch_ms(ts_ns) => BIGINT 1580474096789 0 NULL NULL
+        \\epoch_us(ts_ns) => BIGINT 1580474096789012 -1 NULL NULL
+        \\epoch_ns(ts_ns) => BIGINT 1580474096789012345 -500 NULL NULL
+        \\date_part('year', d) => BIGINT 2020 2000 NULL NULL
+        \\date_part('epoch', tz) => DOUBLE 1580474096.789012 -0.0000009999999999999159 NULL NULL
+        \\year(ts) => BIGINT 2020 1969 NULL NULL
+        \\EXTRACT(week FROM d) => BIGINT 5 9 NULL NULL
+        \\date_part('nanosecond', ts_ns) => BIGINT 56789012345 59999999500 NULL NULL
+        \\date_part('nanosecond', i96) => BIGINT 56789012678 55789012678 49551614000 NULL
+        \\date_part('microsecond', ts_ns) => BIGINT 56789012 59999999 NULL NULL
+        \\date_trunc('month', d) => TIMESTAMP(micros) 1577836800000000 949363200000000 9223372036854775807 NULL
+        \\date_trunc('week', ts) => TIMESTAMP(micros) 1580083200000000 -259200000000 9223372036854775807 NULL
+        \\date_trunc('hour', tz) => TIMESTAMP(micros, UTC) 1580472000000000 -3600000000 -9223372036854775807 NULL
+        \\date_trunc('second', ts_ns) => TIMESTAMP(micros) 1580474096000000 -1000000 9223372036854775807 NULL
+        \\date_diff('day', d, d2) => BIGINT 10 -3 NULL NULL
+        \\date_diff('month', d, ts) => BIGINT 0 -362 NULL NULL
+        \\date_diff('second', ts, ts_ns) => BIGINT 0 0 NULL NULL
+        \\dayname(d) => VARCHAR 'Friday' 'Tuesday' NULL NULL
+        \\monthname(ts) => VARCHAR 'January' 'December' NULL NULL
+        \\last_day(d) => DATE 18292 11016 NULL NULL
+        \\last_day(tz) => DATE 18292 -1 NULL NULL
+        \\strftime(d, '%Y-%m-%d %a %B %V %G') => VARCHAR '2020-01-31 Fri January 05 2020' '2000-02-29 Tue February 09 2000' 'infinity' NULL
+        \\strftime(tz, '%Y-%m-%d %H:%M:%S.%f %Z') => VARCHAR '2020-01-31 12:34:56.789012 UTC' '1969-12-31 23:59:59.999999 UTC' '-infinity' NULL
+        \\d + 5 => BIGINT 18297 11021 2147483652 NULL
+        \\5 + d => BIGINT 18297 11021 2147483652 NULL
+        \\d - 5 => BIGINT 18287 11011 2147483642 NULL
+        \\d2 - d => BIGINT 10 -3 -4294967294 NULL
+        \\d + NULL => BIGINT NULL NULL NULL NULL
+    );
+    try expectShown(aa, parse, &fields, &tile_all, 0b1011,
+        \\make_date(yr, mo, dy) => DATE 18292 11016 NULL
+        \\epoch(i96) => DOUBLE 1580474096.789012 1580474095.789012 NULL
+        \\epoch_ms(i96) => BIGINT 1580474096789 1580474095789 NULL
+        \\epoch_us(i96) => BIGINT 1580474096789012 1580474095789012 NULL
+        \\epoch_ns(i96) => BIGINT 1580474096789012678 1580474095789012678 NULL
+        \\date_part('doy', i96) => BIGINT 31 31 NULL
+        \\date_trunc('day', i96) => TIMESTAMP(micros) 1580428800000000 1580428800000000 NULL
+        \\date_diff('hour', i96, ts) => BIGINT 0 -439021 NULL
+        \\dayname(i96) => VARCHAR 'Friday' 'Friday' NULL
+        \\last_day(i96) => DATE 18292 18292 NULL
+        \\strftime(i96, '%Y-%m-%d %T.%n') => VARCHAR '2020-01-31 12:34:56.789012678' '2020-01-31 12:34:55.789012678' NULL
+    );
 
     // 2. Column ± INTERVAL (DuckDB calendar semantics: months clamped, leap days, infinities, UTC/NS preserved).
     {
@@ -7109,13 +6820,8 @@ test "spine types: native temporal functions, DATE +/- int, Column +/- INTERVAL,
     try t.expectError(error.ConversionOutOfRange, calendar.temporalCast(false, .ts_ms, null, false, std.math.maxInt(i64) - 1));
 }
 
-test "spine types: Step E native text & regex parity, dictionary memoization, refusals, firstFailure, and OOM propagation" {
+test "spine types: functions of text and regex, dictionary memoization, refusals, firstFailure, and OOM propagation" {
     const t = std.testing;
-    const expressions = @import("../core/expr/parser.zig");
-    const expr_eval = @import("../core/expr/eval.zig");
-    const filter_eval = @import("../core/filter/eval.zig");
-    const Lower = @import("../core/expr/sql_lower.zig").Lower;
-    const resolver_mod = @import("../core/resolver.zig");
     const rows_mod = @import("work/rows.zig");
 
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
@@ -7161,122 +6867,65 @@ test "spine types: Step E native text & regex parity, dictionary memoization, re
     const keep_all = [_]u64{0b1111};
     const scratch: C.Lease = .{ .allocator = aa, .bytes = 1 << 20 };
 
-    // 1. Native parity against core/expr/eval across all Step E text & regex functions.
-    const parity_sqls = [_]struct { sql: []const u8, mask: u64 }{
-        .{ .sql = "SELECT s || '-' || s2 AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT b || s AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT j || s AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT concat_ws('|', s, s2, 'end') AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT concat_ws('-', b, s) AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT concat_ws(',', CAST(NULL AS VARCHAR), s) AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT strlen(s) AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT strlen(b) AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT length(s) AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT length(s2) AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT ascii(s2) AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT chr(cp) AS r FROM t", .mask = 0b1011 },
-        .{ .sql = "SELECT chr(ascii(s2)) AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT decode(b) AS r FROM t", .mask = 0b1011 },
-        .{ .sql = "SELECT decode(NULL) AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT strpos(s, 'ö') AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT instr(s2, '日本') AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT strpos(s, NULL) AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT strpos(NULL, 'a') AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT strpos(NULL, NULL) AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT starts_with(s, '  h') AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT prefix(s, 'foo') AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT ends_with(s, 'bar') AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT suffix(s2, 'c') AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT contains(s, '123') AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT starts_with(NULL, NULL) AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT contains(s, NULL) AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT substring(s, 3, 5) AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT substr(s, -5, -2) AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT substring(s2, 2) AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT left(s2, 2) AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT left(s2, -2) AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT right(s2, 2) AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT right(s2, -1) AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT upper(s) AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT ucase(s2) AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT lower(s2) AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT lcase(s) AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT trim(s) AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT ltrim(s) AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT rtrim(s) AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT replace(s, 'l', 'LL') AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT lpad(s2, 8, '*-') AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT rpad(s2, 8, '日本') AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT split_part(s2, ',', 2) AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT split_part(s2, '', -1) AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT repeat(s2, 2) AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT repeat(s2, 0) AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT regexp_replace(s, '[0-9]+', 'NUM', 'g') AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT regexp_replace(s, '([a-z]+)_([0-9]+)', '\\2-\\1') AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT regexp_extract(s, '([a-z]+)_([0-9]+)', 2) AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT regexp_extract(s, 'HELLO', 0, 'i') AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT regexp_matches(s, '[0-9]+') AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT regexp_matches(s, 'foo|BAR', 'i') AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT CAST(NULL AS VARCHAR) || s AS r FROM t", .mask = 0b1111 },
-        .{ .sql = "SELECT s || CAST(NULL AS VARCHAR) AS r FROM t", .mask = 0b1111 },
-    };
-
-    const def3 = [_]u32{ 1, 1, 1, 0 };
-    const bcols = [_]filter_eval.Batch.Column{
-        .{ .string = .{ .values = &s_vals, .def_levels = &def3, .max_def = 1, .has_nulls = true } },
-        .{ .string = .{ .values = &s2_vals, .def_levels = &def3, .max_def = 1, .has_nulls = true } },
-        .{ .string = .{ .values = &b_vals, .def_levels = &def3, .max_def = 1, .has_nulls = true } },
-        .{ .string = .{ .values = &j_vals, .def_levels = &def3, .max_def = 1, .has_nulls = true } },
-        .{ .string = .{ .values = &u_vals, .def_levels = &def3, .max_def = 1, .has_nulls = true } },
-        .{ .i64 = .{ .values = &cp_vals, .def_levels = &def3, .max_def = 1, .has_nulls = true } },
-        .{ .i64 = .{ .values = &i64_vals, .def_levels = &def3, .max_def = 1, .has_nulls = true } },
-    };
-    const lookup = [_]?usize{ 0, 1, 2, 3, 4, 5, 6 };
-
-    for (parity_sqls) |tc| {
-        var p: Programs = .{ .arena = aa, .parse = parse };
-        const bound = try bind.bind(aa, &p, .{ .describe = Opened.describe }, tc.sql, .{});
-        const pid = bound.relations[1].does.rows.project.?[0];
-        const prog = p.of(pid);
-        try t.expect(prog.does == .value);
-
-        const src_cols = bound.relations[0].does.source.columns;
-        const tile_cols = try aa.alloc(C.Column, src_cols.len);
-        for (src_cols, tile_cols) |cid, *dst| dst.* = tile_all[cid.column.id.index()];
-        const keep_mask = [_]u64{tc.mask};
-        const scol = try p.evaluator().eval(pid, .{ .len = 4, .keep = &keep_mask, .columns = tile_cols }, scratch);
-
-        const parsed = try @import("meaning/admit.zig").parseOne(aa, parse, tc.sql, .{});
-        const expr_node = parsed.u.select.result_columns.items[0].*.u.result_column.expr;
-        var lower: Lower = .{ .arena = aa, .lp_arena = parse };
-        const syn = try lower.expression(expr_node, 0);
-        const sr = resolver_mod.SchemaResolver.init(&fields);
-        const leg_ast = try expressions.bindSyntaxWith(aa, syn, sr.resolver(), .sql, null);
-        try t.expectEqual(try leg_ast.meaning(), prog.field.meaning);
-
-        var sel = try @import("../core/filter/selection.zig").SelectionVector.init(aa, 4);
-        sel.mask[0] = tc.mask;
-        const batch: filter_eval.Batch = .{ .cols = &bcols, .num_rows = 4, .sel = &sel };
-        const lcol = try expr_eval.evalGroupKeyExpr(aa, &batch, &lookup, leg_ast);
-
-        for (0..4) |row| {
-            if ((tc.mask & (@as(u64, 1) << @intCast(row))) == 0) continue;
-            const sv = rows_mod.value(scol, row);
-            const l_null = switch (lcol) {
-                inline else => |flat| flat.def_levels != null and flat.def_levels.?[row] < flat.max_def,
-            };
-            if (l_null) {
-                try t.expectEqual(@as(?rows_mod.Value, null), sv);
-            } else switch (lcol) {
-                .i64 => |fl| if (prog.field.meaning == .boolean)
-                    try t.expectEqual(fl.values[row] != 0, sv.?.boolean)
-                else
-                    try t.expectEqual(fl.values[row], sv.?.int),
-                .string => |fl| try t.expectEqualStrings(fl.values[row], sv.?.bytes),
-                else => return error.TestUnexpectedResult,
-            }
-        }
-    }
+    // 1. The values of rows 0 to 3, and of all but row 2 where that is an error.
+    try expectShown(aa, parse, &fields, &tile_all, 0b1111,
+        \\s || '-' || s2 => VARCHAR '  héllo wörld  -a,b,c' 'foo_123_bar-日本語😀' '\u{a0}straße\u{3000}-ȺȺ' NULL
+        \\j || s => VARCHAR '{"a":1}  héllo wörld  ' '[]foo_123_bar' 'null\u{a0}straße\u{3000}' NULL
+        \\concat_ws('|', s, s2, 'end') => VARCHAR '  héllo wörld  |a,b,c|end' 'foo_123_bar|日本語😀|end' '\u{a0}straße\u{3000}|ȺȺ|end' 'end'
+        \\concat_ws(',', CAST(NULL AS VARCHAR), s) => VARCHAR '  héllo wörld  ' 'foo_123_bar' '\u{a0}straße\u{3000}' ''
+        \\strlen(s) => BIGINT 17 11 12 NULL
+        \\strlen(b) => BIGINT 5 8 2 NULL
+        \\length(s) => BIGINT 15 11 8 NULL
+        \\length(s2) => BIGINT 5 4 2 NULL
+        \\ascii(s2) => BIGINT 97 26085 570 NULL
+        \\chr(ascii(s2)) => VARCHAR 'a' '日' 'Ⱥ' NULL
+        \\decode(NULL) => VARCHAR NULL NULL NULL NULL
+        \\strpos(s, 'ö') => BIGINT 10 0 0 NULL
+        \\instr(s2, '日本') => BIGINT 0 1 0 NULL
+        \\strpos(s, NULL) => BIGINT NULL NULL NULL NULL
+        \\strpos(NULL, 'a') => BIGINT NULL NULL NULL NULL
+        \\strpos(NULL, NULL) => BIGINT NULL NULL NULL NULL
+        \\starts_with(s, '  h') => BOOLEAN true false false NULL
+        \\prefix(s, 'foo') => BOOLEAN false true false NULL
+        \\ends_with(s, 'bar') => BOOLEAN false true false NULL
+        \\suffix(s2, 'c') => BOOLEAN true false false NULL
+        \\contains(s, '123') => BOOLEAN false true false NULL
+        \\starts_with(NULL, NULL) => BOOLEAN NULL NULL NULL NULL
+        \\contains(s, NULL) => BOOLEAN NULL NULL NULL NULL
+        \\substring(s, 3, 5) => VARCHAR 'héllo' 'o_123' 'traße' NULL
+        \\substr(s, -5, -2) => VARCHAR 'wö' '12' 'st' NULL
+        \\substring(s2, 2) => VARCHAR ',b,c' '本語😀' 'Ⱥ' NULL
+        \\left(s2, 2) => VARCHAR 'a,' '日本' 'ȺȺ' NULL
+        \\left(s2, -2) => VARCHAR 'a,b' '日本' '' NULL
+        \\right(s2, 2) => VARCHAR ',c' '語😀' 'ȺȺ' NULL
+        \\right(s2, -1) => VARCHAR ',b,c' '本語😀' 'Ⱥ' NULL
+        \\upper(s) => VARCHAR '  HÉLLO WÖRLD  ' 'FOO_123_BAR' '\u{a0}STRAẞE\u{3000}' NULL
+        \\ucase(s2) => VARCHAR 'A,B,C' '日本語😀' 'ȺȺ' NULL
+        \\lower(s2) => VARCHAR 'a,b,c' '日本語😀' 'ⱥⱥ' NULL
+        \\lcase(s) => VARCHAR '  héllo wörld  ' 'foo_123_bar' '\u{a0}straße\u{3000}' NULL
+        \\trim(s) => VARCHAR 'héllo wörld' 'foo_123_bar' 'straße' NULL
+        \\ltrim(s) => VARCHAR 'héllo wörld  ' 'foo_123_bar' 'straße\u{3000}' NULL
+        \\rtrim(s) => VARCHAR '  héllo wörld' 'foo_123_bar' '\u{a0}straße' NULL
+        \\replace(s, 'l', 'LL') => VARCHAR '  héLLLLo wörLLd  ' 'foo_123_bar' '\u{a0}straße\u{3000}' NULL
+        \\lpad(s2, 8, '*-') => VARCHAR '*-*a,b,c' '*-*-日本語😀' '*-*-*-ȺȺ' NULL
+        \\rpad(s2, 8, '日本') => VARCHAR 'a,b,c日本日' '日本語😀日本日本' 'ȺȺ日本日本日本' NULL
+        \\split_part(s2, ',', 2) => VARCHAR 'b' '' '' NULL
+        \\split_part(s2, '', -1) => VARCHAR 'c' '😀' 'Ⱥ' NULL
+        \\repeat(s2, 2) => VARCHAR 'a,b,ca,b,c' '日本語😀日本語😀' 'ȺȺȺȺ' NULL
+        \\repeat(s2, 0) => VARCHAR '' '' '' NULL
+        \\regexp_replace(s, '[0-9]+', 'NUM', 'g') => VARCHAR '  héllo wörld  ' 'foo_NUM_bar' '\u{a0}straße\u{3000}' NULL
+        \\regexp_replace(s, '([a-z]+)_([0-9]+)', '\2-\1') => VARCHAR '  héllo wörld  ' '123-foo_bar' '\u{a0}straße\u{3000}' NULL
+        \\regexp_extract(s, '([a-z]+)_([0-9]+)', 2) => VARCHAR '' '123' '' NULL
+        \\regexp_extract(s, 'HELLO', 0, 'i') => VARCHAR '' '' '' NULL
+        \\regexp_matches(s, '[0-9]+') => BOOLEAN false true false NULL
+        \\regexp_matches(s, 'foo|BAR', 'i') => BOOLEAN false true false NULL
+        \\CAST(NULL AS VARCHAR) || s => VARCHAR NULL NULL NULL NULL
+        \\s || CAST(NULL AS VARCHAR) => VARCHAR NULL NULL NULL NULL
+    );
+    try expectShown(aa, parse, &fields, &tile_all, 0b1011,
+        \\chr(cp) => VARCHAR 'A' '€' NULL
+        \\decode(b) => VARCHAR 'hello' 'é日本' NULL
+    );
 
     // 2. Bind-time refusals (NULL || ..., UUID || s, contains(NULL, NULL), chr(i64), decode(text), concat_ws(NULL), invalid regex).
     for ([_][]const u8{

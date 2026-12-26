@@ -390,7 +390,10 @@ format, such as `%e`, and a TIMESTAMP_NS argument from an INT64 column are refus
 `extract(nanosecond FROM t)` counts nanoseconds within the minute for INT96 and unadjusted TIMESTAMP_NS. Other supported functions include
 `regexp_extract(s, pattern [, group [, options]])` one group of the first match (`''` where there is none, group 0 the
 whole match, groups 0 to 9, DuckDB's option letters; the form with a list of group names is refused), the pattern, group
-and separator being constants. `trim`, `ltrim` and `rtrim` strip Unicode's space
+and separator being constants. `regexp_extract` and `regexp_replace` can take a longer match than DuckDB if a group
+repeated without an upper limit (`+`, `*`, `{n,}`) can match nothing and has another choice after that. For the text
+`a`, `regexp_extract(s, '(|a)+')` gives `a`, but `''` in DuckDB; `(?:\s*|a)+` and `(a??)+` differ too. `(a*)+` and
+`(a|b*)+` agree with DuckDB, and `regexp_matches` isn't affected. `trim`, `ltrim` and `rtrim` strip Unicode's space
 separators (U+0020, U+00A0, U+1680, U+2000 to U+200A, U+202F, U+205F, U+3000), not tabs or line breaks, as DuckDB's do.
 `date_trunc` takes the parts microsecond, millisecond, second, minute, hour, day, week, month, quarter and year;
 `decade`, `century` and `millennium` are refused ("unsupported part") though `date_diff` takes them. Where zpq is exact and

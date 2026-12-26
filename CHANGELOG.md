@@ -399,6 +399,9 @@ at query 0. Study names identify the dataset and query shape in [the benchmark s
   answered them. Write `epoch_ns(t)` in every SELECT to combine the exact nanoseconds as a BIGINT.
   `CAST(t AS TIMESTAMP)` in every SELECT gives a TIMESTAMP in microseconds. It cuts INT96 but rounds the other type, so
   the same moment can come out one microsecond apart and count as two.
+- `regexp_extract` and `regexp_replace` can take a longer match than DuckDB for a repeated group that can match nothing
+  and has another choice after that, such as `(|a)+`. 0.6.4 did the same.
+  [docs/capabilities.md](docs/capabilities.md) has examples.
 
 ## 0.6.4 — 2026-12-13
 

@@ -112,23 +112,6 @@ pub inline fn answered(walker: Walker) void {
     _ = program_counts[@backingInt(walker)].fetchAdd(1, .monotonic);
 }
 
-/// While the returned scope is open, a question this thread has the tree answer is a declared deferral (`Deferral`),
-/// counted as that and not as a gap. Close it with `end`.
-pub inline fn deferred(reason: Deferral) Scope {
-    if (comptime !enabled) return .{ .prev = null };
-    const prev = deferral;
-    deferral = reason;
-    return .{ .prev = prev };
-}
-
-pub const Scope = struct {
-    prev: ?Deferral,
-    pub inline fn end(self: Scope) void {
-        if (comptime !enabled) return;
-        deferral = self.prev;
-    }
-};
-
 fn getenv(name: [*:0]const u8) ?[]const u8 {
     if (comptime builtin.os.tag == .windows or builtin.cpu.arch.isWasm() or !builtin.link_libc) return null;
     const v = std.c.getenv(name) orelse return null;
@@ -236,12 +219,6 @@ fn flushChecked() void {
 fn injected(comptime what: []const u8) bool {
     const v = getenv("ZPQ_EXPR_PARITY_INJECT") orelse return false;
     return std.mem.eql(u8, v, what);
-}
-
-/// Append a line to the parity log (a no-op without `ZPQ_EXPR_PARITY_LOG`): the runner marks its own start with one,
-/// which is how it knows the log is the one it reads.
-pub fn note(line: []const u8) void {
-    appendLog(line);
 }
 
 fn appendLog(line: []const u8) void {

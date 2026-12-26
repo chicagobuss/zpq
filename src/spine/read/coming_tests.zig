@@ -9,7 +9,6 @@ const split = @import("split.zig");
 const metadata = @import("../../core/parquet/metadata.zig");
 const thrift = @import("../../core/thrift.zig");
 const fs = @import("host.zig").Fs;
-const kernel = @import("../../core/scan/read_ahead.zig");
 const test_skip = @import("../../test_skip.zig");
 
 fn answer(a: std.mem.Allocator, sql: []const u8, workers: usize) ![]const u8 {

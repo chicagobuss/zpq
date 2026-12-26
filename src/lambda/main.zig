@@ -26,33 +26,8 @@
 
 const std = @import("std");
 const zpq = @import("zpq");
-const nowMonoNs = zpq.clock.monoNs;
 const runtime = @import("runtime.zig");
 const service = @import("service");
-const Diag = zpq.core.diag.Diag;
-const engine = zpq.engine;
-
-const schema = zpq.core.schema;
-const metadata = zpq.core.parquet.metadata;
-const column_mod = zpq.core.parquet.column;
-const fastpath = zpq.core.writer.fastpath;
-const streaming = zpq.core.writer.streaming;
-const encoder = zpq.core.writer.encoder;
-const consumer = zpq.core.consumer;
-const thrift = zpq.core.thrift;
-const s3 = zpq.io.s3;
-const multipart_sink = zpq.io.multipart_sink;
-const coalescer = zpq.io.coalescer;
-const filter_ast = zpq.core.filter.ast;
-const expr_parser = zpq.core.expr.parser;
-const expr_agg = zpq.core.expr.agg;
-const program = zpq.core.expr.program;
-const filter_parser = zpq.core.filter.parser;
-const filter_prune = zpq.core.filter.prune;
-const filter_selection = zpq.core.filter.selection;
-const filter_eval = zpq.core.filter.eval;
-const schema_tree = zpq.core.parquet.schema_tree;
-
 pub const std_options: std.Options = .{ .logFn = zpq.core.remote_url.logFn, .signal_stack_size = zpq.core.spawn.signal_stack_size };
 
 pub fn main(init: std.process.Init) !void {

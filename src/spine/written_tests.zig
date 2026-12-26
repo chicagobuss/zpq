@@ -7,7 +7,6 @@ const metadata = @import("../core/parquet/metadata.zig");
 const bloom = @import("../core/parquet/bloom.zig");
 const fastpath = @import("../core/writer/fastpath.zig");
 const copied = @import("output/parquet_copied.zig");
-const keeper = @import("output/parquet_keeper.zig");
 const parquet = @import("output/parquet.zig");
 const typed = @import("output/parquet_rows.zig");
 const Codec = @import("../core/schema.zig").CompressionCodec;

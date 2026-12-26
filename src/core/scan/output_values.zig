@@ -32,12 +32,6 @@ pub const AggOutputItem = struct {
     value: AggValue,
 };
 
-/// How two result values of one column sort. NULL last in either direction; NaN above every number, as zpq's float
-/// min/max order it; strings bytewise; DECIMAL exactly.
-pub fn orderValues(a: AggValue, b: AggValue, descending: bool) std.math.Order {
-    return orderSortKeys(sortKey(a), sortKey(b), descending);
-}
-
 /// `orderValues` under an ORDER BY key: its direction, and NULLS FIRST when it says so.
 pub fn orderByKey(a: AggValue, b: AggValue, key: anytype) std.math.Order {
     // NULL as the sort key sees it: an avg pair over no values is NULL too.
@@ -120,4 +114,3 @@ fn compareFloats(a: f64, b: f64) std.math.Order {
     }
     return std.math.order(a, b);
 }
-

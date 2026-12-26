@@ -31,56 +31,6 @@ pub fn canDecompress(codec: schema.CompressionCodec) bool {
     };
 }
 
-/// Rewrite every page of a column chunk from codec `from` to codec `to`.
-/// Only compressed payloads change: v1 data and dictionary pages are
-/// recompressed whole, a v2 page's values section (its levels are never
-/// compressed), and a v2 page stored uncompressed is kept as is. Each
-/// header is re-emitted field by field with the new compressed size and
-/// without its CRC, which covered the old bytes; everything else in it,
-/// valid page statistics included, is carried over unchanged. Known writer defects remove affected records.
-///
-/// The result lives on `arena`; `scratch` holds the decompressed page, one
-/// buffer reused across pages and freed before returning.
-pub fn recompressChunk(
-    arena: std.mem.Allocator,
-    scratch: std.mem.Allocator,
-    chunk: []const u8,
-    from: schema.CompressionCodec,
-    to: schema.CompressionCodec,
-    zstd: compression.ZstdPlan,
-    limit: usize,
-    writer_policy: WriterStatsPolicy,
-) !RecompressedChunk {
-    var out: std.ArrayList(u8) = .empty;
-    var pages: std.ArrayList(PageMove) = .empty;
-    var raw: std.ArrayList(u8) = .empty;
-    defer raw.deinit(scratch);
-    var header_delta: i64 = 0;
-    // The decoder's bound on the pages' claims (`column.chunkOptions`): a claim sizes the buffer it inflates into.
-    var inflated: usize = 0;
-    var pos: usize = 0;
-    while (pos < chunk.len) {
-        var r = thrift.Reader.init(chunk[pos..]);
-        const h = try schema.PageHeader.read(&r);
-        const hdr_len = r.pos;
-        if (h.compressed_page_size < 0 or h.uncompressed_page_size < 0) return error.BadPageHeader;
-        const body_len: usize = @intCast(h.compressed_page_size);
-        if (body_len > chunk.len - pos - hdr_len) return error.TruncatedPage;
-        const body = chunk[pos + hdr_len ..][0..body_len];
-        inflated +|= @intCast(h.uncompressed_page_size);
-        if (inflated > limit) return error.PageLargerThanChunk;
-        const new_body = try recodePage(arena, scratch, &raw, &h, body, from, to, zstd);
-        const raw_header = chunk[pos..][0..hdr_len];
-        const new_hdr = try header_writer.rewrite(arena, raw_header, @intCast(new_body.len), writer_policy);
-        try pages.append(arena, .{ .src_off = pos, .dst_off = out.items.len, .dst_len = new_hdr.len + new_body.len });
-        try out.appendSlice(arena, new_hdr);
-        try out.appendSlice(arena, new_body);
-        header_delta += @as(i64, @intCast(new_hdr.len)) - @as(i64, @intCast(hdr_len));
-        pos += hdr_len + body_len;
-    }
-    return .{ .bytes = out.items, .pages = pages.items, .header_delta = header_delta };
-}
-
 /// `recompressChunk`, each page written to `out` (`out.write([]const u8)`) as soon as it is recoded rather than
 /// gathered: the result's `bytes` is empty, its `pages` place what was written. `arena` holds the page moves; each
 /// page's own memory is released before the next.

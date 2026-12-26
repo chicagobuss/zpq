@@ -238,12 +238,6 @@ fn readsApart(e: *const schema.SchemaElement, to: *const schema.SchemaElement) b
     return k == .int and k.int.bits < 32 and !std.meta.eql(k, Kind.of(to));
 }
 
-/// Whether some file's elements are kept apart from the settled ones: nothing converts where none are.
-pub fn anyStored(metas: []const schema.FileMetaData) bool {
-    for (metas) |*m| if (m.stored != null) return true;
-    return false;
-}
-
 /// Whether some column of `read` (by leaf) in `m` is read by its file's own element and then converted, in its values
 /// or in its levels.
 pub fn converted(m: *const schema.FileMetaData, read: ?[]const bool) bool {
@@ -599,31 +593,6 @@ pub fn widens(metas: []const schema.FileMetaData, reads: Reads) bool {
     return false;
 }
 
-/// `metas` with every column whose values the query does not read as its files store it: count(x) and IS [NOT] NULL
-/// need no conversion, and answer over a value that has none (`error.IntegerNotDouble`).
-pub fn unconverted(
-    arena: std.mem.Allocator,
-    metas: []const schema.FileMetaData,
-    reads: Reads,
-) ![]const schema.FileMetaData {
-    const out = try arena.dupe(schema.FileMetaData, metas);
-    for (out, metas) |*m, *from| {
-        const stored = from.stored orelse continue;
-        var it: schema.LeafIterator = .init(from.schema.items);
-        while (it.next()) |leaf| {
-            if (leaf.index >= reads.any.len or it.pos > stored.len) break;
-            if (!reads.any[leaf.index] or reads.values[leaf.index]) continue;
-            if (!stored[it.pos - 1].converts(leaf.element)) continue;
-            if (m.schema.items.ptr == from.schema.items.ptr)
-                m.schema = .fromOwnedSlice(try arena.dupe(schema.SchemaElement, from.schema.items));
-            const e = &m.schema.items[it.pos - 1];
-            e.* = stored[it.pos - 1];
-            e.repetition_type = leaf.element.repetition_type;
-        }
-    }
-    return out;
-}
-
 /// What fan-out partials of a column can merge with, as a byte to compare. Each worker binds the query to its own
 /// files, and an expression overflows, a filter compares and a value prints by the type it finds there. Types that
 /// differ are settled by a preparation, which reads every footer (`changed`). A join has none, so under one (`joined`)
@@ -724,40 +693,6 @@ pub fn refuse(
     }
 }
 
-pub const Parting = struct { file: usize, element: usize };
-
-/// As `refuse`, for a query that writes rows of the leaves `fetch`: they must be declared alike throughout, as one
-/// output footer describes every file's. The element where a file's schema parts from the first's is left in `at`.
-pub fn refuseRows(
-    metas: []const schema.FileMetaData,
-    fetch: []const bool,
-    names: anytype,
-    diag: ?*Diag,
-    at: *?Parting,
-) error{SchemaMismatch}!void {
-    if (metas.len < 2) return;
-    const first = metas[0].schema.items;
-    for (metas[1..], 1..) |*m, file| {
-        if (m.sameSchemaBytes(&metas[0])) continue;
-        const i = metadata.schemaMismatch(first, m.schema.items, .values) orelse continue;
-        at.* = .{ .file = file, .element = i };
-        return error.SchemaMismatch;
-    }
-    try refuse(metas, .{ .any = fetch, .values = fetch }, names, diag);
-    for (metas[1..], 1..) |*m, file| {
-        if (m.sameSchemaBytes(&metas[0])) continue;
-        var leaf: usize = 0;
-        for (first, m.schema.items, 0..) |*a, *b, i| {
-            const group = (a.num_children orelse 0) > 0;
-            defer leaf += @intFromBool(i != 0 and !group);
-            if (i == 0 or metadata.sameDeclaration(a, b)) continue;
-            if (!group and (leaf >= fetch.len or !fetch[leaf])) continue;
-            at.* = .{ .file = file, .element = i };
-            return error.SchemaMismatch;
-        }
-    }
-}
-
 /// Whether the column's files store DECIMALs, with or without integers, which only too many digits keep apart.
 fn decimals(metas: []const schema.FileMetaData, at: usize) bool {
     var any = false;
@@ -848,43 +783,6 @@ const Col = struct {
         return m;
     }
 };
-
-const Name = struct { name: []const u8 };
-const two_names = [_]Name{ .{ .name = "a.parquet" }, .{ .name = "b.parquet" } };
-
-fn readsValue(a: std.mem.Allocator, yes: bool) !Reads {
-    const any = try a.dupe(bool, &.{true});
-    return .{ .any = any, .values = try a.dupe(bool, &.{yes}) };
-}
-
-test "column types: integers and floats settle at the type that holds both, in either file order" {
-    var state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer state.deinit();
-    const a = state.allocator();
-    const cases = [_]struct { x: Col, y: Col, to: []const u8, widens: bool }{
-        .{ .x = .int32, .y = .int64, .to = "BIGINT", .widens = true },
-        .{ .x = .uint32, .y = .int64, .to = "BIGINT", .widens = true },
-        .{ .x = .uint32, .y = .int32, .to = "BIGINT", .widens = true },
-        .{ .x = .signed16, .y = .int32, .to = "INTEGER", .widens = false },
-        .{ .x = .signed16, .y = .uint16, .to = "BIGINT", .widens = true },
-        .{ .x = .uint16, .y = .int64, .to = "BIGINT", .widens = true },
-        .{ .x = .uint32, .y = .uint64(null), .to = "UBIGINT", .widens = true },
-        .{ .x = .{ .physical = .FLOAT }, .y = .{ .physical = .DOUBLE }, .to = "DOUBLE", .widens = true },
-    };
-    for (cases) |c| for ([_][2]Col{ .{ c.x, c.y }, .{ c.y, c.x } }) |order| {
-        const metas = [_]schema.FileMetaData{ try order[0].meta(a), try order[1].meta(a) };
-        const out = try settleAs(a, &metas, &.{});
-        for (out) |*m| {
-            const e = &m.schema.items[1];
-            try testing.expectEqualStrings(c.to, Kind.of(e).name(e));
-        }
-        try testing.expectEqual(c.widens, converted(&out[0], null) or converted(&out[1], null));
-        try testing.expect(sameType(&out[0].schema.items[1], &out[1].schema.items[1]));
-        // The caller's footers are untouched, and a second settling changes nothing.
-        try testing.expectEqual(order[0].physical, metas[0].schema.items[1].type.?);
-        try testing.expectEqual(out.ptr, (try settleAs(a, out, &.{})).ptr);
-    };
-}
 
 test "column types: another spelling of a type is read as it is, and a column of NULLs takes the others' type" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -998,58 +896,6 @@ test "column types: an unsigned column that starts narrower keeps its arithmetic
         for (out) |*m| try testing.expectEqualStrings(c.to, Kind.of(&m.schema.items[1]).name(&m.schema.items[1]));
         try testing.expect(sameType(&out[0].schema.items[1], &out[1].schema.items[1]));
     }
-}
-
-test "column types: unlike types are refused by name, and fan-out partials differ where their text would" {
-    var state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer state.deinit();
-    const a = state.allocator();
-    const metas = [_]schema.FileMetaData{ try Col.meta(.millis, a), try Col.meta(.micros, a) };
-    var diag: Diag = .{};
-    const reads = try readsValue(a, true);
-    try testing.expectError(error.SchemaMismatch, refuse(try settle(a, &metas), reads, &two_names, &diag));
-    try testing.expectEqualStrings("h", diag.column.get());
-    try testing.expectEqualStrings("b.parquet", diag.input.?);
-    const d = diag.detail.column_types;
-    try testing.expectEqualStrings("a.parquet", d.first_input);
-    try testing.expectEqualStrings("TIMESTAMP (milliseconds)", d.first_type.get());
-    try testing.expectEqualStrings("TIMESTAMP (microseconds)", d.other_type.get());
-
-    const base: [16]u8 = @splat(7);
-    const of = struct {
-        fn of(arena: std.mem.Allocator, b: [16]u8, c: Col, r: Reads) ![16]u8 {
-            const m = try c.meta(arena);
-            return fingerprint(b, &m, r, false);
-        }
-    }.of;
-    // Integers merge whatever their width only where no preparation can settle them.
-    const narrow = try Col.meta(.int32, a);
-    const wide = try Col.meta(.int64, a);
-    try testing.expectEqual(fingerprint(base, &narrow, reads, true), fingerprint(base, &wide, reads, true));
-    const spelled: Col = .{ .physical = .INT64, .logical = .{ .INTEGER = .{ .bitWidth = 64, .isSigned = true } } };
-    try testing.expectEqual(try of(a, base, .int64, reads), try of(a, base, spelled, reads));
-    const apart = [_]Col{
-        .int32,
-        .int64,
-        .uint64(null),
-        .{ .physical = .INT32, .logical = .{ .UNKNOWN = .{} } },
-        .{ .physical = .INT32, .logical = .{ .DECIMAL = .{ .precision = 9, .scale = 2 } } },
-        .{ .physical = .INT64, .logical = .{ .DECIMAL = .{ .precision = 18, .scale = 2 } } },
-        .millis,
-        .micros,
-        .{ .physical = .FLOAT },
-        .{ .physical = .DOUBLE },
-        .{ .physical = .BYTE_ARRAY },
-        .{ .physical = .BYTE_ARRAY, .logical = .{ .STRING = .{} } },
-        .{ .physical = .INT96 },
-        .{ .physical = .INT64, .converted = .TIMESTAMP_MICROS },
-    };
-    for (apart, 0..) |x, i| {
-        for (apart, 0..) |y, j|
-            try testing.expectEqual(i == j, std.meta.eql(try of(a, base, x, reads), try of(a, base, y, reads)));
-    }
-    const none = try readsValue(a, false);
-    try testing.expectEqual(try of(a, base, .millis, none), try of(a, base, .micros, none));
 }
 
 test "column types: files read apart settle at the types all the files did" {

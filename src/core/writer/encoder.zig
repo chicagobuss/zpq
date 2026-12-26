@@ -236,14 +236,6 @@ pub fn encodeColumn(arena: std.mem.Allocator, in: ColumnInput) Error!EncodedColu
     return p.finish(arena, pages);
 }
 
-/// The same chunk with its ordered pages retained individually, avoiding the final whole-column join.
-pub fn encodeColumnSegments(arena: std.mem.Allocator, in: ColumnInput) Error!EncodedColumn {
-    const p = try plan(arena, in);
-    const pages = try arena.alloc(BuiltPage, p.pageCount());
-    for (pages, 0..) |*pg, i| pg.* = try p.page(arena, i);
-    return p.finishSegments(arena, pages);
-}
-
 /// How a column chunk is written, decided once over all its rows (`plan`): its encoding, statistics, dictionary page
 /// and page boundaries. Its pages (`page`) are then independent of one another: they may be built in any order, on
 /// any thread, each on an allocator of its own, and `finish` lays them out in row order. The bytes are the same
@@ -690,11 +682,6 @@ fn sliceRows(c: column_view.Column, lo: usize, hi: usize) column_view.Column {
     }
 }
 
-/// Rows of `rows` whose level is `max_def` (all of them without levels).
-pub fn countPresentRows(rows: usize, def_levels: ?[]const u32, max_def: u32) usize {
-    return countPresent(rows, def_levels, max_def);
-}
-
 fn countNulls(def_levels: ?[]const u32, max_def: u32, rows: usize) i64 {
     return @intCast(rows - countPresent(rows, def_levels, max_def));
 }
@@ -1016,25 +1003,6 @@ fn planDecimal(arena: std.mem.Allocator, in: ColumnInput) Error!Plan {
         },
         else => return error.UnsupportedType,
     }
-}
-
-/// Encode an FLBA-backed DECIMAL column from its unscaled values (`planDecimal`).
-pub fn encodeDecimalFlba(
-    arena: std.mem.Allocator,
-    col: column_view.ColumnT(i128),
-    schema_elem: *const schema.SchemaElement,
-    path_in_schema: []const []const u8,
-    codec: schema.CompressionCodec,
-    zstd: compression.ZstdPlan,
-) Error!EncodedColumn {
-    if (schema_elem.type != .FIXED_LEN_BYTE_ARRAY) return error.UnsupportedType;
-    return encodeColumn(arena, .{
-        .values = .{ .i128 = col },
-        .schema_elem = schema_elem,
-        .path_in_schema = path_in_schema,
-        .codec = codec,
-        .zstd = zstd,
-    });
 }
 
 fn planDecimalFlba(arena: std.mem.Allocator, in: ColumnInput) Error!Plan {
@@ -1666,189 +1634,6 @@ fn pageHeaderBytes(arena: std.mem.Allocator, header: schema.PageHeader) Error![]
     var w: thrift.Writer = .init(arena);
     try header.write(&w);
     return w.bytes();
-}
-
-/// Materialize the subset of `c` that's active in `sel` into newly-
-/// allocated typed slices in `arena`. Used by the filter+encode path
-/// to convert (decoded values, SelectionVector) into pre-filtered
-/// values ready for encodeColumn.
-///
-/// Two cases:
-/// - Filter touched this column: filter eval already dropped null
-///   rows via SQL three-valued logic, so all surviving rows have
-///   `def_levels[i] == max_def`. We could produce a dense output
-///   (def_levels = null), but for uniformity we carry the filtered
-///   def_levels through unchanged.
-/// - Filter did NOT touch this column (projected through): nulls in
-///   this column are still in the surviving set. We carry their
-///   def_levels through so the encoder can emit a wire-correct
-///   OPTIONAL page. Values at null slots stay at the decoder's
-///   default (0 / false / "") — they're never written to PLAIN bytes.
-pub fn applySelection(
-    arena: std.mem.Allocator,
-    c: column_view.Column,
-    sel: *const filter_selection.SelectionVector,
-) Error!column_view.Column {
-    const surviving = sel.count();
-    return switch (c) {
-        .i32 => |col| .{ .i32 = try filterColumn(i32, arena, col, sel, surviving) },
-        .i64 => |col| .{ .i64 = try filterColumn(i64, arena, col, sel, surviving) },
-        .f32 => |col| .{ .f32 = try filterColumn(f32, arena, col, sel, surviving) },
-        .f64 => |col| .{ .f64 = try filterColumn(f64, arena, col, sel, surviving) },
-        .string => |col| .{ .string = try filterColumn([]const u8, arena, col, sel, surviving) },
-        .boolean => |col| .{ .boolean = try filterColumn(bool, arena, col, sel, surviving) },
-        .i128 => |col| .{ .i128 = try filterColumn(i128, arena, col, sel, surviving) },
-    };
-}
-
-/// Apply a selection vector to an i128 column (the decimal output lane,
-/// which lives outside `Batch.Column`). Reuses the generic compactor.
-pub fn applySelectionI128(
-    arena: std.mem.Allocator,
-    col: column_view.ColumnT(i128),
-    sel: *const filter_selection.SelectionVector,
-) Error!column_view.ColumnT(i128) {
-    return filterColumn(i128, arena, col, sel, sel.count());
-}
-
-fn filterColumn(
-    comptime T: type,
-    arena: std.mem.Allocator,
-    col: column_view.ColumnT(T),
-    sel: *const filter_selection.SelectionVector,
-    surviving: usize,
-) Error!column_view.ColumnT(T) {
-    if (col.max_rep > 0) return filterColumnNested(T, arena, col, sel);
-
-    // Flat / struct path: each value is one logical row, 1:1 with sel.
-    // Hot loop: per-64-row dispatch on the selection bitmap word.
-    // The naive `for (col.values) |v, i| if (sel.isActive(i))` shape
-    // showed up as #1 leaf in CLI flamegraphs (5.28B cycles, ~70% of
-    // encode CPU on a 50% selectivity workload). Three reasons:
-    //   * 14 M `isActive` calls per RG (random branch each time)
-    //   * Per-element store with no batching
-    //   * Branch mispredicts dominate at mixed selectivities
-    //
-    // Per-word dispatch fixes all three. Empty word → skip 64 rows.
-    // Full word → bulk @memcpy 64 elements. Mixed → ctz-walk set
-    // bits without per-bit branch.
-    const out_values = try arena.alloc(T, surviving);
-    compactByMask(T, col.values, sel.mask, out_values);
-
-    if (col.def_levels) |dl| {
-        const out_dls = try arena.alloc(u32, surviving);
-        compactByMask(u32, dl, sel.mask, out_dls);
-        return .{ .values = out_values, .def_levels = out_dls, .max_def = col.max_def };
-    }
-    return .{ .values = out_values };
-}
-
-/// Compress `src` into `dst` using `mask` as the survival bitmap.
-/// `dst.len` must equal `popcount(mask)` over the relevant prefix.
-/// Walks `mask` 64 rows at a time — empty word skipped, full word
-/// bulk-copied, mixed word iterated via @ctz.
-pub fn compactByMask(
-    comptime T: type,
-    src: []const T,
-    mask: []const u64,
-    dst: []T,
-) void {
-    var i: usize = 0;
-    var w: usize = 0;
-    const ALL_ONES = ~@as(u64, 0);
-    var word_i: usize = 0;
-    while (i + 64 <= src.len) : ({
-        i += 64;
-        word_i += 1;
-    }) {
-        const word = mask[word_i];
-        if (word == 0) continue;
-        if (word == ALL_ONES) {
-            @memcpy(dst[w..][0..64], src[i..][0..64]);
-            w += 64;
-            continue;
-        }
-        var bits = word;
-        while (bits != 0) {
-            const idx: u6 = @intCast(@ctz(bits));
-            dst[w] = src[i + idx];
-            w += 1;
-            bits &= bits - 1;
-        }
-    }
-    // Tail: process the last <64 rows, if any. The selection vector
-    // already cleared bits past `len` at init time, so reading the
-    // last word is safe.
-    if (i < src.len) {
-        const word = mask[word_i];
-        var bits = word;
-        while (bits != 0) {
-            const idx: u6 = @intCast(@ctz(bits));
-            const row = i + idx;
-            if (row >= src.len) break;
-            dst[w] = src[row];
-            w += 1;
-            bits &= bits - 1;
-        }
-    }
-    std.debug.assert(w == dst.len);
-}
-
-/// Nested path: walk leaves by rep_levels (rep_levels[i] == 0 marks
-/// the start of a new logical row). For each logical row, if it's
-/// active in `sel`, emit ALL of its leaves; otherwise emit none.
-/// This preserves list/map structure end-to-end.
-fn filterColumnNested(
-    comptime T: type,
-    arena: std.mem.Allocator,
-    col: column_view.ColumnT(T),
-    sel: *const filter_selection.SelectionVector,
-) Error!column_view.ColumnT(T) {
-    const rep = col.rep_levels.?;
-    const dl = col.def_levels.?;
-
-    // First pass: count leaves we'll emit. Walk leaves, increment
-    // logical-row index when rep == 0, sum leaves of active rows.
-    var emit_count: usize = 0;
-    {
-        var row_idx: i64 = -1;
-        var active = false;
-        for (rep) |r| {
-            if (r == 0) {
-                row_idx += 1;
-                active = sel.isActive(@intCast(row_idx));
-            }
-            if (active) emit_count += 1;
-        }
-    }
-
-    const out_values = try arena.alloc(T, emit_count);
-    const out_dls = try arena.alloc(u32, emit_count);
-    const out_rls = try arena.alloc(u32, emit_count);
-
-    var w: usize = 0;
-    var row_idx: i64 = -1;
-    var active = false;
-    for (rep, 0..) |r, i| {
-        if (r == 0) {
-            row_idx += 1;
-            active = sel.isActive(@intCast(row_idx));
-        }
-        if (active) {
-            out_values[w] = col.values[i];
-            out_dls[w] = dl[i];
-            out_rls[w] = r;
-            w += 1;
-        }
-    }
-
-    return .{
-        .values = out_values,
-        .def_levels = out_dls,
-        .max_def = col.max_def,
-        .rep_levels = out_rls,
-        .max_rep = col.max_rep,
-    };
 }
 
 // ============================================================

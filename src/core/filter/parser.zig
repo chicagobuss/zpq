@@ -36,7 +36,6 @@ pub const TypedLiteral = constants.TypedLiteral;
 pub const typedLiteral = constants.typedLiteral;
 pub const isDoubleNumber = constants.isDoubleNumber;
 pub const numberExpr = constants.numberExpr;
-pub const ExactNs = constants.ExactNs;
 pub const parseDateTimeNs = constants.parseDateTimeNs;
 const ns_per_day = constants.ns_per_day;
 const convertsToColumn = constants.convertsToColumn;
@@ -307,22 +306,8 @@ pub fn bindSyntax(arena: std.mem.Allocator, node: syntax.Predicate, file: *const
     return bindSyntaxWith(arena, node, r.resolver(), Rules.sql, diag);
 }
 
-pub fn bindSyntaxWithRules(arena: std.mem.Allocator, node: syntax.Predicate, file: *const schema.FileMetaData, rules: Rules, diag: ?*Diag) Error!ast.Filter {
-    const r = SingleTableResolver.init(file);
-    return bindSyntaxWith(arena, node, r.resolver(), rules, diag);
-}
-
 pub fn bindSyntaxWith(arena: std.mem.Allocator, node: syntax.Predicate, resolver: Resolver, rules: Rules, diag: ?*Diag) Error!ast.Filter {
     return bindSyntaxAtWith(arena, node, resolver, rules, diag, 0);
-}
-
-/// `bindSyntax` for a predicate in an expression `outer` levels deep (a CASE's WHEN): the budget carries across, in
-/// this tree's units (`Limits.bind_levels_per_group` per level). The condition starts at its CASE's own level, so a
-/// flat AND, OR or NOT in a CASE at the limit still has the levels of its group, as in lowering; what its comparisons
-/// hold starts a level below that (`bindExprCompare`), which is what makes a CASE nested in its own condition deeper.
-pub fn bindSyntaxIn(arena: std.mem.Allocator, node: syntax.Predicate, file: *const schema.FileMetaData, diag: ?*Diag, outer: u32) Error!ast.Filter {
-    const r = SingleTableResolver.init(file);
-    return bindSyntaxInWith(arena, node, r.resolver(), Rules.sql, diag, outer);
 }
 
 pub fn bindSyntaxInWith(arena: std.mem.Allocator, node: syntax.Predicate, resolver: Resolver, rules: Rules, diag: ?*Diag, outer: u32) Error!ast.Filter {

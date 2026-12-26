@@ -68,15 +68,6 @@ pub const AZURE_MAX_BLOCKS: u32 = 50_000;
 /// 8 sockets actively uploading.
 pub const DEFAULT_MAX_BYTES_IN_FLIGHT: usize = 128 * 1024 * 1024;
 
-pub const Error = error{
-    PartUploadFailed,
-    CreateMultipartFailed,
-    CompleteMultipartFailed,
-    PartNumberOverflow,
-    SinkAlreadyClosed,
-    BadResponse,
-} || std.mem.Allocator.Error || Io.Cancelable || Io.ConcurrentError;
-
 pub const Options = struct {
     target_part_size: usize = TARGET_PART_SIZE,
     max_bytes_in_flight: usize = DEFAULT_MAX_BYTES_IN_FLIGHT,
@@ -522,15 +513,6 @@ pub const MultipartSink = struct {
         self.etags.deinit(self.gpa);
     }
 };
-
-/// Adapter matching `core.writer.streaming.Sink.write_fn`'s signature.
-/// Defined here to keep `core/` from depending on `io/`: callers in
-/// `lambda/` or `cli/` build the bridge as
-///   `streaming.Sink{ .ctx = &mp_sink, .write_fn = sinkWriteFn }`.
-pub fn sinkWriteFn(ctx: *anyopaque, bytes: []const u8) anyerror!void {
-    const self: *MultipartSink = @ptrCast(@alignCast(ctx));
-    return self.push(bytes);
-}
 
 /// Worker task. Acquires a connection from the sink's pool, sends
 /// the UploadPart, parses the ETag from the response. Releases its

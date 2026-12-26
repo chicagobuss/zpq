@@ -22,8 +22,6 @@
 //! decision: the schema is in the footer, so the writer sets it from the data.
 
 const std = @import("std");
-const schema = @import("../schema.zig");
-
 pub const Kind = enum(u8) { null_only, boolean, int64, decimal, float64, date, timestamp, string, binary };
 
 pub const max_decimal_digits = 38;
@@ -663,64 +661,6 @@ fn contains(list: []const []const u8, s: []const u8) bool {
 }
 
 // ---------------------------------------------------------------- Parquet
-
-/// The Parquet leaf for a column of type `t`. Every CSV column is OPTIONAL (any field may be empty). A DECIMAL's
-/// precision here is its physical capacity (18 or 38); the writer sets the data's precision in the footer.
-pub fn schemaElement(name: []const u8, t: Type) schema.SchemaElement {
-    var e: schema.SchemaElement = .{
-        .name = name,
-        .type = .BYTE_ARRAY,
-        .repetition_type = .OPTIONAL,
-        .type_length = null,
-        .num_children = null,
-        .scale = null,
-        .precision = null,
-        .field_id = null,
-    };
-    switch (t.kind) {
-        .int64 => e.type = .INT64,
-        .decimal => {
-            const p: i32 = if (t.decimalInt64()) 18 else max_decimal_digits;
-            e.type = if (t.decimalInt64()) .INT64 else .FIXED_LEN_BYTE_ARRAY;
-            if (!t.decimalInt64()) e.type_length = 16;
-            e.scale = t.scale;
-            e.precision = p;
-            e.converted_type = .DECIMAL;
-            e.logical_type = .{ .DECIMAL = .{ .scale = t.scale, .precision = p } };
-        },
-        .float64 => e.type = .DOUBLE,
-        .date => {
-            e.type = .INT32;
-            e.converted_type = .DATE;
-            e.logical_type = .{ .DATE = .{} };
-        },
-        .timestamp => {
-            e.type = .INT64;
-            e.logical_type = .{ .TIMESTAMP = .{
-                .isAdjustedToUTC = t.tz,
-                .unit = if (t.nanos) .{ .NANOS = .{} } else .{ .MICROS = .{} },
-            } };
-            // Parquet's compatibility table annotates microseconds with the legacy TIMESTAMP_MICROS, local or UTC alike
-            // (readers of only the legacy annotation read local timestamps that way); nanoseconds have none.
-            if (!t.nanos) e.converted_type = .TIMESTAMP_MICROS;
-        },
-        .boolean => e.type = .BOOLEAN,
-        .string, .null_only => {
-            e.converted_type = .UTF8;
-            e.logical_type = .{ .STRING = .{} };
-        },
-        .binary => {},
-    }
-    return e;
-}
-
-/// The data's DECIMAL precision: the digit count of the largest unscaled magnitude, at least the scale and 1.
-pub fn decimalPrecision(t: Type, max_abs: u128) u8 {
-    var digits: u8 = 1;
-    var x = max_abs;
-    while (x >= 10) : (x /= 10) digits += 1;
-    return @max(digits, t.scale, 1);
-}
 
 // ---------------------------------------------------------------- tests
 

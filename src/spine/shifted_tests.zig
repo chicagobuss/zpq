@@ -2,7 +2,6 @@
 //! what it would be if each had its own.
 const std = @import("std");
 const c = @import("contract.zig");
-const choose = @import("choose.zig");
 const parquet = @import("output/parquet.zig");
 const query = @import("query.zig");
 const scratch = @import("../test_scratch.zig");

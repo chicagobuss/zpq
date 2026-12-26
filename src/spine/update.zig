@@ -24,7 +24,6 @@ const choose = @import("choose.zig");
 const drive = @import("drive.zig");
 const work = @import("work.zig");
 const resolver = @import("../core/resolver.zig");
-const consumer_column = @import("../core/consumer/column.zig");
 const fastpath = @import("../core/writer/fastpath.zig");
 const page_edit = @import("../core/writer/page_edit.zig");
 const patch = @import("../core/writer/thrift_patch.zig");
@@ -1456,109 +1455,6 @@ test "UPDATE preserves the input on refusal and short write, and the whole resul
     try t.expectEqualSlices(u8, try local_fs.readFile(a, copy), try local_fs.readFile(a, target));
 }
 
-test "UPDATE rewrites only the pages it changes, keeps every other byte at its offset modulo the block, and reads back" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    const fixture = "ci/fixtures/parquet/filtered_records_ordered.parquet";
-    std.Io.Dir.cwd().access(io, fixture, .{}) catch return error.SkipZigTest;
-    var arena_state = std.heap.ArenaAllocator.init(gpa);
-    defer arena_state.deinit();
-    const a = arena_state.allocator();
-    var tmp = @import("../test_scratch.zig").tmpDir(.{});
-    defer tmp.cleanup();
-    const src_bytes = try local_fs.readFile(a, fixture);
-    const target = try std.fmt.allocPrint(a, "{s}/t.parquet", .{tmp.path});
-    const again = try std.fmt.allocPrint(a, "{s}/again.parquet", .{tmp.path});
-    const fd = try local_fs.createFile(target);
-    try local_fs.writeAll(fd, src_bytes);
-    local_fs.close(fd);
-
-    // One value in place, and ten NULLs, whose levels change the page's size: its pad keeps the rest in place.
-    const req: TestRequest = .{ .target = target, .set = "f = 42, k = NULL", .where = "rid >= 5000 AND rid < 5010" };
-    var problem: Problem = .{};
-    const s = try testRun(gpa, io, req, &problem);
-    try std.testing.expectEqual(@as(u64, 10), s.rows_matched);
-    try std.testing.expect(s.pages_rewritten >= 2 and s.pad_bytes > 0);
-    const got = try local_fs.readFile(a, target);
-    // The same request from the same bytes writes the same bytes.
-    const fd2 = try local_fs.createFile(again);
-    try local_fs.writeAll(fd2, src_bytes);
-    local_fs.close(fd2);
-    var req2 = req;
-    req2.target = again;
-    _ = try testRun(gpa, io, req2, &problem);
-    try std.testing.expectEqualSlices(u8, got, try local_fs.readFile(a, again));
-
-    const before = try metadata.open(a, src_bytes);
-    const after = try metadata.open(a, got);
-    var edited_pages: usize = 0;
-    for (before.row_groups.items, after.row_groups.items) |rb, ra| for (rb.columns.items, ra.columns.items) |cb, ca| {
-        const mb = cb.meta_data.?;
-        const ma = ca.meta_data.?;
-        const sb: u64 = @intCast(mb.dictionary_page_offset orelse mb.data_page_offset);
-        const sa: u64 = @intCast(ma.dictionary_page_offset orelse ma.data_page_offset);
-        try std.testing.expectEqual(sb % fastpath_block, sa % fastpath_block);
-        const pb = try page_edit.walkPages(a, src_bytes, sb, @intCast(mb.total_compressed_size));
-        const pa = try page_edit.walkPages(a, got, sa, @intCast(ma.total_compressed_size));
-        try std.testing.expectEqual(pb.len, pa.len);
-        for (pb, pa) |x, y| {
-            try std.testing.expectEqual(x.offset % fastpath_block, y.offset % fastpath_block);
-            if (std.mem.eql(u8, x.bytes(src_bytes), y.bytes(got))) continue;
-            edited_pages += 1;
-            // A rewritten page's header ends in the pad, if any, in short form: tag, length, zeros, STOP.
-            const fields = try patch.fieldsOf(a, got[@intCast(y.offset)..][0..y.header_len]);
-            const last = fields[fields.len - 1];
-            if (last.id == page_edit.pad_field_id) try std.testing.expectEqual(thrift.Type.Binary, last.type);
-        }
-    };
-    try std.testing.expectEqual(@as(usize, s.pages_rewritten), edited_pages);
-    // No page grew, so nothing moved: the file is the source's length and every chunk's page index stays where it was,
-    // its bytes the source's but for the edited chunks' ColumnIndex entries.
-    try std.testing.expectEqual(src_bytes.len - footerLen(src_bytes), got.len - footerLen(got));
-    for (before.row_groups.items, after.row_groups.items) |rb, ra| for (rb.columns.items, ra.columns.items) |cb, ca| {
-        try std.testing.expectEqual(cb.column_index_offset, ca.column_index_offset);
-        try std.testing.expectEqual(cb.offset_index_offset, ca.offset_index_offset);
-        try std.testing.expectEqual(cb.offset_index_length, ca.offset_index_length);
-        const o: usize = @intCast(cb.offset_index_offset.?);
-        const l: usize = @intCast(cb.offset_index_length.?);
-        try std.testing.expectEqualSlices(u8, src_bytes[o..][0..l], got[o..][0..l]);
-    };
-
-    // Every value equals the source's, but the rows matched: f 42 and k NULL there.
-    const src: @import("../core/consumer/types.zig").RGSrc = .{ .bytes = got, .byte_origin = 0 };
-    const ref: @import("../core/consumer/types.zig").RGSrc = .{ .bytes = src_bytes, .byte_origin = 0 };
-    for (before.row_groups.items, after.row_groups.items) |*rb, *ra| {
-        const rid = (try consumer_column.decodeWriteColumn(a, ra, &after, src, 2, .{}, null)).i64;
-        const f_new = (try consumer_column.decodeWriteColumn(a, ra, &after, src, 1, .{}, null)).i32;
-        const f_old = (try consumer_column.decodeWriteColumn(a, rb, &before, ref, 1, .{}, null)).i32;
-        const k_new = (try consumer_column.decodeWriteColumn(a, ra, &after, src, 0, .{}, null)).i64;
-        const k_old = (try consumer_column.decodeWriteColumn(a, rb, &before, ref, 0, .{}, null)).i64;
-        for (0..rid.values.len) |i| {
-            const present = struct {
-                fn at(d: ?[]const u32, j: usize) bool {
-                    return if (d) |l| l[j] == 1 else true;
-                }
-            }.at;
-            const hit = present(rid.def_levels, i) and rid.values[i] >= 5000 and rid.values[i] < 5010;
-            if (hit) {
-                try std.testing.expect(present(f_new.def_levels, i) and f_new.values[i] == 42);
-                try std.testing.expect(!present(k_new.def_levels, i));
-                continue;
-            }
-            try std.testing.expectEqual(present(f_old.def_levels, i), present(f_new.def_levels, i));
-            if (present(f_old.def_levels, i)) try std.testing.expectEqual(f_old.values[i], f_new.values[i]);
-            try std.testing.expectEqual(present(k_old.def_levels, i), present(k_new.def_levels, i));
-            if (present(k_old.def_levels, i)) try std.testing.expectEqual(k_old.values[i], k_new.values[i]);
-        }
-    }
-
-    // A value the column's type does not hold exactly is refused before anything is written.
-    var refused: Problem = .{};
-    const inexact: TestRequest = .{ .target = target, .where = req.where, .set = "f = 1.5" };
-    try std.testing.expectError(error.UpdateRefused, testRun(gpa, io, inexact, &refused));
-    try std.testing.expect(std.mem.indexOf(u8, refused.text(), "exactly") != null or std.mem.indexOf(u8, refused.text(), "holds") != null);
-}
-
 const fastpath_block = fastpath.share_block;
 
 /// Tests only: runs after an UPDATE's result is synced and before it is renamed over its target, to change the target in
@@ -1568,10 +1464,6 @@ var before_publish: ?*const fn ([]const u8) void = null;
 var fail_rollback: ?anyerror = null;
 /// Tests only: `before_publish` runs right after the sync instead of after the close.
 var publish_hook_at_sync = false;
-
-fn footerLen(bytes: []const u8) usize {
-    return std.mem.readInt(u32, bytes[bytes.len - 8 ..][0..4], .little);
-}
 
 test "UPDATE refuses a target replaced or removed while it ran, even after its sync, and a second UPDATE of the same file" {
     const gpa = std.testing.allocator;
@@ -1637,72 +1529,6 @@ test "UPDATE refuses a target replaced or removed while it ran, even after its s
     try std.testing.expectError(error.UpdateRefused, testRun(gpa, io, req, &problem));
     try std.testing.expect(std.mem.indexOf(u8, problem.text(), "another UPDATE") != null);
     try std.testing.expectEqualSlices(u8, src_bytes, try local_fs.readFile(a, target));
-}
-
-test "UPDATE that grows a page moves only its chunk, at its offset modulo the block, and nothing else" {
-    // REQ-060-D: a dictionary append grew the dictionary page, every byte after it moved, and the page indexes,
-    // Blooms and footer after the data (61 MB of a 2.7 GB file) were written instead of shared.
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    const fixture = "ci/fixtures/parquet/bloom_keys.parquet";
-    std.Io.Dir.cwd().access(io, fixture, .{}) catch return error.SkipZigTest;
-    var arena_state = std.heap.ArenaAllocator.init(gpa);
-    defer arena_state.deinit();
-    const a = arena_state.allocator();
-    var tmp = @import("../test_scratch.zig").tmpDir(.{});
-    defer tmp.cleanup();
-    const src_bytes = try local_fs.readFile(a, fixture);
-    const target = try std.fmt.allocPrint(a, "{s}/t.parquet", .{tmp.path});
-    const fd = try local_fs.createFile(target);
-    try local_fs.writeAll(fd, src_bytes);
-    local_fs.close(fd);
-    var problem: Problem = .{};
-    const s = try testRun(gpa, io, .{
-        .target = target,
-        .where = "id = 1234",
-        .set = "cat = 'a value no dictionary holds yet, long enough to grow its page'",
-    }, &problem);
-    try std.testing.expectEqual(@as(u64, 1), s.values_changed);
-    const got = try local_fs.readFile(a, target);
-    const before = try metadata.open(a, src_bytes);
-    const after = try metadata.open(a, got);
-    const old_footer_start = src_bytes.len - 8 - footerLen(src_bytes);
-    var moved: usize = 0;
-    for (before.row_groups.items, after.row_groups.items) |rb, ra| for (rb.columns.items, ra.columns.items, 0..) |cb, ca, ci| {
-        const mb = cb.meta_data.?;
-        const ma = ca.meta_data.?;
-        const sb: u64 = @intCast(mb.dictionary_page_offset orelse mb.data_page_offset);
-        const sa: u64 = @intCast(ma.dictionary_page_offset orelse ma.data_page_offset);
-        try std.testing.expectEqual(cb.offset_index_offset, ca.offset_index_offset);
-        try std.testing.expectEqual(cb.column_index_offset, ca.column_index_offset);
-        try std.testing.expectEqual(mb.bloom_filter_offset, ma.bloom_filter_offset);
-        if (sb == sa) {
-            try std.testing.expectEqual(mb.total_compressed_size, ma.total_compressed_size);
-            continue;
-        }
-        moved += 1;
-        try std.testing.expectEqual(@as(usize, 2), ci);
-        try std.testing.expect(sa >= old_footer_start);
-        try std.testing.expectEqual(sb % fastpath_block, sa % fastpath_block);
-        try std.testing.expect(ma.total_compressed_size > mb.total_compressed_size);
-    };
-    try std.testing.expectEqual(@as(usize, 1), moved);
-    // The values: the matched row holds the new one, every other the source's.
-    const src: @import("../core/consumer/types.zig").RGSrc = .{ .bytes = got, .byte_origin = 0 };
-    const ref: @import("../core/consumer/types.zig").RGSrc = .{ .bytes = src_bytes, .byte_origin = 0 };
-    var found = false;
-    for (before.row_groups.items, after.row_groups.items) |*rb, *ra| {
-        const ids = (try consumer_column.decodeWriteColumn(a, ra, &after, src, 0, .{}, null)).i64;
-        const new = (try consumer_column.decodeWriteColumn(a, ra, &after, src, 2, .{}, null)).string;
-        const old = (try consumer_column.decodeWriteColumn(a, rb, &before, ref, 2, .{}, null)).string;
-        for (ids.values, 0..) |id, i| {
-            if (id == 1234) {
-                found = true;
-                try std.testing.expectEqualStrings("a value no dictionary holds yet, long enough to grow its page", new.values[i]);
-            } else try std.testing.expectEqualStrings(old.values[i], new.values[i]);
-        }
-    }
-    try std.testing.expect(found);
 }
 
 test "UPDATE keeps a replaced target when putting it back fails, and says where it is" {

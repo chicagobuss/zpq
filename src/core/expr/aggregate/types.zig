@@ -42,98 +42,6 @@ pub const AggFunc = enum {
     }
 };
 
-/// The running state of the variance family: Welford's streaming mean and sum of squared deviations (DOI
-/// 10.2307/1266577) as DuckDB 2.0 folds them, so a row group folds in row order and the row groups combine in input
-/// order (the ordered-block mode every `f64` result is already in) to the same bits at every `-j`.
-pub const Moments = struct {
-    count: u64 = 0,
-    mean: f64 = 0,
-    dsquared: f64 = 0,
-
-    pub fn add(self: *Moments, x: f64) void {
-        self.count += 1;
-        const mean_differential = (x - self.mean) / @as(f64, @floatFromInt(self.count));
-        const new_mean = self.mean + mean_differential;
-        const dsquared_increment = (x - new_mean) * (x - self.mean);
-        self.dsquared += dsquared_increment;
-        self.mean = new_mean;
-    }
-
-    /// Chan et al.'s pairwise combine, with DuckDB's fused multiply-add for the mean.
-    pub fn combine(target: *Moments, source: Moments) error{Overflow}!void {
-        if (target.count == 0) {
-            target.* = source;
-        } else if (source.count > 0) {
-            const count = std.math.add(u64, target.count, source.count) catch return error.Overflow;
-            const target_count: f64 = @floatFromInt(target.count);
-            const source_count: f64 = @floatFromInt(source.count);
-            const total_count: f64 = @floatFromInt(count);
-            const delta = source.mean - target.mean;
-            const mean = @mulAdd(f64, source_count / total_count, delta, target.mean);
-            target.dsquared = source.dsquared + target.dsquared + delta * delta * source_count * target_count / total_count;
-            target.mean = mean;
-            target.count = count;
-        }
-    }
-
-    /// The answer of `func`, null where the form has too few values: the sample forms need two, the population forms one
-    /// (and give 0 for one).
-    pub fn result(self: Moments, func: AggFunc) ?f64 {
-        const n: f64 = @floatFromInt(self.count);
-        return switch (func) {
-            .var_samp => if (self.count <= 1) null else self.dsquared / (n - 1),
-            .var_pop => if (self.count == 0) null else if (self.count > 1) self.dsquared / n else 0,
-            .stddev_samp => if (self.count <= 1) null else @sqrt(self.dsquared / (n - 1)),
-            .stddev_pop => if (self.count == 0) null else if (self.count > 1) @sqrt(self.dsquared / n) else 0,
-            else => unreachable,
-        };
-    }
-};
-
-test "Moments: DuckDB 2.0.0's Welford fold, its NULLs, and a combine of two halves" {
-    const T = std.testing;
-    var m: Moments = .{};
-    // Values from DuckDB: `var_samp`, `var_pop`, `stddev_pop` over (2, 4, 4, 4, 5, 5, 7, 9).
-    for ([_]f64{ 2, 4, 4, 4, 5, 5, 7, 9 }) |x| m.add(x);
-    try T.expectEqual(@as(?f64, 4.571428571428571), m.result(.var_samp));
-    try T.expectEqual(@as(?f64, 4.0), m.result(.var_pop));
-    try T.expectEqual(@as(?f64, 2.0), m.result(.stddev_pop));
-    // Ill-conditioned: three values about 10^9 apart by tenths, bit for bit what DuckDB answers.
-    var near: Moments = .{};
-    for ([_]f64{ 1e9 + 0.1, 1e9 + 0.2, 1e9 + 0.4 }) |x| near.add(x);
-    try T.expectEqual(@as(?f64, 0.023333316644034596), near.result(.var_samp));
-    try T.expectEqual(@as(?f64, 0.015555544429356397), near.result(.var_pop));
-    try T.expectEqual(@as(?f64, 0.1527524685366315), near.result(.stddev_samp));
-    try T.expectEqual(@as(?f64, 0.12472186828842967), near.result(.stddev_pop));
-    // One value: the sample forms are NULL, the population forms 0. None: all NULL.
-    var one: Moments = .{};
-    one.add(42.5);
-    try T.expectEqual(@as(?f64, null), one.result(.var_samp));
-    try T.expectEqual(@as(?f64, null), one.result(.stddev_samp));
-    try T.expectEqual(@as(?f64, 0.0), one.result(.var_pop));
-    try T.expectEqual(@as(?f64, 0.0), one.result(.stddev_pop));
-    const none: Moments = .{};
-    inline for (.{ .var_samp, .var_pop, .stddev_samp, .stddev_pop }) |f| try T.expectEqual(@as(?f64, null), none.result(f));
-    // Infinity and NaN poison the result, as in DuckDB.
-    var bad: Moments = .{};
-    for ([_]f64{ 1, std.math.inf(f64), 3 }) |x| bad.add(x);
-    try T.expect(std.math.isNan(bad.result(.var_pop).?));
-    // Two halves combine to the whole within rounding, and an empty side is the identity.
-    var lo: Moments = .{};
-    var hi: Moments = .{};
-    for ([_]f64{ 2, 4, 4, 4 }) |x| lo.add(x);
-    for ([_]f64{ 5, 5, 7, 9 }) |x| hi.add(x);
-    try lo.combine(hi);
-    try T.expectApproxEqRel(@as(f64, 4.571428571428571), lo.result(.var_samp).?, 1e-15);
-    var empty: Moments = .{};
-    try empty.combine(hi);
-    try T.expectEqual(hi, empty);
-    try lo.combine(.{});
-    try T.expectEqual(@as(u64, 8), lo.count);
-    var full: Moments = .{ .count = std.math.maxInt(u64), .mean = 1, .dsquared = 1 };
-    try T.expectError(error.Overflow, full.combine(hi));
-}
-
 /// One aggregate call. `arg` is null only for `count(*)`. `where` is
 /// null when there's no FILTER clause (apply to all surviving rows).
 pub const AggCall = struct {
@@ -185,29 +93,10 @@ pub const ResultShape = enum {
     avg_dec,
 };
 
-/// The DECIMAL type a `.dec`/`.avg_dec` call's result has: sum widens to 38 digits at the argument's scale, as
-/// DuckDB and Trino type it; min, max and avg_state (whose pair re-aggregates at it) keep the argument's type; avg's
-/// mean is `Dec.avg` of it.
-pub fn resultDec(call: AggCall) expr_ast.Dec {
-    const arg = call.arg.?.decSpec().?;
-    if (call.func == .avg and !call.state) return arg.avg();
-    return if (call.func == .sum) arg.sum() else arg;
-}
-
-/// The exact mean of `st` rounded once, half away from zero, to the scale `Dec.avg` gives `arg`: what avg answers,
-/// and what an avg_state pair is read as wherever it is ranked, compared or computed on. Never overflows: |mean| is at
-/// most the largest value, which lies on the argument's grid and so on the finer one.
-pub fn avgDecMean(call: AggCall, st: DecSum) expr_eval.Error!?i128 {
-    const arg = call.arg.?.decSpec().?;
-    return st.meanAt(arg.avg().scale - arg.scale);
-}
-
 const dec_sum = @import("../../dec_sum.zig");
 pub const DecSum = dec_sum.DecSum;
 pub const meanOf = dec_sum.meanOf;
 const meanWide = dec_sum.meanWide;
-const fit38 = dec_sum.fit38;
-
 test "meanOf rounds a sum under 2^64 as the 192-bit path does" {
     var prng = std.Random.DefaultPrng.init(0x5eed);
     const rand = prng.random();
@@ -331,31 +220,8 @@ pub const F64Sum = extern struct {
     /// values hold an Infinity or a NaN. Nothing reads either as a compensation.
     pub const overflow_mark: f64 = 1.0;
 
-    /// Value magnitude bound for the branchless finite Neumaier fast path (`2^900 ~= 8.45e270`).
-    /// Starting from `isSafeFinite()` (`|sum|, |comp| < 2^960`), up to `2^30` additions of values with
-    /// `|v| < 2^900` satisfy `|sum|, |comp| < 2^961 << 2^1024`, so `t = s + v` and `(big - t) + small`
-    /// are guaranteed finite with zero overflow or NaN.
-    pub const safe_val_bound: f64 = 0x1.0p900;
-    pub const safe_acc_bound: f64 = 0x1.0p960;
-
     pub inline fn init(v: f64) F64Sum {
         return .{ .sum = v, .comp = 0.0 };
-    }
-
-    pub inline fn isSafeFinite(self: F64Sum) bool {
-        return (@abs(self.sum) < safe_acc_bound) and (@abs(self.comp) < safe_acc_bound);
-    }
-
-    /// Branchless Neumaier step when caller has proven `self.isSafeFinite()` and `|v| < safe_val_bound`.
-    /// Bit-for-bit identical to `add` on all finite non-overflowing inputs, including `-0.0`.
-    pub inline fn addFinite(self: *F64Sum, v: f64) void {
-        const s = self.sum;
-        const t = s + v;
-        const cond = @abs(s) >= @abs(v);
-        const big = if (cond) s else v;
-        const small = if (cond) v else s;
-        self.comp += (big - t) + small;
-        self.sum = t;
     }
 
     pub inline fn add(self: *F64Sum, v: f64) void {
@@ -383,37 +249,11 @@ pub const F64Sum = extern struct {
         if (std.math.isFinite(src.sum)) dst.add(src.comp) else dst.comp = overflow_mark;
     }
 
-    /// Whether finite values overflowed the sum: added in another order they may not.
-    pub inline fn overflowed(self: F64Sum) bool {
-        return !std.math.isFinite(self.sum) and self.comp == overflow_mark;
-    }
-
     pub inline fn result(self: F64Sum) f64 {
         if (!std.math.isFinite(self.sum) or self.comp == 0.0) return self.sum;
         return self.sum + self.comp;
     }
 };
-
-/// `W`-lane SIMD Neumaier compensated binary64 accumulator (`sum` + `comp` per lane).
-/// Each lane is an independent `F64Sum` state; `addFinite` is bit-for-bit identical to calling
-/// `F64Sum.add` on each lane when all lanes satisfy `safe_acc_bound` and inputs satisfy `safe_val_bound`.
-pub fn VecF64Sum(comptime W: comptime_int) type {
-    return struct {
-        pub const V = @Vector(W, f64);
-        sum: V,
-        comp: V,
-
-        pub inline fn addFinite(self: *@This(), v: V) void {
-            const s = self.sum;
-            const t = s + v;
-            const cond = @abs(s) >= @abs(v);
-            const big = @select(f64, cond, s, v);
-            const small = @select(f64, cond, v, s);
-            self.comp += (big - t) + small;
-            self.sum = t;
-        }
-    };
-}
 
 /// avg over a non-DECIMAL argument: integer values summed exactly in `i128`, float values in Neumaier-compensated
 /// `F64Sum`. An integer avg therefore never rounds before its one division, whatever order its partials merge in, so
@@ -442,64 +282,8 @@ pub const AvgState = struct {
         return @bitCast(bits);
     }
 
-    pub inline fn fromFloat(fsum: F64Sum, count: u64) AvgState {
-        return .{ .bits = packFloat(fsum), .count = count, .is_int = false };
-    }
-
-    pub inline fn fromFloatVal(v: f64, count: u64) AvgState {
-        return .{ .bits = packFloat(F64Sum.init(v)), .count = count, .is_int = false };
-    }
-
     pub inline fn fromInt(isum: i128, count: u64) AvgState {
         return .{ .bits = packInt(isum), .count = count, .is_int = true };
-    }
-
-    pub inline fn addFloat(self: *AvgState, v: f64) void {
-        std.debug.assert(!self.is_int);
-        var f = if (self.count == 0) F64Sum.init(v) else blk: {
-            var cur = unpackFloat(self.bits);
-            cur.add(v);
-            break :blk cur;
-        };
-        self.bits = packFloat(f);
-        _ = &f;
-        self.count += 1;
-    }
-
-    pub inline fn addFloatSum(self: *AvgState, part: F64Sum, n: u64) void {
-        if (n == 0) return;
-        std.debug.assert(!self.is_int);
-        if (self.count == 0) {
-            self.bits = packFloat(part);
-        } else {
-            var cur = unpackFloat(self.bits);
-            cur.merge(part);
-            self.bits = packFloat(cur);
-        }
-        self.count += n;
-    }
-
-    pub inline fn addInt(self: *AvgState, v: i128) void {
-        if (self.count == 0) {
-            self.is_int = true;
-            self.bits = packInt(v);
-        } else {
-            std.debug.assert(self.is_int);
-            self.bits = packInt(unpackInt(self.bits) + v);
-        }
-        self.count += 1;
-    }
-
-    pub inline fn addIntSum(self: *AvgState, sum: i128, n: u64) void {
-        if (n == 0) return;
-        if (self.count == 0) {
-            self.is_int = true;
-            self.bits = packInt(sum);
-        } else {
-            std.debug.assert(self.is_int);
-            self.bits = packInt(unpackInt(self.bits) + sum);
-        }
-        self.count += n;
     }
 
     pub inline fn merge(dst: *AvgState, src: AvgState) void {
@@ -517,20 +301,6 @@ pub const AvgState = struct {
             dst.bits = packFloat(cur);
         }
         dst.count += src.count;
-    }
-
-    pub inline fn setFloatSum(self: *AvgState, fsum: F64Sum) void {
-        std.debug.assert(!self.is_int);
-        self.bits = packFloat(fsum);
-    }
-
-    pub inline fn floatSum(self: AvgState) F64Sum {
-        std.debug.assert(!self.is_int);
-        return if (self.count == 0) .{} else unpackFloat(self.bits);
-    }
-
-    pub inline fn intSum(self: AvgState) i128 {
-        return if (self.count == 0 or !self.is_int) 0 else unpackInt(self.bits);
     }
 
     pub inline fn sumValue(self: AvgState) ?f64 {
@@ -666,18 +436,6 @@ pub fn resolveResult(func: AggFunc, arg: ?expr_ast.Expr) ResolveError!ResultShap
             };
         },
     };
-}
-
-/// avg's answer over a non-DECIMAL argument: the avg_state sum over its count, so a reader dividing the pair gets
-/// every bit of it; NULL over no values.
-pub fn avgMean(st: AvgState) ?f64 {
-    const sum = avgSum(st) orelse return null;
-    return sum / @as(f64, @floatFromInt(st.count));
-}
-
-/// The avg_state pair's sum, NULL when no value was averaged.
-pub fn avgSum(st: AvgState) ?f64 {
-    return st.sumValue();
 }
 
 /// Materialize one agg's accumulator into one or two `Batch.Column`s

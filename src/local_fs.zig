@@ -859,41 +859,9 @@ pub const Mapped = struct {
     }
 };
 
-/// Release a finished large mapping's PTEs concurrently before its final unmap. Linux serializes munmap under
-/// mmap_lock; disjoint MADV_DONTNEED calls can release those PTEs in parallel on the context's persistent workers.
-/// The mapping stays valid through this call, including when dispatch fails and the caller does the work.
-pub fn releaseMappingPages(bytes: []align(std.heap.page_size_min) const u8, io: std.Io) void {
-    if (builtin.target.os.tag != .linux or bytes.len < 64 << 20) return;
-    const slice_len = 32 << 20;
-    const Release = struct {
-        bytes: []align(std.heap.page_size_min) const u8,
-        next: std.atomic.Value(usize) = .init(0),
-
-        fn run(self: *@This()) void {
-            while (true) {
-                const off = self.next.fetchAdd(slice_len, .monotonic);
-                if (off >= self.bytes.len) return;
-                const len = @min(slice_len, self.bytes.len - off);
-                _ = std.os.linux.madvise(@constCast(self.bytes.ptr + off), len, std.os.linux.MADV.DONTNEED);
-            }
-        }
-    };
-    var release: Release = .{ .bytes = bytes };
-    var group: std.Io.Group = .init;
-    const workers = @min(16, @min(std.Thread.getCpuCount() catch 1, (bytes.len + slice_len - 1) / slice_len));
-    for (1..workers) |_| group.concurrent(io, Release.run, .{&release}) catch break;
-    release.run();
-    group.await(io) catch {};
-}
-
 /// Mappings a query left for the process exit to take (`engine.Context.exit_after`), until `releaseLeft`. Only the
 /// thread that runs the query adds to it.
 var left: std.ArrayList([]align(std.heap.page_size_min) const u8) = .empty;
-
-/// Leave `m` mapped for the process exit; `releaseLeft` drops its pages before then.
-pub fn leaveForExit(m: Mapped) void {
-    left.append(std.heap.page_allocator, m.bytes) catch {};
-}
 
 /// Drop the pages of the mappings left for the exit, from several threads, once the answer is out. The exit would
 /// otherwise unmap them on one thread, page by page, before the process is gone: 37 ms for a fully read 937 MiB file.
@@ -1282,32 +1250,6 @@ test "createNewFile refuses an existing path; rename replaces its target" {
     try testing.expectError(error.RenameFailed, rename(a, b));
 }
 
-test "releaseLeft drops a left mapping's pages from the resident set and leaves its bytes readable" {
-    if (comptime test_skip.lacks(.linux)) return test_skip.skipNeeding(.linux, "mincore residency");
-    var tmp = @import("test_scratch.zig").tmpDir(.{});
-    defer tmp.cleanup();
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const file_path = try std.fmt.allocPrint(arena, "{s}/big.bin", .{tmp.path});
-    const data = try arena.alloc(u8, 40 << 20);
-    for (data, 0..) |*b, i| b.* = @truncate((i *% 2654435761) >> 7);
-    const fd = try createFile(file_path);
-    try writeAll(fd, data);
-    close(fd);
-
-    const m = try mapFile(file_path);
-    defer m.unmap();
-    try testing.expectEqualSlices(u8, data, m.bytes); // every page touched
-    const before = try statmPages(1);
-    leaveForExit(m);
-    releaseLeftOver(0);
-    try testing.expectEqual(@as(usize, 0), left.items.len);
-    const after = try statmPages(1);
-    try testing.expect(before - after >= (40 << 20) / std.heap.pageSize() * 9 / 10);
-    try testing.expectEqualSlices(u8, data, m.bytes);
-}
-
 test "a process has room for many open files before it starts a thread" {
     if (comptime test_skip.lacks(.linux)) return test_skip.skipNeeding(.linux, "/proc/self/status");
     const before = try posix.getrlimit(.NOFILE);
@@ -1501,29 +1443,6 @@ test "writeAll distinguishes a full device from a broken pipe" {
     close(pipe[0]);
     defer close(pipe[1]);
     try testing.expectError(error.BrokenPipe, writeAll(pipe[1], "x"));
-}
-
-test "parallel mapping release keeps bytes intact and falls back when concurrency is unavailable" {
-    if (comptime test_skip.lacks(.linux)) return test_skip.skipNeeding(.linux, "madvise release");
-    var tmp = @import("test_scratch.zig").tmpDir(.{});
-    defer tmp.cleanup();
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const path = try std.fmt.allocPrint(arena.allocator(), "{s}/release.bin", .{tmp.path});
-    const data = try arena.allocator().alloc(u8, 65 << 20);
-    for (data, 0..) |*b, i| b.* = @truncate((i *% 2654435761) >> 7);
-    const fd = try createFile(path);
-    try writeAll(fd, data);
-    close(fd);
-    const mapped = try mapFile(path);
-    defer mapped.unmap();
-    for ([_]std.Io.Limit{ .unlimited, .nothing }) |limit| {
-        var runtime = std.Io.Threaded.init(testing.allocator, .{ .concurrent_limit = limit });
-        defer runtime.deinit();
-        try testing.expectEqualSlices(u8, data, mapped.bytes);
-        releaseMappingPages(mapped.bytes, runtime.io());
-        try testing.expectEqualSlices(u8, data, mapped.bytes);
-    }
 }
 
 test "starting writeback preserves the bytes and the write position" {

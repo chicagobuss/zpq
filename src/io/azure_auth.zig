@@ -13,7 +13,6 @@
 //! share one token exchange.
 
 const std = @import("std");
-const builtin = @import("builtin");
 const Io = std.Io;
 const winEnvValue = @import("../core/system.zig").winEnvValue;
 const remote_url = @import("../core/remote_url.zig");
@@ -22,7 +21,6 @@ const http = @import("http.zig");
 const tls = @import("tls.zig");
 
 pub const API_VERSION = "2023-11-03";
-const STORAGE_RESOURCE = "https://storage.azure.com/";
 const STORAGE_SCOPE = "https://storage.azure.com/.default";
 const IMDS_DEFAULT_HOST = "169.254.169.254";
 const IMDS_DEFAULT_PATH = "/metadata/identity/oauth2/token";

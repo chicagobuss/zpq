@@ -1,4 +1,3 @@
-const RowSubgroup = @import("types.zig").RowSubgroup;
 const std = @import("std");
 const metadata = @import("../parquet/metadata.zig");
 const schema = @import("../schema.zig");
@@ -10,7 +9,6 @@ const keyEql = @import("../bytes.zig").keyEql;
 const decimal_mod = @import("../parquet/decimal.zig");
 const int96_mod = @import("../parquet/int96.zig");
 const core_memory = @import("../memory.zig");
-const retained_pages = @import("../retained_pages.zig");
 const invariant = @import("../invariant.zig");
 const types = @import("types.zig");
 const RGSrc = types.RGSrc;
@@ -24,8 +22,6 @@ const widen = @import("column.zig").widen;
 const liftLevels = @import("column.zig").liftLevels;
 const valuesCol = @import("column.zig").valuesCol;
 const codedCol = @import("column.zig").codedCol;
-const chunkDictionary = @import("column.zig").chunkDictionary;
-
 /// The values a first pass copied out of a byte-array chunk's pages for the rows that can still reach the fold: the
 /// rows the filter had not rejected when the pages were read, that satisfy a LIKE every kept row satisfies. The second
 /// pass replays them (`SliceReader.replay`) instead of decompressing the chunk again. Rows ascend. A row that is alive
@@ -251,36 +247,6 @@ pub const SliceReader = struct {
         };
     }
 
-    /// Payloads remain owned by the admitted aggregate after this reader's scratch is reset.
-    /// Dictionaries belong to the shared plan; each reader starts at its own containing page.
-    pub fn seekSubgroup(self: *SliceReader, a: std.mem.Allocator, subgroup: RowSubgroup) !void {
-        const col = subgroup.group.columns[self.site.column] orelse return error.BadColumn;
-        var pi: usize = 0;
-        while (pi + 1 < col.locations.len and col.locations[pi + 1].first_row_index <= subgroup.rows.lo) pi += 1;
-        const loc = col.locations[pi];
-        const first: usize = @intCast(loc.first_row_index);
-        self.left = @as(usize, @intCast(self.site.rg.num_rows)) - first;
-        switch (self.raw.*) {
-            inline else => |*r| {
-                const T = @TypeOf(r.*).Value;
-                r.dictionary = if (col.dictionary) |d| d.get(T) else null;
-                r.value_budget = self.left;
-                r.gate_lead = subgroup.rows.lo - first;
-                r.pages.ordinal = @intCast(pi + @intFromBool(col.dictionary != null));
-                // A shared dictionary's backing never becomes page-local or scratch-local storage.
-                if (T == []const u8) {
-                    self.dict_held = true;
-                    r.arena = self.pages.allocator();
-                    r.pages.arena = self.pages.allocator();
-                    self.armBytePage(r);
-                }
-                if (!try r.seekAndInstallPage(loc.offset, col.chunk_offset)) return error.ShortDecode;
-            },
-        }
-        try self.skip(a, subgroup.rows.lo - first);
-        self.left = subgroup.rows.hi - subgroup.rows.lo;
-    }
-
     /// The reader was given the chunk without the pages that have its first `rows` rows.
     pub fn startsAt(self: *SliceReader, rows: usize) void {
         self.left -= rows;
@@ -295,13 +261,6 @@ pub const SliceReader = struct {
     /// What this thread reads next is this column (`enterChunk`), for whoever calls more than `next`.
     pub fn enter(self: *const SliceReader) void {
         enterChunk(self.site.rg, self.site.column);
-    }
-
-    pub fn retainPayloads(self: *SliceReader, owner: *retained_pages.Chunk) void {
-        switch (self.raw.*) {
-            .bytes => |*r| r.pages.retained = owner,
-            else => unreachable,
-        }
     }
 
     pub fn deinit(self: *SliceReader) void {
@@ -352,47 +311,6 @@ pub const SliceReader = struct {
     pub fn levelsOnly(self: *SliceReader) void {
         // Nested or REQUIRED, the whole-chunk path decodes the values after all (`readAllLevels` declines).
         if (self.levels.max_def > 0 and self.levels.max_rep == 0) self.levels_only = true;
-    }
-
-    /// Fresh error probe: separate the retained byte dictionary from page storage before any page is installed.
-    pub fn beginProbe(self: *SliceReader) void {
-        switch (self.raw.*) {
-            .bytes => |*r| {
-                r.dictionary_arena = self.held;
-                r.pages.dictionary_arena = self.held;
-                r.arena = self.pages.allocator();
-                r.pages.arena = self.pages.allocator();
-                self.dict_held = true;
-            },
-            else => {},
-        }
-    }
-
-    /// Between probe units no value refers to the drained page. Keep only its decoded dictionary.
-    pub fn releaseProbePage(self: *SliceReader) void {
-        invariant.assert(self.pageLeft() == 0);
-        // The probe reader is unpooled. A pooled slot's buffers belong to the worker pool.
-        invariant.assert(!self.retained);
-        _ = self.pages.reset(.free_all);
-        const s = self.scratch;
-        s.gpa.free(s.page);
-        s.gpa.free(s.def_levels);
-        s.gpa.free(s.rep_levels);
-        s.page = &.{};
-        s.def_levels = &.{};
-        s.rep_levels = &.{};
-    }
-
-    pub fn pageLeft(self: *const SliceReader) usize {
-        return switch (self.raw.*) {
-            inline else => |*r| r.pageValuesLeft(),
-        };
-    }
-
-    pub fn pageOrdinal(self: *const SliceReader) ?u32 {
-        return switch (self.raw.*) {
-            inline else => |*r| if (r.pages.ordinal == 0) null else r.pages.ordinal - 1,
-        };
     }
 
     pub fn next(self: *SliceReader, a: std.mem.Allocator, n_want: usize) !column_view.Column {
@@ -563,21 +481,6 @@ pub const SliceReader = struct {
                 };
             },
         }
-    }
-
-    /// The next `out.len` dictionary codes of a slice `armCodeStream` kept packed. The page is all-present, so
-    /// there are no definition levels to expand.
-    pub fn pullStream(ctx: *anyopaque, out: []u32) anyerror!void {
-        const self: *SliceReader = @ptrCast(@alignCast(ctx));
-        enterChunk(self.site.rg, self.site.column);
-        if (out.len > self.stream_left) return error.ShortDecode;
-        switch (self.raw.*) {
-            inline .i32, .i64, .bytes => |*r| {
-                if (!try r.readPageCodes(out, null)) return error.UnexpectedPage;
-            },
-            else => return error.UnexpectedPage,
-        }
-        self.stream_left -= out.len;
     }
 
     /// True when `n` rows are still on one all-present dictionary page, so the fold can unpack them itself. A page
@@ -849,22 +752,6 @@ pub const SliceReader = struct {
         if (r.pages.budget != null) {
             self.held_drawn = r.pages.drawn;
             r.pages.drawn = 0;
-        }
-    }
-
-    /// A byte-array chunk's pages on `raw`, each drawn from `budget` before it is decompressed (its inflated size)
-    /// and given back as `pages` is reset, rather than on an arena that draws a node half again past each one. Right
-    /// after `init`, before any page is read.
-    pub fn chargePages(self: *SliceReader, raw: std.mem.Allocator, budget: *core_memory.SharedBudget) void {
-        // Replacing `pages` would drop a retained slot's buffers without returning their charge.
-        std.debug.assert(!self.retained);
-        switch (self.raw.*) {
-            .bytes => |*r| {
-                self.pages.* = .init(raw);
-                r.pages.budget = budget;
-                self.page_budget = budget;
-            },
-            else => {},
         }
     }
 
@@ -1314,134 +1201,6 @@ fn expectLevels(a: std.mem.Allocator, bytes: []const u8, meta: *const schema.Fil
             }
         }
     };
-}
-
-test "row subgroups seek misaligned columns and share dictionary backing across reader lifetimes" {
-    const t = std.testing;
-    const subgroups = @import("../row_subgroups.zig");
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const fixture = try subgroups.testFixture(a);
-    const rg = &fixture.meta.row_groups.items[0];
-    const group = (try subgroups.Group.init(a, fixture.bytes, rg, &fixture.meta, &.{ true, true, true }, 8)).?;
-    const src: RGSrc = .{ .bytes = fixture.bytes, .byte_origin = 0 };
-    for (0..3) |ci| {
-        var whole = (try SliceReader.init(a, t.allocator, rg, &fixture.meta, src, ci, .{})).?;
-        defer whole.deinit();
-        const expected = try whole.next(a, 4096);
-        for (group.ranges) |range| {
-            var r = (try SliceReader.init(a, t.allocator, rg, &fixture.meta, src, ci, .{})).?;
-            defer r.deinit();
-            try r.seekSubgroup(a, .{ .group = &group, .rows = range });
-            if (ci == 1) try t.expect(r.raw.bytes.dictionary.?.ptr == group.columns[ci].?.dictionary.?.bytes.ptr);
-            const got = try r.next(a, range.hi - range.lo);
-            switch (expected) {
-                inline .i64, .string => |want, tag| {
-                    const actual = @field(got, @tagName(tag));
-                    try t.expectEqual(range.hi - range.lo, actual.values.len);
-                    for (actual.values, 0..) |value, i| {
-                        const def = if (want.def_levels) |d| d[range.lo + i] else want.max_def;
-                        try t.expectEqual(def, if (actual.def_levels) |d| d[i] else actual.max_def);
-                        if (def < want.max_def) continue;
-                        if (tag == .string) try t.expectEqualStrings(want.values[range.lo + i], value) else try t.expectEqual(want.values[range.lo + i], value);
-                    }
-                },
-                else => unreachable,
-            }
-        }
-    }
-}
-
-test "a seeked reader gates from its subgroup's first row: lead-in rows, a skipped first page, a mid-page end" {
-    const t = std.testing;
-    const subgroups = @import("../row_subgroups.zig");
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const fixture = try subgroups.testFixture(a);
-    const rg = &fixture.meta.row_groups.items[0];
-    const group = (try subgroups.Group.init(a, fixture.bytes, rg, &fixture.meta, &.{ true, true, true }, 8)).?;
-    const src: RGSrc = .{ .bytes = fixture.bytes, .byte_origin = 0 };
-    // Column `v` writes 141-row pages: row r is on page r / 141.
-    const ci = 2;
-    const page: usize = 141;
-    var whole = (try SliceReader.init(a, t.allocator, rg, &fixture.meta, src, ci, .{})).?;
-    defer whole.deinit();
-    const want = (try whole.next(a, 4096)).i64;
-    const present = struct {
-        fn at(w: anytype, row: usize) bool {
-            return if (w.def_levels) |d| d[row] == w.max_def else true;
-        }
-    }.at;
-    const Case = struct { lo: usize, hi: usize, keep: []const usize };
-    for ([_]Case{
-        // Starts 50 rows into its first page, which holds selected rows: the 50 lead-in rows read past ungated.
-        .{ .lo = page + 50, .hi = 3 * page, .keep = &.{ 0, 1, 90 } },
-        // The first page holds no selected row of the subgroup: it is skipped, though rows before the subgroup's
-        // start (the lead-in) would be selected were they counted from the page.
-        .{ .lo = page + 50, .hi = 4 * page, .keep = &.{ page - 50 + 3, 2 * page - 50 + 140 } },
-        // Ends mid-page, and starts on a page boundary (no lead-in).
-        .{ .lo = 2 * page, .hi = 3 * page + 20, .keep = &.{ 5, page + 10, page + 19 } },
-    }) |c| {
-        const n = c.hi - c.lo;
-        var gate = try @import("../filter/selection.zig").SelectionVector.init(a, n);
-        gate.clearAll();
-        for (c.keep) |k| gate.set(k, true);
-        var r = (try SliceReader.init(a, t.allocator, rg, &fixture.meta, src, ci, .{ .row_gate = &gate })).?;
-        defer r.deinit();
-        try r.seekSubgroup(a, .{ .group = &group, .rows = .{ .lo = c.lo, .hi = c.hi } });
-        const got = (try r.next(a, n)).i64;
-        try t.expectEqual(n, got.values.len);
-        for (0..n) |i| {
-            const row = c.lo + i;
-            const first = row / page * page;
-            const page_kept = for (c.keep) |k| {
-                if (c.lo + k >= first and c.lo + k < first + page) break true;
-            } else false;
-            if (!page_kept) {
-                // A page the gate selects nothing in is never read: its rows stand as nulls.
-                try t.expect(!present(got, i));
-            } else if (gate.isActive(i)) {
-                try t.expectEqual(present(want, row), present(got, i));
-                if (present(want, row)) try t.expectEqual(want.values[row], got.values[i]);
-            }
-        }
-    }
-}
-
-test "chunkDictionary gives a string chunk's dictionary only when every data page is coded by it" {
-    const testing = std.testing;
-    for ([_][]const u8{ "ci/fixtures/parquet/topn_gather_a.parquet", "ci/fixtures/parquet/topn_gather_b.parquet" }) |path| {
-        const bytes = metadata.readFileSlice(path, testing.allocator) catch |err| {
-            if (err == error.FileNotFound) return error.SkipZigTest;
-            return err;
-        };
-        defer testing.allocator.free(bytes);
-        var meta = try metadata.open(testing.allocator, bytes);
-        defer meta.deinit(testing.allocator);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-        defer arena_state.deinit();
-        const a = arena_state.allocator();
-        const src: types.RGSrc = .{ .bytes = bytes, .byte_origin = 0 };
-        for (meta.row_groups.items) |*rg| {
-            // `s` outgrows its dictionary page and turns PLAIN; `c` stays coded; `id` is not a string.
-            try testing.expect(try chunkDictionary(a, rg, &meta, src, 2) == null);
-            try testing.expect(try chunkDictionary(a, rg, &meta, src, 0) == null);
-            const dict = (try chunkDictionary(a, rg, &meta, src, 7)).?;
-            // Eight values (those ending 0 or 5 fall on the rows holding '') and the empty string; NULL is no entry.
-            try testing.expectEqual(@as(usize, 9), dict.len);
-            var whole = (try SliceReader.init(a, testing.allocator, rg, &meta, src, 7, .{})).?;
-            defer whole.deinit();
-            const col = (try whole.next(a, @intCast(rg.num_rows))).string;
-            for (col.values, 0..) |v, i| {
-                if (col.def_levels.?[i] < col.max_def) continue;
-                for (dict) |d| {
-                    if (std.mem.eql(u8, d, v)) break;
-                } else return error.TestValueNotInDictionary;
-            }
-        }
-    }
 }
 
 test "SliceReader borrow_page skips slice copies inside a page and copies across pages" {

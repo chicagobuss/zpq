@@ -156,23 +156,6 @@ inline fn be128(p: *const [16]u8) u128 {
     return (@as(u128, std.mem.readInt(u64, p[0..8], .big)) << 64) | std.mem.readInt(u64, p[8..16], .big);
 }
 
-pub const KeyContext = struct {
-    pub inline fn hash(_: @This(), s: []const u8) u64 {
-        return std.hash.Wyhash.hash(0, s);
-    }
-    pub inline fn eql(_: @This(), a: []const u8, b: []const u8) bool {
-        return keyEql(a, b);
-    }
-};
-
-pub fn KeyHashMap(comptime V: type) type {
-    return std.HashMap([]const u8, V, KeyContext, std.hash_map.default_max_load_percentage);
-}
-
-pub fn KeyHashMapUnmanaged(comptime V: type) type {
-    return std.HashMapUnmanaged([]const u8, V, KeyContext, std.hash_map.default_max_load_percentage);
-}
-
 test "keyEql: exhaustive equality vs std.mem.eql over lengths 0..200" {
     var prng = std.Random.DefaultPrng.init(0xdeadbeef);
     var buf1: [256]u8 = undefined;
@@ -235,24 +218,6 @@ test "keyOrder: exhaustive ordering vs std.mem.order over lengths 0..80" {
             buf2[pos] = orig;
         }
     }
-}
-
-test "KeyHashMap: allocation failure leaves no leaks" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
-        fn run(allocator: std.mem.Allocator) !void {
-            var map = KeyHashMap(u32).init(allocator);
-            defer map.deinit();
-
-            try map.put("short", 1);
-            try map.put("medium_length_string_key_12345", 2);
-            try map.put("very_long_string_key_exceeding_vector_width_32_bytes_with_some_suffix_data", 3);
-
-            try std.testing.expectEqual(@as(?u32, 1), map.get("short"));
-            try std.testing.expectEqual(@as(?u32, 2), map.get("medium_length_string_key_12345"));
-            try std.testing.expectEqual(@as(?u32, 3), map.get("very_long_string_key_exceeding_vector_width_32_bytes_with_some_suffix_data"));
-            try std.testing.expectEqual(@as(?u32, null), map.get("nonexistent_key"));
-        }
-    }.run, .{});
 }
 
 test prefix16 {

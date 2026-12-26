@@ -148,19 +148,6 @@ pub fn l3BytesPerActiveWorkerOrDefault(workers: usize) usize {
     return 0;
 }
 
-/// Per-active-worker last-level cache share for execution policies:
-/// - When L3 is discovered (> 0), returns `@max(l2_or_default, l3_per_worker)`.
-/// - When L2 is discovered (> 0) and L3 is absent (`0`, e.g. Apple Silicon or explicit no-L3
-///   test fixtures), returns the discovered L2 (the host's real last-level cache).
-/// - When neither L2 nor L3 could be discovered (`0` and `0`, e.g. a VM with blank sysfs sizes),
-///   falls back to `@max(default_l2_bytes_per_worker, default_l3_bytes / @max(1, workers))`.
-pub fn lastLevelBytesPerActiveWorker(workers: usize) usize {
-    const l2 = l2BytesPerWorker();
-    const l3 = l3BytesPerActiveWorker(workers);
-    if (l2 == 0 and l3 == 0) return @max(default_l2_bytes_per_worker, default_l3_bytes / @max(1, workers));
-    return @max(if (l2 == 0) default_l2_bytes_per_worker else l2, l3);
-}
-
 /// Canonical x86_64 server-like cache fixture (48 KiB L1d / 1 MiB L2 shared by 2 SMT siblings / 32 MiB L3)
 /// for unit tests that assert cache-dependent plan reasons, routes, or budget thresholds.
 pub const test_x86_typical: Cpu = .{
@@ -413,13 +400,6 @@ fn uniform() bool {
     return !(cpuid(0, 0)[0] >= 7 and cpuid(7, 0)[3] & (1 << 15) != 0);
 }
 
-/// Discover now, on the calling thread, where it is cheap (`scanSysfsUniform`, ~25 sysfs files): a query's first
-/// cache-sized decision is often taken inside a scan, where the other workers would wait on it. Elsewhere (hybrid
-/// x86, aarch64, macOS) the full scan reads hundreds of files, and stays lazy: paid only by a query that asks.
-pub fn discoverIfCheap() void {
-    if (uniform()) _ = forCpu(0);
-}
-
 /// Undo a partial `scanSysfsUniform`: the full scan reads into records it expects empty, the seed's CPUID one aside.
 fn restore(out: []Cpu, written: CpuSet, seeded: usize, seed: Cpu) bool {
     var it = written.iterator(.{});
@@ -660,35 +640,6 @@ test "hardware active-worker L3 hints use a stable affinity minimum, including u
     try std.testing.expectEqual(@as(usize, 0), l3BytesPerActiveWorker(4));
 }
 
-test "hardware unified unknown-cache fallbacks respect arch defaults and L2-only hosts" {
-    defer test_cpu = null;
-    // Completely unknown VM topology (L1d = 0, L2 = 0, L3 = 0): uses documented arch defaults.
-    test_cpu = .{};
-    try std.testing.expectEqual(default_l1d_bytes_per_worker, l1dBytesPerWorkerOrDefault());
-    try std.testing.expectEqual(default_l2_bytes_per_worker, l2BytesPerWorkerOrDefault());
-    try std.testing.expectEqual(default_l3_bytes / 4, l3BytesPerActiveWorkerOrDefault(4));
-    try std.testing.expectEqual(@max(default_l2_bytes_per_worker, default_l3_bytes), lastLevelBytesPerActiveWorker(1));
-    try std.testing.expectEqual(@max(default_l2_bytes_per_worker, default_l3_bytes / 4), lastLevelBytesPerActiveWorker(4));
-    try std.testing.expectEqual(@max(default_l2_bytes_per_worker, default_l3_bytes / 64), lastLevelBytesPerActiveWorker(64));
-
-    // Known L2 without L3 (Apple Silicon or explicit tight test fixture): preserves discovered L2, does NOT substitute default_l3.
-    test_cpu = .{ .l2 = .{ .bytes = 64 << 10, .max_sharing = 1 } };
-    try std.testing.expectEqual(@as(usize, 0), l3BytesPerActiveWorkerOrDefault(4));
-    try std.testing.expectEqual(@as(usize, 64 << 10), lastLevelBytesPerActiveWorker(4));
-    test_cpu = .{ .l2 = .{ .bytes = 4 << 20, .max_sharing = 1 } };
-    try std.testing.expectEqual(@as(usize, 0), l3BytesPerActiveWorkerOrDefault(4));
-    try std.testing.expectEqual(@as(usize, 4 << 20), lastLevelBytesPerActiveWorker(4));
-
-    // Discovered topology: returns discovered values unmodified.
-    test_cpu = test_x86_typical;
-    try std.testing.expectEqual(@as(usize, 24 << 10), l1dBytesPerWorkerOrDefault());
-    try std.testing.expectEqual(@as(usize, 512 << 10), l2BytesPerWorkerOrDefault());
-    try std.testing.expectEqual(@as(usize, 8 << 20), l3BytesPerActiveWorkerOrDefault(4));
-    try std.testing.expectEqual(@as(usize, 32 << 20), lastLevelBytesPerActiveWorker(1));
-    try std.testing.expectEqual(@as(usize, 8 << 20), lastLevelBytesPerActiveWorker(4));
-    try std.testing.expectEqual(@as(usize, 2 << 20), lastLevelBytesPerActiveWorker(16));
-}
-
 test "hardware discovery that shares a sibling's record finds what reading every CPU finds" {
     if (builtin.target.os.tag != .linux) return;
     var buf: [4096]u8 = undefined;
@@ -825,13 +776,6 @@ test "hardware discovery finds the cache line on Linux and macOS, and sizes macO
         try std.testing.expect(process_line != 0);
         try std.testing.expect(std.math.isPowerOfTwo(process_line));
     }
-}
-
-/// Independent L2 domains whose L1 sharing agrees: shared cluster caches are not SMT cores.
-pub fn independentOwnerWorkers(requested: usize) usize {
-    if (test_cpu != null) return requested;
-    _ = forCpu(0);
-    return if (process_owner_workers == 0) requested else @min(requested, process_owner_workers);
 }
 
 fn affinityOwnerWorkers(cpus: []const Cpu, affinity: CpuSet) ?usize {

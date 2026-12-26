@@ -10,14 +10,6 @@ const rle = @import("../parquet/encoding/hybrid_rle.zig");
 const bloom = @import("../parquet/bloom.zig");
 const patch = @import("thrift_patch.zig");
 const page_header = @import("page_header.zig");
-pub const Target = struct {
-    rows: u64 = 131072,
-    /// Encoded uncompressed pages plus headers; the reencoder counts PLAIN value bytes instead.
-    encoded_uncompressed_bytes: u64 = 64 << 20,
-    pub fn reached(t: Target, rows: u64, bytes: u64) bool {
-        return rows >= t.rows or bytes >= t.encoded_uncompressed_bytes;
-    }
-};
 pub const Source = struct {
     bytes: []const u8,
     meta: *const schema.FileMetaData,
@@ -26,39 +18,6 @@ pub const Source = struct {
     file_offsets: bool = false,
     /// Restore original file placement after owned staging rebases chunk offsets.
     file_offset_delta: usize = 0,
-    pub fn ownProjected(s: Source, a: std.mem.Allocator, kept: ?[]const bool) !Source {
-        var start: usize = s.bytes.len;
-        var end: usize = 0;
-        for (s.rg.columns.items, 0..) |c, ci| {
-            if (kept) |k| if (!k[ci]) continue;
-            const range = fast.chunkRange(&(c.meta_data orelse return error.InvalidColumnOffsets), s.bytes.len) orelse return error.InvalidColumnOffsets;
-            start = @min(start, range.start);
-            end = @max(end, range.start + range.len);
-        }
-        if (end < start) {
-            start = 0;
-            end = 0;
-        }
-        const rg = try a.create(schema.RowGroup);
-        rg.* = s.rg.*;
-        rg.columns = .empty;
-        for (s.rg.columns.items, 0..) |*c, ci| {
-            if (kept) |k| if (!k[ci]) {
-                try rg.columns.append(a, c.*);
-                continue;
-            };
-            var moved = try fast.rebaseChunk(a, s.bytes, c, -@as(i64, @intCast(start)));
-            moved.bloom_out = try a.dupe(u8, moved.bloom_out);
-            try rg.columns.append(a, moved);
-        }
-        return .{
-            .bytes = try a.dupe(u8, s.bytes[start..end]),
-            .meta = s.meta,
-            .rg = rg,
-            .file_offsets = s.file_offsets,
-            .file_offset_delta = s.file_offset_delta + start,
-        };
-    }
 };
 pub const Options = struct {
     dictionary_limit: ?usize = null,
@@ -624,13 +583,6 @@ fn remap(a: std.mem.Allocator, meta: *const schema.FileMetaData, cm: schema.Colu
     }
     const stored = if (compress_values) try compression.compress(a, codes, cm.codec) else codes;
     return .{ .body = try std.mem.concat(a, u8, &.{ plain[0..level_len], stored }), .uncompressed = level_len + codes.len };
-}
-
-test "coalesce target counts encoded headers and closes at the first whole-group boundary" {
-    const t: Target = .{ .rows = 131072, .encoded_uncompressed_bytes = 64 << 20 };
-    try std.testing.expect(!t.reached(65536, 1 << 20));
-    try std.testing.expect(t.reached(131072, 2 << 20));
-    try std.testing.expect(t.reached(10, 64 << 20));
 }
 
 const TestOut = struct {

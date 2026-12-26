@@ -15,7 +15,6 @@ const std = @import("std");
 const parquet = @import("parquet.zig");
 const has_host = @import("../read/host.zig").has_host;
 const Diag = @import("../../core/diag.zig").Diag;
-const remote_url = @import("../../core/remote_url.zig");
 const system = @import("../../core/system.zig");
 const profile = @import("../../profile.zig");
 

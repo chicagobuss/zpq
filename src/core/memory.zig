@@ -20,18 +20,8 @@ const ledger = @import("ledger.zig");
 pub const SharedBudget = ledger.SharedBudget;
 pub const Charged = ledger.Charged;
 
-/// What a GROUP BY's merge and answer may hold past the ledger's limit once the scan is done: a small answer never
-/// refuses a query whose tables fit.
-pub const finalize_allowance: usize = 16 << 20;
-
 /// The ledger a refusal chain's last scan decodes on, one worker's, beside the query's.
 pub const lean_decode: usize = 32 << 20;
-
-/// Bytes of sliced scratch a row group may leave behind: one eighth of `allowance`, the `limit` of the ledger that
-/// scratch is charged to. The next group can draw the other seven eighths. One that still does not fit is refused.
-pub fn retainedCarry(allowance: usize) usize {
-    return allowance / 8;
-}
 
 /// Whether the C heap is glibc's, the only one with `malloc_trim` and `mallopt`: decided at compile time from the
 /// target, so a build without them (musl, macOS, Windows, no libc) never references them. A weak extern's null check
@@ -180,15 +170,11 @@ const SplitHeap = struct {
 
 const group_heap_threshold = 16 * 1024;
 const process_heap_threshold = 32 * 1024;
-const tight_distinct_threshold = 8 * 1024;
 /// The lowest of all: a page.
 const limited_heap_threshold = 4 * 1024;
 const relaxed_distinct_threshold = 1024 * 1024;
 var split_process_heap: SplitHeap = .{ .small = mimalloc, .threshold = process_heap_threshold };
 var split_limited_heap: SplitHeap = .{ .small = mimalloc, .threshold = limited_heap_threshold };
-var split_group_heap: SplitHeap = .{ .small = mimalloc, .threshold = group_heap_threshold };
-var split_tight_distinct_heap: SplitHeap = .{ .small = mimalloc, .threshold = tight_distinct_threshold };
-var split_distinct_heap: SplitHeap = .{ .small = mimalloc, .threshold = relaxed_distinct_threshold };
 // An unbudgeted query's fresh buffers reuse heap pages, however large: it allocates and frees thousands. One that grows
 // past the group threshold (a table's lists) is mapped, to grow without copies.
 var split_unbudgeted_heap: SplitHeap = .{
@@ -196,20 +182,7 @@ var split_unbudgeted_heap: SplitHeap = .{
     .threshold = std.math.maxInt(usize),
     .growth = group_heap_threshold,
 };
-var split_c_group_heap: SplitHeap = .{
-    .small = if (builtin.link_libc) std.heap.c_allocator else std.heap.page_allocator,
-    .threshold = group_heap_threshold,
-};
 // Used only to identify SafeAllocator's vtable; each real allocator retains its own backing and lifetime.
-var safe_allocator_probe: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{});
-
-const DistinctHeapRoute = enum { tight, process, relaxed };
-
-fn distinctHeapRoute(limit: usize, tight: bool) DistinctHeapRoute {
-    if (limit <= 512 * 1024 * 1024) return .tight;
-    return if (tight) .process else .relaxed;
-}
-
 /// The heap a query's buffers come from, given whether the caller set `--max-memory`. Only a configured budget pays
 /// for promptly released mappings of fresh buffers (the process heap, and `groupAllocator` and `distinctMapAllocator`
 /// under it). An unbudgeted query keeps those on the general heap, and those two leave it there.
@@ -301,167 +274,6 @@ test "an unbudgeted query keeps fresh buffers on the heap and maps the ones that
     try std.testing.expect(process.mapped(false, group_heap_threshold, process_heap_threshold));
     // Its owner, which a length cannot tell without mimalloc's page map.
     mapped.allocator().free(list);
-}
-
-/// Tables use a lower mapping threshold without changing the process allocator used by scalar DISTINCT.
-pub fn groupAllocator(parent: std.mem.Allocator) std.mem.Allocator {
-    if (comptime !use_mimalloc) return parent;
-    const process = split_process_heap.allocator();
-    return if (parent.vtable == process.vtable and parent.ptr == process.ptr) split_group_heap.allocator() else parent;
-}
-
-/// Tight native-libc GROUP BY tables need page-backed large buffers so growing them can avoid a second copy.
-/// Leave the normal native path alone when the query budget has ample headroom.
-pub fn groupAllocatorForBudget(parent: std.mem.Allocator, limit: usize) std.mem.Allocator {
-    if (comptime !use_mimalloc and builtin.link_libc) {
-        if (limit <= 512 * 1024 * 1024 and parent.vtable == std.heap.c_allocator.vtable)
-            return split_c_group_heap.allocator();
-    }
-    return groupAllocator(parent);
-}
-
-/// A scalar DISTINCT map can reuse small heap pages while the query has ample budget. Near the limit it switches to
-/// promptly released mappings. Cross-owner frees use mimalloc ownership, so a map may grow across the switch.
-pub fn distinctMapAllocator(parent: std.mem.Allocator, budget: ?*SharedBudget) std.mem.Allocator {
-    if (comptime !use_mimalloc) return parent;
-    const b = budget orelse return parent;
-    const process = split_process_heap.allocator();
-    if (parent.vtable != process.vtable or parent.ptr != process.ptr) return parent;
-    // A small budget can become tight before even one map grows again; start with page-backed maps so the no-copy
-    // fallback can resize them at that point.
-    return switch (distinctHeapRoute(b.limit, b.tight())) {
-        .tight => split_tight_distinct_heap.allocator(),
-        .process => parent,
-        .relaxed => split_distinct_heap.allocator(),
-    };
-}
-
-test "DISTINCT heap routing keeps small or tight budgets page-backed" {
-    try std.testing.expectEqual(DistinctHeapRoute.tight, distinctHeapRoute(128 << 20, false));
-    try std.testing.expectEqual(DistinctHeapRoute.tight, distinctHeapRoute(512 << 20, true));
-    try std.testing.expectEqual(DistinctHeapRoute.process, distinctHeapRoute(2 << 30, true));
-    try std.testing.expectEqual(DistinctHeapRoute.relaxed, distinctHeapRoute(2 << 30, false));
-}
-
-/// Whether the OS can grow a page mapping without a copy (Linux `mremap`). Elsewhere a page allocation grows only
-/// within its last page, so growth past it pays an overlapping allocation, as a heap block's does.
-pub const page_growth_without_copy = std.posix.MREMAP != void;
-
-/// For allocation-failure sweeps: std.testing.allocator with every resize and remap refused, so growth is always an
-/// allocation, a copy and a free. checkAllAllocationFailures needs each run to allocate the same number of times,
-/// and whether a mapping grows in place does not repeat: mremap grants it or not from run to run, and elsewhere it
-/// depends on the size.
-pub const testing_fixed_growth = struct {
-    pub const allocator: std.mem.Allocator = .{ .ptr = undefined, .vtable = &.{
-        .alloc = alloc,
-        .resize = std.mem.Allocator.noResize,
-        .remap = std.mem.Allocator.noRemap,
-        .free = free,
-    } };
-
-    fn alloc(_: *anyopaque, len: usize, alignment: std.mem.Alignment, ret: usize) ?[*]u8 {
-        return std.testing.allocator.rawAlloc(len, alignment, ret);
-    }
-
-    fn free(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret: usize) void {
-        std.testing.allocator.rawFree(memory, alignment, ret);
-    }
-};
-
-/// Resize without a simultaneous copy. A generic remap may allocate and copy internally, so only use moving
-/// remap for allocators whose backing is known to be page mappings; resize itself cannot move the allocation.
-pub fn remapWithoutCopy(a: std.mem.Allocator, old: anytype, new_len: usize) ?@TypeOf(old) {
-    if (old.len == 0) return null;
-    if (a.resize(old, new_len)) return old.ptr[0..new_len];
-    if (comptime builtin.cpu.arch.isWasm()) return null;
-    const page = std.heap.page_allocator;
-    if (a.vtable == page.vtable) return a.remap(old, new_len);
-    // Zig's SMP allocator either retains a small block in its size class or remaps a large page allocation;
-    // unlike a general-purpose allocator, its remap never performs an allocating copy.
-    if (a.vtable == std.heap.smp_allocator.vtable) return a.remap(old, new_len);
-    if (new_len >= old.len and a.vtable == safe_allocator_probe.allocator().vtable) {
-        const safe: *std.heap.SafeAllocator = @ptrCast(@alignCast(a.ptr));
-        // For growth SafeAllocator either grows a bucket in place or delegates to its backing allocator.
-        if (safe.backing.vtable == page.vtable) return a.remap(old, new_len);
-    }
-    if (comptime !use_mimalloc and builtin.link_libc) {
-        const native_group = split_c_group_heap.allocator();
-        if (a.vtable == native_group.vtable and a.ptr == native_group.ptr and old.len * @sizeOf(@TypeOf(old[0])) >= group_heap_threshold)
-            return a.remap(old, new_len);
-    }
-    if (comptime use_mimalloc) {
-        const group = split_group_heap.allocator();
-        const process = split_process_heap.allocator();
-        const tight_distinct = split_tight_distinct_heap.allocator();
-        const unbudgeted = split_unbudgeted_heap.allocator();
-        if (a.vtable == group.vtable and
-            (a.ptr == group.ptr or a.ptr == process.ptr or a.ptr == tight_distinct.ptr or a.ptr == unbudgeted.ptr))
-        {
-            const heap: *SplitHeap = @ptrCast(@alignCast(a.ptr));
-            const bytes = std.math.mul(usize, new_len, @sizeOf(@TypeOf(old[0]))) catch return null;
-            const old_bytes = std.mem.sliceAsBytes(old);
-            if (heap.ownerIsLarge(old_bytes) and heap.mapped(true, old_bytes.len, bytes))
-                return a.remap(old, new_len);
-        }
-    }
-    if (comptime builtin.is_test) {
-        // The Zig test runner initializes this allocator with page_allocator as its backing allocator.
-        const testing = std.testing.allocator;
-        if (a.ptr == testing.ptr and a.vtable == testing.vtable) return a.remap(old, new_len);
-    }
-    return null;
-}
-
-test "the skips that name mremap are exactly the targets without it" {
-    try std.testing.expectEqual(builtin.os.tag == .linux, page_growth_without_copy);
-}
-
-test "no-copy remap supports page-backed SMP allocations" {
-    // 96 KiB to 192 KiB crosses pages, which only mremap moves without a copy.
-    if (comptime test_skip.lacks(.linux)) return test_skip.skipNeeding(.linux, "mremap page growth");
-    const a = std.heap.smp_allocator;
-    const old = try a.alloc(u8, 96 << 10);
-    @memset(old, 0xa5);
-    const grown = remapWithoutCopy(a, old, 192 << 10) orelse {
-        a.free(old);
-        return error.OutOfMemory;
-    };
-    defer a.free(grown);
-    try std.testing.expectEqual(@as(usize, 192 << 10), grown.len);
-    for (grown[0 .. 96 << 10]) |b| try std.testing.expectEqual(@as(u8, 0xa5), b);
-}
-
-test "no-copy remap supports page-backed safe allocations" {
-    if (comptime test_skip.lacks(.linux)) return test_skip.skipNeeding(.linux, "mremap page growth");
-    var safe: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{});
-    defer std.testing.expect(safe.deinit() == 0) catch @panic("safe allocator leaked");
-    const a = safe.allocator();
-    const old = try a.alloc(u8, 96 << 10);
-    @memset(old, 0xa5);
-    const grown = remapWithoutCopy(a, old, 192 << 10) orelse {
-        a.free(old);
-        return error.OutOfMemory;
-    };
-    defer a.free(grown);
-    for (grown[0 .. 96 << 10]) |b| try std.testing.expectEqual(@as(u8, 0xa5), b);
-}
-
-test "tight native group heap remaps large buffers without copying" {
-    if (comptime test_skip.lacks(.linux)) return test_skip.skipNeeding(.linux, "mremap page growth");
-    if (comptime use_mimalloc or !builtin.link_libc) return error.SkipZigTest;
-    const c = std.heap.c_allocator;
-    const tight = groupAllocatorForBudget(c, 3500 * 1024);
-    const ample = groupAllocatorForBudget(c, 2 << 30);
-    try std.testing.expect(ample.vtable == c.vtable);
-    try std.testing.expect(tight.vtable != c.vtable);
-    const old = try tight.alloc(u64, 96 << 10);
-    @memset(old, 0x12345678);
-    const grown = remapWithoutCopy(tight, old, 192 << 10) orelse {
-        tight.free(old);
-        return error.OutOfMemory;
-    };
-    defer tight.free(grown);
-    for (grown[0 .. 96 << 10]) |v| try std.testing.expectEqual(@as(u64, 0x12345678), v);
 }
 
 test "split heap preserves data and ownership across its size threshold" {

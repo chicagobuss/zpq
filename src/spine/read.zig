@@ -3,7 +3,6 @@ const std = @import("std");
 const C = @import("contract.zig");
 const local = @import("read/local.zig");
 const Diag = @import("../core/diag.zig").Diag;
-pub const ParquetFrame = @import("../core/parquet/frame.zig").RawRowGroup;
 pub const MemoryFile = @import("read/describe.zig").MemoryFile;
 
 const has_host = @import("read/host.zig").has_host;

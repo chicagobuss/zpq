@@ -3,7 +3,6 @@
 const std = @import("std");
 const query = @import("query.zig");
 const c = @import("contract.zig");
-const schema = @import("../core/schema.zig");
 const thrift = @import("../core/thrift.zig");
 const metadata = @import("../core/parquet/metadata.zig");
 const spawn = @import("../core/spawn.zig");

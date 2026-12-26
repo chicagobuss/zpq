@@ -5,7 +5,6 @@ const C = @import("../contract.zig");
 const schema = @import("../../core/schema.zig");
 const thrift = @import("../../core/thrift.zig");
 const column_types = @import("../../core/parquet/column_types.zig");
-const decimal = @import("../../core/parquet/decimal.zig");
 const metadata = @import("../../core/parquet/metadata.zig");
 const Diag = @import("../../core/diag.zig").Diag;
 const csv = @import("../../engine/csv_write.zig");

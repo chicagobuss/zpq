@@ -1,7 +1,6 @@
 const std = @import("std");
 const ast = @import("ast.zig");
 const syntax = @import("../expr/syntax.zig");
-const in_set = @import("in_set.zig");
 const schema = @import("../schema.zig");
 const metadata = @import("../parquet/metadata.zig");
 const Diag = @import("../diag.zig").Diag;

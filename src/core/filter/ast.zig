@@ -602,17 +602,6 @@ pub fn leafColumn(f: Filter) ?usize {
     };
 }
 
-/// Page min-fill needs proof for every reader of the column. Only mandatory single-column
-/// predicates participate in the page proof. Expressions and lookups still need real values
-/// even directly under AND, as does every reader beneath OR.
-pub fn markNonMandatoryColumns(f: Filter, cols: []bool) void {
-    switch (f) {
-        .and_filter => |c| for (c.children) |child| markNonMandatoryColumns(child, cols),
-        .or_filter, .expr, .expr_like, .expr_in, .expr_null_check, .lookup => markAllColumns(f, cols, true),
-        .int32, .int64, .uint64, .float, .double, .decimal, .string, .boolean, .null_check, .like => {},
-    }
-}
-
 /// Mark every column a leaf of `f` reads.
 pub fn markColumns(f: Filter, cols: []bool) void {
     markAllColumns(f, cols, true);
@@ -683,43 +672,6 @@ pub fn exactLeaf(comptime T: type, col_idx: usize, op: Operator, floor: i256, in
         .Gt, .GtEq, .NotEq => always,
     };
     return .{ .col_idx = col_idx, .op = o, .value = @intCast(floor) };
-}
-
-/// `f` with every FLOAT/DOUBLE leaf trusting a missing NaN count as zero, composites rebuilt around them; the input is
-/// not changed. The NaN probe asks this alone of a filter; `--trust-stats` asks `trustStats`.
-pub fn trustMissingNanCounts(arena: std.mem.Allocator, f: Filter) std.mem.Allocator.Error!Filter {
-    return withTrust(arena, f, false);
-}
-
-/// `f` as `--trust-stats` reads it: every leaf trusts plausible statistics, and FLOAT/DOUBLE leaves a missing NaN count
-/// as zero.
-pub fn trustStats(arena: std.mem.Allocator, f: Filter) std.mem.Allocator.Error!Filter {
-    return withTrust(arena, f, true);
-}
-
-fn withTrust(arena: std.mem.Allocator, f: Filter, plausible: bool) std.mem.Allocator.Error!Filter {
-    return switch (f) {
-        inline .int32, .int64, .uint64, .float, .double, .decimal, .string, .boolean => |l, tag| blk: {
-            var out = l;
-            if (tag == .float or tag == .double) out.trust_missing_nan_count = true;
-            if (plausible) out.trust_stats = true;
-            break :blk @unionInit(Filter, @tagName(tag), out);
-        },
-        .null_check => |n| blk: {
-            var out = n;
-            if (plausible) out.trust_stats = true;
-            break :blk .{ .null_check = out };
-        },
-        .lookup, .expr, .expr_like, .expr_in, .expr_null_check => f,
-        .and_filter, .or_filter => |c| blk: {
-            const children = try arena.alloc(Filter, c.children.len);
-            for (c.children, children) |child, *n| n.* = try withTrust(arena, child, plausible);
-            var out = c;
-            out.children = children;
-            break :blk if (f == .and_filter) .{ .and_filter = out } else .{ .or_filter = out };
-        },
-        .like => f,
-    };
 }
 
 /// Set every column a leaf of `f` reads (including composite join keys and residual reads) to `v` in `cols`.

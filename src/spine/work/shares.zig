@@ -3,7 +3,6 @@
 //! result there is never more at once than one share for each worker, and it is handed on while it is still in the
 //! cache.
 
-const std = @import("std");
 const c = @import("../contract.zig");
 const Part = @import("groups.zig").Part;
 const Layout = @import("groups.zig").Layout;

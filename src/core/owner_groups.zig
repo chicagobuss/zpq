@@ -13,11 +13,7 @@ const memory = @import("memory.zig");
 const spawn = @import("spawn.zig");
 const hw = @import("hw.zig");
 const now = @import("../clock.zig").monoNs;
-pub const Lane = @import("owner_lanes.zig").Lane;
 pub const PackedLayout = @import("owner_lanes.zig").Layout;
-pub const Packed = @import("owner_packed.zig").Owner;
-pub const SelectedOwner = @import("owner_sink.zig").Packed;
-
 const none = std.math.maxInt(u32);
 const ordinal_bits = 27;
 const ordinal_mask: u32 = (1 << ordinal_bits) - 1;
@@ -109,11 +105,6 @@ comptime {
 
 fn cacheBudget() usize {
     return hw.l2BytesPerWorkerOrDefault();
-}
-/// Producer window for the top-H layouts: decoded views, lanes and an emitted record share the cache headroom.
-pub fn batchRows(forced: ?usize) usize {
-    if (forced) |n| return if (n == 0) 0 else powerOfTwo(n, 64, 16384);
-    return powerOfTwo((cacheBudget() -| cache_headroom) / producer_row_bytes, 64, 16384);
 }
 fn powerOfTwo(n: usize, lo: usize, hi: usize) usize {
     return @as(usize, 1) << @intCast(std.math.log2_int(usize, std.math.clamp(n, lo, hi)));

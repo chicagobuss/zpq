@@ -10,8 +10,6 @@ const std = @import("std");
 const schema = @import("../schema.zig");
 const thrift = @import("../thrift.zig");
 const encoder = @import("encoder.zig");
-const streaming = @import("streaming.zig");
-
 /// The ColumnIndex of a chunk of type `elem`, or null when it cannot be truthful: a page holding present values
 /// without bounds (a float page of NaN only). Readers then fall back to the chunk's statistics.
 pub fn columnIndex(
@@ -204,39 +202,6 @@ fn chunkStart(chunk: *const schema.ColumnChunk) i64 {
     const m = chunk.meta_data.?;
     return m.dictionary_page_offset orelse m.data_page_offset;
 }
-
-/// Page indexes of chunks already placed, written together once the row groups are (`write`).
-pub const Deferred = struct {
-    entries: std.ArrayList(Entry) = .empty,
-
-    const Entry = struct {
-        rg: usize,
-        col: usize,
-        pages: []const encoder.PageInfo,
-        elem: *const schema.SchemaElement,
-    };
-
-    /// Chunk `col` of output row group `rg`, its pages (relative to the chunk's start) on memory that lives until
-    /// `write`.
-    pub fn add(
-        self: *Deferred,
-        arena: std.mem.Allocator,
-        rg: usize,
-        col: usize,
-        pages: []const encoder.PageInfo,
-        elem: *const schema.SchemaElement,
-    ) !void {
-        if (pages.len == 0) return;
-        try self.entries.append(arena, .{ .rg = rg, .col = col, .pages = pages, .elem = elem });
-    }
-
-    /// Build each entry's page index onto its chunk, then write every chunk's of `rgs` (`placeCarried`): the copied
-    /// row groups' among the encoded ones', in one order.
-    pub fn write(self: *Deferred, arena: std.mem.Allocator, out: *streaming.SinkOut, rgs: []schema.RowGroup) !void {
-        for (self.entries.items) |e| try attach(arena, &rgs[e.rg].columns.items[e.col], e.pages, e.elem);
-        try placeCarried(out, rgs);
-    }
-};
 
 const testing = std.testing;
 

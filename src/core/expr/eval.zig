@@ -3763,13 +3763,6 @@ fn evalDecode(arena: std.mem.Allocator, batch: *const Batch, column_lookup: []co
     return input.col;
 }
 
-/// Coded grouping consumes this view directly; ordinary expression consumers retain their row value lanes.
-pub fn evalCodedKey(arena: std.mem.Allocator, batch: *const Batch, lookup: []const ?usize, e: ast.Expr) Error!Batch.Column {
-    if (e == .col_ref) return batch.cols[lookup[e.col_ref.col_idx] orelse return error.BadColumn];
-    if (e != .call or e.call.func != .regexp_replace) return error.TypeMismatch;
-    return evalRegexpReplace(arena, batch, lookup, e.call, true);
-}
-
 /// `regexp_replace` over a string column: a dictionary-coded column is replaced once per entry and read back by code,
 /// a plain one row by row, skipping NULL rows and rows the batch does not want. A text without a match is borrowed,
 /// not copied; replaced texts share one buffer.

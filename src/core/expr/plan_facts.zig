@@ -119,16 +119,6 @@ pub fn range(e: Expr, keys: []const Expr) ?program.Range {
     return tree.range(e, keys);
 }
 
-/// The index in `keys` of the bare key holding the first column `e` reads, left to right.
-pub fn firstKey(e: Expr, keys: []const Expr) ?usize {
-    if (e.ref()) |r| {
-        const first = r.program.prop(.first_col, r.node);
-        return if (first == program.none) null else keyOf(first, keys);
-    }
-    check.fallback(e, .range);
-    return tree.firstColumn(e, keys);
-}
-
 fn keyOf(ci: usize, keys: []const Expr) ?usize {
     for (keys, 0..) |k, i| if (k == .col_ref and k.col_ref.col_idx == ci) return i;
     return null;

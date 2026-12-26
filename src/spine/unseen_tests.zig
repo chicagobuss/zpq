@@ -4,7 +4,6 @@ const std = @import("std");
 const lp = @import("liteparser_c");
 const c = @import("contract.zig");
 const bind = @import("meaning/bind.zig");
-const joins = @import("meaning/joins.zig");
 const unseen = @import("meaning/unseen.zig");
 const parquet = @import("output/parquet.zig");
 const query = @import("query.zig");

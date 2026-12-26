@@ -14,7 +14,6 @@ const column = zpq.core.parquet.column;
 const schema_tree = zpq.core.parquet.schema_tree;
 const engine = zpq.engine;
 const Stdout = @import("stdout.zig").Stdout;
-const s3 = zpq.io.s3;
 const local_fs = zpq.local_fs;
 const Diag = zpq.core.diag.Diag;
 
@@ -1035,16 +1034,6 @@ fn commandLine(arena: std.mem.Allocator, args: std.process.Args) ![]const u8 {
         try out.append(arena, '\'');
         for (a) |c| if (c == '\'') try out.appendSlice(arena, "'\\''") else try out.append(arena, c);
         try out.append(arena, '\'');
-    }
-    return out.items;
-}
-
-fn splitCsv(arena: std.mem.Allocator, csv: []const u8) ![]const []const u8 {
-    var out: std.ArrayList([]const u8) = .empty;
-    var iter = std.mem.splitScalar(u8, csv, ',');
-    while (iter.next()) |s| {
-        const trimmed = std.mem.trim(u8, s, " \t");
-        if (trimmed.len > 0) try out.append(arena, trimmed);
     }
     return out.items;
 }

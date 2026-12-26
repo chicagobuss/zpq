@@ -406,18 +406,6 @@ pub fn bindPredicate(
     return conditions.bind(ctx, pred, 0);
 }
 
-/// Bind `syn` directly into a typed `BoundExpr`.
-pub fn bindSyntax(
-    arena: std.mem.Allocator,
-    syn: syntax.Expr,
-    sr: *const resolver_mod.SchemaResolver,
-    read_meanings: []const c.Meaning,
-    rules: Rules,
-    diag: ?*Diag,
-) anyerror!BoundExpr {
-    return bindSyntaxWith(arena, syn, sr, read_meanings, rules, diag, &.{});
-}
-
 pub fn bindSyntaxWith(
     arena: std.mem.Allocator,
     syn: syntax.Expr,

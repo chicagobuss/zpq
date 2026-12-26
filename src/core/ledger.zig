@@ -43,17 +43,6 @@ pub const SharedBudget = struct {
         self.funded = 0;
     }
 
-    /// Return an empty child's floor to prepaid credit on the same parent, without exposing it to borrowers.
-    /// Publish credit before dropping the floor; the child's lock prevents a draw against both representations.
-    pub fn transferIdleFloor(self: *SharedBudget, credit: *std.atomic.Value(usize)) void {
-        if (self.parent == null) return;
-        self.lockFunding();
-        defer self.unlockFunding();
-        std.debug.assert(self.used.load(.monotonic) == 0);
-        _ = credit.fetchAdd(self.funded, .monotonic);
-        self.funded = 0;
-    }
-
     /// Slices use protected room rather than competing for borrowed headroom needed by whole row groups.
     /// A cancelled private plan has no floor and falls through to the ordinary ledger.
     pub fn sliceAvailable(self: *const SharedBudget) usize {
@@ -64,16 +53,6 @@ pub const SharedBudget = struct {
             if (self.funded > 0) return self.funded -| self.used.load(.monotonic);
         }
         return self.available();
-    }
-
-    /// Blocks keep the shared counter off the per-group path: the counter is cheap, but many workers invalidating one
-    /// cache line is not. The cap stops a barely-grouping worker from stranding quota an active table needs.
-    const BlockMax: usize = 64 * 1024;
-
-    /// Caps blocks so all tables together strand at most ~5% of the budget. A per-worker fraction would be far wider:
-    /// early workers can reserve most of the pool between them.
-    pub fn blockFor(limit: usize, n_tables: usize) usize {
-        return @max(1, @min(BlockMax, limit / @max(1, n_tables) / 20));
     }
 
     fn blockSize(self: *const SharedBudget) usize {

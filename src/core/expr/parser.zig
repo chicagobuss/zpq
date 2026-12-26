@@ -450,20 +450,8 @@ pub fn bindSyntax(arena: std.mem.Allocator, node: syntax.Expr, file: *const sche
     return bindSyntaxWith(arena, node, r.resolver(), Rules.sql, diag);
 }
 
-pub fn bindSyntaxWithRules(arena: std.mem.Allocator, node: syntax.Expr, file: *const schema.FileMetaData, rules: Rules, diag: ?*Diag) Error!ast.Expr {
-    const r = SingleTableResolver.init(file);
-    return bindSyntaxWith(arena, node, r.resolver(), rules, diag);
-}
-
 pub fn bindSyntaxWith(arena: std.mem.Allocator, node: syntax.Expr, resolver: Resolver, rules: Rules, diag: ?*Diag) Error!ast.Expr {
     return bindSyntaxAtWith(arena, node, resolver, rules, diag, 0);
-}
-
-/// `bindSyntax` for an expression that starts at `level`, counted from the top of the tree it hangs in (a comparison's
-/// side): the budget carries across.
-pub fn bindSyntaxIn(arena: std.mem.Allocator, node: syntax.Expr, file: *const schema.FileMetaData, diag: ?*Diag, level: u32) Error!ast.Expr {
-    const r = SingleTableResolver.init(file);
-    return bindSyntaxInWith(arena, node, r.resolver(), Rules.sql, diag, level);
 }
 
 pub fn bindSyntaxInWith(arena: std.mem.Allocator, node: syntax.Expr, resolver: Resolver, rules: Rules, diag: ?*Diag, level: u32) Error!ast.Expr {
@@ -2680,6 +2668,3 @@ fn literalNumber(e: ast.Expr) ?f64 {
 // ============================================================
 // Tests
 // ============================================================
-
-const testing = std.testing;
-const test_fixtures = @import("../parquet/test_fixtures.zig");

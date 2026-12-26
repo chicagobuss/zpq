@@ -262,12 +262,6 @@ pub const SliceScratch = struct {
         return &self.scan_values;
     }
 
-    /// A row group's arena, rewound: its pages stay mapped from one sliced group to the next.
-    pub fn rowGroupArena(self: *SliceScratch) *std.heap.ArenaAllocator {
-        _ = self.row_group.reset(.retain_capacity);
-        return &self.row_group;
-    }
-
     /// Bytes this pool still holds: every slot's decode buffers and page arena, both value arenas, and the
     /// survivor mask. Call only after the row group's readers are gone. A checked-out slot's dictionary and
     /// byte-array slices alias these buffers.

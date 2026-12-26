@@ -1731,16 +1731,6 @@ pub const RowGroup = struct {
         return rg;
     }
 
-    /// The chunk for leaf `col_idx`, or null when `col_idx` names a virtual joined column past this row group's chunks.
-    pub inline fn columnChunk(self: *const RowGroup, col_idx: usize) ?*const ColumnChunk {
-        return if (col_idx < self.columns.items.len) &self.columns.items[col_idx] else null;
-    }
-
-    /// The column metadata for leaf `col_idx`, or null when missing or virtual (a joined column).
-    pub inline fn columnMeta(self: *const RowGroup, col_idx: usize) ?ColumnMetaData {
-        return (self.columnChunk(col_idx) orelse return null).meta_data;
-    }
-
     pub fn deinit(self: *RowGroup, allocator: std.mem.Allocator) void {
         for (self.columns.items) |*chunk| {
             chunk.deinit(allocator);
@@ -2306,16 +2296,6 @@ pub const FileMetaData = struct {
         const own = self.asStored();
         const leaf = own.leafAtPath(path) orelse return 0;
         return if (leaf.index < co.len) co[leaf.index] else 0;
-    }
-
-    /// Whether this file's bounds for the given leaves are in TYPE_DEFINED_ORDER, or undeclared (read as such), so its
-    /// row groups can be byte-copied into an output whose re-encoded row groups declare that order.
-    pub fn keptLeavesTypeDefined(self: *const FileMetaData, kept: []const bool) bool {
-        const co = (self.column_orders orelse return true).items;
-        for (kept, 0..) |k, i| {
-            if (k and (i >= co.len or co[i] != COLUMN_ORDER_TYPE_DEFINED)) return false;
-        }
-        return true;
     }
 
     /// The file's own levels of the first leaf whose path is exactly `path`, or {0, 0} when no leaf has it.

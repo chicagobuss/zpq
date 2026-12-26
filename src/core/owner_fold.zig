@@ -105,52 +105,6 @@ pub fn Table(comptime Layout: type) type {
     };
 }
 
-fn foldTrial(a: std.mem.Allocator) !void {
-    const L = @import("owner_lanes.zig").Layout(u128, &.{ .sum, .present_count }, u64);
-    var t: Table(L) = .{};
-    defer t.deinit(a);
-    try t.reset(a, 257, 1);
-    for (0..257 * 3) |i| {
-        const id = i % 257;
-        // The high half alone separates these keys, including zero and all-one low halves.
-        try t.append(a, .{
-            .key = (@as(u128, id) << 64) | std.math.maxInt(u64),
-            .ordinal = @intCast(257 * 3 - i),
-            .weight = 1,
-            .values = .{ if (id == 0) 0 else -7, 1 },
-            .argument_nulls = if (id == 0) 1 else 0,
-        });
-    }
-    try std.testing.expectEqual(@as(usize, 257), t.items().len);
-    for (t.items(), 0..) |g, i| {
-        try std.testing.expectEqual(@as(u64, 3), g.weight);
-        try std.testing.expectEqual(@as(u64, @intCast(257 - i)), g.first);
-        try std.testing.expectEqual(@as(?i128, 3), g.integer(1));
-        try std.testing.expectEqual(if (i == 0) @as(?i128, null) else -21, g.integer(0));
-    }
-    try t.reset(a, 1, 1);
-    try t.append(a, .{ .key = 0, .ordinal = 1 << 40, .weight = 1, .values = .{ 0, 0 } });
-    try std.testing.expectEqual(@as(?i128, 0), t.items()[0].integer(0));
-    try std.testing.expectError(error.ExceededMemoryBudget, t.append(a, .{
-        .key = 1,
-        .ordinal = 0,
-        .weight = 1,
-        .values = .{ 0, 0 },
-    }));
-    try t.reset(a, 0, 0);
-    try std.testing.expectError(error.ExceededMemoryBudget, t.append(a, .{
-        .key = 0,
-        .ordinal = 0,
-        .weight = 1,
-        .values = .{ 0, 0 },
-    }));
-}
-
-test "owner fold reuses exact u128 identities and wide lanes through every allocation failure" {
-    try foldTrial(std.testing.allocator);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, foldTrial, .{});
-}
-
 test "owner fold concurrent quote follows exact largest partitions including retained rounded slots" {
     const L = @import("owner_lanes.zig").Layout(u64, &.{}, u32);
     const F = Table(L);

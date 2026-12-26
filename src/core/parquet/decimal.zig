@@ -28,7 +28,6 @@ const schema = @import("../schema.zig");
 const column_view = @import("column_view.zig");
 const page_mod = @import("page.zig");
 const plain = @import("encoding/plain.zig");
-const rle_dict = @import("encoding/rle_dict.zig");
 const hybrid_rle = @import("encoding/hybrid_rle.zig");
 
 pub const Error = error{
@@ -53,20 +52,6 @@ const int96 = @import("int96.zig");
 /// precision ≤ 38 (the parquet spec's max). Widths > 16 require i192+
 /// bignum handling; punt with a clear error.
 pub const MAX_FLBA_BYTE_WIDTH: usize = 16;
-
-/// Minimum byte width needed to store a decimal of precision `p` (1 <= p <= 38)
-/// as a big-endian two's complement integer in FIXED_LEN_BYTE_ARRAY.
-pub fn minBytesForPrecision(precision: i32) u8 {
-    std.debug.assert(precision >= 1 and precision <= 38);
-    const table = [38]u8{
-        1,  1,  2,  2,  3,  3,  4,  4,  4,
-        5,  5,  6,  6,  6,  7,  7,  8,  8,
-        9,  9,  9,  10, 10, 11, 11, 11, 12,
-        12, 13, 13, 13, 14, 14, 15, 15, 16,
-        16, 16,
-    };
-    return table[@intCast(precision - 1)];
-}
 
 /// What we learn from inspecting a column's SchemaElement when the
 /// column carries DECIMAL logical type.
@@ -227,24 +212,6 @@ pub fn applyScaleSimd(comptime T: type, raw: []const T, scale: i32, out: []f64) 
     for (i..raw.len) |j| out[j] = applyScaleInt(T, raw[j], scale);
 }
 
-/// High-level entry point. Decode a DECIMAL column to a ColumnT(f64)
-/// regardless of physical backing. Handles PLAIN + PLAIN_DICTIONARY
-/// (the two encodings we see in practice).
-///
-/// `chunk` is the whole column-chunk bytes (dictionary page + data
-/// pages back-to-back). `codec` is the column's compression codec.
-/// `levels` carries max_def / max_rep for nullable / nested columns.
-pub fn decodeColumnAsF64(
-    arena: std.mem.Allocator,
-    chunk: []const u8,
-    codec: schema.CompressionCodec,
-    levels: schema.Levels,
-    num_leaves: usize,
-    kind: Kind,
-) Error!column_view.ColumnT(f64) {
-    return decodeColumnAsF64WithOptions(arena, chunk, codec, levels, num_leaves, kind, .{}, null);
-}
-
 pub fn decodeColumnAsF64WithOptions(
     arena: std.mem.Allocator,
     chunk: []const u8,
@@ -291,38 +258,6 @@ pub fn decodeColumnAsF64WithOptions(
         ),
         else => return error.UnsupportedDecimalPhysicalType,
     };
-}
-
-/// A DECIMAL column as `decodeColumnAsF64WithOptions` decodes it, plus its exact unscaled integers in `unscaled`
-/// (see `column_view.ColumnT.unscaled`). The f64 view converts those same integers the same way, so it is bit for bit
-/// what the f64 decode gives and filters see no change. A nested column gets no exact view: nothing exact reads one.
-/// Consumer-selected exact physical view. Other consumers retain the established scaled/exact pair.
-pub fn decodeAggregateColumn(
-    arena: std.mem.Allocator,
-    chunk: []const u8,
-    codec: schema.CompressionCodec,
-    levels: schema.Levels,
-    num_leaves: usize,
-    kind: Kind,
-    options: column_mod.DecodeOptions,
-    scratch: ?*column_mod.DecodeScratch,
-) Error!column_view.Column {
-    if (options.decimal_exact_only and levels.max_rep == 0) switch (kind.physical) {
-        inline .INT32, .INT64 => |phys| {
-            const T = if (phys == .INT32) i32 else i64;
-            var reader = column_mod.ColumnChunkReader(T).initWithOptions(chunk, codec, levels, arena, options, scratch);
-            const raw = try readAll(T, &reader, num_leaves);
-            return @unionInit(column_view.Column, @typeName(T), .{
-                .values = raw.values,
-                .def_levels = raw.def_levels,
-                .max_def = @intCast(levels.max_def),
-                .has_nulls = raw.has_nulls,
-                .unscaled = @unionInit(column_view.Exact, @typeName(T), raw.values),
-            });
-        },
-        else => {},
-    };
-    return .{ .f64 = try decodeColumnExact(arena, chunk, codec, levels, num_leaves, kind, options, scratch) };
 }
 
 pub fn decodeColumnExact(
@@ -417,49 +352,7 @@ pub fn decodeColumnExact(
     }
 }
 
-/// `col`, a DECIMAL column's unscaled integers (`ColumnT(i128)` as `decodeColumnAsI128` decodes an INT32/INT64-backed
-/// chunk, or `ColumnT(i64)` as a CSV parse holds them), as the f64 column `decodeColumnAsF64` decodes from that chunk:
-/// the same conversion per value (an exact integer rounded to f64, then divided by 10^scale), so the same bits,
-/// without decoding the chunk a second time.
-pub fn scaledF64FromInt(
-    arena: std.mem.Allocator,
-    col: anytype,
-    scale: i32,
-) Error!column_view.ColumnT(f64) {
-    // The values came from i32/i64, so they convert through i64: an i128 conversion is a library call per value.
-    const values = try arena.alloc(f64, col.values.len);
-    var i: usize = 0;
-    if (scale > 0 and scale < pow10_f64.len) {
-        const LANES = 8;
-        const divisor: @Vector(LANES, f64) = @splat(pow10_f64[@intCast(scale)]);
-        while (i + LANES <= values.len) : (i += LANES) {
-            var iv: @Vector(LANES, i64) = undefined;
-            inline for (0..LANES) |l| iv[l] = @intCast(col.values[i + l]);
-            const fv: @Vector(LANES, f64) = @floatFromInt(iv);
-            values[i..][0..LANES].* = fv / divisor;
-        }
-    }
-    for (i..values.len) |j| values[j] = applyScaleInt(i64, @intCast(col.values[j]), scale);
-    return .{ .values = values, .def_levels = col.def_levels, .max_def = col.max_def, .has_nulls = col.has_nulls };
-}
-
 const column_mod = @import("column.zig");
-
-/// Decode a DECIMAL column to its **unscaled integers** widened to i128
-/// (no scale applied) — the lossless representation the re-encode path
-/// carries so a filtered/projected decimal survives as DECIMAL, not
-/// DOUBLE. Mirror of `decodeColumnAsF64` minus the scale-apply. Wired
-/// for INT32/INT64 (D1), FIXED_LEN_BYTE_ARRAY (D2), and BYTE_ARRAY (C1).
-pub fn decodeColumnAsI128(
-    arena: std.mem.Allocator,
-    chunk: []const u8,
-    codec: schema.CompressionCodec,
-    levels: schema.Levels,
-    num_leaves: usize,
-    kind: Kind,
-) Error!column_view.ColumnT(i128) {
-    return decodeColumnAsI128WithOptions(arena, chunk, codec, levels, num_leaves, kind, .{});
-}
 
 pub fn decodeColumnAsI128WithOptions(
     arena: std.mem.Allocator,

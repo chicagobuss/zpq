@@ -464,11 +464,6 @@ pub fn stderrPrint(comptime fmt: []const u8, args: anytype) void {
     redactPrintTo(null, fmt, args);
 }
 
-/// Redacting trace print for `ZPQ_*_TRACE` diagnostics.
-pub fn tracePrint(comptime fmt: []const u8, args: anytype) void {
-    redactPrintTo(null, fmt, args);
-}
-
 /// Redacting `std_options.logFn` shared across binaries so every `std.log` call hides signatures automatically.
 pub fn logFn(
     comptime level: std.log.Level,

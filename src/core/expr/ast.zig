@@ -229,57 +229,6 @@ pub fn decimalToDouble(sum: i192, scale: u8) f64 {
     return if (sum < 0) -magnitude else magnitude;
 }
 
-/// `(long double)sum / (long double)count` rounded to a double, as x87 computes DuckDB's AVG over an integer wider than 16
-/// bits (a window frame's): the quotient rounds to a 64-bit significand, ties to even, and the store rounds it again to
-/// the double's 53 bits. In integers, so every target gives x86_64's bits: Zig's software f80 divide, used off x86,
-/// misrounds a quotient's last bit when the numerator's significand is odd and at least the divisor's, and one bit flips
-/// a double that x87 leaves on a tie. `count` is positive, so every value is normal and no step under- or overflows.
-pub fn longDoubleMean(sum: i128, count: u64) f64 {
-    std.debug.assert(count > 0);
-    if (sum == 0) return 0;
-    const num = Extended.nearest(@abs(sum), 0);
-    const div = Extended.nearest(count, 0);
-    // The two 64-bit significands divide to 64 bits and a remainder: the numerator shifted 63 places when it is at
-    // least the divisor (a quotient in [1, 2)), else 64, puts the quotient's top bit at 63.
-    const shift: u7 = if (num.m >= div.m) 63 else 64;
-    const wide_num = @as(u128, num.m) << shift;
-    var q: Extended = .{ .m = @intCast(wide_num / div.m), .e = num.e - div.e - @as(i32, shift) };
-    q.roundUp(2 * (wide_num % div.m), div.m);
-    // To 53 bits, ties to even, as an x87 store of the 64-bit quotient to a double.
-    var m53 = q.m >> 11;
-    const low = q.m & 0x7ff;
-    if (low > 0x400 or (low == 0x400 and m53 & 1 == 1)) m53 += 1;
-    const magnitude = std.math.ldexp(@as(f64, @floatFromInt(m53)), q.e + 11);
-    return if (sum < 0) -magnitude else magnitude;
-}
-
-/// A positive x87 extended value `m * 2^e` whose 64-bit significand `m` has its top bit set.
-const Extended = struct {
-    m: u64,
-    e: i32,
-
-    /// `x * 2^e` rounded to 64 significant bits, ties to even.
-    fn nearest(x: u128, e: i32) Extended {
-        const top: u7 = @intCast(127 - @clz(x));
-        if (top < 64) return .{ .m = @intCast(x << (63 - top)), .e = e - (63 - top) };
-        const drop: u7 = top - 63;
-        var r: Extended = .{ .m = @intCast(x >> drop), .e = e + drop };
-        const rest = x & ((@as(u128, 1) << drop) - 1);
-        r.roundUp(2 * rest, @as(u128, 1) << drop);
-        return r;
-    }
-
-    /// Round up, ties to even, when the discarded part is past half a unit: `twice_rest / unit` is twice that part.
-    fn roundUp(self: *Extended, twice_rest: u128, unit: u128) void {
-        if (twice_rest < unit or (twice_rest == unit and self.m & 1 == 0)) return;
-        self.m, const carry = @addWithOverflow(self.m, 1);
-        if (carry == 1) {
-            self.m = 1 << 63;
-            self.e += 1;
-        }
-    }
-};
-
 /// `round(x, digits)` of a double as DuckDB computes it: round the exact value half away from zero, so a double just
 /// under a halfway (0.015, 2.675) rounds down. The scaled product `x * 10^digits` is itself rounded, and only at an
 /// exact halfway can that hide the side the true product is on; there the fused product's error says which side
@@ -1900,25 +1849,6 @@ test "round of a DOUBLE rounds its exact value half away from zero, even where t
     try std.testing.expect(std.math.isNan(roundDouble(std.math.nan(f64), 2)));
     try std.testing.expectEqual(std.math.inf(f64), roundDouble(std.math.inf(f64), 2));
     try std.testing.expectEqual(@as(f64, 1e308), roundDouble(1e308, 5)); // the scaling overflows: x stays
-}
-
-test "an integer window AVG is x87's long double mean to the last bit, on every target" {
-    // Means whose double a misrounded 64-bit quotient changes; the bits are the exact x87 computation's.
-    const cases = [_]struct { sum: i128, count: u64, want: u64 }{
-        .{ .sum = -470945917556135593956, .count = 1691819345, .want = 0xc25033fc1fde808c },
-    };
-    for (cases) |c| try testing.expectEqual(c.want, @as(u64, @bitCast(longDoubleMean(c.sum, c.count))));
-    try testing.expectEqual(@as(f64, 0), longDoubleMean(0, 7));
-    // Where x87 is the hardware, the integers agree with it on any sum and count.
-    if (@import("builtin").cpu.arch != .x86_64) return;
-    var prng = std.Random.DefaultPrng.init(0x62);
-    const r = prng.random();
-    for (0..20000) |_| {
-        const sum = r.int(i128) >> r.uintLessThan(u7, 127);
-        const count = (r.int(u64) >> 1 >> r.uintLessThan(u6, 63)) | 1;
-        const x87: f64 = @floatCast(@as(f80, @floatFromInt(sum)) / @as(f80, @floatFromInt(count)));
-        try testing.expectEqual(@as(u64, @bitCast(x87)), @as(u64, @bitCast(longDoubleMean(sum, count))));
-    }
 }
 
 test "IntType: DuckDB's operation types, ranges and literal types" {

@@ -215,14 +215,6 @@ pub const Region = struct {
         } };
     }
 
-    /// Whether `len` bytes at `alignment` fit the reserved span past the newest block: placed there, not spilled.
-    pub fn fitsSpan(self: *const Region, len: usize, alignment: std.mem.Alignment) bool {
-        if (self.buf.len == 0) return false;
-        const base = @intFromPtr(self.buf.ptr);
-        const start = alignment.forward(base + self.end) - base;
-        return start <= self.buf.len and len <= self.buf.len - start;
-    }
-
     pub fn owns(self: *const Region, memory: []u8) bool {
         const p = @intFromPtr(memory.ptr);
         const base = @intFromPtr(self.buf.ptr);
@@ -310,15 +302,6 @@ pub const Region = struct {
     }
 };
 
-/// Scan workers' region pairs kept across queries. A query takes its workers' pairs here (`takePair`) and hands
-/// them back when it is done (`retirePair`): the next query reuses the reserved mappings and whatever pages the kernel
-/// has not yet reclaimed, instead of mapping, faulting and zeroing fresh ones and unmapping them serially at the end.
-/// A retired pair holds no charge on any ledger. It keeps its first `retained_span` as it is (resident, ready for the
-/// next small query without a fault or a system call) and gives back what lies past it at once: lazily freed pages
-/// would stay resident until memory pressure and inflate the peak of whatever the query allocates next. At most one
-/// pair per CPU is kept, so idle workers hold at most `retained_span` per CPU; `drainPairs` unmaps them.
-pub const retained_span: usize = 4 * huge_page_size;
-
 pub const pair_cache = struct {
     var lock: std.Io.Mutex = .init;
     var pairs: [256]Region.Pair = undefined;
@@ -331,78 +314,6 @@ pub const pair_cache = struct {
         return cap;
     }
 };
-
-/// A worker's arena and scratch on `reserve` bytes: a retired pair of that size when one is kept, else fresh.
-pub fn takePair(child: std.mem.Allocator, reserve: usize) Region.Pair {
-    {
-        pair_cache.lock.lockUncancelable(blocking.io);
-        defer pair_cache.lock.unlock(blocking.io);
-        if (pair_cache.owner_pid != currentPid()) {
-            // A forked child shares nothing it may reuse safely with the parent's bookkeeping: start empty.
-            pair_cache.len = 0;
-            pair_cache.owner_pid = currentPid();
-        }
-        // initPair's arena span for `reserve`: the mapping rounded to huge pages, less the scratch's span.
-        const span = std.mem.alignForward(usize, reserve + Region.pair_scratch_span, huge_page_size) -
-            Region.pair_scratch_span;
-        var i = pair_cache.len;
-        while (i > 0) {
-            i -= 1;
-            const p = pair_cache.pairs[i];
-            if (p.arena.buf.len != span) continue;
-            pair_cache.pairs[i] = pair_cache.pairs[pair_cache.len - 1];
-            pair_cache.len -= 1;
-            var pair = p;
-            pair.arena.child = child;
-            return pair;
-        }
-    }
-    return Region.initPair(child, reserve);
-}
-
-/// Hand a pair back once nothing carved from it is live: its charges return to their ledger, and it is kept for the
-/// next query or, past the cache's capacity, unmapped.
-pub fn retirePair(pair: *Region.Pair) void {
-    const arena = &pair.arena;
-    // The scratch's span lies in the arena's mapping; only its spills and their charges are its own.
-    const scratch_buf = pair.scratch.buf;
-    pair.scratch.deinit();
-    if (arena.mapping.len == 0 or arena.spilled != 0 or pair.scratch.spilled != 0) {
-        arena.deinit();
-        return;
-    }
-    if (arena.budget) |b| b.release(arena.charged);
-    // Keep the first pages as they are; give back what the query touched past them.
-    const first = retained_span - arena.phase;
-    if (arena.touched > first) {
-        const page = std.heap.pageSize();
-        const hi = @min(std.mem.alignForward(usize, arena.touched, page), arena.buf.len);
-        release(@alignCast(arena.buf[first..hi]));
-    }
-    const kept: Region.Pair = .{
-        .scratch = .{ .child = std.heap.page_allocator, .allowance = huge_page_size, .buf = scratch_buf },
-        .arena = .{
-            .child = arena.child,
-            .mapping = arena.mapping,
-            .buf = arena.buf,
-            .phase = arena.phase,
-            .allowance = arena.allowance,
-        },
-    };
-    pair_cache.lock.lockUncancelable(blocking.io);
-    const fits = pair_cache.owner_pid == currentPid() and pair_cache.len < pair_cache.capacity();
-    if (fits) {
-        pair_cache.pairs[pair_cache.len] = kept;
-        pair_cache.len += 1;
-    }
-    pair_cache.lock.unlock(blocking.io);
-    if (!fits) {
-        if (builtin.os.tag == .windows) {
-            _ = win.VirtualFree(arena.mapping.ptr, 0, 0x8000);
-        } else std.posix.munmap(arena.mapping);
-    }
-    pair.* = .{ .scratch = .{ .child = std.heap.page_allocator }, .arena = .{ .child = arena.child } };
-}
 
 /// Unmap every kept pair (an embedding context's close).
 pub fn drainPairs() void {
@@ -884,63 +795,4 @@ test "a block advised for huge pages can still get longer" {
         try std.testing.expectEqual(2, longer[block.len - 1]);
     };
     try std.testing.expectEqual(0, budget.used.load(.monotonic));
-}
-
-test "retired pairs return every charge and serve the next take on the same mapping" {
-    if (comptime test_skip.lacks(.linux)) return test_skip.skipNeeding(.linux, "huge-page region pairs");
-    drainPairs();
-    defer drainPairs();
-    var budget: core_memory.SharedBudget = .{ .limit = 64 * huge_page_size };
-    var pair = takePair(std.testing.allocator, 8 * huge_page_size);
-    if (pair.arena.mapping.len == 0) return error.SkipZigTest;
-    pair.arena.budget = &budget;
-    pair.scratch.budget = &budget;
-    const mapping = pair.arena.mapping.ptr;
-    {
-        var a = pair.arena.allocator();
-        const block = try a.alloc(u8, 3 * huge_page_size);
-        @memset(block, 7);
-        const spill = try pair.scratch.allocator().alloc(u8, Region.pair_scratch_span * 2);
-        pair.scratch.allocator().free(spill);
-        a.free(block);
-    }
-    try std.testing.expect(budget.used.load(.monotonic) > 0);
-    pair.arena.rewind();
-    retirePair(&pair);
-    try std.testing.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
-    var next = takePair(std.testing.allocator, 8 * huge_page_size);
-    try std.testing.expectEqual(mapping, next.arena.mapping.ptr);
-    try std.testing.expectEqual(@as(usize, 0), next.arena.charged + next.arena.touched + next.arena.end);
-    try std.testing.expectEqual(Region.pair_scratch_span, next.scratch.buf.len);
-    try std.testing.expectEqual(
-        @intFromPtr(next.scratch.buf.ptr) + Region.pair_scratch_span,
-        @intFromPtr(next.arena.buf.ptr),
-    );
-    next.arena.budget = &budget;
-    next.scratch.budget = &budget;
-    const retained_scratch = try next.scratch.allocator().alloc(u8, 300 << 10);
-    try std.testing.expect(next.scratch.owns(retained_scratch));
-    try std.testing.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
-    next.scratch.allocator().free(retained_scratch);
-    const again = try next.arena.allocator().alloc(u8, huge_page_size * 2);
-    @memset(again, 1);
-    next.arena.allocator().free(again);
-    next.arena.rewind();
-    retirePair(&next);
-    try std.testing.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
-    // A different reserve never takes a kept pair of another size.
-    var other = takePair(std.testing.allocator, 16 * huge_page_size);
-    try std.testing.expect(other.arena.mapping.ptr != mapping);
-    retirePair(&other);
-}
-
-test "a pair whose arena still holds spilled blocks is unmapped, not kept" {
-    if (comptime test_skip.lacks(.linux)) return test_skip.skipNeeding(.linux, "huge-page region pairs");
-    drainPairs();
-    defer drainPairs();
-    var pair = takePair(std.testing.allocator, 2 * huge_page_size);
-    if (pair.arena.mapping.len == 0) return error.SkipZigTest;
-    pair.arena.spilled = 1;
-    retirePair(&pair);
-    try std.testing.expectEqual(@as(usize, 0), pair_cache.len);
 }

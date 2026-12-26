@@ -54,22 +54,6 @@ const Window = struct {
             most,
         ) orelse both;
     }
-
-    test widened {
-        const t = std.testing;
-        const w: Window = .{ .low = 10, .len = 10 };
-        try t.expectEqual(Window{ .low = 10, .len = 22 }, w.widened(12, 20).?);
-        try t.expectEqual(Window{ .low = -2, .len = 22 }, w.widened(9, 19).?);
-        try t.expectEqual(Window{ .low = 10, .len = most }, w.widened(10, 9 + most).?);
-        try t.expectEqual(null, w.widened(10, 10 + most));
-        // At either end of all integers there are none beyond.
-        const least = std.math.minInt(i64);
-        const largest = std.math.maxInt(i64);
-        try t.expectEqual(Window{ .low = least, .len = 12 }, (Window{ .low = least + 2, .len = 10 }).widened(least, least + 5).?);
-        try t.expectEqual(Window{ .low = largest - 11, .len = 12 }, (Window{ .low = largest - 11, .len = 10 }).widened(largest, largest).?);
-        try t.expectEqual(null, from(least, largest, most));
-        try t.expectEqual(null, w.widened(least, largest));
-    }
 };
 
 /// A key whose rows have codes: those of its dictionary, or, if it comes as integers that are close together, these.

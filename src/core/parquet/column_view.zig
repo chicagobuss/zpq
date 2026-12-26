@@ -153,12 +153,6 @@ pub const Column = union(enum) {
         };
     }
 
-    pub fn histFirst(self: Column) ?[]const u32 {
-        return switch (self) {
-            inline else => |c| c.hist_first,
-        };
-    }
-
     pub fn codes(self: Column) ?[]const u32 {
         return switch (self) {
             inline else => |c| c.codes,

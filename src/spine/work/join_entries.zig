@@ -11,7 +11,6 @@
 const std = @import("std");
 const C = @import("../contract.zig");
 const R = @import("rows.zig");
-const K = @import("keys.zig");
 const block = @import("block.zig");
 const find = @import("join_find.zig");
 const Bits = @import("join_keep.zig").Bits;

@@ -100,12 +100,6 @@ pub fn hasEncryptedFooter(tail: []const u8) bool {
     return tail.len >= MAGIC_LEN and std.mem.eql(u8, tail[tail.len - MAGIC_LEN ..], &ENCRYPTED_MAGIC);
 }
 
-/// True when `bytes` opens with the Parquet magic. A suffix fetch always checks the trailing magic; the leading
-/// magic is checked only for bytes a read already covered at offset 0.
-pub fn hasLeadingMagic(bytes: []const u8) bool {
-    return bytes.len >= MAGIC_LEN and std.mem.eql(u8, bytes[0..MAGIC_LEN], &MAGIC);
-}
-
 /// Parse a parquet footer thrift payload that was fetched separately from
 /// the full file body. S3 range reads use this to avoid materializing a
 /// virtual slice whose length is the whole object.
@@ -410,36 +404,6 @@ pub fn findColumnIndex(
     return resolveColumn(file, column_name) catch null;
 }
 
-/// How alike two inputs' schemas must be for one query to read both through input 0's binding.
-pub const SchemaMatch = enum {
-    /// Each input is decoded with its own footer (aggregation): the same names (any letter case) and nesting.
-    /// `column_types` compares the types of the columns a query reads.
-    values,
-    /// One output footer describes every input's rows, byte-copied or re-encoded: every physical and logical attribute.
-    exact,
-};
-
-/// The index of the first schema element at which `other` cannot be read as `first` is under `match`; null when it
-/// can. A legacy DECIMAL carries its scale and precision beside the logical type, so they are compared as resolved:
-/// two such columns compared equal on the logical type alone, and a second file's values came back scaled 100x.
-pub fn schemaMismatch(
-    first: []const schema.SchemaElement,
-    other: []const schema.SchemaElement,
-    match: SchemaMatch,
-) ?usize {
-    if (first.len != other.len) return @min(first.len, other.len);
-    for (first, other, 0..) |*a, *b, i| {
-        if ((a.num_children orelse 0) != (b.num_children orelse 0)) return i;
-        // The root is the writer's, not the data's: pyarrow names it `schema` and marks it REQUIRED, Spark names it
-        // `spark_schema`. Only the tree below it is compared.
-        if (i == 0) continue;
-        if (!std.ascii.eqlIgnoreCase(a.name, b.name)) return i;
-        if (match == .values) continue;
-        if (!sameDeclaration(a, b)) return i;
-    }
-    return null;
-}
-
 /// Whether `a` and `b` agree on everything but their names and children.
 pub fn sameDeclaration(a: *const schema.SchemaElement, b: *const schema.SchemaElement) bool {
     const ka = decimal.kindFromSchema(a);
@@ -448,38 +412,6 @@ pub fn sameDeclaration(a: *const schema.SchemaElement, b: *const schema.SchemaEl
     if (ka) |x| if (x.scale != kb.?.scale or x.precision != kb.?.precision) return false;
     if (a.type != b.type or a.repetition_type != b.repetition_type) return false;
     return a.type_length == b.type_length and a.sameAnnotation(b);
-}
-
-/// A digest of `elements` as `schemaMismatch(.., .values)` compares them, so that two inputs' fingerprints are equal
-/// when that check passes between them and differ when it fails (up to a SHA-256 collision, the first 16 bytes kept).
-/// It covers the element count and, per element, its child count and, below the root, its name in lower case. Fan-out
-/// workers answer it beside their partials, so a coordinator can refuse inputs that one worker reading them all would
-/// have refused.
-pub fn valuesFingerprint(elements: []const schema.SchemaElement) [16]u8 {
-    var h = std.crypto.hash.sha2.Sha256.init(.{});
-    const put = struct {
-        fn word(hash: *std.crypto.hash.sha2.Sha256, v: u64) void {
-            var buf: [8]u8 = undefined;
-            std.mem.writeInt(u64, &buf, v, .little);
-            hash.update(&buf);
-        }
-    }.word;
-    put(&h, elements.len);
-    for (elements, 0..) |*e, i| {
-        put(&h, @as(u64, @intCast(@max(e.num_children orelse 0, 0))));
-        if (i == 0) continue;
-        put(&h, e.name.len);
-        var buf: [64]u8 = undefined;
-        var rest = e.name;
-        while (rest.len > 0) {
-            const n = @min(rest.len, buf.len);
-            h.update(std.ascii.lowerString(buf[0..n], rest[0..n]));
-            rest = rest[n..];
-        }
-    }
-    var out: [32]u8 = undefined;
-    h.final(&out);
-    return out[0..16].*;
 }
 
 /// The schema element of the `leaf_idx`-th primitive leaf, as
@@ -1555,112 +1487,6 @@ test "fuzz: footer bytes open or fail with an error, never panic" {
         try seeds.append(testing.allocator, bytes[bytes.len - 8 - len .. bytes.len - 8]);
     }
     try std.testing.fuzz({}, fuzzFooter, .{ .corpus = seeds.items });
-}
-
-test "regression: schemas whose roots alone are named apart match" {
-    const root = schema.SchemaElement{
-        .type = null,
-        .type_length = null,
-        .repetition_type = .REQUIRED,
-        .name = "schema",
-        .num_children = 1,
-        .scale = null,
-        .precision = null,
-        .field_id = null,
-    };
-    var leaf = root;
-    leaf.type = .INT64;
-    leaf.repetition_type = .OPTIONAL;
-    leaf.name = "a";
-    leaf.num_children = null;
-    var spark_root = root;
-    spark_root.name = "spark_schema";
-    spark_root.repetition_type = null;
-    const a = [_]schema.SchemaElement{ root, leaf };
-    const b = [_]schema.SchemaElement{ spark_root, leaf };
-    for ([_]SchemaMatch{ .values, .exact }) |m| {
-        try std.testing.expectEqual(@as(?usize, null), schemaMismatch(&a, &b, m));
-    }
-    // A leaf named apart still differs.
-    var other = leaf;
-    other.name = "b";
-    const c = [_]schema.SchemaElement{ spark_root, other };
-    try std.testing.expectEqual(@as(?usize, 1), schemaMismatch(&a, &c, .values));
-}
-
-test "valuesFingerprint is equal exactly where schemaMismatch(.values) passes" {
-    const root: schema.SchemaElement = .{ .type = null, .type_length = null, .repetition_type = .REQUIRED, .name = "schema", .num_children = 2, .scale = null, .precision = null, .field_id = null };
-    const a: schema.SchemaElement = .{ .type = .INT64, .type_length = null, .repetition_type = .OPTIONAL, .name = "price", .num_children = null, .scale = null, .precision = null, .field_id = null };
-    var d = a;
-    d.name = "amount";
-    d.logical_type = .{ .DECIMAL = .{ .scale = 2, .precision = 15 } };
-    var spark_root = root;
-    spark_root.name = "spark_schema";
-    var upper = a;
-    upper.name = "PRICE";
-    var double = a;
-    double.type = .DOUBLE;
-    var wider = d;
-    wider.logical_type = .{ .DECIMAL = .{ .scale = 2, .precision = 18 } };
-    var scale3 = d;
-    scale3.logical_type = .{ .DECIMAL = .{ .scale = 3, .precision = 15 } };
-    var legacy = d;
-    legacy.logical_type = null;
-    legacy.converted_type = .DECIMAL;
-    legacy.scale = 2;
-    legacy.precision = 15;
-    var plain = d;
-    plain.logical_type = null;
-    var renamed = a;
-    renamed.name = "cost";
-    var group = root;
-    group.name = "price";
-    group.num_children = 1;
-    var root3 = root;
-    root3.num_children = 3;
-    var root1 = root;
-    root1.num_children = 1;
-    const variants = [_][]const schema.SchemaElement{
-        &.{ root, a, d },       &.{ spark_root, a, d }, &.{ root, upper, d },  &.{ root, double, d },
-        &.{ root, a, wider },   &.{ root, a, scale3 },  &.{ root, a, legacy }, &.{ root, a, plain },
-        &.{ root, renamed, d }, &.{ root3, a, d, a },   &.{ root, group, a },  &.{ root1, a },
-    };
-    var differ: usize = 0;
-    for (variants) |x| for (variants) |y| {
-        const same = schemaMismatch(x, y, .values) == null;
-        try std.testing.expectEqual(same, std.mem.eql(u8, &valuesFingerprint(x), &valuesFingerprint(y)));
-        if (!same) differ += 1;
-    };
-    // The cases mix both outcomes: root name, letter case and types match; names, counts and nesting do not.
-    try std.testing.expect(differ > 0 and differ < variants.len * variants.len);
-}
-
-test "one output schema cannot describe two different opaque logical types" {
-    const root: schema.SchemaElement = .{
-        .type = null,
-        .type_length = null,
-        .repetition_type = null,
-        .name = "schema",
-        .num_children = 1,
-        .scale = null,
-        .precision = null,
-        .field_id = null,
-    };
-    const leaf: schema.SchemaElement = .{
-        .type = .BYTE_ARRAY,
-        .type_length = null,
-        .repetition_type = .OPTIONAL,
-        .name = "v",
-        .num_children = null,
-        .scale = null,
-        .precision = null,
-        .field_id = null,
-        .logical_type = .{ .UNKNOWN = .{} },
-        .logical_type_raw = &.{ 0x0c, 0x22, 0, 0 },
-    };
-    var other = leaf;
-    other.logical_type_raw = &.{ 0x0c, 0x24, 0, 0 };
-    try std.testing.expectEqual(@as(?usize, 1), schemaMismatch(&.{ root, leaf }, &.{ root, other }, .exact));
 }
 
 test "encrypted Parquet is refused where its footer is opened, footer encrypted or not" {

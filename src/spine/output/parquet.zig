@@ -35,7 +35,6 @@ const column_mod = @import("../../core/parquet/column.zig");
 const Scratch = @import("../../core/scratch.zig").Scratch;
 const Allocator = std.mem.Allocator;
 
-pub const parquet_rg_format = frame.format;
 pub const RawRowGroup = frame.RawRowGroup;
 pub const ByteCopyStats = copied.ByteCopyStats;
 pub const Element = schema.SchemaElement;

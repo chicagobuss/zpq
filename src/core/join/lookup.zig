@@ -437,187 +437,11 @@ pub const Join = struct {
     /// Empty for payload-carrying builds and for NULL-free hash builds where slot == row.
     slot_rows: []const u32 = &.{},
 
-    inline fn rowOfSlot(j: *const Join, s: u32) u32 {
-        return if (j.slot_rows.len == 0) s else j.slot_rows[s];
-    }
-
-    /// Attaches the blocked Bloom filter on `a` when `j` is a `.hash` lookup that needs one (or `mode == .on`).
-    pub fn attachBloom(j: *Join, a: std.mem.Allocator, mode: BloomMode) error{OutOfMemory}!void {
-        if (j.keys != .hash or j.n == 0 or mode == .off) return;
-        const h = &j.keys.hash;
-        if (h.bloom.len != 0 or (mode == .auto and h.keys.len * 12 <= hw.l2BytesPerWorkerOrDefault())) return;
-        try h.initBloom(a, j.n);
-        for (h.slots, h.keys) |s, k| if (s != EMPTY) {
-            h.bloom[h.bloomWord(k)] |= Hash.bloomBits(k);
-        };
-        h.use_bloom = true;
-    }
-
-    /// Releases a Bloom filter attached via `attachBloom` back to `a` and disables Bloom probing.
-    pub fn dropBloom(j: *Join, a: std.mem.Allocator) void {
-        if (j.keys != .hash) return;
-        const h = &j.keys.hash;
-        if (h.bloom.len != 0) a.free(h.bloom);
-        h.bloom = &.{};
-        h.bloom_shift = 0;
-        h.use_bloom = false;
-    }
-
     /// Looks up each dictionary entry once into `out` (slots when `!to_row`, original build rows when `to_row`).
     pub fn fillCodeMap(j: *const Join, comptime T: type, comptime to_row: bool, dict: []const T, out: []u32) void {
         if (to_row and j.slot_rows.len != 0) {
             for (dict, out) |k, *s| s.* = if (j.slotOf(k)) |slot_idx| j.slot_rows[slot_idx] else EMPTY;
         } else for (dict, out) |k, *s| s.* = j.slotOf(k) orelse EMPTY;
-    }
-
-    pub fn ProbeBatch(comptime P: type) type {
-        return struct {
-            col: filter_eval.ColumnT(P),
-            rows: usize,
-            by_code: []const u32 = &.{},
-            sel: ?*const Selection = null,
-        };
-    }
-
-    const ProbeMode = enum { by_code, coded, dense, hash, string };
-
-    /// Fused pass over an evaluated key column: emits `(probe, build)` pairs into `out` when `emit`, else counts.
-    pub fn scanPairs(
-        j: *const Join,
-        comptime emit: bool,
-        comptime P: type,
-        b: ProbeBatch(P),
-        pos: *usize,
-        out: anytype,
-    ) if (emit) bool else u64 {
-        if (emit) std.debug.assert(out.probe.len == out.build.len);
-        if (j.n == 0 or b.rows == 0 or (emit and pos.* >= b.rows)) {
-            if (emit) pos.* = b.rows;
-            return if (emit) true else 0;
-        }
-        const mode: ProbeMode = if (b.col.codesOnly())
-            (if (b.by_code.len != 0) .by_code else .coded)
-        else if (P == []const u8)
-            .string
-        else if (j.keys == .dense) .dense else .hash;
-        switch (mode) {
-            inline else => |m| {
-                const c = b.col;
-                var len: usize = if (emit) out.len else 0;
-                var count: u64 = 0;
-                const start = if (emit) pos.* else 0;
-                var wi: usize = start >> 6;
-                const n_words = (b.rows + 63) / 64;
-                var bits: u64 = if (b.sel) |s| s.mask[wi] & (~@as(u64, 0) << @intCast(start & 63)) else 0;
-                var r: usize = start;
-                while (true) {
-                    if (b.sel) |s| {
-                        while (bits == 0) {
-                            wi += 1;
-                            if (wi >= n_words) break;
-                            bits = s.mask[wi];
-                        }
-                        if (bits == 0) break;
-                        r = wi * 64 + @ctz(bits);
-                        bits &= bits - 1;
-                        if (r >= b.rows) break;
-                    } else if (r >= b.rows) break;
-                    const cur = r;
-                    if (b.sel == null) r += 1;
-                    if (c.def_levels) |dl| if (dl[cur] < c.max_def) continue;
-                    const hit: ?u32 = switch (m) {
-                        .by_code => if (b.by_code[c.codes.?[cur]] == EMPTY) null else b.by_code[c.codes.?[cur]],
-                        .coded => if (if (P == []const u8) j.slotOf(c.dict[c.codes.?[cur]]) else j.slot(c.dict[c.codes.?[cur]])) |s| j.rowOfSlot(s) else null,
-                        .dense => if (P == []const u8) unreachable else if (j.keys.dense.slot(c.values[cur])) |s| j.rowOfSlot(s) else null,
-                        .hash => if (P == []const u8) unreachable else if (j.keys.hash.slot(c.values[cur])) |s| j.rowOfSlot(s) else null,
-                        .string => if (P != []const u8) unreachable else if (j.slotOf(c.values[cur])) |s| j.rowOfSlot(s) else null,
-                    };
-                    const row = hit orelse continue;
-                    if (emit) {
-                        if (len == out.probe.len) {
-                            out.len = len;
-                            pos.* = cur;
-                            return false;
-                        }
-                        out.probe[len] = @intCast(cur);
-                        out.build[len] = row;
-                        len += 1;
-                    } else count += 1;
-                }
-                if (emit) {
-                    out.len = len;
-                    pos.* = b.rows;
-                    return true;
-                }
-                return count;
-            },
-        }
-    }
-
-    /// One pass over an evaluated key column for a row-returning build (`rowsOf`), with no pairs: each row `sel`
-    /// keeps gets its build row in `out` when that is wanted, `EMPTY` without a match, and unless `keep` a row
-    /// without a match leaves `sel`. A row `sel` does not keep is not looked at. Returns the rows with a match.
-    pub fn scanRows(
-        j: *const Join,
-        comptime P: type,
-        b: ProbeBatch(P),
-        sel: *Selection,
-        keep: bool,
-        out: ?[]u32,
-    ) u64 {
-        if (j.n == 0) {
-            if (out) |rows| {
-                var it = sel.iterator();
-                while (it.next()) |r| rows[r] = EMPTY;
-            }
-            if (!keep) sel.clearAll();
-            return 0;
-        }
-        const mode: ProbeMode = if (b.col.codesOnly())
-            (if (b.by_code.len != 0) .by_code else .coded)
-        else if (P == []const u8)
-            .string
-        else if (j.keys == .dense) .dense else .hash;
-        var matched: u64 = 0;
-        switch (mode) {
-            inline else => |m| {
-                const c = b.col;
-                const at = struct {
-                    inline fn row(jn: *const Join, col: @TypeOf(c), map: []const u32, r: usize) u32 {
-                        if (col.def_levels) |dl| if (dl[r] < col.max_def) return EMPTY;
-                        return switch (m) {
-                            .by_code => map[col.codes.?[r]],
-                            .coded => if (if (P == []const u8) jn.slotOf(col.dict[col.codes.?[r]]) else jn.slot(col.dict[col.codes.?[r]])) |s| jn.rowOfSlot(s) else EMPTY,
-                            .dense => if (P == []const u8) unreachable else if (jn.keys.dense.slot(col.values[r])) |s| jn.rowOfSlot(s) else EMPTY,
-                            .hash => if (P == []const u8) unreachable else if (jn.keys.hash.slot(col.values[r])) |s| jn.rowOfSlot(s) else EMPTY,
-                            .string => if (P != []const u8) unreachable else if (jn.slotOf(col.values[r])) |s| jn.rowOfSlot(s) else EMPTY,
-                        };
-                    }
-                };
-                for (sel.mask, 0..) |*word, wi| {
-                    var missed: u64 = 0;
-                    if (word.* == std.math.maxInt(u64)) {
-                        // Every row of the word is kept: sixty-four lookups with no bit to find between them.
-                        for (0..64) |bit| {
-                            const hit = at.row(j, c, b.by_code, wi * 64 + bit);
-                            if (out) |rows| rows[wi * 64 + bit] = hit;
-                            missed |= @as(u64, @intFromBool(hit == EMPTY)) << @intCast(bit);
-                        }
-                    } else {
-                        var bits = word.*;
-                        while (bits != 0) : (bits &= bits - 1) {
-                            const r = wi * 64 + @ctz(bits);
-                            const hit = at.row(j, c, b.by_code, r);
-                            if (out) |rows| rows[r] = hit;
-                            missed |= @as(u64, @intFromBool(hit == EMPTY)) << @intCast(r & 63);
-                        }
-                    }
-                    matched += @popCount(word.* & ~missed);
-                    if (!keep) word.* &= ~missed;
-                }
-            },
-        }
-        return matched;
     }
 
     pub fn slot(j: *const Join, k: i64) ?u32 {
@@ -669,84 +493,12 @@ pub const Join = struct {
         return j.slot(@intCast(j.cols[0].place(v) orelse return null));
     }
 
-    /// Publish the build's first columns under `names` instead of their own (`syntax.Build.columns_as`).
-    pub fn publishAs(j: *Join, names: []const []const u8) void {
-        for (@constCast(j.payloads)[0..names.len], names) |*p, name| p.name = name;
-    }
-
     /// The payload a probe leaf index stands for, or null for a real leaf.
     pub fn virtualPayload(j: *const Join, ci: usize) ?usize {
         if (ci < j.virtual_base or ci >= j.virtual_base + j.payloads.len) return null;
         return ci - j.virtual_base;
     }
 };
-
-/// Extend a probe footer with one top-level leaf per build column, after its own leaves: what the query binds the
-/// build columns to. A leaf is OPTIONAL only where a row can read NULL (a LEFT join's miss, a build row's own NULL).
-/// Row groups keep their own chunks only, so every decode path sees a virtual leaf as a
-/// column it has no chunk for, and the scan publishes it from the lookup instead (`column`). Every probe file must
-/// have the same leaf count, so the virtual leaves have one index.
-pub fn extend(j: *Join, a: std.mem.Allocator, meta: *schema.FileMetaData) !void {
-    var leaves: usize = 0;
-    var it: schema.LeafIterator = .init(meta.schema.items);
-    while (it.next()) |_| leaves += 1;
-    if (j.virtual_base != 0 and j.virtual_base != leaves) return error.JoinProbeSchemasDiffer;
-    j.virtual_base = leaves;
-    // The caller's copy of the footer may share its schema list with another: extend a list of its own.
-    meta.schema = try meta.schema.clone(a);
-    meta.schema_bytes = &.{};
-    for (j.payloads) |p| {
-        var e = p.element;
-        e.repetition_type = if (j.kind == .left or p.nulls != null) .OPTIONAL else .REQUIRED;
-        e.name = p.name;
-        try meta.schema.append(a, e);
-    }
-    const root = &meta.schema.items[0];
-    root.num_children = (root.num_children orelse 0) + @as(i32, @intCast(j.payloads.len));
-    try meta.indexLeaves(a);
-}
-
-/// The probe's own join in a bound filter: a top-level `.lookup` conjunct marked `main`.
-pub fn ofFilter(filter: ?filter_ast.Filter) ?*const Join {
-    const f = filter orelse return null;
-    switch (f) {
-        .lookup => |l| return if (l.join.main) l.join else null,
-        .and_filter => |c| for (c.children) |child| if (child == .lookup and child.lookup.join.main) return child.lookup.join,
-        else => {},
-    }
-    return null;
-}
-
-/// The filter's publishing lookups by `slot_index`: the main join and a star's other dimensions.
-pub fn publishers(a: std.mem.Allocator, filter: ?filter_ast.Filter) ![]*const Join {
-    const f = filter orelse return &.{};
-    const kids: []const filter_ast.Filter = switch (f) {
-        .lookup => (&f)[0..1],
-        .and_filter => |c| c.children,
-        else => return &.{},
-    };
-    var n: usize = 0;
-    for (kids) |k| if (k == .lookup and k.lookup.join.publishes) {
-        n = @max(n, k.lookup.join.slot_index + 1);
-    };
-    const out = try a.alloc(*const Join, n);
-    for (kids) |k| if (k == .lookup and k.lookup.join.publishes) {
-        out[k.lookup.join.slot_index] = k.lookup.join;
-    };
-    return out;
-}
-
-/// Whether a bound filter holds any lookup: a join query, which only the established row-group scan runs.
-pub fn inFilter(filter: ?filter_ast.Filter) bool {
-    const f = filter orelse return false;
-    return switch (f) {
-        .lookup => true,
-        .and_filter => |c| for (c.children) |child| {
-            if (child == .lookup) break true;
-        } else false,
-        else => false,
-    };
-}
 
 // ---------------------------------------------------------------- probe
 
@@ -1175,8 +927,6 @@ const Local = struct {
         return if (l.global.len == 0) code else l.global[code];
     }
 };
-
-pub const BuildError = error{ DuplicateBuildKey, JoinAbandoned, JoinKeyType, JoinKeyRange, JoinPayloadType, JoinBuildExceedsBudget, OutOfMemory };
 
 const Ctx = struct {
     /// Per build row group, one for the row group and one per payload (`arena`): its survivors' dictionaries and
@@ -2499,18 +2249,6 @@ pub fn rowsOf(a: std.mem.Allocator, gpa: std.mem.Allocator, col: Column, rows: u
     return buildColumns(a, gpa, &.{col}, &.{domain}, rows, spec, true);
 }
 
-/// Test-only variant of `rowsOf` that can force open-addressing `Hash` instead of `Dense`.
-pub fn rowsOfForTest(a: A, gpa: A, col: Column, rows: usize, threads: usize, force_hash: bool) !*Join {
-    if (!builtin.is_test) @compileError("lookup.rowsOfForTest is test-only");
-    const domain: KeyDomain = switch (col) {
-        .i32, .i64 => .signed,
-        .string => .string,
-        else => return error.JoinKeyType,
-    };
-    const spec: Spec = .{ .kind = .inner, .threads = threads, .skip_bloom = true, .force_hash = force_hash };
-    return buildColumns(a, gpa, &.{col}, &.{domain}, rows, spec, true);
-}
-
 fn buildColumns(
     a: A,
     gpa: A,
@@ -3532,77 +3270,6 @@ test "dense bits: disjoint parts set their own words plainly and still see a dup
     try std.testing.expect(!try SetBits.disjointParts(a, &overlapping));
 }
 
-/// Fetch one output column together so each selected build page is decoded once per cut, even when
-/// several surviving groups name rows on it. Scratch values are copied into the answer by the caller.
-pub fn fetchBatch(ctx: *const anyopaque, p: usize, keys: []const ?i64, a: std.mem.Allocator) anyerror![]?expr_ast.FetchValue {
-    const j: *const Join = @ptrCast(@alignCast(ctx));
-    const out = try a.alloc(?expr_ast.FetchValue, keys.len);
-    @memset(out, null);
-    if (j.payloads[p].deferred == null) {
-        for (keys, out) |key, *v| if (key) |k| {
-            v.* = try fetch(ctx, p, k, a);
-        };
-        return out;
-    }
-    const slots = try a.alloc(u32, keys.len);
-    var sel = try selection.SelectionVector.init(a, keys.len);
-    for (keys, slots, 0..) |key, *slot, i| {
-        slot.* = if (key) |k| j.slot(k) orelse EMPTY else EMPTY;
-        if (slot.* == EMPTY or j.payloads[p].isNull(slot.*)) sel.set(i, false);
-    }
-    const col = try column(j, p, slots, &sel, a, true);
-    var it = sel.iterator();
-    while (it.next()) |i| out[i] = .{ .bytes = col.string.values[i] };
-    return out;
-}
-
-/// A footer of one row group and one leaf of `parquet_type`, dictionary-encoded or not, over `rows` rows.
-fn synthFooter(a: std.mem.Allocator, rows: i64, parquet_type: schema.Type, dictionary: bool) !schema.FileMetaData {
-    var rg: schema.RowGroup = .{ .columns = .empty, .total_byte_size = 0, .num_rows = rows };
-    try rg.columns.append(a, .{ .file_path = null, .file_offset = 0, .meta_data = .{
-        .type = parquet_type,
-        .encodings = .empty,
-        .path_in_schema = .empty,
-        .codec = .UNCOMPRESSED,
-        .num_values = rows,
-        .total_uncompressed_size = 0,
-        .total_compressed_size = 0,
-        .data_page_offset = 0,
-        .index_page_offset = null,
-        .dictionary_page_offset = if (dictionary) 4 else null,
-    } });
-    var meta: schema.FileMetaData = .{ .version = 2, .schema = .empty, .num_rows = rows, .created_by = null, .row_groups = .empty };
-    try meta.row_groups.append(a, rg);
-    return meta;
-}
-
-test "holdsPlain: a build of at most 4096 rows is hashed into dictionaries; a bigger one holds a PLAIN column plain" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    // Rows 4095 and 4096 hash, 4097 holds plain: for strings and numbers alike.
-    for ([_]schema.Type{ .BYTE_ARRAY, .INT32, .INT64, .DOUBLE }) |t| {
-        const at_4095 = try synthFooter(a, 4095, t, false);
-        const at_4096 = try synthFooter(a, 4096, t, false);
-        const at_4097 = try synthFooter(a, 4097, t, false);
-        try std.testing.expect(!holdsPlain(&at_4095, 0, false));
-        try std.testing.expect(!holdsPlain(&at_4096, 0, false));
-        try std.testing.expect(holdsPlain(&at_4097, 0, false));
-    }
-}
-
-test "holdsPlain keeps its other conditions: a dictionary page, a filter's string, another physical type" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const big = 1 << 20;
-    try std.testing.expect(!holdsPlain(&(try synthFooter(a, big, .INT64, true)), 0, false));
-    try std.testing.expect(!holdsPlain(&(try synthFooter(a, big, .BYTE_ARRAY, false)), 0, true));
-    try std.testing.expect(holdsPlain(&(try synthFooter(a, big, .INT64, false)), 0, true));
-    try std.testing.expect(!holdsPlain(&(try synthFooter(a, big, .FIXED_LEN_BYTE_ARRAY, false)), 0, false));
-    try std.testing.expect(!holdsPlain(&(try synthFooter(a, big, .BOOLEAN, false)), 0, false));
-}
-
 test "a composite key probes the same slots through a hash as through a dense map, over windows of rows" {
     const a = std.testing.allocator;
     // Build keys (x, y) packing to x + 100 * y, for x in [0, 100) and y in [0, 50), where (3x + 5y) % 7 == 0.
@@ -3715,119 +3382,6 @@ test "a hash built on any number of threads numbers its keys in (row group, row)
                 try std.testing.expectEqual(@as(?u32, want), h.find(k));
             };
             try std.testing.expectEqual(@as(?u32, null), h.find(1));
-        }
-    }
-}
-
-/// Test parts for `numberStrings`: each row's string a `pool` index, each part's local dictionary in first-appearance
-/// order as `localDict` makes it. The codes are `gpa`'s (`Part.freeLarge`), the rest `aa`'s.
-fn testStringParts(
-    gpa: std.mem.Allocator,
-    aa: std.mem.Allocator,
-    pool: []const []const u8,
-    rows: []const []const u32,
-) ![]Part {
-    const parts = try aa.alloc(Part, rows.len);
-    for (parts, rows) |*p, picks| {
-        p.* = .{};
-        var dict: std.ArrayList([]const u8) = .empty;
-        var local_code: std.AutoHashMapUnmanaged(u32, u32) = .empty;
-        const codes = try gpa.alloc(u32, picks.len);
-        for (picks, codes) |pick, *code| {
-            const gop = try local_code.getOrPut(aa, pick);
-            if (!gop.found_existing) {
-                gop.value_ptr.* = @intCast(dict.items.len);
-                try dict.append(aa, pool[pick]);
-            }
-            code.* = gop.value_ptr.*;
-        }
-        p.key_cols = try aa.alloc(Part.KeyValues, 1);
-        p.key_cols[0] = .{ .strings = .{ .codes = .{ .u32 = codes }, .dict = .{ .string = dict.items } } };
-    }
-    return parts;
-}
-
-test "a string key's numbers are its first appearances in (row group, row) order, on any threads and shards" {
-    const gpa = std.testing.allocator;
-    var arena = std.heap.ArenaAllocator.init(gpa);
-    defer arena.deinit();
-    const aa = arena.allocator();
-    // The empty string, 400 others, and two whose hashes share their top 6 and low 10 bits: one shard and one home
-    // in a small table, so only the bytes tell them apart.
-    var pool: std.ArrayList([]const u8) = .empty;
-    try pool.append(aa, "");
-    for (0..400) |i| try pool.append(aa, try std.fmt.allocPrint(aa, "s{d}", .{i}));
-    const like = std.hash.Wyhash.hash(0, pool.items[1]);
-    const mask: u64 = (0x3f << 58) | 0x3ff;
-    const twin = for (0..1 << 24) |i| {
-        const v = try std.fmt.allocPrint(aa, "t{d}", .{i});
-        if (std.hash.Wyhash.hash(0, v) & mask == like & mask) break v;
-    } else unreachable;
-    try pool.append(aa, twin);
-    // Twelve row groups, one of them empty; strings repeat within and across them, the twin first in a later one.
-    var rows: [12][]const u32 = undefined;
-    for (&rows, 0..) |*r, p| {
-        const n: usize = if (p == 5) 0 else 150 + p * 13;
-        const picks = try aa.alloc(u32, n);
-        for (picks, 0..) |*pick, i| pick.* = @intCast((p * 7919 + i * i * 104729 + i) % (pool.items.len - 1));
-        if (p == 8) picks[n / 2] = @intCast(pool.items.len - 1);
-        if (p == 3) picks[0] = 0;
-        if (p == 0) picks[1] = 1;
-        r.* = picks;
-    }
-    // The reference: a string's number is how many distinct strings appeared before its first row. One part takes
-    // the path that numbers its local dictionary as it is.
-    for ([_][]const []const u32{ rows[0..1], &rows }) |set| {
-        var want_number: std.StringHashMapUnmanaged(u32) = .empty;
-        var want_values: std.ArrayList([]const u8) = .empty;
-        for (set) |picks| for (picks) |pick| {
-            const gop = try want_number.getOrPut(aa, pool.items[pick]);
-            if (!gop.found_existing) {
-                gop.value_ptr.* = @intCast(want_values.items.len);
-                try want_values.append(aa, pool.items[pick]);
-            }
-        };
-        for ([_][2]usize{ .{ 1, 1 }, .{ 1, 8 }, .{ 4, 64 }, .{ 16, 16 } }) |run| {
-            const parts = try testStringParts(gpa, aa, pool.items, set);
-            defer for (parts) |*p| p.freeLarge(gpa);
-            const arenas = try aa.alloc(std.heap.ArenaAllocator, parts.len);
-            for (arenas) |*ar| ar.* = .init(gpa);
-            defer for (arenas) |*ar| ar.deinit();
-            const spec: Spec = .{
-                .kind = .semi,
-                .build_name = "d",
-                .key_name = "s",
-                .key = 0,
-                .payload = &.{},
-                .filter = null,
-                .threads = run[0],
-                .budget = null,
-                .string_shards = run[1],
-            };
-            var c: Ctx = .{
-                .arenas = arenas,
-                .gpa = gpa,
-                .workers = &.{},
-                .bytes = &.{},
-                .meta = undefined,
-                .spec = spec,
-                .reads = &.{},
-                .parts = parts,
-                .filter_cols = &.{},
-                .late = &.{},
-                .plain = &.{},
-            };
-            const s, const numbers = try numberStrings(aa, &c, 0);
-            defer gpa.free(numbers);
-            try std.testing.expectEqual(want_values.items.len, s.values.len);
-            for (want_values.items, s.values, 0..) |want, got, n| {
-                try std.testing.expectEqualStrings(want, got);
-                try std.testing.expectEqual(@as(?u32, @intCast(n)), s.number(want));
-            }
-            try std.testing.expectEqual(@as(?u32, null), s.number("absent"));
-            for (parts, set) |p, picks| for (picks, 0..) |pick, row| {
-                try std.testing.expectEqual(want_number.get(pool.items[pick]).?, p.key_cols[0].strings.globalOf(row));
-            };
         }
     }
 }

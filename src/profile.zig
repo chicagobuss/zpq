@@ -779,22 +779,6 @@ pub const Profiler = struct {
         self.columns = self.dupeNames(names) catch &.{};
     }
 
-    /// Leaf names from a footer's first row group (`a.b.c` paths), when no names are set yet.
-    pub fn setColumnsFromMeta(self: *Profiler, meta: *const schema.FileMetaData) void {
-        if (self.columns.len > 0 or meta.row_groups.items.len == 0) return;
-        const a = self.arena.allocator();
-        const chunks = meta.row_groups.items[0].columns.items;
-        const names = a.alloc([]const u8, chunks.len) catch return;
-        for (chunks, names) |c, *n| {
-            const md = c.meta_data orelse {
-                n.* = "?";
-                continue;
-            };
-            n.* = std.mem.join(a, ".", md.path_in_schema.items) catch "?";
-        }
-        self.columns = names;
-    }
-
     fn dupeNames(self: *Profiler, names: []const []const u8) ![]const []const u8 {
         const a = self.arena.allocator();
         const out = try a.alloc([]const u8, names.len);
@@ -1111,21 +1095,7 @@ pub inline fn gauge(t: ?*Thread, g: Gauge, delta: i64) void {
     if (t) |tt| tt.gauge(g, delta);
 }
 
-/// The encoding a column chunk's values mostly use: its dictionary encoding when it has one, else the first that is
-/// not a level encoding.
-pub fn chunkEncoding(encodings: []const schema.Encoding) schema.Encoding {
-    for (encodings) |e| if (e == .RLE_DICTIONARY or e == .PLAIN_DICTIONARY) return e;
-    for (encodings) |e| if (e != .RLE and e != .BIT_PACKED) return e;
-    return if (encodings.len > 0) encodings[0] else .PLAIN;
-}
-
 // Type slots in the profile wire layout are one byte; future i32 IDs must not spill into the adjacent slot.
-pub fn chunkTypes(codec: schema.CompressionCodec, encoding: schema.Encoding, physical: schema.Type) u64 {
-    return @as(u64, @intCast(@backingInt(codec))) |
-        (@as(u64, std.math.cast(u8, @backingInt(encoding)) orelse 0xff) << 8) |
-        (@as(u64, @intCast(@backingInt(physical))) << 16);
-}
-
 pub fn pageTypes(codec: schema.CompressionCodec, page_type: schema.PageType, encoding: ?schema.Encoding) u64 {
     return @as(u64, @intCast(@backingInt(codec))) |
         (@as(u64, @intCast(@backingInt(page_type))) << 8) |

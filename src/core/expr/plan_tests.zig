@@ -7,7 +7,6 @@ const std = @import("std");
 const ast = @import("ast.zig");
 const agg = @import("agg.zig");
 const eval = @import("eval.zig");
-const exact_tiles = @import("exact_tiles.zig");
 const filter_eval = @import("../filter/eval.zig");
 const memory = @import("../memory.zig");
 const path_registry = @import("../path_registry.zig");
@@ -848,98 +847,6 @@ test "under a tight ledger a plan from the program answers or refuses as the led
 
 // ---------------------------------------------------------------------------------------------------------------------
 // The exact tiles
-
-fn tilesColumns(a: std.mem.Allocator, n: usize) ![3]Column {
-    const q = try a.alloc(i64, n);
-    const p = try a.alloc(i64, n);
-    const d = try a.alloc(i64, n);
-    for (0..n) |i| {
-        q[i] = @intCast(100 * (1 + i % 50));
-        p[i] = @intCast(90_091 + (i * 7919) % 10_404_859);
-        d[i] = @intCast(i % 11);
-    }
-    var qc = flat(.i64, q, null);
-    qc.i64.unscaled = .{ .i64 = q };
-    var pc = flat(.i64, p, null);
-    pc.i64.unscaled = .{ .i64 = p };
-    var dc = flat(.i64, d, null);
-    dc.i64.unscaled = .{ .i64 = d };
-    return .{ qc, pc, dc };
-}
-
-test "the exact tiles from the program have the nodes, the roots and the sums of the tree's" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const n = 3000;
-    const cols = try tilesColumns(a, n);
-    const lookup = [_]?usize{ 0, 1, 2 };
-    const q = try dcol(a, 0, 15, 2, .INT64);
-    const p = try dcol(a, 1, 15, 2, .INT64);
-    const d = try dcol(a, 2, 15, 2, .INT64);
-    // Q1's trees: `1 - d` is DECIMAL(16,2) and each product adds scales.
-    const one_d = try dbin(a, .sub, try lit(a, 1), d, .{ .precision = 16, .scale = 2 });
-    const disc = try dbin(a, .mul, p, one_d, .{ .precision = 31, .scale = 4 });
-    const one_t = try dbin(a, .add, try lit(a, 1), d, .{ .precision = 16, .scale = 2 });
-    const charge = try dbin(a, .mul, disc, one_t, .{ .precision = 38, .scale = 6 });
-    const trees = [_]*ast.Expr{ q, p, disc, charge };
-    const pair = try Pair.init(a, &trees, false);
-    // The first two are bare columns and stay with the tree; the others are tied.
-    try testing.expect(pair.tied[0].arg.?.ref() == null and pair.tied[2].arg.?.ref() != null);
-    const funcs = [_]agg.AggFunc{ .sum, .avg, .sum, .avg };
-    for (pair.plain, pair.tied, funcs) |*pc, *tc, f| {
-        pc.func = f;
-        tc.func = f;
-        if (f == .avg) {
-            pc.result = .avg_dec;
-            tc.result = .avg_dec;
-        }
-    }
-    try testing.expect(exact_tiles.admits(pair.plain, &.{}));
-    try testing.expect(exact_tiles.admits(pair.tied, &.{}));
-    const plain = (try exact_tiles.ExactTiles.init(a, pair.plain, &.{}, lookup.len)).?;
-    const tied = (try exact_tiles.ExactTiles.init(a, pair.tied, &.{}, lookup.len)).?;
-    try testing.expect(!plain.from_program and tied.from_program);
-    try testing.expectEqual(plain.nodes.len, tied.nodes.len);
-    try testing.expectEqualSlices(usize, plain.root_list, tied.root_list);
-    for (plain.nodes, tied.nodes) |x, y| {
-        try testing.expect(std.meta.eql(x.kind, y.kind));
-        try testing.expectEqual(x.limit, y.limit);
-        try testing.expect(std.meta.eql(x.source, y.source));
-    }
-    // The sums, tile by tile, proven and forced wide, are the same bits.
-    for ([_]?u64{ null, 0 }) |limit| {
-        exact_tiles.forced_limit = limit;
-        defer exact_tiles.forced_limit = null;
-        var left = (try exact_tiles.ExactTiles.init(a, pair.plain, &.{}, lookup.len)).?;
-        var right = (try exact_tiles.ExactTiles.init(a, pair.tied, &.{}, lookup.len)).?;
-        var sel = try Sel.init(a, n);
-        for (0..n) |i| if (i % 9 == 0) sel.set(i, false);
-        _ = path_registry.drain();
-        var off: usize = 0;
-        while (off < n) : (off += 1024) {
-            const len = @min(1024, n - off);
-            const tile = try a.alloc(Column, cols.len);
-            for (cols, tile) |c, *o| o.* = try c.sliceRows(off, len);
-            const w = try sel.alignedWindow(off, len);
-            try testing.expectEqual(
-                exact_tiles.ExactTiles.Outcome.folded,
-                try left.fold(a, a, tile, &lookup, &w, off, null),
-            );
-            try testing.expect(!path_registry.drain().has(.exact_tiles_program));
-            try testing.expectEqual(
-                exact_tiles.ExactTiles.Outcome.folded,
-                try right.fold(a, a, tile, &lookup, &w, off, null),
-            );
-            try testing.expect(path_registry.drain().has(.exact_tiles_program));
-        }
-        for (left.sums, right.sums) |x, y| {
-            try testing.expectEqual(x.n, y.n);
-            try testing.expectEqual(x.get(), y.get());
-        }
-        try testing.expectEqualSlices(u64, left.counts, right.counts);
-    }
-}
 
 // ---------------------------------------------------------------------------------------------------------------------
 // The program's own facts

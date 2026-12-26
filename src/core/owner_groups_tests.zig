@@ -17,7 +17,6 @@ const inlineKey = ac.inlineKey;
 const rowLimit = ac.rowLimit;
 const CountTop = ac.CountTop;
 const admitsRows = ac.admitsRows;
-const batchRows = ac.batchRows;
 const full_parts = ac.full_parts;
 const null_key = ac.null_key;
 
@@ -26,10 +25,6 @@ test {
     _ = @import("owner_cache.zig");
     _ = @import("owner_records.zig");
     _ = @import("owner_fold.zig");
-    _ = @import("owner_packed.zig");
-    _ = @import("owner_sink.zig");
-    _ = @import("owner_result.zig");
-    _ = @import("owner_cost.zig");
 }
 
 fn fullTrial(a: std.mem.Allocator, workers: usize) !void {
@@ -232,39 +227,6 @@ test "inline byte identity distinguishes NULL, empty and embedded zero bytes and
     try std.testing.expect(try inlineKey(null, true) != try inlineKey("", true));
     _ = try inlineKey("0123456789abcde", true);
     try std.testing.expectError(error.KeyTooWide, inlineKey("0123456789abcdef", true));
-}
-
-test "packed byte top-H cache policy uses shared hardware and supports every forced variant" {
-    defer hw.test_cpu = null;
-    hw.test_cpu = .{ .l2 = .{ .bytes = 1 << 20, .max_sharing = 2 } };
-    const small = SumTop.partitionCount(30000000, 16, batchRows(null), null);
-    const small_batch = batchRows(null);
-    hw.test_cpu = .{ .l2 = .{ .bytes = 4 << 20, .max_sharing = 2 } };
-    try std.testing.expect(SumTop.partitionCount(30000000, 16, batchRows(null), null) < small);
-    try std.testing.expect(batchRows(null) > small_batch);
-    try std.testing.expectEqual(@as(usize, 2048), SumTop.partitionCount(30000000, 16, 4096, 0));
-    try std.testing.expectEqual(@as(usize, 0), batchRows(0));
-    try std.testing.expectEqual(@as(usize, 64), SumTop.partitionCount(30000000, 16, 4096, 1));
-    try std.testing.expectEqual(@as(usize, 16384), SumTop.partitionCount(30000000, 16, 4096, 999999));
-    for ([_]usize{ 64, 1024, 8192, 16384 }) |parts| {
-        try topTrial(.sum_top, std.testing.allocator, 1, true, parts, false);
-        try topTrial(.count_top, std.testing.allocator, 1, true, parts, false);
-    }
-    // COUNT records and groups are narrower, so its uncapped table-sized fanout never exceeds SUM's.
-    try std.testing.expect(CountTop.partitionCount(30000000, 12, 4096, null) <= SumTop.partitionCount(30000000, 12, 4096, null));
-
-    hw.test_cpu = .{ .l2 = .{ .bytes = 1280 << 10, .max_sharing = 2 }, .l3 = .{ .bytes = 30 << 20 } };
-    try std.testing.expectEqual(@as(usize, 4096), SumTop.partitionCount(30000000, 1, 4096, null));
-    try std.testing.expectEqual(@as(usize, 2048), SumTop.partitionCount(30000000, 12, 4096, null));
-    try std.testing.expectEqual(@as(usize, 4096), SumTop.partitionCount(30000000, 64, 4096, null));
-    try std.testing.expectEqual(@as(usize, 4096), SumTop.partitionCount(30000000, 12, 0, null));
-    try std.testing.expectEqual(@as(usize, 4096), SumTop.partitionCount(30000000, 12, 65536, null));
-    hw.test_cpu.?.l3.bytes = 4 << 20;
-    try std.testing.expectEqual(@as(usize, 4096), SumTop.partitionCount(30000000, 1, 4096, null));
-    hw.test_cpu.?.l3.bytes = 0;
-    try std.testing.expectEqual(@as(usize, 4096), SumTop.partitionCount(30000000, 12, 4096, null));
-    hw.test_cpu = .{ .l2 = .{ .bytes = 1 << 20, .max_sharing = 2 }, .l3 = .{ .bytes = 32 << 20 } };
-    try std.testing.expectEqual(@as(usize, 2048), SumTop.partitionCount(30000000, 16, batchRows(null), null));
 }
 
 fn intKey(key: i64, flags: u32) ?i64 {

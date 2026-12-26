@@ -306,7 +306,8 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
         run: |
-          zig build check-runner -Doptimize=ReleaseSafe -j8
+          jobs=$([ "$(uname -s)" = Linux ] && echo 8 || echo 1)
+          zig build check-runner -Doptimize=ReleaseSafe -Dstrip=true -j"$jobs"
           python3 tools/check/test_runner_paths.py zig-out/bin/zpq-check
           zig-out/bin/zpq-check --cases tools/check/cases/release.json --zpq release/$TARGET/bin/zpq --no-cache
           if [[ $TARGET == *-linux-musl ]]; then release/$TARGET/bin/zpq-integration; fi

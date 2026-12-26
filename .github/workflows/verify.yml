@@ -190,10 +190,9 @@ jobs:
   full-tier:
     name: Full tier (${{ matrix.shard }})
     runs-on: ubuntu-latest
-    # 45 per shard; a shard gets more only if it measures over 30: units-core took 30.2 minutes (2026-11-01), so 60.
-    # The commit cases run in three shards (cases, cases-2, cases-3; tools/check/shards.json): in one, a cold cache
-    # took the job past its 45.
-    timeout-minutes: ${{ matrix.shard == 'units-core' && 60 || 45 }}
+    # 45 per shard; a shard gets more only if it measures over 30: units-core took 30.2 minutes (2026-11-01), and
+    # cases runs mixed-files --long plus r-fuzz alongside cases-fresh-1, so both get 60.
+    timeout-minutes: ${{ (matrix.shard == 'units-core' || matrix.shard == 'cases') && 60 || 45 }}
     strategy:
       fail-fast: false
       matrix:
@@ -285,7 +284,7 @@ jobs:
 
       - name: Core suite (macOS)
         if: runner.os == 'macOS'
-        run: nice -n 10 zig build check -Dtier=edit -j3
+        run: nice -n 10 zig build check -Dtier=edit -Dstrip=true -j1
 
       - name: Keep the receipts
         if: always()
@@ -318,13 +317,15 @@ jobs:
           version: 0.17.1
 
       # The shipped CLI, built as it ships (a Mac one for its minimum macOS), through the release cases on its own
-      # platform.
+      # platform. On macOS (7 GiB runner, where build.zig does not declare compile memory), run -j1 so cli and lambda
+      # do not overlap; on Linux, Zig's memory scheduler paces them from build.zig. Strip check-runner (test-only).
       - name: Build and smoke the release artifacts
         run: |
-          zig build -j8 -Dtarget=$(python3 tools/package_release.py --zig-target ${{ matrix.target }}) \
-            -Doptimize=ReleaseFast -Dstrip=true -Drevision=$GITHUB_SHA --prefix zig-out/release cli lambda
+          jobs=$([ "$(uname -s)" = Linux ] && echo 8 || echo 1)
+          zig build -j"$jobs" -Dtarget=$(python3 tools/package_release.py --zig-target ${{ matrix.target }}) \
+            -Doptimize=ReleaseFast -Dstrip=true -Drevision="$GITHUB_SHA" --prefix zig-out/release cli lambda
           zig-out/release/bin/zpq --version | grep -q "$GITHUB_SHA"
-          zig build check-runner -Doptimize=ReleaseSafe -j8
+          zig build check-runner -Doptimize=ReleaseSafe -Dstrip=true -j"$jobs"
           zig-out/bin/zpq-check --cases tools/check/cases/release.json --zpq zig-out/release/bin/zpq --no-cache
 
       # Unpinned, a Mac build inherits Zig's default minimum (macOS 15.0) and would refuse to start on older ones.
@@ -340,4 +341,4 @@ jobs:
 
       - name: Lambda against the fake runtime
         if: runner.os == 'Linux'
-        run: zig build test-integration -Doptimize=ReleaseFast -j8
+        run: zig build test-integration -Doptimize=ReleaseFast -Dstrip=true -j8

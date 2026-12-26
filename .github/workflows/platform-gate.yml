@@ -141,13 +141,16 @@ jobs:
 
       # Apple silicon runs its core units ReleaseSafe: in Debug, the test allocator's stack trace at every allocation
       # and free (unwound from debug info on aarch64 macOS) takes them past the stage's hour; Debug runs elsewhere.
+      # build.zig declares the memory of its compiles only on Linux, so on the Mac nothing keeps two of them apart:
+      # one at a time (-j1).
       - name: Full tier shard
         env:
           UNITS: ${{ matrix.runner == 'macos-15' && matrix.shard == 'units-core' && '-Dunits-optimize=ReleaseSafe' || '' }}
+          BUILD_JOBS: ${{ matrix.runner == 'macos-15' && '1' || '' }}
         run: >-
           "$PY" .github/ci/resources.py run "${{ matrix.runner }}-${{ matrix.shard }}" --
           zig build check -Dtier=full -Dshard=${{ matrix.shard }} $UNITS -Dduckdb="$ORACLE" -Dpython="$PY"
-          -j"$cores" --maxrss "$mem" --summary all
+          -j"${BUILD_JOBS:-$cores}" --maxrss "$mem" --summary all
 
       - name: Keep the receipts and measurements
         if: always()

@@ -1128,20 +1128,6 @@ test "spine azure: percent-encoded HTTPS names, literal `?` in az:// names, and 
             try t.expect(std.mem.indexOf(u8, Capture.buf[0..Capture.len], "damaged Azure SAS") != null);
             try t.expect(std.mem.indexOf(u8, Capture.buf[0..Capture.len], dmg_marker) == null);
 
-            // SQL syntax error quoting the damaged URL prints the clean address and hides the marker.
-            const sql_syn = try std.fmt.allocPrint(a, "SELECT * '{s}'", .{bad_url});
-            Capture.len = 0;
-            var q_syn: query.Query = undefined;
-            var sdiag: Diag = .{};
-            const serr = if (q_syn.init(t.allocator, sql_syn, .{ .workers = 1, .admit = .{ .report = Capture.write } }, &sas_tr, &sdiag)) |_|
-                return error.TestUnexpectedResult
-            else |e|
-                e;
-            frontend.queryError(serr, &sdiag);
-            const smsg = Capture.buf[0..Capture.len];
-            try t.expect(std.mem.indexOf(u8, smsg, dmg_clean) != null);
-            try t.expect(std.mem.indexOf(u8, smsg, dmg_marker) == null);
-
             // Spine Explain prints the publicName (clean address), never the marker.
             var exp_aw: std.Io.Writer.Allocating = .init(t.allocator);
             defer exp_aw.deinit();

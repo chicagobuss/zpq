@@ -7,6 +7,9 @@
 pub const fanout = @import("fanout.zig");
 /// Version and revision. Another program may mean something else by the same query.
 pub const program: []const u8 = @import("build_options").program;
+/// Whether this program reads SQL (`-Dsql=false` leaves the parser out of the CLI and the Lambda).
+pub const has_sql = @import("build_options").enable_sql;
+
 pub const core = struct {
     pub const path_registry = @import("core/path_registry.zig");
     pub const schema = @import("core/schema.zig");
@@ -43,14 +46,6 @@ pub const core = struct {
         pub const parse_admit = @import("core/expr/parse_admit.zig");
         pub const eval = @import("core/expr/eval.zig");
         pub const agg = @import("core/expr/agg.zig");
-        // `-Dsql=false` leaves the SQL frontend out of the CLI and the Lambda, with liteparser and its @cImport.
-        pub const sql_parser = if (@import("build_options").enable_sql)
-            @import("core/expr/sql_parser.zig")
-        else
-            struct {
-                /// What options hold a pointer to. Without the parser nobody makes one.
-                pub const ParsedQuery = struct {};
-            };
         pub const sql_setops = @import("core/expr/sql_setops.zig");
     };
     pub const system = @import("core/system.zig");

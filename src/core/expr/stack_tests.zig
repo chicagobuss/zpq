@@ -19,7 +19,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const stack_guard = @import("../stack_guard.zig");
-const sql_parser = @import("sql_parser.zig");
+const admit = @import("parse_admit.zig");
 const Kind = enum { chain, nesting };
 
 /// What reads a shape's text: the one-SELECT parse, the CTE planner, the set-operation splitter, the window planner,
@@ -494,12 +494,12 @@ test "a parse needs a fixed stack whatever the query, within what the wrapper ke
             const lp = c.arena_create(64 * 1024) orelse return;
             defer c.arena_destroy(lp);
             var msg: [*c]const u8 = null;
-            _ = sql_parser.parseAll(sql.ptr, lp, &msg, null) catch {};
+            _ = admit.parseAll(sql.ptr, lp, &msg, null, null, 0) catch {};
         }
         fn marks(out: *[2]?usize) void {
-            const saved = sql_parser.diagnostic_fn;
-            sql_parser.diagnostic_fn = quiet;
-            defer sql_parser.diagnostic_fn = saved;
+            const saved = admit.diagnostic_fn;
+            admit.diagnostic_fn = quiet;
+            defer admit.diagnostic_fn = saved;
             var arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
             defer arena.deinit();
             const a = arena.allocator();
@@ -513,7 +513,7 @@ test "a parse needs a fixed stack whatever the query, within what the wrapper ke
     var marks: [2]?usize = .{ null, null };
     const t = try std.Thread.spawn(.{ .stack_size = 16 << 20 }, Parse.marks, .{&marks});
     t.join();
-    for (marks) |m| try std.testing.expect(m.? < sql_parser.parse_stack);
+    for (marks) |m| try std.testing.expect(m.? < admit.parse_stack);
     try std.testing.expect(marks[1].? -| marks[0].? < chain_slack);
 }
 

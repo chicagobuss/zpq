@@ -2174,13 +2174,6 @@ pub fn evalExprLike(
         @memset(mask, 0);
         return;
     }
-    const spec: filter_ast.ExprLike = .{
-        .expr = undefined,
-        .kind = m.kind,
-        .operand = m.operand,
-        .negate = m.negate,
-        .fold = m.fold,
-    };
     for (0..wordCount(tile.len)) |w| {
         var bits = mask[w];
         if (bits == 0) continue;
@@ -2194,7 +2187,7 @@ pub fn evalExprLike(
                 .bytes => |b| b,
                 else => return error.TypeMismatch,
             };
-            const hit = filter_ast.exprLikeMatches(spec, bytes);
+            const hit = filter_ast.leafMatches(m, bytes);
             out |= @as(u64, @intFromBool(hit != m.negate)) << bi;
         }
         mask[w] = out;

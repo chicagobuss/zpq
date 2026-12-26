@@ -441,7 +441,7 @@ fn captureSqlMessage(message_in: []const u8) void {
 }
 
 /// Whether this program includes the SQL frontend (`-Dsql=true`, always true for libzpq).
-const has_sql = @hasDecl(zpq.core.expr.sql_parser, "parseSqlQuery");
+const has_sql = zpq.has_sql;
 const no_sql_message = "this build has no SQL frontend (built with -Dsql=false)";
 
 /// What a request says about how its query runs and what it writes, read and checked.
@@ -685,19 +685,14 @@ fn flagsOf(req: *const request.Request, pieces: ?[]const zpq.spine.Piece) zpq.sp
 
 /// While it lasts, what this thread would print about a query goes into `sql_message`.
 const Captured = struct {
-    parser: if (@hasDecl(zpq.core.expr.sql_parser, "diagnostic_fn")) @TypeOf(zpq.core.expr.sql_parser.diagnostic_fn) else void,
     admit: @TypeOf(zpq.core.expr.parse_admit.diagnostic_fn),
     frontend: @TypeOf(zpq.frontend.diagnostic_fn),
 
     fn begin() Captured {
         const before: Captured = .{
-            .parser = if (comptime @hasDecl(zpq.core.expr.sql_parser, "diagnostic_fn")) zpq.core.expr.sql_parser.diagnostic_fn else {},
             .admit = zpq.core.expr.parse_admit.diagnostic_fn,
             .frontend = zpq.frontend.diagnostic_fn,
         };
-        if (comptime @hasDecl(zpq.core.expr.sql_parser, "diagnostic_fn")) {
-            zpq.core.expr.sql_parser.diagnostic_fn = captureSqlMessage;
-        }
         zpq.core.expr.parse_admit.diagnostic_fn = captureSqlMessage;
         zpq.frontend.diagnostic_fn = captureSqlMessage;
         sql_message_len = 0;
@@ -705,9 +700,6 @@ const Captured = struct {
     }
 
     fn end(before: Captured) void {
-        if (comptime @hasDecl(zpq.core.expr.sql_parser, "diagnostic_fn")) {
-            zpq.core.expr.sql_parser.diagnostic_fn = before.parser;
-        }
         zpq.core.expr.parse_admit.diagnostic_fn = before.admit;
         zpq.frontend.diagnostic_fn = before.frontend;
     }
@@ -863,7 +855,7 @@ fn admission(pool: *const PersistentPool, env: std.process.Environ, memory: usiz
         },
         .max_memory = memory,
         .knob = if (pool.max_expression_depth != null) .option else .setting,
-        .report = if (comptime has_sql) zpq.core.expr.sql_parser.diagnostic_fn else zpq.core.expr.parse_admit.diagnostic_fn,
+        .report = zpq.core.expr.parse_admit.diagnostic_fn,
     };
 }
 

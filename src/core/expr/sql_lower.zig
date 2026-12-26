@@ -2,18 +2,16 @@
 const std = @import("std");
 const build_options = @import("build_options");
 const ast = @import("ast.zig");
-const sql_values = if (build_options.enable_sql) @import("sql_values.zig") else struct {
-    pub const written: []const u8 = "";
-};
-const parser_text = if (build_options.enable_sql) @import("sql_parser.zig") else @import("parse_admit.zig");
+const admit = @import("parse_admit.zig");
 const c = @import("liteparser_c");
 const syntax = @import("syntax.zig");
 const parser = @import("parser.zig");
-const filters = @import("../filter/parser.zig");
+const constants = @import("../filter/constants.zig");
+const limits = @import("../limits.zig");
 const filter = @import("../filter/ast.zig");
 const metadata = @import("../parquet/metadata.zig");
 const lits = @import("sql_literals.zig");
-const Error = parser.Error || error{ SqlParseError, UnparseError, BadInterval, IntervalNotSupported };
+const Error = parser.Error || error{ SqlParseError, UnparseError, BadInterval, IntervalNotSupported, ExpressionInPredicate, WrongArity, UnsupportedColumnType, ModuloNotSupported };
 
 /// Whether `node` reads a column anywhere beneath it.
 fn readsColumn(node: *const c.LpNode) !bool {
@@ -50,7 +48,7 @@ fn hasInterval(node: *const c.LpNode) !bool {
 }
 
 fn refuseIntervalUse() error{IntervalNotSupported} {
-    parser_text.diagnosticPrint("sql: INTERVAL is supported only added to or subtracted from a DATE or TIMESTAMP\n", .{});
+    admit.diagnosticPrint("sql: INTERVAL is supported only added to or subtracted from a DATE or TIMESTAMP\n", .{});
     return error.IntervalNotSupported;
 }
 
@@ -421,12 +419,6 @@ pub const Lower = struct {
 
     fn unsupportedCast(self: *Lower, node: *const c.LpNode, depth: u32) Error!syntax.Expr {
         const lenient = node.u.cast.is_try != 0;
-        // The value of a subquery: its author wrote no cast to be told of.
-        if (sql_values.written.len > 0 and (constantIsNull(node) == true or try self.foldsToValue(node))) {
-            const type_text = std.mem.span(node.u.cast.type_name);
-            parser_text.diagnosticPrint("sql: a subquery's {s} value compares with a column or an aggregate; in an expression, cast it\n", .{type_text});
-            return error.UnsupportedColumnType;
-        }
         const args = try self.arena.alloc(*const syntax.Expr, 2);
         args[0] = try self.ptr(node.u.cast.expr orelse return error.SqlParseError, depth + 1);
         const type_name = try self.arena.create(syntax.Expr);
@@ -593,14 +585,14 @@ pub const Lower = struct {
                     const text = switch (amt.kind) {
                         c.LP_EXPR_LITERAL_STRING, c.LP_EXPR_LITERAL_INT, c.LP_EXPR_LITERAL_FLOAT => std.mem.span(amt.u.literal.value),
                         else => {
-                            parser_text.diagnosticPrint("sql: INTERVAL takes a literal amount; an expression is not folded\n", .{});
+                            admit.diagnosticPrint("sql: INTERVAL takes a literal amount; an expression is not folded\n", .{});
                             return error.IntervalNotSupported;
                         },
                     };
                     const unit: ?[]const u8 = if (node.u.interval.unit) |u| std.mem.span(u) else null;
                     var report: lits.Report = .{};
                     const iv = lits.parseInterval(text, unit, &report) catch |err| {
-                        if (report.len > 0) parser_text.diagnosticPrint("sql: {s}\n", .{report.text()});
+                        if (report.len > 0) admit.diagnosticPrint("sql: {s}\n", .{report.text()});
                         return switch (err) {
                             error.BadValue, error.BadInterval, error.IntervalNotSupported, error.OutOfMemory => |e| e,
                             error.DistinctNotSupported => error.BadInterval,
@@ -687,7 +679,7 @@ pub const Lower = struct {
             if ((l == .date or l == .timestamp) and r == .interval) {
                 const base = if (l == .date) l.date else l.timestamp;
                 const moved = lits.addInterval(base, r.interval, sign) orelse {
-                    parser_text.diagnosticPrint("sql: the date arithmetic leaves TIMESTAMP's supported range\n", .{});
+                    admit.diagnosticPrint("sql: the date arithmetic leaves TIMESTAMP's supported range\n", .{});
                     return error.BadValue;
                 };
                 return .{ .timestamp = moved };
@@ -695,7 +687,7 @@ pub const Lower = struct {
             if (op == c.LP_OP_ADD and l == .interval and (r == .date or r == .timestamp)) {
                 const base = if (r == .date) r.date else r.timestamp;
                 const moved = lits.addInterval(base, l.interval, 1) orelse {
-                    parser_text.diagnosticPrint("sql: the date arithmetic leaves TIMESTAMP's supported range\n", .{});
+                    admit.diagnosticPrint("sql: the date arithmetic leaves TIMESTAMP's supported range\n", .{});
                     return error.BadValue;
                 };
                 return .{ .timestamp = moved };
@@ -752,7 +744,7 @@ pub const Lower = struct {
                 // A TRY_CAST of text that is no time is NULL, which no literal spells.
                 .text => |t| lits.parseMoment(t, is_date) catch {
                     if (lenient) return error.NullConstant;
-                    parser_text.diagnosticPrint("sql: invalid {s} literal '{s}'\n", .{ if (is_date) "DATE" else "TIMESTAMP", t });
+                    admit.diagnosticPrint("sql: invalid {s} literal '{s}'\n", .{ if (is_date) "DATE" else "TIMESTAMP", t });
                     return error.BadValue;
                 },
                 .date, .timestamp => |m| .{ .days = m.days, .micros = if (is_date) 0 else m.micros },
@@ -787,7 +779,7 @@ pub const Lower = struct {
     }
 
     /// `CAST(<number or NULL> AS <numeric type>)` as a constant of an expression over results; null for anything else.
-    pub fn resultNumber(self: *Lower, node: *const c.LpNode) error{OutOfMemory}!?ast.PostExpr {
+    pub fn resultNumber(self: *Lower, node: *const c.LpNode) error{OutOfMemory}!?syntax.PostExpr {
         if (node.kind != c.LP_EXPR_CAST or node.u.cast.is_try != 0) return null;
         const type_text = std.mem.trim(u8, std.mem.span(node.u.cast.type_name orelse return null), " ");
         if (constantIsNull(node) == true) {
@@ -898,7 +890,7 @@ pub const Lower = struct {
     }
 
     pub fn predicate(self: *Lower, node: *const c.LpNode, depth: u32) Error!syntax.Predicate {
-        if (depth > filters.MAX_GROUP_DEPTH) return error.FilterTooDeep;
+        if (depth > limits.default.filter_group_depth) return error.FilterTooDeep;
         if (node.kind == c.LP_EXPR_UNARY_OP) {
             // However many NOTs there are in a row, they are one or none.
             var of = node;
@@ -957,11 +949,11 @@ pub const Lower = struct {
                     }
                     const pattern = self.literal(right) catch |err| {
                         if (err == error.BadValue and fold)
-                            parser_text.diagnosticPrint("sql: ILIKE takes a string literal pattern\n", .{});
+                            admit.diagnosticPrint("sql: ILIKE takes a string literal pattern\n", .{});
                         return err;
                     };
                     if (fold and pattern != .sql_string) {
-                        parser_text.diagnosticPrint("sql: ILIKE takes a string literal pattern\n", .{});
+                        admit.diagnosticPrint("sql: ILIKE takes a string literal pattern\n", .{});
                         return error.BadValue;
                     }
                     if (pattern == .sql_typed) return error.BadValue;
@@ -1081,7 +1073,7 @@ pub const Lower = struct {
     /// makes DOUBLEs of the other numbers (`f IN (0.1, 5e0)` finds no FLOAT 0.1).
     fn inOneType(self: *Lower, values: []syntax.Literal) error{OutOfMemory}!void {
         for (values) |v| {
-            if (filters.isDoubleNumber(numberOf(v) orelse continue)) break;
+            if (constants.isDoubleNumber(numberOf(v) orelse continue)) break;
         } else return;
         for (values) |*v| {
             const text = numberOf(v.*) orelse continue;
@@ -1095,25 +1087,25 @@ pub const Lower = struct {
         for (members, values) |m, *v| v.* = (self.literalOrNull(m) catch |err|
             if (err == error.OutOfMemory) return error.OutOfMemory else null) orelse .sql_null;
         for (values) |v| {
-            if (filters.isDoubleNumber(numberOf(v) orelse continue)) break;
+            if (constants.isDoubleNumber(numberOf(v) orelse continue)) break;
         } else return;
         for (values, sides) |v, *s| {
             const text = numberOf(v) orelse continue;
-            s.* = try filters.numberExpr(self.arena, try self.doubled(text));
+            s.* = try constants.numberExpr(self.arena, try self.doubled(text));
         }
     }
 
     fn numberOf(v: syntax.Literal) ?[]const u8 {
         return switch (v) {
             .sql_int, .sql_number => |s| s,
-            .sql_typed => |s| if (filters.typedLiteral(s)) |t| (if (t.kind == .decimal) t.text else null) else null,
+            .sql_typed => |s| if (constants.typedLiteral(s)) |t| (if (t.kind == .decimal) t.text else null) else null,
             else => null,
         };
     }
 
     /// The number `text` as the DOUBLE constant of its value.
     fn doubled(self: *Lower, text: []const u8) error{OutOfMemory}![]const u8 {
-        return if (filters.isDoubleNumber(text)) text else std.fmt.allocPrint(self.arena, "{s}e0", .{text});
+        return if (constants.isDoubleNumber(text)) text else std.fmt.allocPrint(self.arena, "{s}e0", .{text});
     }
 
     /// `x IN (m, ...)` as comparisons where a set lookup cannot apply: an OR of `x = m`,

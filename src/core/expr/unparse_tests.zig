@@ -3,7 +3,7 @@
 //! and its output names.
 const std = @import("std");
 const c = @import("liteparser_c");
-const sql_parser = @import("sql_parser.zig");
+const admit = @import("parse_admit.zig");
 const testing = std.testing;
 
 const Parsed = struct {
@@ -17,7 +17,7 @@ const Parsed = struct {
 
 fn parseIn(lp: *c.arena_t, sql: [:0]const u8) !?*c.LpNode {
     var msg: [*c]const u8 = null;
-    const stmts = try sql_parser.parseAll(sql.ptr, lp, &msg, null);
+    const stmts = try admit.parseAll(sql.ptr, lp, &msg, null, null, 0);
     if (stmts == null or stmts.*.count != 1) return null;
     return stmts.*.items[0];
 }
@@ -26,19 +26,6 @@ fn parse(sql: [:0]const u8) !Parsed {
     const lp = c.arena_create(64 * 1024) orelse return error.OutOfMemory;
     errdefer c.arena_destroy(lp);
     return .{ .lp = lp, .root = (try parseIn(lp, sql)) orelse return error.SqlParseError };
-}
-
-test "planBoundSelect plans a clone and leaves the rule's tree as it was" {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    const p = try parse("SELECT f.k AS n, f.v FROM 'dir/f.parquet' WHERE f.k > 1 AND NOT f.v = 2");
-    defer p.deinit();
-    const before = c.lp_node_clone(p.lp, p.root) orelse return error.OutOfMemory;
-    const plan = try sql_parser.planBoundSelect(arena.allocator(), p.root, p.lp);
-    try testing.expectEqualStrings("dir/f.parquet", plan.table_name);
-    try testing.expect(plan.syntax != null);
-    // Planning drops the `f.` qualifiers and pushes the NOT down: on the clone, not on the tree the rule holds.
-    try testing.expectEqual(@as(c_int, 1), c.lp_node_equal(p.root, before));
 }
 
 /// An operator with holes for its operands. All that can stand in them unquoted is in parentheses here.

@@ -1539,7 +1539,7 @@ fn postUnsupported(lp_arena: *c.arena_t, node: *c.LpNode, what: []const u8) erro
     return error.PostAggNotSupported;
 }
 
-/// Builds the `ast.PostExpr` of an expression over aggregates, which the result stage evaluates once per group:
+/// Builds the `syntax.PostExpr` of an expression over aggregates, which the result stage evaluates once per group:
 /// arithmetic (`+ - * /`) and `round` over aggregate calls and number literals. Each aggregate call it reads is
 /// added to `hidden` (once, as written), so the scan computes it; the expression names it by result row column.
 const PostBuilder = struct {
@@ -1553,9 +1553,9 @@ const PostBuilder = struct {
     const Error = error{ OutOfMemory, UnparseError, PostAggNotSupported, PostAggregateTooDeep };
     const max_depth = limits.default.post_aggregate_depth;
 
-    fn build(self: *PostBuilder, node: *c.LpNode, depth: u32) Error!*const ast.PostExpr {
+    fn build(self: *PostBuilder, node: *c.LpNode, depth: u32) Error!*const syntax.PostExpr {
         if (depth >= max_depth) return error.PostAggregateTooDeep;
-        const out = try self.arena.create(ast.PostExpr);
+        const out = try self.arena.create(syntax.PostExpr);
         out.* = switch (node.kind) {
             c.LP_EXPR_LITERAL_INT, c.LP_EXPR_LITERAL_FLOAT => .{
                 .number = try self.arena.dupe(u8, std.mem.span(node.u.literal.value)),
@@ -1569,7 +1569,7 @@ const PostBuilder = struct {
                 }
             },
             c.LP_EXPR_BINARY_OP => blk: {
-                const op: ast.PostOp = switch (node.u.binary.op) {
+                const op: syntax.PostOp = switch (node.u.binary.op) {
                     c.LP_OP_ADD => .add,
                     c.LP_OP_SUB => .sub,
                     c.LP_OP_MUL => .mul,
@@ -1597,7 +1597,7 @@ const PostBuilder = struct {
         return out;
     }
 
-    fn call(self: *PostBuilder, node: *c.LpNode, depth: u32) Error!ast.PostExpr {
+    fn call(self: *PostBuilder, node: *c.LpNode, depth: u32) Error!syntax.PostExpr {
         const f = node.u.function;
         const name = std.mem.span(f.name orelse return postUnsupported(self.lp_arena, node, "the call"));
         if (isAggregateCall(node)) {
@@ -2259,7 +2259,7 @@ test "sql_parser: DISTINCT, GROUP BY ALL and an ORDER BY expression of the keys 
     try std.testing.expect(distinct.is_aggregate);
     try std.testing.expectEqualStrings("x, y + 1", distinct.group_by_str.?);
     try std.testing.expectEqual(@as(usize, 3), distinct.select_cols.len);
-    try std.testing.expectEqual(ast.SelectColumn.Role.key, distinct.select_cols[1].role);
+    try std.testing.expectEqual(syntax.Column.Role.key, distinct.select_cols[1].role);
 
     const all = try parseSqlQuery(a, "SELECT g, n - 1 AS m, count(*) AS c FROM 't' GROUP BY ALL");
     defer all.deinit(a);
@@ -2662,13 +2662,13 @@ test "sql_parser makes an expression over aggregates a derived column that reads
     const q = try parseSqlQuery(a, "SELECT k, sum(a) / sum(b) AS r, count(*) AS c FROM 't' GROUP BY k");
     defer q.deinit(a);
     try std.testing.expect(q.result_order.post);
-    try std.testing.expectEqual(ast.SelectColumn.Role.key, q.select_cols[0].role);
-    try std.testing.expectEqual(ast.SelectColumn.Role.derived, q.select_cols[1].role);
-    try std.testing.expectEqual(ast.SelectColumn.Role.agg, q.select_cols[2].role);
+    try std.testing.expectEqual(syntax.Column.Role.key, q.select_cols[0].role);
+    try std.testing.expectEqual(syntax.Column.Role.derived, q.select_cols[1].role);
+    try std.testing.expectEqual(syntax.Column.Role.agg, q.select_cols[2].role);
     // The scan computes count(*), then the hidden sum(a) and sum(b); `r` reads them by result column.
     try std.testing.expectEqualStrings("count(*) AS c, sum(a) AS " ++ hidden_alias ++ "0, sum(b) AS " ++ hidden_alias ++ "1", q.aggregate_str.?);
     const post = q.select_cols[1].post.?.binary;
-    try std.testing.expectEqual(ast.PostOp.div, post.op);
+    try std.testing.expectEqual(syntax.PostOp.div, post.op);
     try std.testing.expectEqual(@as(usize, 3), post.left.col.column);
     try std.testing.expectEqual(@as(usize, 4), post.right.col.column);
 
@@ -2676,7 +2676,7 @@ test "sql_parser makes an expression over aggregates a derived column that reads
     const s = try parseSqlPlan(a, "SELECT k, sum(a) / sum(b) AS r, count(*) AS c FROM 't' GROUP BY k");
     defer s.deinit(a);
     try std.testing.expectEqual(@as(usize, 3), s.syntax.?.calls.len);
-    try std.testing.expectEqual(ast.SelectColumn.Role.derived, s.syntax.?.columns[1].role);
+    try std.testing.expectEqual(syntax.Column.Role.derived, s.syntax.?.columns[1].role);
     try std.testing.expect(s.syntax.?.columns[1].post != null);
 }
 
@@ -2690,10 +2690,10 @@ test "sql_parser reads a derived ORDER BY or HAVING term and an AVG as a mean" {
     try std.testing.expectEqual(@as(usize, 5), q.result_order.hidden.len);
     try std.testing.expectEqualStrings("sum(a)", q.result_order.hidden[0].expr);
     try std.testing.expectEqualStrings("count(*)", q.result_order.hidden[1].expr);
-    try std.testing.expectEqual(ast.SelectColumn.Role.derived, q.result_order.hidden[2].role);
+    try std.testing.expectEqual(syntax.Column.Role.derived, q.result_order.hidden[2].role);
     // An AVG in an expression is read as `avg_state`, for its exact sum and count.
     try std.testing.expectEqualStrings("avg_state(a)", q.result_order.hidden[3].expr);
-    try std.testing.expectEqual(ast.SelectColumn.Role.derived, q.result_order.hidden[4].role);
+    try std.testing.expectEqual(syntax.Column.Role.derived, q.result_order.hidden[4].role);
     try std.testing.expect(q.result_order.hidden[3].role == .agg);
     // Result columns: k, s, then the hidden ones from 2.
     try std.testing.expectEqual(@as(usize, 4), q.result_order.keys[0].column);
@@ -2714,7 +2714,7 @@ test "sql_parser: abs and nullif over aggregates are post-aggregate expressions;
     const a = std.testing.allocator;
     const q = try parseSqlQuery(a, "SELECT g, sum(a) / nullif(sum(b), 0) AS r, abs(sum(a)) AS m FROM 't' GROUP BY g");
     defer q.deinit(a);
-    try std.testing.expectEqual(ast.SelectColumn.Role.derived, q.select_cols[1].role);
+    try std.testing.expectEqual(syntax.Column.Role.derived, q.select_cols[1].role);
     try std.testing.expect(q.select_cols[1].post.?.binary.right.* == .nullif);
     try std.testing.expect(q.select_cols[2].post.?.* == .abs);
     // Over plain rows `nullif` is the CASE the batch evaluator already runs, `abs` a function.
@@ -2756,8 +2756,8 @@ test "sql_parser makes ORDER BY terms the SELECT list lacks hidden result column
     defer q.deinit(a);
     try std.testing.expectEqual(@as(usize, 2), q.result_order.hidden.len);
     try std.testing.expectEqualStrings("count(*)", q.result_order.hidden[0].expr);
-    try std.testing.expectEqual(ast.SelectColumn.Role.agg, q.result_order.hidden[0].role);
-    try std.testing.expectEqual(ast.SelectColumn.Role.key, q.result_order.hidden[1].role);
+    try std.testing.expectEqual(syntax.Column.Role.agg, q.result_order.hidden[0].role);
+    try std.testing.expectEqual(syntax.Column.Role.key, q.result_order.hidden[1].role);
     try std.testing.expectEqualSlices(ast.OrderKey, &.{
         .{ .column = 1, .descending = true },
         .{ .column = 2, .descending = false },
@@ -3012,8 +3012,8 @@ test "a join's plain rows parse as their groups, with a hidden count to repeat b
     // Keys: the two items and the ORDER BY term no item gives. Hidden: that term, then the count.
     try std.testing.expectEqual(@as(usize, 3), q.syntax.?.keys.?.len);
     try std.testing.expectEqual(@as(usize, 2), q.result_order.hidden.len);
-    try std.testing.expectEqual(ast.SelectColumn.Role.key, q.result_order.hidden[0].role);
-    try std.testing.expectEqual(ast.SelectColumn.Role.agg, q.result_order.hidden[1].role);
+    try std.testing.expectEqual(syntax.Column.Role.key, q.result_order.hidden[0].role);
+    try std.testing.expectEqual(syntax.Column.Role.agg, q.result_order.hidden[1].role);
     try std.testing.expectEqual(@as(?usize, 3), q.result_order.repeat);
     // The count ranks nothing: the ORDER BY is the query's own.
     try std.testing.expectEqual(@as(usize, 2), q.result_order.keys.len);

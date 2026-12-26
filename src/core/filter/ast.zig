@@ -119,67 +119,17 @@ pub const Composite = struct {
 };
 
 const in_set_mod = @import("in_set.zig");
-const expr_ast = @import("../expr/ast.zig");
-const plan_facts = @import("../expr/plan_facts.zig");
 
-/// `left op right` over two expressions of comparable types (`filter/parser.zig` checks them): numbers of any lane,
-/// exactly when neither is DOUBLE; strings byte by byte; a row where either side is NULL is not kept.
-pub const ExprCompare = struct {
-    op: Operator,
-    left: *const expr_ast.Expr,
-    right: *const expr_ast.Expr,
-
-    pub fn readsColumn(e: ExprCompare, ci: usize) bool {
-        return exprReads(e.left.*, ci) or exprReads(e.right.*, ci);
-    }
-
-    /// Set every column either side reads to `v` in `set`.
-    pub fn setColumns(e: ExprCompare, set: []bool, v: bool) void {
-        setExprColumns(e.left.*, set, v);
-        setExprColumns(e.right.*, set, v);
-    }
-};
-
-/// `expr LIKE pattern` / `expr ILIKE pattern` over a string expression.
-pub const ExprLike = struct {
-    expr: *const expr_ast.Expr,
-    kind: LikeKind,
-    operand: []const u8,
-    negate: bool,
-    fold: bool = false,
-};
-
-/// `expr IS [NOT] NULL` over an expression.
-pub const ExprNullCheck = struct {
-    expr: *const expr_ast.Expr,
-    is_not: bool,
-};
-
-/// `expr IN (literals)` / `expr NOT IN (literals)` evaluated once on `expr` and probed in one set.
-pub const ExprIn = struct {
-    expr: *const expr_ast.Expr,
-    negated: bool,
-    null_member: bool,
-    probe: Probe,
-
-    pub const Probe = union(enum) {
-        /// No member can equal any non-null value of `expr` (e.g. `int_expr IN (1.5, 2.5)`):
-        /// `IN` drops every row, `NOT IN` (without `null_member`) keeps every non-null row.
-        empty,
-        i64: in_set_mod.NumSet(i64),
-        u64: in_set_mod.NumSet(u64),
-        f32: in_set_mod.NumSet(f32),
-        f64: in_set_mod.NumSet(f64),
-        dec: in_set_mod.NumSet(i128),
-        string: in_set_mod.StrSet,
-    };
-
-    pub fn negate(self: *const ExprIn, arena: std.mem.Allocator) !*const ExprIn {
-        const out = try arena.create(ExprIn);
-        out.* = self.*;
-        out.negated = !self.negated;
-        return out;
-    }
+/// The members of an `expr IN (...)`, to look a row's value up in one step.
+pub const Probe = union(enum) {
+    /// No member can equal any non-null value of the expression (e.g. `int_expr IN (1.5, 2.5)`).
+    empty,
+    i64: in_set_mod.NumSet(i64),
+    u64: in_set_mod.NumSet(u64),
+    f32: in_set_mod.NumSet(f32),
+    f64: in_set_mod.NumSet(f64),
+    dec: in_set_mod.NumSet(i128),
+    string: in_set_mod.StrSet,
 };
 
 /// Whether some leaf of `f` reads column `ci`.
@@ -188,54 +138,8 @@ pub fn reads(f: Filter, ci: usize) bool {
         .and_filter, .or_filter => |c| for (c.children) |child| {
             if (reads(child, ci)) break true;
         } else false,
-        .expr => |e| e.readsColumn(ci),
-        .expr_like => |m| exprReads(m.expr.*, ci),
-        .expr_in => |e| exprReads(e.expr.*, ci),
-        .expr_null_check => |m| exprReads(m.expr.*, ci),
-        // A lookup carrying a residual reads the residual's columns too (`Residual.reads`): a probe column it compares
-        // is filter input, decoded with its values, not a code stream only a fold reads.
-        .lookup => |l| l.col_idx == ci or std.mem.indexOfScalar(usize, l.more, ci) != null or
-            if (l.residual) |r| std.mem.indexOfScalar(usize, r.reads, ci) != null else false,
         inline else => |l| l.col_idx == ci,
     };
-}
-
-fn exprReads(e: expr_ast.Expr, ci: usize) bool {
-    return plan_facts.mentions(e, ci);
-}
-
-/// Append the column of every leaf `e` reads, left to right, a column once per use. A node with a program reads that
-/// walk from it; the walk below is its reference and the answer for a node without one.
-pub fn appendExprColumns(
-    e: expr_ast.Expr,
-    list: *std.ArrayList(usize),
-    allocator: std.mem.Allocator,
-) std.mem.Allocator.Error!void {
-    if (e.ref()) |r| {
-        plan_facts.check.answered(.append_columns);
-        return r.program.appendColumns(allocator, r.node, list);
-    }
-    plan_facts.check.fallback(e, .append_columns);
-    switch (e) {
-        .literal => {},
-        .col_ref => |c| try list.append(allocator, c.col_idx),
-        .binop => |b| {
-            try appendExprColumns(b.left.*, list, allocator);
-            try appendExprColumns(b.right.*, list, allocator);
-        },
-        .call => |c| for (c.args) |arg| try appendExprColumns(arg.*, list, allocator),
-        .case_ => |c| {
-            for (c.whens) |w| {
-                try w.cond.collectColumns(list, allocator);
-                if (w.then) |t| try appendExprColumns(t.*, list, allocator);
-            }
-            if (c.else_) |x| try appendExprColumns(x.*, list, allocator);
-        },
-    }
-}
-
-fn setExprColumns(e: expr_ast.Expr, set: []bool, v: bool) void {
-    plan_facts.markSet(set, e, v);
 }
 
 pub fn Leaf(comptime T: type) type {
@@ -469,12 +373,7 @@ test "containsBytes finds exactly what a byte-by-byte search finds" {
 }
 
 /// Apply a LIKE leaf to one value (before the NOT flip).
-pub fn leafMatches(m: LikeMatch, value: []const u8) bool {
-    return if (m.fold) likeGlobFold(m.operand, value) else likeMatches(m.kind, m.operand, value);
-}
-
-/// Apply an `ExprLike` to one value (before the NOT flip).
-pub fn exprLikeMatches(m: ExprLike, value: []const u8) bool {
+pub fn leafMatches(m: anytype, value: []const u8) bool {
     return if (m.fold) likeGlobFold(m.operand, value) else likeMatches(m.kind, m.operand, value);
 }
 
@@ -526,17 +425,6 @@ pub const Filter = union(enum) {
     like: LikeMatch,
     and_filter: Composite,
     or_filter: Composite,
-    /// A join's foreign key: keeps the rows whose key has a build match (`join/lookup.zig`). Only a join binder makes
-    /// one, as a top-level AND conjunct.
-    lookup: Lookup,
-    /// Two expressions compared (`ExprCompare`): the one leaf that reads more than one column. No statistic prunes it.
-    expr: ExprCompare,
-    /// `expr LIKE pattern` over a string expression. No statistic prunes it.
-    expr_like: ExprLike,
-    /// `expr IN (literals)` probed in one set. No statistic prunes it.
-    expr_in: *const ExprIn,
-    /// `expr IS [NOT] NULL` over an expression. No statistic prunes it.
-    expr_null_check: ExprNullCheck,
 
     /// Walk the AST collecting every leaf's column index.
     /// Useful for the "fetch only filter columns first" pattern.
@@ -552,52 +440,15 @@ pub const Filter = union(enum) {
             .boolean => |f| try list.append(allocator, f.col_idx),
             .null_check => |f| try list.append(allocator, f.col_idx),
             .like => |f| try list.append(allocator, f.col_idx),
-            .lookup => |f| {
-                try list.append(allocator, f.col_idx);
-                try list.appendSlice(allocator, f.more);
-                if (f.residual) |r| try list.appendSlice(allocator, r.reads);
-            },
-            .expr => |e| {
-                try appendExprColumns(e.left.*, list, allocator);
-                try appendExprColumns(e.right.*, list, allocator);
-            },
-            .expr_like => |m| try appendExprColumns(m.expr.*, list, allocator),
-            .expr_in => |e| try appendExprColumns(e.expr.*, list, allocator),
-            .expr_null_check => |m| try appendExprColumns(m.expr.*, list, allocator),
             .and_filter, .or_filter => |c| for (c.children) |child| try child.collectColumns(list, allocator),
         }
     }
 };
 
-pub const Lookup = struct {
-    col_idx: usize,
-    /// A composite key's further FK columns, decoded with the first.
-    more: []const usize = &.{},
-    join: *const @import("../join/lookup.zig").Join,
-    /// Conditions on build columns of more than one join, or on build and probe columns (a cycle of the join tree,
-    /// PDS-H q5's `c_nationkey = s_nationkey`): narrowed right after this lookup, the main one, which runs after every
-    /// other (`Residual`).
-    residual: ?*const Residual = null,
-};
-
-/// A join's conditions on build columns, which no build's filter can take: they need its published columns, which
-/// exist only once its lookups ran. They are built for the rows still selected, reusing the current lookup's slots
-/// and looking up the other joins' FK (`filter/eval.zig` `evalResidual`).
-pub const Residual = struct {
-    filter: Filter,
-    /// The probe's leaves it reads: its own real columns and each of `joins`' FK, decoded with the filter.
-    reads: []const usize,
-    /// The build columns (virtual leaves) it reads, and the joins that publish them.
-    virtual: []const usize,
-    joins: []const *const @import("../join/lookup.zig").Join,
-};
-
 /// The column a leaf reads; null for a composite.
 pub fn leafColumn(f: Filter) ?usize {
     return switch (f) {
-        .and_filter, .or_filter, .expr, .expr_like, .expr_in, .expr_null_check => null,
-        // With a residual or a composite key it reads more than one column.
-        .lookup => |l| if (l.residual == null and l.more.len == 0) l.col_idx else null,
+        .and_filter, .or_filter => null,
         inline else => |leaf| leaf.col_idx,
     };
 }
@@ -628,14 +479,6 @@ pub fn eql(a: Filter, b: Filter) bool {
             l.trust_missing_nan_count == b.double.trust_missing_nan_count and l.trust_stats == b.double.trust_stats,
         .null_check => |n| n.col_idx == b.null_check.col_idx and n.is_not == b.null_check.is_not and
             n.trust_stats == b.null_check.trust_stats,
-        .lookup => |l| l.col_idx == b.lookup.col_idx and l.join == b.lookup.join and l.residual == b.lookup.residual and
-            std.mem.eql(usize, l.more, b.lookup.more),
-        // The same bound sides only: two spellings of one comparison are not recognized as one.
-        .expr => |e| e.op == b.expr.op and e.left == b.expr.left and e.right == b.expr.right,
-        .expr_like => |m| m.expr == b.expr_like.expr and m.kind == b.expr_like.kind and m.negate == b.expr_like.negate and
-            m.fold == b.expr_like.fold and std.mem.eql(u8, m.operand, b.expr_like.operand),
-        .expr_in => |e| e == b.expr_in,
-        .expr_null_check => |m| m.expr == b.expr_null_check.expr and m.is_not == b.expr_null_check.is_not,
         .like => |m| m.col_idx == b.like.col_idx and m.kind == b.like.kind and m.negate == b.like.negate and
             m.fold == b.like.fold and std.mem.eql(u8, m.operand, b.like.operand),
         inline .int32, .int64, .uint64, .decimal, .boolean => |l, tag| blk: {
@@ -678,19 +521,6 @@ pub fn exactLeaf(comptime T: type, col_idx: usize, op: Operator, floor: i256, in
 pub fn markAllColumns(f: Filter, cols: []bool, v: bool) void {
     switch (f) {
         .and_filter, .or_filter => |c| for (c.children) |child| markAllColumns(child, cols, v),
-        .expr => |e| e.setColumns(cols, v),
-        .expr_like => |m| setExprColumns(m.expr.*, cols, v),
-        .expr_in => |e| setExprColumns(e.expr.*, cols, v),
-        .expr_null_check => |m| setExprColumns(m.expr.*, cols, v),
-        .lookup => |l| {
-            if (l.col_idx < cols.len) cols[l.col_idx] = v;
-            for (l.more) |ci| if (ci < cols.len) {
-                cols[ci] = v;
-            };
-            if (l.residual) |r| for (r.reads) |ci| if (ci < cols.len) {
-                cols[ci] = v;
-            };
-        },
         else => if (leafColumn(f)) |ci| if (ci < cols.len) {
             cols[ci] = v;
         },
@@ -732,10 +562,6 @@ pub fn cost(f: Filter) Cost {
     return switch (f) {
         .int32, .int64, .uint64, .float, .double, .decimal, .boolean, .null_check => .fixed,
         .string => |l| if (l.value.len == 0 and (l.op == .Eq or l.op == .NotEq)) .fixed else .string,
-        // A probe of a build structure per row: dearer than a compare, so it runs on what the cheap leaves left.
-        .lookup => .string,
-        // Two expressions evaluated per row before they compare: after the leaves that test one column.
-        .expr, .expr_like, .expr_in, .expr_null_check => .like_search,
         .like => |m| if (m.fold) .like_search else switch (m.kind) {
             .exact, .prefix, .suffix => .like_anchored,
             .contains, .general => .like_search,
@@ -846,26 +672,38 @@ test "join flattens chains of its own kind and keeps an IN list's node whole" {
     try testing.expect((try join(a, true, &.{x})) == .int32);
 }
 
-test "markAllColumns sets and clears composite join keys and residual reads" {
-    const dummy_join: @import("../join/lookup.zig").Join = undefined;
-    const more = [_]usize{ 3, 6 };
-    const reads_arr = [_]usize{ 4, 7 };
-    const residual: Residual = .{
-        .filter = .{ .int32 = .{ .col_idx = 0, .op = .Eq, .value = 1 } },
-        .reads = &reads_arr,
-        .virtual = &.{},
-        .joins = &.{},
-    };
-    const lookup: Filter = .{ .lookup = .{
-        .col_idx = 1,
-        .more = &more,
-        .join = &dummy_join,
-        .residual = &residual,
-    } };
-    var set: [9]bool = @splat(false);
-    markAllColumns(lookup, &set, true);
-    try testing.expectEqualSlices(bool, &.{ false, true, false, true, true, false, true, true, false }, &set);
-    @memset(&set, true);
-    markAllColumns(lookup, &set, false);
-    try testing.expectEqualSlices(bool, &.{ true, false, true, false, false, true, false, false, true }, &set);
+test "likeGlob backtracking matcher" {
+    try std.testing.expect(likeGlob("a%c", "abc"));
+    try std.testing.expect(likeGlob("a%c", "axxxxc"));
+    try std.testing.expect(likeGlob("a%c", "ac"));
+    try std.testing.expect(!likeGlob("a%c", "abd"));
+    try std.testing.expect(likeGlob("a_c", "abc"));
+    try std.testing.expect(!likeGlob("a_c", "ac")); // _ needs exactly one
+    try std.testing.expect(likeGlob("%", "anything"));
+    try std.testing.expect(likeGlob("%mid%", "a mid z"));
+    try std.testing.expect(!likeGlob("end", "the end x"));
+}
+
+test "regression: LIKE `_` matches one UTF-8 character, not one byte" {
+    try std.testing.expect(likeGlob("_", "é"));
+    try std.testing.expect(likeGlob("a_", "aé"));
+    try std.testing.expect(likeGlob("_b_", "€b😀"));
+    try std.testing.expect(!likeGlob("__", "é"));
+    try std.testing.expect(!likeGlob("_", "éa"));
+    try std.testing.expect(likeGlob("%_", "é") and likeGlob("%__", "éa") and !likeGlob("%__", "é"));
+    try std.testing.expect(likeGlob("%é_", "xxéé") and !likeGlob("%é__", "xxéé"));
+    // Bytes that are no UTF-8 count one apiece, so binary values still match.
+    try std.testing.expect(likeGlob("__", "\xff\xfe") and likeGlob("_", "\xc3"));
+    // A lead byte without its continuation bytes is no character either.
+    try std.testing.expect(likeGlob("__", "\xc3A") and likeGlob("_A", "\xc3A") and !likeGlob("_", "\xc3A"));
+    try std.testing.expect(likeGlob("___", "\xe2\x82A") and !likeGlob("_", "\xe2\x82\xac\xac"));
+}
+
+test "regression: LIKE wildcards stay wildcards against a `%` or `_` in the value" {
+    try std.testing.expect(likeGlob("_%", "a%b"));
+    try std.testing.expect(likeGlob("a%_b", "a%b"));
+    try std.testing.expect(likeGlob("%%", "%") and likeGlob("%_", "%") and likeGlob("_", "%"));
+    try std.testing.expect(likeGlob("a_%", "a_") and likeGlob("%_%", "_") and !likeGlob("__", "_"));
+    try std.testing.expect(likeGlob("x%y%z", "x%%y__z") and !likeGlob("x%y%z", "x%%y__"));
+    try std.testing.expect(likeGlob("é%_", "é%é") and likeGlob("é%__", "é%é") and !likeGlob("é%___", "é%é"));
 }

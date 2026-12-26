@@ -104,7 +104,7 @@ pub const Literal = union(enum) {
                     break :blk false;
                 break :blk if (std.fmt.parseFloat(f64, digits)) |_| true else |_| false;
             },
-            .sql_typed => |s| @import("../filter/parser.zig").typedLiteral(s) != null,
+            .sql_typed => |s| @import("../filter/constants.zig").typedLiteral(s) != null,
         };
     }
 };
@@ -149,11 +149,38 @@ pub const SelectItem = struct { expr: Expr, alias: ?[]const u8 = null, display: 
 pub const Column = struct {
     display: []const u8,
     alias: ?[]const u8 = null,
-    role: ast.SelectColumn.Role,
+    role: Role,
     expr: ?Expr = null,
     /// A `derived` column's expression over other result columns.
-    post: ?*const ast.PostExpr = null,
+    post: ?*const PostExpr = null,
+
+    /// `key`: the next GROUP BY key. `agg`: the next aggregate call. `derived`: computed from the group's other result
+    /// columns (`sum(a) / sum(b)`). `named`: whichever of them has this name, as `--column-order` says it.
+    pub const Role = enum { named, key, agg, derived };
 };
+
+/// An expression over the result columns of one group, evaluated once per group after aggregation, never per input
+/// row: arithmetic and `round` over aggregates and literals. Typed as DuckDB types it.
+pub const PostExpr = union(enum) {
+    /// A result row column, by position in the SELECT list followed by `ResultOrder.hidden`. `mean`: it is an AVG,
+    /// which SQL types DOUBLE, whatever zpq's decimal mean keeps.
+    col: struct { column: usize, mean: bool = false },
+    /// A number literal's text, typed by it (an integer, an exact decimal or a double).
+    number: []const u8,
+    /// `CAST(5 AS BIGINT)`: a number of a type of its own, or NULL. `v` is an integer, or a DECIMAL's unscaled digits.
+    typed: Typed,
+    neg: *const PostExpr,
+    binary: struct { op: PostOp, left: *const PostExpr, right: *const PostExpr },
+    /// `round(value)` or `round(value, digits)`; `digits` is an integer literal.
+    round: struct { value: *const PostExpr, digits: i32 = 0 },
+    abs: *const PostExpr,
+    /// `nullif(value, other)`: `value`, or NULL where it equals `other` (NULL `other` leaves it).
+    nullif: struct { value: *const PostExpr, other: *const PostExpr },
+
+    pub const Typed = struct { type: union(enum) { int: ast.IntType, dec: ast.Dec, float }, v: ?i128 };
+};
+
+pub const PostOp = enum { add, sub, mul, div };
 
 pub const RowKey = struct { expr: Expr, display: []const u8, descending: bool, nulls_first: bool = false };
 
@@ -176,13 +203,6 @@ pub const Join = struct {
     /// A star's other dimensions: INNER, N:1, each publishing its own columns as the main build does.
     dims: []const Dim = &.{},
 };
-
-/// Whether a query's text spells `name` anywhere, in any case, be it inside a longer word. A build column that goes by
-/// a made-up name in the probe query (`Build.columns_as`, a key column the engine demotes) takes one the query does
-/// not spell, so nothing the query wrote can mean it: a name no table has still refuses.
-pub fn spells(sql: []const u8, name: []const u8) bool {
-    return std.ascii.findIgnoreCase(sql, name) != null;
-}
 
 /// One more dimension of a star: the probe's FK into it, and its build. `left`: a LEFT JOIN's, every probe row kept.
 pub const Dim = struct {
@@ -241,23 +261,21 @@ pub const Query = struct {
     row_keys: []const RowKey = &.{},
 };
 
-/// Parse a numeric token into an `ast.Expr` literal (i64, i128, exact DECIMAL, or DOUBLE).
-pub fn bindNumber(text: []const u8, floating: bool) error{BadNumber}!ast.Expr {
-    if (!floating) {
-        if (std.fmt.parseInt(i64, text, 10)) |v| return .{ .literal = .{ .i64 = v } } else |err| switch (err) {
-            error.Overflow => {
-                const v = std.fmt.parseInt(i128, text, 10) catch return error.BadNumber;
-                return .{ .literal = .{ .i128 = v } };
-            },
-            else => return error.BadNumber,
-        }
+/// What a number in a query is: without a point or an exponent a whole one, with a point an exact DECIMAL while its digits
+/// fit in one, else a DOUBLE.
+pub const Number = union(enum) {
+    whole: i128,
+    decimal: struct { unscaled: i128, type: ast.Dec },
+    double: f64,
+
+    pub fn of(text: []const u8, floating: bool) error{BadNumber}!Number {
+        if (!floating) return .{ .whole = std.fmt.parseInt(i128, text, 10) catch return error.BadNumber };
+        if (!isFloatToken(text)) return error.BadNumber;
+        const value = std.fmt.parseFloat(f64, text) catch return error.BadNumber;
+        if (std.mem.indexOfAny(u8, text, "eE") == null) if (try exactly(text)) |number| return number;
+        return .{ .double = value };
     }
-    if (!isFloatToken(text)) return error.BadNumber;
-    const value = std.fmt.parseFloat(f64, text) catch return error.BadNumber;
-    // An exponent makes a DOUBLE, as DuckDB has it; without one the digits are an exact DECIMAL.
-    if (std.mem.indexOfAny(u8, text, "eE") == null) if (try decimalLiteral(text, value)) |d| return .{ .literal = .{ .dec = d } };
-    return .{ .literal = .{ .f64 = value } };
-}
+};
 
 pub fn isFloatToken(t: []const u8) bool {
     var i = digitsEnd(t, 0);
@@ -281,7 +299,8 @@ pub fn isFloatToken(t: []const u8) bool {
     return float and i == t.len;
 }
 
-fn decimalLiteral(text: []const u8, f: f64) error{BadNumber}!?ast.DecLit {
+/// The DECIMAL that `text` writes; null if it has more digits than one holds.
+fn exactly(text: []const u8) error{BadNumber}!?Number {
     var unscaled: i128 = 0;
     var digits: u8 = 0;
     var scale: u8 = 0;
@@ -298,7 +317,7 @@ fn decimalLiteral(text: []const u8, f: f64) error{BadNumber}!?ast.DecLit {
         digits += 1;
         if (after_point) scale += 1;
     }
-    return .{ .unscaled = unscaled, .spec = .{ .precision = @max(digits, 1), .scale = scale }, .f = f };
+    return .{ .decimal = .{ .unscaled = unscaled, .type = .{ .precision = @max(digits, 1), .scale = scale } } };
 }
 
 pub fn isTryCast(name: []const u8) bool {

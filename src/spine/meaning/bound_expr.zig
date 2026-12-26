@@ -87,7 +87,7 @@ pub const BoundFilter = union(enum) {
         expr: *const BoundExpr,
         negated: bool,
         null_member: bool,
-        probe: filter_ast.ExprIn.Probe,
+        probe: filter_ast.Probe,
     };
 };
 
@@ -530,10 +530,7 @@ fn bindOne(ctx: BindCtx, syn: syntax.Expr, depth: u32) anyerror!BoundExpr {
         .null_ => return .{ .literal = .{ .meaning = .null_only, .val = .null_const } },
         .bool_ => |b| return .{ .literal = .{ .meaning = .boolean, .val = .{ .bool_const = b } } },
         .string => |s| return .{ .literal = .{ .meaning = .text, .val = .{ .bytes_const = s } } },
-        .number => |num| {
-            const lit_expr = try syntax.bindNumber(num.token, num.floating);
-            return literalFromAst(lit_expr.literal);
-        },
+        .number => |num| return numberLiteral(try .of(num.token, num.floating)),
         .column => |name| {
             const rc = try ctx.sr.resolver().resolveName(name, ctx.diag);
             if (rc.repeated) return error.NestedNotSupported;
@@ -1644,28 +1641,24 @@ fn bindCoalesceOrExtreme(
     };
 }
 
-fn literalFromAst(lit: ast.Literal) BoundExpr {
-    return switch (lit) {
-        .null_ => .{ .literal = .{ .meaning = .null_only, .val = .null_const } },
-        .bool_ => |b| .{ .literal = .{ .meaning = .boolean, .val = .{ .bool_const = b } } },
-        .str => |s| .{ .literal = .{ .meaning = .text, .val = .{ .bytes_const = s } } },
-        .i64 => |v| .{ .literal = .{
+fn numberLiteral(number: syntax.Number) BoundExpr {
+    return switch (number) {
+        .whole => |v| if (std.math.cast(i64, v)) |int| .{ .literal = .{
             .meaning = if (std.math.cast(i32, v) != null) c.Meaning.int32 else c.Meaning.int64,
-            .val = .{ .int_const = v },
+            .val = .{ .int_const = int },
             .int_lit = v,
-        } },
-        .i128 => |v| .{ .literal = .{
+        } } else .{ .literal = .{
             .meaning = c.Meaning.int128,
             .val = .{ .wide_const = v },
             .int_lit = v,
         } },
-        .f64 => |v| .{ .literal = .{
-            .meaning = c.Meaning.float64,
-            .val = .{ .double_const = v },
-        } },
-        .dec => |d| .{ .literal = .{
-            .meaning = .{ .decimal = .{ .precision = d.spec.precision, .scale = @intCast(d.spec.scale) } },
-            .val = if (d.spec.precision <= 18) .{ .int_const = @intCast(d.unscaled) } else .{ .wide_const = d.unscaled },
+        .double => |v| .{ .literal = .{ .meaning = c.Meaning.float64, .val = .{ .double_const = v } } },
+        .decimal => |d| .{ .literal = .{
+            .meaning = .{ .decimal = .{ .precision = d.type.precision, .scale = @intCast(d.type.scale) } },
+            .val = if (d.type.precision <= 18)
+                .{ .int_const = @intCast(d.unscaled) }
+            else
+                .{ .wide_const = d.unscaled },
         } },
     };
 }

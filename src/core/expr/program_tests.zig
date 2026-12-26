@@ -19,7 +19,7 @@ const program_check = @import("program_check.zig");
 const plan_facts = @import("plan_facts.zig");
 const schema = @import("../schema.zig");
 const sql_names = @import("sql_names.zig");
-const sql_parser = @import("sql_parser.zig");
+const admit = @import("parse_admit.zig");
 const syntax = @import("syntax.zig");
 const testing = std.testing;
 
@@ -42,10 +42,10 @@ const Built = struct {
 };
 
 fn build(a: std.mem.Allocator, file: *const schema.FileMetaData, sql: []const u8) !Built {
-    const saved = sql_parser.diagnostic_fn;
-    sql_parser.diagnostic_fn = quiet;
-    defer sql_parser.diagnostic_fn = saved;
-    const plan = (try sql_parser.parseSqlPlan(a, sql)).syntax.?;
+    const saved = admit.diagnostic_fn;
+    admit.diagnostic_fn = quiet;
+    defer admit.diagnostic_fn = saved;
+    const plan = (try admit.parseSqlPlan(a, sql)).syntax.?;
     const items = plan.select orelse &.{};
     const select = try selectItems(a, file, items);
     const filter: ?*filter_ast.Filter = if (plan.filter) |f| blk: {
@@ -70,10 +70,10 @@ const BuiltAgg = struct {
 };
 
 fn buildAgg(a: std.mem.Allocator, file: *const schema.FileMetaData, sql: []const u8) !BuiltAgg {
-    const saved = sql_parser.diagnostic_fn;
-    sql_parser.diagnostic_fn = quiet;
-    defer sql_parser.diagnostic_fn = saved;
-    const plan = (try sql_parser.parseSqlPlan(a, sql)).syntax.?;
+    const saved = admit.diagnostic_fn;
+    admit.diagnostic_fn = quiet;
+    defer admit.diagnostic_fn = saved;
+    const plan = (try admit.parseSqlPlan(a, sql)).syntax.?;
     const calls = try a.alloc(agg.AggCall, plan.calls.len);
     for (plan.calls, calls) |call, *out| out.* = try parser.bindAggSyntax(a, call, file, null);
     const keys = try a.alloc(ast.Expr, if (plan.keys) |k| k.len else 0);
@@ -496,10 +496,10 @@ test "properties derive from operands: nullability, lanes, FLOAT typing and inte
 
 /// A row statement's trees, bound as the engine binds them.
 fn bindRows(a: std.mem.Allocator, file: *const schema.FileMetaData, sql: []const u8) !program.RowRoots {
-    const saved = sql_parser.diagnostic_fn;
-    sql_parser.diagnostic_fn = quiet;
-    defer sql_parser.diagnostic_fn = saved;
-    const plan = (try sql_parser.parseSqlPlan(a, sql)).syntax.?;
+    const saved = admit.diagnostic_fn;
+    admit.diagnostic_fn = quiet;
+    defer admit.diagnostic_fn = saved;
+    const plan = (try admit.parseSqlPlan(a, sql)).syntax.?;
     const items = plan.select.?;
     const select = try selectItems(a, file, items);
     const filter: ?*filter_ast.Filter = if (plan.filter) |f| blk: {
@@ -661,9 +661,9 @@ test "a default name is printed by a loop, and stops where it always stopped" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const saved = sql_parser.diagnostic_fn;
-    sql_parser.diagnostic_fn = quiet;
-    defer sql_parser.diagnostic_fn = saved;
+    const saved = admit.diagnostic_fn;
+    admit.diagnostic_fn = quiet;
+    defer admit.diagnostic_fn = saved;
     // 65 terms nest 64 sums, the deepest leaf at the limit; one more term is one level too many. Lowering refuses an
     // expression this deep (until the computed-expression cap goes), so the printer is asked about the parse itself.
     const Shape = struct { terms: usize, nameable: bool };
@@ -681,7 +681,7 @@ test "a default name is printed by a loop, and stops where it always stopped" {
         var msg: [*c]const u8 = null;
         const text = try a.dupeSentinel(u8, sql.items, 0);
         // The text is this test's own, not a user's: nothing admits it, as at every other call that builds its own.
-        const stmts = try sql_parser.parseAll(text.ptr, lp, &msg, null);
+        const stmts = try admit.parseAll(text.ptr, lp, &msg, null, null, 0);
         const root: *c.LpNode = stmts.*.items[0].?;
         const item: *c.LpNode = root.*.u.select.result_columns.items[0].?;
         if (shape.nameable) {

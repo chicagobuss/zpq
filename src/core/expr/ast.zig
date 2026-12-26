@@ -771,23 +771,6 @@ pub const Comparand = enum {
         };
     }
 
-    pub fn of(e: Expr) Comparand {
-        if (e.isBoolean()) return .boolean;
-        if (e.temporal()) |t| return switch (t) {
-            inline else => |unit| @field(Comparand, @tagName(unit)),
-        };
-        if (e.float32() != .none or e.isFloat16()) return .float;
-        return switch (e.typeOf()) {
-            .str => switch (e.bytesKind()) {
-                .uuid => .uuid,
-                .interval => .interval,
-                .text, .blob, .fixed => .string,
-            },
-            .f64 => .double,
-            .i64, .dec => .exact,
-        };
-    }
-
     /// A DATE, TIMESTAMP or TIME.
     pub fn isTime(self: Comparand) bool {
         return switch (self) {
@@ -1631,29 +1614,6 @@ pub const IntType = enum {
     }
 };
 
-/// An expression over the result columns of one group, evaluated once per group after aggregation, never per input
-/// row: arithmetic and `round` over aggregates and literals. Typed as DuckDB types it (`result_program.PostType`).
-pub const PostExpr = union(enum) {
-    /// A result row column, by position in the SELECT list followed by `ResultOrder.hidden`. `mean`: it is an AVG,
-    /// which SQL types DOUBLE, whatever zpq's decimal mean keeps.
-    col: struct { column: usize, mean: bool = false },
-    /// A number literal's text, typed by it (an integer, an exact decimal or a double).
-    number: []const u8,
-    /// `CAST(5 AS BIGINT)`: a number of a type of its own, or NULL. `v` is an integer, or a DECIMAL's unscaled digits.
-    typed: Typed,
-    neg: *const PostExpr,
-    binary: struct { op: PostOp, left: *const PostExpr, right: *const PostExpr },
-    /// `round(value)` or `round(value, digits)`; `digits` is an integer literal.
-    round: struct { value: *const PostExpr, digits: i32 = 0 },
-    abs: *const PostExpr,
-    /// `nullif(value, other)`: `value`, or NULL where it equals `other` (NULL `other` leaves it).
-    nullif: struct { value: *const PostExpr, other: *const PostExpr },
-
-    pub const Typed = struct { type: union(enum) { int: IntType, dec: Dec, float }, v: ?i128 };
-};
-
-pub const PostOp = enum { add, sub, mul, div };
-
 /// ORDER BY / LIMIT / OFFSET applied to an aggregate's finished result rows. Sorting is stable, so ties keep the
 /// order the rows had (first appearance in the input); NULLs sort last in either direction, as in DuckDB, unless a key
 /// says NULLS FIRST.
@@ -1794,19 +1754,13 @@ pub const Having = union(enum) {
 /// apart means no layer has to find it again in the text.
 pub const SelectColumn = struct {
     expr: []const u8,
-    /// Present when a frontend already bound this output expression; text remains a display name.
-    bound_expr: ?Expr = null,
     alias: ?[]const u8 = null,
     /// How a GROUP BY output binds. SQL knows which items aggregate: one does not bind by name but takes the next
     /// aggregate call, in order; any other must equal a GROUP BY key, compared as bound expressions (column, operator,
     /// literal), never as text. The flag forms (`--column-order`) bind names.
-    role: Role = .named,
+    role: @import("syntax.zig").Column.Role = .named,
     /// A `derived` column's expression over other result columns.
-    post: ?*const PostExpr = null,
-
-    /// `derived`: computed from the group's other result columns after aggregation (`sum(a) / sum(b)`), so the scan
-    /// binds nothing for it; the aggregates it reads are hidden columns (`ResultOrder.hidden`).
-    pub const Role = enum { named, key, agg, derived };
+    post: ?*const @import("syntax.zig").PostExpr = null,
 
     /// `name` or `expr AS name`, as a `--column-order` entry spells it. Splits at the last ` AS `.
     pub fn parse(text: []const u8) SelectColumn {

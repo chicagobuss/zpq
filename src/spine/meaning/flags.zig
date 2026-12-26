@@ -7,7 +7,6 @@
 const std = @import("std");
 const lp = @import("liteparser_c");
 const Diag = @import("../../core/diag.zig").Diag;
-const expr_ast = @import("../../core/expr/ast.zig");
 const expr_parser = @import("../../core/expr/parser.zig");
 const filter_ast = @import("../../core/filter/ast.zig");
 const filter_parser = @import("../../core/filter/parser.zig");
@@ -494,7 +493,7 @@ fn buildAggregate(
         if (names.len == 0) return error.UnknownColumn;
         const out = try arena.alloc(*Node, names.len);
         for (names, out) |raw, *dst| {
-            const spec = expr_ast.SelectColumn.parse(raw);
+            const spec: Ordered = .of(raw);
             const expr_name = try tree.unquoteIdent(arena, spec.expr);
             const given: ?[]const u8 = if (spec.alias) |alias| try tree.unquoteIdent(arena, alias) else null;
             const alias_name = given orelse expr_name;
@@ -904,6 +903,18 @@ fn makeResultCol(arena: std.mem.Allocator, mem: Memory, expr: *Node, alias: ?[]c
     } };
     return node;
 }
+
+/// `name` or `expr AS name`, as an entry of `--column-order` says it.
+const Ordered = struct {
+    expr: []const u8,
+    alias: ?[]const u8 = null,
+
+    fn of(text: []const u8) Ordered {
+        const clean = std.mem.trim(u8, text, " ");
+        const as = std.mem.lastIndexOf(u8, clean, " AS ") orelse return .{ .expr = clean };
+        return .{ .expr = std.mem.trim(u8, clean[0..as], " "), .alias = std.mem.trim(u8, clean[as + 4 ..], " ") };
+    }
+};
 
 fn binOpOf(op: filter_ast.Operator) lp.LpBinOp {
     return switch (op) {

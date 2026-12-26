@@ -858,7 +858,7 @@ fn probeOf(
     x: *const BoundExpr,
     members: []const BoundFilter,
     null_member: *bool,
-) error{OutOfMemory}!?filter_ast.ExprIn.Probe {
+) error{OutOfMemory}!?filter_ast.Probe {
     if (readsQuoted(x.meaning()) or x.meaning() == .int96) return null;
     const Member = struct { value: eval_table.ScalarRow, of: *const BoundExpr };
     var found: std.ArrayList(Member) = .empty;
@@ -922,11 +922,11 @@ fn narrowed(
     comptime lane: []const u8,
     arena: std.mem.Allocator,
     wide: []const i128,
-) error{OutOfMemory}!?filter_ast.ExprIn.Probe {
+) error{OutOfMemory}!?filter_ast.Probe {
     var values: std.ArrayList(T) = .empty;
     for (wide) |value| try values.append(arena, std.math.cast(T, value) orelse continue);
     if (values.items.len == 0) return .empty;
-    return @unionInit(filter_ast.ExprIn.Probe, lane, try .init(arena, values.items));
+    return @unionInit(filter_ast.Probe, lane, try .init(arena, values.items));
 }
 
 fn rescaled(value: i128, from: u8, to: u8) ?i128 {

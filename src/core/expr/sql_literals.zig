@@ -7,7 +7,7 @@
 //! with the exact decimal arithmetic here.
 const std = @import("std");
 const calendar = @import("calendar.zig");
-const filters = @import("../filter/parser.zig");
+const constants = @import("../filter/constants.zig");
 
 pub const Error = error{ BadValue, BadInterval, IntervalNotSupported, DistinctNotSupported, OutOfMemory };
 
@@ -120,7 +120,7 @@ pub fn formatTimestamp(allocator: std.mem.Allocator, m: Moment) ![]u8 {
 /// A DATE or TIMESTAMP literal's text as a moment. A timestamp's digits past the microsecond are dropped, as DuckDB's
 /// TIMESTAMP keeps no finer; a DATE takes only the date part, as `CAST('2024-01-01 10:00' AS DATE)` does.
 pub fn parseMoment(text: []const u8, is_date: bool) Error!Moment {
-    const lit = filters.parseDateTimeNs(std.mem.trim(u8, text, " \t")) catch return error.BadValue;
+    const lit = constants.parseDateTimeNs(std.mem.trim(u8, text, " \t")) catch return error.BadValue;
     return calendar.momentFromNs(lit.ns, is_date) orelse error.BadValue;
 }
 

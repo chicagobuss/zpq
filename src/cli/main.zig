@@ -79,19 +79,16 @@ fn emitError(err: anyerror) !void {
 }
 
 pub fn main(init: std.process.Init) void {
-    zpq.core.expr.program_check.begin();
     runMain(init) catch |err| {
         if (err == error.BrokenPipe) exitWith(141);
         zpq.core.remote_url.stderrPrint("zpq: {s}\n", .{zpq.frontend.failureMessage(err)});
         exitWith(1);
     };
-    zpq.core.expr.program_check.flush();
 }
 
 /// Leave with `code` after writing what this process did to the expression program's parity log (a no-op unless that
 /// check is engaged): a refusal is the path on which the log's account of a query is most easily lost.
 fn exitWith(code: u8) noreturn {
-    zpq.core.expr.program_check.flush();
     std.process.exit(code);
 }
 
@@ -109,12 +106,6 @@ fn runMain(init: std.process.Init) !void {
     // And the SQL parser's, before any query is read (a window query is planned before the others).
     if (machine_diagnostics) zpq.core.expr.parse_admit.diagnostic_fn = captureSqlDiagnostic;
     defer zpq.core.expr.parse_admit.diagnostic_fn = null;
-    if (comptime build_options.enable_sql) {
-        if (machine_diagnostics) zpq.core.expr.sql_parser.diagnostic_fn = captureSqlDiagnostic;
-    }
-    defer if (comptime build_options.enable_sql) {
-        zpq.core.expr.sql_parser.diagnostic_fn = null;
-    };
     var iter = if (@import("builtin").os.tag == .windows) try std.process.Args.Iterator.initAllocator(init.minimal.args, gpa) else std.process.Args.Iterator.init(init.minimal.args);
     defer if (@import("builtin").os.tag == .windows) iter.deinit();
     _ = iter.next(); // skip program name
@@ -660,7 +651,7 @@ fn runSpine(
 ) !void {
     const env = init.minimal.environ;
     var admit = admission(options, env);
-    admit.report = if (comptime build_options.enable_sql) zpq.core.expr.sql_parser.diagnostic_fn else zpq.core.expr.parse_admit.diagnostic_fn;
+    admit.report = zpq.core.expr.parse_admit.diagnostic_fn;
     if (options.summary and options.profile_out.summary == .text) {
         diagnosticPrint("zpq query: --summary=json requires --profile-summary=json\n", .{});
         return error.BadArgs;

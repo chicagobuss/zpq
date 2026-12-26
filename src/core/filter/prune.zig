@@ -67,9 +67,6 @@ pub fn pruneRowGroup(
         // LIKE: prefix patterns are stat-prunable via min/max (a future
         // win); conservatively keep for now. Correctness is in eval.
         .like => .unknown,
-        .lookup => |l| pruneLookup(rg, l, file_meta),
-        // Two columns' ranges could prove `a < b` for a whole row group; not yet.
-        .expr, .expr_like, .expr_in, .expr_null_check => .unknown,
         .and_filter, .or_filter => |c| blk: {
             if (c.neverTrue(filter == .and_filter)) break :blk .skip;
             var d = pruneRowGroup(rg, c.children[0], file_meta);
@@ -80,18 +77,6 @@ pub fn pruneRowGroup(
             break :blk d;
         },
     };
-}
-
-/// An INNER or SEMI lookup keeps only rows whose FK is a build key, so a row group whose FK bounds lie outside the build's
-/// key range holds none. ANTI and LEFT keep rows without a match; a composite or text key has no range.
-fn pruneLookup(rg: *const schema.RowGroup, l: ast.Lookup, file_meta: ?*const schema.FileMetaData) Decision {
-    const j = l.join;
-    if (j.kind != .inner and j.kind != .semi) return .unknown;
-    if (j.cols.len != 0 or l.more.len != 0 or (j.domain != .signed and j.domain != .date)) return .unknown;
-    // The bounds below read as signed.
-    if (j.fk_read != .same) return .unknown;
-    const r = integerRange(rg, l.col_idx, file_meta) orelse return .unknown;
-    return if (r[1] < j.lo or r[0] > j.hi) .skip else .unknown;
 }
 
 /// The least and greatest value a row group's footer gives an integer column, read as signed; null where it gives none.
@@ -998,7 +983,6 @@ test "bounds are unreadable under an undeclared column order or an unordered ann
 
 test "full match: per-row-group decisions on a real footer" {
     const metadata = @import("../parquet/metadata.zig");
-    const filter_parser = @import("parser.zig");
     // Unsigned columns prune in unsigned order but are never proven fully matching.
     const bytes = try metadata.readFileSlice("ci/fixtures/parquet/full_match.parquet", testing.allocator);
     defer testing.allocator.free(bytes);
@@ -1017,19 +1001,22 @@ test "full match: per-row-group decisions on a real footer" {
 
     const D = Decision;
     const all: D = .always_match;
-    const cases = [_]struct { filter: []const u8, want: [8]D }{
-        .{ .filter = "ts >= 600", .want = .{ .skip, .skip, .skip, all, all, all, all, all } },
-        .{ .filter = "u >= 600", .want = .{ .skip, .skip, .skip, .keep, .keep, .keep, .keep, .keep } },
-        .{ .filter = "x >= -3", .want = .{ .keep, .keep, .keep, .keep, .keep, .keep, .keep, .keep } },
-        .{ .filter = "n IS NOT NULL", .want = .{ .keep, .skip, .keep, .keep, all, all, all, all } },
+    const at_ts = try metadata.resolveColumn(&meta, "ts");
+    const at_x = try metadata.resolveColumn(&meta, "x");
+    const at_n = try metadata.resolveColumn(&meta, "n");
+    const at_u = try metadata.resolveColumn(&meta, "u");
+    const cases = [_]struct { leaf: ast.Filter, want: [8]D }{
+        .{ .leaf = .{ .int64 = .{ .col_idx = at_ts, .op = .GtEq, .value = 600 } }, .want = .{ .skip, .skip, .skip, all, all, all, all, all } },
+        .{ .leaf = .{ .uint64 = .{ .col_idx = at_u, .op = .GtEq, .value = 600 } }, .want = .{ .skip, .skip, .skip, .keep, .keep, .keep, .keep, .keep } },
+        .{ .leaf = .{ .double = .{ .col_idx = at_x, .op = .GtEq, .value = -3 } }, .want = .{ .keep, .keep, .keep, .keep, .keep, .keep, .keep, .keep } },
+        .{ .leaf = .{ .null_check = .{ .col_idx = at_n, .is_not = true } }, .want = .{ .keep, .skip, .keep, .keep, all, all, all, all } },
     };
-    for (cases) |c| {
-        const f = try filter_parser.parse(arena, c.filter, &meta, null);
+    for (cases, 0..) |c, n| {
         for (meta.row_groups.items, c.want, 0..) |*rg, want, i| {
-            const got = pruneRowGroup(rg, f, &meta);
+            const got = pruneRowGroup(rg, c.leaf, &meta);
             testing.expectEqual(want, got) catch |err| {
-                std.debug.print("{s}: row group {d} decided {s}, want {s}\n", .{
-                    c.filter, i, @tagName(got), @tagName(want),
+                std.debug.print("case {d}: row group {d} decided {s}, want {s}\n", .{
+                    n, i, @tagName(got), @tagName(want),
                 });
                 return err;
             };
@@ -1039,7 +1026,6 @@ test "full match: per-row-group decisions on a real footer" {
 
 test "unsigned columns: row-group decisions read bounds unsigned" {
     const metadata = @import("../parquet/metadata.zig");
-    const filter_parser = @import("parser.zig");
     const bytes = try metadata.readFileSlice("ci/fixtures/parquet/unsigned_order.parquet", testing.allocator);
     defer testing.allocator.free(bytes);
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
@@ -1048,20 +1034,22 @@ test "unsigned columns: row-group decisions read bounds unsigned" {
     const meta = try metadata.open(arena, bytes);
 
     const D = Decision;
-    const cases = [_]struct { filter: []const u8, want: [4]D }{
-        .{ .filter = "u32 >= 3000000000", .want = .{ .skip, .skip, .keep, .keep } },
-        .{ .filter = "u32 < 256", .want = .{ .keep, .skip, .skip, .skip } },
-        .{ .filter = "u64 >= 18446744073709551360", .want = .{ .skip, .skip, .skip, .keep } },
-        .{ .filter = "u64 = 9223372036854775808", .want = .{ .skip, .keep, .skip, .skip } },
-        .{ .filter = "n32 IS NULL", .want = .{ .keep, .keep, .keep, .always_match } },
+    const at_u32 = try metadata.resolveColumn(&meta, "u32");
+    const at_u64 = try metadata.resolveColumn(&meta, "u64");
+    const at_n32 = try metadata.resolveColumn(&meta, "n32");
+    const cases = [_]struct { leaf: ast.Filter, want: [4]D }{
+        .{ .leaf = .{ .uint64 = .{ .col_idx = at_u32, .op = .GtEq, .value = 3000000000 } }, .want = .{ .skip, .skip, .keep, .keep } },
+        .{ .leaf = .{ .uint64 = .{ .col_idx = at_u32, .op = .Lt, .value = 256 } }, .want = .{ .keep, .skip, .skip, .skip } },
+        .{ .leaf = .{ .uint64 = .{ .col_idx = at_u64, .op = .GtEq, .value = 18446744073709551360 } }, .want = .{ .skip, .skip, .skip, .keep } },
+        .{ .leaf = .{ .uint64 = .{ .col_idx = at_u64, .op = .Eq, .value = 9223372036854775808 } }, .want = .{ .skip, .keep, .skip, .skip } },
+        .{ .leaf = .{ .null_check = .{ .col_idx = at_n32, .is_not = false } }, .want = .{ .keep, .keep, .keep, .always_match } },
     };
-    for (cases) |c| {
-        const f = try filter_parser.parse(arena, c.filter, &meta, null);
+    for (cases, 0..) |c, n| {
         for (meta.row_groups.items, c.want, 0..) |*rg, want, i| {
-            const got = pruneRowGroup(rg, f, &meta);
+            const got = pruneRowGroup(rg, c.leaf, &meta);
             testing.expectEqual(want, got) catch |err| {
-                std.debug.print("{s}: row group {d} decided {s}, want {s}\n", .{
-                    c.filter, i, @tagName(got), @tagName(want),
+                std.debug.print("case {d}: row group {d} decided {s}, want {s}\n", .{
+                    n, i, @tagName(got), @tagName(want),
                 });
                 return err;
             };

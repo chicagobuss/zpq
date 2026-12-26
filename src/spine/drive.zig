@@ -28,6 +28,9 @@ pub const Host = struct {
     allocator: std.mem.Allocator,
     /// What the query holds already and keeps to the end. It is part of every attempt's budget.
     held: usize = 0,
+    /// UPDATE keeps a growing list of matches after the attempt ends. Its parent budget
+    /// counts those positions and every block the attempt borrows, including large mappings.
+    parent: ?*ledger.SharedBudget = null,
     /// What it holds beside that and can do without. It goes before any attempt is refused memory.
     spare: ?ledger.Spare = null,
     open: c.Open,
@@ -177,7 +180,8 @@ fn attempt(host: Host, r: *c.Run, spec: *const c.Attempt, sink: c.Sink) !void {
     r.summary = .{};
     fillInputs(r);
     shapes.forget();
-    var budget: ledger.SharedBudget = .{ .limit = spec.budget.peak };
+    if (host.parent != null) std.debug.assert(host.held == 0 and host.spare == null);
+    var budget: ledger.SharedBudget = .{ .limit = spec.budget.peak, .parent = host.parent };
     budget.force(host.held);
     var loan: ?ledger.Loan = if (host.spare) |spare| .{ .spare = spare, .budget = &budget } else null;
     defer std.debug.assert(budget.used.load(.monotonic) == host.held);

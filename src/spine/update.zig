@@ -100,7 +100,6 @@ pub const Statement = struct {
         scan_all: bool,
         sink: contract.Sink,
     ) !contract.Summary {
-        const gpa = self.charged.allocator();
         const facts = source.facts orelse return error.BadMetadata;
         const rows = facts.rows orelse return error.BadMetadata;
         const bound = try update.positions(&self.programs, source, self.where);
@@ -108,10 +107,11 @@ pub const Statement = struct {
             .memory = self.budget.limit,
             .scan_all = scan_all,
         });
-        var state: contract.Run = .{ .plan = &plan };
+        // The reader reports how many groups it skipped only when it collects counters.
+        var state: contract.Run = .{ .plan = &plan, .timed = true };
         try drive.run(.{
-            .allocator = gpa,
-            .held = self.budget.used.load(.monotonic),
+            .allocator = self.charged.child,
+            .parent = &self.budget,
             .open = read.open,
             .start = work.start,
         }, &state, sink);

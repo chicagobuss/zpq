@@ -10677,3 +10677,88 @@ test "engine types: LIKE, ILIKE, and string_agg share one text rule across bare 
     _ = try fq.run(a, sink.sink());
     try t.expectEqualStrings("{\"n\":1}\n", aw.written());
 }
+
+test "hinted rewrites for make_date, lag/lead with interior NULLs, and FLOAT 0.1 return the right rows" {
+    const t = std.testing;
+    var tmp = @import("../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const fields = [_]C.Field{
+        .{ .name = "id", .meaning = C.Meaning.int64 },
+        .{ .name = "days", .meaning = C.Meaning.int64, .nullable = true },
+        .{ .name = "d", .meaning = .date, .nullable = true },
+        .{ .name = "b", .meaning = .boolean, .nullable = true },
+        .{ .name = "f", .meaning = C.Meaning.float32, .nullable = true },
+    };
+    // Rows: id=1 (days=-1, d=2020-01-01, b=false, f=0.1),
+    //       id=2 (days=0, d=NULL, b=NULL, f=0.3),
+    //       id=3 (days=19782, d=2020-01-03, b=true, f=1.5).
+    const f_vals = [_]f64{ @as(f32, 0.1), @as(f32, 0.3), @as(f32, 1.5) };
+    try writeParquetFile(a, tmp.dir, "hints.parquet", &fields, .{ .len = 3, .columns = &.{
+        .{ .data = .{ .int = &.{ 1, 2, 3 } } },
+        .{ .data = .{ .int = &.{ -1, 0, 19782 } }, .valid = &.{0b111} },
+        .{ .data = .{ .int = &.{ 18262, 0, 18264 } }, .valid = &.{0b101} },
+        .{ .data = .{ .boolean = &.{ false, false, true } }, .valid = &.{0b101} },
+        .{ .data = .{ .double = &f_vals }, .valid = &.{0b111} },
+    } });
+    const path = try tmp.dir.realPathFileAlloc(futex_io, "hints.parquet", a);
+
+    // 1. make_date hint produces a real DATE (formats as YYYY-MM-DD and compares with DATE literals).
+    const md_text = try std.fmt.allocPrint(
+        a,
+        "SELECT id, CAST(CAST(epoch_ms(CAST(days AS BIGINT) * 86400000) AS DATE) AS VARCHAR) AS s " ++
+            "FROM '{s}' ORDER BY id",
+        .{path},
+    );
+    try t.expectEqualStrings(
+        "{\"id\":1,\"s\":\"1969-12-31\"}\n{\"id\":2,\"s\":\"1970-01-01\"}\n{\"id\":3,\"s\":\"2024-02-29\"}\n",
+        try runJsonl(a, md_text, 1),
+    );
+    const md_cmp = try std.fmt.allocPrint(
+        a,
+        "SELECT id FROM '{s}' WHERE CAST(epoch_ms(CAST(days AS BIGINT) * 86400000) AS DATE) > DATE '1970-01-02'",
+        .{path},
+    );
+    try t.expectEqualStrings("{\"id\":3}\n", try runJsonl(a, md_cmp, 1));
+
+    // 2. lag/lead CASE hint substitutes only where there is no row, preserving interior NULLs.
+    const lag_d = try std.fmt.allocPrint(
+        a,
+        "SELECT id, CAST(CASE WHEN lag(1, 1) OVER (ORDER BY id) IS NULL THEN DATE '2000-01-01' " ++
+            "ELSE lag(d, 1) OVER (ORDER BY id) END AS VARCHAR) AS s FROM '{s}' ORDER BY id",
+        .{path},
+    );
+    try t.expectEqualStrings(
+        "{\"id\":1,\"s\":\"2000-01-01\"}\n{\"id\":2,\"s\":\"2020-01-01\"}\n{\"id\":3,\"s\":null}\n",
+        try runJsonl(a, lag_d, 1),
+    );
+    const lead_d = try std.fmt.allocPrint(
+        a,
+        "SELECT id, CAST(CASE WHEN lead(1, 1) OVER (ORDER BY id) IS NULL THEN DATE '2000-01-01' " ++
+            "ELSE lead(d, 1) OVER (ORDER BY id) END AS VARCHAR) AS s FROM '{s}' ORDER BY id",
+        .{path},
+    );
+    try t.expectEqualStrings(
+        "{\"id\":1,\"s\":null}\n{\"id\":2,\"s\":\"2020-01-03\"}\n{\"id\":3,\"s\":\"2000-01-01\"}\n",
+        try runJsonl(a, lead_d, 1),
+    );
+    const lag_b = try std.fmt.allocPrint(
+        a,
+        "SELECT id, CASE WHEN lag(1, 1) OVER (ORDER BY id) IS NULL THEN TRUE " ++
+            "ELSE lag(b, 1) OVER (ORDER BY id) END AS x FROM '{s}' ORDER BY id",
+        .{path},
+    );
+    try t.expectEqualStrings(
+        "{\"id\":1,\"x\":true}\n{\"id\":2,\"x\":false}\n{\"id\":3,\"x\":null}\n",
+        try runJsonl(a, lag_b, 1),
+    );
+
+    // 3. FLOAT filter hint: plain 0.1 matches FLOAT 0.1, whereas 0.1e0 does not.
+    const f_plain = try std.fmt.allocPrint(a, "SELECT id FROM '{s}' WHERE f = 0.1", .{path});
+    try t.expectEqualStrings("{\"id\":1}\n", try runJsonl(a, f_plain, 1));
+    const f_sci = try std.fmt.allocPrint(a, "SELECT id FROM '{s}' WHERE f = 0.1e0", .{path});
+    try t.expectEqualStrings("", try runJsonl(a, f_sci, 1));
+}

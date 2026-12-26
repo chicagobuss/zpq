@@ -3544,7 +3544,12 @@ const Binder = struct {
                     .away => |by| .{ .away = .{
                         .arg = arg,
                         .by = by,
-                        .other = if (args.len > 2) try b.otherwise(relation, args[2], meaning) else null,
+                        .other = if (args.len > 2) try b.otherwise(
+                            relation,
+                            args[2],
+                            meaning,
+                            if (std.ascii.eqlIgnoreCase(name, "lead")) "lead" else "lag",
+                        ) else null,
                     } },
                     .nth => |place| .{ .nth = .{ .arg = arg, .n = place.n, .from_end = place.from_end } },
                     else => unreachable,
@@ -3614,13 +3619,69 @@ const Binder = struct {
     }
 
     /// What `lag` and `lead` answer where there is no such row: a value of the argument's type, written in the query.
-    fn otherwise(b: *Binder, relation: c.RelationId, node: *Node, to: c.Meaning) !?c.ProgramId {
+    fn otherwise(
+        b: *Binder,
+        relation: c.RelationId,
+        node: *Node,
+        to: c.Meaning,
+        fn_name: []const u8,
+    ) !?c.ProgramId {
         if (node.kind == lp.LP_EXPR_LITERAL_NULL) return null;
         const number = if (node.kind == lp.LP_EXPR_UNARY_OP and node.u.unary.op == lp.LP_UOP_MINUS) node.u.unary.operand else node;
         switch (number.*.kind) {
             lp.LP_EXPR_LITERAL_INT, lp.LP_EXPR_LITERAL_FLOAT => {},
             lp.LP_EXPR_LITERAL_STRING => if (number != node) return error.WindowDefaultType,
-            else => return b.refusedWindow("the default of lag / lead must be a literal", .{}),
+            else => {
+                const typed_or_bool_lit = node.kind == lp.LP_EXPR_LITERAL_BOOL or
+                    (node.kind == lp.LP_EXPR_CAST and if (node.u.cast.expr) |inner| switch (inner.*.kind) {
+                        lp.LP_EXPR_LITERAL_STRING,
+                        lp.LP_EXPR_LITERAL_INT,
+                        lp.LP_EXPR_LITERAL_FLOAT,
+                        lp.LP_EXPR_LITERAL_BOOL,
+                        lp.LP_EXPR_LITERAL_NULL,
+                        => true,
+                        else => false,
+                    } else false);
+                if (typed_or_bool_lit) return switch (to) {
+                    .date, .boolean, .int96 => b.refusedWindow(
+                        "the default of {s} cannot be a DATE, TIMESTAMP or BOOLEAN; " ++
+                            "write CASE WHEN {s}(1, n) OVER (...) IS NULL THEN x ELSE {s}(col, n) OVER (...) END",
+                        .{ fn_name, fn_name, fn_name },
+                    ),
+                    .timestamp => |cl| if (!cl.utc and cl.unit != .nanos)
+                        b.refusedWindow(
+                            "the default of {s} cannot be a DATE, TIMESTAMP or BOOLEAN; " ++
+                                "write CASE WHEN {s}(1, n) OVER (...) IS NULL THEN x ELSE {s}(col, n) OVER (...) END",
+                            .{ fn_name, fn_name, fn_name },
+                        )
+                    else
+                        b.refusedWindow("the default of lag / lead can only be NULL for a column of this type", .{}),
+                    .int => b.refusedWindow(
+                        "the default of lag / lead takes only NULL or a plain integer literal without a CAST, " ++
+                            "such as 0",
+                        .{},
+                    ),
+                    .float => b.refusedWindow(
+                        "the default of lag / lead takes only NULL or a plain number literal without a CAST, " ++
+                            "such as 0.0",
+                        .{},
+                    ),
+                    .decimal => b.refusedWindow(
+                        "the default of lag / lead takes only NULL or a plain number literal without a CAST",
+                        .{},
+                    ),
+                    .text => b.refusedWindow(
+                        "the default of lag / lead takes only NULL or a plain string literal without a CAST, " ++
+                            "such as 'none'",
+                        .{},
+                    ),
+                    else => b.refusedWindow(
+                        "the default of lag / lead can only be NULL for a column of this type",
+                        .{},
+                    ),
+                };
+                return b.refusedWindow("the default of lag / lead must be a literal", .{});
+            },
         }
         const id = try b.value(relation, node);
         const written = b.programs.of(id).field.meaning;

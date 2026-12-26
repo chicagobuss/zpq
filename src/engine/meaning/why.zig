@@ -133,7 +133,7 @@ pub fn unfitCall(d: *Diag, name: []const u8, args: []const Unfit) void {
     for (if (target == null) args else args[0..@min(1, args.len)], 0..) |arg, i| {
         if (i > 0) what.append(", ");
         arg.show(&what);
-        unfit.add(arg.is(), arg.text != null);
+        unfit.add(arg.is(), arg.text != null, arg.meaning == .int and arg.meaning.lane() == .int);
     }
     if (target) |ty| for ([_][]const u8{ " AS ", ty }) |part| what.append(part);
     what.append(")");

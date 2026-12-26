@@ -1565,6 +1565,31 @@ test "plan: what a window can't be asked for says so" {
         .{ "nth_value(a, 0) OVER (ORDER BY a)", NotSupported, "the n of nth_value must be at least 1" },
         .{ "lag(a, d) OVER (ORDER BY a)", NotSupported, "the offset of lag / lead must be a whole number" },
         .{ "lag(a, 1, a) OVER (ORDER BY a)", NotSupported, "the default of lag / lead must be a literal" },
+        .{
+            "lag(a, 1, CAST(a AS INTEGER)) OVER (ORDER BY a)",
+            NotSupported,
+            "the default of lag / lead must be a literal",
+        },
+        .{
+            "lag(a, 1, DATE '2000-01-01') OVER (ORDER BY a)",
+            NotSupported,
+            "plain integer literal without a CAST, such as 0",
+        },
+        .{
+            "lag(b, 1, CAST('q' AS VARCHAR)) OVER (ORDER BY a)",
+            NotSupported,
+            "plain string literal without a CAST, such as 'none'",
+        },
+        .{
+            "lag(f, 1, TRUE) OVER (ORDER BY a)",
+            NotSupported,
+            "CASE WHEN lag(1, n) OVER (...) IS NULL THEN x ELSE lag(col, n) OVER (...) END",
+        },
+        .{
+            "lead(f, 1, FALSE) OVER (ORDER BY a)",
+            NotSupported,
+            "CASE WHEN lead(1, n) OVER (...) IS NULL THEN x ELSE lead(col, n) OVER (...) END",
+        },
         .{ "lag(a, 1, 99999999999999999999) OVER (ORDER BY a)", error.WindowDefaultType, "" },
         .{ "lag(a, 1, 1.5) OVER (ORDER BY a)", error.WindowDefaultType, "" },
         .{ "lag(b, 1, 2) OVER (ORDER BY a)", error.WindowDefaultType, "" },
@@ -5186,6 +5211,178 @@ test "plan: native typed literals and INTERVAL parse with DuckDB rules and keep 
         var diag: Diag = .{};
         var p: Programs = .{ .arena = a, .parse = parse, .diag = &diag };
         try t.expectError(case.err, bind.bind(a, &p, .{ .describe = Lit.desc }, case.sql, .{}));
+    }
+
+    // 7. Actionable messages for filter CAST('NaN'/'Inf' AS DOUBLE), TIMESTAMPTZ literals, and make_date(CAST(...)).
+    const ReportBuf = struct {
+        buf: [512]u8 = undefined,
+        len: usize = 0,
+        fn write(ctx: ?*anyopaque, msg: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            const n = @min(msg.len, self.buf.len - self.len);
+            @memcpy(self.buf[self.len..][0..n], msg[0..n]);
+            self.len += n;
+        }
+        fn report(self: *@This()) @import("../core/remote_url.zig").Report {
+            return .{ .context = self, .write = write };
+        }
+    };
+    for ([_]struct { sql: []const u8, want: []const u8 }{
+        .{
+            .sql = "SELECT id FROM lit WHERE id = CAST('NaN' AS DOUBLE)",
+            .want = "CAST(col AS VARCHAR) = 'nan'",
+        },
+        .{
+            .sql = "SELECT id FROM lit WHERE id = CAST('Inf' AS DOUBLE)",
+            .want = "1e400 or -1e400",
+        },
+        .{
+            .sql = "SELECT id FROM lit WHERE id = CAST(1.5 AS DOUBLE)",
+            .want = "write a number literal such as 1.5e0",
+        },
+        .{
+            .sql = "SELECT id FROM lit WHERE id = CAST(0.1 AS FLOAT)",
+            .want = "compare a FLOAT column with the plain number, such as 0.1",
+        },
+        .{
+            .sql = "SELECT id FROM lit WHERE id = CAST(0.1 AS REAL)",
+            .want = "compare a FLOAT column with the plain number, such as 0.1",
+        },
+        .{
+            .sql = "SELECT id FROM lit WHERE id = CAST(0.1 AS FLOAT4)",
+            .want = "compare a FLOAT column with the plain number, such as 0.1",
+        },
+        .{
+            .sql = "SELECT id FROM lit WHERE ts_u > TIMESTAMPTZ '2024-01-05 00:00:00+00'",
+            .want = "UTC TIMESTAMP without an offset",
+        },
+    }) |case| {
+        var rb: ReportBuf = .{};
+        var diag: Diag = .{};
+        var p: Programs = .{ .arena = a, .parse = parse, .diag = &diag, .report = rb.report() };
+        try t.expectError(error.BadValue, bind.bind(a, &p, .{ .describe = Lit.desc }, case.sql, .{}));
+        try t.expect(std.mem.indexOf(u8, rb.buf[0..rb.len], case.want) != null);
+    }
+    // Speculative folding in `IS NULL` must not emit a diagnostic when the query succeeds.
+    {
+        var rb: ReportBuf = .{};
+        var p: Programs = .{ .arena = a, .parse = parse, .report = rb.report() };
+        const q = "SELECT id FROM lit WHERE CAST('NaN' AS DOUBLE) IS NULL";
+        _ = try bind.bind(a, &p, .{ .describe = Lit.desc }, q, .{});
+        try t.expectEqual(@as(usize, 0), rb.len);
+    }
+    // 1-arg make_date on CAST/BIGINT and date literals explains what to write instead; VARCHAR columns do not.
+    for ([_][]const u8{
+        "SELECT make_date(CAST(id AS INTEGER)) AS x FROM lit",
+        "SELECT make_date(id) AS x FROM lit",
+    }) |sql| {
+        var diag: Diag = .{};
+        var p: Programs = .{ .arena = a, .parse = parse, .diag = &diag };
+        try t.expectError(error.TypeMismatch, bind.bind(a, &p, .{ .describe = Lit.desc }, sql, .{}));
+        const want = "CAST(epoch_ms(CAST(days AS BIGINT) * 86400000) AS DATE)";
+        try t.expect(std.mem.indexOf(u8, diag.detail.type_mismatch.hint, want) != null);
+    }
+    {
+        var diag: Diag = .{};
+        var p: Programs = .{ .arena = a, .parse = parse, .diag = &diag };
+        const sql = "SELECT make_date('2024-01-01') AS x FROM lit";
+        try t.expectError(error.TypeMismatch, bind.bind(a, &p, .{ .describe = Lit.desc }, sql, .{}));
+        try t.expect(std.mem.indexOf(u8, diag.detail.type_mismatch.hint, "DATE 'YYYY-MM-DD'") != null);
+    }
+    // lag/lead typed default hints follow the column type (DATE/TIMESTAMP/BOOLEAN vs NULL-only vs numbers/text).
+    const WinTypes = struct {
+        const s: c.Schema = &.{
+            .{ .name = "id", .meaning = c.Meaning.int64 },
+            .{ .name = "d", .meaning = .date, .nullable = true },
+            .{ .name = "ts", .meaning = .{ .timestamp = .{ .unit = .micros, .utc = false } }, .nullable = true },
+            .{ .name = "ts_ns", .meaning = .{ .timestamp = .{ .unit = .nanos, .utc = false } }, .nullable = true },
+            .{ .name = "tz", .meaning = .{ .timestamp = .{ .unit = .micros, .utc = true } }, .nullable = true },
+            .{ .name = "u", .meaning = .uuid, .nullable = true },
+            .{ .name = "js", .meaning = .json, .nullable = true },
+            .{ .name = "f", .meaning = c.Meaning.float32, .nullable = true },
+            .{ .name = "dec", .meaning = .{ .decimal = .{ .precision = 9, .scale = 2 } }, .nullable = true },
+        };
+        fn desc(_: ?*anyopaque, _: std.mem.Allocator, _: []const u8) !c.Source {
+            return .{ .name = "wt", .schema = s, .versions = &.{"1"}, .replayable = true };
+        }
+    };
+    for ([_]struct { sql: []const u8, want: []const u8 }{
+        .{
+            .sql = "SELECT lag(d, 1, DATE '2000-01-01') OVER (ORDER BY id) AS x FROM wt",
+            .want = "CASE WHEN lag(1, n) OVER (...) IS NULL THEN x ELSE lag(col, n) OVER (...) END",
+        },
+        .{
+            .sql = "SELECT lead(ts, 1, TIMESTAMP '2000-01-01 00:00:00') OVER (ORDER BY id) AS x FROM wt",
+            .want = "CASE WHEN lead(1, n) OVER (...) IS NULL THEN x ELSE lead(col, n) OVER (...) END",
+        },
+        .{
+            .sql = "SELECT lag(tz, 1, DATE '2000-01-01') OVER (ORDER BY id) AS x FROM wt",
+            .want = "can only be NULL for a column of this type",
+        },
+        .{
+            .sql = "SELECT lag(ts_ns, 1, TIMESTAMP '2000-01-01 00:00:00') OVER (ORDER BY id) AS x FROM wt",
+            .want = "can only be NULL for a column of this type",
+        },
+        .{
+            .sql = "SELECT lag(u, 1, DATE '2000-01-01') OVER (ORDER BY id) AS x FROM wt",
+            .want = "can only be NULL for a column of this type",
+        },
+        .{
+            .sql = "SELECT lag(js, 1, TRUE) OVER (ORDER BY id) AS x FROM wt",
+            .want = "can only be NULL for a column of this type",
+        },
+        .{
+            .sql = "SELECT lag(f, 1, CAST(1.5 AS DOUBLE)) OVER (ORDER BY id) AS x FROM wt",
+            .want = "plain number literal without a CAST, such as 0.0",
+        },
+        .{
+            .sql = "SELECT lag(dec, 1, CAST(1.1 AS DECIMAL(9, 2))) OVER (ORDER BY id) AS x FROM wt",
+            .want = "plain number literal without a CAST",
+        },
+    }) |case| {
+        var diag: Diag = .{};
+        var p: Programs = .{ .arena = a, .parse = parse, .diag = &diag };
+        try t.expectError(error.WindowNotSupported, bind.bind(a, &p, .{ .describe = WinTypes.desc }, case.sql, .{}));
+        try t.expect(std.mem.indexOf(u8, diag.detail.refused.get(), case.want) != null);
+    }
+    // CAST(FLOAT expression AS VARCHAR) names FLOAT as the reason and suggests CAST(... AS DOUBLE).
+    const Flt = struct {
+        const s: c.Schema = &.{
+            .{ .name = "f", .meaning = c.Meaning.float32, .nullable = true },
+            .{ .name = "s", .meaning = .text, .nullable = true },
+        };
+        fn desc(_: ?*anyopaque, _: std.mem.Allocator, _: []const u8) !c.Source {
+            return .{ .name = "flt", .schema = s, .versions = &.{"1"}, .replayable = true };
+        }
+    };
+    {
+        var diag: Diag = .{};
+        var p: Programs = .{ .arena = a, .parse = parse, .diag = &diag };
+        const sql = "SELECT make_date(s) AS x FROM flt";
+        try t.expectError(error.TypeMismatch, bind.bind(a, &p, .{ .describe = Flt.desc }, sql, .{}));
+        try t.expectEqualStrings("", diag.detail.type_mismatch.hint);
+    }
+    for ([_][]const u8{
+        "SELECT CAST(f + 1.0 AS VARCHAR) AS x FROM flt",
+        "SELECT CAST(round(f, 1) AS VARCHAR) AS x FROM flt",
+        "SELECT CAST(f * 2 AS VARCHAR) AS x FROM flt",
+        "SELECT CAST(abs(f) AS VARCHAR) AS x FROM flt",
+        "SELECT CAST(coalesce(f, 0.0) AS VARCHAR) AS x FROM flt",
+        "SELECT TRY_CAST(f + 1.0 AS VARCHAR) AS x FROM flt",
+    }) |sql| {
+        var diag: Diag = .{};
+        var p: Programs = .{ .arena = a, .parse = parse, .diag = &diag };
+        try t.expectError(error.TypeMismatch, bind.bind(a, &p, .{ .describe = Flt.desc }, sql, .{}));
+        try t.expect(std.mem.indexOf(u8, diag.detail.type_mismatch.what.get(), "FLOAT expression") != null);
+        const hint = diag.detail.type_mismatch.hint;
+        try t.expect(std.mem.indexOf(u8, hint, "CAST the FLOAT to DOUBLE first") != null);
+    }
+    for ([_][]const u8{
+        "SELECT CAST(f AS VARCHAR) AS x FROM flt",
+        "SELECT CAST(CAST(f AS DOUBLE) + 1.0 AS VARCHAR) AS x FROM flt",
+    }) |sql| {
+        var p: Programs = .{ .arena = a, .parse = parse };
+        _ = try bind.bind(a, &p, .{ .describe = Flt.desc }, sql, .{});
     }
 }
 

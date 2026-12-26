@@ -751,6 +751,17 @@ pub const Lower = struct {
             if (is_ms and @mod(at.micros, 1000) != 0) return error.BadValue;
             return if (is_date) .{ .date = at } else .{ .timestamp = at };
         }
+        if (std.ascii.eqlIgnoreCase(base, "timestamptz") or
+            std.ascii.eqlIgnoreCase(base, "timestamptz_ns") or
+            std.ascii.eqlIgnoreCase(base, "timestamp with time zone"))
+        {
+            self.report.print(
+                "sql: zpq has no TIMESTAMPTZ literal; write a UTC TIMESTAMP without an offset, " ++
+                    "e.g. TIMESTAMP '2024-01-05 00:00:00'\n",
+                .{},
+            );
+            return error.BadValue;
+        }
         // A TRY_CAST to a number folds to no literal here.
         if (lenient) return error.BadValue;
         if (intTarget(type_text)) |t| return if (child == .int and t.holds(child.int.v))
@@ -758,6 +769,34 @@ pub const Lower = struct {
         else
             error.BadValue;
         if (child == .text and std.ascii.eqlIgnoreCase(type_text, "VARCHAR")) return child;
+        if (floatCastKind(base)) |fc| {
+            if (child == .text) {
+                const trimmed = std.mem.trim(u8, child.text, " \t\r\n");
+                if (isSpecialFloat(trimmed, "nan", "nan")) {
+                    self.report.print(
+                        "sql: a filter does not fold NaN casts; test NaN with col > 1e400, " ++
+                            "CAST(col AS VARCHAR) = 'nan', or --filter 'col = nan'\n",
+                        .{},
+                    );
+                    return error.BadValue;
+                }
+                if (isSpecialFloat(trimmed, "inf", "infinity")) {
+                    self.report.print(
+                        "sql: a filter does not fold Inf casts; use 1e400 or -1e400, " ++
+                            "CAST(col AS VARCHAR) = 'inf', or --filter 'col = inf'\n",
+                        .{},
+                    );
+                    return error.BadValue;
+                }
+            }
+            self.report.print("{s}\n", .{switch (fc) {
+                .float32 => "sql: a filter does not fold CAST(... AS FLOAT); " ++
+                    "compare a FLOAT column with the plain number, such as 0.1",
+                .float64 => "sql: a filter does not fold CAST(... AS DOUBLE); " ++
+                    "write a number literal such as 1.5e0",
+            }});
+            return error.BadValue;
+        }
         const target = decTarget(type_text) orelse return error.BadValue;
         // A string takes an exponent; a bare literal with one is a DOUBLE in DuckDB, and no exact decimal.
         const source = switch (child) {
@@ -767,6 +806,23 @@ pub const Lower = struct {
         const at_scale = source.rescale(target.scale) orelse return error.BadValue;
         if (at_scale.digits() > target.precision) return error.BadValue;
         return .{ .typed_dec = .{ .v = at_scale, .precision = target.precision } };
+    }
+
+    const FloatCast = enum { float32, float64 };
+
+    fn floatCastKind(base: []const u8) ?FloatCast {
+        for ([_][]const u8{ "DOUBLE", "DOUBLE PRECISION", "FLOAT8" }) |n| {
+            if (std.ascii.eqlIgnoreCase(base, n)) return .float64;
+        }
+        for ([_][]const u8{ "FLOAT", "FLOAT4", "REAL" }) |n| {
+            if (std.ascii.eqlIgnoreCase(base, n)) return .float32;
+        }
+        return null;
+    }
+
+    fn isSpecialFloat(text: []const u8, short: []const u8, long: []const u8) bool {
+        const body = if (text.len > 0 and (text[0] == '+' or text[0] == '-')) text[1..] else text;
+        return std.ascii.eqlIgnoreCase(body, short) or std.ascii.eqlIgnoreCase(body, long);
     }
 
     fn decTarget(type_text: []const u8) ?ast.Dec {
@@ -852,7 +908,11 @@ pub const Lower = struct {
     /// Whether `node` is the cast of a literal, to a value.
     fn foldsToValue(self: *Lower, node: *const c.LpNode) error{OutOfMemory}!bool {
         if (node.kind != c.LP_EXPR_CAST) return false;
-        _ = self.constant(node) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else false;
+        var silent = self.*;
+        silent.report = .{ .write = struct {
+            fn ignore(_: ?*anyopaque, _: []const u8) void {}
+        }.ignore };
+        _ = silent.constant(node) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else false;
         return true;
     }
 

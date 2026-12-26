@@ -913,7 +913,16 @@ fn bindCastTextNode(
         return makeEvalOrNull(ctx.arena, .text, &.{child}, h);
     }
     const bare_col = child == .col;
-    if (!bare_col and child.involvesFloat()) return error.TypeMismatch;
+    if (!bare_col and child.involvesFloat()) {
+        if (ctx.diag) |d| if (d.detail == .none) {
+            const label = if (lenient) "TRY_CAST(FLOAT expression AS VARCHAR)" else "CAST(FLOAT expression AS VARCHAR)";
+            d.detail = .{ .type_mismatch = .{
+                .what = .of(label),
+                .hint = "CAST the FLOAT to DOUBLE first, e.g. CAST(CAST(f AS DOUBLE) + 1.0 AS VARCHAR)",
+            } };
+        };
+        return error.TypeMismatch;
+    }
     if (eval_table.bindFuncWith(.cast_text, &.{child.operand()}, .{ .cast_text = .{ .lenient = lenient, .bare_col = bare_col } })) |bound| {
         return wrapCall1Arena(ctx.arena, bound, child, h);
     }

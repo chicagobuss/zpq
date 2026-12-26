@@ -422,14 +422,16 @@ pub const Unfit = struct {
     interval: bool = false,
     uuid: bool = false,
     string: bool = false,
+    int_lane: bool = false,
     /// Whether the query writes the first one, or a later one, as a text.
     first_text: bool = false,
     later_text: bool = false,
 
-    pub fn add(a: *Unfit, is: Comparand, constant_text: bool) void {
+    pub fn add(a: *Unfit, is: Comparand, constant_text: bool, int_lane: bool) void {
         if (is == .interval) a.interval = true;
         if (is == .uuid) a.uuid = true;
         if (is == .string) a.string = true;
+        if (int_lane) a.int_lane = true;
         if (constant_text and a.n == 0) a.first_text = true;
         if (constant_text and a.n > 0) a.later_text = true;
         a.n += 1;
@@ -451,6 +453,14 @@ pub const Unfit = struct {
                 "only a DATE, a TIMESTAMP or a constant text casts to DATE or TIMESTAMP",
             // A VARCHAR casts to these, so it's a BLOB.
             .cast_i8, .cast_i16, .cast_i32, .cast_i64, .cast_double => if (a.string) Comparand.blob_hint else "",
+            .make_date => if (a.n == 1 and a.int_lane)
+                "1-argument make_date does not take BIGINT, UINTEGER, or function/CAST results;\n" ++
+                    "  write CAST(epoch_ms(CAST(days AS BIGINT) * 86400000) AS DATE), or make_date(year, month, day)"
+            else if (a.n == 1 and a.first_text)
+                "make_date takes days since 1970-01-01 or (year, month, day);\n" ++
+                    "  for a date string, write DATE 'YYYY-MM-DD' or CAST('YYYY-MM-DD' AS DATE)"
+            else
+                "",
             // The part comes first and the times after it; the other functions take the time first.
             .date_diff, .date_trunc, .date_part => if (a.later_text) untyped else "",
             .strftime, .epoch, .epoch_ms, .to_epoch_ms, .to_epoch_us, .to_epoch_ns, .date_name, .last_day => if (a.first_text) untyped else "",

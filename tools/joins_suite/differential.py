@@ -21,9 +21,12 @@ Shapes (pick with --shapes; default all):
   fails        a join whose right-hand key fails for some rows (a division, a cast), beside other joins, EXISTS and IN
                that leave few rows or none, and a condition that can fail on a table with keys of two columns
   ors          an OR above inner and LEFT joins, whose branches speak of one table, of two or of all three
+  held         [NOT] EXISTS with more conditions than the key, one or two of them, and counts over a LEFT JOIN, with far
+               more rows on the right. The left ones are none to somewhat too many to be held in place of the right ones.
 
-`late`, `types` and `fails` run at 1, 2, 4 and 16 workers and `ors` at 1 and 4, the last two with --scan-all too. All have
-to say the same, be it an answer or an error, also where DuckDB refuses the query.
+`late`, `types`, `fails` and `held` run at 1, 2, 4 and 16 workers and `ors` at 1 and 4, the last three with --scan-all too.
+All have to say the same, in the same order, be it an answer or an error, also where DuckDB refuses the query. And `held` has to have
+such a plan.
 
 Usage:
   python3 tools/joins_suite/differential.py --zpq zig-out/bin/zpq [--duckdb PATH] [--seeds 1-12] [--queries 40]
@@ -42,8 +45,11 @@ STRS = ['', 'a', 'A', 'ab', 'abc', 'abd', 'a ', ' a', 'key', 'key0', 'key00', 'k
         'ключ', 'ключи', '日本', '日本語', 'ß', 'ss', 'é', 'é', 'emoji😀', 'emoji😀😀']  # é and é: NFC vs NFD
 SHAPES = ['inner', 'star', 'snow', 'left', 'semi', 'semidup', 'anti', 'derived', 'nullpay', 'strkey', 'composite',
           'self', 'rows', 'exists', 'globfk', 'late', 'types',
-          'fails', 'ors']
-JOBS = {'late': [1, 2, 4, 16], 'types': [1, 2, 4, 16], 'fails': [1, 2, 4, 16], 'ors': [1, 4]}
+          'fails', 'ors', 'held']
+JOBS = {'late': [1, 2, 4, 16], 'types': [1, 2, 4, 16], 'fails': [1, 2, 4, 16], 'ors': [1, 4],
+        'held': [1, 2, 4, 16]}
+PLANS = {'held': 'with what comes by'}  # what --explain has to say
+MET = 40000  # rows on the right in `held`: up to half as many can be held
 
 
 def lit(s):
@@ -61,6 +67,8 @@ def params(seed):
          'strs': r.sample(STRS, r.randint(6, len(STRS)))}
     # Drawn after all others, for the same reason.
     p |= {'many': r.randint(16500, 24000), 'twice': r.randint(1, 6), 'fits': r.random() < 0.3}
+    p |= {'held': r.choice([0, 1, 63, 64, 65, 1023, 1024, 1025, 2500, 9000, MET // 2 - 1, MET // 2, MET // 2 + 1, MET]),
+          'nulls': r.choice([0, 1, 2, 9]), 'met': r.choice([0.002, 0.1, 1])}
     # INTEGER only when every generated key fits: an FK spans lo - 3 .. lo + nd + 3, every other key lies inside that.
     fits = -2147483648 <= lo - 3 and lo + p['nd'] + 3 <= 2147483647
     p['kt'] = 'INTEGER' if int32 and fits else 'BIGINT'
@@ -124,6 +132,13 @@ COPY (SELECT 160001 + i AS v, CASE WHEN i % 7 = 0 THEN 1 ELSE 500 END AS k,
   (CASE WHEN i % 7 = 0 OR {p['fits']} THEN i::HUGEINT ELSE 18446744073709551615 END)::UBIGINT AS n FROM range(0, 20000) t(i))
   TO '{T}/t_c.parquet' (FORMAT PARQUET);
 COPY (SELECT unnest([1, 2, 3, 4, 5, 500, NULL])::BIGINT AS k, unnest([1, 1, 1, 1, 1, 2, 1]) AS g) TO '{T}/few.parquet' (FORMAT PARQUET);
+COPY (SELECT i AS id, CASE WHEN i % 97 < {p['nulls']} THEN NULL ELSE (random() * 3000)::BIGINT END AS k,
+  CASE WHEN i < {p['nulls']} THEN NULL ELSE (i * 7919) % 65537 END AS u, CASE WHEN i % 89 < {p['nulls']} THEN NULL ELSE 't' || (i % 500) END AS t,
+  't' || i AS ut, {nul(0.2, '(random() * 3)::INTEGER')} AS s, i % 5 AS g FROM range(0, {max(p['held'], 1)}) t(i) WHERE {p['held']} > 0)
+  TO '{T}/held.parquet' (FORMAT PARQUET, ROW_GROUP_SIZE 2048);
+COPY (SELECT {nul(0.05, f"CASE WHEN random() < {p['met']} THEN (random() * 3000)::BIGINT ELSE 90000 + i END")} AS k,
+  {nul(0.05, "'t' || (random() * 600 / {})::BIGINT".format(p['met']))} AS t, {nul(0.2, '(random() * 3)::INTEGER')} AS s,
+  {nul(0.3, "'v' || i")} AS v, i AS n FROM range(0, {MET}) t(i)) TO '{T}/met.parquet' (FORMAT PARQUET, ROW_GROUP_SIZE 10000);
 """
 
 
@@ -361,6 +376,28 @@ def queries(seed, p, T, count, shapes):
             key = r.choice(['d.pk', 'd.pk', 'd.pk + 0 // (d.w - 6)'])
             sql = (f"SELECT {what} FROM {F} f {kind()} {D} d ON f.fk = {key} {kind()} {S} s ON {r.choice(['f.fk2', 'd.nk'])} = s.pk3 "
                    f"WHERE {r.choice(['', 'f.q <> 5 AND '])}({ors}){tail}")
+        elif shape == 'held':
+            H, M = f"'{T}/held.parquet'", f"'{T}/met.parquet'"
+            on = r.choice(['m.k = h.k', 'm.k = h.k', 'm.t = h.t', 'm.t = h.t AND m.k = h.k'])
+            rest = lambda: r.choice(['m.s <> h.s', 'm.s < h.s', 'm.s <> h.s AND m.n % 3 = 0', 'm.v <> h.t', '(m.s = h.s OR h.g = 1)'])
+            form = r.choice(['rows', 'rows', 'two', 'two', 'groups', 'joined', 'count', 'count', 'counts', 'of-counts', 'twice'])
+            one = lambda: f"{r.choice(['', 'NOT '])}EXISTS (SELECT 1 FROM {M} m WHERE {on} AND {rest()})"
+            w = [c for c in [r.choice(['h.id >= 0', 'h.id >= 0', 'h.g < 3', 'h.g = h.s AND h.g <> h.s', 'h.s IS NULL'])] if c]
+            u = r.choice(['h.u', 'h.ut'])
+            left = f"{H} h LEFT JOIN {M} m ON {'m.k = h.u' if u == 'h.u' else 'm.t = h.ut'}{r.choice(['', ' AND m.s = 1', ' AND m.n % 2 = 0', ' AND m.s > h.s'])}"
+            if form in ('rows', 'two', 'groups', 'joined'):
+                w += [one() for _ in range(2 if form == 'two' else 1)]
+                frm = f"{H} h" + (f" LEFT JOIN '{T}/places.parquet' p ON p.k = h.g" if form == 'joined' else '')
+                sql = (f"SELECT h.g, count(*) AS n, min(h.id) AS lo FROM {frm}{wh()} GROUP BY h.g ORDER BY h.g" if form == 'groups' else
+                       f"SELECT h.id, h.k, h.t{', p.name' if form == 'joined' else ''} FROM {frm}{wh()}{r.choice(['', ' ORDER BY h.id DESC', ' ORDER BY h.g, h.id'])}")
+            elif form == 'count':
+                sql = f"SELECT {u}, count(m.v) AS n FROM {left}{wh()} GROUP BY {u}"
+            elif form == 'counts':
+                sql = f"SELECT h.g, {u} AS u, count(*) AS r, count(m.v) AS n, count(m.s) AS ns FROM {left}{wh()} GROUP BY h.g, {u} ORDER BY u NULLS FIRST, h.g"
+            elif form == 'of-counts':
+                sql = f"SELECT n, count(*) AS c FROM (SELECT {u} AS u, count(m.s) AS n FROM {left}{wh()} GROUP BY {u}) x GROUP BY n ORDER BY n"
+            else:   # keys that are there twice: the plan has it, the rows say no
+                sql = f"SELECT h.k, count(*) AS r, count(m.v) AS n FROM {H} h LEFT JOIN {M} m ON m.k = h.k{wh()} GROUP BY h.k"
         else:  # exists
             form = r.choice(['exists', 'not-exists', 'not-in', 'in', 'exists-cond', 'not-exists-str', 'both', 'bare', 'in-join',
                              'named', 'implicit'])
@@ -443,14 +480,19 @@ def main():
             if q['shape'] in JOBS:   # an answer must not go by the number of workers, nor may whether there is one
                 said = {j: (z['rc'], z['out'], common.first_line(z['err'])) for j in JOBS[q['shape']]
                         for z in [common.run_zpq(args.zpq, q['sql'], threads=j, timeout=args.timeout)]}
-                if q['shape'] in ('fails', 'ors'):
+                if q['shape'] in ('fails', 'ors', 'held'):
                     z = common.run_zpq(args.zpq, q['sql'], timeout=args.timeout, extra=['--scan-all'])
                     said['--scan-all'] = (z['rc'], z['out'], common.first_line(z['err']))
+                if q['shape'] in PLANS:
+                    z = common.run_cmd([args.zpq, 'query', '--explain', '--query', q['sql']])
+                    if PLANS[q['shape']] not in z['out']:
+                        said['plan'] = None
                 if len(set(said.values())) > 1:
+                    why = 'has no such plan' if 'plan' in said else 'goes by the workers or by --scan-all'
                     total['wrong'] += 1
                     by_shape[q['shape']]['wrong'] += 1
-                    fails.append(dict(q, seed=seed, cls='wrong', detail='goes by the workers or by --scan-all'))
-                    print(f"WRONG  {q['id']} goes by the workers or by --scan-all\n  {q['sql']}", flush=True)
+                    fails.append(dict(q, seed=seed, cls='wrong', detail=why))
+                    print(f"WRONG  {q['id']} {why}\n  {q['sql']}", flush=True)
                     continue
             if d['rc'] != 0:
                 duck_err += 1

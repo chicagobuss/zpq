@@ -20,6 +20,7 @@ fn dispatch(step: c.Step, products: []const c.Product, lease: c.Lease, workers: 
             .keep => @import("work/join_keep.zig").start,
             .keep_if, .pair => @import("work/join.zig").startProbe,
         },
+        .marks => @import("work/join_marks.zig").start,
         .sort => |sort| if (sort.inPlace()) @import("work/full_sort.zig").start else @import("work/top_n.zig").start,
         .window => @import("work/window.zig").start,
         .limit => @import("work/limit.zig").start,

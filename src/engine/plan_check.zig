@@ -248,6 +248,8 @@ const Check = struct {
             }
         } else if (T == c.Sealed(c.Matches)) {
             if (try v.producerOp(value.step) != .build) return error.WrongProduct;
+        } else if (T == c.Sealed(c.StoredRows)) {
+            if (try v.producerOp(value.step) != .marks) return error.WrongProduct;
         } else if (T == c.Sealed(c.MergeableGroups)) {
             switch (try v.producerOp(value.step)) {
                 .group => |g| if (g.purpose != .regroup) return error.WrongProduct,

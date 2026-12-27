@@ -78,7 +78,10 @@ python3 tools/joins_suite/differential.py --zpq zig-out/bin/zpq --seeds 1-12 --q
 | types | files of one table that store a column as INTEGER, BIGINT and UBIGINT, where some values are past the BIGINT maximum |
 | fails | a join whose right-hand key fails for some rows, beside joins, EXISTS and IN that leave few rows or none |
 | ors | an OR above inner and LEFT joins whose branches speak of one table, of two or of all three |
+| held | [NOT] EXISTS with conditions beside the key, one or two of them, and counts over a LEFT JOIN, with a left table of none up to as many rows as the right one; NULL and duplicate keys on both sides |
 
-`late`, `types` and `fails` run at 1, 2, 4 and 16 workers and `ors` at 1 and 4, the last two with `--scan-all` too. If the answer or the error changes with that, the outcome is `wrong`.
+`late`, `types`, `fails` and `held` run at 1, 2, 4 and 16 workers and `ors` at 1 and 4, the last three with `--scan-all` too.
+If the answer, its order or the error changes with that, the outcome is `wrong`. So it is if the plan of a `held` query holds the right
+side alone.
 
 Tables go under `--dir`, or `$ZPQ_TEST_PARQUET_DIR/joins-differential` when that isn't given. They are removed afterwards unless you pass `--keep`. The last line is the score, and above it is a table of classes by shape.

@@ -47,6 +47,10 @@ pub const Settings = struct {
     largest_read: bool = false,
     /// The query ends with a grouping, and its groups go to another program before they are finished.
     sends: bool = false,
+    /// Where the plan's first attempts go, `attempts_aside` of them, if a join may be turned round (`Turn`). Without
+    /// such a place none is. Its owner can take it back before the attempt after them, so that they cost that one no
+    /// memory.
+    aside: ?*std.heap.ArenaAllocator = null,
     /// Parse admission policy; defaults to DuckDB's expression depth limit.
     admit: ?Programs.Admit = .{},
     far: Far = .{},
@@ -88,6 +92,8 @@ const fewer_cells = 16 << 20;
 /// Sets for the values of each group are quick as long as the groups themselves stay in a worker's own cache. That is
 /// so with up to about so many different keys in each row group. All together have a few times as many.
 const most_with_sets = 4096;
+/// If joins may be turned round: one that holds the right rows if few of them are left, and one that turns.
+pub const attempts_aside = 2;
 
 pub fn choose(arena: std.mem.Allocator, bound: *const c.Bound, programs: *Programs, settings: Settings) !c.Plan {
     return planFrom(arena, bound, programs, settings, null);
@@ -130,9 +136,11 @@ fn planFrom(
         .far = settings.far,
         .readers = try arena.alloc(usize, bound.relations.len),
         .again = try arena.alloc(bool, bound.relations.len),
+        .turned = try arena.alloc(bool, bound.relations.len),
         .guesses = try Guess.all(arena, bound, programs),
     };
     @memset(p.again, false);
+    @memset(p.turned, false);
     p.count();
     if (borrowed != null) {
         const only = try arena.alloc(c.Attempt, 1);
@@ -240,35 +248,65 @@ fn planFrom(
     // the rows. Only the rows say that. So it comes first where they can be read twice for little, and before it takes
     // long it gives way to the usual one, in which all workers tell the values of one group apart. It has the same rows
     // in the same order. It can also follow a count of the keys before distinct texts.
-    if ((quick.items.len == 0 or text_counts) and !p.sends and bound.on_pairs == null and p.allReadQuickly())
-        try quick.append(arena, .{ .root = bound.root, .tries = true });
+    const rereads = !p.sends and bound.on_pairs == null and p.allReadQuickly();
+    // A join holds its right side. Where the left one turns out to have far fewer rows, it is less work to hold that.
+    // This goes by the rows that come, and before any goes out, so it can begin with that and still give way to the
+    // others.
+    const may_turn = rereads and quick.items.len == 0 and !p.scan_all and !settings.one_form and @sizeOf(usize) >= 8;
+    var aside = if (may_turn) settings.aside else null;
+    if (rereads and (quick.items.len == 0 or text_counts)) try quick.append(arena, .{ .root = bound.root, .tries = true });
     try quick.append(arena, usual);
     try quick.appendSlice(arena, later.items);
     try spare.append(arena, usual);
+    // This one says which joins those are. It is made once more when the others are.
+    if (aside) |room| if (try p.turnedRound(settings, room) == null) {
+        aside = null;
+    };
     var planned = try p.planned(settings, quick.items, spare.items);
     // All forms of the query leave out the same, so that one can go on where another has handed out rows. What they don't
     // have in common, none of them does. If that isn't about the keys of a table, it is the form that goes.
     var without: usize = 0;
-    var same_trust = false;
-    while (try planned.unlike(&p)) |unlike| {
-        const other, const belief = unlike;
-        const columns: []const c.ColumnId = switch (belief.by) {
-            .keys => |its| try arena.dupe(c.ColumnId, &.{its.column}),
-            .keys_held => |its| its.columns,
-            else => &.{},
-        };
-        if (columns.len > 0 and !p.isApart(belief.source, columns)) {
-            try p.apart.append(arena, .{ .source = belief.source, .columns = columns });
-        } else if (other.root == quick.items[0].root) {
-            without = 1;
-        } else if (!p.strict) {
-            p.strict = true;
+    const same_trust = while (true) {
+        if (try planned.unlike(&p)) |unlike| {
+            const other, const belief = unlike;
+            const columns: []const c.ColumnId = switch (belief.by) {
+                .keys => |its| try arena.dupe(c.ColumnId, &.{its.column}),
+                .keys_held => |its| its.columns,
+                else => &.{},
+            };
+            if (columns.len > 0 and !p.isApart(belief.source, columns)) {
+                try p.apart.append(arena, .{ .source = belief.source, .columns = columns });
+            } else if (other.root == quick.items[0].root) {
+                without = 1;
+            } else if (!p.strict) {
+                p.strict = true;
+            } else {
+                if (std.debug.runtime_safety) unreachable;
+                break false;
+            }
         } else {
-            if (std.debug.runtime_safety) unreachable;
-            break;
+            const room = aside orelse break true;
+            aside = null;
+            if (try p.turnedRound(settings, room)) |first| {
+                const like = for (first) |one| {
+                    if (try trust.unlikeInFooters(room.allocator(), programs, one, planned.usual(&p).?) != null) break false;
+                } else true;
+                if (like) {
+                    const its: [attempts_aside]Way = .{
+                        .{ .root = bound.root, .turns = .if_many },
+                        .{ .root = bound.root, .turns = .yes },
+                    };
+                    try planned.ways.insertSlice(arena, 0, &its);
+                    try planned.attempts.insertSlice(arena, 0, &first);
+                    planned.usually += its.len;
+                    break true;
+                }
+                _ = room.reset(.free_all);
+            }
+            @memset(p.turned, false);
         }
         planned = try p.planned(settings, quick.items[without..], spare.items[without..]);
-    } else same_trust = true;
+    };
     const ways = planned.ways.items;
     const usually = planned.usually;
     const usual_at = for (ways, 0..) |way, i| {
@@ -283,10 +321,11 @@ fn planFrom(
         const next = i + 1;
         const len = if (i < usually) usually else ways.len;
         const last = ways[len - 1];
-        if (way.top != null or way.tries or way.root != last.root) {
+        if (way.top != null or way.tries or way.turns != .no or way.root != last.root) {
             // If the counts of all keys leave too many of them, cells do so too, and the usual way makes groups of the values.
             const target = if (one.budget.fixed or !way.inCells() and !(splits and i < usual_at)) next else if (i < usual_at) usual_at else first_fixed;
-            const same_rows = (way.top != null or way.tries) and !way.asksFooters() and !ways[target].asksFooters();
+            const same_rows = !way.asksFooters() and !ways[target].asksFooters() and
+                (way.top != null or way.tries or way.turns != .no);
             try edges.append(arena, .{ .reason = .proof, .target = target, .same_rows = same_rows });
         }
         // Nothing in the rows of one way depends on workers or sizes, so the next can go on where this one ended. Where
@@ -304,8 +343,8 @@ fn planFrom(
         if (again or to_sets) try edges.append(arena, .{ .reason = .capacity, .target = next, .same_rows = true });
         var other_way = next + @intFromBool(again or to_sets);
         while (other_way < len and ways[other_way].unused) other_way += 1;
-        if ((counts or way.tries) and other_way < same)
-            try edges.append(arena, .{ .reason = .capacity, .target = other_way, .same_rows = way.tries });
+        if ((counts or way.tries or way.turns != .no) and other_way < same)
+            try edges.append(arena, .{ .reason = .capacity, .target = other_way, .same_rows = way.tries or way.turns != .no });
         if (same < len) try edges.append(arena, .{ .reason = .capacity, .target = same, .same_rows = true });
         if (usually < ways.len and i < usually) {
             const goes_on = !way.asksFooters() and same_trust;
@@ -334,14 +373,19 @@ const Planned = struct {
     /// What the reads of one form leave something out by and those of the usual one don't, or the other way round. One
     /// attempt of each with free sizes stands for all of it: neither workers nor sizes have a say in that.
     fn unlike(all: *const Planned, p: *const Planner) !?struct { Way, trust.Belief } {
-        var usual: ?c.Attempt = null;
-        for (all.ways.items, all.attempts.items) |way, one| {
-            if (way.root == p.bound.root and speaksForForm(way, one)) usual = one;
-        }
         for (all.ways.items, all.attempts.items) |way, one| if (way.root != p.bound.root and speaksForForm(way, one)) {
-            if (try trust.unlike(p.arena, p.programs, one, usual.?)) |belief| return .{ way, belief };
+            if (try trust.unlike(p.arena, p.programs, one, all.usual(p).?)) |belief| return .{ way, belief };
         };
         return null;
+    }
+
+    /// The attempt that speaks for the query as it stands.
+    fn usual(all: *const Planned, p: *const Planner) ?c.Attempt {
+        var last: ?c.Attempt = null;
+        for (all.ways.items, all.attempts.items) |way, one| {
+            if (way.root == p.bound.root and speaksForForm(way, one)) last = one;
+        }
+        return last;
     }
 
     /// Those that look for some groups first read more, and what they hand out goes by the same. And those that read again
@@ -357,6 +401,9 @@ const Way = struct {
     top: ?Top = null,
     /// Whether DISTINCT values wait even if that may be too much for one worker. In the usual way after it they don't.
     tries: bool = false,
+    /// Whether joins are turned round (`Turn`), or would be if many right rows are left. `Planner.turnedRound` makes
+    /// both.
+    turns: enum { no, if_many, yes } = .no,
 
     /// Whether it is only there so that a plan holds the same at every limit (`appendFree`). No attempt leads to it.
     unused: bool = false,
@@ -407,6 +454,33 @@ const Top = struct {
         how: c.CellsPlan.How,
         values: ?struct { of: c.ProgramId, most: u64 },
     };
+};
+
+/// Joins that hold their left rows while the right ones come by. See `c.MarksPlan`.
+const Turn = struct {
+    /// What comes out: the last of the joins, or the groups that are made of it.
+    id: c.RelationId,
+    /// What is held, and which columns of it.
+    base: c.RelationId,
+    needed: []bool,
+    most: u64,
+    /// Several can follow each other over the same rows if they go by the same keys. `left`: for each column of its
+    /// left side the held one.
+    joins: []const struct { id: c.RelationId, left: []const usize },
+    counts: ?@FieldType(@FieldType(c.MarksPlan, "does"), "count"),
+    /// The steps that are there by now.
+    held: c.StepId = undefined,
+    after: ?c.Sealed(c.StoredRows) = null,
+
+    /// So many times as many rows the right sides have to have, by their files, or it isn't worth it.
+    const least_times = 2;
+    /// If a filter leaves no more than one of so many right rows, they are few enough to be held.
+    const few_of = 32;
+
+    /// What shows how many there will be: so many rows, and more in a large table.
+    fn shown(all: u64) u64 {
+        return @max(1 << 12, all / 256);
+    }
 };
 
 /// A column as it stands in a source, which `relation` reads.
@@ -520,6 +594,10 @@ const Planner = struct {
     /// `Way.tries`, and whether there is such an attempt, since there are such values.
     tries: bool = false,
     tried: bool = false,
+    /// `Way.turns`. By relation: whether it is a join that such an attempt turns round. The keys of its right side
+    /// aren't there in time to cut the left one by, so nobody does.
+    turns: @FieldType(Way, "turns") = .no,
+    turned: []bool,
     /// Whether an attempt that counts the rows of each key first gives way to the usual one if a few of the groups that are
     /// left have most of the rows.
     yields: bool = false,
@@ -548,6 +626,42 @@ const Planner = struct {
     phases: std.ArrayList(c.Phase) = .empty,
     /// The reads of the attempt at hand that belong to a relation in `again`.
     read_again: std.ArrayList(c.StepId) = .empty,
+
+    /// The attempts for joins that may be turned round, in `room` alone, or null if there are no such joins, or no
+    /// memory for it. What was there before is gone.
+    fn turnedRound(p: *Planner, settings: Settings, room: *std.heap.ArenaAllocator) !?[attempts_aside]c.Attempt {
+        _ = room.reset(.free_all);
+        const own = p.arena;
+        defer p.arena = own;
+        p.arena = room.allocator();
+        p.workers = @max(1, settings.workers);
+        p.fixed = false;
+        p.top = null;
+        p.tries = false;
+        p.root = p.bound.root;
+        p.scalars = p.bound.scalars;
+        @memset(p.again, false);
+        defer p.turns = .no;
+        p.count();
+        return p.attemptsAside() catch |err| {
+            _ = room.reset(.free_all);
+            return if (err == error.OutOfMemory) null else err;
+        } orelse {
+            _ = room.reset(.free_all);
+            return null;
+        };
+    }
+
+    fn attemptsAside(p: *Planner) !?[attempts_aside]c.Attempt {
+        p.turns = .yes;
+        const turned = try p.attempt();
+        if (std.mem.indexOfScalar(bool, p.turned, true) == null) return null;
+        // Like the usual one, but for what it does if there are many rows.
+        p.turns = .if_many;
+        p.splits = true;
+        defer p.splits = false;
+        return .{ try p.attempt(), turned };
+    }
 
     fn planned(p: *Planner, settings: Settings, quick: []const Way, spare: []const Way) !Planned {
         var all: Planned = .{};
@@ -802,6 +916,8 @@ const Planner = struct {
         finish_rows: struct { id: c.RelationId, rows: c.RowsPlan },
         finish_join_right: struct { id: c.RelationId, join: c.Join, out: []const c.ProbePlan.From, reads: []const c.ProbePlan.From },
         finish_join_left: struct { id: c.RelationId, join: c.Join, probe: c.ProbePlan },
+        finish_held: *Turn,
+        finish_marks: struct { turn: *Turn, join: usize },
         finish_union: struct { id: c.RelationId, count: usize },
         finish_group: struct { id: c.RelationId, over: c.RelationId, grouping: c.Grouping, top: ?Top, again: bool = false },
         finish_regroup: struct { id: c.RelationId, regrouping: c.Regrouping },
@@ -823,6 +939,11 @@ const Planner = struct {
                     try vals.append(p.arena, try p.arm(done));
                     continue;
                 }
+                if (p.turns == .yes) if (try p.turnOf(id)) |turn| {
+                    try frames.append(p.arena, .{ .finish_held = turn });
+                    try frames.append(p.arena, .{ .visit = turn.base });
+                    continue;
+                };
                 switch (relation.does) {
                     // What several others read is worked out once. A source is cheaper to read again than to keep.
                     .source => try vals.append(p.arena, try p.arm(try p.read(id))),
@@ -925,6 +1046,11 @@ const Planner = struct {
                 const does = try p.buildOtherSide(f.join, relation.inputs[1], right_from, &.{ f.out, f.reads });
                 const probe: c.ProbePlan = .{ .keys = f.join.left_keys, .does = does, .out = f.out, .reads = f.reads };
                 p.held[f.id.index()] = probe.held();
+                if (p.turns == .if_many and p.turned[f.id.index()]) {
+                    const op = &p.steps.items[probe.held().index()].op;
+                    const all = p.mostRowsOf(relation.inputs[1]).?;
+                    op.build.most = .{ .share = .{ .shown = Turn.shown(all), .part = 1, .of = Turn.few_of } };
+                }
                 try frames.append(p.arena, .{ .finish_join_left = .{ .id = f.id, .join = f.join, .probe = probe } });
                 try frames.append(p.arena, .{ .visit = relation.inputs[0] });
             },
@@ -936,7 +1062,7 @@ const Planner = struct {
                     const asks = try p.step(f.id, &.{held}, .{ .probe = f.probe });
                     const early = !p.scan_all and !p.canHaveFailed(one.*);
                     const drops = f.join.kind == .inner or f.join.kind == .semi;
-                    const narrows = drops and f.join.left_keys.len == 1 and !f.join.had_more_keys and !p.strict;
+                    const narrows = drops and !p.turned[f.id.index()] and f.join.left_keys.len == 1 and !f.join.had_more_keys and !p.strict;
                     if (early and narrows) {
                         const key = p.programs.of(f.join.left_keys[0]);
                         if (key.does == .column) try p.narrowToKeys(one[0..1], relation.inputs[0], key.does.column, held, f.join.again);
@@ -954,6 +1080,21 @@ const Planner = struct {
                     try one.steps.append(p.arena, asks);
                 }
                 try vals.append(p.arena, try p.sealIfShared(f.id, from));
+            },
+            .finish_held => |turn| {
+                try p.holdLeft(turn, vals.pop().?);
+                var n = turn.joins.len;
+                while (n > 0) {
+                    n -= 1;
+                    try frames.append(p.arena, .{ .finish_marks = .{ .turn = turn, .join = n } });
+                    try frames.append(p.arena, .{ .visit = p.relationAt(turn.joins[n].id).inputs[1] });
+                }
+            },
+            .finish_marks => |f| {
+                const done = try p.markBy(f.turn, f.join, vals.pop().?);
+                if (f.join + 1 < f.turn.joins.len) continue;
+                p.sealed[f.turn.id.index()] = done;
+                try vals.append(p.arena, try p.arm(done));
             },
             .finish_union => |f| {
                 const start = vals.items.len - f.count;
@@ -1222,6 +1363,167 @@ const Planner = struct {
         };
     }
 
+    /// How joins are turned round so that relation `id` comes out. Null if it isn't made by one that can be. EXISTS
+    /// that asks for no more than a key holds hardly anything as it is.
+    fn turnOf(p: *Planner, id: c.RelationId) !?*Turn {
+        const relation = p.relationAt(id);
+        const last = switch (relation.does) {
+            .join => id,
+            .group => if (p.regroups(id) or p.readers[relation.inputs[0].index()] != 1) return null else relation.inputs[0],
+            else => return null,
+        };
+        if (p.relationAt(last).does != .join) return null;
+        const marks = relation.does == .join;
+        var ids: std.ArrayList(c.RelationId) = .empty;
+        var rows: u64 = 0;
+        var at = last;
+        while (true) {
+            const one = p.relationAt(at);
+            if (one.does != .join) break;
+            const join = one.does.join;
+            const fits = if (marks) (join.kind == .semi or join.kind == .anti) and join.residual != null else join.kind == .left;
+            if (!fits or p.programs.joinCanFail(join)) break;
+            if (ids.items.len > 0 and (p.readers[at.index()] != 1 or !p.sameKeys(ids.getLast(), at))) break;
+            rows +|= p.mostRowsOf(one.inputs[1]) orelse break;
+            try ids.append(p.arena, at);
+            at = one.inputs[0];
+            if (!marks) break;
+        }
+        const most = rows / Turn.least_times;
+        if (ids.items.len == 0 or most == 0 or !p.leavesOut(at) and p.mostRowsOf(at) orelse 0 > most) return null;
+        std.mem.reverse(c.RelationId, ids.items);
+
+        const needed = try p.arena.alloc(bool, p.relationAt(at).schema.len);
+        @memset(needed, false);
+        const joins = try p.arena.alloc(std.meta.Child(@FieldType(Turn, "joins")), ids.items.len);
+        var left = try p.arena.alloc(usize, needed.len);
+        for (left, 0..) |*column, slot| column.* = slot;
+        for (joins, ids.items) |*one, own| {
+            one.* = .{ .id = own, .left = left };
+            const join = p.relationAt(own).does.join;
+            if (join.residual) |residual| for (p.programs.of(residual).reads) |slot| {
+                if (slot < left.len) needed[left[slot]] = true;
+            };
+            if (marks) left = try heldOf(p.arena, left, join.out.?);
+        }
+        const counts = if (marks) null else try p.countOf(relation.does.group, p.relationAt(last).does.join, left.len) orelse return null;
+        for (if (counts) |of| of.keys else left) |slot| needed[slot] = true;
+        const turn = try p.arena.create(Turn);
+        turn.* = .{ .id = id, .base = at, .needed = needed, .most = most, .joins = joins, .counts = counts };
+        return turn;
+    }
+
+    fn heldOf(arena: std.mem.Allocator, left: []const usize, out: []const usize) ![]usize {
+        const held = try arena.alloc(usize, out.len);
+        for (held, out) |*one, slot| one.* = left[slot];
+        return held;
+    }
+
+    /// Whether join `next` looks for the same columns of the same rows as join `id`, its left side.
+    fn sameKeys(p: *const Planner, next: c.RelationId, id: c.RelationId) bool {
+        const its = p.relationAt(next).does.join.left_keys;
+        const join = p.relationAt(id).does.join;
+        if (its.len != join.left_keys.len) return false;
+        return for (its, join.left_keys) |one, other| {
+            const x, const y = .{ p.programs.of(one).does, p.programs.of(other).does };
+            if (x != .column or y != .column or join.out.?[x.column] != y.column) break false;
+        } else true;
+    }
+
+    /// No more rows than this can come, by the files.
+    fn mostRowsOf(p: *const Planner, id: c.RelationId) ?u64 {
+        const relation = p.relationAt(id);
+        return switch (relation.does) {
+            .source => |source| (p.sourceAt(source.id).facts orelse return null).rows,
+            .rows => p.mostRowsOf(relation.inputs[0]),
+            .join => |join| if (join.kind == .inner or join.kind == .left) null else p.mostRowsOf(relation.inputs[0]),
+            else => null,
+        };
+    }
+
+    /// How to count for each row of the left side of `join` what `grouping` asks. Null if one group can have several of
+    /// them although no two have the same keys, or if it asks for anything else. A DOUBLE has two zeros that are one
+    /// key.
+    fn countOf(p: *const Planner, grouping: c.Grouping, join: c.Join, width: usize) !@FieldType(Turn, "counts") {
+        const keys = try p.arena.alloc(usize, grouping.keys.len);
+        for (keys, grouping.keys) |*slot, key| {
+            const program = p.programs.of(key);
+            if (program.does != .column or program.field.lane() == .double) return null;
+            slot.* = join.out.?[program.does.column];
+            if (slot.* >= width) return null;
+        }
+        for (join.left_keys) |key| {
+            const program = p.programs.of(key);
+            if (program.does != .column or std.mem.indexOfScalar(usize, keys, program.does.column) == null) return null;
+        }
+        const of = try p.arena.alloc(?usize, grouping.calls.len);
+        for (of, grouping.calls) |*column, call| {
+            if (call.kind != .count or call.distinct or call.filter != null) return null;
+            column.* = null;
+            const program = p.programs.of(call.arg orelse continue);
+            if (program.does != .column) return null;
+            const slot = join.out.?[program.does.column];
+            if (slot < width) return null;
+            column.* = slot - width;
+        }
+        return .{ .keys = keys, .of = of };
+    }
+
+    /// The phase that seals the left rows of these joins, unless there are too many.
+    fn holdLeft(p: *Planner, turn: *Turn, from: []const Draft) !void {
+        for (turn.joins) |one| p.turned[one.id.index()] = true;
+        const keys = p.relationAt(turn.joins[0].id).does.join.left_keys;
+        var holds: std.ArrayList(usize) = .empty;
+        for (turn.needed, 0..) |one, slot| if (one) try holds.append(p.arena, slot);
+        // How many rows the read passes, if it is one. What is joined to them hardly makes them more.
+        var come: u64 = 0;
+        if (from.len == 1) if (p.readOf(from[0])) |its| if (p.sourceAt(its.op.read.source).facts) |facts| {
+            // Of the others the footers can't say anything yet.
+            var cuts: std.ArrayList(c.Cut) = .empty;
+            for (its.op.read.cuts) |cut| if (cut == .column) try cuts.append(p.arena, cut);
+            if (try facts.left(cuts.items)) |left| come = left.most;
+        };
+        turn.held = try p.phase(from, turn.base, &.{}, .{ .build = .{
+            .keys = keys,
+            .holds = holds.items,
+            .key_slots = try p.slotsOf(keys, turn.needed),
+            .once = turn.counts != null,
+            .most = .{
+                .rows = turn.most,
+                .share = if (come > turn.most) .{ .shown = Turn.shown(come), .part = turn.most, .of = come } else null,
+            },
+        } });
+    }
+
+    /// The phase in which the right rows `from` of one of these joins come by.
+    fn markBy(p: *Planner, turn: *Turn, n: usize, from: []Draft) !c.StepId {
+        const one = turn.joins[n];
+        const join = p.relationAt(one.id).does.join;
+        const right = p.relationAt(one.id).inputs[1];
+        // If the held rows are only some of their table's, most of these may belong to none. Then the read had better
+        // ask before it decodes the rest of them. No footer has a say in that, as none has in the usual way.
+        const columns = try p.arena.alloc(?usize, p.relationAt(right).schema.len);
+        for (columns, 0..) |*column, slot| column.* = slot;
+        const asked = p.leavesOut(turn.base) and try p.askWith(from, right, join.right_keys, columns, turn.held, turn.base);
+        if (!asked and join.right_keys.len == 1) for (from) |draft| try p.looksUp(draft, right, join.right_keys[0]);
+
+        const inputs = if (turn.after) |after| try p.arena.dupe(c.StepId, &.{ turn.held, after.step }) else &.{turn.held};
+        const done = try p.phase(from, if (turn.counts == null) one.id else turn.id, inputs, .{ .marks = .{
+            .held = .{ .step = turn.held },
+            .keys = join.right_keys,
+            .also = join.residual,
+            .reads = if (join.residual) |residual| p.programs.of(residual).reads else &.{},
+            .left = one.left,
+            .does = if (turn.counts) |its| .{ .count = its } else .{ .keep = .{
+                .there = join.kind == .semi,
+                .out = try heldOf(p.arena, one.left, join.out.?),
+                .after = turn.after,
+            } },
+        } });
+        turn.after = .{ .step = done };
+        return done;
+    }
+
     fn whenOf(kind: c.Join.Kind) c.ProbePlan.When {
         return switch (kind) {
             .semi => .there,
@@ -1338,6 +1640,7 @@ const Planner = struct {
                 break :order .any;
             },
             .build => |build| order: {
+                if (build.most.rows != null) return; // these go on in their order
                 for (build.keys) |key| if (p.programs.canFail(key)) return;
                 // Rows with the same keys are handed out in the order they came. But here no two have the same.
                 if (!p.tellApart(build.keys, slots, plan.keys.len)) return;
@@ -3058,7 +3361,7 @@ const Planner = struct {
         var check: Check = .{ .programs = p.programs };
         switch (op) {
             .rows, .probe => Programs.forEachStepProgram(op, &check) catch unreachable,
-            .read, .group, .regroup, .keys, .cells, .build, .sort, .limit, .window, .scalar => return true,
+            .read, .group, .regroup, .keys, .cells, .build, .marks, .sort, .limit, .window, .scalar => return true,
         }
         return check.fails;
     }
@@ -3217,7 +3520,7 @@ const Planner = struct {
                 try Programs.forEachStepProgram(op, look);
                 for (build.holds) |slot| looks[slot] = true;
             },
-            .read, .regroup, .sort, .limit, .window, .scalar => @memset(looks, true),
+            .read, .regroup, .marks, .sort, .limit, .window, .scalar => @memset(looks, true),
         }
         return looks;
     }

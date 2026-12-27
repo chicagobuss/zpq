@@ -8,6 +8,9 @@
   leaves the fewest rows. Where no row is left, the other columns aren't decoded.
 - `(a.x = 1 AND b.y = 2) OR (a.x = 2 AND b.y = 1)` above a join filters both tables before they are joined. In 0.7.0 it was
   only asked afterwards.
+- `EXISTS` and `NOT EXISTS` with a condition beside the key, and counts per row over a LEFT JOIN, can take less time and
+  much less memory. If fewer rows of the left table remain after its filters, zpq now holds those and only looks through
+  the right one. It decides by the rows it reads.
 - Where some files of a table store a column as UBIGINT and others as BIGINT, a value past the BIGINT maximum is an error.
   In a query with a join, `IN (SELECT ...)` or `EXISTS`, the number of workers could decide whether zpq reported it. Now
   it always does.

@@ -33,6 +33,9 @@ pub const Host = struct {
     parent: ?*ledger.SharedBudget = null,
     /// What it holds beside that and can do without. It goes before any attempt is refused memory.
     spare: ?ledger.Spare = null,
+    /// If the first `n` attempts are only there until another begins, whoever has them drops them and says what is held
+    /// then.
+    first: ?struct { n: usize, ctx: *anyopaque, drop: *const fn (*anyopaque) usize } = null,
     open: c.Open,
     transport: ?*anyopaque = null,
     start: c.Start,
@@ -51,12 +54,17 @@ pub const Host = struct {
 ///
 /// An attempt that runs out of memory isn't helped along: whether that is enough would depend on how its workers happen
 /// to run. What each plan ends with is, which needs the same every time.
-pub fn run(host: Host, r: *c.Run, sink: c.Sink) !void {
+pub fn run(given: Host, r: *c.Run, sink: c.Sink) !void {
+    var host = given;
     if (profile.enabled and host.profiler != null) r.timed = true;
     try checkEnd(r.plan, sink);
     r.attempt = whereToBegin(r.plan, sink);
     var rows_out = false;
     while (true) {
+        if (host.first) |first| if (r.attempt >= first.n) {
+            host.held = first.drop(first.ctx);
+            host.first = null;
+        };
         const spec = &r.plan.attempts[r.attempt];
         r.in_join = false;
         const res = attempt(host, r, spec, sink);
@@ -476,7 +484,7 @@ const RunningAttempt = struct {
     /// Whether a step does what a join asks. See `Reason.fault`.
     fn isOfJoin(a: *const RunningAttempt, id: c.StepId) bool {
         return switch (a.spec.steps[id.index()].op) {
-            .build, .keys, .probe => true,
+            .build, .keys, .probe, .marks => true,
             .rows => |rows| rows.for_join,
             else => false,
         };

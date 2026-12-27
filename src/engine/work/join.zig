@@ -108,6 +108,10 @@ const BuildStore = struct {
     /// Whether the keys are handed out as a list, and the list that they have to be.
     listed: bool,
     expects: ?[]const i64,
+    /// See `BuildPlan.most`, and how many have come, of how many.
+    most: C.BuildPlan.Most,
+    rows: std.atomic.Value(u64) = .init(0),
+    passed: std.atomic.Value(u64) = .init(0),
     tile_arena: std.heap.ArenaAllocator,
     /// The columns of `holds`, and after them the keys of `computed`.
     held: HeldRows,
@@ -120,6 +124,8 @@ const BuildStore = struct {
         store: *BuildStore,
         n: usize,
         drains: usize = 0,
+        /// How far it has come in which segment.
+        at: struct { segment: u64 = 0, row: u64 = 0 } = .{},
         /// Of the rows it brought into one tile, if their only key is a whole number.
         bounds: K.Bounds = .{},
         tuple_bounds: K.TupleBounds = .{},
@@ -154,8 +160,27 @@ const BuildStore = struct {
                     return .{};
                 };
             }
-            try store.held.parts[w.n].append(t, columns);
+            const part = &store.held.parts[w.n];
+            const before = part.len;
+            try part.append(t, columns);
+            if (store.most.rows != null or store.most.share != null)
+                if (w.areTooMany(part.len - before, t)) return .{ .flow = .{ .not_proven = .proof } };
             return .{};
+        }
+
+        /// Whether there are more rows than there may be, now that `new` ones of this tile are held.
+        fn areTooMany(w: *Worker, new: usize, t: C.Tile) bool {
+            const store = w.store;
+            const rows = store.rows.fetchAdd(new, .monotonic) + new;
+            if (rows > store.most.rows orelse std.math.maxInt(u64)) return true;
+            const share = store.most.share orelse return false;
+            // A tile that has lost all its rows may not come at all. The next one of its segment says how many they
+            // were.
+            const end = t.first + t.len;
+            const from = if (w.at.segment != t.segment) 0 else if (w.at.row < end) w.at.row else t.first;
+            w.at = .{ .segment = t.segment, .row = end };
+            const passed = store.passed.fetchAdd(end - from, .monotonic) + end - from;
+            return rows > share.shown and std.math.mulWide(u64, rows, share.of) > std.math.mulWide(u64, passed, share.part);
         }
 
         /// Each worker counts its own rounds. A shared count could move on while others are still in the round before.
@@ -424,6 +449,7 @@ pub fn startBuild(
             try (try sealed.from(step, products)).key_set.numbers()
         else
             null,
+        .most = if (wants == .keys) .{} else step.op.build.most,
         .keys = keys,
         .key_slots = &.{},
         .computed = &.{},

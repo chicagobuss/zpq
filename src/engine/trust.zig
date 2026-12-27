@@ -45,8 +45,27 @@ const Made = union(enum) {
 
 /// What only one of the two attempts leaves something out by. Null if they leave out the same.
 pub fn unlike(arena: std.mem.Allocator, programs: *const Programs, one: c.Attempt, other: c.Attempt) !?Belief {
-    const wanted = try of(arena, programs, one);
-    var left: std.ArrayList(Belief) = .fromOwnedSlice(try of(arena, programs, other));
+    return compared(try of(arena, programs, one), try of(arena, programs, other));
+}
+
+/// The same where no key of a join can fail, and only what a footer says counts. Then it makes no difference who asks
+/// for the keys that a join holds: that goes by the rows, and what else they have may go unread wherever they find no
+/// partner (docs/output-format.md, "Validation and skipped data").
+pub fn unlikeInFooters(arena: std.mem.Allocator, programs: *const Programs, one: c.Attempt, other: c.Attempt) !?Belief {
+    var both = [_][]Belief{ try of(arena, programs, one), try of(arena, programs, other) };
+    for (&both) |*all| {
+        var n: usize = 0;
+        for (all.*) |belief| if (belief.by != .keys_held) {
+            all.*[n] = belief;
+            n += 1;
+        };
+        all.len = n;
+    }
+    return compared(both[0], both[1]);
+}
+
+fn compared(wanted: []const Belief, others: []Belief) ?Belief {
+    var left: std.ArrayList(Belief) = .fromOwnedSlice(others);
     // The steps of the two can come in another order.
     for (wanted) |belief| {
         const at = for (left.items, 0..) |its, i| {

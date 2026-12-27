@@ -13,7 +13,7 @@ pub fn doing(op: c.Step.Op) []const u8 {
         .regroup => |plan| if (plan.keys.len == 0) "aggregating" else "grouping",
         .cells => "grouping",
         .keys, .build => "making the table of a join",
-        .probe => "joining",
+        .probe, .marks => "joining",
         .sort => "sorting",
         .window => "computing window functions",
         .limit => "putting the rows in order",
@@ -300,6 +300,8 @@ pub const Explain = struct {
                         try e.out.print("{s}{s}", .{ if (i > 0) ", " else " with ", one.schema[slot].name });
                     }
                     if (build.once or build.unique) try e.out.writeAll("; each key has to be there once");
+                    if (build.most.rows) |n| try e.out.print("; at most {d} rows", .{n});
+                    if (build.most.share) |share| try e.out.print("; with {d} rows no more than {d} of {d}", .{ share.shown, share.part, share.of });
                     if (build.expects) |found| try e.out.print("; it has to have every row of [{d}]", .{found.step.index()});
                 },
                 .probe => |probe| {
@@ -314,6 +316,15 @@ pub const Explain = struct {
                     try e.out.print("{s} join with [{d}] on ", .{ kind, probe.held().index() });
                     try e.list(probe.keys);
                     if (probe.also()) |also| try e.out.print(" and {s}", .{e.text(also)});
+                },
+                .marks => |marks| {
+                    try e.out.print("{s} the rows of [{d}] ", .{ switch (marks.does) {
+                        .keep => |keep| if (keep.there) "semi join of" else "anti join of",
+                        .count => "left join and count for",
+                    }, marks.held.step.index() });
+                    try e.out.writeAll("with what comes by, on ");
+                    try e.list(marks.keys);
+                    if (marks.also) |also| try e.out.print(" and {s}", .{e.text(also)});
                 },
                 .window => |window_plan| try e.window(window_plan.asked, one.schema),
                 .sort => |sort_plan| try e.sort(sort_plan),

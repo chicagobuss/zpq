@@ -645,6 +645,14 @@ pub fn reached(path: shapes.Path) Reached {
             ,
             .rows = 12_000,
         } },
+        .join_marks => .{ .by = .{
+            .sql = "SELECT count(*) AS n FROM " ++ T ++ "orders.parquet' o WHERE NOT EXISTS (SELECT 1 FROM " ++ T ++
+                "lineitem.parquet' l WHERE l.l_orderkey = o.o_orderkey AND l.l_suppkey > o.o_custkey)",
+            .answer =
+            \\{"n":1329}
+            ,
+            .rows = 6000,
+        } },
         .join_pairs => .{ .by = .{
             .sql = "SELECT count(*) AS n FROM " ++ F ++ "mixed_codec.parquet' a JOIN " ++ F ++
                 "many_tiny.parquet' m ON a.b = m.s",

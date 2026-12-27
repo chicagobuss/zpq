@@ -81,6 +81,8 @@ pub const Query = struct {
     /// Bytes of the files that several looks at them want. They count too, and go when memory is needed.
     endings: read.Endings,
     arena: std.heap.ArenaAllocator,
+    /// `choose.Settings.aside`
+    aside: std.heap.ArenaAllocator,
     parse: *lp.arena_t,
     programs: Programs,
     bound: c.Bound,
@@ -163,6 +165,8 @@ pub const Query = struct {
         q.charged = .{ .child = allocator, .budget = &q.held, .refusal_note = &q.refused, .maps_large = true };
         q.arena = .init(q.charged.allocator());
         errdefer q.arena.deinit();
+        q.aside = .init(q.charged.allocator());
+        errdefer q.aside.deinit();
         const arena = q.arena.allocator();
         q.endings = .init(allocator, &q.held, if (transport) |t| t.room else read.Endings.usual);
         errdefer q.endings.deinit();
@@ -289,6 +293,7 @@ pub const Query = struct {
             .window = t.window(),
             .memory = t.memory(),
         };
+        chosen.aside = &q.aside;
         q.plan = try choose.choose(arena, &q.bound, &q.programs, chosen);
         try q.copyOnly();
         q.answer = try answerOf(arena, &q.bound, &q.programs, &q.plan);
@@ -303,6 +308,7 @@ pub const Query = struct {
             .keep_ids = keep_ids,
         });
         // Only the parser's memory can pass the limit, and binding adds to it too.
+        if (q.held.used.load(.monotonic) > q.held.limit and q.hasFirst()) _ = dropFirst(q);
         if (q.held.used.load(.monotonic) > q.held.limit) return error.OutOfMemory;
         if (settings.timed) q.parse_ns = since(began) -| q.open_ns;
         if (profile.enabled and prof != null) {
@@ -501,8 +507,24 @@ pub const Query = struct {
     pub fn deinit(q: *Query) void {
         lp.arena_destroy(q.parse);
         q.endings.deinit();
+        q.aside.deinit();
         q.arena.deinit();
         std.debug.assert(q.held.used.load(.monotonic) == 0);
+    }
+
+    /// Whether the plan's first attempts have memory of their own.
+    fn hasFirst(q: *const Query) bool {
+        return q.aside.queryCapacity() > 0;
+    }
+
+    /// Give that back. From then on the next attempt stands in their places too, so the plan can still be run and
+    /// asked.
+    fn dropFirst(ctx: *anyopaque) usize {
+        const q: *Query = @ptrCast(@alignCast(ctx));
+        const attempts = @constCast(q.plan.attempts);
+        @memset(attempts[0..choose.attempts_aside], attempts[choose.attempts_aside]);
+        _ = q.aside.reset(.free_all);
+        return q.keeps();
     }
 
     /// How much memory it holds from first to last, without what goes when others need it.
@@ -780,6 +802,7 @@ pub const Query = struct {
             .allocator = allocator,
             .held = q.keeps(),
             .spare = q.spare(),
+            .first = if (q.hasFirst()) .{ .n = choose.attempts_aside, .ctx = @constCast(q), .drop = dropFirst } else null,
             .open = read.open,
             .transport = q.transport,
             .start = work.start,

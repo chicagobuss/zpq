@@ -1,0 +1,215 @@
+//! A join can hold its left rows and let the right ones come by, if there are far more of those. The answer is the one
+//! that `--scan-all` gives, which always holds the right side.
+
+const std = @import("std");
+const c = @import("contract.zig");
+const claim = @import("read/best_tests.zig").claim;
+const files = @import("join_order_tests.zig");
+const query = @import("query.zig");
+const t = std.testing;
+
+const How = struct {
+    workers: usize = 1,
+    memory: ?usize = null,
+    scan_all: bool = false,
+    /// What the footer of `m` says of its keys.
+    claims: ?[]const [2]i64 = null,
+    /// Only this one of the ways to answer, as if all others had failed.
+    only: ?usize = null,
+    times: usize = 1,
+};
+
+const Ran = struct { rows: []const u8, turned: usize, ways: usize };
+
+/// The first attempt holds the right rows if few are left, and the second one the left ones.
+const if_few = 0;
+const turns = 1;
+
+/// The rows, and how many joins the second attempt turns round.
+fn run(a: std.mem.Allocator, sql: []const u8, how: How) !Ran {
+    var q: query.Query = undefined;
+    try q.init(t.allocator, sql, .{ .workers = how.workers, .all_workers = true, .memory = how.memory, .scan_all = how.scan_all }, null, null);
+    defer q.deinit();
+    if (how.claims) |claims| for (q.bound.sources) |source| if (std.fs.path.basename(source.paths[0])[0] == 'm') {
+        try claim(null, q.arena.allocator(), source, 0, claims);
+    };
+    const ways = q.plan.attempts.len;
+    var turned: usize = 0;
+    for (q.plan.attempts, 0..) |one, n| for (one.steps) |step| if (step.op == .marks) {
+        try t.expectEqual(turns, n);
+        turned += 1;
+    };
+    if (how.only) |n| {
+        const one = try q.arena.allocator().dupe(c.Attempt, q.plan.attempts[n..][0..1]);
+        one[0].edges = &.{};
+        q.plan.attempts = one;
+    }
+    var rows: []const u8 = &.{};
+    for (0..how.times) |i| {
+        var out: std.Io.Writer.Allocating = .init(a);
+        var sink = query.jsonl.Sink.init(q.schema(), &out.writer, null);
+        _ = try q.run(t.allocator, sink.sink());
+        if (i > 0) try t.expectEqualStrings(rows, out.written());
+        rows = out.written();
+    }
+    return .{ .rows = rows, .turned = turned, .ways = ways };
+}
+
+/// `h` has 1100 rows, more than a tile, and `m` ten times as many, in 11 row groups. A key of 0 is NULL. Those of `h`
+/// are there several times, and most of those of `m` aren't among them. The values of `h` are there once.
+fn tables(a: std.mem.Allocator, held: usize) ![2]files.Table {
+    const hk = try a.alloc(i64, held);
+    const hv = try a.alloc(i64, held);
+    for (hk, hv, 0..) |*key, *value, i| {
+        key.* = @intCast(i * 31 % 600);
+        value.* = @intCast(i * 7919 % 65537 + 1);
+    }
+    const mk = try a.alloc(i64, 11000);
+    const mv = try a.alloc(i64, 11000);
+    for (mk, mv, 0..) |*key, *value, i| {
+        key.* = if (i % 41 == 0) 0 else if (i % 3 == 0) hv[i * 13 % 700] else @intCast(i * 17 % 5000 + 1);
+        value.* = @intCast(i * 5 % 9);
+    }
+    return .{ .{ .name = "h", .k = hk, .v = hv }, .{ .name = "m", .k = mk, .v = mv } };
+}
+
+const Case = struct { sql: []const u8, turned: usize = 1, proven: bool = true };
+
+fn check(a: std.mem.Allocator, all: []const files.Table, case: Case) !void {
+    errdefer std.debug.print("{s}\n", .{case.sql});
+    var dir: files.Files = try .init(all, case.sql);
+    defer dir.deinit();
+    const want = try run(a, dir.sql, .{ .scan_all = true });
+    try t.expectEqual(0, want.turned);
+    for ([_]usize{ 1, 3, 16 }) |workers| {
+        for ([_]?usize{ null, 8 << 20 }) |memory| {
+            // Once the first two attempts have failed they are gone, and the query can still be run.
+            const got = try run(a, dir.sql, .{ .workers = workers, .memory = memory, .times = 2 });
+            try t.expectEqualStrings(want.rows, got.rows);
+            try t.expectEqual(case.turned, got.turned);
+        }
+        if (case.turned == 0) continue;
+        const alone = run(a, dir.sql, .{ .workers = workers, .only = turns });
+        if (case.proven) try t.expectEqualStrings(want.rows, (try alone).rows) else try t.expectError(error.NotProven, alone);
+    }
+}
+
+test "turned joins: whether a row has a partner, and how many, whichever side is held" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const all = try tables(a, 1100);
+    const with = "SELECT h.k, h.v FROM $h WHERE ";
+    const other = "EXISTS (SELECT 1 FROM $m WHERE m.k = h.k AND m.v <> h.k)";
+    const more = "EXISTS (SELECT 1 FROM (SELECT * FROM $m) b WHERE b.k = h.k AND b.v < h.k AND b.v <> 2)";
+    const pairs = " FROM $h LEFT JOIN $m ON m.k = h.v ";
+    for ([_]Case{
+        .{ .sql = with ++ other },
+        .{ .sql = with ++ "NOT " ++ other },
+        .{ .sql = with ++ other ++ " AND NOT " ++ more, .turned = 2 },
+        .{ .sql = with ++ "h.v = h.k AND h.v <> h.k AND " ++ other }, // no row is held
+        .{ .sql = "SELECT h.k, count(*) AS n FROM $h WHERE NOT " ++ other ++ " GROUP BY h.k ORDER BY h.k" },
+        // The two keys differ, so what the first one leaves is held once more.
+        .{ .sql = with ++ other ++ " AND EXISTS (SELECT 1 FROM (SELECT * FROM $m) b WHERE b.k = h.v AND b.v <> h.k)", .turned = 2 },
+        // To ask for no more than a key takes a table of keys, which is small.
+        .{ .sql = with ++ "EXISTS (SELECT 1 FROM $m WHERE m.k = h.k)", .turned = 0 },
+        .{ .sql = "SELECT h.v, count(m.k) AS n" ++ pairs ++ "GROUP BY h.v" },
+        .{ .sql = "SELECT h.v, count(m.k) AS n, count(*) AS r" ++ pairs ++ "AND m.v < h.k GROUP BY h.v" },
+        .{ .sql = "SELECT n, count(*) AS r FROM (SELECT h.v, h.k, count(m.v) AS n" ++ pairs ++ "GROUP BY h.v, h.k) x GROUP BY n ORDER BY n" },
+        .{ .sql = "SELECT h.v, sum(m.v) AS n" ++ pairs ++ "GROUP BY h.v", .turned = 0 },
+        .{ .sql = "SELECT h.k, count(*) AS n" ++ pairs ++ "GROUP BY h.k", .turned = 0 },
+        // One group has several held rows. Only the rows say so.
+        .{ .sql = "SELECT h.k, count(m.v) AS n FROM $h LEFT JOIN $m ON m.k = h.k GROUP BY h.k", .proven = false },
+        .{ .sql = "SELECT h.k, count(m.v) AS n FROM $h LEFT JOIN $m ON m.k = h.k WHERE h.v = 1 GROUP BY h.k" },
+    }) |case| try check(a, &all, case);
+}
+
+test "turned joins: what is held can itself be joined, and its reads can ask for keys" {
+    // TPC-H Q21 and Q13. Whatever else is planned for the joins below, these have to be turned round.
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const two = try tables(a, 1100);
+    const few = [_]i64{ 1, 2, 3, 4, 5 };
+    var keys: [2][300]i64 = undefined;
+    for (&keys[0], &keys[1], 0..) |*key, *value, i| {
+        key.* = @intCast(i + 1);
+        value.* = @intCast(i % 5 + 1);
+    }
+    const odd = try a.alloc(i64, 1100);
+    for (odd, 0..) |*one, i| one.* = @intCast(i % 2);
+    const all = two ++ [_]files.Table{
+        .{ .name = "o", .k = two[0].v, .v = odd },
+        .{ .name = "s", .k = &keys[0], .v = &keys[1] },
+        .{ .name = "n", .k = &few, .v = &few },
+    };
+    for ([_]Case{
+        .{
+            .sql = "SELECT s.k, count(*) AS r FROM $s, $h, $o, $n WHERE s.k = h.k AND o.k = h.v AND o.v = 1 AND h.v > 9 " ++
+                "AND EXISTS (SELECT 1 FROM $m WHERE m.k = h.k AND m.v <> h.k) " ++
+                "AND NOT EXISTS (SELECT 1 FROM (SELECT * FROM $m) b WHERE b.k = h.k AND b.v <> h.k AND b.v > 6) " ++
+                "AND s.v = n.k AND n.v = 2 GROUP BY s.k ORDER BY r DESC, s.k LIMIT 30",
+            .turned = 2,
+        },
+        .{ .sql = "SELECT n, count(*) AS r FROM (SELECT h.v, count(m.k) AS n FROM $h LEFT JOIN $m ON m.k = h.v AND m.v <> 3 " ++
+            "GROUP BY h.v) x GROUP BY n ORDER BY r DESC, n DESC" },
+    }) |case| try check(a, &all, case);
+}
+
+test "turned joins: with one row too many on the left the right side is held after all" {
+    // Without a filter that would be known beforehand.
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const most = 11000 / 2;
+    for ([_]usize{ most, most + 1 }) |held| for ([_][]const u8{
+        "SELECT h.v FROM $h WHERE h.v > 0 AND NOT EXISTS (SELECT 1 FROM $m WHERE m.k = h.k AND m.v <> h.k)",
+        "SELECT h.v, count(m.k) AS n FROM $h LEFT JOIN $m ON m.k = h.v WHERE h.v > 0 GROUP BY h.v",
+    }) |sql| try check(a, &try tables(a, held), .{ .sql = sql, .proven = held == most });
+}
+
+test "turned joins: the right side is held if its first rows show that few of them are left" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const all = try tables(a, 1100);
+    for ([_]struct { []const u8, bool }{
+        .{ "v >= 0", false },
+        .{ "v % 9 = 2", true }, // it takes more than 1222 rows to say so
+        .{ "k % 5000 = 7", true },
+    }) |case| {
+        const filter, const few = case;
+        const sql = try std.fmt.allocPrint(a, "SELECT h.v, count(b.k) AS n FROM $h " ++
+            "LEFT JOIN (SELECT * FROM $m WHERE {s}) b ON b.k = h.v GROUP BY h.v", .{filter});
+        var dir: files.Files = try .init(&all, sql);
+        defer dir.deinit();
+        const want = try run(a, dir.sql, .{ .scan_all = true });
+        for ([_]usize{ 1, 3 }) |workers| {
+            const got = run(a, dir.sql, .{ .workers = workers, .only = if_few });
+            if (few) try t.expectEqualStrings(want.rows, (try got).rows) else try t.expectError(error.NotProven, got);
+        }
+    }
+}
+
+test "turned joins: every way to answer believes a footer alike" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const all = try tables(a, 1100);
+    const nowhere: [11][2]i64 = @splat(.{ 1 << 40, 2 << 40 });
+    for ([_][]const u8{
+        "SELECT h.k, h.v FROM $h WHERE NOT EXISTS (SELECT 1 FROM $m WHERE m.k = h.k AND m.v <> h.k)",
+        "SELECT h.v, count(m.k) AS n FROM $h LEFT JOIN $m ON m.k = h.v GROUP BY h.v",
+        "SELECT h.v, count(m.k) AS n FROM $h LEFT JOIN $m ON m.k = h.v AND m.k < 3000 GROUP BY h.v",
+    }) |sql| {
+        errdefer std.debug.print("{s}\n", .{sql});
+        var dir: files.Files = try .init(&all, sql);
+        defer dir.deinit();
+        const want = try run(a, dir.sql, .{ .memory = 64 << 20, .claims = &nowhere });
+        try t.expectEqual(1, want.turned);
+        for (turns..want.ways) |n| {
+            const got = try run(a, dir.sql, .{ .workers = 3, .memory = 64 << 20, .claims = &nowhere, .only = n });
+            try t.expectEqualStrings(want.rows, got.rows);
+        }
+    }
+}

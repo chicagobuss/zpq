@@ -606,6 +606,7 @@ pub const Step = struct {
         cells: CellsPlan,
         build: BuildPlan,
         probe: ProbePlan,
+        marks: MarksPlan,
         /// Always holds and seals rows. Empty keys preserve logical input order.
         sort: SortPlan,
         /// Streams in logical order. This ends the last phase.
@@ -1106,6 +1107,16 @@ pub const BuildPlan = struct {
     /// The rows' only key has to be each of these once, and nothing else. If it isn't, their source has changed since
     /// the keys were read there, and that ends the query. The keys are `KeysPlan.listed`.
     expects: ?Sealed(Keys) = null,
+    /// If more rows come, holding the other side is less work, and that is a failed proof.
+    most: Most = .{},
+
+    pub const Most = struct {
+        /// If set, these are the left rows of a join that is turned round (`MarksPlan`), which go on in their order.
+        rows: ?u64 = null,
+        /// The first ones already show how many there will be. Once `shown` are there, no more than `part` of every
+        /// `of` rows passed so far may be among them.
+        share: ?struct { shown: u64, part: u64, of: u64 } = null,
+    };
 };
 pub const ProbePlan = struct {
     keys: []const ProgramId,
@@ -1146,6 +1157,27 @@ pub const ProbePlan = struct {
             inline else => |does| does.table.step,
         };
     }
+};
+/// A join turned round: `held` has its left rows, and the right ones come by. Each held row remembers what it needs of
+/// those that belong to it. Seals `StoredRows`, the held rows in their order, once the last one has come by.
+pub const MarksPlan = struct {
+    held: Sealed(Matches),
+    /// Of the rows that come by.
+    keys: []const ProgramId,
+    /// The rest of the ON condition. It reads the left side's columns, for each of which `left` says the held one that
+    /// it is, and after them those that come by. It can't fail.
+    also: ?ProgramId = null,
+    reads: []const usize = &.{},
+    left: []const usize = &.{},
+    does: union(enum) {
+        /// A row stays if one belongs to it, or if none does. `out`: the held columns that go on. `after` is an earlier
+        /// such step over the same held rows, and what that one left out stays out.
+        keep: struct { there: bool, out: []const usize, after: ?Sealed(StoredRows) = null },
+        /// Each row is a group: these held columns, and then how many rows belong to it that have a value in this
+        /// column of theirs. Null counts as count(*) does, where a row without any goes on by itself. It is a failed
+        /// proof if two rows would be one group.
+        count: struct { keys: []const usize, of: []const ?usize },
+    },
 };
 /// A column of a source as a query uses it.
 pub const ReadSlot = union(enum) {

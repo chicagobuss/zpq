@@ -1685,6 +1685,11 @@ const Planner = struct {
                 if (slot.isValueOf(own.id)) break own.id;
             } else return;
         }
+        // The rows that a test drops have no other column read. But whether it is made goes by how many it has dropped, so
+        // whether the query fails would too.
+        for (plan.columns) |slot| if (slot.physical()) |own| {
+            if (p.sourceAt(plan.source).canFail(own)) return;
+        };
         const keep = &p.stepAt(probe).op.probe.does.keep;
         keep.step = probe;
         const one_more: c.KeyTest = .{ .step = probe, .held = keep.table.step, .columns = columns, .seen = seen };

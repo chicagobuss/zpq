@@ -378,3 +378,51 @@ test "engine read: what a dictionary has of the keys says nothing of the plain p
         try t.expectEqual(cuts.len * dictionaries, counts.take(.dictionary_matched));
     };
 }
+
+test "engine read: a value that has no place in its type is an error, whoever drops its row" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    // Two files with `n` from 0 to 9. In the second one `v` is a UBIGINT, and where `n` is 5 it is larger than any BIGINT.
+    for ([_][]const u8{ "f-0.parquet", "f-1.parquet" }, 0..) |name, i| {
+        const out = try parquet.ParquetSink.init(a, &.{
+            .{ .name = "n", .meaning = .int64 },
+            .{ .name = "v", .meaning = if (i == 0) .int64 else .{ .int = .{ .bits = 64, .signed = false } } },
+        }, null);
+        defer out.deinit();
+        var ns: [10]i64 = undefined;
+        var wide: [10]i128 = undefined;
+        for (&ns, &wide, 0..) |*n, *v, at| {
+            n.* = @intCast(at);
+            v.* = if (at == 5) std.math.maxInt(u64) else at;
+        }
+        try out.sink().write(out, .{ .tile = .{ .len = ns.len, .columns = &.{
+            .{ .data = .{ .int = &ns } },
+            .{ .data = if (i == 0) .{ .int = &ns } else .{ .wide = &wide } },
+        } } });
+        try out.sink().commit(out);
+        try tmp.dir.writeFile(t.io, .{ .sub_path = name, .data = out.committed });
+    }
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const some = "(SELECT id FROM '" ++ file ++ "' WHERE id < 3)";
+    for ([_][]const u8{
+        "SELECT sum(o.v) AS s FROM {o} o WHERE o.n IN " ++ some,
+        "SELECT sum(o.v) AS s FROM {o} o WHERE NOT EXISTS (SELECT 1 FROM '" ++ file ++ "' b WHERE b.id = o.n AND b.id > 2)",
+        "SELECT sum(o.v) AS s FROM {o} o JOIN " ++ some ++ " b ON b.id = o.n",
+        // Here `o` is held, and `b` is asked before.
+        "SELECT sum(o.v) AS s FROM '" ++ file ++ "' l JOIN {o} o ON l.k = o.v JOIN " ++ some ++ " b ON b.id = o.n",
+    }) |text| {
+        errdefer std.debug.print("{s}\n", .{text});
+        const sql = try std.mem.replaceOwned(u8, a, text, "{o}", try std.fmt.allocPrint(a, "'{s}/f-*.parquet'", .{dir}));
+        for ([_]bool{ true, false }) |scan_all| for ([_]usize{ 1, 4 }) |workers| {
+            var q: query.Query = undefined;
+            try q.init(t.allocator, sql, .{ .workers = workers, .all_workers = true, .scan_all = scan_all }, null, null);
+            defer q.deinit();
+            var out: std.Io.Writer.Allocating = .init(a);
+            var sink = query.jsonl.Sink.init(q.schema(), &out.writer, null);
+            try t.expectError(error.IntegerNotBigint, q.run(t.allocator, sink.sink()));
+        };
+    }
+}

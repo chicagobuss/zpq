@@ -1,0 +1,7 @@
+zpq conform: test whether zpq can read a Parquet file
+
+  zpq conform FILE
+
+Prints one JSON object with the file's columns and, for each column of the first
+row group, whether zpq can decode it. FILE has to be local. The exit code is 1
+only if the footer can't be read, so look at "status" for each column.

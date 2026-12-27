@@ -216,12 +216,13 @@ pub const FakeS3 = struct {
     object: []const u8,
     secondary: ?[]const u8 = null,
     tertiary: ?[]const u8 = null,
-    change_on_match: std.atomic.Value(bool) = .init(false),
-    matched_requests: std.atomic.Value(u32) = .init(0),
+    /// The secondary object's data is of another version than its footer, as if it had been replaced in between.
+    changing_data: std.atomic.Value(bool) = .init(false),
     changing_dimension: std.atomic.Value(bool) = .init(false),
     dimension_generation: std.atomic.Value(u32) = .init(0),
     idle_close_ms: i32,
     etag: []const u8 = ETAG,
+    tag_kind: enum { strong, weak, absent } = .strong,
     accept_thread: std.Thread = undefined,
     conn_fds: [MAX_CONNS]posix.fd_t = @splat(-1),
     conn_threads: [MAX_CONNS]?std.Thread = @splat(null),
@@ -229,6 +230,8 @@ pub const FakeS3 = struct {
     conns: usize = 0,
     requests: std.atomic.Value(u32) = .init(0),
     idle_closes: std.atomic.Value(u32) = .init(0),
+    /// How many objects were written. What was in them isn't kept.
+    written: std.atomic.Value(u32) = .init(0),
 
     pub fn start(self: *FakeS3, object: []const u8, idle_close_ms: i32) !void {
         return self.startPair(object, null, idle_close_ms);
@@ -237,12 +240,15 @@ pub const FakeS3 = struct {
         return self.startTriple(object, secondary, null, idle_close_ms);
     }
     pub fn startTriple(self: *FakeS3, object: []const u8, secondary: ?[]const u8, tertiary: ?[]const u8, idle_close_ms: i32) !void {
-        return self.startObjects(object, secondary, tertiary, idle_close_ms, ETAG);
+        return self.startObjects(object, secondary, tertiary, idle_close_ms, ETAG, .strong);
     }
     pub fn startTagged(self: *FakeS3, object: []const u8, etag: []const u8) !void {
-        return self.startObjects(object, null, null, 0, etag);
+        return self.startObjects(object, null, null, 0, etag, .strong);
     }
-    fn startObjects(self: *FakeS3, object: []const u8, secondary: ?[]const u8, tertiary: ?[]const u8, idle_close_ms: i32, etag: []const u8) !void {
+    pub fn startVersioned(self: *FakeS3, object: []const u8, secondary: ?[]const u8, etag: []const u8, kind: @FieldType(FakeS3, "tag_kind")) !void {
+        return self.startObjects(object, secondary, null, 0, etag, kind);
+    }
+    fn startObjects(self: *FakeS3, object: []const u8, secondary: ?[]const u8, tertiary: ?[]const u8, idle_close_ms: i32, etag: []const u8, kind: @FieldType(FakeS3, "tag_kind")) !void {
         const listener = try listenLocal(64);
         errdefer sysClose(listener.fd);
         self.* = .{
@@ -253,6 +259,7 @@ pub const FakeS3 = struct {
             .tertiary = tertiary,
             .idle_close_ms = idle_close_ms,
             .etag = etag,
+            .tag_kind = kind,
         };
         self.accept_thread = try std.Thread.spawn(.{}, acceptLoop, .{self});
     }
@@ -285,6 +292,18 @@ pub const FakeS3 = struct {
         var len: usize = 0;
         while (true) {
             if (std.mem.indexOf(u8, buf[0..len], "\r\n\r\n")) |head_end| {
+                if (std.mem.startsWith(u8, buf[0..head_end], "PUT ")) {
+                    var left = contentLength(buf[0..head_end]) -| (len - head_end - 4);
+                    while (left > 0) {
+                        const r = sys.read(fd, &buf, @min(left, buf.len));
+                        if (posix.errno(r) != .SUCCESS or r == 0) return;
+                        left -= @intCast(r);
+                    }
+                    _ = self.written.fetchAdd(1, .monotonic);
+                    writeAllFd(fd, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n") catch return;
+                    len = 0;
+                    continue;
+                }
                 self.respond(fd, buf[0..head_end]) catch return;
                 const used = head_end + 4;
                 std.mem.copyForwards(u8, buf[0 .. len - used], buf[used..len]);
@@ -307,6 +326,16 @@ pub const FakeS3 = struct {
             if (posix.errno(r) != .SUCCESS or r == 0) return;
             len += @intCast(r);
         }
+    }
+
+    fn contentLength(head: []const u8) usize {
+        var lines = std.mem.splitSequence(u8, head, "\r\n");
+        while (lines.next()) |line| {
+            const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+            if (std.ascii.eqlIgnoreCase(line[0..colon], "content-length"))
+                return std.fmt.parseInt(usize, std.mem.trim(u8, line[colon + 1 ..], " "), 10) catch 0;
+        }
+        return 0;
     }
 
     fn respond(self: *FakeS3, fd: posix.fd_t, head: []const u8) !void {
@@ -335,7 +364,7 @@ pub const FakeS3 = struct {
         const obj = if (dimension) self.secondary orelse self.object else if (small) self.tertiary orelse self.object else self.object;
         const total_size = obj.len;
         var etag_buffer: [64]u8 = undefined;
-        const etag = if (dimension and self.changing_dimension.load(.acquire))
+        var etag = if (dimension and self.changing_dimension.load(.acquire))
             try std.fmt.bufPrint(&etag_buffer, "generation-{d}", .{self.dimension_generation.fetchAdd(1, .monotonic)})
         else
             self.etag;
@@ -352,14 +381,18 @@ pub const FakeS3 = struct {
             if (std.ascii.eqlIgnoreCase(line[0..colon], "if-match")) if_match = value;
         }
         var hdr_buf: [512]u8 = undefined;
-        if (if_match) |v| {
-            _ = self.matched_requests.fetchAdd(1, .monotonic);
-            const data_range = if (range) |r| !std.mem.startsWith(u8, r, "bytes=-") else false;
-            if ((dimension and data_range and self.change_on_match.load(.acquire)) or !std.mem.eql(u8, std.mem.trim(u8, v, "\""), etag))
-                return writeAllFd(fd, "HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\n\r\n");
-        }
+        const data_range = if (range) |r| !std.mem.startsWith(u8, r, "bytes=-") else false;
+        if (dimension and data_range and self.changing_data.load(.acquire)) etag = "replaced";
+        if (if_match) |v| if (!std.mem.eql(u8, std.mem.trim(u8, v, "\""), etag))
+            return writeAllFd(fd, "HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\n\r\n");
         if (if_none_match) |v| if (std.mem.eql(u8, std.mem.trim(u8, v, "\""), etag)) {
             return writeAllFd(fd, try std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 304 Not Modified\r\nETag: \"{s}\"\r\n\r\n", .{etag}));
+        };
+        var tag_header: [320]u8 = undefined;
+        const header = switch (self.tag_kind) {
+            .absent => "",
+            .weak => try std.fmt.bufPrint(&tag_header, "ETag: W/\"{s}\"\r\n", .{etag}),
+            .strong => try std.fmt.bufPrint(&tag_header, "ETag: \"{s}\"\r\n", .{etag}),
         };
         var first: usize = 0;
         var end: usize = obj.len; // exclusive
@@ -373,11 +406,11 @@ pub const FakeS3 = struct {
                 if (dash + 1 < spec.len) end = @min(obj.len, try std.fmt.parseInt(usize, spec[dash + 1 ..], 10) + 1);
             }
             const hdr = try std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 206 Partial Content\r\nContent-Length: {d}\r\n" ++
-                "Content-Range: bytes {d}-{d}/{d}\r\nETag: \"{s}\"\r\n\r\n", .{ end - first, first, end - 1, total_size, etag });
+                "Content-Range: bytes {d}-{d}/{d}\r\n{s}\r\n", .{ end - first, first, end - 1, total_size, header });
             try writeAllFd(fd, hdr);
         } else {
             const hdr = try std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 200 OK\r\nContent-Length: {d}\r\n" ++
-                "ETag: \"{s}\"\r\n\r\n", .{ obj.len, etag });
+                "{s}\r\n", .{ obj.len, header });
             try writeAllFd(fd, hdr);
         }
         try writeAllFd(fd, obj[first..end]);
@@ -414,12 +447,13 @@ pub fn paddedParquet(allocator: std.mem.Allocator, path: []const u8, pad: usize)
 fn spawnLambdaForS3(allocator: std.mem.Allocator, runtime_endpoint: []const u8, s3: *const FakeS3) !std.process.Child {
     var url_buf: [64]u8 = undefined;
     const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}", .{s3.port});
-    return spawnLambdaWithEnv(allocator, runtime_endpoint, &.{
+    const extra = [_][2][]const u8{
         .{ "S3_ENDPOINT_URL", url },
         .{ "S3_ACCESS_KEY_ID", "fake" },
         .{ "S3_SECRET_ACCESS_KEY", "fake" },
         .{ "S3_REGION", "us-east-1" },
-    });
+    };
+    return spawnLambdaWithEnv(allocator, runtime_endpoint, &extra);
 }
 
 /// Pin `pid` (and the threads it starts afterwards) to one CPU. The read stage's worker hand-off races are easiest to
@@ -528,9 +562,7 @@ test "lambda rejects empty body cleanly" {
     try resp.replyAndClose(std.testing.allocator, 202, "", "");
 }
 
-test "lambda bounds raw events and decodes int8 on cold and warm invocations" {
-    const file_bytes = try readFileSlice(std.testing.allocator, "ci/fixtures/parquet/lambda_int8.parquet");
-    defer std.testing.allocator.free(file_bytes);
+test "lambda refuses an event over 32 MiB, and answers the next two in the same process" {
     var server = try FakeServer.start();
     defer server.deinit();
     const endpoint = try std.fmt.allocPrint(std.testing.allocator, "127.0.0.1:{d}", .{server.port});
@@ -551,27 +583,22 @@ test "lambda bounds raw events and decodes int8 on cold and warm invocations" {
         var poll = try server.acceptRequest(std.testing.allocator);
         try std.testing.expectEqualStrings("GET", poll.method);
         try std.testing.expectEqualStrings("/2018-06-01/runtime/invocation/next", poll.path);
-        const headers = try std.fmt.allocPrint(std.testing.allocator, "Lambda-Runtime-Aws-Request-Id: {s}\r\nContent-Type: application/octet-stream\r\n", .{id});
+        const headers = try std.fmt.allocPrint(std.testing.allocator, "Lambda-Runtime-Aws-Request-Id: {s}\r\nContent-Type: application/json\r\n", .{id});
         defer std.testing.allocator.free(headers);
-        try poll.replyAndClose(std.testing.allocator, 200, headers, file_bytes);
+        try poll.replyAndClose(std.testing.allocator, 200, headers, "{\"inputs\":[\"ci/fixtures/parquet/lambda_int8.parquet\"]," ++
+            "\"aggregate\":\"count(*) AS n, min(int8) AS lo, max(int8) AS hi, sum(int8) AS s\"}");
         var response = try server.acceptRequest(std.testing.allocator);
         try std.testing.expectEqualStrings("POST", response.method);
         const path = try std.fmt.allocPrint(std.testing.allocator, "/2018-06-01/runtime/invocation/{s}/response", .{id});
         defer std.testing.allocator.free(path);
         try std.testing.expectEqualStrings(path, response.path);
-        try std.testing.expectEqualStrings("{\"ok\":true,\"column\":\"int8\",\"rows\":16388,\"min\":-128,\"max\":127,\"sum\":255869,\"row_groups\":4}", response.body);
+        try std.testing.expect(std.mem.indexOf(u8, response.body, "\"agg\":{\"n\":16388,\"lo\":-128,\"hi\":127,\"s\":255869}") != null);
         try response.replyAndClose(std.testing.allocator, 202, "", "");
     }
 }
 
 test "lambda aggregate over no rows answers NULL for sum/avg/min/max, 0 for count" {
-    const fixture_path = "data/parquet-testing/data/alltypes_plain.parquet";
-    const probe = readFileSlice(std.testing.allocator, fixture_path) catch |err| {
-        if (err == error.FileNotFound) return error.SkipZigTest;
-        return err;
-    };
-    std.testing.allocator.free(probe);
-
+    const fixture_path = "ci/fixtures/parquet/mixed_codec.parquet";
     var server = try FakeServer.start();
     defer server.deinit();
     const endpoint = try std.fmt.allocPrint(std.testing.allocator, "127.0.0.1:{d}", .{server.port});
@@ -585,9 +612,9 @@ test "lambda aggregate over no rows answers NULL for sum/avg/min/max, 0 for coun
         200,
         "Lambda-Runtime-Aws-Request-Id: req-empty-agg\r\n" ++
             "Content-Type: application/json\r\n",
-        "{\"inputs\":[\"" ++ fixture_path ++ "\"],\"filter\":\"id < 0\"," ++
-            "\"aggregate\":\"sum(id) AS s, avg(id) AS a, min(string_col) AS m, max(double_col) AS x, " ++
-            "count(*) AS c, count(id) AS ci, avg_state(id) AS st\"}",
+        "{\"inputs\":[\"" ++ fixture_path ++ "\"],\"filter\":\"a < 0\"," ++
+            "\"aggregate\":\"sum(a) AS s, avg(a) AS a, min(b) AS m, max(c) AS x, " ++
+            "count(*) AS c, count(a) AS ci, avg_state(a) AS st\"}",
     );
 
     var resp = try server.acceptRequest(std.testing.allocator);
@@ -642,8 +669,10 @@ test "lambda labels a nested GROUP BY key by its quoted path when a top-level co
     });
 }
 
+const Event = struct { body: []const u8, want: []const u8 };
+
 /// Send each event in turn to one lambda process and require every response to be valid JSON containing `want`.
-fn expectResponses(tag: []const u8, events: []const struct { body: []const u8, want: []const u8 }) !void {
+fn expectResponses(tag: []const u8, events: []const Event) !void {
     var server = try FakeServer.start();
     defer server.deinit();
     const endpoint = try std.fmt.allocPrint(std.testing.allocator, "127.0.0.1:{d}", .{server.port});
@@ -684,17 +713,17 @@ test "lambda returns a bounded profile summary inline when asked" {
     const quoted_out = try std.json.Stringify.valueAlloc(scratch, out, .{});
     defer std.Io.Dir.cwd().deleteFile(std.testing.io, out) catch {};
     // The request is echoed cut to 512 bytes; put an `é` across that byte. The cut must fall before it.
-    // This process has a region and no keys, so pre-connect skips and those fields follow the cut query.
+    // This process has a region and no keys, so it opens no connections early, and nothing about them follows the query.
     const note = agg ++ ",\"note\":\"";
     const straddle = note ++ @as([511 - note.len]u8, @splat('a')) ++ "\u{e9}\"}";
     try expectResponses("lambda profile", &.{
-        .{ .body = straddle, .want = "aaaa\",\"s3_preconnect_ns\":null,\"s3_preconnect_opened\":0},\"phases\":{" },
+        .{ .body = straddle, .want = "aaaa\"},\"phases\":{" },
         // The event cap is 1/32 of the memory budget, in 72-byte events.
         .{ .body = agg ++ ",\"max_memory\":\"64MB\"}", .want = "\"dropped\":0,\"event_cap\":29127," },
         // The answer is untouched; the summary joins it, phases and engine sums included.
         .{ .body = agg ++ "}", .want = "\"agg\":{\"n\":3," },
         .{ .body = agg ++ "}", .want = "\"profile\":{\"total_ns\":" },
-        .{ .body = agg ++ "}", .want = "\"engine\":{\"read_ns\":" },
+        .{ .body = agg ++ "}", .want = "\"engine\":{\"parse_ns\":" },
         .{ .body = agg ++ "}", .want = "\"zpq_version\":" },
         // A trace URL that is not S3 is reported, not fatal.
         .{
@@ -786,7 +815,14 @@ test "lambda rejects malformed requests with a clean error and keeps serving" {
             .body = head ++ ",\"aggregate\":\"count(*) AS n\",\"scan_all\":\"yes\"}",
             .want = "{\"error\":\"bad_json\",\"reason\":\"BadFieldType\",\"field\":\"scan_all\"}",
         },
-        .{ .body = "{\"aggregate\":\"count(*) AS n\"}", .want = "{\"error\":\"bad_json\",\"reason\":\"MissingField\"" },
+        .{ .body = "{\"aggregate\":\"count(*) AS n\"}", .want = bad ++ "MissingField\",\"field\":\"inputs\"}" },
+        // It names a file and doesn't say what to do with it.
+        .{ .body = head ++ "}", .want = "\"reason\":\"NoOperation\",\"message\":\"The request does not say what to do with its inputs. Add aggregate," },
+        .{ .body = head ++ ",\"filter\":\"s = 'a'\"}", .want = "{\"error\":\"bad_request\",\"reason\":\"NoOperation\",\"message\":\"" },
+        // It names none.
+        .{ .body = "{}", .want = bad ++ "MissingField\",\"field\":\"inputs\"}" },
+        .{ .body = "[]", .want = bad ++ "NotAnObject\"}" },
+        .{ .body = "PAR1\x15\x04\x15\x10PAR1", .want = bad ++ "NotAnObject\"}" },
         // Still serving: a well-formed request after all of the above.
         .{ .body = head ++ ",\"aggregate\":\"count(*) AS n\"}", .want = "\"agg\":{\"n\":3}" },
     });
@@ -831,24 +867,25 @@ test "lambda rejects clashing or unknown column names and names the column" {
     const events = [_]struct { body: []const u8, want: []const u8 }{
         .{
             .body = "{\"inputs\":[\"" ++ fixture_path ++ "\"],\"group_by\":\"s AS k\",\"aggregate\":\"sum(x) AS s\"}",
-            .want = "{\"error\":\"engine\",\"reason\":\"AmbiguousOutputColumn\",\"column\":\"s\"}",
+            // A key and an aggregate that swap a column's name are two names.
+            .want = "{\"ok\":true,\"agg\":[{\"k\":",
         },
         .{
             .body = "{\"inputs\":[\"" ++ fixture_path ++ "\"],\"aggregate\":\"sum(x) AS t, max(y) AS t\"}",
-            .want = "{\"error\":\"engine\",\"reason\":\"DuplicateOutputColumn\",\"column\":\"t\"}",
+            .want = "{\"error\":\"engine\",\"reason\":\"DuplicateOutputColumn\",\"column\":\"t\",",
         },
         .{
             // An unknown projection column is named too, and nothing is written.
             .body = "{\"inputs\":[\"" ++ fixture_path ++ "\"],\"columns\":[\"s\",\"nope\"]," ++
                 "\"output_url\":\"zig-out/lambda_unknown_columns.parquet\"}",
-            .want = "{\"error\":\"engine\",\"reason\":\"UnknownColumn\",\"column\":\"nope\"}",
+            .want = "{\"error\":\"engine\",\"reason\":\"UnknownColumn\",\"column\":\"nope\",",
         },
         .{
             // A select naming one output twice (case-insensitively) is rejected like an aggregate's, and nothing is
             // written.
             .body = "{\"inputs\":[\"" ++ fixture_path ++ "\"],\"select\":\"x AS v, y AS V\"," ++
                 "\"output_url\":\"zig-out/lambda_duplicate_select.parquet\"}",
-            .want = "{\"error\":\"engine\",\"reason\":\"DuplicateOutputColumn\",\"column\":\"V\"}",
+            .want = "{\"error\":\"engine\",\"reason\":\"DuplicateOutputColumn\",\"column\":\"V\",",
         },
     };
 
@@ -868,7 +905,7 @@ test "lambda rejects clashing or unknown column names and names the column" {
             ev.body,
         );
         var resp = try server.acceptRequest(std.testing.allocator);
-        if (!std.mem.eql(u8, resp.body, ev.want)) {
+        if (!std.mem.startsWith(u8, resp.body, ev.want)) {
             std.debug.print("[lambda name clash] response: {s}\n", .{resp.body});
             return error.TestUnexpectedResult;
         }
@@ -887,12 +924,29 @@ test "lambda names the input file a query could not read, and why" {
         .{
             .body = "{\"inputs\":[\"zig-out/no such \\\"file\\\".parquet\"],\"aggregate\":\"count(*) AS n\"}",
             .want = "{\"error\":\"engine\",\"reason\":\"OpenFailed\"," ++
-                "\"input\":\"zig-out/no such \\\"file\\\".parquet\",\"cause\":\"FileNotFound\"}",
+                "\"input\":\"zig-out/no such \\\"file\\\".parquet\",\"cause\":\"FileNotFound\",",
         },
         .{
             .body = "{\"inputs\":[\"build.zig\"],\"aggregate\":\"count(*) AS n\"}",
             .want = "{\"error\":\"engine\",\"reason\":\"NotParquet\",\"input\":\"build.zig\",\"cause\":",
         },
+    });
+}
+
+test "lambda answers SQL, and names what it can't answer" {
+    const escapes = "'ci/fixtures/parquet/json_escape.parquet'";
+    const many = "'" ++ S3_FIXTURE ++ "'";
+    try expectResponses("lambda sql", &.{
+        .{
+            .body = "{\"sql\":\"WITH t AS (SELECT s, count(*) AS n FROM " ++ escapes ++ " GROUP BY s) SELECT n, s FROM t ORDER BY s DESC LIMIT 2\"}",
+            .want = "{\"ok\":true,\"ndjson\":\"{\\\"n\\\":1,\\\"s\\\":\\\"c\\\"}\\n{\\\"n\\\":1,\\\"s\\\":\\\"b\\\"}\\n\"",
+        },
+        .{ .body = "{\"sql\":\"SELECT no_such FROM " ++ escapes ++ "\"}", .want = "\"error\":\"engine\",\"reason\":\"UnknownColumn\"" },
+        .{ .body = "{\"sql\":\"SELECT s FROM " ++ escapes ++ "\",\"aggregate\":\"count(*)\"}", .want = "ConflictingSqlFields" },
+        .{ .body = "{\"sql\":\"SELECT count(*) FROM " ++ many ++ "\",\"row_groups\":[[0,1]]}", .want = "\"error\":" },
+        // 1600 times 1600 rows are far more than 6 MB of text.
+        .{ .body = "{\"sql\":\"SELECT a.n, b.n AS m FROM " ++ many ++ " a CROSS JOIN " ++ many ++ " b\"}", .want = "\"error\":\"result_too_large\"" },
+        .{ .body = "{\"sql\":\"SELECT count(*) AS n FROM " ++ many ++ "\"}", .want = "\"ndjson\":\"{\\\"n\\\":1600}\\n\"" },
     });
 }
 
@@ -1094,13 +1148,42 @@ test "lambda reopens S3 connections the server dropped while it sat idle, withou
     try std.testing.expect(s3.idle_closes.load(.monotonic) > 0);
 }
 
+test "the connections that the lambda opens at its start serve its first query" {
+    const a = std.testing.allocator;
+    const object = try paddedParquet(a, S3_FIXTURE, 128 * 1024);
+    defer a.free(object);
+    var s3: FakeS3 = undefined;
+    try s3.start(object, 0);
+    defer s3.deinit();
+    var server = try FakeServer.start();
+    defer server.deinit();
+    const endpoint = try std.fmt.allocPrint(a, "127.0.0.1:{d}", .{server.port});
+    defer a.free(endpoint);
+    var child = try spawnLambdaForS3(a, endpoint, &s3);
+    defer killChild(&child);
+
+    // The runtime's first request comes once they are on their way. They need a moment to be there.
+    var poll = try server.acceptRequest(a);
+    const moment: posix.timespec = .{ .sec = 0, .nsec = 500 * std.time.ns_per_ms };
+    _ = sys.nanosleep(&moment, null);
+    try poll.replyAndClose(a, 200, "Lambda-Runtime-Aws-Request-Id: req-s3\r\nContent-Type: application/json\r\n", "{\"inputs\":[\"s3://bkt/f0.parquet\"]," ++ S3_AGG ++ "}");
+    var resp = try server.acceptRequest(a);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, resp.body, .{ .allocate = .alloc_always });
+    defer parsed.deinit();
+    errdefer std.debug.print("{s}\n", .{resp.body});
+    const pool = parsed.value.object.get("pool").?.object;
+    // One that has waited for as long as that is one of those. Others may be opened beside them.
+    try std.testing.expect(pool.get("max_idle_ms").?.integer >= 400);
+    try resp.replyAndClose(a, 202, "", "");
+}
+
 const BLOOM_FIXTURE = "ci/fixtures/parquet/bloom_keys.parquet";
 
 test "lambda prunes S3 row groups on Bloom filters and reuses the filters warm" {
     // The fixture's statistics prune no equality (tools/zpq-gen bloom); its Bloom filters prune all but the
     // group holding the key. Filters the 1 MiB suffix already holds are copied from it, so that cold probe makes
     // no HTTP GET. Filters outside the tail are fetched. By a case's third invocation a cached filter is not read
-    // again; dictionaries are.
+    // again.
     const a = std.testing.allocator;
     const object = try paddedParquet(a, BLOOM_FIXTURE, 128 * 1024);
     defer a.free(object);
@@ -1152,8 +1235,8 @@ test "lambda prunes S3 row groups on Bloom filters and reuses the filters warm" 
             const requests = m.object.get("requests").?.integer;
             const warm = std.mem.eql(u8, c.by, "bloom_pruned");
             // A suffix-served cold probe has requests == 0, which is the right answer. By the third invocation a
-            // cached Bloom filter is not fetched again; a dictionary is.
-            const warm_ok = if (i < 2) true else (requests == 0) == warm;
+            // cached Bloom filter is not fetched again.
+            const warm_ok = i < 2 or !warm or requests == 0;
             const ok = std.mem.eql(u8, aggMember(resp) orelse "", want) and pruned == 8 - c.kept and warm_ok;
             if (!ok) {
                 std.debug.print("[s3 bloom] {s} invocation {d}: {s}\n  want {s}\n", .{ c.filter, i, resp, want });
@@ -1222,7 +1305,6 @@ fn sysClose(fd: posix.fd_t) void {
     _ = sys.close(fd);
 }
 
-
 test "lambda profiles an S3 query: requests, coalescing and footer fetches land in the summary" {
     const a = std.testing.allocator;
     // Past the 1 MiB footer probe, so each file's chunks are outside the suffix and fetched as ranges.
@@ -1239,9 +1321,9 @@ test "lambda profiles an S3 query: requests, coalescing and footer fetches land 
     var child = try spawnLambdaForS3(a, endpoint, &s3);
     defer killChild(&child);
 
-    const body = "{\"inputs\":[\"s3://bkt/f0.parquet\",\"s3://bkt/f1.parquet\"]," ++ S3_AGG ++ ",\"profile\":true}";
-    // Cold, then warm: the second revalidates its cached footers.
-    for (0..2) |_| {
+    const plain = "{\"inputs\":[\"s3://bkt/f0.parquet\",\"s3://bkt/f1.parquet\"]," ++ S3_AGG ++ ",\"profile\":true";
+    // Cold, then warm: the second revalidates its cached footers, with or without `row_groups`.
+    for ([_][]const u8{ plain ++ "}", plain ++ ",\"row_groups\":[null,null]}" }) |body| for (0..2) |_| {
         const resp = try invoke(&server, a, body);
         defer a.free(resp);
         const parsed = try std.json.parseFromSlice(std.json.Value, a, resp, .{});
@@ -1257,8 +1339,9 @@ test "lambda profiles an S3 query: requests, coalescing and footer fetches land 
         try std.testing.expect(io.get("merged").?.integer >= 2);
         try std.testing.expect(io.get("ranges").?.integer >= io.get("merged").?.integer);
         try std.testing.expect(prof.object.get("phases").?.object.get("io") != null);
+        try std.testing.expect(prof.object.get("meta").?.object.get("s3_preconnect_ns").? == .integer);
         try std.testing.expect(resp.len < 64 * 1024);
-    }
+    };
 }
 
 test "lambda profile honors the request memory budget without changing the answer" {

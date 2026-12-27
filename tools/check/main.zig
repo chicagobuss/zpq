@@ -1,5 +1,5 @@
-//! zpq-check: the correctness runner. zpq runs in-process; DuckDB 2.0 is the oracle (tools/check/oracle.zig);
-//! PyArrow is the strict reader of files zpq writes (tools/check/readback.py).
+//! zpq-check: the correctness runner. Every case runs the program `zpq`, as its users do; DuckDB 2.0 is the oracle
+//! (tools/check/oracle.zig); PyArrow is the strict reader of files zpq writes (tools/check/readback.py).
 //!
 //!   zpq-check --cases tools/check/cases/agg.json [--cases ...] [--duckdb PATH] [--python PATH] [--work DIR]
 //!             [--cache DIR | --no-cache] [--only ID] [--limit N]
@@ -8,24 +8,28 @@
 //! expectation is then checked once, at the first point. Case files are documented in tools/check/README.md.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const zpq = @import("zpq");
-const engine = zpq.engine;
-const forcing = @import("forcing.zig");
 const compare = @import("compare.zig");
 const oracle_mod = @import("oracle.zig");
 const verdict = @import("verdict.zig");
+const verdicts = @import("verdicts.zig");
 const receipt = @import("receipt.zig");
+const case_workers = @import("case_workers.zig");
 
 const usage =
     \\zpq-check --cases FILE [--cases FILE ...] [--duckdb PATH] [--python PATH] [--zpq PATH] [--data DIR] [--work DIR]
-    \\          [--cache DIR | --no-cache] [--only ID] [--limit N] [--parity-case ID --force K=V ...]
+    \\          [--cache DIR | --no-cache] [--only ID] [--limit N] [--force K=V ...]
+    \\          [--case-jobs N]  run the complete set of files across N processes (default 1)
     \\          [--bless]     rewrite goldens from this run's output (never exits 0)
     \\zpq-check --self-test      the runner fails on the answers and refusals it must reject
     \\zpq-check stage --name N --dir D --kind units|cases|contracts|plain
     \\          [--timeout S] [--artifact NAME=PATH]... -- ARGV...
     \\                           run one tier stage; leave its log and receipt in D
+    \\zpq-check --cases ... --contracts-only   check every case's asserted verdicts against the type contracts, run nothing
     \\zpq-check --cases ... --manifest PATH [--answers-only --reuse-fixtures]
-    \\                           hash each case's answer; manifest-diff compares hosts
+    \\          [--max-expression-depth N --leave-out-depth-limited]
+    \\                           hash each case's answer; manifest-diff compares hosts, or a limit raised to N
     \\zpq-check manifest-diff REF OTHER
     \\zpq-check verdict --dir D --expect STAGE,... [--sha SHA]
     \\                           pass only on a receipt per stage for SHA (HEAD)
@@ -45,19 +49,21 @@ const Query = struct {
     codec: ?[]const u8 = null,
 };
 
-const Emit = enum { answer, answer_parquet, rows, rows_parquet, copy, values, mixed_orders };
+const Emit = enum { answer, answer_parquet, rows, rows_parquet, copy };
 
 const Point = struct {
     jobs: ?usize = null,
     /// "" clears the case's budget at this point.
     max_memory: ?[]const u8 = null,
-    force: ?std.json.ArrayHashMap([]const u8) = null,
+    force: ?Force = null,
     scan_all: ?bool = null,
     /// The case's input out of the page cache (synced, `POSIX_FADV_DONTNEED`, `mincore`-verified) or wholly in it
     /// (read through, verified) before this point runs: a query must answer or refuse alike either way. Linux only;
     /// elsewhere the point runs as it finds the file.
     page_cache: ?PageCache = null,
 };
+
+const Force = std.json.ArrayHashMap([]const u8);
 
 const PageCache = enum { evicted, resident };
 
@@ -140,8 +146,9 @@ const Case = struct {
     fixture: []const u8 = "main",
     /// A file path used instead of a named fixture.
     input: ?[]const u8 = null,
-    /// Run the zpq CLI with these arguments (`{path}` is the input) instead of the engine in-process: one process
-    /// per point, bounded by `timeout_s`, so a crash or hang on hostile input fails this case alone.
+    /// The arguments of `zpq` (`{path}` is the input). A case without them says its SQL or its flags, and what of the
+    /// answer is judged (`emit`); `commandOf` makes the arguments of that. One process per point, bounded by
+    /// `timeout_s`, so a crash or hang on hostile input fails this case alone.
     cli: ?[]const []const u8 = null,
     timeout_s: u32 = 60,
     sql: ?[]const u8 = null,
@@ -151,7 +158,7 @@ const Case = struct {
     max_memory: ?[]const u8 = null,
     trust_stats: bool = false,
     scan_all: bool = false,
-    force: ?std.json.ArrayHashMap([]const u8) = null,
+    force: ?Force = null,
     /// Explicit points, or the name of a preset in the file's `axes`.
     axes: ?std.json.Value = null,
     oracle: ?verdict.Spec = null,
@@ -161,6 +168,10 @@ const Case = struct {
     /// Why hosts may answer differently, such as answer or refusal at a budget edge that page size and allocator
     /// granularity decide: the case keeps its own checks but stays out of the cross-host answers manifest.
     host_dependent: ?[]const u8 = null,
+    /// Why the default expression depth limit decides this case: it is refused as `QueryTooDeep` at the default and
+    /// answers (or is refused otherwise) with the limit raised. A run that compares the default with a raised limit
+    /// (`--leave-out-depth-limited`) leaves it out of both manifests; every other manifest keeps it.
+    depth_limited: ?[]const u8 = null,
     /// Refusals of these kinds are acceptable answers (identical at every point).
     safe: ?[]const []const u8 = null,
     /// Also write the typed answer at the first point (at `jobs` if given, with no point forcing) and check it with
@@ -169,6 +180,9 @@ const Case = struct {
     /// CLI arguments of a second command that must give the same outcome byte for byte at the first point (two
     /// front doors, or a copy path against the path it must equal); it stands beside any expectation.
     same_as: ?[]const []const u8 = null,
+    /// The type-contract row (`contract:<type>:<name>`) whose verdict this case asserts, where the scan for bare
+    /// calls cannot see it (`verdicts.zig`).
+    contract: ?[]const u8 = null,
 };
 
 const Fixture = struct {
@@ -188,6 +202,8 @@ const Fixture = struct {
 const File = struct {
     fixtures: []const Fixture = &.{},
     schema: ?[]const []const u8 = null,
+    /// Shared SQL prologues. A case can name one in oracle.setup.
+    setups: ?std.json.ArrayHashMap([]const u8) = null,
     /// Default jobs axis for cases that declare none.
     jobs: ?[]const usize = null,
     axes: ?std.json.ArrayHashMap([]const Point) = null,
@@ -195,13 +211,17 @@ const File = struct {
     matrices: []const std.json.Value = &.{},
     /// Declared refusals by case id, for cases a matrix generates.
     refuse: ?std.json.ArrayHashMap(Refuse) = null,
+    /// Not the runner's: the bench's bound on these cases (bench/score.py `bounds`), kept beside the cases it bounds.
+    bench: ?std.json.Value = null,
     cases: []const Case = &.{},
 };
 
 const Run = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
-    ctx: *engine.Context,
+    environ: std.process.Environ,
+    /// `--force`: switches every program of the run gets.
+    forced: []const []const u8 = &.{},
     oracle: *oracle_mod.Oracle,
     python: []const u8,
     work: []const u8,
@@ -216,16 +236,27 @@ const Run = struct {
     keep: std.mem.Allocator = undefined,
     /// Per case, the hash of what zpq produced: diffed across hosts (`manifest-diff`), the architecture check.
     manifest: ?*std.ArrayList([]const u8) = null,
+    /// Cases the manifest leaves out, and why: a host shapes their output (`hostDependent`), or the default depth limit
+    /// decides them and the run compares it with a raised one (`depth_limited`). Printed beside its size, so a run's
+    /// coverage is never only a line count.
+    left_out_host: usize = 0,
+    left_out_depth: usize = 0,
     /// Record outcomes without judging them: a host with no oracle or PyArrow hashes answers for the manifest.
     answers_only: bool = false,
     /// Keep fixtures already in the work directory (shipped from the reference host) instead of making them.
     reuse_fixtures: bool = false,
-    total: usize = 0,
-    matched: usize = 0,
-    failed: usize = 0,
-    expected: usize = 0,
-    refusals: usize = 0,
-    declared_refusals: usize = 0,
+    /// Every query runs with the expression depth limit raised to this (`zpq query
+    /// --max-expression-depth`). Raising it changes no answer: its manifest is the default's, but for `depth_limited` cases.
+    max_expression_depth: ?u32 = null,
+    /// Leave the `depth_limited` cases out of the manifest: both runs of a default-against-raised comparison say so,
+    /// and no other manifest (the CPU parity, the cross-host check) does, so an explicit-flag case and a depth refusal
+    /// stay in them.
+    leave_out_depth_limited: bool = false,
+    /// The type contracts' rows, loaded before any case runs (`verdicts.zig`).
+    contracts: verdicts.Table = undefined,
+    /// Check cases' asserted verdicts against the contracts and run no query.
+    contracts_only: bool = false,
+    counts: case_workers.Counts = .{},
 };
 
 pub fn main(init: std.process.Init) !void {
@@ -234,16 +265,16 @@ pub fn main(init: std.process.Init) !void {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    if (comptime @import("builtin").os.tag != .windows and std.posix.mode_t != u0) {
+        // Normalize umask to standard user 022 so restrictive host umasks (e.g. 077)
+        // cannot mask scratch-directory permission bugs in direct `zig build check` or CI runs.
+        _ = std.c.umask(0o022);
+    }
 
     var case_files: std.ArrayList([]const u8) = .empty;
     var duckdb: []const u8 = "";
     var python: []const u8 = ".venv/bin/python";
-    var work: []const u8 = if (init.minimal.environ.getAlloc(arena, "ZPQ_TEST_PARQUET_DIR")) |dir|
-        try std.fs.path.join(arena, &.{ dir, "check-work" })
-    else |err| switch (err) {
-        error.EnvironmentVariableMissing => "zig-out/check-work",
-        else => return err,
-    };
+    var work: []const u8 = ""; // resolved after the arguments: the default needs HOME, and subcommands do not
     var zpq_bin: []const u8 = "zig-out/bin/zpq";
     var data_root: ?[]const u8 = null;
     var bless = false;
@@ -251,15 +282,21 @@ pub fn main(init: std.process.Init) !void {
     var no_cache = false;
     var only: ?[]const u8 = null;
     var limit: ?usize = null;
-    var parity_case: ?[]const u8 = null;
     var forced: std.ArrayList([]const u8) = .empty;
     var self_test = false;
     var manifest_path: ?[]const u8 = null;
     var answers_only = false;
     var reuse_fixtures = false;
+    var max_expression_depth: ?u32 = null;
+    var leave_out_depth_limited = false;
+    var contracts_only = false;
+    var jobs: u8 = 1;
+    var worker_result: ?[]const u8 = null;
+    var worker_lock: ?c_int = null;
+    var worker_indices: std.ArrayList(usize) = .empty;
 
     var iter = std.process.Args.Iterator.init(init.minimal.args);
-    _ = iter.next();
+    const exe = iter.next() orelse return error.BadArgs;
     {
         var rest: std.ArrayList([]const u8) = .empty;
         var peek = std.process.Args.Iterator.init(init.minimal.args);
@@ -294,20 +331,36 @@ pub fn main(init: std.process.Init) !void {
             cache = iter.next() orelse return error.BadArgs;
         } else if (eq(u8, arg, "--self-test")) {
             self_test = true;
+        } else if (eq(u8, arg, "--case-jobs")) {
+            jobs = try std.fmt.parseInt(u8, iter.next() orelse return error.BadArgs, 10);
+            if (jobs == 0) return error.BadArgs;
+        } else if (eq(u8, arg, "--case-worker")) {
+            worker_result = iter.next() orelse return error.BadArgs;
+        } else if (eq(u8, arg, "--case-lock")) {
+            worker_lock = try std.fmt.parseInt(c_int, iter.next() orelse return error.BadArgs, 10);
+        } else if (eq(u8, arg, "--case-index")) {
+            try worker_indices.append(arena, try std.fmt.parseInt(usize, iter.next() orelse return error.BadArgs, 10));
         } else if (eq(u8, arg, "--no-cache")) {
             no_cache = true;
         } else if (eq(u8, arg, "--only")) {
             only = iter.next() orelse return error.BadArgs;
-        } else if (eq(u8, arg, "--parity-case")) {
-            parity_case = iter.next() orelse return error.BadArgs;
         } else if (eq(u8, arg, "--force")) {
-            try forced.append(arena, iter.next() orelse return error.BadArgs);
+            const entry = iter.next() orelse return error.BadArgs;
+            try checkSwitch(entry[0 .. std.mem.indexOfScalar(u8, entry, '=') orelse return error.BadArgs]);
+            try forced.append(arena, entry);
         } else if (eq(u8, arg, "--manifest")) {
             manifest_path = iter.next() orelse return error.BadArgs;
         } else if (eq(u8, arg, "--answers-only")) {
             answers_only = true;
+        } else if (eq(u8, arg, "--contracts-only")) {
+            contracts_only = true;
         } else if (eq(u8, arg, "--reuse-fixtures")) {
             reuse_fixtures = true;
+        } else if (eq(u8, arg, "--leave-out-depth-limited")) {
+            leave_out_depth_limited = true;
+        } else if (eq(u8, arg, "--max-expression-depth")) {
+            const text = iter.next() orelse return error.BadArgs;
+            max_expression_depth = zpq.core.limits.parseDepth(text) orelse return error.BadArgs;
         } else if (eq(u8, arg, "--limit")) {
             limit = try std.fmt.parseInt(usize, iter.next() orelse return error.BadArgs, 10);
         } else return error.BadArgs;
@@ -318,38 +371,73 @@ pub fn main(init: std.process.Init) !void {
         zpq_bin = try std.fs.path.join(arena, &.{ try std.process.currentPathAlloc(io, arena), zpq_bin });
     }
     const home = std.mem.span(std.c.getenv("HOME") orelse return error.BadArgs);
+    if (work.len == 0) work = try defaultWork(
+        arena,
+        init.minimal.environ.getAlloc(arena, "ZPQ_CHECK_WORK") catch null,
+        init.minimal.environ.getAlloc(arena, "XDG_CACHE_HOME") catch null,
+        home,
+    );
     if (duckdb.len == 0) duckdb = try std.fmt.allocPrint(arena, "{s}/.cache/zpq-duckdb2/bin-2.0.1/duckdb", .{home});
     if (no_cache) cache = null else if (cache == null) cache =
         try std.fmt.allocPrint(arena, "{s}/.cache/zpq-check/oracle", .{home});
     const tz = if (std.c.getenv("TZ")) |t| std.mem.span(t) else "";
 
-    try std.Io.Dir.cwd().createDirPath(io, work);
-    var ctx: engine.Context = .{ .gpa = gpa, .env = init.minimal.environ, .io = io };
-    forcing.cli_overrides = forced.items;
-    forcing.observe = parity_case != null;
-    defer forcing.deinit(gpa);
-    var bindings: std.ArrayList(forcing.Binding) = .empty;
-    defer while (bindings.pop()) |binding| {
-        var b = binding;
-        b.deinit();
-    };
-    for (forced.items) |entry| {
-        const at = std.mem.indexOfScalar(u8, entry, '=') orelse return error.BadArgs;
-        const name = try arena.dupeSentinel(u8, entry[0..at], 0);
-        try bindings.append(arena, try forcing.bind(gpa, &ctx, name, entry[at + 1 ..]));
+    if (jobs > 1 or worker_result != null) {
+        if (!case_workers.supported or self_test or bless or only != null or limit != null or
+            forced.items.len != 0 or manifest_path != null or answers_only or reuse_fixtures or contracts_only or
+            max_expression_depth != null or leave_out_depth_limited)
+            return error.BadArgs;
     }
-    zpq.core.expr.sql_parser.diagnostic_fn = captureDiag;
-    zpq.frontend.diagnostic_fn = captureDiag;
-    defer zpq.core.expr.sql_parser.diagnostic_fn = null;
-    defer zpq.frontend.diagnostic_fn = null;
+    if (worker_result != null) {
+        if (jobs != 1 or worker_lock == null or worker_indices.items.len == 0) return error.BadArgs;
+        for (worker_indices.items, 0..) |index, i| {
+            if (index >= case_files.items.len or (i != 0 and worker_indices.items[i - 1] >= index))
+                return error.BadArgs;
+        }
+    } else if (worker_lock != null or worker_indices.items.len != 0) return error.BadArgs;
 
+    try std.Io.Dir.cwd().createDirPath(io, work);
+    // In a sharded run the coordinator takes the ordinary exclusive lock. Workers inherit the same descriptor.
+    const lock = if (comptime case_workers.supported) blk: {
+        if (worker_lock) |fd| {
+            try case_workers.checkLock(arena, io, work, fd);
+            break :blk null;
+        }
+        break :blk try holdWorkDir(arena, io, work);
+    } else try holdWorkDir(arena, io, work);
+    const inputs: Inputs = if (self_test)
+        .{ .files = &.{}, .contracts = verdicts.Table.init(arena) }
+    else
+        try loadInputs(arena, io, case_files.items);
+    if (comptime case_workers.supported) {
+        const shard_count = @min(jobs, case_files.items.len);
+        if (shard_count > 1) {
+            var env = try init.minimal.environ.createMap(arena);
+            var args: std.ArrayList([]const u8) = .empty;
+            try args.appendSlice(arena, &.{
+                exe,           "--duckdb",                                             duckdb, "--python", python, "--work", work, "--zpq", zpq_bin,
+                "--case-lock", try std.fmt.allocPrint(arena, "{d}", .{lock.?.handle}),
+            });
+            if (cache) |path| {
+                try args.appendSlice(arena, &.{ "--cache", path });
+            } else try args.append(arena, "--no-cache");
+            if (data_root) |path| try args.appendSlice(arena, &.{ "--data", path });
+            for (case_files.items) |path| try args.appendSlice(arena, &.{ "--cases", path });
+            const counts = try case_workers.run(arena, io, &env, args.items, work, case_files.items, shard_count);
+            counts.print(cache != null);
+            if (counts.failed != 0) std.process.exit(1);
+            if (counts.total == 0) return error.NoChecks;
+            return;
+        }
+    }
     var oracle = try oracle_mod.Oracle.init(gpa, io, duckdb, cache, tz);
     var manifest: std.ArrayList([]const u8) = .empty;
     defer manifest.deinit(gpa);
     var run: Run = .{
         .gpa = gpa,
         .io = io,
-        .ctx = &ctx,
+        .environ = init.minimal.environ,
+        .forced = forced.items,
         .oracle = &oracle,
         .python = python,
         .work = work,
@@ -362,83 +450,110 @@ pub fn main(init: std.process.Init) !void {
         .manifest = if (manifest_path != null) &manifest else null,
         .answers_only = answers_only,
         .reuse_fixtures = reuse_fixtures,
+        .max_expression_depth = max_expression_depth,
+        .leave_out_depth_limited = leave_out_depth_limited,
+        .contracts = inputs.contracts,
+        .contracts_only = contracts_only,
     };
 
     if (self_test) return selfTest(&run, arena);
 
-    var ids = std.StringHashMap(void).init(arena);
-    for (case_files.items, 0..) |path, file_i| {
-        const text = try std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(32 << 20));
-        const file = loadFile(arena, text) catch |err| {
-            std.debug.print("{s}: {s}\n", .{ path, @errorName(err) });
-            return err;
-        };
-        for (file.cases) |c| {
-            if ((try ids.getOrPut(c.id)).found_existing) {
-                std.debug.print("duplicate case id {s}\n", .{c.id});
-                return error.DuplicateCase;
+    var sections: std.ArrayList(case_workers.Section) = .empty;
+    var worker_next: usize = 0;
+    for (case_files.items, inputs.files, 0..) |path, file, index| {
+        var start: usize = 0;
+        if (comptime case_workers.supported) {
+            if (worker_result != null) {
+                if (worker_next == worker_indices.items.len or worker_indices.items[worker_next] != index) continue;
+                worker_next += 1;
+                start = try case_workers.logOffset();
             }
-            if (c.refuse != null) run.declared_refusals += 1;
         }
-        if (parity_case) |want| {
-            for (file.cases) |c| if (std.mem.eql(u8, c.id, want)) {
-                const fixtures = try prepareFixtures(&run, arena, file, file_i);
-                try runParity(&run, arena, fixtures, fixtures.get(c.fixture) orelse return error.MissingFixture, file, c);
-                std.debug.print("check: path-parity case {s}\n", .{c.id});
-                return;
-            };
-            continue;
+        const key = std.fs.path.stem(path);
+        for (file.cases) |c| {
+            if (c.refuse != null) run.counts.declared_refusals += 1;
         }
         if (only) |want| {
             var any = false;
             for (file.cases) |c| any = any or std.mem.eql(u8, c.id, want);
             if (!any) continue;
         }
-        const fixtures = try prepareFixtures(&run, arena, file, file_i);
+        const fixtures = try prepareFixtures(&run, arena, file, key);
         for (file.cases) |c| {
             if (only) |want| if (!std.mem.eql(u8, c.id, want)) continue;
-            if (run.limit) |n| if (run.total >= n) break;
+            if (run.limit) |n| if (run.counts.total >= n) break;
             var case_arena = std.heap.ArenaAllocator.init(gpa);
             defer case_arena.deinit();
-            try runCase(&run, case_arena.allocator(), file, file_i, fixtures, c);
+            try runCase(&run, case_arena.allocator(), file, key, fixtures, c);
+        }
+        if (comptime case_workers.supported) {
+            if (worker_result != null)
+                try sections.append(arena, .{ .index = index, .start = start, .end = try case_workers.logOffset() });
         }
     }
-    if (parity_case) |want| {
-        std.debug.print("check: no case {s}\n", .{want});
-        return error.MissingCase;
-    }
-
     if (manifest_path) |path| {
         std.mem.sort([]const u8, manifest.items, {}, compare.lessText);
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = try std.mem.join(arena, "", manifest.items) });
-        std.debug.print("check: answers manifest {s} ({d} cases)\n", .{ path, manifest.items.len });
+        std.debug.print("check: answers manifest {s} ({d} cases; left out: {d} host-dependent, {d} depth-limited)\n", .{
+            path, manifest.items.len, run.left_out_host, run.left_out_depth,
+        });
     }
-    std.debug.print("check: {d}/{d} checks match\n", .{ run.matched, run.total });
-    std.debug.print("check: expected {d}\n", .{run.expected});
-    std.debug.print("check: refusals {d}\n", .{run.refusals});
-    std.debug.print("check: refusal declarations {d}\n", .{run.declared_refusals});
-    std.debug.print("check: oracle cache {d} hits, {d} misses{s}\n", .{
-        oracle.hits,
-        oracle.misses,
-        if (cache == null) " (uncached)" else "",
-    });
-    if (run.failed != 0) std.process.exit(1);
+    run.counts.hits = oracle.hits;
+    run.counts.misses = oracle.misses;
+    if (worker_result) |path| {
+        const result: case_workers.Result = .{ .counts = run.counts, .sections = sections.items };
+        const text = try std.json.Stringify.valueAlloc(arena, result, .{});
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = text });
+        return;
+    }
+    run.counts.print(cache != null);
+    if (run.counts.failed != 0) std.process.exit(1);
     if (bless) {
         // A bless run is never a verification, even when nothing else failed.
         std.debug.print("check: blessed {d} goldens; review the diff, then run without --bless\n", .{run.blessed});
         std.process.exit(2);
     }
-    if (run.total == 0) return error.NoChecks;
+    if (run.counts.total == 0) return error.NoChecks;
     if (limit != null or only != null) {
         std.debug.print("check: limited run; full coverage not established\n", .{});
         std.process.exit(2);
     }
 }
 
+const Inputs = struct { files: []const File, contracts: verdicts.Table };
+
+fn loadInputs(arena: std.mem.Allocator, io: std.Io, files: []const []const u8) !Inputs {
+    var contracts = verdicts.Table.init(arena);
+    try checkStems(arena, files);
+    var ids = std.StringHashMap(void).init(arena);
+    const loaded = try arena.alloc(File, files.len);
+    // Every worker checks the complete input set before writing fixtures, then runs only its assigned stems.
+    for (files, loaded) |path, *loaded_file| {
+        const text = try std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(32 << 20));
+        loaded_file.* = loadFile(arena, text) catch |err| {
+            std.debug.print("{s}: {s}\n", .{ path, @errorName(err) });
+            return err;
+        };
+        // Every file sees the complete type contract table, regardless of which worker runs the contract cases.
+        if (std.mem.indexOf(u8, path, "contracts/") != null) {
+            for (loaded_file.cases) |c| {
+                try contracts.add(c.id, if (c.refuse) |r| .{ .refuses = r.@"error" } else .answers);
+            }
+        }
+        for (loaded_file.cases) |c| {
+            if ((try ids.getOrPut(c.id)).found_existing) {
+                std.debug.print("duplicate case id {s}\n", .{c.id});
+                return error.DuplicateCase;
+            }
+        }
+    }
+    return .{ .files = loaded, .contracts = contracts };
+}
+
 // ---- loading: matrices expand into ordinary cases
 
 fn loadFile(arena: std.mem.Allocator, text: []const u8) !File {
-    var file = try std.json.parseFromSliceLeaky(File, arena, text, .{});
+    var file = try std.json.parseFromSliceLeaky(File, arena, text, .{ .parse_numbers = false });
     var cases: std.ArrayList(Case) = .empty;
     for (file.matrices) |m| try expand(arena, m, &cases);
     try cases.appendSlice(arena, file.cases);
@@ -454,9 +569,55 @@ fn loadFile(arena: std.mem.Allocator, text: []const u8) !File {
         }
     }
     if (cases.items.len == 0) return error.EmptyCaseFile;
-    for (cases.items) |c| try checkExpectation(c);
+    for (cases.items) |*c| {
+        try checkExpectation(c.*);
+        try checkPoints(c.*, try pointsOf(arena, file, c.*));
+        if (file.setups) |setups| if (c.oracle) |*spec| {
+            if (spec.setup) |key| if (setups.map.get(key)) |sql| {
+                spec.setup = sql;
+            };
+        };
+    }
     file.cases = cases.items;
     return file;
+}
+
+/// The switches a case or `--force` may set: the size of the cache a worker plans for, and after how many rows a tile
+/// ends (the stage `corpus-odd`). Any other name would change nothing, and the case would look as if it had.
+const switches = [_][]const u8{ "ZPQ_HW_L2_BYTES", "ZPQ_TILE_ROWS" };
+
+fn checkSwitch(name: []const u8) !void {
+    for (switches) |known| if (std.mem.eql(u8, name, known)) return;
+    std.debug.print("{s}: zpq reads no such switch in a check\n", .{name});
+    return error.UnknownSwitch;
+}
+
+/// What a case's points can't check at all: a switch the program doesn't read, or that one outcome is the same.
+fn checkPoints(c: Case, points: []const Point) !void {
+    if (c.force) |force| for (force.map.keys()) |name| try checkSwitch(name);
+    for (points) |p| if (p.force) |force| for (force.map.keys()) |name| try checkSwitch(name);
+    if (c.same != null and c.same_as == null and points.len < 2) {
+        std.debug.print("case {s}: `same` with one point compares nothing\n", .{c.id});
+        return error.NothingToCompare;
+    }
+}
+
+test checkPoints {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    _ = try loadFile(arena,
+        \\{"cases": [{"id": "a", "sql": "SELECT 1", "same": "x", "axes": [{"jobs": 1}, {"force": {"ZPQ_HW_L2_BYTES": "4096"}}]},
+        \\ {"id": "b", "sql": "SELECT 1", "same": "x", "same_as": ["query"]}]}
+    );
+    try std.testing.expectError(error.NothingToCompare, loadFile(arena,
+        \\{"cases": [{"id": "a", "sql": "SELECT 1", "same": "x", "axes": [{"jobs": 1}]}]}
+    ));
+    for ([_][]const u8{
+        \\{"cases": [{"id": "a", "sql": "SELECT 1", "same": "x", "axes": [{"jobs": 1}, {"force": {"ZPQ_DENSE": "0"}}]}]}
+        ,
+        \\{"cases": [{"id": "a", "sql": "SELECT 1", "same": "x", "axes": [{"jobs": 1}, {"jobs": 2}], "force": {"ZPQ_DENSE": "0"}}]}
+    }) |text| try std.testing.expectError(error.UnknownSwitch, loadFile(arena, text));
 }
 
 /// Exactly one expectation, and none that is empty: a second declaration could otherwise waive the first's check.
@@ -585,19 +746,64 @@ fn instantiate(
     }
 }
 
+/// The fixture directory every run on a host shares by default, whatever worktree or scratch directory it runs from:
+/// the oracle cache keys a fixture by its absolute path, so byte-identical fixtures hit only when they sit at the same
+/// path. `ZPQ_CHECK_WORK` overrides it (tests that want isolation).
+fn defaultWork(arena: std.mem.Allocator, override: ?[]const u8, xdg_cache: ?[]const u8, home: []const u8) ![]const u8 {
+    if (override) |dir| if (dir.len > 0) return dir;
+    if (xdg_cache) |dir| if (dir.len > 0) return std.fs.path.join(arena, &.{ dir, "zpq-check", "work" });
+    return std.fs.path.join(arena, &.{ home, ".cache", "zpq-check", "work" });
+}
+
+/// Hold an exclusive lock on the work directory until this process and every child it started have exited, so two
+/// runs sharing it take turns: fixtures are written in place (DuckDB, zpq and the prepare scripts), and a second run
+/// would otherwise read half-written ones. The descriptor is inherited by children (not close-on-exec), so killing
+/// only the runner cannot release the lock while a fixture writer it started is still running; the kernel drops it
+/// when the last holder exits, however it exits.
+fn holdWorkDir(arena: std.mem.Allocator, io: std.Io, work: []const u8) !std.Io.File {
+    const path = try std.fs.path.join(arena, &.{ work, ".lock" });
+    const file = std.Io.Dir.cwd().createFile(io, path, .{ .truncate = false, .lock = .exclusive, .lock_nonblocking = true }) catch |err| switch (err) {
+        error.WouldBlock => blk: {
+            std.debug.print("check: work directory {s} is in use by another run; waiting\n", .{work});
+            break :blk try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = false, .lock = .exclusive });
+        },
+        else => return err,
+    };
+    if (builtin.os.tag != .windows) _ = std.c.fcntl(file.handle, std.c.F.SETFD, @as(c_int, 0));
+    return file;
+}
+
 // ---- fixtures
 
-fn prepareFixtures(run: *Run, arena: std.mem.Allocator, file: File, file_i: usize) !std.StringHashMap([]const u8) {
+/// A file's fixtures carry its name, not its position in the list: a position shifts whenever a file is added, and a
+/// stale file left at an old position would match a new file's glob. The names share one directory, so they differ, and
+/// none holds the '-' that joins a name to its fixture's (foo-bar's files would match foo's `bar-*` glob).
+fn checkStems(arena: std.mem.Allocator, paths: []const []const u8) !void {
+    var seen = std.StringHashMap(void).init(arena);
+    for (paths) |path| {
+        const stem = std.fs.path.stem(path);
+        if (std.mem.indexOfScalar(u8, stem, '-') != null) {
+            std.debug.print("case file {s}: a name with '-' could share files with another's fixtures\n", .{stem});
+            return error.CaseFileNameHasDash;
+        }
+        if ((try seen.getOrPut(stem)).found_existing) {
+            std.debug.print("two case files are named {s}; their fixtures would share files\n", .{stem});
+            return error.DuplicateCaseFile;
+        }
+    }
+}
+
+fn prepareFixtures(run: *Run, arena: std.mem.Allocator, file: File, key: []const u8) !std.StringHashMap([]const u8) {
     var out = std.StringHashMap([]const u8).init(arena);
     for (file.fixtures) |f| {
         if (f.copy) |sql| {
-            const path = try std.fmt.allocPrint(arena, "{s}/f{d}-{s}.parquet", .{ run.work, file_i, f.name.? });
+            const path = try std.fmt.allocPrint(arena, "{s}/{s}-{s}.parquet", .{ run.work, key, f.name.? });
             if (!(run.reuse_fixtures and exists(run, path))) try run.oracle.exec(try replace(arena, sql, "{path}", path));
             try out.put(f.name.?, path);
         } else if (f.path) |path| {
             try out.put(f.name.?, path);
         } else if (f.zpq) |args| {
-            const path = try std.fmt.allocPrint(arena, "{s}/f{d}-{s}.parquet", .{ run.work, file_i, f.name.? });
+            const path = try std.fmt.allocPrint(arena, "{s}/{s}-{s}.parquet", .{ run.work, key, f.name.? });
             std.Io.Dir.cwd().deleteFile(run.io, path) catch {};
             var argv: std.ArrayList([]const u8) = .empty;
             try argv.append(arena, run.zpq);
@@ -611,19 +817,19 @@ fn prepareFixtures(run: *Run, arena: std.mem.Allocator, file: File, file_i: usiz
             }
             try out.put(f.name.?, path);
         } else if (f.glob) |pattern| {
-            try out.put(f.name.?, try std.fmt.allocPrint(arena, "{s}/f{d}-{s}", .{ run.work, file_i, pattern }));
+            try out.put(f.name.?, try std.fmt.allocPrint(arena, "{s}/{s}-{s}", .{ run.work, key, pattern }));
         } else {
             var argv: std.ArrayList([]const u8) = .empty;
             try argv.append(arena, run.python);
             const names = f.files orelse return error.BadFixture;
             if (f.recipe) |recipe| {
-                const dir = try std.fmt.allocPrint(arena, "{s}/f{d}-recipe", .{ run.work, file_i });
+                const dir = try std.fmt.allocPrint(arena, "{s}/{s}-recipe", .{ run.work, key });
                 try argv.appendSlice(arena, &.{ "tools/zpq-gen", recipe, "--out", dir });
                 for (names) |n| try out.put(n, try std.fmt.allocPrint(arena, "{s}/{s}.parquet", .{ dir, n }));
             } else {
                 try argv.append(arena, f.script orelse return error.BadFixture);
                 for (names) |n| {
-                    const path = try std.fmt.allocPrint(arena, "{s}/f{d}-{s}.{s}", .{ run.work, file_i, n, f.ext });
+                    const path = try std.fmt.allocPrint(arena, "{s}/{s}-{s}.{s}", .{ run.work, key, n, f.ext });
                     try argv.append(arena, path);
                     try out.put(n, path);
                 }
@@ -656,24 +862,6 @@ fn replace(arena: std.mem.Allocator, text: []const u8, key: []const u8, value: [
 
 // ---- running a case
 
-threadlocal var diag_buf: [8192]u8 = undefined;
-threadlocal var diag_len: usize = 0;
-
-fn captureDiag(msg: []const u8) void {
-    const n = @min(msg.len, diag_buf.len -| diag_len);
-    @memcpy(diag_buf[diag_len..][0..n], msg[0..n]);
-    diag_len += n;
-}
-
-fn diagText() []const u8 {
-    return std.mem.trim(u8, diag_buf[0..diag_len], " \t\r\n");
-}
-
-fn lastDiagLine() []const u8 {
-    const t = diagText();
-    return if (std.mem.lastIndexOfScalar(u8, t, '\n')) |at| std.mem.trim(u8, t[at + 1 ..], " \t\r\n") else t;
-}
-
 const Outcome = union(enum) {
     /// Output bytes (text, or the written file's contents).
     ok: []const u8,
@@ -705,28 +893,40 @@ fn runCase(
     run: *Run,
     arena: std.mem.Allocator,
     file: File,
-    file_i: usize,
+    key: []const u8,
     fixtures: std.StringHashMap([]const u8),
     c: Case,
 ) !void {
-    forcing.refresh(run.ctx);
     const input = if (c.input) |raw| try dataPath(run, arena, raw) else null;
     const fixture = input orelse fixtures.get(c.fixture) orelse {
         std.debug.print("FAIL {s}  no fixture {s}\n", .{ c.id, c.fixture });
         return error.MissingFixture;
     };
     const points = try pointsOf(arena, file, c);
+    if (!std.mem.startsWith(u8, c.id, "contract:")) {
+        if (try contractClash(run, arena, fixture, c)) |why| {
+            run.counts.total += 1;
+            run.counts.failed += 1;
+            std.debug.print("FAIL {s}  contract: {s}\n", .{ c.id, why });
+            return;
+        }
+        if (run.contracts_only) {
+            run.counts.total += 1;
+            run.counts.matched += 1;
+            return;
+        }
+    } else if (run.contracts_only) return;
     const checks = points.len + @intFromBool(c.typed != null);
-    run.total += checks;
-    const why = checkCase(run, arena, file, file_i, fixtures, fixture, c, points) catch |err|
+    run.counts.total += checks;
+    const why = checkCase(run, arena, file, key, fixtures, fixture, c, points) catch |err|
         try std.fmt.allocPrint(arena, "{s}", .{@errorName(err)});
     if (why) |text| {
-        run.failed += checks;
+        run.counts.failed += checks;
         std.debug.print("FAIL {s}  {s}\n", .{ c.id, text });
         return;
     }
-    run.matched += checks;
-    if (c.refuse != null) run.expected += checks;
+    run.counts.matched += checks;
+    if (c.refuse != null) run.counts.expected += checks;
     if (c.same) |note| std.debug.print("BYTE-PARITY {s}: {s}\n", .{ c.id, note });
     if (c.oracle) |o| if (std.mem.eql(u8, o.compare, "pinned")) std.debug.print("PINNED {s}: {s}\n", .{
         c.id,
@@ -734,11 +934,58 @@ fn runCase(
     });
 }
 
+/// Null when the verdict `c` asserts agrees with the type contracts (`verdicts.zig`), else why not.
+fn contractClash(run: *Run, arena: std.mem.Allocator, fixture: []const u8, c: Case) !?[]const u8 {
+    const sql = c.sql orelse if (c.cli) |args| for (args, 0..) |a, i| {
+        if (std.mem.eql(u8, a, "--query") and i + 1 < args.len) break args[i + 1];
+    } else null else c.query.aggregate;
+    // Cached for the run: the case arena dies with the case.
+    const types = try verdicts.columnTypes(&run.contracts, run.keep, run.io, fixture);
+    const ids = if (sql) |text| try verdicts.calls(arena, text, types) else &.{};
+    if (ids.len == 0 and c.contract == null) return null;
+    run.counts.contract_asserted += 1;
+    const asserted: ?verdicts.Verdict = if (c.refuse) |r| .{ .refuses = r.@"error" } else if (c.safe != null)
+        null
+    else
+        .answers;
+    return verdicts.clash(arena, &run.contracts, ids, c.contract, asserted);
+}
+
+fn judgeAnswer(
+    run: *Run,
+    arena: std.mem.Allocator,
+    file: File,
+    fixture: []const u8,
+    c: Case,
+    out_path: []const u8,
+) !?[]const u8 {
+    const spec = c.oracle orelse return null;
+    const in: verdict.Inputs = .{
+        .arena = arena,
+        .io = run.io,
+        .gpa = run.gpa,
+        .oracle = run.oracle,
+        .python = run.python,
+        .work = run.work,
+        .fixture = fixture,
+        .text = "",
+        .path = out_path,
+        .stderr = "",
+        .columns = c.query.columns,
+        .select = c.query.select != null,
+        .bless = run.bless,
+        .blessed = &run.blessed,
+    };
+    var with_schema = spec;
+    if (with_schema.schema == null) with_schema.schema = file.schema;
+    return verdict.run(in, with_schema);
+}
+
 fn checkCase(
     run: *Run,
     arena: std.mem.Allocator,
     file: File,
-    file_i: usize,
+    key: []const u8,
     fixtures: std.StringHashMap([]const u8),
     fixture: []const u8,
     raw: Case,
@@ -753,6 +1000,7 @@ fn checkCase(
     }
     if (c.oracle) |o| {
         if (o.sql) |sql| c.oracle.?.sql = try substitute(arena, sql, fixture, fixtures);
+        if (o.whole) |sql| c.oracle.?.whole = try substitute(arena, sql, fixture, fixtures);
         if (o.setup) |sql| c.oracle.?.setup = try substitute(arena, sql, fixture, fixtures);
     }
     if (c.refuse) |r| if (r.binder_sql) |sql| {
@@ -760,15 +1008,41 @@ fn checkCase(
     };
     const writes = writesOut(c);
     const extension = if (writes) "parquet" else switch (c.emit) {
-        .answer, .values => "json",
+        .answer => "json",
         .rows => "jsonl",
         else => "parquet",
     };
-    const out_path = try std.fmt.allocPrint(arena, "{s}/f{d}-out.{s}", .{ run.work, file_i, extension });
+    const out_path = try std.fmt.allocPrint(arena, "{s}/{s}-out.{s}", .{ run.work, key, extension });
+    // A CLI case can name `{out.SUFFIX}` and the verdict still reads `{out}`. Drop the previous case's file first,
+    // so a missing write fails instead of judging that file.
+    std.Io.Dir.cwd().deleteFile(run.io, out_path) catch {};
+    const answering = if (c.oracle) |o| std.mem.eql(u8, o.compare, "answer") else false;
     var first: ?Outcome = null;
     for (points, 0..) |point, i| {
         const got = try executeAt(run, arena, fixture, c, point, out_path);
-        if (first) |base| {
+        if (answering) switch (got) {
+            .refused => {
+                if (first) |base| if (base != .refused or !sameOutcome(base, got)) return try std.fmt.allocPrint(
+                    arena,
+                    "point {d} differs from point 0 ({s})",
+                    .{ i, describe(got) },
+                );
+                if (first == null) first = got;
+            },
+            .ok, .ok_cli => {
+                if (first) |base| if (base == .refused) return try std.fmt.allocPrint(
+                    arena,
+                    "point {d} differs from point 0 ({s})",
+                    .{ i, describe(got) },
+                );
+                if (try judgeAnswer(run, arena, file, fixture, c, out_path)) |why| return try std.fmt.allocPrint(
+                    arena,
+                    "point {d}: {s}",
+                    .{ i, why },
+                );
+                if (first == null) first = got;
+            },
+        } else if (first) |base| {
             if (!sameOutcome(base, got)) return try std.fmt.allocPrint(arena, "point {d} differs from point 0 ({s})", .{
                 i,
                 describe(got),
@@ -776,9 +1050,22 @@ fn checkCase(
         } else first = got;
     }
     const base = first.?;
-    if (run.manifest) |m| if (!hostDependent(c)) {
-        try m.append(run.gpa, try std.fmt.allocPrint(run.keep, "{s}\t{s}\n", .{ c.id, &(try outcomeDigest(arena, base, fixture, out_path)) }));
-    };
+    if (run.manifest) |m| {
+        if (hostDependent(c)) {
+            run.left_out_host += 1;
+        } else if (run.leave_out_depth_limited and c.depth_limited != null) {
+            run.left_out_depth += 1;
+        } else {
+            try m.append(
+                run.gpa,
+                try std.fmt.allocPrint(
+                    run.keep,
+                    "{s}\t{s}\n",
+                    .{ c.id, &(try outcomeDigest(arena, run.io, base, fixture, out_path)) },
+                ),
+            );
+        }
+    }
     if (run.answers_only) return null;
     if (base == .refused and (std.mem.eql(u8, base.refused.kind, "signal") or
         std.mem.eql(u8, base.refused.kind, "timeout")))
@@ -811,8 +1098,10 @@ fn checkCase(
             "refused without a message ({s})",
             .{refused.kind},
         );
+        // The JSON line has quotes and line breaks escaped, so its message is looked at as well.
+        const message = jsonField(arena, refused.diag, "message") orelse "";
         for ([_]?[]const u8{ r.diag, r.also }) |maybe| if (maybe) |needle| {
-            if (std.mem.indexOf(u8, refused.diag, needle) == null)
+            if (std.mem.indexOf(u8, refused.diag, needle) == null and std.mem.indexOf(u8, message, needle) == null)
                 return try std.fmt.allocPrint(arena, "refused ({s}), want {s}", .{ refused.line, needle });
         };
         if (r.no_output and refused.stdout.len != 0)
@@ -850,7 +1139,7 @@ fn checkCase(
                 .{said},
             );
         }
-        run.refusals += points.len;
+        run.counts.refusals += points.len;
         std.debug.print("EXPECTED {s} {s} ({d} points)\n", .{ c.id, r.@"error", points.len });
         return null;
     }
@@ -866,42 +1155,48 @@ fn checkCase(
         .ok, .ok_cli => {},
     }
     if (c.same != null or c.safe != null) return null;
-    const file_out = writes or switch (c.emit) {
-        .answer_parquet, .rows_parquet, .copy, .mixed_orders => true,
-        else => false,
-    };
-    // The first point's output is the one judged; re-run it if a later point overwrote the file.
-    if (file_out and points.len > 1) _ = try executeAt(run, arena, fixture, c, points[0], out_path);
-    const in: verdict.Inputs = .{
-        .arena = arena,
-        .io = run.io,
-        .gpa = run.gpa,
-        .oracle = run.oracle,
-        .python = run.python,
-        .work = run.work,
-        .fixture = fixture,
-        .text = switch (base) {
+    // The typed check reads the same JSON the case's own verdict reads. An answer case has no separate JSON verdict.
+    var carry_text: []const u8 = "";
+    // Each answer point was judged against the query before the next point overwrote the file.
+    if (!answering) {
+        const file_out = writes or switch (c.emit) {
+            .answer_parquet, .rows_parquet, .copy => true,
+            .answer, .rows => false,
+        };
+        // The first point's output is the one judged; re-run it if a later point overwrote the file.
+        if (file_out and points.len > 1) _ = try executeAt(run, arena, fixture, c, points[0], out_path);
+        carry_text = switch (base) {
             .ok => |bytes| if (file_out) "" else bytes,
             .ok_cli => |x| x.stdout,
             .refused => unreachable,
-        },
-        .path = switch (base) {
-            .ok_cli => |x| if (writes) x.path else "",
-            else => if (file_out) out_path else "",
-        },
-        .stderr = if (base == .ok_cli) base.ok_cli.stderr else "",
-        .columns = c.query.columns,
-        .select = c.query.select != null,
-        .bless = run.bless,
-        .blessed = &run.blessed,
-    };
-    if (c.oracle) |spec| {
-        var with_schema = spec;
-        if (with_schema.schema == null) with_schema.schema = file.schema;
-        if (try verdict.run(in, with_schema)) |why| return why;
+        };
+        const in: verdict.Inputs = .{
+            .arena = arena,
+            .io = run.io,
+            .gpa = run.gpa,
+            .oracle = run.oracle,
+            .python = run.python,
+            .work = run.work,
+            .fixture = fixture,
+            .text = carry_text,
+            .path = switch (base) {
+                .ok_cli => |x| if (writes) x.path else "",
+                else => if (file_out) out_path else "",
+            },
+            .stderr = if (base == .ok_cli) base.ok_cli.stderr else "",
+            .columns = c.query.columns,
+            .select = c.query.select != null,
+            .bless = run.bless,
+            .blessed = &run.blessed,
+        };
+        if (c.oracle) |spec| {
+            var with_schema = spec;
+            if (with_schema.schema == null) with_schema.schema = file.schema;
+            if (try verdict.run(in, with_schema)) |why| return why;
+        }
     }
     if (c.typed) |typed| {
-        const path = try std.fmt.allocPrint(arena, "{s}/f{d}-typed.parquet", .{ run.work, file_i });
+        const path = try std.fmt.allocPrint(arena, "{s}/{s}-typed.parquet", .{ run.work, key });
         var as_parquet = c;
         as_parquet.emit = .answer_parquet;
         as_parquet.force = null;
@@ -910,8 +1205,17 @@ fn checkCase(
             .refused => |x| return try std.fmt.allocPrint(arena, "typed write refused: {s}", .{x.line}),
             .ok, .ok_cli => {},
         }
-        var typed_in = in;
-        typed_in.path = path;
+        const typed_in: verdict.Inputs = .{
+            .arena = arena,
+            .io = run.io,
+            .gpa = run.gpa,
+            .oracle = run.oracle,
+            .python = run.python,
+            .work = run.work,
+            .fixture = fixture,
+            .text = carry_text,
+            .path = path,
+        };
         if (try verdict.run(typed_in, .{ .compare = typed.compare })) |why| return why;
     }
     return null;
@@ -963,7 +1267,7 @@ fn compareMain(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8) !vo
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         const why: ?[]const u8 = judged: {
-            const req = std.json.parseFromSliceLeaky(Request, arena, line, .{}) catch |err|
+            const req = std.json.parseFromSliceLeaky(Request, arena, line, .{ .parse_numbers = false }) catch |err|
                 break :judged try std.fmt.allocPrint(arena, "bad request: {t}", .{err});
             const text = if (req.parquet) "" else std.Io.Dir.cwd().readFileAlloc(
                 io,
@@ -1009,11 +1313,16 @@ fn hostDependent(c: Case) bool {
 
 /// What a host's answer is, for comparing hosts: the bytes, or the refusal's kind, exit and diagnostic, with this
 /// run's own paths taken out.
-fn outcomeDigest(arena: std.mem.Allocator, o: Outcome, fixture: []const u8, out_path: []const u8) ![64]u8 {
+fn outcomeDigest(arena: std.mem.Allocator, io: std.Io, o: Outcome, fixture: []const u8, out_path: []const u8) ![64]u8 {
     var h = std.crypto.hash.sha2.Sha256.init(.{});
+    const bytes = switch (o) {
+        .ok => |b| b,
+        .ok_cli => |x| try verdict.unpathed(arena, x.bytes, fixture, out_path),
+        .refused => "",
+    };
+    h.update(bytes);
     switch (o) {
-        .ok => |bytes| h.update(bytes),
-        .ok_cli => |x| h.update(try verdict.unpathed(arena, x.bytes, fixture, out_path)),
+        .ok, .ok_cli => {},
         .refused => |x| {
             h.update(try std.fmt.allocPrint(arena, "refused {s} exit {d}\n", .{ x.kind, x.code }));
             h.update(try verdict.unpathed(arena, x.diag, fixture, out_path));
@@ -1022,7 +1331,16 @@ fn outcomeDigest(arena: std.mem.Allocator, o: Outcome, fixture: []const u8, out_
     }
     var digest: [32]u8 = undefined;
     h.final(&digest);
-    return std.fmt.bytesToHex(digest, .lower);
+    const hex = std.fmt.bytesToHex(digest, .lower);
+    // Preserve the original digest. The fleet retrieves only mismatches
+    // from ARM to check the NaN rule against the actual answer bytes.
+    if (std.c.getenv("ZPQ_FLEET_EVIDENCE")) |dir| {
+        if (std.mem.startsWith(u8, bytes, "PAR1") or std.mem.indexOf(u8, bytes, "nan\"") != null) {
+            const path = try std.fmt.allocPrint(arena, "{s}/{s}", .{ std.mem.span(dir), &hex });
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = bytes });
+        }
+    }
+    return hex;
 }
 
 fn sameOutcome(a: Outcome, b: Outcome) bool {
@@ -1051,36 +1369,57 @@ fn executeAt(
     point: Point,
     out_path: []const u8,
 ) !Outcome {
-    var bound: std.ArrayList(forcing.Binding) = .empty;
-    defer while (bound.pop()) |binding| {
-        var b = binding;
-        b.deinit();
-    };
-    for ([_]?std.json.ArrayHashMap([]const u8){ c.force, point.force }) |maybe| if (maybe) |env| {
-        var it = env.map.iterator();
-        while (it.next()) |e| {
-            const name = try arena.dupeSentinel(u8, e.key_ptr.*, 0);
-            if (forcing.isForced(name)) continue;
-            try bound.append(arena, try forcing.bind(run.gpa, run.ctx, name, e.value_ptr.*));
-        }
-    };
     if (point.page_cache) |want| try placeInPageCache(fixture, want);
     var at = c;
     if (point.jobs) |j| at.jobs = j;
     if (point.max_memory) |m| at.max_memory = if (m.len == 0) null else m;
     if (point.scan_all) |v| at.scan_all = v;
     if (c.cli) |args| return runCli(run, arena, fixture, at, point, args, out_path);
-    diag_len = 0;
-    var diag: zpq.core.diag.Diag = .{};
-    const result = execute(run, arena, fixture, at, out_path, &diag);
-    if (result) |bytes| return .{ .ok = bytes } else |err| {
-        if (diag_len == 0) zpq.frontend.queryError(err, &diag);
-        return .{ .refused = .{
-            .kind = @errorName(err),
-            .line = try arena.dupe(u8, lastDiagLine()),
-            .diag = try arena.dupe(u8, diagText()),
-        } };
+    // Here only the answer counts, or the file, and of a refusal its name and what it says.
+    switch (try runCli(run, arena, fixture, at, point, try commandOf(arena, at), out_path)) {
+        .ok_cli => |x| return .{ .ok = x.bytes },
+        .ok => unreachable,
+        .refused => |x| {
+            var said = x;
+            said.stdout = "";
+            if (jsonField(arena, x.line, "message")) |message| {
+                said.diag = message;
+                said.line = lastLine(message);
+            }
+            return .{ .refused = said };
+        },
     }
+}
+
+/// The arguments of a case that only says its SQL or its flags.
+fn commandOf(arena: std.mem.Allocator, c: Case) ![]const []const u8 {
+    var args: std.ArrayList([]const u8) = .empty;
+    try args.append(arena, "query");
+    if (c.sql) |sql| {
+        try args.appendSlice(arena, &.{ "--query", sql });
+    } else {
+        try args.append(arena, "{path}");
+        const q = c.query;
+        for ([_]struct { []const u8, ?[]const u8 }{
+            .{ "--aggregate", q.aggregate },
+            .{ "--group-by", q.group_by },
+            .{ "--column-order", q.column_order },
+            .{ "--filter", q.filter },
+            .{ "--select", q.select },
+            .{ "--columns", if (q.columns) |names| try std.mem.join(arena, ",", names) else null },
+            .{ "--codec", q.codec },
+        }) |flag| if (flag[1]) |value| try args.appendSlice(arena, &.{ flag[0], value });
+    }
+    if (c.trust_stats) try args.append(arena, "--trust-stats");
+    if (c.scan_all) try args.append(arena, "--scan-all");
+    try args.appendSlice(arena, switch (c.emit) {
+        .answer => &.{ "--format", "json" },
+        .rows => &.{ "--format", "jsonl" },
+        .answer_parquet, .rows_parquet, .copy => &.{ "-o", "{out}" },
+    });
+    // It names the error, which the words for people don't always do.
+    try args.append(arena, "--summary=json");
+    return args.items;
 }
 
 /// The CLI's outcome: stdout on exit 0, else a refusal whose kind is the `(ErrorName)` its message ends with.
@@ -1102,7 +1441,16 @@ fn runCli(
     std.Io.Dir.cwd().deleteFile(run.io, target) catch {};
     var argv: std.ArrayList([]const u8) = .empty;
     try argv.append(arena, run.zpq);
-    for (args) |a| {
+    // A raised limit follows the subcommand, ahead of anything else (a case's own `--max-expression-depth` wins by
+    // coming later).
+    if (run.max_expression_depth) |n| if (args.len > 0 and std.mem.eql(u8, args[0], "query")) {
+        try argv.appendSlice(
+            arena,
+            &.{ "query", "--max-expression-depth", try std.fmt.allocPrint(arena, "{d}", .{n}) },
+        );
+    };
+    for (args, 0..) |a, index| {
+        if (index == 0 and run.max_expression_depth != null and std.mem.eql(u8, a, "query")) continue;
         var arg = try replace(arena, a, "{path}", fixture);
         if (std.mem.indexOf(u8, arg, "{out")) |at| {
             const end = std.mem.indexOfScalarPos(u8, arg, at, '}').?;
@@ -1112,13 +1460,13 @@ fn runCli(
     }
     if (c.jobs) |j| try argv.appendSlice(arena, &.{ "-j", try std.fmt.allocPrint(arena, "{d}", .{j}) });
     if (c.max_memory) |m| try argv.appendSlice(arena, &.{ "--max-memory", m });
-    // The child reads overrides from its environment, not from this process's bindings; `--force` wins.
-    var env = try run.ctx.env.createMap(arena);
-    for ([_]?std.json.ArrayHashMap([]const u8){ c.force, point.force }) |maybe| if (maybe) |forced| {
+    var env = try run.environ.createMap(arena);
+    for ([_]?Force{ c.force, point.force }) |maybe| if (maybe) |forced| {
         var it = forced.map.iterator();
         while (it.next()) |e| try env.put(e.key_ptr.*, e.value_ptr.*);
     };
-    for (forcing.cli_overrides) |entry| {
+    // `--force` wins over the case's own.
+    for (run.forced) |entry| {
         const at = std.mem.indexOfScalar(u8, entry, '=').?;
         try env.put(entry[0..at], entry[at + 1 ..]);
     }
@@ -1141,18 +1489,11 @@ fn runCli(
         "signal"
     else if (out.code == oracle_mod.timed_out_code)
         "timeout"
-    else if (jsonCode(arena, diag)) |code| code else named: {
-        const fallback = try std.fmt.allocPrint(arena, "exit {d}", .{out.code});
-        const open = std.mem.lastIndexOfScalar(u8, diag, '(') orelse break :named fallback;
-        const close = std.mem.indexOfScalarPos(u8, diag, open, ')') orelse break :named fallback;
-        const name = diag[open + 1 .. close];
-        if (name.len == 0 or !std.ascii.isUpper(name[0])) break :named fallback;
-        for (name) |ch| if (!std.ascii.isAlphanumeric(ch)) break :named fallback;
-        break :named name;
-    };
+    else
+        jsonField(arena, diag, "code") orelse errorNameAtEnd(diag) orelse try std.fmt.allocPrint(arena, "exit {d}", .{out.code});
     const wrote = if (std.Io.Dir.cwd().access(run.io, target, .{})) |_| true else |_| false;
     return .{ .refused = .{
-        .kind = kind,
+        .kind = if (moreThanOneError(diag)) "more on stderr than one JSON error" else kind,
         .line = line,
         .diag = diag,
         .stdout = try arena.dupe(u8, out.stdout),
@@ -1161,226 +1502,58 @@ fn runCli(
     } };
 }
 
-/// The `code` of a `--summary=json` error record on stderr, when there is one.
-fn jsonCode(arena: std.mem.Allocator, diag: []const u8) ?[]const u8 {
-    const line = if (std.mem.lastIndexOfScalar(u8, diag, '\n')) |at| diag[at + 1 ..] else diag;
+/// The name in the `(ErrorName)` that ends a line of `diag`, the last one. `(LIST)` inside a sentence is a type.
+fn errorNameAtEnd(diag: []const u8) ?[]const u8 {
+    const open = std.mem.lastIndexOfScalar(u8, diag, '(') orelse return null;
+    const close = std.mem.indexOfScalarPos(u8, diag, open, ')') orelse return null;
+    if (close + 1 < diag.len and diag[close + 1] != '\n') return null;
+    const name = diag[open + 1 .. close];
+    if (name.len == 0 or !std.ascii.isUpper(name[0])) return null;
+    for (name) |ch| if (!std.ascii.isAlphanumeric(ch)) return null;
+    return name;
+}
+
+test "an error's name ends its line" {
+    try std.testing.expectEqualStrings("BadArgs", errorNameAtEnd("zpq query: no input (BadArgs)").?);
+    try std.testing.expectEqualStrings("BadArgs", errorNameAtEnd("zpq query: no input (BadArgs)\n  name a file").?);
+    try std.testing.expectEqual(null, errorNameAtEnd("zpq query: column `l` can't be read yet (LIST); name the others"));
+    try std.testing.expectEqual(null, errorNameAtEnd("zpq query: no input"));
+}
+
+/// Whether stderr has a JSON error for a program to read, and a second one or a line for people beside it.
+fn moreThanOneError(diag: []const u8) bool {
+    var for_programs: usize = 0;
+    var for_people = false;
+    var lines = std.mem.tokenizeScalar(u8, diag, '\n');
+    while (lines.next()) |line| {
+        for_programs += @intFromBool(std.mem.startsWith(u8, line, "{\"type\":\"error\""));
+        for_people = for_people or std.mem.startsWith(u8, line, "zpq ");
+    }
+    return for_programs > 1 or (for_programs == 1 and for_people);
+}
+
+test moreThanOneError {
+    const one = "{\"type\":\"error\",\"ok\":false,\"code\":\"DivisionByZero\",\"message\":\"division by zero\"}";
+    try std.testing.expect(!moreThanOneError(one));
+    try std.testing.expect(!moreThanOneError("a mark of a test\n" ++ one));
+    try std.testing.expect(moreThanOneError(one ++ "\n" ++ one));
+    try std.testing.expect(moreThanOneError("zpq query: division by zero\n" ++ one));
+    try std.testing.expect(!moreThanOneError("zpq query: division by zero"));
+}
+
+/// A text field of the `--summary=json` record that is the last line on stderr, when there is one.
+fn jsonField(arena: std.mem.Allocator, diag: []const u8, name: []const u8) ?[]const u8 {
+    const line = lastLine(diag);
     if (line.len == 0 or line[0] != '{') return null;
     const v = std.json.parseFromSliceLeaky(std.json.Value, arena, line, .{}) catch return null;
     if (v != .object) return null;
-    const code = v.object.get("code") orelse return null;
-    return if (code == .string) code.string else null;
+    const field = v.object.get(name) orelse return null;
+    return if (field == .string) field.string else null;
 }
 
-fn memoryOf(c: Case) !?usize {
-    const text = c.max_memory orelse return null;
-    return try zpq.core.system.parseSizeString(text);
-}
-
-fn execute(
-    run: *Run,
-    arena: std.mem.Allocator,
-    fixture: []const u8,
-    c: Case,
-    out_path: []const u8,
-    diag: *zpq.core.diag.Diag,
-) ![]const u8 {
-    const gpa = run.gpa;
-    const ctx = run.ctx.*;
-    const jobs = c.jobs orelse 0;
-    const mem = try memoryOf(c);
-    std.Io.Dir.cwd().deleteFile(run.io, out_path) catch {};
-    if (c.sql) |sql| {
-        // A diagnostic can borrow the plan's input name until executeAt renders it in the same case arena.
-        const pq = try parseCaseSql(arena, sql);
-        if (c.emit == .values) return valuesOf(gpa, arena, ctx, pq, jobs, diag);
-        const inputs = try expandInputs(arena, ctx, pq.table_name);
-        var args: engine.QueryArgs = .{
-            .inputs = inputs,
-            .plan_source = engine.syntax_plan.source(pq.syntax.?),
-            .aggregate = pq.aggregate_str,
-            .filter = pq.filter_str,
-            .group_by = pq.group_by_str,
-            .select = pq.select_str,
-            .select_cols = pq.select_cols,
-            .result_order = pq.result_order,
-            .parallelism = jobs,
-            .trust_stats = c.trust_stats,
-            .scan_all = c.scan_all,
-            .diag = diag,
-        };
-        if (mem) |n| {
-            args.max_memory = n;
-            args.max_memory_explicit = n;
-        }
-        switch (c.emit) {
-            .answer => return answerText(gpa, arena, ctx, args),
-            .answer_parquet => {
-                args.output = out_path;
-                args.typed_answer = true;
-                var result = try forcing.runQuery(ctx, args);
-                result.deinit(gpa);
-                return readOut(run, arena, out_path);
-            },
-            .rows, .rows_parquet => {
-                if (mem == null) args.max_memory = 512 * 1024 * 1024;
-                const fd = try zpq.local_fs.createFile(out_path);
-                defer zpq.local_fs.close(fd);
-                const limit: ?usize = if (pq.result_order.limit) |n| @intCast(n) else null;
-                _ = try forcing.runPrintTo(
-                    ctx,
-                    args,
-                    if (c.emit == .rows) .jsonl else .parquet,
-                    limit,
-                    fd,
-                    @intCast(pq.result_order.offset),
-                );
-                return readOut(run, arena, out_path);
-            },
-            else => return error.BadEmit,
-        }
-    }
-    const q = c.query;
-    var args: engine.QueryArgs = .{
-        .inputs = try arena.dupe([]const u8, &.{fixture}),
-        .aggregate = q.aggregate,
-        .filter = q.filter,
-        .group_by = q.group_by,
-        .column_order = q.column_order,
-        .columns = q.columns,
-        .select = q.select,
-        .codec = if (q.codec) |name| try parseCodec(name) else null,
-        .parallelism = jobs,
-        .trust_stats = c.trust_stats,
-        .scan_all = c.scan_all,
-        .diag = diag,
-    };
-    if (mem) |n| {
-        args.max_memory = n;
-        args.max_memory_explicit = n;
-    }
-    switch (c.emit) {
-        .answer => return aggregateText(gpa, arena, ctx, args),
-        .answer_parquet, .copy => {
-            args.output = out_path;
-            args.typed_answer = c.emit == .answer_parquet;
-            var result = try forcing.runQuery(ctx, args);
-            result.deinit(gpa);
-            return readOut(run, arena, out_path);
-        },
-        .rows => {
-            const fd = try zpq.local_fs.createFile(out_path);
-            defer zpq.local_fs.close(fd);
-            _ = try forcing.runPrintTo(ctx, args, .jsonl, null, fd, 0);
-            return readOut(run, arena, out_path);
-        },
-        .mixed_orders => {
-            // A file declaring no column order, re-encoded beside one that does: the output must declare it.
-            const norm = try std.fmt.allocPrint(arena, "{s}.norm.parquet", .{out_path});
-            var first: engine.QueryArgs = args;
-            first.filter = "i > -1";
-            first.output = norm;
-            var r1 = try forcing.runQuery(ctx, first);
-            r1.deinit(gpa);
-            var both = args;
-            both.inputs = try arena.dupe([]const u8, &.{ fixture, norm });
-            both.output = out_path;
-            var r2 = try forcing.runQuery(ctx, both);
-            r2.deinit(gpa);
-            return readOut(run, arena, out_path);
-        },
-        else => return error.BadEmit,
-    }
-}
-
-fn readOut(run: *Run, arena: std.mem.Allocator, path: []const u8) ![]const u8 {
-    return std.Io.Dir.cwd().readFileAlloc(run.io, path, arena, .limited(256 << 20));
-}
-
-fn answerText(
-    gpa: std.mem.Allocator,
-    arena: std.mem.Allocator,
-    ctx: engine.Context,
-    base: engine.QueryArgs,
-) ![]const u8 {
-    var text: std.Io.Writer.Allocating = .init(gpa);
-    defer text.deinit();
-    var args = base;
-    args.text_output = .{ .format = .json, .sink = &text.writer };
-    var result = forcing.runQuery(ctx, args) catch |err|
-        return if (err == error.WriteFailed) error.OutOfMemory else err;
-    defer result.deinit(gpa);
-    if (result != .aggregate) return error.NotAggregate;
-    return arena.dupe(u8, text.written());
-}
-
-/// The JSON text of a query-form aggregate, as the CLI prints it.
-fn aggregateText(
-    gpa: std.mem.Allocator,
-    arena: std.mem.Allocator,
-    ctx: engine.Context,
-    args: engine.QueryArgs,
-) ![]const u8 {
-    var result = try forcing.runQuery(ctx, args);
-    defer result.deinit(gpa);
-    const answer = switch (result) {
-        .aggregate => |*ar| ar,
-        .write => return error.NotAggregate,
-    };
-    const n: usize = if (answer.output.group_rows) |groups| groups.len else if (answer.output.no_row) 0 else 1;
-    var text: std.Io.Writer.Allocating = .init(arena);
-    try engine.writeAggregateText(&text.writer, answer.output, answer.text_kinds, answer.answer_types, n, .json);
-    return text.written();
-}
-
-/// `count, sum`-style integer answers as "c,s" text, NULL as the word.
-fn valuesOf(
-    gpa: std.mem.Allocator,
-    arena: std.mem.Allocator,
-    ctx: engine.Context,
-    pq: anytype,
-    jobs: usize,
-    diag: *zpq.core.diag.Diag,
-) ![]const u8 {
-    var result = try forcing.runQuery(ctx, .{
-        .inputs = &.{pq.table_name},
-        .plan_source = engine.syntax_plan.source(pq.syntax.?),
-        .aggregate = pq.aggregate_str,
-        .filter = pq.filter_str,
-        .group_by = pq.group_by_str,
-        .select = pq.select_str,
-        .select_cols = pq.select_cols,
-        .result_order = pq.result_order,
-        .parallelism = jobs,
-        .diag = diag,
-    });
-    defer result.deinit(gpa);
-    const aggs = switch (result) {
-        .aggregate => |*answer| answer.output.aggs,
-        .write => return error.NotAggregate,
-    };
-    var buf: std.ArrayList(u8) = .empty;
-    for (aggs, 0..) |item, i| {
-        if (i != 0) try buf.append(arena, ',');
-        switch (item.value) {
-            .i => |n| try buf.print(arena, "{d}", .{n}),
-            .null_val => try buf.appendSlice(arena, "NULL"),
-            else => return error.UnexpectedAgg,
-        }
-    }
-    return buf.items;
-}
-
-fn expandInputs(arena: std.mem.Allocator, ctx: engine.Context, pattern: []const u8) ![]const []const u8 {
-    return zpq.frontend.expandGlob(arena, ctx.io, pattern, ctx.env, null);
-}
-
-fn parseCaseSql(arena: std.mem.Allocator, sql: []const u8) !zpq.core.expr.sql_parser.ParsedQuery {
-    var schemas: engine.join.LocalSchemas = .{ .arena = arena };
-    defer schemas.deinit();
-    return (try zpq.core.expr.sql_parser.parseSqlJoinPlan(arena, sql, .{
-        .ctx = &schemas,
-        .footer = engine.join.LocalSchemas.footer,
-    })) orelse try zpq.core.expr.sql_parser.parseSqlPlan(arena, sql);
+fn lastLine(text: []const u8) []const u8 {
+    const t = std.mem.trim(u8, text, " \t\r\n");
+    return if (std.mem.lastIndexOfScalar(u8, t, '\n')) |at| std.mem.trim(u8, t[at + 1 ..], " \t\r\n") else t;
 }
 
 /// `{data}` is the external data root; without `--data` a case that needs it fails rather than skips.
@@ -1408,78 +1581,6 @@ fn substitute(
     return out.items;
 }
 
-fn parseCodec(name: []const u8) !zpq.core.schema.CompressionCodec {
-    const eq = std.ascii.eqlIgnoreCase;
-    if (eq(name, "zstd")) return .ZSTD;
-    if (eq(name, "snappy")) return .SNAPPY;
-    if (eq(name, "gzip")) return .GZIP;
-    if (eq(name, "uncompressed")) return .UNCOMPRESSED;
-    if (eq(name, "lz4") or eq(name, "lz4_raw")) return .LZ4_RAW;
-    return error.BadCodec;
-}
-
-/// Path-parity mode: write the case's JSON and Parquet answers and their execution proofs into the work directory.
-fn runParity(
-    run: *Run,
-    arena: std.mem.Allocator,
-    fixtures: std.StringHashMap([]const u8),
-    fixture: []const u8,
-    file: File,
-    raw: Case,
-) !void {
-    var c = raw;
-    c.sql = try substitute(arena, c.sql orelse return error.MissingSql, fixture, fixtures);
-    const json_path = try std.fmt.allocPrint(arena, "{s}/parity.json", .{run.work});
-    const parquet_path = try std.fmt.allocPrint(arena, "{s}/parity.parquet", .{run.work});
-    var at = c;
-    at.jobs = c.jobs orelse 16;
-    if (c.axes != null) {
-        const points = try pointsOf(arena, file, c);
-        if (points[0].jobs) |j| at.jobs = j;
-    }
-    const parsed = try parseCaseSql(arena, c.sql.?);
-    const aggregate = parsed.aggregate_str != null or parsed.group_by_str != null;
-    var bound: std.ArrayList(forcing.Binding) = .empty;
-    defer while (bound.pop()) |binding| {
-        var b = binding;
-        b.deinit();
-    };
-    if (c.force) |env| {
-        var it = env.map.iterator();
-        while (it.next()) |e| {
-            const name = try arena.dupeSentinel(u8, e.key_ptr.*, 0);
-            if (!forcing.isForced(name)) try bound.append(
-                arena,
-                try forcing.bind(run.gpa, run.ctx, name, e.value_ptr.*),
-            );
-        }
-    }
-    at.emit = if (aggregate) .answer else .rows;
-    var diag: zpq.core.diag.Diag = .{};
-    const bytes = try execute(run, arena, fixture, at, json_path, &diag);
-    if (aggregate) try std.Io.Dir.cwd().writeFile(run.io, .{ .sub_path = json_path, .data = bytes });
-    const json_proof = try std.json.Stringify.valueAlloc(arena, forcing.last_proof, .{});
-    try std.Io.Dir.cwd().writeFile(
-        run.io,
-        .{ .sub_path = try std.fmt.allocPrint(
-            arena,
-            "{s}/parity-json-proof.json",
-            .{run.work},
-        ), .data = json_proof },
-    );
-    at.emit = if (aggregate) .answer_parquet else .rows_parquet;
-    _ = try execute(run, arena, fixture, at, parquet_path, &diag);
-    const proof = try std.json.Stringify.valueAlloc(arena, .{ .case_id = c.id, .parquet = forcing.last_proof }, .{});
-    try std.Io.Dir.cwd().writeFile(
-        run.io,
-        .{ .sub_path = try std.fmt.allocPrint(
-            arena,
-            "{s}/parity-proof.json",
-            .{run.work},
-        ), .data = proof },
-    );
-}
-
 // ---- self-test: a runner that passes wrong answers is the worst bug, so each guard is exercised here
 
 const self_fixture =
@@ -1493,6 +1594,19 @@ const self_typed_fixture =
     \\"fixtures": [{"name": "typed",
     \\ "copy": "COPY (SELECT 1.4::DOUBLE v, 1.004::DECIMAL(5,3) d, TIMESTAMP '2024-01-01 12:00:00' ts) TO '{path}'"}],
     \\ "schema": ["v", "d", "ts"]
+;
+
+const self_narrow_fixture =
+    \\"fixtures": [{"name": "narrow",
+    \\ "copy": "COPY (SELECT 1::TINYINT AS n, 1.4::FLOAT AS f) TO '{path}'"}],
+    \\ "schema": ["n", "f"]
+;
+
+const self_review_fixture =
+    \\"fixtures": [
+    \\ {"name": "decs", "copy": "COPY (SELECT * FROM (VALUES (1, 'A', 'B', 1.004::DECIMAL(5,3)), (1, 'B', 'A', 2.004::DECIMAL(5,3))) t(k, g, g_swap, d)) TO '{path}'"},
+    \\ {"name": "bigdec", "copy": "COPY (SELECT 9007199254740993::DECIMAL(18,0) AS a) TO '{path}'"}
+    \\]
 ;
 
 const SelfCounts = struct { failed: usize, matched: usize, refusals: usize };
@@ -1510,13 +1624,13 @@ fn selfCaseOver(
 ) !SelfCounts {
     const text = try std.fmt.allocPrint(arena, "{{{s}{s}, \"cases\": [{s}]}}", .{ fixture, extra, cases });
     const file = try loadFile(arena, text);
-    const before = run.*;
-    const fixtures = try prepareFixtures(run, arena, file, 99);
-    for (file.cases) |c| try runCase(run, arena, file, 99, fixtures, c);
+    const before = run.counts;
+    const fixtures = try prepareFixtures(run, arena, file, "self");
+    for (file.cases) |c| try runCase(run, arena, file, "self", fixtures, c);
     return .{
-        .failed = run.failed - before.failed,
-        .matched = run.matched - before.matched,
-        .refusals = run.refusals - before.refusals,
+        .failed = run.counts.failed - before.failed,
+        .matched = run.counts.matched - before.matched,
+        .refusals = run.counts.refusals - before.refusals,
     };
 }
 
@@ -1530,6 +1644,15 @@ fn selfTest(run: *Run, arena: std.mem.Allocator) !void {
             }
         }
     }.ok;
+    expect(std.meta.isError(checkStems(arena, &.{"a/foo-bar.json"})), "a case file name with '-' is refused", &problems);
+    expect(std.meta.isError(checkStems(arena, &.{ "a/same.json", "b/same.json" })), "two case files with one name are refused", &problems);
+    expect(!std.meta.isError(checkStems(arena, &.{ "a/foo.json", "a/bar.json" })), "distinct plain names are accepted", &problems);
+    // A glob fixture reaches only its own file's fixtures: a stale file another file left under the same position or
+    // name does not match, whatever order the files run in.
+    const glob_file = try loadFile(arena, "{\"fixtures\": [{\"name\": \"g\", \"glob\": \"t_*.parquet\"}], \"jobs\": [1, 2], \"cases\": [{\"id\": \"glob\", \"same\": \"only its fixtures are read\"}]}");
+    const own = (try prepareFixtures(run, arena, glob_file, "alpha")).get("g").?;
+    const stale = try std.fmt.allocPrint(arena, "{s}/beta-t_us.parquet", .{run.work});
+    expect(!std.mem.startsWith(u8, stale, own[0..std.mem.indexOfScalar(u8, own, '*').?]), "a glob fixture ignores another file's stale files", &problems);
     // Extra, missing, changed, duplicate and NULL rows fail; equal rows pass.
     for ([_][]const u8{ "id = 1", "id IS NOT NULL", "id <> 2", "id IS NULL" }) |where| {
         const c =
@@ -1570,18 +1693,15 @@ fn selfTest(run: *Run, arena: std.mem.Allocator) !void {
         "{\"id\": \"ordered\", \"sql\": \"SELECT id FROM '{path}' WHERE id > 0 ORDER BY id\", \"emit\": \"rows\", " ++
             "\"oracle\": {\"compare\": \"ordered\", \"sql\": \"SELECT id FROM '{path}' WHERE id > 0 ORDER BY id " ++
             "DESC\"}}",
-        "{\"id\": \"values\", \"sql\": \"SELECT count(*) AS c, sum(id) AS s FROM '{path}'\", \"emit\": " ++
-            "\"values\", \"oracle\": {\"compare\": \"values\", \"sql\": \"SELECT count(*), sum(id) - 1 FROM " ++
-            "'{path}'\"}}",
     };
     for (wrong) |c| expect((try selfCase(run, arena, "", c)).failed == 1, "a wrong value must fail", &problems);
     // A refusal passes only as declared, with its exact kind.
-    // A column on IN's value side refuses as BadValue (`id = id` compares two expressions now).
-    const sql = "SELECT count(*) AS c, sum(id) AS s FROM '{path}' WHERE id IN (id)";
+    // A column on LIKE's value side refuses as BadValue (`id = id` and IN/BETWEEN compare two expressions now).
+    const sql = "SELECT count(*) AS c, sum(id) AS s FROM '{path}' WHERE id LIKE id";
     const declared =
         try std.fmt.allocPrint(
             arena,
-            "{{\"id\": \"refuse\", \"sql\": \"{s}\", \"emit\": \"values\", \"axes\": [{{\"jobs\": 1}}, " ++
+            "{{\"id\": \"refuse\", \"sql\": \"{s}\", \"axes\": [{{\"jobs\": 1}}, " ++
                 "{{\"jobs\": 4}}], \"refuse\": {{\"error\": \"BadValue\"}}}}",
             .{sql},
         );
@@ -1590,7 +1710,7 @@ fn selfTest(run: *Run, arena: std.mem.Allocator) !void {
     const undeclared =
         try std.fmt.allocPrint(
             arena,
-            "{{\"id\": \"refuse\", \"sql\": \"{s}\", \"emit\": \"values\", \"oracle\": {{\"compare\": \"values\", " ++
+            "{{\"id\": \"refuse\", \"sql\": \"{s}\", \"oracle\": {{\"compare\": \"agg\", " ++
                 "\"sql\": \"{s}\"}}}}",
             .{ sql, sql },
         );
@@ -1598,7 +1718,7 @@ fn selfTest(run: *Run, arena: std.mem.Allocator) !void {
     const other =
         try std.fmt.allocPrint(
             arena,
-            "{{\"id\": \"refuse\", \"sql\": \"{s}\", \"emit\": \"values\", \"refuse\": {{\"error\": " ++
+            "{{\"id\": \"refuse\", \"sql\": \"{s}\", \"refuse\": {{\"error\": " ++
                 "\"BadOperator\"}}}}",
             .{sql},
         );
@@ -1607,8 +1727,8 @@ fn selfTest(run: *Run, arena: std.mem.Allocator) !void {
         run,
         arena,
         "",
-        "{\"id\": \"answered\", \"sql\": \"SELECT count(*) AS c, sum(id) AS s FROM '{path}'\", \"emit\": " ++
-            "\"values\", \"refuse\": {\"error\": \"BadValue\"}}",
+        "{\"id\": \"answered\", \"sql\": \"SELECT count(*) AS c, sum(id) AS s FROM '{path}'\", " ++
+            "\"refuse\": {\"error\": \"BadValue\"}}",
     )).failed == 1, "an answer where a refusal is declared fails", &problems);
     // Points that disagree fail, whichever of them is right.
     expect((try selfCase(
@@ -1660,7 +1780,7 @@ fn selfTest(run: *Run, arena: std.mem.Allocator) !void {
         &problems,
     );
     // Hashed values compare only through casts that lose nothing: a fraction rounded to an integer, a scale cut and
-    // a time of day dropped all fail by their column, while the same values and lossless widenings pass (P1-7).
+    // a time of day dropped all fail by their column, while the same values and lossless widenings pass.
     const hashed = struct {
         fn case(a: std.mem.Allocator, select: []const u8) ![]const u8 {
             return std.fmt.allocPrint(a, "{{\"id\": \"hash\", \"fixture\": \"typed\", \"emit\": \"copy\", " ++
@@ -1728,18 +1848,164 @@ fn selfTest(run: *Run, arena: std.mem.Allocator) !void {
         "",
         "{\"id\": \"mode\", \"query\": {\"aggregate\": \"sum(id) AS s\"}, \"oracle\": {\"compare\": \"agregate\"}}",
     )).failed == 1, "an unknown compare mode fails", &problems);
+    // One answer mode. A bad comparison fails, and a real tie passes. These are the judge, not a data suite.
+    const AnswerCase = struct { json: []const u8, typed: bool = false, narrow: bool = false, review: bool = false, fail: bool, note: []const u8 };
+    const answer_cases = [_]AnswerCase{
+        .{ .json = "{\"id\":\"nulls\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT NULL::INTEGER AS v FROM '{path}' WHERE id IS NULL\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT ''::VARCHAR AS v\"}}", .fail = true, .note = "NULL against an empty string fails" },
+        .{ .json = "{\"id\":\"nulls\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT NULL::INTEGER AS v FROM '{path}' WHERE id IS NULL\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT 'NULL'::VARCHAR AS v\"}}", .fail = true, .note = "NULL against the text NULL fails" },
+        .{ .json = "{\"id\":\"nulls\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT NULL::INTEGER AS v FROM '{path}' WHERE id IS NULL\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT NULL::BIGINT AS v\"}}", .fail = false, .note = "NULL against NULL passes" },
+        .{ .json = "{\"id\":\"billion\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT 1000000000::BIGINT AS n FROM '{path}' WHERE id = 1\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT 1000000001::BIGINT AS n\"}}", .fail = true, .note = "1000000000 against 1000000001 fails" },
+        .{ .json = "{\"id\":\"billion\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT 1000000000::BIGINT AS n FROM '{path}' WHERE id = 1\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT 1000000000::BIGINT AS n\"}}", .fail = false, .note = "the same integer passes" },
+        .{ .json = "{\"id\":\"dec\",\"fixture\":\"typed\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT d FROM '{path}'\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT 1.005::DECIMAL(5,3) AS d\"}}", .typed = true, .fail = true, .note = "a DECIMAL off by one in the last place fails" },
+        .{ .json = "{\"id\":\"dec\",\"fixture\":\"typed\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT d FROM '{path}'\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT 1.004::DECIMAL(5,3) AS d\"}}", .typed = true, .fail = false, .note = "the same DECIMAL passes" },
+        .{ .json = "{\"id\":\"mean\",\"fixture\":\"typed\",\"emit\":\"answer_parquet\",\"sql\":\"SELECT avg(d) AS a, avg(d) AS b, avg(d) AS c, min(d) AS m FROM '{path}'\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT avg(d) AS a, avg(d) AS b, avg(d) AS c, min(d) AS m FROM '{path}'\",\"accept\":[{\"column\":\"a\",\"duck\":\"DOUBLE\",\"written\":\"DECIMAL(9,7)\",\"why\":\"decimal average\"},{\"column\":\"b\",\"duck\":\"DOUBLE\",\"written\":\"DECIMAL(9,7)\",\"why\":\"decimal average\"},{\"column\":\"c\",\"duck\":\"DOUBLE\",\"written\":\"DECIMAL(9,7)\",\"why\":\"decimal average\"}]}}", .typed = true, .fail = false, .note = "three DECIMAL averages match DuckDB rounded to the written scale" },
+        .{ .json = "{\"id\":\"mean\",\"fixture\":\"typed\",\"emit\":\"answer_parquet\",\"sql\":\"SELECT avg(d) AS a FROM '{path}'\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT avg(d) AS a FROM '{path}'\",\"accept\":[{\"column\":\"a\",\"duck\":\"DOUBLE\",\"written\":\"DECIMAL(9,2)\",\"why\":\"decimal average\"}]}}", .typed = true, .fail = true, .note = "a DECIMAL average accepted at another scale fails" },
+        .{ .json = "{\"id\":\"swap-mean\",\"fixture\":\"decs\",\"emit\":\"answer_parquet\",\"sql\":\"SELECT g_swap AS g, avg(d) AS a FROM '{path}' GROUP BY g_swap ORDER BY g_swap DESC\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT g, avg(d) AS a FROM '{path}' GROUP BY g\",\"accept\":[{\"column\":\"a\",\"duck\":\"DOUBLE\",\"written\":\"DECIMAL(9,7)\",\"why\":\"decimal average\"}]}}", .review = true, .fail = true, .note = "swapped group averages fail" },
+        .{ .json = "{\"id\":\"swap-tie\",\"fixture\":\"decs\",\"emit\":\"answer_parquet\",\"sql\":\"SELECT k, g_swap AS g, avg(d) AS a FROM '{path}' GROUP BY k, g_swap ORDER BY k, g_swap DESC\",\"oracle\":{\"compare\":\"answer\",\"order\":[{\"column\":\"k\"}],\"sql\":\"SELECT k, g, avg(d) AS a FROM '{path}' GROUP BY k, g ORDER BY k, g ASC\",\"accept\":[{\"column\":\"a\",\"duck\":\"DOUBLE\",\"written\":\"DECIMAL(9,7)\",\"why\":\"decimal average\"}]}}", .review = true, .fail = true, .note = "swapped averages inside a tie fail" },
+        .{ .json = "{\"id\":\"mean-move\",\"fixture\":\"decs\",\"emit\":\"answer_parquet\",\"sql\":\"SELECT g, avg(d) AS a FROM '{path}' GROUP BY g ORDER BY g DESC\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT g, avg(d) AS a FROM '{path}' GROUP BY g\",\"accept\":[{\"column\":\"a\",\"duck\":\"DOUBLE\",\"written\":\"DECIMAL(9,7)\",\"why\":\"decimal average\"}]}}", .review = true, .fail = false, .note = "a DECIMAL average still matches after its group moves" },
+        .{ .json = "{\"id\":\"mean-by\",\"fixture\":\"decs\",\"emit\":\"answer_parquet\",\"sql\":\"SELECT g, avg(d) AS a FROM '{path}' GROUP BY g ORDER BY a ASC\",\"oracle\":{\"compare\":\"answer\",\"order\":[{\"column\":\"a\"}],\"sql\":\"SELECT g, avg(d) AS a FROM '{path}' GROUP BY g ORDER BY a ASC\",\"accept\":[{\"column\":\"a\",\"duck\":\"DOUBLE\",\"written\":\"DECIMAL(9,7)\",\"why\":\"decimal average\"}]}}", .review = true, .fail = false, .note = "ordering by a DECIMAL average matches the rounded value" },
+        .{ .json = "{\"id\":\"mean-cut\",\"fixture\":\"decs\",\"emit\":\"answer_parquet\",\"sql\":\"SELECT k, g, avg(d) AS a FROM '{path}' GROUP BY k, g ORDER BY k, g DESC LIMIT 1\",\"oracle\":{\"compare\":\"answer\",\"order\":[{\"column\":\"k\"}],\"whole\":\"SELECT k, g, avg(d) AS a FROM '{path}' GROUP BY k, g ORDER BY k\",\"sql\":\"SELECT k, g, avg(d) AS a FROM '{path}' GROUP BY k, g ORDER BY k, g ASC LIMIT 1\",\"accept\":[{\"column\":\"a\",\"duck\":\"DOUBLE\",\"written\":\"DECIMAL(9,7)\",\"why\":\"decimal average\"}]}}", .review = true, .fail = false, .note = "a tied LIMIT cut may take the other group's average" },
+        .{ .json = "{\"id\":\"lossy\",\"fixture\":\"bigdec\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT a FROM '{path}'\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT 9007199254740992.0::DOUBLE AS a\",\"accept\":[{\"column\":\"a\",\"duck\":\"DOUBLE\",\"written\":\"DECIMAL(18,0)\",\"why\":\"test implicit cast\"}]}}", .review = true, .fail = true, .note = "casting DOUBLE to the written DECIMAL does not hide a different integer" },
+        .{ .json = "{\"id\":\"dup-name\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT id AS x, id AS x_1 FROM '{path}' WHERE id = 1\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT 1::INTEGER AS x, 1::INTEGER AS x\"}}", .fail = true, .note = "a second column named x is not the same as x_1" },
+        .{ .json = "{\"id\":\"bad-pair\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT id::BIGINT AS n FROM '{path}' WHERE id = 1\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT 1::SMALLINT AS n\",\"accept\":[{\"column\":\"n\",\"duck\":\"SMALLINT\",\"written\":\"BIGINT\",\"why\":\"width\"}]}}", .fail = true, .note = "an accepted difference other than DOUBLE against DECIMAL, or HUGEINT or INTEGER against BIGINT, fails" },
+        .{ .json = "{\"id\":\"int-ok\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT id::BIGINT AS n FROM '{path}' WHERE id = 1\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT 1::INTEGER AS n\",\"accept\":[{\"column\":\"n\",\"duck\":\"INTEGER\",\"written\":\"BIGINT\",\"why\":\"width\"}]}}", .fail = false, .note = "an integer literal written BIGINT matches" },
+        .{ .json = "{\"id\":\"int-chg\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT id::BIGINT AS n FROM '{path}' WHERE id = 1\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT 2::INTEGER AS n\",\"accept\":[{\"column\":\"n\",\"duck\":\"INTEGER\",\"written\":\"BIGINT\",\"why\":\"width\"}]}}", .fail = true, .note = "a changed BIGINT literal value fails" },
+        .{ .json = "{\"id\":\"count-pos\",\"emit\":\"answer_parquet\",\"sql\":\"SELECT count(*) FROM '{path}'\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT count(*) FROM '{path}'\"}}", .fail = false, .note = "an unaliased count(*) matches by position" },
+        .{ .json = "{\"id\":\"count-pos\",\"emit\":\"answer_parquet\",\"sql\":\"SELECT count(*) FROM '{path}'\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT 0::BIGINT\"}}", .fail = true, .note = "a wrong value in an unaliased count(*) fails" },
+        .{ .json = "{\"id\":\"alias\",\"emit\":\"answer_parquet\",\"sql\":\"SELECT count(*) AS n FROM '{path}'\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT count(*) AS c FROM '{path}'\"}}", .fail = true, .note = "a wrong alias name fails" },
+        .{ .json = "{\"id\":\"sum-chg\",\"emit\":\"answer_parquet\",\"sql\":\"SELECT sum(id) AS s FROM '{path}'\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT sum(id) + 1 AS s FROM '{path}'\",\"accept\":[{\"column\":\"s\",\"duck\":\"HUGEINT\",\"written\":\"BIGINT\",\"why\":\"integer sum\"}]}}", .fail = true, .note = "a changed BIGINT sum value fails" },
+        .{ .json = "{\"id\":\"sum-ok\",\"emit\":\"answer_parquet\",\"sql\":\"SELECT sum(id) AS s FROM '{path}'\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT sum(id) AS s FROM '{path}'\",\"accept\":[{\"column\":\"s\",\"duck\":\"HUGEINT\",\"written\":\"BIGINT\",\"why\":\"integer sum\"}]}}", .fail = false, .note = "a HUGEINT sum cast to BIGINT matches" },
+        .{ .json = "{\"id\":\"sum-fit\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT 1::BIGINT AS s FROM '{path}' WHERE id = 1\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT 9223372036854775808::HUGEINT AS s\",\"accept\":[{\"column\":\"s\",\"duck\":\"HUGEINT\",\"written\":\"BIGINT\",\"why\":\"integer sum\"}]}}", .fail = true, .note = "a HUGEINT that does not fit in BIGINT fails" },
+        .{ .json = "{\"id\":\"typed-skip\",\"sql\":\"SELECT id FROM '{path}' WHERE id = 1\",\"emit\":\"rows_parquet\",\"typed\":{\"compare\":\"bogus_mode_never_run\"},\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT 1::INTEGER AS id\"}}", .fail = true, .note = "a typed check beside an answer is not skipped" },
+        .{ .json = "{\"id\":\"width\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT id AS n FROM '{path}' WHERE id = 1\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT 1::BIGINT AS n\"}}", .fail = true, .note = "INT32 against INT64 fails" },
+        .{ .json = "{\"id\":\"width\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT id AS n FROM '{path}' WHERE id = 1\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT 1::INTEGER AS n\"}}", .fail = false, .note = "the same INTEGER passes" },
+        .{ .json = "{\"id\":\"wide\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT id::BIGINT AS n FROM '{path}' WHERE id = 1\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT 1::INTEGER AS n\"}}", .fail = true, .note = "INT64 against INT32 fails" },
+        .{ .json = "{\"id\":\"dbl\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT 1.5::DOUBLE AS n FROM '{path}' WHERE id = 1\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT 1.5::DECIMAL(2,1) AS n\"}}", .fail = true, .note = "DOUBLE against DECIMAL fails" },
+        .{ .json = "{\"id\":\"dbl\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT 1.5::DOUBLE AS n FROM '{path}' WHERE id = 1\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT 1.5::DOUBLE AS n\"}}", .fail = false, .note = "DOUBLE against DOUBLE passes" },
+        .{ .json = "{\"id\":\"dup\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT id FROM '{path}' WHERE id = 2\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT 2::INTEGER AS id\"}}", .fail = true, .note = "a missing duplicate fails" },
+        .{ .json = "{\"id\":\"dup\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT id FROM '{path}' WHERE id = 2\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT id FROM '{path}' WHERE id = 2 ORDER BY id DESC\"}}", .fail = false, .note = "the same rows in another order pass with no ORDER BY" },
+        .{ .json = "{\"id\":\"swap\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT id AS k FROM '{path}' WHERE id IS NOT NULL ORDER BY k\",\"oracle\":{\"compare\":\"answer\",\"order\":[{\"column\":\"k\"}],\"sql\":\"SELECT id AS k FROM '{path}' WHERE id IS NOT NULL ORDER BY k DESC\"}}", .fail = true, .note = "two rows swapped across different sort keys fail" },
+        .{ .json = "{\"id\":\"tie-swap\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT id AS v, 1::BIGINT AS k FROM '{path}' WHERE id IS NOT NULL ORDER BY k\",\"oracle\":{\"compare\":\"answer\",\"order\":[{\"column\":\"k\"}],\"sql\":\"SELECT id AS v, 1::BIGINT AS k FROM '{path}' WHERE id IS NOT NULL ORDER BY k, id DESC\"}}", .fail = false, .note = "two tied rows swapped pass" },
+        .{ .json = "{\"id\":\"cut\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT id, 1::BIGINT AS k FROM '{path}' WHERE id IS NOT NULL ORDER BY k LIMIT 1\",\"oracle\":{\"compare\":\"answer\",\"order\":[{\"column\":\"k\"}],\"whole\":\"SELECT 9::INTEGER AS id, 1::BIGINT AS k\",\"sql\":\"SELECT 9::INTEGER AS id, 1::BIGINT AS k\"}}", .fail = true, .note = "a wrong row at the LIMIT cut fails" },
+        .{ .json = "{\"id\":\"cut\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT id, 1::BIGINT AS k FROM '{path}' WHERE id IS NOT NULL ORDER BY k LIMIT 1\",\"oracle\":{\"compare\":\"answer\",\"order\":[{\"column\":\"k\"}],\"whole\":\"SELECT id, 1::BIGINT AS k FROM '{path}' WHERE id IS NOT NULL ORDER BY k\",\"sql\":\"SELECT id, 1::BIGINT AS k FROM '{path}' WHERE id IS NOT NULL ORDER BY k LIMIT 1\"}}", .fail = false, .note = "another valid row from a tie at the cut passes" },
+        .{ .json = "{\"id\":\"ulp\",\"fixture\":\"typed\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT v AS d FROM '{path}'\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT 1.4000000000000001::DOUBLE AS d\"}}", .typed = true, .fail = true, .note = "a DOUBLE off by an ulp fails with no bound" },
+        .{ .json = "{\"id\":\"ulp\",\"fixture\":\"typed\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT v AS d FROM '{path}'\",\"oracle\":{\"compare\":\"answer\",\"bound\":{\"columns\":[\"d\"],\"max_ulps\":4},\"sql\":\"SELECT 1.4000000000000001::DOUBLE AS d\"}}", .typed = true, .fail = false, .note = "a named DOUBLE bound passes within its ulps" },
+        .{ .json = "{\"id\":\"int-bound\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT 1000000000::BIGINT AS n FROM '{path}' WHERE id = 1\",\"oracle\":{\"compare\":\"answer\",\"bound\":{\"columns\":[\"n\"],\"max_ulps\":1000},\"sql\":\"SELECT 1000000001::BIGINT AS n\"}}", .fail = true, .note = "a bound does not let an integer differ" },
+        .{ .json = "{\"id\":\"names\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT id AS a FROM '{path}' WHERE id = 1\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT 1::INTEGER AS b\"}}", .fail = true, .note = "a wrong column name fails" },
+        .{ .json = "{\"id\":\"names\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT id AS a FROM '{path}' WHERE id = 1\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT 1::INTEGER AS a\"}}", .fail = false, .note = "the column name passes" },
+        .{ .json = "{\"id\":\"zero-name\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT id AS a FROM '{path}' WHERE false\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT 1::INTEGER AS b WHERE false\"}}", .fail = true, .note = "a wrong name at zero rows fails" },
+        .{ .json = "{\"id\":\"zero-type\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT id AS n FROM '{path}' WHERE false\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT 1::BIGINT AS n WHERE false\"}}", .fail = true, .note = "a wrong type at zero rows fails" },
+        .{ .json = "{\"id\":\"empty-order\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT id AS n FROM '{path}' WHERE id = 1\",\"oracle\":{\"compare\":\"answer\",\"order\":[],\"sql\":\"SELECT 1::INTEGER AS n\"}}", .fail = true, .note = "an empty sort list fails" },
+        .{ .json = "{\"id\":\"missing-order\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT id AS n FROM '{path}' WHERE id = 1\",\"oracle\":{\"compare\":\"answer\",\"order\":[{\"column\":\"missing\"}],\"sql\":\"SELECT 1::INTEGER AS n\"}}", .fail = true, .note = "a sort column that is not in the output fails" },
+        .{ .json = "{\"id\":\"float-bound\",\"fixture\":\"narrow\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT f FROM '{path}'\",\"oracle\":{\"compare\":\"answer\",\"bound\":{\"columns\":[\"f\"],\"max_ulps\":4},\"sql\":\"SELECT f FROM '{path}'\"}}", .narrow = true, .fail = true, .note = "a bound on FLOAT fails" },
+        .{ .json = "{\"id\":\"cast-limit\",\"fixture\":\"typed\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT d FROM '{path}' LIMIT 1\",\"oracle\":{\"compare\":\"answer\",\"whole\":\"SELECT d FROM '{path}'\",\"sql\":\"SELECT 1.00::DECIMAL(5,2) AS d\"}}", .typed = true, .fail = true, .note = "a LIMIT does not cast 1.004 to 1.00" },
+        .{ .json = "{\"id\":\"str-int\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT '1' AS n FROM '{path}' WHERE id = 1\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT 1::INTEGER AS n\"}}", .fail = true, .note = "a string against an integer fails" },
+        .{ .json = "{\"id\":\"bool-int\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT true AS n FROM '{path}' WHERE id = 1\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT 1::INTEGER AS n\"}}", .fail = true, .note = "a boolean against an integer fails" },
+        .{ .json = "{\"id\":\"int-text\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT 1 AS n FROM '{path}' WHERE id = 1\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT '1'::VARCHAR AS n\"}}", .fail = true, .note = "an integer against text fails" },
+        .{ .json = "{\"id\":\"extra\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT id AS a, id AS b FROM '{path}' WHERE id = 1\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT 1::INTEGER AS a\"}}", .fail = true, .note = "an extra column fails" },
+        .{ .json = "{\"id\":\"sublimit\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT ' LIMIT 100' AS s, id FROM '{path}' WHERE id = 1\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT ' LIMIT 100' AS s, id FROM '{path}' WHERE id = 1\"}}", .fail = false, .note = "a LIMIT inside the query is left as written" },
+        .{ .json = "{\"id\":\"ts\",\"fixture\":\"typed\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT ts FROM '{path}'\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT ts FROM '{path}'\"}}", .typed = true, .fail = false, .note = "a timestamp matches the query's type" },
+        .{ .json = "{\"id\":\"date\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT DATE '2024-01-01' AS d FROM '{path}' WHERE id = 1\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT DATE '2024-01-02' AS d\"}}", .fail = true, .note = "a different date fails" },
+        .{ .json = "{\"id\":\"date\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT DATE '2024-01-01' AS d FROM '{path}' WHERE id = 1\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT DATE '2024-01-01' AS d\"}}", .fail = false, .note = "the same date passes" },
+        .{ .json = "{\"id\":\"nan\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT 'NaN'::DOUBLE AS d FROM '{path}' WHERE id = 1\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT 'NaN'::DOUBLE AS d\"}}", .fail = false, .note = "NaN matches NaN" },
+        .{ .json = "{\"id\":\"nan\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT 'NaN'::DOUBLE AS d FROM '{path}' WHERE id = 1\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT 'NaN'::VARCHAR AS d\"}}", .fail = true, .note = "NaN against the text NaN fails" },
+        .{ .json = "{\"id\":\"one\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT 1.0::DOUBLE AS n FROM '{path}' WHERE id = 1\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT 1::INTEGER AS n\"}}", .fail = true, .note = "1.0 against integer 1 fails" },
+        .{ .json = "{\"id\":\"invert\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT CASE WHEN id = 1 THEN 1.4000000000000001::DOUBLE ELSE 1.4000000000000004::DOUBLE END AS k FROM '{path}' WHERE id = 1 OR id = 2 ORDER BY k DESC\",\"oracle\":{\"compare\":\"answer\",\"order\":[{\"column\":\"k\"}],\"bound\":{\"columns\":[\"k\"],\"max_ulps\":4},\"sql\":\"SELECT CASE WHEN id = 1 THEN 1.4000000000000001::DOUBLE ELSE 1.4000000000000004::DOUBLE END AS k FROM '{path}' WHERE id = 1 OR id = 2 ORDER BY k\"}}", .fail = true, .note = "a bound does not hide a reversed sort" },
+        .{ .json = "{\"id\":\"tie-ulp\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT id, 1::BIGINT AS k, CASE WHEN id = 1 THEN 1.4::DOUBLE ELSE 2.4::DOUBLE END AS d FROM '{path}' WHERE id = 1 OR id = 2 ORDER BY k, id\",\"oracle\":{\"compare\":\"answer\",\"order\":[{\"column\":\"k\"}],\"bound\":{\"columns\":[\"d\"],\"max_ulps\":4},\"sql\":\"SELECT id, 1::BIGINT AS k, CASE WHEN id = 1 THEN 1.4000000000000001::DOUBLE ELSE 2.4::DOUBLE END AS d FROM '{path}' WHERE id = 1 OR id = 2 ORDER BY k, id DESC\"}}", .fail = false, .note = "a tied row may swap, and its DOUBLE stays within the bound" },
+        .{ .json = "{\"id\":\"tiny\",\"fixture\":\"narrow\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT n FROM '{path}'\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT 1::BIGINT AS n\"}}", .narrow = true, .fail = true, .note = "TINYINT against BIGINT fails" },
+        .{ .json = "{\"id\":\"axes\",\"emit\":\"answer_parquet\",\"sql\":\"SELECT count(*) AS c FROM '{path}'\",\"axes\":[{\"jobs\":1},{\"jobs\":16},{\"max_memory\":\"64MB\"}],\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT count(*) AS c FROM '{path}'\"}}", .fail = false, .note = "the answer is the same at -j1, -j16 and a tight memory limit" },
+    };
+    for (answer_cases) |ac| {
+        const counts = if (ac.review)
+            try selfCaseOver(run, arena, self_review_fixture, "", ac.json)
+        else if (ac.narrow)
+            try selfCaseOver(run, arena, self_narrow_fixture, "", ac.json)
+        else if (ac.typed)
+            try selfCaseOver(run, arena, self_typed_fixture, "", ac.json)
+        else
+            try selfCase(run, arena, "", ac.json);
+        // A typed field is a second check, so a failure counts both.
+        const want: usize = if (!ac.fail) 0 else if (std.mem.indexOf(u8, ac.json, "\"typed\":") != null) 2 else 1;
+        expect(counts.failed == want, ac.note, &problems);
+    }
+    expect((try selfCase(run, arena, "",
+        \\{"id": "seed", "cli": ["query", "--query", "SELECT 2::BIGINT AS id, 1::BIGINT AS k FROM '{path}' WHERE id = 1", "-o", "{out}"], "oracle": {"compare": "answer", "sql": "SELECT 2::BIGINT AS id, 1::BIGINT AS k"}},
+        \\{"id": "stale", "cli": ["query", "--query", "SELECT 999::BIGINT AS id, 999::BIGINT AS k FROM '{path}' WHERE id = 1", "-o", "{out.parquet}"], "oracle": {"compare": "answer", "sql": "SELECT 2::BIGINT AS id, 1::BIGINT AS k"}}
+    )).failed == 1, "a CLI case does not read the previous case's file", &problems);
+    expect((try selfCase(run, arena, "",
+        \\{"id": "old-ranks", "emit": "rows", "sql": "SELECT id AS n FROM '{path}' WHERE id = 1", "oracle": {"compare": "tied_rows", "ranks": [], "sql": "SELECT 1::INTEGER AS n"}}
+    )).failed == 1, "an empty ranks list fails", &problems);
+    expect((try selfCaseOver(run, arena, self_typed_fixture, "",
+        \\{"id": "old-cast", "fixture": "typed", "emit": "rows", "sql": "SELECT d FROM '{path}' LIMIT 1", "oracle": {"compare": "tied_rows", "sql": "SELECT 1.00::DECIMAL(5,2) AS d LIMIT 1"}}
+    )).failed == 1, "a LIMIT cast no longer rounds 1.004 to 1.00", &problems);
+    expect((try selfCase(run, arena, "",
+        \\{"id": "old-invert", "emit": "rows", "sql": "SELECT CASE WHEN id = 1 THEN 1.4000000000000001::DOUBLE ELSE 1.4000000000000004::DOUBLE END AS k FROM '{path}' WHERE id = 1 OR id = 2 ORDER BY k DESC", "oracle": {"compare": "tied_rows", "ranks": [0], "double_sums": {"key": "k", "columns": ["k"], "max_ulps": 4}, "sql": "SELECT CASE WHEN id = 1 THEN 1.4000000000000001::DOUBLE ELSE 1.4000000000000004::DOUBLE END AS k FROM '{path}' WHERE id = 1 OR id = 2 ORDER BY k"}}
+    )).failed == 1, "a bound does not hide a reversed rank", &problems);
+    expect((try selfCaseOver(run, arena, self_narrow_fixture, "",
+        \\{"id": "old-float", "fixture": "narrow", "emit": "rows", "sql": "SELECT f FROM '{path}'", "oracle": {"compare": "tied_rows", "double_sums": {"key": "f", "columns": ["f"], "max_ulps": 4}, "sql": "SELECT f FROM '{path}'"}}
+    )).failed == 1, "a bound on FLOAT fails", &problems);
     if (problems != 0) {
         std.debug.print("check: self-test found {d} guards that let a wrong result through\n", .{problems});
         std.process.exit(1);
     }
-    std.debug.print("check: self-test passed ({d} cases ran, {d} expected failures)\n", .{ run.total, run.failed });
+    std.debug.print("check: self-test passed ({d} cases ran, {d} expected failures)\n", .{ run.counts.total, run.counts.failed });
+}
+
+test "the default work directory is the same from every worktree and scratch directory" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    // Nothing about the worktree or ZPQ_TEST_PARQUET_DIR is an input.
+    try std.testing.expectEqualStrings("/home/u/.cache/zpq-check/work", try defaultWork(a, null, null, "/home/u"));
+    try std.testing.expectEqualStrings("/home/u/.cache/zpq-check/work", try defaultWork(a, "", "", "/home/u"));
+    try std.testing.expectEqualStrings("/x/zpq-check/work", try defaultWork(a, null, "/x", "/home/u"));
+    try std.testing.expectEqualStrings("/t/w", try defaultWork(a, "/t/w", "/x", "/home/u"));
+}
+
+test "two runs on one work directory take turns, and killing the runner alone does not release the lock" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const zt = @import("zpq").test_scratch;
+    var tmp = zt.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const io = std.testing.io;
+    const path = try std.fs.path.join(a, &.{ tmp.path, ".lock" });
+    const held = try holdWorkDir(a, io, tmp.path);
+    // A second holder is refused without blocking: the first holds the lock.
+    try std.testing.expectError(error.WouldBlock, std.Io.Dir.cwd().createFile(io, path, .{
+        .truncate = false,
+        .lock = .exclusive,
+        .lock_nonblocking = true,
+    }));
+    // A fixture writer the runner started, then the runner dies (its descriptor closes, as the kernel does on a kill).
+    var writer = try std.process.spawn(io, .{
+        .argv = &.{ "sleep", "30" },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    held.close(io);
+    try std.testing.expectError(error.WouldBlock, std.Io.Dir.cwd().createFile(io, path, .{
+        .truncate = false,
+        .lock = .exclusive,
+        .lock_nonblocking = true,
+    }));
+    // The last writer exits: the next run may go.
+    std.posix.kill(writer.id.?, .KILL) catch {};
+    _ = try writer.wait(io);
+    const next = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = false, .lock = .exclusive, .lock_nonblocking = true });
+    next.close(io);
 }
 
 test {
     _ = compare;
     _ = oracle_mod;
     _ = verdict;
+    _ = verdicts;
     _ = receipt;
+    _ = @import("import_order.zig");
 }
 
 test "a list variable splices into a template list and nests elsewhere" {

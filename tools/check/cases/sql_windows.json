@@ -1,4 +1,7 @@
 {
+ "setups": {
+  "avg_exact": "CREATE MACRO p10(k) AS ('1' || repeat('0', k))::HUGEINT;\nCREATE MACRO avg_u(s, n, k) AS CASE WHEN n = 0 THEN NULL ELSE sign(s)::HUGEINT * ((abs(s)::HUGEINT * p10(k)) // n::HUGEINT + CASE WHEN 2 * ((abs(s)::HUGEINT * p10(k)) % n::HUGEINT) >= n::HUGEINT THEN 1 ELSE 0 END) END;\nCREATE MACRO un(x) AS replace(x::VARCHAR, '.', '')::HUGEINT;\nCREATE MACRO pad(u, sc) AS repeat('0', greatest(sc + 1 - length(abs(u)::VARCHAR), 0)) || abs(u)::VARCHAR;\nCREATE MACRO ds(u, sc) AS CASE WHEN u IS NULL THEN NULL ELSE (CASE WHEN u < 0 THEN '-' ELSE '' END) || (CASE WHEN sc = 0 THEN abs(u)::VARCHAR ELSE left(pad(u, sc), length(pad(u, sc)) - sc) || '.' || right(pad(u, sc), sc) END) END;"
+ },
  "fixtures": [
   {
    "name": "wn",
@@ -62,6 +65,29 @@
    }
   },
   {
+   "id": "sql_windows:unaliased-name",
+   "fixture": "wn",
+   "cli": [
+    "query",
+    "--query",
+    "SELECT v + 1, sum(v) OVER (ORDER BY v) FROM '{fixture:wn}'",
+    "-o",
+    "{out}"
+   ],
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "written_sql",
+    "sql": "SELECT v + 1, sum(v) OVER (ORDER BY v) FROM '{fixture:wn}'"
+   }
+  },
+  {
    "id": "sql_windows:rank-ties",
    "fixture": "wn",
    "cli": [
@@ -76,7 +102,10 @@
      "jobs": 1
     },
     {
-     "jobs": 3
+     "jobs": 2
+    },
+    {
+     "jobs": 16
     }
    ],
    "oracle": {
@@ -288,7 +317,8 @@
    ],
    "oracle": {
     "compare": "written_sql",
-    "sql": "SELECT id, count(*) OVER (ORDER BY id ROWS BETWEEN 2 FOLLOWING AND 4 FOLLOWING) AS a, count(v) OVER (PARTITION BY g ORDER BY id ROWS BETWEEN 3 PRECEDING AND 1 PRECEDING) AS b, avg(v) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND 2 FOLLOWING) AS c, avg(m) OVER (PARTITION BY h ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS d FROM '{fixture:wn}'"
+    "sql": "SELECT id, count(*) OVER (ORDER BY id ROWS BETWEEN 2 FOLLOWING AND 4 FOLLOWING) AS a, count(v) OVER (PARTITION BY g ORDER BY id ROWS BETWEEN 3 PRECEDING AND 1 PRECEDING) AS b, avg(v) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND 2 FOLLOWING) AS c, CAST(ds(avg_u(sum(un(m)) OVER (PARTITION BY h ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW), count(m) OVER (PARTITION BY h ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW), 4), 7) AS DECIMAL(16,7)) AS d FROM '{fixture:wn}'",
+    "setup": "avg_exact"
    }
   },
   {
@@ -334,7 +364,8 @@
    ],
    "oracle": {
     "compare": "written_sql",
-    "sql": "SELECT id, sum(m) OVER (PARTITION BY g ORDER BY id) AS s, avg(m) OVER (PARTITION BY g ORDER BY id) AS a, sum(dc4) OVER (PARTITION BY h) AS s4, avg(dc4) OVER (PARTITION BY h) AS a4, sum(wide) OVER (ORDER BY id) AS sw, avg(wide) OVER (PARTITION BY g) AS aw, min(m) OVER (PARTITION BY g) AS lo, max(dc4) OVER (ORDER BY id) AS hi FROM '{fixture:wn}'"
+    "sql": "SELECT id, sum(m) OVER (PARTITION BY g ORDER BY id) AS s, CAST(ds(avg_u(sum(un(m)) OVER (PARTITION BY g ORDER BY id), count(m) OVER (PARTITION BY g ORDER BY id), 4), 7) AS DECIMAL(16,7)) AS a, sum(dc4) OVER (PARTITION BY h) AS s4, CAST(ds(avg_u(sum(un(dc4)) OVER (PARTITION BY h), count(dc4) OVER (PARTITION BY h), 4), 5) AS DECIMAL(8,5)) AS a4, sum(wide) OVER (ORDER BY id) AS sw, CAST(ds(avg_u(sum(un(wide)) OVER (PARTITION BY g), count(wide) OVER (PARTITION BY g), 4), 8) AS DECIMAL(29,8)) AS aw, min(m) OVER (PARTITION BY g) AS lo, max(dc4) OVER (ORDER BY id) AS hi FROM '{fixture:wn}'",
+    "setup": "avg_exact"
    }
   },
   {
@@ -760,6 +791,52 @@
    }
   },
   {
+   "id": "sql_windows:in-subquery-of-where",
+   "fixture": "wn",
+   "cli": [
+    "query",
+    "--query",
+    "SELECT id, g FROM '{fixture:wn}' WHERE id IN (SELECT row_number() OVER (ORDER BY v DESC, id) FROM '{fixture:wn}' WHERE v > 0) ORDER BY id",
+    "-o",
+    "{out}"
+   ],
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "written_sql",
+    "sql": "SELECT id, g FROM '{fixture:wn}' WHERE id IN (SELECT row_number() OVER (ORDER BY v DESC, id) FROM '{fixture:wn}' WHERE v > 0) ORDER BY id"
+   }
+  },
+  {
+   "id": "sql_windows:in-subquery-of-where-anti",
+   "fixture": "wn",
+   "cli": [
+    "query",
+    "--query",
+    "SELECT id, g FROM '{fixture:wn}' WHERE id > 1 AND id NOT IN (SELECT rank() OVER (PARTITION BY g ORDER BY id) FROM '{fixture:wn}') ORDER BY id",
+    "-o",
+    "{out}"
+   ],
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "written_sql",
+    "sql": "SELECT id, g FROM '{fixture:wn}' WHERE id > 1 AND id NOT IN (SELECT rank() OVER (PARTITION BY g ORDER BY id) FROM '{fixture:wn}') ORDER BY id"
+   }
+  },
+  {
    "id": "sql_windows:refuse:in-where",
    "fixture": "wn",
    "cli": [
@@ -784,77 +861,116 @@
     "--query",
     "SELECT DISTINCT g, row_number() OVER (ORDER BY g) AS r FROM '{fixture:wn}'",
     "--summary=json"
-   ],
-   "refuse": {
-    "error": "WindowNotSupported",
-    "diag": "SELECT DISTINCT with a window function",
-    "exit": 2
-   }
+   , "-o", "{out}"],
+   "oracle": {"compare": "written_sql", "sql": "SELECT DISTINCT g, row_number() OVER (ORDER BY g) AS r FROM '{fixture:wn}'"}
   },
   {
-   "id": "sql_windows:refuse:double-sum",
+   "id": "sql_windows:double-sum-prefix",
    "fixture": "wn",
    "cli": [
     "query",
     "--query",
-    "SELECT id, sum(d) OVER (PARTITION BY g ORDER BY id) AS f FROM '{fixture:wn}'",
-    "--summary=json"
+    "SELECT id, sum(d) OVER (PARTITION BY g ORDER BY id) AS f FROM '{fixture:wn}' ORDER BY id"
    ],
-   "refuse": {
-    "error": "WindowFloatAggregate",
-    "diag": "SUM and AVG of a DOUBLE",
-    "exit": 1
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT id, fsum(d) OVER (PARTITION BY g ORDER BY id) AS f FROM '{fixture:wn}' ORDER BY id"
    }
   },
   {
-   "id": "sql_windows:refuse:double-avg",
+   "id": "sql_windows:double-avg-whole",
    "fixture": "wn",
    "cli": [
     "query",
     "--query",
-    "SELECT id, avg(d) OVER (PARTITION BY g) AS f FROM '{fixture:wn}'",
-    "--summary=json"
+    "SELECT id, sum(d) OVER (PARTITION BY g) AS s, avg(d) OVER (PARTITION BY g) AS a FROM '{fixture:wn}' ORDER BY id"
    ],
-   "refuse": {
-    "error": "WindowFloatAggregate",
-    "diag": "SUM and AVG of a DOUBLE",
-    "exit": 1
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT id, fsum(d) OVER (PARTITION BY g) AS s, fsum(d) OVER (PARTITION BY g) / NULLIF(count(d) OVER (PARTITION BY g), 0) AS a FROM '{fixture:wn}' ORDER BY id"
    }
   },
   {
-   "id": "sql_windows:refuse:sum-of-text",
+   "id": "sql_windows:double-frames-sliding-suffix-empty",
    "fixture": "wn",
    "cli": [
     "query",
     "--query",
-    "SELECT id, sum(s) OVER (PARTITION BY g) AS f FROM '{fixture:wn}'",
-    "--summary=json"
+    "SELECT id, sum(d) OVER (PARTITION BY g ORDER BY id ROWS BETWEEN 2 PRECEDING AND 1 FOLLOWING) AS s_slide, avg(d) OVER (PARTITION BY g ORDER BY id ROWS BETWEEN 2 PRECEDING AND 1 FOLLOWING) AS a_slide, sum(d) OVER (PARTITION BY g ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) AS s_suf, sum(d) OVER (PARTITION BY g ORDER BY id ROWS BETWEEN 5 FOLLOWING AND 9 FOLLOWING) AS s_fwd, sum(d) OVER (PARTITION BY g ORDER BY id ROWS BETWEEN 500 FOLLOWING AND 510 FOLLOWING) AS s_empty FROM '{fixture:wn}' ORDER BY id"
    ],
-   "refuse": {
-    "error": "WindowArgumentType",
-    "diag": "does not take that type",
-    "exit": 1,
-    "binder_sql": "SELECT id, sum(s) OVER (PARTITION BY g) AS f FROM '{fixture:wn}'",
-    "duck_error": "Binder Error:"
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT id, fsum(d) OVER (PARTITION BY g ORDER BY id ROWS BETWEEN 2 PRECEDING AND 1 FOLLOWING) AS s_slide, fsum(d) OVER (PARTITION BY g ORDER BY id ROWS BETWEEN 2 PRECEDING AND 1 FOLLOWING) / NULLIF(count(d) OVER (PARTITION BY g ORDER BY id ROWS BETWEEN 2 PRECEDING AND 1 FOLLOWING), 0) AS a_slide, fsum(d) OVER (PARTITION BY g ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) AS s_suf, fsum(d) OVER (PARTITION BY g ORDER BY id ROWS BETWEEN 5 FOLLOWING AND 9 FOLLOWING) AS s_fwd, fsum(d) OVER (PARTITION BY g ORDER BY id ROWS BETWEEN 500 FOLLOWING AND 510 FOLLOWING) AS s_empty FROM '{fixture:wn}' ORDER BY id"
    }
   },
   {
-   "id": "sql_windows:refuse:sum-of-date",
+   "id": "sql_windows:double-range-peers-and-offset",
+   "fixture": "wr",
+   "cli": [
+    "query",
+    "--query",
+    "SELECT id, sum(x) OVER (PARTITION BY g ORDER BY i) AS s_peer, avg(x) OVER (PARTITION BY g ORDER BY i) AS a_peer, sum(x) OVER (PARTITION BY g ORDER BY i RANGE BETWEEN 2 PRECEDING AND 2 FOLLOWING) AS s_rng, avg(x) OVER (PARTITION BY g ORDER BY x RANGE BETWEEN 1.5 PRECEDING AND 1.5 FOLLOWING) AS a_xrng FROM '{fixture:wr}' ORDER BY id"
+   ],
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT id, fsum(x) OVER (PARTITION BY g ORDER BY i) AS s_peer, fsum(x) OVER (PARTITION BY g ORDER BY i) / NULLIF(count(x) OVER (PARTITION BY g ORDER BY i), 0) AS a_peer, fsum(x) OVER (PARTITION BY g ORDER BY i RANGE BETWEEN 2 PRECEDING AND 2 FOLLOWING) AS s_rng, fsum(x) OVER (PARTITION BY g ORDER BY x RANGE BETWEEN 1.5 PRECEDING AND 1.5 FOLLOWING) / NULLIF(count(x) OVER (PARTITION BY g ORDER BY x RANGE BETWEEN 1.5 PRECEDING AND 1.5 FOLLOWING), 0) AS a_xrng FROM '{fixture:wr}' ORDER BY id"
+   }
+  },
+  {
+   "id": "sql_windows:double-expr-and-qualify",
    "fixture": "wn",
    "cli": [
     "query",
     "--query",
-    "SELECT id, sum(dt) OVER (PARTITION BY g) AS f FROM '{fixture:wn}'",
-    "--summary=json"
+    "SELECT id, sum(d * 2.0) OVER (PARTITION BY g ORDER BY id) AS s2, avg(d + 1.0) OVER (PARTITION BY g) AS a1 FROM '{fixture:wn}' QUALIFY sum(d) OVER (PARTITION BY g ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) > 0.0 ORDER BY id"
    ],
-   "refuse": {
-    "error": "WindowArgumentType",
-    "diag": "does not take that type",
-    "exit": 1,
-    "binder_sql": "SELECT id, sum(dt) OVER (PARTITION BY g) AS f FROM '{fixture:wn}'",
-    "duck_error": "Binder Error:"
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT id, fsum(d * 2.0) OVER (PARTITION BY g ORDER BY id) AS s2, fsum(d + 1.0) OVER (PARTITION BY g) / NULLIF(count(d + 1.0) OVER (PARTITION BY g), 0) AS a1 FROM '{fixture:wn}' QUALIFY fsum(d) OVER (PARTITION BY g ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) > 0.0 ORDER BY id"
    }
   },
+  {"id": "sql_windows:refuse:sum-of-text", "fixture": "wn", "cli": ["query", "--query", "SELECT id, sum(s) OVER (PARTITION BY g) AS f FROM '{fixture:wn}'", "--summary=json"], "refuse": {"error": "WindowArgumentType", "diag": "does not take that type", "exit": 2, "binder_sql": "SELECT id, sum(s) OVER (PARTITION BY g) AS f FROM '{fixture:wn}'", "duck_error": "Binder Error:"}},
+  {"id": "sql_windows:refuse:sum-of-date", "fixture": "wn", "cli": ["query", "--query", "SELECT id, sum(dt) OVER (PARTITION BY g) AS f FROM '{fixture:wn}'", "--summary=json"], "refuse": {"error": "WindowArgumentType", "diag": "does not take that type", "exit": 2, "binder_sql": "SELECT id, sum(dt) OVER (PARTITION BY g) AS f FROM '{fixture:wn}'", "duck_error": "Binder Error:"}},
   {
    "id": "sql_windows:refuse:lag-default-type",
    "fixture": "wn",
@@ -867,22 +983,30 @@
    "refuse": {
     "error": "WindowDefaultType",
     "diag": "default of lag / lead",
-    "exit": 1
+    "exit": 2
    }
   },
   {
-   "id": "sql_windows:refuse:unaliased-window",
+   "id": "sql_windows:unaliased-row-number",
    "fixture": "wn",
    "cli": [
     "query",
     "--query",
     "SELECT id, row_number() OVER (ORDER BY id) FROM '{fixture:wn}'",
-    "--summary=json"
+    "-o",
+    "{out}"
    ],
-   "refuse": {
-    "error": "SelectAliasRequired",
-    "diag": "needs an alias",
-    "exit": 2
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "written_sql",
+    "sql": "SELECT id, row_number() OVER (ORDER BY id) FROM '{fixture:wn}'"
    }
   },
   {
@@ -1056,7 +1180,8 @@
    ],
    "oracle": {
     "compare": "written_sql",
-    "sql": "SELECT id, sum(d) OVER (PARTITION BY id) AS s, sum(d) OVER (PARTITION BY id ORDER BY id) AS t, avg(d) OVER (PARTITION BY id) AS a FROM '{fixture:ww}'"
+    "sql": "SELECT id, sum(d) OVER (PARTITION BY id) AS s, sum(d) OVER (PARTITION BY id ORDER BY id) AS t, CAST(ds(avg_u(sum(un(d)) OVER (PARTITION BY id), count(d) OVER (PARTITION BY id), 0), 0) AS DECIMAL(38,0)) AS a FROM '{fixture:ww}'",
+    "setup": "avg_exact"
    }
   },
   {
@@ -1085,17 +1210,8 @@
   {
    "id": "sql_windows:refuse:sum-bigint-past-64-bits",
    "fixture": "ww",
-   "cli": [
-    "query",
-    "--query",
-    "SELECT id, sum(v) OVER (PARTITION BY g) AS s FROM '{fixture:ww}'",
-    "--summary=json"
-   ],
-   "refuse": {
-    "error": "WindowSumOverflow",
-    "diag": "out of range for its result type",
-    "exit": 1
-   }
+   "cli": ["query", "--query", "SELECT id, sum(v) OVER (PARTITION BY g) AS s FROM '{fixture:ww}'", "--summary=json", "-o", "{out}"],
+   "refuse": {"error": "AggIntTooWide", "diag": "a SUM over integers exceeds INT64", "exit": 1, "no_output": true}
   },
   {
    "id": "sql_windows:refuse:sum-decimal38-frame-past-38-digits",
@@ -1120,13 +1236,51 @@
     "--query",
     "SELECT x, row_number() OVER (ORDER BY x) AS r FROM '{fixture:wc}'",
     "--max-memory",
-    "64M",
+    "32M",
     "--summary=json"
+   ],
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 4
+    },
+    {
+     "jobs": 16
+    }
    ],
    "refuse": {
     "error": "ExceededMemoryBudget",
     "diag": "needs more memory",
     "exit": 1
+   }
+  },
+  {
+   "id": "sql_windows:memory-of-a-constant-column",
+   "fixture": "wc",
+   "cli": [
+    "query",
+    "--query",
+    "SELECT x, row_number() OVER (ORDER BY x) AS r FROM '{fixture:wc}' ORDER BY r LIMIT 10",
+    "--max-memory",
+    "56M",
+    "--summary=json"
+   ],
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 4
+    },
+    {
+     "jobs": 16
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT x, row_number() OVER (ORDER BY x) AS r FROM '{fixture:wc}' ORDER BY r LIMIT 10"
    }
   },
   {
@@ -1694,17 +1848,8 @@
   {
    "id": "sql_windows:refuse:star-qualified",
    "fixture": "wn",
-   "cli": [
-    "query",
-    "--query",
-    "SELECT t.*, row_number() OVER (ORDER BY id) AS q FROM '{fixture:wn}' t",
-    "--summary=json"
-   ],
-   "refuse": {
-    "error": "WindowNotSupported",
-    "diag": "SELECT * with a window function",
-    "exit": 2
-   }
+   "cli": ["query", "--query", "SELECT t.*, row_number() OVER (ORDER BY id) AS q FROM '{fixture:wn}' t", "--summary=json", "-o", "{out}"],
+   "oracle": {"compare": "written_sql", "sql": "SELECT t.*, row_number() OVER (ORDER BY id) AS q FROM '{fixture:wn}' t"}
   },
   {
    "id": "sql_windows:refuse:qualify-without-window",
@@ -1715,13 +1860,7 @@
     "SELECT id FROM '{fixture:wn}' QUALIFY id > 3",
     "--summary=json"
    ],
-   "refuse": {
-    "error": "SqlParseError",
-    "diag": "invalid SQL",
-    "exit": 2,
-    "binder_sql": "SELECT id FROM '{fixture:wn}' QUALIFY id > 3",
-    "duck_error": "Binder Error:"
-   }
+   "refuse": {"error": "WindowNotSupported", "diag": "sql: a window function must appear in the select list or in QUALIFY", "exit": 2, "binder_sql": "SELECT id FROM '{fixture:wn}' QUALIFY id > 3", "duck_error": "Binder Error:"}
   },
   {
    "id": "sql_windows:refuse:qualify-subquery",
@@ -1741,17 +1880,8 @@
   {
    "id": "sql_windows:refuse:qualify-group-by-rollup",
    "fixture": "wn",
-   "cli": [
-    "query",
-    "--query",
-    "SELECT g, sum(v) AS s FROM '{fixture:wn}' GROUP BY ROLLUP (g) QUALIFY rank() OVER (ORDER BY sum(v)) <= 3",
-    "--summary=json"
-   ],
-   "refuse": {
-    "error": "GroupingSetsQualify",
-    "diag": "QUALIFY with ROLLUP, CUBE or GROUPING SETS",
-    "exit": 2
-   }
+   "cli": ["query", "--query", "SELECT g, sum(v) AS s FROM '{fixture:wn}' GROUP BY ROLLUP (g) QUALIFY rank() OVER (ORDER BY sum(v)) <= 3", "--summary=json", "-o", "{out}"],
+   "oracle": {"compare": "written_sql", "sql": "SELECT g, sum(v) AS s FROM '{fixture:wn}' GROUP BY ROLLUP (g) QUALIFY rank() OVER (ORDER BY sum(v)) <= 3"}
   },
   {
    "id": "sql_windows:qualify-column-before-output-name",
@@ -2064,7 +2194,7 @@
    "refuse": {
     "error": "DuplicateOutputColumn",
     "diag": "defined more than once",
-    "exit": 1
+    "exit": 2
    }
   },
   {
@@ -2076,13 +2206,7 @@
     "SELECT id, rank() OVER (ORDER BY id) AS r FROM '{fixture:wa}' ORDER BY id QUALIFY r > 2",
     "--summary=json"
    ],
-   "refuse": {
-    "error": "WindowNotSupported",
-    "diag": "QUALIFY must come before",
-    "exit": 2,
-    "binder_sql": "SELECT id, rank() OVER (ORDER BY id) AS r FROM '{fixture:wa}' ORDER BY id QUALIFY r > 2",
-    "duck_error": "Parser Error:"
-   }
+   "refuse": {"error": "SqlParseError", "diag": "near \"QUALIFY\": syntax error", "exit": 2, "binder_sql": "SELECT id, rank() OVER (ORDER BY id) AS r FROM '{fixture:wa}' ORDER BY id QUALIFY r > 2", "duck_error": "Parser Error:"}
   },
   {
    "id": "sql_windows:refuse:qualify-after-limit",
@@ -2093,13 +2217,7 @@
     "SELECT id, rank() OVER (ORDER BY id) AS r FROM '{fixture:wa}' LIMIT 3 QUALIFY r > 2",
     "--summary=json"
    ],
-   "refuse": {
-    "error": "WindowNotSupported",
-    "diag": "QUALIFY must come before",
-    "exit": 2,
-    "binder_sql": "SELECT id, rank() OVER (ORDER BY id) AS r FROM '{fixture:wa}' LIMIT 3 QUALIFY r > 2",
-    "duck_error": "Parser Error:"
-   }
+   "refuse": {"error": "SqlParseError", "diag": "near \"QUALIFY\": syntax error", "exit": 2, "binder_sql": "SELECT id, rank() OVER (ORDER BY id) AS r FROM '{fixture:wa}' LIMIT 3 QUALIFY r > 2", "duck_error": "Parser Error:"}
   },
   {
    "id": "sql_windows:range-offset-int",
@@ -2412,13 +2530,7 @@
     "SELECT id, sum(v) OVER (ORDER BY ts RANGE BETWEEN INTERVAL -1 DAY PRECEDING AND CURRENT ROW) AS f FROM '{fixture:wr}'",
     "--summary=json"
    ],
-   "refuse": {
-    "error": "BadInterval",
-    "diag": "cannot be negative",
-    "exit": 2,
-    "binder_sql": "SELECT id, sum(v) OVER (ORDER BY ts RANGE BETWEEN INTERVAL -1 DAY PRECEDING AND CURRENT ROW) AS f FROM '{fixture:wr}'",
-    "duck_error": "Parser Error:"
-   }
+   "refuse": {"error": "SqlParseError", "diag": "sql parse error: 1:63: near \"DAY\": syntax error", "exit": 2, "binder_sql": "SELECT id, sum(v) OVER (ORDER BY ts RANGE BETWEEN INTERVAL -1 DAY PRECEDING AND CURRENT ROW) AS f FROM '{fixture:wr}'", "duck_error": "Parser Error:"}
   },
   {
    "id": "sql_windows:refuse:range-offset-null",
@@ -2466,38 +2578,8 @@
     "exit": 2
    }
   },
-  {
-   "id": "sql_windows:refuse:range-offset-on-timestamp-int",
-   "fixture": "wr",
-   "cli": [
-    "query",
-    "--query",
-    "SELECT id, sum(v) OVER (ORDER BY ts RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) AS f FROM '{fixture:wr}'",
-    "--summary=json"
-   ],
-   "refuse": {
-    "error": "WindowRangeKey",
-    "diag": "needs one ORDER BY key whose type it reaches",
-    "exit": 1,
-    "binder_sql": "SELECT id, sum(v) OVER (ORDER BY ts RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) AS f FROM '{fixture:wr}'"
-   }
-  },
-  {
-   "id": "sql_windows:refuse:range-offset-interval-on-number",
-   "fixture": "wr",
-   "cli": [
-    "query",
-    "--query",
-    "SELECT id, sum(v) OVER (ORDER BY i RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND CURRENT ROW) AS f FROM '{fixture:wr}'",
-    "--summary=json"
-   ],
-   "refuse": {
-    "error": "WindowRangeKey",
-    "diag": "needs one ORDER BY key whose type it reaches",
-    "exit": 1,
-    "binder_sql": "SELECT id, sum(v) OVER (ORDER BY i RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND CURRENT ROW) AS f FROM '{fixture:wr}'"
-   }
-  },
+  {"id": "sql_windows:refuse:range-offset-on-timestamp-int", "fixture": "wr", "cli": ["query", "--query", "SELECT id, sum(v) OVER (ORDER BY ts RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) AS f FROM '{fixture:wr}'", "--summary=json"], "refuse": {"error": "WindowRangeKey", "diag": "needs one ORDER BY key whose type it reaches", "exit": 2, "binder_sql": "SELECT id, sum(v) OVER (ORDER BY ts RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) AS f FROM '{fixture:wr}'"}},
+  {"id": "sql_windows:refuse:range-offset-interval-on-number", "fixture": "wr", "cli": ["query", "--query", "SELECT id, sum(v) OVER (ORDER BY i RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND CURRENT ROW) AS f FROM '{fixture:wr}'", "--summary=json"], "refuse": {"error": "WindowRangeKey", "diag": "needs one ORDER BY key whose type it reaches", "exit": 2, "binder_sql": "SELECT id, sum(v) OVER (ORDER BY i RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND CURRENT ROW) AS f FROM '{fixture:wr}'"}},
   {
    "id": "sql_windows:refuse:range-offset-tinyint-overflow",
    "fixture": "wr",
@@ -2621,13 +2703,7 @@
     "SELECT id, count(*) OVER (ORDER BY d0 RANGE BETWEEN 0.5 PRECEDING AND CURRENT ROW) AS c FROM '{fixture:wx}'",
     "--summary=json"
    ],
-   "refuse": {
-    "error": "WindowRangeCast",
-    "diag": "more than 38 digits",
-    "exit": 1,
-    "binder_sql": "SELECT id, count(*) OVER (ORDER BY d0 RANGE BETWEEN 0.5 PRECEDING AND CURRENT ROW) AS c FROM '{fixture:wx}'",
-    "duck_error": "Conversion Error:"
-   }
+   "refuse": {"error": "WindowRangeOverflow", "diag": "an ORDER BY key plus its RANGE offset leaves the key's type", "exit": 1, "binder_sql": "SELECT id, count(*) OVER (ORDER BY d0 RANGE BETWEEN 0.5 PRECEDING AND CURRENT ROW) AS c FROM '{fixture:wx}'", "duck_error": "Conversion Error:"}
   },
   {
    "id": "sql_windows:refuse:range-offset-bigint-key-cast",
@@ -2638,13 +2714,7 @@
     "SELECT id, count(*) OVER (ORDER BY b RANGE BETWEEN 0.00000000000000000001 PRECEDING AND CURRENT ROW) AS c FROM '{fixture:wx}'",
     "--summary=json"
    ],
-   "refuse": {
-    "error": "WindowRangeCast",
-    "diag": "more than 38 digits",
-    "exit": 1,
-    "binder_sql": "SELECT id, count(*) OVER (ORDER BY b RANGE BETWEEN 0.00000000000000000001 PRECEDING AND CURRENT ROW) AS c FROM '{fixture:wx}'",
-    "duck_error": "Conversion Error:"
-   }
+   "refuse": {"error": "WindowRangeOverflow", "diag": "an ORDER BY key plus its RANGE offset leaves the key's type", "exit": 1, "binder_sql": "SELECT id, count(*) OVER (ORDER BY b RANGE BETWEEN 0.00000000000000000001 PRECEDING AND CURRENT ROW) AS c FROM '{fixture:wx}'", "duck_error": "Conversion Error:"}
   },
   {
    "id": "sql_windows:refuse:range-offset-int-key-cast",
@@ -2655,13 +2725,7 @@
     "SELECT id, count(*) OVER (ORDER BY i RANGE BETWEEN 0.00000000000000000000000000001 PRECEDING AND CURRENT ROW) AS c FROM '{fixture:wx}'",
     "--summary=json"
    ],
-   "refuse": {
-    "error": "WindowRangeCast",
-    "diag": "more than 38 digits",
-    "exit": 1,
-    "binder_sql": "SELECT id, count(*) OVER (ORDER BY i RANGE BETWEEN 0.00000000000000000000000000001 PRECEDING AND CURRENT ROW) AS c FROM '{fixture:wx}'",
-    "duck_error": "Conversion Error:"
-   }
+   "refuse": {"error": "WindowRangeOverflow", "diag": "an ORDER BY key plus its RANGE offset leaves the key's type", "exit": 1, "binder_sql": "SELECT id, count(*) OVER (ORDER BY i RANGE BETWEEN 0.00000000000000000000000000001 PRECEDING AND CURRENT ROW) AS c FROM '{fixture:wx}'", "duck_error": "Conversion Error:"}
   },
   {
    "id": "sql_windows:refuse:range-offset-date-out-of-range",
@@ -2689,12 +2753,7 @@
     "SELECT id, count(*) OVER (ORDER BY dt RANGE BETWEEN 3000000000 PRECEDING AND CURRENT ROW) AS c FROM '{fixture:wx}'",
     "--summary=json"
    ],
-   "refuse": {
-    "error": "WindowRangeKey",
-    "diag": "needs one ORDER BY key whose type it reaches",
-    "exit": 1,
-    "binder_sql": "SELECT id, count(*) OVER (ORDER BY dt RANGE BETWEEN 3000000000 PRECEDING AND CURRENT ROW) AS c FROM '{fixture:wx}'"
-   }
+   "refuse": {"error": "WindowRangeOverflow", "diag": "an ORDER BY key plus its RANGE offset leaves the key's type", "exit": 1, "binder_sql": "SELECT id, count(*) OVER (ORDER BY dt RANGE BETWEEN 3000000000 PRECEDING AND CURRENT ROW) AS c FROM '{fixture:wx}'"}
   },
   {
    "id": "sql_windows:refuse:lag-default-past-tinyint",
@@ -2708,7 +2767,7 @@
    "refuse": {
     "error": "WindowDefaultType",
     "diag": "default of lag / lead",
-    "exit": 1,
+    "exit": 2,
     "binder_sql": "SELECT id, lag(i8, 1, 200) OVER (ORDER BY id) AS w FROM '{fixture:wnarrow}'",
     "duck_error": "Conversion Error:"
    }
@@ -2725,7 +2784,7 @@
    "refuse": {
     "error": "WindowDefaultType",
     "diag": "default of lag / lead",
-    "exit": 1,
+    "exit": 2,
     "binder_sql": "SELECT id, lead(i16, 1, 40000) OVER (ORDER BY id) AS w FROM '{fixture:wnarrow}'",
     "duck_error": "Conversion Error:"
    }
@@ -2742,7 +2801,7 @@
    "refuse": {
     "error": "WindowDefaultType",
     "diag": "default of lag / lead",
-    "exit": 1,
+    "exit": 2,
     "binder_sql": "SELECT id, lag(u8, 1, -1) OVER (ORDER BY id) AS w FROM '{fixture:wnarrow}'",
     "duck_error": "Conversion Error:"
    }
@@ -2779,12 +2838,7 @@
     "SELECT id, lag(i8 IGNORE NULLS) OVER (ORDER BY id) AS w FROM '{fixture:wnarrow}'",
     "--summary=json"
    ],
-   "refuse": {
-    "error": "WindowNotSupported",
-    "diag": "IGNORE NULLS and RESPECT NULLS",
-    "exit": 2,
-    "no_output": true
-   }
+   "refuse": {"error": "SqlParseError", "diag": "sql parse error: 1:19: near \"IGNORE\": syntax error", "exit": 2, "no_output": true}
   },
   {
    "id": "sql_windows:refuse:respect-nulls",
@@ -2795,12 +2849,7 @@
     "SELECT id, first_value(i16 RESPECT NULLS) OVER (ORDER BY id) AS w FROM '{fixture:wnarrow}'",
     "--summary=json"
    ],
-   "refuse": {
-    "error": "WindowNotSupported",
-    "diag": "IGNORE NULLS and RESPECT NULLS",
-    "exit": 2,
-    "no_output": true
-   }
+   "refuse": {"error": "SqlParseError", "diag": "sql parse error: 1:28: near \"RESPECT\": syntax error", "exit": 2, "no_output": true}
   },
   {
    "id": "sql_windows:refuse:lag-default-below-uinteger",
@@ -2814,7 +2863,7 @@
    "refuse": {
     "error": "WindowDefaultType",
     "diag": "default of lag / lead",
-    "exit": 1,
+    "exit": 2,
     "binder_sql": "SELECT id, lag(u32, 1, -1) OVER (ORDER BY id) AS w FROM '{fixture:wnarrow}'",
     "duck_error": "Conversion Error:"
    }
@@ -2831,7 +2880,7 @@
    "refuse": {
     "error": "WindowDefaultType",
     "diag": "default of lag / lead",
-    "exit": 1,
+    "exit": 2,
     "binder_sql": "SELECT id, lead(u64, 1, -1) OVER (ORDER BY id) AS w FROM '{fixture:wnarrow}'",
     "duck_error": "Conversion Error:"
    }
@@ -2857,6 +2906,534 @@
    "oracle": {
     "compare": "written_sql",
     "sql": "SELECT id, lag(u32, 1, 0) OVER (ORDER BY id) AS a, lead(u64, 1, 5) OVER (ORDER BY id) AS b FROM '{fixture:wnarrow}'"
+   }
+  },
+  {
+   "id": "sql_windows:qualify-like-stdout",
+   "fixture": "wn",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "cli": [
+    "query",
+    "--query",
+    "SELECT id, s, v FROM '{fixture:wn}' QUALIFY s LIKE 'a%' AND row_number() OVER (PARTITION BY g ORDER BY id) <= 3 ORDER BY id"
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT id, s, v FROM '{fixture:wn}' QUALIFY s LIKE 'a%' AND row_number() OVER (PARTITION BY g ORDER BY id) <= 3 ORDER BY id"
+   }
+  },
+  {
+   "id": "sql_windows:qualify-like-parquet",
+   "fixture": "wn",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "cli": [
+    "query",
+    "--query",
+    "SELECT id, s, v FROM '{fixture:wn}' QUALIFY s LIKE 'a%' AND row_number() OVER (PARTITION BY g ORDER BY id) <= 3 ORDER BY id",
+    "-o",
+    "{out}"
+   ],
+   "oracle": {
+    "compare": "written_sql",
+    "sql": "SELECT id, s, v FROM '{fixture:wn}' QUALIFY s LIKE 'a%' AND row_number() OVER (PARTITION BY g ORDER BY id) <= 3 ORDER BY id"
+   }
+  },
+  {
+   "id": "sql_windows:qualify-neg-between-stdout",
+   "fixture": "wn",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "cli": [
+    "query",
+    "--query",
+    "SELECT id, s, v FROM '{fixture:wn}' QUALIFY v BETWEEN -2 AND 3 AND row_number() OVER (PARTITION BY g ORDER BY id) <= 3 ORDER BY id"
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT id, s, v FROM '{fixture:wn}' QUALIFY v BETWEEN -2 AND 3 AND row_number() OVER (PARTITION BY g ORDER BY id) <= 3 ORDER BY id"
+   }
+  },
+  {
+   "id": "sql_windows:qualify-neg-between-parquet",
+   "fixture": "wn",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "cli": [
+    "query",
+    "--query",
+    "SELECT id, s, v FROM '{fixture:wn}' QUALIFY v BETWEEN -2 AND 3 AND row_number() OVER (PARTITION BY g ORDER BY id) <= 3 ORDER BY id",
+    "-o",
+    "{out}"
+   ],
+   "oracle": {
+    "compare": "written_sql",
+    "sql": "SELECT id, s, v FROM '{fixture:wn}' QUALIFY v BETWEEN -2 AND 3 AND row_number() OVER (PARTITION BY g ORDER BY id) <= 3 ORDER BY id"
+   }
+  },
+  {
+   "id": "sql_windows:qualify-neg-in-stdout",
+   "fixture": "wn",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "cli": [
+    "query",
+    "--query",
+    "SELECT id, s, v FROM '{fixture:wn}' QUALIFY v NOT IN (-1, -5, 2) AND row_number() OVER (PARTITION BY g ORDER BY id) <= 3 ORDER BY id"
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT id, s, v FROM '{fixture:wn}' QUALIFY v NOT IN (-1, -5, 2) AND row_number() OVER (PARTITION BY g ORDER BY id) <= 3 ORDER BY id"
+   }
+  },
+  {
+   "id": "sql_windows:qualify-neg-in-parquet",
+   "fixture": "wn",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "cli": [
+    "query",
+    "--query",
+    "SELECT id, s, v FROM '{fixture:wn}' QUALIFY v NOT IN (-1, -5, 2) AND row_number() OVER (PARTITION BY g ORDER BY id) <= 3 ORDER BY id",
+    "-o",
+    "{out}"
+   ],
+   "oracle": {
+    "compare": "written_sql",
+    "sql": "SELECT id, s, v FROM '{fixture:wn}' QUALIFY v NOT IN (-1, -5, 2) AND row_number() OVER (PARTITION BY g ORDER BY id) <= 3 ORDER BY id"
+   }
+  },
+  {
+   "id": "sql_windows:qualify-not-like-stdout",
+   "fixture": "wn",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "cli": [
+    "query",
+    "--query",
+    "SELECT id, s, v FROM '{fixture:wn}' QUALIFY s NOT LIKE 'a%' AND row_number() OVER (PARTITION BY g ORDER BY id) <= 3 ORDER BY id"
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT id, s, v FROM '{fixture:wn}' QUALIFY s NOT LIKE 'a%' AND row_number() OVER (PARTITION BY g ORDER BY id) <= 3 ORDER BY id"
+   }
+  },
+  {
+   "id": "sql_windows:qualify-not-like-parquet",
+   "fixture": "wn",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "cli": [
+    "query",
+    "--query",
+    "SELECT id, s, v FROM '{fixture:wn}' QUALIFY s NOT LIKE 'a%' AND row_number() OVER (PARTITION BY g ORDER BY id) <= 3 ORDER BY id",
+    "-o",
+    "{out}"
+   ],
+   "oracle": {
+    "compare": "written_sql",
+    "sql": "SELECT id, s, v FROM '{fixture:wn}' QUALIFY s NOT LIKE 'a%' AND row_number() OVER (PARTITION BY g ORDER BY id) <= 3 ORDER BY id"
+   }
+  },
+  {
+   "id": "sql_windows:qualify-bool-eq-true-stdout",
+   "fixture": "wn",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "cli": [
+    "query",
+    "--query",
+    "SELECT id, b FROM '{fixture:wn}' QUALIFY b = TRUE AND row_number() OVER (PARTITION BY g ORDER BY id) <= 3 ORDER BY id"
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT id, b FROM '{fixture:wn}' QUALIFY b = TRUE AND row_number() OVER (PARTITION BY g ORDER BY id) <= 3 ORDER BY id"
+   }
+  },
+  {
+   "id": "sql_windows:qualify-bool-eq-true-parquet",
+   "fixture": "wn",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "cli": [
+    "query",
+    "--query",
+    "SELECT id, b FROM '{fixture:wn}' QUALIFY b = TRUE AND row_number() OVER (PARTITION BY g ORDER BY id) <= 3 ORDER BY id",
+    "-o",
+    "{out}"
+   ],
+   "oracle": {
+    "compare": "written_sql",
+    "sql": "SELECT id, b FROM '{fixture:wn}' QUALIFY b = TRUE AND row_number() OVER (PARTITION BY g ORDER BY id) <= 3 ORDER BY id"
+   }
+  },
+  {
+   "id": "sql_windows:qualify-bool-eq-false-stdout",
+   "fixture": "wn",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "cli": [
+    "query",
+    "--query",
+    "SELECT id, b FROM '{fixture:wn}' QUALIFY b = FALSE AND row_number() OVER (PARTITION BY g ORDER BY id) <= 3 ORDER BY id"
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT id, b FROM '{fixture:wn}' QUALIFY b = FALSE AND row_number() OVER (PARTITION BY g ORDER BY id) <= 3 ORDER BY id"
+   }
+  },
+  {
+   "id": "sql_windows:qualify-bool-eq-false-parquet",
+   "fixture": "wn",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "cli": [
+    "query",
+    "--query",
+    "SELECT id, b FROM '{fixture:wn}' QUALIFY b = FALSE AND row_number() OVER (PARTITION BY g ORDER BY id) <= 3 ORDER BY id",
+    "-o",
+    "{out}"
+   ],
+   "oracle": {
+    "compare": "written_sql",
+    "sql": "SELECT id, b FROM '{fixture:wn}' QUALIFY b = FALSE AND row_number() OVER (PARTITION BY g ORDER BY id) <= 3 ORDER BY id"
+   }
+  },
+  {
+   "id": "sql_windows:qualify-bool-ne-true-stdout",
+   "fixture": "wn",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "cli": [
+    "query",
+    "--query",
+    "SELECT id, b FROM '{fixture:wn}' QUALIFY b <> TRUE AND row_number() OVER (PARTITION BY g ORDER BY id) <= 3 ORDER BY id"
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT id, b FROM '{fixture:wn}' QUALIFY b <> TRUE AND row_number() OVER (PARTITION BY g ORDER BY id) <= 3 ORDER BY id"
+   }
+  },
+  {
+   "id": "sql_windows:qualify-bool-ne-true-parquet",
+   "fixture": "wn",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "cli": [
+    "query",
+    "--query",
+    "SELECT id, b FROM '{fixture:wn}' QUALIFY b <> TRUE AND row_number() OVER (PARTITION BY g ORDER BY id) <= 3 ORDER BY id",
+    "-o",
+    "{out}"
+   ],
+   "oracle": {
+    "compare": "written_sql",
+    "sql": "SELECT id, b FROM '{fixture:wn}' QUALIFY b <> TRUE AND row_number() OVER (PARTITION BY g ORDER BY id) <= 3 ORDER BY id"
+   }
+  },
+  {
+   "id": "sql_windows:qualify-bool-true-eq-stdout",
+   "fixture": "wn",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "cli": [
+    "query",
+    "--query",
+    "SELECT id, b FROM '{fixture:wn}' QUALIFY TRUE = b AND row_number() OVER (PARTITION BY g ORDER BY id) <= 3 ORDER BY id"
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT id, b FROM '{fixture:wn}' QUALIFY TRUE = b AND row_number() OVER (PARTITION BY g ORDER BY id) <= 3 ORDER BY id"
+   }
+  },
+  {
+   "id": "sql_windows:qualify-bool-true-eq-parquet",
+   "fixture": "wn",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "cli": [
+    "query",
+    "--query",
+    "SELECT id, b FROM '{fixture:wn}' QUALIFY TRUE = b AND row_number() OVER (PARTITION BY g ORDER BY id) <= 3 ORDER BY id",
+    "-o",
+    "{out}"
+   ],
+   "oracle": {
+    "compare": "written_sql",
+    "sql": "SELECT id, b FROM '{fixture:wn}' QUALIFY TRUE = b AND row_number() OVER (PARTITION BY g ORDER BY id) <= 3 ORDER BY id"
+   }
+  },
+  {
+   "id": "sql_windows:qualify-bool-false-eq-stdout",
+   "fixture": "wn",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "cli": [
+    "query",
+    "--query",
+    "SELECT id, b FROM '{fixture:wn}' QUALIFY FALSE = b AND row_number() OVER (PARTITION BY g ORDER BY id) <= 3 ORDER BY id"
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT id, b FROM '{fixture:wn}' QUALIFY FALSE = b AND row_number() OVER (PARTITION BY g ORDER BY id) <= 3 ORDER BY id"
+   }
+  },
+  {
+   "id": "sql_windows:qualify-bool-false-eq-parquet",
+   "fixture": "wn",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "cli": [
+    "query",
+    "--query",
+    "SELECT id, b FROM '{fixture:wn}' QUALIFY FALSE = b AND row_number() OVER (PARTITION BY g ORDER BY id) <= 3 ORDER BY id",
+    "-o",
+    "{out}"
+   ],
+   "oracle": {
+    "compare": "written_sql",
+    "sql": "SELECT id, b FROM '{fixture:wn}' QUALIFY FALSE = b AND row_number() OVER (PARTITION BY g ORDER BY id) <= 3 ORDER BY id"
+   }
+  },
+  {
+   "id": "sql_windows:qualify-bool-true-ne-stdout",
+   "fixture": "wn",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "cli": [
+    "query",
+    "--query",
+    "SELECT id, b FROM '{fixture:wn}' QUALIFY TRUE <> b AND row_number() OVER (PARTITION BY g ORDER BY id) <= 3 ORDER BY id"
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT id, b FROM '{fixture:wn}' QUALIFY TRUE <> b AND row_number() OVER (PARTITION BY g ORDER BY id) <= 3 ORDER BY id"
+   }
+  },
+  {
+   "id": "sql_windows:qualify-bool-true-ne-parquet",
+   "fixture": "wn",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "cli": [
+    "query",
+    "--query",
+    "SELECT id, b FROM '{fixture:wn}' QUALIFY TRUE <> b AND row_number() OVER (PARTITION BY g ORDER BY id) <= 3 ORDER BY id",
+    "-o",
+    "{out}"
+   ],
+   "oracle": {
+    "compare": "written_sql",
+    "sql": "SELECT id, b FROM '{fixture:wn}' QUALIFY TRUE <> b AND row_number() OVER (PARTITION BY g ORDER BY id) <= 3 ORDER BY id"
+   }
+  },
+  {
+   "id": "sql_windows:where-bool-true-eq-stdout",
+   "fixture": "wn",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "cli": [
+    "query",
+    "--query",
+    "SELECT id, b, row_number() OVER (PARTITION BY g ORDER BY id) AS rn FROM '{fixture:wn}' WHERE TRUE = b ORDER BY id"
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT id, b, row_number() OVER (PARTITION BY g ORDER BY id) AS rn FROM '{fixture:wn}' WHERE TRUE = b ORDER BY id"
+   }
+  },
+  {
+   "id": "sql_windows:where-bool-true-eq-parquet",
+   "fixture": "wn",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "cli": [
+    "query",
+    "--query",
+    "SELECT id, b, row_number() OVER (PARTITION BY g ORDER BY id) AS rn FROM '{fixture:wn}' WHERE TRUE = b ORDER BY id",
+    "-o",
+    "{out}"
+   ],
+   "oracle": {
+    "compare": "written_sql",
+    "sql": "SELECT id, b, row_number() OVER (PARTITION BY g ORDER BY id) AS rn FROM '{fixture:wn}' WHERE TRUE = b ORDER BY id"
+   }
+  },
+  {
+   "id": "sql_windows:where-bool-false-eq-stdout",
+   "fixture": "wn",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "cli": [
+    "query",
+    "--query",
+    "SELECT id, b, row_number() OVER (PARTITION BY g ORDER BY id) AS rn FROM '{fixture:wn}' WHERE FALSE = b ORDER BY id"
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT id, b, row_number() OVER (PARTITION BY g ORDER BY id) AS rn FROM '{fixture:wn}' WHERE FALSE = b ORDER BY id"
+   }
+  },
+  {
+   "id": "sql_windows:where-bool-false-eq-parquet",
+   "fixture": "wn",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "cli": [
+    "query",
+    "--query",
+    "SELECT id, b, row_number() OVER (PARTITION BY g ORDER BY id) AS rn FROM '{fixture:wn}' WHERE FALSE = b ORDER BY id",
+    "-o",
+    "{out}"
+   ],
+   "oracle": {
+    "compare": "written_sql",
+    "sql": "SELECT id, b, row_number() OVER (PARTITION BY g ORDER BY id) AS rn FROM '{fixture:wn}' WHERE FALSE = b ORDER BY id"
    }
   }
  ]

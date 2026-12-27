@@ -12,8 +12,10 @@ import subprocess
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-DUCKDB = Path.home() / ".cache/zpq-duckdb2/bin-2.0.0/duckdb"
-POLARS = Path.home() / "bench/zpq-fair/venv-polars2/bin/python"
+DUCKDB_VERSION = json.loads((ROOT / "bench/arch_duckdb.json").read_text())["version"]
+POLARS_VERSION = json.loads((ROOT / "bench/arch_polars.json").read_text())["version"]
+DUCKDB = Path.home() / f".cache/zpq-duckdb2/bin-{DUCKDB_VERSION}/duckdb"
+POLARS = Path.home() / f".cache/zpq-polars/{POLARS_VERSION}/bin/python"
 KINDS = {"zpq": "zpq", "zpq_prev": "zpq", "duckdb20": "duckdb", "polars": "polars"}
 
 
@@ -33,6 +35,8 @@ def describe(name, path):
     out = {"kind": kind, "path": str(path), "sha256": sha256(path),
            "version": subprocess.check_output(version, text=True, timeout=30).strip()}
     if kind == "polars":
+        if out["version"] != POLARS_VERSION:
+            raise ValueError(f"Polars {POLARS_VERSION} required, got {out['version']} at {path}")
         out["polars_run_sha256"] = sha256(ROOT / "bench/polars_run.py")
     return out
 
@@ -95,3 +99,79 @@ def split_session(stdout_text, answers):
     if len(times) != len(answers):
         raise ValueError(f"{len(times)} timed runs, want {len(answers)}")
     return times
+
+
+def probe_schema(engine, spec, case, pyarrow_python, tmp_dir, cpus=None, timeout_s=120, threads=1):
+    """Collect actual engine-result schema outside timed work (housekeeping CPUs) using the same query, inputs, and
+    thread configuration as the timed run.
+
+    - DuckDB: logical `DESCRIBE` schema (preserves HUGEINT instead of lossy COPY-to-Parquet DOUBLE conversion).
+    - Polars: logical `collect_schema()` / `schema` via `polars_run.py` (`schema_only`).
+    - zpq / zpq_prev: off-clock Parquet output (`-o`) inspected with PyArrow.
+
+    Returns `{"ok": True, "schema": [{"name": ..., "type": ...}, ...], "source": ...}` on success, or
+    `{"ok": False, "reason": ...}` when schema evidence is unavailable (distinct from an engine answer failure).
+    """
+    import os
+    import shutil
+    import tempfile
+
+    kind = spec["kind"]
+    path = spec.get("path")
+    if not path or not Path(path).is_file():
+        return {"ok": False, "reason": f"engine binary unavailable for {engine}: {path}"}
+    preexec = (lambda: os.sched_setaffinity(0, set(cpus))) if cpus and hasattr(os, "sched_setaffinity") else None
+    try:
+        if kind == "duckdb":
+            sql = case["duckdb"]["sql"].strip().rstrip(";")
+            script = f"SET threads={threads};\n{case['duckdb']['setup']}\nDESCRIBE {sql};"
+            argv = [str(path), "-no-agent", "-init", "/dev/null", "-json", "-c", script]
+            done = subprocess.run(argv, capture_output=True, text=True, timeout=timeout_s, preexec_fn=preexec)
+            if done.returncode != 0:
+                err = (done.stderr or done.stdout or f"exit {done.returncode}").strip().splitlines()
+                return {"ok": False, "reason": f"duckdb DESCRIBE failed: {(err[-1] if err else done.returncode)}"[:240]}
+            rows = json.loads(done.stdout.strip() or "[]")
+            schema = [{"name": r["column_name"], "type": r["column_type"]} for r in rows]
+            if not schema:
+                return {"ok": False, "reason": "duckdb DESCRIBE returned empty schema"}
+            return {"ok": True, "schema": schema, "source": "duckdb-describe"}
+        if kind == "polars":
+            req = {**polars_request(case, 1, [], None), "schema_only": True}
+            argv = [str(path), str(ROOT / "bench/polars_run.py"), json.dumps(req)]
+            done = subprocess.run(argv, capture_output=True, text=True, timeout=timeout_s,
+                                  env={**os.environ, "POLARS_MAX_THREADS": str(threads)}, preexec_fn=preexec)
+            if done.returncode != 0:
+                err = (done.stderr or done.stdout or f"exit {done.returncode}").strip().splitlines()
+                return {"ok": False, "reason": f"polars schema_only failed: {(err[-1] if err else done.returncode)}"[:240]}
+            schema = json.loads(done.stdout.strip() or "[]")
+            if not schema:
+                return {"ok": False, "reason": "polars schema_only returned empty schema"}
+            return {"ok": True, "schema": schema, "source": "polars-schema"}
+        if kind == "zpq":
+            work = Path(tempfile.mkdtemp(prefix="zpq-schema-", dir=tmp_dir))
+            try:
+                sink = work / "schema.parquet"
+                argv = [str(path), *case["zpq"], "--threads", str(threads), "-o", str(sink), "--codec", "snappy"]
+                done = subprocess.run(argv, capture_output=True, text=True, timeout=timeout_s, preexec_fn=preexec)
+                if done.returncode != 0 or not sink.is_file():
+                    err = (done.stderr or f"exit {done.returncode}").strip().splitlines()
+                    return {"ok": False, "reason": f"zpq schema write failed: {(err[-1] if err else done.returncode)}"[:240]}
+                code = (
+                    "import json, sys, pyarrow.parquet as pq; "
+                    "s = pq.ParquetFile(sys.argv[1]).schema_arrow; "
+                    "print(json.dumps([{'name': f.name, 'type': str(f.type)} for f in s]))"
+                )
+                read = subprocess.run([str(pyarrow_python), "-c", code, str(sink)],
+                                      capture_output=True, text=True, timeout=60, preexec_fn=preexec)
+                if read.returncode != 0:
+                    err = (read.stderr or f"exit {read.returncode}").strip().splitlines()
+                    return {"ok": False, "reason": f"pyarrow schema read failed: {(err[-1] if err else read.returncode)}"[:240]}
+                schema = json.loads(read.stdout.strip() or "[]")
+                if not schema:
+                    return {"ok": False, "reason": "zpq parquet returned empty schema"}
+                return {"ok": True, "schema": schema, "source": "zpq-parquet"}
+            finally:
+                shutil.rmtree(work, ignore_errors=True)
+        return {"ok": False, "reason": f"unsupported schema probe kind: {kind}"}
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+        return {"ok": False, "reason": f"schema probe error: {error}"[:240]}

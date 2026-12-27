@@ -4,15 +4,12 @@
 //!
 //! Both are written after the row groups, every ColumnIndex column by column and then every OffsetIndex column by
 //! column, as parquet-mr lays them out, so a reader that prunes on one column finds its indexes for every row group
-//! in one range (`Deferred`).
+//! in one range.
 
 const std = @import("std");
 const schema = @import("../schema.zig");
 const thrift = @import("../thrift.zig");
 const encoder = @import("encoder.zig");
-const streaming = @import("streaming.zig");
-const decimal_mod = @import("../parquet/decimal.zig");
-
 /// The ColumnIndex of a chunk of type `elem`, or null when it cannot be truthful: a page holding present values
 /// without bounds (a float page of NaN only). Readers then fall back to the chunk's statistics.
 pub fn columnIndex(
@@ -26,14 +23,15 @@ pub fn columnIndex(
 pub const Options = struct { unordered: bool = false, omit_bounds: bool = false };
 
 fn columnIndexWithOptions(arena: std.mem.Allocator, pages: []const encoder.PageInfo, elem: *const schema.SchemaElement, options: Options) !?schema.ColumnIndex {
-    if (options.omit_bounds) return null;
+    const bound_order = elem.boundOrder();
+    if (options.omit_bounds or !bound_order.hasOrder()) return null;
     if (pages.len == 0) return null;
     var ci: schema.ColumnIndex = .{};
     var nulls: std.ArrayList(i64) = .empty;
     var nans: std.ArrayList(i64) = .empty;
     var known_nulls = true;
     var known_nans = true;
-    const float = elem.type == .FLOAT or elem.type == .DOUBLE;
+    const float = bound_order.isFloat();
     for (pages) |p| {
         const null_page = p.null_count == @as(i64, @intCast(p.rows));
         if (!null_page and (p.min == null or p.max == null)) return null;
@@ -77,28 +75,33 @@ fn boundaryOrder(pages: []const encoder.PageInfo, elem: *const schema.SchemaElem
 }
 
 /// Two bounds of a column of `elem`'s type, in its type-defined order (unsigned integers unsigned, byte arrays
-/// bytewise unsigned). Bounds never hold NaN.
+/// bytewise unsigned, floats by numeric value). Returns null when the type has no order, when lengths disagree with
+/// the type, or when a float bound is NaN.
 pub fn compare(elem: *const schema.SchemaElement, a: []const u8, b: []const u8) ?std.math.Order {
-    const width: usize = switch (elem.type orelse return null) {
-        .INT32, .FLOAT => 4,
-        .INT64, .DOUBLE => 8,
-        .BOOLEAN => 1,
-        .INT96 => 12,
-        .FIXED_LEN_BYTE_ARRAY => std.math.cast(usize, elem.type_length orelse return null) orelse return null,
-        .BYTE_ARRAY => if (decimal_mod.kindFromSchema(elem) != null) 1 else 0,
-    };
-    if (a.len < width or b.len < width) return null;
-    const unsigned = schema.isUnsignedInt(elem.*);
-    return switch (elem.type orelse return .eq) {
-        .INT32 => if (unsigned) order(u32, a, b) else order(i32, a, b),
-        .INT64 => if (unsigned) order(u64, a, b) else order(i64, a, b),
-        .FLOAT => floatOrder(f32, u32, a, b),
-        .DOUBLE => floatOrder(f64, u64, a, b),
-        .BOOLEAN => std.math.order(a[0], b[0]),
-        .BYTE_ARRAY, .FIXED_LEN_BYTE_ARRAY, .INT96 => if (decimal_mod.kindFromSchema(elem) != null)
-            signedBigEndian(a, b)
-        else
-            std.mem.order(u8, a, b),
+    return switch (elem.boundOrder()) {
+        .none => null,
+        .boolean => if (a.len == 1 and b.len == 1) std.math.order(a[0], b[0]) else null,
+        .i32 => if (a.len == 4 and b.len == 4) order(i32, a, b) else null,
+        .u32 => if (a.len == 4 and b.len == 4) order(u32, a, b) else null,
+        .i64 => if (a.len == 8 and b.len == 8) order(i64, a, b) else null,
+        .u64 => if (a.len == 8 and b.len == 8) order(u64, a, b) else null,
+        .f16 => if (a.len == 2 and b.len == 2) floatOrder(f16, u16, a, b) else null,
+        .f32 => if (a.len == 4 and b.len == 4) floatOrder(f32, u32, a, b) else null,
+        .f64 => if (a.len == 8 and b.len == 8) floatOrder(f64, u64, a, b) else null,
+        .unsigned_bytes => {
+            if (elem.type == .FIXED_LEN_BYTE_ARRAY) {
+                const width = std.math.cast(usize, elem.type_length orelse return null) orelse return null;
+                if (a.len != width or b.len != width) return null;
+            }
+            return std.mem.order(u8, a, b);
+        },
+        .decimal_bytes => {
+            if (elem.type == .FIXED_LEN_BYTE_ARRAY) {
+                const width = std.math.cast(usize, elem.type_length orelse return null) orelse return null;
+                if (width == 0 or a.len != width or b.len != width) return null;
+            } else if (a.len == 0 or b.len == 0) return null;
+            return signedBigEndian(a, b);
+        },
     };
 }
 
@@ -175,6 +178,10 @@ pub fn placeCarried(out: anytype, rgs: []schema.RowGroup) !void {
     for (0..cols) |ci| for (rgs) |*rg| {
         if (ci >= rg.columns.items.len) continue;
         const c = &rg.columns.items[ci];
+        if (c.offset_index_out.len == 0) {
+            c.column_index_out = &.{};
+            continue;
+        }
         if (c.column_index_out.len == 0) continue;
         c.column_index_offset = @intCast(out.pos());
         c.column_index_length = @intCast(c.column_index_out.len);
@@ -195,39 +202,6 @@ fn chunkStart(chunk: *const schema.ColumnChunk) i64 {
     const m = chunk.meta_data.?;
     return m.dictionary_page_offset orelse m.data_page_offset;
 }
-
-/// Page indexes of chunks already placed, written together once the row groups are (`write`).
-pub const Deferred = struct {
-    entries: std.ArrayList(Entry) = .empty,
-
-    const Entry = struct {
-        rg: usize,
-        col: usize,
-        pages: []const encoder.PageInfo,
-        elem: *const schema.SchemaElement,
-    };
-
-    /// Chunk `col` of output row group `rg`, its pages (relative to the chunk's start) on memory that lives until
-    /// `write`.
-    pub fn add(
-        self: *Deferred,
-        arena: std.mem.Allocator,
-        rg: usize,
-        col: usize,
-        pages: []const encoder.PageInfo,
-        elem: *const schema.SchemaElement,
-    ) !void {
-        if (pages.len == 0) return;
-        try self.entries.append(arena, .{ .rg = rg, .col = col, .pages = pages, .elem = elem });
-    }
-
-    /// Build each entry's page index onto its chunk, then write every chunk's of `rgs` (`placeCarried`): the copied
-    /// row groups' among the encoded ones', in one order.
-    pub fn write(self: *Deferred, arena: std.mem.Allocator, out: *streaming.SinkOut, rgs: []schema.RowGroup) !void {
-        for (self.entries.items) |e| try attach(arena, &rgs[e.rg].columns.items[e.col], e.pages, e.elem);
-        try placeCarried(out, rgs);
-    }
-};
 
 const testing = std.testing;
 
@@ -357,4 +331,91 @@ test "offset index locations are the pages' absolute starts, sizes and first row
     try testing.expectEqual(@as(i64, 1130), oi.page_locations.items[1].offset);
     try testing.expectEqual(@as(i32, 90), oi.page_locations.items[1].compressed_page_size);
     try testing.expectEqual(@as(i64, 10), oi.page_locations.items[1].first_row_index);
+}
+
+test "FLOAT16 page index orders numerically, records nan_counts, and unordered types return null" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const le16 = struct {
+        fn b(v: f16) [2]u8 {
+            var out: [2]u8 = undefined;
+            std.mem.writeInt(u16, &out, @bitCast(v), .little);
+            return out;
+        }
+    }.b;
+
+    var f16_elem = elemOf(.FIXED_LEN_BYTE_ARRAY);
+    f16_elem.type_length = 2;
+    f16_elem.logical_type = .{ .FLOAT16 = .{} };
+    const neg = le16(-3.5);
+    const v1 = le16(1.0009765625);
+    const v2 = le16(2.0);
+    const v4 = le16(4.00390625);
+    const pz = le16(0.0);
+    const nz = le16(-0.0);
+    const nan = le16(std.math.nan(f16));
+
+    try testing.expectEqual(std.math.Order.lt, compare(&f16_elem, &v1, &v2).?);
+    try testing.expectEqual(std.math.Order.lt, compare(&f16_elem, &v2, &v4).?);
+    try testing.expectEqual(std.math.Order.lt, compare(&f16_elem, &neg, &v1).?);
+    try testing.expectEqual(std.math.Order.eq, compare(&f16_elem, &nz, &pz).?);
+    try testing.expectEqual(@as(?std.math.Order, null), compare(&f16_elem, &nan, &v1));
+    try testing.expectEqual(@as(?std.math.Order, null), compare(&f16_elem, &.{0}, &v1));
+
+    const P = encoder.PageInfo;
+    const asc = [_]P{
+        .{ .offset = 0, .size = 1, .first_row = 0, .rows = 2, .null_count = 0, .nan_count = 1, .min = &neg, .max = &v1 },
+        .{ .offset = 1, .size = 1, .first_row = 2, .rows = 2, .null_count = 0, .nan_count = 0, .min = &v2, .max = &v4 },
+    };
+    const ci = (try columnIndex(a, &asc, &f16_elem)).?;
+    try testing.expectEqual(schema.BoundaryOrder.ASCENDING, ci.boundary_order);
+    try testing.expectEqualSlices(i64, &.{ 1, 0 }, ci.nan_counts.?.items);
+    const all_nan = [_]P{.{ .offset = 0, .size = 1, .first_row = 0, .rows = 2, .null_count = 0, .nan_count = 2 }};
+    try testing.expect((try columnIndex(a, &all_nan, &f16_elem)) == null);
+    const nan_bound = [_]P{.{ .offset = 0, .size = 1, .first_row = 0, .rows = 1, .null_count = 0, .nan_count = 1, .min = &nan, .max = &nan }};
+    try testing.expect((try columnIndex(a, &nan_bound, &f16_elem)) == null);
+
+    var iv = elemOf(.FIXED_LEN_BYTE_ARRAY);
+    iv.type_length = 12;
+    iv.converted_type = .INTERVAL;
+    var unk = elemOf(.BYTE_ARRAY);
+    unk.logical_type = .{ .UNKNOWN = .{} };
+    unk.converted_type = .UTF8;
+    var flba0 = elemOf(.FIXED_LEN_BYTE_ARRAY);
+    flba0.type_length = 0;
+    const int96 = elemOf(.INT96);
+    for ([_]schema.SchemaElement{ iv, unk, flba0, int96 }) |u| {
+        const twelve: [12]u8 = @splat(0);
+        try testing.expectEqual(@as(?std.math.Order, null), compare(&u, &twelve, &twelve));
+        const pg = [_]P{.{ .offset = 0, .size = 1, .first_row = 0, .rows = 1, .null_count = 0, .min = &twelve, .max = &twelve }};
+        try testing.expect((try columnIndex(a, &pg, &u)) == null);
+    }
+}
+
+test "placeCarried drops orphan ColumnIndex when OffsetIndex is absent" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const TestOut = struct {
+        a: std.mem.Allocator,
+        buf: std.ArrayList(u8) = .empty,
+        pub fn pos(self: *const @This()) usize {
+            return self.buf.items.len;
+        }
+        pub fn write(self: *@This(), data: []const u8) !void {
+            try self.buf.appendSlice(self.a, data);
+        }
+    };
+    var out: TestOut = .{ .a = a };
+    var cols: std.ArrayList(schema.ColumnChunk) = .empty;
+    try cols.append(a, .{ .file_path = null, .file_offset = 0, .meta_data = null, .column_index_out = "ci", .offset_index_out = &.{} });
+    try cols.append(a, .{ .file_path = null, .file_offset = 0, .meta_data = null, .column_index_out = "ci", .offset_index_out = "oi" });
+    var rgs = [_]schema.RowGroup{.{ .columns = cols, .total_byte_size = 0, .num_rows = 1 }};
+    try placeCarried(&out, &rgs);
+    try testing.expect(rgs[0].columns.items[0].column_index_offset == null);
+    try testing.expect(rgs[0].columns.items[0].offset_index_offset == null);
+    try testing.expectEqual(@as(usize, 0), rgs[0].columns.items[0].column_index_out.len);
+    try testing.expect(rgs[0].columns.items[1].column_index_offset != null);
+    try testing.expect(rgs[0].columns.items[1].offset_index_offset != null);
 }

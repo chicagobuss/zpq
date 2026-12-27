@@ -19,6 +19,192 @@ const us_per_s: i64 = std.time.us_per_s;
 const us_per_min: i64 = 60 * us_per_s;
 const us_per_hour: i64 = 60 * us_per_min;
 const us_per_day: i64 = 24 * us_per_hour;
+pub const ns_per_day: i64 = 86_400_000_000_000;
+
+/// A moment: whole days since the epoch and microseconds into the day, DuckDB's TIMESTAMP resolution.
+pub const Moment = struct { days: i64, micros: i64 };
+
+/// DuckDB's `interval`: months, days and microseconds kept apart, since a month is not a fixed number of days. The
+/// fields have DuckDB's widths: a component past them is out of range there, and so here, even if another would
+/// cancel it.
+pub const Interval = struct {
+    months: i32 = 0,
+    days: i32 = 0,
+    micros: i64 = 0,
+
+    pub fn plus(self: Interval, o: Interval) ?Interval {
+        return .{
+            .months = std.math.add(i32, self.months, o.months) catch return null,
+            .days = std.math.add(i32, self.days, o.days) catch return null,
+            .micros = std.math.add(i64, self.micros, o.micros) catch return null,
+        };
+    }
+};
+
+/// DuckDB's TIMESTAMP is microseconds in an i64 without the two values that stand for infinity.
+pub fn inTimestampRange(m: Moment) bool {
+    const us = @as(i128, m.days) * us_per_day + m.micros;
+    return us > -@as(i128, std.math.maxInt(i64)) and us < std.math.maxInt(i64);
+}
+
+/// Convert parsed epoch nanoseconds into a range-checked `Moment` (shared by `sql_literals` and `engine/meaning`).
+pub fn momentFromNs(ns: i128, is_date: bool) ?Moment {
+    const days = @divFloor(ns, ns_per_day);
+    if (is_date) {
+        const d32 = std.math.cast(i32, days) orelse return null;
+        return .{ .days = d32, .micros = 0 };
+    }
+    const tod: i128 = ns - days * ns_per_day;
+    const out: Moment = .{ .days = @intCast(days), .micros = @intCast(@divFloor(tod, 1000)) };
+    return if (inTimestampRange(out)) out else null;
+}
+
+/// `m + sign * iv` as DuckDB adds an interval to a TIMESTAMP literal (years 0..999999 for SQL literal folding).
+pub fn addInterval(m: Moment, iv: Interval, sign: i64) ?Moment {
+    const c = civilFromDays(m.days);
+    const months = c.y * 12 + (c.m - 1) + sign * @as(i64, iv.months);
+    const y = @divFloor(months, 12);
+    const mo = @mod(months, 12) + 1;
+    if (y < 0 or y > 999_999) return null;
+    const d = @min(c.d, daysInMonth(y, mo));
+    var days = daysFromCivil(y, mo, d) + sign * @as(i64, iv.days);
+    var micros = std.math.add(i64, m.micros, std.math.mul(i64, sign, iv.micros) catch return null) catch return null;
+    days += @divFloor(micros, us_per_day);
+    micros = @mod(micros, us_per_day);
+    const out = civilFromDays(days);
+    if (out.y < 0 or out.y > 999_999) return null;
+    const moved: Moment = .{ .days = days, .micros = micros };
+    return if (inTimestampRange(moved)) moved else null;
+}
+
+/// `v + sign * iv` on a DATE or TIMESTAMP column, matching DuckDB 2.0:
+/// - Infinity stays infinity (DATE infinity becomes TIMESTAMP infinity).
+/// - Months added first with day clamped to the target month's length (leap days respected), then days, then micros.
+/// - DATE / TIMESTAMP_MS / TIMESTAMP_US return TIMESTAMP microseconds; TIMESTAMP_NS preserves sub-microsecond ns.
+pub fn addIntervalTicks(unit: ast.Temporal, v: i64, iv: Interval, sign: i64) error{TimestampOutOfRange}!i64 {
+    if (infinity(unit, v)) |inf_sign| return @as(i64, inf_sign) * std.math.maxInt(i64);
+    const sub_ns: i128 = if (unit == .ts_ns) @mod(v, 1000) else 0;
+    const base_days: i64, const base_us: i64 = switch (unit) {
+        .date => .{ v, 0 },
+        .ts_ms => blk: {
+            const us = std.math.mul(i64, v, std.time.us_per_ms) catch return error.TimestampOutOfRange;
+            break :blk .{ @divFloor(us, us_per_day), @mod(us, us_per_day) };
+        },
+        .ts_us => .{ @divFloor(v, us_per_day), @mod(v, us_per_day) },
+        .ts_ns => blk: {
+            const us = @divFloor(v, 1000);
+            break :blk .{ @divFloor(us, us_per_day), @mod(us, us_per_day) };
+        },
+        .time_ms, .time_us, .time_ns => unreachable,
+    };
+    const c = civilFromDays(base_days);
+    const months_i128: i128 = @as(i128, c.y) * 12 + (c.m - 1) + @as(i128, sign) * @as(i128, iv.months);
+    const y = std.math.cast(i64, @divFloor(months_i128, 12)) orelse return error.TimestampOutOfRange;
+    const mo: i64 = @intCast(@mod(months_i128, 12) + 1);
+    const d = @min(c.d, daysInMonth(y, mo));
+    const days_i128: i128 = @as(i128, daysFromCivil(y, mo, d)) + @as(i128, sign) * @as(i128, iv.days);
+    const total_us: i128 = days_i128 * us_per_day + @as(i128, base_us) + @as(i128, sign) * @as(i128, iv.micros);
+    if (unit == .ts_ns) {
+        const total_ns: i128 = total_us * 1000 + sub_ns;
+        if (total_ns <= -@as(i128, std.math.maxInt(i64)) or total_ns >= std.math.maxInt(i64)) {
+            return error.TimestampOutOfRange;
+        }
+        return @intCast(total_ns);
+    }
+    if (total_us <= -@as(i128, std.math.maxInt(i64)) or total_us >= std.math.maxInt(i64)) {
+        return error.TimestampOutOfRange;
+    }
+    return @intCast(total_us);
+}
+
+/// `CAST(v AS DATE)` (`to_date`) or `CAST(v AS TIMESTAMP)` of `v` counted in `unit`, as DuckDB 2.0 casts it.
+pub fn temporalCast(to_date: bool, unit: ast.Temporal, target: ?ast.Temporal, utc: bool, v: i64) error{ConversionOutOfRange}!i64 {
+    if (unit.isTimeOfDay()) {
+        const factor: i64 = switch (unit) {
+            .time_ms => if (target == .time_ns) 1_000_000 else 1_000,
+            .time_us => if (target == .time_ns) 1_000 else 1,
+            .time_ns => 1,
+            else => unreachable,
+        };
+        return std.math.mul(i64, v, factor) catch return error.ConversionOutOfRange;
+    }
+    const ts_infinity: i64 = std.math.maxInt(i64);
+    const date_infinity: i64 = std.math.maxInt(i32);
+    if (unit == .date) {
+        if (to_date) return v;
+        if (v == date_infinity) return ts_infinity;
+        if (v == -date_infinity) return -ts_infinity;
+        return std.math.mul(i64, v, us_per_day) catch error.ConversionOutOfRange;
+    }
+    if (v == ts_infinity) return if (to_date) date_infinity else ts_infinity;
+    if (v == -ts_infinity) return if (to_date) -date_infinity else -ts_infinity;
+    if (unit == .ts_ns and utc and to_date) return @divFloor(v, ns_per_day);
+    const us: i64 = switch (unit) {
+        .ts_us => v,
+        .ts_ms => std.math.mul(i64, v, 1000) catch return error.ConversionOutOfRange,
+        .ts_ns => roundDivAway(v, 1000),
+        .date, .time_ms, .time_us, .time_ns => unreachable,
+    };
+    return if (to_date) @divFloor(us, us_per_day) else us;
+}
+
+pub const EpochUnit = enum { ms, us, ns };
+
+/// Epoch count (`epoch_ms`, `epoch_us`, `epoch_ns`) of `v` in `unit`, matching DuckDB 2.0; null for infinity.
+pub fn epochCount(kind: EpochUnit, unit: ast.Temporal, v: i64) error{ConversionOutOfRange}!?i64 {
+    if (unit == .date) {
+        if (v == std.math.maxInt(i32) or v == -std.math.maxInt(i32)) return null;
+        return switch (kind) {
+            .ms => v * (us_per_day / 1000),
+            .us => std.math.mul(i64, v, us_per_day) catch error.ConversionOutOfRange,
+            .ns => std.math.mul(i64, v, ns_per_day) catch error.ConversionOutOfRange,
+        };
+    }
+    if (v == std.math.maxInt(i64) or v == -std.math.maxInt(i64)) return null;
+    if (kind == .ns and unit == .ts_ns) return v;
+    const us: i64 = switch (unit) {
+        .ts_us => v,
+        .ts_ms => std.math.mul(i64, v, 1000) catch return error.ConversionOutOfRange,
+        .ts_ns => if (kind == .us) @divFloor(v, 1000) else roundDivAway(v, 1000),
+        .date, .time_ms, .time_us, .time_ns => unreachable,
+    };
+    return switch (kind) {
+        .us => us,
+        .ms => blk: {
+            const ms = roundDivAway(us, 1000);
+            _ = std.math.mul(i64, ms, 1000) catch return error.ConversionOutOfRange;
+            break :blk ms;
+        },
+        .ns => std.math.mul(i64, us, 1000) catch error.ConversionOutOfRange,
+    };
+}
+
+/// `epoch(t)`: seconds since 1970-01-01 as `f64`, matching DuckDB 2.0; null for infinity.
+pub fn epochSeconds(unit: ast.Temporal, utc: bool, v: i64) error{ConversionOutOfRange}!?f64 {
+    if (unit == .date) {
+        if (v == std.math.maxInt(i32) or v == -std.math.maxInt(i32)) return null;
+        return @as(f64, @floatFromInt(v)) * 86_400.0;
+    }
+    const us = (try epochCount(.us, unit, v)) orelse return null;
+    if (utc) {
+        const ms = @divFloor(us, 1000);
+        return @as(f64, @floatFromInt(ms)) / 1000.0 + @as(f64, @floatFromInt(@mod(us, 1000))) / 1e6;
+    }
+    return @as(f64, @floatFromInt(us)) / 1e6;
+}
+
+/// `last_day(t)`: last day of the month as DATE days since epoch; null for infinity.
+pub fn lastDay(unit: ast.Temporal, utc: bool, v: i64) error{ConversionOutOfRange}!?i64 {
+    if (infinity(unit, v) != null) return null;
+    const day = try temporalCast(true, unit, null, utc, v);
+    const civil = civilFromDays(day);
+    const next = if (civil.m == 12) daysFromCivil(civil.y + 1, 1, 1) else daysFromCivil(civil.y, civil.m + 1, 1);
+    if (next > std.math.maxInt(i32) - 1) return error.ConversionOutOfRange;
+    return next - 1;
+}
+
+pub const day_names = Format.weekdays;
+pub const month_names = Format.months;
 
 /// Days since 1970-01-01 of a civil date (Hinnant's `days_from_civil`). `m` is 1..12; `d` may run past the month.
 pub fn daysFromCivil(y_in: i64, m: i64, d: i64) i64 {
@@ -57,8 +243,7 @@ fn daysInMonth(y: i64, m: i64) i64 {
     };
 }
 
-/// The most days from the epoch DuckDB's DATE holds either way (5881580-07-10 and -5877641-06-25); one more is infinity.
-const max_date_days: i64 = std.math.maxInt(i32) - 1;
+const max_date_days = @import("../types.zig").max_date_days;
 
 /// `make_date(y, m, d)`: days since 1970-01-01, or `DateOutOfRange` for a month or day the calendar has not, or a date
 /// DuckDB's DATE cannot hold.
@@ -118,8 +303,31 @@ pub const Format = struct {
     pieces: []const Piece,
 
     pub const Spec = enum {
-        year, year2, month, day, hour, hour12, minute, second, micro, milli, nano, doy, wday_abbr, wday_name, mon_abbr, mon_name,
-        wday0, wday1, week_sun, week_mon, week_iso, year_iso, ampm, tz_name, tz_offset,
+        year,
+        year2,
+        month,
+        day,
+        hour,
+        hour12,
+        minute,
+        second,
+        micro,
+        milli,
+        nano,
+        doy,
+        wday_abbr,
+        wday_name,
+        mon_abbr,
+        mon_name,
+        wday0,
+        wday1,
+        week_sun,
+        week_mon,
+        week_iso,
+        year_iso,
+        ampm,
+        tz_name,
+        tz_offset,
     };
     pub const Field = struct { spec: Spec, pad: bool = true };
     pub const Piece = union(enum) { text: []const u8, field: Field };
@@ -282,6 +490,8 @@ fn split(t: ast.Temporal, v: i64) Error!Split {
         .ts_ms => std.math.mul(i64, v, std.time.us_per_ms) catch return error.TimestampOutOfRange,
         .ts_us => v,
         .ts_ns => roundDivAway(v, std.time.ns_per_us),
+        // The binder gives the date functions no TIME (`Expr.instant`).
+        .time_ms, .time_us, .time_ns => unreachable,
     };
     return .{ .days = @divFloor(us, us_per_day), .of_day = @mod(us, us_per_day) };
 }
@@ -445,10 +655,10 @@ test "date_diff counts boundaries crossed, not periods elapsed, and is NULL for 
     const a: i64 = d(2019, 12, 31) * 86_400_000_000 + 86_399_500_000;
     const b: i64 = d(2020, 1, 1) * 86_400_000_000 + 250_000;
     for ([_]struct { p: ast.DiffPart, want: i64 }{
-        .{ .p = .day, .want = 1 },         .{ .p = .hour, .want = 1 },        .{ .p = .minute, .want = 1 },
-        .{ .p = .second, .want = 1 },      .{ .p = .millisecond, .want = 750 }, .{ .p = .microsecond, .want = 750_000 },
-        .{ .p = .year, .want = 1 },        .{ .p = .decade, .want = 1 },      .{ .p = .century, .want = 0 },
-        .{ .p = .millennium, .want = 0 },  .{ .p = .week, .want = 0 },
+        .{ .p = .day, .want = 1 },        .{ .p = .hour, .want = 1 },          .{ .p = .minute, .want = 1 },
+        .{ .p = .second, .want = 1 },     .{ .p = .millisecond, .want = 750 }, .{ .p = .microsecond, .want = 750_000 },
+        .{ .p = .year, .want = 1 },       .{ .p = .decade, .want = 1 },        .{ .p = .century, .want = 0 },
+        .{ .p = .millennium, .want = 0 }, .{ .p = .week, .want = 0 },
     }) |c| try T.expectEqual(@as(?i64, c.want), try diff(c.p, .ts_us, a, .ts_us, b));
     // A DATE is its midnight and a mix of units compares on the same clock.
     try T.expectEqual(@as(?i64, 24), try diff(.hour, .date, d(2020, 1, 1), .date, d(2020, 1, 2)));
@@ -524,4 +734,83 @@ test "date_part of a TIMESTAMP_NS floors to microseconds, where date_trunc and t
     try std.testing.expectEqual(@as(i64, 59_999_999), try partOf(.microsecond, .ts_us, -1));
     // date_trunc still goes through the nearest microsecond, as DuckDB does.
     try std.testing.expectEqual(@as(i64, 0), try trunc(.second, .ts_ns, -1));
+}
+
+test "calendar: epoch counts and seconds are DuckDB 2.0.0's, an infinite time is NULL" {
+    const T = std.testing;
+    const inf = std.math.maxInt(i64);
+    try T.expectEqual(@as(?i64, 1577836800123), try epochCount(.ms, .ts_us, 1577836800123456));
+    try T.expectEqual(@as(?i64, 0), try epochCount(.ms, .ts_us, -1));
+    try T.expectEqual(@as(?i64, 1), try epochCount(.ms, .ts_us, 500));
+    try T.expectEqual(@as(?i64, -1), try epochCount(.ms, .ts_us, -500));
+    try T.expectEqual(@as(?i64, 0), try epochCount(.ms, .ts_ns, 499_499));
+    try T.expectEqual(@as(?i64, 1), try epochCount(.ms, .ts_ns, 499_500));
+    try T.expectEqual(@as(?i64, -1), try epochCount(.us, .ts_ns, -500));
+    try T.expectEqual(@as(?i64, 0), try epochCount(.us, .ts_ns, 500));
+    try T.expectEqual(@as(?i64, 0), try epochCount(.us, .ts_ns, 999));
+    try T.expectEqual(@as(?i64, -1), try epochCount(.us, .ts_ns, -1));
+    try T.expectEqual(@as(?i64, 1), try epochCount(.us, .ts_ns, 1_999));
+    try T.expectEqual(@as(?f64, 2636275384.731065), try epochSeconds(.ts_ns, false, 2636275384731065826));
+    try T.expectEqual(@as(?i64, 1577836800123456789), try epochCount(.ns, .ts_ns, 1577836800123456789));
+    try T.expectEqual(@as(?i64, 1577836800000), try epochCount(.ms, .date, 18262));
+    try T.expectEqual(@as(?i64, null), try epochCount(.us, .ts_us, inf));
+    try T.expectEqual(@as(?i64, null), try epochCount(.ms, .date, std.math.maxInt(i32)));
+    try T.expectError(error.ConversionOutOfRange, epochCount(.us, .date, 200_000_000));
+    try T.expectError(error.ConversionOutOfRange, epochCount(.ns, .ts_us, 9_223_372_036_854_776));
+    try T.expectError(error.ConversionOutOfRange, epochCount(.ms, .ts_us, 9_223_372_036_854_775_500));
+    try T.expectEqual(@as(?f64, 1577836800.123456), try epochSeconds(.ts_us, false, 1577836800123456));
+    try T.expectEqual(@as(?f64, -1e-06), try epochSeconds(.ts_us, false, -1));
+    try T.expectEqual(@as(?f64, 1577836800.0), try epochSeconds(.date, false, 18262));
+    try T.expectEqual(@as(?f64, 4724991793.3989935), try epochSeconds(.ts_us, true, 4724991793398994));
+    try T.expectEqual(@as(?f64, 4724991793.398994), try epochSeconds(.ts_us, false, 4724991793398994));
+    try T.expectEqual(@as(?f64, null), try epochSeconds(.ts_us, false, -inf));
+    try T.expectEqual(@as(?f64, -9223372036854.775), try epochSeconds(.ts_us, true, -9223372036854775806));
+    try T.expectEqual(@as(?f64, -9223372036854.775), try epochSeconds(.ts_us, true, -9223372036854775805));
+    try T.expectEqual(@as(?f64, -9223372036854.773), try epochSeconds(.ts_us, true, -9223372036854775001));
+    try T.expectEqual(@as(?f64, -9223372036854.775), try epochSeconds(.ts_us, true, -9223372036854775000));
+    try T.expectEqual(@as(?f64, -9223372036854.775), try epochSeconds(.ts_us, false, -9223372036854775806));
+    try T.expectEqual(@as(?f64, null), try epochSeconds(.ts_us, true, -inf));
+    try T.expectEqual(@as(?f64, 9223372036854.775), try epochSeconds(.ts_us, true, 9223372036854775806));
+}
+
+test "calendar: casting between DATE and TIMESTAMP matches DuckDB 2.0.0" {
+    const T = std.testing;
+    const ms_per_day = us_per_day / 1000;
+    try T.expectEqual(@as(i64, -1), try temporalCast(true, .ts_us, null, false, -1));
+    try T.expectEqual(@as(i64, 0), try temporalCast(true, .ts_us, null, false, 0));
+    try T.expectEqual(@as(i64, 0), try temporalCast(true, .ts_us, null, false, us_per_day - 1));
+    try T.expectEqual(@as(i64, -1), try temporalCast(true, .ts_us, null, false, -us_per_day));
+    try T.expectEqual(@as(i64, -2), try temporalCast(true, .ts_us, null, false, -us_per_day - 1));
+    try T.expectEqual(@as(i64, -1), try temporalCast(true, .ts_ms, null, false, -1));
+    try T.expectEqual(@as(i64, 1), try temporalCast(true, .ts_ms, null, false, ms_per_day));
+    try T.expectEqual(@as(i64, 0), try temporalCast(false, .ts_ns, null, false, -1));
+    try T.expectEqual(@as(i64, -1), try temporalCast(false, .ts_ns, null, false, -999));
+    try T.expectEqual(@as(i64, -1), try temporalCast(false, .ts_ns, null, false, -500));
+    try T.expectEqual(@as(i64, 0), try temporalCast(false, .ts_ns, null, false, -499));
+    try T.expectEqual(@as(i64, 1), try temporalCast(false, .ts_ns, null, false, 500));
+    try T.expectEqual(@as(i64, 1), try temporalCast(false, .ts_ns, null, false, 999));
+    try T.expectEqual(@as(i64, 0), try temporalCast(true, .ts_ns, null, false, -1));
+    try T.expectEqual(@as(i64, -1), try temporalCast(true, .ts_ns, null, false, -500));
+    try T.expectEqual(@as(i64, 19782 * us_per_day), try temporalCast(false, .date, null, false, 19782));
+    try T.expectEqual(@as(i64, -999_000), try temporalCast(false, .ts_ms, null, false, -999));
+    try T.expectEqual(@as(i64, 106751991 * us_per_day), try temporalCast(false, .date, null, false, 106751991));
+    try T.expectError(error.ConversionOutOfRange, temporalCast(false, .date, null, false, 106751992));
+    try T.expectError(error.ConversionOutOfRange, temporalCast(false, .ts_ms, null, false, std.math.maxInt(i64) - 1));
+    try T.expectEqual(@as(i64, std.math.maxInt(i64)), try temporalCast(false, .date, null, false, std.math.maxInt(i32)));
+    try T.expectEqual(@as(i64, -std.math.maxInt(i32)), try temporalCast(true, .ts_ns, null, false, -std.math.maxInt(i64)));
+    try T.expectEqual(@as(i64, std.math.maxInt(i64)), try temporalCast(false, .ts_ms, null, false, std.math.maxInt(i64)));
+    try T.expectEqual(@as(i64, -165), try temporalCast(true, .date, null, false, -165));
+    try T.expectEqual(@as(i64, -47524859999999), try temporalCast(false, .ts_us, null, false, -47524859999999));
+    try T.expectError(error.ConversionOutOfRange, temporalCast(true, .ts_ms, null, false, 185542587187200000));
+    try T.expectEqual(@as(i64, 106751991), try temporalCast(true, .ts_ms, null, false, 9223372036854775));
+    try T.expectEqual(@as(i64, -106751992), try temporalCast(true, .ts_ms, null, false, -9223372036854775));
+    try T.expectEqual(@as(i64, -9223372022400000000), try temporalCast(false, .ts_ms, null, false, -9223372022400000));
+    try T.expectEqual(@as(i64, -9223372022400001000), try temporalCast(false, .ts_ms, null, false, -9223372022400001));
+    try T.expectEqual(@as(i64, -1), try temporalCast(true, .ts_ns, null, true, -1));
+    try T.expectEqual(@as(i64, 0), try temporalCast(true, .ts_ns, null, false, -1));
+    try T.expectEqual(@as(i64, 0), try temporalCast(true, .ts_ns, null, true, ns_per_day - 1));
+    try T.expectEqual(@as(i64, 45296789000), try temporalCast(false, .time_ms, .time_us, false, 45296789));
+    try T.expectEqual(@as(i64, 45296789000000), try temporalCast(false, .time_ms, .time_ns, false, 45296789));
+    try T.expectEqual(@as(i64, 45296789001000), try temporalCast(false, .time_us, .time_ns, false, 45296789001));
+    try T.expectEqual(@as(i64, 86400_000_000_000), try temporalCast(false, .time_ms, .time_ns, false, 86400_000));
 }

@@ -9,14 +9,16 @@
 const std = @import("std");
 const zpq = @import("zpq");
 const service = @import("service");
+const Admission = service.Admission;
 const Budget = @import("budget.zig").Budget;
+const Claim = @import("budget.zig").Claim;
 const c = std.c;
 const arrow = @import("arrow.zig");
 
 /// malloc and free, so a host's leak checker (ASan, valgrind) sees every allocation.
 const gpa = std.heap.c_allocator;
 
-pub const std_options: std.Options = .{ .signal_stack_size = zpq.core.spawn.signal_stack_size };
+pub const std_options: std.Options = .{ .logFn = zpq.core.remote_url.logFn, .signal_stack_size = zpq.core.spawn.signal_stack_size };
 
 /// The status codes of include/zpq.h. Stable: a value is never reused for another meaning.
 pub const Status = enum(c_int) {
@@ -41,15 +43,21 @@ const signals = struct {
     var host_pipe: Saved = undefined;
     var ours: Saved = undefined;
 
-    fn adopt(t: std.Io.Threaded) std.Io.Threaded {
-        var out = t;
-        if (Saved == void or !out.have_signal_handler) return out;
+    /// A new executor. It installs its handlers under the lock: another open or close at the same time would take them
+    /// for the host's.
+    fn init() std.Io.Threaded {
         _ = c.pthread_mutex_lock(&lock);
         defer _ = c.pthread_mutex_unlock(&lock);
+        var out: std.Io.Threaded = .init(gpa, .{});
+        if (Saved == void or !out.have_signal_handler) return out;
         if (count == 0) {
             if (@TypeOf(out.old_sig_io) != void) host_io = out.old_sig_io;
             if (@TypeOf(out.old_sig_pipe) != void) host_pipe = out.old_sig_pipe;
             posix.sigaction(.PIPE, null, &ours);
+        } else {
+            // The host may have installed its own since the first open.
+            if (@TypeOf(out.old_sig_io) != void) posix.sigaction(.IO, &out.old_sig_io, null);
+            if (@TypeOf(out.old_sig_pipe) != void) posix.sigaction(.PIPE, &out.old_sig_pipe, null);
         }
         count += 1;
         out.have_signal_handler = false;
@@ -79,28 +87,29 @@ pub const Ctx = struct {
     pool: service.PersistentPool,
     /// The ceiling every query's budget is reserved from.
     budget: Budget,
-    /// How long a query waits for its budget when its request does not say; null: as long as it takes.
+    /// How long a query waits for its budget when its request does not say; null: as long as it takes, but see
+    /// `Budget.patience_ms`.
     budget_wait_ms: ?u64,
-    /// Guards `inflight` and `closing`.
+    /// Guards `inflight`, `streams` and `closing`.
     lock: c.pthread_mutex_t = .{},
     cond: c.pthread_cond_t = .{},
-    /// `zpq_run` calls between their admission and their return.
+    /// `zpq_run` calls between their admission and their return, and streams until their last batch is made.
     inflight: usize = 0,
+    /// The `arrow.State` of those streams.
+    streams: std.DoublyLinkedList = .{},
     runners: Runners = .{},
     /// Set by `zpq_shutdown` (and so by `zpq_close`): new calls are refused with ZPQ_ECLOSED.
     closing: bool = false,
-    /// Reserved for the ETag-validated object cache (F5). It will charge its bytes to `budget` as evictable,
-    /// register itself as `budget.reclaimer` so a waiting query can evict before it blocks, and be freed in
-    /// `zpq_close` after the queries drain. Nothing lives here yet.
-    object_cache: void = {},
 
-    fn admission(self: *Ctx) service.Admission {
+    fn admission(self: *Ctx) Admission {
         return .{ .ctx = self, .acquireFn = admit, .releaseFn = release, .ceiling = self.budget.ceiling };
     }
 
-    fn admit(ptr: *anyopaque, bytes: usize, wait_ms: ?u64) service.Admission.Refusal!void {
+    fn admit(ptr: *anyopaque, asked: ?usize, wait_ms: ?u64, held: *Admission.Held) Admission.Refusal!usize {
         const self: *Ctx = @ptrCast(@alignCast(ptr));
-        return self.budget.acquire(bytes, wait_ms orelse self.budget_wait_ms);
+        var claim: Claim = .{};
+        self.budget.enqueue(&claim);
+        return self.budget.acquire(&claim, asked, wait_ms orelse self.budget_wait_ms, held);
     }
 
     fn release(ptr: *anyopaque, bytes: usize) void {
@@ -108,12 +117,24 @@ pub const Ctx = struct {
         self.budget.release(bytes);
     }
 
-    /// Count a call in, unless the context is closing.
-    fn enter(self: *Ctx) bool {
+    fn admitStream(ptr: *anyopaque, asked: ?usize, wait_ms: ?u64, held: *Admission.Held) Admission.Refusal!usize {
+        const state: *arrow.State = @ptrCast(@alignCast(ptr));
+        const self: *Ctx = @ptrCast(@alignCast(state.context));
+        return self.budget.acquire(&state.claim, asked, wait_ms orelse self.budget_wait_ms, held);
+    }
+
+    fn releaseStream(ptr: *anyopaque, _: usize) void {
+        const state: *arrow.State = @ptrCast(@alignCast(ptr));
+        state.budget.leave(&state.claim);
+    }
+
+    /// Count a call in, with its stream if it has one, unless the context is closing.
+    fn enter(self: *Ctx, stream: ?*arrow.State) bool {
         _ = c.pthread_mutex_lock(&self.lock);
         defer _ = c.pthread_mutex_unlock(&self.lock);
         if (self.closing) return false;
         self.inflight += 1;
+        if (stream) |state| self.streams.append(&state.node);
         return true;
     }
 
@@ -126,9 +147,10 @@ pub const Ctx = struct {
         self.budget.close();
     }
 
-    fn leave(self: *Ctx) void {
+    fn leave(self: *Ctx, stream: ?*arrow.State) void {
         _ = c.pthread_mutex_lock(&self.lock);
         defer _ = c.pthread_mutex_unlock(&self.lock);
+        if (stream) |state| self.streams.remove(&state.node);
         self.inflight -= 1;
         if (self.inflight == 0) _ = c.pthread_cond_broadcast(&self.cond);
     }
@@ -141,6 +163,10 @@ const Options = struct {
     max_memory: ?std.json.Value = null,
     /// How long a query waits for its budget when its request names no `budget_wait_ms`. Absent: as long as it takes.
     budget_wait_ms: ?std.json.Value = null,
+    /// How deep a SQL query's expressions may nest, as DuckDB counts them (its `max_expression_depth`, default 1000): a
+    /// whole number of levels, 1 or more. It lengthens the chains a query may hold and nothing that nests, so raising
+    /// it cannot move a crash point. A context's option, not a request's: the service skips such a field.
+    max_expression_depth: ?std.json.Value = null,
     /// Open connections to the S3 endpoint as the context opens (`ZPQ_S3_PRECONNECT` of them, default 4), as the
     /// Lambda does during init, so the first queries find them ready. Off by default.
     preconnect: bool = false,
@@ -150,6 +176,7 @@ const Options = struct {
 const Parsed = struct {
     ceiling: ?usize = null,
     budget_wait_ms: ?u64 = null,
+    max_expression_depth: ?u32 = null,
     preconnect: bool = false,
 };
 
@@ -173,7 +200,17 @@ fn parseOptions(text: []const u8) !Parsed {
         .integer => |n| if (n >= 0) @intCast(n) else return error.BadBudgetWait,
         else => return error.BadBudgetWait,
     } else null;
-    return .{ .ceiling = ceiling, .budget_wait_ms = wait, .preconnect = parsed.value.preconnect };
+    const depth: ?u32 = if (parsed.value.max_expression_depth) |v| switch (v) {
+        .null => null,
+        .integer => |n| if (n >= 1 and n <= std.math.maxInt(u32)) @intCast(n) else return error.BadMaxExpressionDepth,
+        else => return error.BadMaxExpressionDepth,
+    } else null;
+    return .{
+        .ceiling = ceiling,
+        .budget_wait_ms = wait,
+        .max_expression_depth = depth,
+        .preconnect = parsed.value.preconnect,
+    };
 }
 
 export fn zpq_open(options_json: ?[*:0]const u8, out_ctx: ?*?*Ctx, out_error: ?*?[*:0]u8) c_int {
@@ -188,7 +225,7 @@ export fn zpq_open(options_json: ?[*:0]const u8, out_ctx: ?*?*Ctx, out_error: ?*
     const ceiling = opts.ceiling orelse zpq.core.system.discoverAvailableMemory(env);
     const ctx = gpa.create(Ctx) catch return fail(out_error, .enomem, "OutOfMemory");
     ctx.* = .{
-        .threaded = signals.adopt(std.Io.Threaded.init(gpa, .{})),
+        .threaded = signals.init(),
         .pool = .sized(ceiling),
         .budget = .init(ceiling),
         .budget_wait_ms = opts.budget_wait_ms,
@@ -198,6 +235,8 @@ export fn zpq_open(options_json: ?[*:0]const u8, out_ctx: ?*?*Ctx, out_error: ?*
     // A request that names no max_memory takes the whole ceiling, as the CLI takes all it may.
     ctx.pool.query_memory = ceiling;
     ctx.pool.admission = ctx.admission();
+    // Always the context's own: a libzpq refusal names the option, and the operator's environment does not reach it.
+    ctx.pool.max_expression_depth = opts.max_expression_depth orelse zpq.core.limits.default.max_expression_depth;
     // Ready before any call: every query, the first ones included, gets the footer cache.
     ctx.pool.warm(gpa) catch |err| {
         ctx.threaded.deinit();
@@ -229,12 +268,12 @@ export fn zpq_run(
     if (len > std.math.maxInt(isize)) return fail(out_json, .einval, "BadLength");
     const request = request_json orelse if (len == 0) "" else return fail(out_json, .einval, "NullRequest");
     const body: []const u8 = request[0..len];
-    if (!self.enter()) return fail(out_json, .eclosed, "Closed");
-    defer self.leave();
+    if (!self.enter(null)) return fail(out_json, .eclosed, "Closed");
+    defer self.leave(null);
 
     var call: Call = .{ .ctx = self, .body = body };
     defer call.publication.abort();
-    if (stackLeft() >= inline_stack) call.run() else {
+    if ((zpq.core.stack_guard.stackLeft() orelse 0) >= inline_stack) call.run() else {
         self.runners.run(&call) catch return fail(out_json, .einternal, "ThreadSpawnFailed");
     }
     var response = call.result catch |err|
@@ -264,7 +303,7 @@ export fn zpq_run(
     return @backingInt(Status.ok);
 }
 
-/// The request selects Arrow by this entry point. The producer holds context admission until it finishes.
+/// The request selects Arrow by this entry point. The context counts the producer until it finishes.
 export fn zpq_run_arrow(ctx: ?*Ctx, request_json: ?[*]const u8, len: usize, out_stream: ?*arrow.Stream, out_error: ?*?[*:0]u8) c_int {
     if (out_error) |out| out.* = null;
     if (out_stream) |out| out.* = .{};
@@ -272,38 +311,22 @@ export fn zpq_run_arrow(ctx: ?*Ctx, request_json: ?[*]const u8, len: usize, out_
     const out = out_stream orelse return fail(out_error, .einval, "NullStream");
     if (len > std.math.maxInt(isize)) return fail(out_error, .einval, "BadLength");
     const req = request_json orelse if (len == 0) "" else return fail(out_error, .einval, "NullRequest");
-    if (!self.enter()) return fail(out_error, .eclosed, "Closed");
+    const body = gpa.dupe(u8, req[0..len]) catch return @backingInt(Status.enomem);
     const state = gpa.create(arrow.State) catch {
-        self.leave();
-        return @backingInt(Status.enomem);
-    };
-    const body = gpa.dupe(u8, req[0..len]) catch {
-        gpa.destroy(state);
-        self.leave();
-        return @backingInt(Status.enomem);
-    };
-    var cap = @max(self.budget.ceiling, 1 << 30);
-    if (std.json.parseFromSlice(std.json.Value, gpa, body, .{})) |parsed| {
-        defer parsed.deinit();
-        if (parsed.value == .object) {
-            if (parsed.value.object.get("max_memory")) |v| {
-                const budget: usize = switch (v) {
-                    .integer => |n| std.math.cast(usize, n) orelse 0,
-                    .string => |s| zpq.core.system.parseSizeString(s) catch 0,
-                    else => 0,
-                };
-                cap = @max(budget, 1 << 30);
-            }
-            if (parsed.value.object.get("max_result_bytes")) |v| if (v == .integer and v.integer >= 0) {
-                cap = @intCast(v.integer);
-            };
-        }
-    } else |_| {}
-    state.* = .{ .context = self, .body = body, .producer = arrowProducer, .charge = .{ .cap = cap } };
-    state.thread = zpq.core.spawn.spawn(.{ .stack_size = request_stack_size }, arrowProducer, .{state}) catch {
         gpa.free(body);
-        gpa.destroy(state);
-        self.leave();
+        return @backingInt(Status.enomem);
+    };
+    state.* = .{ .context = self, .budget = &self.budget, .body = body };
+    if (!self.enter(state)) {
+        state.destroy();
+        return fail(out_error, .eclosed, "Closed");
+    }
+    // In line from now on, whenever its thread gets to run: streams get their memory in the order they're opened.
+    self.budget.enqueue(&state.claim);
+    state.thread = zpq.core.spawn.spawn(.{ .stack_size = request_stack_size }, arrowProducer, .{state}) catch {
+        self.budget.leave(&state.claim);
+        self.leave(state);
+        state.destroy();
         return fail(out_error, .einternal, "ThreadSpawnFailed");
     };
     out.* = state.stream();
@@ -312,18 +335,27 @@ export fn zpq_run_arrow(ctx: ?*Ctx, request_json: ?[*]const u8, len: usize, out_
 
 fn arrowProducer(state: *arrow.State) void {
     const ctx: *Ctx = @ptrCast(@alignCast(state.context));
-    defer ctx.leave();
-    const response = service.handleWithColumns(ctx.threaded.io(), gpa, processEnviron(), state.body, &ctx.pool, null, null, state.sink()) catch |err| {
-        state.finish(@errorName(err), err == error.OutOfMemory);
-        return;
+    defer ctx.leave(state);
+    const answer = service.handleWithColumns(ctx.threaded.io(), gpa, processEnviron(), state.body, &ctx.pool, null, .{
+        .out = state.batches(),
+        .limit = &state.charge.cap,
+        .admission = .{
+            .ctx = state,
+            .acquireFn = Ctx.admitStream,
+            .releaseFn = Ctx.releaseStream,
+            .ceiling = ctx.budget.ceiling,
+        },
+    });
+    // Before the reader sees the end. A request that is refused by name is still in line.
+    ctx.budget.leave(&state.claim);
+    const response = answer catch |err| {
+        // It waited for its memory when the context shut down.
+        const text = if (err == error.ContextClosed) arrow.State.closed_text else @errorName(err);
+        return state.finish(text, err == error.OutOfMemory);
     };
     defer gpa.free(response);
-    const parsed = std.json.parseFromSlice(std.json.Value, gpa, response, .{}) catch |err| {
-        state.finish(@errorName(err), err == error.OutOfMemory);
-        return;
-    };
-    defer parsed.deinit();
-    if (parsed.value == .object and parsed.value.object.contains("error")) state.finish(response, false) else state.finish(null, false);
+    // Rows go out by the stream, and what is left to answer is an empty object or an error.
+    state.finish(if (std.mem.eql(u8, response, "{}")) null else response, false);
 }
 
 /// The stack a request runs on: the CLI's main-thread default, which the parser depth caps (`MAX_GROUP_DEPTH`,
@@ -331,42 +363,9 @@ fn arrowProducer(state: *arrow.State) void {
 const request_stack_size = 8 << 20;
 
 /// Stack a caller's thread must have left for a request to run on it: well past what the depth caps let a request
-/// reach (a filter nested to its cap takes about 256 KiB). A thread with less hands the request to `Runners`.
+/// reach (a filter nested to its cap takes about 256 KiB). A thread with less, or one whose bounds the OS does not give
+/// or whose frame is outside them (a fiber the host switched to), hands the request to `Runners`.
 const inline_stack = 4 << 20;
-
-/// The bounds of this thread's stack, found once per thread (glibc reads /proc/self/maps for the main one); 0 where
-/// the platform does not say, which sends every request to `Runners`.
-threadlocal var stack_low: usize = 0;
-threadlocal var stack_high: usize = 0;
-threadlocal var stack_known = false;
-
-extern "c" fn pthread_getattr_np(thread: c.pthread_t, attr: *c.pthread_attr_t) c_int;
-extern "c" fn pthread_attr_getstack(attr: *const c.pthread_attr_t, addr: *?*anyopaque, size: *usize) c_int;
-extern "c" fn pthread_attr_destroy(attr: *c.pthread_attr_t) c_int;
-
-/// Bytes of stack left below the caller's frame.
-fn stackLeft() usize {
-    if (@import("builtin").os.tag != .linux) return 0;
-    if (!stack_known) {
-        stack_known = true;
-        var attr: c.pthread_attr_t = undefined;
-        if (pthread_getattr_np(c.pthread_self(), &attr) == 0) {
-            defer _ = pthread_attr_destroy(&attr);
-            var addr: ?*anyopaque = null;
-            var size: usize = 0;
-            if (pthread_attr_getstack(&attr, &addr, &size) == 0) {
-                stack_low = @intFromPtr(addr);
-                stack_high = stack_low +| size;
-            }
-        }
-    }
-    if (stack_low == 0) return 0;
-    // A frame outside the thread's own stack is on one the host switched to (a fiber, a coroutine) whose size
-    // nothing here knows: none is assumed left, and the request goes to a thread of zpq's own.
-    const frame = @frameAddress();
-    if (frame < stack_low or frame >= stack_high) return 0;
-    return frame - stack_low;
-}
 
 /// One request, run on a thread of zpq's own rather than the caller's: a host thread's stack can be far smaller (musl
 /// gives 128 KiB, a JVM 512 KiB), and a filter nested within the depth cap overflowed it and killed the process.
@@ -385,7 +384,6 @@ const Call = struct {
             processEnviron(),
             call.body,
             &call.ctx.pool,
-            null,
             &call.publication,
         );
     }
@@ -485,14 +483,17 @@ export fn zpq_shutdown(ctx: ?*Ctx) void {
 
 export fn zpq_close(ctx: ?*Ctx) void {
     const self = ctx orelse return;
-    // Queries waiting for their budget leave first, with ZPQ_ECLOSED; then the running ones finish.
+    // Queries waiting for their budget leave first, with ZPQ_ECLOSED; then the running ones finish. Streams end where
+    // they are, since they may wait for a reader who is waiting for this.
     self.shutdown();
     _ = c.pthread_mutex_lock(&self.lock);
+    var next = self.streams.first;
+    while (next) |node| : (next = node.next) @as(*arrow.State, @fieldParentPtr("node", node)).close();
     while (self.inflight > 0) _ = c.pthread_cond_wait(&self.cond, &self.lock);
     _ = c.pthread_mutex_unlock(&self.lock);
     self.runners.stop();
     self.pool.deinit();
-    if (zpq.core.spawn.releasePool()) zpq.core.huge_pages.drainPairs();
+    _ = zpq.core.spawn.releasePool();
     self.threaded.deinit();
     signals.release();
     gpa.destroy(self);
@@ -541,6 +542,145 @@ test "options: a ceiling, a wait, nothing, or an error" {
     try testing.expectError(error.BadMaxMemory, parseOptions("{\"max_memory\": -1}"));
     try testing.expectError(error.BadBudgetWait, parseOptions("{\"budget_wait_ms\": -1}"));
     try testing.expectError(error.BadBudgetWait, parseOptions("{\"budget_wait_ms\": \"1s\"}"));
+}
+
+test "options: max_expression_depth is a whole number of levels from 1, and nothing else" {
+    try testing.expectEqual(@as(?u32, null), (try parseOptions("{}")).max_expression_depth);
+    try testing.expectEqual(
+        @as(?u32, null),
+        (try parseOptions("{\"max_expression_depth\": null}")).max_expression_depth,
+    );
+    try testing.expectEqual(@as(?u32, 1), (try parseOptions("{\"max_expression_depth\": 1}")).max_expression_depth);
+    try testing.expectEqual(
+        @as(?u32, 20_000),
+        (try parseOptions("{\"max_expression_depth\": 20000}")).max_expression_depth,
+    );
+    try testing.expectEqual(
+        @as(?u32, 4_294_967_295),
+        (try parseOptions("{\"max_expression_depth\": 4294967295}")).max_expression_depth,
+    );
+    // Zero, negative, too big, fractional, text and a boolean are refused, as a misspelt `max_memory` is.
+    for ([_][]const u8{ "0", "-1", "4294967296", "1.5", "\"20000\"", "true", "[]" }) |bad| {
+        var buf: [96]u8 = undefined;
+        const text = try std.fmt.bufPrint(&buf, "{{\"max_expression_depth\": {s}}}", .{bad});
+        try testing.expectError(error.BadMaxExpressionDepth, parseOptions(text));
+    }
+    // A misspelt name is an unknown option.
+    try testing.expectError(error.UnknownField, parseOptions("{\"max_expr_depth\": 5000}"));
+    try testing.expectError(error.UnknownField, parseOptions("{\"max_expression_depths\": 5000}"));
+    var ctx: ?*Ctx = null;
+    var err: ?[*:0]u8 = undefined;
+    try testing.expectEqual(@as(c_int, -1), zpq_open("{\"max_expression_depth\": 0}", &ctx, &err));
+    defer zpq_free(err);
+    try testing.expectEqual(@as(?*Ctx, null), ctx);
+    try testing.expectEqualStrings(
+        "{\"error\":\"invalid_argument\",\"reason\":\"BadMaxExpressionDepth\"}",
+        std.mem.span(err.?),
+    );
+}
+
+/// `SELECT count(*) AS n FROM 'mixed_codec.parquet' WHERE a < 1 + 1 + ...`, `terms` of them.
+fn chainRequest(a: std.mem.Allocator, terms: usize, extra: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(
+        a,
+        "{\"sql\":\"SELECT count(*) AS n FROM 'ci/fixtures/parquet/mixed_codec.parquet' WHERE a < 1",
+    );
+    for (1..terms) |_| try out.appendSlice(a, " + 1");
+    try out.appendSlice(a, "\"");
+    try out.appendSlice(a, extra);
+    try out.append(a, '}');
+    return out.toOwnedSlice(a);
+}
+
+fn runSql(ctx: *Ctx, request: []const u8) ![]u8 {
+    var out: ?[*:0]u8 = null;
+    try testing.expectEqual(@as(c_int, 0), zpq_run(ctx, request.ptr, request.len, &out, null));
+    defer zpq_free(out);
+    return testing.allocator.dupe(u8, std.mem.span(out.?));
+}
+
+test "a context's max_expression_depth admits longer chains, and a request cannot raise it" {
+    const fixture = "ci/fixtures/parquet/mixed_codec.parquet";
+    std.Io.Dir.cwd().access(testing.io, fixture, .{}) catch return error.SkipZigTest;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // A chain of 1,500 terms is 1,500 levels (1,499 operators), the comparison and DuckDB's six: 1,507.
+    const chain = try chainRequest(a, 1_500, "");
+    var default_ctx: ?*Ctx = null;
+    try testing.expectEqual(@as(c_int, 0), zpq_open("{\"max_memory\": \"256MB\"}", &default_ctx, null));
+    defer zpq_close(default_ctx);
+    const refused = try runSql(default_ctx.?, chain);
+    defer testing.allocator.free(refused);
+    errdefer std.debug.print("refused: {s}\n", .{refused[0..@min(refused.len, 400)]});
+    try testing.expect(std.mem.indexOf(u8, refused, "\"reason\":\"QueryTooDeep\"") != null);
+    try testing.expect(
+        std.mem.indexOf(
+            u8,
+            refused,
+            "the query's expressions are 1507 levels deep and the limit is 1000, as DuckDB's is; " ++
+                "the max_expression_depth option of zpq_open raises it",
+        ) != null,
+    );
+    // A request that names the setting changes nothing: the service skips fields it does not know.
+    const named = try chainRequest(a, 1_500, ",\"max_expression_depth\":100000");
+    const still = try runSql(default_ctx.?, named);
+    defer testing.allocator.free(still);
+    errdefer std.debug.print("still: {s}\n", .{still[0..@min(still.len, 400)]});
+    try testing.expect(std.mem.indexOf(u8, still, "\"reason\":\"QueryTooDeep\"") != null);
+    // The context that was opened with it answers: `a` is 0, 1, 2, ... so 1,500 rows are below 1,500.
+    var raised: ?*Ctx = null;
+    try testing.expectEqual(
+        @as(c_int, 0),
+        zpq_open("{\"max_memory\": \"256MB\", \"max_expression_depth\": 1507}", &raised, null),
+    );
+    defer zpq_close(raised);
+    const answered = try runSql(raised.?, chain);
+    defer testing.allocator.free(answered);
+    errdefer std.debug.print("answered: {s}\n", .{answered[0..@min(answered.len, 400)]});
+    try testing.expect(std.mem.indexOf(u8, answered, "{\\\"n\\\":1500}") != null);
+    // One level less is the limit one past it: refused, naming the depth and the limit.
+    var tight: ?*Ctx = null;
+    try testing.expectEqual(
+        @as(c_int, 0),
+        zpq_open("{\"max_memory\": \"256MB\", \"max_expression_depth\": 1506}", &tight, null),
+    );
+    defer zpq_close(tight);
+    const past = try runSql(tight.?, chain);
+    defer testing.allocator.free(past);
+    errdefer std.debug.print("past: {s}\n", .{past[0..@min(past.len, 400)]});
+    try testing.expect(
+        std.mem.indexOf(
+            u8,
+            past,
+            "the query's expressions are 1507 levels deep and the limit is 1506; the max_expression_depth option",
+        ) != null,
+    );
+}
+
+test "a chain whose tree exceeds the request's max_memory is refused by the memory diagnostic" {
+    const fixture = "ci/fixtures/parquet/mixed_codec.parquet";
+    std.Io.Dir.cwd().access(testing.io, fixture, .{}) catch return error.SkipZigTest;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ctx: ?*Ctx = null;
+    try testing.expectEqual(
+        @as(c_int, 0),
+        zpq_open("{\"max_memory\": \"256MB\", \"max_expression_depth\": 100000}", &ctx, null),
+    );
+    defer zpq_close(ctx);
+    // 20,000 terms: a tree of several MB, over a budget of 1 MB; the same query answers on a budget that holds it.
+    const small = try runSql(ctx.?, try chainRequest(a, 20_000, ",\"max_memory\":\"1MB\""));
+    defer testing.allocator.free(small);
+    errdefer std.debug.print("small: {s}\n", .{small[0..@min(small.len, 400)]});
+    try testing.expect(std.mem.indexOf(u8, small, "ExceededMemoryBudget") != null);
+    try testing.expect(std.mem.indexOf(u8, small, "needs more memory than --max-memory allows") != null);
+    const roomy = try runSql(ctx.?, try chainRequest(a, 20_000, ",\"max_memory\":\"128MB\""));
+    defer testing.allocator.free(roomy);
+    errdefer std.debug.print("roomy: {s}\n", .{roomy[0..@min(roomy.len, 400)]});
+    try testing.expect(std.mem.indexOf(u8, roomy, "{\\\"n\\\":20000}") != null);
 }
 
 test "options: pre-connect is off unless asked, and only a boolean" {
@@ -666,6 +806,59 @@ test "a context opens connections to the S3 endpoint only when asked to pre-conn
     try testing.expectEqual(@as(u64, 2), warm.?.pool.inner.preconnect_parked.load(.monotonic));
 }
 
+test "scan_all keeps both ways to run a request off a page index that is false" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(testing.io, "ci/fixtures/parquet/false_rows.parquet", testing.allocator, .unlimited);
+    defer testing.allocator.free(bytes);
+    var server: zpq.io.fake_s3.FakeS3 = undefined;
+    try server.start(testing.allocator);
+    defer server.deinit();
+    var endpoint: [64]u8 = undefined;
+    const at = try std.fmt.bufPrintSentinel(&endpoint, "http://127.0.0.1:{d}", .{server.port}, 0);
+    const vars = [_][2][*:0]const u8{
+        .{ "S3_ENDPOINT_URL", at.ptr }, .{ "AWS_ACCESS_KEY_ID", "ak" }, .{ "AWS_SECRET_ACCESS_KEY", "sk" },
+        .{ "AWS_REGION", "us-east-1" }, .{ "ZPQ_S3_FOOTER_PROBE", "65536" }, // or the file would come whole
+    };
+    for (vars) |v| _ = setenv(v[0], v[1], 1);
+    defer for (vars) |v| {
+        _ = unsetenv(v[0]);
+    };
+    var ctx: ?*Ctx = null;
+    try testing.expectEqual(@as(c_int, 0), zpq_open(null, &ctx, null));
+    defer zpq_close(ctx);
+    // The file has v = 10 * x, but see docs/statistics-trust.md.
+    for ([_]i64{ 100010, 100000 }, [_]bool{ false, true }) |wanted, scan_all| {
+        for ([_]bool{ false, true }) |in_columns| {
+            // A name of its own, since the index comes along only with a footer that nobody has read before.
+            var name_buffer: [32]u8 = undefined;
+            const name = try std.fmt.bufPrint(&name_buffer, "{}{}.parquet", .{ scan_all, in_columns });
+            try server.serveBytes(name, bytes);
+            var buffer: [160]u8 = undefined;
+            const body = try std.fmt.bufPrint(&buffer, "{{\"sql\":\"SELECT v FROM 's3://bkt/{s}' WHERE x = 10000\",\"scan_all\":{}}}", .{ name, scan_all });
+            if (in_columns) {
+                var stream: arrow.Stream = .{};
+                try testing.expectEqual(@as(c_int, 0), zpq_run_arrow(ctx, body.ptr, body.len, &stream, null));
+                defer stream.release.?(&stream);
+                var batch: arrow.Array = .{};
+                try testing.expectEqual(@as(c_int, 0), stream.get_next.?(&stream, &batch));
+                defer batch.release.?(&batch);
+                try testing.expectEqual(@as(i64, 1), batch.length);
+                const v = batch.children.?[0];
+                const values: [*]const i64 = @ptrCast(@alignCast(v.buffers.?[1].?));
+                try testing.expectEqual(wanted, values[@intCast(v.offset)]);
+            } else {
+                var out: ?[*:0]u8 = null;
+                try testing.expectEqual(@as(c_int, 0), zpq_run(ctx, body.ptr, body.len, &out, null));
+                defer zpq_free(out);
+                var expected: [32]u8 = undefined;
+                const row = try std.fmt.bufPrint(&expected, "{{\\\"v\\\":{d}}}", .{wanted});
+                errdefer std.debug.print("{s}\n", .{std.mem.span(out.?)});
+                try testing.expect(std.mem.indexOf(u8, std.mem.span(out.?), row) != null);
+            }
+        }
+    }
+}
+
 test "a context opens and answers after the host clears its environment" {
     const environ_ptr = @extern(*?[*:null]const ?[*:0]const u8, .{ .name = "environ" });
     const saved = environ_ptr.*;
@@ -707,16 +900,41 @@ test "regression: contexts that overlap leave SIGPIPE as the host had it, and ke
     posix.sigaction(.PIPE, null, &cur);
     try testing.expect(cur.handler.handler == posix.SIG.DFL);
 
-    // A handler the host installs while a context is open stays after the last close.
+    // A handler the host installs while a context is open stays after the last close. It has a body of its own: an
+    // optimized build makes an empty one the same function as the empty handler of `std.Io.Threaded`.
     const Host = struct {
-        fn on(_: posix.SIG) callconv(.c) void {}
+        var seen: u32 = 0;
+        fn on(_: posix.SIG) callconv(.c) void {
+            seen += 1;
+        }
     };
     const mine: posix.Sigaction = .{ .handler = .{ .handler = Host.on }, .mask = posix.sigemptyset(), .flags = 0 };
     try testing.expectEqual(@as(c_int, 0), zpq_open(null, &a, null));
     posix.sigaction(.PIPE, &mine, null);
+    // Another context doesn't replace it.
+    try testing.expectEqual(@as(c_int, 0), zpq_open(null, &b, null));
+    posix.sigaction(.PIPE, null, &cur);
+    try testing.expect(cur.handler.handler == mine.handler.handler);
+    zpq_close(b);
     zpq_close(a);
     posix.sigaction(.PIPE, null, &cur);
     try testing.expect(cur.handler.handler == mine.handler.handler);
+
+    // Contexts that open and close at the same time leave what the host had.
+    posix.sigaction(.PIPE, &dfl, null);
+    const Opens = struct {
+        fn run() void {
+            for (0..200) |_| {
+                var ctx: ?*Ctx = null;
+                if (zpq_open("{\"max_memory\":\"16MB\"}", &ctx, null) == 0) zpq_close(ctx);
+            }
+        }
+    };
+    var threads: [4]std.Thread = undefined;
+    for (&threads) |*thread| thread.* = try .spawn(.{}, Opens.run, .{});
+    for (threads) |thread| thread.join();
+    posix.sigaction(.PIPE, null, &cur);
+    try testing.expect(cur.handler.handler == posix.SIG.DFL);
 }
 
 test "regression: a filter nested near the depth cap runs from a host thread with a small stack" {
@@ -746,4 +964,136 @@ test "regression: a filter nested near the depth cap runs from a host thread wit
     defer zpq_free(out);
     try testing.expectEqual(@as(c_int, 0), status);
     try testing.expect(out != null);
+}
+
+/// One `zpq_run` made from a thread with a measured amount of stack left, and what the context did with it.
+const Placed = struct {
+    ctx: *Ctx,
+    request: []const u8,
+    /// Stack to leave below the caller before the call, as `stackLeft` measures it; 0 calls from the thread's start.
+    leave: usize,
+    /// `stackLeft` where the call was made, and the request threads the context held before and after it.
+    left: usize = 0,
+    before: usize = 0,
+    after: usize = 0,
+    status: c_int = -1,
+    out: ?[*:0]u8 = null,
+
+    fn descend(self: *Placed) void {
+        var pad: [4096]u8 = undefined;
+        @memset(&pad, 1);
+        std.mem.doNotOptimizeAway(&pad);
+        const here = zpq.core.stack_guard.stackLeft() orelse 0;
+        if (self.leave != 0 and here > self.leave) return @call(.never_inline, descend, .{self});
+        self.left = here;
+        self.before = self.ctx.runners.threads.items.len;
+        self.status = zpq_run(self.ctx, self.request.ptr, self.request.len, &self.out, null);
+        self.after = self.ctx.runners.threads.items.len;
+    }
+};
+
+test "a request runs on the caller's thread with 4 MiB of stack left, and on one of zpq's own with less, as measured" {
+    if (comptime zpq.test_skip.lacks(.posix)) return zpq.test_skip.skipNeeding(.posix, "thread stack bounds");
+    const fixture = "ci/fixtures/parquet/mixed_codec.parquet";
+    std.Io.Dir.cwd().access(testing.io, fixture, .{}) catch return error.SkipZigTest;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    // A chain nearly at the default depth limit: the deepest request an unraised context answers, so the thread it runs
+    // on is the one asked to hold it. It answers 900 rows.
+    const request = try chainRequest(arena.allocator(), 900, "");
+    // What a thread's stack size is asked for is no measure of what it has: the test places each call by what
+    // `stackLeft` reports where it is made, and checks that report against the threshold from both sides. The threshold
+    // is the contract's (run inline when at least 4 MiB is left), not `inline_stack`, so a change to that constant
+    // moves the route the test observes and not the test.
+    const threshold: usize = 4 << 20;
+    const margin: usize = 64 << 10;
+    const Case = struct { name: []const u8, stack: usize, leave: usize, inline_run: bool };
+    const small_host = (zpq.core.spawn.signal_stack_size orelse 0) + (192 << 10);
+    const cases = [_]Case{
+        .{ .name = "a thread with 16 MiB", .stack = 16 << 20, .leave = 0, .inline_run = true },
+        .{ .name = "4 MiB and a margin left", .stack = 16 << 20, .leave = threshold + margin, .inline_run = true },
+        .{ .name = "4 MiB less a margin left", .stack = 16 << 20, .leave = threshold - margin, .inline_run = false },
+        .{ .name = "a host thread with 192 KiB", .stack = small_host, .leave = 0, .inline_run = false },
+    };
+    var answers: [cases.len][]u8 = undefined;
+    var taken: usize = 0;
+    defer for (answers[0..taken]) |a| testing.allocator.free(a);
+    for (cases) |case| {
+        var ctx: ?*Ctx = null;
+        try testing.expectEqual(@as(c_int, 0), zpq_open("{\"max_memory\": \"256MB\"}", &ctx, null));
+        defer zpq_close(ctx);
+        var placed: Placed = .{ .ctx = ctx.?, .request = request, .leave = case.leave };
+        const t = try std.Thread.spawn(.{ .stack_size = case.stack }, Placed.descend, .{&placed});
+        t.join();
+        errdefer std.debug.print("{s}: {d} bytes left, status {d}, runner threads {d} then {d}\n", .{
+            case.name, placed.left, placed.status, placed.before, placed.after,
+        });
+        try testing.expectEqual(@as(c_int, 0), placed.status);
+        defer zpq_free(placed.out);
+        if (std.c.getenv("ZPQ_STACK_REPORT") != null) {
+            std.debug.print("libzpq: {s}: {d} bytes left at the call, runner threads {d} before and {d} after\n", .{
+                case.name, placed.left, placed.before, placed.after,
+            });
+        }
+        // The call was made on the side of the threshold the case is about, by what the thread had.
+        if (case.inline_run) {
+            try testing.expect(placed.left >= threshold + margin / 2);
+        } else {
+            try testing.expect(placed.left + margin / 2 <= threshold);
+        }
+        if (case.leave != 0) {
+            const off = @max(placed.left, case.leave) - @min(placed.left, case.leave);
+            try testing.expect(off < 16 << 10);
+        }
+        // The route: a request taken from the caller's thread starts no runner; one handed over starts the first.
+        try testing.expectEqual(@as(usize, 0), placed.before);
+        try testing.expectEqual(@as(usize, if (case.inline_run) 0 else 1), placed.after);
+        answers[taken] = try testing.allocator.dupe(u8, std.mem.span(placed.out.?));
+        taken += 1;
+    }
+    // Whichever thread ran it, the request has the same answer.
+    try testing.expect(std.mem.indexOf(u8, answers[0], "{\\\"n\\\":900}") != null);
+    for (answers[1..taken]) |a| try testing.expectEqualStrings(answers[0], a);
+}
+
+test "libzpq reports the same Azure and gs:// error messages as the CLI and service" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var ctx: ?*Ctx = null;
+    try testing.expectEqual(@as(c_int, 0), zpq_open("{\"max_memory\": \"128MB\"}", &ctx, null));
+    defer zpq_close(ctx);
+
+    // Clear Azure account vars for the duration of this test so az:// fails deterministically.
+    const az_vars = [_][*:0]const u8{
+        "AZURE_STORAGE_ACCOUNT",
+        "AZURE_STORAGE_ACCOUNT_NAME",
+        "AZURE_STORAGE_CONNECTION_STRING",
+        "AZURE_STORAGE_ENDPOINT",
+    };
+    var saved: [az_vars.len]?[:0]u8 = @splat(null);
+    defer for (az_vars, saved) |name, val| {
+        if (val) |v| {
+            _ = setenv(name, v.ptr, 1);
+            testing.allocator.free(v);
+        } else _ = unsetenv(name);
+    };
+    for (az_vars, 0..) |name, i| {
+        if (c.getenv(name)) |v| saved[i] = try testing.allocator.dupeSentinel(u8, std.mem.span(v), 0);
+        _ = unsetenv(name);
+    }
+
+    const az_req = "{\"inputs\":[\"az://my-container/file.parquet\"],\"aggregate\":\"count(*)\"}";
+    var out: ?[*:0]u8 = null;
+    try testing.expectEqual(@as(c_int, 0), zpq_run(ctx, az_req.ptr, az_req.len, &out, null));
+    defer zpq_free(out);
+    const az_resp = std.mem.span(out.?);
+    try testing.expect(std.mem.indexOf(u8, az_resp, "invalid Azure URL 'az://my-container/file.parquet'") != null);
+    try testing.expect(std.mem.indexOf(u8, az_resp, "AZURE_STORAGE_ACCOUNT") != null);
+
+    const gs_req = "{\"inputs\":[\"gs://my-bucket/file.parquet\"],\"aggregate\":\"count(*)\"}";
+    var out_gs: ?[*:0]u8 = null;
+    try testing.expectEqual(@as(c_int, 0), zpq_run(ctx, gs_req.ptr, gs_req.len, &out_gs, null));
+    defer zpq_free(out_gs);
+    const gs_resp = std.mem.span(out_gs.?);
+    try testing.expect(std.mem.indexOf(u8, gs_resp, "gs:// URLs are not supported directly (gs://my-bucket/file.parquet)") != null);
+    try testing.expect(std.mem.indexOf(u8, gs_resp, "S3_ENDPOINT_URL=https://storage.googleapis.com") != null);
 }

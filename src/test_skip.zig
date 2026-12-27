@@ -21,27 +21,28 @@ const builtin = @import("builtin");
 
 /// What a test needs of the host that no setup supplies. Each need is judged against the host the receipt records.
 pub const Need = enum {
-    /// The Linux kernel interfaces the test drives: epoll, io_uring, mremap, madvise and mincore residency, procfs.
+    /// The Linux kernel interfaces the test drives: epoll, mremap, madvise and mincore residency, procfs.
     linux,
-    /// Ring setup can also be refused by seccomp or kernel policy on Linux.
-    io_uring,
     /// POSIX-specific test fixtures or system calls.
     posix,
+    /// A data file too large for the repository, whose path the run gives in the environment. Not for the files that
+    /// `tools/check/fixtures.sh` brings: without those a tier fails.
+    named_file,
 
     /// Whether the OS named `os_name` (`uname`'s sysname) meets the need.
     pub fn metBy(self: Need, os_name: []const u8) bool {
         return switch (self) {
             .linux => std.ascii.eqlIgnoreCase(os_name, "linux"),
-            .io_uring => std.ascii.eqlIgnoreCase(os_name, "linux"),
             .posix => !std.ascii.eqlIgnoreCase(os_name, "windows"),
+            .named_file => false, // a test skips only when the run named no file
         };
     }
 
     fn holds(self: Need) bool {
         return switch (self) {
             .linux => builtin.os.tag == .linux,
-            .io_uring => false, // runtime need; the caller probes ring setup
             .posix => builtin.os.tag != .windows,
+            .named_file => false, // runtime need; the caller reads the environment
         };
     }
 };
@@ -88,8 +89,10 @@ pub fn parseLine(line: []const u8) ?Parsed {
 
 const testing = std.testing;
 
-test "io_uring availability is a named runtime need" {
-    try testing.expect(parseLine("1/1 direct read...[skip needs io_uring: ring setup] SKIP") != null);
+test "a file the run has to name is a need that no system meets" {
+    const p = parseLine("1/1 lineitem..." ++ comptime mark(.named_file, "ZPQ_X") ++ "SKIP").?;
+    try testing.expectEqual(Need.named_file, p.need);
+    try testing.expect(!p.need.metBy("Linux"));
 }
 
 test "a named skip reads back as the runner printed it" {

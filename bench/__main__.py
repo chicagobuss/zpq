@@ -3,7 +3,6 @@
     python -m bench run --host H --lane cold|hot|engine --binary ZPQ --prev ZPQ_PREV [--suites S,...] [--only ID]
                         [--reps N] [--out DIR] [--resume RUN_DIR]
     python -m bench score RUN_DIR...
-    python -m bench replay OLD_RUN_DIR --out DIR      rescore a scorecard-v1 cold run under these rules
     python -m bench site-export RUN_DIR --run-id ID --out DIR   the site's zpq-scorecard-v1 files from a saved run
 
 `run` on another host ships bench/, zpq-check and the two zpq binaries there over ssh, runs, and copies the run
@@ -21,7 +20,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from bench import engines, env, export, lane, replay, requests, score, site_export, suites
+from bench import engines, env, export, lane, requests, score, site_export, suites
 
 ROOT = engines.ROOT
 EXIT = {"COMPLETE": 0, "INCOMPLETE": 2, "UNCERTIFIED": 3}
@@ -47,6 +46,9 @@ def run_remote(a):
     try:
         (stage / "bin").mkdir()
         shutil.copytree(ROOT / "bench", stage / "bench", ignore=shutil.ignore_patterns("__pycache__", "tests"))
+        # The neighbours suite reads its cases from the check suite's file.
+        (stage / suites.NEIGHBOURS.relative_to(ROOT)).parent.mkdir(parents=True)
+        shutil.copy2(suites.NEIGHBOURS, stage / suites.NEIGHBOURS.relative_to(ROOT))
         for name, path in (("zpq", a.binary), ("zpq_prev", a.prev), ("zpq-check", a.zpq_check)):
             shutil.copy2(path, stage / "bin" / name)
         subprocess.run(["ssh", a.host, f"mkdir -p {remote}"], check=True)
@@ -76,6 +78,11 @@ def sh_quote(s):
 def run(a):
     if a.host != socket.gethostname().split(".")[0]:
         return run_remote(a)
+    from bench.quick import build_pair
+    try:
+        build_pair(a.binary, a.prev, lambda argv: subprocess.check_output(argv, timeout=30))
+    except (ValueError, OSError, subprocess.SubprocessError) as error:
+        raise SystemExit(f"bench run: {error}") from error
     if a.resume:
         run_dir = Path(a.resume)
         head = json.loads((run_dir / "header.json").read_text())
@@ -170,9 +177,6 @@ def main():
                    "enforced, and the lane is UNCERTIFIED")
     s = sub.add_parser("score")
     s.add_argument("runs", nargs="+")
-    x = sub.add_parser("replay")
-    x.add_argument("old")
-    x.add_argument("--out", required=True)
     e = sub.add_parser("site-export", help="write the site's zpq-scorecard-v1 files from a saved run")
     e.add_argument("run")
     e.add_argument("--run-id", required=True)
@@ -208,9 +212,7 @@ def main():
         return
     if a.command == "run":
         sys.exit(run(a))
-    if a.command == "score":
-        sys.exit(show(a.runs))
-    sys.exit(show([replay.convert(Path(a.old), Path(a.out))]))
+    sys.exit(show(a.runs))
 
 
 if __name__ == "__main__":

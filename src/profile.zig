@@ -5,7 +5,7 @@
 //! branch; `-Dprofile=false` (`build_options.enable_profile`) compiles every site out. With profiling on, a span is two
 //! `clock.monoNs` reads and a store into the calling thread's own buffer: no lock, no atomic, and one allocation per
 //! `block_events` events. Several spans reuse the timestamps the engine already takes for its phase timings, so those
-//! sums reconcile with `Timings` exactly rather than approximately.
+//! sums reconcile with the response's phase fields exactly rather than approximately.
 //!
 //! Threading. A `Thread` buffer is written only by the OS thread `Profiler.thread` returned it to, and read by the
 //! exporter only after that thread's work is joined (the engine joins every worker before `runQuery` returns). Buffers
@@ -18,7 +18,7 @@ const builtin = @import("builtin");
 const test_skip = @import("test_skip.zig");
 const build_options = @import("build_options");
 const clock = @import("clock.zig");
-const json_string = @import("engine/json_string.zig");
+const json_string = @import("core/json_string.zig");
 const schema = @import("core/schema.zig");
 const system = @import("core/system.zig");
 
@@ -27,15 +27,10 @@ pub const enabled: bool = build_options.enable_profile;
 
 /// Where a span's exclusive time is charged in the summary.
 pub const Phase = enum(u8) {
-    open,
-    footer,
     plan,
-    prune,
     io,
-    decompress,
     decode,
     filter,
-    project,
     aggregate,
     encode,
     write,
@@ -51,65 +46,20 @@ pub const Phase = enum(u8) {
 /// What a span measures. Each kind has a fixed phase and fixed argument names (`argNames`).
 pub const Kind = enum(u8) {
     query,
-    open_inputs,
-    open_file,
-    /// The explicit local reader over a query's scan: the mode asked for (1 pread, 2 io_uring), bytes read, reader
-    /// threads, worker stalls waiting on reads and their total ns, waits for the window.
-    local_read,
-    /// What that reader actually read with: threads on io_uring, threads on pread (a pread mode, or a ring that failed
-    /// to set up), files opened O_DIRECT, and files read through the page cache.
-    local_backend,
-    /// How a query's local inputs are read: the ZPQ_IO_PROFILE asked for (0 auto, 1 mmap, 2 pread, 3 uring), the mode
-    /// chosen (0 mmap, 1 pread, 2 uring), the share of the planned read that is cached and the share of the inputs
-    /// the query plans to read (per mille; coverage 2^32-1 when not weighed), and `local_reader.Reason` for why.
-    io_choice,
-    /// How a zstd write compressed its pages: the `CompressPriority` (0 size, 1 speed), the pages each
-    /// `ZstdMode` took (raw blocks, literals only, level 1, level 3), and the pages whose cheaper form failed its
-    /// full-page checks and were compressed at level 3 too.
-    zstd_plan,
-    footer_batch,
-    footer_fetch,
-    footer_parse,
     parse_query,
     plan,
     plan_ranges,
-    fetch,
     http_get,
     http_put,
     scan,
+    phase_wait,
     scan_worker,
-    worker_release,
-    row_group,
-    prune_pages,
     decode,
-    column_chunk,
-    decompress,
     filter,
-    project,
-    stats_fold,
     aggregate,
     merge,
     finalize,
-    integer_scatter,
-    integer_fold,
-    dense_fold,
-    integer_order,
-    integer_columns,
-    byte_partition,
-    byte_fold,
-    byte_release,
-    byte_order,
-    byte_columns,
-    byte_top_fold,
-    byte_top_select,
-    msd_fold,
-    msd_output,
-    msd_emit,
-    msd_release,
-    reencode,
-    encode_rg,
     encode,
-    encode_chunk,
     copy_rg,
     sink_write,
     upload_create,
@@ -120,98 +70,33 @@ pub const Kind = enum(u8) {
 
     pub fn phase(k: Kind) Phase {
         return switch (k) {
-            .query, .scan_worker, .worker_release, .row_group, .encode_rg, .counter => .other,
-            .open_inputs, .open_file => .open,
-            .footer_fetch, .footer_parse => .footer,
+            .query, .scan_worker, .counter => .other,
             .parse_query, .plan, .plan_ranges => .plan,
-            .prune_pages => .prune,
             .http_get, .http_put, .upload_create, .upload_complete => .io,
-            .decode, .column_chunk => .decode,
-            .decompress => .decompress,
+            .decode => .decode,
             .filter => .filter,
-            .project => .project,
-            .stats_fold, .aggregate, .msd_emit => .aggregate,
-            .msd_release => .other,
-            .encode, .encode_chunk => .encode,
+            .aggregate => .aggregate,
+            .encode => .encode,
             .copy_rg, .sink_write, .footer_write => .write,
-            .merge,
-            .finalize,
-            .integer_scatter,
-            .integer_fold,
-            .dense_fold,
-            .integer_order,
-            .integer_columns,
-            .byte_partition,
-            .byte_fold,
-            .byte_release,
-            .byte_order,
-            .byte_columns,
-            .byte_top_fold,
-            .byte_top_select,
-            .msd_fold,
-            .msd_output,
-            => .merge,
-            .footer_batch, .fetch, .scan, .reencode, .upload_wait => .wait,
-            .local_read, .local_backend, .io_choice, .zstd_plan => .wait,
+            .merge, .finalize => .merge,
+            .scan, .phase_wait, .upload_wait => .wait,
         };
     }
 
     /// Names of `Event.args[0..]`; arguments past the list's end are unused. `http_*.flags` packs the status (bits
     /// 0-15), attempts (16-23) and whether the final attempt reused a pooled connection (bit 24); `http_*.timing` the
     /// final attempt's time to first byte (low 32 bits, ns) and its pool wait plus connect (high 32);
-    /// `column_chunk.types` packs codec (bits 0-7), encoding (8-15) and physical type (16-23); `decompress.types`
-    /// codec, page type and page encoding the same way. `row_group.decision` is 0 skip, 1 full match, 2 filtered;
-    /// `reason` the leaf index + 1 of the filter column whose statistics skipped it (0 none).
+    /// The last argument of `plan` and `encode` is written only if the one after it isn't 0.
     pub fn argNames(k: Kind) []const []const u8 {
         return switch (k) {
-            .query,
-            .parse_query,
-            .merge,
-            .finalize,
-            .integer_scatter,
-            .integer_fold,
-            .integer_order,
-            .integer_columns,
-            .byte_partition,
-            .byte_fold,
-            .byte_release,
-            .byte_order,
-            .byte_columns,
-            .msd_output,
-            => &.{},
-            .dense_fold => &.{ "groups", "workers" },
-            .msd_fold => &.{ "prefix_bytes", "output_credit", "cache_rows" },
-            .byte_top_fold => &.{ "partitions", "batch_rows" },
-            .byte_top_select => &.{},
-            .msd_emit, .msd_release => &.{},
-            .open_inputs, .footer_batch => &.{"files"},
-            .open_file, .footer_parse => &.{ "file", "bytes" },
-            .local_read => &.{ "mode", "bytes", "threads", "stalls", "stall_ns", "window_waits" },
-            .local_backend => &.{ "uring_threads", "pread_threads", "direct_files", "buffered_files" },
-            .io_choice => &.{ "profile", "mode", "resident_permille", "coverage_permille", "reason" },
-            .zstd_plan => &.{ "priority", "raw_pages", "literals_pages", "level1_pages", "level3_pages", "rechecked" },
-            .footer_fetch => &.{ "file", "cache" },
-            .plan => &.{ "work_items", "workers", "row_groups" },
+            .query, .parse_query, .decode, .filter, .aggregate, .merge, .finalize => &.{},
+            .plan => &.{ "attempts", "workers", "row_groups" },
             .plan_ranges => &.{ "ranges", "merged", "fetch_jobs", "bytes", "row_groups", "row_groups_pruned" },
-            .fetch => &.{ "jobs", "bytes" },
             .http_get => &.{ "range_start", "range_end", "bytes", "flags", "timing", "body_ns" },
             .http_put => &.{ "part", "unused", "bytes", "flags", "timing", "body_ns" },
-            .scan => &.{"workers"},
-            .worker_release => &.{"worker"},
+            .scan, .phase_wait => &.{"workers"},
             .scan_worker => &.{ "worker", "items", "user_ns", "sys_ns", "minor_faults", "major_faults" },
-            .row_group => &.{ "file", "rg", "decision", "rows", "reason", "columns" },
-            .prune_pages => &.{ "pages", "pages_skipped" },
-            .decode => &.{ "file", "rg", "columns" },
-            .column_chunk => &.{ "file", "rg", "col", "types", "bytes_in", "bytes_out" },
-            .decompress => &.{ "types", "bytes_in", "bytes_out" },
-            .filter => &.{ "rows", "selected" },
-            .project => &.{ "rows", "columns" },
-            .stats_fold => &.{"answered"},
-            .aggregate => &.{ "rows", "calls" },
-            .reencode => &.{ "row_groups", "workers", "window" },
-            .encode_rg => &.{ "file", "rg", "passthrough" },
             .encode => &.{ "columns", "rows" },
-            .encode_chunk => &.{ "col", "codec", "bytes_in", "bytes_out", "values" },
             .copy_rg, .sink_write, .footer_write => &.{"bytes"},
             .upload_create, .upload_wait, .upload_complete => &.{"parts"},
             .counter => &.{ "gauge", "value" },
@@ -252,7 +137,6 @@ pub const Event = struct {
 pub const Gauge = enum(u8) {
     requests_in_flight,
     bytes_in_flight,
-    buffered_bytes,
     rss_bytes,
 
     pub const count = @typeInfo(Gauge).@"enum".field_names.len;
@@ -453,6 +337,20 @@ const CountingWriter = struct {
 };
 
 /// Run metadata written into the trace and the summary.
+pub const EngineClocks = struct {
+    decode_ns: u64 = 0,
+    filter_ns: u64 = 0,
+    fold_ns: u64 = 0,
+    encode_ns: u64 = 0,
+};
+
+pub const LogicalPrune = struct {
+    row_groups: u64 = 0,
+    skipped: u64 = 0,
+    full_match: u64 = 0,
+    dict_pruned: u64 = 0,
+};
+
 pub const Meta = struct {
     version: []const u8 = build_options.version,
     build_mode: []const u8 = @tagName(builtin.mode),
@@ -608,8 +506,6 @@ pub const Profiler = struct {
     gauge_peaks: [Gauge.count]std.atomic.Value(i64) = @splat(.init(0)),
     /// Owner-thread only: names and metadata are set before workers start and read after they finish.
     arena: std.heap.ArenaAllocator,
-    files: []const []const u8 = &.{},
-    columns: []const []const u8 = &.{},
     meta: Meta = .{},
     usage_start: Usage = .{},
     usage_end: Usage = .{},
@@ -622,6 +518,12 @@ pub const Profiler = struct {
     /// The most a query's memory ledger held at once, and its limit (`--max-memory`): zero when no ledger ran.
     ledger_peak: u64 = 0,
     ledger_limit: u64 = 0,
+    /// Answering-attempt logical row-group pruning totals (set by `src/engine`).
+    logical_prune: ?LogicalPrune = null,
+    /// Answering-attempt summary clocks (set by `src/engine/drive.zig`).
+    engine_clocks: ?EngineClocks = null,
+    /// What the answering run spent on encoding a Parquet file.
+    sink_encode_ns: u64 = 0,
     sampler: ?std.Thread = null,
     /// Nonzero once `finish` runs; the sampler sleeps on it as a futex so finishing never waits out a period.
     stop: std.atomic.Value(u32) = .init(0),
@@ -638,7 +540,7 @@ pub const Profiler = struct {
             .arena = .init(gpa),
         };
         p.meta = meta;
-        p.meta.query = p.arena.allocator().dupe(u8, meta.query) catch "";
+        p.meta.query = @import("core/remote_url.zig").redactQueriesAlloc(p.arena.allocator(), meta.query) catch "";
         p.usage_start = usage(.process);
         p.rss_reset = resetPeakRss();
         p.start_rss = currentRss();
@@ -707,51 +609,22 @@ pub const Profiler = struct {
         }
     }
 
-    /// Display names for input file indexes. Owner thread only, before workers start.
     /// A query's ledger finished holding at most `held` of `limit`. Not thread-safe: the query's own thread, after it.
     pub fn noteLedger(self: *Profiler, held: u64, limit: u64) void {
         self.ledger_peak = @max(self.ledger_peak, held);
         self.ledger_limit = @max(self.ledger_limit, limit);
     }
 
-    pub fn setFiles(self: *Profiler, names: []const []const u8) void {
-        self.files = self.dupeNames(names) catch &.{};
+    pub fn notePrune(self: *Profiler, prune: LogicalPrune) void {
+        self.logical_prune = prune;
     }
 
-    /// Display names for leaf column indexes. Owner thread only, before workers start.
-    pub fn setColumns(self: *Profiler, names: []const []const u8) void {
-        self.columns = self.dupeNames(names) catch &.{};
+    pub fn noteEngineClocks(self: *Profiler, clocks: EngineClocks) void {
+        self.engine_clocks = clocks;
     }
 
-    /// Leaf names from a footer's first row group (`a.b.c` paths), when no names are set yet.
-    pub fn setColumnsFromMeta(self: *Profiler, meta: *const schema.FileMetaData) void {
-        if (self.columns.len > 0 or meta.row_groups.items.len == 0) return;
-        const a = self.arena.allocator();
-        const chunks = meta.row_groups.items[0].columns.items;
-        const names = a.alloc([]const u8, chunks.len) catch return;
-        for (chunks, names) |c, *n| {
-            const md = c.meta_data orelse {
-                n.* = "?";
-                continue;
-            };
-            n.* = std.mem.join(a, ".", md.path_in_schema.items) catch "?";
-        }
-        self.columns = names;
-    }
-
-    fn dupeNames(self: *Profiler, names: []const []const u8) ![]const []const u8 {
-        const a = self.arena.allocator();
-        const out = try a.alloc([]const u8, names.len);
-        for (names, out) |n, *o| o.* = try a.dupe(u8, n);
-        return out;
-    }
-
-    pub fn fileName(self: *const Profiler, i: u64) []const u8 {
-        return if (i < self.files.len) self.files[@intCast(i)] else "?";
-    }
-
-    pub fn columnName(self: *const Profiler, i: u64) []const u8 {
-        return if (i < self.columns.len) self.columns[@intCast(i)] else "?";
+    pub fn noteSinkEncode(self: *Profiler, encode_ns: u64) void {
+        self.sink_encode_ns = encode_ns;
     }
 
     pub fn peak(self: *const Profiler, g: Gauge) i64 {
@@ -864,7 +737,6 @@ pub const Profiler = struct {
             const name, const arg = switch (g) {
                 .requests_in_flight => .{ "requests", "in_flight" },
                 .bytes_in_flight => .{ "bytes", "in_flight" },
-                .buffered_bytes => .{ "buffered", "bytes" },
                 .rss_bytes => .{ "rss", "bytes" },
             };
             try w.print(",\n{{\"name\":\"{s}\",\"ph\":\"C\",\"ts\":{d:.3},\"pid\":1,\"args\":{{\"{s}\":{d}}}}}", .{
@@ -880,12 +752,17 @@ pub const Profiler = struct {
             @as(f64, @floatFromInt(ev.dur)) / 1000.0,
             tid,
         });
-        try self.writeArgs(w, ev);
+        try writeArgs(w, ev);
         try w.writeAll("}}");
     }
 
-    fn writeArgs(self: *const Profiler, w: *std.Io.Writer, ev: Event) !void {
-        const names = ev.kind.argNames();
+    fn writeArgs(w: *std.Io.Writer, ev: Event) !void {
+        const all = ev.kind.argNames();
+        const names = switch (ev.kind) {
+            .plan => if (ev.args[3] != 0) all else all[0..2],
+            .encode => if (ev.args[2] != 0) all else all[0..1],
+            else => all,
+        };
         var first = true;
         for (names, 0..) |name, i| {
             if (std.mem.eql(u8, name, "unused")) continue;
@@ -893,36 +770,11 @@ pub const Profiler = struct {
             if (!first) try w.writeByte(',');
             first = false;
             try w.print("\"{s}\":", .{if (std.mem.eql(u8, name, "timing")) "ttfb_ns" else name});
-            if (std.mem.eql(u8, name, "types")) {
-                const page = ev.kind == .decompress;
-                const b1 = (v >> 8) & 0xff;
-                const b2 = (v >> 16) & 0xff;
-                try w.print("\"{s}/{s}/{s}\"", .{
-                    enumName(schema.CompressionCodec, v & 0xff),
-                    if (page) enumName(schema.PageType, b1) else enumName(schema.Encoding, b1),
-                    if (page) enumName(schema.Encoding, b2) else enumName(schema.Type, b2),
-                });
-            } else if (std.mem.eql(u8, name, "timing")) {
+            if (std.mem.eql(u8, name, "timing")) {
                 try w.print("{d},\"acquire_ns\":{d}", .{ v & 0xffff_ffff, v >> 32 });
             } else if (std.mem.eql(u8, name, "flags")) {
                 const reused = (v >> 24) & 1 == 1;
                 try w.print("{d},\"attempts\":{d},\"reused\":{}", .{ v & 0xffff, (v >> 16) & 0xff, reused });
-            } else if (std.mem.eql(u8, name, "codec")) {
-                try w.print("\"{s}\"", .{enumName(schema.CompressionCodec, v)});
-            } else if (std.mem.eql(u8, name, "file")) {
-                try w.print("{d},\"file_name\":", .{v});
-                try writeJsonString(w, self.fileName(v));
-            } else if (std.mem.eql(u8, name, "col")) {
-                try w.print("{d},\"column\":", .{v});
-                try writeJsonString(w, self.columnName(v));
-            } else if (std.mem.eql(u8, name, "reason")) {
-                if (v == 0) try w.writeAll("null") else try writeJsonString(w, self.columnName(v - 1));
-            } else if (std.mem.eql(u8, name, "decision")) {
-                try w.print("\"{s}\"", .{switch (v) {
-                    0 => "skip",
-                    1 => "full_match",
-                    else => "filter",
-                }});
             } else {
                 try w.print("{d}", .{v});
             }
@@ -932,7 +784,8 @@ pub const Profiler = struct {
     /// The run metadata as a JSON object, the query cut to at most `max_query` bytes on a character boundary.
     pub fn writeMetaJson(self: *const Profiler, w: *std.Io.Writer, max_query: usize) !void {
         const m = self.meta;
-        try w.writeAll("{\"zpq_version\":");
+        try w.writeByte('{');
+        try w.writeAll("\"zpq_version\":");
         try writeJsonString(w, m.version);
         try w.print(",\"build_mode\":\"{s}\",\"target\":\"{s}\",\"cpu_count\":{d},\"parallelism\":{d}," ++
             "\"memory_bytes\":{d},\"on_lambda\":{},\"lambda_memory_mb\":", .{
@@ -940,25 +793,31 @@ pub const Profiler = struct {
         });
         if (m.lambda_memory_mb) |mb| try w.print("{d}", .{mb}) else try w.writeAll("null");
         try w.print(",\"start_unix_s\":{d},\"query\":", .{self.epoch_real_s});
-        try writeJsonString(w, utf8Prefix(m.query, max_query));
-        try w.writeAll(",\"s3_preconnect_ns\":");
-        if (m.s3_preconnect_ns) |ns| try w.print("{d}", .{ns}) else try w.writeAll("null");
-        try w.print(",\"s3_preconnect_opened\":{d}", .{m.s3_preconnect_opened});
+        try writeRedactedJsonString(w, m.query, max_query);
+        if (m.s3_preconnect_ns) |ns| {
+            try w.print(",\"s3_preconnect_ns\":{d},\"s3_preconnect_opened\":{d}", .{ ns, m.s3_preconnect_opened });
+        }
         try w.writeByte('}');
     }
 };
 
-pub fn enumName(comptime E: type, v: u64) []const u8 {
-    const e = std.enums.fromInt(E, v) orelse return "?";
-    return std.enums.tagName(E, e) orelse "?";
+/// `s` as a quoted JSON string under the Lambda's JSON policy: escapes, redacts any embedded URL signatures, and
+/// replaces every byte that does not start valid UTF-8 with U+FFFD.
+pub fn writeJsonString(w: *std.Io.Writer, s: []const u8) !void {
+    try json_string.writeRedactedJsonQuoted(w, s);
 }
 
-/// `s` as a quoted JSON string under the Lambda's JSON policy: escapes, and every byte
-/// that does not start valid UTF-8 written as U+FFFD. Names and the request echo are arbitrary bytes; the output
-/// must still parse.
-pub fn writeJsonString(w: *std.Io.Writer, s: []const u8) !void {
+fn writeRedactedJsonString(w: *std.Io.Writer, s: []const u8, max_bytes: usize) !void {
     try w.writeByte('"');
-    try json_string.writeJsonString(w, s);
+    var remaining = max_bytes;
+    var it: @import("core/remote_url.zig").RedactedSlices = .{ .text = s };
+    while (remaining > 0) {
+        const chunk = it.next() orelse break;
+        const cut = utf8Prefix(chunk, remaining);
+        try json_string.writeJsonString(w, cut);
+        remaining -= cut.len;
+        if (cut.len < chunk.len) break;
+    }
     try w.writeByte('"');
 }
 
@@ -974,15 +833,6 @@ pub fn utf8Prefix(s: []const u8, n: usize) []const u8 {
     var k: usize = 0;
     while (end > 0 and k < 3 and isContinuation(s[end])) : (k += 1) end -= 1;
     return s[0..end];
-}
-
-/// The longest suffix of `s` of at most `n` bytes that does not start inside a UTF-8 sequence.
-pub fn utf8Suffix(s: []const u8, n: usize) []const u8 {
-    if (s.len <= n) return s;
-    var start = s.len - n;
-    var k: usize = 0;
-    while (start < s.len and k < 3 and isContinuation(s[start])) : (k += 1) start += 1;
-    return s[start..];
 }
 
 // ---------------------------------------------------------------- span sites
@@ -1022,27 +872,6 @@ pub inline fn gauge(t: ?*Thread, g: Gauge, delta: i64) void {
     if (t) |tt| tt.gauge(g, delta);
 }
 
-/// The encoding a column chunk's values mostly use: its dictionary encoding when it has one, else the first that is
-/// not a level encoding.
-pub fn chunkEncoding(encodings: []const schema.Encoding) schema.Encoding {
-    for (encodings) |e| if (e == .RLE_DICTIONARY or e == .PLAIN_DICTIONARY) return e;
-    for (encodings) |e| if (e != .RLE and e != .BIT_PACKED) return e;
-    return if (encodings.len > 0) encodings[0] else .PLAIN;
-}
-
-// Type slots in the profile wire layout are one byte; future i32 IDs must not spill into the adjacent slot.
-pub fn chunkTypes(codec: schema.CompressionCodec, encoding: schema.Encoding, physical: schema.Type) u64 {
-    return @as(u64, @intCast(@backingInt(codec))) |
-        (@as(u64, std.math.cast(u8, @backingInt(encoding)) orelse 0xff) << 8) |
-        (@as(u64, @intCast(@backingInt(physical))) << 16);
-}
-
-pub fn pageTypes(codec: schema.CompressionCodec, page_type: schema.PageType, encoding: ?schema.Encoding) u64 {
-    return @as(u64, @intCast(@backingInt(codec))) |
-        (@as(u64, @intCast(@backingInt(page_type))) << 8) |
-        (@as(u64, if (encoding) |e| std.math.cast(u8, @backingInt(e)) orelse 0xff else 0xff) << 16);
-}
-
 pub fn httpFlags(status: u16, attempts: u8, reused: bool) u64 {
     return @as(u64, status) | (@as(u64, attempts) << 16) | (@as(u64, @intFromBool(reused)) << 24);
 }
@@ -1062,8 +891,8 @@ test "spans from many threads land in per-thread buffers and nest" {
             for (0..n) |i| {
                 const outer = Span.begin(t);
                 const inner = Span.begin(t);
-                inner.end(.decompress, args(.{ 1, i, i * 2 }));
-                outer.end(.column_chunk, args(.{ 0, 0, i }));
+                inner.end(.http_get, args(.{ 1, i, i * 2 }));
+                outer.end(.sink_write, args(.{i}));
             }
         }
     };
@@ -1086,8 +915,8 @@ test "spans from many threads land in per-thread buffers and nest" {
         while (blocks.next()) |evs| for (evs) |ev| {
             total += 1;
             switch (ev.kind) {
-                .decompress => pending_inner = ev,
-                .column_chunk => {
+                .http_get => pending_inner = ev,
+                .sink_write => {
                     const inner = pending_inner.?;
                     try testing.expect(inner.start >= ev.start and inner.start + inner.dur <= ev.start + ev.dur);
                     try testing.expect(ev.start >= prev_outer_end);
@@ -1133,10 +962,6 @@ test "JSON output stays valid UTF-8: cuts land on character boundaries, bad byte
     try testing.expectEqual(@as(usize, 511), cut.len);
     try testing.expectEqualStrings("\u{e9}b", utf8Prefix(query[511..], 3));
     try testing.expectEqualStrings("", utf8Prefix(query[511..], 1));
-    try testing.expectEqualStrings("b", utf8Suffix("\u{e9}b", 2));
-    try testing.expectEqualStrings("\u{e9}b", utf8Suffix("\u{e9}b", 3));
-    try testing.expectEqualStrings("\u{20ac}", utf8Suffix("x\u{20ac}", 3));
-    try testing.expectEqualStrings("", utf8Suffix("x\u{20ac}", 2));
 
     var p: Profiler = undefined;
     p.meta = .{ .query = query };
@@ -1239,9 +1064,8 @@ test "a capped trace stops near its cap, stays valid JSON and counts what it lef
     if (!enabled) return error.SkipZigTest;
     const p = try Profiler.create(testing.allocator, .{ .sample_interval_ns = 0, .max_events = 5000 }, .{});
     defer p.destroy();
-    p.setFiles(&.{"s3://bucket/a/long/key/name.parquet"});
     const t = p.thread(.main).?;
-    for (0..6000) |i| record(t, .open_file, @intCast(i), @intCast(i + 1), args(.{ 0, i }));
+    for (0..6000) |i| record(t, .copy_rg, @intCast(i), @intCast(i + 1), args(.{i}));
     p.finish();
 
     for ([_]usize{ 64 << 10, std.math.maxInt(usize) }) |cap| {
@@ -1262,4 +1086,60 @@ test "a capped trace stops near its cap, stays valid JSON and counts what it lef
             try testing.expect(st.bytes < cap + 1024);
         }
     }
+}
+
+test "a trace omits what was not measured and names a plan's attempts" {
+    if (!enabled) return error.SkipZigTest;
+    const p = try Profiler.create(testing.allocator, .{ .sample_interval_ns = 0 }, .{ .query = "q" });
+    defer p.destroy();
+    const t = p.thread(.main).?;
+    const t0 = p.epoch_ns;
+    record(t, .plan, t0, t0 + 1, args(.{ 2, 4, 0, 0 }));
+    record(t, .plan, t0 + 1, t0 + 2, args(.{ 1, 2, 5, 1 }));
+    record(t, .decode, t0 + 2, t0 + 3, args(.{}));
+    record(t, .filter, t0 + 3, t0 + 4, args(.{}));
+    record(t, .aggregate, t0 + 4, t0 + 5, args(.{}));
+    record(t, .encode, t0 + 5, t0 + 6, args(.{ 1, 0, 0 }));
+    record(t, .encode, t0 + 6, t0 + 7, args(.{ 3, 12, 1 }));
+    p.finish();
+
+    var aw: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer aw.deinit();
+    try p.writeTrace(testing.allocator, &aw.writer);
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, aw.written(), .{});
+    defer parsed.deinit();
+    const evs = parsed.value.object.get("traceEvents").?.array.items;
+    var seen_plan: usize = 0;
+    var seen_encode: usize = 0;
+    for (evs) |item| {
+        const obj = item.object;
+        if (!std.mem.eql(u8, obj.get("ph").?.string, "X")) continue;
+        const name = obj.get("name").?.string;
+        const ev_args = obj.get("args").?.object;
+        if (std.mem.eql(u8, name, "decode") or std.mem.eql(u8, name, "filter") or std.mem.eql(u8, name, "aggregate")) {
+            try testing.expectEqual(@as(usize, 0), ev_args.count());
+        } else if (std.mem.eql(u8, name, "plan")) {
+            try testing.expect(ev_args.get("work_items") == null);
+            try testing.expect(ev_args.get("attempts") != null);
+            if (seen_plan == 0) {
+                try testing.expectEqual(@as(i64, 2), ev_args.get("attempts").?.integer);
+                try testing.expect(ev_args.get("row_groups") == null);
+            } else {
+                try testing.expectEqual(@as(i64, 1), ev_args.get("attempts").?.integer);
+                try testing.expectEqual(@as(i64, 5), ev_args.get("row_groups").?.integer);
+            }
+            seen_plan += 1;
+        } else if (std.mem.eql(u8, name, "encode")) {
+            if (seen_encode == 0) {
+                try testing.expectEqual(@as(i64, 1), ev_args.get("columns").?.integer);
+                try testing.expect(ev_args.get("rows") == null);
+            } else {
+                try testing.expectEqual(@as(i64, 3), ev_args.get("columns").?.integer);
+                try testing.expectEqual(@as(i64, 12), ev_args.get("rows").?.integer);
+            }
+            seen_encode += 1;
+        }
+    }
+    try testing.expectEqual(@as(usize, 2), seen_plan);
+    try testing.expectEqual(@as(usize, 2), seen_encode);
 }

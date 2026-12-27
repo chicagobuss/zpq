@@ -7,8 +7,8 @@
 `run` takes the zpq Lambda's request (a dict, or JSON text) and returns its response as a dict; an {"error": ...}
 response raises `ZpqError`, unless `check=False`. One `Zpq` serves any number of threads at once: ctypes releases
 the GIL for the call, and each query runs on threads of its own, its declared budget within the context's ceiling.
-`close` refuses new calls and ends those still waiting for their memory budget (both `ZpqClosed`), then waits for the
-running ones, so a context is never freed under a running query.
+`close` refuses new calls and ends those still waiting for their memory budget (both `ZpqClosed`), waits for the
+running ones, so a context is never freed under a running query, and ends the Arrow streams that are still open.
 
 SQL requests are experimental; see docs/libzpq.md. `query` and `query_raw` are thin pass-throughs to the CLI
 frontend.
@@ -27,6 +27,7 @@ import json
 import os
 import sys
 import threading
+from contextlib import contextmanager
 
 __all__ = ["Zpq", "ZpqError", "ZpqClosed", "load_library"]
 
@@ -127,14 +128,18 @@ def _as_decimal(v):
 class Zpq:
     """A libzpq context: warm S3 connections and footers shared by every `run` on it."""
 
-    def __init__(self, max_memory=None, library=None, *, preconnect=False, budget_wait_ms=None):
+    def __init__(self, max_memory=None, library=None, *, preconnect=False, budget_wait_ms=None, max_expression_depth=None):
         """`max_memory`: the context's ceiling on its queries' declared budgets (default: the memory available).
         `budget_wait_ms`: how long a query waits for its budget when its request does not say (default: no limit).
-        `preconnect`: open connections to the S3 endpoint now, as the Lambda does during init."""
+        `preconnect`: open connections to the S3 endpoint now, as the Lambda does during init.
+        `max_expression_depth`: how deep a SQL query's expressions may nest, as DuckDB counts them (a whole number
+        from 1; default 1000). It lengthens chains (`a + b + ...`) only, and is the context's, not a request's."""
         self._lib = load_library(library)
         opts = {} if max_memory is None else {"max_memory": max_memory}
         if budget_wait_ms is not None:
             opts["budget_wait_ms"] = budget_wait_ms
+        if max_expression_depth is not None:
+            opts["max_expression_depth"] = max_expression_depth
         if preconnect:
             opts["preconnect"] = True
         # Calls in flight, and whether close has begun: close waits for the first to drain before freeing the context.
@@ -167,20 +172,26 @@ class Zpq:
             return ValueError(what)
         return RuntimeError(what)
 
-    def run_raw(self, request):
-        """Run `request` (str or bytes of JSON); returns the response text, an {"error": ...} document included."""
-        body = request.encode() if isinstance(request, str) else bytes(request)
+    @contextmanager
+    def _call(self):
+        """While a call into the library uses the context, close waits for it."""
         with self._cond:
             if self._closing:
                 raise ZpqClosed("Zpq is closed")
             self._inflight += 1
         try:
-            return self._run(body)
+            yield
         finally:
             with self._cond:
                 self._inflight -= 1
                 if self._inflight == 0:
                     self._cond.notify_all()
+
+    def run_raw(self, request):
+        """Run `request` (str or bytes of JSON); returns the response text, an {"error": ...} document included."""
+        body = request.encode() if isinstance(request, str) else bytes(request)
+        with self._call():
+            return self._run(body)
 
     def _run(self, body):
         out = ctypes.c_void_p()
@@ -214,9 +225,10 @@ class Zpq:
     def arrow(self, request):
         """Return a PyArrow record batch reader for a SQL or structured request.
 
-        PyArrow is optional and required for this method. Close the reader or exhaust it
-        before closing the context; batches already returned remain valid afterwards.
+        PyArrow is optional and required for this method. Read the stream before the context is
+        closed: after that, reading on is an error, and the batches you have stay valid.
         Query errors can surface while reading, including after earlier batches.
+        A request without `max_memory` gets half of what the open streams leave of the context's.
         """
         try:
             from .zpq_arrow import open_reader
@@ -245,8 +257,8 @@ class Zpq:
                 for line in lines]
 
     def close(self):
-        """Refuse new calls, end those waiting for their memory budget (`ZpqClosed`), wait for the running ones, then
-        free the context. Idempotent."""
+        """Refuse new calls, end those waiting for their memory budget (`ZpqClosed`), wait for the running ones, end the
+        open Arrow streams, then free the context. Idempotent."""
         cond = getattr(self, "_cond", None)
         if cond is None:  # __init__ failed before the context existed
             return

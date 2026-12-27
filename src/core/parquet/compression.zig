@@ -54,9 +54,9 @@ pub const CompressPriority = enum {
 /// What zstd page modes a write used, counted across its threads.
 pub const ZstdModeCounts = struct {
     /// Pages per `ZstdMode` written.
-    pages: [4]std.atomic.Value(u64) = @splat(.init(0)),
+    pages: [4]std.atomic.Value(usize) = @splat(.init(0)),
     /// Pages whose cheaper form failed `passesPageChecks` and were compressed at level 3 as well.
-    rechecked: std.atomic.Value(u64) = .init(0),
+    rechecked: std.atomic.Value(usize) = .init(0),
 };
 
 /// How a write's pages are compressed with zstd: the price of an output byte (see `CompressPriority`; null keeps
@@ -729,10 +729,10 @@ test "UNCOMPRESSED size mismatch" {
 
 test "SNAPPY round-trip" {
     const input = "Hello, World! Hello, World! Hello, World!";
-    var compressed: [128]u8 = undefined;
-    const comp_len = try snappy.compress(input, &compressed);
+    const compressed = try snappy.compressAlloc(testing.allocator, input);
+    defer testing.allocator.free(compressed);
 
-    const out = try decompress(testing.allocator, compressed[0..comp_len], .SNAPPY, input.len);
+    const out = try decompress(testing.allocator, compressed, .SNAPPY, input.len);
     defer testing.allocator.free(out);
     try testing.expectEqualStrings(input, out);
 }
@@ -782,7 +782,7 @@ test "SNAPPY writes the same bytes whatever the thread's kept working memory hel
 }
 
 test "every codec reports a refused allocation as OutOfMemory, so the write can retry on less memory" {
-    // T10: SNAPPY and GZIP turned the budget's refusal into CompressionFailed, which no retry takes.
+    // SNAPPY and GZIP previously turned budget refusal into CompressionFailed, which retries do not catch.
     var prng = std.Random.DefaultPrng.init(0x710);
     var src: [70_000]u8 = undefined;
     for (&src, 0..) |*b, i| b.* = if (i % 3 == 0) prng.random().int(u8) else @truncate(i / 7);
@@ -850,6 +850,31 @@ test "ZSTD decompresses canned bytes" {
 
     const out = try decompress(arena.allocator(), &compressed, .ZSTD, 11);
     try testing.expectEqualStrings("hello world", out);
+}
+
+test "ZSTD refuses pre-1.0 legacy frames" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    // Valid zstd v0.7 frame (magic 0xFD2FB527, single-segment content size 5,
+    // raw block header 0x40 0x00 0x05 + "hello", end-of-frame header 0xC0 0x00 0x00).
+    // With ZSTD_LEGACY_SUPPORT=5 this dispatches into legacy/zstd_v07.c and decodes
+    // "hello"; with ZSTD_LEGACY_SUPPORT=0 it must fail with DecompressionFailed.
+    const v07_hello = [_]u8{
+        0x27, 0xB5, 0x2F, 0xFD,
+        0x20, 0x05, 0x40, 0x00,
+        0x05, 'h',  'e',  'l',
+        'l',  'o',  0xC0, 0x00,
+        0x00,
+    };
+    try testing.expectError(error.DecompressionFailed, decompress(a, &v07_hello, .ZSTD, 5));
+
+    // Also reject v0.5 (0xFD2FB525) and v0.6 (0xFD2FB526) legacy magic prefixes cleanly.
+    const v05_prefix = [_]u8{ 0x25, 0xB5, 0x2F, 0xFD, 0x00, 0x00, 0x00, 0x00 };
+    const v06_prefix = [_]u8{ 0x26, 0xB5, 0x2F, 0xFD, 0x00, 0x00, 0x00, 0x00 };
+    try testing.expectError(error.DecompressionFailed, decompress(a, &v05_prefix, .ZSTD, 5));
+    try testing.expectError(error.DecompressionFailed, decompress(a, &v06_prefix, .ZSTD, 5));
 }
 
 test "LZ4 (codec 5): Hadoop framing, bare block and frame all decode" {

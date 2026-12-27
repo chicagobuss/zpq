@@ -1,23 +1,26 @@
 {
+  "cases": [
+    {
+      "id": "sql_pred:expr:sum", "fixture": "unit", "axes": [{"jobs": 1}, {"jobs": 16}],
+      "cli": ["query", "--query", "SELECT sum(CASE WHEN x - y <= 3 THEN 1 ELSE 0 END) AS n FROM '{path}'", "-o", "{out}"],
+      "oracle": {
+        "compare": "answer", "sql": "SELECT sum(CASE WHEN x - y <= 3 THEN 1 ELSE 0 END) AS n FROM '{path}'",
+        "accept": [{"column": "n", "duck": "HUGEINT", "written": "BIGINT", "why": "DuckDB's integer sum is HUGEINT and zpq writes BIGINT"}]
+      }
+    }
+  ],
   "fixtures": [{"name": "main", "copy": "COPY (SELECT\n        (i - 2000)::INTEGER AS id,\n        (CASE WHEN i % 11 = 0 THEN NULL ELSE (i - 2000) * 1.5 END)::DOUBLE AS amt,\n        CAST(i AS DECIMAL(18,2)) AS price,\n        (CASE WHEN i % 13 = 0 THEN '' ELSE 'n' || i END) AS name,\n        (CASE WHEN i % 7 = 0 THEN NULL ELSE 'v' || i END) AS nname,\n        (DATE '2020-01-01' + i::INTEGER) AS d,\n        (CASE WHEN i % 5 = 0 THEN NULL ELSE (i % 3 = 0) END) AS flag,\n        (CASE WHEN i % 17 = 0 THEN NULL ELSE TIMESTAMP '2020-01-01' + to_milliseconds(i) END)::TIMESTAMP_MS AS ts\n      FROM range(1, 4000) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 500)"}, {"name": "unit", "copy": "COPY (SELECT\n        (CASE WHEN i % 9 = 0 THEN NULL ELSE (i % 13) - 3 END)::INTEGER AS x,\n        (CASE WHEN i % 7 = 0 THEN NULL ELSE (i % 11) - 4 END)::INTEGER AS y,\n        (CASE WHEN i % 10 = 0 THEN NULL ELSE (i % 5) - 1 END)::INTEGER AS z,\n        (CASE WHEN i % 8 = 0 THEN NULL ELSE (['a', 'b', 'a OR b = 1', 'rock AND roll', 'x BETWEEN y', 'O''Brien', 'a,b', 'c', 'NULL', '', 'a#%', 'a%', 'ab', 'A', 'abb', 'a or b', 't'])[1 + i % 17] END) AS s,\n        (CASE WHEN i % 6 = 0 THEN NULL ELSE (['a', 'b', 'a OR b = 1', 'rock AND roll', 'x BETWEEN y', 'O''Brien', 'a,b', 'c', 'NULL', '', 'a#%', 'a%', 'ab', 'A', 'abb', 'a or b', 't'])[1 + (i * 7) % 17] END) AS t,\n        (CASE WHEN i % 4 = 0 THEN NULL ELSE i % 3 = 0 END) AS b,\n        (DATE '2020-05-01' + (i % 90)::INTEGER) AS d,\n        (i % 4)::INTEGER AS \"a OR b\"\n      FROM range(1, 1200) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 300)"}, {"name": "nan", "copy": "COPY (SELECT (CASE i % 4 WHEN 0 THEN 'nan'::DOUBLE WHEN 1 THEN 0.5 WHEN 2 THEN 2.0 ELSE -1.0 END) AS x, i AS id FROM range(0, 1000) t(i)) TO '{path}' (FORMAT PARQUET)"}],
   "refuse": {
     "sql_pred:diff:where:20": {"error": "BadValue"},
     "sql_pred:diff:filter:20": {"error": "BadValue"},
-    "sql_pred:diff:filter:26": {"error": "BadValue"},
     "sql_pred:diff:where:27": {"error": "BadValue"},
     "sql_pred:diff:filter:27": {"error": "BadValue"},
     "sql_pred:diff:where:44": {"error": "BadOperator"},
     "sql_pred:diff:filter:44": {"error": "BadOperator"},
-    "sql_pred:unit:where:20": {"error": "BadValue"},
-    "sql_pred:unit:filter:20": {"error": "BadValue"},
-    "sql_pred:unit:where:21": {"error": "BadValue"},
-    "sql_pred:unit:filter:21": {"error": "BadValue"},
     "sql_pred:unit:where:34": {"error": "BadValue"},
     "sql_pred:unit:filter:34": {"error": "BadValue"},
     "sql_pred:unit:where:42": {"error": "BadOperator"},
     "sql_pred:unit:filter:42": {"error": "BadOperator"},
-    "sql_pred:unit:filter:44": {"error": "BadValue"},
-    "sql_pred:unit:filter:45": {"error": "BadValue"},
     "sql_pred:unit:where:46": {"error": "BadValue"},
     "sql_pred:unit:filter:46": {"error": "BadValue"},
     "sql_pred:unit:where:47": {"error": "BadValue"},
@@ -28,12 +31,37 @@
     "sql_pred:unit:filter:49": {"error": "BadValue"},
     "sql_pred:unit:where:50": {"error": "BadValue"},
     "sql_pred:unit:filter:50": {"error": "BadValue"},
-    "sql_pred:unit:filter:53": {"error": "BadValue"},
-    "sql_pred:unit:filter:54": {"error": "ExpressionInPredicate"},
     "sql_pred:unit:where:55": {"error": "BadOperator"},
     "sql_pred:unit:filter:55": {"error": "BadOperator"}
   },
   "matrices": [
+    {
+      "vars": {
+        "expr": {
+          "phone": {"sql": "SELECT x, s FROM '{path}' WHERE substring(s, 1, 2) IN ('ab', 'ro')"},
+          "nullable-list": {"sql": "SELECT x, s FROM '{path}' WHERE substring(s, 1, 2) IN ('ab', NULL)"},
+          "not-in": {"sql": "SELECT s FROM '{path}' WHERE substring(s, 1, 2) NOT IN ('ab', NULL)"},
+          "truth": {"sql": "SELECT s, CASE WHEN substring(s, 1, 2) IN ('ab', NULL) THEN 'hit' WHEN substring(s, 1, 2) NOT IN ('ab', NULL) THEN 'miss' END AS flag FROM '{path}'"},
+          "range": {"sql": "SELECT x, y FROM '{path}' WHERE x - y BETWEEN -1 AND 3"},
+          "ratio": {"sql": "SELECT x, y FROM '{path}' WHERE (CASE WHEN x > 0 THEN y * 1.000 / x END) BETWEEN 2.000/3.000 AND 3.000/2.000"},
+          "not-range": {"sql": "SELECT x, y FROM '{path}' WHERE NOT (x - y BETWEEN NULL AND 3)"},
+          "case": {"sql": "SELECT x, y, CASE WHEN x - y <= 3 THEN s END AS label FROM '{path}'"},
+          "numeric": {"sql": "SELECT x, y, CASE WHEN x - y <= 3 THEN CAST(1 AS BIGINT) ELSE CAST(0 AS BIGINT) END AS n FROM '{path}'"},
+          "count": {"sql": "SELECT count(CASE WHEN x - y BETWEEN -1 AND 3 THEN x END) AS n FROM '{path}'"},
+          "filter": {"sql": "SELECT count(*) FILTER (WHERE x - y <= 3) AS n FROM '{path}'"},
+          "case-is-not-null": {"sql": "SELECT x, y FROM '{path}' WHERE CASE WHEN x > 0 THEN y ELSE NULL END IS NOT NULL"},
+          "case-is-null": {"sql": "SELECT x, y FROM '{path}' WHERE CASE WHEN x > 0 THEN y ELSE NULL END IS NULL"},
+          "not-case-is-null": {"sql": "SELECT x, y FROM '{path}' WHERE NOT (CASE WHEN x > 0 THEN y ELSE NULL END IS NULL)"},
+          "abs-is-not-null": {"sql": "SELECT x, y FROM '{path}' WHERE abs(x - y) IS NOT NULL"},
+          "filter-expr-null": {"sql": "SELECT count(*) FILTER (WHERE CASE WHEN x > 0 THEN y ELSE NULL END IS NOT NULL) AS n FROM '{path}'"}
+        }
+      },
+      "case": {
+        "id": "sql_pred:expr:${expr}", "fixture": "unit", "axes": [{"jobs": 1}, {"jobs": 16}],
+        "cli": ["query", "--query", "${sql}", "-o", "{out}"],
+        "oracle": {"compare": "answer", "sql": "${sql}"}
+      }
+    },
     {
       "vars": {
         "p": {
@@ -144,7 +172,7 @@
           "filter": {"sql": "SELECT count(*) FILTER (WHERE ${pred}) AS c, sum(${col}) FILTER (WHERE ${pred}) AS s FROM '{path}'"}
         }
       },
-      "case": {"id": "sql_pred:${g}:${form}:${n}", "fixture": "${fixture}", "sql": "${sql}", "emit": "values", "axes": [{"jobs": 1}], "oracle": {"compare": "values", "sql": "${sql}"}}
+      "case": {"id": "sql_pred:${g}:${form}:${n}", "fixture": "${fixture}", "sql": "${sql}", "emit": "answer_parquet", "axes": [{"jobs": 1}], "oracle": {"compare": "answer", "sql": "${sql}", "accept": [{"column": "s", "duck": "HUGEINT", "written": "BIGINT", "why": "DuckDB's integer sum is HUGEINT and zpq writes BIGINT"}]}}
     },
     {
       "vars": {
@@ -156,7 +184,7 @@
           "ne": {"pred": "x <> 2"}
         }
       },
-      "case": {"id": "nan-filter:${p}", "fixture": "nan", "sql": "SELECT count(*) AS c, sum(id) AS s FROM '{path}' WHERE ${pred}", "emit": "values", "oracle": {"compare": "values", "sql": "SELECT count(*) AS c, sum(id) AS s FROM '{path}' WHERE ${pred}"}}
+      "case": {"id": "nan-filter:${p}", "fixture": "nan", "sql": "SELECT count(*) AS c, sum(id) AS s FROM '{path}' WHERE ${pred}", "emit": "answer_parquet", "oracle": {"compare": "answer", "sql": "SELECT count(*) AS c, sum(id) AS s FROM '{path}' WHERE ${pred}", "accept": [{"column": "s", "duck": "HUGEINT", "written": "BIGINT", "why": "DuckDB's integer sum is HUGEINT and zpq writes BIGINT"}]}}
     }
   ]
 }

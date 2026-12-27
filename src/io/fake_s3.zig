@@ -12,8 +12,8 @@
 
 const std = @import("std");
 const posix = if (@import("builtin").os.tag == .windows) @import("win_test_socket.zig") else std.posix;
-const invalid_socket: posix.fd_t = if (@import("builtin").os.tag == .windows) std.math.maxInt(usize) else -1;
 const Md5 = std.crypto.hash.Md5;
+const Connections = @import("fake_connections.zig").Connections;
 
 pub const Upload = struct {
     key: []u8,
@@ -33,23 +33,18 @@ pub const Object = struct {
 };
 
 pub const FakeS3 = struct {
-    /// Lifetime accepts. A finished connection keeps its slot until `deinit`. One query opens at most its pool and
-    /// reuses those connections across row-group windows; a test runs many queries on one server. 64 is enough when
-    /// every query opens a couple, and not when an up-front fetch fills the pool.
-    const MAX_CONNS = 256;
-
     allocator: std.mem.Allocator,
     listen_fd: posix.fd_t,
     port: u16,
     /// `deinit` writes to `stop[0]`; the accept thread polls `stop[1]`, and writes to it once it has stopped.
     stop: [2]posix.fd_t,
     accept_thread: std.Thread = undefined,
-    conn_fds: [MAX_CONNS]posix.fd_t = @splat(invalid_socket),
-    conn_threads: [MAX_CONNS]?std.Thread = @splat(null),
+    connections: Connections = .{},
+    /// How many there ever were.
     conns: usize = 0,
 
     /// Guards everything below.
-    busy: std.atomic.Value(bool) = .init(false),
+    busy: std.Io.Mutex = .init,
     uploads: std.ArrayList(Upload) = .empty,
     objects: std.ArrayList(Object) = .empty,
     next_id: u32 = 1,
@@ -60,9 +55,19 @@ pub const FakeS3 = struct {
     /// When set, object GETs past this many are refused (403), as a revoked credential or a deleted object would be.
     gets_allowed: ?u32 = null,
     gets: u32 = 0,
+    /// Where each object GET began and ended, as far as the list has room.
+    ranges: std.ArrayList([2]usize) = .empty,
     ignore_if_match: bool = false,
+    /// Answer an If-None-Match for a version that is no longer there with the whole object (200), whatever the Range.
+    changed_comes_whole: bool = false,
     reject_if_match: ?u16 = null,
-    get_etag: enum { always, omit, omit_conditional, weak_range } = .always,
+    get_etag: enum { always, omit, omit_conditional, weak_range, weak, bare } = .always,
+    /// The ETag of every object GET whatever it is of, as it goes into the header.
+    tag: ?[]const u8 = null,
+    /// Send no ETag with a 304.
+    silent_304: bool = false,
+    /// The Last-Modified of every object GET, if any.
+    modified: ?[]const u8 = null,
     /// Object byte ranges served by GETs, for metadata-only and range-planning assertions.
     get_bytes: u64 = 0,
     lowest_get_offset: ?usize = null,
@@ -87,6 +92,8 @@ pub const FakeS3 = struct {
     /// Raw response head for framing tests, followed by fail_body. Leave the socket open.
     fail_response_head: ?[]const u8 = null,
     fails_left: u32 = 1,
+    /// `fail` refuses nothing until this many data GETs have been served.
+    fail_after_gets: u32 = 0,
     /// When set, a CompleteMultipartUpload answers 200 at once and then a space every `complete_keepalive_every_ms`
     /// for this long before its result, as S3 does while it assembles a large object.
     complete_keepalive_ms: u32 = 0,
@@ -94,6 +101,11 @@ pub const FakeS3 = struct {
     failed: u32 = 0,
     /// CreateMultipartUpload requests received, whatever became of them.
     creates: u32 = 0,
+    lists: u32 = 0,
+    list_page_size: usize = 0,
+    list_body: ?[]const u8 = null,
+    list_unframed: bool = false,
+    list_false_with_token: bool = false,
     sessions: u32 = 0,
     session_bad_signature: bool = false,
     hold_session: bool = false,
@@ -119,6 +131,26 @@ pub const FakeS3 = struct {
     max_waiting: std.atomic.Value(u32) = .init(0),
     release_gets: std.atomic.Value(bool) = .init(false),
     release_one_get: std.atomic.Value(bool) = .init(false),
+    /// While it isn't zero, requests for the ends of objects are answered from the last of so many objects to the
+    /// first. Each waits until those behind it have their answer.
+    backwards: std.atomic.Value(u32) = .init(0),
+    /// Per-part upload delays (ms) for odd/even part numbers, slept outside the mutex so parts overlap and can
+    /// complete out of order.
+    part_delay_odd_ms: u32 = 0,
+    part_delay_even_ms: u32 = 0,
+    max_part_completed: u32 = 0,
+    part_out_of_order: u32 = 0,
+    /// When > 0, every Nth UploadPart request fails with alternating 500 InternalError and 503 SlowDown.
+    fail_every_nth_part: u32 = 0,
+    part_puts_seen: u32 = 0,
+    part_5xx_sent: u32 = 0,
+    /// Substring of "METHOD target" whose next `trickle_req_left` matches read the request body in chunks of
+    /// `trickle_req_chunk`, advancing `tls`'s test clock by `trickle_req_advance_ms` per chunk.
+    trickle_req_body: ?[]const u8 = null,
+    trickle_req_chunk: usize = 0,
+    trickle_req_advance_ms: u64 = 0,
+    trickle_req_left: u32 = 1,
+    trickled_req: u32 = 0,
 
     pub const StallAt = enum {
         /// No byte of the response.
@@ -167,11 +199,7 @@ pub const FakeS3 = struct {
         if (!waitReadable(self.stop[0], stop_timeout_ms))
             std.debug.panic("fake_s3 on port {d}: the accept thread has not stopped {d} ms after deinit()", .{ self.port, stop_timeout_ms });
         self.accept_thread.join();
-        for (self.conn_fds[0..self.conns], self.conn_threads[0..self.conns]) |fd, thread| {
-            _ = posix.system.shutdown(fd, posix.SHUT.RDWR);
-            if (thread) |t| t.join();
-            _ = posix.system.close(fd);
-        }
+        self.connections.deinit();
         _ = posix.system.close(self.listen_fd);
         for (self.stop) |fd| _ = posix.system.close(fd);
         for (self.uploads.items) |*u| self.freeUpload(u);
@@ -184,11 +212,11 @@ pub const FakeS3 = struct {
     }
 
     pub fn lock(self: *FakeS3) void {
-        while (self.busy.cmpxchgWeak(false, true, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
+        self.busy.lockUncancelable(std.testing.io);
     }
 
     pub fn unlock(self: *FakeS3) void {
-        self.busy.store(false, .release);
+        self.busy.unlock(std.testing.io);
     }
 
     /// An open upload for `key` started `age_s` seconds ago, as if by another writer.
@@ -210,9 +238,14 @@ pub const FakeS3 = struct {
 
     /// Serve `data` (borrowed; it must outlive the server) as object `key` to GETs.
     pub fn serveBytes(self: *FakeS3, key: []const u8, data: []const u8) !void {
+        var tag: [40]u8 = undefined;
+        return self.serveVersion(key, data, std.fmt.bufPrint(&tag, "etag-{d}", .{data.len}) catch unreachable);
+    }
+
+    pub fn serveVersion(self: *FakeS3, key: []const u8, data: []const u8, etag: []const u8) !void {
         self.lock();
         defer self.unlock();
-        try self.putObject(key, try std.fmt.allocPrint(self.allocator, "etag-{d}", .{data.len}), data.len);
+        try self.putObject(key, try self.allocator.dupe(u8, etag), data.len);
         for (self.objects.items) |*o| if (std.mem.eql(u8, o.key, key)) {
             o.data = data;
         };
@@ -240,27 +273,14 @@ pub const FakeS3 = struct {
 
     fn acceptLoop(self: *FakeS3) void {
         defer _ = posix.system.write(self.stop[1], "d", 1);
-        while (self.conns < MAX_CONNS) {
-            var pfd = [_]posix.pollfd{
-                .{ .fd = self.listen_fd, .events = posix.POLL.IN, .revents = 0 },
-                .{ .fd = self.stop[1], .events = posix.POLL.IN, .revents = 0 },
+        while (Connections.next(self.listen_fd, self.stop[1])) |fd| {
+            const small_rcvbuf = blk: {
+                self.lock();
+                defer self.unlock();
+                break :blk (self.stall != null and self.stall_at == .request_body) or self.trickle_req_body != null;
             };
-            switch (posix.errno(posix.system.poll(&pfd, pfd.len, -1))) {
-                .SUCCESS => {},
-                .INTR => continue,
-                else => return,
-            }
-            // Stopped, and no connection waiting.
-            if (pfd[0].revents & posix.POLL.IN == 0) return;
-            const rc = posix.system.accept(self.listen_fd, null, null);
-            switch (posix.errno(rc)) {
-                .SUCCESS => {},
-                .INTR, .CONNABORTED, .AGAIN => continue,
-                else => return,
-            }
-            const fd: posix.fd_t = @intCast(rc);
-            if (self.stall != null and self.stall_at == .request_body) {
-                // A small receive buffer, so a body this server does not read soon blocks the client's send.
+            if (small_rcvbuf) {
+                // A small receive buffer, so a body this server does not read (or reads slowly) soon blocks the client's send.
                 const small: c_int = 16 * 1024;
                 _ = posix.system.setsockopt(fd, posix.SOL.SOCKET, posix.SO.RCVBUF, @ptrCast(&small), @sizeOf(c_int));
             }
@@ -270,13 +290,12 @@ pub const FakeS3 = struct {
             _ = posix.system.setsockopt(fd, posix.IPPROTO.TCP, posix.TCP.NODELAY, @ptrCast(&one), @sizeOf(c_int));
             if (@hasDecl(posix.SO, "NOSIGPIPE"))
                 _ = posix.system.setsockopt(fd, posix.SOL.SOCKET, posix.SO.NOSIGPIPE, @ptrCast(&one), @sizeOf(c_int));
-            self.conn_fds[self.conns] = fd;
-            self.conn_threads[self.conns] = std.Thread.spawn(.{}, serveConn, .{ self, fd }) catch null;
             self.conns += 1;
+            self.connections.serve(self, fd);
         }
     }
 
-    fn serveConn(self: *FakeS3, fd: posix.fd_t) void {
+    pub fn serveConn(self: *FakeS3, fd: posix.fd_t) void {
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(self.allocator);
         while (true) {
@@ -290,7 +309,11 @@ pub const FakeS3 = struct {
                 self.holdSilent(fd);
                 return;
             }
-            while (buf.items.len < head_end + 4 + body_len) if (!readMore(self.allocator, fd, &buf)) return;
+            if (self.takeTrickleReqBody(buf.items[0..head_end])) {
+                if (!self.readTrickledBody(fd, &buf, head_end + 4 + body_len)) return;
+            } else {
+                while (buf.items.len < head_end + 4 + body_len) if (!readMore(self.allocator, fd, &buf)) return;
+            }
             // Sliced only now: reading the body may have moved `buf`.
             const request = buf.items[0 .. head_end + 4 + body_len];
             const keep = self.handle(fd, request[0..head_end], request[head_end + 4 ..]) catch false;
@@ -326,15 +349,50 @@ pub const FakeS3 = struct {
         return true;
     }
 
-    /// Say nothing more on `fd`, without reading from it, until the server stops; the client gives up and closes its
-    /// end in the meantime.
+    fn takeTrickleReqBody(self: *FakeS3, head: []const u8) bool {
+        const line_end = std.mem.indexOf(u8, head, "\r\n") orelse head.len;
+        const sp2 = std.mem.lastIndexOfScalar(u8, head[0..line_end], ' ') orelse return false;
+        self.lock();
+        defer self.unlock();
+        const pat = self.trickle_req_body orelse return false;
+        if (std.mem.indexOf(u8, head[0..sp2], pat) == null) return false;
+        self.trickled_req += 1;
+        self.trickle_req_left -|= 1;
+        if (self.trickle_req_left == 0) self.trickle_req_body = null;
+        return true;
+    }
+
+    fn readTrickledBody(self: *FakeS3, fd: posix.fd_t, buf: *std.ArrayList(u8), target_len: usize) bool {
+        const tls = @import("tls.zig");
+        const chunk = @max(1, @min(self.trickle_req_chunk, 64 * 1024));
+        const advance_ms = self.trickle_req_advance_ms;
+        var tmp: [64 * 1024]u8 = undefined;
+        var pending_bytes: usize = 0;
+        while (buf.items.len < target_len) {
+            if (self.stopping.load(.acquire)) return false;
+            const want = @min(chunk, target_len - buf.items.len);
+            const r = posix.system.read(fd, &tmp, want);
+            if (posix.errno(r) != .SUCCESS or r == 0) return false;
+            const got: usize = @intCast(r);
+            buf.appendSlice(self.allocator, tmp[0..got]) catch return false;
+            pending_bytes += got;
+            if (pending_bytes >= chunk) {
+                const steps = pending_bytes / chunk;
+                pending_bytes %= chunk;
+                tls.advanceTestClock(advance_ms * steps);
+            }
+        }
+        return true;
+    }
+
+    /// Say nothing more on `fd`, without reading from it, until the client gives up and closes its end, or the server
+    /// stops.
     fn holdSilent(self: *FakeS3, fd: posix.fd_t) void {
         if (self.expire_virtual_deadline) {
             const tls = @import("tls.zig");
             tls.expireNextTestWait();
         }
-        _ = fd;
-        while (!self.stopping.load(.acquire)) sleepMs(5);
+        Connections.hold(fd, &self.stopping);
     }
 
     /// Apply one request and answer it; false when the connection is to be dropped instead.
@@ -354,7 +412,7 @@ pub const FakeS3 = struct {
         var lose = false;
         stall_reply = null;
         if (std.mem.eql(u8, method, "POST") and std.mem.indexOf(u8, target, "?uploads") != null) self.creates += 1;
-        if (self.fail) |pat| if (std.mem.indexOf(u8, desc, pat) != null) {
+        if (self.fail) |pat| if (self.gets >= self.fail_after_gets and std.mem.indexOf(u8, desc, pat) != null) {
             self.failed += 1;
             self.fails_left -|= 1;
             if (self.fails_left == 0) self.fail = null;
@@ -399,6 +457,9 @@ pub const FakeS3 = struct {
 
         var status: u16 = 200;
         var extra: []const u8 = "";
+        // The object's place among all, and whether its answer waits for those behind it.
+        var place: u32 = 0;
+        var waits = false;
         var resp_body: []const u8 = "";
         var advertised_len: ?usize = null;
         if (std.mem.eql(u8, method, "GET") and std.mem.eql(u8, query, "session")) {
@@ -424,15 +485,41 @@ pub const FakeS3 = struct {
             const location = try std.fmt.allocPrint(a, "Location: {s}\r\n", .{self.redirect_location});
             return self.reply(fd, lose, self.redirect_status, location, "", null);
         } else if (std.mem.eql(u8, method, "GET") and param(query, "list-type") != null) {
-            var out: std.ArrayList(u8) = .empty;
-            try out.appendSlice(a, "<ListBucketResult><IsTruncated>false</IsTruncated>");
-            const prefix = try percentDecode(a, param(query, "prefix") orelse "");
-            for (self.objects.items) |o| {
-                if (!std.mem.startsWith(u8, o.key, prefix)) continue;
-                try out.print(a, "<Contents><Key>{s}</Key><Size>{d}</Size></Contents>", .{ try xmlEscape(a, o.key), o.len });
+            self.lists += 1;
+            if (self.list_body) |raw| {
+                if (self.list_unframed) {
+                    self.unlock();
+                    locked = false;
+                    try writeAll(fd, "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\n\r\n");
+                    try writeAll(fd, raw);
+                    return false;
+                }
+                resp_body = raw;
+            } else {
+                const prefix = try percentDecode(a, param(query, "prefix") orelse "");
+                var matched: std.ArrayList(Object) = .empty;
+                for (self.objects.items) |o| {
+                    if (std.mem.startsWith(u8, o.key, prefix)) try matched.append(a, o);
+                }
+                const raw_start: usize = if (param(query, "continuation-token")) |tok|
+                    std.fmt.parseInt(usize, try percentDecode(a, tok), 10) catch 0
+                else
+                    0;
+                const start_idx = @min(matched.items.len, raw_start);
+                const end_idx: usize = if (self.list_page_size > 0)
+                    @min(matched.items.len, start_idx + self.list_page_size)
+                else
+                    matched.items.len;
+                const truncated = end_idx < matched.items.len;
+                var out: std.ArrayList(u8) = .empty;
+                try out.print(a, "<ListBucketResult><IsTruncated>{s}</IsTruncated>", .{if (truncated and !self.list_false_with_token) "true" else "false"});
+                for (matched.items[start_idx..end_idx]) |o| {
+                    try out.print(a, "<Contents><Key>{s}</Key><Size>{d}</Size></Contents>", .{ try xmlEscape(a, o.key), o.len });
+                }
+                if (truncated) try out.print(a, "<NextContinuationToken>{d}</NextContinuationToken>", .{end_idx});
+                try out.appendSlice(a, "</ListBucketResult>");
+                resp_body = out.items;
             }
-            try out.appendSlice(a, "</ListBucketResult>");
-            resp_body = out.items;
         } else if (std.mem.eql(u8, method, "POST") and param(query, "uploads") != null) {
             if (self.require_session and !std.mem.eql(u8, header(head, "x-amz-checksum-algorithm") orelse "", "CRC32"))
                 return self.reply(fd, lose, 400, "", "<Error><Code>InvalidRequest</Code></Error>", null);
@@ -443,6 +530,15 @@ pub const FakeS3 = struct {
                 try std.fmt.allocPrint(a, "<InitiateMultipartUploadResult><UploadId>{s}</UploadId>" ++
                     "</InitiateMultipartUploadResult>", .{id});
         } else if (std.mem.eql(u8, method, "PUT") and param(query, "uploadId") != null) {
+            self.part_puts_seen += 1;
+            if (self.fail_every_nth_part > 0 and self.part_puts_seen % self.fail_every_nth_part == 0) {
+                self.part_5xx_sent += 1;
+                const err_status: u16 = if (self.part_5xx_sent % 2 == 1) 500 else 503;
+                const err_code: []const u8 = if (err_status == 500) "InternalError" else "SlowDown";
+                var err_buf: [128]u8 = undefined;
+                const err_body = try std.fmt.bufPrint(&err_buf, "<Error><Code>{s}</Code></Error>", .{err_code});
+                return self.reply(fd, lose, err_status, "", err_body, null);
+            }
             const u = self.findUpload(param(query, "uploadId").?) orelse return self.reply(fd, lose, 404, "", "<Error><Code>NoSuchUpload</Code></Error>", null);
             var md5: [Md5.digest_length]u8 = undefined;
             Md5.hash(body, &md5, .{});
@@ -460,6 +556,22 @@ pub const FakeS3 = struct {
             };
             try u.parts.append(self.allocator, .{ .number = number, .md5 = md5, .crc32 = crc64 });
             extra = try std.fmt.allocPrint(a, "ETag: \"{x}\"\r\n", .{md5});
+            const delay_ms = if (number % 2 == 1) self.part_delay_odd_ms else self.part_delay_even_ms;
+            if (delay_ms > 0) {
+                self.unlock();
+                locked = false;
+                var slept: u32 = 0;
+                while (slept < delay_ms and !self.stopping.load(.acquire)) : (slept += 20) {
+                    sleepMs(@min(20, delay_ms - slept));
+                }
+                self.lock();
+                locked = true;
+                if (number < self.max_part_completed) {
+                    self.part_out_of_order += 1;
+                } else {
+                    self.max_part_completed = number;
+                }
+            }
         } else if (std.mem.eql(u8, method, "POST") and param(query, "uploadId") != null) {
             const id = param(query, "uploadId").?;
             const u = self.findUpload(id) orelse return self.reply(fd, lose, 404, "", "<Error><Code>NoSuchUpload</Code></Error>", null);
@@ -479,8 +591,9 @@ pub const FakeS3 = struct {
             h.final(&digest);
             const etag = try std.fmt.allocPrint(self.allocator, "{x}-{d}", .{ digest, u.parts.items.len });
             try self.putObject(key, etag, body.len);
-            self.removeUpload(id);
-            resp_body = try std.fmt.allocPrint(a, "<CompleteMultipartUploadResult><ETag>\"{s}\"</ETag></CompleteMultipartUploadResult>", .{etag});
+            _ = self.removeUpload(id);
+            const escaped_key = try xmlEscape(a, key);
+            resp_body = try std.fmt.allocPrint(a, "<CompleteMultipartUploadResult><Key>{s}</Key><ETag>\"{s}\"</ETag></CompleteMultipartUploadResult>", .{ escaped_key, etag });
             if (self.complete_keepalive_ms > 0) {
                 // As S3 does for a large object: 200 at once, then whitespace while it assembles, then the result.
                 const total = self.complete_keepalive_ms;
@@ -502,8 +615,12 @@ pub const FakeS3 = struct {
                 return true;
             }
         } else if (std.mem.eql(u8, method, "DELETE") and param(query, "uploadId") != null) {
-            self.removeUpload(param(query, "uploadId").?);
-            status = 204;
+            if (self.removeUpload(param(query, "uploadId").?)) {
+                status = 204;
+            } else {
+                status = 404;
+                resp_body = "<Error><Code>NoSuchUpload</Code></Error>";
+            }
         } else if (std.mem.eql(u8, method, "GET") and param(query, "uploads") != null) {
             const prefix = try percentDecode(a, param(query, "prefix") orelse "");
             var out: std.ArrayList(u8) = .empty;
@@ -522,8 +639,9 @@ pub const FakeS3 = struct {
             resp_body = out.items;
         } else if (std.mem.eql(u8, method, "GET")) {
             var found: ?Object = null;
-            for (self.objects.items) |o| if (std.mem.eql(u8, o.key, key)) {
+            for (self.objects.items, 0..) |o, n| if (std.mem.eql(u8, o.key, key)) {
                 found = o;
+                place = @intCast(n);
             };
             const o = found orelse return self.reply(fd, lose, 404, "", "<Error><Code>NoSuchKey</Code></Error>", null);
             self.gets += 1;
@@ -538,13 +656,27 @@ pub const FakeS3 = struct {
                 const quoted = try std.fmt.allocPrint(a, "\"{s}\"", .{o.etag});
                 if (!std.mem.eql(u8, tag, quoted)) return self.reply(fd, lose, 412, "", "", null);
             };
-            const range = header(head, "Range");
-            const weak = self.get_etag == .weak_range and if (range) |r| std.mem.startsWith(u8, r, "bytes=") and
-                !std.mem.startsWith(u8, r, "bytes=-") else false;
-            const etag_header = if (self.get_etag != .omit and !(self.get_etag == .omit_conditional and if_match != null))
-                try std.fmt.allocPrint(a, "ETag: {s}\"{s}\"\r\n", .{ if (weak) "W/" else "", o.etag })
+            const known = header(head, "If-None-Match");
+            if (known) |tag| {
+                const now = self.tag orelse try std.fmt.allocPrint(a, "\"{s}\"", .{o.etag});
+                const same = if (self.silent_304) "" else try std.fmt.allocPrint(a, "ETag: {s}\r\n", .{now});
+                if (std.mem.eql(u8, tag, "*") or @import("s3.zig").sameEtag(tag, now)) return self.reply(fd, lose, 304, same, "", null);
+            }
+            const range = if (known != null and self.changed_comes_whole) null else header(head, "Range");
+            const weak = self.get_etag == .weak or self.get_etag == .weak_range and
+                if (range) |r| std.mem.startsWith(u8, r, "bytes=") and !std.mem.startsWith(u8, r, "bytes=-") else false;
+            const modified = if (self.modified) |date| try std.fmt.allocPrint(a, "Last-Modified: {s}\r\n", .{date}) else "";
+            const before = switch (self.get_etag) {
+                .bare => "",
+                else => if (weak) "W/\"" else "\"",
+            };
+            const after = if (self.get_etag == .bare) "" else "\"";
+            const etag_header = if (self.tag) |tag|
+                try std.fmt.allocPrint(a, "ETag: {s}\r\n{s}", .{ tag, modified })
+            else if (self.get_etag != .omit and !(self.get_etag == .omit_conditional and if_match != null))
+                try std.fmt.allocPrint(a, "ETag: {s}{s}{s}\r\n{s}", .{ before, o.etag, after, modified })
             else
-                "";
+                modified;
             const no_key = "<Error><Code>NoSuchKey</Code></Error>";
             const data = o.data orelse return self.reply(fd, lose, 404, "", no_key, null);
             var lo: usize = 0;
@@ -553,6 +685,7 @@ pub const FakeS3 = struct {
                 const spec = r["bytes=".len..];
                 const dash = std.mem.indexOfScalar(u8, spec, '-') orelse return false;
                 if (dash == 0) {
+                    waits = self.backwards.load(.acquire) > 0;
                     const n = try std.fmt.parseInt(usize, spec[1..], 10);
                     lo = data.len -| n;
                 } else {
@@ -569,6 +702,7 @@ pub const FakeS3 = struct {
             if (lo > hi) return self.reply(fd, lose, 416, "", "", null);
             if (status == 200) extra = etag_header;
             self.get_bytes += hi - lo;
+            self.ranges.appendBounded(.{ lo, hi }) catch {};
             self.lowest_get_offset = @min(self.lowest_get_offset orelse lo, lo);
             resp_body = data[lo..hi];
         } else if (std.mem.eql(u8, method, "HEAD")) {
@@ -607,6 +741,9 @@ pub const FakeS3 = struct {
                 sleepMs(5);
             }
         }
+        if (!waits) return self.reply(fd, lose, status, extra, resp_body, advertised_len);
+        while (self.backwards.load(.acquire) > place + 1 and !self.stopping.load(.acquire)) sleepMs(1);
+        defer self.backwards.store(place, .release);
         return self.reply(fd, lose, status, extra, resp_body, advertised_len);
     }
 
@@ -654,12 +791,13 @@ pub const FakeS3 = struct {
         return null;
     }
 
-    fn removeUpload(self: *FakeS3, id: []const u8) void {
+    fn removeUpload(self: *FakeS3, id: []const u8) bool {
         for (self.uploads.items, 0..) |*u, i| if (std.mem.eql(u8, u.id, id)) {
             self.freeUpload(u);
             _ = self.uploads.orderedRemove(i);
-            return;
+            return true;
         };
+        return false;
     }
 
     /// Takes ownership of `etag`.

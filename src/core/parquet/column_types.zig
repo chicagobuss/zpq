@@ -1,0 +1,774 @@
+//! One type per column across a query's files. Files of one table drift: a column is INTEGER in one and BIGINT in the
+//! next. A query binds each column once, so `settleAs` picks the type before anything binds, and every later step reads
+//! it from the schema it already reads.
+const std = @import("std");
+const schema = @import("../schema.zig");
+const decimal = @import("decimal.zig");
+const metadata = @import("metadata.zig");
+
+const Unit = std.meta.Tag(schema.TimeUnit);
+
+/// What a column's values are, as far as two files can disagree on it.
+const Kind = union(enum) {
+    /// Bits as stored: 64 for INT64, else what the annotation says.
+    int: struct { bits: u8, signed: bool },
+    float,
+    boolean,
+    /// By scale: the digits after the point.
+    decimal: i32,
+    date,
+    time: Clock,
+    timestamp: Clock,
+    /// The old timestamps, whose range no INT64 of nanoseconds holds.
+    int96,
+    bytes: enum { text, blob, uuid, interval },
+    /// An annotation zpq does not read, or the null type of a column that holds nothing.
+    unknown,
+
+    const Clock = struct {
+        unit: Unit,
+        /// Null where only the old annotation says: writers gave it to local times too.
+        utc: ?bool,
+
+        fn of(e: *const schema.SchemaElement, t: anytype) Clock {
+            return .{ .unit = t.unit, .utc = if (e.logical_type == null) null else t.isAdjustedToUTC };
+        }
+
+        fn alike(a: Clock, b: Clock) bool {
+            return a.unit == b.unit and (a.utc orelse b.utc) == (b.utc orelse a.utc);
+        }
+    };
+
+    fn of(e: *const schema.SchemaElement) Kind {
+        const physical = e.type orelse return .unknown;
+        if (e.isNullType()) return .unknown;
+        if (decimal.kindFromSchema(e)) |k| return .{ .decimal = k.scale };
+        if (schema.isFloat16(e.*)) return .float;
+        switch (physical) {
+            .BOOLEAN => return .boolean,
+            .FLOAT, .DOUBLE => return .float,
+            .INT96 => return .int96,
+            .BYTE_ARRAY, .FIXED_LEN_BYTE_ARRAY => return .{
+                .bytes = if (e.converted_type == .INTERVAL) .interval else switch (e.effectiveLogicalType() orelse
+                    return .{ .bytes = .blob }) {
+                    .STRING, .ENUM, .JSON => .text,
+                    .UUID => .uuid,
+                    else => .blob,
+                },
+            },
+            .INT32, .INT64 => {},
+        }
+        const bits: u8 = if (physical == .INT64) 64 else 32;
+        return switch (e.effectiveLogicalType() orelse return .{ .int = .{ .bits = bits, .signed = true } }) {
+            .INTEGER => |i| .{ .int = .{ .bits = if (bits == 64) 64 else @intCast(i.bitWidth), .signed = i.isSigned } },
+            .DATE => .date,
+            .TIME => |t| .{ .time = .of(e, t) },
+            .TIMESTAMP => |t| .{ .timestamp = .of(e, t) },
+            else => .unknown,
+        };
+    }
+};
+
+/// What a column, by leaf, settled at over every file of a query, for a process that reads only some of them.
+pub const Settled = struct { column: usize, element: schema.SchemaElement };
+
+/// `metas` with every column whose files store unlike numbers declared at the one type that holds every value of them
+/// all. Integers: the wider where the signs agree, else BIGINT, and each UBIGINT value is checked as it decodes: only
+/// the types decide, never what a footer says of the values. Integers and floats: DOUBLE. DECIMALs, with integers or
+/// without: the DECIMAL of enough digits on both sides of the point, up to 38 in all. A column that has no such type
+/// stays as it is, for the binder to refuse. A field some file may leave empty is OPTIONAL in them all
+/// (`settleLevels`). Returns `metas` itself when the files agree; settling twice changes nothing. If they are only some
+/// of a query's files, `types` has what all of them settled at.
+pub fn settleAs(
+    arena: std.mem.Allocator,
+    metas: []const schema.FileMetaData,
+    types: []const Settled,
+) ![]const schema.FileMetaData {
+    return settleLevels(arena, try settleTypes(arena, metas, types));
+}
+
+/// What `metas` have to settle at if they are only some of a query's files, and all of them settled at the schema of `to`:
+/// its types, where one of these stores another. A column that can't be read as that stays, and the binder refuses it.
+pub fn towards(arena: std.mem.Allocator, metas: []const schema.FileMetaData, to: *const schema.FileMetaData) ![]const Settled {
+    var out: std.ArrayList(Settled) = .empty;
+    for (metas) |*m| if (m.schema.items.len != to.schema.items.len) return out.items;
+    var it: schema.LeafIterator = .init(to.schema.items);
+    while (it.next()) |leaf| {
+        const at = it.pos - 1;
+        for (metas) |*m| {
+            if (!sameType(&m.schema.items[at], leaf.element)) break;
+        } else continue;
+        const one: Settled = .{ .column = leaf.index, .element = leaf.element.* };
+        _ = given(arena, metas, &.{one}, leaf.index, at) catch |err| if (err == error.SchemaMismatch) continue else return err;
+        try out.append(arena, one);
+    }
+    return out.items;
+}
+
+/// The type `types` give a leaf, which must be one that each file's own settles at beside it: another process sent it.
+fn given(
+    arena: std.mem.Allocator,
+    metas: []const schema.FileMetaData,
+    types: []const Settled,
+    leaf: usize,
+    at: usize,
+) !?schema.SchemaElement {
+    const to = for (types) |t| {
+        if (t.column == leaf) break t.element;
+    } else return null;
+    // A file without rows that stores the column so.
+    var other = metas[0];
+    other.row_groups = .empty;
+    other.schema = .fromOwnedSlice(try arena.dupe(schema.SchemaElement, metas[0].schema.items));
+    retype(&other.schema.items[at], &to);
+    for (metas) |*m| {
+        const both = settled(&.{ m.*, other }, at) orelse return error.SchemaMismatch;
+        if (!sameType(&both, &to)) return error.SchemaMismatch;
+    }
+    return other.schema.items[at];
+}
+
+fn settleTypes(
+    arena: std.mem.Allocator,
+    metas: []const schema.FileMetaData,
+    types: []const Settled,
+) ![]const schema.FileMetaData {
+    if (metas.len == 0 or (types.len == 0 and agree(metas))) return metas;
+    if (types.len != 0) {
+        // The scan refuses files of unlike shapes.
+        for (metas[1..]) |*m| if (m.schema.items.len != metas[0].schema.items.len) return metas;
+        const leaves = metadata.leafCount(&metas[0]);
+        for (types) |t| if (t.column >= leaves) return error.SchemaMismatch;
+    }
+    const out = try arena.dupe(schema.FileMetaData, metas);
+    var it: schema.LeafIterator = .init(metas[0].schema.items);
+    while (it.next()) |leaf| {
+        const at = it.pos - 1;
+        const to = try given(arena, metas, types, leaf.index, at) orelse settled(metas, at) orelse continue;
+        for (out, metas) |*m, *from| {
+            const e = &from.schema.items[at];
+            if (same(e, &to)) continue;
+            if (m.schema.items.ptr == from.schema.items.ptr) {
+                m.schema = .fromOwnedSlice(try arena.dupe(schema.SchemaElement, from.schema.items));
+                m.schema_bytes = &.{};
+            }
+            retype(&m.schema.items[at], &to);
+            // Another spelling of one type is read as it is.
+            if (m.stored == null and readsApart(e, &to)) m.stored = from.schema.items;
+        }
+    }
+    return out;
+}
+
+/// Whether a chunk of `e` is to be read by `e` itself rather than by the element its column was settled at.
+fn readsApart(e: *const schema.SchemaElement, to: *const schema.SchemaElement) bool {
+    if (e.converts(to)) return true;
+    // A narrow type's decoder refuses a value past it.
+    const k = Kind.of(e);
+    return k == .int and k.int.bits < 32 and !std.meta.eql(k, Kind.of(to));
+}
+
+/// Whether some column of `read` (by leaf) in `m` is read by its file's own element and then converted, in its values
+/// or in its levels.
+pub fn converted(m: *const schema.FileMetaData, read: ?[]const bool) bool {
+    if (m.stored == null) return false;
+    var it: schema.LeafIterator = .init(m.schema.items);
+    while (it.next()) |leaf| {
+        if (read) |r| if (leaf.index >= r.len or !r[leaf.index]) continue;
+        if (m.widened(.of(leaf.index)) != null) return true;
+    }
+    return false;
+}
+
+fn retype(e: *schema.SchemaElement, to: *const schema.SchemaElement) void {
+    e.type = to.type;
+    e.type_length = to.type_length;
+    e.scale = to.scale;
+    e.precision = to.precision;
+    e.converted_type = to.converted_type;
+    e.logical_type = to.logical_type;
+    e.logical_type_raw = to.logical_type_raw;
+}
+
+/// A query binds its columns once, so a field that only some files require may be NULL for all of them, and their rows
+/// share one set of definition levels. A REPEATED field stays as each file has it.
+fn settleLevels(arena: std.mem.Allocator, metas: []const schema.FileMetaData) ![]const schema.FileMetaData {
+    if (metas.len < 2) return metas;
+    const first = metas[0].schema.items;
+    for (metas[1..]) |*m| if (m.schema.items.len != first.len) return metas;
+    if (for (metas[1..]) |*m| {
+        if (!m.sameSchemaBytes(&metas[0])) break false;
+    } else true) return metas;
+    // What a field the files disagree on becomes; null where they agree, which keeps their chunks fit to copy.
+    const spelled = try arena.alloc(?schema.FieldRepetitionType, first.len);
+    for (first, spelled, 0..) |*e, *to, at| {
+        to.* = for (metas[1..]) |*m| {
+            if (m.schema.items[at].repetition_type != e.repetition_type) break .REQUIRED;
+        } else null;
+        if (to.* != null) for (metas) |*m| if (m.schema.items[at].repetition_type) |rep| if (rep != .REQUIRED) {
+            to.* = if (to.* == .REPEATED) .REPEATED else rep;
+        };
+    }
+    var out: ?[]schema.FileMetaData = null;
+    for (metas, 0..) |*from, i| {
+        // The root is the writer's.
+        const at = for (from.schema.items[1..], spelled[1..], 1..) |*e, rep, at| {
+            if (lifts(e, rep)) break at;
+        } else continue;
+        if (out == null) out = try arena.dupe(schema.FileMetaData, metas);
+        const m = &out.?[i];
+        if (m.stored == null) m.stored = from.schema.items;
+        m.schema = .fromOwnedSlice(try arena.dupe(schema.SchemaElement, from.schema.items));
+        m.schema_bytes = &.{};
+        for (m.schema.items[at..], spelled[at..]) |*e, rep| if (lifts(e, rep)) {
+            e.repetition_type = rep.?;
+        };
+        if (from.leaf_index) |ix| {
+            m.stored_index = ix;
+            try m.indexLeaves(arena);
+        }
+    }
+    return out orelse metas;
+}
+
+fn lifts(e: *const schema.SchemaElement, to: ?schema.FieldRepetitionType) bool {
+    const rep = to orelse return false;
+    return rep != .REPEATED and e.repetition_type != rep;
+}
+
+/// Whether nothing needs settling. Also when the shapes differ, which the scan refuses.
+fn agree(metas: []const schema.FileMetaData) bool {
+    if (metas.len < 2) return true;
+    const first = metas[0].schema.items;
+    for (metas[1..]) |*m| if (m.schema.items.len != first.len) return true;
+    for (metas[1..]) |*m| {
+        if (m.sameSchemaBytes(&metas[0])) continue;
+        for (first, m.schema.items) |*a, *b| if (!same(a, b)) return false;
+    }
+    return true;
+}
+
+fn same(a: *const schema.SchemaElement, b: *const schema.SchemaElement) bool {
+    if (a.type != b.type or !a.sameAnnotation(b)) return false;
+    const x = decimal.kindFromSchema(a) orelse
+        return a.type != .FIXED_LEN_BYTE_ARRAY or a.type_length == b.type_length;
+    const y = decimal.kindFromSchema(b) orelse return true;
+    return x.scale == y.scale and x.precision == y.precision and a.type_length == b.type_length;
+}
+
+/// `same`, or an integer or text that two writers spell apart: BIGINT is INT64 with an annotation or without.
+fn sameType(a: *const schema.SchemaElement, b: *const schema.SchemaElement) bool {
+    if (same(a, b)) return true;
+    const k = Kind.of(a);
+    return (k == .int or k == .bytes) and a.type == b.type and a.type_length == b.type_length and
+        std.meta.eql(k, Kind.of(b));
+}
+
+fn settled(metas: []const schema.FileMetaData, at: usize) ?schema.SchemaElement {
+    var widest: [2]?struct { bits: u8, elem: schema.SchemaElement } = .{ null, null };
+    var float: ?schema.SchemaElement = null;
+    var dec: ?Digits = null;
+    const numbers = for (metas) |*m| switch (Kind.of(&m.schema.items[at])) {
+        .unknown => {},
+        .int, .float, .decimal => break true,
+        else => break false,
+    } else return null;
+    if (!numbers) return settledOther(metas, at);
+    for (metas) |*m| {
+        const e = &m.schema.items[at];
+        switch (Kind.of(e)) {
+            .int => |i| {
+                const w = &widest[@intFromBool(i.signed)];
+                if (w.* == null or i.bits > w.*.?.bits) w.* = .{ .bits = i.bits, .elem = e.* };
+            },
+            .float => if (float == null or e.type == .DOUBLE or float.?.type == .FIXED_LEN_BYTE_ARRAY) {
+                float = e.*;
+            },
+            .decimal => {
+                const k = decimal.kindFromSchema(e).?;
+                if (k.scale < 0 or k.precision < k.scale) return null;
+                if (dec) |*d| d.add(e, k) else dec = .of(e, k);
+            },
+            .unknown => if (!e.isNullType() and e.type != .INT32 and e.type != .INT64) return null,
+            else => return null,
+        }
+    }
+    const bits = @max(if (widest[0]) |w| w.bits else 0, if (widest[1]) |w| w.bits else 0);
+    if (dec) |*d| {
+        if (float != null) return null;
+        for (widest, [_]bool{ false, true }) |w, signed| if (w) |x| d.integer(x.bits, signed);
+        return d.element();
+    }
+    if (float) |f| {
+        // A 64-bit value that a DOUBLE would round is an error as it decodes. Beside FLOAT alone DuckDB reads an
+        // INTEGER as FLOAT, which rounds it.
+        if (f.type != .DOUBLE and bits > 16) return null;
+        if (bits == 0) return f;
+        return bare(f, .DOUBLE);
+    }
+    const unsigned = widest[0] orelse return (widest[1] orelse return null).elem;
+    if (widest[1] == null) return unsigned.elem;
+    // Also for the narrow ones, which decode to 64 bits where they are unsigned.
+    return bare(unsigned.elem, .INT64);
+}
+
+/// As `settled`, for a column that stores no numbers: the one type its files store, however each spells it. Text
+/// beside bytes is bytes, as DuckDB reads it.
+fn settledOther(metas: []const schema.FileMetaData, at: usize) ?schema.SchemaElement {
+    var out: ?schema.SchemaElement = null;
+    for (metas) |*m| {
+        const e = &m.schema.items[at];
+        const k = Kind.of(e);
+        if (k == .unknown) {
+            if (!e.isNullType()) return null;
+            continue;
+        }
+        const o = &(out orelse {
+            out = e.*;
+            continue;
+        });
+        const k0 = Kind.of(o);
+        if (std.meta.activeTag(k) != std.meta.activeTag(k0)) return null;
+        const alike = e.type == o.type and e.type_length == o.type_length and e.sameAnnotation(o);
+        switch (k) {
+            .boolean, .date, .int96 => {},
+            inline .time, .timestamp => |t, tag| {
+                const t0 = @field(k0, @tagName(tag));
+                if (!t.alike(t0)) return null;
+                if (t0.utc == null) out = e.*;
+            },
+            .bytes => |b| {
+                if (alike) continue;
+                const fixed = b == .uuid or b == .interval;
+                if (fixed or k0.bytes == .uuid or k0.bytes == .interval) return null;
+                out = bare(o.*, .BYTE_ARRAY);
+                if (b == .text and k0.bytes == .text) {
+                    out.?.logical_type = .{ .STRING = .{} };
+                    out.?.converted_type = .UTF8;
+                }
+            },
+            else => return null,
+        }
+    }
+    return out;
+}
+
+/// The DECIMAL that holds a column's DECIMALs and integers.
+const Digits = struct {
+    /// One file's element, kept where every file stores the same one.
+    elem: schema.SchemaElement,
+    alike: bool = true,
+    /// Whether INT64 holds every file's values once they have its scale: none stores them in bytes.
+    ints: bool,
+    /// Most digits before the point, and after it.
+    whole: i32,
+    scale: i32,
+
+    fn of(e: *const schema.SchemaElement, k: decimal.Kind) Digits {
+        return .{
+            .elem = e.*,
+            .ints = k.physical == .INT32 or k.physical == .INT64,
+            .whole = k.precision - k.scale,
+            .scale = k.scale,
+        };
+    }
+
+    fn add(d: *Digits, e: *const schema.SchemaElement, k: decimal.Kind) void {
+        const other = of(e, k);
+        d.alike = d.alike and e.type == d.elem.type and e.type_length == d.elem.type_length and k.scale == d.scale;
+        d.ints = d.ints and other.ints;
+        d.whole = @max(d.whole, other.whole);
+        d.scale = @max(d.scale, other.scale);
+    }
+
+    /// As DuckDB counts an integer type's digits.
+    fn integer(d: *Digits, bits: u8, signed: bool) void {
+        d.alike = false;
+        d.whole = @max(d.whole, @as(i32, switch (bits) {
+            8 => 3,
+            16 => 5,
+            32 => 10,
+            else => if (signed) 19 else 20,
+        }));
+    }
+
+    fn element(d: *const Digits) ?schema.SchemaElement {
+        const precision = d.whole + d.scale;
+        if (precision > 38) return null;
+        var out = d.elem;
+        out.precision = precision;
+        out.scale = d.scale;
+        out.converted_type = .DECIMAL;
+        out.logical_type = .{ .DECIMAL = .{ .precision = precision, .scale = d.scale } };
+        out.logical_type_raw = &.{};
+        if (!d.alike) {
+            out.type = if (d.ints and precision <= 18) .INT64 else .FIXED_LEN_BYTE_ARRAY;
+            out.type_length = if (out.type == .INT64) null else 16;
+        }
+        return out;
+    }
+};
+
+fn bare(e: schema.SchemaElement, physical: schema.Type) schema.SchemaElement {
+    var out = e;
+    out.type = physical;
+    out.type_length = null;
+    out.converted_type = null;
+    out.logical_type = null;
+    out.logical_type_raw = &.{};
+    return out;
+}
+
+const testing = std.testing;
+
+fn nameOf(k: Kind, e: *const schema.SchemaElement) []const u8 {
+    return switch (k) {
+        .int => |i| switch (i.bits) {
+            8 => if (i.signed) "TINYINT" else "UTINYINT",
+            16 => if (i.signed) "SMALLINT" else "USMALLINT",
+            32 => if (i.signed) "INTEGER" else "UINTEGER",
+            else => if (i.signed) "BIGINT" else "UBIGINT",
+        },
+        .float => if (e.type == .DOUBLE) "DOUBLE" else if (e.type == .FLOAT) "FLOAT" else "FLOAT16",
+        .boolean => "BOOLEAN",
+        .decimal => "DECIMAL",
+        .date => "DATE",
+        .time => |t| switch (t.unit) {
+            .MILLIS => if (t.utc orelse true) "TIME (milliseconds, UTC)" else "TIME (milliseconds)",
+            .MICROS => if (t.utc orelse true) "TIME (microseconds, UTC)" else "TIME (microseconds)",
+            .NANOS => if (t.utc orelse true) "TIME (nanoseconds, UTC)" else "TIME (nanoseconds)",
+        },
+        .timestamp => |t| switch (t.unit) {
+            .MILLIS => if (t.utc orelse true) "TIMESTAMP (milliseconds, UTC)" else "TIMESTAMP (milliseconds)",
+            .MICROS => if (t.utc orelse true) "TIMESTAMP (microseconds, UTC)" else "TIMESTAMP (microseconds)",
+            .NANOS => if (t.utc orelse true) "TIMESTAMP (nanoseconds, UTC)" else "TIMESTAMP (nanoseconds)",
+        },
+        .int96 => "INT96 TIMESTAMP",
+        .bytes => |b| switch (b) {
+            .text => "VARCHAR",
+            .blob => "BLOB",
+            .uuid => "UUID",
+            .interval => "INTERVAL",
+        },
+        .unknown => "an unknown type",
+    };
+}
+
+const Col = struct {
+    physical: schema.Type,
+    width: ?i32 = null,
+    logical: ?schema.LogicalType = null,
+    converted: ?schema.ConvertedType = null,
+
+    const signed16: Col = .{ .physical = .INT32, .logical = .{ .INTEGER = .{ .bitWidth = 16, .isSigned = true } } };
+    const uint16: Col = .{ .physical = .INT32, .logical = .{ .INTEGER = .{ .bitWidth = 16, .isSigned = false } } };
+    const int32: Col = .{ .physical = .INT32 };
+    const int64: Col = .{ .physical = .INT64 };
+    const uint32: Col = .{ .physical = .INT32, .logical = .{ .INTEGER = .{ .bitWidth = 32, .isSigned = false } } };
+    const millis: Col = .{ .physical = .INT64, .logical = .{ .TIMESTAMP = .{
+        .isAdjustedToUTC = false,
+        .unit = .{ .MILLIS = .{} },
+    } } };
+    const micros: Col = .{ .physical = .INT64, .logical = .{ .TIMESTAMP = .{
+        .isAdjustedToUTC = false,
+        .unit = .{ .MICROS = .{} },
+    } } };
+
+    const uint64: Col = .{ .physical = .INT64, .logical = .{ .INTEGER = .{ .bitWidth = 64, .isSigned = false } } };
+
+    /// A footer of one column `h` and one row group of 10 rows.
+    fn meta(c: Col, a: std.mem.Allocator) !schema.FileMetaData {
+        const base: schema.SchemaElement = .{
+            .type = null,
+            .type_length = null,
+            .repetition_type = null,
+            .name = "schema",
+            .num_children = 1,
+            .scale = null,
+            .precision = null,
+            .field_id = null,
+        };
+        var leaf = base;
+        leaf.type = c.physical;
+        leaf.type_length = c.width;
+        leaf.repetition_type = .OPTIONAL;
+        leaf.name = "h";
+        leaf.num_children = null;
+        leaf.logical_type = c.logical;
+        leaf.converted_type = c.converted;
+        var m: schema.FileMetaData = .{
+            .version = 2,
+            .schema = .empty,
+            .num_rows = 10,
+            .created_by = null,
+            .row_groups = .empty,
+        };
+        try m.schema.appendSlice(a, &.{ base, leaf });
+        var path: std.ArrayList([]const u8) = .empty;
+        try path.append(a, "h");
+        var columns: std.ArrayList(schema.ColumnChunk) = .empty;
+        try columns.append(a, .{ .file_path = null, .file_offset = 0, .meta_data = .{
+            .type = c.physical,
+            .encodings = .empty,
+            .path_in_schema = path,
+            .leaf = .of(0),
+            .codec = .UNCOMPRESSED,
+            .num_values = 10,
+            .total_uncompressed_size = 80,
+            .total_compressed_size = 80,
+            .data_page_offset = 4,
+            .index_page_offset = null,
+            .dictionary_page_offset = null,
+            .statistics = null,
+        } });
+        try m.row_groups.append(a, .{ .columns = columns, .total_byte_size = 80, .num_rows = 10 });
+        return m;
+    }
+};
+
+test "column types: another spelling of a type is read as it is, and a column of NULLs takes the others' type" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const a = state.allocator();
+    const bigint: Col = .{ .physical = .INT64, .logical = .{ .INTEGER = .{ .bitWidth = 64, .isSigned = true } } };
+    const nulls: Col = .{ .physical = .INT32, .logical = .{ .UNKNOWN = .{} } };
+    const date: Col = .{ .physical = .INT32, .logical = .{ .DATE = .{} } };
+    const text: Col = .{ .physical = .BYTE_ARRAY, .logical = .{ .STRING = .{} } };
+    const blob: Col = .{ .physical = .BYTE_ARRAY };
+    const fixed: Col = .{ .physical = .FIXED_LEN_BYTE_ARRAY, .width = 4 };
+    const fixed8: Col = .{ .physical = .FIXED_LEN_BYTE_ARRAY, .width = 8 };
+    const uuid: Col = .{ .physical = .FIXED_LEN_BYTE_ARRAY, .logical = .{ .UUID = .{} } };
+    const utc: Col = .{ .physical = .INT64, .logical = .{ .TIMESTAMP = .{
+        .isAdjustedToUTC = true,
+        .unit = .{ .MICROS = .{} },
+    } } };
+    const nanos: Col = .{ .physical = .INT64, .logical = .{ .TIMESTAMP = .{
+        .isAdjustedToUTC = false,
+        .unit = .{ .NANOS = .{} },
+    } } };
+    const old: Col = .{ .physical = .INT64, .converted = .TIMESTAMP_MICROS };
+    const int96: Col = .{ .physical = .INT96 };
+    const cents: Col = .{ .physical = .INT32, .logical = .{ .DECIMAL = .{ .precision = 9, .scale = 2 } } };
+    const cases = [_]struct { x: Col, y: Col, to: ?[]const u8, converted: bool = false }{
+        .{ .x = bigint, .y = .int64, .to = "BIGINT" },
+        .{ .x = nulls, .y = date, .to = "DATE", .converted = true }, // both INT32
+        .{ .x = nulls, .y = cents, .to = "DECIMAL", .converted = true },
+        .{ .x = nulls, .y = text, .to = "VARCHAR", .converted = true },
+        .{ .x = nulls, .y = .micros, .to = "TIMESTAMP (microseconds)", .converted = true },
+        .{ .x = text, .y = blob, .to = "BLOB" },
+        .{ .x = fixed, .y = fixed8, .to = "BLOB", .converted = true },
+        .{ .x = text, .y = uuid, .to = null },
+        .{ .x = date, .y = .micros, .to = null },
+        .{ .x = nulls, .y = int96, .to = "INT96 TIMESTAMP", .converted = true },
+        .{ .x = int96, .y = nanos, .to = null },
+        .{ .x = utc, .y = .micros, .to = null },
+        .{ .x = old, .y = .micros, .to = "TIMESTAMP (microseconds)" },
+        .{ .x = old, .y = utc, .to = "TIMESTAMP (microseconds, UTC)" },
+    };
+    for (cases) |c| for ([_][2]Col{ .{ c.x, c.y }, .{ c.y, c.x } }) |order| {
+        const metas = [_]schema.FileMetaData{ try order[0].meta(a), try order[1].meta(a) };
+        const out = try settleAs(a, &metas, &.{});
+        const to = c.to orelse {
+            try testing.expect(settled(&metas, 1) == null);
+            continue;
+        };
+        try testing.expect(settled(&metas, 1) != null);
+        for (out) |*m| try testing.expectEqualStrings(to, nameOf(.of(&m.schema.items[1]), &m.schema.items[1]));
+        // What is not converted keeps the paths that copy, cache or prune a chunk as its file wrote it.
+        try testing.expectEqual(c.converted, converted(&out[0], null) or converted(&out[1], null));
+    };
+    // An old annotation beside both says nothing of the other two, whichever file has it.
+    for ([_][3]Col{ .{ old, .micros, utc }, .{ .micros, old, utc }, .{ utc, .micros, old } }) |order| {
+        const metas = [_]schema.FileMetaData{ try order[0].meta(a), try order[1].meta(a), try order[2].meta(a) };
+        try testing.expect(settled(&metas, 1) == null);
+    }
+}
+
+test "column types: integers and floats settle at the type that holds both, in either file order" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const a = state.allocator();
+    const cases = [_]struct { x: Col, y: Col, to: []const u8, converts: bool }{
+        .{ .x = .int32, .y = .int64, .to = "BIGINT", .converts = true },
+        .{ .x = .uint32, .y = .int64, .to = "BIGINT", .converts = true },
+        .{ .x = .uint32, .y = .int32, .to = "BIGINT", .converts = true },
+        .{ .x = .signed16, .y = .int32, .to = "INTEGER", .converts = false },
+        .{ .x = .signed16, .y = .uint16, .to = "BIGINT", .converts = true },
+        .{ .x = .uint16, .y = .int64, .to = "BIGINT", .converts = true },
+        .{ .x = .uint32, .y = .uint64, .to = "UBIGINT", .converts = true },
+        .{ .x = .uint64, .y = .int32, .to = "BIGINT", .converts = true },
+        .{ .x = .uint64, .y = .int64, .to = "BIGINT", .converts = true },
+        .{ .x = .{ .physical = .FLOAT }, .y = .{ .physical = .DOUBLE }, .to = "DOUBLE", .converts = true },
+    };
+    for (cases) |c| for ([_][2]Col{ .{ c.x, c.y }, .{ c.y, c.x } }) |order| {
+        const metas = [_]schema.FileMetaData{ try order[0].meta(a), try order[1].meta(a) };
+        const out = try settleAs(a, &metas, &.{});
+        try testing.expect(settled(&metas, 1) != null);
+        for (out) |*m| {
+            const e = &m.schema.items[1];
+            try testing.expectEqualStrings(c.to, nameOf(.of(e), e));
+        }
+        try testing.expectEqual(c.converts, converted(&out[0], &.{true}) or converted(&out[1], &.{true}));
+        // The caller's footers are untouched, and a second settling changes nothing.
+        try testing.expectEqual(order[0].physical, metas[0].schema.items[1].type.?);
+        try testing.expectEqual(out.ptr, (try settleAs(a, out, &.{})).ptr);
+    };
+}
+
+test "column types: files read apart settle at the types all the files did" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const a = state.allocator();
+    const dec9: Col = .{ .physical = .INT32, .logical = .{ .DECIMAL = .{ .precision = 9, .scale = 2 } } };
+    const dec22: Col = .{
+        .physical = .FIXED_LEN_BYTE_ARRAY,
+        .width = 10,
+        .logical = .{ .DECIMAL = .{ .precision = 22, .scale = 3 } },
+    };
+    const nulls: Col = .{ .physical = .INT32, .logical = .{ .UNKNOWN = .{} } };
+    const text: Col = .{ .physical = .BYTE_ARRAY, .logical = .{ .STRING = .{} } };
+    const cases = [_][2]Col{
+        .{ .int32, .int64 },
+        .{ .signed16, .uint16 },
+        .{ .uint32, .uint64 },
+        .{ .{ .physical = .FLOAT }, .{ .physical = .DOUBLE } },
+        .{ .int64, .{ .physical = .DOUBLE } },
+        .{ dec9, dec22 },
+        .{ dec9, .int64 },
+        .{ nulls, text },
+        .{ nulls, .micros },
+        .{ nulls, dec9 },
+        .{ text, .{ .physical = .BYTE_ARRAY } },
+    };
+    for (cases) |c| for ([_][2]Col{ .{ c[0], c[1] }, .{ c[1], c[0] } }) |order| {
+        const metas = [_]schema.FileMetaData{ try order[0].meta(a), try order[1].meta(a) };
+        const all = try settleAs(a, &metas, &.{});
+        const types = try towards(a, &metas, &all[0]);
+        try testing.expectEqual(1, types.len);
+        for (&metas, all) |*alone, *with| {
+            const got = try settleAs(a, alone[0..1], types);
+            try testing.expect(same(&got[0].schema.items[1], &with.schema.items[1]));
+            try testing.expectEqual(with.stored == null, got[0].stored == null);
+        }
+        // Types no settling gives these files, and a column they do not have.
+        const flag: Col = .{ .physical = .BOOLEAN };
+        const bad = [_]Settled{
+            .{ .column = 1, .element = types[0].element },
+            .{ .column = 0, .element = (try flag.meta(a)).schema.items[1] },
+            .{ .column = 0, .element = (try Col.meta(.signed16, a)).schema.items[1] },
+        };
+        for (bad) |b| try testing.expectError(error.SchemaMismatch, settleAs(a, &metas, &.{b}));
+    };
+    // BIGINT as two writers spell it: nothing to send, and either spelling is the other's type.
+    const spelled: Col = .{ .physical = .INT64, .logical = .{ .INTEGER = .{ .bitWidth = 64, .isSigned = true } } };
+    const metas = [_]schema.FileMetaData{ try Col.meta(.int64, a), try spelled.meta(a) };
+    const settled_spelled = try settleAs(a, &metas, &.{});
+    try testing.expectEqual(0, (try towards(a, &metas, &settled_spelled[0])).len);
+    for (metas, [_]usize{ 1, 0 }) |m, other| {
+        const sent: Settled = .{ .column = 0, .element = metas[other].schema.items[1] };
+        _ = try settleAs(a, &.{m}, &.{sent});
+    }
+}
+
+test "column types: a DECIMAL holds the digits of every file's DECIMALs and integers, up to 38" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const a = state.allocator();
+    const dec = struct {
+        fn dec(physical: schema.Type, precision: i32, scale: i32) Col {
+            return .{ .physical = physical, .logical = .{ .DECIMAL = .{ .precision = precision, .scale = scale } } };
+        }
+    }.dec;
+    const bytes: schema.Type = .FIXED_LEN_BYTE_ARRAY;
+    const cases = [_]struct { x: Col, y: Col, to: ?struct { schema.Type, i32, i32 } }{
+        .{ .x = dec(.INT32, 4, 2), .y = dec(.INT32, 9, 2), .to = .{ .INT32, 9, 2 } },
+        .{ .x = dec(.INT32, 9, 2), .y = dec(.INT64, 18, 2), .to = .{ .INT64, 18, 2 } },
+        .{ .x = dec(.INT32, 9, 2), .y = dec(.INT32, 9, 3), .to = .{ .INT64, 10, 3 } },
+        .{ .x = dec(.INT64, 18, 2), .y = dec(bytes, 18, 2), .to = .{ bytes, 18, 2 } },
+        .{ .x = dec(.INT64, 18, 2), .y = dec(.INT32, 9, 3), .to = .{ bytes, 19, 3 } },
+        .{ .x = dec(.INT32, 4, 2), .y = .signed16, .to = .{ .INT64, 7, 2 } },
+        .{ .x = dec(.INT32, 9, 2), .y = .uint32, .to = .{ .INT64, 12, 2 } },
+        .{ .x = dec(.INT32, 9, 2), .y = .int64, .to = .{ bytes, 21, 2 } },
+        .{ .x = dec(.INT32, 9, 2), .y = .uint64, .to = .{ bytes, 22, 2 } },
+        .{ .x = dec(bytes, 38, 2), .y = dec(bytes, 38, 3), .to = null },
+        .{ .x = dec(.INT32, 9, 2), .y = .{ .physical = .DOUBLE }, .to = null },
+        .{ .x = .{ .physical = .DOUBLE }, .y = .int64, .to = .{ .DOUBLE, 0, 0 } },
+        .{ .x = .{ .physical = .FLOAT }, .y = .signed16, .to = .{ .DOUBLE, 0, 0 } },
+        .{ .x = .{ .physical = .FLOAT }, .y = .int32, .to = null },
+        .{ .x = .{ .physical = .BOOLEAN }, .y = .int64, .to = null },
+    };
+    for (cases) |c| for ([_][2]Col{ .{ c.x, c.y }, .{ c.y, c.x } }) |order| {
+        const metas = [_]schema.FileMetaData{ try order[0].meta(a), try order[1].meta(a) };
+        const out = try settleAs(a, &metas, &.{});
+        const to = c.to orelse {
+            try testing.expect(settled(&metas, 1) == null);
+            continue;
+        };
+        try testing.expect(settled(&metas, 1) != null);
+        for (out) |*m| {
+            const e = &m.schema.items[1];
+            try testing.expectEqual(to[0], e.type.?);
+            const k = decimal.kindFromSchema(e) orelse continue;
+            try testing.expectEqual([2]i32{ to[1], to[2] }, .{ k.precision, k.scale });
+        }
+        try testing.expectEqual(out.ptr, (try settleAs(a, out, &.{})).ptr);
+    };
+}
+
+test "column types: rows of files that require a field and files that may leave it empty share one set of levels" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const a = state.allocator();
+    const Rep = schema.FieldRepetitionType;
+    const file = struct {
+        /// k INT64, g { h { v INT32 } }, each as `reps` says.
+        fn file(arena: std.mem.Allocator, reps: [4]Rep) !schema.FileMetaData {
+            var m: schema.FileMetaData = .{
+                .version = 2,
+                .schema = .empty,
+                .num_rows = 0,
+                .created_by = null,
+                .row_groups = .empty,
+            };
+            const names = [_][]const u8{ "root", "k", "g", "h", "v" };
+            const types = [_]?schema.Type{ null, .INT64, null, null, .INT32 };
+            const children = [_]?i32{ 2, null, 1, 1, null };
+            for (names, types, children, 0..) |name, ty, n, i| try m.schema.append(arena, .{
+                .type = ty,
+                .type_length = null,
+                .repetition_type = if (i == 0) null else reps[i - 1],
+                .name = name,
+                .num_children = n,
+                .scale = null,
+                .precision = null,
+                .field_id = null,
+            });
+            try m.indexLeaves(arena);
+            return m;
+        }
+    }.file;
+    const r: Rep = .REQUIRED;
+    const o: Rep = .OPTIONAL;
+    const metas = [_]schema.FileMetaData{ try file(a, .{ r, r, o, r }), try file(a, .{ o, o, r, o }) };
+    const out = try settleAs(a, &metas, &.{});
+    const flat: schema.LeafId = .of(0);
+    const deep: schema.LeafId = .of(1);
+    for (out, &metas) |*m, *from| {
+        var walk: schema.LeafIterator = undefined;
+        try testing.expectEqual(1, m.leafAt(0, &walk).?.max_def);
+        try testing.expectEqual(3, m.leafAt(1, &walk).?.max_def);
+        // The pages keep the levels their file declares.
+        try testing.expectEqual(from.storedLevels(flat), m.storedLevels(flat));
+        try testing.expectEqual(from.storedLevels(deep), m.storedLevels(deep));
+    }
+    try testing.expectEqual(@as(u8, 1), out[0].widened(flat).?.lift.?.map[0]);
+    try testing.expect(out[1].widened(flat) == null);
+    // h empty: g is there all the same. v there: all three are.
+    try testing.expectEqualSlices(u8, &.{ 1, 3 }, out[0].widened(deep).?.lift.?.map[0..2]);
+    // g empty, v empty, v there, where h is always there.
+    try testing.expectEqualSlices(u8, &.{ 0, 2, 3 }, out[1].widened(deep).?.lift.?.map[0..3]);
+    try testing.expectEqual(out.ptr, (try settleAs(a, out, &.{})).ptr);
+    // Files that agree are left as they are.
+    const alike = [_]schema.FileMetaData{ metas[0], metas[0] };
+    try testing.expectEqual(@as([]const schema.FileMetaData, &alike).ptr, (try settleAs(a, &alike, &.{})).ptr);
+}

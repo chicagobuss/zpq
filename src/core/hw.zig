@@ -1,8 +1,6 @@
-//! Process-lifetime cache topology, discovered once. CPUID describes the executing x86 CPU; Linux sysfs fills in
-//! other logical CPUs and the sharing sets, without assuming a uniform topology or changing thread affinity. macOS
-//! describes its caches through sysctl, and aarch64 Linux without a sysfs line size through CTR_EL0.
-//! Unknown sizes stay zero and unknown sharing sets stay empty. Execution policy, headroom and forced paths belong
-//! to callers. See docs/hardware-execution.md for the process-wide environment overrides.
+//! How much L2 cache a worker has, found once per process. Linux says in sysfs which CPUs share one, and CPUID gives
+//! its size without a file; macOS describes its caches through sysctl. Execution policy and headroom belong to
+//! callers. See docs/hardware-execution.md for the environment variable that replaces the size.
 //! Hardware may change performance only: never row-group boundaries, page sizes, float summation blocks, merge
 //! order or anything else that reaches output bytes or float bits.
 
@@ -11,221 +9,87 @@ const builtin = @import("builtin");
 const blocking = @import("blocking.zig");
 
 /// Linux's fixed affinity mask capacity. An unrepresentable CPU is reported as unknown, never aliased to CPU 0.
-pub const cpu_capacity = std.os.linux.CPU_SETSIZE * 8;
-pub const CpuSet = std.StaticBitSet(cpu_capacity);
-pub const Level = enum { l1d, l2, l3 };
-pub const Cache = struct {
+const cpu_capacity = std.os.linux.CPU_SETSIZE * 8;
+const CpuSet = std.StaticBitSet(cpu_capacity);
+
+/// One L2 cache. Without a size it is unknown.
+const L2 = struct {
     bytes: usize = 0,
-    line_bytes: usize = 0,
     /// Logical CPUs that can share this cache, including SMT siblings. Empty when the OS provides no mapping.
     cpus: CpuSet = .empty,
-    /// CPUID's maximum sharing count when a concrete sharing set is unavailable.
+    /// The maximum sharing count when a concrete sharing set is unavailable.
     max_sharing: usize = 0,
 
-    pub fn bytesPerWorker(self: Cache) usize {
+    fn bytesPerWorker(self: L2) usize {
         return self.bytes / @max(1, if (self.cpus.count() != 0) self.cpus.count() else self.max_sharing);
     }
 };
-pub const Cpu = struct {
-    l1d: Cache = .{},
-    l2: Cache = .{},
-    l3: Cache = .{},
 
-    pub fn cache(self: *const Cpu, level: Level) *const Cache {
-        return switch (level) {
-            .l1d => &self.l1d,
-            .l2 => &self.l2,
-            .l3 => &self.l3,
-        };
-    }
+/// What a worker has on the calling thread's machine, for a test; zero is unknown. Never changes what was found.
+pub threadlocal var test_l2: ?usize = null;
+var state: std.atomic.Value(u32) = .init(0);
+var process_l2: usize = 0;
+
+/// Per-worker L2 share assumed only when discovery found none (1 MiB on x86_64 and aarch64 servers, e.g.
+/// Neoverse-N1/N2 1 MiB per core or 2 MiB SMT-2 x86_64; 256 KiB elsewhere). Performance assumption only; never
+/// changes output bytes, float bits, or DOUBLE canonical routes.
+const default_l2_bytes_per_worker: usize = switch (builtin.target.cpu.arch) {
+    .x86, .x86_64 => 1 << 20,
+    .aarch64, .aarch64_be => 1 << 20,
+    else => 256 << 10,
 };
 
-/// A calling thread's test fixture; never changes the discovered host or another query's fixture.
-pub threadlocal var test_cpu: ?Cpu = null;
-var state: std.atomic.Value(u32) = .init(0);
-var detected: [cpu_capacity]Cpu = @splat(.{});
-var process_l1d: usize = 0;
-var process_line: usize = 0;
-var process_l2: usize = 0;
-var process_l3: usize = 0;
-var process_owner_workers: usize = 0;
-const unknown: Cpu = .{};
+/// What the L2 cache holds for each worker, or `default_l2_bytes_per_worker` where that is unknown.
+pub fn l2BytesPerWorkerOrDefault() usize {
+    const bytes = l2BytesPerWorker();
+    return if (bytes == 0) default_l2_bytes_per_worker else bytes;
+}
 
-/// Diagnostics only; execution policies use the stable process-affinity minimum below.
-pub fn forCpu(id: usize) *const Cpu {
+/// The least any CPU has that the process may run on, found once. So it's the same on every core of a hybrid CPU, and
+/// idle SMT siblings count. Zero when unknown, also of one allowed CPU only.
+fn l2BytesPerWorker() usize {
+    if (builtin.is_test) if (test_l2) |bytes| return bytes;
     while (true) switch (state.load(.acquire)) {
-        2 => return if (id < detected.len) &detected[id] else &unknown,
+        2 => return process_l2,
         // Waiters sleep: a spinning worker holds a CPU the discovering thread may need.
         1 => blocking.io.futexWaitUncancelable(u32, &state.raw, 1),
         else => if (state.cmpxchgStrong(0, 1, .acq_rel, .acquire) == null) {
-            discover();
+            process_l2 = discover();
             state.store(2, .release);
             blocking.io.futexWake(u32, &state.raw, std.math.maxInt(u32));
         },
     };
 }
 
-/// Diagnostics only: the CPU on which this caller happens to execute can change between calls.
-pub fn current() *const Cpu {
-    if (test_cpu) |*cpu| return cpu;
-    return forCpu(currentId());
-}
-
-/// Stable L1 share and widest cache line in the captured affinity; zero L1 means unknown.
-pub fn l1dBytesPerWorker() usize {
-    if (test_cpu) |cpu| return cpu.l1d.bytesPerWorker();
-    _ = forCpu(0);
-    return process_l1d;
-}
-pub fn cacheLineBytes() usize {
-    if (test_cpu) |cpu| return if (cpu.l1d.line_bytes != 0) cpu.l1d.line_bytes else std.atomic.cache_line;
-    _ = forCpu(0);
-    return if (process_line != 0) process_line else std.atomic.cache_line;
-}
-
-/// Minimum per-worker L2 across the process affinity mask, captured once at discovery. Stable on hybrid CPUs and
-/// conservative about idle SMT siblings. Zero means unknown (including any unknown allowed CPU). Hardware may
-/// change performance only, never output bytes, page/row-group boundaries, float summation blocks or merge order.
-pub fn l2BytesPerWorker() usize {
-    if (test_cpu) |cpu| return cpu.l2.bytesPerWorker();
-    _ = forCpu(0);
-    return process_l2;
-}
-
-/// An explicit execution-policy fallback for hosts whose L2 could not be sized, such as a Linux VM whose sysfs
-/// lists caches without a `size`.
-pub fn l2BytesPerWorkerOr(default: usize) usize {
-    const bytes = l2BytesPerWorker();
-    return if (bytes == 0) default else bytes;
-}
-
-/// Minimum whole L3 across the captured process affinity, divided by the query's active workers. This assumes all
-/// workers compete in the smallest allowed L3 domain, conservatively ignoring any benefit from spreading domains.
-/// Unknown stays zero; scheduling cannot change this hint. Like L2 budgets, it may affect performance only.
-pub fn l3BytesPerActiveWorker(workers: usize) usize {
-    if (test_cpu) |cpu| return cpu.l3.bytes / @max(1, workers);
-    _ = forCpu(0);
-    return process_l3 / @max(1, workers);
-}
-
-/// A per-worker L2 share typical of the target architecture, for a policy that needs a size when discovery found
-/// none: a 1.25 MiB L2 shared by two SMT siblings on x86, and the 1 MiB per core of Neoverse servers and Apple
-/// efficiency clusters on aarch64. It is a performance assumption only, like every other value here.
-pub const default_l2_bytes_per_worker: usize = switch (builtin.target.cpu.arch) {
-    .x86, .x86_64 => 640 << 10,
-    .aarch64, .aarch64_be => 1 << 20,
-    else => 256 << 10,
-};
-
-fn affinityL3Minimum(cpus: []const Cpu, affinity: CpuSet) usize {
-    var minimum: usize = std.math.maxInt(usize);
-    var it = affinity.iterator(.{});
-    while (it.next()) |id| {
-        if (id >= cpus.len) return 0;
-        minimum = @min(minimum, cpus[id].l3.bytes);
-    }
-    return if (minimum == std.math.maxInt(usize)) 0 else minimum;
-}
-
-fn affinityMinimum(cpus: []const Cpu, affinity: CpuSet) usize {
-    var minimum: usize = std.math.maxInt(usize);
-    var it = affinity.iterator(.{});
-    while (it.next()) |id| {
-        if (id >= cpus.len) return 0;
-        minimum = @min(minimum, cpus[id].l2.bytesPerWorker());
-    }
-    return if (minimum == std.math.maxInt(usize)) 0 else minimum;
-}
-
-fn currentId() usize {
-    if (builtin.target.os.tag == .linux) {
-        var id: usize = 0;
-        if (std.os.linux.getcpu(&id, null) == 0) return id;
-        return cpu_capacity;
-    }
-    return 0;
-}
-
-fn discover() void {
-    const id = currentId();
-    if (id < detected.len) detected[id] = fromCpuid();
-    // The CPUs execution may use. Linux reads its affinity mask below; macOS has none, so every logical CPU.
-    var affinity: ?CpuSet = null;
-    if (builtin.target.os.tag == .linux) {
-        var buf: [4096]u8 = undefined;
-        const possible = readFile("/sys/devices/system/cpu/online", &buf);
-        const cpus = if (possible) |text| parseCpuList(text) else null;
-        if (cpus) |set| {
-            if (!scanSysfsUniform(set, &detected, id)) scanSysfs(set, &detected, id, true);
-            if (comptime builtin.target.cpu.arch == .aarch64) fillLineBytes(set, &detected, ctrLineBytes(ctrEl0()));
-        }
-    }
+fn discover() usize {
+    // The size is independent of the host, so tests can run a different cache budget on the same machine. Sharing
+    // remains the actual topology.
+    const forced = if (std.c.getenv("ZPQ_HW_L2_BYTES")) |raw| parseSize(std.mem.span(raw)) else null;
     if (comptime builtin.target.os.tag.isDarwin()) {
-        const sysctl: Sysctl = .{};
-        const cpu = fromSysctl(sysctl, detected[id]);
-        const count = @min(cpu_capacity, sysctl.int("hw.logicalcpu") orelse 1);
-        @memset(detected[0..count], cpu);
-        var all: CpuSet = .empty;
-        all.setRangeValue(.{ .start = 0, .end = count }, true);
-        affinity = all;
+        var l2 = fromSysctl(Sysctl{}, if (fromCpuid()) |found| found.l2 else .{});
+        l2.bytes = forced orelse l2.bytes;
+        return l2.bytesPerWorker();
     }
-    // Sizes are independent of the host, so tests can run a different cache budget on the same machine. Sharing
-    // remains the actual topology; a test_cpu fixture can replace that too without process-global mutation.
-    inline for (std.meta.tags(Level)) |level| {
-        const name = switch (level) {
-            .l1d => "ZPQ_HW_L1D_BYTES",
-            .l2 => "ZPQ_HW_L2_BYTES",
-            .l3 => "ZPQ_HW_L3_BYTES",
-        };
-        if (std.c.getenv(name)) |raw| if (parseSize(std.mem.span(raw))) |bytes| {
-            for (&detected) |*cpu| switch (level) {
-                .l1d => cpu.l1d.bytes = bytes,
-                .l2 => cpu.l2.bytes = bytes,
-                .l3 => cpu.l3.bytes = bytes,
-            };
-        };
-    }
-    if (builtin.target.os.tag == .linux) {
-        var mask: std.os.linux.cpu_set_t = undefined;
-        // Query the main thread's mask, not an initializing worker's possibly narrower mask.
-        if (std.os.linux.sched_getaffinity(std.os.linux.getpid(), @sizeOf(@TypeOf(mask)), &mask) == 0)
-            affinity = .{ .masks = mask };
-    }
-    if (affinity) |allowed| {
-        process_l1d = std.math.maxInt(usize);
-        var it = allowed.iterator(.{});
-        while (it.next()) |cpu_id| {
-            process_l1d = @min(process_l1d, detected[cpu_id].l1d.bytesPerWorker());
-            process_line = @max(process_line, detected[cpu_id].l1d.line_bytes);
-        }
-        if (process_l1d == std.math.maxInt(usize)) process_l1d = 0;
-        process_l2 = affinityMinimum(&detected, allowed);
-        process_l3 = affinityL3Minimum(&detected, allowed);
-        process_owner_workers = affinityOwnerWorkers(&detected, allowed) orelse 0;
-    }
+    if (comptime builtin.target.os.tag != .linux) return 0;
+    var mask: std.os.linux.cpu_set_t = undefined;
+    // Query the main thread's mask, not an initializing worker's possibly narrower mask.
+    if (std.os.linux.sched_getaffinity(std.os.linux.getpid(), @sizeOf(@TypeOf(mask)), &mask) != 0) return 0;
+    return leastShare(.{ .masks = mask }, Linux.init(), forced);
 }
 
-/// Give every CPU in `online` without a discovered L1d line `line` bytes: aarch64 Linux takes it from CTR_EL0
-/// when sysfs has no `coherency_line_size`, as some VMs' do not.
-fn fillLineBytes(online: CpuSet, out: []Cpu, line: usize) void {
-    var it = online.iterator(.{});
-    while (it.next()) |cpu| {
-        if (cpu >= out.len) continue;
-        if (out[cpu].l1d.line_bytes == 0) out[cpu].l1d.line_bytes = line;
+/// The smallest share of a worker among the CPUs in `allowed`, by what `machine` says of each cache's first one; zero
+/// when one of them is unknown. With `forced`, every cache is that large.
+fn leastShare(allowed: CpuSet, machine: anytype, forced: ?usize) usize {
+    var least: usize = std.math.maxInt(usize);
+    var left = allowed;
+    while (left.findFirstSet()) |cpu| {
+        var l2: L2 = machine.l2(cpu);
+        l2.bytes = forced orelse l2.bytes;
+        least = @min(least, l2.bytesPerWorker());
+        left.unset(cpu);
+        left = left.differenceWith(l2.cpus);
     }
-}
-
-/// The smallest data-cache line in the hierarchy, from CTR_EL0.DminLine: log2 of its length in 4-byte words.
-fn ctrLineBytes(ctr: u64) usize {
-    return @as(usize, 4) << @intCast((ctr >> 16) & 0xf);
-}
-
-fn ctrEl0() u64 {
-    if (comptime builtin.target.cpu.arch != .aarch64) return 0;
-    // Linux lets EL0 read CTR_EL0, trapping and emulating it where an erratum requires.
-    return asm volatile ("mrs %[ctr], ctr_el0"
-        : [ctr] "=r" (-> u64),
-    );
+    return if (least == std.math.maxInt(usize)) 0 else least;
 }
 
 /// macOS cache sizes by sysctl name. Integer values are 4 or 8 bytes depending on the name.
@@ -250,130 +114,65 @@ const Sysctl = struct {
     }
 };
 
-/// The cache record macOS describes, over what CPUID found. A hybrid Apple chip reports each performance level,
-/// whose L2 is shared by `cpusperl2` of its cores. Darwin maps no CPU to a level and has no affinity, so any worker
-/// may run on any level: each cache is the smallest per-worker share across levels, as the affinity minimum is
-/// elsewhere. Otherwise, and on Intel Macs, `hw.cacheconfig` gives the sharing. Apple cores run one thread each, so
-/// an unreported L1d sharing is one CPU.
-fn fromSysctl(sysctl: anytype, seed: Cpu) Cpu {
-    var out = seed;
-    const line = sysctl.int("hw.cachelinesize") orelse 0;
-    var l1d: Cache = .{};
-    var l2: Cache = .{};
+/// The L2 cache macOS describes, else `seed`, what CPUID found. A hybrid Apple chip reports each performance level,
+/// whose L2 is shared by `cpusperl2` of its cores. Darwin maps no CPU to a level and has no affinity, so any worker may
+/// run on any level: it is the one with the smallest share. Otherwise, and on Intel Macs, `hw.cacheconfig` gives the
+/// sharing.
+fn fromSysctl(sysctl: anytype, seed: L2) L2 {
+    var out: L2 = .{};
     for (0..sysctl.int("hw.nperflevels") orelse 0) |level| {
         var name: [64]u8 = undefined;
         const prefix = "hw.perflevel{d}.{s}";
         const size = std.fmt.bufPrintSentinel(&name, prefix, .{ level, "l2cachesize" }, 0) catch break;
         const bytes = sysctl.int(size) orelse continue;
         const sharing = std.fmt.bufPrintSentinel(&name, prefix, .{ level, "cpusperl2" }, 0) catch break;
-        const level_l2: Cache = .{ .bytes = bytes, .max_sharing = sysctl.int(sharing) orelse 1 };
-        if (l2.bytes == 0 or level_l2.bytesPerWorker() < l2.bytesPerWorker()) l2 = level_l2;
-        const l1d_size = std.fmt.bufPrintSentinel(&name, prefix, .{ level, "l1dcachesize" }, 0) catch break;
-        if (sysctl.int(l1d_size)) |b| if (l1d.bytes == 0 or b < l1d.bytes) {
-            l1d = .{ .bytes = b, .max_sharing = 1 };
+        const l2: L2 = .{ .bytes = bytes, .max_sharing = sysctl.int(sharing) orelse 1 };
+        if (out.bytes == 0 or l2.bytesPerWorker() < out.bytesPerWorker()) out = l2;
+    }
+    if (out.bytes == 0) if (sysctl.int("hw.l2cachesize")) |bytes| {
+        out = .{ .bytes = bytes, .max_sharing = sysctl.sharing(2) orelse 1 };
+    };
+    return if (out.bytes == 0) seed else out;
+}
+
+/// What Linux knows of each CPU's L2 cache: which CPUs share it is in sysfs, and so is its size. CPUID gives the size
+/// for the CPU this thread runs on, and where all cores are alike that is every CPU's. Linux numbers `cache/index*` in
+/// the order of CPUID's subleaves, so there one file for each cache is enough.
+const Linux = struct {
+    here: usize,
+    found: ?Cpuid,
+    alike: bool,
+
+    fn init() Linux {
+        var here: usize = 0;
+        if (std.os.linux.getcpu(&here, null) != 0) here = cpu_capacity;
+        const found = fromCpuid();
+        const alike = here < cpu_capacity and found != null and !hybrid() and cacheLevel(here, found.?.index) == 2;
+        return .{ .here = here, .found = found, .alike = alike };
+    }
+
+    fn l2(self: Linux, cpu: usize) L2 {
+        if (self.alike) if (cacheShared(cpu, self.found.?.index)) |cpus| {
+            return .{ .bytes = self.found.?.l2.bytes, .cpus = cpus };
         };
-    }
-    if (l2.bytes != 0) {
-        if (l1d.bytes != 0) out.l1d = l1d;
-        out.l2 = l2;
-    } else {
-        if (sysctl.int("hw.l1dcachesize")) |bytes| out.l1d = .{ .bytes = bytes, .max_sharing = sysctl.sharing(1) orelse 1 };
-        if (sysctl.int("hw.l2cachesize")) |bytes| out.l2 = .{ .bytes = bytes, .max_sharing = sysctl.sharing(2) orelse 1 };
-    }
-    if (sysctl.int("hw.l3cachesize")) |l3| {
-        if (l3 != 0) out.l3 = .{ .bytes = l3, .max_sharing = sysctl.sharing(3) orelse 1 };
-    }
-    for ([_]*Cache{ &out.l1d, &out.l2, &out.l3 }, [_]Cache{ seed.l1d, seed.l2, seed.l3 }) |cache, cpuid_cache| {
-        if (cache.bytes == 0) cache.* = cpuid_cache;
-        if (line != 0 and cache.bytes != 0) cache.line_bytes = line;
-    }
-    return out;
-}
-
-fn readFile(path: [:0]const u8, buf: []u8) ?[]const u8 {
-    if (builtin.target.os.tag != .linux) return null;
-    const fd = std.posix.openat(std.posix.AT.FDCWD, path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0) catch
-        return null;
-    defer _ = std.posix.system.close(fd);
-    const n = std.posix.read(fd, buf) catch return null;
-    return if (n == buf.len) null else std.mem.trim(u8, buf[0..n], " \t\r\n");
-}
-
-/// `scanSysfs`'s records from far fewer files, on x86 Linux that is not hybrid. CPUID on the seeded CPU gives each
-/// level's size and line, and Linux numbers `cache/index*` in CPUID's subleaf order, so sysfs is read only for what
-/// CPUID cannot say: which CPUs share each cache. One `shared_cpu_list` per L2 domain (an L1d shares exactly its
-/// L2's, checked on the seed), and the list and size per L3 group: about 25 files for 16 cores, where reading every
-/// CPU's caches took ~300 (~1 ms). False, with `out` as it was, when the host is not that: the caller reads every CPU.
-fn scanSysfsUniform(online: CpuSet, out: []Cpu, seeded: usize) bool {
-    if (!uniform()) return false;
-    if (seeded >= out.len or !online.isSet(seeded)) return false;
-    const index = cpuidIndexes();
-    const l1, const l2 = .{ index[0] orelse return false, index[1] orelse return false };
-    const seed = out[seeded];
-    if (seed.l1d.bytes == 0 or seed.l2.bytes == 0) return false;
-    if (cacheLevel(seeded, l2) != 2) return false;
-    if (index[2]) |l3| if (cacheLevel(seeded, l3) != 3) return false;
-    const seed_l1 = cacheShared(seeded, l1) orelse return false;
-    var done_l2: CpuSet = .empty;
-    var done_l3: CpuSet = .empty;
-    var written: CpuSet = .empty;
-    var it = online.iterator(.{});
-    while (it.next()) |cpu| {
-        if (cpu >= out.len) continue;
-        if (!done_l2.isSet(cpu)) {
-            const set = cacheShared(cpu, l2) orelse return restore(out, written, seeded, seed);
-            if (!set.isSet(cpu) or (cpu == seeded and !set.eql(seed_l1))) return restore(out, written, seeded, seed);
-            const members = set.intersectWith(online);
-            var m = members.iterator(.{});
-            while (m.next()) |c| if (c < out.len) {
-                // The seed keeps CPUID's sharing counts; the others' records, read from sysfs, have none.
-                out[c].l1d = .{ .bytes = seed.l1d.bytes, .line_bytes = seed.l1d.line_bytes, .cpus = set };
-                out[c].l2 = .{ .bytes = seed.l2.bytes, .line_bytes = seed.l2.line_bytes, .cpus = set };
-                written.set(c);
-            };
-            done_l2.setUnion(set);
-        }
-        const l3 = index[2] orelse continue;
-        if (done_l3.isSet(cpu)) continue;
-        const set = cacheShared(cpu, l3) orelse return restore(out, written, seeded, seed);
-        if (!set.isSet(cpu)) return restore(out, written, seeded, seed);
+        var out: L2 = if (self.found != null and cpu == self.here) self.found.?.l2 else .{};
         var buf: [64]u8 = undefined;
-        const bytes = if (set.isSet(seeded)) seed.l3.bytes else parseSize(cacheFile(cpu, l3, "size", &buf) orelse
-            return restore(out, written, seeded, seed)) orelse 0;
-        const members = set.intersectWith(online);
-        var m = members.iterator(.{});
-        while (m.next()) |c| if (c < out.len) {
-            out[c].l3 = .{ .bytes = bytes, .line_bytes = seed.l3.line_bytes, .cpus = set };
-            written.set(c);
-        };
-        done_l3.setUnion(set);
+        var index: u32 = 0;
+        while (cacheFile(cpu, index, "type", &buf)) |kind| : (index += 1) {
+            if (!std.mem.eql(u8, kind, "Data") and !std.mem.eql(u8, kind, "Unified")) continue;
+            if (cacheLevel(cpu, index) != 2) continue;
+            if (out.bytes == 0) if (cacheFile(cpu, index, "size", &buf)) |text| {
+                out.bytes = parseSize(text) orelse 0;
+            };
+            out.cpus = cacheShared(cpu, index) orelse .empty;
+        }
+        return out;
     }
-    out[seeded].l1d.max_sharing = seed.l1d.max_sharing;
-    out[seeded].l2.max_sharing = seed.l2.max_sharing;
-    out[seeded].l3.max_sharing = seed.l3.max_sharing;
-    return true;
-}
+};
 
-/// x86 Linux that is not hybrid (CPUID leaf 7 EDX bit 15: core types differ): where `scanSysfsUniform` applies.
-fn uniform() bool {
-    const x86 = builtin.target.cpu.arch == .x86 or builtin.target.cpu.arch == .x86_64;
-    if (comptime builtin.target.os.tag != .linux or !x86) return false;
-    return !(cpuid(0, 0)[0] >= 7 and cpuid(7, 0)[3] & (1 << 15) != 0);
-}
-
-/// Discover now, on the calling thread, where it is cheap (`scanSysfsUniform`, ~25 sysfs files): a query's first
-/// cache-sized decision is often taken inside a scan, where the other workers would wait on it. Elsewhere (hybrid
-/// x86, aarch64, macOS) the full scan reads hundreds of files, and stays lazy: paid only by a query that asks.
-pub fn discoverIfCheap() void {
-    if (uniform()) _ = forCpu(0);
-}
-
-/// Undo a partial `scanSysfsUniform`: the full scan reads into records it expects empty, the seed's CPUID one aside.
-fn restore(out: []Cpu, written: CpuSet, seeded: usize, seed: Cpu) bool {
-    var it = written.iterator(.{});
-    while (it.next()) |c| out[c] = .{};
-    out[seeded] = seed;
-    return false;
+/// Whether core types differ (CPUID leaf 7 EDX bit 15).
+fn hybrid() bool {
+    return cpuid(0, 0)[0] >= 7 and cpuid(7, 0)[3] & (1 << 15) != 0;
 }
 
 fn cacheFile(cpu: usize, index: u32, name: []const u8, buf: []u8) ?[]const u8 {
@@ -396,77 +195,13 @@ fn cacheLevel(cpu: usize, index: u32) ?u8 {
     return std.fmt.parseInt(u8, cacheFile(cpu, index, "level", &buf) orelse return null, 10) catch null;
 }
 
-/// Fill `out` for every CPU in `online` from sysfs, over whatever CPUID already put in `out[seeded]`. With `share`, a
-/// CPU that an earlier one's L1d, L2 and L3 (where it has one) all list as a sharer takes that CPU's record: it sits
-/// behind those same caches, so sysfs would describe them identically. That is an SMT sibling, and it halves the
-/// files a process opens (about 4 us each, serial, before the first query plans). The CPUID-seeded CPU lends no
-/// record, and keeps what `readSysfs` would have kept of its own: its sizes and CPUID sharing counts.
-fn scanSysfs(online: CpuSet, out: []Cpu, seeded: usize, share: bool) void {
-    var donors: CpuSet = .empty;
-    var it = online.iterator(.{});
-    next: while (it.next()) |cpu| {
-        if (cpu >= out.len) continue;
-        if (share) {
-            var prior = donors.iterator(.{});
-            while (prior.next()) |d| if (sharesAll(&out[d], cpu)) {
-                const own = out[cpu];
-                out[cpu] = out[d];
-                inline for (comptime std.meta.tags(Level)) |level| {
-                    const mine = own.cache(level);
-                    const got: *Cache = switch (level) {
-                        .l1d => &out[cpu].l1d,
-                        .l2 => &out[cpu].l2,
-                        .l3 => &out[cpu].l3,
-                    };
-                    if (mine.bytes != 0) got.bytes = mine.bytes;
-                    got.max_sharing = mine.max_sharing;
-                }
-                continue :next;
-            };
-        }
-        readSysfs(cpu, &out[cpu]);
-        if (cpu != seeded) donors.set(cpu);
-    }
-}
-
-/// Whether `cpu` shares every cache `owner` has: L1d and L2 always, L3 where `owner` has one.
-fn sharesAll(owner: *const Cpu, cpu: usize) bool {
-    if (!owner.l1d.cpus.isSet(cpu) or !owner.l2.cpus.isSet(cpu)) return false;
-    const no_l3 = owner.l3.bytes == 0 and owner.l3.cpus.count() == 0;
-    return no_l3 or owner.l3.cpus.isSet(cpu);
-}
-
-fn readSysfs(cpu: usize, out: *Cpu) void {
-    var path: [192]u8 = undefined;
-    var buf: [4096]u8 = undefined;
-    var index: usize = 0;
-    while (true) : (index += 1) {
-        const prefix = "/sys/devices/system/cpu/cpu{d}/cache/index{d}/{s}";
-        const type_path = std.fmt.bufPrintSentinel(&path, prefix, .{ cpu, index, "type" }, 0) catch return;
-        const kind = readFile(type_path, &buf) orelse break;
-        if (!std.mem.eql(u8, kind, "Data") and !std.mem.eql(u8, kind, "Unified")) continue;
-        const level_path = std.fmt.bufPrintSentinel(&path, prefix, .{ cpu, index, "level" }, 0) catch return;
-        const num = std.fmt.parseInt(u8, readFile(level_path, &buf) orelse continue, 10) catch continue;
-        const cache: *Cache = switch (num) {
-            1 => &out.l1d,
-            2 => &out.l2,
-            3 => &out.l3,
-            else => continue,
-        };
-        const size_path = std.fmt.bufPrintSentinel(&path, prefix, .{ cpu, index, "size" }, 0) catch return;
-        if (cache.bytes == 0) {
-            if (readFile(size_path, &buf)) |text| cache.bytes = parseSize(text) orelse 0;
-        }
-        const line_path = std.fmt.bufPrintSentinel(
-            &path,
-            prefix,
-            .{ cpu, index, "coherency_line_size" },
-            0,
-        ) catch return;
-        if (readFile(line_path, &buf)) |text| cache.line_bytes = std.fmt.parseInt(usize, text, 10) catch 0;
-        const share_path = std.fmt.bufPrintSentinel(&path, prefix, .{ cpu, index, "shared_cpu_list" }, 0) catch return;
-        if (readFile(share_path, &buf)) |text| cache.cpus = parseCpuList(text) orelse .empty;
-    }
+fn readFile(path: [:0]const u8, buf: []u8) ?[]const u8 {
+    if (builtin.target.os.tag != .linux) return null;
+    const fd = std.posix.openat(std.posix.AT.FDCWD, path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0) catch
+        return null;
+    defer _ = std.posix.system.close(fd);
+    const n = std.posix.read(fd, buf) catch return null;
+    return if (n == buf.len) null else std.mem.trim(u8, buf[0..n], " \t\r\n");
 }
 
 fn parseSize(text: []const u8) ?usize {
@@ -511,24 +246,20 @@ fn cpuid(leaf: u32, sub: u32) [4]u32 {
     return .{ eax, ebx, ecx, edx };
 }
 
-fn fromCpuid() Cpu {
-    var out: Cpu = .{};
-    const leaf = cacheLeaf() orelse return out;
+/// The executing CPU's L2 cache, and the CPUID subleaf that has it: on x86 Linux, its `cache/index`.
+const Cpuid = struct { l2: L2, index: u32 };
+
+fn fromCpuid() ?Cpuid {
+    const leaf = cacheLeaf() orelse return null;
     var sub: u32 = 0;
     while (sub < 32) : (sub += 1) {
         const regs = cpuid(leaf, sub);
         const kind = regs[0] & 31;
         if (kind == 0) break;
-        if (kind != 1 and kind != 3) continue;
-        const cache: *Cache = switch ((regs[0] >> 5) & 7) {
-            1 => &out.l1d,
-            2 => &out.l2,
-            3 => &out.l3,
-            else => continue,
-        };
-        cache.* = decodeLeaf(regs) orelse .{};
+        if ((kind == 1 or kind == 3) and (regs[0] >> 5) & 7 == 2)
+            return .{ .l2 = decodeLeaf(regs) orelse return null, .index = sub };
     }
-    return out;
+    return null;
 }
 
 /// The CPUID leaf that enumerates caches: AMD's extended one where present, else Intel's.
@@ -537,34 +268,17 @@ fn cacheLeaf() ?u32 {
     return if (cpuid(0, 0)[0] >= 4) 4 else null;
 }
 
-/// The CPUID subleaf of the executing CPU's L1d, L2 and L3 (null where absent): on x86 Linux, its `cache/index`.
-fn cpuidIndexes() [3]?u32 {
-    var out: [3]?u32 = @splat(null);
-    const leaf = cacheLeaf() orelse return out;
-    var sub: u32 = 0;
-    while (sub < 32) : (sub += 1) {
-        const regs = cpuid(leaf, sub);
-        const kind = regs[0] & 31;
-        if (kind == 0) break;
-        if (kind != 1 and kind != 3) continue;
-        const level = (regs[0] >> 5) & 7;
-        if (level >= 1 and level <= 3) out[level - 1] = sub;
-    }
-    return out;
-}
-
-fn decodeLeaf(regs: [4]u32) ?Cache {
+fn decodeLeaf(regs: [4]u32) ?L2 {
     var bytes = @as(usize, (regs[1] & 0xfff) + 1);
     bytes = std.math.mul(usize, bytes, ((regs[1] >> 12) & 0x3ff) + 1) catch return null;
     bytes = std.math.mul(usize, bytes, (regs[1] >> 22) + 1) catch return null;
     bytes = std.math.mul(usize, bytes, @as(usize, regs[2]) + 1) catch return null;
-    return .{ .bytes = bytes, .line_bytes = (regs[1] & 0xfff) + 1, .max_sharing = ((regs[0] >> 14) & 0xfff) + 1 };
+    return .{ .bytes = bytes, .max_sharing = ((regs[0] >> 14) & 0xfff) + 1 };
 }
 
 test "hardware cache fixtures preserve sizes, SMT sharing and noncontiguous CCD domains" {
     const l2 = decodeLeaf(.{ 3 | (2 << 5) | (1 << 14), 63 | (7 << 22), 2047, 0 }).?;
     try std.testing.expectEqual(@as(usize, 1 << 20), l2.bytes);
-    try std.testing.expectEqual(@as(usize, 64), l2.line_bytes);
     try std.testing.expectEqual(@as(usize, 512 << 10), l2.bytesPerWorker());
     try std.testing.expectEqual(@as(?usize, 1280 << 10), parseSize("1280K"));
     const domain = parseCpuList("0-7,16-23\n").?;
@@ -572,93 +286,63 @@ test "hardware cache fixtures preserve sizes, SMT sharing and noncontiguous CCD 
     try std.testing.expect(domain.isSet(23) and !domain.isSet(8));
     try std.testing.expect(parseCpuList("8-2") == null);
     try std.testing.expect(parseCpuList("0-1000000") == null);
-    test_cpu = .{ .l2 = .{ .bytes = 1280 << 10, .cpus = parseCpuList("3,19").? } };
-    defer test_cpu = null;
-    try std.testing.expectEqual(@as(usize, 640 << 10), l2BytesPerWorker());
+    const shared: L2 = .{ .bytes = 1280 << 10, .cpus = parseCpuList("3,19").? };
+    try std.testing.expectEqual(@as(usize, 640 << 10), shared.bytesPerWorker());
 }
 
 test "hardware process budget is the affinity minimum on hybrid CPUs, unknown included" {
-    const cpus = [_]Cpu{
-        .{ .l2 = .{ .bytes = 1280 << 10, .max_sharing = 2 } },
-        .{ .l2 = .{ .bytes = 2 << 20, .max_sharing = 4 } },
-        .{},
+    // Two CPUs for each of the first two caches, one alone, and one nobody knows.
+    const Machine = struct {
+        fn l2(_: @This(), cpu: usize) L2 {
+            return switch (cpu) {
+                0, 1 => .{ .bytes = 1280 << 10, .cpus = parseCpuList("0-1").? },
+                2, 3 => .{ .bytes = 2 << 20, .cpus = parseCpuList("2-5").? },
+                6 => .{ .bytes = 3 << 20, .max_sharing = 1 },
+                else => .{},
+            };
+        }
     };
-    try std.testing.expectEqual(@as(usize, 512 << 10), affinityMinimum(&cpus, parseCpuList("0-1").?));
-    try std.testing.expectEqual(@as(usize, 640 << 10), affinityMinimum(&cpus, parseCpuList("0").?));
-    try std.testing.expectEqual(@as(usize, 0), affinityMinimum(&cpus, parseCpuList("0-2").?));
-    test_cpu = .{};
-    defer test_cpu = null;
-    try std.testing.expectEqual(@as(usize, 0), l2BytesPerWorker());
-    try std.testing.expectEqual(@as(usize, 12345), l2BytesPerWorkerOr(12345));
-}
-
-test "hardware active-worker L3 hints use a stable affinity minimum, including unknown domains" {
-    const cpus = [_]Cpu{ .{ .l3 = .{ .bytes = 32 << 20 } }, .{ .l3 = .{ .bytes = 96 << 20 } }, .{} };
-    try std.testing.expectEqual(@as(usize, 32 << 20), affinityL3Minimum(&cpus, parseCpuList("0-1").?));
-    try std.testing.expectEqual(@as(usize, 96 << 20), affinityL3Minimum(&cpus, parseCpuList("1").?));
-    try std.testing.expectEqual(@as(usize, 0), affinityL3Minimum(&cpus, parseCpuList("0-2").?));
-    test_cpu = cpus[0];
-    defer test_cpu = null;
-    try std.testing.expectEqual(@as(usize, 32 << 20), l3BytesPerActiveWorker(1));
-    try std.testing.expectEqual(@as(usize, 8 << 20), l3BytesPerActiveWorker(4));
-    try std.testing.expectEqual(@as(usize, 2 << 20), l3BytesPerActiveWorker(16));
-    test_cpu = .{};
-    try std.testing.expectEqual(@as(usize, 0), l3BytesPerActiveWorker(4));
-}
-
-test "hardware discovery that shares a sibling's record finds what reading every CPU finds" {
-    if (builtin.target.os.tag != .linux) return;
-    var buf: [4096]u8 = undefined;
-    const online = parseCpuList(readFile("/sys/devices/system/cpu/online", &buf) orelse return) orelse return;
-    const full = try std.testing.allocator.alloc(Cpu, cpu_capacity);
-    defer std.testing.allocator.free(full);
-    const shared = try std.testing.allocator.alloc(Cpu, cpu_capacity);
-    defer std.testing.allocator.free(shared);
-    // Seed as discovery does, on the executing CPU and on another online one, so both roles of the seeded CPU are
-    // covered: the first online CPU is a donor candidate, a later one a recipient.
-    var seeds = online.iterator(.{});
-    var tried: usize = 0;
-    while (seeds.next()) |seed| : (tried += 1) {
-        if (tried == 3) break;
-        @memset(full, .{});
-        @memset(shared, .{});
-        full[seed] = fromCpuid();
-        shared[seed] = full[seed];
-        scanSysfs(online, full, seed, false);
-        scanSysfs(online, shared, seed, true);
-        for (full, shared, 0..) |want, got, cpu| std.testing.expect(std.meta.eql(want, got)) catch |err| {
-            std.debug.print("cpu {d} (seed {d}) differs\n", .{ cpu, seed });
-            return err;
-        };
+    for ([_]struct { []const u8, ?usize, usize }{
+        .{ "0-3", null, 512 << 10 },
+        .{ "0", null, 640 << 10 },
+        .{ "1,6", null, 640 << 10 },
+        .{ "6", null, 3 << 20 },
+        .{ "0-3,7", null, 0 },
+        // The size is replaced, also where it's unknown, and who shares it stays.
+        .{ "0-3", 4 << 20, 1 << 20 },
+        .{ "0,6", 4 << 20, 2 << 20 },
+        .{ "6-7", 4 << 20, 4 << 20 },
+        .{ "0-3", 0, 0 },
+    }) |case| {
+        errdefer std.debug.print("CPUs {s}, {?d} bytes\n", .{ case[0], case[1] });
+        try std.testing.expectEqual(case[2], leastShare(parseCpuList(case[0]).?, Machine{}, case[1]));
     }
+    try std.testing.expectEqual(@as(usize, 0), leastShare(.empty, Machine{}, null));
+    test_l2 = 0;
+    defer test_l2 = null;
+    try std.testing.expectEqual(default_l2_bytes_per_worker, l2BytesPerWorkerOrDefault());
 }
 
 test "hardware discovery from CPUID and sharing lists alone finds what reading every CPU finds" {
     if (builtin.target.os.tag != .linux) return;
-    var buf: [4096]u8 = undefined;
-    const online = parseCpuList(readFile("/sys/devices/system/cpu/online", &buf) orelse return) orelse return;
-    const full = try std.testing.allocator.alloc(Cpu, cpu_capacity);
-    defer std.testing.allocator.free(full);
-    const fast = try std.testing.allocator.alloc(Cpu, cpu_capacity);
-    defer std.testing.allocator.free(fast);
-    // CPUID describes the executing CPU, so seed the one this thread runs on, as discovery does.
-    const seed = currentId();
-    if (seed >= cpu_capacity) return;
-    @memset(full, .{});
-    @memset(fast, .{});
-    full[seed] = fromCpuid();
-    fast[seed] = full[seed];
-    scanSysfs(online, full, seed, false);
-    const seeded = fast[seed];
-    if (!scanSysfsUniform(online, fast, seed)) {
-        // Not a uniform x86 host: declined, with the records as they were for the full scan.
-        for (fast, 0..) |got, cpu| try std.testing.expect(std.meta.eql(got, if (cpu == seed) seeded else Cpu{}));
-        return;
+    var mask: std.os.linux.cpu_set_t = undefined;
+    if (std.os.linux.sched_getaffinity(0, @sizeOf(@TypeOf(mask)), &mask) != 0) return;
+    const allowed: CpuSet = .{ .masks = mask };
+    const quick: Linux = .init();
+    const files: Linux = .{ .here = cpu_capacity, .found = null, .alike = false };
+    var least: usize = std.math.maxInt(usize);
+    var it = allowed.iterator(.{});
+    while (it.next()) |cpu| {
+        errdefer std.debug.print("cpu {d}, seen from {d}\n", .{ cpu, quick.here });
+        const want = files.l2(cpu);
+        // A machine without these files has only what CPUID says of one CPU.
+        if (want.bytes == 0 or want.cpus.count() == 0) return;
+        const got = quick.l2(cpu);
+        try std.testing.expectEqual(want.bytes, got.bytes);
+        try std.testing.expect(want.cpus.isSet(cpu) and want.cpus.eql(got.cpus));
+        least = @min(least, want.bytesPerWorker());
     }
-    for (full, fast, 0..) |want, got, cpu| std.testing.expect(std.meta.eql(want, got)) catch |err| {
-        std.debug.print("cpu {d} (seed {d}) differs\n", .{ cpu, seed });
-        return err;
-    };
+    try std.testing.expectEqual(least, leastShare(allowed, quick, null));
 }
 
 /// sysctl answers by name, for `fromSysctl`.
@@ -678,114 +362,29 @@ const SysctlFixture = struct {
 test "hardware macOS sysctl takes the smallest Apple performance level and falls back to the whole-machine names" {
     // Apple M5 Pro: six "Super" cores share a 16 MiB L2, and two clusters of six "Performance" cores 8 MiB each.
     const m5: SysctlFixture = .{ .ints = &.{
-        .{ "hw.cachelinesize", 128 },
-        .{ "hw.l1dcachesize", 64 << 10 },
         .{ "hw.l2cachesize", 8 << 20 },
         .{ "hw.nperflevels", 2 },
-        .{ "hw.perflevel0.l1dcachesize", 128 << 10 },
         .{ "hw.perflevel0.l2cachesize", 16 << 20 },
         .{ "hw.perflevel0.cpusperl2", 6 },
-        .{ "hw.perflevel1.l1dcachesize", 64 << 10 },
         .{ "hw.perflevel1.l2cachesize", 8 << 20 },
         .{ "hw.perflevel1.cpusperl2", 6 },
     }, .config = &.{ 18, 1, 6 } };
-    const apple = fromSysctl(m5, .{});
-    try std.testing.expectEqual(@as(usize, 64 << 10), apple.l1d.bytesPerWorker());
-    try std.testing.expectEqual(@as(usize, (8 << 20) / 6), apple.l2.bytesPerWorker());
-    try std.testing.expectEqual(@as(usize, 128), apple.l1d.line_bytes);
-    try std.testing.expectEqual(@as(usize, 0), apple.l3.bytes);
-    const cpus = [_]Cpu{ apple, apple };
-    try std.testing.expectEqual(@as(usize, (8 << 20) / 6), affinityMinimum(&cpus, parseCpuList("0-1").?));
+    try std.testing.expectEqual(@as(usize, (8 << 20) / 6), fromSysctl(m5, .{}).bytesPerWorker());
 
-    // An Intel Mac (i7-7700HQ): no performance levels; two SMT threads share L1d and L2, eight the L3.
-    const intel: SysctlFixture = .{ .ints = &.{
-        .{ "hw.cachelinesize", 64 },
-        .{ "hw.l1dcachesize", 32 << 10 },
-        .{ "hw.l2cachesize", 256 << 10 },
-        .{ "hw.l3cachesize", 6 << 20 },
-    }, .config = &.{ 8, 2, 2, 8 } };
-    const x86 = fromSysctl(intel, .{});
-    try std.testing.expectEqual(@as(usize, 16 << 10), x86.l1d.bytesPerWorker());
-    try std.testing.expectEqual(@as(usize, 128 << 10), x86.l2.bytesPerWorker());
-    try std.testing.expectEqual(@as(usize, 6 << 20), x86.l3.bytes);
-    try std.testing.expectEqual(@as(usize, 64), x86.l2.line_bytes);
+    // An Intel Mac (i7-7700HQ): no performance levels; two SMT threads share the L2.
+    const intel: SysctlFixture = .{ .ints = &.{.{ "hw.l2cachesize", 256 << 10 }}, .config = &.{ 8, 2, 2, 8 } };
+    try std.testing.expectEqual(@as(usize, 128 << 10), fromSysctl(intel, .{}).bytesPerWorker());
 
-    // Without hw.cacheconfig a cache is one CPU's; a name sysctl lacks keeps what CPUID found.
+    // Without hw.cacheconfig a cache is one CPU's; without a size it is what CPUID found.
+    const seed: L2 = .{ .bytes = 1 << 20, .max_sharing = 2 };
     const sparse: SysctlFixture = .{ .ints = &.{.{ "hw.l2cachesize", 4 << 20 }} };
-    const seed: Cpu = .{ .l1d = .{ .bytes = 48 << 10, .line_bytes = 64, .max_sharing = 2 } };
-    const merged = fromSysctl(sparse, seed);
-    try std.testing.expectEqual(@as(usize, 4 << 20), merged.l2.bytesPerWorker());
-    try std.testing.expect(std.meta.eql(seed.l1d, merged.l1d));
+    try std.testing.expectEqual(@as(usize, 4 << 20), fromSysctl(sparse, seed).bytesPerWorker());
     try std.testing.expect(std.meta.eql(seed, fromSysctl(SysctlFixture{ .ints = &.{} }, seed)));
 }
 
-test "hardware aarch64 line size comes from CTR_EL0 only where sysfs gave none" {
-    try std.testing.expectEqual(@as(usize, 64), ctrLineBytes(0x8444c004)); // Neoverse N1
-    try std.testing.expectEqual(@as(usize, 128), ctrLineBytes(5 << 16));
-    var cpus = [_]Cpu{ .{ .l1d = .{ .bytes = 64 << 10, .line_bytes = 128 } }, .{}, .{} };
-    fillLineBytes(parseCpuList("0-1").?, &cpus, 64);
-    try std.testing.expectEqual(@as(usize, 128), cpus[0].l1d.line_bytes);
-    try std.testing.expectEqual(@as(usize, 64), cpus[1].l1d.line_bytes);
-    try std.testing.expectEqual(@as(usize, 0), cpus[2].l1d.line_bytes);
-}
-
-test "hardware discovery finds the cache line on Linux and macOS, and sizes macOS caches" {
+test "hardware discovery sizes macOS caches" {
     // Live hardware: what a host must discover. The parsing behind it runs everywhere on fixtures above.
-    const discovered = forCpu(0);
-    if (comptime builtin.target.os.tag.isDarwin()) {
-        if (std.c.getenv("ZPQ_HW_L2_BYTES") == null) try std.testing.expect(l2BytesPerWorker() != 0);
-        try std.testing.expect(discovered.l2.bytes != 0);
-        try std.testing.expectEqual(Sysctl.int(.{}, "hw.cachelinesize").?, cacheLineBytes());
-    }
-    // CPUID, sysfs or CTR_EL0 always gives Linux on these architectures a line.
-    if (comptime builtin.target.os.tag == .linux and (builtin.target.cpu.arch == .x86_64 or builtin.target.cpu.arch == .aarch64)) {
-        try std.testing.expect(process_line != 0);
-        try std.testing.expect(std.math.isPowerOfTwo(process_line));
-    }
-}
-
-/// Independent L2 domains whose L1 sharing agrees: shared cluster caches are not SMT cores.
-pub fn independentOwnerWorkers(requested: usize) usize {
-    if (test_cpu != null) return requested;
-    _ = forCpu(0);
-    return if (process_owner_workers == 0) requested else @min(requested, process_owner_workers);
-}
-
-fn affinityOwnerWorkers(cpus: []const Cpu, affinity: CpuSet) ?usize {
-    var remaining = affinity;
-    var count: usize = 0;
-    while (remaining.findFirstSet()) |id| {
-        if (id >= cpus.len) return null;
-        const domain = cpus[id].l2.cpus;
-        if (!domain.isSet(id) or !domain.eql(cpus[id].l1d.cpus)) return null;
-        const active = domain.intersectWith(affinity);
-        var it = active.iterator(.{});
-        while (it.next()) |other| {
-            if (other >= cpus.len or !domain.eql(cpus[other].l2.cpus) or
-                !domain.eql(cpus[other].l1d.cpus)) return null;
-        }
-        remaining = remaining.differenceWith(active);
-        count += 1;
-    }
-    return if (count == 0) null else count;
-}
-
-test "owner workers follow allowed L2 siblings and decline unknown or shared-cluster topology" {
-    var cpus: [4]Cpu = @splat(.{});
-    const first = parseCpuList("0,1").?;
-    const second = parseCpuList("2,3").?;
-    const all = parseCpuList("0-3").?;
-    for (&cpus, 0..) |*cpu, i| {
-        cpu.l1d.cpus = if (i < 2) first else second;
-        cpu.l2.cpus = cpu.l1d.cpus;
-    }
-    try std.testing.expectEqual(@as(?usize, 2), affinityOwnerWorkers(&cpus, all));
-    try std.testing.expectEqual(@as(?usize, 2), affinityOwnerWorkers(&cpus, parseCpuList("0,2,3").?));
-    try std.testing.expectEqual(@as(?usize, 1), affinityOwnerWorkers(&cpus, first));
-    cpus[0].l1d.cpus = .empty;
-    try std.testing.expectEqual(null, affinityOwnerWorkers(&cpus, all));
-    cpus[0].l1d.cpus = first;
-    for (&cpus) |*cpu| cpu.l2.cpus = all;
-    try std.testing.expectEqual(null, affinityOwnerWorkers(&cpus, all));
-    try std.testing.expectEqual(null, affinityOwnerWorkers(&cpus, .empty));
+    if (comptime !builtin.target.os.tag.isDarwin()) return;
+    if (std.c.getenv("ZPQ_HW_L2_BYTES") == null) try std.testing.expect(l2BytesPerWorker() != 0);
+    try std.testing.expect(fromSysctl(Sysctl{}, .{}).bytes != 0);
 }

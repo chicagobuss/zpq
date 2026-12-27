@@ -33,6 +33,20 @@ class Mismatch(Exception):
     pass
 
 
+def build_pair(candidate, base, probe):
+    observed = []
+    for role, path in (("candidate", candidate), ("base", base)):
+        version = probe([str(path), "--version", "--build-info"]).decode().strip()
+        match = re.search(r"^optimize=(debug|fast|safe|small) cpu=(\S+) strip=(true|false)$",
+                          version, re.MULTILINE)
+        if not match:
+            raise ValueError(f"{role} binary lacks build fingerprint: {path}")
+        observed.append((version, match.group()))
+    if observed[0][1] != observed[1][1]:
+        raise ValueError(f"build fingerprints differ: candidate {observed[0][1]}, base {observed[1][1]}")
+    return [version for version, _ in observed]
+
+
 def encode(value):
     return (json.dumps(value, sort_keys=True, indent=2, allow_nan=False) + "\n").encode()
 
@@ -598,7 +612,9 @@ def worker(config_path, host_name, out, deadline):
             for name, pin in host["builds"].items():
                 if digest(pin["path"], run.check) != pin["sha256"]:
                     raise Mismatch("binary checksum differs: " + name)
-                version = run.probe([pin["path"], "--version"]).decode()
+            builds = host["builds"]
+            versions = build_pair(builds["candidate"]["path"], builds["base"]["path"], run.probe)
+            for (name, pin), version in zip(builds.items(), versions):
                 if pin["sha"][:12] not in version and pin["sha"] not in version:
                     raise Mismatch("binary revision differs: " + name)
                 pin["observed_version"] = version.strip()
@@ -803,7 +819,7 @@ def fleet(config_path, host_name, out, candidate=None, base=None, budget_seconds
     package = out / "package" / "bench"
     package.mkdir(parents=True)
     (package / "__init__.py").write_bytes(b"")
-    for name in ("quick.py", "env.py", "arch_remote.sh", "arch_polars.py"):
+    for name in ("quick.py", "env.py", "arch_remote.sh", "arch_polars.py", "arch_duckdb.json", "arch_polars.json"):
         (package / name).write_bytes(Path(__file__).with_name(name).read_bytes())
     transfer([str(package.parent) + "/"], str(run_root) + "/", host_name, lock)
     manifest = read(manifest_path)

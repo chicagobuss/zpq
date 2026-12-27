@@ -64,6 +64,10 @@ pub const Request = struct {
     reject_response_header: ?[]const u8 = null,
     /// Retain the status when an error document is cut short. The caller must discard the connection.
     keep_error_status: bool = false,
+    /// Enforce the sliding-window upload send-rate floor (`Timeouts.min_rate` over 10 s). Reads leave this false.
+    check_send_rate: bool = false,
+    response_limit: ?usize = null,
+    on_body: ?OnHeaders = null,
 };
 
 pub const Response = struct {
@@ -75,6 +79,8 @@ pub const Response = struct {
     status: u16,
     headers: []const Header,
     body: []const u8,
+    /// Bytes written when streamed across multiple target slices (`body` is empty then).
+    body_len: usize = 0,
     /// The error document could not be read in full. Discard the connection and stop retrying.
     body_failure: ?Error = null,
     /// Borrowed from the request arena; used only to redact an error response.
@@ -92,6 +98,10 @@ pub const Response = struct {
         }
         return null;
     }
+
+    pub fn bodyLen(self: *const Response) usize {
+        return if (self.body.len != 0) self.body.len else self.body_len;
+    }
 };
 
 /// Send a request on an already-connected TLS conn. Drains the
@@ -104,10 +114,13 @@ pub fn sendRequest(
 ) Error!Response {
     conn.armDeadline(expectedBytes(req), req.total_ms);
     defer conn.disarmDeadline();
+    if (req.check_send_rate) conn.armSendRate();
+    defer if (req.check_send_rate) conn.disarmSendRate();
     try sendRequestBytes(arena, conn, req);
 
     return try drainBuffered(arena, conn, req.method == .HEAD, bodyCap(req), req.reject_response_header, .{
         .keep_error_status = req.keep_error_status,
+        .on_body = req.on_body,
     });
 }
 
@@ -129,6 +142,7 @@ const range_slack: usize = 64 << 10;
 /// The body `req` can be answered with: its `Range` (`bytes=a-b` or `bytes=-n`, the forms the S3 client sends) plus
 /// slack, else `max_unranged_body`. A peer claiming more is refused, never buffered.
 fn bodyCap(req: Request) usize {
+    if (req.response_limit) |limit| return limit;
     for (req.headers) |h| {
         if (!std.ascii.eqlIgnoreCase(h.name, "Range")) continue;
         if (!std.mem.startsWith(u8, h.value, "bytes=")) return max_unranged_body;
@@ -165,10 +179,25 @@ pub fn sendRequestInto(
     target: []u8,
     on_headers: ?OnHeaders,
 ) Error!Response {
-    conn.armDeadline(req.body.len +| target.len, req.total_ms);
+    return sendRequestIntoMany(arena, conn, req, &.{target}, on_headers);
+}
+
+/// Send a request and stream the response body directly across `targets` in order, with no buffer in between.
+/// When `targets.len == 1`, `Response.body` aliases `targets[0][0..content_length]`; otherwise `Response.body` is empty
+/// and `Response.bodyLen()` holds the written byte count.
+pub fn sendRequestIntoMany(
+    arena: std.mem.Allocator,
+    conn: *tls.Connection,
+    req: Request,
+    targets: []const []u8,
+    on_headers: ?OnHeaders,
+) Error!Response {
+    var cap: usize = 0;
+    for (targets) |slice| cap +|= slice.len;
+    conn.armDeadline(req.body.len +| cap, req.total_ms);
     defer conn.disarmDeadline();
     try sendRequestBytes(arena, conn, req);
-    return try drainResponseInto(arena, conn, target, on_headers, req.reject_response_header);
+    return try drainResponseIntoMany(arena, conn, targets, cap, on_headers, req.reject_response_header);
 }
 
 fn sendRequestBytes(
@@ -235,6 +264,7 @@ const BufferedResponse = struct {
     first_byte_ns: i64 = 0,
     received: usize = 0,
     keep_error_status: bool = false,
+    on_body: ?OnHeaders = null,
 };
 
 /// Takes ownership of any bytes already read while deciding whether to stream directly into a target.
@@ -288,6 +318,9 @@ fn drainBuffered(
                     body_failure = error.BodyTooLarge;
                     break;
                 }
+                // Synchronous invokes can all be in flight. Let their consumer bound the number of buffered
+                // answers before allocating the body, including when its length is unknown.
+                if (buffered.on_body) |gate| gate.f(gate.ctx);
                 // A declared body arrives into one buffer of its size, not one doubled as it grows.
                 if (content_length) |clen| try stream.ensureTotalCapacityPrecise(arena, i + 4 + clen);
                 chunked = parseTransferEncodingChunked(stream.items[0..i]);
@@ -392,6 +425,17 @@ fn statusIsBodyless(status: u16) bool {
 }
 
 fn drainResponseInto(arena: std.mem.Allocator, conn: *tls.Connection, target: []u8, on_headers: ?OnHeaders, reject_header: ?[]const u8) Error!Response {
+    return drainResponseIntoMany(arena, conn, &.{target}, target.len, on_headers, reject_header);
+}
+
+fn drainResponseIntoMany(
+    arena: std.mem.Allocator,
+    conn: *tls.Connection,
+    targets: []const []u8,
+    cap: usize,
+    on_headers: ?OnHeaders,
+    reject_header: ?[]const u8,
+) Error!Response {
     var stream: std.ArrayList(u8) = .empty;
     defer stream.deinit(arena);
 
@@ -428,7 +472,7 @@ fn drainResponseInto(arena: std.mem.Allocator, conn: *tls.Connection, target: []
             .keep_error_status = true,
         };
         stream = .empty;
-        return drainBuffered(arena, conn, false, target.len, reject_header, buffered);
+        return drainBuffered(arena, conn, false, cap, reject_header, buffered);
     }
     const headers = try parseHeaders(arena, stream.items[0..he]);
     if (reject_header) |name| for (headers) |h| {
@@ -436,23 +480,48 @@ fn drainResponseInto(arena: std.mem.Allocator, conn: *tls.Connection, target: []
     };
     const content_length = parseContentLength(stream.items[0..he]) orelse return error.BodyTruncated;
     if (parseTransferEncodingChunked(stream.items[0..he])) return error.BodyTruncated;
-    if (content_length > target.len) return error.BodyTooLarge;
+    if (content_length > cap) return error.BodyTooLarge;
+
+    var ti: usize = 0;
+    var off: usize = 0;
+    const put = struct {
+        fn into(slices: []const []u8, idx: *usize, pos: *usize, src: []const u8) void {
+            var rest = src;
+            while (rest.len > 0) {
+                while (pos.* == slices[idx.*].len) {
+                    idx.* += 1;
+                    pos.* = 0;
+                }
+                const dst = slices[idx.*][pos.*..];
+                const take = @min(rest.len, dst.len);
+                @memcpy(dst[0..take], rest[0..take]);
+                pos.* += take;
+                rest = rest[take..];
+            }
+        }
+    }.into;
 
     const body_start = he + 4;
     const initial_body = stream.items[body_start..];
     var written: usize = @min(initial_body.len, content_length);
-    if (written > 0) @memcpy(target[0..written], initial_body[0..written]);
+    if (written > 0) put(targets, &ti, &off, initial_body[0..written]);
 
     while (written < content_length) {
         var tmp: [16 * 1024]u8 = undefined;
         const n = try recvResponseBytes(conn, &tmp, received + written);
         if (n == 0) return error.BodyTruncated;
         const take = @min(n, content_length - written);
-        @memcpy(target[written..][0..take], tmp[0..take]);
+        put(targets, &ti, &off, tmp[0..take]);
         written += take;
     }
 
-    return .{ .status = status, .headers = headers, .body = target[0..written], .first_byte_ns = first_byte_ns };
+    return .{
+        .status = status,
+        .headers = headers,
+        .body = if (targets.len == 1) targets[0][0..written] else &.{},
+        .body_len = written,
+        .first_byte_ns = first_byte_ns,
+    };
 }
 
 /// `conn.recv` for a response of which `received` bytes have arrived. The peer closing (EOF, which is also how a TLS
@@ -798,6 +867,37 @@ test "a connection closed before any response byte is told apart from a truncate
     try testing.expectError(error.ClosedBeforeResponse, drainResponseInto(arena.allocator(), &conn, &target, null, null));
     const closed = drainResponse(arena.allocator(), &conn, false, max_unranged_body, null);
     try testing.expectError(error.ClosedBeforeResponse, closed);
+}
+
+test "drainResponseIntoMany scatters a body across slices and rejects truncation" {
+    const test_skip = @import("../test_skip.zig");
+    if (comptime test_skip.lacks(.posix)) return test_skip.skipNeeding(.posix, "POSIX socketpair");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var fds: [2]test_posix.fd_t = undefined;
+    const rc = test_posix.system.socketpair(test_posix.AF.UNIX, test_posix.SOCK.STREAM, 0, &fds);
+    try testing.expectEqual(test_posix.E.SUCCESS, test_posix.errno(rc));
+    defer {
+        _ = test_posix.system.close(fds[0]);
+        _ = test_posix.system.close(fds[1]);
+    }
+    var conn: tls.Connection = .{ .fd = fds[0], .tls = undefined, .allocator = testing.allocator, .plain = true };
+    var a: [3]u8 = undefined;
+    var b: [4]u8 = undefined;
+    var c: [2]u8 = undefined;
+    const targets = [_][]u8{ &a, &b, &c };
+    const ok = "HTTP/1.1 206 Partial Content\r\nContent-Length: 9\r\n\r\nabcdefghi";
+    _ = test_posix.system.write(fds[1], ok.ptr, ok.len);
+    const resp = try drainResponseIntoMany(arena.allocator(), &conn, &targets, 9, null, null);
+    try testing.expectEqual(@as(usize, 9), resp.bodyLen());
+    try testing.expectEqualStrings("abc", &a);
+    try testing.expectEqualStrings("defg", &b);
+    try testing.expectEqualStrings("hi", &c);
+    const short = "HTTP/1.1 206 Partial Content\r\nContent-Length: 9\r\n\r\nabcde";
+    _ = test_posix.system.write(fds[1], short.ptr, short.len);
+    _ = test_posix.system.shutdown(fds[1], test_posix.SHUT.WR);
+    const trunc = drainResponseIntoMany(arena.allocator(), &conn, &targets, 9, null, null);
+    try testing.expectError(error.BodyTruncated, trunc);
 }
 
 test "only a closed or reset connection counts as closed before the response; local read errors propagate" {

@@ -23,7 +23,7 @@
 //! subsequent value is `prev + delta`, where `delta` is unpacked from
 //! the current mini-block and offset by the block's min_delta.
 //!
-//! Phase 2 surface: i32 and i64.
+//! Supported physical types: i32 and i64.
 
 const std = @import("std");
 const readLe = @import("../../bytes.zig").readLe;
@@ -57,6 +57,11 @@ pub fn Decoder(comptime T: type) type {
         /// Stack copy for a group too close to the end of `bytes` to read wide from: the group itself
         /// plus the 16-byte window `paddedGroup` reads at its last value.
         const PAD_BYTES: usize = 4 * @as(usize, max_bw) + 16;
+        /// The widest that is read at all. The format allows INT32 no more than 32 bits, but DuckDB 2.0.1 takes its
+        /// differences in 64 bits and writes up to 33 if values lie more than 2^31 apart. Reading that is safe: a sum
+        /// modulo 2^32 needs only the low 32 bits of what is added, so the values are the ones that were written,
+        /// however wide their differences are. Such groups go one by one through `wideGroup`.
+        const widest: u8 = 64;
 
         bytes: []const u8,
         pos: usize,
@@ -202,7 +207,8 @@ pub fn Decoder(comptime T: type) type {
         noinline fn fastGroupsDispatch(self: *Self, bw: u8, dest: []T, groups: usize) usize {
             return switch (bw) {
                 inline 0...max_bw => |b| self.fastGroups(b, dest, groups),
-                else => unreachable,
+                // None: whoever calls this turns to `paddedGroup` then.
+                else => 0,
             };
         }
 
@@ -212,11 +218,22 @@ pub fn Decoder(comptime T: type) type {
         /// most a couple of times per page, so `bw` stays a runtime value rather than adding another
         /// unrolled copy per width to the binary.
         fn paddedGroup(self: *Self, bw: u8, dest: *[GROUP]T, count: usize) Error!void {
+            if (bw > max_bw) return self.wideGroup(bw, dest, count);
+            return self.copiedGroup(PAD_BYTES, bw, dest, count);
+        }
+
+        /// The same for a width that the format doesn't allow (`widest`), wherever the group is.
+        noinline fn wideGroup(self: *Self, bw: u8, dest: *[GROUP]T, count: usize) Error!void {
+            @branchHint(.cold);
+            return self.copiedGroup(4 * @as(usize, widest) + 16, bw, dest, count);
+        }
+
+        inline fn copiedGroup(self: *Self, comptime room: usize, bw: u8, dest: *[GROUP]T, count: usize) Error!void {
             const group_bytes: usize = 4 * @as(usize, bw);
             const avail = self.bytes.len - self.pos;
             if (avail < (count * bw + 7) / 8) return error.UnexpectedEndOfStream;
             const n = @min(avail, group_bytes);
-            var buf: [PAD_BYTES]u8 = @splat(0);
+            var buf: [room]u8 = @splat(0);
             @memcpy(buf[0..n], self.bytes[self.pos..][0..n]);
 
             const mask: u64 = if (bw == 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(bw)) - 1;
@@ -309,11 +326,15 @@ pub fn Decoder(comptime T: type) type {
         fn readNextBlock(self: *Self) Error!void {
             self.block_min_delta = try self.readZigzagT();
             if (self.pos + self.num_mini_blocks > self.bytes.len) return error.UnexpectedEndOfStream;
+            // The last block may need fewer miniblocks than it has. The others have no data, and their widths may be
+            // anything.
+            const left = self.total_value_count - self.values_emitted;
             var i: u32 = 0;
             while (i < self.num_mini_blocks) : (i += 1) {
                 const bw = self.bytes[self.pos];
-                if (bw > max_bw) return error.InvalidHeader;
-                self.mini_block_bit_widths[i] = bw;
+                const needed = @as(u64, i) * self.mini_block_size < left;
+                if (needed and bw > widest) return error.InvalidHeader;
+                self.mini_block_bit_widths[i] = if (needed) bw else 0;
                 self.pos += 1;
             }
             self.block_data_start = self.pos;
@@ -972,4 +993,89 @@ test "a malformed i64 miniblock width is rejected before its dispatcher" {
     var decoder = try Decoder(i64).init(&bytes);
     var out: [33]i64 = undefined;
     try std.testing.expectError(error.InvalidHeader, decoder.decode(&out));
+}
+
+test "widths of miniblocks that hold no value may be anything" {
+    var out: [40]i32 = undefined;
+    var want: [40]i32 = undefined;
+    for (&want, 0..) |*v, i| v.* = @intCast(i * i);
+    // Of 33 values one is in the header and 32 fill the first miniblock. The next one takes a second.
+    for ([_]usize{ 2, 33, 34 }, [_]usize{ 1, 1, 2 }) |n, needed| {
+        const enc = try encode(i32, testing.allocator, want[0..n], 128, 4);
+        defer testing.allocator.free(enc);
+        const widths = enc[6..10]; // after 128 (two bytes), 4, the count, the first value and the smallest delta
+        for (widths[needed..]) |w| try testing.expectEqual(0, w);
+        @memset(widths[needed..], 0xff);
+        // What comes behind the stream is still found.
+        const more = try std.mem.concat(testing.allocator, u8, &.{ enc, "next" });
+        defer testing.allocator.free(more);
+        var d = try Decoder(i32).init(more);
+        try testing.expectEqual(n, try d.decode(out[0..n]));
+        try testing.expectEqualSlices(i32, want[0..n], out[0..n]);
+        try testing.expectEqualStrings("next", more[d.pos..]);
+        widths[needed - 1] = 0xff;
+        var bad = try Decoder(i32).init(enc);
+        try testing.expectError(error.InvalidHeader, bad.decode(out[0..n]));
+    }
+}
+
+/// `values` as DuckDB writes them: with differences of 64 bits, each in `width` bits.
+fn encodeWide(a: std.mem.Allocator, values: []const i32, width: u8, mini_block: usize) ![]u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(a);
+    try writeUVarint(a, &buf, 4 * mini_block);
+    try writeUVarint(a, &buf, 4);
+    try writeUVarint(a, &buf, values.len);
+    try writeZigzag(i64, a, &buf, values[0]);
+    var from: usize = 1;
+    while (from < values.len) : (from += 4 * mini_block) {
+        const n = @min(4 * mini_block, values.len - from);
+        var least: i64 = std.math.maxInt(i64);
+        for (from..from + n) |i| least = @min(least, @as(i64, values[i]) - values[i - 1]);
+        try writeZigzag(i64, a, &buf, least);
+        const needed = (n + mini_block - 1) / mini_block;
+        for (0..4) |i| try buf.append(a, if (i < needed) width else 0);
+        const bits = try a.alloc(u8, needed * mini_block * width / 8);
+        defer a.free(bits);
+        @memset(bits, 0);
+        for (0..n) |i| {
+            const delta: u64 = @intCast(@as(i64, values[from + i]) - values[from + i - 1] - least);
+            for (0..@min(width, 64)) |b| {
+                const at = i * width + b;
+                bits[at / 8] |= @as(u8, @intCast(delta >> @intCast(b) & 1)) << @intCast(at % 8);
+            }
+        }
+        try buf.appendSlice(a, bits);
+    }
+    return buf.toOwnedSlice(a);
+}
+
+test "INT32 differences wider than 32 bits are read as the values they were made of" {
+    const a = testing.allocator;
+    const low = std.math.minInt(i32);
+    const high = std.math.maxInt(i32);
+    // The smallest page that takes 33 bits, and one of many blocks.
+    var many: [1000]i32 = undefined;
+    for (&many, 0..) |*v, i| v.* = switch (i % 5) {
+        0 => low + @as(i32, @intCast(i)),
+        3 => high - @as(i32, @intCast(i)),
+        else => @as(i32, @intCast(i)) - 500,
+    };
+    for ([_][]const i32{ &.{ high, low, high }, &many }) |values| {
+        for ([_]u8{ 33, 40, 57, 58, 64 }) |width| for ([_]usize{ 32, 64 }) |mini_block| {
+            const enc = try encodeWide(a, values, width, mini_block);
+            defer a.free(enc);
+            try expectDecodes(i32, enc, values, &.{100000});
+            try expectDecodes(i32, enc, values, &.{ 1, 30, 70 });
+            // Cut short in the first miniblock it is an error, as any other.
+            var short = try Decoder(i32).init(enc[0..20]);
+            var out: [1000]i32 = undefined;
+            try testing.expectError(error.UnexpectedEndOfStream, short.decode(out[0..values.len]));
+        };
+    }
+    const enc = try encodeWide(a, &.{ 1, 2 }, 65, 32);
+    defer a.free(enc);
+    var bad = try Decoder(i32).init(enc);
+    var out: [2]i32 = undefined;
+    try testing.expectError(error.InvalidHeader, bad.decode(&out));
 }

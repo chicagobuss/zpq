@@ -1,31 +1,9 @@
-//! Expression AST.
-//!
-//! Tagged-union shape — small enough that the evaluator can recurse
-//! through it directly without a comptime VM. First-slice surface:
-//!
-//!   expr  := literal | col_ref | (expr op expr) | (expr)
-//!   op    := + | - | * | /
-//!
-//! Plus an `Alias` shell at the top level so `SELECT expr AS name`
-//! survives parse → eval → encode without a separate alias map.
-//! Strings, booleans, NULL, and function calls are not supported in
-//! this slice — they land in C2 follow-ups.
-//!
-//! Type system (resolved at parse time):
-//!   - INT32 / INT64 / FLOAT / DOUBLE column refs are accepted in
-//!     arithmetic. BYTE_ARRAY / BOOLEAN are not.
-//!   - Promotion: any-int op any-int → i64, anything-with-float → f64.
-//!   - Result types of computed columns: INT64 or DOUBLE only.
-//!
-//! Compared to filter/ast.zig: this one doesn't need a `negate()`
-//! method (no boolean composition) but does need `result_type` so the
-//! caller can synthesize a schema element for the output column.
+//! What the expressions of a query are made of, whoever reads or works them out: operators and functions by name, and
+//! the number types with their ranges and their rounding. The expression itself is `syntax.Expr` as a query writes it,
+//! and `engine/meaning/bound_expr.zig` has it once its columns are known.
 
 const std = @import("std");
-const schema = @import("../schema.zig");
-const filter_ast = @import("../filter/ast.zig");
-const regex = @import("regex.zig");
-const calendar = @import("calendar.zig");
+const types = @import("../types.zig");
 
 /// Binary operators. Numeric ops (`add`/`sub`/`mul`/`div`/`mod`/`intdiv`) work on
 /// `i64` or `f64`; `concat` works on `str` and is the SQL `||`
@@ -44,41 +22,16 @@ pub const Op = enum {
     /// `-x` of a DOUBLE: the right operand with its sign bit flipped, a zero or a NaN included (`0 - x` leaves a zero's
     /// sign, and `-0.0 - x` a NaN's). The left operand is a placeholder. Negating an integer or a DECIMAL stays `0 - x`.
     neg,
-};
 
-/// The value type an expression evaluates to. Three lanes — i64, f64,
-/// str — keep the kernel matrix tractable. Numeric promotion happens
-/// at column-ref load time (i32 → i64, f32 → f64); strings stay as
-/// strings and don't mix with numerics.
-pub const Type = enum {
-    i64,
-    f64,
-    str,
-    /// Exact DECIMAL: unscaled i128 values; precision and scale ride on the node (`Expr.decSpec`).
-    dec,
-
-    /// Result type of `lhs op rhs`. Strings can only combine with
-    /// strings (concat); any cross-lane mix returns null and the
-    /// caller must surface a TypeMismatch error.
-    pub fn promote(a: Type, b: Type) ?Type {
-        if (a == .str or b == .str) {
-            if (a == .str and b == .str) return .str;
-            return null;
-        }
-        // As in SQL engines, a DOUBLE operand makes the result DOUBLE; otherwise an exact operand keeps it exact.
-        if (a == .f64 or b == .f64) return .f64;
-        if (a == .dec or b == .dec) return .dec;
-        return .i64;
-    }
-
-    /// Map back to Parquet physical type for output schema synthesis.
-    pub fn toParquet(self: Type) schema.Type {
-        return switch (self) {
-            .i64 => .INT64,
-            .f64 => .DOUBLE,
-            .str => .BYTE_ARRAY,
-            // The width follows the precision; `Dec.physical` picks it.
-            .dec => .FIXED_LEN_BYTE_ARRAY,
+    pub fn text(op: Op) []const u8 {
+        return switch (op) {
+            .add => "+",
+            .sub, .neg => "-",
+            .mul => "*",
+            .div => "/",
+            .intdiv => "//",
+            .mod => "%",
+            .concat => "||",
         };
     }
 };
@@ -139,22 +92,9 @@ pub const Dec = struct {
         return .{ .precision = @min(max_precision, @max(a.intDigits(), b.intDigits()) + scale), .scale = scale };
     }
 
-    /// sum() of this type: DECIMAL(38, s), as DuckDB and Trino give it.
-    pub fn sum(self: Dec) Dec {
-        return .{ .precision = max_precision, .scale = self.scale };
-    }
-
     /// 10^precision, the first magnitude a value of this type cannot hold.
     pub fn bound(self: Dec) i128 {
         return pow10(self.precision);
-    }
-
-    /// The narrowest physical type the parquet spec allows for this precision: INT32 to 9 digits, INT64 to 18, and
-    /// past that a 16-byte FIXED_LEN_BYTE_ARRAY (38 digits need 16 bytes).
-    pub fn physical(self: Dec) schema.Type {
-        if (self.precision <= 9) return .INT32;
-        if (self.precision <= 18) return .INT64;
-        return .FIXED_LEN_BYTE_ARRAY;
     }
 };
 
@@ -164,6 +104,13 @@ pub fn pow10(n: u8) i128 {
     return pow10_table[n];
 }
 
+/// 10^n as the doubles DuckDB multiplies and divides by (`NumericHelper::DOUBLE_POWERS_OF_TEN`), parsed, not computed.
+/// Exact to 10^22.
+pub const double_powers_of_ten = [_]f64{
+    1e0,  1e1,  1e2,  1e3,  1e4,  1e5,  1e6,  1e7,  1e8,  1e9,  1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19,
+    1e20, 1e21, 1e22, 1e23, 1e24, 1e25, 1e26, 1e27, 1e28, 1e29, 1e30, 1e31, 1e32, 1e33, 1e34, 1e35, 1e36, 1e37, 1e38,
+};
+
 /// The double nearest `sum / 10^scale`, ties to even: DuckDB's cast of a DECIMAL to DOUBLE, which is exact to the last
 /// bit (0 of 240000 probed casts differ). A quotient of at least 55 bits is cut at 53, the rest deciding the rounding
 /// with the remainder as a sticky bit; a 113-bit quotient would lose a tie plus a digit 19 places below the point.
@@ -171,7 +118,7 @@ pub fn decimalToDouble(sum: i192, scale: u8) f64 {
     if (sum == 0) return 0;
     // Two doubles held exactly (a value to 2^53, a power of ten to 10^22) divide with one rounding, to the nearest.
     if (scale <= 22 and sum >= -(1 << 53) and sum <= (1 << 53)) {
-        return @as(f64, @floatFromInt(@as(i64, @intCast(sum)))) / @as(f64, @floatFromInt(@as(i64, @intCast(pow10(scale)))));
+        return @as(f64, @floatFromInt(@as(i64, @intCast(sum)))) / double_powers_of_ten[scale];
     }
     const n: u256 = @abs(sum);
     const d: u256 = @intCast(pow10(scale));
@@ -188,94 +135,6 @@ pub fn decimalToDouble(sum: i192, scale: u8) f64 {
     if (dropped > half or (dropped == half and (sticky or m & 1 == 1))) m += 1;
     const magnitude = std.math.ldexp(@as(f64, @floatFromInt(@as(u64, @intCast(m)))), @as(i32, drop) - @as(i32, shift));
     return if (sum < 0) -magnitude else magnitude;
-}
-
-/// The DOUBLE an AVG over a DECIMAL(p, s) is, bit for bit as DuckDB 2.0 computes it from its exact sum and count (a
-/// last-bit difference flips a ROUND at a cent and a HAVING with it). Two plans compute it differently:
-///   - with no GROUP BY and no FILTER, DuckDB plans `CAST(sum AS DOUBLE) / CAST(count AS DOUBLE)`: the sum over 10^s
-///     rounded once to double (the cast is exact to the last bit), then divided by the count in double;
-///   - otherwise the aggregate finalizes it (`avg.cpp`): the sum is converted to a double from its two 64-bit words,
-///     divided by the count times the double 10^s. Up to 4 digits of precision (a SMALLINT inside) that is in double,
-///     above it in x87 `long double`, whose quotient rounds to 64 bits before the double's 53.
-/// A sum past 128 bits is no HUGEINT: DuckDB raises an overflow there, zpq answers with the mean from 113 bits.
-pub fn decimalMean(sum: i192, spec: Dec, count: i64, rewritten: bool) f64 {
-    const n: u64 = @intCast(count);
-    if (rewritten) return decimalToDouble(sum, spec.scale) / @as(f64, @floatFromInt(n));
-    const wide = std.math.cast(i128, sum) orelse return decimalMeanWide(sum, spec.scale, count);
-    const scale = hugeintAs(f64, pow10(spec.scale));
-    if (spec.precision <= 4) return @as(f64, @floatFromInt(wide)) / (@as(f64, @floatFromInt(n)) * scale);
-    return longDoubleMean(wide, n, scale);
-}
-
-/// `(long double)sum / ((long double)count * scale)` rounded to a double, as x87 computes it: the sum (the add of its two
-/// words in `Hugeint::Cast`), the product and the quotient each round to a 64-bit significand, ties to even, and the
-/// quotient rounds again to the double's 53 bits. In integers, so every target gives x86_64's bits: Zig's software f80
-/// divide, used off x86, misrounds a quotient's last bit when the numerator's significand is odd and at least the
-/// divisor's, and one bit flips a double that x87 leaves on a tie. `scale` is a positive double and `count` positive,
-/// so every value is normal and no step under- or overflows.
-pub fn longDoubleMean(sum: i128, count: u64, scale: f64) f64 {
-    std.debug.assert(count > 0 and scale >= 1);
-    if (sum == 0) return 0;
-    const bits: u64 = @bitCast(scale);
-    const e_scale: i32 = @as(i32, @intCast(bits >> 52)) - 1075;
-    const num = Extended.nearest(@abs(sum), 0);
-    const div = Extended.nearest(@as(u128, count) * ((bits & ((1 << 52) - 1)) | (1 << 52)), e_scale);
-    // The two 64-bit significands divide to 64 bits and a remainder: the numerator shifted 63 places when it is at
-    // least the divisor (a quotient in [1, 2)), else 64, puts the quotient's top bit at 63.
-    const shift: u7 = if (num.m >= div.m) 63 else 64;
-    const wide_num = @as(u128, num.m) << shift;
-    var q: Extended = .{ .m = @intCast(wide_num / div.m), .e = num.e - div.e - @as(i32, shift) };
-    q.roundUp(2 * (wide_num % div.m), div.m);
-    // To 53 bits, ties to even, as an x87 store of the 64-bit quotient to a double.
-    var m53 = q.m >> 11;
-    const low = q.m & 0x7ff;
-    if (low > 0x400 or (low == 0x400 and m53 & 1 == 1)) m53 += 1;
-    const magnitude = std.math.ldexp(@as(f64, @floatFromInt(m53)), q.e + 11);
-    return if (sum < 0) -magnitude else magnitude;
-}
-
-/// A positive x87 extended value `m * 2^e` whose 64-bit significand `m` has its top bit set.
-const Extended = struct {
-    m: u64,
-    e: i32,
-
-    /// `x * 2^e` rounded to 64 significant bits, ties to even.
-    fn nearest(x: u128, e: i32) Extended {
-        const top: u7 = @intCast(127 - @clz(x));
-        if (top < 64) return .{ .m = @intCast(x << (63 - top)), .e = e - (63 - top) };
-        const drop: u7 = top - 63;
-        var r: Extended = .{ .m = @intCast(x >> drop), .e = e + drop };
-        const rest = x & ((@as(u128, 1) << drop) - 1);
-        r.roundUp(2 * rest, @as(u128, 1) << drop);
-        return r;
-    }
-
-    /// Round up, ties to even, when the discarded part is past half a unit: `twice_rest / unit` is twice that part.
-    fn roundUp(self: *Extended, twice_rest: u128, unit: u128) void {
-        if (twice_rest < unit or (twice_rest == unit and self.m & 1 == 0)) return;
-        self.m, const carry = @addWithOverflow(self.m, 1);
-        if (carry == 1) {
-            self.m = 1 << 63;
-            self.e += 1;
-        }
-    }
-};
-
-/// `Hugeint::Cast<T>` of DuckDB: the low and the high word converted apart and added, so the only rounding is the add's
-/// (and the multiplication's, for a `double` high word; a power of ten below 2^53 words is exact in both).
-fn hugeintAs(comptime T: type, v: i128) T {
-    const lower: u64 = @truncate(@as(u128, @bitCast(v)));
-    const upper: i64 = @intCast(v >> 64);
-    const max_word: T = @floatFromInt(std.math.maxInt(u64));
-    if (upper == -1) return -@as(T, @floatFromInt(std.math.maxInt(u64) - lower)) - 1;
-    return @as(T, @floatFromInt(lower)) + @as(T, @floatFromInt(upper)) * (max_word + 1);
-}
-
-/// A mean of a sum beyond 128 bits, which DuckDB cannot make: the sum over 10^scale over the count in 113 bits.
-fn decimalMeanWide(sum: i192, scale: u8, count: i64) f64 {
-    const per: f128 = @floatFromInt(pow10(scale));
-    const mean: f128 = decimalToDouble(sum, 0) / per / @as(f128, @floatFromInt(count));
-    return @floatCast(mean);
 }
 
 /// `round(x, digits)` of a double as DuckDB computes it: round the exact value half away from zero, so a double just
@@ -335,96 +194,6 @@ const pow10_table: [Dec.max_precision + 1]i128 = blk: {
     break :blk t;
 };
 
-pub const Literal = union(enum) {
-    i64: i64,
-    f64: f64,
-    str: []const u8,
-    /// A numeric literal with a decimal point (`0.05`): exact, as SQL types it. `f` is its correctly rounded double,
-    /// for when it meets a DOUBLE operand.
-    dec: DecLit,
-
-    pub fn typeOf(self: Literal) Type {
-        return switch (self) {
-            .i64 => .i64,
-            .f64 => .f64,
-            .str => .str,
-            .dec => .dec,
-        };
-    }
-};
-
-pub const DecLit = struct {
-    unscaled: i128,
-    spec: Dec,
-    f: f64,
-};
-
-/// Column reference — resolved at parse time. `col_idx` indexes into
-/// the source file's leaf columns; `physical_type` is the on-disk
-/// Parquet type so the evaluator knows how to coerce the decoded
-/// values into one of `Type`'s two slots.
-pub const ColRef = struct {
-    col_idx: usize,
-    physical_type: schema.Type,
-    /// Promoted type (INT32/INT64 → .i64, FLOAT/DOUBLE → .f64).
-    /// Cached at parse time so eval doesn't have to recompute.
-    expr_type: Type,
-    /// INT64-physical column annotated UNSIGNED (UINT_64 / INTEGER{64,unsigned}).
-    /// The i64 lane holds the raw 64 bits; the aggregate fold reinterprets them
-    /// as u64 so sum/min/max are correct (a signed read makes 2^64-1 read -1).
-    /// ≤32-bit unsigned ints don't need this — they zero-extend at decode.
-    unsigned_64: bool = false,
-    /// INT32-physical column annotated UNSIGNED at <=32 bits. Decoders that keep such a column in the i32 lane
-    /// store its raw bits, so widening must zero-extend rather than sign-extend.
-    unsigned_32: bool = false,
-    /// The column's DECIMAL type when `expr_type == .dec`.
-    dec: ?Dec = null,
-    /// The column can hold NULL (a definition level above zero). Unknown is assumed nullable.
-    nullable: bool = true,
-    /// A DATE or TIMESTAMP column: the unit its integers count.
-    temporal: ?Temporal = null,
-    /// The TIMESTAMP is UTC-adjusted (TIMESTAMP WITH TIME ZONE): the same integers, another SQL type.
-    utc: bool = false,
-    /// A join's build column whose value another column's determines (`Fetch`): as a GROUP BY key it is dropped
-    /// when that column is a key too, and its value fetched once per group.
-    fetch: ?*const Fetch = null,
-};
-
-/// How a build column's value follows from another column's (`base`, a leaf of the probe's schema): the join's key
-/// (its build's keys are unique) is looked up and the column read at that build row (`join/lookup.zig`).
-/// A deferred payload retains the row locator until the result cut.
-pub const Fetch = struct {
-    base: usize,
-    ctx: *const anyopaque,
-    payload: usize,
-    /// The column's value at the build row whose key is `key`; null when no build row has it (a LEFT JOIN's miss).
-    /// The source's charged allocator, for page decode and batch scratch.
-    scratch: ?std.mem.Allocator = null,
-    /// Fetch retained keys together so each selected source page decodes once.
-    batch: ?*const fn (ctx: *const anyopaque, payload: usize, keys: []const ?i64, scratch: std.mem.Allocator) anyerror![]?FetchValue = null,
-    value: *const fn (ctx: *const anyopaque, payload: usize, key: i64, scratch: std.mem.Allocator) anyerror!?FetchValue,
-};
-
-/// A fetched value, by its lane: an integer (DECIMAL unscaled, a time in its unit, UINT64 as its bits), a DOUBLE, or
-/// bytes borrowed from the build or the supplied scratch.
-pub const FetchValue = union(enum) { int: i64, float: f64, bytes: []const u8 };
-
-pub const BinOp = struct {
-    op: Op,
-    left: *Expr,
-    right: *Expr,
-    /// Result type — `Type.promote(left.typeOf(), right.typeOf())`.
-    /// Cached at parse time.
-    result_type: Type,
-    /// Cached because the parser checks it on every node it builds; a recursive walk would be O(nodes) per check.
-    depth: u32,
-    /// The result's DECIMAL type when `result_type == .dec`.
-    dec: ?Dec = null,
-    /// The SQL integer type of a `mod` or `intdiv` result, where the binder proves it: the type their minimum divided by
-    /// -1 overflows in.
-    int: ?IntType = null,
-};
-
 /// Built-in scalar functions. The first slice ships only `coalesce`
 /// (replace nulls with a default). Add cases here as functions land:
 /// `abs`, `length`, `lower`, `upper`, etc. The parser routes `IDENT(...)`
@@ -459,6 +228,8 @@ pub const Func = enum {
     regexp_replace,
     /// `CAST(s AS VARCHAR)` (or TEXT, STRING) of a string: the same values, typed as text wherever they leave.
     cast_text,
+    /// `decode(b)`: a BLOB validated as UTF-8 and typed VARCHAR; invalid UTF-8 is `DecodeInvalidUtf8`.
+    decode,
     /// `abs(x)` of a number, in the argument's own type: an integer whose magnitude its column's SQL type cannot hold
     /// (`abs(-2147483648)` of an INTEGER) is an overflow error, as DuckDB's.
     abs,
@@ -509,6 +280,7 @@ pub const Func = enum {
     /// refused, as its cast depends on a session time zone zpq does not have.
     cast_date,
     cast_timestamp,
+    cast_bool,
     /// `floor(x)`, `ceil(x)` / `ceiling(x)`: a DECIMAL(p, s) gives DECIMAL(p, 0), an integer or a DOUBLE a DOUBLE.
     floor,
     ceil,
@@ -548,6 +320,23 @@ pub const Func = enum {
     chr,
     /// `repeat(s, n)`: `s` `n` times, empty for an `n` that is not positive; `n` is a constant.
     repeat,
+
+    /// The type that this function casts to, null if it does something else.
+    pub fn castTarget(func: Func) ?[]const u8 {
+        return switch (func) {
+            .cast_date => "DATE",
+            .cast_timestamp => "TIMESTAMP",
+            .cast_bool => "BOOLEAN",
+            .cast_text => "VARCHAR",
+            .cast_i8 => "TINYINT",
+            .cast_i16 => "SMALLINT",
+            .cast_i32 => "INTEGER",
+            .cast_i64 => "BIGINT",
+            .cast_double => "DOUBLE",
+            .cast_dec => "DECIMAL",
+            else => null,
+        };
+    }
 };
 
 /// The string tests `Func.str_test` stands for.
@@ -614,6 +403,202 @@ pub const Temporal = enum {
     ts_ms,
     ts_us,
     ts_ns,
+    /// A TIME: a count since midnight, of no day. No date function takes one.
+    time_ms,
+    time_us,
+    time_ns,
+
+    pub fn isTimeOfDay(self: Temporal) bool {
+        return switch (self) {
+            .date, .ts_ms, .ts_us, .ts_ns => false,
+            .time_ms, .time_us, .time_ns => true,
+        };
+    }
+};
+
+/// The arguments of a call that a function doesn't take, as far as they lead to something better to write.
+pub const Unfit = struct {
+    n: usize = 0,
+    interval: bool = false,
+    uuid: bool = false,
+    string: bool = false,
+    int_lane: bool = false,
+    /// Whether the query writes the first one, or a later one, as a text.
+    first_text: bool = false,
+    later_text: bool = false,
+
+    pub fn add(a: *Unfit, is: Comparand, constant_text: bool, int_lane: bool) void {
+        if (is == .interval) a.interval = true;
+        if (is == .uuid) a.uuid = true;
+        if (is == .string) a.string = true;
+        if (int_lane) a.int_lane = true;
+        if (constant_text and a.n == 0) a.first_text = true;
+        if (constant_text and a.n > 0) a.later_text = true;
+        a.n += 1;
+    }
+
+    /// What to write instead. Empty if nobody knows.
+    pub fn hint(a: Unfit, func: Func) []const u8 {
+        const untyped = "a constant time is typed: write DATE '2024-01-01' or\n" ++
+            "  TIMESTAMP '2024-01-01 10:00:00', not the bare text";
+        if (a.interval) return Comparand.interval_hint;
+        if (a.uuid) return switch (func) {
+            .coalesce, .least, .greatest => "UUID does not mix with another type; use CAST(u AS VARCHAR)",
+            else => "does not take UUID; use CAST(u AS VARCHAR)",
+        };
+        return switch (func) {
+            .cast_date, .cast_timestamp => if (a.n == 1 and a.first_text)
+                "the text is not a valid date or timestamp (YYYY-MM-DD [HH:MM:SS])"
+            else
+                "only a DATE, a TIMESTAMP or a constant text casts to DATE or TIMESTAMP",
+            // A VARCHAR casts to these, so it's a BLOB.
+            .cast_i8, .cast_i16, .cast_i32, .cast_i64, .cast_double => if (a.string) Comparand.blob_hint else "",
+            .make_date => if (a.n == 1 and a.int_lane)
+                "1-argument make_date does not take BIGINT, UINTEGER, or function/CAST results;\n" ++
+                    "  write CAST(epoch_ms(CAST(days AS BIGINT) * 86400000) AS DATE), or make_date(year, month, day)"
+            else if (a.n == 1 and a.first_text)
+                "make_date takes days since 1970-01-01 or (year, month, day);\n" ++
+                    "  for a date string, write DATE 'YYYY-MM-DD' or CAST('YYYY-MM-DD' AS DATE)"
+            else
+                "",
+            // The part comes first and the times after it; the other functions take the time first.
+            .date_diff, .date_trunc, .date_part => if (a.later_text) untyped else "",
+            .strftime, .epoch, .epoch_ms, .to_epoch_ms, .to_epoch_us, .to_epoch_ns, .date_name, .last_day => if (a.first_text) untyped else "",
+            else => "",
+        };
+    }
+};
+
+/// What a value is to a comparison. Numbers compare with numbers, text with text, and a date or time only with one of
+/// its own type and unit: zpq converts neither, and DuckDB refuses a number beside it.
+pub const Comparand = enum {
+    /// An integer or DECIMAL.
+    exact,
+    /// An AVG of DECIMALs: a DECIMAL that compares with another exactly, but a DOUBLE beside a FLOAT, as DuckDB's is.
+    mean,
+    float,
+    double,
+    boolean,
+    string,
+    uuid,
+    interval,
+    date,
+    ts_ms,
+    ts_us,
+    ts_ns,
+    time_ms,
+    time_us,
+    time_ns,
+
+    /// What to write where a date or time met a number.
+    pub const hint = "compare a DATE or TIMESTAMP with one of its own type (`ts > TIMESTAMP '2024-01-31 12:00:00'`)\n" ++
+        "  and a TIME with its text (`t > '12:00:00'`); epoch_us(ts) is a TIMESTAMP as a number";
+
+    /// And where a BLOB met one.
+    pub const blob_hint = "the file doesn't mark these bytes as text: compare with a text ('5'), or use TRY_CAST(decode(x) AS BIGINT)";
+
+    pub const interval_hint = "INTERVAL values can only be selected, counted, or checked for NULL";
+
+    const date_hint = "a DATE takes only - DATE (whole days) and + or - an integer; a\n" ++
+        "  TIMESTAMP takes no arithmetic: use date_diff, date_trunc or date_part";
+    const time_hint = "a TIME takes no arithmetic; compare it with its text (`t > '12:00:00'`)";
+
+    /// What to write instead of `l op r`, which have no such operator. Empty if nobody knows.
+    pub fn arithmetic(op: Op, l: Comparand, r: Comparand) []const u8 {
+        if (l == .interval or r == .interval) return interval_hint;
+        if (op == .concat) return "|| joins text; cast the other side with CAST(x AS VARCHAR)";
+        if (l.isTimeOfDay() or r.isTimeOfDay()) return time_hint;
+        if (l.isTime() and r.isTime() and op == .sub) return if (l == .date or r == .date)
+            "DuckDB gives an INTERVAL, which zpq does not compute; cast both to\n" ++
+                "  DATE for whole days, or use date_diff('unit', start, end)"
+        else
+            "DuckDB gives an INTERVAL, which zpq does not compute; use\n" ++
+                "  date_diff('unit', start, end)";
+        return if (l.isTime() or r.isTime()) date_hint else "";
+    }
+
+    /// The same for `-x`.
+    pub fn negation(x: Comparand) []const u8 {
+        return if (x == .interval) interval_hint else if (x.isTimeOfDay()) time_hint else if (x.isTime()) date_hint else "";
+    }
+
+    pub fn ofMeaning(m: types.Meaning) Comparand {
+        return switch (m) {
+            .boolean => .boolean,
+            .int, .decimal, .null_only => .exact,
+            .float => |fl| switch (fl) {
+                .f16, .f32 => .float,
+                .f64 => .double,
+            },
+            .date => .date,
+            .time => |cl| switch (cl.unit) {
+                .millis => .time_ms,
+                .micros => .time_us,
+                .nanos => .time_ns,
+            },
+            .timestamp => |cl| switch (cl.unit) {
+                .millis => .ts_ms,
+                .micros => .ts_us,
+                .nanos => .ts_ns,
+            },
+            .int96 => .ts_ns,
+            .text, .json, .binary => .string,
+            .uuid => .uuid,
+            .interval => .interval,
+        };
+    }
+
+    /// A DATE, TIMESTAMP or TIME.
+    pub fn isTime(self: Comparand) bool {
+        return switch (self) {
+            .exact, .mean, .float, .double, .boolean, .string, .uuid, .interval => false,
+            else => true,
+        };
+    }
+
+    pub fn isTimeOfDay(self: Comparand) bool {
+        return self == .time_ms or self == .time_us or self == .time_ns;
+    }
+
+    pub fn comparable(a: Comparand, b: Comparand) bool {
+        if (a == .interval or b == .interval) return false;
+        return a == b or !(a.isTime() or b.isTime() or a == .string or b == .string or a == .uuid or b == .uuid);
+    }
+
+    /// What to write in place of a comparison of two that aren't comparable, if there's something to say.
+    pub fn instead(a: Comparand, b: Comparand) []const u8 {
+        if (a == .interval or b == .interval) return interval_hint;
+        if (a == .uuid or b == .uuid)
+            return "a UUID compares only with another UUID or a UUID string literal (`u = '00000000-0000-0000-0000-000000000000'`), " ++
+                "and for `=` and `<>` with a BLOB; with a text column, write `CAST(u AS VARCHAR) = s`";
+        if (a.isTime() and b.isTime()) return if (a.isTimeOfDay() or b.isTimeOfDay())
+            "a TIME compares only with another TIME or a time literal (`t > '12:00:00'`)"
+        else if (a == .ts_ns or b == .ts_ns)
+            "to compare calendar dates, cast both sides to DATE"
+        else
+            "times compare only in one unit; cast both sides to DATE or both to TIMESTAMP";
+        return if (a.isTime() or b.isTime()) hint else "";
+    }
+
+    /// Its SQL type, where that is one.
+    pub fn name(self: Comparand) []const u8 {
+        return switch (self) {
+            .exact, .mean => "a number",
+            .float => "FLOAT",
+            .double => "DOUBLE",
+            .boolean => "BOOLEAN",
+            .string => "VARCHAR",
+            .uuid => "UUID",
+            .interval => "INTERVAL",
+            .date => "DATE",
+            .ts_ms => "TIMESTAMP_MS",
+            .ts_us => "TIMESTAMP",
+            .ts_ns => "TIMESTAMP_NS",
+            .time_ms => "TIME (milliseconds)",
+            .time_us => "TIME",
+            .time_ns => "TIME (nanoseconds)",
+        };
+    }
 };
 
 /// The units of `date_diff`, by DuckDB's names (singular or plural): it counts the boundaries of the unit between two times.
@@ -675,415 +660,6 @@ pub const DatePart = enum {
     }
 };
 
-pub const Call = struct {
-    func: Func,
-    args: []const *Expr,
-    /// Result type, resolved at parse time from the args' types.
-    result_type: Type,
-    depth: u32,
-    /// The result's DECIMAL type when `result_type == .dec`.
-    dec: ?Dec = null,
-    /// What the result stands for in time (`Expr.temporal`).
-    temporal: ?Temporal = null,
-    /// A TIMESTAMP result is UTC-adjusted (`date_trunc` or `coalesce` of UTC-adjusted values).
-    utc: bool = false,
-    /// `date_trunc`/`date_part`'s part, resolved from the literal first argument.
-    part: ?DatePart = null,
-    /// `date_diff`'s unit.
-    diff: ?DiffPart = null,
-    /// `regexp_replace`'s pattern and replacement, compiled from its literal arguments; shared read-only by workers.
-    replace: ?*const regex.Replace = null,
-    /// `regexp_extract`'s pattern, group and options, compiled likewise.
-    extract: ?*const regex.Extract = null,
-    /// `strftime`'s format, compiled from its literal second argument.
-    format: ?*const calendar.Format = null,
-    /// The SQL integer type `abs` overflows at, or a cast's target: the type of the argument the i64 lane has lost.
-    int: ?IntType = null,
-    /// A `TRY_CAST`: a value that does not convert is NULL, not an error. On `make_date` or `make_timestamp`, the
-    /// constant a `TRY_CAST` of text bound to was no date or timestamp, so the call is NULL in every row.
-    lenient: bool = false,
-    /// Which DOUBLE function a `math` call is.
-    math: ?MathFn = null,
-    /// Which test a `str_test` call is.
-    str_test: ?StrTest = null,
-    /// `regexp_matches`'s pattern and options, compiled from its literal arguments.
-    match: ?*const regex.Match = null,
-};
-
-/// Searched `CASE WHEN cond THEN value ... [ELSE value] END`: per row, the first WHEN whose condition is TRUE gives
-/// the value (UNKNOWN is not TRUE), else ELSE, else NULL. A branch is evaluated only over the rows that select it,
-/// so a fault in one no row takes (`1 / 0`) is no error. A null branch is SQL NULL.
-pub const Case = struct {
-    temporal: ?Temporal = null,
-    utc: bool = false,
-    whens: []const When,
-    else_: ?*Expr,
-    result_type: Type,
-    depth: u32,
-    /// The result's DECIMAL type when `result_type == .dec`: every non-NULL branch has this one.
-    dec: ?Dec = null,
-
-    pub const When = struct { cond: filter_ast.Filter, then: ?*Expr };
-};
-
-pub const Expr = union(enum) {
-    literal: Literal,
-    col_ref: ColRef,
-    binop: BinOp,
-    call: Call,
-    case_: Case,
-
-    pub fn typeOf(self: Expr) Type {
-        return switch (self) {
-            .literal => |l| l.typeOf(),
-            .col_ref => |c| c.expr_type,
-            .binop => |b| b.result_type,
-            .call => |c| c.result_type,
-            .case_ => |c| c.result_type,
-        };
-    }
-
-    /// The unit an integer expression counts time in: a DATE or TIMESTAMP column, or a date/time function's result.
-    /// Arithmetic leaves it, as `ts + 1` is no longer a time zpq could print as one.
-    /// How DuckDB's FLOAT typing of this expression meets zpq's DOUBLE lane, which holds every FLOAT value exactly.
-    /// `exact`: a FLOAT value as DuckDB has it: a FLOAT column, or abs, coalesce, least, greatest, floor, ceil and
-    /// CASE whose value arguments are all such (they pick or round a FLOAT to a FLOAT exactly), compared in FLOAT.
-    /// `computed`: FLOAT arithmetic, which DuckDB rounds to FLOAT at every step and does with an integer or DECIMAL
-    /// rounded to FLOAT first; zpq computes in DOUBLE, so it has other values. `none`: no FLOAT result (a DOUBLE
-    /// operand widens a FLOAT exactly, and a cast or other function reads its exact value).
-    pub const Float32 = enum { none, exact, computed };
-
-    pub fn float32(self: Expr) Float32 {
-        return switch (self) {
-            .literal => .none,
-            .col_ref => |c| if (c.expr_type == .f64 and c.physical_type == .FLOAT) .exact else .none,
-            .binop => |b| switch (picked(&.{ b.left, b.right })) {
-                .computed, .exact => .computed,
-                .none => .none,
-            },
-            .call => |c| switch (c.func) {
-                .abs, .coalesce, .least, .greatest, .floor, .ceil => picked(c.args),
-                .round => switch (picked(c.args)) {
-                    .exact, .computed => .computed,
-                    .none => .none,
-                },
-                else => for (c.args) |arg| {
-                    if (arg.float32() == .computed) break .computed;
-                } else .none,
-            },
-            .case_ => |k| blk: {
-                var mix: Mix = .{};
-                for (k.whens) |w| if (w.then) |t| mix.add(t);
-                if (k.else_) |x| mix.add(x);
-                break :blk mix.result();
-            },
-        };
-    }
-
-    /// Value arguments meeting in one type (arithmetic's operands, coalesce's, CASE's): FLOAT values alone stay
-    /// `exact`; one beside an integer or DECIMAL is `computed` (DuckDB rounds those to FLOAT); beside a DOUBLE, none.
-    const Mix = struct {
-        computed: bool = false,
-        exact: bool = false,
-        other: bool = false,
-        double: bool = false,
-
-        fn add(m: *Mix, e: *const Expr) void {
-            switch (e.float32()) {
-                .computed => m.computed = true,
-                .exact => m.exact = true,
-                .none => if (e.typeOf() == .f64) {
-                    m.double = true;
-                } else {
-                    m.other = true;
-                },
-            }
-        }
-
-        fn result(m: Mix) Float32 {
-            if (m.computed) return .computed;
-            if (!m.exact or m.double) return .none;
-            return if (m.other) .computed else .exact;
-        }
-    };
-
-    fn picked(args: []const *const Expr) Float32 {
-        var mix: Mix = .{};
-        for (args) |arg| mix.add(arg);
-        return mix.result();
-    }
-
-    pub fn temporal(self: Expr) ?Temporal {
-        return switch (self) {
-            .col_ref => |c| c.temporal,
-            .call => |c| c.temporal,
-            .case_ => |c| c.temporal,
-            .literal, .binop => null,
-        };
-    }
-
-    /// INT96 shares the exact integer lane with DECIMAL but counts nanoseconds.
-    pub fn isInt96(self: Expr) bool {
-        return self.temporal() == .ts_ns and self.typeOf() == .dec;
-    }
-
-    /// Whether the TIMESTAMP this expression stands for is UTC-adjusted.
-    pub fn isUtc(self: Expr) bool {
-        return switch (self) {
-            .col_ref => |c| c.utc,
-            .call => |c| c.utc,
-            .case_ => |c| c.utc,
-            .literal, .binop => false,
-        };
-    }
-
-    /// The Parquet leaf a computed date or timestamp is written as, exported as and printed by: a DATE as INT32, a
-    /// TIMESTAMP as INT64 in its unit (UTC-adjusted or not), where the i64 lane alone says nothing.
-    pub fn temporalElement(self: Expr) ?schema.SchemaElement {
-        const t = self.temporal() orelse return null;
-        var elem: schema.SchemaElement = .{
-            .type = if (t == .date) .INT32 else .INT64,
-            .type_length = null,
-            .repetition_type = .OPTIONAL,
-            .name = "",
-            .num_children = null,
-            .scale = null,
-            .precision = null,
-            .field_id = null,
-        };
-        switch (t) {
-            .date => {
-                elem.converted_type = .DATE;
-                elem.logical_type = .{ .DATE = .{} };
-            },
-            .ts_ms, .ts_us, .ts_ns => {
-                // The legacy converted types mean UTC-adjusted: a plain TIMESTAMP carries the logical type alone.
-                elem.converted_type = if (!self.isUtc()) null else switch (t) {
-                    .ts_ms => .TIMESTAMP_MILLIS,
-                    .ts_us => .TIMESTAMP_MICROS,
-                    else => null,
-                };
-                elem.logical_type = .{ .TIMESTAMP = .{ .isAdjustedToUTC = self.isUtc(), .unit = switch (t) {
-                    .ts_ms => .{ .MILLIS = .{} },
-                    .ts_us => .{ .MICROS = .{} },
-                    else => .{ .NANOS = .{} },
-                } } };
-            },
-        }
-        return elem;
-    }
-
-    /// The DECIMAL type this expression's values have in exact arithmetic: its own for a DECIMAL expression, the
-    /// integer widening for an integer one (INTEGER-sized columns and literals to 10 digits, BOOLEAN to 1, the rest to
-    /// BIGINT's 19); null for DOUBLE and strings, which never become exact.
-    pub fn decSpec(self: Expr) ?Dec {
-        return switch (self.typeOf()) {
-            .dec => switch (self) {
-                .literal => |l| l.dec.spec,
-                .col_ref => |c| c.dec.?,
-                .binop => |b| b.dec.?,
-                .call => |c| c.dec.?,
-                .case_ => |c| c.dec.?,
-            },
-            .i64 => switch (self) {
-                .literal => |l| Dec.ofInt(if (std.math.cast(i32, l.i64) != null) 10 else 19),
-                .col_ref => |c| switch (c.physical_type) {
-                    .INT32 => Dec.ofInt(10),
-                    .BOOLEAN => Dec.ofInt(1),
-                    else => Dec.ofInt(if (c.unsigned_64) 20 else 19),
-                },
-                else => Dec.ofInt(19),
-            },
-            .f64, .str => null,
-        };
-    }
-
-    /// Tree height, which `parser.MAX_EXPR_DEPTH` bounds alongside the parser's own recursion: it sets how many full
-    /// intermediate columns are live at once.
-    pub fn depth(self: Expr) u32 {
-        return switch (self) {
-            .literal, .col_ref => 1,
-            .binop => |b| b.depth,
-            .call => |c| c.depth,
-            .case_ => |c| c.depth,
-        };
-    }
-
-    /// Whether `a` and `b` are the same bound expression: the same columns, operators, functions and literals, the
-    /// literals compared by their exact value (a string's bytes, a DECIMAL's unscaled digits and type, a double's
-    /// bits). What GROUP BY binding compares, never the text either was written as.
-    pub fn eql(a: Expr, b: Expr) bool {
-        if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
-        return switch (a) {
-            .literal => |la| switch (la) {
-                .i64 => |v| b.literal == .i64 and b.literal.i64 == v,
-                .f64 => |v| b.literal == .f64 and @as(u64, @bitCast(b.literal.f64)) == @as(u64, @bitCast(v)),
-                .str => |v| b.literal == .str and std.mem.eql(u8, b.literal.str, v),
-                .dec => |v| b.literal == .dec and b.literal.dec.unscaled == v.unscaled and
-                    std.meta.eql(b.literal.dec.spec, v.spec),
-            },
-            .col_ref => |ca| ca.col_idx == b.col_ref.col_idx,
-            .binop => |ba| ba.op == b.binop.op and ba.left.eql(b.binop.left.*) and ba.right.eql(b.binop.right.*),
-            .call => |ca| blk: {
-                if (ca.func != b.call.func or ca.args.len != b.call.args.len) break :blk false;
-                for (ca.args, b.call.args) |x, y| if (!x.eql(y.*)) break :blk false;
-                break :blk true;
-            },
-            .case_ => |ca| blk: {
-                const cb = b.case_;
-                if (ca.whens.len != cb.whens.len or !optEql(ca.else_, cb.else_)) break :blk false;
-                for (ca.whens, cb.whens) |x, y| {
-                    if (!filter_ast.eql(x.cond, y.cond) or !optEql(x.then, y.then)) break :blk false;
-                }
-                break :blk true;
-            },
-        };
-    }
-
-    fn optEql(a: ?*Expr, b: ?*Expr) bool {
-        const x = a orelse return b == null;
-        const y = b orelse return false;
-        return x.eql(y.*);
-    }
-
-    /// Whether a value of this expression can be NULL, as a written column must declare: a NULL-propagating function
-    /// of a nullable operand. Arithmetic refuses nullable operands (the evaluator errors), and `coalesce` is NULL only
-    /// where every argument is.
-    /// SQL types this expression BOOLEAN: a BOOLEAN column, or a CASE or coalesce whose every value is one (a NULL
-    /// branch aside). Its lane holds 0/1 like any integer; output prints and writes it as BOOLEAN.
-    pub fn isBoolean(self: Expr) bool {
-        return switch (self) {
-            .literal, .binop => false,
-            .col_ref => |c| c.physical_type == .BOOLEAN,
-            .case_ => |c| blk: {
-                var any = false;
-                for (c.whens) |w| if (w.then) |t| {
-                    if (!t.isBoolean()) break :blk false;
-                    any = true;
-                };
-                if (c.else_) |e| {
-                    if (!e.isBoolean()) break :blk false;
-                    any = true;
-                }
-                break :blk any;
-            },
-            .call => |c| switch (c.func) {
-                .str_test, .regexp_matches => true,
-                .coalesce => for (c.args) |a| {
-                    if (!a.isBoolean()) break false;
-                } else true,
-                else => false,
-            },
-        };
-    }
-
-    /// Whether the expression's value is a FLOAT in DuckDB, as far as zpq can tell: it reads a FLOAT column and no cast
-    /// turns that into another type. zpq computes such an expression as a DOUBLE; an answer that depends on the
-    /// difference (a quantile's interpolation, the type of a returned value) is refused.
-    pub fn involvesFloat(self: Expr) bool {
-        return switch (self) {
-            .literal => false,
-            .col_ref => |c| c.physical_type == .FLOAT,
-            .binop => |b| b.left.involvesFloat() or b.right.involvesFloat(),
-            .call => |c| switch (c.func) {
-                .cast_i8, .cast_i16, .cast_i32, .cast_i64, .cast_double, .cast_dec, .cast_text, .cast_date, .cast_timestamp => false,
-                else => for (c.args) |a| {
-                    if (a.involvesFloat()) break true;
-                } else false,
-            },
-            .case_ => |c| blk: {
-                if (c.else_) |e| if (e.involvesFloat()) break :blk true;
-                for (c.whens) |w| if (w.then) |t| if (t.involvesFloat()) break :blk true;
-                break :blk false;
-            },
-        };
-    }
-
-    pub fn mayBeNull(self: Expr) bool {
-        return switch (self) {
-            .literal => false,
-            // NULL on either side is NULL.
-            .binop => |b| b.left.mayBeNull() or b.right.mayBeNull(),
-            .col_ref => |c| c.nullable,
-            .case_ => |c| blk: {
-                const e = c.else_ orelse break :blk true;
-                if (e.mayBeNull()) break :blk true;
-                for (c.whens) |w| {
-                    const t = w.then orelse break :blk true;
-                    if (t.mayBeNull()) break :blk true;
-                }
-                break :blk false;
-            },
-            .call => |c| switch (c.func) {
-                .strlen, .epoch_ms, .regexp_replace, .abs, .length, .substring, .left, .right, .upper, .lower, .trim, .ltrim, .rtrim, .replace, .lpad, .rpad, .split_part, .regexp_extract, .strftime, .floor, .ceil, .sqrt, .round, .sign, .trunc, .ascii, .chr, .repeat => c.args[0].mayBeNull(),
-                .math => for (c.args) |a| {
-                    if (a.mayBeNull()) break true;
-                } else false,
-                .str_test, .regexp_matches, .strpos => c.args[0].mayBeNull(),
-                // Infinite times give NULL whatever the columns say.
-                .date_name, .last_day => true,
-                .concat_ws => false,
-                .cast_text => (c.lenient and c.args[0].isInt96()) or c.args[0].mayBeNull(),
-                .cast_i8, .cast_i16, .cast_i32, .cast_i64, .cast_double, .cast_dec, .cast_date, .cast_timestamp => c.lenient or c.args[0].mayBeNull(),
-                // Any of the three can be NULL (a literal year over a nullable month).
-                // A lenient one is a TRY_CAST's text that was no time: NULL throughout.
-                .make_date => c.lenient or (for (c.args) |a| {
-                    if (a.mayBeNull()) break true;
-                } else false),
-                .widen_timestamp_ns, .store_timestamp_ns, .make_timestamp => c.lenient or c.args[0].mayBeNull(),
-                .date_trunc => c.args[1].mayBeNull(),
-                // Infinite times give NULL whatever the columns say.
-                .date_part, .date_diff, .epoch, .to_epoch_ms, .to_epoch_us, .to_epoch_ns => true,
-                .coalesce, .least, .greatest => for (c.args) |a| {
-                    if (!a.mayBeNull()) break false;
-                } else true,
-            },
-        };
-    }
-
-    /// Walk the expression and mark every referenced column index in
-    /// `fetch_arr`. Used by drivers (CLI + Lambda) to compute the set
-    /// of columns to decode for a given expression.
-    pub fn collectColumns(self: Expr, fetch_arr: []bool) void {
-        switch (self) {
-            .literal => {},
-            .col_ref => |c| if (c.col_idx < fetch_arr.len) {
-                fetch_arr[c.col_idx] = true;
-            },
-            .binop => |b| {
-                b.left.collectColumns(fetch_arr);
-                b.right.collectColumns(fetch_arr);
-            },
-            .call => |c| for (c.args) |arg| arg.collectColumns(fetch_arr),
-            .case_ => |c| {
-                for (c.whens) |w| {
-                    filter_ast.markColumns(w.cond, fetch_arr);
-                    if (w.then) |t| t.collectColumns(fetch_arr);
-                }
-                if (c.else_) |e| e.collectColumns(fetch_arr);
-            },
-        }
-    }
-};
-
-/// One output column from a `SELECT` clause. The optional alias is the
-/// name used in the output schema; when null, the caller falls back to
-/// a synthetic name (e.g. `"_expr_3"`) — the parser's job to populate
-/// `alias` from `expr AS name` syntax.
-pub const SelectItem = struct {
-    expr: Expr,
-    alias: ?[]const u8,
-};
-
-/// One ORDER BY key over an aggregate's result rows: a result row column, by position in the SELECT list followed by
-/// `ResultOrder.hidden`.
-pub const OrderKey = struct {
-    column: usize,
-    descending: bool,
-    /// NULLS FIRST: the key's NULLs rank before every value (the default puts them last, in either direction).
-    nulls_first: bool = false,
-};
-
 /// A SQL integer type by DuckDB's names, the width an integer operation is checked in: DuckDB raises an overflow
 /// error when a result leaves its type's range, not the range of the machine integer zpq computes it in.
 pub const IntType = enum {
@@ -1133,33 +709,15 @@ pub const IntType = enum {
         return .i128;
     }
 
-    /// The DECIMAL precision DuckDB widens this type to when it meets a DECIMAL.
-    pub fn digits(self: IntType) u8 {
-        return switch (self) {
-            .i8, .u8 => 3,
-            .i16, .u16 => 5,
-            .i32, .u32 => 10,
-            .i64 => 19,
-            .u64 => 20,
-            .i128 => 38,
-        };
-    }
-
-    /// The integer type of a column's schema element (INT32 and INT64 physical types, with their annotations), null for
-    /// anything else.
-    pub fn ofElement(elem: schema.SchemaElement) ?IntType {
-        const physical = elem.type orelse return null;
-        if (physical != .INT32 and physical != .INT64) return null;
-        const lt = elem.effectiveLogicalType() orelse return if (physical == .INT32) .i32 else .i64;
-        const it = switch (lt) {
-            .INTEGER => |i| i,
-            else => return null,
-        };
-        return switch (it.bitWidth) {
-            8 => if (it.isSigned) .i8 else .u8,
-            16 => if (it.isSigned) .i16 else .u16,
-            32 => if (it.isSigned) .i32 else .u32,
-            64 => if (it.isSigned) .i64 else .u64,
+    pub fn ofMeaning(m: types.Meaning) ?IntType {
+        if (m != .int) return null;
+        const i = m.int;
+        return switch (i.bits) {
+            8 => if (i.signed) .i8 else .u8,
+            16 => if (i.signed) .i16 else .u16,
+            32 => if (i.signed) .i32 else .u32,
+            64 => if (i.signed) .i64 else .u64,
+            128 => if (i.signed) .i128 else null,
             else => null,
         };
     }
@@ -1183,178 +741,6 @@ pub const IntType = enum {
             };
         };
         return t[@backingInt(a)][@backingInt(b)];
-    }
-};
-
-/// An expression over the result columns of one group, evaluated once per group after aggregation, never per input
-/// row: arithmetic and `round` over aggregates and literals. Typed as DuckDB types it (`result_program.PostType`).
-pub const PostExpr = union(enum) {
-    /// A result row column, by position in the SELECT list followed by `ResultOrder.hidden`. `mean`: it is an AVG,
-    /// which SQL types DOUBLE, whatever zpq's decimal mean keeps.
-    col: struct { column: usize, mean: bool = false },
-    /// A number literal's text, typed by it (an integer, an exact decimal or a double).
-    number: []const u8,
-    neg: *const PostExpr,
-    binary: struct { op: PostOp, left: *const PostExpr, right: *const PostExpr },
-    /// `round(value)` or `round(value, digits)`; `digits` is an integer literal.
-    round: struct { value: *const PostExpr, digits: i32 = 0 },
-    abs: *const PostExpr,
-    /// `nullif(value, other)`: `value`, or NULL where it equals `other` (NULL `other` leaves it).
-    nullif: struct { value: *const PostExpr, other: *const PostExpr },
-};
-
-pub const PostOp = enum { add, sub, mul, div };
-
-/// ORDER BY / LIMIT / OFFSET applied to an aggregate's finished result rows. Sorting is stable, so ties keep the
-/// order the rows had (first appearance in the input); NULLs sort last in either direction, as in DuckDB, unless a key
-/// says NULLS FIRST.
-pub const ResultOrder = struct {
-    keys: []const OrderKey = &.{},
-    limit: ?u64 = null,
-    offset: u64 = 0,
-    /// ORDER BY and HAVING terms no SELECT column gives (SQL `GROUP BY k ORDER BY count(*)` without `count(*)`
-    /// selected): result row columns after the SELECT list's, read and then dropped before the answer is shown.
-    hidden: []const SelectColumn = &.{},
-    /// Some SELECT column or hidden term is `derived`: the result row (SELECT list, then hidden terms) has columns the
-    /// scan does not produce, so `keys` and `having` index that wider row, which the scan never sees.
-    post: bool = false,
-    /// HAVING, over result row columns; rows it does not make TRUE are dropped before ORDER BY ranks them.
-    having: ?*const Having = null,
-    /// ORDER BY over plain rows (no aggregate), by expressions of the input row, selected or not; `keys` is then
-    /// empty. The engine sorts the rows by these keys, ties by input position, keeping OFFSET + LIMIT when limited.
-    rows: []const RowKey = &.{},
-    /// A join's rows, run as their groups (`sql_parser.rowsAsGroups`): the result row column (a hidden `count(*)`)
-    /// that says how many rows each group stands for. Each is shown that often, in rank order, and OFFSET and LIMIT
-    /// count the rows shown, not the groups.
-    repeat: ?usize = null,
-};
-
-/// One ORDER BY key over plain rows: an expression of the input row as SQL writes it, bound by the engine.
-pub const RowKey = struct {
-    expr: []const u8,
-    descending: bool,
-    nulls_first: bool = false,
-};
-
-/// A comparison operator of a HAVING leaf.
-pub const CmpOp = enum {
-    eq,
-    ne,
-    lt,
-    le,
-    gt,
-    ge,
-
-    pub fn negate(self: CmpOp) CmpOp {
-        return switch (self) {
-            .eq => .ne,
-            .ne => .eq,
-            .lt => .ge,
-            .le => .gt,
-            .gt => .le,
-            .ge => .lt,
-        };
-    }
-
-    /// The operator with its operands swapped: `5 < x` is `x > 5`.
-    pub fn flip(self: CmpOp) CmpOp {
-        return switch (self) {
-            .eq, .ne => self,
-            .lt => .gt,
-            .le => .ge,
-            .gt => .lt,
-            .ge => .le,
-        };
-    }
-
-    pub fn holds(self: CmpOp, ord: std.math.Order) bool {
-        return switch (self) {
-            .eq => ord == .eq,
-            .ne => ord != .eq,
-            .lt => ord == .lt,
-            .le => ord != .gt,
-            .gt => ord == .gt,
-            .ge => ord != .lt,
-        };
-    }
-};
-
-/// A HAVING literal as written: a number's text, typed only against the result column it meets (an integer, an
-/// exact decimal or a double), a string's bytes, or NULL.
-pub const HavingLiteral = union(enum) {
-    null,
-    number: []const u8,
-    string: []const u8,
-};
-
-/// A HAVING predicate over a result row's columns (`OrderKey.column` positions). NOT is pushed to the leaves, so a
-/// row whose column is NULL fails a leaf and its negation alike (UNKNOWN), and only TRUE keeps a row.
-pub const Having = union(enum) {
-    all: []const Having,
-    any: []const Having,
-    cmp: struct { column: usize, op: CmpOp, literal: HavingLiteral },
-    /// One result column against another (`HAVING sum(a) > avg(a) * 1000`): both are result row columns.
-    cmp_col: struct { left: usize, op: CmpOp, right: usize },
-    null_check: struct { column: usize, is_not: bool },
-
-    /// The predicate's negation, structurally (De Morgan, leaves flipped), never a complement of the rows it passes.
-    pub fn negated(self: Having, arena: std.mem.Allocator) std.mem.Allocator.Error!Having {
-        return switch (self) {
-            .all, .any => |terms| blk: {
-                const out = try arena.alloc(Having, terms.len);
-                for (terms, out) |t, *o| o.* = try t.negated(arena);
-                break :blk if (self == .all) .{ .any = out } else .{ .all = out };
-            },
-            .cmp => |c| .{ .cmp = .{ .column = c.column, .op = c.op.negate(), .literal = c.literal } },
-            .cmp_col => |c| .{ .cmp_col = .{ .left = c.left, .op = c.op.negate(), .right = c.right } },
-            .null_check => |n| .{ .null_check = .{ .column = n.column, .is_not = !n.is_not } },
-        };
-    }
-
-    /// Call `f` on every column a leaf reads.
-    pub fn eachColumn(self: Having, ctx: anytype, comptime f: fn (@TypeOf(ctx), usize) void) void {
-        switch (self) {
-            .all, .any => |terms| for (terms) |t| t.eachColumn(ctx, f),
-            .cmp => |c| f(ctx, c.column),
-            .cmp_col => |c| {
-                f(ctx, c.left);
-                f(ctx, c.right);
-            },
-            .null_check => |n| f(ctx, n.column),
-        }
-    }
-};
-
-/// One output column as a select list writes it, before binding: the expression's text and its `AS` alias. GROUP BY
-/// binding matches the text against key and aggregate names, so it is never parsed into an `Expr`; keeping the alias
-/// apart means no layer has to find it again in the text.
-pub const SelectColumn = struct {
-    expr: []const u8,
-    /// Present when a frontend already bound this output expression; text remains a display name.
-    bound_expr: ?Expr = null,
-    alias: ?[]const u8 = null,
-    /// How a GROUP BY output binds. SQL knows which items aggregate: one does not bind by name but takes the next
-    /// aggregate call, in order; any other must equal a GROUP BY key, compared as bound expressions (column, operator,
-    /// literal), never as text. The flag forms (`--column-order`) bind names.
-    role: Role = .named,
-    /// A `derived` column's expression over other result columns.
-    post: ?*const PostExpr = null,
-    /// A bare AVG that HAVING or ORDER BY reads: they compare its value, the DOUBLE an expression reads
-    /// (`decimalMean`), not the rounded DECIMAL mean it prints for a DECIMAL (`AggCall.compared`).
-    compared: bool = false,
-
-    /// `derived`: computed from the group's other result columns after aggregation (`sum(a) / sum(b)`), so the scan
-    /// binds nothing for it; the aggregates it reads are hidden columns (`ResultOrder.hidden`).
-    pub const Role = enum { named, key, agg, derived };
-
-    /// `name` or `expr AS name`, as a `--column-order` entry spells it. Splits at the last ` AS `.
-    pub fn parse(text: []const u8) SelectColumn {
-        const clean = std.mem.trim(u8, text, " ");
-        const as_idx = std.mem.lastIndexOf(u8, clean, " AS ") orelse return .{ .expr = clean };
-        return .{
-            .expr = std.mem.trim(u8, clean[0..as_idx], " "),
-            .alias = std.mem.trim(u8, clean[as_idx + 4 ..], " "),
-        };
     }
 };
 
@@ -1390,37 +776,6 @@ test "round of a DOUBLE rounds its exact value half away from zero, even where t
     try std.testing.expectEqual(@as(f64, 1e308), roundDouble(1e308, 5)); // the scaling overflows: x stays
 }
 
-test "a wide DECIMAL AVG is x87's long double mean to the last bit, on every target" {
-    // The mean of 2.505 three times at DECIMAL(38,37): x87's 64-bit quotient lies exactly on a double halfway and the
-    // store rounds it to even, below 2.505, so it rounds to 2.5 at a cent.
-    const tie = decimalMean(7515 * pow10(34), .{ .precision = 38, .scale = 37 }, 3, false);
-    try testing.expectEqual(@as(u64, 0x40040a3d70a3d70a), @as(u64, @bitCast(tie)));
-    try testing.expectEqual(@as(f64, 2.5), roundDouble(tie, 2));
-    // Means whose double a misrounded 64-bit quotient changes; the bits are the exact x87 computation's.
-    const cases = [_]struct { sum: i128, count: u64, scale: u64, want: u64 }{
-        .{ .sum = -4135720900000000000000000000000000000, .count = 452, .scale = 0x46293e5939a08cea, .want = 0xc0c1dee99999999a },
-        .{ .sum = -470945917556135593956, .count = 1691819345, .scale = 0x3ff0000000000000, .want = 0xc25033fc1fde808c },
-        .{ .sum = -1790843375850922718686272, .count = 331502503473, .scale = 0x4381e1820ebc1c9c, .want = 0xbf0195f6160e1585 },
-        .{ .sum = 20020318752662125289977942033194781824, .count = 32, .scale = 0x40f86a0000000000, .want = 0x4653bdd6c6963090 },
-        .{ .sum = -69928881533742810057038, .count = 169, .scale = 0x4415af1d78b58c40, .want = 0xc0108d1c65ce50d0 },
-        .{ .sum = 557140701256562903896536, .count = 238563516, .scale = 0x46386f01cb698034, .want = 0x3cd5bb90a83fa889 },
-        .{ .sum = 3809227572213404865282520679472, .count = 156427, .scale = 0x46fed09bead87c03, .want = 0x3e24eaf1f3f9e0b8 },
-    };
-    for (cases) |c| try testing.expectEqual(c.want, @as(u64, @bitCast(longDoubleMean(c.sum, c.count, @bitCast(c.scale)))));
-    try testing.expectEqual(@as(f64, 0), longDoubleMean(0, 7, 1e30));
-    // Where x87 is the hardware, the integers agree with it on any sum, count and scale.
-    if (@import("builtin").cpu.arch != .x86_64) return;
-    var prng = std.Random.DefaultPrng.init(0x62);
-    const r = prng.random();
-    for (0..20000) |_| {
-        const sum = r.int(i128) >> r.uintLessThan(u7, 127);
-        const count = (r.int(u64) >> 1 >> r.uintLessThan(u6, 63)) | 1;
-        const scale = hugeintAs(f64, pow10(r.uintLessThan(u8, 38)));
-        const x87: f64 = @floatCast(@as(f80, @floatFromInt(sum)) / (@as(f80, @floatFromInt(count)) * @as(f80, scale)));
-        try testing.expectEqual(@as(u64, @bitCast(x87)), @as(u64, @bitCast(longDoubleMean(sum, count, scale))));
-    }
-}
-
 test "IntType: DuckDB's operation types, ranges and literal types" {
     const T = IntType;
     // Symmetric, and a type with itself is itself.
@@ -1445,109 +800,6 @@ test "IntType: DuckDB's operation types, ranges and literal types" {
     try testing.expectEqual(T.i64, T.ofValue(2147483648));
     try testing.expectEqual(T.i64, T.ofValue(-2147483649));
     try testing.expectEqual(T.i128, T.ofValue(9223372036854775808));
-    try testing.expectEqual(@as(u8, 20), T.u64.digits());
-}
-
-test "Type.promote" {
-    try testing.expectEqual(Type.i64, Type.promote(.i64, .i64).?);
-    try testing.expectEqual(Type.f64, Type.promote(.i64, .f64).?);
-    try testing.expectEqual(Type.f64, Type.promote(.f64, .i64).?);
-    try testing.expectEqual(Type.f64, Type.promote(.f64, .f64).?);
-    try testing.expectEqual(Type.str, Type.promote(.str, .str).?);
-    // Cross-lane mixes return null (caller surfaces TypeMismatch).
-    try testing.expectEqual(@as(?Type, null), Type.promote(.str, .i64));
-    try testing.expectEqual(@as(?Type, null), Type.promote(.f64, .str));
-}
-
-test "Type.toParquet" {
-    try testing.expectEqual(schema.Type.INT64, Type.i64.toParquet());
-    try testing.expectEqual(schema.Type.DOUBLE, Type.f64.toParquet());
-}
-
-test "Literal.typeOf" {
-    const li: Literal = .{ .i64 = 42 };
-    const lf: Literal = .{ .f64 = 3.14 };
-    try testing.expectEqual(Type.i64, li.typeOf());
-    try testing.expectEqual(Type.f64, lf.typeOf());
-}
-
-test "Expr.typeOf composes through binop" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-
-    const left = try a.create(Expr);
-    left.* = .{ .literal = .{ .i64 = 1 } };
-    const right = try a.create(Expr);
-    right.* = .{ .literal = .{ .f64 = 2.0 } };
-
-    const e: Expr = .{ .binop = .{
-        .op = .add,
-        .left = left,
-        .right = right,
-        .result_type = .f64,
-        .depth = 2,
-    } };
-    try testing.expectEqual(Type.f64, e.typeOf());
-}
-
-test "Expr.isBoolean: a BOOLEAN column, and CASE or coalesce whose every value is one" {
-    var b: Expr = .{ .col_ref = .{ .col_idx = 0, .physical_type = .BOOLEAN, .expr_type = .i64 } };
-    var i: Expr = .{ .col_ref = .{ .col_idx = 1, .physical_type = .INT32, .expr_type = .i64 } };
-    try std.testing.expect(b.isBoolean());
-    try std.testing.expect(!i.isBoolean());
-    const always: filter_ast.Filter = .{ .and_filter = .{ .children = &.{} } };
-    const only_b = [_]Case.When{.{ .cond = always, .then = &b }};
-    const null_then = [_]Case.When{ .{ .cond = always, .then = null }, .{ .cond = always, .then = &b } };
-    const mixed = [_]Case.When{.{ .cond = always, .then = &i }};
-    const case = struct {
-        fn of(whens: []const Case.When, else_: ?*Expr) Expr {
-            return .{ .case_ = .{ .whens = whens, .else_ = else_, .result_type = .i64, .depth = 1 } };
-        }
-    }.of;
-    try std.testing.expect(case(&only_b, null).isBoolean());
-    try std.testing.expect(case(&null_then, &b).isBoolean());
-    try std.testing.expect(!case(&only_b, &i).isBoolean());
-    try std.testing.expect(!case(&mixed, &b).isBoolean());
-    // All NULL is no BOOLEAN.
-    try std.testing.expect(!case(null_then[0..1], null).isBoolean());
-    const both = [_]*Expr{ &b, &b };
-    const one = [_]*Expr{ &b, &i };
-    try std.testing.expect((Expr{ .call = .{ .func = .coalesce, .args = &both, .result_type = .i64, .depth = 1 } }).isBoolean());
-    try std.testing.expect(!(Expr{ .call = .{ .func = .coalesce, .args = &one, .result_type = .i64, .depth = 1 } }).isBoolean());
-}
-
-test "an expression's FLOAT typing as DuckDB binds it" {
-    var f: Expr = .{ .col_ref = .{ .col_idx = 0, .physical_type = .FLOAT, .expr_type = .f64 } };
-    var g: Expr = .{ .col_ref = .{ .col_idx = 1, .physical_type = .FLOAT, .expr_type = .f64 } };
-    var d: Expr = .{ .col_ref = .{ .col_idx = 2, .physical_type = .DOUBLE, .expr_type = .f64 } };
-    var i: Expr = .{ .col_ref = .{ .col_idx = 3, .physical_type = .INT64, .expr_type = .i64 } };
-    const call = struct {
-        fn of(func: Func, args: []const *Expr) Expr {
-            return .{ .call = .{ .func = func, .args = args, .result_type = .f64, .depth = 2 } };
-        }
-        fn bin(l: *Expr, r: *Expr) Expr {
-            return .{ .binop = .{ .op = .add, .left = l, .right = r, .result_type = .f64, .depth = 2 } };
-        }
-    };
-    try std.testing.expectEqual(Expr.Float32.exact, f.float32());
-    try std.testing.expectEqual(Expr.Float32.none, i.float32());
-    // abs, coalesce and CASE of FLOATs keep a FLOAT value; beside a DOUBLE they are DOUBLE.
-    try std.testing.expectEqual(Expr.Float32.exact, call.of(.abs, &.{&f}).float32());
-    try std.testing.expectEqual(Expr.Float32.exact, call.of(.coalesce, &.{ &f, &g }).float32());
-    try std.testing.expectEqual(Expr.Float32.none, call.of(.coalesce, &.{ &f, &d }).float32());
-    const whens = [_]Case.When{.{ .cond = .{ .null_check = .{ .col_idx = 3, .is_not = true } }, .then = &f }};
-    const case: Expr = .{ .case_ = .{ .whens = &whens, .else_ = &g, .result_type = .f64, .depth = 2 } };
-    try std.testing.expectEqual(Expr.Float32.exact, case.float32());
-    // Arithmetic in FLOAT, and a FLOAT beside an integer, are computed; anything under them too.
-    var sum = call.bin(&f, &i);
-    try std.testing.expectEqual(Expr.Float32.computed, sum.float32());
-    try std.testing.expectEqual(Expr.Float32.computed, call.bin(&f, &g).float32());
-    try std.testing.expectEqual(Expr.Float32.computed, call.of(.abs, &.{&sum}).float32());
-    try std.testing.expectEqual(Expr.Float32.computed, call.of(.coalesce, &.{ &f, &i }).float32());
-    try std.testing.expectEqual(Expr.Float32.computed, call.of(.round, &.{&f}).float32());
-    try std.testing.expectEqual(Expr.Float32.none, call.bin(&f, &d).float32());
-    try std.testing.expectEqual(Expr.Float32.none, call.of(.cast_double, &.{&f}).float32());
 }
 
 test "the math functions offered are the ones DuckDB's results agree with, and the string tests hold as it does" {
@@ -1563,4 +815,69 @@ test "the math functions offered are the ones DuckDB's results agree with, and t
     try T.expect(!StrTest.ends_with.holds("abc", "abcd"));
     try T.expect(!StrTest.contains.holds("ABC", "b"));
     try T.expect(StrTest.contains.holds("aéb", "é"));
+}
+
+test "a DECIMAL becomes the double nearest it, ties to even, however far below a tie it sits" {
+    try std.testing.expectEqual(@as(f64, 1), decimalToDouble(1, 0));
+    try std.testing.expectEqual(@as(f64, -0.3), decimalToDouble(-3, 1));
+    try std.testing.expectEqual(@as(f64, 0.145), decimalToDouble(145 * std.math.pow(i192, 10, 34), 37));
+    // 2^53 + 1 is a tie between 2^53 and 2^53 + 2: the even one. 2^53 + 3 is a tie between two odd multiples of 2.
+    const two53: i192 = 1 << 53;
+    try std.testing.expectEqual(@as(f64, 0x1p53), decimalToDouble(two53 + 1, 0));
+    try std.testing.expectEqual(@as(f64, 0x1p53 + 4), decimalToDouble(two53 + 3, 0));
+    // A tie plus a digit 19 places below the point: above the tie, so up. A quotient kept in 113 bits loses that digit.
+    const ten19 = std.math.pow(i192, 10, 19);
+    try std.testing.expectEqual(@as(f64, 0x1p53 + 2), decimalToDouble((two53 + 1) * ten19 + 1, 19));
+    try std.testing.expectEqual(@as(f64, 0x1p53), decimalToDouble((two53 + 1) * ten19 - 1, 19));
+    try std.testing.expectEqual(@as(f64, 0x1p53), decimalToDouble((two53 + 1) * ten19, 19));
+    // Either side of the scales whose power of ten passes i64 (19) and stops being an exact double (23): 0.5, five
+    // units, and the largest value the short division takes, each the double nearest its literal.
+    inline for (.{ 18, 19, 20, 21, 22, 23 }) |scale| {
+        const unit = std.math.pow(i192, 10, scale - 1);
+        const small = try std.fmt.parseFloat(f64, std.fmt.comptimePrint("5e-{d}", .{scale}));
+        const most = try std.fmt.parseFloat(f64, std.fmt.comptimePrint("9007199254740992e-{d}", .{scale}));
+        inline for (.{ 1, -1 }) |sign| {
+            const s: f64 = sign;
+            try std.testing.expectEqual(s * 0.5, decimalToDouble(sign * 5 * unit, scale));
+            try std.testing.expectEqual(s * small, decimalToDouble(sign * 5, scale));
+            try std.testing.expectEqual(s * most, decimalToDouble(sign * two53, scale));
+        }
+    }
+    // Sums past 128 bits still convert.
+    try std.testing.expectEqual(@as(f64, 0x1p150), decimalToDouble(@as(i192, 1) << 150, 0));
+}
+
+test "ROUND keeps a non-finite input whatever the digits, and zeroes only a finite input that overflows" {
+    const inf = std.math.inf(f64);
+    for ([_]i32{ -400, -308, -1, 0, 1, 2, 308, 400 }) |digits| {
+        try std.testing.expectEqual(inf, roundDouble(inf, digits));
+        try std.testing.expectEqual(-inf, roundDouble(-inf, digits));
+        try std.testing.expect(std.math.isNan(roundDouble(std.math.nan(f64), digits)));
+    }
+    // A finite input: ties away from zero; a scaling that overflows is 0 (negative digits) or the input (positive).
+    try std.testing.expectEqual(@as(f64, 130), roundDouble(125, -1));
+    try std.testing.expectEqual(@as(f64, -130), roundDouble(-125, -1));
+    try std.testing.expectEqual(@as(f64, 0), roundDouble(123.456, -400));
+    try std.testing.expectEqual(@as(f64, 123.456), roundDouble(123.456, 400));
+    try std.testing.expectEqual(@as(f64, 1.7e308), roundDouble(1.7e308, -1));
+}
+
+test "ROUND takes every digit count the parser admits, to the extremes of i32" {
+    const lo = std.math.minInt(i32);
+    const hi = std.math.maxInt(i32);
+    // The negation and the distance from the scale both overflow i32 near the minimum.
+    for ([_]i32{ lo, lo + 1, lo + 2, -1_000_000, -39 }) |digits| {
+        try std.testing.expectEqual(@as(f64, 0), roundDouble(1.25, digits));
+        try std.testing.expectEqual(@as(f64, 0), roundDouble(-1.25, digits));
+        try std.testing.expectEqual(@as(i128, 0), try roundDecimal(125, 2, digits));
+        try std.testing.expectEqual(@as(i128, 0), try roundDecimal(-125, 2, digits));
+        try std.testing.expectEqual(@as(i128, 0), try roundDecimal(std.math.pow(i128, 10, 38) - 1, 38, digits));
+    }
+    for ([_]i32{ hi, hi - 1, 1_000_000, 400 }) |digits| {
+        try std.testing.expectEqual(@as(f64, 1.25), roundDouble(1.25, digits));
+        try std.testing.expectEqual(@as(i128, 125), try roundDecimal(125, 2, digits));
+    }
+    // The last count that still divides (10^38 at scale 2): 0.5 * 10^36 rounds away from zero to 10^36, 49 to 0.
+    try std.testing.expectEqual(@as(i128, 0), try roundDecimal(49, 2, -36));
+    try std.testing.expectEqual(std.math.pow(i128, 10, 36), try roundDecimal(5 * std.math.pow(i128, 10, 37), 2, -36));
 }

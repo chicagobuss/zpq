@@ -10,8 +10,7 @@
 //! This module builds a tree once at `metadata.open` time and
 //! provides the navigation and projection primitives that nested-
 //! aware code paths need. The flat thrift list (in `core/schema.zig`)
-//! stays as the on-wire serialisation; we round-trip back to it via
-//! `writeFlatThrift` at footer-write time.
+//! stays as the on-wire serialisation.
 //!
 //! Comparable implementations:
 //!   - hardwood's `dev.hardwood.schema.SchemaNode` /
@@ -28,11 +27,8 @@ const schema = @import("../schema.zig");
 
 pub const Error = error{
     EmptySchema,
-    MalformedListAnnotation,
-    MalformedMapAnnotation,
     DuplicatePath,
     TruncatedFlat,
-    BadLeafIndex,
 } || std.mem.Allocator.Error;
 
 pub const GroupKind = enum {
@@ -88,20 +84,6 @@ pub const GroupNode = struct {
 pub const Node = union(enum) {
     primitive: PrimitiveNode,
     group: GroupNode,
-
-    pub fn name(self: Node) []const u8 {
-        return switch (self) {
-            .primitive => |p| p.name,
-            .group => |g| g.name,
-        };
-    }
-
-    pub fn repetition(self: Node) schema.FieldRepetitionType {
-        return switch (self) {
-            .primitive => |p| p.repetition,
-            .group => |g| g.repetition,
-        };
-    }
 };
 
 /// Full tree built from a parsed thrift schema list.
@@ -160,89 +142,6 @@ pub const SchemaTree = struct {
 
         if (b.pos != flat.len) return error.TruncatedFlat;
         return tree;
-    }
-
-    /// Build a new SchemaTree containing only the kept leaves and
-    /// every node on a path from root to those leaves. Output
-    /// preserves `repetition_type`, `logical_type`, `converted_type`
-    /// at every level — list/map annotations survive.
-    pub fn projectSubset(
-        self: *const SchemaTree,
-        arena: std.mem.Allocator,
-        kept_leaf_indices: []const u32,
-    ) Error!SchemaTree {
-        // Validate input.
-        for (kept_leaf_indices) |idx| {
-            if (idx >= self.leaves.len) return error.BadLeafIndex;
-        }
-
-        // Mark which leaves to keep, and collect "needed" ancestor
-        // paths (every prefix of every kept leaf's path).
-        var keep_mask = try arena.alloc(bool, self.leaves.len);
-        defer arena.free(keep_mask);
-        @memset(keep_mask, false);
-        for (kept_leaf_indices) |idx| keep_mask[idx] = true;
-
-        // Walk the tree, emitting only nodes that have at least one
-        // kept descendant (or are themselves kept primitives).
-        var pp: Projector = .{
-            .arena = arena,
-            .keep_mask = keep_mask,
-            .next_column_index = 0,
-            .leaves_out = .empty,
-            .path_stack = .empty,
-        };
-        defer pp.path_stack.deinit(arena);
-
-        const new_children = try pp.projectChildren(self.root.children);
-        return SchemaTree{
-            .root_source_repetition = self.root_source_repetition,
-            .root = .{
-                .name = self.root.name,
-                .repetition = self.root.repetition,
-                .logical_type = self.root.logical_type,
-                .logical_type_raw = self.root.logical_type_raw,
-                .converted_type = self.root.converted_type,
-                .children = new_children,
-                .kind = .struct_,
-            },
-            .leaves = try pp.leaves_out.toOwnedSlice(arena),
-        };
-    }
-
-    /// Serialise the tree back to a flat thrift schema list, suitable
-    /// for `FileMetaData.schema`. DFS order matches what the parquet
-    /// thrift expects.
-    pub fn writeFlatThrift(
-        self: *const SchemaTree,
-        arena: std.mem.Allocator,
-    ) Error!std.ArrayList(schema.SchemaElement) {
-        var out: std.ArrayList(schema.SchemaElement) = .empty;
-        const root_count: i32 = @intCast(self.root.children.len);
-        try out.append(arena, .{
-            .type = null,
-            .type_length = null,
-            // Preserve whatever the source had (writer-specific).
-            .repetition_type = self.root_source_repetition,
-            .name = self.root.name,
-            .num_children = root_count,
-            .converted_type = self.root.converted_type,
-            .logical_type = self.root.logical_type,
-            .logical_type_raw = self.root.logical_type_raw,
-            .scale = null,
-            .precision = null,
-            .field_id = null,
-        });
-        for (self.root.children) |child| try writeNodeFlat(arena, child, &out);
-        return out;
-    }
-
-    /// `parquet-tools schema`-style debug formatter. Compatible with
-    /// hardwood's `schema` subcommand output.
-    pub fn format(self: SchemaTree, writer: *std.Io.Writer) std.Io.Writer.Error!void {
-        try writer.print("message {s} {{\n", .{self.root.name});
-        for (self.root.children) |child| try formatNode(child, writer, 1);
-        try writer.writeAll("}\n");
     }
 };
 
@@ -395,245 +294,172 @@ fn joinPath(arena: std.mem.Allocator, parts: []const []const u8) Error![]const u
     return out;
 }
 
-// ============================================================
-// Projector — builds a new tree from a kept-leaves mask
-// ============================================================
-
-const Projector = struct {
-    arena: std.mem.Allocator,
-    keep_mask: []const bool,
-    next_column_index: u32,
-    leaves_out: std.ArrayList(PrimitiveNode),
-    path_stack: std.ArrayList([]const u8),
-
-    fn projectChildren(self: *Projector, children: []const Node) Error![]const Node {
-        var out: std.ArrayList(Node) = .empty;
-        for (children) |child| {
-            if (try self.projectNode(child)) |projected| {
-                try out.append(self.arena, projected);
-            }
-        }
-        return out.toOwnedSlice(self.arena);
-    }
-
-    fn projectNode(self: *Projector, node: Node) Error!?Node {
-        try self.path_stack.append(self.arena, node.name());
-        defer _ = self.path_stack.pop();
-
-        switch (node) {
-            .primitive => |p| {
-                if (!self.keep_mask[p.column_index]) return null;
-                const path_copy = try self.arena.dupe([]const u8, self.path_stack.items);
-                const new_idx: u32 = self.next_column_index;
-                self.next_column_index += 1;
-
-                var new_leaf = p;
-                new_leaf.path = path_copy;
-                new_leaf.column_index = new_idx;
-                // A subset of a built tree's leaves, so no path repeats.
-                try self.leaves_out.append(self.arena, new_leaf);
-
-                return .{ .primitive = new_leaf };
-            },
-            .group => |g| {
-                const new_children = try self.projectChildren(g.children);
-                if (new_children.len == 0) return null; // no surviving descendants
-                return .{ .group = .{
-                    .name = g.name,
-                    .repetition = g.repetition,
-                    .logical_type = g.logical_type,
-                    .logical_type_raw = g.logical_type_raw,
-                    .converted_type = g.converted_type,
-                    .children = new_children,
-                    .kind = g.kind,
-                } };
-            },
-        }
-    }
-};
-
-// ============================================================
-// Flat thrift writer (DFS)
-// ============================================================
-
-fn writeNodeFlat(
-    arena: std.mem.Allocator,
-    node: Node,
-    out: *std.ArrayList(schema.SchemaElement),
-) Error!void {
-    switch (node) {
-        .primitive => |p| try out.append(arena, .{
-            .type = p.type,
-            .type_length = p.type_length,
-            .repetition_type = p.repetition,
-            .name = p.name,
-            .num_children = null,
-            .converted_type = p.converted_type,
-            .logical_type = p.logical_type,
-            .logical_type_raw = p.logical_type_raw,
-            .scale = p.scale,
-            .precision = p.precision,
-            .field_id = p.field_id,
-        }),
-        .group => |g| {
-            const child_count: i32 = @intCast(g.children.len);
-            try out.append(arena, .{
-                .type = null,
-                .type_length = null,
-                .repetition_type = g.repetition,
-                .name = g.name,
-                .num_children = child_count,
-                .converted_type = g.converted_type,
-                .logical_type = g.logical_type,
-                .logical_type_raw = g.logical_type_raw,
-                .scale = null,
-                .precision = null,
-                .field_id = null,
-            });
-            for (g.children) |c| try writeNodeFlat(arena, c, out);
-        },
-    }
-}
-
-// ============================================================
-// Pretty printer
-// ============================================================
-
-fn formatNode(node: Node, writer: *std.Io.Writer, depth: usize) std.Io.Writer.Error!void {
-    var i: usize = 0;
-    while (i < depth) : (i += 1) try writer.writeAll("  ");
-
-    const rep_str: []const u8 = switch (node.repetition()) {
-        .REQUIRED => "required",
-        .OPTIONAL => "optional",
-        .REPEATED => "repeated",
-    };
-    try writer.print("{s} ", .{rep_str});
-
-    switch (node) {
-        .primitive => |p| {
-            try writer.print("{s} {s}", .{ @tagName(p.type), p.name });
-            if (p.logical_type) |lt| try writer.print(" ({s})", .{@tagName(lt)});
-            try writer.writeAll(";\n");
-        },
-        .group => |g| {
-            try writer.print("group {s}", .{g.name});
-            if (g.kind != .struct_) try writer.print(" ({s})", .{@tagName(g.kind)});
-            try writer.writeAll(" {\n");
-            for (g.children) |c| try formatNode(c, writer, depth + 1);
-            var j: usize = 0;
-            while (j < depth) : (j += 1) try writer.writeAll("  ");
-            try writer.writeAll("}\n");
-        },
-    }
-}
-
-// ============================================================
-// Tests
-// ============================================================
-
 const testing = std.testing;
 const metadata = @import("metadata.zig");
 
 fn readFile(arena: std.mem.Allocator, path: []const u8) ![]u8 {
-    return metadata.readFileSlice(path, arena);
+    return @import("test_fixtures.zig").readFileSlice(path, arena);
 }
 
-test "build tree from flat fixture (benchmark_100mb.parquet)" {
+/// In-memory LIST<STRUCT{ts, code}> schema beside flat leaves (`id`, `score`):
+/// `events.list.element.{ts,code}` has two repeated siblings with max_def=4, max_rep=1, and 4-part paths.
+fn listOfStructSchema() [8]schema.SchemaElement {
+    const base: schema.SchemaElement = .{
+        .type = null,
+        .type_length = null,
+        .repetition_type = null,
+        .name = "",
+        .num_children = null,
+        .scale = null,
+        .precision = null,
+        .field_id = null,
+    };
+    var root = base;
+    root.name = "schema";
+    root.num_children = 3;
+
+    var id = base;
+    id.type = .INT64;
+    id.repetition_type = .OPTIONAL;
+    id.name = "id";
+
+    var score = base;
+    score.type = .DOUBLE;
+    score.repetition_type = .OPTIONAL;
+    score.name = "score";
+
+    var events = base;
+    events.repetition_type = .OPTIONAL;
+    events.name = "events";
+    events.converted_type = .LIST;
+    events.num_children = 1;
+
+    var list = base;
+    list.repetition_type = .REPEATED;
+    list.name = "list";
+    list.num_children = 1;
+
+    var element = base;
+    element.repetition_type = .OPTIONAL;
+    element.name = "element";
+    element.num_children = 2;
+
+    var ts = base;
+    ts.type = .INT64;
+    ts.repetition_type = .OPTIONAL;
+    ts.name = "ts";
+
+    var code = base;
+    code.type = .INT32;
+    code.repetition_type = .OPTIONAL;
+    code.name = "code";
+
+    return .{ root, id, score, events, list, element, ts, code };
+}
+
+test "build tree from flat fixture (nullable_mix.parquet)" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const file_bytes = readFile(arena, "data/benchmark_100mb.parquet") catch |err| {
-        if (err == error.FileNotFound) return error.SkipZigTest;
-        return err;
-    };
+    const file_bytes = try readFile(arena, "ci/fixtures/parquet/nullable_mix.parquet");
     const meta = try metadata.open(arena, file_bytes);
     const tree = try SchemaTree.build(arena, meta.schema.items);
 
-    // Flat fixture: 27 leaves, all top-level, max_def == 1, max_rep == 0.
-    try testing.expectEqual(@as(usize, 27), tree.leaves.len);
-    try testing.expectEqual(@as(usize, 27), tree.root.children.len);
+    // Flat fixture: 11 leaves, all top-level OPTIONAL, max_def == 1, max_rep == 0.
+    try testing.expectEqual(@as(usize, 11), tree.leaves.len);
+    try testing.expectEqual(@as(usize, 11), tree.root.children.len);
     for (tree.leaves) |leaf| {
-        try testing.expectEqual(@as(u8, 1), leaf.max_def); // Polars writes everything OPTIONAL
+        try testing.expectEqual(@as(u8, 1), leaf.max_def);
         try testing.expectEqual(@as(u8, 0), leaf.max_rep);
         try testing.expectEqual(@as(usize, 1), leaf.path.len);
     }
 }
 
-test "build tree from nested fixture (nested_edges.parquet)" {
+test "build tree from nested fixtures (LIST, STRUCT, and MAP)" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const file_bytes = readFile(arena, "data/nested_edges.parquet") catch |err| {
-        if (err == error.FileNotFound) {
-            std.debug.print("skipping: data/nested_edges.parquet not present\n", .{});
-            return error.SkipZigTest;
+
+    // null_pages.parquet: flat (id, v), STRUCT (s.a, s.b), LIST (l.list.element).
+    {
+        const file_bytes = try readFile(arena, "ci/fixtures/parquet/null_pages.parquet");
+        const meta = try metadata.open(arena, file_bytes);
+        const tree = try SchemaTree.build(arena, meta.schema.items);
+        try testing.expectEqual(@as(usize, 5), tree.leaves.len);
+        try testing.expectEqual(@as(usize, 4), tree.root.children.len);
+
+        const id = tree.leaves[0];
+        try testing.expectEqualStrings("id", id.name);
+        try testing.expectEqual(@as(u8, 1), id.max_def);
+        try testing.expectEqual(@as(u8, 0), id.max_rep);
+        try testing.expectEqual(@as(usize, 1), id.path.len);
+
+        const s_a = tree.leaves[2];
+        try testing.expectEqualStrings("a", s_a.name);
+        try testing.expectEqual(@as(u8, 2), s_a.max_def);
+        try testing.expectEqual(@as(u8, 0), s_a.max_rep);
+        try testing.expectEqual(@as(usize, 2), s_a.path.len);
+        try testing.expectEqualStrings("s", s_a.path[0]);
+
+        const list_leaf = tree.leaves[4];
+        try testing.expectEqual(@as(u8, 3), list_leaf.max_def);
+        try testing.expectEqual(@as(u8, 1), list_leaf.max_rep);
+        try testing.expectEqual(@as(usize, 3), list_leaf.path.len);
+        try testing.expectEqualStrings("l", list_leaf.path[0]);
+    }
+
+    // nested_key_shape.parquet: MAP (tags.key_value.{key REQUIRED, value OPTIONAL}) + 4 flat leaves.
+    {
+        const file_bytes = try readFile(arena, "ci/fixtures/parquet/nested_key_shape.parquet");
+        const meta = try metadata.open(arena, file_bytes);
+        const tree = try SchemaTree.build(arena, meta.schema.items);
+        try testing.expectEqual(@as(usize, 6), tree.leaves.len);
+        try testing.expectEqual(@as(usize, 5), tree.root.children.len);
+
+        const map_key = tree.leaves[0];
+        try testing.expectEqualStrings("key", map_key.name);
+        try testing.expectEqual(@as(u8, 2), map_key.max_def);
+        try testing.expectEqual(@as(u8, 1), map_key.max_rep);
+        try testing.expectEqualStrings("tags", map_key.path[0]);
+
+        const map_val = tree.leaves[1];
+        try testing.expectEqualStrings("value", map_val.name);
+        try testing.expectEqual(@as(u8, 3), map_val.max_def);
+        try testing.expectEqual(@as(u8, 1), map_val.max_rep);
+    }
+
+    // struct_fields.parquet: REQUIRED top-level, nested OPTIONAL struct (st.deep.{x,r}), REQUIRED struct (req.{n,o}).
+    {
+        const file_bytes = try readFile(arena, "ci/fixtures/parquet/struct_fields.parquet");
+        const meta = try metadata.open(arena, file_bytes);
+        const tree = try SchemaTree.build(arena, meta.schema.items);
+        try testing.expectEqual(@as(usize, 8), tree.leaves.len);
+        try testing.expectEqual(@as(usize, 3), tree.root.children.len);
+
+        try testing.expectEqual(@as(u8, 0), tree.leaves[0].max_def); // id REQUIRED
+        try testing.expectEqual(@as(u8, 3), tree.leaves[3].max_def); // st.deep.x OPTIONAL
+        try testing.expectEqual(@as(u8, 2), tree.leaves[4].max_def); // st.deep.r REQUIRED inside optional groups
+        try testing.expectEqual(@as(u8, 0), tree.leaves[6].max_def); // req.n REQUIRED inside REQUIRED group
+        try testing.expectEqual(@as(u8, 1), tree.leaves[7].max_def); // req.o OPTIONAL inside REQUIRED group
+    }
+
+    // In-memory LIST<STRUCT{ts, code}>: two repeated siblings with max_def=4, max_rep=1, and 4-part paths.
+    {
+        const elems = listOfStructSchema();
+        const tree = try SchemaTree.build(arena, &elems);
+        try testing.expectEqual(@as(usize, 4), tree.leaves.len);
+        try testing.expectEqual(@as(usize, 3), tree.root.children.len);
+
+        for ([_]struct { usize, []const u8 }{ .{ 2, "ts" }, .{ 3, "code" } }) |pair| {
+            const leaf = tree.leaves[pair[0]];
+            try testing.expectEqualStrings(pair[1], leaf.name);
+            try testing.expectEqual(@as(u8, 4), leaf.max_def);
+            try testing.expectEqual(@as(u8, 1), leaf.max_rep);
+            try testing.expectEqual(@as(usize, 4), leaf.path.len);
+            try testing.expectEqualStrings("events", leaf.path[0]);
+            try testing.expectEqualStrings(pair[1], leaf.path[3]);
         }
-        return err;
-    };
-    const meta = try metadata.open(arena, file_bytes);
-    const tree = try SchemaTree.build(arena, meta.schema.items);
-
-    // 9 column chunks total: id, score, tags.list.element,
-    // meta.k, meta.v, events.list.element.ts, events.list.element.code,
-    // counts.key_value.key, counts.key_value.value.
-    try testing.expectEqual(@as(usize, 9), tree.leaves.len);
-    try testing.expectEqual(@as(usize, 6), tree.root.children.len);
-
-    // Verify a flat leaf: id (max_def=1, max_rep=0).
-    const id = tree.leaves[0];
-    try testing.expectEqualStrings("id", id.name);
-    try testing.expectEqual(@as(u8, 1), id.max_def);
-    try testing.expectEqual(@as(u8, 0), id.max_rep);
-    try testing.expectEqual(@as(usize, 1), id.path.len);
-
-    // Verify tags.list.element (LIST<string>, max_def=3, max_rep=1).
-    const tags_leaf = tree.leaves[2];
-    try testing.expectEqual(@as(u8, 3), tags_leaf.max_def);
-    try testing.expectEqual(@as(u8, 1), tags_leaf.max_rep);
-    try testing.expectEqual(@as(usize, 3), tags_leaf.path.len);
-    try testing.expectEqualStrings("tags", tags_leaf.path[0]);
-
-    // Verify events.list.element.ts (LIST<struct{ts,code}>, max_def=4, max_rep=1).
-    const ev_ts = tree.leaves[5];
-    try testing.expectEqual(@as(u8, 4), ev_ts.max_def);
-    try testing.expectEqual(@as(u8, 1), ev_ts.max_rep);
-    try testing.expectEqual(@as(usize, 4), ev_ts.path.len);
-    try testing.expectEqualStrings("events", ev_ts.path[0]);
-    try testing.expectEqualStrings("ts", ev_ts.path[3]);
-
-    // Verify counts.key_value.key (MAP, key REQUIRED, max_def=2, max_rep=1).
-    const counts_key = tree.leaves[7];
-    try testing.expectEqual(@as(u8, 2), counts_key.max_def);
-    try testing.expectEqual(@as(u8, 1), counts_key.max_rep);
-}
-
-test "resolveProjection returns set of leaves under top-level group" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const file_bytes = readFile(arena, "data/nested_edges.parquet") catch return;
-    const meta = try metadata.open(arena, file_bytes);
-
-    // Top-level "events" should yield two leaves (ts, code).
-    const events_leaves = try metadata.resolveProjection(arena, &meta, "events");
-    try testing.expectEqualSlices(u32, &.{ 5, 6 }, events_leaves);
-
-    // Top-level "id" is a single primitive leaf.
-    const id_leaves = try metadata.resolveProjection(arena, &meta, "id");
-    try testing.expectEqualSlices(u32, &.{0}, id_leaves);
-
-    // Top-level "counts" (MAP) yields key + value.
-    const counts_leaves = try metadata.resolveProjection(arena, &meta, "counts");
-    try testing.expectEqualSlices(u32, &.{ 7, 8 }, counts_leaves);
-
-    // Dotted full path resolves to a single leaf.
-    const ts_leaves = try metadata.resolveProjection(arena, &meta, "events.list.element.ts");
-    try testing.expectEqualSlices(u32, &.{5}, ts_leaves);
-
-    // Unknown path → empty.
-    const empty = try metadata.resolveProjection(arena, &meta, "nonexistent");
-    try testing.expectEqual(@as(usize, 0), empty.len);
+    }
 }
 
 test "leaf paths that join to the same dotted name" {
@@ -659,8 +485,6 @@ test "leaf paths that join to the same dotted name" {
     }) |flat| {
         const tree = try SchemaTree.build(arena, flat);
         try testing.expectEqual(@as(usize, 2), tree.leaves.len);
-        const kept = try tree.projectSubset(arena, &.{ 0, 1 });
-        try testing.expectEqual(@as(usize, 2), kept.leaves.len);
     }
 
     // So are two nested leaves that join alike.
@@ -670,61 +494,4 @@ test "leaf paths that join to the same dotted name" {
     // The same path twice is still a duplicate field.
     try testing.expectError(error.DuplicatePath, SchemaTree.build(arena, &.{ E.root(2), E.leaf("k"), E.leaf("k") }));
     try testing.expectError(error.DuplicatePath, SchemaTree.build(arena, &.{ E.root(3), E.leaf("a.b"), E.group("a", 1), E.leaf("b"), E.leaf("a.b") }));
-}
-
-test "projectSubset preserves group ancestors and reindexes leaves" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const file_bytes = readFile(arena, "data/nested_edges.parquet") catch return;
-    const meta = try metadata.open(arena, file_bytes);
-    const tree = try SchemaTree.build(arena, meta.schema.items);
-
-    // Project [id, both events leaves] → expect output with [id, events]
-    // top-level children. events keeps its LIST/REPEATED ancestor structure.
-    const projected = try tree.projectSubset(arena, &.{ 0, 5, 6 });
-    try testing.expectEqual(@as(usize, 3), projected.leaves.len);
-    try testing.expectEqual(@as(usize, 2), projected.root.children.len);
-    try testing.expectEqualStrings("id", projected.root.children[0].name());
-    try testing.expectEqualStrings("events", projected.root.children[1].name());
-
-    // events should still be a LIST.
-    try testing.expectEqual(GroupKind.list, projected.root.children[1].group.kind);
-
-    // Reindexed leaves: id=0, events.list.element.ts=1, events...code=2.
-    try testing.expectEqual(@as(u32, 0), projected.leaves[0].column_index);
-    try testing.expectEqualStrings("id", projected.leaves[0].name);
-    try testing.expectEqual(@as(u32, 1), projected.leaves[1].column_index);
-    try testing.expectEqualStrings("ts", projected.leaves[1].name);
-    try testing.expectEqual(@as(u32, 2), projected.leaves[2].column_index);
-    try testing.expectEqualStrings("code", projected.leaves[2].name);
-}
-
-test "writeFlatThrift round-trips through metadata.open" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const file_bytes = readFile(arena, "data/nested_edges.parquet") catch return;
-    const meta = try metadata.open(arena, file_bytes);
-    const tree = try SchemaTree.build(arena, meta.schema.items);
-
-    const re_flat = try tree.writeFlatThrift(arena);
-
-    // Same number of elements, same leaf paths.
-    try testing.expectEqual(meta.schema.items.len, re_flat.items.len);
-    for (meta.schema.items, re_flat.items) |orig, dup| {
-        try testing.expectEqualStrings(orig.name, dup.name);
-        try testing.expectEqual(orig.repetition_type, dup.repetition_type);
-        try testing.expectEqual(orig.num_children, dup.num_children);
-    }
-
-    // Build a tree from the round-tripped list and check leaf parity.
-    const tree2 = try SchemaTree.build(arena, re_flat.items);
-    try testing.expectEqual(tree.leaves.len, tree2.leaves.len);
-    for (tree.leaves, tree2.leaves) |a, b| {
-        try testing.expectEqualStrings(a.name, b.name);
-        try testing.expectEqual(a.max_def, b.max_def);
-        try testing.expectEqual(a.max_rep, b.max_rep);
-        try testing.expectEqual(a.column_index, b.column_index);
-    }
 }

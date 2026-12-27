@@ -1,4 +1,10 @@
-# Structured aggregate plan v1
+# Requests of a 0.6 coordinator
+
+What the coordinator of zpq 0.5 and 0.6 sends its workers. A worker of today answers all of it as 0.6.4 did, so such a
+coordinator can use new workers. Today's coordinator sends other requests (`prepare_partial` and `partial`), which need
+workers of its own version.
+
+## Structured aggregate plan v1
 
 The coordinator and native worker negotiate before sending query inputs. A request
 `{"operation":"capabilities"}` has no inputs. The worker acknowledges
@@ -25,7 +31,9 @@ the syntax against its own footer through the common native semantic builders.
 Column references retain quoted path semantics. Numeric and predicate literal
 tokens stay strings in JSON, preserving precision through coordinators. No bound
 column indices, physical-type proofs, regex handles or membership tables cross
-the wire. Expression and predicate depths are bounded during binding; JSON
+the wire. If the inputs store a column as different types, `plan` is `{"settled":"...","query":{...}}`: the plan, and in
+base64 a Parquet file without rows whose types every worker reads the columns as. A worker of 0.6 refuses that
+(`BadFieldType`). Expression and predicate depths are bounded during binding; JSON
 nesting is checked before recursive typed decoding. Unsupported versions and
 mixed plan/text fields refuse instead of silently falling back.
 
@@ -50,7 +58,8 @@ For inputs that are not `*` patterns the coordinator makes no call before the sc
 `prepare_aggregate` builds, reads its own footers, and answers with `partial_version: 1`, `schema_fingerprint`,
 `plan_digest`, `aggregates` and `groups` beside its partial `agg`. The coordinator merges only when every answer
 carries `partial_version: 1` and the same fingerprint, digest, aggregates and groups, and otherwise refuses naming
-the inputs.
+the inputs. With a `group_by` on a TIME or TIMESTAMP, a worker of today and one of 0.6 have different fingerprints, so
+one query can't use both.
 
 A worker that predates `partial_aggregate` receives the envelope but refuses it before it opens an input: 0.5.1
 rejects the unknown `operation` (`stringToEnum` fails) and 0.5.0 finds no top-level `inputs`, `s3_url` or `sql`

@@ -2,11 +2,14 @@
 
 A missing dataset fails planning: coverage never shrinks silently. Every ClickBench query is in scope. A case is
 {id, suite, dataset, query_id, inputs, output ("rows" | "parquet"), codec, level, zpq (argv after the binary),
-duckdb {setup, sql}, polars {form, ...}, truth {setup, sql, mode, ranks}}.
+duckdb {setup, sql}, polars {form, ...}, truth {setup, sql, mode, ranks}}, plus pin {rows, why} where bench/pins.json
+gives zpq's own arms the exact result no rival reader computes.
 """
 
+import hashlib
 import json
 import re
+from decimal import Decimal
 from pathlib import Path
 
 HOME = Path.home()
@@ -14,7 +17,17 @@ FAIR = HOME / "bench/zpq-fair"
 GENERAL = HOME / "bench/zpq-general"
 DATA = HOME / "bench/data"
 CLICKBENCH = FAIR / "repos/ClickBench"
-SUITES = ("clickbench", "study", "pdsh", "reads-sf1", "writes", "votes-local", "joins")
+PINS = Path(__file__).with_name("pins.json")
+SUITES = ("clickbench", "study", "pdsh", "reads-sf1", "writes", "votes-local", "joins", "neighbours", "expressions")
+# Each fast path's headline query and its neighbours, from the check cases that assert the path ran.
+NEIGHBOURS = Path(__file__).resolve().parents[1] / "tools/check/cases/neighbours.json"
+KEYED_CENSUS_QUERIES = {
+    "i32_hi_sumdbl": "SELECT i32_hi, sum(f64) AS s FROM {T} GROUP BY i32_hi ORDER BY s DESC LIMIT 20",
+    "s_hi_sumdbl": "SELECT s_hi, sum(f64) AS s FROM {T} GROUP BY s_hi ORDER BY s DESC LIMIT 20",
+    "sum_dbl_long22": "SELECT s, sum(d) AS ssum FROM {T} GROUP BY s ORDER BY ssum DESC LIMIT 20",
+    "mid_10aggs": ("SELECT s_mid, count(*), sum(f64), avg(f64b), min(f64), max(f64b), sum(i32_hi), "
+                   "min(i32_mid), max(id), sum(dec), avg(f32) FROM {T} GROUP BY s_mid ORDER BY s_mid LIMIT 20"),
+}
 STUDY = ("card10 card100k card10m card1k carduniq clust100k clustzipf comp100k compzipf files50_100k heavy i32_100k "
          "lstr100k lstr1m nulls100k nullszipf plain100k plainsstr100k rg64k_100k rg64k_10m sorted100k sorted10m "
          "sstr100k sstr10m zipf11 zipf15").split()
@@ -285,7 +298,7 @@ def writes():
     return out
 
 
-# The CSV inputs (REPORT-opus §11) and the type zpq writes for each column, in order: the truth reads the text as
+# The CSV inputs and the type zpq writes for each column, in order: the truth reads the text as
 # DuckDB's RFC 4180 reader splits it (every field VARCHAR, a quoted "" the empty string, never NULL) and casts it to
 # these. Written files are judged on their values (`written_hash`: each written column cast to the truth's type, the
 # two sides' rows compared as multisets of hashes inside DuckDB, so the judge holds neither gigabyte-sized side), so an
@@ -323,6 +336,32 @@ def votes():
                  {"form": "sql", "sql": sql.replace("{T}", "t")})]
 
 
+def expressions():
+    """Expression consumers on the existing read-shape fixture."""
+    path = DATA / "reads-sf1" / READ_FILES["bench100"]
+    queries = [
+        ("projection", "SELECT float64 + float64 * int8 AS v FROM {T}", "parquet"),
+        # Each row is a half-integer of magnitude <= 16384; even their total is exactly representable as DOUBLE.
+        ("float-tree", "SELECT sum((CAST(int8 AS DOUBLE) * CAST(int8 AS DOUBLE)) / "
+                       "(CAST(int8 % 2 AS DOUBLE) * CAST(int8 % 2 AS DOUBLE) + 1.0)) AS v FROM {T}", "rows"),
+        ("nullable", "SELECT sum((CASE WHEN float64_nullable IS NULL THEN NULL ELSE CAST(int8 AS DOUBLE) END) * "
+                     "CAST(int8 AS DOUBLE)) AS v FROM {T}", "rows"),
+        ("postagg", "SELECT round(sum(int64_sorted) / sum(int32), 4) AS v FROM {T}", "rows"),
+        ("case-key", "SELECT CASE WHEN int8 < 0 THEN 0 ELSE 1 END AS k, count(*) AS n FROM {T} "
+                     "GROUP BY 1 ORDER BY 1", "rows"),
+    ]
+    for n in (8, 31):
+        queries.append((f"chain-{n}", "SELECT sum(" + " + ".join(["int64_sorted"] * n) + ") AS v FROM {T}",
+                        "rows"))
+    out = []
+    for name, sql, output in queries:
+        full = sql.replace("{T}", quote(path))
+        out.append(case("expressions", "bench100", name, [path], ["query", "--query", full], full,
+                        {"form": "sql", "sql": sql.replace("{T}", "t")}, output=output,
+                        codec="snappy" if output == "parquet" else None))
+    return out
+
+
 def joins():
     """A join's top 20 by a probe's integer key, over a composite string key: 3M facts in 25 row groups sorted by `id`,
     6,668 products, 1,000,200 of the facts matching. The inputs come from `joins_data.py`."""
@@ -333,8 +372,98 @@ def joins():
                  {"form": "composite-topk"}, mode="ordered")]
 
 
+def neighbours():
+    """The check suite's neighbour cases (tools/check/cases/neighbours.json) on the larger inputs
+    `neighbours_data.py` writes: the same SQL, the same oracle, and the bench block's bound (score.bounds)."""
+    spec = json.loads(NEIGHBOURS.read_text())
+    out = []
+    for c in spec["cases"]:
+        _, group, role = c["id"].split(":")
+        path = DATA / "neighbours" / f"{c['fixture']}.parquet"
+        argv = c["cli"]
+        sql = argv[argv.index("--query") + 1]
+        zsql = sql.replace("{path}", str(path))
+        truth = c["oracle"]["sql"].replace("{path}", str(path))
+        out.append(case("neighbours", group, role, [path], ["query", "--query", zsql], truth,
+                        {"form": "sql", "sql": sql.replace("'{path}'", "t")}, mode=c["oracle"]["compare"]))
+    return out
+
+
+def keyed_ndv():
+    """Opt-in PLAIN key cardinalities generated by prepare_neighbours.py --plain-ndv."""
+    out = []
+    for ndv in (10_000, 100_000, 1_000_000, 10_000_000):
+        path = DATA / "neighbours" / f"plain-ndv-{ndv}.parquet"
+        sql = "SELECT k, count(*) AS n, sum(v) AS s FROM {T} GROUP BY k ORDER BY k"
+        query = sql.replace("{T}", quote(path))
+        out.append(case("keyed-ndv", str(ndv), "count-sum", [path], ["query", "--query", query], query,
+                        {"form": "sql", "sql": sql.replace("{T}", "t")}, mode="ordered"))
+    return out
+
+
+def keyed_census():
+    path = DATA / "neighbours" / "control-census.parquet"
+    return [case("keyed-census", "control", name, [path], ["query", "--query", sql.replace("{T}", quote(path))],
+                 sql.replace("{T}", quote(path)), {"form": "sql", "sql": sql.replace("{T}", "t")})
+            for name, sql in KEYED_CENSUS_QUERIES.items()]
+
+
 BUILDERS = {"clickbench": clickbench, "study": study, "pdsh": pdsh, "reads-sf1": reads, "writes": writes,
-            "votes-local": votes, "csv": csv, "joins": joins}
+            "votes-local": votes, "csv": csv, "joins": joins, "neighbours": neighbours, "expressions": expressions,
+            "keyed-ndv": keyed_ndv, "keyed-census": keyed_census}
+
+
+class Raw(str):
+    """JSON text to embed as it is: a pinned DECIMAL keeps every digit, which a float would round."""
+
+
+def dumps(value):
+    """`json.dumps` where a Decimal or Raw prints as the number text it holds."""
+    if isinstance(value, (Decimal, Raw)):
+        return str(value)
+    if isinstance(value, dict):
+        return "{" + ",".join(f"{json.dumps(k)}:{dumps(v)}" for k, v in value.items()) + "}"
+    if isinstance(value, list):
+        return "[" + ",".join(map(dumps, value)) + "]"
+    return json.dumps(value)
+
+
+def footer_sha256(path):
+    """The Parquet footer's digest (schema, row groups, chunk sizes, statistics): a file's identity without a scan."""
+    with open(path, "rb") as f:
+        f.seek(-8, 2)
+        size, magic = int.from_bytes(f.read(4), "little"), f.read(4)
+        if magic != b"PAR1":
+            raise ValueError(f"{path} is not a Parquet file")
+        f.seek(-8 - size, 2)
+        return hashlib.sha256(f.read(size)).hexdigest()
+
+
+def query_sha256(case):
+    """The zpq query a pin judges, with its input's path as {input} so the digest is the same on every host."""
+    argv = [a.replace(case["inputs"][0], "{input}") for a in case["zpq"]]
+    return hashlib.sha256(json.dumps(argv).encode()).hexdigest()
+
+
+def pin(planned):
+    """A pin is the exact typed result of one query over one file, derived independently of every engine, for a cell
+    whose rivals' answer is a different type or a different order's bits. It holds only for the footer and query it
+    was derived from: a case that drifted from either fails planning instead of being judged by a stale pin."""
+    pins = json.loads(PINS.read_text(), parse_float=Decimal)
+    for c in planned:
+        p = pins.get(c["id"])
+        if p is None:
+            continue
+        path = DATA / p["input"]["path"]
+        if c["inputs"] != [str(path)] or (path.stat().st_size, footer_sha256(path), query_sha256(c)) != (
+                p["input"]["bytes"], p["input"]["footer_sha256"], p["query_sha256"]):
+            raise SystemExit(f"bench: the pin for {c['id']} no longer describes its input file or query")
+        entry = {"rows": dumps(p["rows"]), "why": p["why"]}
+        if "float_agg" in p:
+            entry["column_types"] = [{"name": k, "type": v} for k, v in p["types"].items()]
+            entry["float_agg"] = p["float_agg"]
+        c["pin"] = entry
+    return planned
 
 
 def cases(suites=SUITES, only=None):
@@ -349,4 +478,4 @@ def cases(suites=SUITES, only=None):
     missing = sorted({p for c in out for p in c["inputs"] if not Path(p).is_file()})
     if missing:
         raise SystemExit("bench: missing inputs (coverage never shrinks silently):\n  " + "\n  ".join(missing))
-    return out
+    return pin(out)

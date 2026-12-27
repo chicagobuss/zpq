@@ -1,0 +1,476 @@
+{
+  "fixtures": [
+    {
+      "name": "li",
+      "copy": "COPY (SELECT CASE (i % 3) WHEN 0 THEN 'A' WHEN 1 THEN 'N' ELSE 'R' END AS rf, CASE WHEN i % 13 = 4 THEN NULL WHEN (i // 3) % 2 = 0 THEN 'F' ELSE 'O' END AS ls, CASE WHEN i % 23 = 1 THEN NULL ELSE ((i * 31) % 50 + 1)::DECIMAL(15,2) END AS q, CASE WHEN i % 17 = 3 THEN NULL ELSE ((90091 + (i * 7919) % 10404859) / 100.0)::DECIMAL(15,2) END AS p, CASE WHEN i % 19 = 5 THEN NULL ELSE ((i * 5) % 11 / 100.0)::DECIMAL(15,2) END AS d, CASE WHEN i % 29 = 7 THEN NULL ELSE ((i * 3) % 9 / 100.0)::DECIMAL(15,2) END AS t, (i % 1000)::DECIMAL(9,2) AS c, DATE '1992-01-01' + (i % 2526)::INTEGER AS sd, i::BIGINT AS id, (i % 10)::INTEGER AS kk, (i % 50000)::INTEGER AS kd FROM range(300000) r(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 100000)"
+    },
+    {
+      "name": "wide",
+      "copy": "COPY (SELECT CASE i % 2 WHEN 0 THEN 'x' ELSE 'y' END AS k, (CASE WHEN i < 150000 THEN 4000000000000000.00 ELSE -3999999999999999.98 END)::DECIMAL(18,2) AS v, (i % 7)::DECIMAL(18,2) AS w, (CASE WHEN i % 1000 = 7 THEN 2000000000000000.00 ELSE i % 100 END)::DECIMAL(18,2) AS s FROM range(300000) r(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 100000)"
+    },
+    {
+      "name": "big",
+      "copy": "COPY (SELECT (i % 4)::INTEGER AS k, (CASE WHEN i = 250000 THEN 100000000000000000000.00 ELSE (i % 100) END)::DECIMAL(30,2) AS a, (CASE WHEN i = 250000 THEN 100000000000000000000.00 ELSE (i % 7) END)::DECIMAL(30,2) AS b, (i % 5)::DECIMAL(30,2) AS c, i::BIGINT AS id FROM range(300000) r(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 100000)"
+    },
+    {
+      "name": "flt",
+      "copy": "COPY (SELECT (i % 5)::INTEGER AS k, (CASE WHEN i % 11 = 3 THEN NULL ELSE (i % 1000) / 8.0 END)::DOUBLE AS x, ((i * 7) % 64 / 4.0)::FLOAT AS y, (CASE WHEN i % 13 = 5 THEN NULL ELSE (i % 17) / 2.0 END)::DOUBLE AS z, i::BIGINT AS id FROM range(300000) r(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 100000)"
+    }
+  ],
+  "cases": [
+    {
+      "id": "ec4:tiles:q1-sums",
+      "fixture": "li",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT rf, ls, sum(q) AS sq, sum(p) AS sp, sum(p * (1 - d)) AS sdp, sum(p * (1 - d) * (1 + t)) AS sc, count(*) AS n FROM '{path}' WHERE sd <= '1998-09-02' GROUP BY rf, ls",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 4
+        },
+        {
+          "jobs": 1
+        },
+        {
+          "jobs": 4,
+          "max_memory": "8MB"
+        }
+      ],
+      "oracle": {
+        "compare": "group",
+        "sql": "SELECT rf, ls, sum(q) AS sq, sum(p) AS sp, sum(p * (1 - d)) AS sdp, sum(p * (1 - d) * (1 + t)) AS sc, count(*) AS n FROM '{path}' WHERE sd <= DATE '1998-09-02' GROUP BY rf, ls"
+      }
+    },
+    {
+      "id": "ec4:tiles:bare-and-tree",
+      "fixture": "li",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT rf, sum(p * (1 - d)) AS a, sum(p) AS b, sum(q) AS c, sum(q * (1 + t)) AS e, sum((1 - d) * p) AS f FROM '{path}' GROUP BY rf",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 4
+        },
+        {
+          "jobs": 1
+        },
+        {
+          "jobs": 4,
+          "max_memory": "8MB"
+        }
+      ],
+      "oracle": {
+        "compare": "group",
+        "sql": "SELECT rf, sum(p * (1 - d)) AS a, sum(p) AS b, sum(q) AS c, sum(q * (1 + t)) AS e, sum((1 - d) * p) AS f FROM '{path}' GROUP BY rf"
+      }
+    },
+    {"id": "ec4:tiles:means", "fixture": "li", "cli": ["query", "--query", "SELECT rf, ls, sum(q) AS sq, sum(p * (1 - d) * (1 + t)) AS sc, avg(q) AS aq, avg(p) AS ap, avg(d) AS ad, avg(p * (1 - d)) AS am, count(*) AS n FROM '{path}' WHERE sd <= '1998-09-02' GROUP BY rf, ls ORDER BY rf, ls", "--summary=json"], "axes": [{"jobs": 4}, {"jobs": 1}, {"jobs": 4, "max_memory": "8MB"}], "oracle": {"compare": "ordered", "sql": "SELECT rf, ls, sum(q) AS sq, sum(p * (1 - d) * (1 + t)) AS sc, ((2 * (sum(q) * 100)::HUGEINT * 10000 + count(q)) // (2 * count(q)))::DECIMAL(20,0) * 0.000001::DECIMAL(7,6) AS aq, ((2 * (sum(p) * 100)::HUGEINT * 10000 + count(p)) // (2 * count(p)))::DECIMAL(20,0) * 0.000001::DECIMAL(7,6) AS ap, ((2 * (sum(d) * 100)::HUGEINT * 10000 + count(d)) // (2 * count(d)))::DECIMAL(20,0) * 0.000001::DECIMAL(7,6) AS ad, ((2 * (sum(p * (1 - d)) * 10000)::HUGEINT * 10000 + count(p * (1 - d))) // (2 * count(p * (1 - d))))::DECIMAL(20,0) * 0.00000001::DECIMAL(9,8) AS am, count(*) AS n FROM '{path}' WHERE sd <= '1998-09-02' GROUP BY rf, ls ORDER BY rf, ls"}},
+    {
+      "id": "ec4:tiles:wide",
+      "fixture": "wide",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT k, sum(v) AS sv, sum(v + w) AS svw, sum(s + v) AS ssv, sum(v * 2 - w) AS sv2 FROM '{path}' GROUP BY k",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 4
+        },
+        {
+          "jobs": 1
+        },
+        {
+          "jobs": 4,
+          "max_memory": "8MB"
+        }
+      ],
+      "oracle": {
+        "compare": "group",
+        "sql": "SELECT k, sum(v) AS sv, sum(v + w) AS svw, sum(s + v) AS ssv, sum(v * 2 - w) AS sv2 FROM '{path}' GROUP BY k"
+      }
+    },
+    {
+      "id": "ec4:exact:shared-roots",
+      "fixture": "li",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT rf, sum(p * (1 - d)) AS a, sum((1 - d) * p) AS b, sum(p * (1 - d) * (1 + t)) AS c, sum(p) AS e, sum(q * p + (1 - d)) AS f, sum(c * q) AS g FROM '{path}' GROUP BY rf",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 1
+        },
+        {
+          "jobs": 4
+        },
+        {
+          "jobs": 4,
+          "max_memory": "8MB"
+        }
+      ],
+      "oracle": {
+        "compare": "group",
+        "sql": "SELECT rf, sum(p * (1 - d)) AS a, sum((1 - d) * p) AS b, sum(p * (1 - d) * (1 + t)) AS c, sum(p) AS e, sum(q * p + (1 - d)) AS f, sum(c * q) AS g FROM '{path}' GROUP BY rf"
+      }
+    },
+    {
+      "id": "ec4:exact:where-nulls",
+      "fixture": "li",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT ls, sum(q * p) AS a, sum(q * p + t) AS b, sum(p * (1 - d)) AS c FROM '{path}' WHERE id % 5 <> 0 AND id % 7 <> 3 GROUP BY ls",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 1
+        },
+        {
+          "jobs": 4
+        },
+        {
+          "jobs": 4,
+          "max_memory": "8MB"
+        }
+      ],
+      "oracle": {
+        "compare": "group",
+        "sql": "SELECT ls, sum(q * p) AS a, sum(q * p + t) AS b, sum(p * (1 - d)) AS c FROM '{path}' WHERE id % 5 <> 0 AND id % 7 <> 3 GROUP BY ls"
+      }
+    },
+    {
+      "id": "ec4:exact:dict-filter",
+      "fixture": "li",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT ls, sum(q * p) AS a, sum(p * (1 - d)) AS c FROM '{path}' WHERE q > 10 AND id % 5 <> 0 GROUP BY ls",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 1
+        },
+        {
+          "jobs": 4
+        },
+        {
+          "jobs": 4,
+          "max_memory": "8MB"
+        }
+      ],
+      "oracle": {
+        "compare": "group",
+        "sql": "SELECT ls, sum(q * p) AS a, sum(p * (1 - d)) AS c FROM '{path}' WHERE q > 10 AND id % 5 <> 0 GROUP BY ls"
+      }
+    },
+    {
+      "id": "ec4:exact:wide-lane",
+      "fixture": "big",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT k, sum(a * c) AS s1, sum(a + b * c) AS s2, sum(c * c * 3) AS s3 FROM '{path}' WHERE id < 200000 GROUP BY k",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 1
+        },
+        {
+          "jobs": 4
+        },
+        {
+          "jobs": 4,
+          "max_memory": "8MB"
+        }
+      ],
+      "oracle": {
+        "compare": "group",
+        "sql": "SELECT k, sum(a * c) AS s1, sum(a + b * c) AS s2, sum(c * c * 3) AS s3 FROM '{path}' WHERE id < 200000 GROUP BY k"
+      }
+    },
+    {
+      "id": "ec4:exact:int-key",
+      "fixture": "li",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT kk, sum(p * (1 - d)) AS a, sum(q * p) AS b, sum(p) AS c FROM '{path}' GROUP BY kk",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 1
+        },
+        {
+          "jobs": 4
+        },
+        {
+          "jobs": 4,
+          "max_memory": "8MB"
+        }
+      ],
+      "oracle": {
+        "compare": "group",
+        "sql": "SELECT kk, sum(p * (1 - d)) AS a, sum(q * p) AS b, sum(p) AS c FROM '{path}' GROUP BY kk"
+      }
+    },
+    {
+      "id": "ec4:tiles:plain-keys",
+      "fixture": "li",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT kd, sum(p * (1 - d)) AS a, sum(q * p) AS b FROM '{path}' GROUP BY kd",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 4
+        },
+        {
+          "jobs": 1
+        }
+      ],
+      "oracle": {
+        "compare": "group",
+        "sql": "SELECT kd, sum(p * (1 - d)) AS a, sum(q * p) AS b FROM '{path}' GROUP BY kd"
+      }
+    },
+    {
+      "id": "ec4:exact:declines",
+      "fixture": "li",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT rf, sum(p % 7 + q) AS a, sum(round(p * d, 1)) AS b FROM '{path}' GROUP BY rf",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 4
+        }
+      ],
+      "oracle": {
+        "compare": "group",
+        "sql": "SELECT rf, sum(p % 7 + q) AS a, sum(round(p * d, 1)) AS b FROM '{path}' GROUP BY rf"
+      }
+    },
+    {
+      "id": "ec4:exact:overflow",
+      "fixture": "big",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT k, sum(a * b) AS s FROM '{path}' GROUP BY k",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 1
+        },
+        {
+          "jobs": 4
+        }
+      ],
+      "refuse": {
+        "error": "DecimalOverflow",
+        "diag": "a DECIMAL value needs more digits than its type holds",
+        "exit": 1,
+        "binder_sql": "SELECT k, sum(a * b) AS s FROM '{path}' GROUP BY k",
+        "duck_error": "Out of Range Error:"
+      }
+    },
+    {
+      "id": "ec4:exact:overflow-shared",
+      "fixture": "big",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT k, sum(c) AS x, sum(a * b) AS y, sum(b + a * a * c) AS z, sum(c + a * b) AS w FROM '{path}' GROUP BY k",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 1
+        },
+        {
+          "jobs": 4
+        }
+      ],
+      "refuse": {
+        "error": "DecimalOverflow",
+        "diag": "a DECIMAL value needs more digits than its type holds",
+        "exit": 1,
+        "binder_sql": "SELECT k, sum(c) AS x, sum(a * b) AS y, sum(b + a * a * c) AS z, sum(c + a * b) AS w FROM '{path}' GROUP BY k",
+        "duck_error": "Out of Range Error:"
+      }
+    },
+    {
+      "id": "ec4:exact:overflow-twin",
+      "fixture": "big",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT k, sum(c) AS x, sum(a * b) AS y, sum(b + a * a * c) AS z, sum(c + a * b) AS w FROM '{path}' WHERE id < 250000 GROUP BY k",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 1
+        },
+        {
+          "jobs": 4
+        },
+        {
+          "jobs": 4,
+          "max_memory": "8MB"
+        }
+      ],
+      "oracle": {
+        "compare": "group",
+        "sql": "SELECT k, sum(c) AS x, sum(a * b) AS y, sum(b + a * a * c) AS z, sum(c + a * b) AS w FROM '{path}' WHERE id < 250000 GROUP BY k"
+      }
+    },
+    {
+      "id": "ec4:float:scalar",
+      "fixture": "flt",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT sum(x * y) AS a, sum(x * y + z) AS b, sum((x + y) * (x + y)) AS c, sum(x / 4.0 - y) AS d, count(*) AS n FROM '{path}'",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 1
+        },
+        {
+          "jobs": 4
+        },
+        {
+          "jobs": 4,
+          "max_memory": "16MB"
+        }
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT sum(x * y) AS a, sum(x * y + z) AS b, sum((x + y) * (x + y)) AS c, sum(x / 4.0 - y) AS d, count(*) AS n FROM '{path}'"
+      }
+    },
+    {
+      "id": "ec4:float:grouped",
+      "fixture": "flt",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT k, sum(x * y) AS a, sum(x * y + z) AS b, sum((x + y) * (x + y)) AS c, count(*) AS n FROM '{path}' GROUP BY k ORDER BY k",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 1
+        },
+        {
+          "jobs": 4
+        },
+        {
+          "jobs": 4,
+          "max_memory": "16MB"
+        }
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT k, sum(x * y) AS a, sum(x * y + z) AS b, sum((x + y) * (x + y)) AS c, count(*) AS n FROM '{path}' GROUP BY k ORDER BY k"
+      }
+    },
+    {
+      "id": "ec4:float:where-nulls",
+      "fixture": "flt",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT k, sum(x * z) AS a, sum(x * z + y) AS b, sum(z * z) AS c FROM '{path}' WHERE id % 3 <> 0 GROUP BY k ORDER BY k",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 1
+        },
+        {
+          "jobs": 4
+        },
+        {
+          "jobs": 4,
+          "max_memory": "16MB"
+        }
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT k, sum(x * z) AS a, sum(x * z + y) AS b, sum(z * z) AS c FROM '{path}' WHERE id % 3 <> 0 GROUP BY k ORDER BY k"
+      }
+    },
+    {
+      "id": "ec4:float:declines",
+      "fixture": "flt",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT k, sum(x * y + abs(z)) AS a, sum(abs(x) * (y + k)) AS b FROM '{path}' GROUP BY k ORDER BY k",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 1
+        },
+        {
+          "jobs": 4
+        }
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT k, sum(x * y + abs(z)) AS a, sum(abs(x) * (y + k)) AS b FROM '{path}' GROUP BY k ORDER BY k"
+      }
+    },
+    {
+      "id": "ec4:parity:exact",
+      "fixture": "li",
+      "sql": "SELECT rf, ls, sum(q) AS sq, sum(p * (1 - d)) AS sdp, sum(p * (1 - d) * (1 + t)) AS sc FROM '{path}' GROUP BY rf, ls ORDER BY rf, ls",
+      "axes": [
+        {
+          "jobs": 1
+        }
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT rf, ls, sum(q) AS sq, sum(p * (1 - d)) AS sdp, sum(p * (1 - d) * (1 + t)) AS sc FROM '{path}' GROUP BY rf, ls ORDER BY rf, ls"
+      }
+    },
+    {
+      "id": "ec4:parity:float",
+      "fixture": "flt",
+      "sql": "SELECT k, sum(x * y + z) AS v FROM '{path}' GROUP BY k ORDER BY k",
+      "axes": [
+        {
+          "jobs": 1
+        }
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT k, sum(x * y + z) AS v FROM '{path}' GROUP BY k ORDER BY k"
+      }
+    }
+  ]
+}

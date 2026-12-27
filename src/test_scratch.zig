@@ -49,7 +49,10 @@ pub fn tmpDir(opts: std.Io.Dir.OpenOptions) TmpDir {
 
 pub fn filePath(a: std.mem.Allocator, default: []const u8) ![]const u8 {
     const base = t.environ.getAlloc(a, "ZPQ_TEST_PARQUET_DIR") catch |err| switch (err) {
-        error.EnvironmentVariableMissing => return a.dupe(u8, default),
+        error.EnvironmentVariableMissing => {
+            if (std.fs.path.dirname(default)) |folder| try std.Io.Dir.cwd().createDirPath(t.io, folder);
+            return a.dupe(u8, default);
+        },
         else => return err,
     };
     defer a.free(base);

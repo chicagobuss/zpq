@@ -29,6 +29,7 @@ value: INT64 (OPTIONAL)
 ## 1. Filter rows to JSON
 
 Rows print as NDJSON by default, one object per line, keys in column order. `--format json` prints one array instead.
+Options take their value after a space, not after `=`. Only `--summary=json` and `--profile-summary=json` have a `=`.
 
 ```sh
 zpq query "$f" --filter 'value > 10' --columns id,value
@@ -82,8 +83,9 @@ zpq query "$f" --group-by group --aggregate 'avg_state(value) AS state'
 {"group":"b","state":{"sum":30,"count":1}}
 ```
 
-The overall mean is the sum of the `sum`s divided by the sum of the `count`s. In CSV and Parquet, `avg_state` comes out
-as two columns, `state__sum` and `state__count`.
+The overall mean is the sum of the `sum`s divided by the sum of the `count`s. In CSV, Parquet, and Arrow, `avg_state`
+comes out as two columns, `state__sum` and `state__count`. Merging them is exact for DECIMAL, and for integers as long
+as each sum fits in a DOUBLE exactly (up to 2^53); beyond that, merge `sum(x)` and `count(x)` instead, which are exact.
 
 ## 3. Computed columns to Parquet
 
@@ -107,12 +109,12 @@ a DECIMAL (`value / 4.0`) gives a DOUBLE. Any Parquet reader can open the output
 
 ## Next
 
-- [output-format.md](output-format.md): JSON, NDJSON and CSV answer shapes, and how each type prints.
+- [output-format.md](output-format.md): JSON, NDJSON, CSV, Parquet and Arrow IPC answer shapes, and how each type prints.
 - [binary-output.md](binary-output.md): how bytes, UUID, INTERVAL and BSON values print.
-- `zpq --help` or `man zpq`: every option. Exit codes: 0 means success, 1 a read, decode or write failure, 2 an invalid
-  query or option, and 141 a closed stdout pipe.
-- `--max-memory 2GB` caps what one query holds at once. A query that does not fit fails with an error instead of
-  growing past the cap. A fixed slack sits outside it, listed under `--max-memory` in `zpq --help`: thread stacks, the
-  mapped input, and per worker its first 2 MiB of decode memory and its codec state (about 0.1 MiB reading; writing,
-  up to 0.2 MiB more for snappy, 0.1 MiB for gzip, 1.3 MiB for zstd or 3.5 MiB for zstd with
-  `--compress-priority speed`).
+- `zpq query --help`: the options of `query`. The other commands do the same, and `man zpq` has everything on one page.
+- Exit codes: 0 means success, 1 a read, decode or write failure, 2 an invalid query or option, and 141 a closed stdout
+  pipe.
+- `--max-memory 2GB` limits what a query holds at once: tables, groups, rows to sort, decoded pages, footers, fetched
+  bytes and encoded output. A query whose memory runs out starts over with one worker and the smallest pieces, and is
+  refused only if that doesn't fit either. The binary, thread stacks, mapped input and what the allocator keeps back
+  come on top (see `--max-memory` in [capabilities.md](capabilities.md)).

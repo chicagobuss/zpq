@@ -27,7 +27,8 @@ const builtin = @import("builtin");
 
 /// Discover available system memory in bytes, returning:
 /// - 75% of AWS Lambda memory if running in a Lambda container.
-/// - 80% of MemAvailable (from /proc/meminfo) or freeram on Linux, and no more than 75% of a cgroup v2 memory limit.
+/// - 80% of MemAvailable (from /proc/meminfo) or freeram on Linux, but at least `least_default` there, and no more than
+///   75% of a cgroup v2 memory limit.
 /// - 50% of total physical memory (via sysctl) on macOS.
 /// - 512 MB fallback on other platforms or on failure.
 pub fn discoverAvailableMemory(env: ?std.process.Environ) usize {
@@ -184,17 +185,7 @@ pub fn onLambda(env: ?std.process.Environ) bool {
     return winEnvValue(e, "AWS_LAMBDA_FUNCTION_MEMORY_SIZE") != null;
 }
 
-/// Maximum jobs admitted to a byte-buffering pipeline at once. The byte
-/// budget is authoritative: when even one average job exceeds it we still
-/// admit one so the pipeline can make progress, but requested worker
-/// parallelism must not raise this cap.
-pub fn windowCapacity(inflight_budget: u64, avg_job_bytes: u64, job_count: usize) usize {
-    if (job_count == 0) return 0;
-    const slots = @max(@as(u64, 1), inflight_budget / @max(@as(u64, 1), avg_job_bytes));
-    return @intCast(@min(slots, @as(u64, @intCast(job_count))));
-}
-
-fn getLambdaMemory(env: ?std.process.Environ) ?usize {
+pub fn getLambdaMemory(env: ?std.process.Environ) ?usize {
     const e = env orelse return null;
     if (winEnvValue(e, "AWS_LAMBDA_FUNCTION_MEMORY_SIZE")) |val_str| {
         if (std.fmt.parseInt(usize, val_str, 10) catch null) |val| {
@@ -222,30 +213,29 @@ test "a Lambda memory size no machine has is ignored, not an overflow" {
     try std.testing.expectEqual(@as(?usize, 768 << 20), getLambdaMemory(.{ .block = .{ .slice = &ok_env } }));
 }
 
-test "window capacity keeps byte budget authoritative over worker count" {
-    const mb: u64 = 1024 * 1024;
-
-    // A high requested -j must not turn a 256 MiB budget into an 8 GiB
-    // window when average row groups are 128 MiB.
-    try std.testing.expectEqual(@as(usize, 2), windowCapacity(256 * mb, 128 * mb, 100));
-    // Always admit one oversized row group so the pipeline makes progress.
-    try std.testing.expectEqual(@as(usize, 1), windowCapacity(64 * mb, 128 * mb, 100));
-    // Never create more slots than there are jobs.
-    try std.testing.expectEqual(@as(usize, 3), windowCapacity(256 * mb, 1 * mb, 3));
-    try std.testing.expectEqual(@as(usize, 0), windowCapacity(256 * mb, 1 * mb, 0));
-}
+/// The smallest limit with which every query is meant to run. A host that is short of memory for a moment has next to
+/// none available, and a small query needn't fail for that: the kernel makes room for this much, or swaps.
+const least_default: usize = 40 << 20;
 
 fn linuxDiscover() usize {
-    const host: usize = if (readLinuxMeminfo()) |mem|
-        mem * 8 / 10 // 80% of MemAvailable
-    else if (queryLinuxSysinfo()) |mem|
-        mem * 8 / 10 // 80% of free ram
-    else
-        512 * 1024 * 1024;
+    return defaultLimit(readLinuxMeminfo() orelse queryLinuxSysinfo(), cgroupMemoryLimit());
+}
+
+fn defaultLimit(available: ?usize, cgroup_limit: ?usize) usize {
+    const host: usize = if (available) |bytes| @max(bytes / 10 * 8, least_default) else 512 << 20;
     // A container or `systemd-run -p MemoryMax=` caps the process below what the host has free: budget for the cap,
     // with the same headroom a Lambda tier gets.
-    const cap = cgroupMemoryLimit() orelse return host;
-    return @min(host, cap * 3 / 4);
+    return @min(host, (cgroup_limit orelse return host) / 4 * 3);
+}
+
+test "the default limit has a lower bound where the host has nothing free, and none where a container is small" {
+    const mb = 1 << 20;
+    try std.testing.expectEqual(@as(usize, 800 * mb), defaultLimit(1000 * mb, null));
+    try std.testing.expectEqual(@as(usize, 40 * mb), defaultLimit(0, null));
+    try std.testing.expectEqual(@as(usize, 40 * mb), defaultLimit(3 * mb, 1024 * mb));
+    try std.testing.expectEqual(@as(usize, 24 * mb), defaultLimit(0, 32 * mb));
+    try std.testing.expectEqual(@as(usize, 96 * mb), defaultLimit(8000 * mb, 128 * mb));
+    try std.testing.expectEqual(@as(usize, 512 * mb), defaultLimit(null, null));
 }
 
 /// The tightest cgroup v2 `memory.max` over this process's cgroup and its ancestors, or null when none is set.

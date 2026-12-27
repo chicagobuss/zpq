@@ -38,6 +38,9 @@ pub const Error = error{
 pub const AcquireOptions = struct {
     /// Open a new connection even if an idle one matches.
     fresh: bool = false,
+    /// When opening a new connection and multiple addresses exist, start past this address so a stalled peer is not
+    /// picked immediately on retry.
+    avoid_addr: ?tls.Ipv4 = null,
 };
 
 pub const S3Observation = struct {
@@ -282,8 +285,15 @@ pub fn Pool(comptime N: usize) type {
             self.stats.acquire_wait_ns +%= @intCast(wait_ns);
             self.stats.acquire_lock_ns +%= @intCast(nowMonoNs() - t_lock_start);
             if (reused != null) self.stats.reuses += 1;
-            const first_addr = self.next_addr;
-            if (reused == null) self.next_addr +%= 1;
+            var first_addr = self.next_addr;
+            if (reused == null) {
+                if (opts.avoid_addr) |avoid| {
+                    if (criteria.addrs.len > 1 and std.mem.eql(u8, &criteria.addrs[first_addr % criteria.addrs.len], &avoid)) {
+                        first_addr +%= 1;
+                    }
+                }
+                self.next_addr = first_addr +% 1;
+            }
             self.mutex.unlock(io);
 
             while (expired.popFirst()) |n| self.destroyNode(@alignCast(@fieldParentPtr("pool_node", n)));
@@ -1085,4 +1095,25 @@ test "a lane neither waits for nor holds the pool's permits, and shares its idle
     try testing.expectEqual(@as(u64, 3), s.acquires);
     try testing.expectEqual(@as(u64, 1), s.opens);
     try testing.expectEqual(@as(u64, 1), s.discards);
+}
+
+test "Pool acquire skips avoid_addr when opening a fresh connection across multiple addresses" {
+    if (comptime test_skip.lacks(.linux)) return test_skip.skipNeeding(.linux, "loopback addresses past 127.0.0.1");
+    const io = testing.io;
+    const a = try TestListener.open();
+    defer a.close();
+    const b = try TestListener.openOn(.{ 127, 0, 0, 2 }, a.port);
+    defer b.close();
+
+    var p: Pool(2) = undefined;
+    try p.init(testing.allocator);
+    defer p.deinit();
+
+    const addrs = [_]tls.Ipv4{ .{ 127, 0, 0, 1 }, .{ 127, 0, 0, 2 } };
+    const criteria: Criteria = .{ .host = "s3.test", .addrs = &addrs, .port = a.port, .use_tls = false };
+    // next_addr starts at 0 (127.0.0.1); avoiding it must pick 127.0.0.2 on the very first fresh open.
+    const h = try p.acquire(io, criteria, .{ .fresh = true, .avoid_addr = .{ 127, 0, 0, 1 } });
+    defer p.release(io, h);
+    try testing.expectEqualSlices(u8, &.{ 127, 0, 0, 2 }, &h.conn.remote_addr);
+    try testing.expectEqualSlices(u8, &.{ 127, 0, 0, 2 }, &(try peerOf(h.conn)));
 }

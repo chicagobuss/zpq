@@ -6,7 +6,7 @@ This file contains licensing and notice information for third-party software use
 
 ## 1. Liteparser
 
-- **Home page**: https://github.com/marcobambini/liteparser
+- **Home page**: https://github.com/sqliteai/liteparser
 - **License**: MIT
 - **Copyright**: Copyright (c) 2026 SQLite AI
 
@@ -35,6 +35,10 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+The grammar (`vendor/liteparser/lp_parse.y`) and its parser template (`vendor/liteparser/lp_lempar.c`) are Liteparser's,
+adapted from SQLite's `parse.y` and `lempar.c`. `vendor/lemon/lemon.c` is SQLite's `tool/lemon.c` from release 3.52.0, which
+generates `parse.c` and `parse.h` from them; its authors disclaim copyright (SQLite is in the public domain).
 
 ---
 

@@ -27,10 +27,10 @@ SHARED_FILES = {"LICENSE": ROOT / "LICENSE",
                 "share/fish/vendor_completions.d/zpq.fish": ROOT / "packaging/completions/zpq.fish",
                 "share/zpq/tiny.parquet": ROOT / "packaging/fixtures/tiny.parquet",
                 **{"share/doc/zpq/" + n: ROOT / "docs" / n
-                   for n in ("getting-started.md", "capabilities.md", "statistics-trust.md", "local_io.md", "output-format.md", "binary-output.md",
-                             "writer-statistics.md", "decode-errors.md", "hardware-execution.md",
-                             "execution_knobs.md", "byte_topk.md", "capabilities.md", "cli-output-contract.md",
-                             "statistics-trust.md", "local_io.md")}}
+                   for n in ("getting-started.md", "capabilities.md", "cli-output-contract.md",
+                             "statistics-trust.md", "local_io.md", "output-format.md", "csv.md",
+                             "binary-output.md", "writer-statistics.md", "decode-errors.md",
+                             "hardware-execution.md", "execution_knobs.md")}}
 # Each target's archives as (name suffix, -Dcpu). Linux x86_64 ships x86-64-v3 (AVX2), which the binary checks at
 # startup, and a baseline "-compat" archive for older CPUs; .deb and .rpm come from the unsuffixed archive.
 VARIANTS = {"x86_64-linux-musl": (("", "x86_64_v3"), ("-compat", "baseline"))}
@@ -62,18 +62,85 @@ def macho_weak_flags(path):
 
 
 def dangling_references(files):
-    """References in the shipped man page and guides to docs the archive lacks: `docs/x.md` (help's spelling, which
-    the archive keeps under share/doc/zpq/), relative Markdown links, and the README, which is not shipped."""
+    """References in the shipped man page and guides to docs the package lacks: `docs/x.md` (help's spelling, which
+    the archive keeps under share/doc/zpq/), non-web Markdown links (anything other than http/https/mailto or a
+    same-page anchor), and the README, which is not shipped."""
     shipped = {Path(n).name for n in files if n.startswith("share/doc/zpq/")}
     missing = []
     for name, path in sorted(files.items()):
         if not name.endswith((".md", ".1")):
             continue
         text = path.read_text().replace("\\-", "-")
-        refs = re.findall(r"docs/([\w.-]+)", text) + re.findall(r"\]\((?![a-z]+:)([^)#\s]+)", text)
-        missing += [f"{name}: {ref}" for ref in refs if ref.rstrip(".") not in shipped]
-        missing += [f"{name}: README"] if re.search(r"\]\([^)]*README", text) else []
+        doc_refs = re.findall(r"docs/([\w.-]+)", text)
+        md_refs = [target.split("#", 1)[0]
+                   for target in re.findall(r"\]\(([^)\s]+)\)", text)
+                   if not target.startswith(("http://", "https://", "mailto:", "#"))]
+        for ref in doc_refs + md_refs:
+            if ref.rstrip(".") not in shipped:
+                missing.append(f"{name}: {ref}")
+        if re.search(r"\]\([^)]*README", text):
+            missing.append(f"{name}: README")
     return missing
+
+
+def nfpm_docs(config_path):
+    """Return {'deb': set, 'rpm': set} of doc filenames installed from share/doc/zpq/ by packaging/nfpm.yaml."""
+    by_pkg = {"deb": set(), "rpm": set()}
+    entries = []
+    current = None
+    in_contents = False
+    for raw in config_path.read_text().splitlines():
+        line = raw.split("#", 1)[0].rstrip()
+        if not line.strip():
+            continue
+        if not line.startswith(" "):
+            in_contents = line.strip() == "contents:"
+            continue
+        if not in_contents:
+            continue
+        stripped = line.lstrip()
+        if stripped.startswith("- "):
+            current = {}
+            entries.append(current)
+            stripped = stripped[2:].lstrip()
+        if current is not None and ":" in stripped:
+            k, v = stripped.split(":", 1)
+            current[k.strip()] = v.strip().strip("'\"")
+    for entry in entries:
+        src = entry.get("src", "")
+        if not src.startswith("share/doc/zpq/"):
+            continue
+        name = src.removeprefix("share/doc/zpq/")
+        pkg = entry.get("packager")
+        if pkg in by_pkg:
+            by_pkg[pkg].add(name)
+        elif not pkg:
+            by_pkg["deb"].add(name)
+            by_pkg["rpm"].add(name)
+    return by_pkg
+
+
+def check_package_docs(files, nfpm_path=ROOT / "packaging/nfpm.yaml"):
+    """Verify every archive/package doc exists, deb/rpm match the archive doc set, and no installed link is dead."""
+    missing_files = [f"{name} -> {path}" for name, path in sorted(files.items()) if not path.is_file()]
+    if missing_files:
+        raise SystemExit("shipped files missing from tree:\n  " + "\n  ".join(missing_files))
+    if missing := dangling_references(files):
+        raise SystemExit("shipped docs reference files the archive lacks:\n  " + "\n  ".join(missing))
+    archive_docs = {n.removeprefix("share/doc/zpq/") for n in files if n.startswith("share/doc/zpq/")}
+    by_pkg = nfpm_docs(nfpm_path)
+    errors = []
+    for pkg, pkg_docs in sorted(by_pkg.items()):
+        for name in sorted(archive_docs - pkg_docs):
+            errors.append(f"{pkg} ({nfpm_path.name}): missing {name}")
+        for name in sorted(pkg_docs - archive_docs):
+            errors.append(f"{pkg} ({nfpm_path.name}): installs {name}, which is not in SHARED_FILES")
+        pkg_files = {k: v for k, v in files.items()
+                     if not k.startswith("share/doc/zpq/") or k.removeprefix("share/doc/zpq/") in pkg_docs}
+        for ref in dangling_references(pkg_files):
+            errors.append(f"{pkg}: {ref}")
+    if errors:
+        raise SystemExit("package docs check failed:\n  " + "\n  ".join(errors))
 
 
 def release_notes(tag):
@@ -154,8 +221,7 @@ def main():
     if args.release_notes:
         print(release_notes(args.release_notes), end="")
         return
-    if missing := dangling_references(SHARED_FILES):
-        raise SystemExit("shipped docs reference files the archive lacks:\n  " + "\n  ".join(missing))
+    check_package_docs(SHARED_FILES)
     if args.check_docs:
         release_notes("v" + re.search(r'\.version = "([^"]+)"', (ROOT / "build.zig.zon").read_text())[1])
         return
@@ -198,8 +264,12 @@ def main():
                 print(f"{target + suffix} build elapsed: {time.monotonic() - started:.1f}s", flush=True)
         windows = target == "x86_64-windows-gnu"
         binary = prefix / ("bin/zpq.exe" if windows else "bin/zpq")
-        if revision.encode() not in binary.read_bytes():
+        content = binary.read_bytes()
+        if revision.encode() not in content:
             raise SystemExit("binary lacks its manifest revision; refusing to package stale output")
+        # What `zpq fanout` compares with a Lambda function that its user built from the same commit.
+        if f"{version}+{revision[:12]}".encode() not in content or f"{version}+{revision}".encode() in content:
+            raise SystemExit("binary would refuse a Lambda function built from its own commit (tools/build_revision.zig)")
         if target == "x86_64-linux-musl":
             version_output = subprocess.check_output([str(binary), "--version"], text=True, timeout=10)
             if version_output != f"zpq {version} ({revision})\n":

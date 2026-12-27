@@ -352,6 +352,26 @@ pub fn deviceQueue(dev: [2]u32, name: []const u8) ?usize {
     return null;
 }
 
+/// The kernel's own read-ahead default (`VM_READAHEAD_PAGES`), for a file whose device sysfs does not describe (tmpfs,
+/// an overlay, no sysfs).
+pub const default_read_ahead: usize = 128 << 10;
+
+/// The read-ahead of block device `dev`, in bytes: the most one `WILLNEED` call reads.
+pub fn deviceReadAhead(dev: [2]u32) usize {
+    const kb = deviceQueue(dev, "read_ahead_kb") orelse return default_read_ahead;
+    if (kb == 0) return default_read_ahead;
+    return kb << 10;
+}
+
+/// What one hardware queue of block device `dev` holds in flight, in bytes: its requests (`nr_requests`) at their
+/// largest (`max_sectors_kb`). Null where sysfs does not say.
+pub fn deviceQueueBytes(dev: [2]u32) ?u64 {
+    const requests = deviceQueue(dev, "nr_requests") orelse return null;
+    const kb = deviceQueue(dev, "max_sectors_kb") orelse return null;
+    if (requests == 0 or kb == 0) return null;
+    return std.math.mul(u64, requests, kb << 10) catch null;
+}
+
 test "device sync falls back when Darwin full sync is unsupported for data or directories" {
     const Fake = struct {
         var failure: posix.E = .INVAL;
@@ -393,6 +413,70 @@ pub fn startWriteback(fd: fd_t, offset: u64, len: u64) !void {
             else => return error.SyncFailed,
         }
     }
+}
+
+/// Triggers non-blocking Linux writeback (`startWriteback`) every 64 MiB written so dirty pages begin
+/// flushing while later output is still encoded.
+pub const Writeback = struct {
+    pub const step: u64 = 64 << 20;
+
+    written: u64 = 0,
+    flushed: u64 = 0,
+
+    pub fn room(self: Writeback) u64 {
+        return step - (self.written - self.flushed);
+    }
+
+    pub fn advance(self: *Writeback, fd: fd_t, bytes: usize) !void {
+        return self.advanceWith(fd, bytes, startWriteback);
+    }
+
+    pub fn advanceWith(self: *Writeback, fd: fd_t, bytes: usize, kick: anytype) !void {
+        self.written += bytes;
+        if (self.written - self.flushed >= step) {
+            try kick(fd, self.flushed, self.written - self.flushed);
+            self.flushed = self.written;
+        }
+    }
+
+    pub fn reset(self: *Writeback) void {
+        self.written = 0;
+        self.flushed = 0;
+    }
+};
+
+test "Writeback kicks at 64 MiB boundaries and resets cleanly for staged retries" {
+    const Fake = struct {
+        var calls: usize = 0;
+        var last_off: u64 = 0;
+        var last_len: u64 = 0;
+        fn kick(_: fd_t, off: u64, len: u64) !void {
+            calls += 1;
+            last_off = off;
+            last_len = len;
+        }
+    };
+    Fake.calls = 0;
+    var wb: Writeback = .{};
+    const fd = invalidTestFd();
+    try wb.advanceWith(fd, 32 << 20, Fake.kick);
+    try std.testing.expectEqual(@as(usize, 0), Fake.calls);
+    try std.testing.expectEqual(@as(u64, 32 << 20), wb.room());
+
+    try wb.advanceWith(fd, (32 << 20) + 128, Fake.kick);
+    try std.testing.expectEqual(@as(usize, 1), Fake.calls);
+    try std.testing.expectEqual(@as(u64, 0), Fake.last_off);
+    try std.testing.expectEqual(@as(u64, (64 << 20) + 128), Fake.last_len);
+
+    try wb.advanceWith(fd, 64 << 20, Fake.kick);
+    try std.testing.expectEqual(@as(usize, 2), Fake.calls);
+    try std.testing.expectEqual(@as(u64, (64 << 20) + 128), Fake.last_off);
+    try std.testing.expectEqual(@as(u64, 64 << 20), Fake.last_len);
+
+    wb.reset();
+    try std.testing.expectEqual(@as(u64, 0), wb.written);
+    try std.testing.expectEqual(@as(u64, 0), wb.flushed);
+    try std.testing.expectEqual(Writeback.step, wb.room());
 }
 
 pub fn openRead(path: []const u8) !fd_t {
@@ -456,6 +540,16 @@ pub fn createNewFile(path: []const u8) !fd_t {
     return posix.openat(posix.AT.FDCWD, path, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .CLOEXEC = true }, 0o644);
 }
 
+/// Whether what is written to this file takes memory and no disk, as in a tmpfs. Only Linux says so.
+pub fn isInMemory(fd: fd_t) bool {
+    if (builtin.os.tag != .linux) return false;
+    // A `struct statfs`, with room to spare. It begins with the file system's magic number, one word long.
+    var about: [32]usize = @splat(0);
+    if (std.os.linux.errno(std.os.linux.syscall2(.fstatfs, @intCast(fd), @intFromPtr(&about))) != .SUCCESS) return false;
+    const tmpfs, const ramfs = .{ 0x01021994, 0x858458f6 };
+    return about[0] == tmpfs or about[0] == ramfs;
+}
+
 /// Rename `from` to `to`, replacing what `to` names.
 pub fn rename(from: []const u8, to: []const u8) error{ NameTooLong, RenameFailed }!void {
     if (builtin.os.tag == .windows) {
@@ -502,10 +596,10 @@ pub fn removeFile(path: []const u8) void {
     _ = posix.system.unlink(&path_z);
 }
 
-/// Size of the regular file open at `fd`, whose offset stays at 0, or `error.NotAFile` for anything else. Linux
-/// checks the type with `statx` and reads the size with `lseek(SEEK_END)` (std's libc layer has no `fstat` there);
-/// elsewhere `fstat` does both, since Darwin's `mmap` answers a directory with EINVAL, which `std.posix.mmap` treats
-/// as unreachable.
+/// Size of the regular file open at `fd`, or `error.NotAFile` for anything else. Its offset stays where it is: standard
+/// output may be a file that others have written to before. Linux asks `statx` (std's libc layer has no `fstat` there),
+/// and goes to the end and back only where that fails; elsewhere `fstat` says both, since Darwin's `mmap` answers a
+/// directory with EINVAL, which `std.posix.mmap` treats as unreachable.
 pub fn fileSize(fd: fd_t) !usize {
     if (builtin.target.os.tag == .windows) {
         const st = try win.info(fd);
@@ -516,8 +610,10 @@ pub fn fileSize(fd: fd_t) !usize {
         // A directory "seeks" fine and then fails to map with a confusing error; a FIFO has no size at all.
         const linux = std.os.linux;
         var st = std.mem.zeroes(linux.Statx);
-        if (linux.errno(linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .TYPE = true }, &st)) == .SUCCESS and
-            !linux.S.ISREG(st.mode)) return error.NotAFile;
+        if (linux.errno(linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .TYPE = true, .SIZE = true }, &st)) == .SUCCESS) {
+            if (!linux.S.ISREG(st.mode)) return error.NotAFile;
+            if (st.mask.SIZE) return std.math.cast(usize, st.size) orelse error.FileTooBig;
+        }
     }
     if (builtin.target.os.tag != .linux) {
         var st: posix.system.Stat = undefined;
@@ -525,9 +621,11 @@ pub fn fileSize(fd: fd_t) !usize {
         if (!posix.S.ISREG(st.mode)) return error.NotAFile;
         return @intCast(st.size);
     }
+    const place = posix.system.lseek(fd, 0, posix.SEEK.CUR);
+    if (posix.errno(place) != .SUCCESS) return error.SeekFailed;
     const end = posix.system.lseek(fd, 0, posix.SEEK.END);
     if (posix.errno(end) != .SUCCESS) return error.SeekFailed;
-    if (posix.errno(posix.system.lseek(fd, 0, posix.SEEK.SET)) != .SUCCESS) return error.SeekFailed;
+    if (posix.errno(posix.system.lseek(fd, place, posix.SEEK.SET)) != .SUCCESS) return error.SeekFailed;
     return @intCast(end);
 }
 
@@ -677,6 +775,14 @@ pub fn writeSegments(fd: fd_t, segments: []const []const u8) error{ WriteFailed,
     }
 }
 
+/// Read on from `fd`'s position: how many bytes, and 0 at the end.
+pub fn read(fd: fd_t, buf: []u8) !usize {
+    if (builtin.os.tag != .windows) return posix.read(fd, buf);
+    var n: u32 = 0;
+    if (!win.ReadFile(fd, buf.ptr, @intCast(@min(buf.len, std.math.maxInt(u32))), &n, null).toBool()) return error.ReadFailed;
+    return n;
+}
+
 /// Read a whole file into an `allocator`-owned buffer. A missing file is `error.FileNotFound`, which fixture-reading
 /// tests turn into a skip.
 pub fn readFile(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
@@ -687,8 +793,7 @@ pub fn readFile(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
         errdefer allocator.free(buf);
         var off: usize = 0;
         while (off < buf.len) {
-            var n: u32 = 0;
-            if (!win.ReadFile(fd, buf[off..].ptr, @intCast(@min(buf.len - off, std.math.maxInt(u32))), &n, null).toBool()) return error.ReadFailed;
+            const n = try read(fd, buf[off..]);
             if (n == 0) return error.ShortRead;
             off += n;
         }
@@ -715,9 +820,8 @@ pub const Mapped = struct {
     bytes: []align(std.heap.page_size_min) const u8,
     /// Its entry in `guard`, when one was free.
     slot: ?usize = null,
-    /// Open for as long as the mapping, so a reader reads the file mapped through it
-    /// (`local_reader.Reader.borrowFile`) and `intact` asks that file, whatever the path names by then. Null when
-    /// the process's descriptors ran short (`fdsShort`): closed once mapped, as the mapping needs none.
+    /// Open for as long as the mapping, so `intact` asks the file that is mapped, whatever the path names by then.
+    /// Null when the process's descriptors ran short (`fdsShort`): closed once mapped, as the mapping needs none.
     fd: ?fd_t,
     /// The file as it was mapped.
     stamp: Stamp,
@@ -754,41 +858,9 @@ pub const Mapped = struct {
     }
 };
 
-/// Release a finished large mapping's PTEs concurrently before its final unmap. Linux serializes munmap under
-/// mmap_lock; disjoint MADV_DONTNEED calls can release those PTEs in parallel on the context's persistent workers.
-/// The mapping stays valid through this call, including when dispatch fails and the caller does the work.
-pub fn releaseMappingPages(bytes: []align(std.heap.page_size_min) const u8, io: std.Io) void {
-    if (builtin.target.os.tag != .linux or bytes.len < 64 << 20) return;
-    const slice_len = 32 << 20;
-    const Release = struct {
-        bytes: []align(std.heap.page_size_min) const u8,
-        next: std.atomic.Value(usize) = .init(0),
-
-        fn run(self: *@This()) void {
-            while (true) {
-                const off = self.next.fetchAdd(slice_len, .monotonic);
-                if (off >= self.bytes.len) return;
-                const len = @min(slice_len, self.bytes.len - off);
-                _ = std.os.linux.madvise(@constCast(self.bytes.ptr + off), len, std.os.linux.MADV.DONTNEED);
-            }
-        }
-    };
-    var release: Release = .{ .bytes = bytes };
-    var group: std.Io.Group = .init;
-    const workers = @min(16, @min(std.Thread.getCpuCount() catch 1, (bytes.len + slice_len - 1) / slice_len));
-    for (1..workers) |_| group.concurrent(io, Release.run, .{&release}) catch break;
-    release.run();
-    group.await(io) catch {};
-}
-
-/// Mappings a query left for the process exit to take (`engine.Context.exit_after`), until `releaseLeft`. Only the
+/// Mappings left for the process exit to take, until `releaseLeft`. Only the
 /// thread that runs the query adds to it.
 var left: std.ArrayList([]align(std.heap.page_size_min) const u8) = .empty;
-
-/// Leave `m` mapped for the process exit; `releaseLeft` drops its pages before then.
-pub fn leaveForExit(m: Mapped) void {
-    left.append(std.heap.page_allocator, m.bytes) catch {};
-}
 
 /// Drop the pages of the mappings left for the exit, from several threads, once the answer is out. The exit would
 /// otherwise unmap them on one thread, page by page, before the process is gone: 37 ms for a fully read 937 MiB file.
@@ -858,16 +930,29 @@ fn statmPages(i: usize) !usize {
 
 /// Raise the process's soft limit on open files to its hard limit: each mapped input holds a descriptor while it is
 /// queried (`Mapped.fd`), and a glob of local files would otherwise run short past the soft limit (256 on macOS,
-/// often 1024 elsewhere). For the CLI and the Lambda, whose processes they are; libzpq leaves its host's limits alone.
+/// often 1024 elsewhere). For the CLI and the Lambda, whose processes they are, before they start a thread; libzpq
+/// leaves its host's limits alone.
 pub fn raiseOpenFileLimit() void {
     if (builtin.os.tag == .windows) return;
     if (posix.rlimit_resource == void) return;
     var lim = posix.getrlimit(.NOFILE) catch return;
     // macOS refuses a soft limit past OPEN_MAX, whatever the hard limit says.
     const most = if (builtin.target.os.tag.isDarwin()) @min(lim.max, 10240) else lim.max;
-    if (lim.cur >= most) return;
-    lim.cur = most;
-    posix.setrlimit(.NOFILE, lim) catch {};
+    if (lim.cur < most) {
+        lim.cur = most;
+        posix.setrlimit(.NOFILE, lim) catch {};
+    }
+    if (builtin.os.tag == .linux) enlargeHandleTable(@min(lim.cur, handles_ahead));
+}
+
+/// Linux keeps the open files of a process in a table that it doubles at 64, 128, 256 ... of them. With several threads
+/// each time waits for all processors, 10 to 20 ms, and before the first thread this many take 2 us and 32 KB.
+const handles_ahead = 4096;
+
+/// Have room for `n` open files: a number as high as that is given out once. If it can't be, the table grows later.
+fn enlargeHandleTable(n: posix.rlim_t) void {
+    const fd = posix.system.fcntl(posix.STDIN_FILENO, posix.F.DUPFD_CLOEXEC, @as(c_int, @intCast(n -| 1)));
+    if (posix.errno(fd) == .SUCCESS) close(@intCast(fd));
 }
 
 /// Whether `fd`, just opened, shows the process past half its soft limit on descriptors: an open takes the lowest
@@ -940,6 +1025,8 @@ fn statStamp(st: posix.system.Stat) Stamp {
 
 /// Opens `path` without blocking (a FIFO would wait for a writer forever), checks it is a regular file, and maps it.
 pub fn mapFile(path: []const u8) !Mapped {
+    // A request in JSON can hold such a name, but no file has it, and std ends the process for it.
+    if (std.mem.indexOfScalar(u8, path, 0) != null) return error.FileNotFound;
     if (builtin.os.tag == .windows) {
         const fd = try openRead(path);
         errdefer close(fd);
@@ -1162,30 +1249,21 @@ test "createNewFile refuses an existing path; rename replaces its target" {
     try testing.expectError(error.RenameFailed, rename(a, b));
 }
 
-test "releaseLeft drops a left mapping's pages from the resident set and leaves its bytes readable" {
-    if (comptime test_skip.lacks(.linux)) return test_skip.skipNeeding(.linux, "mincore residency");
-    var tmp = @import("test_scratch.zig").tmpDir(.{});
-    defer tmp.cleanup();
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const file_path = try std.fmt.allocPrint(arena, "{s}/big.bin", .{tmp.path});
-    const data = try arena.alloc(u8, 40 << 20);
-    for (data, 0..) |*b, i| b.* = @truncate((i *% 2654435761) >> 7);
-    const fd = try createFile(file_path);
-    try writeAll(fd, data);
-    close(fd);
-
-    const m = try mapFile(file_path);
-    defer m.unmap();
-    try testing.expectEqualSlices(u8, data, m.bytes); // every page touched
-    const before = try statmPages(1);
-    leaveForExit(m);
-    releaseLeftOver(0);
-    try testing.expectEqual(@as(usize, 0), left.items.len);
-    const after = try statmPages(1);
-    try testing.expect(before - after >= (40 << 20) / std.heap.pageSize() * 9 / 10);
-    try testing.expectEqualSlices(u8, data, m.bytes);
+test "a process has room for many open files before it starts a thread" {
+    if (comptime test_skip.lacks(.linux)) return test_skip.skipNeeding(.linux, "/proc/self/status");
+    const before = try posix.getrlimit(.NOFILE);
+    defer posix.setrlimit(.NOFILE, before) catch {};
+    raiseOpenFileLimit();
+    var buf: [4096]u8 = undefined;
+    const fd = try openRead("/proc/self/status");
+    defer close(fd);
+    // The number was given back: the next file gets the lowest one that is free.
+    try std.testing.expect(fd < handles_ahead / 2);
+    const status = buf[0..try posix.read(fd, &buf)];
+    const at = std.mem.indexOf(u8, status, "FDSize:") orelse return error.TestUnexpectedResult;
+    var words = std.mem.tokenizeAny(u8, status[at + "FDSize:".len ..], " \t\n");
+    const room = try std.fmt.parseInt(usize, words.next().?, 10);
+    try std.testing.expect(room >= @min(handles_ahead, (try posix.getrlimit(.NOFILE)).cur));
 }
 
 test "mapFile rejects an empty file" {
@@ -1366,29 +1444,6 @@ test "writeAll distinguishes a full device from a broken pipe" {
     try testing.expectError(error.BrokenPipe, writeAll(pipe[1], "x"));
 }
 
-test "parallel mapping release keeps bytes intact and falls back when concurrency is unavailable" {
-    if (comptime test_skip.lacks(.linux)) return test_skip.skipNeeding(.linux, "madvise release");
-    var tmp = @import("test_scratch.zig").tmpDir(.{});
-    defer tmp.cleanup();
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const path = try std.fmt.allocPrint(arena.allocator(), "{s}/release.bin", .{tmp.path});
-    const data = try arena.allocator().alloc(u8, 65 << 20);
-    for (data, 0..) |*b, i| b.* = @truncate((i *% 2654435761) >> 7);
-    const fd = try createFile(path);
-    try writeAll(fd, data);
-    close(fd);
-    const mapped = try mapFile(path);
-    defer mapped.unmap();
-    for ([_]std.Io.Limit{ .unlimited, .nothing }) |limit| {
-        var runtime = std.Io.Threaded.init(testing.allocator, .{ .concurrent_limit = limit });
-        defer runtime.deinit();
-        try testing.expectEqualSlices(u8, data, mapped.bytes);
-        releaseMappingPages(mapped.bytes, runtime.io());
-        try testing.expectEqualSlices(u8, data, mapped.bytes);
-    }
-}
-
 test "starting writeback preserves the bytes and the write position" {
     const t = std.testing;
     var tmp = @import("test_scratch.zig").tmpDir(.{});
@@ -1404,6 +1459,21 @@ test "starting writeback preserves the bytes and the write position" {
     const bytes = try readFile(t.allocator, path);
     defer t.allocator.free(bytes);
     try t.expectEqualStrings("beforeafter", bytes);
+}
+
+test "regression: to ask for a file's size leaves the write position where it is" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    const file = try tmp.dir.createFile(io, "out", .{ .read = true });
+    defer file.close(io);
+    try writeAll(file.handle, "one\n");
+    try std.testing.expectEqual(4, try fileSize(file.handle));
+    try writeAll(file.handle, "two\n");
+    try std.testing.expectEqual(8, try fileSize(file.handle));
+    var got: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("one\ntwo\n", got[0..try file.readPositionalAll(io, &got, 0)]);
 }
 
 test "writeback hints leave pipe outputs usable" {

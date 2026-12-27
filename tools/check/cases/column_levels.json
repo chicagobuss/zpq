@@ -1,0 +1,202 @@
+{
+  "fixtures": [
+    {"script": "tools/check/prepare_column_levels.py", "files": ["cl_flat-0", "cl_flat-1", "cl_pages-0", "cl_pages-1", "cl_mixed-0", "cl_mixed-1", "cl_mixed-2", "cl_fits-0", "cl_fits-1", "cl_past-0", "cl_past-1", "cl_tlaf-0", "cl_tlaf-1"]},
+    {"name": "cl_flat", "glob": "cl_flat-*.parquet"},
+    {"name": "cl_pages", "glob": "cl_pages-*.parquet"},
+    {"name": "cl_mixed", "glob": "cl_mixed-*.parquet"},
+    {"name": "cl_fits", "glob": "cl_fits-*.parquet"},
+    {"name": "cl_past", "glob": "cl_past-*.parquet"},
+    {"name": "cl_tlaf", "glob": "cl_tlaf-*.parquet"}
+  ],
+  "axes": {"jobs": [{"jobs": 1}, {"jobs": 16}], "memory": [{"jobs": 1}, {"jobs": 16}, {"jobs": 4, "max_memory": "64MB"}]},
+  "matrices": [
+    {"vars": {
+      "files": {
+        "flat": {},
+        "tlaf": {},
+        "pages": {},
+        "mixed": {}
+      },
+      "q": {
+        "all": {"zsql": "SELECT k, h, s, d FROM '{path}'", "dsql": "SELECT k, h, s, d FROM (SELECT * REPLACE (h::BIGINT AS h) FROM read_parquet('{path}', union_by_name=true))"},
+        "where": {"zsql": "SELECT k, h, s, d FROM '{path}' WHERE h > 120", "dsql": "SELECT k, h, s, d FROM (SELECT * REPLACE (h::BIGINT AS h) FROM read_parquet('{path}', union_by_name=true)) WHERE h > 120"},
+        "where-null": {"zsql": "SELECT k, h, d FROM '{path}' WHERE h IS NULL OR s IS NULL", "dsql": "SELECT k, h, d FROM (SELECT * REPLACE (h::BIGINT AS h) FROM read_parquet('{path}', union_by_name=true)) WHERE h IS NULL OR s IS NULL"},
+        "where-text": {"zsql": "SELECT k, s FROM '{path}' WHERE s = 's7'", "dsql": "SELECT k, s FROM (SELECT * REPLACE (h::BIGINT AS h) FROM read_parquet('{path}', union_by_name=true)) WHERE s = 's7'"},
+        "like": {"zsql": "SELECT k, s, h FROM '{path}' WHERE s LIKE '%7%'", "dsql": "SELECT k, s, h FROM (SELECT * REPLACE (h::BIGINT AS h) FROM read_parquet('{path}', union_by_name=true)) WHERE s LIKE '%7%'"},
+        "not-null": {"zsql": "SELECT k, d FROM '{path}' WHERE d IS NOT NULL AND s IS NOT NULL", "dsql": "SELECT k, d FROM (SELECT * REPLACE (h::BIGINT AS h) FROM read_parquet('{path}', union_by_name=true)) WHERE d IS NOT NULL AND s IS NOT NULL"},
+        "renamed": {"zsql": "SELECT h AS a, s AS b, k + 1 AS c FROM '{path}'", "dsql": "SELECT h AS a, s AS b, k + 1 AS c FROM (SELECT * REPLACE (h::BIGINT AS h) FROM read_parquet('{path}', union_by_name=true))"},
+        "computed": {"zsql": "SELECT k, h + 1 AS a, coalesce(h, -1) AS b, d * 2 AS c FROM '{path}' WHERE k % 3 = 0", "dsql": "SELECT k, h + 1 AS a, coalesce(h, -1) AS b, d * 2 AS c FROM (SELECT * REPLACE (h::BIGINT AS h) FROM read_parquet('{path}', union_by_name=true)) WHERE k % 3 = 0"},
+        "struct": {"zsql": "SELECT k, r.g.x AS x FROM '{path}'", "dsql": "SELECT k, r.g.x AS x FROM (SELECT * REPLACE (h::BIGINT AS h) FROM read_parquet('{path}', union_by_name=true))"},
+        "struct-where": {"zsql": "SELECT k, r.g.x AS x FROM '{path}' WHERE r.g.x > 250 OR r.g.x IS NULL", "dsql": "SELECT k, r.g.x AS x FROM (SELECT * REPLACE (h::BIGINT AS h) FROM read_parquet('{path}', union_by_name=true)) WHERE r.g.x > 250 OR r.g.x IS NULL"}
+      }
+    },
+    "case": {"id": "column-levels:${files}:${q}", "fixture": "cl_${files}", "cli": ["query", "--query", "${zsql}"], "axes": "memory", "oracle": {"compare": "tied_rows", "sql": "${dsql}"}}},
+    {"vars": {
+      "files": {
+        "flat": {},
+        "tlaf": {},
+        "pages": {},
+        "mixed": {}
+      },
+      "q": {
+        "all": {"zsql": "SELECT k, h, s, d FROM '{path}'", "dsql": "SELECT k, h, s, d FROM (SELECT * REPLACE (h::BIGINT AS h) FROM read_parquet('{path}', union_by_name=true))"},
+        "where": {"zsql": "SELECT k, h, s, d FROM '{path}' WHERE h > 120", "dsql": "SELECT k, h, s, d FROM (SELECT * REPLACE (h::BIGINT AS h) FROM read_parquet('{path}', union_by_name=true)) WHERE h > 120"},
+        "where-null": {"zsql": "SELECT k, h, d FROM '{path}' WHERE h IS NULL OR s IS NULL", "dsql": "SELECT k, h, d FROM (SELECT * REPLACE (h::BIGINT AS h) FROM read_parquet('{path}', union_by_name=true)) WHERE h IS NULL OR s IS NULL"},
+        "where-text": {"zsql": "SELECT k, s FROM '{path}' WHERE s = 's7'", "dsql": "SELECT k, s FROM (SELECT * REPLACE (h::BIGINT AS h) FROM read_parquet('{path}', union_by_name=true)) WHERE s = 's7'"},
+        "like": {"zsql": "SELECT k, s, h FROM '{path}' WHERE s LIKE '%7%'", "dsql": "SELECT k, s, h FROM (SELECT * REPLACE (h::BIGINT AS h) FROM read_parquet('{path}', union_by_name=true)) WHERE s LIKE '%7%'"},
+        "not-null": {"zsql": "SELECT k, d FROM '{path}' WHERE d IS NOT NULL AND s IS NOT NULL", "dsql": "SELECT k, d FROM (SELECT * REPLACE (h::BIGINT AS h) FROM read_parquet('{path}', union_by_name=true)) WHERE d IS NOT NULL AND s IS NOT NULL"},
+        "renamed": {"zsql": "SELECT h AS a, s AS b, k + 1 AS c FROM '{path}'", "dsql": "SELECT h AS a, s AS b, k + 1 AS c FROM (SELECT * REPLACE (h::BIGINT AS h) FROM read_parquet('{path}', union_by_name=true))"},
+        "computed": {"zsql": "SELECT k, h + 1 AS a, coalesce(h, -1) AS b, d * 2 AS c FROM '{path}' WHERE k % 3 = 0", "dsql": "SELECT k, h + 1 AS a, coalesce(h, -1) AS b, d * 2 AS c FROM (SELECT * REPLACE (h::BIGINT AS h) FROM read_parquet('{path}', union_by_name=true)) WHERE k % 3 = 0"},
+        "struct": {"zsql": "SELECT k, r.g.x AS x FROM '{path}'", "dsql": "SELECT k, r.g.x AS x FROM (SELECT * REPLACE (h::BIGINT AS h) FROM read_parquet('{path}', union_by_name=true))"},
+        "struct-where": {"zsql": "SELECT k, r.g.x AS x FROM '{path}' WHERE r.g.x > 250 OR r.g.x IS NULL", "dsql": "SELECT k, r.g.x AS x FROM (SELECT * REPLACE (h::BIGINT AS h) FROM read_parquet('{path}', union_by_name=true)) WHERE r.g.x > 250 OR r.g.x IS NULL"}
+      }
+    },
+    "case": {"id": "column-levels:${files}:${q}:parquet", "fixture": "cl_${files}", "cli": ["query", "--query", "${zsql}", "--format", "parquet", "-o", "{out}"], "axes": "jobs", "oracle": {"compare": "written_sql", "sql": "${dsql}"}}},
+    {"vars": {
+      "files": {
+        "flat": {},
+        "tlaf": {},
+        "pages": {},
+        "mixed": {}
+      },
+      "q": {
+        "top": {"zsql": "SELECT k, h, s FROM '{path}' ORDER BY h DESC NULLS LAST, k LIMIT 40", "dsql": "SELECT k, h, s FROM (SELECT * REPLACE (h::BIGINT AS h) FROM read_parquet('{path}', union_by_name=true)) ORDER BY h DESC NULLS LAST, k LIMIT 40"},
+        "low": {"zsql": "SELECT h, k, d FROM '{path}' ORDER BY h NULLS FIRST, k LIMIT 2000", "dsql": "SELECT h, k, d FROM (SELECT * REPLACE (h::BIGINT AS h) FROM read_parquet('{path}', union_by_name=true)) ORDER BY h NULLS FIRST, k LIMIT 2000"},
+        "top-text": {"zsql": "SELECT s, k FROM '{path}' ORDER BY s NULLS FIRST, k LIMIT 900", "dsql": "SELECT s, k FROM (SELECT * REPLACE (h::BIGINT AS h) FROM read_parquet('{path}', union_by_name=true)) ORDER BY s NULLS FIRST, k LIMIT 900"},
+        "top-struct": {"zsql": "SELECT r.g.x AS x, k FROM '{path}' ORDER BY x DESC NULLS FIRST, k LIMIT 3000", "dsql": "SELECT r.g.x AS x, k FROM (SELECT * REPLACE (h::BIGINT AS h) FROM read_parquet('{path}', union_by_name=true)) ORDER BY x DESC NULLS FIRST, k LIMIT 3000"},
+        "sorted": {"zsql": "SELECT h, s, d, k FROM '{path}' ORDER BY h, s, k", "dsql": "SELECT h, s, d, k FROM (SELECT * REPLACE (h::BIGINT AS h) FROM read_parquet('{path}', union_by_name=true)) ORDER BY h, s, k"},
+        "page": {"zsql": "SELECT k, d FROM '{path}' ORDER BY d DESC NULLS LAST, k LIMIT 50 OFFSET 5000", "dsql": "SELECT k, d FROM (SELECT * REPLACE (h::BIGINT AS h) FROM read_parquet('{path}', union_by_name=true)) ORDER BY d DESC NULLS LAST, k LIMIT 50 OFFSET 5000"}
+      }
+    },
+    "case": {"id": "column-levels:${files}:${q}", "fixture": "cl_${files}", "cli": ["query", "--query", "${zsql}"], "axes": "memory", "oracle": {"compare": "ordered", "sql": "${dsql}"}}},
+    {"vars": {
+      "files": {
+        "flat": {},
+        "tlaf": {},
+        "pages": {},
+        "mixed": {}
+      },
+      "q": {
+        "top": {"zsql": "SELECT k, h, s FROM '{path}' ORDER BY h DESC NULLS LAST, k LIMIT 40", "dsql": "SELECT k, h, s FROM (SELECT * REPLACE (h::BIGINT AS h) FROM read_parquet('{path}', union_by_name=true)) ORDER BY h DESC NULLS LAST, k LIMIT 40"},
+        "low": {"zsql": "SELECT h, k, d FROM '{path}' ORDER BY h NULLS FIRST, k LIMIT 2000", "dsql": "SELECT h, k, d FROM (SELECT * REPLACE (h::BIGINT AS h) FROM read_parquet('{path}', union_by_name=true)) ORDER BY h NULLS FIRST, k LIMIT 2000"},
+        "top-text": {"zsql": "SELECT s, k FROM '{path}' ORDER BY s NULLS FIRST, k LIMIT 900", "dsql": "SELECT s, k FROM (SELECT * REPLACE (h::BIGINT AS h) FROM read_parquet('{path}', union_by_name=true)) ORDER BY s NULLS FIRST, k LIMIT 900"},
+        "top-struct": {"zsql": "SELECT r.g.x AS x, k FROM '{path}' ORDER BY x DESC NULLS FIRST, k LIMIT 3000", "dsql": "SELECT r.g.x AS x, k FROM (SELECT * REPLACE (h::BIGINT AS h) FROM read_parquet('{path}', union_by_name=true)) ORDER BY x DESC NULLS FIRST, k LIMIT 3000"},
+        "sorted": {"zsql": "SELECT h, s, d, k FROM '{path}' ORDER BY h, s, k", "dsql": "SELECT h, s, d, k FROM (SELECT * REPLACE (h::BIGINT AS h) FROM read_parquet('{path}', union_by_name=true)) ORDER BY h, s, k"},
+        "page": {"zsql": "SELECT k, d FROM '{path}' ORDER BY d DESC NULLS LAST, k LIMIT 50 OFFSET 5000", "dsql": "SELECT k, d FROM (SELECT * REPLACE (h::BIGINT AS h) FROM read_parquet('{path}', union_by_name=true)) ORDER BY d DESC NULLS LAST, k LIMIT 50 OFFSET 5000"}
+      }
+    },
+    "case": {"id": "column-levels:${files}:${q}:parquet", "fixture": "cl_${files}", "cli": ["query", "--query", "${zsql}", "--format", "parquet", "-o", "{out}"], "axes": "jobs", "oracle": {"compare": "written_sql", "sql": "${dsql}"}}},
+    {"vars": {
+      "files": {
+        "flat": {},
+        "tlaf": {},
+        "pages": {},
+        "mixed": {}
+      },
+      "q": {
+        "computed-key": {"zsql": "SELECT upper(s) AS u, count(*) AS c, count(upper(s)) AS n FROM '{path}' GROUP BY 1", "dsql": "SELECT upper(s) AS u, count(*) AS c, count(upper(s)) AS n FROM (SELECT * REPLACE (h::BIGINT AS h) FROM read_parquet('{path}', union_by_name=true)) GROUP BY 1"},
+        "computed-int-key": {"zsql": "SELECT h + 1 AS x, count(*) AS c, sum(d) AS s FROM '{path}' GROUP BY 1", "dsql": "SELECT h + 1 AS x, count(*) AS c, sum(d) AS s FROM (SELECT * REPLACE (h::BIGINT AS h) FROM read_parquet('{path}', union_by_name=true)) GROUP BY 1"},
+        "computed-sum": {"zsql": "SELECT s, h, sum(h + k) AS c FROM '{path}' GROUP BY s, h", "dsql": "SELECT s, h, sum(h + k) AS c FROM (SELECT * REPLACE (h::BIGINT AS h) FROM read_parquet('{path}', union_by_name=true)) GROUP BY s, h"},
+        "null-group": {"zsql": "SELECT s, h, sum(h + k) AS c, count(*) AS n FROM '{path}' GROUP BY s, h HAVING sum(h + k) IS NULL", "dsql": "SELECT s, h, sum(h + k) AS c, count(*) AS n FROM (SELECT * REPLACE (h::BIGINT AS h) FROM read_parquet('{path}', union_by_name=true)) GROUP BY s, h HAVING sum(h + k) IS NULL"},
+        "nulls-only": {"zsql": "SELECT k % 7 AS g, max(h) AS m, min(s) AS t, sum(h + 1) AS n FROM '{path}' WHERE h IS NULL GROUP BY 1", "dsql": "SELECT k % 7 AS g, max(h) AS m, min(s) AS t, sum(h + 1) AS n FROM (SELECT * REPLACE (h::BIGINT AS h) FROM read_parquet('{path}', union_by_name=true)) WHERE h IS NULL GROUP BY 1"},
+        "coalesce": {"zsql": "SELECT coalesce(h, -1) AS x, count(*) AS c, sum(d * 2) AS s FROM '{path}' GROUP BY 1", "dsql": "SELECT coalesce(h, -1) AS x, count(*) AS c, sum(d * 2) AS s FROM (SELECT * REPLACE (h::BIGINT AS h) FROM read_parquet('{path}', union_by_name=true)) GROUP BY 1"},
+        "distinct": {"zsql": "SELECT count(DISTINCT h + 1) AS a, count(DISTINCT s) AS b, count(DISTINCT upper(s)) AS c FROM '{path}'", "dsql": "SELECT count(DISTINCT h + 1) AS a, count(DISTINCT s) AS b, count(DISTINCT upper(s)) AS c FROM (SELECT * REPLACE (h::BIGINT AS h) FROM read_parquet('{path}', union_by_name=true))"},
+        "case": {"zsql": "SELECT sum(CASE WHEN h > 5 THEN 1 ELSE 0 END) AS a, sum(CASE WHEN h IS NULL THEN 1 ELSE 0 END) AS b, min(CASE WHEN h > 5 THEN h END) AS c FROM '{path}'", "dsql": "SELECT sum(CASE WHEN h > 5 THEN 1 ELSE 0 END) AS a, sum(CASE WHEN h IS NULL THEN 1 ELSE 0 END) AS b, min(CASE WHEN h > 5 THEN h END) AS c FROM (SELECT * REPLACE (h::BIGINT AS h) FROM read_parquet('{path}', union_by_name=true))"},
+        "struct-key": {"zsql": "SELECT r.g.x AS x, count(*) AS c, sum(r.g.x + 1) AS s FROM '{path}' GROUP BY 1", "dsql": "SELECT r.g.x AS x, count(*) AS c, sum(r.g.x + 1) AS s FROM (SELECT * REPLACE (h::BIGINT AS h) FROM read_parquet('{path}', union_by_name=true)) GROUP BY 1"},
+        "key": {"zsql": "SELECT h, count(*) AS c, sum(k) AS s, count(d) AS n FROM '{path}' GROUP BY h", "dsql": "SELECT h, count(*) AS c, sum(k) AS s, count(d) AS n FROM (SELECT * REPLACE (h::BIGINT AS h) FROM read_parquet('{path}', union_by_name=true)) GROUP BY h"},
+        "scalar": {"zsql": "SELECT count(*) AS c, count(h) AS h, count(s) AS s, count(d) AS d, sum(r.g.x) AS x FROM '{path}'", "dsql": "SELECT count(*) AS c, count(h) AS h, count(s) AS s, count(d) AS d, sum(r.g.x) AS x FROM (SELECT * REPLACE (h::BIGINT AS h) FROM read_parquet('{path}', union_by_name=true))"},
+        "sub": {"zsql": "SELECT s, count(*) AS c, max(h) AS b FROM (SELECT s, h FROM '{path}' WHERE k >= 10) t GROUP BY s", "dsql": "SELECT s, count(*) AS c, max(h) AS b FROM (SELECT s, h FROM (SELECT * REPLACE (h::BIGINT AS h) FROM read_parquet('{path}', union_by_name=true)) WHERE k >= 10) t GROUP BY s"},
+        "window": {"zsql": "SELECT k, h, row_number() OVER (PARTITION BY s ORDER BY k) AS n FROM '{path}'", "dsql": "SELECT k, h, row_number() OVER (PARTITION BY s ORDER BY k) AS n FROM (SELECT * REPLACE (h::BIGINT AS h) FROM read_parquet('{path}', union_by_name=true))"},
+        "union": {"zsql": "SELECT k, h FROM '{path}' WHERE k < 100 UNION ALL SELECT k, h FROM '{path}' WHERE k >= 11900 AND k < 12000", "dsql": "SELECT k, h FROM (SELECT * REPLACE (h::BIGINT AS h) FROM read_parquet('{path}', union_by_name=true)) WHERE k < 100 UNION ALL SELECT k, h FROM (SELECT * REPLACE (h::BIGINT AS h) FROM read_parquet('{path}', union_by_name=true)) WHERE k >= 11900 AND k < 12000"}
+      }
+    },
+    "case": {"id": "column-levels:${files}:${q}", "fixture": "cl_${files}", "cli": ["query", "--query", "${zsql}"], "axes": "memory", "oracle": {"compare": "tied_rows", "sql": "${dsql}"}}},
+    {"vars": {
+      "files": {
+        "flat": {},
+        "tlaf": {},
+        "pages": {},
+        "mixed": {}
+      },
+      "q": {
+        "computed-key": {"zsql": "SELECT upper(s) AS u, count(*) AS c, count(upper(s)) AS n FROM '{path}' GROUP BY 1", "dsql": "SELECT upper(s) AS u, count(*) AS c, count(upper(s)) AS n FROM (SELECT * REPLACE (h::BIGINT AS h) FROM read_parquet('{path}', union_by_name=true)) GROUP BY 1"},
+        "computed-int-key": {"zsql": "SELECT h + 1 AS x, count(*) AS c, sum(d) AS s FROM '{path}' GROUP BY 1", "dsql": "SELECT h + 1 AS x, count(*) AS c, sum(d) AS s FROM (SELECT * REPLACE (h::BIGINT AS h) FROM read_parquet('{path}', union_by_name=true)) GROUP BY 1"},
+        "computed-sum": {"zsql": "SELECT s, h, sum(h + k) AS c FROM '{path}' GROUP BY s, h", "dsql": "SELECT s, h, sum(h + k) AS c FROM (SELECT * REPLACE (h::BIGINT AS h) FROM read_parquet('{path}', union_by_name=true)) GROUP BY s, h"},
+        "null-group": {"zsql": "SELECT s, h, sum(h + k) AS c, count(*) AS n FROM '{path}' GROUP BY s, h HAVING sum(h + k) IS NULL", "dsql": "SELECT s, h, sum(h + k) AS c, count(*) AS n FROM (SELECT * REPLACE (h::BIGINT AS h) FROM read_parquet('{path}', union_by_name=true)) GROUP BY s, h HAVING sum(h + k) IS NULL"},
+        "nulls-only": {"zsql": "SELECT k % 7 AS g, max(h) AS m, min(s) AS t, sum(h + 1) AS n FROM '{path}' WHERE h IS NULL GROUP BY 1", "dsql": "SELECT k % 7 AS g, max(h) AS m, min(s) AS t, sum(h + 1) AS n FROM (SELECT * REPLACE (h::BIGINT AS h) FROM read_parquet('{path}', union_by_name=true)) WHERE h IS NULL GROUP BY 1"},
+        "coalesce": {"zsql": "SELECT coalesce(h, -1) AS x, count(*) AS c, sum(d * 2) AS s FROM '{path}' GROUP BY 1", "dsql": "SELECT coalesce(h, -1) AS x, count(*) AS c, sum(d * 2) AS s FROM (SELECT * REPLACE (h::BIGINT AS h) FROM read_parquet('{path}', union_by_name=true)) GROUP BY 1"},
+        "distinct": {"zsql": "SELECT count(DISTINCT h + 1) AS a, count(DISTINCT s) AS b, count(DISTINCT upper(s)) AS c FROM '{path}'", "dsql": "SELECT count(DISTINCT h + 1) AS a, count(DISTINCT s) AS b, count(DISTINCT upper(s)) AS c FROM (SELECT * REPLACE (h::BIGINT AS h) FROM read_parquet('{path}', union_by_name=true))"},
+        "case": {"zsql": "SELECT sum(CASE WHEN h > 5 THEN 1 ELSE 0 END) AS a, sum(CASE WHEN h IS NULL THEN 1 ELSE 0 END) AS b, min(CASE WHEN h > 5 THEN h END) AS c FROM '{path}'", "dsql": "SELECT sum(CASE WHEN h > 5 THEN 1 ELSE 0 END) AS a, sum(CASE WHEN h IS NULL THEN 1 ELSE 0 END) AS b, min(CASE WHEN h > 5 THEN h END) AS c FROM (SELECT * REPLACE (h::BIGINT AS h) FROM read_parquet('{path}', union_by_name=true))"},
+        "struct-key": {"zsql": "SELECT r.g.x AS x, count(*) AS c, sum(r.g.x + 1) AS s FROM '{path}' GROUP BY 1", "dsql": "SELECT r.g.x AS x, count(*) AS c, sum(r.g.x + 1) AS s FROM (SELECT * REPLACE (h::BIGINT AS h) FROM read_parquet('{path}', union_by_name=true)) GROUP BY 1"},
+        "key": {"zsql": "SELECT h, count(*) AS c, sum(k) AS s, count(d) AS n FROM '{path}' GROUP BY h", "dsql": "SELECT h, count(*) AS c, sum(k) AS s, count(d) AS n FROM (SELECT * REPLACE (h::BIGINT AS h) FROM read_parquet('{path}', union_by_name=true)) GROUP BY h"},
+        "scalar": {"zsql": "SELECT count(*) AS c, count(h) AS h, count(s) AS s, count(d) AS d, sum(r.g.x) AS x FROM '{path}'", "dsql": "SELECT count(*) AS c, count(h) AS h, count(s) AS s, count(d) AS d, sum(r.g.x) AS x FROM (SELECT * REPLACE (h::BIGINT AS h) FROM read_parquet('{path}', union_by_name=true))"},
+        "sub": {"zsql": "SELECT s, count(*) AS c, max(h) AS b FROM (SELECT s, h FROM '{path}' WHERE k >= 10) t GROUP BY s", "dsql": "SELECT s, count(*) AS c, max(h) AS b FROM (SELECT s, h FROM (SELECT * REPLACE (h::BIGINT AS h) FROM read_parquet('{path}', union_by_name=true)) WHERE k >= 10) t GROUP BY s"},
+        "window": {"zsql": "SELECT k, h, row_number() OVER (PARTITION BY s ORDER BY k) AS n FROM '{path}'", "dsql": "SELECT k, h, row_number() OVER (PARTITION BY s ORDER BY k) AS n FROM (SELECT * REPLACE (h::BIGINT AS h) FROM read_parquet('{path}', union_by_name=true))"},
+        "union": {"zsql": "SELECT k, h FROM '{path}' WHERE k < 100 UNION ALL SELECT k, h FROM '{path}' WHERE k >= 11900 AND k < 12000", "dsql": "SELECT k, h FROM (SELECT * REPLACE (h::BIGINT AS h) FROM read_parquet('{path}', union_by_name=true)) WHERE k < 100 UNION ALL SELECT k, h FROM (SELECT * REPLACE (h::BIGINT AS h) FROM read_parquet('{path}', union_by_name=true)) WHERE k >= 11900 AND k < 12000"}
+      }
+    },
+    "case": {"id": "column-levels:${files}:${q}:parquet", "fixture": "cl_${files}", "cli": ["query", "--query", "${zsql}", "--format", "parquet", "-o", "{out}"], "axes": "jobs", "oracle": {"compare": "written_sql", "sql": "${dsql}"}}},
+    {"vars": {
+      "files": {
+        "flat": {},
+        "tlaf": {},
+        "pages": {},
+        "mixed": {}
+      }
+    },
+    "case": {"id": "column-levels:${files}:read-back", "fixture": "cl_${files}", "cli": ["query", "--query", "SELECT k, h, s, d FROM '{path}'", "--format", "parquet", "-o", "{out}"], "axes": "jobs", "oracle": {"compare": "readers_agree"}}},
+    {"vars": {
+      "files": {
+        "fits": {}
+      },
+      "q": {
+        "rows": {"zsql": "SELECT k, h FROM '{path}'", "dsql": "SELECT k, h FROM (SELECT * REPLACE (h::BIGINT AS h) FROM read_parquet('{path}', union_by_name=true))"},
+        "where": {"zsql": "SELECT k, h FROM '{path}' WHERE h > 600", "dsql": "SELECT k, h FROM (SELECT * REPLACE (h::BIGINT AS h) FROM read_parquet('{path}', union_by_name=true)) WHERE h > 600"},
+        "top": {"zsql": "SELECT h, k FROM '{path}' ORDER BY h DESC NULLS LAST, k LIMIT 30", "dsql": "SELECT h, k FROM (SELECT * REPLACE (h::BIGINT AS h) FROM read_parquet('{path}', union_by_name=true)) ORDER BY h DESC NULLS LAST, k LIMIT 30"},
+        "low": {"zsql": "SELECT h, k FROM '{path}' ORDER BY h, k LIMIT 30", "dsql": "SELECT h, k FROM (SELECT * REPLACE (h::BIGINT AS h) FROM read_parquet('{path}', union_by_name=true)) ORDER BY h, k LIMIT 30"},
+        "key": {"zsql": "SELECT h, count(*) AS c, sum(v) AS s FROM '{path}' GROUP BY h", "dsql": "SELECT h, count(*) AS c, sum(v) AS s FROM (SELECT * REPLACE (h::BIGINT AS h) FROM read_parquet('{path}', union_by_name=true)) GROUP BY h"},
+        "scalar": {"zsql": "SELECT min(h) AS a, max(h) AS b, sum(h) AS c, count(DISTINCT h) AS d FROM '{path}'", "dsql": "SELECT min(h) AS a, max(h) AS b, sum(h) AS c, count(DISTINCT h) AS d FROM (SELECT * REPLACE (h::BIGINT AS h) FROM read_parquet('{path}', union_by_name=true))"},
+        "arithmetic": {"zsql": "SELECT sum(h + 1) AS a, max(h * 2) AS b FROM '{path}' WHERE v > 1", "dsql": "SELECT sum(h + 1) AS a, max(h * 2) AS b FROM (SELECT * REPLACE (h::BIGINT AS h) FROM read_parquet('{path}', union_by_name=true)) WHERE v > 1"},
+        "in": {"zsql": "SELECT count(*) AS c, sum(k) AS s FROM '{path}' WHERE h IN (7, 8, -9)", "dsql": "SELECT count(*) AS c, sum(k) AS s FROM (SELECT * REPLACE (h::BIGINT AS h) FROM read_parquet('{path}', union_by_name=true)) WHERE h IN (7, 8, -9)"}
+      }
+    },
+    "case": {"id": "column-levels:${files}:${q}", "fixture": "cl_${files}", "cli": ["query", "--query", "${zsql}"], "axes": "memory", "oracle": {"compare": "tied_rows", "sql": "${dsql}"}}},
+    {"vars": {
+      "files": {
+        "fits": {}
+      },
+      "q": {
+        "rows": {"zsql": "SELECT k, h FROM '{path}'", "dsql": "SELECT k, h FROM (SELECT * REPLACE (h::BIGINT AS h) FROM read_parquet('{path}', union_by_name=true))"},
+        "where": {"zsql": "SELECT k, h FROM '{path}' WHERE h > 600", "dsql": "SELECT k, h FROM (SELECT * REPLACE (h::BIGINT AS h) FROM read_parquet('{path}', union_by_name=true)) WHERE h > 600"},
+        "top": {"zsql": "SELECT h, k FROM '{path}' ORDER BY h DESC NULLS LAST, k LIMIT 30", "dsql": "SELECT h, k FROM (SELECT * REPLACE (h::BIGINT AS h) FROM read_parquet('{path}', union_by_name=true)) ORDER BY h DESC NULLS LAST, k LIMIT 30"},
+        "low": {"zsql": "SELECT h, k FROM '{path}' ORDER BY h, k LIMIT 30", "dsql": "SELECT h, k FROM (SELECT * REPLACE (h::BIGINT AS h) FROM read_parquet('{path}', union_by_name=true)) ORDER BY h, k LIMIT 30"},
+        "key": {"zsql": "SELECT h, count(*) AS c, sum(v) AS s FROM '{path}' GROUP BY h", "dsql": "SELECT h, count(*) AS c, sum(v) AS s FROM (SELECT * REPLACE (h::BIGINT AS h) FROM read_parquet('{path}', union_by_name=true)) GROUP BY h"},
+        "scalar": {"zsql": "SELECT min(h) AS a, max(h) AS b, sum(h) AS c, count(DISTINCT h) AS d FROM '{path}'", "dsql": "SELECT min(h) AS a, max(h) AS b, sum(h) AS c, count(DISTINCT h) AS d FROM (SELECT * REPLACE (h::BIGINT AS h) FROM read_parquet('{path}', union_by_name=true))"},
+        "arithmetic": {"zsql": "SELECT sum(h + 1) AS a, max(h * 2) AS b FROM '{path}' WHERE v > 1", "dsql": "SELECT sum(h + 1) AS a, max(h * 2) AS b FROM (SELECT * REPLACE (h::BIGINT AS h) FROM read_parquet('{path}', union_by_name=true)) WHERE v > 1"},
+        "in": {"zsql": "SELECT count(*) AS c, sum(k) AS s FROM '{path}' WHERE h IN (7, 8, -9)", "dsql": "SELECT count(*) AS c, sum(k) AS s FROM (SELECT * REPLACE (h::BIGINT AS h) FROM read_parquet('{path}', union_by_name=true)) WHERE h IN (7, 8, -9)"}
+      }
+    },
+    "case": {"id": "column-levels:${files}:${q}:parquet", "fixture": "cl_${files}", "cli": ["query", "--query", "${zsql}", "--format", "parquet", "-o", "{out}"], "axes": "jobs", "oracle": {"compare": "written_sql", "sql": "${dsql}"}}},
+    {"vars": {
+      "q": {
+        "rows": {"zsql": "SELECT k, h FROM '{path}'", "dsql": "SELECT k, h FROM (SELECT * REPLACE (h::BIGINT AS h) FROM read_parquet('{path}', union_by_name=true))"},
+        "where": {"zsql": "SELECT k, h FROM '{path}' WHERE h > 600", "dsql": "SELECT k, h FROM (SELECT * REPLACE (h::BIGINT AS h) FROM read_parquet('{path}', union_by_name=true)) WHERE h > 600"},
+        "top": {"zsql": "SELECT h, k FROM '{path}' ORDER BY h DESC NULLS LAST, k LIMIT 30", "dsql": "SELECT h, k FROM (SELECT * REPLACE (h::BIGINT AS h) FROM read_parquet('{path}', union_by_name=true)) ORDER BY h DESC NULLS LAST, k LIMIT 30"},
+        "low": {"zsql": "SELECT h, k FROM '{path}' ORDER BY h, k LIMIT 30", "dsql": "SELECT h, k FROM (SELECT * REPLACE (h::BIGINT AS h) FROM read_parquet('{path}', union_by_name=true)) ORDER BY h, k LIMIT 30"},
+        "key": {"zsql": "SELECT h, count(*) AS c, sum(v) AS s FROM '{path}' GROUP BY h", "dsql": "SELECT h, count(*) AS c, sum(v) AS s FROM (SELECT * REPLACE (h::BIGINT AS h) FROM read_parquet('{path}', union_by_name=true)) GROUP BY h"},
+        "scalar": {"zsql": "SELECT min(h) AS a, max(h) AS b, sum(h) AS c, count(DISTINCT h) AS d FROM '{path}'", "dsql": "SELECT min(h) AS a, max(h) AS b, sum(h) AS c, count(DISTINCT h) AS d FROM (SELECT * REPLACE (h::BIGINT AS h) FROM read_parquet('{path}', union_by_name=true))"},
+        "arithmetic": {"zsql": "SELECT sum(h + 1) AS a, max(h * 2) AS b FROM '{path}' WHERE v > 1", "dsql": "SELECT sum(h + 1) AS a, max(h * 2) AS b FROM (SELECT * REPLACE (h::BIGINT AS h) FROM read_parquet('{path}', union_by_name=true)) WHERE v > 1"},
+        "in": {"zsql": "SELECT count(*) AS c, sum(k) AS s FROM '{path}' WHERE h IN (7, 8, -9)", "dsql": "SELECT count(*) AS c, sum(k) AS s FROM (SELECT * REPLACE (h::BIGINT AS h) FROM read_parquet('{path}', union_by_name=true)) WHERE h IN (7, 8, -9)"}
+      }
+    },
+    "case": {"id": "column-levels:past:${q}", "fixture": "cl_past", "cli": ["query", "--query", "${zsql}"], "axes": "jobs", "refuse": {"error": "IntegerNotBigint", "diag": "holds 18446744073709551615 in", "exit": 1}}},
+    {"vars": {
+      "q": {
+        "count": {"zsql": "SELECT count(*) AS c, count(h) AS n FROM '{path}'", "dsql": "SELECT count(*) AS c, count(h::VARCHAR) AS n FROM read_parquet('{path}', union_by_name=true)"},
+        "other": {"zsql": "SELECT v, sum(k) AS s FROM '{path}' GROUP BY v", "dsql": "SELECT v, sum(k) AS s FROM read_parquet('{path}', union_by_name=true) GROUP BY v"},
+        "null": {"zsql": "SELECT count(*) AS c FROM '{path}' WHERE h IS NULL", "dsql": "SELECT count(*) AS c FROM read_parquet('{path}', union_by_name=true) WHERE h IS NULL"}
+      }
+    },
+    "case": {"id": "column-levels:past:answers-${q}", "fixture": "cl_past", "cli": ["query", "--query", "${zsql}"], "axes": "jobs", "oracle": {"compare": "tied_rows", "sql": "${dsql}"}}}
+  ]
+}

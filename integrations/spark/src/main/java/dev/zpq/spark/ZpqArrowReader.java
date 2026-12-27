@@ -27,10 +27,7 @@ final class ZpqArrowReader implements PartitionReader<ColumnarBatch> {
         ZpqJson.appendQuoted(part.filePath(), b);
         b.append("]");
         if (part.startRg() >= 0) b.append(",\"row_groups\":[[").append(part.startRg()).append(',').append(part.endRg()).append("]]");
-        b.append(",\"parallelism\":").append(Math.max(1, part.parallelism()));
-        b.append(",\"max_memory\":");
-        ZpqJson.appendQuoted(options.getOrDefault("zpq.task.max_memory", "1GB"), b);
-        b.append(",\"cache\":").append(Boolean.parseBoolean(options.getOrDefault("zpq.cache", "true")));
+        ZpqPartitionReader.appendTaskOptions(options, part.parallelism(), b);
         if (filter != null && !filter.isEmpty()) { b.append(",\"filter\":"); ZpqJson.appendQuoted(filter, b); }
         if (aggregation) {
             if (groups != null && !groups.isEmpty()) { b.append(",\"group_by\":"); ZpqJson.appendQuoted(groups, b); }

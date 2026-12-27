@@ -56,11 +56,15 @@ const WinSocket = struct {
         var p: PollFd = .{ .fd = fd, .events = events };
         return WSAPoll(&p, 1, @intCast(@min(ms, std.math.maxInt(i32))));
     }
-    fn open(ip: Ipv4, port: u16, timeout_ms: u32, clock_ms: ?*const fn () u64, deadline_ms: ?u64) Error!usize {
+    fn open(ip: Ipv4, port: u16, timeout_ms: u32, clock_ms: ?*const fn () u64, deadline_ms: ?u64, test_sndbuf: u32) Error!usize {
         if (!startup()) return error.SocketFailed;
         const fd = socket(2, 1, 6);
         if (fd == std.math.maxInt(usize)) return error.SocketFailed;
         errdefer _ = closesocket(fd);
+        if (test_sndbuf > 0) {
+            const sz: u32 = test_sndbuf;
+            _ = setsockopt(fd, 0xffff, 0x1001, &sz, @sizeOf(u32));
+        }
         var mode: u32 = 1;
         if (ioctlsocket(fd, 0x8004667e, &mode) != 0) return error.SocketFailed;
         const addr: ws.sockaddr.in = .{ .port = std.mem.nativeToBig(u16, port), .addr = @bitCast(ip) };
@@ -87,12 +91,26 @@ const WinSocket = struct {
     fn timeout(fd: usize, opt: c_int, ms: u32) bool {
         return setsockopt(fd, 0xffff, opt, &ms, @sizeOf(u32)) == 0;
     }
-    fn write(fd: usize, buf: []const u8, idle_ms: u32, stage: ?u64, opts: *SockTimeouts) WriteError!void {
+    fn write(fd: usize, buf: []const u8, idle_ms: u32, stage: ?u64, send_rate: ?*SendRate, opts: *SockTimeouts) WriteError!void {
+        if (buf.len == 0) return;
+        // Use nonblocking sends with WSAPoll so the 1 s rate-check cadence never triggers a blocking
+        // SO_SNDTIMEO (WSAETIMEDOUT leaves the connection indeterminate and requires closing it).
+        var nb: u32 = 1;
+        if (ioctlsocket(fd, 0x8004667e, &nb) != 0) return error.SendFailed;
+        defer {
+            var blk: u32 = 0;
+            _ = ioctlsocket(fd, 0x8004667e, &blk);
+        }
         var end = nowMs(opts.clock_ms) + idle_ms;
         if (stage) |d| end = @min(end, d);
         const real_start = monoMs();
         var off: usize = 0;
         while (off < buf.len) {
+            const now = nowMs(opts.clock_ms);
+            if (send_rate) |sr| if (sr.isStalled(now)) {
+                if (opts.clock_ms != null) noteDeadline(.virtual, real_start, .write);
+                return error.WouldBlock;
+            };
             const left = msLeft(end, opts.clock_ms) orelse {
                 if (opts.clock_ms != null) noteDeadline(.virtual, real_start, .write);
                 return error.WouldBlock;
@@ -101,9 +119,8 @@ const WinSocket = struct {
                 noteDeadline(.backstop, real_start, .write);
                 return error.Backstop;
             }
-            const wait = if (opts.clock_ms == null) left else @min(left, 20);
-            if (!timeout(fd, 0x1005, wait)) return error.SendFailed;
-            const ready = poll(fd, 0x10, wait);
+            const poll_wait = if (opts.clock_ms != null) @min(left, 20) else if (send_rate != null) @min(left, send_rate_bucket_ms) else left;
+            const ready = poll(fd, 0x10, poll_wait);
             if (ready < 0) return error.SendFailed;
             if (ready == 0) {
                 if (opts.clock_ms) |clk| expireBlockedTestWait(clk, end);
@@ -112,15 +129,18 @@ const WinSocket = struct {
             const n = send(fd, buf[off..].ptr, @intCast(@min(buf.len - off, std.math.maxInt(i32))), 0);
             if (n < 0) {
                 const e = WSAGetLastError();
-                if (e == 10035 or e == 10060) {
+                if (e == 10035) {
                     if (opts.clock_ms) |clk| expireBlockedTestWait(clk, end);
                     continue;
                 }
+                if (e == 10060) return error.WouldBlock;
                 return error.SendFailed;
             }
             if (n == 0) return error.SendFailed;
             off += @intCast(n);
-            end = nowMs(opts.clock_ms) + idle_ms;
+            const after = nowMs(opts.clock_ms);
+            if (send_rate) |sr| sr.record(after, @intCast(n));
+            end = after + idle_ms;
             if (stage) |d| end = @min(end, d);
         }
     }
@@ -224,6 +244,9 @@ pub const Timeouts = struct {
     /// Test-only. When set, read and write deadlines use this millisecond clock instead of wall time, and waits
     /// poll so a test can expire a stalled attempt by advancing the clock. Production leaves it null.
     clock_ms: ?*const fn () u64 = null,
+    /// Test-only. When non-zero, sets SO_SNDBUF on newly opened sockets so loopback tests can bound socket buffering
+    /// when exercising the sliding-window upload rate limit. Production leaves it 0.
+    test_sndbuf: u32 = 0,
 
     /// The defaults, each overridden by its environment variable when that holds a positive integer.
     pub fn fromEnv(env: std.process.Environ) Timeouts {
@@ -257,6 +280,12 @@ pub var invocation_deadline_ms: std.atomic.Value(u64) = .init(0);
 /// Set `invocation_deadline_ms` `ms` from now, or clear it with null.
 pub fn setInvocationDeadline(ms: ?u64) void {
     invocation_deadline_ms.store(if (ms) |m| monoMs() +| @max(1, m) else 0, .monotonic);
+}
+
+/// Whether nothing may run any more `ms` from now.
+pub fn pastInvocation(ms: u64) bool {
+    const last = invocation_deadline_ms.load(.monotonic);
+    return last != 0 and monoMs() +| ms >= last;
 }
 
 pub const ClientContext = boring.tls_client.ClientContext;
@@ -349,11 +378,59 @@ fn isAwsEndpoint(name: []const u8) bool {
     return name.len > suffix.len and std.ascii.endsWithIgnoreCase(name, suffix);
 }
 
+/// Sliding window for upload send-rate enforcement (`Timeouts.min_rate` over `send_rate_window_s` seconds).
+pub const send_rate_window_s: u32 = 10;
+const send_rate_bucket_ms: u32 = 1_000;
+const send_rate_slots: usize = send_rate_window_s + 1;
+
+const SendRate = struct {
+    start_ms: u64,
+    cur_sec: u64 = 0,
+    min_bytes: u64,
+    buckets: [send_rate_slots]u64 = @splat(0),
+
+    fn init(now_ms: u64, min_rate: u32) SendRate {
+        return .{
+            .start_ms = now_ms,
+            .min_bytes = @as(u64, min_rate) * send_rate_window_s,
+        };
+    }
+
+    fn advance(self: *SendRate, now_ms: u64) void {
+        const sec = (now_ms -| self.start_ms) / @as(u64, send_rate_bucket_ms);
+        if (sec <= self.cur_sec) return;
+        const step = sec - self.cur_sec;
+        if (step >= send_rate_slots) {
+            self.buckets = @splat(0);
+        } else {
+            for (0..@as(usize, @intCast(step))) |i| {
+                self.buckets[@intCast((self.cur_sec + 1 + @as(u64, i)) % send_rate_slots)] = 0;
+            }
+        }
+        self.cur_sec = sec;
+    }
+
+    fn record(self: *SendRate, now_ms: u64, n: usize) void {
+        self.advance(now_ms);
+        self.buckets[@intCast(self.cur_sec % send_rate_slots)] +|= @as(u64, n);
+    }
+
+    fn isStalled(self: *SendRate, now_ms: u64) bool {
+        self.advance(now_ms);
+        if (self.cur_sec < send_rate_window_s) return false;
+        var sum: u64 = 0;
+        for (self.buckets) |b| sum +|= b;
+        return sum < self.min_bytes;
+    }
+};
+
 pub const Connection = struct {
     fd: socket_t,
     tls: boring.tls_client.TlsClient,
     allocator: std.mem.Allocator,
     plain: bool = false,
+    /// IPv4 address this socket connected to (`0.0.0.0` if unset), so retries can avoid a stalled peer.
+    remote_addr: Ipv4 = .{ 0, 0, 0, 0 },
     /// Plaintext bytes that the TLS layer decrypted but the caller's
     /// recv() buffer wasn't big enough to consume. Drained first on
     /// the next recv() call. processIncoming() clears its internal
@@ -364,6 +441,8 @@ pub const Connection = struct {
     awaiting_response: bool = false,
     /// When the request being sent or answered must be done (`armDeadline`); null between requests.
     deadline_ms: ?u64 = null,
+    /// Sliding-window upload send-rate state while an upload request is active (`armSendRate`).
+    send_rate: ?SendRate = null,
     /// The socket's SO_RCVTIMEO and SO_SNDTIMEO as last set, so each is only set again when it changes.
     sock: SockTimeouts = .{},
 
@@ -425,7 +504,8 @@ pub const Connection = struct {
         host: []const u8,
         log_rejection: bool,
     ) Error!Connection {
-        const fd = try openTcpAny(peer);
+        const opened = try openTcpAny(peer);
+        const fd = opened.fd;
         errdefer closeFd(fd);
 
         var tls = boring.tls_client.TlsClient.init(allocator, context, serverName(host)) catch |err|
@@ -447,6 +527,7 @@ pub const Connection = struct {
             .fd = fd,
             .tls = tls,
             .allocator = allocator,
+            .remote_addr = opened.addr,
             .timeouts = peer.timeouts,
             .sock = opts,
         };
@@ -462,7 +543,7 @@ pub const Connection = struct {
         const deadline = monoMs() + budget_ms;
         const initial = tls.startHandshake() catch |err| return handshakeError(err);
         if (initial.encrypted) |bytes|
-            writeAllBy(fd, bytes, budget_ms, deadline, opts) catch |err| return handshakeIo(err);
+            writeAllBy(fd, bytes, budget_ms, deadline, null, opts) catch |err| return handshakeIo(err);
 
         var rx_buf: [16 * 1024]u8 = undefined;
         while (!tls.isHandshakeComplete()) {
@@ -475,7 +556,7 @@ pub const Connection = struct {
             // After feeding bytes in, drain any outgoing handshake data.
             const out = tls.processOutgoing(null) catch |err| return handshakeError(err);
             if (out.encrypted) |bytes|
-                writeAllBy(fd, bytes, budget_ms, deadline, opts) catch |err| return handshakeIo(err);
+                writeAllBy(fd, bytes, budget_ms, deadline, null, opts) catch |err| return handshakeIo(err);
         }
     }
 
@@ -484,8 +565,8 @@ pub const Connection = struct {
     }
 
     pub fn connectPlain(allocator: std.mem.Allocator, peer: Peer) Error!Connection {
-        const fd = try openTcpAny(peer);
-        return .{ .fd = fd, .tls = undefined, .allocator = allocator, .plain = true, .timeouts = peer.timeouts };
+        const opened = try openTcpAny(peer);
+        return .{ .fd = opened.fd, .tls = undefined, .allocator = allocator, .plain = true, .remote_addr = opened.addr, .timeouts = peer.timeouts };
     }
 
     /// Use `t` from the next request on: a pooled connection takes the timeouts of the query that reuses it. The
@@ -511,6 +592,16 @@ pub const Connection = struct {
 
     pub fn disarmDeadline(self: *Connection) void {
         self.deadline_ms = null;
+    }
+
+    /// Track outgoing bytes over the last `send_rate_window_s` seconds and fail with `error.SendTimeout` if the rate
+    /// drops below `timeouts.min_rate` (disabled when `min_rate == 0`). Until `disarmSendRate`.
+    pub fn armSendRate(self: *Connection) void {
+        self.send_rate = if (self.timeouts.min_rate > 0) SendRate.init(nowMs(self.timeouts.clock_ms), self.timeouts.min_rate) else null;
+    }
+
+    pub fn disarmSendRate(self: *Connection) void {
+        self.send_rate = null;
     }
 
     fn pastDeadline(self: *const Connection) bool {
@@ -539,7 +630,8 @@ pub const Connection = struct {
     fn writeSocket(self: *Connection, buf: []const u8) Error!void {
         self.sock.clock_ms = self.timeouts.clock_ms;
         if (self.pastDeadline()) return error.RequestTimeout;
-        writeAllBy(self.fd, buf, self.timeouts.idle_ms, self.deadline_ms, &self.sock) catch |err| {
+        const rate_ptr: ?*SendRate = if (self.send_rate != null) &self.send_rate.? else null;
+        writeAllBy(self.fd, buf, self.timeouts.idle_ms, self.deadline_ms, rate_ptr, &self.sock) catch |err| {
             if (err == error.WouldBlock and self.pastDeadline()) return error.RequestTimeout;
             return sendError(err);
         };
@@ -650,20 +742,23 @@ fn handshakeError(err: anyerror) Error {
 // Raw socket helpers
 // ============================================================
 
-fn openTcpAny(peer: Peer) Error!socket_t {
+const OpenedTcp = struct { fd: socket_t, addr: Ipv4 };
+
+fn openTcpAny(peer: Peer) Error!OpenedTcp {
     if (peer.addrs.len == 0) return error.DnsFailed;
     var last: Error = error.ConnectFailed;
     for (0..peer.addrs.len) |k| {
         const wait = stageBudget(peer.timeouts.connect_ms, peer.deadline_ms, peer.timeouts.clock_ms);
         if (peer.deadline_ms != null and wait == 0) return if (last == error.ConnectFailed) error.ConnectTimeout else last;
         const addr = peer.addrs[(peer.first +% k) % peer.addrs.len];
-        return openTcp(addr, peer.port, wait, peer.timeouts.clock_ms, peer.deadline_ms) catch |err| switch (err) {
+        const fd = openTcp(addr, peer.port, wait, peer.timeouts.clock_ms, peer.deadline_ms, peer.timeouts.test_sndbuf) catch |err| switch (err) {
             error.ConnectFailed, error.ConnectTimeout => {
                 last = err;
                 continue;
             },
             else => return err,
         };
+        return .{ .fd = fd, .addr = addr };
     }
     return last;
 }
@@ -682,8 +777,8 @@ fn sendNoSignal(fd: socket_t, buf: []const u8) @TypeOf(posix.system.sendto(fd, b
 /// established within `timeout_ms`. The connect itself runs non-blocking under `poll`, which bounds it the same way
 /// on Linux and Darwin (Darwin's connect ignores SO_SNDTIMEO). `clock_ms`, when set, is the deadline clock: the
 /// wait polls briefly and gives up when that clock passes, and a wall-clock backstop is a different failure.
-fn openTcp(ip: Ipv4, port: u16, timeout_ms: u32, clock_ms: ?*const fn () u64, deadline_ms: ?u64) Error!socket_t {
-    if (builtin.os.tag == .windows) return WinSocket.open(ip, port, timeout_ms, clock_ms, deadline_ms);
+fn openTcp(ip: Ipv4, port: u16, timeout_ms: u32, clock_ms: ?*const fn () u64, deadline_ms: ?u64, test_sndbuf: u32) Error!socket_t {
+    if (builtin.os.tag == .windows) return WinSocket.open(ip, port, timeout_ms, clock_ms, deadline_ms, test_sndbuf);
     // Darwin has no SOCK_CLOEXEC; set FD_CLOEXEC right after instead.
     const cloexec_flag = if (builtin.target.os.tag == .linux) posix.SOCK.CLOEXEC else 0;
     const r = posix.system.socket(posix.AF.INET, posix.SOCK.STREAM | cloexec_flag, posix.IPPROTO.TCP);
@@ -695,6 +790,10 @@ fn openTcp(ip: Ipv4, port: u16, timeout_ms: u32, clock_ms: ?*const fn () u64, de
     if (@hasDecl(posix.SO, "NOSIGPIPE")) {
         const one: c_int = 1;
         _ = posix.system.setsockopt(fd, posix.SOL.SOCKET, posix.SO.NOSIGPIPE, std.mem.asBytes(&one), @sizeOf(c_int));
+    }
+    if (test_sndbuf > 0) {
+        const sz: c_int = @intCast(test_sndbuf);
+        _ = posix.system.setsockopt(fd, posix.SOL.SOCKET, posix.SO.SNDBUF, std.mem.asBytes(&sz), @sizeOf(c_int));
     }
 
     // `posix.sockaddr.in` carries Darwin's leading `len` byte and defaults `family`.
@@ -910,8 +1009,8 @@ const ReadError = error{ ReadFailed, ConnectionReset, WouldBlock, Backstop };
 /// Write all of `buf`. `error.WouldBlock`: `idle_ms` passed with no byte taken, or `stage` (an absolute deadline,
 /// for the handshake) passed. Every byte taken restarts the idle wait; a signal interrupting a wait does not, since
 /// the socket timeout is set to the time left before each write.
-fn writeAllBy(fd: socket_t, buf: []const u8, idle_ms: u32, stage: ?u64, opts: *SockTimeouts) WriteError!void {
-    if (builtin.os.tag == .windows) return WinSocket.write(fd, buf, idle_ms, stage, opts);
+fn writeAllBy(fd: socket_t, buf: []const u8, idle_ms: u32, stage: ?u64, send_rate: ?*SendRate, opts: *SockTimeouts) WriteError!void {
+    if (builtin.os.tag == .windows) return WinSocket.write(fd, buf, idle_ms, stage, send_rate, opts);
     const clock_ms = opts.clock_ms;
     var deadline = nowMs(clock_ms) + idle_ms;
     if (stage) |d| deadline = @min(deadline, d);
@@ -923,7 +1022,12 @@ fn writeAllBy(fd: socket_t, buf: []const u8, idle_ms: u32, stage: ?u64, opts: *S
         const real_start = monoMs();
         var off: usize = 0;
         while (off < buf.len) {
-            if (nowMs(clock_ms) >= deadline) {
+            const now = nowMs(clock_ms);
+            if (send_rate) |sr| if (sr.isStalled(now)) {
+                noteDeadline(.virtual, real_start, .write);
+                return error.WouldBlock;
+            };
+            if (now >= deadline) {
                 noteDeadline(.virtual, real_start, .write);
                 return error.WouldBlock;
             }
@@ -942,7 +1046,8 @@ fn writeAllBy(fd: socket_t, buf: []const u8, idle_ms: u32, stage: ?u64, opts: *S
                 expireBlockedTestWait(clock_ms.?, deadline);
                 continue;
             }
-            const r = sendNoSignal(fd, buf[off..]);
+            // One blocking send of everything would return only at its end if the peer reads fast, and the clock with it.
+            const r = sendNoSignal(fd, buf[off..][0..@min(buf.len - off, 4096)]);
             switch (posix.errno(r)) {
                 .SUCCESS => {},
                 .INTR => continue,
@@ -955,26 +1060,33 @@ fn writeAllBy(fd: socket_t, buf: []const u8, idle_ms: u32, stage: ?u64, opts: *S
             const n: usize = @intCast(r);
             if (n == 0) return error.SendFailed;
             off += n;
-            deadline = nowMs(clock_ms) + idle_ms;
+            const after = nowMs(clock_ms);
+            if (send_rate) |sr| sr.record(after, n);
+            deadline = after + idle_ms;
             if (stage) |d| deadline = @min(deadline, d);
         }
         return;
     }
     var off: usize = 0;
     while (off < buf.len) {
+        if (send_rate) |sr| if (sr.isStalled(monoMs())) return error.WouldBlock;
         const left = msLeft(deadline, null) orelse return error.WouldBlock;
-        if (!armSockTimeout(fd, posix.SO.SNDTIMEO, left, &opts.snd_ms)) return error.SendFailed;
+        // Keep SO_SNDTIMEO at a constant 1 s while checking the sliding send-rate window so setsockopt runs once.
+        const wait = if (send_rate != null) @min(left, send_rate_bucket_ms) else left;
+        if (!armSockTimeout(fd, posix.SO.SNDTIMEO, wait, &opts.snd_ms)) return error.SendFailed;
         const r = sendNoSignal(fd, buf[off..]);
         switch (posix.errno(r)) {
             .SUCCESS => {},
             .INTR => continue,
-            .AGAIN => return error.WouldBlock,
+            .AGAIN => if (send_rate != null) continue else return error.WouldBlock,
             else => return error.SendFailed,
         }
         const n: usize = @intCast(r);
         if (n == 0) return error.SendFailed;
         off += n;
-        deadline = monoMs() + idle_ms;
+        const after = monoMs();
+        if (send_rate) |sr| sr.record(after, n);
+        deadline = after + idle_ms;
         if (stage) |d| deadline = @min(deadline, d);
     }
 }
@@ -1552,4 +1664,38 @@ test "regression: an attempt's deadline never runs past the invocation's" {
     setInvocationDeadline(null);
     conn.armDeadline(0, null);
     try std.testing.expect(conn.deadline_ms.? >= before + conn.timeouts.request_ms);
+}
+
+test "SendRate sliding window catches trickle after burst and passes steady or boundary rates" {
+    const t = std.testing;
+    // Initial 2 MB burst followed by 9 KB/s trickle: holds through second 10, stalls at second 11.
+    var burst = SendRate.init(0, 64 * 1024);
+    burst.record(0, 2 * 1024 * 1024);
+    for (1..11) |sec| {
+        burst.record(sec * 1_000, 9_000);
+        try t.expect(!burst.isStalled(sec * 1_000));
+    }
+    burst.record(11 * 1_000, 9_000);
+    try t.expect(burst.isStalled(11 * 1_000));
+
+    // Steady 100 KB/s for 30 s never stalls.
+    var steady = SendRate.init(0, 64 * 1024);
+    for (0..31) |sec| {
+        steady.record(sec * 1_000, 100_000);
+        try t.expect(!steady.isStalled(sec * 1_000));
+    }
+
+    // Exact 64 KiB/s boundary never stalls.
+    var exact = SendRate.init(0, 64 * 1024);
+    for (0..25) |sec| {
+        exact.record(sec * 1_000, 64 * 1024);
+        try t.expect(!exact.isStalled(sec * 1_000));
+    }
+
+    // min_rate = 0 disables the sliding window.
+    var conn: Connection = undefined;
+    conn.timeouts = .{ .min_rate = 0 };
+    conn.send_rate = null;
+    conn.armSendRate();
+    try t.expect(conn.send_rate == null);
 }

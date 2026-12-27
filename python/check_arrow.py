@@ -48,7 +48,7 @@ def physical(table):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", required=True, type=Path)
-    parser.add_argument("--clickbench", required=True, type=Path)
+    parser.add_argument("--clickbench", type=Path, default=None)
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     n = 150000
@@ -101,7 +101,7 @@ def main():
         with z.arrow({"inputs": [str(fixture)], "columns": ["id"], "max_memory": "1GB"}) as reader:
             first = reader.read_next_batch()
             second = reader.read_next_batch()
-        assert first.column(0)[0].as_py() == 0 and second.column(0)[0].as_py() == 32768
+        assert first.num_rows == 65536 and first.column(0)[0].as_py() == 0 and second.column(0)[0].as_py() == 65536
         first.validate(full=True)
         checks += 1
         print(f"PASS {checks}: retained batches after early release", flush=True)
@@ -112,7 +112,7 @@ def main():
         check(f"SELECT day, count(*) AS n, sum(dec) AS total, min(dec) AS lo, max(dec) AS hi FROM '{fixture}' GROUP BY day")
         check(f"SELECT count(*) AS n, sum(id) AS total FROM '{fixture}'")
         check(f"SELECT id FROM '{fixture}' LIMIT 0", expected.select(["id"]).slice(0, 0))
-        for name, message in (("list_int64", "Nested"), ("decimal_precision40", "UnsupportedDecimalPrecision")):
+        for name, message in (("list_int64", "UnsupportedColumn"), ("decimal_precision40", "UnsupportedColumn")):
             try:
                 with z.arrow({"inputs": [f"ci/fixtures/parquet/{name}.parquet"]}) as reader:
                     reader.read_all()
@@ -122,12 +122,13 @@ def main():
                 raise AssertionError(f"{name} must be refused clearly")
             checks += 1
             print(f"PASS {checks}: clear refusal: {name}", flush=True)
-        for name in ("hits_0.parquet", "hits_1.parquet", "hits_2.parquet", "hits_3.parquet"):
-            path = args.clickbench / name
-            check(f"SELECT RegionID, UserID FROM '{path}'", pq.read_table(path, columns=["RegionID", "UserID"]))
-        path = args.clickbench / "hits_0.parquet"
-        check(f"SELECT AdvEngineID, count(*) AS n FROM '{path}' WHERE AdvEngineID <> 0 GROUP BY AdvEngineID")
-        check(f"SELECT WatchID, URL, ResolutionWidth FROM '{path}' WHERE UserID = 1508127196834704092")
+        if args.clickbench is not None:
+            for name in ("hits_0.parquet", "hits_1.parquet", "hits_2.parquet", "hits_3.parquet"):
+                path = args.clickbench / name
+                check(f"SELECT RegionID, UserID FROM '{path}'", pq.read_table(path, columns=["RegionID", "UserID"]))
+            path = args.clickbench / "hits_0.parquet"
+            check(f"SELECT AdvEngineID, count(*) AS n FROM '{path}' WHERE AdvEngineID <> 0 GROUP BY AdvEngineID")
+            check(f"SELECT WatchID, URL, ResolutionWidth FROM '{path}' WHERE UserID = 1508127196834704092")
     # Exported batches survive context destruction as well.
     assert first.column(0)[100].as_py() == 100
     print(f"Arrow checks: {checks} passed, 0 failed")

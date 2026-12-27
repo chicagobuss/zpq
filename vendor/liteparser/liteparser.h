@@ -83,7 +83,7 @@ typedef enum {
     LP_OP_BITAND, LP_OP_BITOR, LP_OP_LSHIFT, LP_OP_RSHIFT,
     LP_OP_CONCAT,
     LP_OP_IS, LP_OP_ISNOT,
-    LP_OP_LIKE, LP_OP_GLOB, LP_OP_MATCH, LP_OP_REGEXP,
+    LP_OP_LIKE, LP_OP_ILIKE, LP_OP_GLOB, LP_OP_MATCH, LP_OP_REGEXP,
     LP_OP_PTR, LP_OP_PTR2
 } LpBinOp;
 
@@ -201,7 +201,12 @@ typedef enum {
     LP_COMPOUND_UNION,
     LP_COMPOUND_UNION_ALL,
     LP_COMPOUND_INTERSECT,
-    LP_COMPOUND_EXCEPT
+    LP_COMPOUND_EXCEPT,
+    /* only with LP_ALL_FORMS */
+    LP_COMPOUND_INTERSECT_ALL,
+    LP_COMPOUND_EXCEPT_ALL,
+    LP_COMPOUND_UNION_BY_NAME,
+    LP_COMPOUND_UNION_ALL_BY_NAME
 } LpCompoundOp;
 
 /* ------------------------------------------------------------------ */
@@ -241,6 +246,8 @@ typedef enum {
     LP_EXPR_LITERAL_BLOB,
     LP_EXPR_LITERAL_NULL,
     LP_EXPR_LITERAL_BOOL,
+    LP_EXPR_FLAG_TOKEN,
+    LP_EXPR_INTERVAL,
     LP_EXPR_COLUMN_REF,
     LP_EXPR_BINARY_OP,
     LP_EXPR_UNARY_OP,
@@ -309,11 +316,15 @@ struct LpNode {
             LpNode       *from;
             LpNode       *where;
             LpNodeList    group_by;
+            int           group_by_all;
             LpNode       *having;
+            LpNode       *qualify;
             LpNodeList    order_by;
             LpNode       *limit;
             LpNodeList    window_defs;
             LpNode       *with;
+            LpNodeList    distinct_on; /* DISTINCT ON (...), only with LP_ALL_FORMS */
+            int           is_arm;      /* 1 when synthesized by lp_make_arm for a parenthesized set-op arm */
         } select;
 
         struct {
@@ -496,6 +507,7 @@ struct LpNode {
             LpNodeList    args;
             int           distinct;
             int           is_ctime_kw; /* CURRENT_TIME/DATE/TIMESTAMP keyword */
+            int           keyword_form; /* written POSITION(a IN b) or EXTRACT(f FROM x): DuckDB names it as written */
             LpNodeList    order_by;
             LpNode       *filter;
             LpNode       *over;        /* window def or window name ref */
@@ -504,7 +516,13 @@ struct LpNode {
         struct {
             LpNode       *expr;
             char         *type_name;
+            int           is_try;      /* TRY_CAST: NULL where CAST would refuse */
         } cast;
+
+        struct {
+            LpNode       *amount;      /* literal STRING/INT/FLOAT or parenthesized expr */
+            char         *unit;        /* NULL for unitless `INTERVAL '1 day'`, else unit word */
+        } interval;
 
         struct {
             LpNode       *expr;
@@ -550,6 +568,8 @@ struct LpNode {
 
         struct {
             char         *table;       /* for table.*, NULL for bare * */
+            LpNodeList    exclude;     /* the columns in EXCLUDE (...), only with LP_ALL_FORMS */
+            LpNodeList    changes;     /* REPLACE (...) and RENAME (...) as calls, only with LP_ALL_FORMS */
         } star;
 
         struct {
@@ -570,11 +590,14 @@ struct LpNode {
             char         *indexed_by;
             int           not_indexed;
             LpNodeList    func_args;
+            int           single_quoted; /* `FROM 'f'`: a string (a file), not an identifier */
         } from_table;
 
         struct {
             LpNode       *select;
             char         *alias;
+            LpNodeList    columns;
+            int           lateral;     /* only with LP_ALL_FORMS */
         } from_subquery;
 
         struct {
@@ -703,12 +726,16 @@ struct LpNode {
 /*  Parse diagnostics (for tolerant/IDE parsing)                       */
 /* ------------------------------------------------------------------ */
 
+/* Entries the parser's own stack holds; a deeper query fails with LP_ERR_STACK_OVERFLOW */
+#define LP_PARSER_STACK_LIMIT 1000
+
 /* Error category codes */
 typedef enum {
     LP_ERR_SYNTAX,          /* grammar-level syntax error */
     LP_ERR_ILLEGAL_TOKEN,   /* unrecognized token from lexer */
     LP_ERR_INCOMPLETE,      /* unexpected end of input */
-    LP_ERR_STACK_OVERFLOW   /* parser stack overflow */
+    LP_ERR_STACK_OVERFLOW,  /* parser stack overflow */
+    LP_ERR_MEMORY_LIMIT     /* the arena's soft limit (arena_set_limit) was passed */
 } LpErrorCode;
 
 /* A single parse error/diagnostic */
@@ -753,6 +780,32 @@ LpNode *lp_parse(const char *sql, arena_t *arena, const char **error_msg);
 LpNodeList *lp_parse_all(const char *sql, arena_t *arena, const char **error_msg);
 
 /*
+** lp_parse_all(), also giving the first error's LpErrorCode in *error_code
+** (-1 when the parse failed with none, as on out of memory, or succeeded).
+*/
+LpNodeList *lp_parse_all_code(const char *sql, arena_t *arena, const char **error_msg, int *error_code);
+
+/*
+** lp_parse_all_code() for a caller that looks at every field of every node and refuses what it doesn't know. With
+** LP_ALL_FORMS in `forms` it also gets the forms below. A caller that could overlook one gets the grammar without them:
+** there their words are names, and the rest is a syntax error.
+**
+**   SELECT ... QUALIFY <condition>           u.select.qualify
+**   SELECT DISTINCT ON (a, b) ...            u.select.distinct_on
+**   * EXCLUDE (a, b), COLUMNS(* EXCLUDE a)   u.star.exclude
+**   * REPLACE (a + 1 AS a) RENAME (a AS b)   u.star.changes
+**   OFFSET <n>, OFFSET <n> LIMIT <m>         u.limit, where count may be NULL
+**   (SELECT ...) UNION ALL (SELECT ...)      an arm with a WITH, an ORDER BY or a LIMIT of its own is SELECT * FROM (arm)
+**   INTERSECT ALL, EXCEPT ALL,
+**   UNION [ALL] BY NAME                      u.compound.op
+**   FROM a, LATERAL (SELECT ...)             u.from_subquery.lateral
+**   GROUPING SETS ((a, b), a, ())            a function of that name, whose arguments are the sets
+**   f(a,)  (a, b,)                           a comma behind the last one, which says nothing
+*/
+#define LP_ALL_FORMS 1
+LpNodeList *lp_parse_all_forms(const char *sql, arena_t *arena, int forms, const char **error_msg, int *error_code);
+
+/*
 ** Tolerant parse: continues past syntax errors for IDE/linter use.
 ** Skips to the next semicolon after each error and tries to parse
 ** the remaining statements. Returns all successfully parsed statements
@@ -760,12 +813,6 @@ LpNodeList *lp_parse_all(const char *sql, arena_t *arena, const char **error_msg
 ** Always succeeds (never returns NULL). The caller checks result->errors.count.
 */
 LpParseResult *lp_parse_tolerant(const char *sql, arena_t *arena);
-
-/*
-** Serialize a tolerant parse result (statements + errors) to JSON.
-** Returns an arena-allocated JSON string. Returns NULL on error.
-*/
-char *lp_parse_result_to_json(LpParseResult *result, arena_t *arena, int pretty);
 
 /*
 ** Return the string name of an error code (e.g., "syntax", "illegal_token").
@@ -792,20 +839,30 @@ struct LpVisitor {
     int (*leave)(LpVisitor *v, LpNode *node);
 };
 
-void lp_ast_walk(LpNode *root, LpVisitor *visitor);
+/* Returns -1 if the traversal stack cannot be allocated. */
+int lp_ast_walk(LpNode *root, LpVisitor *visitor);
 
 /*
-** Serialize AST to JSON string.
-** If pretty != 0, output is indented for readability.
-** Returns an arena-allocated string. Returns NULL on error.
+** How deep the expressions under `root` nest, counted as DuckDB counts the depth `max_expression_depth` limits, minus
+** the fixed levels its binder adds around an expression (the caller adds those): each expression node on a path from
+** the root is a level, a run of one AND or of one OR along the left spine is one level, and a subquery held by an
+** expression (IN, EXISTS, a scalar subquery) adds five more beneath it. Derived tables, CTEs and compound branches
+** start at zero again. The parents of `root`'s nodes must be set (`lp_parse_all` does). One loop, no recursion.
+** Returns -1 if the traversal stack cannot be allocated, else 0 with the depth in *depth.
 */
-char *lp_ast_to_json(LpNode *root, arena_t *arena, int pretty);
+int lp_expr_depth(LpNode *root, long *depth);
 
 /*
 ** Convert AST back to SQL text.
 ** Returns an arena-allocated string. Returns NULL on error.
 */
 char *lp_ast_to_sql(LpNode *root, arena_t *arena);
+
+/*
+** The same text for comparing expressions: the names of functions, types and units of time, which SQL reads in any
+** letter case, are in small letters. Every other name and every literal is printed as it was written.
+*/
+char *lp_ast_to_sql_one_case(LpNode *root, arena_t *arena);
 
 /*
 ** Return the string name for a node kind (e.g., "STMT_SELECT").
@@ -836,17 +893,12 @@ const char *lp_node_source(const LpNode *node, const char *sql, unsigned int *le
 const char *lp_version(void);
 
 /*
-** Count the total number of nodes in the AST subtree rooted at `node`.
-** Returns 0 if node is NULL.
-*/
-int lp_node_count(const LpNode *node);
-
-/*
 ** Deep structural equality comparison. Returns 1 if `a` and `b` have
 ** identical kinds and all child nodes/fields match recursively.
 ** Source positions and parent pointers are ignored.
 ** Both NULL returns 1. One NULL returns 0.
 */
+/* Returns -1 on allocation failure, otherwise 1 if equal and 0 if unequal. */
 int lp_node_equal(const LpNode *a, const LpNode *b);
 
 /*

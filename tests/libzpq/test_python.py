@@ -1,6 +1,7 @@
 """libzpq's Python binding (python/zpq.py) and service (python/zpq_service.py), end to end. Run from the repo root
 with ZPQ_LIB pointing at libzpq.so (tests/libzpq/run.sh does)."""
 
+import faulthandler
 import json
 import os
 import socket
@@ -478,22 +479,29 @@ def test_binary_text(z):
         pq.write_table(pa.table({"v": pa.array([b"\xff" * 16, None, bytes(range(16))], pa.binary(16)).cast(pa.uuid())}),
                        uuids)
         fixtures = "ci/fixtures/parquet"
-        for src in (blob, uuids, f"{fixtures}/format_geometry.parquet", f"{fixtures}/format_interval.parquet"):
-            for sql in (f"SELECT * FROM '{src}'", f"SELECT min(v) AS lo, max(v) AS hi FROM '{src}'",
-                        f"SELECT v, count(*) AS n FROM '{src}' GROUP BY v"):
-                want = subprocess.run([cli, "query", "--query", sql], capture_output=True, text=True, check=True).stdout
-                check(z.query_raw(sql, parallelism=1) == want, f"library text differs from the CLI's: {sql}")
+        interval = f"{fixtures}/format_interval.parquet"
+        asked = [f"SELECT * FROM '{interval}'"]
+        for src in (blob, uuids, f"{fixtures}/format_geometry.parquet"):
+            asked += [f"SELECT * FROM '{src}'", f"SELECT min(v) AS lo, max(v) AS hi FROM '{src}'",
+                      f"SELECT v, count(*) AS n FROM '{src}' GROUP BY v"]
+        for sql in asked:
+            want = subprocess.run([cli, "query", "--query", sql], capture_output=True, text=True, check=True).stdout
+            check(z.query_raw(sql, parallelism=1) == want, f"library text differs from the CLI's: {sql}")
+        # An INTERVAL has no order.
+        r = z.run({"sql": f"SELECT min(v) AS lo FROM '{interval}'"}, check=False)
+        check(r.get("reason") == "TypeMismatch", f"min of an INTERVAL {r}")
         bad = pa.Array.from_buffers(pa.string(), 2, [None, pa.py_buffer(struct.pack("<iii", 0, 1, 3)),
                                                      pa.py_buffer(b"\xff\xfe\x80")])
         pq.write_table(pa.table({"bad": bad}), invalid)
-        for sql in (f"SELECT * FROM '{invalid}'", f"SELECT max(bad) AS hi FROM '{invalid}'"):
+        # It names the column of the answer.
+        for sql, column in ((f"SELECT * FROM '{invalid}'", "bad"), (f"SELECT max(bad) AS hi FROM '{invalid}'", "hi")):
             r = z.run({"sql": sql}, check=False)
-            check(r.get("reason") == "InvalidUtf8" and r.get("column") == "bad", f"invalid UTF-8 {r}")
+            check(r.get("reason") == "InvalidUtf8" and r.get("column") == column, f"invalid UTF-8 {r}")
 
 
 def test_arrow_types(z):
-    """A computed string answer is Arrow utf8 however it leaves (row, GROUP BY key, min/max), and a make_date one
-    date32, its JSON still the stored days DATE columns print."""
+    """A computed string answer is Arrow utf8 however it leaves (row, GROUP BY key, min/max), one of bytes binary, and a
+    make_date one date32, its JSON still the stored days DATE columns print."""
     import pyarrow as pa
     import pyarrow.parquet as pq
     with tempfile.TemporaryDirectory(dir=os.environ.get("ZPQ_TEST_PARQUET_DIR")) as d:
@@ -507,13 +515,14 @@ def test_arrow_types(z):
                 return r.read_all().schema.field(0).type
 
         domain = "regexp_replace(s, '^https?://(?:www\\.)?([^/]+)/.*$', '\\1')"
-        for e in (domain, "s || 'x'", "CASE WHEN i > 0 THEN s ELSE 'z' END", "coalesce(b, '')",
-                  "CAST(s AS VARCHAR)", "CAST(b AS TEXT)", "CAST(s AS STRING)"):
+        texts = (domain, "s || 'x'", "CASE WHEN i > 0 THEN s ELSE 'z' END", "coalesce(s, '')", "CAST(s AS VARCHAR)",
+                 "CAST(b AS TEXT)", "CAST(s AS STRING)")
+        for e, want in [(e, pa.string()) for e in texts] + [("coalesce(b, '')", pa.binary())]:
             for sql in (f"SELECT {e} AS v FROM '{src}'", f"SELECT {e} AS v, count(*) AS n FROM '{src}' GROUP BY v",
                         f"SELECT min({e}) AS v, max({e}) AS w FROM '{src}'",
                         f"SELECT max({e}) AS v, i FROM '{src}' GROUP BY i"):
                 got = arrow_type(sql)
-                check(got == pa.string(), f"computed string as Arrow {got}: {sql}")
+                check(got == want, f"computed value as Arrow {got}: {sql}")
         check(arrow_type(f"SELECT b AS v, count(*) AS n FROM '{src}' GROUP BY v") == pa.binary(),
               "a bytes key passes through as binary")
         for sql in (f"SELECT make_date(i) AS v FROM '{src}'",
@@ -558,10 +567,104 @@ def test_arrow_consumers(z):
             con.close()
         r = z.arrow({"sql": sql})
         capsule = r.__arrow_c_stream__()
-        del capsule  # released unread
-        with z._cond:
-            check(z._inflight == 0, f"a released stream ends the call: {z._inflight} in flight")
+        del capsule  # released unread, so all of the memory is free again
+        n = z.run({"sql": f"SELECT count(*) AS n FROM '{src}'", "max_memory": "512MB", "budget_wait_ms": 0})
+        check(n["ndjson"] == '{"n":3}\n', f"a released stream gives back its memory {n}")
         r.close()
+
+        def read_once(_):
+            with z.arrow({"sql": sql}) as reader:
+                return reader.read_all().column("k").to_pylist()
+
+        with ThreadPoolExecutor(8) as ex:
+            got_all = list(ex.map(read_once, range(32)))
+        check(all(rows == [1, 2, 3] for rows in got_all), f"concurrent arrow calls {got_all[:2]}")
+
+        closed = zpq.Zpq(max_memory="64MB")
+        closed.close()
+        try:
+            closed.arrow({"sql": sql})
+            check(False, "arrow() on a closed Zpq succeeded")
+        except zpq.ZpqClosed:
+            pass
+        except BaseException as e:
+            check(False, f"arrow() on a closed Zpq raised {type(e).__name__}: {e}")
+
+
+@contextmanager
+def time_limit(seconds, what):
+    """A hang fails: every thread's stack is printed, and the process ends."""
+    print(what, flush=True)
+    faulthandler.dump_traceback_later(seconds, exit=True)
+    try:
+        yield
+    finally:
+        faulthandler.cancel_dump_traceback_later()
+
+
+def test_arrow_streams():
+    """Several streams on one context, in any order and in any number, and a context that is closed under them. The file
+    has more than two batches, so a stream that nobody reads keeps its memory."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    try:
+        import duckdb
+    except ImportError:
+        duckdb = None
+    rows = 300000
+    with tempfile.TemporaryDirectory(dir=os.environ.get("ZPQ_TEST_PARQUET_DIR")) as d:
+        src = os.path.join(d, "t.parquet")
+        pq.write_table(pa.table({"k": pa.array(range(rows), pa.int64())}), src, row_group_size=100000)
+        every = {"sql": f"SELECT k FROM '{src}'"}
+
+        with time_limit(30, "an exception while a stream is open"):
+            try:
+                with zpq.Zpq(max_memory="512MB") as z:
+                    reader = z.arrow(every)
+                    first = reader.read_next_batch()
+                    raise KeyError("the user's own")
+            except KeyError:
+                pass
+            check(first.column(0)[65535].as_py() == 65535, "a batch outlives its context")
+            try:
+                reader.read_next_batch()
+                check(False, "a stream was read on after its context was closed")
+            except OSError as e:
+                check("the context was closed before the stream's end" in str(e), f"reading after close: {e}")
+
+        with time_limit(30, "streams read in another order than they were opened"), zpq.Zpq(max_memory="512MB") as z:
+            readers = [z.arrow(every) for _ in range(6)]
+            for reader in reversed(readers):
+                check(reader.read_all().num_rows == rows, "a stream opened before others")
+
+        with time_limit(60, "more threads than there are shares"), zpq.Zpq(max_memory="64MB") as z:
+            with ThreadPoolExecutor(10) as ex:
+                got = list(ex.map(lambda _: z.arrow(every).read_all().num_rows, range(30)))
+            check(got == [rows] * 30, f"ten threads with a stream each {got}")
+
+        with time_limit(30, "a query beside a stream"), zpq.Zpq(max_memory="512MB", budget_wait_ms=2000) as z:
+            with z.arrow(every) as reader:
+                reader.read_next_batch()
+                n = z.query(f"SELECT count(*) AS n FROM '{src}'")
+                check(n == [{"n": rows}], f"a query makes do with what a stream leaves {n}")
+                try:
+                    z.run({**every, "max_memory": "300MB"})
+                    check(False, "a query got memory that a stream holds")
+                except zpq.ZpqError as e:
+                    said = e.response
+                    check(said.get("reason") == "StreamsHoldMemory" and said["streams"] == 1 and
+                          said["held"] == 256 << 20 and "max_memory" in said["message"], f"held by a stream {said}")
+            check(z.run({**every, "max_memory": "300MB"})["ok"], "the memory is free after the stream")
+
+        if duckdb is not None:
+            with time_limit(30, "DuckDB joins two streams"), zpq.Zpq(max_memory="512MB") as z:
+                con = duckdb.connect(config={"memory_limit": "1GB"})
+                con.register("a", z.arrow(every))
+                con.register("b", z.arrow(every))
+                n = con.execute("SELECT count(*), sum(a.k + b.k) FROM a JOIN b USING (k)").fetchall()
+                check(n == [(rows, rows * (rows - 1))], f"DuckDB joins two streams {n}")
+                con.register("unread", z.arrow(every))
+            con.close()
 
 
 def test_options_and_budget():
@@ -597,6 +700,7 @@ def main():
         test_binary_text(z)
         test_arrow_types(z)
         test_arrow_consumers(z)
+    test_arrow_streams()
     test_close_drains()
     test_close_ends_waiters()
     test_service_shutdown()

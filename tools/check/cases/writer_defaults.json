@@ -17,7 +17,7 @@
           "readers": {"oracle": {"compare": "readers_agree"}}
         }
       },
-      "case": {"id": "writer-defaults:${file}:${check}", "fixture": "${file}", "cli": ["query", "{path}", "--select", "${cols}", "-o", "{out}"], "oracle": "${oracle}"}
+      "case": {"id": "writer-defaults:${file}:${check}", "fixture": "${file}", "cli": ["query", "{path}", "--select", "${cols}", "--limit", "1000000", "-o", "{out}"], "oracle": "${oracle}"}
     }
   ]
 }

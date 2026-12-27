@@ -1,0 +1,343 @@
+{
+  "fixtures": [
+    {
+      "name": "dbl_cancel",
+      "copy": "COPY (SELECT k::BIGINT AS k, d::DOUBLE AS d FROM (SELECT (-1010 + (i // 4))::BIGINT AS k, CASE (i % 4) WHEN 0 THEN 1e16::DOUBLE WHEN 1 THEN 1.0::DOUBLE WHEN 2 THEN -1e16::DOUBLE ELSE 2.5::DOUBLE END AS d FROM range(40) t(i) UNION ALL SELECT 7::BIGINT AS k, CASE (i % 4) WHEN 0 THEN 1e16::DOUBLE WHEN 1 THEN 1.0::DOUBLE WHEN 2 THEN -1e16::DOUBLE ELSE 2.5::DOUBLE END AS d FROM range(1024) t(i) UNION ALL SELECT (-2001)::BIGINT AS k, NULL::DOUBLE AS d FROM range(8) t(i) UNION ALL SELECT (-3001)::BIGINT AS k, -0.0::DOUBLE AS d FROM range(4) t(i) UNION ALL SELECT (-3006)::BIGINT AS k, CASE (i % 2) WHEN 0 THEN -0.0::DOUBLE ELSE 0.0::DOUBLE END AS d FROM range(4) t(i) UNION ALL SELECT (-3002)::BIGINT AS k, CASE i WHEN 0 THEN 'inf'::DOUBLE ELSE 42.0::DOUBLE END AS d FROM range(2) t(i) UNION ALL SELECT (-3003)::BIGINT AS k, '-inf'::DOUBLE AS d UNION ALL SELECT (-3004)::BIGINT AS k, CASE i WHEN 0 THEN 'inf'::DOUBLE ELSE '-inf'::DOUBLE END AS d FROM range(2) t(i) UNION ALL SELECT (-3005)::BIGINT AS k, CASE i WHEN 0 THEN 'nan'::DOUBLE ELSE 7.5::DOUBLE END AS d FROM range(2) t(i) UNION ALL SELECT (i % 8192)::BIGINT AS k, (((i * 7919) % 100003) / 16.0 - 3000.0)::DOUBLE AS d FROM range(32768) t(i) WHERE (i % 8192) != 7)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 2048)"
+    },
+    {
+      "name": "dbl_dense",
+      "copy": "COPY (SELECT (i % 8)::INTEGER AS g1, ((i // 8) % 8)::INTEGER AS g2, CASE ((i // 64) % 4) WHEN 0 THEN 1e16::DOUBLE WHEN 1 THEN 1.0::DOUBLE WHEN 2 THEN -1e16::DOUBLE ELSE 2.5::DOUBLE END AS d, CASE WHEN (i % 8) = 0 THEN -0.0::DOUBLE ELSE 1.0::DOUBLE END AS z FROM range(16384) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 2048)"
+    },
+    {
+      "name": "dbl_keyed",
+      "copy": "COPY (SELECT ('key_' || (i % 32)::VARCHAR) AS sk, CASE ((i // 32) % 4) WHEN 0 THEN 1e16::DOUBLE WHEN 1 THEN 1.0::DOUBLE WHEN 2 THEN -1e16::DOUBLE ELSE 2.5::DOUBLE END AS d1, CASE ((i // 32) % 4) WHEN 0 THEN -1e16::DOUBLE WHEN 1 THEN 2.5::DOUBLE WHEN 2 THEN 1e16::DOUBLE ELSE 1.0::DOUBLE END AS d2 FROM range(8192) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 1024)"
+    },
+    {
+      "name": "dbl_dim",
+      "copy": "COPY (SELECT pk::BIGINT AS pk, lbl::VARCHAR AS lbl FROM (VALUES (-1010, 'cancel_a'), (-1001, 'cancel_b'), (-3001, 'neg_zero'), (-2001, 'all_null')) t(pk, lbl)) TO '{path}' (FORMAT PARQUET)"
+    },
+    {
+      "name": "dbl_win",
+      "copy": "COPY (SELECT (i % 2)::BIGINT AS k, (i::BIGINT * 10) AS iv, (i::FLOAT) AS f32v, (i::DOUBLE) AS f64v, (i::DECIMAL(10, 2)) AS decv FROM range(8) t(i)) TO '{path}' (FORMAT PARQUET)"
+    },
+    {
+      "name": "dbl_win_adv",
+      "copy": "COPY (SELECT p::BIGINT AS p, ord::BIGINT AS ord, pk::BIGINT AS pk, d::DOUBLE AS d FROM (VALUES (1, 1, 1, 1e16::DOUBLE), (1, 2, 1, 1.0::DOUBLE), (1, 3, 2, -1e16::DOUBLE), (1, 4, 2, 2.5::DOUBLE), (2, 1, 1, 1e16::DOUBLE), (2, 2, 1, NULL::DOUBLE), (2, 3, 1, 1.0::DOUBLE), (2, 4, 2, -1e16::DOUBLE), (2, 5, 2, NULL::DOUBLE), (2, 6, 2, 2.5::DOUBLE), (3, 1, 1, NULL::DOUBLE), (3, 2, 1, NULL::DOUBLE), (3, 3, 2, NULL::DOUBLE), (4, 1, 1, -0.0::DOUBLE), (4, 2, 1, -0.0::DOUBLE), (4, 3, 2, -0.0::DOUBLE), (5, 1, 1, 'nan'::DOUBLE), (5, 2, 2, 1.0::DOUBLE), (5, 3, 3, 2.0::DOUBLE), (5, 4, 4, 'inf'::DOUBLE), (5, 5, 5, 4.0::DOUBLE), (5, 6, 6, '-inf'::DOUBLE), (5, 7, 7, 8.0::DOUBLE), (5, 8, 8, 16.0::DOUBLE), (6, 1, 1, 1e308::DOUBLE), (6, 2, 2, 1e308::DOUBLE)) t(p, ord, pk, d)) TO '{path}' (FORMAT PARQUET)"
+    }
+  ],
+  "cases": [
+    {
+      "id": "double-accuracy:cancel-groups-all-routes",
+      "fixture": "dbl_cancel",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT k, COUNT(*) AS c, COUNT(d) AS cd, SUM(d) AS sd, AVG(d) AS ad FROM '{path}' WHERE k BETWEEN -1010 AND -1001 GROUP BY k ORDER BY k",
+        "--summary=json"
+      ],
+      "axes": [
+        {"jobs": 1},
+        {"jobs": 4},
+        {"jobs": 16},
+        {"jobs": 4, "max_memory": "64M"}
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT k, COUNT(*) AS c, COUNT(d) AS cd, CAST(SUM(CAST(d AS DECIMAL(38, 6))) AS DOUBLE) AS sd, CAST(SUM(CAST(d AS DECIMAL(38, 6))) AS DOUBLE) / COUNT(d) AS ad FROM '{path}' WHERE k BETWEEN -1010 AND -1001 GROUP BY k ORDER BY k"
+      }
+    },
+    {
+      "id": "double-accuracy:g2dbl-k7-896-all-routes",
+      "fixture": "dbl_cancel",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT k, COUNT(*) AS c, SUM(d) AS sd, AVG(d) AS ad FROM '{path}' WHERE k = 7 GROUP BY k",
+        "--summary=json"
+      ],
+      "axes": [
+        {"jobs": 1},
+        {"jobs": 4}
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT k, COUNT(*) AS c, CAST(SUM(CAST(d AS DECIMAL(38, 6))) AS DOUBLE) AS sd, CAST(SUM(CAST(d AS DECIMAL(38, 6))) AS DOUBLE) / COUNT(d) AS ad FROM '{path}' WHERE k = 7 GROUP BY k"
+      }
+    },
+    {
+      "id": "double-accuracy:full-table-route-parity",
+      "fixture": "dbl_cancel",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT k, COUNT(*) AS c, COUNT(d) AS cd, SUM(d) AS sd, AVG(d) AS ad FROM '{path}' GROUP BY k ORDER BY k",
+        "--summary=json"
+      ],
+      "axes": [
+        {"jobs": 1},
+        {"jobs": 4},
+        {"jobs": 16},
+        {"jobs": 4, "max_memory": "64M"}
+      ],
+      "same": "Neumaier compensated DOUBLE SUM and AVG agree across worker counts and memory budgets on all finite, cancellation, NULL, signed-zero, infinite, and NaN groups."
+    },
+    {
+      "id": "double-accuracy:edge-specials-exact",
+      "fixture": "dbl_cancel",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT k, COUNT(*) AS c, COUNT(d) AS cd, SUM(d) AS sd, AVG(d) AS ad FROM '{path}' WHERE k < 0 GROUP BY k ORDER BY k",
+        "--summary=json"
+      ],
+      "axes": [
+        {"jobs": 1},
+        {"jobs": 4}
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT k, COUNT(*) AS c, COUNT(d) AS cd, fsum(d) AS sd, fsum(d) / COUNT(d) AS ad FROM '{path}' WHERE k < 0 GROUP BY k ORDER BY k"
+      }
+    },
+    {
+      "id": "double-accuracy:dense-composite",
+      "fixture": "dbl_dense",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT g1, g2, COUNT(*) AS c, SUM(d) AS sd, AVG(d) AS ad, SUM(z) AS sz FROM '{path}' GROUP BY g1, g2 ORDER BY g1, g2",
+        "--summary=json"
+      ],
+      "axes": [
+        {"jobs": 1},
+        {"jobs": 4},
+        {"jobs": 16}
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT g1, g2, COUNT(*) AS c, fsum(d) AS sd, fsum(d) / COUNT(d) AS ad, fsum(z) AS sz FROM '{path}' GROUP BY g1, g2 ORDER BY g1, g2"
+      }
+    },
+    {
+      "id": "double-accuracy:keyed-fold-residual",
+      "fixture": "dbl_keyed",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT sk, COUNT(*) AS c, SUM(d1) AS s1, AVG(d1) AS a1, SUM(d2) AS s2, AVG(d2) AS a2 FROM '{path}' GROUP BY sk ORDER BY sk",
+        "--summary=json"
+      ],
+      "axes": [
+        {"jobs": 1},
+        {"jobs": 4},
+        {"jobs": 16}
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT sk, COUNT(*) AS c, fsum(d1) AS s1, fsum(d1) / COUNT(d1) AS a1, fsum(d2) AS s2, fsum(d2) / COUNT(d2) AS a2 FROM '{path}' GROUP BY sk ORDER BY sk"
+      }
+    },
+    {
+      "id": "double-accuracy:group-join",
+      "fixture": "dbl_cancel",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT d.pk, COUNT(*) AS c, SUM(f.d) AS sd, AVG(f.d) AS ad FROM '{path}' f JOIN '{fixture:dbl_dim}' d ON f.k = d.pk GROUP BY d.pk ORDER BY d.pk",
+        "--summary=json"
+      ],
+      "axes": [
+        {"jobs": 1},
+        {"jobs": 4}
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT d.pk, COUNT(*) AS c, fsum(f.d) AS sd, fsum(f.d) / COUNT(f.d) AS ad FROM '{path}' f JOIN '{fixture:dbl_dim}' d ON f.k = d.pk GROUP BY d.pk ORDER BY d.pk"
+      }
+    },
+    {
+      "id": "double-accuracy:scalar-cancel-and-edges",
+      "fixture": "dbl_cancel",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT SUM(d) FILTER (WHERE k = -1010) AS s1, AVG(d) FILTER (WHERE k = -1010) AS a1, SUM(d) FILTER (WHERE k BETWEEN -1010 AND -1001) AS s10, AVG(d) FILTER (WHERE k BETWEEN -1010 AND -1001) AS a10, SUM(d) FILTER (WHERE k = 7) AS s7, AVG(d) FILTER (WHERE k = 7) AS a7, SUM(d) FILTER (WHERE k = -2001) AS snull, AVG(d) FILTER (WHERE k = -2001) AS anull, SUM(d) FILTER (WHERE k = 999999) AS sempty, AVG(d) FILTER (WHERE k = 999999) AS aempty FROM '{path}'",
+        "--summary=json"
+      ],
+      "axes": [
+        {"jobs": 1},
+        {"jobs": 4},
+        {"jobs": 16}
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT fsum(d) FILTER (WHERE k = -1010) AS s1, fsum(d) FILTER (WHERE k = -1010) / COUNT(d) FILTER (WHERE k = -1010) AS a1, fsum(d) FILTER (WHERE k BETWEEN -1010 AND -1001) AS s10, fsum(d) FILTER (WHERE k BETWEEN -1010 AND -1001) / COUNT(d) FILTER (WHERE k BETWEEN -1010 AND -1001) AS a10, fsum(d) FILTER (WHERE k = 7) AS s7, fsum(d) FILTER (WHERE k = 7) / COUNT(d) FILTER (WHERE k = 7) AS a7, fsum(d) FILTER (WHERE k = -2001) AS snull, fsum(d) FILTER (WHERE k = -2001) / NULLIF(COUNT(d) FILTER (WHERE k = -2001), 0) AS anull, fsum(d) FILTER (WHERE k = 999999) AS sempty, fsum(d) FILTER (WHERE k = 999999) / NULLIF(COUNT(d) FILTER (WHERE k = 999999), 0) AS aempty FROM '{path}'"
+      }
+    },
+    {
+      "id": "double-accuracy:cte-memstage",
+      "fixture": "dbl_cancel",
+      "cli": [
+        "query",
+        "--query",
+        "WITH c AS (SELECT k, d FROM '{path}' WHERE k IN (-1010, -1001, -2001)) SELECT k, SUM(d) AS sd, AVG(d) AS ad FROM c GROUP BY k ORDER BY k",
+        "--summary=json"
+      ],
+      "axes": [
+        {"jobs": 1},
+        {"jobs": 4}
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "WITH c AS (SELECT k, d FROM '{path}' WHERE k IN (-1010, -1001, -2001)) SELECT k, fsum(d) AS sd, fsum(d) / NULLIF(COUNT(d), 0) AS ad FROM c GROUP BY k ORDER BY k"
+      }
+    },
+    {
+      "id": "double-accuracy:window-double-sum-prefix",
+      "fixture": "dbl_win",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT k, iv, SUM(f64v) OVER (PARTITION BY k ORDER BY iv) AS w FROM '{path}' ORDER BY k, iv",
+        "-o",
+        "{out}"
+      ],
+      "axes": [
+        {"jobs": 1},
+        {"jobs": 4}
+      ],
+      "oracle": {
+        "compare": "written_sql",
+        "sql": "SELECT k, iv, SUM(f64v) OVER (PARTITION BY k ORDER BY iv) AS w FROM '{path}' ORDER BY k, iv"
+      }
+    },
+    {
+      "id": "double-accuracy:window-double-avg-whole",
+      "fixture": "dbl_win",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT k, iv, AVG(f64v) OVER (PARTITION BY k) AS w FROM '{path}' ORDER BY k, iv",
+        "-o",
+        "{out}"
+      ],
+      "axes": [
+        {"jobs": 1},
+        {"jobs": 4}
+      ],
+      "oracle": {
+        "compare": "written_sql",
+        "sql": "SELECT k, iv, AVG(f64v) OVER (PARTITION BY k) AS w FROM '{path}' ORDER BY k, iv"
+      }
+    },
+    {
+      "id": "double-accuracy:window-float32-sum-avg",
+      "fixture": "dbl_win",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT k, iv, SUM(f32v) OVER (PARTITION BY k ORDER BY iv) AS ws, AVG(f32v) OVER (PARTITION BY k ORDER BY iv) AS wa FROM '{path}' ORDER BY k, iv",
+        "-o",
+        "{out}"
+      ],
+      "axes": [
+        {"jobs": 1},
+        {"jobs": 4}
+      ],
+      "oracle": {
+        "compare": "written_sql",
+        "sql": "SELECT k, iv, SUM(f32v) OVER (PARTITION BY k ORDER BY iv) AS ws, AVG(f32v) OVER (PARTITION BY k ORDER BY iv) AS wa FROM '{path}' ORDER BY k, iv"
+      }
+    },
+    {
+      "id": "double-accuracy:window-cancel-exact-reference",
+      "fixture": "dbl_win_adv",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT p, ord, SUM(d) OVER (PARTITION BY p) AS s_whole, AVG(d) OVER (PARTITION BY p) AS a_whole, SUM(d) OVER (PARTITION BY p ORDER BY ord) AS s_pref, AVG(d) OVER (PARTITION BY p ORDER BY ord) AS a_pref, SUM(d) OVER (PARTITION BY p ORDER BY ord ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) AS s_suf, SUM(d) OVER (PARTITION BY p ORDER BY ord ROWS BETWEEN 5 PRECEDING AND CURRENT ROW) AS s_slide, AVG(d) OVER (PARTITION BY p ORDER BY ord ROWS BETWEEN 5 PRECEDING AND CURRENT ROW) AS a_slide, SUM(d) OVER (PARTITION BY p ORDER BY pk) AS s_peer FROM '{path}' WHERE p IN (1, 2, 3) ORDER BY p, ord",
+        "--summary=json"
+      ],
+      "axes": [
+        {"jobs": 1},
+        {"jobs": 4},
+        {"jobs": 16}
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT p, ord, CAST(SUM(CAST(d AS DECIMAL(38, 6))) OVER (PARTITION BY p) AS DOUBLE) AS s_whole, CAST(SUM(CAST(d AS DECIMAL(38, 6))) OVER (PARTITION BY p) AS DOUBLE) / NULLIF(COUNT(d) OVER (PARTITION BY p), 0) AS a_whole, CAST(SUM(CAST(d AS DECIMAL(38, 6))) OVER (PARTITION BY p ORDER BY ord) AS DOUBLE) AS s_pref, CAST(SUM(CAST(d AS DECIMAL(38, 6))) OVER (PARTITION BY p ORDER BY ord) AS DOUBLE) / NULLIF(COUNT(d) OVER (PARTITION BY p ORDER BY ord), 0) AS a_pref, CAST(SUM(CAST(d AS DECIMAL(38, 6))) OVER (PARTITION BY p ORDER BY ord ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) AS DOUBLE) AS s_suf, CAST(SUM(CAST(d AS DECIMAL(38, 6))) OVER (PARTITION BY p ORDER BY ord ROWS BETWEEN 5 PRECEDING AND CURRENT ROW) AS DOUBLE) AS s_slide, CAST(SUM(CAST(d AS DECIMAL(38, 6))) OVER (PARTITION BY p ORDER BY ord ROWS BETWEEN 5 PRECEDING AND CURRENT ROW) AS DOUBLE) / NULLIF(COUNT(d) OVER (PARTITION BY p ORDER BY ord ROWS BETWEEN 5 PRECEDING AND CURRENT ROW), 0) AS a_slide, CAST(SUM(CAST(d AS DECIMAL(38, 6))) OVER (PARTITION BY p ORDER BY pk) AS DOUBLE) AS s_peer FROM '{path}' WHERE p IN (1, 2, 3) ORDER BY p, ord"
+      }
+    },
+    {
+      "id": "double-accuracy:window-nonfinite-sliding-and-overflow",
+      "fixture": "dbl_win_adv",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT p, ord, SUM(d) OVER (PARTITION BY p ORDER BY ord ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS s_slide, AVG(d) OVER (PARTITION BY p ORDER BY ord ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS a_slide, SUM(d) OVER (PARTITION BY p ORDER BY ord ROWS BETWEEN 5 FOLLOWING AND 9 FOLLOWING) AS s_empty FROM '{path}' WHERE p IN (4, 5, 6) ORDER BY p, ord",
+        "--summary=json"
+      ],
+      "axes": [
+        {"jobs": 1},
+        {"jobs": 4}
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT p, ord, SUM(d) OVER (PARTITION BY p ORDER BY ord ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS s_slide, AVG(d) OVER (PARTITION BY p ORDER BY ord ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS a_slide, SUM(d) OVER (PARTITION BY p ORDER BY ord ROWS BETWEEN 5 FOLLOWING AND 9 FOLLOWING) AS s_empty FROM '{path}' WHERE p IN (4, 5, 6) ORDER BY p, ord"
+      }
+    },
+    {
+      "id": "double-accuracy:window-supported-int-dec",
+      "fixture": "dbl_win",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT k, iv, SUM(iv) OVER (PARTITION BY k) AS si, AVG(iv) OVER (PARTITION BY k) AS ai, SUM(decv) OVER (PARTITION BY k) AS sd FROM '{path}' ORDER BY k, iv"
+      ],
+      "axes": [
+        {"jobs": 1},
+        {"jobs": 4}
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT k, iv, CAST(SUM(iv) OVER (PARTITION BY k) AS BIGINT) AS si, AVG(iv) OVER (PARTITION BY k) AS ai, SUM(decv) OVER (PARTITION BY k) AS sd FROM '{path}' ORDER BY k, iv"
+      }
+    },
+    {
+      "id": "double-accuracy:budget-boundary-16m",
+      "fixture": "dbl_cancel",
+      "max_memory": "16M",
+      "sql": "SELECT k, COUNT(*) AS c, SUM(d) AS sd, AVG(d) AS ad FROM '{path}' GROUP BY k ORDER BY k LIMIT 25",
+      "axes": [
+        {"jobs": 4}
+      ],
+      "safe": ["ExceededMemoryBudget"]
+    },
+    {
+      "id": "double-accuracy:budget-boundary-64m",
+      "fixture": "dbl_cancel",
+      "max_memory": "64M",
+      "sql": "SELECT k, COUNT(*) AS c, SUM(d) AS sd, AVG(d) AS ad FROM '{path}' GROUP BY k ORDER BY k LIMIT 25",
+      "axes": [
+        {"jobs": 4}
+      ],
+      "safe": ["ExceededMemoryBudget"]
+    },
+    {
+      "id": "double-accuracy:window-budget-refusal-clean",
+      "fixture": "dbl_cancel",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT k, SUM(d) OVER (PARTITION BY k ORDER BY d ROWS BETWEEN 32 PRECEDING AND 32 FOLLOWING) AS ws FROM '{path}' LIMIT 10",
+        "--max-memory",
+        "1M",
+        "--summary=json"
+      ],
+      "refuse": {
+        "error": "ExceededMemoryBudget",
+        "no_output": true
+      }
+    }
+  ]
+}

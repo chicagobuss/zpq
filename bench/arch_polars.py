@@ -9,7 +9,9 @@ import sys
 
 import polars as pl
 
-assert pl.__version__ == "2.0.0", pl.__version__
+expected = json.loads(Path(__file__).with_name("arch_polars.json").read_text())["version"]
+if pl.__version__ != expected:
+    raise SystemExit(f"Polars {expected} required, got {pl.__version__} ({sys.executable})")
 pl.Config.set_engine_affinity("streaming")
 spec = json.loads(Path(sys.argv[1]).read_text())
 case, source, output = spec["case"], spec["input"], Path(sys.argv[2])

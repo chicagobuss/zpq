@@ -4,21 +4,20 @@
 
 Use a same-host candidate/base mini-matrix for specifically requested integration checks.
 The default budget is 90 seconds; **both builds share a hard maximum of 120 seconds per host**.
-The coordinator reports within **15 minutes of the request**, measured or incomplete, including
-builds, setup, placement and collection. The per-host budget does not reset that turnaround clock.
 Pin both builds to the same configured CPUs and threads and interleave their samples. Drain owned
 builds at a natural boundary; record work on other cores as context. Do not wait indefinitely for
-a quiet machine. This implementation still defers on its configured strict busy-before gate;
-a deferred report needs a coordinator decision, not automatic polling or a longer campaign.
-A flagged cell gets only a requested short targeted check. No formal or quiet-window run starts
-before the release owner declares the release ready and obtains release approval. The full matrix
-runs once, after content and architecture checks settle; obtain approval before an estimate over an hour.
+a quiet machine. This implementation still defers on its configured strict busy-before gate.
+A flagged cell gets only a requested short targeted check.
 
 ~~~sh
 python -m bench quick --config /configured/fleet.json --host HOST \
   --candidate /configured/bin/candidate --base /configured/bin/base \
   --out /configured/results/new-run --budget-seconds 90
 ~~~
+
+Both `bench run` and `bench quick` probe the candidate and base with `zpq --version --build-info`.
+Timing requires identical optimization modes, resolved CPU models and features, and strip settings.
+Rebuild older binaries with fingerprint support before comparing them.
 
 The command checks configured full source/binary hashes and matching target/CPU/optimization/
 strip/toolchain pins; it does not build engines. For remote HOST, the CLI binary paths identify
@@ -133,7 +132,7 @@ Exit 0 means the requested host work completed within that allowance, 2 means de
 and 3 means an answer failure or performance flag. Release disposition remains separate.
 
 The command python -m bench arch aliases the same A/B backend. The portable standalone arch.zig
-runner retains optional DuckDB 2.0.0 / Polars 2.0.0 checks and the corrected exact-number comparator.
+runner retains optional DuckDB 2.0.1 / Polars 2.2.0 checks and the corrected exact-number comparator.
 Set rivals: true with already provisioned arch_runner and duckdb path/SHA-256 objects; optional
 polars_python enables that retained adapter. This mode needs the full mini catalog and a baseline
 CPU/ReleaseFast/stripped build. It uses only time left after A/B, with missing rival reps incomplete.
@@ -153,15 +152,21 @@ temporary directories explicitly.
 
 ## Full scorecard
 
-The scorecard: zpq against DuckDB 2.0 and Polars 2.0 on ClickBench, the study matrix, PDS-H, read shapes, writes, votes
-and a join's top 20 (`suites.py`, 465 cases; the join's inputs come from `joins_data.py`), with the previous zpq build as a same-host control. Every answer is judged by
-`zpq-check compare`, the comparer the correctness gates use, against DuckDB 2.0; only judged answers are timed.
+The scorecard: zpq against DuckDB 2.0.1 and Polars 2.2.0 on ClickBench, the study matrix, PDS-H, read shapes, writes, votes,
+neighbours, expressions and a join's top 20 (`suites.py`, 503 cases across 9 suites; the join's inputs come from `joins_data.py`), with the previous zpq build as a same-host control. Every answer is judged by
+`zpq-check compare`, the comparer the correctness gates use, against DuckDB 2.0.1; only judged answers are timed.
+
+Create the pinned Polars environment (versions live in `bench/arch_polars.json` and `bench/arch_duckdb.json`):
+
+```sh
+uv venv --python 3.12 ~/.cache/zpq-polars/2.2.0
+uv pip install --python ~/.cache/zpq-polars/2.2.0/bin/python polars==2.2.0 polars-runtime-32==2.2.0
+```
 
 ```sh
 zig build check-runner -Doptimize=ReleaseSafe          # zig-out/bin/zpq-check
 python -m bench run --host HOST --lane cold --binary zig-out/bin/zpq --prev PATH/TO/PREVIOUS/zpq
 python -m bench score ~/bench/runs/RUN...             # re-score; writes RUN/score.json
-python -m bench replay OLD_RUN --out DIR              # an old scorecard-v1 run under these rules
 ```
 
 One command per host and lane. On another host, `run` ships `bench/`, `zpq-check` and both zpq builds over ssh,
@@ -191,11 +196,14 @@ most twice; if still disturbed it is quarantined: no median, listed with its evi
 
 ## Score
 
-`score.py`: a case's engine median needs every rep checked. Ship bar: zpq beats each rival on a majority of cases,
-at most 20% behind the best rival, none over 1.5x. The denominator is every planned case; a zpq error, timeout or
-incorrect answer is a failed cell (behind and over 1.5x); a rival's failure counts as zpq beating it; quarantined cases
-are neither. The lane is INCOMPLETE when a cell has no result or more than 2% of cases are quarantined, UNCERTIFIED
-without PSI (or for `--smoke`), else COMPLETE (exit 0, 2, 3). The control's geomean is reported, never scored.
+`score.py`: a case's engine median needs every rep checked. Ship bar: zpq beats each rival on a majority of
+comparable cases, at most 20% behind the best rival, none over 1.5x. The denominator is every planned case; a zpq
+error, timeout or incorrect answer is a failed cell (behind and over 1.5x); a rival execution failure or timeout
+counts as zpq beating it; a rival that fails the answer judge is excluded from wins, losses, comparable denominators,
+and geomeans, and listed separately as `rival answer incorrect: not timed`; missing, incomplete, or unjudged rival
+arms never count as wins; quarantined cases are neither. The lane is INCOMPLETE when a cell has no result or more
+than 2% of cases are quarantined, UNCERTIFIED without PSI (or for `--smoke`), else COMPLETE (exit 0, 2, 3). The
+control's geomean is reported, never scored.
 
 ## Records
 
@@ -204,6 +212,20 @@ placement, every engine's sha256 and version, zpq-check's sha256, the cases' has
 `RUN/journal.jsonl` has one record per rep: timings, counters, the answer's hash and verdict. Answers are not kept.
 A rep whose answer hashes like a validated answer of the same case and engine takes its verdict; anything else is
 judged again. `--resume RUN` continues a run whose pins are unchanged.
+
+`pins.json` holds the exact typed result of a cell whose DuckDB answer is not the reference: a DOUBLE or FLOAT
+`SUM`/`AVG` reduction pinned to its independently derived exact rational reference, a DECIMAL `AVG`
+(DuckDB returns a DOUBLE; zpq's is a DECIMAL by the 0.7.0 contract) and a DECIMAL product sum the judge's DuckDB query
+casts to DOUBLE. A pin is derived from the file without zpq, and its `why` says the arithmetic. For floating-point `SUM`/`AVG` exact-reference pins, `zpq-check compare`'s `pinned` mode judges every measured engine
+independently within `|observed − exact| ≤ 4 ULP` of the exact rational at declared `FLOAT`/`DOUBLE` precision while
+keeping non-aggregate floats, keys, non-floats, schemas (verified from Parquet output or off-clock logical/Parquet
+engine schema probes outside timed work with journal/hash reuse and resume bound to both `answer_sha256` and
+`schema_sha256`, rejecting missing or mismatching schemas and marking unavailable schema evidence `unjudged` rather
+than an engine answer failure), row counts, and order exact (allowing near-tie swaps only for actual top-N cutoff membership exchanges
+between directly ≤4-ULP peers); legacy exact pins keep zero-ULP equality for `zpq` arms while rivals keep the case's
+truth. A pin binds to its input's size and Parquet footer digest and to its zpq query's digest, and
+`suites.cases` refuses to plan a case that has drifted from either. `input.sha256` is the whole file's, checked by
+hand, since a scan would warm a cold lane.
 
 zpq has no views, so its ClickBench SQL is the query in DuckDB's fair form: create.sql's view and macro written in
 place (`EventDate` as `make_date(EventDate)`, `toDateTime(t)` as `epoch_ms(t * 1000)`); DuckDB and the oracle read
@@ -276,7 +298,7 @@ lists legacy composite JSON files; their rival medians retain their source run, 
 stored. They do not replace an existing measured outcome or certify a missing measurement.
 
 The export directory contains `request.json`, `report.json`, complete `cells.jsonl`, audit `attempts.jsonl`,
-`tracker.json` (a document bundle) and `export.json` (file digests). The bundle has one request and report document,
+`bundle.json` (a document bundle) and `export.json` (file digests). The bundle has one request and report document,
 plus bounded per-lane JSONL documents. Publish it using the document store's existing client: compare existing content,
 create missing documents, and update changed ones with its normal version/lease checks. Retrying an identical export
 is a no-op; conflicting output refuses before any file is replaced. No export timestamp enters deterministic content.
@@ -289,5 +311,5 @@ in the report; export does not recertify a run under a newer method.
 The input planner accepts a `zpq-corpus-catalog/v1` with `objects` (`sha256`, `bytes`, `source_paths`) and
 `case_dependencies` (`case`, `objects`), plus a host inventory with `host` and `inputs` entries containing `files`
 (`path`, `bytes`). Shared objects are counted once. A matching local size means verification is required, not a trusted
-copy. Missing/wrong-size bytes are reported separately. This command neither hashes large datasets nor fetches or
+copy. Missing/incorrect-size bytes are reported separately. This command neither hashes large datasets nor fetches or
 releases them; preparation and verification must finish before timing/cache conditioning.

@@ -1,19 +1,32 @@
-# Execution overrides
+# Settings from the environment
 
-These environment variables are for diagnosis and testing. They choose among execution paths that give the same
-answer; they never change query semantics or bypass the checks on query shape, types and memory budget. Leave them
-unset in ordinary use. The [hardware execution catalog](hardware-execution.md) lists every override.
+zpq decides by itself how a query runs, and there is no switch that picks one way over another. What the environment can
+set is listed here. Nothing on this page changes an answer or a byte of a written file. Leave these unset in ordinary use.
 
-Eligible fast paths are on by default. For the path switches (`ZPQ_INTEGER_RECORDS`, `ZPQ_BYTE_RECORDS`,
-`ZPQ_MSD_RECORDS`), only the literal `0` turns a path off; zpq then uses its general executor.
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `ZPQ_S3_IN_FLIGHT` | 64 outside Lambda, 8 on arm64 Lambda and 16 on x86_64 Lambda | Concurrent S3 or Azure read requests, 1 to 64. Without an override the planner may use fewer under a small budget |
+| `ZPQ_S3_WINDOW_KIB` | from the memory limit | Remote read-ahead window in KiB, at least 1. See below |
+| `ZPQ_S3_FOOTER_PROBE` | `clamp(len / 1024, 64 KiB, 1 MiB)` (or 1 MiB if size unknown) | How many bytes of a file's end are asked for first, 8 to 16777216. A footer that is longer takes a second request |
+| `ZPQ_S3_PRECONNECT` | 4 | Warm S3 connections opened during init, up to 8 |
+| `ZPQ_AZURE_*` | see `lambda-and-s3.md` | Azure Blob timeout overrides |
+| `ZPQ_GZIP_STD` | off | Force the standard-library gzip decoder instead of libdeflate |
+| `ZPQ_ZSTD_SCALAR` | off | Force scalar zstd decoding |
+| `TMPDIR` | `/tmp` (or `/var/tmp` if tmpfs) | Directory for temporary Parquet staging files written for pipes |
+| `ZPQ_SHARE_BLOCKS` | on | `0`: a copied Parquet file doesn't share blocks with its source on file systems that can do that |
 
-`ZPQ_MSD_CACHE_ROWS` sets the scratch size, in records, of the retained-page COUNT top-k path. Unset, it is sized from
-the smallest per-worker L2 cache over the process's CPUs (640 KiB when the cache size cannot be read): a 512 KiB
-budget gives 2048 records and 640 KiB gives 4096. `0` selects a fixed 4096. A positive value is clamped to
-16–16384 and rounded down to a power of two; a malformed value uses the default. The size chosen is reserved from the
-memory budget and reported as `cache_rows` on the `msd_fold` profile event.
+For an ordinary remote read, let M be the smaller of the plan's peak allowance and available memory.
+The default window is `max(1 MiB, M/4, min(M/2, 64 MiB))`. At 40 MiB that gives 20 MiB. At 512 MiB
+it gives 128 MiB. The smallest retry can skip read-ahead altogether. Uploads have their own limits.
 
-The [packed byte-key SUM path](byte_topk.md) sizes its partitions and decode windows from the shared L2 and L3 caches;
-its overrides are in the catalog too.
+More reads at once help most if the bucket is far away. Close to it, 16 can be as fast as 64 with fewer requests. In a
+Lambda function leave the default: more reads at once can make a query much slower there.
 
-None of these settings changes group identity, output order, output bytes or floating-point summation order.
+A value of the three `ZPQ_S3_` variables above that isn't a whole number in range ends the query with an error that names
+the variable and the range. Timeouts of S3 and Azure: see the Lambda and S3 guide (`lambda-and-s3.md` in the source repository). Cache sizes:
+[Hardware-dependent execution](hardware-execution.md). The depth of expressions in the service and the Lambda:
+`ZPQ_MAX_EXPRESSION_DEPTH`, see [SQL support](capabilities.md).
+
+Earlier versions had variables that forced or turned off single paths, such as `ZPQ_DIRECT_HASH_FOLD`,
+`ZPQ_GROUP_PIPE`, `ZPQ_PARTAGG`, `ZPQ_ROWS_RUN`, `ZPQ_IO_PROFILE` or `ZPQ_HUGEPAGE`. Those paths are gone, and the
+variables are no longer read.

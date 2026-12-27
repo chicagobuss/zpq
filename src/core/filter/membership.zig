@@ -23,7 +23,7 @@ const schema = @import("../schema.zig");
 const bloom = @import("../parquet/bloom.zig");
 const compression = @import("../parquet/compression.zig");
 const thrift = @import("../thrift.zig");
-const coalescer = @import("../../io/coalescer.zig");
+const coalescer = @import("../coalescer.zig");
 const nowMonoNs = @import("../../clock.zig").monoNs;
 const spawn_util = @import("../spawn.zig");
 
@@ -79,9 +79,11 @@ fn chunkSlot(rg: *const schema.RowGroup, col: usize, fm: *const schema.FileMetaD
     const chunk = &rg.columns.items[col];
     if (chunk.encrypted or chunk.file_path != null) return null;
     const cm = &(chunk.meta_data orelse return null);
-    const elem = fm.getColumnSchema(cm.path_in_schema.items) orelse return null;
+    const elem = fm.settledSchema(cm.leaf) orelse return null;
     if (elem.type == null or elem.type.? != cm.type) return null;
-    if (fm.getColumnLevels(cm.path_in_schema.items).max_rep != 0) return null;
+    // A literal has the settled type's bytes, not those of a chunk stored as another.
+    if (fm.widened(cm.leaf)) |w| if (w.converts()) return null;
+    if ((fm.storedLevels(cm.leaf) orelse return null).max_rep != 0) return null;
     return .{ .physical = cm.type, .type_length = elem.type_length };
 }
 
@@ -210,10 +212,11 @@ pub const Source = struct {
             spans: []const Span,
             out: [][]const u8,
         ) anyerror!void,
-        /// A whole filter already in memory (a warm cache), or null.
-        cached: ?*const fn (ctx: *anyopaque, arena: std.mem.Allocator, span: Span) ?[]const u8 = null,
         /// A whole filter this query read, offered for reuse by later queries.
         retain: ?*const fn (ctx: *anyopaque, span: Span, bytes: []const u8) void = null,
+        /// How many bytes of filters would stay for later queries if this one retained them, none of `file` longer than
+        /// `longest`. Without this, none.
+        room: ?*const fn (ctx: *anyopaque, file: u32, longest: u64) u64 = null,
         /// Start fetching `spans` in the background, so the reads after it overlap instead of waiting in turn: on a
         /// mapping, one cold page fault per probe would otherwise be one disk read at a time.
         prefetch: ?*const fn (ctx: *anyopaque, spans: []const Span) void = null,
@@ -232,6 +235,9 @@ pub const Source = struct {
         /// Copy a cached span into `dest` (`dest.len` is the span). False when this source has no such blob.
         /// The copy is made under the cache lock: a borrowed blob can be evicted by the next insert.
         copy_cached: ?*const fn (ctx: *anyopaque, span: Span, dest: []u8) bool = null,
+        /// Where the pages and filters of `file` end (`pagesEnd`). A filter that says it reaches further is none, and
+        /// isn't read. Without this a source's reads have to come back short there.
+        size: ?*const fn (ctx: *anyopaque, file: u32) u64 = null,
         /// Whether `copy_cached` would succeed for `span`. A hit is still copied into the wave buffer and charged.
         has_cached: ?*const fn (ctx: *anyopaque, span: Span) bool = null,
     };
@@ -248,6 +254,11 @@ pub const Source = struct {
 
     fn read(self: Source, arena: std.mem.Allocator, spans: []const Span, out: [][]const u8) !void {
         return self.vtable.read(self.ctx, arena, spans, out);
+    }
+
+    fn pagesEndOf(self: Source, file: u32) u64 {
+        const f = self.vtable.size orelse return std.math.maxInt(u64);
+        return f(self.ctx, file);
     }
 
     fn suffix(self: Source, file: u32) ?Span {
@@ -276,6 +287,14 @@ pub const Source = struct {
         return f(self.ctx, span, dest);
     }
 };
+
+/// Where the footer of a file of `total` bytes begins, by its last bytes `tail`. That a Bloom filter ends inside the
+/// file isn't enough: bytes of the footer read as one would rule out values that are there. If the tail doesn't say,
+/// the file's end.
+pub fn pagesEnd(tail: []const u8, total: u64) u64 {
+    if (tail.len < 8 or !std.mem.endsWith(u8, tail, "PAR1")) return total;
+    return total -| (8 + @as(u64, std.mem.readInt(u32, tail[tail.len - 8 ..][0..4], .little)));
+}
 
 /// Files already in memory, whole (mapped local files): reads are slices, so they cost nothing to plan around.
 pub const MappedSource = struct {
@@ -308,8 +327,8 @@ pub const MappedSource = struct {
         const self: *const MappedSource = @ptrCast(@alignCast(ctx));
         for (spans, out) |s, *o| {
             const bytes = if (s.file < self.files.len) self.files[s.file] else &.{};
-            const start = @min(s.start, bytes.len);
-            o.* = bytes[@intCast(start)..@intCast(@min(s.end, bytes.len))];
+            const end = pagesEnd(bytes, bytes.len);
+            o.* = bytes[@intCast(@min(s.start, end))..@intCast(@min(s.end, end))];
         }
     }
 };
@@ -762,6 +781,15 @@ pub const Options = struct {
     min_wave_prune: f64 = 0.25,
     /// Threads that decompress and scan a wave's dictionaries; 0 means one per CPU. The verdicts do not depend on it.
     threads: usize = 0,
+    /// Whether to read filters. Not if they were asked before.
+    filters: bool = true,
+    /// Whether to read dictionaries too. A reader that looks at them anyway, when it comes to their row group, doesn't
+    /// want them read before.
+    dictionaries: bool = true,
+    /// The most that a dictionary may take, as it is stored and opened. A larger one is left alone.
+    largest_dictionary: u64 = std.math.maxInt(u64),
+    /// Ask for each dictionary by itself, and never read on from one to the next. Then what they take is known before.
+    dictionaries_apart: bool = false,
 };
 
 pub const Stats = struct {
@@ -797,28 +825,6 @@ pub const Stats = struct {
     /// A request's fixed cost, in bytes, that the last plan assumed (remote sources only).
     request_bytes: u64 = 0,
     ns: u64 = 0,
-
-    pub fn add(self: *Stats, o: Stats) void {
-        self.request_bytes = @max(self.request_bytes, o.request_bytes);
-        self.row_groups_bloom += o.row_groups_bloom;
-        self.row_groups_dict += o.row_groups_dict;
-        self.filters += o.filters;
-        self.dictionaries += o.dictionaries;
-        self.requests += o.requests;
-        self.bytes += o.bytes;
-        self.suffix_bytes += o.suffix_bytes;
-        self.bloom_stopped = self.bloom_stopped or o.bloom_stopped;
-        self.dict_stopped = self.dict_stopped or o.dict_stopped;
-        self.bloom_skipped_oversize += o.bloom_skipped_oversize;
-        self.planner_calls += o.planner_calls;
-        self.wave_charge_peak = @max(self.wave_charge_peak, o.wave_charge_peak);
-        self.wave_plan_peak = @max(self.wave_plan_peak, o.wave_plan_peak);
-        self.wave_live_slack = @max(self.wave_live_slack, o.wave_live_slack);
-        self.wave_retained = @max(self.wave_retained, o.wave_retained);
-        self.scratch_peak = @max(self.scratch_peak, o.scratch_peak);
-        self.plan_scratch = @max(self.plan_scratch, o.plan_scratch);
-        self.ns += o.ns;
-    }
 };
 
 /// A filter that was probed: file, row group, column. Aggregate `filters` does not say which.
@@ -1081,19 +1087,23 @@ pub fn dictionaryCoversChunk(cm: *const schema.ColumnMetaData) bool {
     return v1_dictionary;
 }
 
-/// Where a target's dictionary page lies, when it covers the chunk: from `dictionary_page_offset` to the first data
-/// page, or, from writers that leave the former out and start the chunk at the dictionary, an empty span at the
-/// chunk's start whose length the page header gives.
-fn dictSpan(t: *const Target, metas: []const schema.FileMetaData) ?Span {
-    const cm = &(t.chunk(metas).meta_data orelse return null);
+/// How long the dictionary page of a chunk is, when it covers the chunk: from `dictionary_page_offset` to the first
+/// data page, or 0 from writers that leave the former out and start the chunk at the dictionary.
+pub fn dictionaryLen(cm: *const schema.ColumnMetaData) ?u64 {
     if (!dictionaryCoversChunk(cm)) return null;
     if (cm.data_page_offset < 4) return null;
-    const data: u64 = @intCast(cm.data_page_offset);
-    if (cm.dictionary_page_offset) |d| {
-        if (d < 4 or d >= cm.data_page_offset) return null;
-        return .{ .file = t.file, .start = @intCast(d), .end = data };
-    }
-    return .{ .file = t.file, .start = data, .end = data };
+    const d = cm.dictionary_page_offset orelse return 0;
+    if (d < 4 or d >= cm.data_page_offset) return null;
+    return @intCast(cm.data_page_offset - d);
+}
+
+/// Where a target's dictionary page lies, when it covers the chunk. An empty span if the page header has to give the
+/// length.
+fn dictSpan(t: *const Target, metas: []const schema.FileMetaData) ?Span {
+    const cm = &(t.chunk(metas).meta_data orelse return null);
+    const len = dictionaryLen(cm) orelse return null;
+    const end: u64 = @intCast(cm.data_page_offset);
+    return .{ .file = t.file, .start = end - len, .end = end };
 }
 
 /// Bytes read to learn a dictionary page's length from its header.
@@ -1293,6 +1303,8 @@ const Probing = struct {
     body_covers: ?[]const Span = null,
     /// Bytes the wave in hand was charged, so release can separate that from the planner's arrays.
     wave_charge: u64 = 0,
+    /// Bytes of whole filters that were left to later queries.
+    retained: u64 = 0,
     /// (file, row group) pairs already counted in `row_groups_bloom`.
     bloom_counted: std.AutoHashMapUnmanaged(u64, void) = .empty,
 
@@ -1303,8 +1315,8 @@ const Probing = struct {
         const targets = try findTargets(self.arena, self.filter, leaves.items, self.metas);
         self.verdicts = try self.scratch.alloc(Verdict, self.metas.len);
         @memset(self.verdicts, .unknown);
-        try self.stage(.bloom, targets.items);
-        try self.stage(.dictionary, targets.items);
+        if (self.opts.filters) try self.stage(.bloom, targets.items);
+        if (self.opts.dictionaries) try self.stage(.dictionary, targets.items);
     }
 
     /// Probe every target `stage` can still help, in file order. On a remote source the first `opts.wave` row groups
@@ -1317,7 +1329,7 @@ const Probing = struct {
                 // A dictionary is read only for a chunk with no filter, in a row group still kept: where a filter
                 // said "maybe" the literal is almost always there; its false positives are too rare to pay a read.
                 .dictionary => filterSpan(t, self.metas) == null and !self.rowGroupSkips(t) and
-                    dictSpan(t, self.metas) != null,
+                    if (dictSpan(t, self.metas)) |s| s.len() <= self.opts.largest_dictionary else false,
             };
             if (ok) try queue.append(self.scratch, t);
         }
@@ -1415,7 +1427,7 @@ const Probing = struct {
         var pending: std.ArrayList(*Target) = .empty;
         for (all) |t| {
             const s = filterSpan(t, self.metas) orelse continue;
-            if (s.end == s.start) try pending.append(self.scratch, t);
+            if (s.end == s.start and s.start < self.src.pagesEndOf(s.file)) try pending.append(self.scratch, t);
         }
         var at: usize = 0;
         const cap = self.windowCap();
@@ -1447,7 +1459,8 @@ const Probing = struct {
         var reqs: std.ArrayList(Req) = .empty;
         for (targets) |t| {
             const s = filterSpan(t, self.metas).?;
-            try reqs.append(a, .{ .span = .{ .file = s.file, .start = s.start, .end = s.start + header_probe_bytes } });
+            const end = @min(s.start + header_probe_bytes, self.src.pagesEndOf(s.file));
+            try reqs.append(a, .{ .span = .{ .file = s.file, .start = s.start, .end = end } });
         }
         try readAll(a, self.src, reqs.items, self.stats, .exact, null);
         for (targets, reqs.items) |t, r| {
@@ -1649,11 +1662,13 @@ const Probing = struct {
 
     /// The filter span once its length is known: the footer length, or the length a header probe learned.
     fn bodySpan(self: *const Probing, t: *const Target) ?Span {
-        const s = filterSpan(t, self.metas) orelse return null;
-        if (s.end > s.start) return s;
-        const n = t.learned orelse return null;
-        if (n == 0 or n > @as(u64, @intCast(bloom.max_filter_bytes))) return null;
-        return .{ .file = s.file, .start = s.start, .end = s.start + n };
+        var s = filterSpan(t, self.metas) orelse return null;
+        if (s.end == s.start) {
+            const n = t.learned orelse return null;
+            if (n == 0 or n > @as(u64, @intCast(bloom.max_filter_bytes))) return null;
+            s.end = s.start + n;
+        }
+        return if (s.end <= self.src.pagesEndOf(s.file)) s else null;
     }
 
     fn heldTarget(self: *const Probing, t: *const Target) u64 {
@@ -1757,7 +1772,7 @@ const Probing = struct {
             // length here: `bodySpan` would hide the empty span the header probe is looking for.
             s.* = if (self.src.cost.remote()) self.bodySpan(t) else filterSpan(t, self.metas);
         }
-        const omitted = try self.fillOmittedLengths(spans, header_probe_bytes, bloomFilterTotal);
+        const omitted = try self.fillOmittedLengths(spans, header_probe_bytes, bloomFilterTotal, .cost);
         for (omitted.reqs, omitted.index) |r, i| {
             const sp = spans[i] orelse continue;
             if (sp.len() <= r.out.len) {
@@ -1765,22 +1780,20 @@ const Probing = struct {
                 spans[i] = null;
             }
         }
-        if (!self.src.cost.remote()) {
-            // A mapping's hit is a slice of the file. A remote hit is copied into the wave buffer in `readPlaced`.
-            for (wave, spans, fetch) |_, s, *f| if (s) |sp| if (self.src.vtable.cached) |cached| {
-                if (cached(self.src.ctx, a, sp)) |bytes| f.* = .{ .bytes = bytes };
-            };
-        }
-
-        // Whole filters, or just the blocks the keys select, by the source's cost model. A whole filter can serve later
-        // queries from the warm cache, blocks only this one, so blocks must save a quarter of the time to be chosen.
+        // Whole filters, or just the blocks the keys select, by the source's cost model. Blocks are many requests, so
+        // they must save a quarter of the time to be chosen. And they serve only this query: where whole filters stay
+        // for later ones, those may take four times as long, which the fourth query has made up for. Filters in the
+        // cache cost nothing. They are copied into the wave buffer in `readPlaced`.
         var plan = try self.wholePlan(wave, spans, fetch);
         var planned_covers: ?[]const Span = if (self.src.cost.remote()) self.body_covers else null;
         if (self.src.cost.remote()) {
             if (try self.sparsePlan(wave, spans, fetch)) |sparse| {
                 const cost = self.src.currentCost();
                 const t_sparse = try estimateReqs(a, sparse.reqs.items, cost);
-                if (t_sparse * 4 < try estimateReqs(a, plan.reqs.items, cost) * 3) {
+                var due: std.ArrayList(Req) = .empty;
+                for (plan.reqs.items) |r| if (!self.src.hasCached(r.span)) try due.append(a, r);
+                const least: u64 = if (self.wouldStay(due.items)) 1 else 3;
+                if (t_sparse * 4 < try estimateReqs(a, due.items, cost) * least) {
                     plan = sparse;
                     planned_covers = null;
                 }
@@ -1797,7 +1810,10 @@ const Probing = struct {
                 .whole => |ri| {
                     const r = plan.reqs.items[ri];
                     if (self.src.vtable.retain) |retain| {
-                        if (r.out.len == r.span.len()) retain(self.src.ctx, r.span, r.out);
+                        if (r.out.len == r.span.len()) {
+                            retain(self.src.ctx, r.span, r.out);
+                            self.retained += r.out.len;
+                        }
                     }
                     try self.probeWhole(t, r.out);
                 },
@@ -1873,6 +1889,15 @@ const Probing = struct {
         self.verdicts[file] = if (want != null and std.mem.eql(u8, want.?, bytes[0..h.len])) .canonical else .other;
     }
 
+    /// Whether later queries find what these requests bring.
+    fn wouldStay(self: *const Probing, reqs: []const Req) bool {
+        const room = self.src.vtable.room orelse return false;
+        var n = self.retained;
+        for (reqs) |r| n += r.span.len();
+        for (reqs) |r| if (n > room(self.src.ctx, r.span.file, r.span.len())) return false;
+        return true;
+    }
+
     fn wholePlan(self: *Probing, wave: []const *Target, spans: []const ?Span, fetch: []const Fetch) !ReadPlan {
         var plan: ReadPlan = .{ .fetch = try self.scratch.dupe(Fetch, fetch) };
         for (wave, spans, plan.fetch) |_, s, *f| {
@@ -1891,6 +1916,7 @@ const Probing = struct {
         spans: []?Span,
         probe_len: u64,
         parse: *const fn ([]const u8) ?u64,
+        kind: ReadKind,
     ) !struct { reqs: []Req, index: []usize } {
         const a = self.scratch;
         var heads: std.ArrayList(Req) = .empty;
@@ -1898,10 +1924,15 @@ const Probing = struct {
         for (spans, 0..) |s, i| {
             const sp = s orelse continue;
             if (sp.end != sp.start) continue;
-            try heads.append(a, .{ .span = .{ .file = sp.file, .start = sp.start, .end = sp.start + probe_len } });
+            const end = @min(sp.start + probe_len, self.src.pagesEndOf(sp.file));
+            if (end <= sp.start) {
+                spans[i] = null;
+                continue;
+            }
+            try heads.append(a, .{ .span = .{ .file = sp.file, .start = sp.start, .end = end } });
             try head_of.append(a, i);
         }
-        try readAll(a, self.src, heads.items, self.stats, .cost, null);
+        try readAll(a, self.src, heads.items, self.stats, kind, null);
         for (heads.items, head_of.items) |r, i| {
             const total = parse(r.out) orelse {
                 spans[i] = null;
@@ -1917,19 +1948,21 @@ const Probing = struct {
         const a = self.scratch;
         const spans = try a.alloc(?Span, wave.len);
         for (wave, spans) |t, *s| s.* = dictSpan(t, self.metas).?;
-        _ = try self.fillOmittedLengths(spans, page_header_probe, dictionaryPageLen);
+        const kind: ReadKind = if (self.opts.dictionaries_apart) .exact else .cost;
+        _ = try self.fillOmittedLengths(spans, page_header_probe, dictionaryPageLen, kind);
         var reqs: std.ArrayList(Req) = .empty;
         const req_of = try a.alloc(?usize, wave.len);
         for (spans, req_of) |s, *ri| {
             ri.* = null;
             const sp = s orelse continue;
+            if (sp.len() > self.opts.largest_dictionary or sp.end > self.src.pagesEndOf(sp.file)) continue;
             ri.* = reqs.items.len;
             try reqs.append(a, .{ .span = sp });
         }
         const pages = try a.alloc(Span, reqs.items.len);
         for (reqs.items, pages) |r, *p| p.* = r.span;
         self.src.prefetch(pages);
-        try readAll(a, self.src, reqs.items, self.stats, .cost, null);
+        try readAll(a, self.src, reqs.items, self.stats, kind, null);
 
         // Every form of every key still open per dictionary, sorted so each entry costs one binary search. Only what
         // earlier waves proved is sorted; this one appends after the scan.
@@ -1941,6 +1974,7 @@ const Probing = struct {
             ji.* = null;
             const page = reqs.items[ri orelse continue].out;
             const d = dictionaryPayload(page) orelse continue;
+            if (d.size > self.opts.largest_dictionary) continue;
             const slot = chunkSlot(t.rowGroup(self.metas), t.col, &self.metas[t.file]) orelse continue;
             const proven = t.absent.items;
             var want: std.ArrayList([]const u8) = .empty;
@@ -2087,7 +2121,6 @@ const BlockSet = struct {
 // ============================================================
 
 const testing = std.testing;
-const parser = @import("parser.zig");
 const metadata = @import("../parquet/metadata.zig");
 const test_fixtures = @import("../parquet/test_fixtures.zig");
 
@@ -2101,22 +2134,6 @@ fn plain(t: schema.Type) schema.SchemaElement {
     return test_fixtures.statsLeaf(t);
 }
 
-fn conv(t: schema.Type, c: schema.ConvertedType) schema.SchemaElement {
-    var e = test_fixtures.statsLeaf(t);
-    e.converted_type = c;
-    if (c == .DECIMAL) {
-        e.precision = 9;
-        e.scale = 2;
-    }
-    return e;
-}
-
-fn logical(t: schema.Type, l: schema.LogicalType) schema.SchemaElement {
-    var e = test_fixtures.statsLeaf(t);
-    e.logical_type = l;
-    return e;
-}
-
 fn flba(len: i32, l: ?schema.LogicalType) schema.SchemaElement {
     var e = test_fixtures.statsLeaf(.FIXED_LEN_BYTE_ARRAY);
     e.type_length = len;
@@ -2124,8 +2141,38 @@ fn flba(len: i32, l: ?schema.LogicalType) schema.SchemaElement {
     return e;
 }
 
-fn tsOf(unit: schema.TimeUnit) schema.LogicalType {
-    return .{ .TIMESTAMP = .{ .isAdjustedToUTC = true, .unit = unit } };
+/// The first column has the stored value `v`.
+fn eqLeaf(comptime tag: std.meta.Tag(ast.Filter), v: anytype) ast.Filter {
+    return @unionInit(ast.Filter, @tagName(tag), .{ .col_idx = 0, .op = .Eq, .value = v, .stored = true });
+}
+
+/// Column `name` has the stored value `v`: a text or a BIGINT.
+fn has(meta: *const schema.FileMetaData, name: []const u8, v: anytype) !ast.Filter {
+    var leaf = if (@typeInfo(@TypeOf(v)) == .pointer) eqLeaf(.string, v) else eqLeaf(.int64, v);
+    const at = try metadata.resolveColumn(meta, name);
+    switch (leaf) {
+        inline .string, .int64 => |*l| l.col_idx = at,
+        else => unreachable,
+    }
+    return leaf;
+}
+
+/// Column `name` has one of `values`.
+fn hasAny(a: std.mem.Allocator, meta: *const schema.FileMetaData, name: []const u8, values: []const []const u8) !ast.Filter {
+    const any = try a.alloc(ast.Filter, values.len);
+    for (values, any) |v, *f| f.* = try has(meta, name, v);
+    return .{ .or_filter = .{ .children = any } };
+}
+
+fn both(a: std.mem.Allocator, x: ast.Filter, y: ast.Filter) !ast.Filter {
+    return .{ .and_filter = .{ .children = try a.dupe(ast.Filter, &.{ x, y }) } };
+}
+
+fn hasNot(meta: *const schema.FileMetaData, name: []const u8, v: []const u8) !ast.Filter {
+    var leaf = try has(meta, name, v);
+    leaf.string.op = .NotEq;
+    leaf.string.stored = false;
+    return leaf;
 }
 
 fn one(a: []const u8) Want {
@@ -2137,119 +2184,57 @@ fn two(a: []const u8, b: []const u8) Want {
 }
 
 const Want = union(enum) {
-    /// Membership must not decide this literal.
+    /// Membership must not decide this one.
     none,
-    /// The binder rejects the filter outright.
-    parse_error,
     /// The stored forms membership must probe, the literal's own first.
     forms: []const []const u8,
 };
 
-// The binder decides what a literal means (`stored`), membership turns that into the bytes a writer hashed. Each row
-// pins one type's answer to bytes worked out by hand from the PLAIN encoding, so neither side can drift alone.
-test "membership keys match what the binder bound, across the type matrix" {
+// Membership turns the value of a comparison into the bytes a writer hashed. They are worked out by hand here, from the
+// PLAIN encoding, so neither side can drift alone.
+test "a stored value is looked up by the bytes a writer hashes, and nothing else is" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
-    const ms: schema.TimeUnit = .{ .MILLIS = .{} };
-    const us: schema.TimeUnit = .{ .MICROS = .{} };
-    const ns: schema.TimeUnit = .{ .NANOS = .{} };
-    const u16_type: schema.LogicalType = .{ .INTEGER = .{ .bitWidth = 16, .isSigned = false } };
-    const time_ns: schema.LogicalType = .{ .TIME = .{ .isAdjustedToUTC = true, .unit = ns } };
-    const us20: i64 = 1_577_836_800_000_000;
-    const ms20: i64 = 1_577_836_800_000;
-    const Case = struct { elem: schema.SchemaElement, expr: []const u8, want: Want };
+    const Case = struct { elem: schema.SchemaElement, leaf: ast.Filter, want: Want };
     // Comptime, so the expected bytes `le` builds outlive the initializer.
     const cases = comptime [_]Case{
-        .{ .elem = plain(.INT32), .expr = "c = 42", .want = one(&le(i32, 42)) },
-        .{ .elem = conv(.INT32, .INT_8), .expr = "c = -5", .want = one(&le(i32, -5)) },
-        .{ .elem = logical(.INT32, .{ .DATE = .{} }), .expr = "c = '2020-01-02'", .want = one(&le(i32, 18263)) },
-        .{ .elem = conv(.INT32, .DATE), .expr = "c = 18263", .want = one(&le(i32, 18263)) },
-        .{ .elem = conv(.INT32, .TIME_MILLIS), .expr = "c = '01:02:03.004'", .want = one(&le(i32, 3_723_004)) },
-        .{ .elem = conv(.INT32, .UINT_32), .expr = "c = 4294967295", .want = one(&le(u32, 0xffff_ffff)) },
-        .{ .elem = conv(.INT32, .UINT_8), .expr = "c = 200", .want = one(&le(u32, 200)) },
-        .{ .elem = logical(.INT32, u16_type), .expr = "c = 65535", .want = one(&le(u32, 65535)) },
-        // No INT32 holds 2^32: the binder keeps it, but there is no stored form to look up.
-        .{ .elem = conv(.INT32, .UINT_32), .expr = "c = 4294967296", .want = .none },
-        .{ .elem = conv(.INT32, .DECIMAL), .expr = "c = 1.50", .want = .none },
-        .{ .elem = plain(.INT64), .expr = "c = -1", .want = one(&le(i64, -1)) },
-        .{
-            .elem = logical(.INT64, tsOf(us)),
-            .expr = "c = '2020-01-01 00:00:00.000001'",
-            .want = one(&le(i64, us20 + 1)),
-        },
-        .{
-            .elem = logical(.INT64, tsOf(ns)),
-            .expr = "c = '1970-01-01 00:00:01'",
-            .want = one(&le(i64, 1_000_000_000)),
-        },
-        .{
-            .elem = conv(.INT64, .TIMESTAMP_MILLIS),
-            .expr = "c = '2020-01-01 00:00:00.001'",
-            .want = one(&le(i64, ms20 + 1)),
-        },
-        // Finer than the unit: no stored value equals it, and the binder says so with a never-true leaf.
-        .{ .elem = logical(.INT64, tsOf(ms)), .expr = "c = '2020-01-01 00:00:00.0005'", .want = .none },
-        .{ .elem = logical(.INT64, time_ns), .expr = "c = '00:00:01'", .want = one(&le(i64, 1_000_000_000)) },
-        .{ .elem = conv(.INT64, .UINT_64), .expr = "c = 18446744073709551615", .want = one(&le(i64, -1)) },
-        .{ .elem = conv(.INT64, .DECIMAL), .expr = "c = 1.5", .want = .none },
-        .{ .elem = plain(.INT96), .expr = "c = '2020-01-01'", .want = .none },
-        .{ .elem = plain(.FLOAT), .expr = "c = 1.5", .want = one(&le(u32, 0x3fc00000)) },
-        .{ .elem = plain(.FLOAT), .expr = "c = 0", .want = two(&le(u32, 0), &le(u32, 0x80000000)) },
-        .{ .elem = plain(.FLOAT), .expr = "c = -0.0", .want = two(&le(u32, 0x80000000), &le(u32, 0)) },
-        .{ .elem = plain(.FLOAT), .expr = "c = nan", .want = .none },
-        .{ .elem = plain(.DOUBLE), .expr = "c = 0.1", .want = one(&le(u64, 0x3fb999999999999a)) },
-        .{ .elem = plain(.DOUBLE), .expr = "c = -0.0", .want = two(&le(u64, 0x8000000000000000), &le(u64, 0)) },
-        .{ .elem = conv(.BYTE_ARRAY, .UTF8), .expr = "c = 'h\xc3\xa9llo'", .want = one("h\xc3\xa9llo") },
-        .{ .elem = plain(.BYTE_ARRAY), .expr = "c = abc", .want = one("abc") },
-        .{ .elem = plain(.BYTE_ARRAY), .expr = "c = ''", .want = one("") },
-        .{ .elem = conv(.BYTE_ARRAY, .DECIMAL), .expr = "c = 1.5", .want = .none },
-        .{ .elem = flba(4, null), .expr = "c = 'abcd'", .want = one("abcd") },
-        .{ .elem = flba(4, null), .expr = "c = 'abc'", .want = .none },
-        .{ .elem = flba(2, .{ .FLOAT16 = .{} }), .expr = "c = 1.0", .want = .parse_error },
-        .{ .elem = plain(.BOOLEAN), .expr = "c = true", .want = .none },
-        .{ .elem = plain(.INT32), .expr = "c != 42", .want = .none },
-        .{ .elem = plain(.INT32), .expr = "c >= 42", .want = .none },
-        .{ .elem = plain(.INT32), .expr = "NOT c != 42", .want = one(&le(i32, 42)) },
+        .{ .elem = plain(.INT32), .leaf = eqLeaf(.int32, 42), .want = one(&le(i32, 42)) },
+        .{ .elem = plain(.INT32), .leaf = eqLeaf(.int32, -5), .want = one(&le(i32, -5)) },
+        .{ .elem = plain(.INT32), .leaf = eqLeaf(.uint64, 0xffff_ffff), .want = one(&le(u32, 0xffff_ffff)) },
+        // No INT32 holds 2^32: there is no stored form to look up.
+        .{ .elem = plain(.INT32), .leaf = eqLeaf(.uint64, 1 << 32), .want = .none },
+        .{ .elem = plain(.INT64), .leaf = eqLeaf(.int64, -1), .want = one(&le(i64, -1)) },
+        .{ .elem = plain(.INT64), .leaf = eqLeaf(.uint64, std.math.maxInt(u64)), .want = one(&le(i64, -1)) },
+        .{ .elem = plain(.FLOAT), .leaf = eqLeaf(.float, 1.5), .want = one(&le(u32, 0x3fc00000)) },
+        .{ .elem = plain(.FLOAT), .leaf = eqLeaf(.float, 0), .want = two(&le(u32, 0), &le(u32, 0x80000000)) },
+        .{ .elem = plain(.FLOAT), .leaf = eqLeaf(.float, -0.0), .want = two(&le(u32, 0x80000000), &le(u32, 0)) },
+        .{ .elem = plain(.FLOAT), .leaf = eqLeaf(.float, std.math.nan(f32)), .want = .none },
+        .{ .elem = plain(.DOUBLE), .leaf = eqLeaf(.double, 0.1), .want = one(&le(u64, 0x3fb999999999999a)) },
+        .{ .elem = plain(.DOUBLE), .leaf = eqLeaf(.double, -0.0), .want = two(&le(u64, 1 << 63), &le(u64, 0)) },
+        .{ .elem = plain(.BYTE_ARRAY), .leaf = eqLeaf(.string, "h\xc3\xa9llo"), .want = one("h\xc3\xa9llo") },
+        .{ .elem = plain(.BYTE_ARRAY), .leaf = eqLeaf(.string, ""), .want = one("") },
+        .{ .elem = flba(4, null), .leaf = eqLeaf(.string, "abcd"), .want = one("abcd") },
+        .{ .elem = flba(4, null), .leaf = eqLeaf(.string, "abc"), .want = .none },
+        // Not what is stored, but another value that compares alike.
+        .{ .elem = plain(.INT32), .leaf = .{ .int32 = .{ .col_idx = 0, .op = .Eq, .value = 42 } }, .want = .none },
+        .{ .elem = plain(.INT32), .leaf = .{ .int32 = .{ .col_idx = 0, .op = .NotEq, .value = 42, .stored = true } }, .want = .none },
+        .{ .elem = plain(.INT32), .leaf = .{ .int32 = .{ .col_idx = 0, .op = .GtEq, .value = 42, .stored = true } }, .want = .none },
+        .{ .elem = plain(.BOOLEAN), .leaf = .{ .boolean = .{ .col_idx = 0, .op = .Eq, .value = true, .stored = true } }, .want = .none },
     };
-    for (cases) |c| {
+    for (cases, 0..) |c, n| {
+        errdefer std.debug.print("case {d}\n", .{n});
         const sc = try test_fixtures.StatsColumn.init(a, c.elem, .{});
-        const f = parser.parse(a, c.expr, &sc.fm, null) catch |err| {
-            if (c.want == .parse_error) continue;
-            std.debug.print("{s}: {}\n", .{ c.expr, err });
-            return err;
-        };
-        const got = keyOf(f, &sc.rg, &sc.fm);
+        const got = keyOf(c.leaf, &sc.rg, &sc.fm);
         switch (c.want) {
-            .parse_error => return error.TestExpectedParseError,
-            .none => if (got != null) {
-                std.debug.print("{s}: membership decides a literal the binder did not bind as stored\n", .{c.expr});
-                return error.TestUnexpectedResult;
-            },
+            .none => try testing.expect(got == null),
             .forms => |forms| {
-                const k = got orelse {
-                    std.debug.print("{s}: no stored form\n", .{c.expr});
-                    return error.TestUnexpectedResult;
-                };
+                const k = got orelse return error.TestUnexpectedResult;
                 try testing.expectEqual(forms.len, k.n);
                 for (forms, 0..) |want, i| try testing.expectEqualSlices(u8, want, k.form(i));
             },
         }
     }
-}
-
-test "IN lists bind every element as a stored literal; NOT IN binds none" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const a = arena_state.allocator();
-    const sc = try test_fixtures.StatsColumn.init(a, plain(.INT64), .{});
-    var leaves: std.ArrayList(ast.Filter) = .empty;
-    try collectLeaves(a, try parser.parse(a, "c IN (1, 2, 3)", &sc.fm, null), &leaves);
-    try testing.expectEqual(@as(usize, 3), leaves.items.len);
-    for (leaves.items) |l| try testing.expect(keyOf(l, &sc.rg, &sc.fm) != null);
-    leaves.clearRetainingCapacity();
-    try collectLeaves(a, try parser.parse(a, "c NOT IN (1, 2, 3)", &sc.fm, null), &leaves);
-    try testing.expectEqual(@as(usize, 0), leaves.items.len);
 }
 
 test "planSpans: memory merges only what touches; remote merges where requests cost more than gaps" {
@@ -2318,7 +2303,7 @@ test "assemble reconstructs a request split across spans and stops at a short re
 }
 
 fn openFixture(a: std.mem.Allocator, path: []const u8) !struct { bytes: []u8, meta: schema.FileMetaData } {
-    const bytes = metadata.readFileSlice(path, a) catch |e| {
+    const bytes = test_fixtures.readFileSlice(path, a) catch |e| {
         if (e == error.FileNotFound) return error.SkipZigTest;
         return e;
     };
@@ -2341,41 +2326,39 @@ test "parquet-testing bloom fixtures: present strings keep the row group, absent
         const mapped: MappedSource = .{ .files = &.{fx.bytes} };
         const rg = &metas[0].row_groups.items[0];
 
-        for ([_][]const u8{ "'Hello'", "'doing '", "'dog'", "'the lazy'" }) |v| {
+        for ([_][]const u8{ "Hello", "doing ", "dog", "the lazy" }) |v| {
             for (rg.columns.items) |*c| c.absent = &.{};
-            const f = try parser.parse(a, try std.fmt.allocPrint(a, "String = {s}", .{v}), &metas[0], null);
+            const f = try has(&metas[0], "String", v);
             const st = try load(a, testing.allocator, f, &metas, mapped.source(), .{});
             try testing.expectEqual(@as(usize, 1), st.filters);
             try testing.expect(prune.pruneRowGroup(rg, f, &metas[0]) != .skip);
         }
         var pruned: usize = 0;
-        for ([_][]const u8{ "'hello'", "'doing'", "'cat'", "'zzz'", "''", "'Hello '", "'brown'", "'fox'" }) |v| {
+        for ([_][]const u8{ "hello", "doing", "cat", "zzz", "", "Hello ", "brown", "fox" }) |v| {
             for (rg.columns.items) |*c| c.absent = &.{};
-            const f = try parser.parse(a, try std.fmt.allocPrint(a, "String = {s}", .{v}), &metas[0], null);
+            const f = try has(&metas[0], "String", v);
             const st = try load(a, testing.allocator, f, &metas, mapped.source(), .{});
             if (prune.pruneRowGroup(rg, f, &metas[0]) == .skip) pruned += 1;
             try testing.expect(st.row_groups_bloom <= 1);
         }
         try testing.expect(pruned >= 6);
 
-        // Composition through pruneRowGroup: IN and OR prune only when every value is absent, AND when any is; NOT IN
-        // never prunes on membership.
-        const cases = [_]struct { e: []const u8, skip: bool }{
-            .{ .e = "String IN ('cat', 'dog')", .skip = false },
-            .{ .e = "String IN ('cat', 'fox')", .skip = true },
-            .{ .e = "String = 'cat' OR String = 'dog'", .skip = false },
-            .{ .e = "String = 'dog' AND String = 'cat'", .skip = true },
-            .{ .e = "String NOT IN ('cat')", .skip = false },
-            .{ .e = "NOT String != 'cat'", .skip = true },
+        // Composition through pruneRowGroup: IN and OR prune only when every value is absent, AND when any is; a
+        // value that must not be there never prunes.
+        const m = &metas[0];
+        const cat = try has(m, "String", "cat");
+        const dog = try has(m, "String", "dog");
+        const cases = [_]struct { f: ast.Filter, skip: bool }{
+            .{ .f = try hasAny(a, m, "String", &.{ "cat", "dog" }), .skip = false },
+            .{ .f = try hasAny(a, m, "String", &.{ "cat", "fox" }), .skip = true },
+            .{ .f = try both(a, dog, cat), .skip = true },
+            .{ .f = try hasNot(m, "String", "cat"), .skip = false },
         };
-        for (cases) |c| {
+        for (cases, 0..) |c, n| {
+            errdefer std.debug.print("{s}: case {d}\n", .{ path, n });
             for (rg.columns.items) |*ch| ch.absent = &.{};
-            const f = try parser.parse(a, c.e, &metas[0], null);
-            _ = try load(a, testing.allocator, f, &metas, mapped.source(), .{});
-            testing.expectEqual(c.skip, prune.pruneRowGroup(rg, f, &metas[0]) == .skip) catch |err| {
-                std.debug.print("{s}: {s}\n", .{ path, c.e });
-                return err;
-            };
+            _ = try load(a, testing.allocator, c.f, &metas, mapped.source(), .{});
+            try testing.expectEqual(c.skip, prune.pruneRowGroup(rg, c.f, m) == .skip);
         }
     }
 }
@@ -2432,6 +2415,7 @@ const SynthFile = struct {
                 .type = .BYTE_ARRAY,
                 .encodings = .empty,
                 .path_in_schema = path,
+                .leaf = .of(rg.columns.items.len),
                 .codec = .UNCOMPRESSED,
                 .num_values = @intCast(per_rg),
                 .total_uncompressed_size = 1000,
@@ -2473,6 +2457,7 @@ const SynthFile = struct {
                 .type = .BYTE_ARRAY,
                 .encodings = .empty,
                 .path_in_schema = path,
+                .leaf = .of(rg.columns.items.len),
                 .codec = .UNCOMPRESSED,
                 .num_values = 1,
                 .total_uncompressed_size = 64,
@@ -2530,6 +2515,7 @@ const SynthFile = struct {
                     .type = .BYTE_ARRAY,
                     .encodings = .empty,
                     .path_in_schema = path,
+                    .leaf = .of(rg.columns.items.len),
                     .codec = .UNCOMPRESSED,
                     .num_values = 1,
                     .total_uncompressed_size = 64,
@@ -2565,6 +2551,9 @@ const FakeRemote = struct {
     /// Spans a warm cache already holds. A hit is copied into the caller's buffer and is not fetched.
     cached: []const Span = &.{},
     cache_copies: usize = 0,
+    /// How much would be kept of a file for later queries.
+    room: u64 = 0,
+    retained: u64 = 0,
 
     fn source(self: *FakeRemote) Source {
         return .{ .ctx = self, .vtable = &.{
@@ -2573,7 +2562,19 @@ const FakeRemote = struct {
             .read_into = readInto,
             .has_cached = hasCached,
             .copy_cached = copyCached,
+            .retain = retainFn,
+            .room = roomFn,
         }, .cost = self.cost };
+    }
+
+    fn retainFn(ctx: *anyopaque, span: Span, _: []const u8) void {
+        const self: *FakeRemote = @ptrCast(@alignCast(ctx));
+        self.retained += span.len();
+    }
+
+    fn roomFn(ctx: *anyopaque, _: u32, _: u64) u64 {
+        const self: *FakeRemote = @ptrCast(@alignCast(ctx));
+        return self.room;
     }
 
     fn suffixFn(ctx: *anyopaque, file: u32) ?Span {
@@ -2687,7 +2688,7 @@ test "remote: big filters are read by block, each file's layout verified, and ev
     const metas = [_]schema.FileMetaData{sf.meta};
     // A medium where requests are cheap next to bytes (think local NVMe through io_uring).
     var remote: FakeRemote = .{ .files = &.{sf.bytes}, .cost = .{ .request_bytes = 4 << 10, .concurrency = 8 } };
-    const f = try parser.parse(a, "c = 'k7-123'", &metas[0], null);
+    const f = try has(&metas[0], "c", "k7-123");
     const st = try load(a, testing.allocator, f, &metas, remote.source(), .{});
     try testing.expect(!st.bloom_stopped);
     // One read per filter: its header and the block the key selects (2 KiB in, so merged with the header), ~2 KiB each
@@ -2702,6 +2703,18 @@ test "remote: big filters are read by block, each file's layout verified, and ev
     }
     try testing.expect(kept <= 3);
     try testing.expect(st.row_groups_bloom >= 37);
+
+    // But filters that an earlier query left whole take no request at all.
+    clearAbsent(&metas);
+    const whole = try a.alloc(Span, 40);
+    for (whole, 0..) |*s, i| {
+        const at = filterOff(sf, i);
+        s.* = .{ .file = 0, .start = at, .end = at + filterLen(sf, i) };
+    }
+    var warm: FakeRemote = .{ .files = &.{sf.bytes}, .cost = remote.cost, .cached = whole };
+    const again = try load(a, testing.allocator, f, &metas, warm.source(), .{});
+    try testing.expectEqual(0, warm.requests);
+    try testing.expectEqual(st.row_groups_bloom, again.row_groups_bloom);
 
     // S3-like costs on the same file: its filters sit back to back, so reading them whole in a few large requests
     // beats a block request per filter. Same answers.
@@ -2723,6 +2736,38 @@ test "remote: big filters are read by block, each file's layout verified, and ev
         try testing.expectEqual(prune.pruneRowGroup(x, f, &metas[0]), prune.pruneRowGroup(y, f, &metas2[0]));
 }
 
+test "remote: whole filters are preferred where they stay for later queries, but not at any price" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const sf = try SynthFile.init(a, 40, 200_000);
+    const metas = [_]schema.FileMetaData{sf.meta};
+    const f = try has(&metas[0], "c", "k7-123");
+    var all: u64 = 0;
+    for (0..40) |i| all += filterLen(sf, i);
+    // Blocks take a third of the time that whole filters do, and in the last case a sixth. The filters are read in
+    // several waves: with less room than all need, the first ones may come whole.
+    const Case = struct { request_bytes: u64, room: u64, least: u64, most: u64 };
+    var ruled_out: ?usize = null;
+    for ([_]Case{
+        .{ .request_bytes = 128 << 10, .room = 0, .least = 0, .most = all / 100 },
+        .{ .request_bytes = 128 << 10, .room = all / 40, .least = 0, .most = all / 100 },
+        .{ .request_bytes = 128 << 10, .room = all - 1, .least = all / 40, .most = all - all / 40 },
+        .{ .request_bytes = 128 << 10, .room = all, .least = all, .most = all },
+        .{ .request_bytes = 64 << 10, .room = all, .least = 0, .most = all / 100 },
+    }) |case| {
+        errdefer std.debug.print("{any}\n", .{case});
+        clearAbsent(&metas);
+        const cost: Cost = .{ .request_bytes = case.request_bytes, .concurrency = 8, .max_request = 24 << 20 };
+        var remote: FakeRemote = .{ .files = &.{sf.bytes}, .cost = cost, .room = case.room };
+        const st = try load(a, testing.allocator, f, &metas, remote.source(), .{});
+        errdefer std.debug.print("{d} bytes\n", .{remote.bytes});
+        try testing.expect(case.least <= remote.bytes and remote.bytes <= case.most);
+        if (case.room > 0) try testing.expect(remote.retained <= case.room);
+        if (ruled_out) |n| try testing.expectEqual(n, st.row_groups_bloom) else ruled_out = st.row_groups_bloom;
+    }
+}
+
 test "remote: a forged header layout voids the blocks it located" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -2733,7 +2778,7 @@ test "remote: a forged header layout voids the blocks it located" {
     const metas = [_]schema.FileMetaData{sf.meta};
     // Cheap requests, so the blocks are what gets read. A whole filter would still parse: the extra field is skipped.
     var remote: FakeRemote = .{ .files = &.{sf.bytes}, .cost = .{ .request_bytes = 4 << 10, .concurrency = 8 } };
-    const f = try parser.parse(a, "c = 'zz-not-there'", &metas[0], null);
+    const f = try has(&metas[0], "c", "zz-not-there");
     _ = try load(a, testing.allocator, f, &metas, remote.source(), .{});
     try testing.expect(remote.block_reads > 0);
     for (metas[0].row_groups.items) |*rg| try testing.expect(prune.pruneRowGroup(rg, f, &metas[0]) != .skip);
@@ -2755,7 +2800,7 @@ test "remote: a first wave that prunes nothing leaves the other filters unread" 
     }
     const metas = [_]schema.FileMetaData{sf.meta};
     var remote: FakeRemote = .{ .files = &.{sf.bytes} };
-    const f = try parser.parse(a, "c = 'k1-1'", &metas[0], null);
+    const f = try has(&metas[0], "c", "k1-1");
     const st = try load(a, testing.allocator, f, &metas, remote.source(), .{});
     try testing.expect(st.bloom_stopped);
     try testing.expectEqual(@as(usize, 8), st.filters);
@@ -2790,7 +2835,7 @@ test "remote: census a contiguous rare key is one bloom round" {
     const metas = [_]schema.FileMetaData{sf.meta};
     const cut = filterOff(sf, 13);
     var remote: FakeRemote = .{ .files = &.{sf.bytes}, .cost = dispatch_cost, .suffix_start = cut };
-    const f = try parser.parse(a, "c = 'k15-0'", &metas[0], null);
+    const f = try has(&metas[0], "c", "k15-0");
     const st = try load(a, testing.allocator, f, &metas, remote.source(), .{});
     try testing.expect(!st.bloom_stopped);
     try testing.expectEqual(@as(usize, 16), st.filters);
@@ -2823,7 +2868,7 @@ test "remote: census filters inside the suffix make no bloom GET" {
     paintMaybe(sf);
     const metas = [_]schema.FileMetaData{sf.meta};
     var remote: FakeRemote = .{ .files = &.{sf.bytes}, .cost = dispatch_cost, .suffix_start = filterOff(sf, 0) };
-    const f = try parser.parse(a, "c = 'k1-1'", &metas[0], null);
+    const f = try has(&metas[0], "c", "k1-1");
     const st = try load(a, testing.allocator, f, &metas, remote.source(), .{});
     try testing.expectEqual(@as(usize, 0), remote.http_rounds);
     try testing.expectEqual(@as(usize, 0), st.requests);
@@ -2843,7 +2888,7 @@ test "remote: census a straddling run plans only its prefix" {
     const metas = [_]schema.FileMetaData{sf.meta};
     const cut = filterOff(sf, 8);
     var remote: FakeRemote = .{ .files = &.{sf.bytes}, .cost = dispatch_cost, .suffix_start = cut };
-    const f = try parser.parse(a, "c = 'k15-0'", &metas[0], null);
+    const f = try has(&metas[0], "c", "k15-0");
     const st = try load(a, testing.allocator, f, &metas, remote.source(), .{});
     try testing.expectEqual(@as(usize, 1), remote.http_rounds);
     try testing.expectEqual(@as(usize, 1), st.requests);
@@ -2862,7 +2907,7 @@ test "remote: census a scattered common key stops after eight" {
     paintMaybe(sf);
     const metas = [_]schema.FileMetaData{sf.meta};
     var remote: FakeRemote = .{ .files = &.{sf.bytes}, .cost = dispatch_cost };
-    const f = try parser.parse(a, "c = 'k1-1'", &metas[0], null);
+    const f = try has(&metas[0], "c", "k1-1");
     const st = try load(a, testing.allocator, f, &metas, remote.source(), .{});
     try testing.expect(st.bloom_stopped);
     try testing.expectEqual(@as(usize, 8), st.filters);
@@ -2881,7 +2926,7 @@ test "remote: census a window refuses a bloom gap past its limit" {
     cost.in_flight = 1;
     cost.window = len + 32;
     var remote: FakeRemote = .{ .files = &.{sf.bytes}, .cost = cost };
-    const f = try parser.parse(a, "c = 'k1-0'", &metas[0], null);
+    const f = try has(&metas[0], "c", "k1-0");
     const st = try load(a, testing.allocator, f, &metas, remote.source(), .{});
     try testing.expectEqual(@as(usize, 2), st.requests);
     try testing.expectEqual(@as(usize, 1), remote.http_rounds);
@@ -2903,7 +2948,7 @@ test "remote: an omitted filter length is sized by the shared header probe" {
     }
     const metas = [_]schema.FileMetaData{sf.meta};
     var remote: FakeRemote = .{ .files = &.{sf.bytes}, .cost = dispatch_cost };
-    const f = try parser.parse(a, "c = 'k3-0'", &metas[0], null);
+    const f = try has(&metas[0], "c", "k3-0");
     const st = try load(a, testing.allocator, f, &metas, remote.source(), .{});
     try testing.expectEqual(@as(usize, 4), st.filters);
     try testing.expect(remote.http_rounds >= 1);
@@ -2933,7 +2978,7 @@ test "remote: a contiguous run over one round is waved, and a saturated one stop
     cost.window = 1 << 20;
     const metas = [_]schema.FileMetaData{sf.meta};
     var remote: FakeRemote = .{ .files = &.{sf.bytes}, .cost = cost };
-    const rare = try parser.parse(a, "c = 'keep'", &metas[0], null);
+    const rare = try has(&metas[0], "c", "keep");
     const st = try load(a, testing.allocator, rare, &metas, remote.source(), .{});
     try testing.expect(!st.bloom_stopped);
     try testing.expectEqual(n, st.filters);
@@ -2945,7 +2990,7 @@ test "remote: a contiguous run over one round is waved, and a saturated one stop
     paintMaybe(sf);
     clearAbsent(&metas);
     var stopped: FakeRemote = .{ .files = &.{sf.bytes}, .cost = dispatch_cost };
-    const common = try parser.parse(a, "c = 'keep'", &metas[0], null);
+    const common = try has(&metas[0], "c", "keep");
     const st2 = try load(a, testing.allocator, common, &metas, stopped.source(), .{});
     try testing.expect(st2.bloom_stopped);
     try testing.expectEqual(@as(usize, 8), st2.filters);
@@ -2960,7 +3005,7 @@ test "remote: cheap runs from every file are one dispatch" {
     const sf1 = try SynthFile.init(a, 1, 64);
     const metas = [_]schema.FileMetaData{ sf0.meta, sf1.meta };
     var remote: FakeRemote = .{ .files = &.{ sf0.bytes, sf1.bytes }, .cost = dispatch_cost };
-    const f = try parser.parse(a, "c = 'k0-0'", &metas[0], null);
+    const f = try has(&metas[0], "c", "k0-0");
     const st = try load(a, testing.allocator, f, &metas, remote.source(), .{});
     try testing.expectEqual(@as(usize, 1), remote.http_rounds);
     try testing.expectEqual(@as(usize, 2), st.filters);
@@ -2983,7 +3028,7 @@ test "remote: a straddling filter is one buffer of its length" {
     var cost = dispatch_cost;
     cost.window = charged;
     var remote: FakeRemote = .{ .files = &.{sf.bytes}, .cost = cost, .suffix_start = cut };
-    const f = try parser.parse(a, "c = 'keep'", &metas[0], null);
+    const f = try has(&metas[0], "c", "keep");
     const st = try load(a, testing.allocator, f, &metas, remote.source(), .{});
     try testing.expectEqual(@as(usize, 2), st.filters);
     try testing.expectEqual(@as(usize, 1), remote.http_rounds);
@@ -3012,7 +3057,7 @@ test "remote: a filter larger than the window is not read" {
     var cost = dispatch_cost;
     cost.window = filterLen(sf, 0) / 2;
     var remote: FakeRemote = .{ .files = &.{sf.bytes}, .cost = cost };
-    const f = try parser.parse(a, "c = 'keep'", &metas[0], null);
+    const f = try has(&metas[0], "c", "keep");
     const st = try load(a, testing.allocator, f, &metas, remote.source(), .{});
     try testing.expectEqual(@as(usize, 0), st.filters);
     try testing.expectEqual(@as(usize, 1), st.bloom_skipped_oversize);
@@ -3035,7 +3080,7 @@ test "remote: omitted lengths are sized before a wave is admitted" {
     var cost = dispatch_cost;
     cost.window = flen;
     var remote: FakeRemote = .{ .files = &.{sf.bytes}, .cost = cost };
-    const f = try parser.parse(a, "c = 'keep'", &metas[0], null);
+    const f = try has(&metas[0], "c", "keep");
     const st = try load(a, testing.allocator, f, &metas, remote.source(), .{});
     try testing.expectEqual(n, st.filters);
     try testing.expectEqual(@as(usize, 0), st.bloom_skipped_oversize);
@@ -3057,7 +3102,7 @@ test "remote: a warm cache hit is copied into the wave and charged" {
     var cost = dispatch_cost;
     cost.window = filterLen(sf, 0);
     var remote: FakeRemote = .{ .files = &.{sf.bytes}, .cost = cost, .cached = cached };
-    const f = try parser.parse(a, "c = 'keep'", &metas[0], null);
+    const f = try has(&metas[0], "c", "keep");
     const st = try load(a, testing.allocator, f, &metas, remote.source(), .{});
     try testing.expectEqual(n, st.filters);
     try testing.expectEqual(n, remote.cache_copies);
@@ -3092,7 +3137,7 @@ test "remote: a vanished cache hit allocates the plain-miss buffer" {
     vt.has_cached = Seam.yes;
     vt.copy_cached = Seam.miss;
     const src: Source = .{ .ctx = &remote, .vtable = &vt, .cost = cost };
-    const f = try parser.parse(a, "c = 'keep'", &metas[0], null);
+    const f = try has(&metas[0], "c", "keep");
     var wave_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer wave_state.deinit();
     var stats: Stats = .{};
@@ -3130,7 +3175,7 @@ test "remote: a suffix-served column is planned once per wave" {
     const sf = try SynthFile.init(a, n, 8);
     const metas = [_]schema.FileMetaData{sf.meta};
     var remote: FakeRemote = .{ .files = &.{sf.bytes}, .cost = dispatch_cost, .suffix_start = filterOff(sf, 0) };
-    const f = try parser.parse(a, "c = 'k1-1'", &metas[0], null);
+    const f = try has(&metas[0], "c", "k1-1");
     const st = try load(a, testing.allocator, f, &metas, remote.source(), .{});
     try testing.expectEqual(n, st.filters);
     try testing.expectEqual(@as(usize, 0), st.requests);
@@ -3145,7 +3190,7 @@ test "remote: a suffix-served column is planned once per wave" {
     var one_cost = dispatch_cost;
     one_cost.window = filterLen(wide, 0);
     var remote2: FakeRemote = .{ .files = &.{wide.bytes}, .cost = one_cost };
-    const f2 = try parser.parse(a, "c = 'keep'", &metas2[0], null);
+    const f2 = try has(&metas2[0], "c", "keep");
     const st2 = try load(a, testing.allocator, f2, &metas2, remote2.source(), .{});
     try testing.expectEqual(@as(usize, 4), st2.filters);
     try testing.expectEqual(@as(usize, 4), st2.planner_calls);
@@ -3160,6 +3205,7 @@ fn appendBloomRg(a: std.mem.Allocator, meta: *schema.FileMetaData, off: u64, fle
         .type = .BYTE_ARRAY,
         .encodings = .empty,
         .path_in_schema = path,
+        .leaf = .of(rg.columns.items.len),
         .codec = .UNCOMPRESSED,
         .num_values = 1,
         .total_uncompressed_size = 64,
@@ -3239,7 +3285,7 @@ test "remote: an oversize filter stored ahead of the small ones is the only skip
     var cost = dispatch_cost;
     cost.window = window;
     var remote: FakeRemote = .{ .files = &.{bytes.items}, .cost = cost };
-    const f = try parser.parse(a, "c = 'keep'", &metas[0], null);
+    const f = try has(&metas[0], "c", "keep");
     const st = try load(a, testing.allocator, f, &metas, remote.source(), .{ .min_wave_prune = 0 });
     try testing.expectEqual(n - 1, st.filters);
     try testing.expectEqual(@as(usize, 1), st.bloom_skipped_oversize);
@@ -3375,7 +3421,7 @@ fn checkBloomAdmission(seed: u64) !void {
         src.vtable = &vt;
     }
     const metas = [_]schema.FileMetaData{meta};
-    const f = try parser.parse(a, "c = 'keep'", &metas[0], null);
+    const f = try has(&metas[0], "c", "keep");
     const st = try load(a, testing.allocator, f, &metas, src, .{ .min_wave_prune = 0 });
     const suf: ?Span = if (suffix_start) |s| .{ .file = 0, .start = s, .end = @intCast(bytes.items.len) } else null;
     const cap: u64 = if (unbounded) std.math.maxInt(u64) else window;
@@ -3469,7 +3515,7 @@ test "remote: an AND counts each row group once" {
     // Each column fits a round. Together they do not, so they are two waves, and the count is their union.
     cost.window = col_c;
     var remote: FakeRemote = .{ .files = &.{sf.bytes}, .cost = cost };
-    const f = try parser.parse(a, "c = 'zz' AND d = 'zz'", &metas[0], null);
+    const f = try both(a, try has(&metas[0], "c", "zz"), try has(&metas[0], "d", "zz"));
     const st = try load(a, testing.allocator, f, &metas, remote.source(), .{});
     try testing.expectEqual(@as(usize, 2), remote.http_rounds);
     try testing.expectEqual(n, st.row_groups_bloom);
@@ -3530,32 +3576,55 @@ test "dictionaries prune what statistics and Bloom filters cannot, and compose w
     const fx = try openFixture(a, "ci/fixtures/parquet/bloom_keys.parquet");
     const metas = [_]schema.FileMetaData{fx.meta};
     const mapped: MappedSource = .{ .files = &.{fx.bytes} };
-    const Case = struct { e: []const u8, kept: []const usize, dict: usize };
+    const m = &metas[0];
+    const Case = struct { f: ast.Filter, kept: []const usize, dict: usize };
     const cases = [_]Case{
-        .{ .e = "cat = 'm-3'", .kept = &.{3}, .dict = 7 },
-        .{ .e = "cat = 'q-3'", .kept = &.{}, .dict = 8 },
-        .{ .e = "cat IN ('m-3', 'z-5')", .kept = &.{ 3, 5 }, .dict = 6 },
-        .{ .e = "cat = 'm-3' OR cat = 'a-6'", .kept = &.{ 3, 6 }, .dict = 6 },
+        .{ .f = try has(m, "cat", "m-3"), .kept = &.{3}, .dict = 7 },
+        .{ .f = try has(m, "cat", "q-3"), .kept = &.{}, .dict = 8 },
+        .{ .f = try hasAny(a, m, "cat", &.{ "m-3", "z-5" }), .kept = &.{ 3, 5 }, .dict = 6 },
         // AND: the Bloom filter rules out every group for the odd id first; the dictionaries are never needed.
-        .{ .e = "cat = 'm-3' AND id = 1001", .kept = &.{}, .dict = 0 },
-        .{ .e = "cat != 'm-3'", .kept = &.{ 0, 1, 2, 3, 4, 5, 6, 7 }, .dict = 0 },
+        .{ .f = try both(a, try has(m, "cat", "m-3"), try has(m, "id", 1001)), .kept = &.{}, .dict = 0 },
+        .{ .f = try hasNot(m, "cat", "m-3"), .kept = &.{ 0, 1, 2, 3, 4, 5, 6, 7 }, .dict = 0 },
     };
     // The dictionaries of a wave are scanned on however many threads; what they prove must not depend on it.
-    for ([_]usize{ 1, 3, 0 }) |threads| for (cases) |c| {
+    for ([_]usize{ 1, 3, 0 }) |threads| for (cases, 0..) |c, n| {
         for (metas[0].row_groups.items) |rg| for (rg.columns.items) |*ch| {
             ch.absent = &.{};
         };
-        const f = try parser.parse(a, c.e, &metas[0], null);
-        const st = try load(a, testing.allocator, f, &metas, mapped.source(), .{ .threads = threads });
+        const st = try load(a, testing.allocator, c.f, &metas, mapped.source(), .{ .threads = threads });
         for (metas[0].row_groups.items, 0..) |*rg, i| {
             const keep = std.mem.indexOfScalar(usize, c.kept, i) != null;
-            testing.expectEqual(keep, prune.pruneRowGroup(rg, f, &metas[0]) != .skip) catch |err| {
-                std.debug.print("{s}: row group {d}\n", .{ c.e, i });
+            testing.expectEqual(keep, prune.pruneRowGroup(rg, c.f, m) != .skip) catch |err| {
+                std.debug.print("case {d}: row group {d}\n", .{ n, i });
                 return err;
             };
         }
         try testing.expectEqual(c.dict, st.row_groups_dict);
     };
+}
+
+test "a dictionary larger than it may be is left alone, stored or opened" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const fx = try openFixture(a, "ci/fixtures/parquet/bloom_keys.parquet");
+    const metas = [_]schema.FileMetaData{fx.meta};
+    const mapped: MappedSource = .{ .files = &.{fx.bytes} };
+    const f = try has(&metas[0], "cat", "q-3");
+    var stored: u64 = 0;
+    for (metas[0].row_groups.items) |rg| for (rg.columns.items) |*ch| {
+        const cm = &ch.meta_data.?;
+        if (std.mem.eql(u8, cm.path_in_schema.items[0], "cat")) stored = @max(stored, dictionaryLen(cm).?);
+    };
+    // With its header each is longer as it is stored than what it opens to.
+    for ([_]u64{ stored, 8 }, [_]usize{ 8, 0 }) |largest, pruned| {
+        for (metas[0].row_groups.items) |rg| for (rg.columns.items) |*ch| {
+            ch.absent = &.{};
+        };
+        const st = try load(a, testing.allocator, f, &metas, mapped.source(), .{ .largest_dictionary = largest });
+        try testing.expectEqual(pruned, st.row_groups_dict);
+        try testing.expectEqual(pruned, st.dictionaries);
+    }
 }
 
 test "zpq's own dictionary chunks say they cover their values" {
@@ -3583,13 +3652,9 @@ test "zpq's own dictionary chunks say they cover their values" {
     try testing.expectEqualSlices(bool, &.{ true, true, false, true }, &found);
 }
 
-fn eqLeaf(comptime tag: std.meta.Tag(ast.Filter), v: anytype) ast.Filter {
-    return @unionInit(ast.Filter, @tagName(tag), .{ .col_idx = 0, .op = .Eq, .value = v, .stored = true });
-}
-
 test "fuzz: random values of every filterable type, written with filters, read back, never a false negative" {
     const encoder = @import("../writer/encoder.zig");
-    const filter_eval = @import("eval.zig");
+    const column_view = @import("../parquet/column_view.zig");
     var prng = std.Random.DefaultPrng.init(0xb100f);
     const r = prng.random();
     for (0..60) |round| {
@@ -3622,7 +3687,7 @@ test "fuzz: random values of every filterable type, written with filters, read b
                 return ps[rr.uintLessThan(usize, ps.len)];
             }
         }.f;
-        var col: filter_eval.Batch.Column = undefined;
+        var col: column_view.Column = undefined;
         var leaves: std.ArrayList(ast.Filter) = .empty;
         switch (physical) {
             .INT32 => {
@@ -3674,13 +3739,16 @@ test "fuzz: random values of every filterable type, written with filters, read b
             },
             else => unreachable,
         }
-        const enc = try encoder.encodeColumn(a, .{
+        const p = try encoder.plan(a, .{
             .values = col,
             .schema_elem = &elem,
             .path_in_schema = &.{"c"},
             .codec = .SNAPPY,
             .bloom_fpp = fpp,
         });
+        const pages = try a.alloc(encoder.BuiltPage, p.pageCount());
+        for (pages, 0..) |*pg, i| pg.* = try p.page(a, i);
+        const enc = try p.finish(a, pages);
         // Read side: the filter as a reader parses it, each written value keyed the way the reader keys a literal.
         const bits = bloom.bitset(enc.bloom) orelse return error.TestUnexpectedResult;
         try testing.expect(std.math.isPowerOfTwo(bits.len));
@@ -3715,7 +3783,7 @@ test "regression: one file mixing header shapes; blocks count only under their o
         for (metas[0].row_groups.items) |rg| for (rg.columns.items) |*c| {
             c.absent = &.{};
         };
-        const f = try parser.parse(a, try std.fmt.bufPrint(&buf, "c = 'k{d}-77'", .{g}), &metas[0], null);
+        const f = try has(&metas[0], "c", @as([]const u8, try std.fmt.bufPrint(&buf, "k{d}-77", .{g})));
         _ = try load(a, testing.allocator, f, &metas, remote.source(), .{});
         try testing.expect(prune.pruneRowGroup(&metas[0].row_groups.items[g], f, &metas[0]) != .skip);
     }
@@ -3739,7 +3807,7 @@ test "regression: a header whose size disagrees with the footer's length is no f
         for (metas[0].row_groups.items) |rg| for (rg.columns.items) |*c| {
             c.absent = &.{};
         };
-        const f = try parser.parse(a, try std.fmt.allocPrint(a, "id = {d}", .{2 * (8 * j + g)}), &metas[0], null);
+        const f = try has(&metas[0], "id", @as(i64, @intCast(2 * (8 * j + g))));
         const st = try load(a, testing.allocator, f, &metas, mapped.source(), .{});
         try testing.expectEqual(@as(usize, 0), st.filters);
         try testing.expect(prune.pruneRowGroup(&metas[0].row_groups.items[g], f, &metas[0]) != .skip);
@@ -3754,7 +3822,7 @@ test "regression: a footer length past any real filter is no filter" {
     for (fx.meta.row_groups.items) |rg| rg.columns.items[0].meta_data.?.bloom_filter_length = std.math.maxInt(i32);
     const metas = [_]schema.FileMetaData{fx.meta};
     var remote: FakeRemote = .{ .files = &.{fx.bytes} };
-    const f = try parser.parse(a, "id = 1001", &metas[0], null);
+    const f = try has(&metas[0], "id", 1001);
     const st = try load(a, testing.allocator, f, &metas, remote.source(), .{});
     try testing.expectEqual(@as(usize, 0), st.filters);
     try testing.expectEqual(@as(usize, 0), remote.requests);
@@ -3780,11 +3848,9 @@ test "regression: an 8000-value IN list probes in time linear in its length" {
     const a = arena_state.allocator();
     const sf = try SynthFile.init(a, 16, 2000);
     const metas = [_]schema.FileMetaData{sf.meta};
-    var expr: std.ArrayList(u8) = .empty;
-    try expr.appendSlice(a, "c IN (");
-    for (0..8000) |i| try expr.print(a, "{s}'z{d}'", .{ if (i == 0) "" else ", ", i });
-    try expr.appendSlice(a, ", 'k3-5')");
-    const f = try parser.parse(a, expr.items, &metas[0], null);
+    const values = try a.alloc([]const u8, 8001);
+    for (values, 0..) |*v, i| v.* = if (i < 8000) try std.fmt.allocPrint(a, "z{d}", .{i}) else "k3-5";
+    const f = try hasAny(a, &metas[0], "c", values);
     var remote: FakeRemote = .{ .files = &.{sf.bytes}, .cost = .{ .request_bytes = 4 << 10, .concurrency = 8 } };
     const t0 = nowMonoNs();
     _ = try load(a, testing.allocator, f, &metas, remote.source(), .{});
@@ -3848,4 +3914,70 @@ test "scanDictionary: the lane-wise scan of a fixed-width dictionary finds exact
             if (count > 0) try testing.expect(!scanDictionary(values[0 .. count * w], count - 1, slot, &want, &got));
         }
     }
+}
+
+test "a filter that reaches into the footer or past it rules nothing out, in memory and remote" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    // Not one byte is read of it but its header, so the bytes behind it may be anything.
+    const Remote = struct {
+        bytes: []const u8,
+        beyond: bool = false,
+
+        fn source(r: *@This()) Source {
+            return .{ .ctx = r, .vtable = &.{ .read = read, .read_into = readInto, .size = size }, .cost = .{ .request_bytes = 1 << 20 } };
+        }
+        fn size(ctx: *anyopaque, _: u32) u64 {
+            const r: *@This() = @ptrCast(@alignCast(ctx));
+            return pagesEnd(r.bytes, r.bytes.len);
+        }
+        fn read(ctx: *anyopaque, arena: std.mem.Allocator, spans: []const Span, out: [][]const u8) anyerror!void {
+            const into = try arena.alloc([]u8, spans.len);
+            for (spans, into, out) |s, *own, *o| {
+                own.* = try arena.alloc(u8, @intCast(s.len()));
+                o.* = own.*;
+            }
+            return readInto(ctx, arena, spans, into);
+        }
+        fn readInto(ctx: *anyopaque, _: std.mem.Allocator, spans: []const Span, into: [][]u8) anyerror!void {
+            const r: *@This() = @ptrCast(@alignCast(ctx));
+            for (spans, into) |s, dest| {
+                if (s.end > pagesEnd(r.bytes, r.bytes.len)) {
+                    r.beyond = true;
+                    continue;
+                }
+                @memcpy(dest, r.bytes[@intCast(s.start)..@intCast(s.end)]);
+            }
+        }
+    };
+    for ([_]u32{ 32, 64, 96, 1 << 20, 32 << 20 }) |claimed| for ([_]bool{ true, false }) |has_length| {
+        errdefer std.debug.print("{d} bytes, length {}\n", .{ claimed, has_length });
+        var file = try SynthFile.initSolid(a, 1, 32);
+        const cm = &file.meta.row_groups.items[0].columns.items[0].meta_data.?;
+        var bytes: std.ArrayList(u8) = .empty;
+        try bytes.appendNTimes(a, 'x', 100);
+        var buf: [bloom.max_header_bytes]u8 = undefined;
+        const header = bloom.writeHeader(claimed, &buf);
+        cm.bloom_filter_offset = @intCast(bytes.items.len);
+        cm.bloom_filter_length = if (has_length) @intCast(header.len + claimed) else null;
+        // 64 bytes of the filter are there, and no value is in them. A footer of zeros would go on with it.
+        try bytes.appendSlice(a, header);
+        try bytes.appendNTimes(a, 0, 64 + 200);
+        try bytes.appendSlice(a, &.{ 200, 0, 0, 0 });
+        try bytes.appendSlice(a, "PAR1");
+        const metas: []const schema.FileMetaData = &.{file.meta};
+        const filter: ast.Filter = .{ .string = .{ .col_idx = 0, .op = .Eq, .value = "keep", .stored = true } };
+        const rg = &file.meta.row_groups.items[0];
+        const real = claimed <= 64;
+        const mapped: MappedSource = .{ .files = &.{bytes.items} };
+        var remote: Remote = .{ .bytes = bytes.items };
+        for ([_]Source{ mapped.source(), remote.source() }) |src| {
+            rg.columns.items[0].absent = &.{};
+            const st = try load(a, testing.allocator, filter, metas, src, .{});
+            try testing.expectEqual(@intFromBool(real), st.filters);
+            try testing.expectEqual(real, prune.pruneRowGroup(rg, filter, &file.meta) == .skip);
+        }
+        try testing.expect(!remote.beyond);
+    };
 }

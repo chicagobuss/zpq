@@ -45,6 +45,7 @@ pub const StatsColumn = struct {
             .type = elem.type.?,
             .encodings = .empty,
             .path_in_schema = path,
+            .leaf = .of(0),
             .codec = .UNCOMPRESSED,
             .num_values = 100,
             .total_uncompressed_size = 0,
@@ -88,4 +89,10 @@ pub fn statsLeaf(t: schema.Type) schema.SchemaElement {
         .precision = null,
         .field_id = null,
     };
+}
+
+/// Read a whole file for tests: `pub` so other modules' tests can load parquet-testing fixtures. A missing file is
+/// `error.FileNotFound`, which those tests turn into a skip.
+pub fn readFileSlice(path: []const u8, allocator: std.mem.Allocator) ![]u8 {
+    return @import("../../local_fs.zig").readFile(allocator, path);
 }

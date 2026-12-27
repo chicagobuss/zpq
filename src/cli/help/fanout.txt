@@ -1,0 +1,38 @@
+zpq fanout: run one query on many AWS Lambda workers
+
+  zpq fanout --function NAME[:VERSION] --sql "SELECT ... FROM 's3://...'"
+  zpq fanout --function NAME[:VERSION] --input s3://... --aggregate EXPRS
+
+Each worker takes some of the row groups. zpq puts their parts together and
+prints the answer as JSON. The function has to run zpq-lambda, built from the
+same version as this zpq.
+
+What to ask:
+      --sql SQL               Run this SQL. It names its files itself.
+      --input URL             Read this file. Repeat it for more.
+      --aggregate EXPRS       "sum(x) AS total, count(*) AS n".
+      --group-by EXPRS        Aggregate each group by itself.
+      --filter EXPR           Keep the rows for which EXPR is true.
+      --order-by EXPRS        Sort the answer.
+      --limit N               Give at most N rows.
+      --request JSON          Send the workers this request instead.
+
+Who does the work:
+      --function NAME         The Lambda function, with a version if you like.
+                              Default: zpq-worker.
+      --region REGION         Default: AWS_REGION, then AWS_DEFAULT_REGION.
+      --workers N             Split the query in N parts. Without it, zpq
+                              decides by the size of the files.
+      --concurrency N         Run at most N workers at once, 1 to 256. Default:
+                              128.
+      --counts N,...          How many row groups each file has. This only helps
+                              to share the work evenly.
+      --endpoint URL          Call this address instead of AWS, for tests on
+                              your machine. Repeat it for more.
+      --sign-endpoints        Sign the calls to --endpoint as AWS wants it.
+
+Memory and trust:
+      --max-memory SIZE       What zpq may hold here while it puts the parts
+                              together. Default: 384 MiB.
+      --scan-all              Have the workers test every row, whatever the
+                              files' metadata says can be skipped.

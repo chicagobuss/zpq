@@ -25,7 +25,7 @@ The form applies wherever a value leaves as text: rows (`--format ndjson` / `jso
 results, libzpq's SQL NDJSON and the Lambda's `agg` response. It is chosen from the column a value passes through
 unchanged: a bare column, an alias of one, a GROUP BY key that is a column, or a min/max of one. A computed string
 (`CASE ... THEN 'x'`, concatenation) is text. Filters, ordering and min/max compare the stored bytes, unsigned,
-whatever the printed form. `--explain` prints names and counts, never values; `zpq inspect` prints statistics bounds
+whatever the printed form. `--explain` prints names, counts and the constants written in the query itself, never values from a file; `zpq inspect` prints statistics bounds
 that are not valid STRING text as hex.
 
 In CSV (`--format csv`) a value JSON prints as a string is that field's text, a UUID unquoted; one JSON prints as an
@@ -33,6 +33,7 @@ object is that object's JSON text, in a quoted field: `"{""base64"":""/wA=""}"`.
 
 A STRING, ENUM or JSON value that is not valid UTF-8 makes the file invalid. zpq fails with an error naming the column
 (exit 1) rather than print a replacement; streamed rows before it may already be on stdout, as with any read error.
-A UUID that is not 16 bytes or an INTERVAL that is not 12 is refused the same way. Parquet output (`-o`) writes the
+A UUID that is not 16 bytes or an INTERVAL that is not 12 is refused before execution as `UnsupportedColumn` (exit 2).
+Parquet output (`-o`) writes the
 bytes and annotation of a value that passes a column through unchanged and is not affected; a computed string, as a
 row, a GROUP BY key or a min/max, is written as STRING, as it prints.

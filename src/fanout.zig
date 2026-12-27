@@ -1,6 +1,6 @@
 //! Shared CLI/Lambda coordinator entry point. Only the Invoke adapter knows Lambda transport.
 const std = @import("std");
-const coordinator = @import("engine/fanout.zig");
+pub const coordinator = @import("coordinator.zig");
 const invoke = @import("io/invoke.zig");
 const memory = @import("core/memory.zig");
 const clock = @import("clock.zig");
@@ -12,7 +12,7 @@ pub const Event = struct {
     endpoints: []const []const u8 = &.{},
     region: ?[]const u8 = null,
     sign_endpoints: bool = false,
-    workers: usize = 32,
+    workers: ?usize = null,
     concurrency: usize = 128,
     request: std.json.Value,
     counts: ?[]const u64 = null,
@@ -28,17 +28,48 @@ pub fn isCoordinator(a: std.mem.Allocator, body: []const u8) bool {
 }
 
 pub fn handle(io: std.Io, gpa: std.mem.Allocator, env: std.process.Environ, pool: *invoke.Pool, body: []const u8) ![]u8 {
-    var budget: memory.SharedBudget = .{ .limit = 512 << 20 };
-    var charged: memory.Charged = .{ .child = gpa, .budget = &budget };
-    return handleOver(io, gpa, env, pool, body, charged.allocator()) catch |err| return charged.refusal(err);
+    return handleLimited(io, gpa, env, pool, body, null);
 }
-fn handleOver(io: std.Io, gpa: std.mem.Allocator, env: std.process.Environ, pool: *invoke.Pool, body: []const u8, backing: std.mem.Allocator) ![]u8 {
+
+/// Use the Lambda allowance from discoverAvailableMemory. The coordinator opens no files and needs no footer cache.
+fn coordinatorLimit(env: std.process.Environ, maximum: ?usize) usize {
+    if (@import("core/system.zig").getLambdaMemory(env)) |bytes| return @min(bytes, maximum orelse bytes);
+    return maximum orelse 384 << 20;
+}
+
+/// Lambda reserves a quarter of its tier for the process. The CLI defaults to the same allowance as a 512 MiB tier.
+pub fn handleLimited(
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    env: std.process.Environ,
+    pool: *invoke.Pool,
+    body: []const u8,
+    max_memory: ?usize,
+) ![]u8 {
+    const limit = coordinatorLimit(env, max_memory);
+    var budget: memory.SharedBudget = .{ .limit = limit };
+    var charged: memory.Charged = .{ .child = gpa, .budget = &budget, .maps_large = true };
+    return handleOver(io, gpa, env, pool, body, &charged) catch |err| return charged.refusal(err);
+}
+fn handleOver(
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    env: std.process.Environ,
+    pool: *invoke.Pool,
+    body: []const u8,
+    charged: *memory.Charged,
+) ![]u8 {
+    const backing = charged.allocator();
     pool.beginRequest(io);
+    errdefer {
+        if (pool.worker_reason.len == 0) pool.coordinator_limit = charged.budget.limit;
+    }
     const started = clock.monoNs();
     var arena = std.heap.ArenaAllocator.init(backing);
     defer arena.deinit();
     const a = arena.allocator();
     const event = try std.json.parseFromSliceLeaky(Event, a, body, .{ .parse_numbers = false });
+    if (event.request != .object) return error.UnsupportedFanoutQuery;
     const region = event.region orelse envValue(env, "AWS_REGION") orelse envValue(env, "AWS_DEFAULT_REGION");
     // Local endpoints need no region; function path construction still has one uniform contract.
     if (event.counts != null and event.row_group_counts != null) return error.ConflictingCounts;
@@ -52,14 +83,18 @@ fn handleOver(io: std.Io, gpa: std.mem.Allocator, env: std.process.Environ, pool
     const ready_ns = clock.monoNs();
     const before = pool.connections.snapshotStats();
     const retries_before = pool.snapshotRetries();
-    var out = try coordinator.run(a, backing, client.transport(), event.request, .{
-        .workers = event.workers,
-        .concurrency = event.concurrency,
-        .counts = event.counts orelse event.row_group_counts,
-        .order_by = event.order_by,
-        .limit = event.limit,
-        .changed_input = &pool.changed_input,
-    });
+    var rows: []const u8 = undefined;
+    var out = out: {
+        const report = try coordinator.run(a, charged, &client, event.request, .{
+            .workers = event.workers,
+            .concurrency = event.concurrency,
+            .counts = event.counts orelse event.row_group_counts,
+            .order_by = event.order_by,
+            .limit = event.limit,
+        });
+        rows = report.rows;
+        break :out report.stats;
+    };
     const after = pool.connections.snapshotStats();
     var transport: std.json.Value = .{ .object = .{} };
     const retries_after = pool.snapshotRetries();
@@ -78,10 +113,15 @@ fn handleOver(io: std.Io, gpa: std.mem.Allocator, env: std.process.Environ, pool
     try out.object.put(a, "transport", transport);
     try out.object.put(a, "coordinator_setup_ms", .{ .float = @as(f64, @floatFromInt(ready_ns - started)) / 1e6 });
     try out.object.put(a, "e2e_ms", .{ .float = @as(f64, @floatFromInt(clock.monoNs() - started)) / 1e6 });
-    return std.json.Stringify.valueAlloc(gpa, out, .{});
+    const wire = try std.json.Stringify.valueAlloc(backing, coordinator.Report{ .stats = out, .rows = rows }, .{});
+    defer backing.free(wire);
+    // The caller owns the final copy. Charge it until ownership passes out of this request.
+    const held = charged.budget.drawExact(wire.len) orelse return error.ExceededMemoryBudget;
+    defer charged.budget.release(held);
+    return gpa.dupe(u8, wire);
 }
 
-test "fanout event: legacy count hints decode and conflicting aliases refuse before endpoint I/O" {
+test "fanout event: count hints decode by either name and conflicting aliases refuse before endpoint I/O" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const event = try std.json.parseFromSliceLeaky(Event, arena.allocator(), "{\"request\":{},\"row_group_counts\":[8]}", .{});
@@ -90,4 +130,46 @@ test "fanout event: legacy count hints decode and conflicting aliases refuse bef
     try pool.init(std.testing.allocator);
     defer pool.deinit();
     try std.testing.expectError(error.ConflictingCounts, handle(std.testing.io, std.testing.allocator, .empty, &pool, "{\"endpoints\":[\"invalid\"],\"request\":{},\"counts\":[8],\"row_group_counts\":[8]}"));
+}
+
+test "fanout handler refuses a request without inputs before connecting" {
+    const t = std.testing;
+    var pool: invoke.Pool = undefined;
+    try pool.init(t.allocator);
+    defer pool.deinit();
+    const body = "{\"endpoints\":[\"http://127.0.0.1:1\"],\"request\":{\"join\":{}}}";
+    try t.expectError(error.NoWorkersOrInputs, handle(t.io, t.allocator, .empty, &pool, body));
+}
+
+test "fanout reports the coordinator allowance only when its own budget runs out" {
+    var pool: invoke.Pool = undefined;
+    try pool.init(std.testing.allocator);
+    defer pool.deinit();
+    const result = handleLimited(std.testing.io, std.testing.allocator, .empty, &pool, "{\"request\":{}}", 1);
+    try std.testing.expectError(error.ExceededMemoryBudget, result);
+    var buf: [256]u8 = undefined;
+    const said = pool.errorMessage(std.testing.io, error.ExceededMemoryBudget, &buf);
+    try std.testing.expect(std.mem.indexOf(u8, said, "1 byte") != null);
+    try std.testing.expect(std.mem.indexOf(u8, said, "coordinator") != null);
+    pool.beginRequest(std.testing.io);
+    try std.testing.expect(pool.coordinator_limit == null);
+}
+
+test "fanout coordinator uses the Lambda allowance or the CLI memory limit" {
+    const t = std.testing;
+    try t.expectEqual(384 << 20, coordinatorLimit(.empty, null));
+    try t.expectEqual(1024 << 20, coordinatorLimit(.empty, 1024 << 20));
+    if (@import("builtin").os.tag == .windows) return;
+    for ([_]struct { [*:0]const u8, usize }{
+        .{ "AWS_LAMBDA_FUNCTION_MEMORY_SIZE=512", 384 << 20 },
+        .{ "AWS_LAMBDA_FUNCTION_MEMORY_SIZE=1024", 768 << 20 },
+        .{ "AWS_LAMBDA_FUNCTION_MEMORY_SIZE=2048", 1536 << 20 },
+    }) |case| {
+        const lines = [_:null]?[*:0]const u8{case[0]};
+        const env: std.process.Environ = .{ .block = .{ .slice = &lines } };
+        try t.expectEqual(case[1], coordinatorLimit(env, null));
+        try t.expectEqual(@import("core/system.zig").discoverAvailableMemory(env), coordinatorLimit(env, null));
+        try t.expectEqual(128 << 20, coordinatorLimit(env, 128 << 20));
+        try t.expectEqual(case[1], coordinatorLimit(env, 2048 << 20));
+    }
 }

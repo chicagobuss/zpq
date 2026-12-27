@@ -1,0 +1,70 @@
+name: Answers
+on:
+  push:
+    branches: [main, 'land/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# The commit tier draws seed 70. This step draws the day's seed, so landings cover more shapes over time.
+env:
+  MIXED_FILES: 'on'
+
+jobs:
+  answers:
+    runs-on: ${{ github.server_url == 'https://github.com' && 'ubuntu-latest' || 'zpq-answers' }}
+    timeout-minutes: 110
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Toolchain
+        run: |
+          if [ -x /opt/zig/zig ]; then
+            echo /opt/zig >> "$GITHUB_PATH"
+            mkdir -p ~/.cache/zpq-duckdb2
+            ln -sfnT /opt/duckdb ~/.cache/zpq-duckdb2/bin-2.0.1
+            echo "ZIG_LOCAL_CACHE_DIR=$HOME/.cache/answers-local" >> "$GITHUB_ENV"
+          else
+            mkdir -p "$RUNNER_TEMP/zig"
+            curl -fsSLo "$RUNNER_TEMP/zig.tar.xz" https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz
+            tar -xJf "$RUNNER_TEMP/zig.tar.xz" --strip-components=1 -C "$RUNNER_TEMP/zig"
+            echo "$RUNNER_TEMP/zig" >> "$GITHUB_PATH"
+            mkdir -p ~/.cache/zpq-duckdb2/bin-2.0.1
+            cd ~/.cache/zpq-duckdb2
+            curl -fsSLo cli.tar.gz https://github.com/duckdb/duckdb/releases/download/v2.0.1/duckdb-cli-linux-amd64.tar.gz
+            echo "b676268be4d39e4e41a904442c9796c9914e645cc085c7505f048f2c992b5eca  cli.tar.gz" | sha256sum -c -
+            tar -xzf cli.tar.gz -C bin-2.0.1 duckdb
+          fi
+      - name: Oracle
+        run: echo "$HOME/.cache/zpq-duckdb2/bin-2.0.1" >> "$GITHUB_PATH"
+      - name: Commit tier
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(zig version)" = 0.17.1
+          zig build check check-binaries -Dtier=commit -j10 --maxrss 12884901888 || {
+            # Passing self-tests deliberately print FAIL for negative examples.
+            for receipt in zig-out/receipts/*.json; do
+              if jq -e '.timed_out or .rc != 0 or .counts.failed > 0' "$receipt" >/dev/null; then
+                grep -ah '^FAIL ' "${receipt%.json}.log" | head -20 || true
+              fi
+            done
+            exit 1
+          }
+      - name: Mixed files
+        if: env.MIXED_FILES == 'on'
+        run: |
+          .venv/bin/python tools/check/mixed_files.py --short --check "$PWD/zig-out/bin/zpq-check" \
+            --zpq "$PWD/zig-out/bin/zpq" --workdir zig-out/mixed-draw
+      - name: Typed values
+        # About a minute. The limit ends a hang, so it leaves room for a busy machine.
+        run: |
+          timeout -k 20 300 .venv/bin/python tools/check/typed_values.py --short --check "$PWD/zig-out/bin/zpq-check" \
+            --zpq "$PWD/zig-out/bin/zpq" --workdir zig-out/typed-draw
+      - name: TPC answers
+        run: |
+          .venv/bin/python tools/check/test_answer_gate.py
+          .venv/bin/python tools/check/tpc_answers.py --check --generate \
+            --checker "$PWD/zig-out/bin/zpq-check" --zpq "$PWD/zig-out/bin/zpq" \
+            --python "$PWD/.venv/bin/python" --data "$PWD/zig-out/tpc/data" --out "$PWD/zig-out/tpc"

@@ -1,5 +1,6 @@
 const std = @import("std");
 const thrift = @import("thrift.zig");
+const limits = @import("limits.zig");
 
 /// Capacity worth reserving before a thrift list has been validated.
 ///
@@ -472,6 +473,211 @@ pub const SchemaElement = struct {
         return la == .DECIMAL or std.meta.eql(la, lb);
     }
 
+    /// Whether this is the format's null type: a column that holds nothing but NULLs.
+    pub fn isNullType(self: *const SchemaElement) bool {
+        const lt = self.logical_type orelse return false;
+        if (lt != .UNKNOWN) return false;
+        // An annotation this reader does not interpret reads as UNKNOWN too.
+        return @backingInt(self.rawLogicalType() orelse return true) == 11;
+    }
+
+    /// Whether a chunk of this element holds other bits than one of `to` would for the same values.
+    pub fn converts(from: *const SchemaElement, to: *const SchemaElement) bool {
+        // Its physical type says nothing, and a value in it is an error.
+        if (from.isNullType()) return !to.isNullType();
+        if (from.type != to.type or from.type_length != to.type_length) return true;
+        const kind = @import("parquet/decimal.zig").kindFromSchema;
+        const a = kind(from) orelse {
+            // An integer is no DECIMAL's unscaled value. To another integer type its bits stay, unless it is a
+            // UBIGINT past the BIGINT maximum: those are checked.
+            return kind(to) != null or (isUnsignedInt64(from.*) and !isUnsignedInt64(to.*));
+        };
+        return a.scale != (kind(to) orelse return true).scale;
+    }
+
+    /// The statistics order zpq computes for a column of this element, or `.none` when zpq writes no bounds.
+    /// Switches exhaustively over `Type`, `LogicalType`, and `ConvertedType` so a newly added type starts with
+    /// no bounds until its order is explicitly added here.
+    pub const BoundOrder = enum {
+        none,
+        boolean,
+        i32,
+        u32,
+        i64,
+        u64,
+        f16,
+        f32,
+        f64,
+        unsigned_bytes,
+        decimal_bytes,
+
+        pub fn hasOrder(self: BoundOrder) bool {
+            return self != .none;
+        }
+
+        pub fn isFloat(self: BoundOrder) bool {
+            return self == .f16 or self == .f32 or self == .f64;
+        }
+    };
+
+    pub fn boundOrder(self: *const SchemaElement) BoundOrder {
+        const phys = self.type orelse return .none;
+        // INTERVAL has no LogicalType equivalent and has undefined sort order in the Parquet spec.
+        if (self.converted_type == .INTERVAL) return .none;
+        return switch (phys) {
+            .BOOLEAN => if (self.logical_type == null and self.converted_type == null) .boolean else .none,
+            .FLOAT => if (self.logical_type == null and self.converted_type == null) .f32 else .none,
+            .DOUBLE => if (self.logical_type == null and self.converted_type == null) .f64 else .none,
+            .INT96 => .none,
+            .INT32 => if (self.logical_type) |lt| switch (lt) {
+                .INTEGER => |it| if (it.bitWidth == 8 or it.bitWidth == 16 or it.bitWidth == 32)
+                    (if (it.isSigned) .i32 else .u32)
+                else
+                    .none,
+                .DATE, .DECIMAL => .i32,
+                .TIME => |tm| if (tm.unit == .MILLIS) .i32 else .none,
+                .STRING, .MAP, .LIST, .ENUM, .TIMESTAMP, .UNKNOWN, .JSON, .BSON, .UUID, .FLOAT16 => .none,
+            } else if (self.converted_type) |ct| switch (ct) {
+                .INT_8, .INT_16, .INT_32, .DATE, .TIME_MILLIS, .DECIMAL => .i32,
+                .UINT_8, .UINT_16, .UINT_32 => .u32,
+                .UTF8,
+                .MAP,
+                .MAP_KEY_VALUE,
+                .LIST,
+                .ENUM,
+                .TIME_MICROS,
+                .TIMESTAMP_MILLIS,
+                .TIMESTAMP_MICROS,
+                .UINT_64,
+                .INT_64,
+                .JSON,
+                .BSON,
+                .INTERVAL,
+                => .none,
+            } else .i32,
+            .INT64 => if (self.logical_type) |lt| switch (lt) {
+                .INTEGER => |it| if (it.bitWidth == 64)
+                    (if (it.isSigned) .i64 else .u64)
+                else
+                    .none,
+                .DECIMAL, .TIMESTAMP => .i64,
+                .TIME => |tm| if (tm.unit == .MICROS or tm.unit == .NANOS) .i64 else .none,
+                .STRING, .MAP, .LIST, .ENUM, .DATE, .UNKNOWN, .JSON, .BSON, .UUID, .FLOAT16 => .none,
+            } else if (self.converted_type) |ct| switch (ct) {
+                .INT_64, .TIME_MICROS, .TIMESTAMP_MILLIS, .TIMESTAMP_MICROS, .DECIMAL => .i64,
+                .UINT_64 => .u64,
+                .UTF8,
+                .MAP,
+                .MAP_KEY_VALUE,
+                .LIST,
+                .ENUM,
+                .DATE,
+                .TIME_MILLIS,
+                .UINT_8,
+                .UINT_16,
+                .UINT_32,
+                .INT_8,
+                .INT_16,
+                .INT_32,
+                .JSON,
+                .BSON,
+                .INTERVAL,
+                => .none,
+            } else .i64,
+            .BYTE_ARRAY => if (self.logical_type) |lt| switch (lt) {
+                .STRING, .ENUM, .JSON, .BSON => .unsigned_bytes,
+                .DECIMAL => .decimal_bytes,
+                .MAP, .LIST, .DATE, .TIME, .TIMESTAMP, .INTEGER, .UNKNOWN, .UUID, .FLOAT16 => .none,
+            } else if (self.converted_type) |ct| switch (ct) {
+                .UTF8, .ENUM, .JSON, .BSON => .unsigned_bytes,
+                .DECIMAL => .decimal_bytes,
+                .MAP,
+                .MAP_KEY_VALUE,
+                .LIST,
+                .DATE,
+                .TIME_MILLIS,
+                .TIME_MICROS,
+                .TIMESTAMP_MILLIS,
+                .TIMESTAMP_MICROS,
+                .UINT_8,
+                .UINT_16,
+                .UINT_32,
+                .UINT_64,
+                .INT_8,
+                .INT_16,
+                .INT_32,
+                .INT_64,
+                .INTERVAL,
+                => .none,
+            } else .unsigned_bytes,
+            .FIXED_LEN_BYTE_ARRAY => blk: {
+                const len = self.type_length orelse break :blk .none;
+                if (len <= 0) break :blk .none;
+                break :blk if (self.logical_type) |lt| switch (lt) {
+                    .UUID => if (len == 16) .unsigned_bytes else .none,
+                    .FLOAT16 => if (len == 2) .f16 else .none,
+                    .DECIMAL => .decimal_bytes,
+                    .STRING, .MAP, .LIST, .ENUM, .DATE, .TIME, .TIMESTAMP, .INTEGER, .UNKNOWN, .JSON, .BSON => .none,
+                } else if (self.converted_type) |ct| switch (ct) {
+                    .DECIMAL => .decimal_bytes,
+                    .UTF8,
+                    .MAP,
+                    .MAP_KEY_VALUE,
+                    .LIST,
+                    .ENUM,
+                    .DATE,
+                    .TIME_MILLIS,
+                    .TIME_MICROS,
+                    .TIMESTAMP_MILLIS,
+                    .TIMESTAMP_MICROS,
+                    .UINT_8,
+                    .UINT_16,
+                    .UINT_32,
+                    .UINT_64,
+                    .INT_8,
+                    .INT_16,
+                    .INT_32,
+                    .INT_64,
+                    .JSON,
+                    .BSON,
+                    .INTERVAL,
+                    => .none,
+                } else .unsigned_bytes;
+            },
+        };
+    }
+
+    /// The `ColumnOrder` union member zpq declares for a column it encodes itself: 0 (empty union) when zpq
+    /// writes no bounds for this element.
+    /// Whether the deprecated `Statistics.min`/`max` pair uses the same order as this column's type-defined order.
+    pub fn deprecatedOrderIsTypeOrder(self: *const SchemaElement) bool {
+        return switch (self.boundOrder()) {
+            .boolean, .i32, .i64, .f32, .f64 => blk: {
+                const phys = self.type orelse break :blk false;
+                const dec_prec: ?i32 = if (self.logical_type) |lt| switch (lt) {
+                    .DECIMAL => |d| d.precision,
+                    else => if (self.converted_type == .DECIMAL) self.precision else null,
+                } else if (self.converted_type == .DECIMAL) self.precision else null;
+                const is_dec = (if (self.logical_type) |lt| lt == .DECIMAL else false) or self.converted_type == .DECIMAL;
+                if (is_dec) {
+                    const prec = dec_prec orelse break :blk false;
+                    const max_prec: i32 = if (phys == .INT32) 9 else if (phys == .INT64) 18 else break :blk false;
+                    if (prec <= 0 or prec > max_prec) break :blk false;
+                }
+                break :blk true;
+            },
+            .u32, .u64, .f16, .unsigned_bytes, .decimal_bytes, .none => false,
+        };
+    }
+
+    /// Whether zpq writes or accepts a split-block Bloom filter for a column of this element.
+    pub fn supportsBloom(self: *const SchemaElement) bool {
+        return switch (self.boundOrder()) {
+            .none, .boolean, .decimal_bytes => false,
+            .i32, .u32, .i64, .u64, .f16, .f32, .f64, .unsigned_bytes => true,
+        };
+    }
+
     /// The union arm `logical_type_raw` holds, when it holds one.
     pub fn rawLogicalType(self: *const SchemaElement) ?RawLogicalType {
         if (self.logical_type_raw.len == 0) return null;
@@ -839,6 +1045,28 @@ pub const Statistics = struct {
     /// chunk copied byte for byte keeps its count. Missing means NaN may be present.
     nan_count: ?i64 = null,
 
+    pub const TypedBounds = struct { min: []const u8, max: []const u8 };
+
+    /// Clear all min/max bound fields and exactness flags while keeping counts.
+    pub fn stripBounds(self: *Statistics) void {
+        self.min = null;
+        self.max = null;
+        self.min_value = null;
+        self.max_value = null;
+        self.is_min_value_exact = null;
+        self.is_max_value_exact = null;
+    }
+
+    /// Bounds guaranteed to be in `elem`'s type-defined order: `min_value`/`max_value` when both are present,
+    /// else deprecated `min`/`max` only when that type's deprecated order equals its type-defined order.
+    pub fn typeOrderedBounds(self: Statistics, elem: SchemaElement) ?TypedBounds {
+        if (self.min_value) |lo| if (self.max_value) |hi| return .{ .min = lo, .max = hi };
+        const lo = self.min orelse return null;
+        const hi = self.max orelse return null;
+        if (!elem.deprecatedOrderIsTypeOrder()) return null;
+        return .{ .min = lo, .max = hi };
+    }
+
     pub fn read(reader: *thrift.Reader) !Statistics {
         var stats: Statistics = .{};
         try readInto(reader, &stats);
@@ -929,12 +1157,28 @@ pub const PageEncodingStats = struct {
     }
 };
 
+/// A column of a file by the order of the leaves in its schema. Not its place in a list of some of them.
+pub const LeafId = enum(u32) {
+    /// Nobody has said which.
+    none = std.math.maxInt(u32),
+    _,
+
+    pub fn of(i: usize) LeafId {
+        return @fromBackingInt(@intCast(i));
+    }
+};
+
 pub const ColumnMetaData = struct {
     /// Runtime source-writer policy. Copy/recompression preserves it; newly encoded columns start trusted.
     writer_stats: @import("parquet/writer_statistics.zig").Policy = .trust,
     type: Type,
     encodings: EncodingList,
     path_in_schema: StringList,
+    /// Which column of its file this is. Whoever matches a footer's chunks with its schema says so
+    /// (`metadata.LeafPaths.reconcile`, `Kept.entry`), and what the schema says of the chunk is found by nothing else:
+    /// two columns may have the same path, files may spell one in other letters, and a short list of chunks has others
+    /// at each place. Not in the file.
+    leaf: LeafId = .none,
     codec: CompressionCodec,
     num_values: i64,
     total_uncompressed_size: i64,
@@ -950,6 +1194,9 @@ pub const ColumnMetaData = struct {
     /// parquet-java leaves the length out. A copy that moves the chunk must move or drop these with it.
     bloom_filter_offset: ?i64 = null,
     bloom_filter_length: ?i32 = null,
+    /// Field 16, of its parts the first: how many bytes all values of a BYTE_ARRAY chunk have, one that is there several
+    /// times counted each time. Read only, and only some writers have it. A copy goes without it.
+    byte_array_bytes: ?u64 = null,
 
     pub fn read(allocator: std.mem.Allocator, reader: *thrift.Reader) !ColumnMetaData {
         var meta: ColumnMetaData = undefined;
@@ -1058,8 +1305,27 @@ pub const ColumnMetaData = struct {
                 15 => if (field.type == .I32) {
                     meta.bloom_filter_length = try reader.readZigZag(i32);
                 } else try reader.skip(field.type),
+                16 => if (field.type == .Struct) {
+                    meta.byte_array_bytes = try readByteArrayBytes(reader);
+                } else try reader.skip(field.type),
                 else => try reader.skip(field.type),
             }
+        }
+    }
+
+    /// Of a `SizeStatistics`. As for a filter's place, what makes no sense isn't there, and is no error.
+    fn readByteArrayBytes(reader: *thrift.Reader) !?u64 {
+        const saved_id = reader.last_field_id;
+        reader.last_field_id = 0;
+        defer reader.last_field_id = saved_id;
+        var bytes: ?u64 = null;
+        reader.readStructBegin();
+        while (true) {
+            const field = try reader.readFieldBegin();
+            if (field.type == .Stop) return bytes;
+            if (field.id == 1 and field.type == .I64) {
+                bytes = std.math.cast(u64, try reader.readZigZag(i64));
+            } else try reader.skip(field.type);
         }
     }
 
@@ -1428,6 +1694,15 @@ pub const RowGroup = struct {
     // sorting_columns skipped
 
     pub fn read(allocator: std.mem.Allocator, reader: *thrift.Reader) !RowGroup {
+        return readNoting(allocator, reader, null);
+    }
+
+    /// `read`. Where each chunk's entry lies in `reader.data` is appended to `entries`.
+    pub fn readNoting(
+        allocator: std.mem.Allocator,
+        reader: *thrift.Reader,
+        entries: ?*std.ArrayList([]const u8),
+    ) !RowGroup {
         const saved_id = reader.last_field_id;
         reader.last_field_id = 0;
         defer reader.last_field_id = saved_id;
@@ -1456,10 +1731,12 @@ pub const RowGroup = struct {
                     var i: usize = 0;
                     while (i < size) : (i += 1) {
                         const col = try rg.columns.addOne(allocator);
+                        const start = reader.pos;
                         ColumnChunk.readInto(allocator, reader, col) catch |err| {
                             rg.columns.items.len -= 1;
                             return err;
                         };
+                        if (entries) |all| try all.append(allocator, reader.data[start..reader.pos]);
                     }
                 },
                 2 => rg.total_byte_size = try reader.readZigZag(i64),
@@ -1510,6 +1787,147 @@ pub fn dropForeignDeprecatedBounds(chunk: *ColumnChunk) void {
     st.max = null;
 }
 
+/// Tracks declared `ColumnOrder` union members per output leaf across every row group written to a file.
+pub const ColumnOrdersTracker = struct {
+    pub const Entry = struct {
+        kind: enum { none, undeclared, declared, mixed } = .none,
+        member: i16 = 0,
+        saw_undeclared: bool = false,
+    };
+
+    entries: []Entry = &.{},
+
+    pub fn deinit(self: *ColumnOrdersTracker, allocator: std.mem.Allocator) void {
+        if (self.entries.len > 0) allocator.free(self.entries);
+        self.entries = &.{};
+    }
+
+    fn ensure(self: *ColumnOrdersTracker, allocator: std.mem.Allocator, n_leaves: usize) !void {
+        if (self.entries.len == 0 and n_leaves > 0) {
+            self.entries = try allocator.alloc(Entry, n_leaves);
+            @memset(self.entries, .{});
+        }
+    }
+
+    pub fn noteEncoded(self: *ColumnOrdersTracker, allocator: std.mem.Allocator, out_elems: []const SchemaElement, leaves: anytype) !void {
+        _ = out_elems;
+        try self.ensure(allocator, leaves.len);
+        for (self.entries) |*e| {
+            mergeEntry(e, .{ .kind = .declared, .member = COLUMN_ORDER_TYPE_DEFINED });
+        }
+    }
+
+    pub fn noteUndeclared(self: *ColumnOrdersTracker, allocator: std.mem.Allocator, out_elems: []const SchemaElement, leaves: anytype) !void {
+        _ = out_elems;
+        try self.ensure(allocator, leaves.len);
+        for (self.entries) |*e| {
+            mergeEntry(e, .{ .kind = .undeclared, .saw_undeclared = true });
+        }
+    }
+
+    pub fn noteDeclared(self: *ColumnOrdersTracker, allocator: std.mem.Allocator, out_elems: []const SchemaElement, leaves: anytype, orders: []const i16) !void {
+        _ = out_elems;
+        try self.ensure(allocator, leaves.len);
+        for (self.entries, 0..) |*e, j| {
+            const ord: i16 = if (j < orders.len) orders[j] else 0;
+            // Thrift ColumnOrder is a union: member 0 is invalid (empty union), so strip bounds and emit TYPE_DEFINED.
+            mergeEntry(e, if (ord == 0) .{ .kind = .mixed } else .{ .kind = .declared, .member = ord });
+        }
+    }
+
+    fn mergeEntry(dst: *Entry, src: Entry) void {
+        switch (dst.kind) {
+            .none => dst.* = src,
+            .mixed => {},
+            .undeclared => switch (src.kind) {
+                .none, .undeclared => {},
+                .mixed => dst.kind = .mixed,
+                .declared => {
+                    if (src.member != COLUMN_ORDER_TYPE_DEFINED) {
+                        dst.kind = .mixed;
+                    } else {
+                        dst.kind = .declared;
+                        dst.member = src.member;
+                        dst.saw_undeclared = true;
+                    }
+                },
+            },
+            .declared => switch (src.kind) {
+                .none => {},
+                .mixed => dst.kind = .mixed,
+                .declared => {
+                    if (dst.member != src.member) dst.kind = .mixed;
+                },
+                .undeclared => {
+                    if (dst.member != COLUMN_ORDER_TYPE_DEFINED) {
+                        dst.kind = .mixed;
+                    } else {
+                        dst.saw_undeclared = true;
+                    }
+                },
+            },
+        }
+    }
+};
+
+/// Single gatekeeper before a Parquet file's page indexes and footer are written:
+/// - On mixed or invalid (`0`) `ColumnOrder`s for a leaf across row groups, strips chunk bounds and `ColumnIndex`
+///   across every row group and emits `COLUMN_ORDER_TYPE_DEFINED` (empty union `0` is invalid in Thrift).
+/// - Under `ZPQ_CREATED_BY` (`zpq_writer == true`), drops unmirrored foreign deprecated `min`/`max`, and strips
+///   bounds + `ColumnIndex` (emitting `COLUMN_ORDER_TYPE_DEFINED`) on leaves with no supported writer order.
+/// - Clears `column_index_out` when `offset_index_out` is absent so no orphan `ColumnIndex` is written.
+/// - Returns `null` only when every row group was a foreign copy without `column_orders`.
+pub fn finalizeOutputClaims(
+    allocator: std.mem.Allocator,
+    out_elems: []const SchemaElement,
+    leaves: anytype,
+    rgs: []RowGroup,
+    tracker: *const ColumnOrdersTracker,
+    zpq_writer: bool,
+) !?std.ArrayList(i16) {
+    if (tracker.entries.len == 0) {
+        return try FileMetaData.outputColumnOrdersForSchema(allocator, out_elems, null, &.{}, true);
+    }
+    var all_undeclared = !zpq_writer;
+    for (tracker.entries) |e| {
+        if (e.kind != .undeclared) all_undeclared = false;
+    }
+    var out: ?std.ArrayList(i16) = null;
+    if (!all_undeclared) {
+        var list: std.ArrayList(i16) = .empty;
+        errdefer list.deinit(allocator);
+        try list.ensureTotalCapacityPrecise(allocator, leaves.len);
+        for (leaves, tracker.entries) |leaf, e| {
+            const has_order = out_elems[leaf.element].boundOrder().hasOrder();
+            const ord: i16 = if (e.kind == .mixed or (zpq_writer and !has_order) or e.kind != .declared or e.member == 0)
+                COLUMN_ORDER_TYPE_DEFINED
+            else
+                e.member;
+            list.appendAssumeCapacity(ord);
+        }
+        out = list;
+    }
+    for (rgs) |*rg| {
+        for (leaves, tracker.entries, 0..) |leaf, e, j| {
+            if (j >= rg.columns.items.len) continue;
+            const chunk = &rg.columns.items[j];
+            const has_order = out_elems[leaf.element].boundOrder().hasOrder();
+            const drop_bounds = e.kind == .mixed or (zpq_writer and !has_order);
+            if (zpq_writer) dropForeignDeprecatedBounds(chunk);
+            if (drop_bounds) {
+                if (chunk.meta_data) |*cm| {
+                    if (cm.statistics) |*st| st.stripBounds();
+                }
+                chunk.column_index_out = &.{};
+            }
+            if (chunk.offset_index_out.len == 0) {
+                chunk.column_index_out = &.{};
+            }
+        }
+    }
+    return out;
+}
+
 fn mirrors(deprecated: ?[]const u8, typed: ?[]const u8) bool {
     const d = deprecated orelse return true;
     const t = typed orelse return false;
@@ -1522,6 +1940,11 @@ pub const COLUMN_ORDER_IEEE_754_TOTAL: i16 = 2;
 /// Chronological INT96 order: signed i32 Julian day, then signed i64 nanoseconds of day.
 pub const COLUMN_ORDER_INT96_TIMESTAMP: i16 = 3;
 
+/// A leaf as its own file declares it. What a file wrote, its pages, dictionaries, statistics and page indexes, is read
+/// by this, and nothing else is accepted in its place: the element a query settled on (`SchemaElement`) may have
+/// another type, width, scale or sign.
+pub const StoredElement = struct { element: SchemaElement };
+
 pub const FileMetaData = struct {
     version: i32,
     schema: std.ArrayList(SchemaElement),
@@ -1529,15 +1952,88 @@ pub const FileMetaData = struct {
     created_by: ?[]const u8,
     row_groups: std.ArrayList(RowGroup),
     /// Per leaf, the `ColumnOrder` union member the writer declared (0 = an empty union). Null when the footer has no
-    /// column_orders. Written from `outputColumnOrders`.
+    /// column_orders. Written from `outputColumnOrdersForSchema`.
     column_orders: ?std.ArrayList(i16) = null,
     /// Fields 8/9 (encryption_algorithm, footer_signing_key_metadata): a plaintext footer over encrypted columns.
     encrypted: bool = false,
-    /// Each leaf's element and levels, and the first leaf of each path, from one schema walk at footer open
-    /// (`indexLeaves`), so a chunk resolves its leaf by a hash probe: a walk over every leaf per column per row group
+    /// Each leaf's element and levels, from one schema walk at footer open (`indexLeaves`), so a chunk finds its leaf
+    /// at once: a walk over every leaf per column per row group
     /// made row output and re-encoded writes quadratic in the column count. Null on a footer built in memory; lookups
     /// then walk the schema. Indexed schemas must keep their shape.
     leaf_index: ?*const LeafIndex = null,
+    /// The elements the file declares, when `schema` was settled with other files' (`parquet/column_types.zig`): a
+    /// chunk is read by these and its values then widened to what `schema` says. Null when the two are the same.
+    stored: ?[]const SchemaElement = null,
+    /// `leaf_index` over `stored`, when the two schemas give a leaf other levels.
+    stored_index: ?*const LeafIndex = null,
+    /// `schema` as the footer spells it, so files written alike compare in one step (`sameSchemaBytes`). Empty once
+    /// `schema` is edited.
+    schema_bytes: []const u8 = &.{},
+
+    /// Whether the two footers spell their schemas alike. False says nothing: alike schemas can be spelled differently.
+    pub fn sameSchemaBytes(self: *const FileMetaData, other: *const FileMetaData) bool {
+        return self.schema_bytes.len != 0 and std.mem.eql(u8, self.schema_bytes, other.schema_bytes);
+    }
+
+    /// This file as it declares itself.
+    pub fn asStored(self: *const FileMetaData) FileMetaData {
+        var m = self.*;
+        if (self.stored) |items| {
+            m.schema = .fromOwnedSlice(@constCast(items));
+            m.stored = null;
+            if (self.stored_index) |ix| m.leaf_index = ix;
+            m.stored_index = null;
+        }
+        return m;
+    }
+
+    pub const Widened = struct {
+        from: StoredElement,
+        to: SchemaElement,
+        /// What the file's definition levels are in the settled schema, when a field it requires is OPTIONAL there.
+        lift: ?Lift = null,
+
+        pub fn converts(w: *const Widened) bool {
+            return w.from.element.converts(&w.to);
+        }
+    };
+
+    pub const Lift = struct { max_def: u8, map: [max_schema_depth + 2]u8 };
+
+    /// The file's own element of leaf `id` and the one it was settled at, when its values must convert from
+    /// the one to the other (`SchemaElement.converts`) or its levels must.
+    pub fn widened(self: *const FileMetaData, id: LeafId) ?Widened {
+        if (self.stored == null) return null;
+        const own = self.asStored();
+        const to = self.leafOf(id) orelse return null;
+        const from = own.leafOf(id) orelse return null;
+        // Settling only ever makes a field OPTIONAL, so equal depths are equal levels.
+        const lift = if (from.max_def == to.max_def) null else self.liftOf(from, to);
+        if (lift == null and !from.element.converts(to.element)) return null;
+        return .{ .from = .{ .element = from.element.* }, .to = to.element.*, .lift = lift };
+    }
+
+    fn liftOf(self: *const FileMetaData, from: LeafIterator.Leaf, to: LeafIterator.Leaf) Lift {
+        var out: Lift = .{ .max_def = to.max_def, .map = @splat(0) };
+        out.map[from.max_def] = to.max_def;
+        if (from.max_def == 0) return out;
+        var a: LeafIterator = .init(self.stored.?);
+        var b: LeafIterator = .init(self.schema.items);
+        while (a.next()) |x| {
+            const y = b.next() orelse break;
+            if (x.index != from.index) continue;
+            // A value that ends above an OPTIONAL or REPEATED field of the file's holds every field before it.
+            var above: [2]u8 = .{ 0, 0 };
+            for (a.group_levels[0..a.depth], b.group_levels[0..a.depth]) |g, h| {
+                if (g[0] > above[0]) out.map[above[0]] = above[1];
+                above = .{ g[0], h[0] };
+            }
+            if (x.max_def > above[0]) out.map[above[0]] = above[1];
+            std.debug.assert(y.max_def == to.max_def);
+            break;
+        }
+        return out;
+    }
 
     pub fn read(allocator: std.mem.Allocator, reader: *thrift.Reader) !FileMetaData {
         const saved_id = reader.last_field_id;
@@ -1556,13 +2052,51 @@ pub const FileMetaData = struct {
         errdefer if (meta.column_orders) |*co| co.deinit(allocator);
 
         reader.readStructBegin();
+        while (try meta.readFields(allocator, reader)) {
+            const size = try rowGroupCount(reader);
+            try meta.row_groups.ensureTotalCapacityPrecise(
+                allocator,
+                safeListReserve(RowGroup, size, reader.remaining()),
+            );
+            var i: usize = 0;
+            while (i < size) : (i += 1) {
+                try meta.row_groups.append(allocator, try RowGroup.read(allocator, reader));
+            }
+        }
+        // Modern files need no provenance walk. Older/unknown versions of known writers classify each chunk
+        // through one leaf walk, before the lookup index exists (never a schema walk per chunk on wide files).
+        const writers = @import("parquet/writer_statistics.zig");
+        if (writers.policy(meta.created_by, .BYTE_ARRAY, null) != .trust) {
+            var leaves = LeafIterator.init(meta.schema.items);
+            while (leaves.next()) |leaf| {
+                for (meta.row_groups.items) |*rg| {
+                    if (leaf.index >= rg.columns.items.len) continue;
+                    if (rg.columns.items[leaf.index].meta_data) |*cm|
+                        cm.writer_stats = writers.policy(meta.created_by, cm.type, .{ .element = leaf.element.* });
+                }
+            }
+        }
+        return meta;
+    }
+
+    /// How many row groups follow, where `readFields` stopped.
+    pub fn rowGroupCount(reader: *thrift.Reader) !usize {
+        const header = try reader.readByte();
+        const size = @as(usize, header >> 4);
+        return if (size == 0xF) try reader.readVarInt(usize) else size;
+    }
+
+    /// Read fields up to a list of row groups, and return true there: the caller reads that and comes back for the
+    /// fields after it. False at the footer's end.
+    pub fn readFields(meta: *FileMetaData, allocator: std.mem.Allocator, reader: *thrift.Reader) !bool {
         while (true) {
             const field = try reader.readFieldBegin();
-            if (field.type == .Stop) break;
+            if (field.type == .Stop) return false;
 
             switch (field.id) {
                 1 => meta.version = try reader.readZigZag(i32),
                 2 => {
+                    const start = reader.pos;
                     const header = try reader.readByte();
                     var size = @as(usize, header >> 4);
                     if (size == 0xF) size = try reader.readVarInt(usize);
@@ -1574,21 +2108,11 @@ pub const FileMetaData = struct {
                     while (i < size) : (i += 1) {
                         try meta.schema.append(allocator, try SchemaElement.read(reader));
                     }
+                    // A footer that repeats the field appends to the list: these bytes are then not all of it.
+                    meta.schema_bytes = if (meta.schema.items.len == size) reader.data[start..reader.pos] else &.{};
                 },
                 3 => meta.num_rows = try reader.readZigZag(i64),
-                4 => {
-                    const header = try reader.readByte();
-                    var size = @as(usize, header >> 4);
-                    if (size == 0xF) size = try reader.readVarInt(usize);
-                    try meta.row_groups.ensureTotalCapacityPrecise(
-                        allocator,
-                        safeListReserve(RowGroup, size, reader.remaining()),
-                    );
-                    var i: usize = 0;
-                    while (i < size) : (i += 1) {
-                        try meta.row_groups.append(allocator, try RowGroup.read(allocator, reader));
-                    }
-                },
+                4 => return true,
                 6 => meta.created_by = try reader.readString(),
                 // A repeated field replaces the earlier one only once it has been read whole: freeing the old list
                 // first left it to the errdefer above to free again when the new one failed.
@@ -1604,20 +2128,6 @@ pub const FileMetaData = struct {
                 else => try reader.skip(field.type),
             }
         }
-        // Modern files need no provenance walk. Older/unknown versions of known writers classify each chunk
-        // through one leaf walk, before the lookup index exists (never a schema walk per chunk on wide files).
-        const writers = @import("parquet/writer_statistics.zig");
-        if (writers.policy(meta.created_by, .BYTE_ARRAY, null) != .trust) {
-            var leaves = LeafIterator.init(meta.schema.items);
-            while (leaves.next()) |leaf| {
-                for (meta.row_groups.items) |*rg| {
-                    if (leaf.index >= rg.columns.items.len) continue;
-                    if (rg.columns.items[leaf.index].meta_data) |*cm|
-                        cm.writer_stats = writers.policy(meta.created_by, cm.type, leaf.element.*);
-                }
-            }
-        }
-        return meta;
     }
 
     fn readColumnOrders(allocator: std.mem.Allocator, reader: *thrift.Reader) !std.ArrayList(i16) {
@@ -1688,26 +2198,50 @@ pub const FileMetaData = struct {
         try writer.writeStructEnd();
     }
 
-    /// Column orders for an output whose leaf `j` holds source leaf `kept[j]` (or `j` without projection), given the
-    /// footers of the sources whose row groups were byte-copied into it. zpq's encoder writes every bound in
-    /// TYPE_DEFINED_ORDER, so with nothing copied each leaf declares that. A copied chunk keeps its source's bounds and
-    /// can only be declared what its source declared, so the copied sources must agree leaf by leaf, on an order the
-    /// spec can express (an empty union is invalid). A source that declared no orders leaves the output undeclared,
-    /// which only holds if every other source's kept leaves are type-defined too. Anything else is
-    /// `error.ColumnOrderMismatch`: no single footer is truthful for every row group, so the caller must re-encode.
-    pub fn outputColumnOrders(
+    /// Column orders for an output of `schema_items` whose leaf `j` holds source leaf `kept[j]` (or `j` without
+    /// projection), given `copied_from`, the footers of the sources whose row groups were byte-copied into it, and
+    /// whether any row group was encoded by zpq. The encoder writes every bound in TYPE_DEFINED_ORDER. A copied chunk
+    /// keeps its source's bounds and can only be declared what its source declared, so the copied sources must agree
+    /// leaf by leaf, on an order the spec can express. Anything else is `error.ColumnOrderMismatch`: no single footer
+    /// is truthful for every row group, so the caller must re-encode.
+    /// Never emits empty union `0`; callers omit bounds separately via `boundOrder().hasOrder()`.
+    pub fn outputColumnOrdersForSchema(
         allocator: std.mem.Allocator,
-        n_leaves: usize,
+        schema_items: []const SchemaElement,
         kept: ?[]const usize,
         copied_from: []const *const FileMetaData,
+        has_encoded: bool,
     ) !?std.ArrayList(i16) {
-        var undeclared = false;
-        for (copied_from) |m| undeclared = undeclared or m.column_orders == null;
+        return outputColumnOrdersForSchemaWith(allocator, schema_items, kept, copied_from, has_encoded, has_encoded);
+    }
+
+    /// Same as `outputColumnOrdersForSchema`, letting a mixed copy+coalesce writer (`has_encoded = false`,
+    /// `strip_unordered = true`) emit `TYPE_DEFINED_ORDER` for unordered leaves whose bounds were stripped.
+    pub fn outputColumnOrdersForSchemaWith(
+        allocator: std.mem.Allocator,
+        schema_items: []const SchemaElement,
+        kept: ?[]const usize,
+        copied_from: []const *const FileMetaData,
+        has_encoded: bool,
+        strip_unordered: bool,
+    ) !?std.ArrayList(i16) {
         var out: std.ArrayList(i16) = .empty;
         errdefer out.deinit(allocator);
-        try out.ensureTotalCapacityPrecise(allocator, n_leaves);
-        for (0..n_leaves) |j| {
+        if (copied_from.len == 0) {
+            var it = LeafIterator.init(schema_items);
+            while (it.next()) |_| try out.append(allocator, COLUMN_ORDER_TYPE_DEFINED);
+            return out;
+        }
+        var undeclared = false;
+        for (copied_from) |m| undeclared = undeclared or m.column_orders == null;
+        var it = LeafIterator.init(schema_items);
+        var j: usize = 0;
+        while (it.next()) |leaf| : (j += 1) {
             const src = if (kept) |k| k[j] else j;
+            if (strip_unordered and !leaf.element.boundOrder().hasOrder()) {
+                try out.append(allocator, COLUMN_ORDER_TYPE_DEFINED);
+                continue;
+            }
             var member: ?i16 = null;
             for (copied_from) |m| {
                 const co = (m.column_orders orelse continue).items;
@@ -1716,8 +2250,8 @@ pub const FileMetaData = struct {
                 member = declared;
             }
             const order = member orelse COLUMN_ORDER_TYPE_DEFINED;
-            if (undeclared and order != COLUMN_ORDER_TYPE_DEFINED) return error.ColumnOrderMismatch;
-            out.appendAssumeCapacity(order);
+            if ((has_encoded or undeclared) and order != COLUMN_ORDER_TYPE_DEFINED) return error.ColumnOrderMismatch;
+            try out.append(allocator, order);
         }
         if (undeclared) {
             out.deinit(allocator);
@@ -1726,25 +2260,29 @@ pub const FileMetaData = struct {
         return out;
     }
 
-    /// Whether this file's bounds for the given leaves are in TYPE_DEFINED_ORDER, or undeclared (read as such), so its
-    /// row groups can be byte-copied into an output whose re-encoded row groups declare that order.
-    pub fn keptLeavesTypeDefined(self: *const FileMetaData, kept: []const bool) bool {
-        const co = (self.column_orders orelse return true).items;
-        for (kept, 0..) |k, i| {
-            if (k and (i >= co.len or co[i] != COLUMN_ORDER_TYPE_DEFINED)) return false;
-        }
-        return true;
+    /// The `ColumnOrder` union member that the file declares for leaf `id`, or null when it omits `column_orders`
+    /// altogether (read as `TYPE_DEFINED_ORDER`). 0, which nobody knows, when the list is too short.
+    pub fn columnOrderOf(self: *const FileMetaData, id: LeafId) ?i16 {
+        const co = (self.column_orders orelse return null).items;
+        return if (@backingInt(id) < co.len) co[@backingInt(id)] else 0;
     }
 
-    /// Levels of the first leaf whose path is exactly `path`, or {0, 0} when no leaf has it.
-    pub fn getColumnLevels(self: *const FileMetaData, path: []const []const u8) Levels {
-        const leaf = self.leafAtPath(path) orelse return .{ .max_def = 0, .max_rep = 0 };
+    /// The file's own levels of leaf `id`, which its pages hold whatever the schema was settled at. Null, as for the
+    /// others here, if the file has no such leaf.
+    pub fn storedLevels(self: *const FileMetaData, id: LeafId) ?Levels {
+        const leaf = (if (self.stored == null) self.leafOf(id) else self.asStored().leafOf(id)) orelse return null;
         return .{ .max_def = leaf.max_def, .max_rep = leaf.max_rep };
     }
 
-    /// Schema element of the first leaf whose path is exactly `path`.
-    pub fn getColumnSchema(self: *const FileMetaData, path: []const []const u8) ?SchemaElement {
-        const leaf = self.leafAtPath(path) orelse return null;
+    /// The file's own element of leaf `id`.
+    pub fn storedSchema(self: *const FileMetaData, id: LeafId) ?StoredElement {
+        const own = if (self.stored == null) self.settledSchema(id) else self.asStored().settledSchema(id);
+        return .{ .element = own orelse return null };
+    }
+
+    /// What the query reads that leaf as: the type all its files settled on, or the file's own when they agree.
+    pub fn settledSchema(self: *const FileMetaData, id: LeafId) ?SchemaElement {
+        const leaf = self.leafOf(id) orelse return null;
         return leaf.element.*;
     }
 
@@ -1766,8 +2304,6 @@ pub const FileMetaData = struct {
                 allocator.free(path);
                 return err;
             };
-            const gop = try ix.first_by_path.getOrPut(allocator, path);
-            if (!gop.found_existing) gop.value_ptr.* = @intCast(leaf.index);
         }
         self.leaf_index = ix;
     }
@@ -1785,28 +2321,17 @@ pub const FileMetaData = struct {
         return null;
     }
 
-    /// The first leaf whose path is `path`. Callers read its element and levels only: without an index its path
-    /// borrows a walk that ends here.
-    fn leafAtPath(self: *const FileMetaData, path: []const []const u8) ?LeafIterator.Leaf {
-        if (self.leaf_index) |ix| if (ix.schema_len == self.schema.items.len) {
-            return ix.leaf(self, ix.first_by_path.get(path) orelse return null);
-        };
-        var it: LeafIterator = .init(self.schema.items);
-        while (it.next()) |leaf| {
-            if (pathEql(leaf.path, path)) return leaf;
-        }
-        return null;
+    /// For callers that read a leaf's element and levels only: without an index its path borrows a walk that ends here.
+    fn leafOf(self: *const FileMetaData, id: LeafId) ?LeafIterator.Leaf {
+        var walk: LeafIterator = undefined;
+        return self.leafAt(@backingInt(id), &walk);
     }
 };
 
-/// `FileMetaData.leaf_index`: leaf `i` of the schema walk is `leaves[i]`; `first_by_path` maps a path to the first
-/// leaf with it, as the walk would find it.
+/// `FileMetaData.leaf_index`: leaf `i` of the schema walk is `leaves[i]`.
 pub const LeafIndex = struct {
     schema_len: usize,
     leaves: std.ArrayList(Entry) = .empty,
-    first_by_path: PathMap = .empty,
-
-    const PathMap = std.HashMapUnmanaged([]const []const u8, u32, PathContext, std.hash_map.default_max_load_percentage);
 
     pub const Entry = struct {
         /// Schema index of the leaf's element.
@@ -1816,21 +2341,6 @@ pub const LeafIndex = struct {
         max_rep: u8,
         /// Owned copy of the path; its names borrow the schema.
         path: []const []const u8,
-    };
-
-    const PathContext = struct {
-        pub fn hash(_: PathContext, path: []const []const u8) u64 {
-            var h: std.hash.Wyhash = .init(0);
-            // Lengths first, so `a.b` and the field `b` of a group `a` hash apart.
-            for (path) |name| {
-                h.update(std.mem.asBytes(&name.len));
-                h.update(name);
-            }
-            return h.final();
-        }
-        pub fn eql(_: PathContext, a: []const []const u8, b: []const []const u8) bool {
-            return pathEql(a, b);
-        }
     };
 
     fn leaf(self: *const LeafIndex, file: *const FileMetaData, i: u32) LeafIterator.Leaf {
@@ -1849,14 +2359,13 @@ pub const LeafIndex = struct {
         var ix = self.*;
         for (ix.leaves.items) |e| allocator.free(e.path);
         ix.leaves.deinit(allocator);
-        ix.first_by_path.deinit(allocator);
         allocator.destroy(self);
     }
 };
 
 /// Deepest group nesting a schema walk accepts. `LeafIterator` keeps the open groups in fixed arrays and counts levels
 /// in a u8, so footer open rejects anything deeper (`metadata.checkFooterFields`). Real schemas stay far below.
-pub const max_schema_depth = 200;
+pub const max_schema_depth = limits.default.schema_depth;
 
 /// The primitive leaves of a flat schema list in column-chunk order, so leaf `index` is every row group's
 /// `columns[index]`. The one schema walk behind leaf counting, path lookup, name resolution and labelling: each
@@ -1955,6 +2464,7 @@ pub fn pathEql(a: []const []const u8, b: []const []const u8) bool {
     return true;
 }
 
+/// A leaf's greatest levels in its own file, which its pages are decoded by.
 pub const Levels = struct {
     max_def: i32,
     max_rep: i32,
@@ -2203,6 +2713,39 @@ test "Statistics write their nan_count, and read it back" {
     }
 }
 
+test "how many bytes a chunk's values have is read from its size statistics, and what makes no sense there isn't an error" {
+    const gpa = std.testing.allocator;
+    const Case = struct { bytes: ?i64, narrow: bool = false, wants: ?u64 };
+    for ([_]Case{
+        .{ .bytes = 12345, .wants = 12345 },
+        .{ .bytes = 0, .wants = 0 },
+        .{ .bytes = -1, .wants = null },
+        .{ .bytes = 7, .narrow = true, .wants = null },
+        .{ .bytes = null, .wants = null },
+    }) |case| {
+        var w = thrift.Writer.init(gpa);
+        defer w.deinit();
+        w.writeStructBegin();
+        try w.writeFieldI64(5, 99);
+        try w.writeFieldBegin(.Struct, 16);
+        w.writeStructBegin();
+        if (case.bytes) |n| if (case.narrow) try w.writeFieldI32(1, @intCast(n)) else try w.writeFieldI64(1, n);
+        // How many values have which level, which nobody needs.
+        try w.writeFieldListBegin(3, .I64, 2);
+        for ([_]i64{ 90, 9 }) |n| try w.writeZigZag(n);
+        try w.writeStructEnd();
+        // What comes after it is read as before.
+        try w.writeFieldI64(20, 1);
+        try w.writeStructEnd();
+        var r = thrift.Reader.init(w.bytes());
+        var meta = try ColumnMetaData.read(gpa, &r);
+        defer meta.deinit(gpa);
+        try std.testing.expectEqual(case.wants, meta.byte_array_bytes);
+        try std.testing.expectEqual(99, meta.num_values);
+        try std.testing.expectEqual(0, r.remaining());
+    }
+}
+
 test "ColumnChunk write emits page-index pointers" {
     const allocator = std.testing.allocator;
 
@@ -2252,13 +2795,68 @@ test "FileMetaData writes column_orders and reads them back" {
     try std.testing.expectEqualSlices(i16, &.{ COLUMN_ORDER_TYPE_DEFINED, 3, 0 }, back.column_orders.?.items);
 }
 
-test "outputColumnOrders: zpq's own bounds are type-defined, copied bounds keep their source's order" {
+test "footers that spell their schemas alike compare by the bytes, and by nothing else" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var root = blankElement("schema");
+    root.num_children = 1;
+    var leaf = blankElement("h");
+    leaf.type = .INT64;
+    leaf.repetition_type = .OPTIONAL;
+    var narrow = leaf;
+    narrow.type = .INT32;
+    var read: [3]FileMetaData = undefined;
+    // The row counts differ, the schemas only in the third.
+    for (&read, [_]SchemaElement{ leaf, leaf, narrow }, 0..) |*back, e, n| {
+        var meta: FileMetaData = .{
+            .version = 1,
+            .schema = .empty,
+            .num_rows = @intCast(n),
+            .created_by = null,
+            .row_groups = .empty,
+        };
+        try meta.schema.appendSlice(a, &.{ root, e });
+        // Built in memory, it has no bytes to compare.
+        try std.testing.expect(!meta.sameSchemaBytes(&meta));
+        var w: thrift.Writer = .init(a);
+        try meta.write(&w);
+        var r = thrift.Reader.init(w.bytes());
+        back.* = try FileMetaData.read(a, &r);
+    }
+    try std.testing.expect(read[0].sameSchemaBytes(&read[1]));
+    try std.testing.expect(!read[0].sameSchemaBytes(&read[2]));
+}
+
+fn blankElement(name: []const u8) SchemaElement {
+    return .{
+        .type = null,
+        .type_length = null,
+        .repetition_type = null,
+        .name = name,
+        .num_children = null,
+        .scale = null,
+        .precision = null,
+        .field_id = null,
+    };
+}
+
+test "outputColumnOrdersForSchemaWith: zpq's own bounds are type-defined, copied bounds keep their source's order" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
     const td = COLUMN_ORDER_TYPE_DEFINED;
+    var root3 = blankElement("root");
+    root3.num_children = 3;
+    var root2 = blankElement("root");
+    root2.num_children = 2;
+    var leaf = blankElement("c");
+    leaf.type = .INT64;
+    leaf.repetition_type = .OPTIONAL;
+    const three_cols = [_]SchemaElement{ root3, leaf, leaf, leaf };
+    const two_cols = [_]SchemaElement{ root2, leaf, leaf };
 
-    const encoded = (try FileMetaData.outputColumnOrders(a, 3, null, &.{})).?;
+    const encoded = (try FileMetaData.outputColumnOrdersForSchemaWith(a, &three_cols, null, &.{}, false, false)).?;
     try std.testing.expectEqualSlices(i16, &.{ td, td, td }, encoded.items);
 
     const blank: FileMetaData = .{
@@ -2275,24 +2873,21 @@ test "outputColumnOrders: zpq's own bounds are type-defined, copied bounds keep 
     y.column_orders = .empty;
     try y.column_orders.?.appendSlice(a, &.{ td, 3, 2 });
 
-    const one = (try FileMetaData.outputColumnOrders(a, 3, null, &.{&x})).?;
+    const one = (try FileMetaData.outputColumnOrdersForSchemaWith(a, &three_cols, null, &.{&x}, false, false)).?;
     try std.testing.expectEqualSlices(i16, &.{ td, 3, td }, one.items);
     // Projection maps output leaves to source leaves; sources agreeing on every kept leaf can be declared.
-    const agree = (try FileMetaData.outputColumnOrders(a, 2, &.{ 0, 1 }, &.{ &x, &y })).?;
+    const agree = (try FileMetaData.outputColumnOrdersForSchemaWith(a, &two_cols, &.{ 0, 1 }, &.{ &x, &y }, false, false)).?;
     try std.testing.expectEqualSlices(i16, &.{ td, 3 }, agree.items);
     // Sources disagreeing on a leaf have no truthful declaration, and an empty union is never written.
-    try std.testing.expectError(error.ColumnOrderMismatch, FileMetaData.outputColumnOrders(a, 3, null, &.{ &x, &y }));
+    try std.testing.expectError(error.ColumnOrderMismatch, FileMetaData.outputColumnOrdersForSchemaWith(a, &three_cols, null, &.{ &x, &y }, false, false));
     var z = blank;
     z.column_orders = .empty;
     try z.column_orders.?.appendSlice(a, &.{ td, 0, td });
-    try std.testing.expectError(error.ColumnOrderMismatch, FileMetaData.outputColumnOrders(a, 3, null, &.{&z}));
+    try std.testing.expectError(error.ColumnOrderMismatch, FileMetaData.outputColumnOrdersForSchemaWith(a, &three_cols, null, &.{&z}, false, false));
     // A copied source that declared nothing leaves the output undeclared, which holds only beside type-defined leaves.
-    try std.testing.expect((try FileMetaData.outputColumnOrders(a, 2, &.{ 0, 2 }, &.{ &x, &blank })) == null);
-    const mixed = FileMetaData.outputColumnOrders(a, 3, null, &.{ &x, &blank });
+    try std.testing.expect((try FileMetaData.outputColumnOrdersForSchemaWith(a, &two_cols, &.{ 0, 2 }, &.{ &x, &blank }, false, false)) == null);
+    const mixed = FileMetaData.outputColumnOrdersForSchemaWith(a, &three_cols, null, &.{ &x, &blank }, false, false);
     try std.testing.expectError(error.ColumnOrderMismatch, mixed);
-    try std.testing.expect(x.keptLeavesTypeDefined(&.{ true, false, true }));
-    try std.testing.expect(!x.keptLeavesTypeDefined(&.{ true, true, true }));
-    try std.testing.expect(blank.keptLeavesTypeDefined(&.{ true, true, true }));
 }
 
 test "schema preserves opaque logical annotations without replacing them with NullType" {
@@ -2488,5 +3083,244 @@ test "ALP and unknown encoding ids survive metadata and every page header" {
         try v2.writeStructEnd();
         var r2 = thrift.Reader.init(v2.bytes());
         try std.testing.expectEqual(encoding, (try DataPageHeaderV2.read(&r2)).encoding);
+    }
+}
+
+test "boundOrder, supportsBloom, and outputColumnOrdersForSchema cover every type" {
+    const mk = struct {
+        fn e(
+            phys: ?Type,
+            len: ?i32,
+            lt: ?LogicalType,
+            ct: ?ConvertedType,
+        ) SchemaElement {
+            const is_dec = (if (lt) |l| l == .DECIMAL else false) or (ct == .DECIMAL);
+            return .{
+                .type = phys,
+                .type_length = len,
+                .repetition_type = .OPTIONAL,
+                .name = "c",
+                .num_children = null,
+                .scale = if (is_dec) 2 else null,
+                .precision = if (is_dec) 9 else null,
+                .field_id = null,
+                .logical_type = lt,
+                .converted_type = ct,
+            };
+        }
+    }.e;
+    const Case = struct {
+        elem: SchemaElement,
+        order: SchemaElement.BoundOrder,
+        bloom: bool,
+    };
+    const td = COLUMN_ORDER_TYPE_DEFINED;
+    const cases = [_]Case{
+        .{ .elem = mk(.BOOLEAN, null, null, null), .order = .boolean, .bloom = false },
+        .{ .elem = mk(.BOOLEAN, null, .{ .UNKNOWN = .{} }, null), .order = .none, .bloom = false },
+        .{ .elem = mk(.INT32, null, null, null), .order = .i32, .bloom = true },
+        .{ .elem = mk(.INT32, null, .{ .INTEGER = .{ .bitWidth = 8, .isSigned = true } }, .INT_8), .order = .i32, .bloom = true },
+        .{ .elem = mk(.INT32, null, .{ .INTEGER = .{ .bitWidth = 16, .isSigned = false } }, .UINT_16), .order = .u32, .bloom = true },
+        .{ .elem = mk(.INT32, null, .{ .INTEGER = .{ .bitWidth = 32, .isSigned = false } }, .UINT_32), .order = .u32, .bloom = true },
+        .{ .elem = mk(.INT32, null, .{ .INTEGER = .{ .bitWidth = 64, .isSigned = true } }, null), .order = .none, .bloom = false },
+        .{ .elem = mk(.INT32, null, .{ .DATE = .{} }, .DATE), .order = .i32, .bloom = true },
+        .{ .elem = mk(.INT32, null, .{ .DECIMAL = .{ .scale = 2, .precision = 9 } }, .DECIMAL), .order = .i32, .bloom = true },
+        .{ .elem = mk(.INT32, null, .{ .TIME = .{ .isAdjustedToUTC = true, .unit = .{ .MILLIS = .{} } } }, .TIME_MILLIS), .order = .i32, .bloom = true },
+        .{ .elem = mk(.INT32, null, .{ .TIME = .{ .isAdjustedToUTC = true, .unit = .{ .MICROS = .{} } } }, null), .order = .none, .bloom = false },
+        .{ .elem = mk(.INT64, null, null, null), .order = .i64, .bloom = true },
+        .{ .elem = mk(.INT64, null, .{ .INTEGER = .{ .bitWidth = 64, .isSigned = false } }, .UINT_64), .order = .u64, .bloom = true },
+        .{ .elem = mk(.INT64, null, .{ .DECIMAL = .{ .scale = 2, .precision = 18 } }, .DECIMAL), .order = .i64, .bloom = true },
+        .{ .elem = mk(.INT64, null, .{ .TIMESTAMP = .{ .isAdjustedToUTC = true, .unit = .{ .MICROS = .{} } } }, .TIMESTAMP_MICROS), .order = .i64, .bloom = true },
+        .{ .elem = mk(.INT64, null, .{ .TIME = .{ .isAdjustedToUTC = false, .unit = .{ .NANOS = .{} } } }, null), .order = .i64, .bloom = true },
+        .{ .elem = mk(.INT64, null, .{ .TIME = .{ .isAdjustedToUTC = true, .unit = .{ .MILLIS = .{} } } }, null), .order = .none, .bloom = false },
+        .{ .elem = mk(.INT96, null, null, null), .order = .none, .bloom = false },
+        .{ .elem = mk(.FLOAT, null, null, null), .order = .f32, .bloom = true },
+        .{ .elem = mk(.DOUBLE, null, null, null), .order = .f64, .bloom = true },
+        .{ .elem = mk(.BYTE_ARRAY, null, null, null), .order = .unsigned_bytes, .bloom = true },
+        .{ .elem = mk(.BYTE_ARRAY, null, .{ .STRING = .{} }, .UTF8), .order = .unsigned_bytes, .bloom = true },
+        .{ .elem = mk(.BYTE_ARRAY, null, .{ .ENUM = .{} }, .ENUM), .order = .unsigned_bytes, .bloom = true },
+        .{ .elem = mk(.BYTE_ARRAY, null, .{ .JSON = .{} }, .JSON), .order = .unsigned_bytes, .bloom = true },
+        .{ .elem = mk(.BYTE_ARRAY, null, .{ .BSON = .{} }, .BSON), .order = .unsigned_bytes, .bloom = true },
+        .{ .elem = mk(.BYTE_ARRAY, null, .{ .DECIMAL = .{ .scale = 2, .precision = 9 } }, .DECIMAL), .order = .decimal_bytes, .bloom = false },
+        .{ .elem = mk(.BYTE_ARRAY, null, .{ .UNKNOWN = .{} }, null), .order = .none, .bloom = false },
+        // Unknown LogicalType (GEOMETRY, GEOGRAPHY, VARIANT, future tag) overrides legacy UTF8.
+        .{ .elem = mk(.BYTE_ARRAY, null, .{ .UNKNOWN = .{} }, .UTF8), .order = .none, .bloom = false },
+        .{ .elem = mk(.FIXED_LEN_BYTE_ARRAY, 4, null, null), .order = .unsigned_bytes, .bloom = true },
+        .{ .elem = mk(.FIXED_LEN_BYTE_ARRAY, 0, null, null), .order = .none, .bloom = false },
+        .{ .elem = mk(.FIXED_LEN_BYTE_ARRAY, 16, .{ .UUID = .{} }, null), .order = .unsigned_bytes, .bloom = true },
+        .{ .elem = mk(.FIXED_LEN_BYTE_ARRAY, 8, .{ .UUID = .{} }, null), .order = .none, .bloom = false },
+        .{ .elem = mk(.FIXED_LEN_BYTE_ARRAY, 2, .{ .FLOAT16 = .{} }, null), .order = .f16, .bloom = true },
+        .{ .elem = mk(.FIXED_LEN_BYTE_ARRAY, 4, .{ .FLOAT16 = .{} }, null), .order = .none, .bloom = false },
+        .{ .elem = mk(.FIXED_LEN_BYTE_ARRAY, 16, .{ .DECIMAL = .{ .scale = 2, .precision = 38 } }, .DECIMAL), .order = .decimal_bytes, .bloom = false },
+        .{ .elem = mk(.FIXED_LEN_BYTE_ARRAY, 20, .{ .DECIMAL = .{ .scale = 2, .precision = 38 } }, .DECIMAL), .order = .decimal_bytes, .bloom = false },
+        .{ .elem = mk(.FIXED_LEN_BYTE_ARRAY, 12, null, .INTERVAL), .order = .none, .bloom = false },
+        .{ .elem = mk(.FIXED_LEN_BYTE_ARRAY, 12, .{ .UNKNOWN = .{} }, null), .order = .none, .bloom = false },
+        .{ .elem = mk(.INT32, null, .{ .UNKNOWN = .{} }, null), .order = .none, .bloom = false },
+    };
+    for (cases) |c| {
+        try std.testing.expectEqual(c.order, c.elem.boundOrder());
+        try std.testing.expectEqual(c.bloom, c.elem.supportsBloom());
+    }
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const schema_items = [_]SchemaElement{
+        .{ .type = null, .type_length = null, .repetition_type = null, .name = "schema", .num_children = 6, .scale = null, .precision = null, .field_id = null },
+        mk(.INT32, null, null, null),
+        mk(.FIXED_LEN_BYTE_ARRAY, 2, .{ .FLOAT16 = .{} }, null),
+        mk(.FIXED_LEN_BYTE_ARRAY, 12, null, .INTERVAL),
+        mk(.BYTE_ARRAY, null, .{ .UNKNOWN = .{} }, null),
+        mk(.BYTE_ARRAY, null, .{ .DECIMAL = .{ .scale = 2, .precision = 9 } }, .DECIMAL),
+        mk(.FIXED_LEN_BYTE_ARRAY, 16, .{ .DECIMAL = .{ .scale = 2, .precision = 38 } }, .DECIMAL),
+    };
+    const encoded = (try FileMetaData.outputColumnOrdersForSchema(a, &schema_items, null, &.{}, true)).?;
+    try std.testing.expectEqualSlices(i16, &.{ td, td, td, td, td, td }, encoded.items);
+
+    const copy_schema = [_]SchemaElement{
+        .{ .type = null, .type_length = null, .repetition_type = null, .name = "schema", .num_children = 2, .scale = null, .precision = null, .field_id = null },
+        mk(.INT32, null, null, null),
+        mk(.INT96, null, null, null),
+    };
+    var src1: FileMetaData = .{ .version = 2, .schema = .empty, .num_rows = 1, .created_by = null, .row_groups = .empty, .column_orders = .empty };
+    try src1.column_orders.?.appendSlice(a, &.{ td, COLUMN_ORDER_INT96_TIMESTAMP });
+    const pure = (try FileMetaData.outputColumnOrdersForSchema(a, &copy_schema, null, &.{&src1}, false)).?;
+    try std.testing.expectEqualSlices(i16, &.{ td, COLUMN_ORDER_INT96_TIMESTAMP }, pure.items);
+    const mixed = (try FileMetaData.outputColumnOrdersForSchema(a, &copy_schema, null, &.{&src1}, true)).?;
+    try std.testing.expectEqualSlices(i16, &.{ td, td }, mixed.items);
+    var src99: FileMetaData = .{ .version = 2, .schema = .empty, .num_rows = 1, .created_by = null, .row_groups = .empty, .column_orders = .empty };
+    try src99.column_orders.?.appendSlice(a, &.{ 99, COLUMN_ORDER_INT96_TIMESTAMP });
+    const coal_mixed = (try FileMetaData.outputColumnOrdersForSchemaWith(a, &copy_schema, null, &.{&src99}, false, true)).?;
+    try std.testing.expectEqualSlices(i16, &.{ 99, td }, coal_mixed.items);
+    var empty_ord: FileMetaData = .{ .version = 2, .schema = .empty, .num_rows = 1, .created_by = null, .row_groups = .empty, .column_orders = .empty };
+    try empty_ord.column_orders.?.appendSlice(a, &.{ 0, td });
+    try std.testing.expectError(error.ColumnOrderMismatch, FileMetaData.outputColumnOrdersForSchema(a, &copy_schema, null, &.{&empty_ord}, false));
+    var bad: FileMetaData = .{ .version = 2, .schema = .empty, .num_rows = 1, .created_by = null, .row_groups = .empty, .column_orders = .empty };
+    try bad.column_orders.?.appendSlice(a, &.{ 2, COLUMN_ORDER_INT96_TIMESTAMP });
+    try std.testing.expectError(error.ColumnOrderMismatch, FileMetaData.outputColumnOrdersForSchema(a, &copy_schema, null, &.{&bad}, true));
+    var blank: FileMetaData = .{ .version = 2, .schema = .empty, .num_rows = 1, .created_by = null, .row_groups = .empty, .column_orders = null };
+    try std.testing.expect((try FileMetaData.outputColumnOrdersForSchema(a, &copy_schema, null, &.{&blank}, false)) == null);
+}
+
+test "ColumnOrdersTracker and finalizeOutputClaims preserve foreign orders, strip conflicts, and pair indexes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Leaf = struct { element: usize };
+    const elems = [_]SchemaElement{
+        .{ .type = null, .type_length = null, .repetition_type = null, .name = "schema", .num_children = 2, .scale = null, .precision = null, .field_id = null },
+        .{ .type = .BYTE_ARRAY, .type_length = null, .repetition_type = .REQUIRED, .name = "s", .num_children = null, .scale = null, .precision = null, .field_id = null, .logical_type = .{ .STRING = .{} }, .converted_type = .UTF8 },
+        .{ .type = .FIXED_LEN_BYTE_ARRAY, .type_length = 12, .repetition_type = .REQUIRED, .name = "iv", .num_children = null, .scale = null, .precision = null, .field_id = null, .converted_type = .INTERVAL },
+    };
+    const leaves = [_]Leaf{ .{ .element = 1 }, .{ .element = 2 } };
+    const makeRg = struct {
+        fn go(aa: std.mem.Allocator, has_oi: bool) !RowGroup {
+            var cols: std.ArrayList(ColumnChunk) = .empty;
+            for ([_]Type{ .BYTE_ARRAY, .FIXED_LEN_BYTE_ARRAY }) |phys| {
+                try cols.append(aa, .{
+                    .file_path = null,
+                    .file_offset = 0,
+                    .column_index_out = "ci",
+                    .offset_index_out = if (has_oi) "oi" else &.{},
+                    .meta_data = .{
+                        .type = phys,
+                        .encodings = .empty,
+                        .path_in_schema = .empty,
+                        .codec = .UNCOMPRESSED,
+                        .num_values = 1,
+                        .total_uncompressed_size = 1,
+                        .total_compressed_size = 1,
+                        .data_page_offset = 0,
+                        .index_page_offset = null,
+                        .dictionary_page_offset = null,
+                        .statistics = .{ .min = "z", .max = "a", .min_value = "a", .max_value = "c" },
+                    },
+                });
+            }
+            return .{ .columns = cols, .total_byte_size = 2, .num_rows = 1 };
+        }
+    }.go;
+
+    // Pure copy with foreign order [99, 77] keeps orders and bounds when OffsetIndex is present.
+    {
+        var tr: ColumnOrdersTracker = .{};
+        try tr.noteDeclared(a, &elems, &leaves, &.{ 99, 77 });
+        var rgs = [_]RowGroup{try makeRg(a, true)};
+        const co = (try finalizeOutputClaims(a, &elems, &leaves, &rgs, &tr, false)).?;
+        try std.testing.expectEqualSlices(i16, &.{ 99, 77 }, co.items);
+        try std.testing.expectEqualStrings("a", rgs[0].columns.items[0].meta_data.?.statistics.?.min_value.?);
+        try std.testing.expectEqualStrings("ci", rgs[0].columns.items[0].column_index_out);
+    }
+
+    // Conflicting orders ([99, 1] + encoded [1, 1]) strip bounds + ColumnIndex and emit [1, 1] (never empty union 0).
+    {
+        var tr: ColumnOrdersTracker = .{};
+        try tr.noteDeclared(a, &elems, &leaves, &.{ 99, 1 });
+        try tr.noteEncoded(a, &elems, &leaves);
+        var rgs = [_]RowGroup{ try makeRg(a, true), try makeRg(a, true) };
+        const co = (try finalizeOutputClaims(a, &elems, &leaves, &rgs, &tr, true)).?;
+        try std.testing.expectEqualSlices(i16, &.{ COLUMN_ORDER_TYPE_DEFINED, COLUMN_ORDER_TYPE_DEFINED }, co.items);
+        for (rgs) |rg| for (rg.columns.items) |ch| {
+            try std.testing.expect(ch.meta_data.?.statistics.?.min_value == null);
+            try std.testing.expect(ch.meta_data.?.statistics.?.min == null);
+            try std.testing.expectEqual(@as(usize, 0), ch.column_index_out.len);
+        };
+    }
+
+    // Incoming empty union (0) is treated as mixed: strip bounds + ColumnIndex and emit TYPE_DEFINED_ORDER (1).
+    {
+        var tr: ColumnOrdersTracker = .{};
+        try tr.noteDeclared(a, &elems, &leaves, &.{ 0, COLUMN_ORDER_TYPE_DEFINED });
+        var rgs = [_]RowGroup{try makeRg(a, true)};
+        const co = (try finalizeOutputClaims(a, &elems, &leaves, &rgs, &tr, false)).?;
+        try std.testing.expectEqualSlices(i16, &.{ COLUMN_ORDER_TYPE_DEFINED, COLUMN_ORDER_TYPE_DEFINED }, co.items);
+        try std.testing.expect(rgs[0].columns.items[0].meta_data.?.statistics.?.min_value == null);
+        try std.testing.expectEqual(@as(usize, 0), rgs[0].columns.items[0].column_index_out.len);
+        try std.testing.expectEqualStrings("a", rgs[0].columns.items[1].meta_data.?.statistics.?.min_value.?);
+    }
+
+    // Coalesced BYTE_ARRAY DECIMAL keeps its bounds + ColumnIndex with TYPE_DEFINED_ORDER (1).
+    {
+        const dec_elems = [_]SchemaElement{
+            .{ .type = null, .type_length = null, .repetition_type = null, .name = "schema", .num_children = 1, .scale = null, .precision = null, .field_id = null },
+            .{ .type = .BYTE_ARRAY, .type_length = null, .repetition_type = .REQUIRED, .name = "d", .num_children = null, .scale = 2, .precision = 9, .field_id = null, .logical_type = .{ .DECIMAL = .{ .scale = 2, .precision = 9 } }, .converted_type = .DECIMAL },
+        };
+        const dec_leaves = [_]Leaf{.{ .element = 1 }};
+        var cols: std.ArrayList(ColumnChunk) = .empty;
+        try cols.append(a, .{
+            .file_path = null,
+            .file_offset = 0,
+            .column_index_out = "ci",
+            .offset_index_out = "oi",
+            .meta_data = .{
+                .type = .BYTE_ARRAY,
+                .encodings = .empty,
+                .path_in_schema = .empty,
+                .codec = .UNCOMPRESSED,
+                .num_values = 1,
+                .total_uncompressed_size = 1,
+                .total_compressed_size = 1,
+                .data_page_offset = 0,
+                .index_page_offset = null,
+                .dictionary_page_offset = null,
+                .statistics = .{ .min_value = "\x01", .max_value = "\x02" },
+            },
+        });
+        var rgs = [_]RowGroup{.{ .columns = cols, .total_byte_size = 1, .num_rows = 1 }};
+        var tr: ColumnOrdersTracker = .{};
+        try tr.noteEncoded(a, &dec_elems, &dec_leaves);
+        const co = (try finalizeOutputClaims(a, &dec_elems, &dec_leaves, &rgs, &tr, true)).?;
+        try std.testing.expectEqualSlices(i16, &.{COLUMN_ORDER_TYPE_DEFINED}, co.items);
+        try std.testing.expectEqualStrings("\x01", rgs[0].columns.items[0].meta_data.?.statistics.?.min_value.?);
+        try std.testing.expectEqualStrings("ci", rgs[0].columns.items[0].column_index_out);
+    }
+
+    // Pure undeclared copy returns null column_orders, still clears orphan ColumnIndex without OffsetIndex.
+    {
+        var tr: ColumnOrdersTracker = .{};
+        try tr.noteUndeclared(a, &elems, &leaves);
+        var rgs = [_]RowGroup{try makeRg(a, false)};
+        try std.testing.expect((try finalizeOutputClaims(a, &elems, &leaves, &rgs, &tr, false)) == null);
+        try std.testing.expectEqual(@as(usize, 0), rgs[0].columns.items[0].column_index_out.len);
     }
 }

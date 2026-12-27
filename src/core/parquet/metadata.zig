@@ -70,6 +70,11 @@ pub fn open(
     allocator: std.mem.Allocator,
     file_bytes: []const u8,
 ) !schema.FileMetaData {
+    return openFooter(allocator, try footerOf(file_bytes));
+}
+
+/// A file's footer without its trailer, not looked at yet.
+pub fn footerOf(file_bytes: []const u8) Error![]const u8 {
     if (file_bytes.len < MAGIC_LEN * 2 + FOOTER_LEN_LEN) return error.TooSmall;
 
     if (hasEncryptedFooter(file_bytes)) return error.EncryptedFile;
@@ -87,20 +92,12 @@ pub fn open(
     if (footer_len > file_bytes.len - MAGIC_LEN * 2 - FOOTER_LEN_LEN) return error.FooterTooLarge;
 
     const footer_start = footer_len_start - footer_len;
-    const footer_bytes = file_bytes[footer_start..footer_len_start];
-
-    return openFooter(allocator, footer_bytes);
+    return file_bytes[footer_start..footer_len_start];
 }
 
 /// True when `tail`, the end of a file, is the magic of an encrypted footer.
 pub fn hasEncryptedFooter(tail: []const u8) bool {
     return tail.len >= MAGIC_LEN and std.mem.eql(u8, tail[tail.len - MAGIC_LEN ..], &ENCRYPTED_MAGIC);
-}
-
-/// True when `bytes` opens with the Parquet magic. A suffix fetch always checks the trailing magic; the leading
-/// magic is checked only for bytes a read already covered at offset 0.
-pub fn hasLeadingMagic(bytes: []const u8) bool {
-    return bytes.len >= MAGIC_LEN and std.mem.eql(u8, bytes[0..MAGIC_LEN], &MAGIC);
 }
 
 /// Parse a parquet footer thrift payload that was fetched separately from
@@ -117,16 +114,19 @@ pub fn openFooter(
     };
     errdefer meta.deinit(allocator);
     if (meta.encrypted) return error.EncryptedFile;
-    for (meta.row_groups.items) |rg| for (rg.columns.items) |chunk| if (chunk.encrypted) return error.EncryptedFile;
-    // zpq reads only the file it was given: a path from an untrusted footer could name any file on the machine, and
-    // a copy would carry the reference into its output. An empty path names nothing and reads as absent.
-    for (meta.row_groups.items) |rg| for (rg.columns.items) |chunk| {
-        if (chunk.file_path) |p| if (p.len > 0) return error.ExternalColumnChunk;
-    };
+    for (meta.row_groups.items) |*rg| try checkReadable(rg);
     try checkFooterFields(&meta);
     try reconcileChunkPaths(allocator, &meta);
     try meta.indexLeaves(allocator);
     return meta;
+}
+
+/// Refuse a row group with an encrypted chunk, or one that lies in another file.
+pub fn checkReadable(rg: *const schema.RowGroup) Error!void {
+    for (rg.columns.items) |*chunk| if (chunk.encrypted) return error.EncryptedFile;
+    // zpq reads only the file it was given: a path from an untrusted footer could name any file on the machine, and
+    // a copy would carry the reference into its output. An empty path names nothing and reads as absent.
+    for (rg.columns.items) |*chunk| if (chunk.file_path) |p| if (p.len > 0) return error.ExternalColumnChunk;
 }
 
 /// Reject footer counts, offsets and sizes no valid file can have, where they enter. Every reader downstream casts
@@ -138,6 +138,13 @@ pub fn openFooter(
 pub const max_row_count: i64 = 1 << 53;
 
 pub fn checkFooterFields(meta: *schema.FileMetaData) Error!void {
+    try checkFileFields(meta);
+    var total_rows: i64 = 0;
+    for (meta.row_groups.items) |*rg| try checkRowGroupFields(rg, &total_rows);
+}
+
+/// `checkFooterFields` for all but the row groups.
+pub fn checkFileFields(meta: *const schema.FileMetaData) Error!void {
     if (meta.num_rows < 0) return error.NegativeRowCount;
     // Every schema has a root element; code throughout walks `schema.items[1..]`.
     if (meta.schema.items.len == 0) return error.BadSchemaElement;
@@ -182,103 +189,122 @@ pub fn checkFooterFields(meta: *schema.FileMetaData) Error!void {
         remaining[depth] = children;
     }
     for (remaining[0 .. depth + 1]) |left| if (left > 0) return error.BadSchemaElement; // children past the end
-    var total_rows: i64 = 0;
-    for (meta.row_groups.items) |*rg| {
-        if (rg.num_rows < 0) return error.NegativeRowCount;
-        total_rows = std.math.add(i64, total_rows, rg.num_rows) catch return error.RowCountTooLarge;
-        if (total_rows > max_row_count) return error.RowCountTooLarge;
-        for (rg.columns.items) |*cc| {
-            // The page index is optional, and an unusable one is ignored wherever it's read; a negative location
-            // drops the chunk's page index (both halves, which pruning uses together) rather than the file.
-            const bad_index = for ([_]?i64{ cc.offset_index_offset, cc.column_index_offset }, [_]?i32{ cc.offset_index_length, cc.column_index_length }) |off, len| {
-                if ((off orelse 0) < 0 or (len orelse 0) < 0) break true;
-            } else false;
-            if (bad_index) {
-                cc.offset_index_offset = null;
-                cc.offset_index_length = null;
-                cc.column_index_offset = null;
-                cc.column_index_length = null;
-            }
-            const cm = cc.meta_data orelse continue;
-            if (cm.num_values < 0 or cm.total_compressed_size < 0 or cm.total_uncompressed_size < 0)
-                return error.BadColumnChunkRange;
-            if (cm.num_values > max_row_count) return error.RowCountTooLarge;
-            if (cm.data_page_offset < 0) return error.BadColumnChunkRange;
-            if (cm.dictionary_page_offset) |d| if (d < 0) return error.BadColumnChunkRange;
-            const start = cm.dictionary_page_offset orelse cm.data_page_offset;
-            _ = std.math.add(i64, start, cm.total_compressed_size) catch return error.BadColumnChunkRange;
+}
+
+/// `checkFooterFields` for one row group. `total_rows` counts those of all row groups so far.
+pub fn checkRowGroupFields(rg: *schema.RowGroup, total_rows: *i64) Error!void {
+    if (rg.num_rows < 0) return error.NegativeRowCount;
+    total_rows.* = std.math.add(i64, total_rows.*, rg.num_rows) catch return error.RowCountTooLarge;
+    if (total_rows.* > max_row_count) return error.RowCountTooLarge;
+    for (rg.columns.items) |*cc| {
+        // The page index is optional, and an unusable one is ignored wherever it's read; a negative location
+        // drops the chunk's page index (both halves, which pruning uses together) rather than the file.
+        const bad_index = for ([_]?i64{ cc.offset_index_offset, cc.column_index_offset }, [_]?i32{ cc.offset_index_length, cc.column_index_length }) |off, len| {
+            if ((off orelse 0) < 0 or (len orelse 0) < 0) break true;
+        } else false;
+        if (bad_index) {
+            cc.offset_index_offset = null;
+            cc.offset_index_length = null;
+            cc.column_index_offset = null;
+            cc.column_index_length = null;
         }
+        const cm = cc.meta_data orelse continue;
+        if (cm.num_values < 0 or cm.total_compressed_size < 0 or cm.total_uncompressed_size < 0)
+            return error.BadColumnChunkRange;
+        if (cm.num_values > max_row_count) return error.RowCountTooLarge;
+        if (cm.data_page_offset < 0) return error.BadColumnChunkRange;
+        if (cm.dictionary_page_offset) |d| if (d < 0) return error.BadColumnChunkRange;
+        const start = cm.dictionary_page_offset orelse cm.data_page_offset;
+        _ = std.math.add(i64, start, cm.total_compressed_size) catch return error.BadColumnChunkRange;
     }
 }
 
-/// Check each column chunk against the schema leaf at its position, before anything reads it.
+/// Check each column chunk against the schema leaf at its position and record `ColumnMetaData.leaf` before anything
+/// reads it.
 ///
-/// zpq picks a column's chunk by leaf ordinal but resolves that chunk's schema element and levels through the chunk's
-/// own `path_in_schema`. The two are independent statements of the same alignment, so when they disagree the file is
-/// internally inconsistent and decoding would silently pair one column's bytes with another column's name and type.
+/// Readers resolve a chunk's schema element and levels by `ColumnMetaData.leaf`, while `path_in_schema` is an
+/// independent statement of the same alignment; when they disagree, the file is internally inconsistent and decoding
+/// would silently pair one column's bytes with another column's name and type.
 /// Rejected, as Hardwood does:
 ///   - a path that names a different leaf (swapped or misordered chunks),
 ///   - a path that names no leaf at all,
 ///   - a row group whose chunk count differs from the leaf count.
-/// Tolerated, rewritten to the schema leaf's path so later path lookups resolve:
+/// Tolerated, rewritten to the schema leaf's canonical path:
 ///   - an omitted (empty) path, which some writers leave out despite the format requiring it,
 ///   - a path that differs from its own leaf only in ASCII case and names no other leaf.
 pub fn reconcileChunkPaths(allocator: std.mem.Allocator, meta: *schema.FileMetaData) (Error || std.mem.Allocator.Error)!void {
     if (meta.row_groups.items.len == 0 or meta.schema.items.len == 0) return;
+    var leaves: LeafPaths = try .init(allocator, meta.schema.items);
+    defer leaves.deinit(allocator);
+    for (meta.row_groups.items) |*rg| try leaves.reconcile(allocator, rg);
+}
 
-    // Every leaf's full path (root excluded), flattened: leaf i is `names[ends[i-1]..ends[i]]`. `repeated[i]`: the
-    // leaf or one of its ancestors is REPEATED, so its value count may exceed the row count.
-    var names: std.ArrayList([]const u8) = .empty;
-    defer names.deinit(allocator);
-    var ends: std.ArrayList(usize) = .empty;
-    defer ends.deinit(allocator);
-    var repeated: std.ArrayList(bool) = .empty;
-    defer repeated.deinit(allocator);
-    var types: std.ArrayList(schema.Type) = .empty;
-    defer types.deinit(allocator);
-    var it: schema.LeafIterator = .init(meta.schema.items);
-    while (it.next()) |l| {
-        try names.appendSlice(allocator, l.path);
-        try ends.append(allocator, names.items.len);
-        try repeated.append(allocator, l.max_rep > 0);
-        // `checkFooterFields` gives every leaf below the root a type.
-        try types.append(allocator, l.element.type orelse return error.BadSchemaElement);
+/// What `reconcileChunkPaths` compares each row group with.
+pub const LeafPaths = struct {
+    /// Every leaf's full path (root excluded), flattened: leaf i is `names[ends[i-1]..ends[i]]`.
+    names: std.ArrayList([]const u8) = .empty,
+    ends: std.ArrayList(usize) = .empty,
+    /// The leaf or one of its ancestors is REPEATED, so its value count may exceed the row count.
+    repeated: std.ArrayList(bool) = .empty,
+    types: std.ArrayList(schema.Type) = .empty,
+
+    pub fn init(allocator: std.mem.Allocator, elements: []const schema.SchemaElement) (Error || std.mem.Allocator.Error)!LeafPaths {
+        var l: LeafPaths = .{};
+        errdefer l.deinit(allocator);
+        var it: schema.LeafIterator = .init(elements);
+        while (it.next()) |leaf| {
+            try l.names.appendSlice(allocator, leaf.path);
+            try l.ends.append(allocator, l.names.items.len);
+            try l.repeated.append(allocator, leaf.max_rep > 0);
+            // `checkFileFields` gives every leaf below the root a type.
+            try l.types.append(allocator, leaf.element.type orelse return error.BadSchemaElement);
+        }
+        return l;
     }
-    const leaf = struct {
-        fn path(n: []const []const u8, e: []const usize, i: usize) []const []const u8 {
-            return n[if (i == 0) 0 else e[i - 1]..e[i]];
-        }
-        fn eqlIgnoreCase(a: []const []const u8, b: []const []const u8) bool {
-            if (a.len != b.len) return false;
-            for (a, b) |x, y| if (!std.ascii.eqlIgnoreCase(x, y)) return false;
-            return true;
-        }
-    };
 
-    for (meta.row_groups.items) |*rg| {
-        if (rg.columns.items.len != ends.items.len) return error.ColumnChunkCountMismatch;
+    pub fn deinit(l: *LeafPaths, allocator: std.mem.Allocator) void {
+        l.names.deinit(allocator);
+        l.ends.deinit(allocator);
+        l.repeated.deinit(allocator);
+        l.types.deinit(allocator);
+    }
+
+    fn path(l: *const LeafPaths, i: usize) []const []const u8 {
+        return l.names.items[if (i == 0) 0 else l.ends.items[i - 1]..l.ends.items[i]];
+    }
+
+    /// `reconcileChunkPaths` for one row group. A path it rewrites comes from `allocator`.
+    pub fn reconcile(l: *const LeafPaths, allocator: std.mem.Allocator, rg: *schema.RowGroup) (Error || std.mem.Allocator.Error)!void {
+        if (rg.columns.items.len != l.ends.items.len) return error.ColumnChunkCountMismatch;
         for (rg.columns.items, 0..) |*cc, i| {
             const cm = if (cc.meta_data) |*m| m else continue;
+            cm.leaf = .of(i);
             // A flat column holds one value (or null) per row. Readers size its values from num_values and its row
             // selection from num_rows, then walk both together.
-            if (!repeated.items[i] and cm.num_values != rg.num_rows) return error.ColumnChunkRowCountMismatch;
+            if (!l.repeated.items[i] and cm.num_values != rg.num_rows) return error.ColumnChunkRowCountMismatch;
             // Readers pick the decoder from the chunk's type and the logical type from the schema leaf.
-            if (cm.type != types.items[i]) return error.ColumnChunkTypeMismatch;
-            const want = leaf.path(names.items, ends.items, i);
+            if (cm.type != l.types.items[i]) return error.ColumnChunkTypeMismatch;
+            const want = l.path(i);
             const got = cm.path_in_schema.items;
             if (schema.pathEql(got, want)) continue;
             if (got.len > 0) {
                 // Only reached for paths that are not already exact, so well-formed files never pay for this scan.
-                for (0..ends.items.len) |j| {
-                    if (schema.pathEql(got, leaf.path(names.items, ends.items, j))) return error.ColumnChunkPathMismatch;
+                for (0..l.ends.items.len) |j| {
+                    if (schema.pathEql(got, l.path(j))) return error.ColumnChunkPathMismatch;
                 }
-                if (!leaf.eqlIgnoreCase(got, want)) return error.ColumnChunkPathMismatch;
+                if (!eqlIgnoreCase(got, want)) return error.ColumnChunkPathMismatch;
             }
             cm.path_in_schema.clearRetainingCapacity();
             try cm.path_in_schema.appendSlice(allocator, want);
         }
     }
-}
+
+    fn eqlIgnoreCase(a: []const []const u8, b: []const []const u8) bool {
+        if (a.len != b.len) return false;
+        for (a, b) |x, y| if (!std.ascii.eqlIgnoreCase(x, y)) return false;
+        return true;
+    }
+};
 
 pub const ColumnLookupError = error{ UnknownColumn, AmbiguousColumn };
 
@@ -297,10 +323,10 @@ pub const ColumnLookupError = error{ UnknownColumn, AmbiguousColumn };
 /// A name in quoted-path form (`"a"."b"`, see `isQuotedPath`) that is not a
 /// top-level name binds by segments instead: to the leaf whose path is exactly
 /// those segments. It names a leaf that `a.b` cannot reach, such as the field
-/// `b` of a group `a` beside a top-level column named `a.b`.
+/// `b` of a group `a` beside a top-level column named `a.b`. One quoted name
+/// that is no such leaf binds as 3 and then 2 do.
 ///
-/// Two candidates at the step that decides are `AmbiguousColumn`, never a
-/// guess; `ambiguityHint` says what would tell them apart.
+/// Two candidates at the step that decides are `AmbiguousColumn`, never a guess.
 pub fn resolveColumn(
     file: *const schema.FileMetaData,
     column_name: []const u8,
@@ -309,148 +335,25 @@ pub fn resolveColumn(
     if (try hits.top.only()) |leaf| return leaf;
     if (isQuotedPath(column_name)) {
         const quoted: ColumnHits = .find(file, column_name, true);
-        return (try quoted.path.only()) orelse error.UnknownColumn;
+        if (try quoted.path.only()) |leaf| return leaf;
+        const one = unquoteIdent(column_name);
+        if (one.len == column_name.len) return error.UnknownColumn;
+        const nested: ColumnHits = .find(file, one, false);
+        return (try nested.leaf.only()) orelse (try nested.path.only()) orelse error.UnknownColumn;
     }
     if (try hits.path.only()) |leaf| return leaf;
     if (std.mem.indexOfScalar(u8, column_name, '.') != null) return error.UnknownColumn;
     return (try hits.leaf.only()) orelse error.UnknownColumn;
 }
 
-/// The leaves a --columns name selects, in schema order. A top-level column or group whose name is exactly `name`
-/// (quotes in it included) comes first, as in `resolveColumn`; then one quoted identifier names the top-level column
-/// or group it quotes, as the filter and expression lexers unquote it; anything else is the one leaf
-/// `resolveColumn` binds: a quoted or dotted path, or the bare name of the one nested field carrying it. An empty
-/// slice when nothing matches.
-pub fn resolveProjection(
-    arena: std.mem.Allocator,
-    file: *const schema.FileMetaData,
-    name: []const u8,
-) (ColumnLookupError || std.mem.Allocator.Error)![]const u32 {
-    if (try topLevelLeaves(arena, file.schema.items, name)) |leaves| return leaves;
-    const unquoted = unquoteIdent(name);
-    if (unquoted.len != name.len) {
-        if (try topLevelLeaves(arena, file.schema.items, unquoted)) |leaves| return leaves;
-    }
-    const leaf = resolveColumn(file, unquoted) catch |err| switch (err) {
-        error.UnknownColumn => return &.{},
-        else => return err,
-    };
-    const out = try arena.alloc(u32, 1);
-    out[0] = @intCast(leaf);
-    return out;
-}
-
-/// Leaves of the top-level column or group named exactly `name`, or null when there is none.
-fn topLevelLeaves(arena: std.mem.Allocator, items: []const schema.SchemaElement, name: []const u8) !?[]const u32 {
-    // A field's leaves are contiguous, so one top-level field is one range of leaf ordinals.
-    var hit_top: ?usize = null;
-    var range: [2]u32 = undefined;
-    var it: schema.LeafIterator = .init(items);
-    while (it.next()) |leaf| {
-        if (!std.mem.eql(u8, leaf.path[0], name)) continue;
-        if (hit_top == leaf.top) {
-            range[1] += 1;
-            continue;
-        }
-        if (hit_top != null) return error.AmbiguousColumn;
-        hit_top = leaf.top;
-        range = .{ @intCast(leaf.index), @intCast(leaf.index + 1) };
-    }
-    if (hit_top == null) return null;
-    const out = try arena.alloc(u32, range[1] - range[0]);
-    for (out, range[0]..) |*o, l| o.* = @intCast(l);
-    return out;
-}
-
-/// For a name `resolveColumn` found ambiguous, what the candidates are and
-/// how to name one of them.
-pub fn ambiguityHint(file: *const schema.FileMetaData, column_name: []const u8) []const u8 {
-    const hits: ColumnHits = .find(file, column_name, false);
-    if (hits.top.n > 1) return "several top-level columns have this name";
-    if (hits.path.n > 1) return "several nested fields have this path; quote each segment (\"a\".\"b\") to pick one";
-    return "several nested fields have this name; use the dotted path of the one you mean";
-}
-
-/// `resolveColumn` for callers that only distinguish found / not found.
-/// An ambiguous name is not found.
-pub fn findColumnIndex(
-    file: *const schema.FileMetaData,
-    column_name: []const u8,
-) ?usize {
-    return resolveColumn(file, column_name) catch null;
-}
-
-/// How alike two inputs' schemas must be for one query to read both through input 0's binding.
-pub const SchemaMatch = enum {
-    /// Each input is decoded with its own footer (aggregation): the same names (any letter case), nesting and DECIMAL
-    /// scale, which every DECIMAL type in the query is bound at.
-    values,
-    /// One output footer describes every input's rows, byte-copied or re-encoded: every physical and logical attribute.
-    exact,
-};
-
-/// The index of the first schema element at which `other` cannot be read as `first` is under `match`; null when it
-/// can. A legacy DECIMAL carries its scale and precision beside the logical type, so they are compared as resolved:
-/// two such columns compared equal on the logical type alone, and a second file's values came back scaled 100x.
-pub fn schemaMismatch(
-    first: []const schema.SchemaElement,
-    other: []const schema.SchemaElement,
-    match: SchemaMatch,
-) ?usize {
-    if (first.len != other.len) return @min(first.len, other.len);
-    for (first, other, 0..) |*a, *b, i| {
-        if ((a.num_children orelse 0) != (b.num_children orelse 0)) return i;
-        // The root is the writer's, not the data's: pyarrow names it `schema` and marks it REQUIRED, Spark names it
-        // `spark_schema`. Only the tree below it is compared.
-        if (i == 0) continue;
-        if (!std.ascii.eqlIgnoreCase(a.name, b.name)) return i;
-        const ka = decimal.kindFromSchema(a);
-        const kb = decimal.kindFromSchema(b);
-        if ((ka == null) != (kb == null)) return i;
-        if (ka) |x| if (x.scale != kb.?.scale or (match == .exact and x.precision != kb.?.precision)) return i;
-        if (match == .values) continue;
-        if (a.type != b.type or a.repetition_type != b.repetition_type) return i;
-        if (a.type_length != b.type_length or !a.sameAnnotation(b)) return i;
-    }
-    return null;
-}
-
-/// A digest of `elements` as `schemaMismatch(.., .values)` compares them, so that two inputs' fingerprints are equal
-/// when that check passes between them and differ when it fails (up to a SHA-256 collision, the first 16 bytes kept).
-/// It covers the element count and, per element, its child count and, below the root, its name in lower case and
-/// whether it is a DECIMAL and at what scale. Fan-out workers answer it beside their partials, so a coordinator can
-/// refuse inputs that one worker reading them all would have refused.
-pub fn valuesFingerprint(elements: []const schema.SchemaElement) [16]u8 {
-    var h = std.crypto.hash.sha2.Sha256.init(.{});
-    const put = struct {
-        fn word(hash: *std.crypto.hash.sha2.Sha256, v: u64) void {
-            var buf: [8]u8 = undefined;
-            std.mem.writeInt(u64, &buf, v, .little);
-            hash.update(&buf);
-        }
-    }.word;
-    put(&h, elements.len);
-    for (elements, 0..) |*e, i| {
-        put(&h, @as(u64, @intCast(@max(e.num_children orelse 0, 0))));
-        if (i == 0) continue;
-        put(&h, e.name.len);
-        var buf: [64]u8 = undefined;
-        var rest = e.name;
-        while (rest.len > 0) {
-            const n = @min(rest.len, buf.len);
-            h.update(std.ascii.lowerString(buf[0..n], rest[0..n]));
-            rest = rest[n..];
-        }
-        if (decimal.kindFromSchema(e)) |k| {
-            put(&h, 1);
-            var scale: [8]u8 = undefined;
-            std.mem.writeInt(i64, &scale, k.scale, .little);
-            h.update(&scale);
-        } else put(&h, 0);
-    }
-    var out: [32]u8 = undefined;
-    h.final(&out);
-    return out[0..16].*;
+/// Whether `a` and `b` agree on everything but their names and children.
+pub fn sameDeclaration(a: *const schema.SchemaElement, b: *const schema.SchemaElement) bool {
+    const ka = decimal.kindFromSchema(a);
+    const kb = decimal.kindFromSchema(b);
+    if ((ka == null) != (kb == null)) return false;
+    if (ka) |x| if (x.scale != kb.?.scale or x.precision != kb.?.precision) return false;
+    if (a.type != b.type or a.repetition_type != b.repetition_type) return false;
+    return a.type_length == b.type_length and a.sameAnnotation(b);
 }
 
 /// The schema element of the `leaf_idx`-th primitive leaf, as
@@ -458,15 +361,6 @@ pub fn valuesFingerprint(elements: []const schema.SchemaElement) [16]u8 {
 pub fn leafSchemaElement(file: *const schema.FileMetaData, leaf_idx: usize) ?schema.SchemaElement {
     var walk: schema.LeafIterator = undefined;
     return (file.leafAt(leaf_idx, &walk) orelse return null).element.*;
-}
-
-/// The dot-joined path of the `leaf_idx`-th primitive leaf (`key` for a
-/// top-level column, `r.key` for a nested one): the name that binds back
-/// to it through `resolveColumn`. Null when the schema has fewer leaves.
-pub fn leafPath(arena: std.mem.Allocator, file: *const schema.FileMetaData, leaf_idx: usize) !?[]const u8 {
-    const segments = (try leafPathSegments(arena, file, leaf_idx)) orelse return null;
-    if (segments.len == 1) return segments[0];
-    return try std.mem.join(arena, ".", segments);
 }
 
 /// The output name of the `leaf_idx`-th primitive leaf, and the name that binds back to it through `resolveColumn`:
@@ -491,6 +385,8 @@ pub const LeafLabels = struct {
     names: []const ?[]const u8,
     /// Whether each leaf sits in a group, so is not a top-level column.
     nested: []const bool,
+    /// Whether another leaf has the same path. Then only their order tells them apart.
+    same_path: []const bool,
 };
 
 /// `leafLabel` of every leaf, null for a leaf that has none (`DuplicateOutputColumn` from `leafLabel`). One schema
@@ -527,8 +423,11 @@ pub fn leafLabels(arena: std.mem.Allocator, file: *const schema.FileMetaData) !L
 
     const labels = try arena.alloc(?[]const u8, segments.items.len);
     const nested = try arena.alloc(bool, segments.items.len);
-    for (labels, nested, segments.items, dotted.items, 0..) |*label, *in_group, path, joined, i| {
+    const same_path = try arena.alloc(bool, segments.items.len);
+    for (labels, nested, same_path, segments.items, dotted.items, 0..) |*label, *in_group, *again, path, joined, i| {
         in_group.* = path.len > 1;
+        const alike = paths.get(path).?.n;
+        again.* = alike > 1;
         label.* = label: {
             if (path.len == 1) break :label joined;
             if (!isQuotedPath(joined)) {
@@ -539,11 +438,11 @@ pub fn leafLabels(arena: std.mem.Allocator, file: *const schema.FileMetaData) !L
                 }
             }
             const quoted = try quotePath(arena, path);
-            if (!tops.contains(quoted) and paths.get(path).?.n == 1) break :label quoted;
+            if (!tops.contains(quoted) and alike == 1) break :label quoted;
             break :label null;
         };
     }
-    return .{ .names = labels, .nested = nested };
+    return .{ .names = labels, .nested = nested, .same_path = same_path };
 }
 
 /// Hashes a schema path segment by segment, so paths that join alike stay distinct.
@@ -633,7 +532,7 @@ pub fn unquoteIdent(name: []const u8) []const u8 {
 }
 
 /// The segments the quoted path `name` (`isQuotedPath`) spells, embedded quotes undoubled.
-fn quotedPathSegments(arena: std.mem.Allocator, name: []const u8) ![]const []const u8 {
+pub fn quotedPathSegments(arena: std.mem.Allocator, name: []const u8) ![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
     var rest = name;
     while (true) {
@@ -738,6 +637,7 @@ fn dottedPathEql(name: []const u8, segments: []const []const u8) bool {
 
 const testing = std.testing;
 const test_fixtures = @import("test_fixtures.zig");
+const readFileSlice = test_fixtures.readFileSlice;
 
 test "open rejects too-small input" {
     try testing.expectError(error.TooSmall, open(testing.allocator, ""));
@@ -947,12 +847,11 @@ test "chunk paths compare by segment: a top-level column named a.b is not the fi
     try testing.expectEqual(@as(usize, 1), cols[0].meta_data.?.path_in_schema.items.len);
     try testing.expectEqual(@as(usize, 2), cols[1].meta_data.?.path_in_schema.items.len);
     try testing.expectEqual(@as(usize, 2), leafCount(&meta));
-    try testing.expectEqualStrings((try leafPath(arena, &meta, 0)).?, (try leafPath(arena, &meta, 1)).?);
     try testing.expectEqual(@as(usize, 1), (try leafPathSegments(arena, &meta, 0)).?.len);
     try testing.expectEqual(@as(usize, 2), (try leafPathSegments(arena, &meta, 1)).?.len);
     try testing.expectEqual(@as(usize, 0), try resolveColumn(&meta, "a.b"));
     try testing.expectEqual(@as(usize, 1), try resolveColumn(&meta, "b"));
-    try testing.expectEqualStrings("b", meta.getColumnSchema((try leafPathSegments(arena, &meta, 1)).?).?.name);
+    try testing.expectEqualStrings("b", meta.settledSchema(.of(1)).?.name);
 
     // Swapped, or both chunks claiming one of the two: each path names the other leaf.
     const bad = [_][]const []const []const u8{
@@ -966,8 +865,7 @@ test "chunk paths compare by segment: a top-level column named a.b is not the fi
 }
 
 test "a chunk's path finds its leaf, not a group that shares the path" {
-    // Two top-level fields named `g`, an OPTIONAL group and a REQUIRED leaf. Looking the leaf's levels up by path
-    // used to stop at the group and hand the leaf the group's definition level.
+    // Two top-level fields named `g`, an OPTIONAL group and a REQUIRED leaf.
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -975,10 +873,12 @@ test "a chunk's path finds its leaf, not a group that shares the path" {
     group.repetition_type = .OPTIONAL;
     const elems = [_]schema.SchemaElement{ group, leafForTest("x"), leafForTest("g") };
     const meta = try openFooter(arena, try chunkPathFooterForTest(arena, &elems, &.{ &.{ "g", "x" }, &.{"g"} }));
-    try testing.expectEqual(schema.Levels{ .max_def = 0, .max_rep = 0 }, meta.getColumnLevels(&.{"g"}));
-    try testing.expectEqual(@as(?schema.Type, .INT64), meta.getColumnSchema(&.{"g"}).?.type);
-    try testing.expectEqual(schema.Levels{ .max_def = 1, .max_rep = 0 }, meta.getColumnLevels(&.{ "g", "x" }));
-    try testing.expect(meta.getColumnSchema(&.{ "g", "x", "y" }) == null);
+    const at = try resolveColumn(&meta, "g");
+    try testing.expectEqual(1, at);
+    try testing.expectEqual(schema.Levels{ .max_def = 0, .max_rep = 0 }, meta.storedLevels(.of(at)).?);
+    try testing.expectEqual(@as(?schema.Type, .INT64), meta.settledSchema(.of(at)).?.type);
+    try testing.expectEqual(schema.Levels{ .max_def = 1, .max_rep = 0 }, meta.storedLevels(.of(0)).?);
+    try testing.expectEqual(null, meta.settledSchema(.of(2)));
 }
 
 test "footer open rejects counts, offsets and sizes no valid file can have" {
@@ -1097,7 +997,7 @@ test "footer open rejects counts, offsets and sizes no valid file can have" {
         const meta = try open(arena, root_bytes);
         try testing.expect(meta.schema.items[0].type != null);
         try testing.expect((meta.schema.items[0].num_children orelse 0) > 0);
-        try testing.expect(findColumnIndex(&meta, "mint") != null);
+        _ = try resolveColumn(&meta, "mint");
     }
 
     // A negative page-index location drops that chunk's page index, not the file.
@@ -1143,12 +1043,6 @@ test "footer open rejects counts, offsets and sizes no valid file can have" {
     try testing.expect((try leafPathSegments(arena, &opened, 2)) == null);
 }
 
-/// Read a whole file for tests: `pub` so other modules' tests can load parquet-testing fixtures. A missing file is
-/// `error.FileNotFound`, which those tests turn into a skip.
-pub fn readFileSlice(path: []const u8, allocator: std.mem.Allocator) ![]u8 {
-    return @import("../../local_fs.zig").readFile(allocator, path);
-}
-
 test "resolveColumn: bare names bind top-level, dotted paths bind nested, shared names are ambiguous" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -1156,7 +1050,6 @@ test "resolveColumn: bare names bind top-level, dotted paths bind nested, shared
     const meta = try test_fixtures.sharedLeafNameMeta(a);
 
     // The top-level column wins over the earlier nested leaf of the same name.
-    try testing.expectEqual(@as(?usize, 2), findColumnIndex(&meta, "key"));
     try testing.expectEqual(@as(usize, 2), try resolveColumn(&meta, "key"));
     try testing.expectEqual(@as(usize, 3), try resolveColumn(&meta, "amount"));
     try testing.expectEqual(@as(usize, 0), try resolveColumn(&meta, "r.key"));
@@ -1167,7 +1060,6 @@ test "resolveColumn: bare names bind top-level, dotted paths bind nested, shared
     try testing.expectEqual(@as(usize, 1), try resolveColumn(&meta, "name"));
     // Two nested leaves and no top-level column: refuse to pick one.
     try testing.expectError(error.AmbiguousColumn, resolveColumn(&meta, "x"));
-    try testing.expectEqual(@as(?usize, null), findColumnIndex(&meta, "x"));
     // Groups have no column chunk; partial and over-long paths match nothing.
     try testing.expectError(error.UnknownColumn, resolveColumn(&meta, "r"));
     try testing.expectError(error.UnknownColumn, resolveColumn(&meta, "r.ke"));
@@ -1175,13 +1067,10 @@ test "resolveColumn: bare names bind top-level, dotted paths bind nested, shared
     try testing.expectError(error.UnknownColumn, resolveColumn(&meta, "a.key"));
     try testing.expectError(error.UnknownColumn, resolveColumn(&meta, "rkey"));
 
-    try testing.expectEqualStrings("key", leafSchemaElement(&meta, 2).?.name);
-    try testing.expectEqual(@as(?schema.Type, .BYTE_ARRAY), leafSchemaElement(&meta, 1).?.type);
-    try testing.expectEqual(@as(?schema.SchemaElement, null), leafSchemaElement(&meta, 6));
-    try testing.expectEqualStrings("r.key", (try leafPath(a, &meta, 0)).?);
-    try testing.expectEqualStrings("key", (try leafPath(a, &meta, 2)).?);
-    try testing.expectEqualStrings("b.x", (try leafPath(a, &meta, 5)).?);
-    try testing.expectEqual(@as(?[]const u8, null), try leafPath(a, &meta, 6));
+    var walk: schema.LeafIterator = undefined;
+    try testing.expectEqualStrings("key", meta.leafAt(2, &walk).?.element.name);
+    try testing.expectEqual(@as(?schema.Type, .BYTE_ARRAY), meta.leafAt(1, &walk).?.element.type);
+    try testing.expect(meta.leafAt(6, &walk) == null);
 }
 
 test "resolveColumn: an exact top-level name wins over a nested path it spells" {
@@ -1194,15 +1083,12 @@ test "resolveColumn: an exact top-level name wins over a nested path it spells" 
     meta.schema.items[4].name = "r.key"; // the top-level `key` becomes `r.key`
 
     try testing.expectEqual(@as(usize, 2), try resolveColumn(&meta, "r.key"));
+    try testing.expectEqual(@as(usize, 2), try resolveColumn(&meta, "\"r.key\""));
     try testing.expectEqual(@as(usize, 0), try resolveColumn(&meta, "key"));
-    try testing.expectEqualStrings("r.key", (try leafPath(a, &meta, 2)).?);
 
-    // Ambiguity hints name what would tell the candidates apart.
     try testing.expectError(error.AmbiguousColumn, resolveColumn(&meta, "x"));
-    try testing.expect(std.mem.indexOf(u8, ambiguityHint(&meta, "x"), "dotted path") != null);
     meta.schema.items[5].name = "r.key"; // `amount` too: two top-level columns named `r.key`
     try testing.expectError(error.AmbiguousColumn, resolveColumn(&meta, "r.key"));
-    try testing.expect(std.mem.indexOf(u8, ambiguityHint(&meta, "r.key"), "top-level") != null);
 }
 
 fn emptyMetaForTest() schema.FileMetaData {
@@ -1274,9 +1160,28 @@ test "leafLabel: a nested leaf whose dotted path is taken prints as a quoted pat
     });
     try testing.expectError(error.DuplicateOutputColumn, leafLabel(arena, &meta, 2));
     try testing.expectEqualStrings("\"a\".\"b\"", (try leafLabel(arena, &meta, 1)).?);
-    const all = (try leafLabels(arena, &meta)).names;
-    try testing.expectEqualStrings("a.b", all[0].?);
-    try testing.expectEqual(@as(?[]const u8, null), all[2]);
+    const all = try leafLabels(arena, &meta);
+    try testing.expectEqualStrings("a.b", all.names[0].?);
+    try testing.expectEqual(@as(?[]const u8, null), all.names[2]);
+    try testing.expect(!all.same_path[2]);
+
+    // Here the dotted path of the second leaf reads as the quoted path of the first one.
+    meta = emptyMetaForTest();
+    try meta.schema.appendSlice(arena, &.{
+        groupForTest("root", 3),                    groupForTest("a", 1), leafForTest("b"), groupForTest("\"a\"", 1), leafForTest("\"b\""),
+        leafForTest("\"\"\"a\"\"\".\"\"\"b\"\"\""),
+    });
+    const quotes = try leafLabels(arena, &meta);
+    try testing.expectEqualStrings("a.b", quotes.names[0].?);
+    try testing.expectEqual(@as(?[]const u8, null), quotes.names[1]);
+    try testing.expect(!quotes.same_path[1]);
+
+    // Two leaves with one path have no name of their own either.
+    meta = emptyMetaForTest();
+    try meta.schema.appendSlice(arena, &.{ groupForTest("root", 1), groupForTest("a", 2), leafForTest("b"), leafForTest("b") });
+    const twice = try leafLabels(arena, &meta);
+    for (twice.names) |name| try testing.expect(name == null);
+    try testing.expectEqualSlices(bool, &.{ true, true }, twice.same_path);
 }
 
 test "quoted paths: parse, unquote, and bind by segments" {
@@ -1309,54 +1214,13 @@ test "quoted paths: parse, unquote, and bind by segments" {
     try testing.expectEqual(@as(usize, 0), try resolveColumn(&meta, "\"r\".\"key\""));
     try testing.expectEqual(@as(usize, 2), try resolveColumn(&meta, "\"key\""));
     try testing.expectEqual(@as(usize, 5), try resolveColumn(&meta, "\"b\".\"x\""));
-    // Exact segments only: no bare-name fallback, no partial or over-long path, no group.
-    try testing.expectError(error.UnknownColumn, resolveColumn(&meta, "\"x\""));
+    // In one pair of quotes, a nested leaf goes by its own name or by its path. No partial or over-long path, no group.
+    try testing.expectEqual(@as(usize, 1), try resolveColumn(&meta, "\"name\""));
+    try testing.expectEqual(@as(usize, 0), try resolveColumn(&meta, "\"r.key\""));
+    try testing.expectError(error.AmbiguousColumn, resolveColumn(&meta, "\"x\""));
     try testing.expectError(error.UnknownColumn, resolveColumn(&meta, "\"r\""));
-    try testing.expectError(error.UnknownColumn, resolveColumn(&meta, "\"r.key\""));
+    try testing.expectError(error.UnknownColumn, resolveColumn(&meta, "\"r.ke\""));
     try testing.expectError(error.UnknownColumn, resolveColumn(&meta, "\"r\".\"key\".\"z\""));
-}
-
-test "resolveProjection: an exact top-level name first, then the names resolveColumn binds" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var meta = emptyMetaForTest();
-    // Leaves: `"x"` 0, `"a"."b"` 1, x 2, a.b (in group a) 3, r.v 4, r.w 5, `a.b` 6.
-    try meta.schema.appendSlice(arena, &.{
-        groupForTest("root", 6), leafForTest("\"x\""), leafForTest("\"a\".\"b\""), leafForTest("x"),
-        groupForTest("a", 1),    leafForTest("b"),     groupForTest("r", 2),       leafForTest("v"),
-        leafForTest("w"),        leafForTest("a.b"),
-    });
-    const Case = struct { name: []const u8, want: []const u32 };
-    const cases = [_]Case{
-        // Quotes in a top-level name match it exactly before they are read as quoting.
-        .{ .name = "\"x\"", .want = &.{0} },
-        .{ .name = "\"a\".\"b\"", .want = &.{1} },
-        .{ .name = "x", .want = &.{2} },
-        // A top-level group, by name or quoted name, is all its leaves.
-        .{ .name = "r", .want = &.{ 4, 5 } },
-        .{ .name = "\"r\"", .want = &.{ 4, 5 } },
-        // A top-level column named `a.b` wins over the path; the path's leaf by quoted path.
-        .{ .name = "a.b", .want = &.{6} },
-        .{ .name = "\"a.b\"", .want = &.{6} },
-        .{ .name = "\"r\".\"v\"", .want = &.{4} },
-        // A dotted path, and the bare name of the one nested field carrying it, as --filter binds them.
-        .{ .name = "r.w", .want = &.{5} },
-        .{ .name = "v", .want = &.{4} },
-        .{ .name = "nope", .want = &.{} },
-        .{ .name = "r.nope", .want = &.{} },
-    };
-    for (cases) |c| {
-        const got = try resolveProjection(arena, &meta, c.name);
-        testing.expectEqualSlices(u32, c.want, got) catch |err| {
-            std.debug.print("resolveProjection({s})\n", .{c.name});
-            return err;
-        };
-    }
-    // The bare `b` binds the one field carrying it; two top-level columns of one name bind neither.
-    try testing.expectEqualSlices(u32, &.{3}, try resolveProjection(arena, &meta, "b"));
-    meta.schema.items[3].name = "\"x\"";
-    try testing.expectError(error.AmbiguousColumn, resolveProjection(arena, &meta, "\"x\""));
 }
 
 /// Shapes of `wideSchemaForTest`: the labelling cases that cost differently.
@@ -1444,8 +1308,15 @@ test "leafLabels agrees with leafLabel on random schemas of colliding names" {
                 try pending.append(arena, n);
             } else try meta.schema.append(arena, leafForTest(name));
         }
-        const all = (try leafLabels(arena, &meta)).names;
+        const labels = try leafLabels(arena, &meta);
+        const all = labels.names;
         try testing.expectEqual(leafCount(&meta), all.len);
+        for (labels.same_path, 0..) |got, i| {
+            const path = (try leafPathSegments(arena, &meta, i)).?;
+            var alike: usize = 0;
+            for (0..all.len) |k| alike += @intFromBool(schema.pathEql(path, (try leafPathSegments(arena, &meta, k)).?));
+            try testing.expectEqual(alike > 1, got);
+        }
         for (all, 0..) |got, i| {
             const want = leafLabel(arena, &meta, i) catch |err| switch (err) {
                 error.DuplicateOutputColumn => null,
@@ -1464,7 +1335,8 @@ fn fuzzFooter(_: void, smith: *std.testing.Smith) anyerror!void {
     defer arena.deinit();
     const meta = openFooter(arena.allocator(), buf[0..n]) catch return;
     // What every query does next with a footer it accepted.
-    for (0..meta.schema.items.len -| 1) |i| _ = leafSchemaElement(&meta, i);
+    var walk: schema.LeafIterator = undefined;
+    for (0..meta.schema.items.len -| 1) |i| _ = meta.leafAt(i, &walk);
 }
 
 test "fuzz: footer bytes open or fail with an error, never panic" {
@@ -1484,113 +1356,6 @@ test "fuzz: footer bytes open or fail with an error, never panic" {
         try seeds.append(testing.allocator, bytes[bytes.len - 8 - len .. bytes.len - 8]);
     }
     try std.testing.fuzz({}, fuzzFooter, .{ .corpus = seeds.items });
-}
-
-test "regression: schemas whose roots alone are named apart match" {
-    const root = schema.SchemaElement{
-        .type = null,
-        .type_length = null,
-        .repetition_type = .REQUIRED,
-        .name = "schema",
-        .num_children = 1,
-        .scale = null,
-        .precision = null,
-        .field_id = null,
-    };
-    var leaf = root;
-    leaf.type = .INT64;
-    leaf.repetition_type = .OPTIONAL;
-    leaf.name = "a";
-    leaf.num_children = null;
-    var spark_root = root;
-    spark_root.name = "spark_schema";
-    spark_root.repetition_type = null;
-    const a = [_]schema.SchemaElement{ root, leaf };
-    const b = [_]schema.SchemaElement{ spark_root, leaf };
-    for ([_]SchemaMatch{ .values, .exact }) |m| {
-        try std.testing.expectEqual(@as(?usize, null), schemaMismatch(&a, &b, m));
-    }
-    // A leaf named apart still differs.
-    var other = leaf;
-    other.name = "b";
-    const c = [_]schema.SchemaElement{ spark_root, other };
-    try std.testing.expectEqual(@as(?usize, 1), schemaMismatch(&a, &c, .values));
-}
-
-test "valuesFingerprint is equal exactly where schemaMismatch(.values) passes" {
-    const root: schema.SchemaElement = .{ .type = null, .type_length = null, .repetition_type = .REQUIRED, .name = "schema", .num_children = 2, .scale = null, .precision = null, .field_id = null };
-    const a: schema.SchemaElement = .{ .type = .INT64, .type_length = null, .repetition_type = .OPTIONAL, .name = "price", .num_children = null, .scale = null, .precision = null, .field_id = null };
-    var d = a;
-    d.name = "amount";
-    d.logical_type = .{ .DECIMAL = .{ .scale = 2, .precision = 15 } };
-    var spark_root = root;
-    spark_root.name = "spark_schema";
-    var upper = a;
-    upper.name = "PRICE";
-    var double = a;
-    double.type = .DOUBLE;
-    var wider = d;
-    wider.logical_type = .{ .DECIMAL = .{ .scale = 2, .precision = 18 } };
-    var scale3 = d;
-    scale3.logical_type = .{ .DECIMAL = .{ .scale = 3, .precision = 15 } };
-    var legacy = d;
-    legacy.logical_type = null;
-    legacy.converted_type = .DECIMAL;
-    legacy.scale = 2;
-    legacy.precision = 15;
-    var plain = d;
-    plain.logical_type = null;
-    var renamed = a;
-    renamed.name = "cost";
-    var group = root;
-    group.name = "price";
-    group.num_children = 1;
-    var root3 = root;
-    root3.num_children = 3;
-    var root1 = root;
-    root1.num_children = 1;
-    const variants = [_][]const schema.SchemaElement{
-        &.{ root, a, d },       &.{ spark_root, a, d }, &.{ root, upper, d },  &.{ root, double, d },
-        &.{ root, a, wider },   &.{ root, a, scale3 },  &.{ root, a, legacy }, &.{ root, a, plain },
-        &.{ root, renamed, d }, &.{ root3, a, d, a },   &.{ root, group, a },  &.{ root1, a },
-    };
-    var differ: usize = 0;
-    for (variants) |x| for (variants) |y| {
-        const same = schemaMismatch(x, y, .values) == null;
-        try std.testing.expectEqual(same, std.mem.eql(u8, &valuesFingerprint(x), &valuesFingerprint(y)));
-        if (!same) differ += 1;
-    };
-    // The cases mix both outcomes: root name, letter case, physical type and precision match; scale, decimal-ness,
-    // names, counts and nesting do not.
-    try std.testing.expect(differ > 0 and differ < variants.len * variants.len);
-}
-
-test "one output schema cannot describe two different opaque logical types" {
-    const root: schema.SchemaElement = .{
-        .type = null,
-        .type_length = null,
-        .repetition_type = null,
-        .name = "schema",
-        .num_children = 1,
-        .scale = null,
-        .precision = null,
-        .field_id = null,
-    };
-    const leaf: schema.SchemaElement = .{
-        .type = .BYTE_ARRAY,
-        .type_length = null,
-        .repetition_type = .OPTIONAL,
-        .name = "v",
-        .num_children = null,
-        .scale = null,
-        .precision = null,
-        .field_id = null,
-        .logical_type = .{ .UNKNOWN = .{} },
-        .logical_type_raw = &.{ 0x0c, 0x22, 0, 0 },
-    };
-    var other = leaf;
-    other.logical_type_raw = &.{ 0x0c, 0x24, 0, 0 };
-    try std.testing.expectEqual(@as(?usize, 1), schemaMismatch(&.{ root, leaf }, &.{ root, other }, .exact));
 }
 
 test "encrypted Parquet is refused where its footer is opened, footer encrypted or not" {
@@ -1639,16 +1404,17 @@ test "the leaf index answers every path lookup as the schema walk does" {
         walk.leaf_index = null;
         var leaves: schema.LeafIterator = .init(meta.schema.items);
         while (leaves.next()) |leaf| {
-            const want = walk.getColumnSchema(leaf.path);
-            const got = meta.getColumnSchema(leaf.path);
+            const want = walk.settledSchema(.of(leaf.index));
+            const got = meta.settledSchema(.of(leaf.index));
             try testing.expectEqual(want == null, got == null);
             if (want) |w| try testing.expectEqualStrings(w.name, got.?.name);
-            try testing.expectEqual(walk.getColumnLevels(leaf.path), meta.getColumnLevels(leaf.path));
+            try testing.expectEqual(walk.storedLevels(.of(leaf.index)), meta.storedLevels(.of(leaf.index)));
             checked += 1;
         }
-        const missing = [_][]const u8{ "no", "such", "column" };
-        try testing.expect(meta.getColumnSchema(&missing) == null);
-        try testing.expectEqual(walk.getColumnLevels(&missing), meta.getColumnLevels(&missing));
+        for ([_]schema.LeafId{ .of(leafCount(&meta)), .none }) |missing| for ([_]*const schema.FileMetaData{ &meta, &walk }) |m| {
+            try testing.expectEqual(null, m.settledSchema(missing));
+            try testing.expectEqual(null, m.storedLevels(missing));
+        };
     }
     std.debug.print("leaf index: {d} leaves of {d} files agree with the walk\n", .{ checked, names.items.len });
     try testing.expect(checked > 500);
@@ -1737,4 +1503,53 @@ test "a DECIMAL whose scale is negative or past its precision is refused at foot
             return err;
         };
     };
+}
+
+test "regression: unknown list<bool> field before row_groups in FileMetaData does not truncate the footer" {
+    const bytes = readFileSlice("ci/fixtures/parquet/nullable_mix.parquet", testing.allocator) catch |err| {
+        if (err == error.FileNotFound) return error.SkipZigTest;
+        return err;
+    };
+    defer testing.allocator.free(bytes);
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const orig = try open(a, bytes);
+    try testing.expect(orig.row_groups.items.len > 0 and orig.num_rows > 0);
+
+    // Re-encode FileMetaData with an unknown list<bool> field (id=99, [false, true])
+    // placed directly before field 4 (row_groups). Without 1-byte container-bool skipping,
+    // the leading 0x00 element is read as STOP and row_groups silently vanishes.
+    const flen = std.mem.readInt(u32, bytes[bytes.len - 8 ..][0..4], .little);
+    const footer_bytes = bytes[bytes.len - 8 - flen .. bytes.len - 8];
+    const tp = @import("../writer/thrift_patch.zig");
+    const fields = try tp.fieldsOf(a, footer_bytes);
+    var patched: std.ArrayList(u8) = .empty;
+    var prev: i16 = 0;
+    const appendField = struct {
+        fn put(alloc: std.mem.Allocator, out: *std.ArrayList(u8), t: thrift.Type, id: i16, prev_id: *i16, raw: []const u8) !void {
+            const delta = @as(i32, id) - prev_id.*;
+            if (delta > 0 and delta <= 15) {
+                try out.append(alloc, (@as(u8, @intCast(delta)) << 4) | @backingInt(t));
+            } else {
+                var w = thrift.Writer.init(alloc);
+                try w.writeByte(@backingInt(t));
+                try w.writeZigZag(id);
+                try out.appendSlice(alloc, w.bytes());
+            }
+            try out.appendSlice(alloc, raw);
+            prev_id.* = id;
+        }
+    }.put;
+    for (fields) |f| {
+        if (f.id == 4) {
+            try appendField(a, &patched, .List, 99, &prev, &.{ (2 << 4) | @backingInt(thrift.Type.False), 0, 1 });
+        }
+        try appendField(a, &patched, f.type, f.id, &prev, f.raw);
+    }
+    try patched.append(a, 0);
+
+    const parsed = try openFooter(a, patched.items);
+    try testing.expectEqual(orig.row_groups.items.len, parsed.row_groups.items.len);
+    try testing.expectEqual(orig.num_rows, parsed.num_rows);
 }

@@ -1,0 +1,62 @@
+Files and URLs
+  A glob matches file names, not folders: 'logs/day-*.parquet' works, and
+  'logs/*/day.parquet' doesn't. Matches are read in alphabetical order.
+  Azure Blob Storage: az://CONTAINER/BLOB, with the account name in
+  AZURE_STORAGE_ACCOUNT, abfss://CONTAINER@ACCOUNT.dfs.core.windows.net/BLOB or
+  https://ACCOUNT.blob.core.windows.net/CONTAINER/BLOB, with a SAS if you have
+  one. Keys for S3 and Azure come from the environment.
+
+Output
+  With -o FILE nothing goes to stdout, and the format is Parquet whatever the
+  file is called. FILE appears when it's complete: if the query fails, an older
+  FILE is still there. An overwritten file keeps its mode, and a symlink is
+  replaced itself, not the file it points to.
+  What went to stdout before an error can't be taken back, so check the exit
+  code, in a pipe with `set -o pipefail`.
+  --format parquet and arrow don't write to a terminal. jsonl means ndjson.
+  --codec lz4_raw is the same as lz4, and --profile-summary=text is the default.
+  docs/output-format.md says how each type is printed.
+
+Aggregates
+  count, count(DISTINCT x), approx_count_distinct, sum, avg, min, max, bool_and,
+  bool_or, median, quantile_cont, var_samp, var_pop, stddev_samp, stddev_pop,
+  string_agg, arg_min, arg_max and avg_state. Each takes FILTER (WHERE ...).
+  avg_state(x) gives the sum and the count, so that averages of several files
+  can be put together. docs/getting-started.md shows how.
+
+Row groups
+  zpq cuts row groups when it encodes values: for a filter, a computed column or
+  an aggregate. A plain copy keeps the pages and joins small row groups up to
+  the same two limits. A row group that a filter keeps whole is copied as it is.
+  The bytes of the file don't depend on -j or the machine. A --max-memory that
+  you set caps a row group at a sixteenth of it.
+
+Memory
+  SIZE is a number with K, M, G or T, in powers of 1024: 512MB, 1.5g. Without a
+  letter it means bytes. In a container, leave --max-memory out: zpq then takes
+  at most three quarters of the container's limit.
+  A query whose memory runs out starts over with one thread and the smallest
+  pieces before it gives up. The program itself, its thread stacks and mapped
+  input files come on top of SIZE. For a hard limit, use a cgroup or ulimit -v.
+
+Statistics
+  Without --trust-stats, zpq uses a file's statistics to skip data, never as the
+  answer. count(*) always comes from the row counts in the footer. With
+  --trust-stats, zpq also takes a missing count of NaN for zero when it skips,
+  so >, >= and ORDER BY ... DESC LIMIT on a FLOAT or DOUBLE column can leave out
+  rows with NaN. Damaged or false statistics and page indexes can leave out rows
+  too, unless you use --scan-all.
+  docs/statistics-trust.md names everything zpq believes.
+
+CSV
+  A file is CSV if it isn't Parquet and is called .csv, .tsv or .txt. An empty
+  field is NULL, and "" is an empty text. zpq reads the whole file to choose the
+  types, so no value is rounded or cut off. More in docs/csv.md.
+
+Expressions
+  --max-expression-depth is only about constants that are compared with a
+  column. Parentheses, calls and subqueries can go 1000 deep, and other computed
+  expressions 33. docs/capabilities.md has the details.
+
+Old options
+  --fast-levels, --unordered and --cache are accepted and do nothing.

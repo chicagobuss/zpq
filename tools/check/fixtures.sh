@@ -21,6 +21,17 @@ PY=$(command -v "$want") || { echo "fixtures: python '$want' does not exist (bui
 [[ $PY == /* ]] || PY=$PWD/$PY  # recipes run from tools/; a venv's python must keep its own path, not its target
 "$PY" -c 'import duckdb, numpy, pyarrow' 2>/dev/null ||
   { echo "fixtures: $PY lacks duckdb, numpy or pyarrow; install tools/check/requirements.txt into it" >&2; exit 1; }
+# The duckdb module checks answers beside the DuckDB CLI oracle, so it is the pinned version, not whatever a venv made
+# before the pin moved: the default venv is brought to the pins, any other python stops the tier.
+pinned=$(sed -n 's/^duckdb==//p' tools/check/requirements.txt)
+have=$("$PY" -c 'import duckdb; print(duckdb.__version__)')
+if [[ $have != "$pinned" ]]; then
+  [[ $want == .venv/bin/python ]] ||
+    { echo "fixtures: $PY has duckdb $have; tools/check/requirements.txt pins $pinned" >&2; exit 1; }
+  echo "fixtures: .venv has duckdb $have; installing tools/check/requirements.txt (duckdb $pinned)"
+  if command -v uv >/dev/null; then uv pip install -q -p .venv/bin/python -r tools/check/requirements.txt
+  else .venv/bin/python -m pip install -q -r tools/check/requirements.txt; fi
+fi
 pin=$(cat tools/check/corpus.pin)
 corpus=data/parquet-testing
 mkdir -p data

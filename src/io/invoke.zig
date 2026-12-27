@@ -1,6 +1,5 @@
 //! Lambda Invoke over zpq's pooled HTTP/TLS and SigV4, or unsigned local Invoke endpoints.
 const std = @import("std");
-const fanout = @import("../engine/fanout.zig");
 const pool_mod = @import("pool.zig");
 const http = @import("http.zig");
 const s3 = @import("s3.zig");
@@ -25,7 +24,7 @@ const HttpFailure = struct {
         var out: HttpFailure = .{ .index = index, .status = response.status, .attempts = attempts };
         var name = response.header("x-amzn-ErrorType") orelse "";
         if (name.len == 0) {
-            const body = fanout.parse(a, response.body[0..@min(response.body.len, 4096)]) catch return out;
+            const body = std.json.parseFromSliceLeaky(std.json.Value, a, response.body[0..@min(response.body.len, 4096)], .{ .parse_numbers = false }) catch return out;
             if (body == .object) for ([_][]const u8{ "__type", "code", "errorType", "Type" }) |key| {
                 if (body.object.get(key)) |v| if (v == .string) {
                     name = v.string;
@@ -44,12 +43,60 @@ const HttpFailure = struct {
     }
 };
 
+/// What one query's calls know of each other when Lambda refuses a call for want of a slot (HTTP 429: the account's or
+/// the function's concurrency is in use). While others of the query run, a refused call waits for one to end and is not
+/// charged an attempt: a query wider than the account allows then takes longer, and does not fail beside its own calls.
+const Slots = struct {
+    /// One refused call at a time waits and is sent again; those waiting are not `running`. Nothing but time tells a
+    /// call Lambda runs from one it is about to refuse, so a wait lasts twice the slowest refusal seen: a call that is
+    /// still out then, the one sent last included, has a slot.
+    turn: std.Io.Mutex = .init,
+    slowest_refusal_ms: std.atomic.Value(u32) = .init(0),
+    running: std.atomic.Value(u32) = .init(0),
+    /// Calls that were answered, less the refused calls sent in their place. A call whose connection broke is no
+    /// answer: one sent on a kept connection that had died says nothing about slots.
+    freed: std.atomic.Value(u32) = .init(0),
+    /// Refusals since a call was last answered, each with none of the query's calls running.
+    refusals: std.atomic.Value(u32) = .init(0),
+
+    fn ended(self: *Slots, io: std.Io, answered: bool, refused: bool, started_ms: u64) void {
+        if (refused) _ = self.slowest_refusal_ms.fetchMax(@intCast(@min(tls.deadlineFromNow(0) -| started_ms, invoke_ms)), .monotonic);
+        _ = self.running.fetchSub(1, .acq_rel);
+        if (!answered) return;
+        self.refusals.store(0, .release);
+        _ = self.freed.fetchAdd(1, .acq_rel);
+        io.futexWake(u32, &self.freed.raw, 1);
+    }
+
+    /// Whether a refused call may be sent again, after waiting for one of the query's calls to end, or for a backoff
+    /// where none does. False once `max_attempts` in a row were refused with nothing of the query running.
+    fn wait(self: *Slots, io: std.Io, deadline: u64) !bool {
+        try self.turn.lock(io);
+        defer self.turn.unlock(io);
+        const refusals = self.refusals.load(.acquire);
+        if (refusals + 1 >= max_attempts and self.running.load(.acquire) == 0) return false;
+        // AWS's backoff for throttling, from a base of 1000 ms, but never less than half of it.
+        const half = @as(u64, 500) << @intCast(@min(refusals, max_attempts - 2));
+        const backoff = half + retry.backoffMs(.{ .base_ms = half, .cap_ms = half }, 0);
+        const until = @min(deadline, tls.deadlineFromNow(@intCast(@max(backoff, 2 * self.slowest_refusal_ms.load(.monotonic)))));
+        while (self.freed.load(.acquire) == 0) {
+            const left = Client.remaining(until);
+            if (left == 0) {
+                if (self.running.load(.acquire) == 0 and self.refusals.fetchAdd(1, .acq_rel) + 1 >= max_attempts) return false;
+                break;
+            }
+            try io.futexWaitTimeout(u32, &self.freed.raw, 0, .{ .duration = .{ .raw = .fromMilliseconds(left), .clock = .awake } });
+        } else _ = self.freed.fetchSub(1, .acq_rel);
+        return Client.remaining(deadline) != 0;
+    }
+};
+
 pub const Pool = struct {
     connections: pool_mod.Pool(256) = undefined,
-    capability_key: [32]u8 = @splat(0),
-    prepared_v1: bool = false,
-    aligned_v1: bool = false,
+    slots: Slots = .{},
     changed_input: @import("../core/diag.zig").Text = .{},
+    coordinator_limit: ?usize = null,
+    worker_reason: @import("../core/diag.zig").Text = .{},
     retry_counts: [retry_names.len]std.atomic.Value(u64) = @splat(.init(0)),
     failure_mutex: std.Io.Mutex = .init,
     http_failure: ?HttpFailure = null,
@@ -71,7 +118,10 @@ pub const Pool = struct {
         defer self.failure_mutex.unlock(io);
         self.http_failure = null;
         self.changed_input.len = 0;
+        self.worker_reason.len = 0;
+        self.coordinator_limit = null;
         self.retry_start = 0;
+        self.slots = .{};
         for (self.snapshotRetries()) |n| self.retry_start += n;
     }
     fn recordFailure(self: *Pool, io: std.Io, failure: HttpFailure) void {
@@ -82,8 +132,28 @@ pub const Pool = struct {
     pub fn errorMessage(self: *Pool, io: std.Io, err: anyerror, buffer: []u8) []const u8 {
         self.failure_mutex.lockUncancelable(io);
         defer self.failure_mutex.unlock(io);
-        if (err == error.InputChanged and self.changed_input.len > 0)
-            return std.fmt.bufPrint(buffer, "InputChanged: '{s}'", .{self.changed_input.get()}) catch @errorName(err);
+        if (err == error.InexactSourceVersion)
+            return std.fmt.bufPrint(buffer, "InexactSourceVersion: the store gives no strong ETag for '{s}'. " ++
+                "Several workers need an exact version. Use --workers 1.", .{self.changed_input.get()}) catch @errorName(err);
+        if (err == error.UnsupportedPartialVersion or err == error.OtherProgram)
+            return std.fmt.bufPrint(buffer, "{s}: a worker runs another version or build of zpq. " ++
+                "Update the Lambda function to the same version as the program.", .{@errorName(err)}) catch @errorName(err);
+        if ((err == error.InputChanged or err == error.SourceChanged) and self.changed_input.len > 0)
+            return std.fmt.bufPrint(buffer, "{s}: '{s}'", .{ @errorName(err), @import("../core/remote_url.zig").stripQuery(self.changed_input.get()) }) catch @errorName(err);
+        if (err == error.ExceededMemoryBudget) if (self.coordinator_limit) |bytes| {
+            return std.fmt.bufPrint(buffer, "ExceededMemoryBudget: the coordinator needs more memory. " ++
+                "Its limit was {d} byte{s} ({d} MiB). Increase the Lambda memory or set --max-memory on the CLI.", .{
+                bytes, if (bytes == 1) "" else "s", bytes >> 20,
+            }) catch @errorName(err);
+        };
+        if (err == error.SqlNotCompiledIn) {
+            if (self.worker_reason.len > 0)
+                return std.fmt.bufPrint(buffer, "SqlNotCompiledIn: {s}", .{self.worker_reason.get()}) catch @errorName(err);
+            return "SqlNotCompiledIn: this build has no SQL frontend (built with -Dsql=false)";
+        }
+        if ((err == error.CannotSplit or err == error.WorkerRefused or err == error.AnswerTooLarge or
+            err == error.ExceededMemoryBudget or err == error.UnsupportedFanoutQuery) and self.worker_reason.len > 0)
+            return std.fmt.bufPrint(buffer, "{s}: {s}", .{ @errorName(err), self.worker_reason.get() }) catch @errorName(err);
         var total: u64 = 0;
         for (self.snapshotRetries()) |n| total += n;
         const retried = total -| self.retry_start;
@@ -179,6 +249,31 @@ pub const Endpoint = struct {
     }
 };
 
+/// An Invoke owns one buffer slot from its response headers through consumption. The receiver never
+/// needs a second slot to decode or merge. Return failed attempts' storage before any retry waits.
+pub const Reply = struct {
+    io: std.Io,
+    slots: *std.Io.Semaphore,
+    arena: std.heap.ArenaAllocator,
+    held: bool = false,
+
+    pub fn init(io: std.Io, slots: *std.Io.Semaphore, backing: A) Reply {
+        return .{ .io = io, .slots = slots, .arena = .init(backing) };
+    }
+
+    fn acquire(ctx: *anyopaque) void {
+        const r: *Reply = @ptrCast(@alignCast(ctx));
+        r.slots.waitUncancelable(r.io);
+        r.held = true;
+    }
+
+    pub fn release(r: *Reply) void {
+        _ = r.arena.reset(.free_all);
+        if (r.held) r.slots.post(r.io);
+        r.held = false;
+    }
+};
+
 pub const Client = struct {
     io: std.Io,
     env: std.process.Environ,
@@ -186,46 +281,42 @@ pub const Client = struct {
     endpoints: []const Endpoint,
     /// Non-null only for AWS; local endpoints never inspect credentials.
     region: ?[]const u8 = null,
-    pub fn transport(self: *Client) fanout.Transport {
-        var known: ?*bool = null;
-        if (self.region) |region| if (self.endpoints.len == 1) {
-            const path = self.endpoints[0].path;
-            if (std.mem.indexOf(u8, path, "?Qualifier=")) |q| {
-                const version = path[q + "?Qualifier=".len ..];
-                var immutable = version.len > 0;
-                for (version) |ch| if (!std.ascii.isDigit(ch)) {
-                    immutable = false;
-                };
-                if (immutable) {
-                    var hash = std.crypto.hash.sha2.Sha256.init(.{});
-                    hash.update(region);
-                    hash.update(self.endpoints[0].authority);
-                    hash.update(path);
-                    const key = hash.finalResult();
-                    if (!std.mem.eql(u8, &key, &self.pool.capability_key)) {
-                        self.pool.capability_key = key;
-                        self.pool.prepared_v1 = false;
-                        self.pool.aligned_v1 = false;
-                    }
-                    known = &self.pool.prepared_v1;
-                }
-            }
-        };
-        return .{ .ctx = self, .invoke = invoke, .prepared_v1 = known, .aligned_v1 = if (known != null) &self.pool.aligned_v1 else null };
+
+    /// Sends one request to the worker of this place in the list and gives its answer, which lives as long as `a`.
+    pub fn invoke(self: *Client, a: A, index: usize, body: []const u8) ![]const u8 {
+        return self.request(a, index, body, null);
     }
-    fn invoke(ctx: *anyopaque, a: A, index: usize, body: []const u8) ![]const u8 {
-        const self: *Client = @ptrCast(@alignCast(ctx));
+
+    pub fn receive(self: *Client, r: *Reply, index: usize, body: []const u8) ![]const u8 {
+        return self.request(r.arena.allocator(), index, body, r);
+    }
+
+    fn request(self: *Client, a: A, index: usize, body: []const u8, reply: ?*Reply) ![]const u8 {
         if (self.endpoints.len == 0) return error.NoInvokeEndpoints;
         if (body.len > 6 << 20) return error.InvokeRequestTooLarge;
         const endpoint = self.endpoints[index % self.endpoints.len];
         const invocation_deadline = tls.invocation_deadline_ms.load(.monotonic);
         const deadline = @min(tls.deadlineFromNow(invoke_ms), if (invocation_deadline == 0) std.math.maxInt(u64) else invocation_deadline);
         var fresh = false;
-        for (0..max_attempts) |attempt| {
+        var attempt: usize = 0;
+        while (true) {
             if (remaining(deadline) == 0) return error.RequestTimeout;
             var failure: Failure = .{};
-            return self.once(a, endpoint, index, body, fresh, deadline, attempt + 1, &failure) catch |err| {
-                if (failure.kind) |kind| if (try self.retryAfter(kind, attempt, deadline)) {
+            const started_ms = tls.deadlineFromNow(0);
+            _ = self.pool.slots.running.fetchAdd(1, .acq_rel);
+            const answer = self.once(a, endpoint, index, body, fresh, deadline, attempt + 1, &failure, reply);
+            self.pool.slots.ended(self.io, if (answer) |_| true else |_| false, failure.kind == .throttle, started_ms);
+            return answer catch |err| {
+                if (reply) |r| r.release();
+                if (failure.kind) |kind| if (kind == .throttle) {
+                    if (try self.pool.slots.wait(self.io, deadline)) {
+                        _ = self.pool.retry_counts[@backingInt(kind)].fetchAdd(1, .monotonic);
+                        fresh = false;
+                        continue;
+                    }
+                    if (failure.http) |*f| f.attempts = max_attempts;
+                } else if (try self.retryAfter(kind, attempt, deadline)) {
+                    attempt += 1;
                     if (failure.stale) self.pool.connections.noteRetry(self.io, .stale);
                     fresh = kind == .connect or kind == .handshake or kind == .transport;
                     continue;
@@ -234,7 +325,6 @@ pub const Client = struct {
                 return err;
             };
         }
-        unreachable;
     }
     const Failure = struct { kind: ?RetryKind = null, http: ?HttpFailure = null, stale: bool = false };
     fn remaining(deadline: u64) u32 {
@@ -242,15 +332,15 @@ pub const Client = struct {
     }
     fn retryAfter(self: *Client, kind: RetryKind, attempt: usize, deadline: u64) !bool {
         if (attempt + 1 == max_attempts or remaining(deadline) == 0) return false;
-        // AWS's standard full-jitter bases: 50 ms for transient errors, 1000 ms for throttling.
-        const policy: retry.Policy = .{ .base_ms = if (kind == .throttle) 1000 else 50, .cap_ms = 20_000 };
+        // AWS's standard full-jitter base for transient errors. A throttled call waits in `Slots` instead.
+        const policy: retry.Policy = .{ .base_ms = 50, .cap_ms = 20_000 };
         const delay = @min(retry.backoffMs(policy, @intCast(attempt)), remaining(deadline));
         if (delay != 0) try self.io.sleep(.fromMilliseconds(@intCast(delay)), .awake);
         if (remaining(deadline) == 0) return false;
         _ = self.pool.retry_counts[@backingInt(kind)].fetchAdd(1, .monotonic);
         return true;
     }
-    fn once(self: *Client, a: A, endpoint: Endpoint, index: usize, body: []const u8, fresh: bool, deadline: u64, attempt: usize, failure: *Failure) ![]const u8 {
+    fn once(self: *Client, a: A, endpoint: Endpoint, index: usize, body: []const u8, fresh: bool, deadline: u64, attempt: usize, failure: *Failure, reply: ?*Reply) ![]const u8 {
         const h = self.pool.connections.acquire(self.io, .{
             .host = endpoint.host,
             .addrs = endpoint.addrs,
@@ -279,7 +369,10 @@ pub const Client = struct {
             .body = body,
             .total_ms = left,
             .reject_response_header = "X-Amz-Function-Error",
+            .response_limit = 6 << 20,
+            .on_body = if (reply) |r| .{ .ctx = r, .f = Reply.acquire } else null,
         }) catch |err| {
+            if (err == error.BodyTooLarge) return error.InvokeResponseTooLarge;
             if (err == error.RejectedResponseHeader) return error.WorkerFunctionFailed;
             const classification = retry.classify(err, .{ .idempotent = true, .reused = h.reused });
             if (classification != .fatal or err == error.ConnectionReset or err == error.UncleanClose) failure.kind = .transport;

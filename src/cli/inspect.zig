@@ -1,4 +1,4 @@
-//! Footer inspection has its own bounded I/O path; it never invokes the scan engine.
+//! Footer inspection has its own bounded I/O path; it never runs a query.
 const std = @import("std");
 const zpq = @import("zpq");
 const schema = zpq.core.schema;
@@ -30,10 +30,10 @@ const Source = struct {
     fn open(arena: std.mem.Allocator, env: std.process.Environ, path: []const u8) !Source {
         var self: Source = .{ .arena = arena };
         errdefer self.close();
-        if (std.mem.startsWith(u8, path, "s3://")) {
-            const url = try s3.Url.parse(path);
+        if (s3.isRemoteUrl(path)) {
+            const url = try (try s3.Url.parse(path)).decode(arena);
             self.key = url.key;
-            self.client = try s3.Client.init(arena, try s3.Credentials.fromEnv(env), url.bucket);
+            self.client = try s3.Client.init(arena, try s3.Credentials.fromEnvForUrl(arena, env, url), url.bucket);
             const r = try self.client.?.head(arena, self.key);
             if (r.status != 200) return error.BadResponse;
             self.etag = r.header("ETag");
@@ -458,7 +458,7 @@ pub fn inspect(arena: std.mem.Allocator, env: std.process.Environ, path: []const
         const cols = try arena.alloc(Column, rg.columns.items.len);
         for (rg.columns.items, cols, 0..) |chunk, *out, ci| {
             const cm = chunk.meta_data orelse return error.EncryptedMetadataUnsupported;
-            const elem = meta.getColumnSchema(cm.path_in_schema.items) orelse return error.BadMetadata;
+            const elem = (meta.storedSchema(cm.leaf) orelse return error.BadMetadata).element;
             const encs = try arena.alloc([]const u8, cm.encodings.items.len);
             for (cm.encodings.items, encs) |e, *name| name.* = try encodingName(arena, e);
             const st = cm.statistics;
@@ -520,10 +520,9 @@ pub fn inspect(arena: std.mem.Allocator, env: std.process.Environ, path: []const
                 .nan_count = if (st) |s| s.nan_count else null,
                 .min = lo,
                 .max = hi,
-                .column_order = if (meta.column_orders) |co| blk: {
-                    if (ci >= co.items.len) break :blk "unsupported";
+                .column_order = if (meta.columnOrderOf(cm.leaf)) |order| blk: {
                     const float = cm.type == .FLOAT or cm.type == .DOUBLE;
-                    break :blk switch (co.items[ci]) {
+                    break :blk switch (order) {
                         schema.COLUMN_ORDER_TYPE_DEFINED => "type-defined",
                         // Read like type-defined float bounds (see `statistics.boundsReadable`).
                         schema.COLUMN_ORDER_IEEE_754_TOTAL => if (float) "ieee754-total" else "unsupported",
@@ -548,7 +547,7 @@ pub fn inspect(arena: std.mem.Allocator, env: std.process.Environ, path: []const
         group.* = .{ .ordinal = i, .rows = rg.num_rows, .uncompressed_bytes = rg.total_byte_size, .columns = cols };
     }
     return .{
-        .path = path,
+        .path = zpq.core.remote_url.stripQuery(path),
         .parquet_version = meta.version,
         .created_by = meta.created_by,
         .rows = meta.num_rows,

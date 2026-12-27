@@ -1,0 +1,224 @@
+{
+  "fixtures": [
+    {"script": "tools/check/prepare_expr_speed.py", "files": ["expr_speed"]}
+  ],
+  "cases": [
+    {
+      "id": "expr_speed:float_plan:coded-cast-mul-i64",
+      "fixture": "expr_speed",
+      "axes": [{"jobs": 1}, {"jobs": 16}],
+      "cli": ["query", "--query", "SELECT sum(CAST(rw AS BIGINT) * rh) AS s, sum(CAST(rw_n AS BIGINT) * rh_n) AS sn, sum(CAST(u32 AS BIGINT) * rh) AS su FROM '{path}'", "--summary=json", "-o", "{out}"],
+      "oracle": {"compare": "ordered", "sql": "SELECT sum(CAST(rw AS BIGINT) * rh) AS s, sum(CAST(rw_n AS BIGINT) * rh_n) AS sn, sum(CAST(u32 AS BIGINT) * rh) AS su FROM '{path}'"}
+    },
+    {
+      "id": "expr_speed:float_plan:coded-cast-mul-f64",
+      "fixture": "expr_speed",
+      "axes": [{"jobs": 1}, {"jobs": 16}],
+      "cli": ["query", "--query", "SELECT sum(CAST(rw AS DOUBLE) * rh) AS s FROM '{path}'", "--summary=json", "-o", "{out}"],
+      "oracle": {"compare": "ordered", "sql": "SELECT sum(CAST(rw AS DOUBLE) * rh) AS s FROM '{path}'"}
+    },
+    {
+      "id": "expr_speed:float_plan:bigint-over-2p53-and-neg0",
+      "fixture": "expr_speed",
+      "axes": [{"jobs": 1}, {"jobs": 16}],
+      "cli": ["query", "--query", "SELECT min(CAST(big AS DOUBLE) * 1.0) AS lo, max(CAST(big AS DOUBLE) * 1.0) AS hi, sum(neg0 + neg0) AS sz FROM '{path}'", "--summary=json", "-o", "{out}"],
+      "oracle": {"compare": "ordered", "sql": "SELECT min(CAST(big AS DOUBLE) * 1.0) AS lo, max(CAST(big AS DOUBLE) * 1.0) AS hi, sum(neg0 + neg0) AS sz FROM '{path}'"}
+    },
+    {
+      "id": "expr_speed:float_plan:grouped-coded-cast",
+      "fixture": "expr_speed",
+      "axes": [{"jobs": 1}, {"jobs": 16}],
+      "cli": ["query", "--query", "SELECT g, sum(CAST(rw AS BIGINT) * rh) AS s, sum(CAST(rw_n AS DOUBLE) * rh_n) AS sf FROM '{path}' GROUP BY g ORDER BY g", "--summary=json", "-o", "{out}"],
+      "oracle": {"compare": "ordered", "sql": "SELECT g, sum(CAST(rw AS BIGINT) * rh) AS s, sum(CAST(rw_n AS DOUBLE) * rh_n) AS sf FROM '{path}' GROUP BY g ORDER BY g"}
+    },
+    {
+      "id": "expr_speed:float_plan:decimal-and-u64-exact",
+      "fixture": "expr_speed",
+      "axes": [{"jobs": 1}, {"jobs": 16}],
+      "cli": ["query", "--query", "SELECT sum(dec * 2) AS sd, min(u64) AS lo, max(u64) AS hi FROM '{path}'", "-o", "{out}"],
+      "oracle": {"compare": "ordered", "sql": "SELECT sum(dec * 2) AS sd, min(u64) AS lo, max(u64) AS hi FROM '{path}'"}
+    },
+    {
+      "id": "expr_speed:float_plan:overflow-still-raises",
+      "fixture": "expr_speed",
+      "axes": [{"jobs": 1}, {"jobs": 16}],
+      "cli": ["query", "--query", "SELECT sum(CAST(big_ov AS BIGINT) * big_ov) AS s FROM '{path}'", "--summary=json"],
+      "refuse": {"error": "IntegerOverflowMul", "exit": 1}
+    },
+    {
+      "id": "expr_speed:float_plan:overflow-filtered-out",
+      "fixture": "expr_speed",
+      "axes": [{"jobs": 1}, {"jobs": 16}],
+      "cli": ["query", "--query", "SELECT sum(CAST(big_ov AS BIGINT) * big_ov) AS s FROM '{path}' WHERE id < 100", "-o", "{out}"],
+      "oracle": {"compare": "ordered", "sql": "SELECT sum(CAST(big_ov AS BIGINT) * big_ov) AS s FROM '{path}' WHERE id < 100"}
+    },
+    {
+      "id": "expr_speed:filter:coded-cast-mul",
+      "fixture": "expr_speed",
+      "axes": [{"jobs": 1}, {"jobs": 16}],
+      "cli": ["query", "--query", "SELECT count(*) AS c FROM '{path}' WHERE CAST(rw AS BIGINT) * rh > 1000000", "--summary=json", "-o", "{out}"],
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c FROM '{path}' WHERE CAST(rw AS BIGINT) * rh > 1000000"}
+    },
+    {
+      "id": "expr_speed:filter:dict-mod",
+      "fixture": "expr_speed",
+      "axes": [{"jobs": 1}, {"jobs": 16}],
+      "cli": ["query", "--query", "SELECT count(*) AS c FROM '{path}' WHERE big % 10 = 3", "--summary=json", "-o", "{out}"],
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c FROM '{path}' WHERE big % 10 = 3"}
+    },
+    {
+      "id": "expr_speed:filter:nulls-and-literal-left",
+      "fixture": "expr_speed",
+      "axes": [{"jobs": 1}, {"jobs": 16}],
+      "cli": ["query", "--query", "SELECT count(*) AS c FROM '{path}' WHERE 100000 < CAST(rw_n AS BIGINT) * rh_n", "--summary=json", "-o", "{out}"],
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c FROM '{path}' WHERE 100000 < CAST(rw_n AS BIGINT) * rh_n"}
+    },
+    {
+      "id": "expr_speed:filter:u32-and-f64-mixed",
+      "fixture": "expr_speed",
+      "axes": [{"jobs": 1}, {"jobs": 16}],
+      "cli": ["query", "--query", "SELECT count(*) AS c FROM '{path}' WHERE CAST(u32 AS BIGINT) + rh > 2147483648 OR CAST(rw AS DOUBLE) * 0.5 > 500.0", "--summary=json", "-o", "{out}"],
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c FROM '{path}' WHERE CAST(u32 AS BIGINT) + rh > 2147483648 OR CAST(rw AS DOUBLE) * 0.5 > 500.0"}
+    },
+    {
+      "id": "expr_speed:filter:nan-and-neg0",
+      "fixture": "expr_speed",
+      "axes": [{"jobs": 1}, {"jobs": 16}],
+      "cli": ["query", "--query", "SELECT count(*) AS eq_nan, sum(CASE WHEN (dbl + 0.0) > 1e308 THEN 1 ELSE 0 END) AS gt_big, sum(CASE WHEN (neg0 + 0.0) = 0.0 THEN 1 ELSE 0 END) AS z_eq FROM '{path}' WHERE (dbl + 0.0) = dbl", "--summary=json", "-o", "{out}"],
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS eq_nan, sum(CASE WHEN (dbl + 0.0) > 1e308 THEN 1 ELSE 0 END) AS gt_big, sum(CASE WHEN (neg0 + 0.0) = 0.0 THEN 1 ELSE 0 END) AS z_eq FROM '{path}' WHERE (dbl + 0.0) = dbl"}
+    },
+    {
+      "id": "expr_speed:filter:removed-row-div0-and",
+      "fixture": "expr_speed",
+      "axes": [{"jobs": 1}, {"jobs": 16}],
+      "cli": ["query", "--query", "SELECT count(*) AS c FROM '{path}' WHERE div_b <> 0 AND id // div_b > 2 AND id / div_b > 2", "--summary=json", "-o", "{out}"],
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c FROM '{path}' WHERE div_b <> 0 AND id // div_b > 2 AND id / div_b > 2"}
+    },
+    {
+      "id": "expr_speed:filter:removed-row-overflow-and",
+      "fixture": "expr_speed",
+      "axes": [{"jobs": 1}, {"jobs": 16}],
+      "cli": ["query", "--query", "SELECT count(*) AS c FROM '{path}' WHERE id < 100 AND CAST(big_ov AS BIGINT) * big_ov > 5", "--summary=json", "-o", "{out}"],
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c FROM '{path}' WHERE id < 100 AND CAST(big_ov AS BIGINT) * big_ov > 5"}
+    },
+    {
+      "id": "expr_speed:filter:removed-row-under-or",
+      "fixture": "expr_speed",
+      "axes": [{"jobs": 1}, {"jobs": 16}],
+      "cli": ["query", "--query", "SELECT count(*) AS c FROM '{path}' WHERE (div_b <> 0 AND id // div_b > 2) OR (id < 100 AND CAST(big_ov AS BIGINT) * big_ov > 5)", "--summary=json", "-o", "{out}"],
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c FROM '{path}' WHERE (div_b <> 0 AND id // div_b > 2) OR (id < 100 AND CAST(big_ov AS BIGINT) * big_ov > 5)"}
+    },
+    {
+      "id": "expr_speed:filter:removed-row-in-filter-and-case",
+      "fixture": "expr_speed",
+      "axes": [{"jobs": 1}, {"jobs": 16}],
+      "cli": ["query", "--query", "SELECT count(*) FILTER (WHERE div_b <> 0 AND id // div_b > 2) AS c1, count(*) FILTER (WHERE id < 100 AND CAST(big_ov AS BIGINT) * big_ov > 5) AS c2, sum(CASE WHEN id < 100 AND CAST(big_ov AS BIGINT) * big_ov > 5 THEN 1 ELSE 0 END) AS c3 FROM '{path}'", "--summary=json", "-o", "{out}"],
+      "oracle": {"compare": "ordered", "sql": "SELECT sum(CASE WHEN div_b <> 0 AND id // div_b > 2 THEN 1 ELSE 0 END) AS c1, sum(CASE WHEN id < 100 AND CAST(big_ov AS BIGINT) * big_ov > 5 THEN 1 ELSE 0 END) AS c2, sum(CASE WHEN id < 100 AND CAST(big_ov AS BIGINT) * big_ov > 5 THEN 1 ELSE 0 END) AS c3 FROM '{path}'"}
+    },
+    {
+      "id": "expr_speed:filter:real-overflow-raises",
+      "fixture": "expr_speed",
+      "axes": [{"jobs": 1}, {"jobs": 16}],
+      "cli": ["query", "--query", "SELECT count(*) AS c FROM '{path}' WHERE CAST(big_ov AS BIGINT) * big_ov > 5", "--summary=json"],
+      "refuse": {"error": "IntegerOverflowMul", "exit": 1}
+    },
+    {
+      "id": "expr_speed:filter:real-div0-raises",
+      "fixture": "expr_speed",
+      "axes": [{"jobs": 1}, {"jobs": 16}],
+      "cli": ["query", "--query", "SELECT count(*) AS c FROM '{path}' WHERE id // div_b > 2", "--summary=json"],
+      "refuse": {"error": "DivisionByZero", "exit": 1}
+    },
+    {
+      "id": "expr_speed:filter:decimal-and-u64-exact",
+      "fixture": "expr_speed",
+      "axes": [{"jobs": 1}, {"jobs": 16}],
+      "cli": ["query", "--query", "SELECT count(*) FILTER (WHERE dec * 2 > 10.50) AS cd, count(*) FILTER (WHERE u64 > 9223372036854775810) AS cu FROM '{path}'", "-o", "{out}"],
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) FILTER (WHERE dec * 2 > 10.50) AS cd, count(*) FILTER (WHERE u64 > 9223372036854775810) AS cu FROM '{path}'"}
+    },
+    {
+      "id": "expr_speed:filter:limit-leaves-other-columns-unread",
+      "fixture": "expr_speed",
+      "axes": [{"jobs": 1}, {"jobs": 16}],
+      "cli": ["query", "--query", "SELECT id, s_req, rh_n FROM '{path}' WHERE dbl + 1 > 2 LIMIT 7"],
+      "oracle": {"compare": "ordered", "sql": "SELECT id, s_req, rh_n FROM '{path}' WHERE dbl + 1 > 2 LIMIT 7"}
+    },
+    {
+      "id": "expr_speed:filter:limit-offset-two-expressions",
+      "fixture": "expr_speed",
+      "axes": [{"jobs": 1}, {"jobs": 16}],
+      "cli": ["query", "--query", "SELECT s_opt, id FROM '{path}' WHERE rw * 2 > 100 AND rh_n + id > 300 LIMIT 40 OFFSET 5"],
+      "oracle": {"compare": "ordered", "sql": "SELECT s_opt, id FROM '{path}' WHERE rw * 2 > 100 AND rh_n + id > 300 LIMIT 40 OFFSET 5"}
+    },
+    {
+      "id": "expr_speed:filter:limit-to-a-file",
+      "fixture": "expr_speed",
+      "axes": [{"jobs": 1}, {"jobs": 16}],
+      "cli": ["query", "--query", "SELECT id, s_req FROM '{path}' WHERE dbl + 1 > 2 LIMIT 7", "-o", "{out}"],
+      "oracle": {"compare": "ordered", "sql": "SELECT id, s_req FROM '{path}' WHERE dbl + 1 > 2 LIMIT 7"}
+    },
+    {
+      "id": "expr_speed:filter:join-condition-on-expressions",
+      "fixture": "expr_speed",
+      "axes": [{"jobs": 1}, {"jobs": 16}],
+      "cli": ["query", "--query", "SELECT a.id AS i, b.id AS j, b.s_req AS s FROM '{path}' a JOIN '{path}' b ON a.g = b.g AND a.rw + b.rh > 1500 WHERE a.id < 40 AND b.id < 60 ORDER BY i, j"],
+      "oracle": {"compare": "ordered", "sql": "SELECT a.id AS i, b.id AS j, b.s_req AS s FROM '{path}' a JOIN '{path}' b ON a.g = b.g AND a.rw + b.rh > 1500 WHERE a.id < 40 AND b.id < 60 ORDER BY i, j"}
+    },
+    {
+      "id": "expr_speed:rank:length-multibyte-and-tie-key",
+      "fixture": "expr_speed",
+      "axes": [{"jobs": 1}, {"jobs": 16}],
+      "cli": ["query", "--query", "SELECT s_req, length(s_req) AS l FROM '{path}' ORDER BY l DESC, s_req LIMIT 5", "--summary=json", "-o", "{out}"],
+      "oracle": {"compare": "ordered", "sql": "SELECT s_req, length(s_req) AS l FROM '{path}' ORDER BY l DESC, s_req LIMIT 5"}
+    },
+    {
+      "id": "expr_speed:rank:strlen-bytes-vs-chars",
+      "fixture": "expr_speed",
+      "axes": [{"jobs": 1}, {"jobs": 16}],
+      "cli": ["query", "--query", "SELECT s_req, strlen(s_req) AS l FROM '{path}' ORDER BY l DESC, s_req LIMIT 5", "--summary=json", "-o", "{out}"],
+      "oracle": {"compare": "ordered", "sql": "SELECT s_req, strlen(s_req) AS l FROM '{path}' ORDER BY l DESC, s_req LIMIT 5"}
+    },
+    {
+      "id": "expr_speed:rank:nullable-nulls-last",
+      "fixture": "expr_speed",
+      "axes": [{"jobs": 1}, {"jobs": 16}],
+      "cli": ["query", "--query", "SELECT s_opt, length(s_opt) AS l FROM '{path}' ORDER BY l DESC NULLS LAST, s_opt LIMIT 5", "--summary=json", "-o", "{out}"],
+      "oracle": {"compare": "ordered", "sql": "SELECT s_opt, length(s_opt) AS l FROM '{path}' ORDER BY l DESC NULLS LAST, s_opt LIMIT 5"}
+    },
+    {
+      "id": "expr_speed:rank:nullable-nulls-first",
+      "fixture": "expr_speed",
+      "axes": [{"jobs": 1}, {"jobs": 16}],
+      "cli": ["query", "--query", "SELECT s_opt, length(s_opt) AS l FROM '{path}' ORDER BY l DESC NULLS FIRST, s_opt LIMIT 5", "--summary=json", "-o", "{out}"],
+      "oracle": {"compare": "ordered", "sql": "SELECT s_opt, length(s_opt) AS l FROM '{path}' ORDER BY l DESC NULLS FIRST, s_opt LIMIT 5"}
+    },
+    {
+      "id": "expr_speed:rank:nullable-nulls-first-past-nulls",
+      "fixture": "expr_speed",
+      "axes": [{"jobs": 1}, {"jobs": 16}],
+      "cli": ["query", "--query", "SELECT s_opt, length(s_opt) AS l FROM '{path}' ORDER BY l DESC NULLS FIRST, s_opt LIMIT 2000", "--summary=json", "-o", "{out}"],
+      "oracle": {"compare": "ordered", "sql": "SELECT s_opt, length(s_opt) AS l FROM '{path}' ORDER BY l DESC NULLS FIRST, s_opt LIMIT 2000"}
+    },
+    {
+      "id": "expr_speed:rank:offset",
+      "fixture": "expr_speed",
+      "axes": [{"jobs": 1}, {"jobs": 16}],
+      "cli": ["query", "--query", "SELECT s_req, length(s_req) AS l FROM '{path}' ORDER BY l DESC, s_req LIMIT 5 OFFSET 3", "--summary=json", "-o", "{out}"],
+      "oracle": {"compare": "ordered", "sql": "SELECT s_req, length(s_req) AS l FROM '{path}' ORDER BY l DESC, s_req LIMIT 5 OFFSET 3"}
+    },
+    {
+      "id": "expr_speed:rank:limit-larger-than-rows",
+      "fixture": "expr_speed",
+      "axes": [{"jobs": 1}, {"jobs": 16}],
+      "cli": ["query", "--query", "SELECT s_req, length(s_req) AS l FROM '{path}' ORDER BY l DESC, s_req LIMIT 50000", "--summary=json", "-o", "{out}"],
+      "oracle": {"compare": "ordered", "sql": "SELECT s_req, length(s_req) AS l FROM '{path}' ORDER BY l DESC, s_req LIMIT 50000"}
+    },
+    {
+      "id": "expr_speed:rank:with-where-fallback",
+      "fixture": "expr_speed",
+      "axes": [{"jobs": 1}, {"jobs": 16}],
+      "cli": ["query", "--query", "SELECT s_req, length(s_req) AS l FROM '{path}' WHERE id < 500 ORDER BY l DESC, s_req LIMIT 5", "-o", "{out}"],
+      "oracle": {"compare": "ordered", "sql": "SELECT s_req, length(s_req) AS l FROM '{path}' WHERE id < 500 ORDER BY l DESC, s_req LIMIT 5"}
+    }
+  ]
+}

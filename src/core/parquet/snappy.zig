@@ -1,24 +1,10 @@
 const std = @import("std");
-const readUleb128 = @import("../bytes.zig").readUleb128;
-
 /// FFI to vendor/snappy (google/snappy 1.2.1 source-built). Used for
 /// the COMPRESS path. Decompression still uses the hand-rolled
 /// implementation below — it's correct, fast enough on the lambda
 /// hot path (read side is rarely the bottleneck), and keeps tests
 /// from depending on the C++ library.
 const c_snappy = @import("snappy");
-
-pub const Error = error{
-    CorruptInput,
-    OutputTooSmall,
-};
-
-/// Decodes the length of the uncompressed data from the preamble.
-/// Returns the length and the number of bytes read from src.
-pub fn decodedLen(src: []const u8) !struct { u64, usize } {
-    const d = readUleb128(src) catch return error.CorruptInput;
-    return .{ d.value, d.len };
-}
 
 /// Decompress raw snappy data.
 /// src: Compressed data.
@@ -44,15 +30,6 @@ test "snappy basic" {
     try std.testing.expectEqualStrings("Wiki", buf[0..len]);
 }
 
-test "decodedLen bounds the length varint" {
-    const nine_cont = @as([9]u8, @splat(0x80));
-    const max = try decodedLen(&(@as([9]u8, @splat(0xff)) ++ [_]u8{0x01}));
-    try std.testing.expectEqual(@as(u64, std.math.maxInt(u64)), max[0]);
-    try std.testing.expectEqual(@as(usize, 10), max[1]);
-    try std.testing.expectError(error.CorruptInput, decodedLen(&(nine_cont ++ [_]u8{0x02})));
-    try std.testing.expectError(error.CorruptInput, decodedLen(&nine_cont));
-}
-
 test "snappy repeat" {
     // "aaaaa" compressed: 5, 0x00, 'a', 0x01, 0x01
     // Preamble: 5 (uncompressed len)
@@ -69,17 +46,6 @@ test "snappy repeat" {
 // Compression
 // ============================================================================
 
-pub const CompressError = error{
-    OutputTooSmall,
-};
-
-/// Maximum output size for snappy compression.
-/// Snappy can expand data slightly in worst case.
-pub fn maxCompressedLen(src_len: usize) usize {
-    // Snappy format: varint length + worst case 1 byte overhead per 6 bytes
-    return 5 + src_len + src_len / 6 + 1;
-}
-
 /// Encode a varint (used for uncompressed length preamble).
 /// Returns number of bytes written.
 fn encodeVarint(dest: []u8, value: u64) usize {
@@ -94,186 +60,6 @@ fn encodeVarint(dest: []u8, value: u64) usize {
     return i + 1;
 }
 
-/// Emit a literal to the output buffer.
-/// Returns number of bytes written.
-fn emitLiteral(dest: []u8, literal: []const u8) CompressError!usize {
-    const n = literal.len;
-    if (n == 0) return 0;
-
-    var d_idx: usize = 0;
-
-    if (n <= 60) {
-        // Short literal: length - 1 in top 6 bits, tag 00 in bottom 2 bits
-        if (d_idx >= dest.len) return error.OutputTooSmall;
-        dest[d_idx] = @intCast(((n - 1) << 2) | 0);
-        d_idx += 1;
-    } else if (n <= 256) {
-        // 1-byte extended length
-        if (d_idx + 2 > dest.len) return error.OutputTooSmall;
-        dest[d_idx] = (60 << 2) | 0; // tag = 60, indicates 1 extra byte
-        dest[d_idx + 1] = @intCast(n - 1);
-        d_idx += 2;
-    } else if (n <= 65536) {
-        // 2-byte extended length
-        if (d_idx + 3 > dest.len) return error.OutputTooSmall;
-        dest[d_idx] = (61 << 2) | 0; // tag = 61, indicates 2 extra bytes
-        std.mem.writeInt(u16, dest[d_idx + 1 ..][0..2], @intCast(n - 1), .little);
-        d_idx += 3;
-    } else if (n <= 16777216) {
-        // 3-byte extended length
-        if (d_idx + 4 > dest.len) return error.OutputTooSmall;
-        dest[d_idx] = (62 << 2) | 0; // tag = 62, indicates 3 extra bytes
-        const len_minus_1: u32 = @intCast(n - 1);
-        dest[d_idx + 1] = @intCast(len_minus_1 & 0xff);
-        dest[d_idx + 2] = @intCast((len_minus_1 >> 8) & 0xff);
-        dest[d_idx + 3] = @intCast((len_minus_1 >> 16) & 0xff);
-        d_idx += 4;
-    } else {
-        // 4-byte extended length
-        if (d_idx + 5 > dest.len) return error.OutputTooSmall;
-        dest[d_idx] = (63 << 2) | 0; // tag = 63, indicates 4 extra bytes
-        std.mem.writeInt(u32, dest[d_idx + 1 ..][0..4], @intCast(n - 1), .little);
-        d_idx += 5;
-    }
-
-    // Copy literal bytes
-    if (d_idx + n > dest.len) return error.OutputTooSmall;
-    @memcpy(dest[d_idx .. d_idx + n], literal);
-    d_idx += n;
-
-    return d_idx;
-}
-
-/// Emit a copy (back-reference) to the output buffer.
-/// Returns number of bytes written.
-fn emitCopy(dest: []u8, offset: usize, length: usize) CompressError!usize {
-    var d_idx: usize = 0;
-    var len = length;
-
-    // Snappy copy commands have max length limits, may need multiple copies
-    while (len > 0) {
-        if (offset < 2048 and len >= 4 and len <= 11) {
-            // Copy with 1-byte offset (tag 01)
-            // Format: (len-4) in bits 2-4, high 3 bits of offset in bits 5-7, tag 01
-            // Next byte: low 8 bits of offset
-            if (d_idx + 2 > dest.len) return error.OutputTooSmall;
-            // Same narrowing-on-shift footgun as below — keep operands in usize.
-            const tag_byte: u8 = @intCast((@as(usize, len - 4) << 2) | (@as(usize, offset >> 8) << 5) | 1);
-            dest[d_idx] = tag_byte;
-            dest[d_idx + 1] = @intCast(offset & 0xff);
-            d_idx += 2;
-            return d_idx;
-        } else if (offset < 65536) {
-            // Copy with 2-byte offset (tag 02). copy_len in [1..64] →
-            // (copy_len - 1) << 2 in [0..252], OR'd with the tag bits
-            // (2) gives a byte in [2..254]. Keep the shift operands wide:
-            // if result-type inference narrows the shift to u8, copy_len
-            // > 32 loses the 0x80 bit and produces a wrong tag byte
-            // (e.g. 0x12 instead of 0x92 for copy_len=37).
-            // Forcing the operands into usize first keeps full precision.
-            const copy_len = @min(len, 64);
-            if (d_idx + 3 > dest.len) return error.OutputTooSmall;
-            const tag_byte: u8 = @intCast((@as(usize, copy_len - 1) << 2) | 2);
-            dest[d_idx] = tag_byte;
-            std.mem.writeInt(u16, dest[d_idx + 1 ..][0..2], @intCast(offset), .little);
-            d_idx += 3;
-            len -= copy_len;
-        } else {
-            // Copy with 4-byte offset (tag 03)
-            const copy_len = @min(len, 64);
-            if (d_idx + 5 > dest.len) return error.OutputTooSmall;
-            const tag_byte: u8 = @intCast((@as(usize, copy_len - 1) << 2) | 3);
-            dest[d_idx] = tag_byte;
-            std.mem.writeInt(u32, dest[d_idx + 1 ..][0..4], @intCast(offset), .little);
-            d_idx += 5;
-            len -= copy_len;
-        }
-    }
-
-    return d_idx;
-}
-
-/// Hash function for 4-byte sequences (used for match finding).
-fn hash4(data: *const [4]u8) u32 {
-    const v = std.mem.readInt(u32, data, .little);
-    // Knuth multiplicative hash
-    return @truncate((v *% 0x1e35a7bd) >> 17);
-}
-
-/// Compress data using Snappy format.
-/// dest must be at least maxCompressedLen(src.len) bytes.
-/// Returns the number of bytes written.
-pub fn compress(src: []const u8, dest: []u8) CompressError!usize {
-    if (src.len == 0) {
-        if (dest.len < 1) return error.OutputTooSmall;
-        dest[0] = 0; // varint 0
-        return 1;
-    }
-
-    var d_idx: usize = 0;
-
-    // Write uncompressed length as varint
-    d_idx += encodeVarint(dest[d_idx..], src.len);
-
-    // For very short inputs, just emit as literal
-    if (src.len < 4) {
-        d_idx += try emitLiteral(dest[d_idx..], src);
-        return d_idx;
-    }
-
-    // Hash table for match finding (maps hash -> position)
-    // Using 14 bits = 16384 entries, same as reference implementation
-    const table_bits = 14;
-    const table_size = 1 << table_bits;
-    const table_mask = table_size - 1;
-    var table: [table_size]u32 = @splat(0);
-
-    var s_idx: usize = 0; // Current position in source
-    var literal_start: usize = 0; // Start of current literal run
-
-    while (s_idx + 4 <= src.len) {
-        // Hash current 4 bytes
-        const h = hash4(src[s_idx..][0..4]) & table_mask;
-        const candidate = table[h];
-        table[h] = @intCast(s_idx);
-
-        // Check for match
-        if (candidate > 0 and s_idx - candidate < 65536 and
-            std.mem.eql(u8, src[candidate..][0..4], src[s_idx..][0..4]))
-        {
-            // Found a match! First emit any pending literal
-            if (s_idx > literal_start) {
-                d_idx += try emitLiteral(dest[d_idx..], src[literal_start..s_idx]);
-            }
-
-            // Extend match forward
-            var match_len: usize = 4;
-            while (s_idx + match_len < src.len and
-                candidate + match_len < s_idx and
-                src[s_idx + match_len] == src[candidate + match_len])
-            {
-                match_len += 1;
-            }
-
-            // Emit copy
-            const offset = s_idx - candidate;
-            d_idx += try emitCopy(dest[d_idx..], offset, match_len);
-
-            s_idx += match_len;
-            literal_start = s_idx;
-        } else {
-            s_idx += 1;
-        }
-    }
-
-    // Emit remaining literal
-    if (literal_start < src.len) {
-        d_idx += try emitLiteral(dest[d_idx..], src[literal_start..]);
-    }
-
-    return d_idx;
-}
-
 /// Compress with allocation - returns owned slice.
 ///
 /// Uses the vendored google/snappy (C++) implementation via FFI.
@@ -282,6 +68,7 @@ pub fn compress(src: []const u8, dest: []u8) CompressError!usize {
 /// implementation hits ~250 MB/s on x86_64, vs our hand-rolled at
 /// ~75 MB/s on the same machine.
 pub fn compressAlloc(allocator: std.mem.Allocator, src: []const u8) ![]u8 {
+    if (src.len >= long) return compressLong(allocator, src);
     const max_len = c_snappy.maxCompressedLength(src.len);
     const buf = try allocator.alloc(u8, max_len);
     errdefer allocator.free(buf);
@@ -298,54 +85,70 @@ pub fn compressAlloc(allocator: std.mem.Allocator, src: []const u8) ![]u8 {
     return buf[0..compressed_len];
 }
 
-test "snappy compress empty" {
-    var buf: [10]u8 = undefined;
-    const len = try compress("", &buf);
-    try std.testing.expectEqual(@as(usize, 1), len);
-    try std.testing.expectEqual(@as(u8, 0), buf[0]);
+/// An input of so many bytes is compressed by `compressLong`.
+const long = 4 << 20;
+/// Snappy compresses each block of this size by itself.
+const block = 64 << 10;
+
+/// The same bytes as in one call, without room for the worst case, which is a sixth more than the input. There is
+/// nothing in front of the blocks but the length of the whole, so each goes through a small buffer to its place.
+fn compressLong(allocator: std.mem.Allocator, src: []const u8) ![]u8 {
+    const buffer = try allocator.alloc(u8, c_snappy.maxCompressedLength(block));
+    defer allocator.free(buffer);
+    var out: std.ArrayList(u8) = try .initCapacity(allocator, mostOfLong(src.len));
+    errdefer out.deinit(allocator);
+    out.items.len = encodeVarint(out.allocatedSlice(), src.len);
+    var from: usize = 0;
+    while (from < src.len) : (from += block) {
+        const own = src[from..][0..@min(block, src.len - from)];
+        const n = c_snappy.compress(own, buffer) catch |err| switch (err) {
+            error.OutputTooSmall => return error.OutputTooSmall,
+            error.InvalidInput => return error.CorruptInput,
+        };
+        var length: [10]u8 = undefined;
+        try out.appendSlice(allocator, buffer[encodeVarint(&length, own.len)..n]);
+    }
+    return allocator.realloc(out.allocatedSlice(), out.items.len) catch out.items;
 }
 
-test "snappy compress short" {
-    var buf: [100]u8 = undefined;
-    const len = try compress("abc", &buf);
-
-    // Decompress and verify
-    var out: [100]u8 = undefined;
-    const dec_len = try uncompress(buf[0..len], &out);
-    try std.testing.expectEqualStrings("abc", out[0..dec_len]);
+/// What so many bytes take at most: a literal of up to 60 bytes has one byte in front, a longer one three at most, and
+/// the copy that comes between two of them saves one.
+fn mostOfLong(n: usize) usize {
+    return n + n / 64 + 3 * (n / block + 1) + 10;
 }
 
-test "snappy compress roundtrip" {
-    const input = "Hello, World! This is a test of Snappy compression. " ++
-        "Snappy is fast! Snappy is fast! Snappy is fast!";
-
-    var compressed: [200]u8 = undefined;
-    const comp_len = try compress(input, &compressed);
-
-    // Should compress since there's repetition
-    try std.testing.expect(comp_len < input.len);
-
-    // Decompress and verify
-    var decompressed: [200]u8 = undefined;
-    const dec_len = try uncompress(compressed[0..comp_len], &decompressed);
-    try std.testing.expectEqualStrings(input, decompressed[0..dec_len]);
-}
-
-test "snappy compress repetitive" {
-    // Repetitive data - verify roundtrip works
-    const input = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-
-    var compressed: [100]u8 = undefined;
-    const comp_len = try compress(input, &compressed);
-
-    // Should produce valid output (at minimum: varint length + some data)
-    try std.testing.expect(comp_len > 0);
-    try std.testing.expect(comp_len <= input.len + 10); // overhead is bounded
-
-    // Decompress and verify roundtrip
-    var decompressed: [100]u8 = undefined;
-    const dec_len = try uncompress(compressed[0..comp_len], &decompressed);
-    try std.testing.expectEqualStrings(input, decompressed[0..dec_len]);
+test "a long input that is compressed block by block has the same bytes as in one call" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    var random: std.Random.DefaultPrng = .init(20);
+    const r = random.random();
+    const src = try t.allocator.alloc(u8, long + 3 * block);
+    defer t.allocator.free(src);
+    const whole = try t.allocator.alloc(u8, c_snappy.maxCompressedLength(src.len));
+    defer t.allocator.free(whole);
+    // Nothing repeats; copies of the shortest kind come between literals that just need a longer tag; all is the same;
+    // words from a short list.
+    for (0..4) |kind| {
+        switch (kind) {
+            0 => r.bytes(src),
+            1 => {
+                r.bytes(src);
+                var at: usize = 65;
+                while (at + 4 <= src.len) : (at += 65) @memcpy(src[at..][0..4], src[at - 65 ..][0..4]);
+            },
+            2 => @memset(src, 'x'),
+            else => for (src, 0..) |*c, i| {
+                c.* = "the quick brown fox "[(i + i / 1000 * r.uintLessThan(usize, 2)) % 20];
+            },
+        }
+        for ([_]usize{ long, long + 1, long + block - 1, long + block, src.len }) |len| {
+            const n = try c_snappy.compress(src[0..len], whole);
+            try t.expectEqualSlices(u8, whole[0..n], try compressLong(arena.allocator(), src[0..len]));
+            try t.expect(n <= mostOfLong(len));
+            _ = arena.reset(.free_all);
+        }
+    }
 }
 
 test "snappy compress sparse-bool-like pattern roundtrip" {

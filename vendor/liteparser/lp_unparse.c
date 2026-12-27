@@ -87,6 +87,15 @@ static void sql_ident_q(LpBuf *out, const char *s, int force) {
     lp_buf_putc(out, '"');
 }
 
+/* The name of a function, a type or a unit of time. */
+static void sql_word(LpBuf *out, const char *s) {
+    if (!out->one_case) {
+        lp_buf_puts(out, s);
+        return;
+    }
+    for (; s && *s; s++) lp_buf_putc(out, *s >= 'A' && *s <= 'Z' ? (char)(*s - 'A' + 'a') : *s);
+}
+
 /* schema.name */
 static void sql_schema_name(LpBuf *out, const char *schema, const char *name) {
     if (schema) {
@@ -120,26 +129,38 @@ static void sql_from(LpNode *node, LpBuf *out);
 /*  Operator precedence (higher = tighter binding)                     */
 /* ================================================================== */
 
+/* How tightly each operator binds: the %left and %right lines of lp_parse.y, in their order, one for every ten. Within
+** a line the grammar goes from left to right. The numbers there only say where a column's name has parentheses that the
+** grammar could do without: (a IS NULL) = b, and (a | b) & c. */
+enum {
+    PREC_NONE = 0, PREC_OR = 10, PREC_AND = 20, PREC_NOT = 30,
+    PREC_IS = 40, /* also LIKE BETWEEN IN */ PREC_EQ,
+    PREC_LESS = 50, PREC_BITOR = 60, PREC_BITAND, PREC_SHIFT,
+    PREC_PLUS = 70, PREC_TIMES = 80, PREC_CONCAT = 90, PREC_PTR, PREC_COLLATE = 100, PREC_UNARY = 110
+};
+
+static int line_of(int prec) { return prec / 10; }
+
 static int binop_prec(LpBinOp op) {
     switch (op) {
-        case LP_OP_OR:                          return 1;
-        case LP_OP_AND:                         return 2;
+        case LP_OP_OR:                          return PREC_OR;
+        case LP_OP_AND:                         return PREC_AND;
         case LP_OP_IS: case LP_OP_ISNOT:
-        case LP_OP_LIKE: case LP_OP_GLOB:
-        case LP_OP_MATCH: case LP_OP_REGEXP:    return 3;
-        case LP_OP_EQ: case LP_OP_NE:
+        case LP_OP_LIKE: case LP_OP_ILIKE: case LP_OP_GLOB:
+        case LP_OP_MATCH: case LP_OP_REGEXP:    return PREC_IS;
+        case LP_OP_EQ: case LP_OP_NE:           return PREC_EQ;
         case LP_OP_LT: case LP_OP_LE:
-        case LP_OP_GT: case LP_OP_GE:           return 4;
-        case LP_OP_BITOR:                       return 5;
-        case LP_OP_BITAND:                      return 6;
-        case LP_OP_LSHIFT: case LP_OP_RSHIFT:   return 7;
-        case LP_OP_ADD: case LP_OP_SUB:         return 8;
+        case LP_OP_GT: case LP_OP_GE:           return PREC_LESS;
+        case LP_OP_BITOR:                       return PREC_BITOR;
+        case LP_OP_BITAND:                      return PREC_BITAND;
+        case LP_OP_LSHIFT: case LP_OP_RSHIFT:   return PREC_SHIFT;
+        case LP_OP_ADD: case LP_OP_SUB:         return PREC_PLUS;
         case LP_OP_MUL: case LP_OP_DIV:
-        case LP_OP_MOD:                         return 9;
-        case LP_OP_CONCAT:                      return 10;
-        case LP_OP_PTR: case LP_OP_PTR2:        return 11;
+        case LP_OP_MOD:                         return PREC_TIMES;
+        case LP_OP_CONCAT:                      return PREC_CONCAT;
+        case LP_OP_PTR: case LP_OP_PTR2:        return PREC_PTR;
     }
-    return 0;
+    return PREC_NONE;
 }
 
 static const char *binop_sql(LpBinOp op) {
@@ -165,6 +186,7 @@ static const char *binop_sql(LpBinOp op) {
         case LP_OP_IS:      return " IS ";
         case LP_OP_ISNOT:   return " IS NOT ";
         case LP_OP_LIKE:    return " LIKE ";
+        case LP_OP_ILIKE:   return " ILIKE ";
         case LP_OP_GLOB:    return " GLOB ";
         case LP_OP_MATCH:   return " MATCH ";
         case LP_OP_REGEXP:  return " REGEXP ";
@@ -218,7 +240,110 @@ static void sql_fk_action(LpBuf *out, const char *event, LpFKAction a) {
 /*  Expression output                                                  */
 /* ================================================================== */
 
+/* Where an expression's text goes. */
+typedef struct {
+    /* The operator that it is an operand of, as binop_prec has it, or one more. A binary operator of less than this has
+    ** always had parentheses in the name of a column. */
+    int of;
+    /* The lines of the operators next to it, on either side, with no parenthesis between. Zero if there is none. */
+    int before, after;
+} ExprPlace;
+
+/* Whether `node` needs them, or has them in a column's name all the same. Without them an operator before it on its own
+** line or a higher one would take its first operand, and one after it on a higher line its last one. */
+static int gets_parens(const LpNode *node, int prec, ExprPlace at) {
+    if (node->kind == LP_EXPR_BINARY_OP && prec < at.of) return 1;
+    int ends = node->kind == LP_EXPR_IN || node->kind == LP_EXPR_COLLATE; /* what comes after isn't an operand of it */
+    return line_of(prec) <= at.before || (!ends && line_of(prec) < at.after);
+}
+
+typedef struct { LpNode *node; int parens; int after; } ExprFrame;
+
+static void sql_expr_one(LpNode *node, LpBuf *out, ExprPlace at);
+static void sql_operand(LpNode *node, LpBuf *out, ExprPlace at);
+
 static void sql_expr(LpNode *node, LpBuf *out, int parent_prec) {
+    sql_operand(node, out, (ExprPlace){ .of = parent_prec });
+}
+
+static void sql_operand(LpNode *node, LpBuf *out, ExprPlace at) {
+    ExprFrame *frames = NULL;
+    size_t count = 0, capacity = 0;
+    while (node && !out->failed && (node->kind == LP_EXPR_BINARY_OP || node->kind == LP_EXPR_COLLATE ||
+                                    node->kind == LP_EXPR_BETWEEN || node->kind == LP_EXPR_IN)) {
+        if (count == capacity) {
+            size_t cap = capacity ? capacity * 2 : 64;
+            if (cap < capacity || cap > SIZE_MAX / sizeof(*frames)) { out->failed = 1; break; }
+            ExprFrame *p = realloc(frames, cap * sizeof(*frames));
+            if (!p) { out->failed = 1; break; }
+            frames = p; capacity = cap;
+        }
+        int prec = node->kind == LP_EXPR_BINARY_OP ? binop_prec(node->u.binary.op)
+                 : node->kind == LP_EXPR_COLLATE ? PREC_COLLATE : PREC_IS;
+        int parens = gets_parens(node, prec, at);
+        if (parens) {
+            lp_buf_putc(out, '(');
+            at.before = at.after = 0;
+        }
+        frames[count++] = (ExprFrame){ node, parens, at.after };
+        at = (ExprPlace){ node->kind == LP_EXPR_BINARY_OP ? prec : 0, at.before, line_of(prec) };
+        switch (node->kind) {
+            case LP_EXPR_BINARY_OP: node = node->u.binary.left; break;
+            case LP_EXPR_COLLATE: node = node->u.collate.expr; break;
+            case LP_EXPR_BETWEEN: node = node->u.between.expr; break;
+            case LP_EXPR_IN: node = node->u.in.expr; break;
+            default: break;
+        }
+    }
+    if (node && !out->failed) sql_expr_one(node, out, at);
+    while (count && !out->failed) {
+        ExprFrame f = frames[--count];
+        node = f.node;
+        switch (node->kind) {
+            case LP_EXPR_BINARY_OP: {
+                const LpNode *right = node->u.binary.right;
+                int prec = binop_prec(node->u.binary.op);
+                ExprPlace place = { prec == PREC_EQ ? PREC_LESS + 1 : prec + 1, line_of(prec), f.after };
+                /* ESCAPE belongs to the nearest LIKE, and IS NOT is an operator of its own. */
+                if (node->u.binary.escape) place.after = line_of(PREC_LESS);
+                if (node->u.binary.op == LP_OP_IS && right && right->kind == LP_EXPR_UNARY_OP && right->u.unary.op == LP_UOP_NOT)
+                    place.after = line_of(PREC_UNARY);
+                lp_buf_puts(out, binop_sql(node->u.binary.op));
+                sql_operand(node->u.binary.right, out, place);
+                if (node->u.binary.escape) {
+                    lp_buf_puts(out, " ESCAPE ");
+                    sql_operand(node->u.binary.escape, out, (ExprPlace){ 0, line_of(prec), f.after });
+                }
+                break;
+            }
+            case LP_EXPR_COLLATE:
+                lp_buf_puts(out, " COLLATE ");
+                sql_ident(out, node->u.collate.collation);
+                break;
+            case LP_EXPR_BETWEEN:
+                lp_buf_puts(out, node->u.between.is_not ? " NOT BETWEEN " : " BETWEEN ");
+                sql_operand(node->u.between.low, out, (ExprPlace){ 0, line_of(PREC_AND), line_of(PREC_AND) });
+                lp_buf_puts(out, " AND ");
+                sql_operand(node->u.between.high, out, (ExprPlace){ 0, line_of(PREC_IS), f.after });
+                break;
+            case LP_EXPR_IN:
+                lp_buf_puts(out, node->u.in.is_not ? " NOT IN " : " IN ");
+                lp_buf_putc(out, '(');
+                if (node->u.in.select) sql_select_body(node->u.in.select, out);
+                else for (int i = 0; i < node->u.in.values.count; i++) {
+                    if (i) lp_buf_puts(out, ", ");
+                    sql_expr(node->u.in.values.items[i], out, 0);
+                }
+                lp_buf_putc(out, ')');
+                break;
+            default: break;
+        }
+        if (f.parens) lp_buf_putc(out, ')');
+    }
+    free(frames);
+}
+
+static void sql_expr_one(LpNode *node, LpBuf *out, ExprPlace at) {
     if (!node) return;
 
     switch (node->kind) {
@@ -232,6 +357,7 @@ static void sql_expr(LpNode *node, LpBuf *out, int parent_prec) {
             break;
 
         case LP_EXPR_LITERAL_BLOB:
+        case LP_EXPR_FLAG_TOKEN:
             lp_buf_puts(out, node->u.literal.value);
             break;
 
@@ -257,21 +383,6 @@ static void sql_expr(LpNode *node, LpBuf *out, int parent_prec) {
             break;
         }
 
-        case LP_EXPR_BINARY_OP: {
-            int prec = binop_prec(node->u.binary.op);
-            int need_parens = (prec < parent_prec);
-            if (need_parens) lp_buf_putc(out, '(');
-            sql_expr(node->u.binary.left, out, prec);
-            lp_buf_puts(out, binop_sql(node->u.binary.op));
-            sql_expr(node->u.binary.right, out, prec + 1);
-            if (node->u.binary.escape) {
-                lp_buf_puts(out, " ESCAPE ");
-                sql_expr(node->u.binary.escape, out, 0);
-            }
-            if (need_parens) lp_buf_putc(out, ')');
-            break;
-        }
-
         case LP_EXPR_UNARY_OP:
             switch (node->u.unary.op) {
                 case LP_UOP_MINUS:
@@ -282,27 +393,22 @@ static void sql_expr(LpNode *node, LpBuf *out, int parent_prec) {
                         (node->u.unary.operand->u.unary.op == LP_UOP_MINUS ||
                          node->u.unary.operand->u.unary.op == LP_UOP_PLUS))
                         lp_buf_putc(out, ' ');
-                    sql_expr(node->u.unary.operand, out, 99);
+                    sql_operand(node->u.unary.operand, out, (ExprPlace){ PREC_UNARY, line_of(PREC_UNARY), at.after });
                     break;
-                case LP_UOP_PLUS:   lp_buf_putc(out, '+'); sql_expr(node->u.unary.operand, out, 99); break;
+                case LP_UOP_PLUS:   lp_buf_putc(out, '+'); sql_operand(node->u.unary.operand, out, (ExprPlace){ PREC_UNARY, line_of(PREC_UNARY), at.after }); break;
                 case LP_UOP_NOT: {
-                    /* NOT binds tighter than AND/OR: an AND or OR under it keeps its parentheses, or NOT (a OR b)
-                       would read back as (NOT a) OR b. */
-                    const LpNode *operand = node->u.unary.operand;
-                    int group = operand && operand->kind == LP_EXPR_BINARY_OP &&
-                                (operand->u.binary.op == LP_OP_AND || operand->u.binary.op == LP_OP_OR);
-                    lp_buf_puts(out, "NOT ");
-                    if (group) lp_buf_putc(out, '(');
-                    sql_expr(operand, out, 0);
-                    if (group) lp_buf_putc(out, ')');
+                    int parens = line_of(PREC_NOT) < at.after;
+                    lp_buf_puts(out, parens ? "(NOT " : "NOT ");
+                    sql_operand(node->u.unary.operand, out, (ExprPlace){ PREC_NOT, line_of(PREC_NOT), parens ? 0 : at.after });
+                    if (parens) lp_buf_putc(out, ')');
                     break;
                 }
-                case LP_UOP_BITNOT: lp_buf_putc(out, '~'); sql_expr(node->u.unary.operand, out, 99); break;
+                case LP_UOP_BITNOT: lp_buf_putc(out, '~'); sql_operand(node->u.unary.operand, out, (ExprPlace){ PREC_UNARY, line_of(PREC_UNARY), at.after }); break;
             }
             break;
 
         case LP_EXPR_FUNCTION: {
-            lp_buf_puts(out, node->u.function.name);
+            sql_word(out, node->u.function.name);
             if (node->u.function.is_ctime_kw) break;
             lp_buf_putc(out, '(');
             if (node->u.function.distinct) lp_buf_puts(out, "DISTINCT ");
@@ -331,43 +437,28 @@ static void sql_expr(LpNode *node, LpBuf *out, int parent_prec) {
         }
 
         case LP_EXPR_CAST:
-            lp_buf_puts(out, "CAST(");
+            lp_buf_puts(out, node->u.cast.is_try ? "TRY_CAST(" : "CAST(");
             sql_expr(node->u.cast.expr, out, 0);
             lp_buf_puts(out, " AS ");
-            lp_buf_puts(out, node->u.cast.type_name);
+            sql_word(out, node->u.cast.type_name);
             lp_buf_putc(out, ')');
             break;
 
-        case LP_EXPR_COLLATE:
-            sql_expr(node->u.collate.expr, out, 0);
-            lp_buf_puts(out, " COLLATE ");
-            sql_ident(out, node->u.collate.collation);
-            break;
-
-        case LP_EXPR_BETWEEN:
-            sql_expr(node->u.between.expr, out, 0);
-            lp_buf_puts(out, node->u.between.is_not ? " NOT BETWEEN " : " BETWEEN ");
-            sql_expr(node->u.between.low, out, 0);
-            lp_buf_puts(out, " AND ");
-            sql_expr(node->u.between.high, out, 0);
-            break;
-
-        case LP_EXPR_IN:
-            sql_expr(node->u.in.expr, out, 0);
-            lp_buf_puts(out, node->u.in.is_not ? " NOT IN " : " IN ");
-            if (node->u.in.select) {
-                lp_buf_putc(out, '(');
-                sql_select_body(node->u.in.select, out);
-                lp_buf_putc(out, ')');
-            } else {
-                lp_buf_putc(out, '(');
-                for (int i = 0; i < node->u.in.values.count; i++) {
-                    if (i > 0) lp_buf_puts(out, ", ");
-                    sql_expr(node->u.in.values.items[i], out, 0);
-                }
-                lp_buf_putc(out, ')');
+        case LP_EXPR_INTERVAL: {
+            const LpNode *amt = node->u.interval.amount;
+            int literal = amt && (amt->kind == LP_EXPR_LITERAL_STRING ||
+                                  amt->kind == LP_EXPR_LITERAL_INT ||
+                                  amt->kind == LP_EXPR_LITERAL_FLOAT);
+            lp_buf_puts(out, "INTERVAL ");
+            if (!literal) lp_buf_putc(out, '(');
+            sql_expr(node->u.interval.amount, out, 0);
+            if (!literal) lp_buf_putc(out, ')');
+            if (node->u.interval.unit) {
+                lp_buf_putc(out, ' ');
+                sql_word(out, node->u.interval.unit);
             }
             break;
+        }
 
         case LP_EXPR_EXISTS:
             lp_buf_puts(out, "EXISTS (");
@@ -426,6 +517,18 @@ static void sql_expr(LpNode *node, LpBuf *out, int parent_prec) {
                 lp_buf_putc(out, '.');
             }
             lp_buf_putc(out, '*');
+            if (node->u.star.exclude.count > 0) {
+                lp_buf_puts(out, " EXCLUDE (");
+                for (int i = 0; i < node->u.star.exclude.count; i++) {
+                    if (i > 0) lp_buf_puts(out, ", ");
+                    sql_expr(node->u.star.exclude.items[i], out, 0);
+                }
+                lp_buf_putc(out, ')');
+            }
+            for (int i = 0; i < node->u.star.changes.count; i++) {
+                lp_buf_putc(out, ' ');
+                sql_expr(node->u.star.changes.items[i], out, 0);
+            }
             break;
 
         case LP_EXPR_VECTOR:
@@ -434,6 +537,7 @@ static void sql_expr(LpNode *node, LpBuf *out, int parent_prec) {
                 if (i > 0) lp_buf_puts(out, ", ");
                 sql_expr(node->u.vector.values.items[i], out, 0);
             }
+            if (node->u.vector.values.count == 1) lp_buf_putc(out, ',');
             lp_buf_putc(out, ')');
             break;
 
@@ -448,12 +552,36 @@ static void sql_expr(LpNode *node, LpBuf *out, int parent_prec) {
 /*  FROM clause output                                                 */
 /* ================================================================== */
 
+static void sql_from_one(LpNode *node, LpBuf *out);
+
 static void sql_from(LpNode *node, LpBuf *out) {
+    LpNode **stack = NULL;
+    size_t count = 0, capacity = 0;
+    while (node && node->kind == LP_JOIN_CLAUSE && !out->failed) {
+        if (count == capacity) {
+            size_t cap = capacity ? capacity * 2 : 64;
+            if (cap < capacity || cap > SIZE_MAX / sizeof(*stack)) { out->failed = 1; break; }
+            LpNode **p = realloc(stack, cap * sizeof(*stack));
+            if (!p) { out->failed = 1; break; }
+            stack = p; capacity = cap;
+        }
+        stack[count++] = node;
+        node = node->u.join.left;
+    }
+    if (node && !out->failed) sql_from_one(node, out);
+    while (count && !out->failed) sql_from_one(stack[--count], out);
+    free(stack);
+}
+
+static void sql_from_one(LpNode *node, LpBuf *out) {
     if (!node) return;
 
     switch (node->kind) {
         case LP_FROM_TABLE:
-            sql_schema_name(out, node->u.from_table.schema, node->u.from_table.name);
+            if (node->u.from_table.single_quoted && !node->u.from_table.schema)
+                sql_str_lit(out, node->u.from_table.name);
+            else
+                sql_schema_name(out, node->u.from_table.schema, node->u.from_table.name);
             if (node->u.from_table.func_args.count > 0) {
                 lp_buf_putc(out, '(');
                 for (int i = 0; i < node->u.from_table.func_args.count; i++) {
@@ -475,6 +603,7 @@ static void sql_from(LpNode *node, LpBuf *out) {
             break;
 
         case LP_FROM_SUBQUERY:
+            if (node->u.from_subquery.lateral) lp_buf_puts(out, "LATERAL ");
             lp_buf_putc(out, '(');
             if (node->u.from_subquery.select &&
                 (node->u.from_subquery.select->kind == LP_JOIN_CLAUSE ||
@@ -489,11 +618,22 @@ static void sql_from(LpNode *node, LpBuf *out) {
             if (node->u.from_subquery.alias) {
                 lp_buf_puts(out, " AS ");
                 sql_ident(out, node->u.from_subquery.alias);
+                if (node->u.from_subquery.columns.count > 0) {
+                    lp_buf_putc(out, '(');
+                    for (int i = 0; i < node->u.from_subquery.columns.count; i++) {
+                        if (i > 0) lp_buf_puts(out, ", ");
+                        LpNode *c = node->u.from_subquery.columns.items[i];
+                        if (c->kind == LP_EXPR_COLUMN_REF)
+                            sql_ident(out, c->u.column_ref.column);
+                        else
+                            sql_expr(c, out, 0);
+                    }
+                    lp_buf_putc(out, ')');
+                }
             }
             break;
 
         case LP_JOIN_CLAUSE: {
-            sql_from(node->u.join.left, out);
             int jt = node->u.join.join_type;
             if (jt & LP_JOIN_NATURAL) lp_buf_puts(out, " NATURAL");
             if (jt & LP_JOIN_LEFT)       lp_buf_puts(out, " LEFT");
@@ -602,14 +742,34 @@ static void sql_select_body(LpNode *node, LpBuf *out) {
     if (!node) return;
 
     if (node->kind == LP_COMPOUND_SELECT) {
-        sql_select_body(node->u.compound.left, out);
-        switch (node->u.compound.op) {
+        LpCompoundOp op = node->u.compound.op;
+        int is_intersect = (op == LP_COMPOUND_INTERSECT || op == LP_COMPOUND_INTERSECT_ALL);
+        LpNode *left = node->u.compound.left;
+        int left_parens = is_intersect && left && left->kind == LP_COMPOUND_SELECT &&
+            left->u.compound.op != LP_COMPOUND_INTERSECT && left->u.compound.op != LP_COMPOUND_INTERSECT_ALL;
+        if (left_parens) lp_buf_putc(out, '(');
+        sql_select_body(left, out);
+        if (left_parens) lp_buf_putc(out, ')');
+        switch (op) {
             case LP_COMPOUND_UNION:     lp_buf_puts(out, " UNION "); break;
             case LP_COMPOUND_UNION_ALL: lp_buf_puts(out, " UNION ALL "); break;
             case LP_COMPOUND_INTERSECT: lp_buf_puts(out, " INTERSECT "); break;
             case LP_COMPOUND_EXCEPT:    lp_buf_puts(out, " EXCEPT "); break;
+            case LP_COMPOUND_INTERSECT_ALL:     lp_buf_puts(out, " INTERSECT ALL "); break;
+            case LP_COMPOUND_EXCEPT_ALL:        lp_buf_puts(out, " EXCEPT ALL "); break;
+            case LP_COMPOUND_UNION_BY_NAME:     lp_buf_puts(out, " UNION BY NAME "); break;
+            case LP_COMPOUND_UNION_ALL_BY_NAME: lp_buf_puts(out, " UNION ALL BY NAME "); break;
         }
+        /* Several SELECTs on the right were in parentheses there, unless they are the rows of a VALUES. */
+        LpNode *first = node->u.compound.right;
+        while (first && first->kind == LP_COMPOUND_SELECT) first = first->u.compound.left;
+        int is_values = first && first->kind == LP_STMT_SELECT &&
+            first->u.select.result_columns.count > 0 &&
+            first->u.select.result_columns.items[0]->kind == LP_VALUES_ROW;
+        int parens = first && first != node->u.compound.right && first->kind == LP_STMT_SELECT && !is_values;
+        if (parens) lp_buf_putc(out, '(');
         sql_select_body(node->u.compound.right, out);
+        if (parens) lp_buf_putc(out, ')');
         return;
     }
 
@@ -641,20 +801,19 @@ static void sql_select_body(LpNode *node, LpBuf *out) {
 
     lp_buf_puts(out, "SELECT ");
     if (node->u.select.distinct) lp_buf_puts(out, "DISTINCT ");
+    if (node->u.select.distinct_on.count > 0) {
+        lp_buf_puts(out, "ON (");
+        for (int i = 0; i < node->u.select.distinct_on.count; i++) {
+            if (i > 0) lp_buf_puts(out, ", ");
+            sql_expr(node->u.select.distinct_on.items[i], out, 0);
+        }
+        lp_buf_puts(out, ") ");
+    }
 
     /* Result columns */
     for (int i = 0; i < node->u.select.result_columns.count; i++) {
         if (i > 0) lp_buf_puts(out, ", ");
-        LpNode *rc = node->u.select.result_columns.items[i];
-        if (rc->kind == LP_RESULT_COLUMN) {
-            sql_expr(rc->u.result_column.expr, out, 0);
-            if (rc->u.result_column.alias) {
-                lp_buf_puts(out, " AS ");
-                sql_ident(out, rc->u.result_column.alias);
-            }
-        } else {
-            sql_expr(rc, out, 0);
-        }
+        sql_node(node->u.select.result_columns.items[i], out);
     }
 
     /* FROM */
@@ -670,7 +829,9 @@ static void sql_select_body(LpNode *node, LpBuf *out) {
     }
 
     /* GROUP BY */
-    if (node->u.select.group_by.count > 0) {
+    if (node->u.select.group_by_all) {
+        lp_buf_puts(out, " GROUP BY ALL");
+    } else if (node->u.select.group_by.count > 0) {
         lp_buf_puts(out, " GROUP BY ");
         for (int i = 0; i < node->u.select.group_by.count; i++) {
             if (i > 0) lp_buf_puts(out, ", ");
@@ -699,6 +860,12 @@ static void sql_select_body(LpNode *node, LpBuf *out) {
             sql_window_body(w, out);
             lp_buf_putc(out, ')');
         }
+    }
+
+    /* QUALIFY */
+    if (node->u.select.qualify) {
+        lp_buf_puts(out, " QUALIFY ");
+        sql_expr(node->u.select.qualify, out, 0);
     }
 
     /* ORDER BY */
@@ -788,6 +955,8 @@ static void sql_column_constraint(LpNode *node, LpBuf *out) {
                             e->kind == LP_EXPR_LITERAL_BLOB ||
                             e->kind == LP_EXPR_LITERAL_NULL ||
                             e->kind == LP_EXPR_LITERAL_BOOL ||
+                            e->kind == LP_EXPR_FLAG_TOKEN ||
+                            e->kind == LP_EXPR_INTERVAL ||
                             (e->kind == LP_EXPR_FUNCTION && e->u.function.is_ctime_kw) ||
                             (e->kind == LP_EXPR_UNARY_OP &&
                              (e->u.unary.op == LP_UOP_MINUS || e->u.unary.op == LP_UOP_PLUS) &&
@@ -1300,10 +1469,21 @@ static void sql_node(LpNode *node, LpBuf *out) {
             else if (node->u.order_term.nulls == LP_SORT_DESC) lp_buf_puts(out, " NULLS LAST");
             break;
 
+        /* --- Result column --- */
+        case LP_RESULT_COLUMN:
+            sql_expr(node->u.result_column.expr, out, 0);
+            if (node->u.result_column.alias) {
+                lp_buf_puts(out, " AS ");
+                sql_ident(out, node->u.result_column.alias);
+            }
+            break;
+
         /* --- LIMIT --- */
         case LP_LIMIT:
-            lp_buf_puts(out, " LIMIT ");
-            sql_expr(node->u.limit.count, out, 0);
+            if (node->u.limit.count) {
+                lp_buf_puts(out, " LIMIT ");
+                sql_expr(node->u.limit.count, out, 0);
+            }
             if (node->u.limit.offset) {
                 lp_buf_puts(out, " OFFSET ");
                 sql_expr(node->u.limit.offset, out, 0);
@@ -1493,10 +1673,19 @@ static void sql_node(LpNode *node, LpBuf *out) {
 /*  Public API                                                         */
 /* ================================================================== */
 
-char *lp_ast_to_sql(LpNode *root, arena_t *arena) {
+static char *sql_text(LpNode *root, arena_t *arena, int one_case) {
     if (!root) return NULL;
     LpBuf buf;
     lp_buf_init(&buf);
+    buf.one_case = one_case;
     sql_node(root, &buf);
     return lp_buf_finish(&buf, arena);
+}
+
+char *lp_ast_to_sql(LpNode *root, arena_t *arena) {
+    return sql_text(root, arena, 0);
+}
+
+char *lp_ast_to_sql_one_case(LpNode *root, arena_t *arena) {
+    return sql_text(root, arena, 1);
 }

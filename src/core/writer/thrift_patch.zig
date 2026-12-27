@@ -22,7 +22,7 @@ pub fn readFields(arena: std.mem.Allocator, r: *thrift.Reader) ![]Field {
         const f = try r.readFieldBegin();
         if (f.type == .Stop) break;
         const start = r.pos;
-        try skipValue(r, f.type);
+        try r.skip(f.type);
         try out.append(arena, .{ .id = f.id, .type = f.type, .raw = r.data[start..r.pos] });
     }
     return out.items;
@@ -32,24 +32,6 @@ pub fn readFields(arena: std.mem.Allocator, r: *thrift.Reader) ![]Field {
 pub fn fieldsOf(arena: std.mem.Allocator, bytes: []const u8) ![]Field {
     var r = thrift.Reader.init(bytes);
     return readFields(arena, &r);
-}
-
-/// `thrift.Reader.skip`, except that a list of bools holds one byte per element, which `skip` does not read.
-fn skipValue(r: *thrift.Reader, t: thrift.Type) !void {
-    if (t == .List or t == .Set) {
-        const save = r.pos;
-        const h = try r.readByte();
-        const elem: u8 = h & 0x0f;
-        if (elem == @backingInt(thrift.Type.True) or elem == @backingInt(thrift.Type.False)) {
-            var size: usize = h >> 4;
-            if (size == 0xF) size = try r.readVarInt(usize);
-            if (size > r.remaining()) return error.InvalidLength;
-            r.pos += size;
-            return;
-        }
-        r.pos = save;
-    }
-    try r.skip(t);
 }
 
 pub fn find(fields: []const Field, id: i16) ?Field {
@@ -129,12 +111,6 @@ pub const Builder = struct {
             else => @compileError("integer fields only"),
         };
         try self.put(.{ .id = id, .type = t, .raw = w.bytes() });
-    }
-
-    pub fn putBinary(self: *Builder, id: i16, v: []const u8) !void {
-        var w = thrift.Writer.init(self.arena);
-        try w.writeString(v);
-        try self.put(.{ .id = id, .type = .Binary, .raw = w.bytes() });
     }
 
     /// A struct field from its encoding, STOP byte included.
@@ -223,4 +199,26 @@ test "thrift patch: unchanged fields round-trip byte for byte, a list of bools i
     try std.testing.expectEqual(@as(i64, 5), try int(i64, out[1]));
     try std.testing.expectEqual(@as(i64, 1 << 40), try int(i64, out[2]));
     try std.testing.expectEqual(@as(usize, 3), (try list(out[0].raw)).len);
+
+    // Nested bool containers and maps round-trip through thrift.Reader.skip as well.
+    var nested = thrift.Writer.init(a);
+    nested.writeStructBegin();
+    try nested.writeFieldBegin(.Map, 1);
+    try nested.writeVarInt(@as(u32, 1));
+    try nested.writeByte((@as(u8, @backingInt(thrift.Type.False)) << 4) | @backingInt(thrift.Type.False));
+    try nested.writeBytes(&.{ 0, 1 });
+    try nested.writeFieldBegin(.Struct, 2);
+    nested.writeStructBegin();
+    try nested.writeFieldBool(1, false);
+    try nested.writeFieldListBegin(2, .False, 2);
+    try nested.writeBytes(&.{ 0, 1 });
+    try nested.writeStructEnd();
+    try nested.writeFieldI64(3, 42);
+    try nested.writeStructEnd();
+    const nf = try fieldsOf(a, nested.bytes());
+    try std.testing.expectEqual(@as(usize, 3), nf.len);
+    try std.testing.expectEqual(@as(i64, 42), try int(i64, nf[2]));
+    var nb = Builder.init(a);
+    try nb.keep(nf);
+    try std.testing.expectEqualSlices(u8, nested.bytes(), try nb.encode());
 }

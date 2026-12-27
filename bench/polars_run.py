@@ -93,7 +93,16 @@ def main():
     req = json.loads(sys.argv[1])
     import polars as pl
 
+    expected = json.loads(Path(__file__).with_name("arch_polars.json").read_text())["version"]
+    if pl.__version__ != expected:
+        raise SystemExit(f"Polars {expected} required, got {pl.__version__} ({sys.executable})")
     pl.Config.set_engine_affinity("streaming")
+    if req.get("schema_only"):
+        query = plan(pl, req)
+        schema = query.collect_schema() if isinstance(query, pl.LazyFrame) else query.schema
+        cols = req.get("columns") or list(schema.keys())
+        print(json.dumps([{"name": k, "type": str(schema[k])} for k in cols]))
+        return
     times = []
     for i in range(req["runs"]):
         sink = req.get("sink")

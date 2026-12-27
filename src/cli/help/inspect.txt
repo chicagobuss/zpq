@@ -1,0 +1,14 @@
+zpq inspect: show what is in Parquet files without reading their data
+
+  zpq inspect FILE... [options]
+
+For each file: its row groups, and for each column in them the codec, the sizes,
+the smallest and largest value, the NULLs, and hints on what slows readers down.
+FILE is a path, a quoted glob or a URL, as in `zpq query --help`.
+
+      --format json           Print one JSON object for all files.
+      --detail                Also read page headers, page indexes and Bloom
+                              filter headers, at most 8 MiB of them per file.
+
+A file that can't be read is reported and the others are still shown. The exit
+code is then 1.

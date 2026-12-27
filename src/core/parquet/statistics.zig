@@ -3,7 +3,7 @@
 //! Chunk statistics and the page index carry bounds as Parquet bytes, in an order fixed by the column's physical
 //! type, its annotation and the file's declared column order. Deciding which bounds are readable, in which order, is
 //! Parquet semantics rather than filter or aggregate policy: filter pruning (`filter/prune.zig`) uses the bounds to
-//! rule row groups and pages out, and aggregate folding (`expr/agg.zig`) to answer min/max/sum without decoding.
+//! rule row groups and pages out, and metadata folding to answer min/max without decoding.
 //! Neither use asks more of the bounds than that they order every value; the stronger full-match proof (no nulls,
 //! a flat column, exact endpoints) stays with the filter pruner that makes it.
 
@@ -15,10 +15,11 @@ const writer_statistics = @import("writer_statistics.zig");
 pub const Bounds = struct { min: []const u8, max: []const u8 };
 
 /// How far statistics, which are untrusted input, are taken at their word. Claims no conforming writer can make (min
-/// above max in the column's order, a null count below zero or above the chunk's values, a flat chunk whose value
-/// count is not its row count) make them unusable whatever is asked. Claims that only contradict each other or go
-/// uncorroborated (an all-null count beside bounds, a zero count without the bounds a writer would have written) are
-/// used only when the user vouches for the file: `--trust-stats` trusts plausible statistics, never impossible ones.
+/// above max in the column's order, a bound longer or shorter than the column's values, a null count below zero or above
+/// the chunk's values, a flat chunk whose value count is not its row count) make them unusable whatever is asked. Claims
+/// that only contradict each other or go uncorroborated (an all-null count beside bounds, a zero count without the
+/// bounds a writer would have written) are used only when the user vouches for the file: `--trust-stats` trusts
+/// plausible statistics, never impossible ones.
 pub const Trust = enum { corroborated, plausible };
 
 /// What a chunk's statistics can be used for; a null field is unknown and its question is answered by decoding.
@@ -43,7 +44,8 @@ pub fn chunkStats(
     if (col_idx >= rg.columns.items.len) return .{};
     const cm = rg.columns.items[col_idx].meta_data orelse return .{};
     const stats = cm.statistics orelse return .{};
-    const elem = if (file_meta) |fm| fm.getColumnSchema(cm.path_in_schema.items) else null;
+    // Vetted as the file declares them, whatever type the query reads the column at.
+    const elem = if (file_meta) |fm| fm.storedSchema(cm.leaf) orelse return .{} else null;
     const raw = rawBounds(stats);
     const created_by = if (file_meta) |fm| fm.created_by else null;
     if (!writer_statistics.usable(
@@ -53,6 +55,7 @@ pub fn chunkStats(
         if (raw) |b| b.min else null,
         if (raw) |b| b.max else null,
     )) return .{};
+    if (!chunkBoundsFit(stats, cm.type, elem)) return .{};
     if (!valuesAddUp(rg, cm, file_meta)) return .{};
     const bounds = writtenBounds(rg, col_idx, file_meta);
     if (bounds) |b| if (boundsInverted(cm.type, elem, b.min, b.max)) return .{};
@@ -87,17 +90,78 @@ fn rawBounds(stats: schema.Statistics) ?Bounds {
     return null;
 }
 
-/// Writer policy for one page's complete statistics, including null/NaN counts. No bounds on an all-null page.
+/// Whether `bound` is as long as a value of the column. Every writer's is: a bound is the plain bytes of a value, and
+/// only bytes that order bytewise may be cut. The first bytes of a longer one are no bound at all.
+pub fn boundFits(physical: schema.Type, elem: ?schema.StoredElement, bound: []const u8) bool {
+    return switch (physical) {
+        .BOOLEAN => bound.len == 1,
+        .INT32, .FLOAT => bound.len == 4,
+        .INT64, .DOUBLE => bound.len == 8,
+        .INT96 => bound.len == 12,
+        .BYTE_ARRAY => true,
+        .FIXED_LEN_BYTE_ARRAY => {
+            // Without a schema nothing says how long they are.
+            const e = (elem orelse return true).element;
+            const width = e.type_length orelse return false;
+            return switch (e.boundOrder()) {
+                .decimal_bytes, .f16 => bound.len == width,
+                else => bound.len > 0 and bound.len <= width,
+            };
+        },
+    };
+}
+
+/// `boundFits` for each bound of a chunk, also for one that no reader would choose: a writer that got one of them wrong
+/// isn't believed about the others. Readers and copies both ask this.
+pub fn chunkBoundsFit(stats: schema.Statistics, physical: schema.Type, elem: ?schema.StoredElement) bool {
+    for ([_]?[]const u8{ stats.min_value, stats.max_value, stats.min, stats.max }) |bound|
+        if (bound) |bytes| if (!boundFits(physical, elem, bytes)) return false;
+    return true;
+}
+
+/// `boundFits` for every bound of a ColumnIndex that is still in its bytes: what a copy may hand on. Pages of nothing but
+/// NULLs have empty ones. Bytes that aren't a ColumnIndex have no bounds.
+pub fn indexBoundsFit(bytes: []const u8, physical: schema.Type, elem: ?schema.StoredElement) bool {
+    var r = thrift.Reader.init(bytes);
+    r.readStructBegin();
+    // A byte for each page, 1 if it has nothing but NULLs.
+    var nulls: []const u8 = "";
+    while (true) {
+        const field = r.readFieldBegin() catch return true;
+        if (field.type == .Stop) return true;
+        // Which pages have only NULLs, and each page's least and greatest value.
+        if (field.id < 1 or field.id > 3) {
+            r.skip(field.type) catch return true;
+            continue;
+        }
+        const header = r.readByte() catch return true;
+        const size = if (header >> 4 == 0xF) r.readVarInt(usize) catch return true else header >> 4;
+        if (field.id == 1) {
+            const from = r.pos;
+            for (0..size) |_| _ = r.readByte() catch return true;
+            nulls = bytes[from..][0..size];
+        } else for (0..size) |page| {
+            const bound = r.readString() catch return true;
+            if (bound.len == 0 and page < nulls.len and nulls[page] == 1) continue;
+            if (!boundFits(physical, elem, bound)) return false;
+        }
+    }
+}
+
+/// Writer policy for one page's complete statistics, including null/NaN counts, and whether its bounds are as long as
+/// they have to be. No bounds on an all-null page.
 pub fn pageWriterUsable(
     ci: *const schema.ColumnIndex,
     page: usize,
     cm: schema.ColumnMetaData,
-    elem: ?schema.SchemaElement,
+    elem: ?schema.StoredElement,
     created_by: ?[]const u8,
 ) bool {
     if (page >= ci.null_pages.items.len or page >= ci.min_values.items.len or page >= ci.max_values.items.len)
         return false;
     const is_null = ci.null_pages.items[page];
+    if (!is_null) for ([_][]const u8{ ci.min_values.items[page], ci.max_values.items[page] }) |bound|
+        if (!boundFits(cm.type, elem, bound)) return false;
     return writer_statistics.usable(
         created_by,
         cm.type,
@@ -107,11 +171,12 @@ pub fn pageWriterUsable(
     );
 }
 
-/// Drop the entire index if a known writer defect affects any page, before a consumer can act on its flags/counts.
+/// Drop the entire index if a known writer defect or a bound of another length affects any page, before a consumer can act
+/// on its flags/counts.
 pub fn pageIndexWriterUsable(
     ci: *const schema.ColumnIndex,
     cm: schema.ColumnMetaData,
-    elem: ?schema.SchemaElement,
+    elem: ?schema.StoredElement,
     created_by: ?[]const u8,
 ) bool {
     for (0..ci.null_pages.items.len) |page| if (!pageWriterUsable(ci, page, cm, elem, created_by)) return false;
@@ -122,9 +187,8 @@ pub fn pageIndexWriterUsable(
 fn valuesAddUp(rg: *const schema.RowGroup, cm: schema.ColumnMetaData, file_meta: ?*const schema.FileMetaData) bool {
     if (cm.num_values < rg.num_rows) return false;
     const fm = file_meta orelse return true;
-    // getColumnLevels reports {0, 0} for a path it cannot find; resolve the element first so that can't pass as flat.
-    _ = fm.getColumnSchema(cm.path_in_schema.items) orelse return true;
-    return fm.getColumnLevels(cm.path_in_schema.items).max_rep > 0 or cm.num_values == rg.num_rows;
+    const levels = fm.storedLevels(cm.leaf) orelse return true;
+    return levels.max_rep > 0 or cm.num_values == rg.num_rows;
 }
 
 /// Whether a writer that saw a non-null value would have recorded bounds for it. Not for an order zpq cannot read
@@ -138,18 +202,20 @@ fn boundsExpected(
     file_meta: ?*const schema.FileMetaData,
 ) bool {
     if (cm.type == .INT96 or !boundsReadable(rg, col_idx, file_meta)) return false;
-    const elem = if (file_meta) |fm| fm.getColumnSchema(cm.path_in_schema.items) else null;
-    const float = cm.type == .FLOAT or cm.type == .DOUBLE or (elem != null and schema.isFloat16(elem.?));
+    const elem = if (file_meta) |fm| fm.storedSchema(cm.leaf) else null;
+    const float = cm.type == .FLOAT or cm.type == .DOUBLE or (elem != null and schema.isFloat16(elem.?.element));
     const nan_count = cm.statistics.?.nan_count orelse return true;
     return !float or nan_count == 0;
 }
 
 /// Whether `min` sorts above `max` in the column's type-defined order, which no writer's bounds can. Bounds this
-/// cannot read (a width the type does not have, a DECIMAL too wide, NaN) are not judged; every reader declines them.
+/// cannot read (a DECIMAL too wide, NaN) are not judged; every reader declines them. Nor are those of a length the type
+/// does not have, which `boundFits` refuses before.
 /// Without a schema element INT32/INT64 are taken as signed, so an unsigned chunk spanning 2^31 loses its bounds
 /// rather than being misread.
-pub fn boundsInverted(physical: schema.Type, elem: ?schema.SchemaElement, min: []const u8, max: []const u8) bool {
-    if (elem) |e| {
+pub fn boundsInverted(physical: schema.Type, elem: ?schema.StoredElement, min: []const u8, max: []const u8) bool {
+    if (elem) |stored| {
+        const e = stored.element;
         if (decimal_mod.kindFromSchema(&e)) |k| {
             const lo = decimal_mod.statToI128(min, k) orelse return false;
             const hi = decimal_mod.statToI128(max, k) orelse return false;
@@ -197,9 +263,9 @@ fn writtenBounds(rg: *const schema.RowGroup, col_idx: usize, file_meta: ?*const 
     if (stats.min_value) |min| if (stats.max_value) |max| return .{ .min = min, .max = max };
     const min = stats.min orelse return null;
     const max = stats.max orelse return null;
-    const elem = (file_meta orelse return null).getColumnSchema(cm.path_in_schema.items) orelse return null;
+    const elem = ((file_meta orelse return null).storedSchema(cm.leaf) orelse return null).element;
     if (elem.type == null or elem.type.? != cm.type) return null;
-    if (!deprecatedOrderIsTypeOrder(elem)) return null;
+    if (!elem.deprecatedOrderIsTypeOrder()) return null;
     return .{ .min = min, .max = max };
 }
 
@@ -218,31 +284,18 @@ pub fn boundsReadable(rg: *const schema.RowGroup, col_idx: usize, file_meta: ?*c
     // TYPE_ORDER has no INT96 bounds; chronological INT96 statistics are not implemented.
     if (cm.type == .INT96) return false;
     const fm = file_meta orelse return true;
-    if (fm.column_orders) |co| {
-        if (col_idx >= co.items.len) return false;
-        const float = cm.type == .FLOAT or cm.type == .DOUBLE;
-        const total = float and co.items[col_idx] == schema.COLUMN_ORDER_IEEE_754_TOTAL;
-        if (co.items[col_idx] != schema.COLUMN_ORDER_TYPE_DEFINED and !total) return false;
+    const elem = fm.storedSchema(cm.leaf);
+    if (fm.columnOrderOf(cm.leaf)) |order| {
+        const float = cm.type == .FLOAT or cm.type == .DOUBLE or (elem != null and schema.isFloat16(elem.?.element));
+        const total = float and order == schema.COLUMN_ORDER_IEEE_754_TOTAL;
+        if (order != schema.COLUMN_ORDER_TYPE_DEFINED and !total) return false;
     }
-    const elem = fm.getColumnSchema(cm.path_in_schema.items) orelse return true;
-    if (elem.logical_type) |lt| if (lt == .UNKNOWN) return false;
-    if (elem.converted_type) |ct| if (ct == .INTERVAL) return false;
+    // The query compares by the type the files were settled at, not the one these bounds are written in.
+    if (fm.widened(cm.leaf)) |w| if (w.converts()) return false;
+    const e = (elem orelse return true).element;
+    if (e.logical_type) |lt| if (lt == .UNKNOWN) return false;
+    if (e.converted_type) |ct| if (ct == .INTERVAL) return false;
     return true;
-}
-
-/// The types whose type-defined order is the signed order the deprecated min/max were written in.
-fn deprecatedOrderIsTypeOrder(elem: schema.SchemaElement) bool {
-    return switch (elem.type orelse return false) {
-        .INT32, .INT64 => signedIntOrder(elem) or intBackedDecimal(elem),
-        .FLOAT, .DOUBLE => elem.logical_type == null and elem.converted_type == null,
-        .BOOLEAN => true,
-        .BYTE_ARRAY, .FIXED_LEN_BYTE_ARRAY, .INT96 => false,
-    };
-}
-
-fn intBackedDecimal(elem: schema.SchemaElement) bool {
-    const kind = decimal_mod.kindFromSchema(&elem) orelse return false;
-    return kind.physical == .INT32 or kind.physical == .INT64;
 }
 
 /// INT32/INT64 whose type-defined order is signed: plain, signed INTEGER, DATE, TIME, TIMESTAMP.
@@ -304,7 +357,7 @@ pub fn pageIndexIsPlausible(
     ci: *const schema.ColumnIndex,
     oi: *const schema.OffsetIndex,
     cm: schema.ColumnMetaData,
-    elem: ?schema.SchemaElement,
+    elem: ?schema.StoredElement,
     levels: schema.Levels,
     rg_rows: i64,
     trust: Trust,
@@ -344,7 +397,7 @@ pub fn pageIndexIsPlausible(
     return true;
 }
 
-fn pagesInOrder(locs: []const schema.PageLocation, cm: schema.ColumnMetaData, rg_rows: i64) bool {
+pub fn pagesInOrder(locs: []const schema.PageLocation, cm: schema.ColumnMetaData, rg_rows: i64) bool {
     const start = if (cm.dictionary_page_offset) |d| @min(d, cm.data_page_offset) else cm.data_page_offset;
     if (start < 0 or cm.total_compressed_size < 0) return false;
     const end = std.math.add(i64, start, cm.total_compressed_size) catch return false;
@@ -448,7 +501,7 @@ test "pageIndexIsPlausible: corpus page indexes are kept except the ones their f
     for (cases) |case| {
         var path_buf: [256]u8 = undefined;
         const path = try std.fmt.bufPrint(&path_buf, "data/parquet-testing/data/{s}", .{case.path});
-        const bytes = metadata.readFileSlice(path, testing.allocator) catch |err| {
+        const bytes = test_fixtures.readFileSlice(path, testing.allocator) catch |err| {
             if (err == error.FileNotFound) {
                 std.debug.print("skipping: {s} not present\n", .{path});
                 return error.SkipZigTest;
@@ -472,8 +525,8 @@ test "pageIndexIsPlausible: corpus page indexes are kept except the ones their f
             var orr = thrift.Reader.init(bytes[oo..][0..@intCast(chunk.offset_index_length.?)]);
             const offset_index = try schema.OffsetIndex.read(arena.allocator(), &orr);
             indexed += 1;
-            const levels = meta.getColumnLevels(cm.path_in_schema.items);
-            const elem = meta.getColumnSchema(cm.path_in_schema.items);
+            const levels = meta.storedLevels(cm.leaf).?;
+            const elem = meta.storedSchema(cm.leaf);
             const trust: Trust = .corroborated;
             const plausible = pageIndexIsPlausible(&col_index, &offset_index, cm, elem, levels, rg.num_rows, trust);
             if (!plausible) rejected += 1;
@@ -522,6 +575,7 @@ test "pageIndexIsPlausible: each contradiction drops the index on its own" {
         .type = .INT32,
         .encodings = .empty,
         .path_in_schema = .empty,
+        .leaf = .of(0),
         .codec = .UNCOMPRESSED,
         .num_values = 16,
         .total_uncompressed_size = 0,
@@ -569,6 +623,121 @@ fn le(comptime T: type, v: T) [@sizeOf(T)]u8 {
     return b;
 }
 
+/// One leaf of each kind of value, and how long its bounds may be.
+const Widths = struct {
+    leaf: schema.SchemaElement,
+    least: usize,
+    most: usize,
+
+    const longest = 40;
+    /// Every bound of these bytes is a value of any of them, and the least of them equals the greatest.
+    const bytes: [longest]u8 = @splat(1);
+
+    fn all(a: std.mem.Allocator) ![]const Widths {
+        var out: std.ArrayList(Widths) = .empty;
+        const fixed = [_]struct { schema.Type, usize }{ .{ .BOOLEAN, 1 }, .{ .INT32, 4 }, .{ .INT64, 8 }, .{ .FLOAT, 4 }, .{ .DOUBLE, 8 } };
+        for (fixed) |one| try out.append(a, .{ .leaf = leafForTest(one[0]), .least = one[1], .most = one[1] });
+        for ([_]schema.Type{ .INT32, .INT64, .FIXED_LEN_BYTE_ARRAY }) |physical| {
+            var decimal = leafForTest(physical);
+            decimal.logical_type = .{ .DECIMAL = .{ .scale = 2, .precision = 9 } };
+            const width: usize = switch (physical) {
+                .INT32 => 4,
+                .INT64 => 8,
+                else => 5,
+            };
+            if (physical == .FIXED_LEN_BYTE_ARRAY) decimal.type_length = 5;
+            try out.append(a, .{ .leaf = decimal, .least = width, .most = width });
+        }
+        var half = leafForTest(.FIXED_LEN_BYTE_ARRAY);
+        half.type_length = 2;
+        half.logical_type = .{ .FLOAT16 = .{} };
+        try out.append(a, .{ .leaf = half, .least = 2, .most = 2 });
+        for ([_]schema.ConvertedType{ .UINT_32, .UINT_64, .DATE, .TIMESTAMP_MICROS }) |meaning| {
+            const wide = meaning == .UINT_64 or meaning == .TIMESTAMP_MICROS;
+            var number = leafForTest(if (wide) .INT64 else .INT32);
+            number.converted_type = meaning;
+            try out.append(a, .{ .leaf = number, .least = if (wide) 8 else 4, .most = if (wide) 8 else 4 });
+        }
+        // In bytewise order the first ones of a value are a bound, and a writer may stop there.
+        var raw = leafForTest(.FIXED_LEN_BYTE_ARRAY);
+        raw.type_length = 16;
+        try out.append(a, .{ .leaf = raw, .least = 1, .most = 16 });
+        var text = leafForTest(.BYTE_ARRAY);
+        text.logical_type = .{ .STRING = .{} };
+        try out.append(a, .{ .leaf = text, .least = 0, .most = longest });
+        return out.items;
+    }
+};
+
+test "chunkStats: a bound longer or shorter than the column's values makes them unusable, and every other stays" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for (try Widths.all(a)) |c| for (0..Widths.longest + 1) |len| for ([_]Trust{ .corroborated, .plausible }) |trust| {
+        errdefer std.debug.print("{t}: {d} bytes, {t}\n", .{ c.leaf.type.?, len, trust });
+        const right = Widths.bytes[0..c.most];
+        const other = Widths.bytes[0..len];
+        const fits = len >= c.least and len <= c.most;
+        for ([_]schema.Statistics{
+            .{ .min_value = other, .max_value = right, .null_count = 0 },
+            .{ .min_value = right, .max_value = other, .null_count = 0 },
+            .{ .min_value = other, .max_value = other, .null_count = 0 },
+            .{ .min = other, .max = other, .null_count = 0 },
+        }) |said| {
+            const fx = try ColumnForTest.init(a, c.leaf, said);
+            const got = chunkStats(&fx.rg, 0, &fx.fm, trust);
+            // The prefix of a value is no greatest one, whatever its length.
+            if (boundsInverted(c.leaf.type.?, .{ .element = c.leaf }, said.min_value orelse said.min.?, said.max_value orelse said.max.?)) continue;
+            try testing.expectEqual(fits, got.null_count != null);
+            if (said.min == null) try testing.expectEqual(fits, got.bounds != null);
+        }
+        // One alone, or one beside a pair that is read instead of it, says as much about its writer.
+        for ([_]schema.Statistics{
+            .{ .min_value = other, .min = right, .max = right, .null_count = 0 },
+            .{ .min_value = right, .max_value = right, .max = other, .null_count = 0 },
+            .{ .max_value = other, .null_count = 0 },
+        }, 0..) |said, i| {
+            const fx = try ColumnForTest.init(a, c.leaf, said);
+            const got = chunkStats(&fx.rg, 0, &fx.fm, trust);
+            // Without a pair a count of no NULLs is believed only if the user vouches for the file.
+            const believed = fits and (i < 2 or trust == .plausible);
+            try testing.expectEqual(believed, got.null_count != null);
+            if (!fits) try testing.expect(got.bounds == null);
+        }
+    };
+}
+
+test "page index: one bound longer or shorter than the column's values drops it whole, and no copy hands it on" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for (try Widths.all(a)) |c| for (0..Widths.longest + 1) |len| for ([_]bool{ false, true }) |in_max| {
+        errdefer std.debug.print("{t}: {d} bytes\n", .{ c.leaf.type.?, len });
+        const right = Widths.bytes[0..c.most];
+        const other = Widths.bytes[0..len];
+        // A page of nothing but NULLs has empty ones, and says nothing against the others.
+        var ci: schema.ColumnIndex = .{};
+        try ci.null_pages.appendSlice(a, &.{ false, true, false });
+        try ci.min_values.appendSlice(a, &.{ right, "", if (in_max) right else other });
+        try ci.max_values.appendSlice(a, &.{ right, "", if (in_max) other else right });
+        const elem: schema.StoredElement = .{ .element = c.leaf };
+        const fx = try ColumnForTest.init(a, c.leaf, .{});
+        const cm = fx.rg.columns.items[0].meta_data.?;
+        const fits = len >= c.least and len <= c.most;
+        try testing.expectEqual(fits, pageIndexWriterUsable(&ci, cm, elem, null));
+        try testing.expect(pageWriterUsable(&ci, 0, cm, elem, null));
+        var out = thrift.Writer.init(a);
+        try ci.write(&out);
+        try testing.expectEqual(fits, indexBoundsFit(out.bytes(), c.leaf.type.?, elem));
+    };
+    // What can't be read has none.
+    try testing.expect(indexBoundsFit("", .INT32, null));
+    try testing.expect(indexBoundsFit(&.{ 0x29, 0xff, 0xff }, .INT32, null));
+    // Without a schema nothing says how long the values are. An INT32 needs none for that.
+    try testing.expect(boundFits(.FIXED_LEN_BYTE_ARRAY, null, "12345"));
+    try testing.expect(!boundFits(.INT32, null, "12345"));
+}
+
 test "chunkStats: impossible statistics are refused under any trust" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -598,7 +767,7 @@ test "chunkStats: impossible statistics are refused under any trust" {
         .{ .elem = dec, .stats = .{ .min_value = "\x00\x05", .max_value = "\xff\xfe", .null_count = 0 } },
         .{ .elem = leafForTest(.BOOLEAN), .stats = .{ .min_value = "\x01", .max_value = "\x00", .null_count = 0 } },
         .{ .elem = leafForTest(.INT64), .stats = .{ .min = &lo, .max = &hi, .null_count = 0 } },
-        // A null count outside the chunk's 100 values, the 1000-on-100 variant of T2 among them.
+        // A null count outside the chunk's 100 values, including a count far above the row count (1000 on 100).
         .{ .elem = leafForTest(.INT64), .stats = .{ .min_value = &hi, .max_value = &lo, .null_count = -1 } },
         .{ .elem = leafForTest(.INT64), .stats = .{ .min_value = &hi, .max_value = &lo, .null_count = 101 } },
         .{ .elem = leafForTest(.INT64), .stats = .{ .min_value = &hi, .max_value = &lo, .null_count = 1000 } },
@@ -638,7 +807,7 @@ test "chunkStats: contradictory and uncorroborated null counts are used only whe
     const lo = le(i64, 100);
     const hi = le(i64, 199);
 
-    // Every row null, yet bounds (T2): both claims go by default.
+    // Every row null, yet bounds are present: both claims are discarded by default.
     const i64_elem = leafForTest(.INT64);
     const all_null = try ColumnForTest.init(a, i64_elem, .{ .min_value = &lo, .max_value = &hi, .null_count = 100 });
     const strict = chunkStats(&all_null.rg, 0, &all_null.fm, .corroborated);
@@ -653,7 +822,7 @@ test "chunkStats: contradictory and uncorroborated null counts are used only whe
     const honest = try ColumnForTest.init(a, leafForTest(.INT64), .{ .null_count = 100 });
     try testing.expectEqual(@as(?i64, 100), chunkStats(&honest.rg, 0, &honest.fm, .corroborated).null_count);
 
-    // No nulls and no bounds (T3): uncorroborated by default where a writer would have written bounds.
+    // No nulls and no bounds: uncorroborated by default where a writer would have written bounds.
     const bare = try ColumnForTest.init(a, leafForTest(.INT64), .{ .null_count = 0 });
     try testing.expectEqual(@as(?i64, null), chunkStats(&bare.rg, 0, &bare.fm, .corroborated).null_count);
     try testing.expectEqual(@as(?i64, 0), chunkStats(&bare.rg, 0, &bare.fm, .plausible).null_count);
@@ -699,6 +868,7 @@ test "pageIndexIsPlausible: page locations must lie in page order inside the chu
         .type = .BYTE_ARRAY,
         .encodings = .empty,
         .path_in_schema = .empty,
+        .leaf = .of(0),
         .codec = .UNCOMPRESSED,
         .num_values = 30,
         .total_uncompressed_size = 30,
@@ -736,7 +906,7 @@ test "pageIndexIsPlausible: page locations must lie in page order inside the chu
             return err;
         };
     }
-    // T7: pages 1 and 2 swapped while their row starts stay in order.
+    // Pages 1 and 2 swapped in file offset while their row starts stay in order.
     std.mem.swap(i64, &locs[1].offset, &locs[2].offset);
     try testing.expect(!check(&ci, &oi, cm, 30));
     std.mem.swap(i64, &locs[1].offset, &locs[2].offset);
@@ -782,6 +952,7 @@ test "pageIndexIsPlausible: inverted page bounds are refused under any trust, co
         .type = .INT32,
         .encodings = .empty,
         .path_in_schema = .empty,
+        .leaf = .of(0),
         .codec = .UNCOMPRESSED,
         .num_values = 20,
         .total_uncompressed_size = 20,
@@ -810,7 +981,7 @@ test "pageIndexIsPlausible: inverted page bounds are refused under any trust, co
     const honest_null: Page = .{ .null_page = true, .min = "", .max = "", .nulls = 10 };
     const cases = [_]Case{
         .{ .pages = &.{ ok, .{ .min = &one, .max = &five, .nulls = 3 } }, .strict = true, .trusted = true },
-        // T6: one value page with min above max.
+        // One value page with min above max.
         .{ .pages = &.{ .{ .min = &five, .max = &one }, ok }, .strict = false, .trusted = false },
         .{
             .type = .BYTE_ARRAY,
@@ -831,8 +1002,9 @@ test "pageIndexIsPlausible: inverted page bounds are refused under any trust, co
         const ci = try Fx.index(a, c.pages);
         cm.type = c.type;
         cm.statistics = .{ .null_count = 20 };
+        const elem: ?schema.StoredElement = if (c.elem) |e| .{ .element = e } else null;
         for ([_]Trust{ .corroborated, .plausible }, [_]bool{ c.strict, c.trusted }) |trust, want| {
-            testing.expectEqual(want, pageIndexIsPlausible(&ci, &oi, cm, c.elem, optional, 20, trust)) catch |err| {
+            testing.expectEqual(want, pageIndexIsPlausible(&ci, &oi, cm, elem, optional, 20, trust)) catch |err| {
                 std.debug.print("page bounds case {d} under {t}\n", .{ i, trust });
                 return err;
             };
@@ -876,7 +1048,7 @@ test "writer statistics: page suppression includes null-only predicates and drop
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var fx = try ColumnForTest.init(a, leafForTest(.BYTE_ARRAY), .{ .min_value = "a", .max_value = "b" });
+    const fx = try ColumnForTest.init(a, leafForTest(.BYTE_ARRAY), .{ .min_value = "a", .max_value = "b" });
     const cm = fx.rg.columns.items[0].meta_data.?;
     var ci: schema.ColumnIndex = .{};
     try ci.null_pages.appendSlice(a, &.{ false, false });
@@ -893,17 +1065,8 @@ test "writer statistics: page suppression includes null-only predicates and drop
     ci.null_pages.items[0] = true;
     ci.min_values.items[0] = "";
     ci.max_values.items[0] = "";
-    fx.fm.created_by = old_cpp;
-    const indexes = [_]?schema.ColumnIndex{ci};
-    const prune = @import("../filter/prune.zig");
-    const ast = @import("../filter/ast.zig");
-    const filter: ast.Filter = .{ .null_check = .{ .col_idx = 0, .is_not = true } };
-    for ([_]bool{ false, true }) |trust| {
-        try testing.expectEqual(prune.Decision.unknown, prune.prunePage(&fx.rg, 0, filter, &indexes, &fx.fm, trust));
-        fx.fm.created_by = "parquet-cpp version 1.3.0";
-        try testing.expectEqual(prune.Decision.skip, prune.prunePage(&fx.rg, 0, filter, &indexes, &fx.fm, trust));
-        fx.fm.created_by = old_cpp;
-    }
+    try testing.expect(!pageWriterUsable(&ci, 0, cm, null, old_cpp));
+    try testing.expect(pageWriterUsable(&ci, 0, cm, null, "parquet-cpp version 1.3.0"));
 }
 
 test "INT96 bounds are ignored for absent, type-defined and chronological orders" {

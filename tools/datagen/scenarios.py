@@ -115,7 +115,7 @@ and dictionaries) in the unit and Lambda integration tests."""
 
 
 def census(out_dir):
-    """the near-unique GROUP BY fixture for the census top-k tests in src/core/scan/."""
+    """the near-unique GROUP BY fixture for the census top-k tests."""
     ROWS_PER_GROUP = 1000
     GROUPS = 8
     OUT = out_dir / "census_topk.parquet"
@@ -190,7 +190,7 @@ def count_certificate(out_dir):
 
 
 def decimal_exact(out_dir):
-    """the fixture for the exact-DECIMAL tests in src/core/scan/."""
+    """the fixture for the exact-DECIMAL tests."""
     D = decimal.Decimal
     ROWS_PER_GROUP = 100
     GROUPS = 3
@@ -233,8 +233,60 @@ def dotted_twin(out_dir):
     print(f"wrote {out}")
 
 
+def struct_fields(out_dir):
+    """the fixtures for fields of groups as ordinary columns: groups in every mix of optional and required, the same rows
+    in flat columns with the same labels, and the first rows twice more, once with another type in one
+    field."""
+    deep = pa.struct([("x", pa.int64()), pa.field("r", pa.int64(), nullable=False)])
+    st = pa.struct([("a", pa.int64()), ("s", pa.string()), ("deep", deep), ("f", pa.float64())])
+    req = pa.struct([pa.field("n", pa.int64(), nullable=False), ("o", pa.int64())])
+
+    def row(i: int) -> dict:
+        # NULL at each level in turn. Row group 1 has no `st` at all.
+        inner = None if i % 4 == 0 else {"x": None if i % 6 == 1 else 10 * i, "r": -i}
+        whole = {"a": None if i % 5 == 0 else i, "s": None if i % 3 == 0 else f"t{i % 4}", "deep": inner,
+                 "f": float("nan") if i == 250 else i / 4}
+        return {"id": i, "st": None if i % 7 == 0 or 100 <= i < 200 else whole,
+                "req": {"n": i % 11, "o": None if i % 2 else i}}
+
+    rows = [row(i) for i in range(300)]
+    nested = pa.schema([pa.field("id", pa.int64(), nullable=False), ("st", st),
+                        pa.field("req", req, nullable=False)])
+    how = dict(row_group_size=100, data_page_size=256, write_batch_size=16, compression="NONE")
+    pq.write_table(pa.Table.from_pylist(rows, nested), out_dir / "struct_fields.parquet", **how)
+
+    paths = [(("id",), pa.int64(), False), (("st", "a"), pa.int64(), True), (("st", "s"), pa.string(), True),
+             (("st", "deep", "x"), pa.int64(), True), (("st", "deep", "r"), pa.int64(), True),
+             (("st", "f"), pa.float64(), True), (("req", "n"), pa.int64(), False), (("req", "o"), pa.int64(), True)]
+
+    def at(value, path):
+        for name in path:
+            value = value and value[name] if isinstance(value, dict) else None
+        return value
+
+    flat = pa.schema([pa.field(".".join(path), type_, nullable) for path, type_, nullable in paths])
+    columns = [pa.array([at(r, path) for r in rows], type_) for path, type_, _ in paths]
+    pq.write_table(pa.Table.from_arrays(columns, schema=flat), out_dir / "struct_fields_flat.parquet", **how)
+
+    texts = pa.struct([("a", pa.string()), *[st.field(i) for i in range(1, st.num_fields)]])
+    other = pa.schema([nested.field("id"), ("st", texts), nested.field("req")])
+    few = [{**r, "st": r["st"] and {**r["st"], "a": "text"}} for r in rows[:5]]
+    pq.write_table(pa.Table.from_pylist(few, other), out_dir / "struct_fields_text.parquet", compression="NONE")
+    # The same five rows, with NULL in the same places, and no other type.
+    pq.write_table(pa.Table.from_pylist(rows[:5], nested), out_dir / "struct_fields_few.parquet", compression="NONE")
+
+
+def dictionary_fallback(out_dir):
+    """the fixture for ruling a row group out by a dictionary: in the first of its two the dictionary of `k` is full
+    after some pages and plain pages follow, in the second it has every value. Each seventh `k` is NULL."""
+    ks = [None if i % 7 == 0 else 2 * (i if i < 3000 else i % 50) for i in range(6000)]
+    table = pa.table({"id": pa.array(range(6000), pa.int64()), "k": pa.array(ks, pa.int64())})
+    pq.write_table(table, out_dir / "dictionary_fallback.parquet", row_group_size=3000, data_page_size=1024,
+                   write_batch_size=100, dictionary_pagesize_limit=4096, use_dictionary=["k"], compression="zstd")
+
+
 def full_match(out_dir):
-    """the fixture for the full-match (filter-only column skip) tests in src/core/scan/."""
+    """the fixture for the full-match (filter-only column skip) tests."""
     ROWS_PER_GROUP = 200
     GROUPS = 8
     OUT = out_dir / "full_match.parquet"
@@ -274,7 +326,7 @@ def json_escape(out_dir):
 
 
 def list_int64(out_dir):
-    """the LIST fixture for the repeated-leaf refusal tests in src/core/scan/."""
+    """the LIST fixture for the repeated-leaf refusal tests."""
     OUT = out_dir / "list_int64.parquet"
     t = pa.table({"id": pa.array(range(6), pa.int64()),
                   "l": pa.array([[1, 2], [], None, [None], [3], [4, 5, 6]], pa.list_(pa.int64()))})
@@ -282,7 +334,7 @@ def list_int64(out_dir):
 
 
 def many_tiny(out_dir):
-    """the many-tiny-row-groups fixture for the write property test in src/engine/."""
+    """the many-tiny-row-groups fixture for the write property test."""
     ROWS_PER_GROUP = 4
     GROUPS = 512
     OUT = out_dir / "many_tiny.parquet"
@@ -298,7 +350,7 @@ def many_tiny(out_dir):
 
 
 def min_fill(out_dir):
-    """the fixture for the page min-fill tests in src/core/scan/."""
+    """the fixture for the page min-fill tests."""
     ROWS = 1000
     OUT = out_dir / "min_fill_or.parquet"
     i = list(range(ROWS))
@@ -322,7 +374,7 @@ def min_fill(out_dir):
 
 
 def mixed_codec(out_dir):
-    """the mixed-codec fixture for the windowed S3 write tests in src/engine/."""
+    """the mixed-codec fixture for windowed S3 writes."""
     ROWS_PER_GROUP = 8000
     GROUPS = 6
     OUT = out_dir / "mixed_codec.parquet"
@@ -420,7 +472,7 @@ def nested_key(out_dir):
 
 
 def null_pages(out_dir):
-    """the fixture for the all-null page tests in src/core/scan/."""
+    """the fixture for the all-null page tests."""
     ROWS = 2000
     OUT = out_dir / "null_pages.parquet"
     def v_of(i: int) -> int | None:
@@ -436,7 +488,7 @@ def null_pages(out_dir):
 
 
 def overflow_rows(out_dir):
-    """the fixture for the 'only a consumed row can overflow' tests in src/engine/."""
+    """the fixture for the 'only a consumed row can overflow' tests."""
     ROWS = 1000
     FAULT = 500
     OUT = out_dir / "overflow_rows.parquet"
@@ -529,7 +581,7 @@ def ordered_budget(out_dir):
 
 
 def topk(out_dir):
-    """the skewed GROUP BY fixture for the top-k merge tests in src/core/scan/."""
+    """the skewed GROUP BY fixture for the top-k merge tests."""
     ROWS_PER_GROUP = 1250
     GROUPS = 16
     OUT = out_dir / "topk_skew.parquet"
@@ -556,7 +608,7 @@ def topk(out_dir):
 
 
 def topn_budget(out_dir):
-    """the fixtures for the parallel plain-row Top-N's memory budget (src/engine/), after a review repro."""
+    """Fixtures for the parallel plain-row Top-N's memory budget."""
     DIR = out_dir
     n = 80
     pq.write_table(pa.table({"id": range(n), "s": ["" if i % 7 == 0 else f"z{i:05d}" for i in range(n)],
@@ -579,7 +631,7 @@ kept-key memory under its budget)."""
 
 
 def topn_gather(out_dir):
-    """the fixtures for the parallel plain-row Top-N and its winner gather (src/engine/, src/core/consumer/)."""
+    """the fixtures for the parallel plain-row Top-N and its winner gather."""
     ROWS = 3000
     DIR = out_dir
     def table(file: int) -> pa.Table:

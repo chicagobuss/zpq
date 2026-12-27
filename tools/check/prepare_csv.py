@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""The messy CSV corpus (REPORT-opus §5) as tools/check fixtures: one file per hazard, plus messy_all.csv, which
-combines the ones a reader should survive. Ported from probes/csv/gen_messy.py; the bytes are the same.
+"""The messy CSV corpus as tools/check fixtures: one file per hazard, plus messy_all.csv, which
+combines the ones a reader should survive.
 
 Each file is written byte by byte (no csv module), so its hazard is exactly what its name says. tools/check/cases/
 csv.json says what zpq must do with each: write the exact values (DuckDB's reading of the text, cast to the exact
@@ -90,13 +90,13 @@ def main(out):
     late("late_wide_decimal.csv", b"id,x", lambda i: b"%d,%d.25" % (i, i),
          b"%d,12345678901234567.89" % LATE, [LATE, "x", "12345678901234567.89"])
 
-    # DECIMALs past 18 digits, which filters and expressions over a CSV read without narrowing (review CSVF-1).
+    # DECIMALs past 18 digits, which filters and expressions over a CSV read without narrowing.
     write(out, "wide_decimal.csv", lines([b"id,d", b"0,123456789012345678.25", b"1,", b"2,-123456789012345678.25"]),
           cases, {})
     write(out, "wide_scale.csv", lines([b"id,d", b"0,0.1" + b"0" * 36, b"1,", b"2,-0." + b"0" * 36 + b"1"]), cases, {})
 
     # A field whose type only the rows past zpq's 4 MiB sample settle: padded rows put row 19,000 past it. A query
-    # binds to the file's types, not the sample's (review CSVF-2), and a wide DECIMAL widens there (CSVF-1).
+    # binds to the file's types, not the sample's, and a wide DECIMAL widens there.
     pad = b"p" * 256
 
     def padded(name, value, late):
@@ -152,8 +152,8 @@ def main(out):
     write(out, "stray_quote.csv", lines([b'a,b', b'1,ab"c', b'2,d']), cases,
           {"rows": 2, "cells": [[0, "b", 'ab"c']], "note": "a quote inside an unquoted field: lenient readers keep it"})
 
-    # Aggregate state past a small budget (review of csv-agg P1-1, P1-2): 200,000 distinct 40-byte strings, a
-    # count(DISTINCT)'s set; 4,000 groups of one 2 KiB string each, whose min/max winners outgrow their slots.
+    # Aggregate state past a small budget: 200,000 distinct 40-byte strings for a count(DISTINCT) set, and 4,000
+    # groups of one 2 KiB string each whose min/max winners outgrow their slots.
     write(out, "distinct_strings.csv", lines([b"s"] + [b"value-%034d" % i for i in range(200_000)]), cases, {})
     write(out, "long_winners.csv", lines([b"k,s"] + [b"%d,%s%d" % (i, b"x" * 2048, i) for i in range(4000)]), cases, {})
 

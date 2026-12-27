@@ -10,6 +10,7 @@
 //! before matching, and a greedy `.*` ahead of the final `$`, which needs only a scan for `\n`.
 
 const std = @import("std");
+const limits = @import("../limits.zig");
 
 pub const Error = error{
     /// A pattern RE2 rejects, or a replacement it rejects (`\` before anything but a digit or `\`, a group the
@@ -22,8 +23,8 @@ pub const Error = error{
 } || std.mem.Allocator.Error;
 
 /// RE2's cap on a counted repetition's bounds.
-const max_repeat = 1000;
-const max_insts = 1 << 16;
+const max_repeat = limits.default.regex_repeat;
+const max_insts = limits.default.regex_insts;
 /// A code point no text decodes to: what a byte that starts no valid UTF-8 sequence reads as.
 const invalid_cp: u21 = 0x1FFFFF;
 const max_cp: u21 = 0x10FFFF;
@@ -522,7 +523,7 @@ const Parser = struct {
     flags: Regex.Flags,
     groups: u32 = 0,
 
-    const max_depth = 256;
+    const max_depth = limits.default.regex_nesting;
 
     fn peek(p: *const Parser) ?u8 {
         return if (p.i < p.src.len) p.src[p.i] else null;

@@ -14,7 +14,8 @@ while [ $# -gt 0 ]; do
     esac
 done
 [ -x "$duckdb" ] && [ -d "$study" ] && [ -f "$lineitem" ] && [ -f "$clickbench" ] && [ -n "$output" ] || exit 2
-"$duckdb" -no-agent --version | grep -q 'v2\.0\.0' || { echo 'DuckDB 2.0.0 required' >&2; exit 2; }
+duck_ver=$(jq -r .version "$here/arch_duckdb.json")
+"$duckdb" -no-agent --version | grep -qF "v$duck_ver" || { echo "DuckDB $duck_ver required" >&2; exit 2; }
 if [ -f "$output/manifest.json" ]; then echo 'sealed set already exists' >&2; exit 2; fi
 case "$output" in /*) ;; *) echo "explicit absolute output root required" >&2; exit 2 ;; esac
 mkdir -p "$output"

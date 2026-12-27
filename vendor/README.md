@@ -11,6 +11,23 @@ diffed against upstream here.
   even where SQL would not need it, so `"a"."b"` does not come back as `a.b` and `--query` binds a quoted path the
   way the flag forms do.
 
+- The parser is generated, not written: `lp_parse.y` (upstream's grammar, github.com/sqliteai/liteparser `src/lp_parse.y` at
+  7591a18) and the template `lp_lempar.c` make `parse.c` and `parse.h` with `vendor/lemon/lemon.c` (SQLite 3.52.0's
+  `tool/lemon.c`, pinned by sha256 in `tools/grammar.sh`). `tools/grammar.sh regen` rewrites them and `check` (the
+  `grammar` stage of the check tiers) fails when they differ from what the grammar makes. Local changes to the grammar
+  from upstream's: `lp_parser_stack_limit` returns `LP_PARSER_STACK_LIMIT` (`liteparser.h`) where upstream has 1000.
+  ON or USING after the first table is a syntax error, as in SQLite; upstream drops the condition.
+  Edit the `.y`, never `parse.c`.
+- `lp_ast_to_sql_one_case` is zpq's own: the text of `lp_ast_to_sql` with the names of functions, types and units of
+  time in small letters. The binder tells by it whether two expressions are the same.
+- `lp_tokenize.c`: a `/* comment */` may hold others and has to end, as in PostgreSQL. Upstream follows SQLite, which
+  ends at the first `*/` and lets the end of the text close a comment.
+- `zpq/guard_alloc.c` is zpq's own, and `arena.c` is compiled as it stands. `-Dparser-guard` (off by default; Linux and
+  macOS) compiles `arena.c` with `malloc`, `calloc` and `free` renamed to the ones in that file, which map each block on
+  its own and make it unreadable when it is freed. A slice of a query that outlived its parse then faults where it is
+  read. In an ordinary build the same read depends on the C library: glibc leaves the bytes in place and musl unmaps
+  them, so a glibc test can pass over what crashes a release.
+
 ## snappy (`vendor/snappy`, google/snappy 1.2.1)
 
 `build.zig`, `build.zig.zon`, `root.zig` and `config.h` are ZPQ's build glue and bindings around the upstream
@@ -51,11 +68,10 @@ sources.
 
 ## zstd (`vendor/zstd`, facebook/zstd 1.5.7)
 
-`vendor/zstd/lib` holds upstream's `lib/common`, `lib/compress`, `lib/decompress`, the v0.5–v0.7 legacy decoders and the
-public headers, copied unmodified from the 1.5.7 release (`LICENSE` and `COPYING` beside them); the dictionary builder,
-deprecated API and older legacy formats are left out, as the package build that preceded vendoring left them out. The
-library is built by `zstdLibrary` in the top-level `build.zig` with the same sources and macros
-(`ZSTD_LEGACY_SUPPORT=5`, `ZSTD_MULTITHREAD=1` except on WASI, `ZSTD_DISABLE_ASM` off x86-64). Local changes are kept
+`vendor/zstd/lib` holds upstream's `lib/common`, `lib/compress`, `lib/decompress` and the public headers, copied
+unmodified from the 1.5.7 release (`LICENSE` and `COPYING` beside them); the dictionary builder, deprecated API and all
+pre-1.0 legacy decoders (`lib/legacy`) are left out. The library is built by `zstdLibrary` in the top-level `build.zig`
+(`ZSTD_LEGACY_SUPPORT=0`, `ZSTD_MULTITHREAD=1` except on WASI, `ZSTD_DISABLE_ASM` off x86-64). Local changes are kept
 as patch files in `vendor/zstd/patches/`, each applied to the tree and listed here.
 
 - `0001-huf-compress4x-avx512.patch` (`lib/compress/huf_compress.c`): `HUF_compress4X_usingCTable_internal` first

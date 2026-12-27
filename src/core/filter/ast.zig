@@ -1,11 +1,11 @@
-//! Filter AST + Operator enum.
+//! What footers and Bloom filters are asked about a condition (`Filter`), and the operators and leaves that it shares
+//! with the condition that rows are tested with (`BoundFilter` in `engine/meaning/bound_expr.zig`).
 //!
 //! Leaf nodes carry a typed value plus the column index they reference;
-//! composites carry their operands, two or more, flat (see `Composite`).
-//!
-//! Surface: =, !=, <, <=, >, >= with AND/OR.
+//! composites carry their operands, flat (see `Composite`).
 
 const std = @import("std");
+const cmp = @import("../cmp.zig");
 const keyEql = @import("../bytes.zig").keyEql;
 
 pub const Operator = enum {
@@ -16,6 +16,29 @@ pub const Operator = enum {
     Gt,
     GtEq,
 
+    pub inline fn toCmp(self: Operator) cmp.Op {
+        return switch (self) {
+            .Eq => .eq,
+            .NotEq => .ne,
+            .Lt => .lt,
+            .LtEq => .le,
+            .Gt => .gt,
+            .GtEq => .ge,
+        };
+    }
+
+    /// As a query writes it.
+    pub fn text(self: Operator) []const u8 {
+        return switch (self) {
+            .Eq => "=",
+            .NotEq => "<>",
+            .Lt => "<",
+            .LtEq => "<=",
+            .Gt => ">",
+            .GtEq => ">=",
+        };
+    }
+
     pub fn negate(self: Operator) Operator {
         return switch (self) {
             .Eq => .NotEq,
@@ -24,6 +47,17 @@ pub const Operator = enum {
             .LtEq => .Gt,
             .Gt => .LtEq,
             .GtEq => .Lt,
+        };
+    }
+
+    /// `a op b` is `b op.mirror() a`.
+    pub fn mirror(self: Operator) Operator {
+        return switch (self) {
+            .Eq, .NotEq => self,
+            .Lt => .Gt,
+            .LtEq => .GtEq,
+            .Gt => .Lt,
+            .GtEq => .LtEq,
         };
     }
 };
@@ -47,29 +81,7 @@ pub fn applyOp(comptime T: type, a: T, op: Operator, b: T) bool {
 /// complement of its `negate`, so NOT stays a flip of the operator. `a > b` alone kept no NaN row, and so neither did
 /// `NOT (a < b)`.
 pub inline fn floatOp(op: Operator, comptime T: type, a: T, b: T) @TypeOf(a == b) {
-    const a_nan = a != a;
-    const b_nan = b != b;
-    return switch (op) {
-        .Eq => (a == b) | (a_nan & b_nan),
-        .NotEq => (a != b) & !(a_nan & b_nan),
-        .Lt => (a < b) | (b_nan & !a_nan),
-        .LtEq => (a <= b) | b_nan,
-        .Gt => (a > b) | (a_nan & !b_nan),
-        .GtEq => (a >= b) | a_nan,
-    };
-}
-
-/// String comparison via lexicographic byte order.
-pub fn applyOpStr(a: []const u8, op: Operator, b: []const u8) bool {
-    const cmp = std.mem.order(u8, a, b);
-    return switch (op) {
-        .Eq => cmp == .eq,
-        .NotEq => cmp != .eq,
-        .Lt => cmp == .lt,
-        .LtEq => cmp != .gt,
-        .Gt => cmp == .gt,
-        .GtEq => cmp != .lt,
-    };
+    return cmp.floatOp(op.toCmp(), T, a, b);
 }
 
 pub const Composite = struct {
@@ -77,8 +89,8 @@ pub const Composite = struct {
     /// which keeps its `in_set`. Only grouping parentheses deepen a tree, and the parser bounds their nesting
     /// (`parser.MAX_GROUP_DEPTH`), so every recursive pass over it is bounded however long the expression.
     children: []const Filter,
-    /// Set on the root of an IN / NOT IN list the parser built: the list's literals bound for evaluation in one pass
-    /// (see `in_set.zig`). The leaves below stay for every other reader (pruning, membership).
+    /// The literals of an IN / NOT IN list, bound for evaluation in one pass (see `in_set.zig`). Only a `BoundFilter`
+    /// has them, and takes the type from here. Pruning and membership go by the leaves.
     in_set: ?*const in_set_mod.InSet = null,
     /// A NULL member of an IN list (or a comparison with NULL): UNKNOWN for every row no other member matches. The OR
     /// form (`x IN (1, NULL)`) is then exactly the OR of its children, which may be none (`x = NULL`); the AND form
@@ -93,126 +105,38 @@ pub const Composite = struct {
 };
 
 const in_set_mod = @import("in_set.zig");
-const expr_ast = @import("../expr/ast.zig");
 
-/// `left op right` over two expressions of comparable types (`filter/parser.zig` checks them): numbers of any lane,
-/// exactly when neither is DOUBLE; strings byte by byte; a row where either side is NULL is not kept.
-pub const ExprCompare = struct {
-    op: Operator,
-    left: *const expr_ast.Expr,
-    right: *const expr_ast.Expr,
-
-    pub fn readsColumn(e: ExprCompare, ci: usize) bool {
-        return exprReads(e.left.*, ci) or exprReads(e.right.*, ci);
-    }
-
-    /// Set every column either side reads to `v` in `set`.
-    pub fn setColumns(e: ExprCompare, set: []bool, v: bool) void {
-        setExprColumns(e.left.*, set, v);
-        setExprColumns(e.right.*, set, v);
-    }
+/// The members of an `expr IN (...)`, to look a row's value up in one step.
+pub const Probe = union(enum) {
+    /// No member can equal any non-null value of the expression (e.g. `int_expr IN (1.5, 2.5)`).
+    empty,
+    i64: in_set_mod.NumSet(i64),
+    u64: in_set_mod.NumSet(u64),
+    f32: in_set_mod.NumSet(f32),
+    f64: in_set_mod.NumSet(f64),
+    dec: in_set_mod.NumSet(i128),
+    string: in_set_mod.StrSet,
 };
-
-/// Whether some leaf of `f` reads column `ci`.
-pub fn reads(f: Filter, ci: usize) bool {
-    return switch (f) {
-        .and_filter, .or_filter => |c| for (c.children) |child| {
-            if (reads(child, ci)) break true;
-        } else false,
-        .expr => |e| e.readsColumn(ci),
-        // A lookup carrying a residual reads the residual's columns too (`Residual.reads`): a probe column it compares
-        // is filter input, decoded with its values, not a code stream only a fold reads.
-        .lookup => |l| l.col_idx == ci or std.mem.indexOfScalar(usize, l.more, ci) != null or
-            if (l.residual) |r| std.mem.indexOfScalar(usize, r.reads, ci) != null else false,
-        inline else => |l| l.col_idx == ci,
-    };
-}
-
-fn exprReads(e: expr_ast.Expr, ci: usize) bool {
-    return switch (e) {
-        .literal => false,
-        .col_ref => |c| c.col_idx == ci,
-        .binop => |b| exprReads(b.left.*, ci) or exprReads(b.right.*, ci),
-        .call => |c| for (c.args) |arg| {
-            if (exprReads(arg.*, ci)) break true;
-        } else false,
-        .case_ => |c| blk: {
-            for (c.whens) |w| {
-                if (reads(w.cond, ci)) break :blk true;
-                if (w.then) |t| if (exprReads(t.*, ci)) break :blk true;
-            }
-            break :blk if (c.else_) |x| exprReads(x.*, ci) else false;
-        },
-    };
-}
-
-fn appendExprColumns(e: expr_ast.Expr, list: *std.ArrayList(usize), allocator: std.mem.Allocator) std.mem.Allocator.Error!void {
-    switch (e) {
-        .literal => {},
-        .col_ref => |c| try list.append(allocator, c.col_idx),
-        .binop => |b| {
-            try appendExprColumns(b.left.*, list, allocator);
-            try appendExprColumns(b.right.*, list, allocator);
-        },
-        .call => |c| for (c.args) |arg| try appendExprColumns(arg.*, list, allocator),
-        .case_ => |c| {
-            for (c.whens) |w| {
-                try w.cond.collectColumns(list, allocator);
-                if (w.then) |t| try appendExprColumns(t.*, list, allocator);
-            }
-            if (c.else_) |x| try appendExprColumns(x.*, list, allocator);
-        },
-    }
-}
-
-fn setExprColumns(e: expr_ast.Expr, set: []bool, v: bool) void {
-    switch (e) {
-        .literal => {},
-        .col_ref => |c| if (c.col_idx < set.len) {
-            set[c.col_idx] = v;
-        },
-        .binop => |b| {
-            setExprColumns(b.left.*, set, v);
-            setExprColumns(b.right.*, set, v);
-        },
-        .call => |c| for (c.args) |arg| setExprColumns(arg.*, set, v),
-        .case_ => |c| {
-            for (c.whens) |w| {
-                setFilterColumns(w.cond, set, v);
-                if (w.then) |t| setExprColumns(t.*, set, v);
-            }
-            if (c.else_) |x| setExprColumns(x.*, set, v);
-        },
-    }
-}
-
-/// Set every column a leaf of `f` reads to `v` in `set`.
-pub fn setFilterColumns(f: Filter, set: []bool, v: bool) void {
-    switch (f) {
-        .and_filter, .or_filter => |c| for (c.children) |child| setFilterColumns(child, set, v),
-        .expr => |e| e.setColumns(set, v),
-        inline else => |l| if (l.col_idx < set.len) {
-            set[l.col_idx] = v;
-        },
-    }
-}
 
 pub fn Leaf(comptime T: type) type {
     return struct {
         col_idx: usize,
         op: Operator,
         value: T,
-        /// Set by the binder alone, when `value` is exactly a value the column stores in its physical type, so its
-        /// PLAIN bytes are what a Bloom filter hashed and a dictionary holds. Lanes that convert on the way in (DECIMAL
-        /// at the column's scale, INT96 to nanoseconds, FLOAT16 to f64) leave it unset, and so does any leaf built
-        /// elsewhere.
+        /// Set only when `value` is in the column's non-converting stored representation (not a lane that converts on
+        /// the way in, such as DECIMAL at the column's scale, INT96 to nanoseconds, or FLOAT16 to f64), marking the
+        /// leaf as a candidate whose PLAIN bytes match what a Bloom filter hashed and a dictionary holds. Set by the
+        /// binder (`src/engine/meaning/conditions.zig`, from settled field meaning) and by `comparisons` in
+        /// `src/engine/read/bloom.zig` (after checking the file's physical type); `membership.keyOf` / `chunkSlot` /
+        /// `storedForm` still check each chunk's physical type, widening, fixed width, and NaNs before probing. Any
+        /// other leaf leaves it unset.
         stored: bool = false,
-        /// `--trust-stats` on a FLOAT/DOUBLE leaf: a chunk or page whose statistics carry no NaN count is pruned as
-        /// if they said zero, so `>`/`>=` skip on the bounds as they did before NaN counted. Without it a missing count
-        /// means NaN may be present, and such a chunk is kept (see `encoded.rangeIntersects`).
+        /// Only tests set this one and `trust_stats`: `--trust-stats` works in `engine/read/footer.zig`. On a
+        /// FLOAT/DOUBLE leaf, a chunk whose statistics carry no NaN count is pruned as if they said zero. Without it a
+        /// missing count means NaN may be present, and such a chunk is kept (see `encoded.rangeIntersectsValues`).
         trust_missing_nan_count: bool = false,
-        /// `--trust-stats`: statistics that are plausible but contradict themselves or go uncorroborated are pruned on
-        /// as written (`statistics.Trust.plausible`).
+        /// Statistics that are plausible but contradict themselves or go uncorroborated are pruned on as written
+        /// (`statistics.Trust.plausible`).
         trust_stats: bool = false,
     };
 }
@@ -233,6 +157,29 @@ pub const NullCheck = struct {
 /// the fast kinds (prefix/suffix/contains/exact) or the raw pattern for
 /// `.general`. No ESCAPE clause: `%`/`_` are always wildcards.
 pub const LikeKind = enum { exact, prefix, suffix, contains, general };
+/// Classify a LIKE pattern into a fast kind + its literal operand, or
+/// `.general` (raw pattern) when `_` or interior `%` are present.
+pub fn classifyLike(pat: []const u8) struct { kind: LikeKind, operand: []const u8 } {
+    const has_pct = std.mem.indexOfScalar(u8, pat, '%') != null;
+    const has_us = std.mem.indexOfScalar(u8, pat, '_') != null;
+    if (!has_pct and !has_us) return .{ .kind = .exact, .operand = pat };
+    if (!has_us) {
+        // prefix `abc%`: trailing % is the only %, doesn't lead with %.
+        if (pat.len >= 1 and pat[pat.len - 1] == '%' and pat[0] != '%' and
+            std.mem.indexOfScalar(u8, pat[0 .. pat.len - 1], '%') == null)
+            return .{ .kind = .prefix, .operand = pat[0 .. pat.len - 1] };
+        // suffix `%abc`: leading % is the only %.
+        if (pat.len >= 1 and pat[0] == '%' and
+            std.mem.indexOfScalar(u8, pat[1..], '%') == null)
+            return .{ .kind = .suffix, .operand = pat[1..] };
+        // contains `%abc%`: % at both ends, none between.
+        if (pat.len >= 2 and pat[0] == '%' and pat[pat.len - 1] == '%' and
+            std.mem.indexOfScalar(u8, pat[1 .. pat.len - 1], '%') == null)
+            return .{ .kind = .contains, .operand = pat[1 .. pat.len - 1] };
+    }
+    return .{ .kind = .general, .operand = pat };
+}
+
 pub const LikeMatch = struct {
     col_idx: usize,
     kind: LikeKind,
@@ -405,7 +352,7 @@ test "containsBytes finds exactly what a byte-by-byte search finds" {
 }
 
 /// Apply a LIKE leaf to one value (before the NOT flip).
-pub fn leafMatches(m: LikeMatch, value: []const u8) bool {
+pub fn leafMatches(m: anytype, value: []const u8) bool {
     return if (m.fold) likeGlobFold(m.operand, value) else likeMatches(m.kind, m.operand, value);
 }
 
@@ -457,123 +404,7 @@ pub const Filter = union(enum) {
     like: LikeMatch,
     and_filter: Composite,
     or_filter: Composite,
-    /// A join's foreign key: keeps the rows whose key has a build match (`join/lookup.zig`). Only a join binder makes
-    /// one, as a top-level AND conjunct.
-    lookup: Lookup,
-    /// Two expressions compared (`ExprCompare`): the one leaf that reads more than one column. No statistic prunes it.
-    expr: ExprCompare,
-
-    /// Walk the AST collecting every leaf's column index.
-    /// Useful for the "fetch only filter columns first" pattern.
-    pub fn collectColumns(self: Filter, list: *std.ArrayList(usize), allocator: std.mem.Allocator) std.mem.Allocator.Error!void {
-        switch (self) {
-            .int32 => |f| try list.append(allocator, f.col_idx),
-            .int64 => |f| try list.append(allocator, f.col_idx),
-            .uint64 => |f| try list.append(allocator, f.col_idx),
-            .float => |f| try list.append(allocator, f.col_idx),
-            .double => |f| try list.append(allocator, f.col_idx),
-            .decimal => |f| try list.append(allocator, f.col_idx),
-            .string => |f| try list.append(allocator, f.col_idx),
-            .boolean => |f| try list.append(allocator, f.col_idx),
-            .null_check => |f| try list.append(allocator, f.col_idx),
-            .like => |f| try list.append(allocator, f.col_idx),
-            .lookup => |f| {
-                try list.append(allocator, f.col_idx);
-                try list.appendSlice(allocator, f.more);
-                if (f.residual) |r| try list.appendSlice(allocator, r.reads);
-            },
-            .expr => |e| {
-                try appendExprColumns(e.left.*, list, allocator);
-                try appendExprColumns(e.right.*, list, allocator);
-            },
-            .and_filter, .or_filter => |c| for (c.children) |child| try child.collectColumns(list, allocator),
-        }
-    }
 };
-
-pub const Lookup = struct {
-    col_idx: usize,
-    /// A composite key's further FK columns, decoded with the first.
-    more: []const usize = &.{},
-    join: *const @import("../join/lookup.zig").Join,
-    /// Conditions on build columns of more than one join, or on build and probe columns (a cycle of the join tree,
-    /// PDS-H q5's `c_nationkey = s_nationkey`): narrowed right after this lookup, the main one, which runs after every
-    /// other (`Residual`).
-    residual: ?*const Residual = null,
-};
-
-/// A join's conditions on build columns, which no build's filter can take: they need its published columns, which
-/// exist only once its lookups ran. They are built for the rows still selected, reusing the current lookup's slots
-/// and looking up the other joins' FK (`filter/eval.zig` `evalResidual`).
-pub const Residual = struct {
-    filter: Filter,
-    /// The probe's leaves it reads: its own real columns and each of `joins`' FK, decoded with the filter.
-    reads: []const usize,
-    /// The build columns (virtual leaves) it reads, and the joins that publish them.
-    virtual: []const usize,
-    joins: []const *const @import("../join/lookup.zig").Join,
-};
-
-/// The column a leaf reads; null for a composite.
-pub fn leafColumn(f: Filter) ?usize {
-    return switch (f) {
-        .and_filter, .or_filter, .expr => null,
-        // With a residual or a composite key it reads more than one column.
-        .lookup => |l| if (l.residual == null and l.more.len == 0) l.col_idx else null,
-        inline else => |leaf| leaf.col_idx,
-    };
-}
-
-/// Page min-fill needs proof for every reader of the column. Only mandatory single-column
-/// predicates participate in the page proof. Expressions and lookups still need real values
-/// even directly under AND, as does every reader beneath OR.
-pub fn markNonMandatoryColumns(f: Filter, cols: []bool) void {
-    switch (f) {
-        .and_filter => |c| for (c.children) |child| markNonMandatoryColumns(child, cols),
-        .or_filter, .expr, .lookup => markAllColumns(f, cols),
-        .int32, .int64, .uint64, .float, .double, .decimal, .string, .boolean, .null_check, .like => {},
-    }
-}
-
-/// Mark every column a leaf of `f` reads.
-pub fn markColumns(f: Filter, cols: []bool) void {
-    markAllColumns(f, cols);
-}
-
-/// Whether two trees are the same predicate as bound: the same shape, columns, operators and literal values. An IN
-/// list's set is derived from its leaves, so it is not compared.
-pub fn eql(a: Filter, b: Filter) bool {
-    if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
-    return switch (a) {
-        .and_filter, .or_filter => |ca| blk: {
-            const cb = if (a == .and_filter) b.and_filter else b.or_filter;
-            if (ca.children.len != cb.children.len or ca.null_member != cb.null_member) break :blk false;
-            for (ca.children, cb.children) |x, y| if (!eql(x, y)) break :blk false;
-            break :blk true;
-        },
-        .string => |l| l.col_idx == b.string.col_idx and l.op == b.string.op and
-            std.mem.eql(u8, l.value, b.string.value) and l.trust_stats == b.string.trust_stats,
-        .float => |l| l.col_idx == b.float.col_idx and l.op == b.float.op and
-            @as(u32, @bitCast(l.value)) == @as(u32, @bitCast(b.float.value)) and
-            l.trust_missing_nan_count == b.float.trust_missing_nan_count and l.trust_stats == b.float.trust_stats,
-        .double => |l| l.col_idx == b.double.col_idx and l.op == b.double.op and
-            @as(u64, @bitCast(l.value)) == @as(u64, @bitCast(b.double.value)) and
-            l.trust_missing_nan_count == b.double.trust_missing_nan_count and l.trust_stats == b.double.trust_stats,
-        .null_check => |n| n.col_idx == b.null_check.col_idx and n.is_not == b.null_check.is_not and
-            n.trust_stats == b.null_check.trust_stats,
-        .lookup => |l| l.col_idx == b.lookup.col_idx and l.join == b.lookup.join and l.residual == b.lookup.residual and
-            std.mem.eql(usize, l.more, b.lookup.more),
-        // The same bound sides only: two spellings of one comparison are not recognized as one.
-        .expr => |e| e.op == b.expr.op and e.left == b.expr.left and e.right == b.expr.right,
-        .like => |m| m.col_idx == b.like.col_idx and m.kind == b.like.kind and m.negate == b.like.negate and
-            m.fold == b.like.fold and std.mem.eql(u8, m.operand, b.like.operand),
-        inline .int32, .int64, .uint64, .decimal, .boolean => |l, tag| blk: {
-            const o = @field(b, @tagName(tag));
-            break :blk l.col_idx == o.col_idx and l.op == o.op and l.value == o.value and
-                l.trust_stats == o.trust_stats;
-        },
-    };
-}
 
 /// `col op v` as an equivalent comparison against a value of type `T`, where `v` is `floor` when exact and otherwise
 /// lies strictly between `floor` and `floor + 1` (or beyond `T`'s range). Rounding a literal to the column's unit
@@ -603,83 +434,6 @@ pub fn exactLeaf(comptime T: type, col_idx: usize, op: Operator, floor: i256, in
     return .{ .col_idx = col_idx, .op = o, .value = @intCast(floor) };
 }
 
-/// `f` with every FLOAT/DOUBLE leaf trusting a missing NaN count as zero, composites rebuilt around them; the input is
-/// not changed. The NaN probe asks this alone of a filter; `--trust-stats` asks `trustStats`.
-pub fn trustMissingNanCounts(arena: std.mem.Allocator, f: Filter) std.mem.Allocator.Error!Filter {
-    return withTrust(arena, f, false);
-}
-
-/// `f` as `--trust-stats` reads it: every leaf trusts plausible statistics, and FLOAT/DOUBLE leaves a missing NaN count
-/// as zero.
-pub fn trustStats(arena: std.mem.Allocator, f: Filter) std.mem.Allocator.Error!Filter {
-    return withTrust(arena, f, true);
-}
-
-fn withTrust(arena: std.mem.Allocator, f: Filter, plausible: bool) std.mem.Allocator.Error!Filter {
-    return switch (f) {
-        inline .int32, .int64, .uint64, .float, .double, .decimal, .string, .boolean => |l, tag| blk: {
-            var out = l;
-            if (tag == .float or tag == .double) out.trust_missing_nan_count = true;
-            if (plausible) out.trust_stats = true;
-            break :blk @unionInit(Filter, @tagName(tag), out);
-        },
-        .null_check => |n| blk: {
-            var out = n;
-            if (plausible) out.trust_stats = true;
-            break :blk .{ .null_check = out };
-        },
-        .lookup, .expr => f,
-        .and_filter, .or_filter => |c| blk: {
-            const children = try arena.alloc(Filter, c.children.len);
-            for (c.children, children) |child, *n| n.* = try withTrust(arena, child, plausible);
-            var out = c;
-            out.children = children;
-            break :blk if (f == .and_filter) .{ .and_filter = out } else .{ .or_filter = out };
-        },
-        .like => f,
-    };
-}
-
-fn markAllColumns(f: Filter, cols: []bool) void {
-    switch (f) {
-        .and_filter, .or_filter => |c| for (c.children) |child| markAllColumns(child, cols),
-        .expr => |e| {
-            e.left.collectColumns(cols);
-            e.right.collectColumns(cols);
-        },
-        .lookup => |l| {
-            if (l.col_idx < cols.len) cols[l.col_idx] = true;
-            for (l.more) |ci| if (ci < cols.len) {
-                cols[ci] = true;
-            };
-            if (l.residual) |r| for (r.reads) |ci| if (ci < cols.len) {
-                cols[ci] = true;
-            };
-        },
-        else => if (leafColumn(f)) |ci| if (ci < cols.len) {
-            cols[ci] = true;
-        },
-    }
-}
-
-/// `operands` joined by AND (OR when `!conjunction`) into one flat node: an operand that is itself a node of the same
-/// kind, without an IN list's set, contributes its operands instead. One operand is returned as it is.
-pub fn join(arena: std.mem.Allocator, conjunction: bool, operands: []const Filter) std.mem.Allocator.Error!Filter {
-    if (operands.len == 1) return operands[0];
-    var flat: std.ArrayList(Filter) = .empty;
-    for (operands) |o| {
-        const same: ?Composite = switch (o) {
-            .and_filter => |c| if (conjunction and c.in_set == null and !c.null_member) c else null,
-            .or_filter => |c| if (!conjunction and c.in_set == null and !c.null_member) c else null,
-            else => null,
-        };
-        if (same) |c| try flat.appendSlice(arena, c.children) else try flat.append(arena, o);
-    }
-    if (conjunction) rankConjuncts(flat.items);
-    const c: Composite = .{ .children = try flat.toOwnedSlice(arena) };
-    return if (conjunction) .{ .and_filter = c } else .{ .or_filter = c };
-}
-
 /// What testing a predicate costs per row, cheapest first: the order an AND runs its children in.
 pub const Cost = enum(u8) {
     /// A definition level, a PLAIN length (`= ''`, `<> ''`) or a fixed-width compare.
@@ -691,39 +445,6 @@ pub const Cost = enum(u8) {
     /// LIKE `%x%` or a general pattern: a search through each string.
     like_search,
 };
-
-/// `f`'s cost class. A composite costs what its dearest child does.
-pub fn cost(f: Filter) Cost {
-    return switch (f) {
-        .int32, .int64, .uint64, .float, .double, .decimal, .boolean, .null_check => .fixed,
-        .string => |l| if (l.value.len == 0 and (l.op == .Eq or l.op == .NotEq)) .fixed else .string,
-        // A probe of a build structure per row: dearer than a compare, so it runs on what the cheap leaves left.
-        .lookup => .string,
-        // Two expressions evaluated per row before they compare: after the leaves that test one column.
-        .expr => .like_search,
-        .like => |m| if (m.fold) .like_search else switch (m.kind) {
-            .exact, .prefix, .suffix => .like_anchored,
-            .contains, .general => .like_search,
-        },
-        .and_filter, .or_filter => |c| if (c.in_set != null) .string else blk: {
-            var dearest: Cost = .fixed;
-            for (c.children) |child| dearest = @fromBackingInt(@intCast(@max(@backingInt(dearest), @backingInt(cost(child)))));
-            break :blk dearest;
-        },
-    };
-}
-
-/// Order an AND's children cheapest first, so each dearer test runs on what the cheaper ones left: `SearchPhrase <>
-/// ''` before `URL LIKE '%google%'`. AND only clears bits and evaluates every child, so the answer is the same in any
-/// order. No leaf fails on its values, only on how its column was decoded (a DECIMAL's missing exact view, a lane the
-/// binder ruled out); the sort is stable, so the DECIMAL leaves, one class, keep their order and so their first error.
-pub fn rankConjuncts(children: []Filter) void {
-    std.sort.insertion(Filter, children, {}, struct {
-        fn lt(_: void, a: Filter, b: Filter) bool {
-            return @backingInt(cost(a)) < @backingInt(cost(b));
-        }
-    }.lt);
-}
 
 // ============================================================
 // Tests
@@ -773,40 +494,38 @@ test "applyOp on integers" {
     try testing.expect(applyOp(i32, -3, .Lt, 0));
 }
 
-test "applyOpStr lexicographic" {
-    try testing.expect(applyOpStr("abc", .Eq, "abc"));
-    try testing.expect(applyOpStr("abc", .Lt, "abd"));
-    try testing.expect(applyOpStr("abc", .LtEq, "abc"));
-    try testing.expect(!applyOpStr("abc", .Gt, "abc"));
-    try testing.expect(applyOpStr("alpha", .Lt, "beta"));
+test "likeGlob backtracking matcher" {
+    try std.testing.expect(likeGlob("a%c", "abc"));
+    try std.testing.expect(likeGlob("a%c", "axxxxc"));
+    try std.testing.expect(likeGlob("a%c", "ac"));
+    try std.testing.expect(!likeGlob("a%c", "abd"));
+    try std.testing.expect(likeGlob("a_c", "abc"));
+    try std.testing.expect(!likeGlob("a_c", "ac")); // _ needs exactly one
+    try std.testing.expect(likeGlob("%", "anything"));
+    try std.testing.expect(likeGlob("%mid%", "a mid z"));
+    try std.testing.expect(!likeGlob("end", "the end x"));
 }
 
-test "Filter.collectColumns" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-
-    const composite = try join(a, true, &.{
-        .{ .int32 = .{ .col_idx = 1, .op = .Eq, .value = 7 } },
-        .{ .string = .{ .col_idx = 5, .op = .Lt, .value = "hello" } },
-    });
-
-    var cols: std.ArrayList(usize) = .empty;
-    defer cols.deinit(a);
-    try composite.collectColumns(&cols, a);
-    try testing.expectEqualSlices(usize, &.{ 1, 5 }, cols.items);
+test "regression: LIKE `_` matches one UTF-8 character, not one byte" {
+    try std.testing.expect(likeGlob("_", "é"));
+    try std.testing.expect(likeGlob("a_", "aé"));
+    try std.testing.expect(likeGlob("_b_", "€b😀"));
+    try std.testing.expect(!likeGlob("__", "é"));
+    try std.testing.expect(!likeGlob("_", "éa"));
+    try std.testing.expect(likeGlob("%_", "é") and likeGlob("%__", "éa") and !likeGlob("%__", "é"));
+    try std.testing.expect(likeGlob("%é_", "xxéé") and !likeGlob("%é__", "xxéé"));
+    // Bytes that are no UTF-8 count one apiece, so binary values still match.
+    try std.testing.expect(likeGlob("__", "\xff\xfe") and likeGlob("_", "\xc3"));
+    // A lead byte without its continuation bytes is no character either.
+    try std.testing.expect(likeGlob("__", "\xc3A") and likeGlob("_A", "\xc3A") and !likeGlob("_", "\xc3A"));
+    try std.testing.expect(likeGlob("___", "\xe2\x82A") and !likeGlob("_", "\xe2\x82\xac\xac"));
 }
 
-test "join flattens chains of its own kind and keeps an IN list's node whole" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const x: Filter = .{ .int32 = .{ .col_idx = 0, .op = .Eq, .value = 1 } };
-    const inner = try join(a, true, &.{ x, x });
-    const outer = try join(a, true, &.{ inner, x, inner });
-    try testing.expectEqual(@as(usize, 5), outer.and_filter.children.len);
-    // OR under AND stays a child; a lone operand comes back as it is.
-    const either = try join(a, false, &.{ x, x });
-    try testing.expectEqual(@as(usize, 2), (try join(a, true, &.{ either, x })).and_filter.children.len);
-    try testing.expect((try join(a, true, &.{x})) == .int32);
+test "regression: LIKE wildcards stay wildcards against a `%` or `_` in the value" {
+    try std.testing.expect(likeGlob("_%", "a%b"));
+    try std.testing.expect(likeGlob("a%_b", "a%b"));
+    try std.testing.expect(likeGlob("%%", "%") and likeGlob("%_", "%") and likeGlob("_", "%"));
+    try std.testing.expect(likeGlob("a_%", "a_") and likeGlob("%_%", "_") and !likeGlob("__", "_"));
+    try std.testing.expect(likeGlob("x%y%z", "x%%y__z") and !likeGlob("x%y%z", "x%%y__"));
+    try std.testing.expect(likeGlob("é%_", "é%é") and likeGlob("é%__", "é%é") and !likeGlob("é%___", "é%é"));
 }

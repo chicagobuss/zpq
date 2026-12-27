@@ -1,0 +1,936 @@
+{
+  "setups": {
+    "f16_mem": "CREATE TEMP TABLE f16_t AS SELECT * FROM '{path}';"
+  },
+  "fixtures": [
+    {"script": "tools/check/prepare_sqlfront.py", "files": ["f16_clean", "f16_nan", "acct_dict", "acct_plain", "codes_idx_dict", "codes_idx_plain"]},
+    {
+      "name": "kw_lower",
+      "copy": "COPY (SELECT i::INTEGER AS id, (i % 4)::INTEGER AS k, (i * 10)::INTEGER AS a, (i % 2 = 0) AS flag, (i % 3 = 0) AS \"true\", (i % 5 = 0) AS \"false\", (i % 7 = 0) AS \"null\", (i % 11)::INTEGER AS \"CURRENT_DATE\" FROM range(0, 1000) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 250)"
+    },
+    {
+      "name": "kw_upper",
+      "copy": "COPY (SELECT i::INTEGER AS id, (i % 4)::INTEGER AS k, (i % 2 = 0) AS flag, (i % 3 = 0) AS \"TRUE\", (i % 5 = 0) AS \"FALSE\", (i % 7 = 0) AS \"NULL\", (i % 11)::INTEGER AS \"CURRENT_DATE\" FROM range(0, 100) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 50)"
+    },
+    {
+      "name": "kw_asym",
+      "copy": "COPY (SELECT i::INTEGER AS id, (i % 4)::INTEGER AS k, (i < 20) AS flag, (i < 60) AS \"TRUE\", (i >= 70) AS \"FALSE\" FROM range(0, 100) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 50)"
+    },
+    {
+      "name": "prune4",
+      "copy": "COPY (SELECT i::BIGINT AS a, CASE WHEN i = 5500 THEN 'x' ELSE 'k' || lpad((i // 2048)::VARCHAR, 2, '0') END AS s FROM range(0, 8192) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 2048)"
+    },
+    {
+      "name": "u64_tbl",
+      "copy": "COPY (SELECT i::UBIGINT AS u FROM range(0, 16) t(i)) TO '{path}' (FORMAT PARQUET)"
+    },
+    {
+      "name": "join_fact",
+      "copy": "COPY (SELECT (i % 8)::INTEGER AS k1, ((i // 8) % 4)::INTEGER AS k2, (i * 3)::INTEGER AS v, (i % 5)::INTEGER AS extra FROM range(0, 200) t(i)) TO '{path}' (FORMAT PARQUET)"
+    },
+    {
+      "name": "join_dim",
+      "copy": "COPY (SELECT (i % 8)::INTEGER AS d1, (i // 8)::INTEGER AS d2, (i * 10)::INTEGER AS w, (i % 5)::INTEGER AS tag FROM range(0, 32) t(i)) TO '{path}' (FORMAT PARQUET)"
+    },
+    {
+      "name": "codes",
+      "copy": "COPY (SELECT s FROM (VALUES ('1'),('02'),('3'),('1.0'),(' 2'),('abc'),(NULL)) t(s)) TO '{path}' (FORMAT PARQUET)"
+    },
+    {
+      "name": "codes_num",
+      "copy": "COPY (SELECT s FROM (VALUES ('1'),('2'),('02'),(' 2'),('2.0'),('3'),('-2'),(NULL)) t(s)) TO '{path}' (FORMAT PARQUET)"
+    },
+    {
+      "name": "codes_i64",
+      "copy": "COPY (SELECT s FROM (VALUES ('-9223372036854775808'),('0'),('9223372036854775807'),('09223372036854775807'),(NULL)) t(s)) TO '{path}' (FORMAT PARQUET)"
+    }
+  ],
+  "jobs": [1, 4, 16],
+  "cases": [
+    {
+      "id": "sqlfront:e1:group-t-true",
+      "fixture": "kw_lower",
+      "sql": "SELECT t.true AS k, count(*) AS n FROM '{path}' AS t GROUP BY t.true ORDER BY k",
+      "oracle": {"compare": "ordered", "sql": "SELECT t.true AS k, count(*) AS n FROM '{path}' AS t GROUP BY t.true ORDER BY k"}
+    },
+    {
+      "id": "sqlfront:e1:where-t-true-eq-false",
+      "fixture": "kw_lower",
+      "sql": "SELECT count(*) AS c, sum(a) AS s FROM '{path}' AS t WHERE t.true = false",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c, sum(a) AS s FROM '{path}' AS t WHERE t.true = false"}
+    },
+    {
+      "id": "sqlfront:e1:where-t-flag-eq-t-true",
+      "fixture": "kw_lower",
+      "sql": "SELECT count(*) AS c, sum(a) AS s FROM '{path}' AS t WHERE t.flag = t.true",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c, sum(a) AS s FROM '{path}' AS t WHERE t.flag = t.true"}
+    },
+    {
+      "id": "sqlfront:e1:quoted-unqual-cols",
+      "fixture": "kw_lower",
+      "sql": "SELECT \"true\" AS t1, \"false\" AS f1, \"null\" AS n1, count(*) AS c FROM '{path}' WHERE \"true\" = true AND \"false\" = false AND \"null\" = true GROUP BY \"true\", \"false\", \"null\" ORDER BY t1, f1, n1",
+      "oracle": {"compare": "ordered", "sql": "SELECT \"true\" AS t1, \"false\" AS f1, \"null\" AS n1, count(*) AS c FROM '{path}' WHERE \"true\" = true AND \"false\" = false AND \"null\" = true GROUP BY \"true\", \"false\", \"null\" ORDER BY t1, f1, n1"}
+    },
+    {
+      "id": "sqlfront:e1:quoted-upper-TRUE-col",
+      "fixture": "kw_upper",
+      "sql": "SELECT \"TRUE\" AS k, count(*) AS n FROM '{path}' WHERE \"TRUE\" = true GROUP BY \"TRUE\" ORDER BY k",
+      "oracle": {"compare": "ordered", "sql": "SELECT \"TRUE\" AS k, count(*) AS n FROM '{path}' WHERE \"TRUE\" = true GROUP BY \"TRUE\" ORDER BY k"}
+    },
+    {
+      "id": "sqlfront:e1:qual-upper-alias-lower-ref-cols",
+      "fixture": "kw_lower",
+      "sql": "SELECT t.true AS t1, t.false AS f1, t.\"null\" AS n1, count(*) AS c FROM '{path}' AS \"T\" WHERE t.true = false AND t.\"null\" = true GROUP BY t.true, t.false, t.\"null\" ORDER BY t1, f1, n1",
+      "oracle": {"compare": "ordered", "sql": "SELECT t.true AS t1, t.false AS f1, t.\"null\" AS n1, count(*) AS c FROM '{path}' AS \"T\" WHERE t.true = false AND t.\"null\" = true GROUP BY t.true, t.false, t.\"null\" ORDER BY t1, f1, n1"}
+    },
+    {
+      "id": "sqlfront:e1:qual-lower-alias-upper-ref-cols",
+      "fixture": "kw_lower",
+      "sql": "SELECT \"T\".true AS t1, \"T\".\"false\" AS f1, \"T\".\"null\" AS n1, count(*) AS c FROM '{path}' AS t WHERE \"T\".flag = \"T\".true GROUP BY \"T\".true, \"T\".\"false\", \"T\".\"null\" ORDER BY t1, f1, n1",
+      "oracle": {"compare": "ordered", "sql": "SELECT \"T\".true AS t1, \"T\".\"false\" AS f1, \"T\".\"null\" AS n1, count(*) AS c FROM '{path}' AS t WHERE \"T\".flag = \"T\".true GROUP BY \"T\".true, \"T\".\"false\", \"T\".\"null\" ORDER BY t1, f1, n1"}
+    },
+    {
+      "id": "sqlfront:e1:qual-upper-alias-TRUE-col",
+      "fixture": "kw_upper",
+      "sql": "SELECT \"T\".\"TRUE\" AS t1, t.\"FALSE\" AS f1, \"T\".\"NULL\" AS n1, count(*) AS c FROM '{path}' AS \"T\" WHERE \"T\".\"TRUE\" = t.\"FALSE\" GROUP BY \"T\".\"TRUE\", t.\"FALSE\", \"T\".\"NULL\" ORDER BY t1, f1, n1",
+      "oracle": {"compare": "ordered", "sql": "SELECT \"T\".\"TRUE\" AS t1, t.\"FALSE\" AS f1, \"T\".\"NULL\" AS n1, count(*) AS c FROM '{path}' AS \"T\" WHERE \"T\".\"TRUE\" = t.\"FALSE\" GROUP BY \"T\".\"TRUE\", t.\"FALSE\", \"T\".\"NULL\" ORDER BY t1, f1, n1"}
+    },
+    {
+      "id": "sqlfront:e2:quoted-upper-alias-exact",
+      "fixture": "kw_lower",
+      "sql": "SELECT \"T\".a FROM '{path}' AS \"T\" WHERE \"T\".id < 5 ORDER BY \"T\".id",
+      "emit": "rows",
+      "oracle": {"compare": "ordered", "sql": "SELECT \"T\".a FROM '{path}' AS \"T\" WHERE \"T\".id < 5 ORDER BY \"T\".id"}
+    },
+    {
+      "id": "sqlfront:e2:quoted-upper-alias-lower-ref",
+      "fixture": "kw_lower",
+      "sql": "SELECT t.a FROM '{path}' AS \"T\" WHERE t.id < 5 ORDER BY t.id",
+      "emit": "rows",
+      "oracle": {"compare": "ordered", "sql": "SELECT t.a FROM '{path}' AS \"T\" WHERE t.id < 5 ORDER BY t.id"}
+    },
+    {
+      "id": "sqlfront:e2:quoted-upper-alias-star",
+      "fixture": "kw_lower",
+      "sql": "SELECT \"T\".* FROM '{path}' AS \"T\" WHERE \"T\".id < 3 ORDER BY \"T\".id",
+      "emit": "rows",
+      "oracle": {"compare": "ordered", "sql": "SELECT \"T\".* FROM '{path}' AS \"T\" WHERE \"T\".id < 3 ORDER BY \"T\".id"}
+    },
+    {
+      "id": "sqlfront:e1:kw-quoted-current-date",
+      "fixture": "kw_lower",
+      "sql": "SELECT count(*) AS c, sum(\"CURRENT_DATE\") AS s FROM '{path}' WHERE \"CURRENT_DATE\" > 5",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c, sum(\"CURRENT_DATE\") AS s FROM '{path}' WHERE \"CURRENT_DATE\" > 5"}
+    },
+    {
+      "id": "sqlfront:e1:kw-unquoted-current-date-refuse",
+      "fixture": "kw_lower",
+      "sql": "SELECT CURRENT_DATE AS d FROM '{path}' LIMIT 1",
+      "emit": "rows",
+      "refuse": {"error": "UnknownFunction"}
+    },
+    {
+      "id": "sqlfront:e1:stage-r1-qualify-unq-TRUE",
+      "fixture": "kw_upper",
+      "cli": ["query", "--query", "SELECT id, k, flag, row_number() OVER (PARTITION BY k ORDER BY id) AS rn FROM '{path}' WHERE flag = TRUE QUALIFY k = 1 AND rn <= 3 ORDER BY id"],
+      "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}],
+      "oracle": {"compare": "ordered", "sql": "SELECT id, k, flag, row_number() OVER (PARTITION BY k ORDER BY id) AS rn FROM '{path}' WHERE flag = TRUE QUALIFY k = 1 AND rn <= 3 ORDER BY id"}
+    },
+    {
+      "id": "sqlfront:e1:stage-r1-derived-unq-TRUE",
+      "fixture": "kw_upper",
+      "cli": ["query", "--query", "SELECT id, k, rn FROM (SELECT id, k, flag, row_number() OVER (PARTITION BY k ORDER BY id) AS rn FROM '{path}' WHERE flag = TRUE) s WHERE k = 1 ORDER BY rn LIMIT 5"],
+      "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}],
+      "oracle": {"compare": "ordered", "sql": "SELECT id, k, rn FROM (SELECT id, k, flag, row_number() OVER (PARTITION BY k ORDER BY id) AS rn FROM '{path}' WHERE flag = TRUE) s WHERE k = 1 ORDER BY rn LIMIT 5"}
+    },
+    {
+      "id": "sqlfront:e1:stage-r2-union-unq-TRUE-FALSE",
+      "fixture": "kw_upper",
+      "cli": ["query", "--query", "SELECT tag, count(*) AS n, sum(id) AS s FROM (SELECT 'a' AS tag, id FROM '{path}' WHERE flag = TRUE UNION ALL SELECT 'b' AS tag, id FROM '{path}' WHERE flag = FALSE) u GROUP BY tag ORDER BY tag"],
+      "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}],
+      "oracle": {"compare": "ordered", "sql": "SELECT tag, count(*) AS n, sum(id) AS s FROM (SELECT 'a' AS tag, id FROM '{path}' WHERE flag = TRUE UNION ALL SELECT 'b' AS tag, id FROM '{path}' WHERE flag = FALSE) u GROUP BY tag ORDER BY tag"}
+    },
+    {
+      "id": "sqlfront:e1:stage-r3-limit-unq-TRUE",
+      "fixture": "kw_upper",
+      "cli": ["query", "--query", "SELECT k, id, row_number() OVER (PARTITION BY k ORDER BY id) AS rn FROM '{path}' WHERE flag = TRUE ORDER BY k, id LIMIT 5"],
+      "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}],
+      "oracle": {"compare": "ordered", "sql": "SELECT k, id, row_number() OVER (PARTITION BY k ORDER BY id) AS rn FROM '{path}' WHERE flag = TRUE ORDER BY k, id LIMIT 5"}
+    },
+    {
+      "id": "sqlfront:e1:stage-r4-ntile-unq-TRUE",
+      "fixture": "kw_asym",
+      "cli": ["query", "--query", "SELECT bkt, count(*) AS n FROM (SELECT NTILE(4) OVER (ORDER BY id) AS bkt FROM '{path}' WHERE flag = TRUE) s GROUP BY bkt ORDER BY bkt"],
+      "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}],
+      "oracle": {"compare": "ordered", "sql": "SELECT bkt, count(*) AS n FROM (SELECT NTILE(4) OVER (ORDER BY id) AS bkt FROM '{path}' WHERE flag = TRUE) s GROUP BY bkt ORDER BY bkt"}
+    },
+    {
+      "id": "sqlfront:e1:stage-r1-qualify-q-kw",
+      "fixture": "kw_upper",
+      "cli": ["query", "--query", "SELECT id, k, \"TRUE\", \"NULL\", \"CURRENT_DATE\", row_number() OVER (PARTITION BY k ORDER BY id) AS rn FROM '{path}' WHERE flag = \"TRUE\" AND \"NULL\" = FALSE AND \"CURRENT_DATE\" > 2 QUALIFY k = 1 AND rn <= 3 ORDER BY id"],
+      "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}],
+      "oracle": {"compare": "ordered", "sql": "SELECT id, k, \"TRUE\", \"NULL\", \"CURRENT_DATE\", row_number() OVER (PARTITION BY k ORDER BY id) AS rn FROM '{path}' WHERE flag = \"TRUE\" AND \"NULL\" = FALSE AND \"CURRENT_DATE\" > 2 QUALIFY k = 1 AND rn <= 3 ORDER BY id"}
+    },
+    {
+      "id": "sqlfront:e1:stage-r1-derived-q-TRUE",
+      "fixture": "kw_upper",
+      "cli": ["query", "--query", "SELECT id, k, rn FROM (SELECT id, k, flag, row_number() OVER (PARTITION BY k ORDER BY id) AS rn FROM '{path}' WHERE flag = \"TRUE\") s WHERE k = 1 ORDER BY rn LIMIT 5"],
+      "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}],
+      "oracle": {"compare": "ordered", "sql": "SELECT id, k, rn FROM (SELECT id, k, flag, row_number() OVER (PARTITION BY k ORDER BY id) AS rn FROM '{path}' WHERE flag = \"TRUE\") s WHERE k = 1 ORDER BY rn LIMIT 5"}
+    },
+    {
+      "id": "sqlfront:e1:stage-r2-union-q-kw",
+      "fixture": "kw_upper",
+      "cli": ["query", "--query", "SELECT tag, count(*) AS n, sum(\"CURRENT_DATE\") AS s FROM (SELECT 'a' AS tag, \"CURRENT_DATE\" FROM '{path}' WHERE flag = \"TRUE\" AND \"NULL\" = TRUE UNION ALL SELECT 'b' AS tag, \"CURRENT_DATE\" FROM '{path}' WHERE flag = \"FALSE\" AND \"NULL\" IS NOT NULL) u GROUP BY tag ORDER BY tag"],
+      "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}],
+      "oracle": {"compare": "ordered", "sql": "SELECT tag, count(*) AS n, sum(\"CURRENT_DATE\") AS s FROM (SELECT 'a' AS tag, \"CURRENT_DATE\" FROM '{path}' WHERE flag = \"TRUE\" AND \"NULL\" = TRUE UNION ALL SELECT 'b' AS tag, \"CURRENT_DATE\" FROM '{path}' WHERE flag = \"FALSE\" AND \"NULL\" IS NOT NULL) u GROUP BY tag ORDER BY tag"}
+    },
+    {
+      "id": "sqlfront:e1:stage-r3-limit-q-kw",
+      "fixture": "kw_upper",
+      "cli": ["query", "--query", "SELECT k, id, \"NULL\", \"CURRENT_DATE\", row_number() OVER (PARTITION BY k ORDER BY id) AS rn FROM '{path}' WHERE flag = \"TRUE\" AND \"NULL\" = TRUE AND \"CURRENT_DATE\" > 2 ORDER BY k, id LIMIT 5"],
+      "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}],
+      "oracle": {"compare": "ordered", "sql": "SELECT k, id, \"NULL\", \"CURRENT_DATE\", row_number() OVER (PARTITION BY k ORDER BY id) AS rn FROM '{path}' WHERE flag = \"TRUE\" AND \"NULL\" = TRUE AND \"CURRENT_DATE\" > 2 ORDER BY k, id LIMIT 5"}
+    },
+    {
+      "id": "sqlfront:e1:stage-r4-ntile-q-kw",
+      "fixture": "kw_upper",
+      "cli": ["query", "--query", "SELECT bkt, count(*) AS n FROM (SELECT NTILE(4) OVER (ORDER BY id) AS bkt FROM '{path}' WHERE flag = \"TRUE\" AND \"NULL\" = TRUE AND \"CURRENT_DATE\" > 2) s GROUP BY bkt ORDER BY bkt"],
+      "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}],
+      "oracle": {"compare": "ordered", "sql": "SELECT bkt, count(*) AS n FROM (SELECT NTILE(4) OVER (ORDER BY id) AS bkt FROM '{path}' WHERE flag = \"TRUE\" AND \"NULL\" = TRUE AND \"CURRENT_DATE\" > 2) s GROUP BY bkt ORDER BY bkt"}
+    },
+    {
+      "id": "sqlfront:e4:where-true-false-logic",
+      "fixture": "kw_lower",
+      "sql": "SELECT count(*) AS c, sum(a) AS s FROM '{path}' WHERE TRUE",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c, sum(a) AS s FROM '{path}' WHERE TRUE"}
+    },
+    {
+      "id": "sqlfront:e4:where-false",
+      "fixture": "kw_lower",
+      "sql": "SELECT count(*) AS c, sum(a) AS s FROM '{path}' WHERE FALSE",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c, sum(a) AS s FROM '{path}' WHERE FALSE"}
+    },
+    {
+      "id": "sqlfront:e4:where-not-true",
+      "fixture": "kw_lower",
+      "sql": "SELECT count(*) AS c, sum(a) AS s FROM '{path}' WHERE NOT TRUE",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c, sum(a) AS s FROM '{path}' WHERE NOT TRUE"}
+    },
+    {
+      "id": "sqlfront:e4:where-not-false",
+      "fixture": "kw_lower",
+      "sql": "SELECT count(*) AS c, sum(a) AS s FROM '{path}' WHERE NOT FALSE",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c, sum(a) AS s FROM '{path}' WHERE NOT FALSE"}
+    },
+    {
+      "id": "sqlfront:e4:where-true-and-cmp",
+      "fixture": "kw_lower",
+      "sql": "SELECT count(*) AS c, sum(a) AS s FROM '{path}' WHERE TRUE AND id > 500",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c, sum(a) AS s FROM '{path}' WHERE TRUE AND id > 500"}
+    },
+    {
+      "id": "sqlfront:e4:where-false-or-not-and",
+      "fixture": "kw_lower",
+      "sql": "SELECT count(*) AS c, sum(a) AS s FROM '{path}' WHERE FALSE OR NOT (TRUE AND id > 500)",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c, sum(a) AS s FROM '{path}' WHERE FALSE OR NOT (TRUE AND id > 500)"}
+    },
+    {
+      "id": "sqlfront:e4:where-quoted-true-vs-literal",
+      "fixture": "kw_lower",
+      "sql": "SELECT count(*) AS c, sum(a) AS s FROM '{path}' WHERE \"true\" AND NOT FALSE",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c, sum(a) AS s FROM '{path}' WHERE \"true\" AND NOT FALSE"}
+    },
+    {
+      "id": "sqlfront:e4:grouped-where-false",
+      "fixture": "kw_lower",
+      "sql": "SELECT k, count(*) AS c FROM '{path}' WHERE FALSE GROUP BY k ORDER BY k",
+      "oracle": {"compare": "ordered", "sql": "SELECT k, count(*) AS c FROM '{path}' WHERE FALSE GROUP BY k ORDER BY k"}
+    },
+    {
+      "id": "sqlfront:e4:having-true",
+      "fixture": "kw_lower",
+      "sql": "SELECT k, count(*) AS c FROM '{path}' GROUP BY k HAVING TRUE ORDER BY k",
+      "oracle": {"compare": "ordered", "sql": "SELECT k, count(*) AS c FROM '{path}' GROUP BY k HAVING TRUE ORDER BY k"}
+    },
+    {
+      "id": "sqlfront:e4:having-false",
+      "fixture": "kw_lower",
+      "sql": "SELECT k, count(*) AS c FROM '{path}' GROUP BY k HAVING FALSE ORDER BY k",
+      "oracle": {"compare": "ordered", "sql": "SELECT k, count(*) AS c FROM '{path}' GROUP BY k HAVING FALSE ORDER BY k"}
+    },
+    {
+      "id": "sqlfront:e4:having-not-and-or",
+      "fixture": "kw_lower",
+      "sql": "SELECT k, count(*) AS c, sum(a) AS s FROM '{path}' GROUP BY k HAVING (TRUE AND sum(a) > 1000000) OR NOT TRUE ORDER BY k",
+      "oracle": {"compare": "ordered", "sql": "SELECT k, count(*) AS c, sum(a) AS s FROM '{path}' GROUP BY k HAVING (TRUE AND sum(a) > 1000000) OR NOT TRUE ORDER BY k"}
+    },
+    {
+      "id": "sqlfront:e4:having-scalar-false",
+      "fixture": "kw_lower",
+      "sql": "SELECT count(*) AS c FROM '{path}' HAVING NOT TRUE",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c FROM '{path}' HAVING NOT TRUE"}
+    },
+    {
+      "id": "sqlfront:e4:filter-agg-bool-preds",
+      "fixture": "kw_lower",
+      "sql": "SELECT count(*) FILTER (WHERE TRUE) AS c1, count(*) FILTER (WHERE FALSE) AS c2, sum(a) FILTER (WHERE NOT FALSE AND id < 10) AS s1, sum(a) FILTER (WHERE NOT (TRUE AND id >= 10)) AS s2 FROM '{path}'",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) FILTER (WHERE TRUE) AS c1, count(*) FILTER (WHERE FALSE) AS c2, sum(a) FILTER (WHERE NOT FALSE AND id < 10) AS s1, sum(a) FILTER (WHERE NOT (TRUE AND id >= 10)) AS s2 FROM '{path}'"}
+    },
+    {
+      "id": "sqlfront:e4:case-when-bool-preds",
+      "fixture": "kw_lower",
+      "sql": "SELECT id, CASE WHEN FALSE THEN 1 WHEN TRUE THEN 2 ELSE 3 END AS c1, CASE WHEN NOT TRUE THEN 1 WHEN NOT FALSE AND id < 5 THEN 2 ELSE 3 END AS c2, CASE WHEN FALSE OR TRUE THEN 10 ELSE 20 END AS c3 FROM '{path}' WHERE id < 8 ORDER BY id",
+      "emit": "rows",
+      "oracle": {"compare": "ordered", "sql": "SELECT id, CASE WHEN FALSE THEN 1 WHEN TRUE THEN 2 ELSE 3 END AS c1, CASE WHEN NOT TRUE THEN 1 WHEN NOT FALSE AND id < 5 THEN 2 ELSE 3 END AS c2, CASE WHEN FALSE OR TRUE THEN 10 ELSE 20 END AS c3 FROM '{path}' WHERE id < 8 ORDER BY id"}
+    },
+    {
+      "id": "sqlfront:e3:const-first-gt-prunes",
+      "fixture": "prune4",
+      "cli": ["query", "--query", "SELECT count(*) AS c FROM '{path}' WHERE 7000 < a", "--summary=json"],
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c FROM '{path}' WHERE 7000 < a", "stderr_has": ["\"row_groups_pruned\":3"]}
+    },
+    {
+      "id": "sqlfront:e3:const-first-str-eq-prunes",
+      "fixture": "prune4",
+      "cli": ["query", "--query", "SELECT count(*) AS c FROM '{path}' WHERE 'x' = s", "--summary=json"],
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c FROM '{path}' WHERE 'x' = s", "stderr_has": ["\"row_groups_pruned\":3"]}
+    },
+    {
+      "id": "sqlfront:e3:const-first-int-eq-prunes",
+      "fixture": "prune4",
+      "cli": ["query", "--query", "SELECT count(*) AS c FROM '{path}' WHERE 5 = a", "--summary=json"],
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c FROM '{path}' WHERE 5 = a", "stderr_has": ["\"row_groups_pruned\":3"]}
+    },
+    {
+      "id": "sqlfront:e3:const-first-folded-expr-prunes",
+      "fixture": "prune4",
+      "cli": ["query", "--query", "SELECT count(*) AS c FROM '{path}' WHERE 6000 + 1000 < a", "--summary=json"],
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c FROM '{path}' WHERE 6000 + 1000 < a", "stderr_has": ["\"row_groups_pruned\":3"]}
+    },
+    {
+      "id": "sqlfront:e3:const-first-beyond-exact-double",
+      "fixture": "prune4",
+      "sql": "SELECT count(*) AS c FROM '{path}' WHERE 1e20 > a",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c FROM '{path}' WHERE 1e20 > a"}
+    },
+    {
+      "id": "sqlfront:e5:f16-gt-both-dirs",
+      "fixture": "f16_clean",
+      "sql": "SELECT id FROM '{path}' WHERE h > 1.0 ORDER BY id",
+      "emit": "rows",
+      "oracle": {"compare": "ordered", "sql": "SELECT id FROM '{path}' WHERE h > 1.0 ORDER BY id"}
+    },
+    {
+      "id": "sqlfront:e5:f16-const-first-lt",
+      "fixture": "f16_clean",
+      "sql": "SELECT id FROM '{path}' WHERE 1.0 < h ORDER BY id",
+      "emit": "rows",
+      "oracle": {"compare": "ordered", "sql": "SELECT id FROM '{path}' WHERE 1.0 < h ORDER BY id"}
+    },
+    {
+      "id": "sqlfront:e5:f16-neg-prunes",
+      "fixture": "f16_clean",
+      "cli": ["query", "--query", "SELECT id FROM '{path}' WHERE h < -1.5 ORDER BY id", "--summary=json"],
+      "oracle": {"compare": "ordered", "sql": "SELECT id FROM '{path}' WHERE h < -1.5 ORDER BY id", "stderr_has": ["\"row_groups_pruned\":3"]}
+    },
+    {
+      "id": "sqlfront:e5:f16-neg-const-first-prunes",
+      "fixture": "f16_clean",
+      "cli": ["query", "--query", "SELECT id FROM '{path}' WHERE -1.5 > h ORDER BY id", "--summary=json"],
+      "oracle": {"compare": "ordered", "sql": "SELECT id FROM '{path}' WHERE -1.5 > h ORDER BY id", "stderr_has": ["\"row_groups_pruned\":3"]}
+    },
+    {
+      "id": "sqlfront:e5:f16-neg-zero-eq-prunes",
+      "fixture": "f16_clean",
+      "cli": ["query", "--query", "SELECT id FROM '{path}' WHERE h = -0.0 ORDER BY id", "--summary=json"],
+      "oracle": {"compare": "ordered", "sql": "SELECT id FROM '{path}' WHERE h = -0.0 ORDER BY id", "stderr_has": ["\"row_groups_pruned\":3"]}
+    },
+    {
+      "id": "sqlfront:e5:f16-const-first-neg-zero-eq",
+      "fixture": "f16_clean",
+      "cli": ["query", "--query", "SELECT id FROM '{path}' WHERE -0.0 = h ORDER BY id", "--summary=json"],
+      "oracle": {"compare": "ordered", "sql": "SELECT id FROM '{path}' WHERE -0.0 = h ORDER BY id", "stderr_has": ["\"row_groups_pruned\":3"]}
+    },
+    {
+      "id": "sqlfront:e5:f16-pos-zero-eq",
+      "fixture": "f16_clean",
+      "sql": "SELECT id FROM '{path}' WHERE h = 0.0 ORDER BY id",
+      "emit": "rows",
+      "oracle": {"compare": "ordered", "sql": "SELECT id FROM '{path}' WHERE h = 0.0 ORDER BY id"}
+    },
+    {
+      "id": "sqlfront:e5:f16-gt-neg-zero",
+      "fixture": "f16_clean",
+      "sql": "SELECT id FROM '{path}' WHERE h > -0.0 ORDER BY id",
+      "emit": "rows",
+      "oracle": {"compare": "ordered", "sql": "SELECT id FROM '{path}' WHERE h > -0.0 ORDER BY id"}
+    },
+    {
+      "id": "sqlfront:e5:f16-lt-zero",
+      "fixture": "f16_clean",
+      "sql": "SELECT id FROM '{path}' WHERE h < 0.0 ORDER BY id",
+      "emit": "rows",
+      "oracle": {"compare": "ordered", "sql": "SELECT id FROM '{path}' WHERE h < 0.0 ORDER BY id"}
+    },
+    {
+      "id": "sqlfront:e5:f16-in-between-decimal",
+      "fixture": "f16_clean",
+      "sql": "SELECT count(*) FILTER (WHERE h IN (-4.0, 2.0)) AS c_in, count(*) FILTER (WHERE h BETWEEN -2.0 AND 0.5) AS c_btw, count(*) FILTER (WHERE h > CAST(1.0 AS DECIMAL(5,1))) AS c_dec FROM '{path}'",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) FILTER (WHERE h IN (-4.0, 2.0)) AS c_in, count(*) FILTER (WHERE h BETWEEN -2.0 AND 0.5) AS c_btw, count(*) FILTER (WHERE h > CAST(1.0 AS DECIMAL(5,1))) AS c_dec FROM '{path}'"}
+    },
+    {
+      "id": "sqlfront:e5:f16-filter-flag",
+      "fixture": "f16_clean",
+      "cli": ["query", "{path}", "--select", "id", "--filter", "h = -0.0 OR h <= -4.0"],
+      "oracle": {"compare": "group", "sql": "SELECT id FROM '{path}' WHERE h = -0.0 OR h <= -4.0"}
+    },
+    {
+      "id": "sqlfront:e5:f16-nan-gt-kept",
+      "fixture": "f16_nan",
+      "sql": "SELECT id FROM '{path}' WHERE h > 1.0 ORDER BY id",
+      "emit": "rows",
+      "oracle": {"compare": "ordered", "setup": "f16_mem", "sql": "SELECT id FROM f16_t WHERE h > 1.0 ORDER BY id"}
+    },
+    {
+      "id": "sqlfront:e5:f16-nan-const-first-lt-kept",
+      "fixture": "f16_nan",
+      "sql": "SELECT id FROM '{path}' WHERE 1.0 < h ORDER BY id",
+      "emit": "rows",
+      "oracle": {"compare": "ordered", "setup": "f16_mem", "sql": "SELECT id FROM f16_t WHERE 1.0 < h ORDER BY id"}
+    },
+    {
+      "id": "sqlfront:e5:f16-nan-neq-kept",
+      "fixture": "f16_nan",
+      "sql": "SELECT id FROM '{path}' WHERE h != 0.0 ORDER BY id",
+      "emit": "rows",
+      "oracle": {"compare": "ordered", "setup": "f16_mem", "sql": "SELECT id FROM f16_t WHERE h != 0.0 ORDER BY id"}
+    },
+    {
+      "id": "sqlfront:e5:f16-nan-neg-still-prunes",
+      "fixture": "f16_nan",
+      "cli": ["query", "--query", "SELECT id FROM '{path}' WHERE h < -1.5 ORDER BY id", "--summary=json"],
+      "oracle": {"compare": "ordered", "setup": "f16_mem", "sql": "SELECT id FROM f16_t WHERE h < -1.5 ORDER BY id", "stderr_has": ["\"row_groups_pruned\":3"]}
+    },
+    {
+      "id": "sqlfront:e5:f16-nan-eq-still-prunes",
+      "fixture": "f16_nan",
+      "cli": ["query", "--query", "SELECT id FROM '{path}' WHERE h = 2.0 ORDER BY id", "--summary=json"],
+      "oracle": {"compare": "ordered", "setup": "f16_mem", "sql": "SELECT id FROM f16_t WHERE h = 2.0 ORDER BY id", "stderr_has": ["\"row_groups_pruned\":3"]}
+    },
+    {
+      "id": "sqlfront:e6:select-u64-arith",
+      "fixture": "u64_tbl",
+      "sql": "SELECT u + 1 AS x FROM '{path}'",
+      "emit": "rows",
+      "refuse": {"error": "Unsigned64Operand", "diag": "UINT64"}
+    },
+    {
+      "id": "sqlfront:e6:where-u64-arith",
+      "fixture": "u64_tbl",
+      "sql": "SELECT count(*) AS c FROM '{path}' WHERE u + 1 > 5",
+      "refuse": {"error": "Unsigned64Operand", "diag": "UINT64"}
+    },
+    {
+      "id": "sqlfront:e6:where-u64-arith-rev",
+      "fixture": "u64_tbl",
+      "sql": "SELECT count(*) AS c FROM '{path}' WHERE 5 < u + 1",
+      "refuse": {"error": "Unsigned64Operand", "diag": "UINT64"}
+    },
+    {
+      "id": "sqlfront:e6:where-u64-arith-cli",
+      "fixture": "u64_tbl",
+      "cli": ["query", "--query", "SELECT count(*) AS c FROM '{path}' WHERE u + 1 > 5"],
+      "refuse": {"error": "exit 2", "diag": "arithmetic and functions over a UINT64 column are not"}
+    },
+    {
+      "id": "sqlfront:i6:composite-join-residual",
+      "fixture": "join_fact",
+      "cli": ["query", "--query", "SELECT count(*) AS c, sum(f.v + d.w) AS s FROM '{fixture:join_fact}' f JOIN '{fixture:join_dim}' d ON f.k1 = d.d1 AND f.k2 = d.d2 WHERE f.extra = d.tag"],
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c, sum(f.v + d.w) AS s FROM '{fixture:join_fact}' f JOIN '{fixture:join_dim}' d ON f.k1 = d.d1 AND f.k2 = d.d2 WHERE f.extra = d.tag"}
+    },
+    {
+      "id": "sqlfront:p0-1:where-bare-t-true",
+      "fixture": "kw_lower",
+      "sql": "SELECT count(*) AS c FROM '{path}' t WHERE t.true",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c FROM '{path}' t WHERE t.true"}
+    },
+    {
+      "id": "sqlfront:p0-1:where-not-t-false",
+      "fixture": "kw_lower",
+      "sql": "SELECT count(*) AS c FROM '{path}' t WHERE NOT t.false",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c FROM '{path}' t WHERE NOT t.false"}
+    },
+    {
+      "id": "sqlfront:p0-1:where-t-quoted-null",
+      "fixture": "kw_lower",
+      "sql": "SELECT count(*) AS c FROM '{path}' t WHERE t.\"null\"",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c FROM '{path}' t WHERE t.\"null\""}
+    },
+    {
+      "id": "sqlfront:p0-1:filter-not-t-false-and-t-true",
+      "fixture": "kw_lower",
+      "sql": "SELECT count(*) FILTER (WHERE NOT t.false) AS c1, count(*) FILTER (WHERE t.true) AS c2 FROM '{path}' t",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) FILTER (WHERE NOT t.false) AS c1, count(*) FILTER (WHERE t.true) AS c2 FROM '{path}' t"}
+    },
+    {
+      "id": "sqlfront:p0-1:case-when-t-true-and-not-t-false",
+      "fixture": "kw_lower",
+      "sql": "SELECT sum(CASE WHEN t.true THEN 1 ELSE 0 END) AS c1, sum(CASE WHEN NOT t.false THEN 1 ELSE 0 END) AS c2 FROM '{path}' t",
+      "oracle": {"compare": "ordered", "sql": "SELECT sum(CASE WHEN t.true THEN 1 ELSE 0 END) AS c1, sum(CASE WHEN NOT t.false THEN 1 ELSE 0 END) AS c2 FROM '{path}' t"}
+    },
+    {
+      "id": "sqlfront:p0-1:derived-ordered-t-true",
+      "fixture": "kw_lower",
+      "cli": ["query", "--query", "SELECT sum(q.id) AS s FROM (SELECT id FROM '{path}' t WHERE t.true ORDER BY id) q"],
+      "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}],
+      "oracle": {"compare": "ordered", "sql": "SELECT sum(q.id) AS s FROM (SELECT id FROM '{path}' t WHERE t.true ORDER BY id) q"}
+    },
+    {
+      "id": "sqlfront:p0-1:derived-unordered-escaped-alias-t-true",
+      "fixture": "kw_lower",
+      "cli": ["query", "--query", "SELECT sum(\"a\"\"b\".id) AS s FROM (SELECT id FROM '{path}' t WHERE t.true) AS \"a\"\"b\""],
+      "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}],
+      "oracle": {"compare": "ordered", "sql": "SELECT sum(\"a\"\"b\".id) AS s FROM (SELECT id FROM '{path}' t WHERE t.true) AS \"a\"\"b\""}
+    },
+    {
+      "id": "sqlfront:p0-1:derived-ordered-escaped-alias-not-t-false",
+      "fixture": "kw_lower",
+      "cli": ["query", "--query", "SELECT sum(\"a\"\"b\".id) AS s FROM (SELECT id FROM '{path}' t WHERE NOT t.false ORDER BY id) AS \"a\"\"b\""],
+      "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}],
+      "oracle": {"compare": "ordered", "sql": "SELECT sum(\"a\"\"b\".id) AS s FROM (SELECT id FROM '{path}' t WHERE NOT t.false ORDER BY id) AS \"a\"\"b\""}
+    },
+    {
+      "id": "sqlfront:p0-1:raw-filter-true-stays-constant",
+      "fixture": "kw_lower",
+      "cli": ["query", "{path}", "--filter", "true", "--aggregate", "count(*) AS c"],
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c FROM '{path}' WHERE TRUE"}
+    },
+    {
+      "id": "sqlfront:p0-1:raw-filter-quoted-true-is-column",
+      "fixture": "kw_lower",
+      "cli": ["query", "{path}", "--filter", "\"true\"", "--aggregate", "count(*) AS c"],
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c FROM '{path}' WHERE \"true\""}
+    },
+    {
+      "id": "sqlfront:p0-2:acct-dict-eq-col-int",
+      "fixture": "acct_dict",
+      "cli": ["query", "--query", "SELECT count(*) AS c FROM '{path}' WHERE acct = 100000000007", "--summary=json"],
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c FROM '{path}' WHERE acct = 100000000007", "stderr_has": ["\"row_groups_pruned\":0"]}
+    },
+    {
+      "id": "sqlfront:p0-2:acct-dict-eq-int-col",
+      "fixture": "acct_dict",
+      "cli": ["query", "--query", "SELECT count(*) AS c FROM '{path}' WHERE 100000000007 = acct", "--summary=json"],
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c FROM '{path}' WHERE 100000000007 = acct", "stderr_has": ["\"row_groups_pruned\":0"]}
+    },
+    {
+      "id": "sqlfront:p0-2:acct-dict-neq-in-mixed",
+      "fixture": "acct_dict",
+      "sql": "SELECT count(*) FILTER (WHERE acct <> 100000000007) AS c1, count(*) FILTER (WHERE acct IN (100000000007, 100000000008)) AS c2, count(*) FILTER (WHERE acct NOT IN (100000000007, 100000000008)) AS c3, count(*) FILTER (WHERE acct IN ('0100000000007', 100000000008)) AS c4 FROM '{path}'",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) FILTER (WHERE acct <> 100000000007) AS c1, count(*) FILTER (WHERE acct IN (100000000007, 100000000008)) AS c2, count(*) FILTER (WHERE acct NOT IN (100000000007, 100000000008)) AS c3, count(*) FILTER (WHERE acct IN ('0100000000007', 100000000008)) AS c4 FROM '{path}'"}
+    },
+    {
+      "id": "sqlfront:p0-2:acct-plain-eq-col-int",
+      "fixture": "acct_plain",
+      "cli": ["query", "--query", "SELECT count(*) AS c FROM '{path}' WHERE acct = 100000000007", "--summary=json"],
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c FROM '{path}' WHERE acct = 100000000007", "stderr_has": ["\"row_groups_pruned\":0"]}
+    },
+    {
+      "id": "sqlfront:p0-2:acct-plain-eq-int-col",
+      "fixture": "acct_plain",
+      "cli": ["query", "--query", "SELECT count(*) AS c FROM '{path}' WHERE 100000000007 = acct", "--summary=json"],
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c FROM '{path}' WHERE 100000000007 = acct", "stderr_has": ["\"row_groups_pruned\":0"]}
+    },
+    {
+      "id": "sqlfront:p0-2:acct-plain-neq-in-mixed",
+      "fixture": "acct_plain",
+      "sql": "SELECT count(*) FILTER (WHERE acct <> 100000000007) AS c1, count(*) FILTER (WHERE acct IN (100000000007, 100000000008)) AS c2, count(*) FILTER (WHERE acct NOT IN (100000000007, 100000000008)) AS c3, count(*) FILTER (WHERE acct IN ('0100000000007', 100000000008)) AS c4 FROM '{path}'",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) FILTER (WHERE acct <> 100000000007) AS c1, count(*) FILTER (WHERE acct IN (100000000007, 100000000008)) AS c2, count(*) FILTER (WHERE acct NOT IN (100000000007, 100000000008)) AS c3, count(*) FILTER (WHERE acct IN ('0100000000007', 100000000008)) AS c4 FROM '{path}'"}
+    },
+    {
+      "id": "sqlfront:p0-2:cast-eq-col-int",
+      "fixture": "codes_num",
+      "sql": "SELECT count(*) AS c FROM '{path}' WHERE s = 2",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c FROM '{path}' WHERE s = 2"}
+    },
+    {
+      "id": "sqlfront:p0-2:cast-eq-int-col",
+      "fixture": "codes_num",
+      "sql": "SELECT count(*) AS c FROM '{path}' WHERE 2 = s",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c FROM '{path}' WHERE 2 = s"}
+    },
+    {
+      "id": "sqlfront:p0-2:cast-neq-col-int",
+      "fixture": "codes_num",
+      "sql": "SELECT count(*) AS c FROM '{path}' WHERE s <> 2",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c FROM '{path}' WHERE s <> 2"}
+    },
+    {
+      "id": "sqlfront:p0-2:cast-neq-int-col",
+      "fixture": "codes_num",
+      "sql": "SELECT count(*) AS c FROM '{path}' WHERE 2 <> s",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c FROM '{path}' WHERE 2 <> s"}
+    },
+    {
+      "id": "sqlfront:p0-2:cast-not-eq-both",
+      "fixture": "codes_num",
+      "sql": "SELECT count(*) AS c FROM '{path}' WHERE NOT (2 = s)",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c FROM '{path}' WHERE NOT (2 = s)"}
+    },
+    {
+      "id": "sqlfront:p0-2:cast-neg-int-col",
+      "fixture": "codes_num",
+      "sql": "SELECT count(*) AS c FROM '{path}' WHERE -2 = s",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c FROM '{path}' WHERE -2 = s"}
+    },
+    {
+      "id": "sqlfront:p0-2:cast-in-not-in-nulls",
+      "fixture": "codes_num",
+      "sql": "SELECT count(*) FILTER (WHERE s IN (2, 3)) AS c1, count(*) FILTER (WHERE s NOT IN (2, 3)) AS c2, count(*) FILTER (WHERE s IN (2, NULL)) AS c3, count(*) FILTER (WHERE s NOT IN (2, NULL)) AS c4, sum(CASE WHEN s = 2 THEN 1 ELSE 0 END) AS c5, sum(CASE s WHEN 2 THEN 1 ELSE 0 END) AS c6 FROM '{path}'",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) FILTER (WHERE s IN (2, 3)) AS c1, count(*) FILTER (WHERE s NOT IN (2, 3)) AS c2, count(*) FILTER (WHERE s IN (2, NULL)) AS c3, count(*) FILTER (WHERE s NOT IN (2, NULL)) AS c4, sum(CASE WHEN s = 2 THEN 1 ELSE 0 END) AS c5, sum(CASE s WHEN 2 THEN 1 ELSE 0 END) AS c6 FROM '{path}'"}
+    },
+    {
+      "id": "sqlfront:p0-2:cast-mixed-in-list",
+      "fixture": "codes_num",
+      "sql": "SELECT count(*) FILTER (WHERE s IN ('02', 2)) AS c1, count(*) FILTER (WHERE s IN ('2', 3)) AS c2, count(*) FILTER (WHERE s NOT IN ('02', 3)) AS c3, count(*) FILTER (WHERE s IN ('2.0', 3)) AS c4, count(*) FILTER (WHERE s IN ('02', 2, NULL)) AS c5, count(*) FILTER (WHERE s NOT IN ('02', 3, NULL)) AS c6 FROM '{path}'",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) FILTER (WHERE s IN ('02', 2)) AS c1, count(*) FILTER (WHERE s IN ('2', 3)) AS c2, count(*) FILTER (WHERE s NOT IN ('02', 3)) AS c3, count(*) FILTER (WHERE s IN ('2.0', 3)) AS c4, count(*) FILTER (WHERE s IN ('02', 2, NULL)) AS c5, count(*) FILTER (WHERE s NOT IN ('02', 3, NULL)) AS c6 FROM '{path}'"}
+    },
+    {
+      "id": "sqlfront:p0-2:cast-i64-max-both",
+      "fixture": "codes_i64",
+      "sql": "SELECT count(*) AS c FROM '{path}' WHERE 9223372036854775807 = s",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c FROM '{path}' WHERE 9223372036854775807 = s"}
+    },
+    {
+      "id": "sqlfront:p0-2:cast-i64-min-both",
+      "fixture": "codes_i64",
+      "sql": "SELECT count(*) AS c FROM '{path}' WHERE -9223372036854775808 = s",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c FROM '{path}' WHERE -9223372036854775808 = s"}
+    },
+    {
+      "id": "sqlfront:p0-2:err-abc-col-int",
+      "fixture": "codes",
+      "cli": ["query", "--query", "SELECT count(*) AS c FROM '{path}' WHERE s = 2"],
+      "refuse": {"error": "exit 1", "diag": "a text that has to be a number isn't one, or doesn't fit its type"}
+    },
+    {
+      "id": "sqlfront:p0-2:err-abc-int-col",
+      "fixture": "codes",
+      "cli": ["query", "--query", "SELECT count(*) AS c FROM '{path}' WHERE 2 = s"],
+      "refuse": {"error": "exit 1", "diag": "a text that has to be a number isn't one, or doesn't fit its type"}
+    },
+    {
+      "id": "sqlfront:p0-2:err-abc-neq",
+      "fixture": "codes",
+      "cli": ["query", "--query", "SELECT count(*) AS c FROM '{path}' WHERE s <> 2"],
+      "refuse": {"error": "exit 1", "diag": "a text that has to be a number isn't one, or doesn't fit its type"}
+    },
+    {
+      "id": "sqlfront:p0-2:err-abc-in",
+      "fixture": "codes",
+      "cli": ["query", "--query", "SELECT count(*) AS c FROM '{path}' WHERE s IN (2, 3)"],
+      "refuse": {"error": "exit 1", "diag": "a text that has to be a number isn't one, or doesn't fit its type"}
+    },
+    {
+      "id": "sqlfront:p0-2:err-abc-in-mixed-col",
+      "fixture": "codes",
+      "cli": ["query", "--query", "SELECT count(*) AS c FROM '{path}' WHERE s IN ('02', 2)"],
+      "refuse": {"error": "exit 1", "diag": "a text that has to be a number isn't one, or doesn't fit its type"}
+    },
+    {
+      "id": "sqlfront:p0-2:err-abc-in-mixed-lit",
+      "fixture": "codes_num",
+      "cli": ["query", "--query", "SELECT count(*) AS c FROM '{path}' WHERE s IN ('abc', 2)"],
+      "refuse": {"error": "exit 1", "diag": "a text that has to be a number isn't one, or doesn't fit its type"}
+    },
+    {
+      "id": "sqlfront:p0-2:refuse-eq-col-dec",
+      "fixture": "codes",
+      "sql": "SELECT count(*) AS c FROM '{path}' WHERE s = 1.0",
+      "refuse": {"error": "TypeMismatch", "diag": "quote the number"}
+    },
+    {
+      "id": "sqlfront:p0-2:refuse-eq-dec-col",
+      "fixture": "codes",
+      "sql": "SELECT count(*) AS c FROM '{path}' WHERE 1.0 = s",
+      "refuse": {"error": "TypeMismatch", "diag": "quote the number"}
+    },
+    {
+      "id": "sqlfront:p0-2:refuse-neq-dec-col",
+      "fixture": "codes",
+      "sql": "SELECT count(*) AS c FROM '{path}' WHERE 1.0 <> s",
+      "refuse": {"error": "TypeMismatch", "diag": "quote the number"}
+    },
+    {
+      "id": "sqlfront:p0-2:refuse-eq-i64-overflow-col",
+      "fixture": "codes_i64",
+      "sql": "SELECT count(*) AS c FROM '{path}' WHERE s = 9223372036854775808",
+      "refuse": {"error": "TypeMismatch", "diag": "quote the number"}
+    },
+    {
+      "id": "sqlfront:p0-2:refuse-eq-i64-overflow-rev",
+      "fixture": "codes_i64",
+      "sql": "SELECT count(*) AS c FROM '{path}' WHERE 9223372036854775808 = s",
+      "refuse": {"error": "TypeMismatch", "diag": "quote the number"}
+    },
+    {
+      "id": "sqlfront:p0-2:refuse-eq-i64-underflow",
+      "fixture": "codes_i64",
+      "sql": "SELECT count(*) AS c FROM '{path}' WHERE s = -9223372036854775809",
+      "refuse": {"error": "TypeMismatch", "diag": "quote the number"}
+    },
+    {
+      "id": "sqlfront:p0-2:refuse-lt-col-int",
+      "fixture": "codes",
+      "sql": "SELECT count(*) AS c FROM '{path}' WHERE s < 2",
+      "refuse": {"error": "TypeMismatch", "diag": "quote the number"}
+    },
+    {
+      "id": "sqlfront:p0-2:refuse-lt-int-col",
+      "fixture": "codes",
+      "sql": "SELECT count(*) AS c FROM '{path}' WHERE 2 < s",
+      "refuse": {"error": "TypeMismatch", "diag": "quote the number"}
+    },
+    {
+      "id": "sqlfront:p0-2:refuse-lt-dec-col",
+      "fixture": "codes",
+      "sql": "SELECT count(*) AS c FROM '{path}' WHERE 1.5 < s",
+      "refuse": {"error": "TypeMismatch", "diag": "quote the number"}
+    },
+    {
+      "id": "sqlfront:p0-2:refuse-lte-col-int",
+      "fixture": "codes",
+      "sql": "SELECT count(*) AS c FROM '{path}' WHERE s <= 2",
+      "refuse": {"error": "TypeMismatch", "diag": "quote the number"}
+    },
+    {
+      "id": "sqlfront:p0-2:refuse-lte-int-col",
+      "fixture": "codes",
+      "sql": "SELECT count(*) AS c FROM '{path}' WHERE 2 <= s",
+      "refuse": {"error": "TypeMismatch", "diag": "quote the number"}
+    },
+    {
+      "id": "sqlfront:p0-2:refuse-gt-col-int",
+      "fixture": "codes",
+      "sql": "SELECT count(*) AS c FROM '{path}' WHERE s > 2",
+      "refuse": {"error": "TypeMismatch", "diag": "quote the number"}
+    },
+    {
+      "id": "sqlfront:p0-2:refuse-gt-int-col",
+      "fixture": "codes",
+      "sql": "SELECT count(*) AS c FROM '{path}' WHERE 2 > s",
+      "refuse": {"error": "TypeMismatch", "diag": "quote the number"}
+    },
+    {
+      "id": "sqlfront:p0-2:refuse-gte-col-int",
+      "fixture": "codes",
+      "sql": "SELECT count(*) AS c FROM '{path}' WHERE s >= 2",
+      "refuse": {"error": "TypeMismatch", "diag": "quote the number"}
+    },
+    {
+      "id": "sqlfront:p0-2:refuse-gte-int-col",
+      "fixture": "codes",
+      "sql": "SELECT count(*) AS c FROM '{path}' WHERE 2 >= s",
+      "refuse": {"error": "TypeMismatch", "diag": "quote the number"}
+    },
+    {
+      "id": "sqlfront:p0-2:refuse-in-dec",
+      "fixture": "codes",
+      "sql": "SELECT count(*) AS c FROM '{path}' WHERE s IN (1.0, 2.5)",
+      "refuse": {"error": "TypeMismatch", "diag": "quote the number"}
+    },
+    {
+      "id": "sqlfront:p0-2:refuse-in-int-and-dec",
+      "fixture": "codes_num",
+      "sql": "SELECT count(*) AS c FROM '{path}' WHERE s IN (2, 1.5)",
+      "refuse": {"error": "TypeMismatch", "diag": "quote the number"}
+    },
+    {
+      "id": "sqlfront:p0-2:refuse-in-int-and-overflow",
+      "fixture": "codes_i64",
+      "sql": "SELECT count(*) AS c FROM '{path}' WHERE s IN (2, 9223372036854775808)",
+      "refuse": {"error": "TypeMismatch", "diag": "quote the number"}
+    },
+    {
+      "id": "sqlfront:p0-2:refuse-between-int",
+      "fixture": "codes",
+      "sql": "SELECT count(*) AS c FROM '{path}' WHERE s BETWEEN 1 AND 3",
+      "refuse": {"error": "TypeMismatch", "diag": "quote the number"}
+    },
+    {
+      "id": "sqlfront:p0-2:refuse-not-between-int",
+      "fixture": "codes",
+      "sql": "SELECT count(*) AS c FROM '{path}' WHERE s NOT BETWEEN 1 AND 3",
+      "refuse": {"error": "TypeMismatch", "diag": "quote the number"}
+    },
+    {
+      "id": "sqlfront:p0-2:refuse-between-dec",
+      "fixture": "codes",
+      "sql": "SELECT count(*) AS c FROM '{path}' WHERE s BETWEEN 1.0 AND 2.5",
+      "refuse": {"error": "TypeMismatch", "diag": "quote the number"}
+    },
+    {
+      "id": "sqlfront:p0-2:refuse-between-null-int",
+      "fixture": "codes",
+      "sql": "SELECT count(*) AS c FROM '{path}' WHERE s BETWEEN NULL AND 2",
+      "refuse": {"error": "TypeMismatch", "diag": "quote the number"}
+    },
+    {
+      "id": "sqlfront:p0-2:refuse-bool-col",
+      "fixture": "codes",
+      "sql": "SELECT count(*) AS c FROM '{path}' WHERE TRUE = s",
+      "refuse": {"error": "TypeMismatch", "diag": "quote the value"}
+    },
+    {
+      "id": "sqlfront:p0-2:refuse-col-bool",
+      "fixture": "codes",
+      "sql": "SELECT count(*) AS c FROM '{path}' WHERE s = FALSE",
+      "refuse": {"error": "TypeMismatch", "diag": "quote the value"}
+    },
+    {
+      "id": "sqlfront:p0-2:refuse-cli-order",
+      "fixture": "codes",
+      "cli": ["query", "--query", "SELECT count(*) AS c FROM '{path}' WHERE 2 < s"],
+      "refuse": {"error": "exit 2", "diag": "quote the number to compare as text"}
+    },
+    {
+      "id": "sqlfront:p0-2:refuse-cli-decimal",
+      "fixture": "codes",
+      "cli": ["query", "--query", "SELECT count(*) AS c FROM '{path}' WHERE 1.0 = s"],
+      "refuse": {"error": "exit 2", "diag": "quote the number to compare as text"}
+    },
+    {
+      "id": "sqlfront:p0-2:quoted-eq-filter-col-first",
+      "fixture": "codes",
+      "sql": "SELECT count(*) FILTER (WHERE s = '02') AS c1, count(*) FILTER (WHERE s = '1.0') AS c2, count(*) FILTER (WHERE s = ' 2') AS c3, count(*) FILTER (WHERE s = 'abc') AS c4 FROM '{path}'",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) FILTER (WHERE s = '02') AS c1, count(*) FILTER (WHERE s = '1.0') AS c2, count(*) FILTER (WHERE s = ' 2') AS c3, count(*) FILTER (WHERE s = 'abc') AS c4 FROM '{path}'"}
+    },
+    {
+      "id": "sqlfront:p0-2:quoted-where-rev-02",
+      "fixture": "codes",
+      "sql": "SELECT count(*) AS c FROM '{path}' WHERE '02' = s",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c FROM '{path}' WHERE '02' = s"}
+    },
+    {
+      "id": "sqlfront:p0-2:quoted-where-rev-1-0",
+      "fixture": "codes",
+      "sql": "SELECT count(*) AS c FROM '{path}' WHERE '1.0' = s",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c FROM '{path}' WHERE '1.0' = s"}
+    },
+    {
+      "id": "sqlfront:p0-2:quoted-where-rev-space-2",
+      "fixture": "codes",
+      "sql": "SELECT count(*) AS c FROM '{path}' WHERE ' 2' = s",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c FROM '{path}' WHERE ' 2' = s"}
+    },
+    {
+      "id": "sqlfront:p0-2:quoted-where-rev-abc",
+      "fixture": "codes",
+      "sql": "SELECT count(*) AS c FROM '{path}' WHERE 'abc' = s",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c FROM '{path}' WHERE 'abc' = s"}
+    },
+    {
+      "id": "sqlfront:p0-2:quoted-where-rev-ops",
+      "fixture": "codes",
+      "sql": "SELECT count(*) AS c FROM '{path}' WHERE '02' <> s AND '2' > s AND '1.0' >= s AND ' 2' < s",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c FROM '{path}' WHERE '02' <> s AND '2' > s AND '1.0' >= s AND ' 2' < s"}
+    },
+    {
+      "id": "sqlfront:p0-2:quoted-order-ops",
+      "fixture": "codes",
+      "sql": "SELECT count(*) FILTER (WHERE s <> '02') AS c1, count(*) FILTER (WHERE s < '2') AS c2, count(*) FILTER (WHERE s <= '1.0') AS c3, count(*) FILTER (WHERE s > ' 2') AS c4, count(*) FILTER (WHERE s >= '1') AS c5, count(*) FILTER (WHERE s IN ('02', '1.0', ' 2', 'abc')) AS c6, count(*) FILTER (WHERE s NOT IN ('02', 'abc')) AS c7, count(*) FILTER (WHERE s BETWEEN '02' AND '3') AS c8, count(*) FILTER (WHERE s NOT BETWEEN '02' AND '3') AS c9 FROM '{path}'",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) FILTER (WHERE s <> '02') AS c1, count(*) FILTER (WHERE s < '2') AS c2, count(*) FILTER (WHERE s <= '1.0') AS c3, count(*) FILTER (WHERE s > ' 2') AS c4, count(*) FILTER (WHERE s >= '1') AS c5, count(*) FILTER (WHERE s IN ('02', '1.0', ' 2', 'abc')) AS c6, count(*) FILTER (WHERE s NOT IN ('02', 'abc')) AS c7, count(*) FILTER (WHERE s BETWEEN '02' AND '3') AS c8, count(*) FILTER (WHERE s NOT BETWEEN '02' AND '3') AS c9 FROM '{path}'"}
+    },
+    {
+      "id": "sqlfront:p0-2:quoted-where-rev-lt",
+      "fixture": "codes",
+      "sql": "SELECT count(*) AS c FROM '{path}' WHERE '2' > s",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c FROM '{path}' WHERE '2' > s"}
+    },
+    {
+      "id": "sqlfront:p0-2:null-comparisons",
+      "fixture": "codes",
+      "sql": "SELECT count(*) FILTER (WHERE s = NULL) AS c1, count(*) FILTER (WHERE s <> NULL) AS c2, count(*) FILTER (WHERE s IN (NULL)) AS c3, count(*) FILTER (WHERE s IN ('02', NULL)) AS c4, count(*) FILTER (WHERE s NOT IN ('02', NULL)) AS c5, count(*) FILTER (WHERE s BETWEEN NULL AND '3') AS c6 FROM '{path}'",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) FILTER (WHERE s = NULL) AS c1, count(*) FILTER (WHERE s <> NULL) AS c2, count(*) FILTER (WHERE s IN (NULL)) AS c3, count(*) FILTER (WHERE s IN ('02', NULL)) AS c4, count(*) FILTER (WHERE s NOT IN ('02', NULL)) AS c5, count(*) FILTER (WHERE s BETWEEN NULL AND '3') AS c6 FROM '{path}'"}
+    },
+    {
+      "id": "sqlfront:p0-2:null-where-rev",
+      "fixture": "codes",
+      "sql": "SELECT count(*) AS c FROM '{path}' WHERE NULL = s",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c FROM '{path}' WHERE NULL = s"}
+    },
+    {
+      "id": "sqlfront:p0-2:raw-filter-unquoted-02",
+      "fixture": "codes",
+      "cli": ["query", "{path}", "--filter", "s = 02", "--aggregate", "count(*) AS c"],
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c FROM '{path}' WHERE s = '02'"}
+    },
+    {
+      "id": "sqlfront:p0-2:raw-filter-unquoted-abc",
+      "fixture": "codes",
+      "cli": ["query", "{path}", "--filter", "s = abc", "--aggregate", "count(*) AS c"],
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c FROM '{path}' WHERE s = 'abc'"}
+    },
+    {
+      "id": "sqlfront:page-proof:codes_idx_dict:eq-notnull",
+      "fixture": "codes_idx_dict",
+      "sql": "SELECT count(*) AS c FROM '{path}' WHERE s = 2 AND s IS NOT NULL",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c FROM '{path}' WHERE s = 2 AND s IS NOT NULL"}
+    },
+    {
+      "id": "sqlfront:page-proof:codes_idx_dict:notnull-eq",
+      "fixture": "codes_idx_dict",
+      "sql": "SELECT count(*) AS c FROM '{path}' WHERE s IS NOT NULL AND s = 2",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c FROM '{path}' WHERE s IS NOT NULL AND s = 2"}
+    },
+    {
+      "id": "sqlfront:page-proof:codes_idx_dict:ne-notnull",
+      "fixture": "codes_idx_dict",
+      "sql": "SELECT count(*) AS c FROM '{path}' WHERE s <> 3 AND s IS NOT NULL",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c FROM '{path}' WHERE s <> 3 AND s IS NOT NULL"}
+    },
+    {
+      "id": "sqlfront:page-proof:codes_idx_dict:notin-notnull",
+      "fixture": "codes_idx_dict",
+      "sql": "SELECT count(*) AS c FROM '{path}' WHERE s NOT IN (2, 3) AND s IS NOT NULL",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c FROM '{path}' WHERE s NOT IN (2, 3) AND s IS NOT NULL"}
+    },
+    {
+      "id": "sqlfront:page-proof:codes_idx_dict:trycast-notnull",
+      "fixture": "codes_idx_dict",
+      "sql": "SELECT count(*) AS c FROM '{path}' WHERE s IS NOT NULL AND TRY_CAST(s AS BIGINT) = 2",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c FROM '{path}' WHERE s IS NOT NULL AND TRY_CAST(s AS BIGINT) = 2"}
+    },
+    {
+      "id": "sqlfront:page-proof:codes_idx_plain:eq-notnull",
+      "fixture": "codes_idx_plain",
+      "sql": "SELECT count(*) AS c FROM '{path}' WHERE s = 2 AND s IS NOT NULL",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c FROM '{path}' WHERE s = 2 AND s IS NOT NULL"}
+    },
+    {
+      "id": "sqlfront:page-proof:codes_idx_plain:notnull-eq",
+      "fixture": "codes_idx_plain",
+      "sql": "SELECT count(*) AS c FROM '{path}' WHERE s IS NOT NULL AND s = 2",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c FROM '{path}' WHERE s IS NOT NULL AND s = 2"}
+    },
+    {
+      "id": "sqlfront:page-proof:codes_idx_plain:ne-notnull",
+      "fixture": "codes_idx_plain",
+      "sql": "SELECT count(*) AS c FROM '{path}' WHERE s <> 3 AND s IS NOT NULL",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c FROM '{path}' WHERE s <> 3 AND s IS NOT NULL"}
+    },
+    {
+      "id": "sqlfront:page-proof:codes_idx_plain:notin-notnull",
+      "fixture": "codes_idx_plain",
+      "sql": "SELECT count(*) AS c FROM '{path}' WHERE s NOT IN (2, 3) AND s IS NOT NULL",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c FROM '{path}' WHERE s NOT IN (2, 3) AND s IS NOT NULL"}
+    },
+    {
+      "id": "sqlfront:page-proof:codes_idx_plain:trycast-notnull",
+      "fixture": "codes_idx_plain",
+      "sql": "SELECT count(*) AS c FROM '{path}' WHERE s IS NOT NULL AND TRY_CAST(s AS BIGINT) = 2",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c FROM '{path}' WHERE s IS NOT NULL AND TRY_CAST(s AS BIGINT) = 2"}
+    }
+  ]
+}

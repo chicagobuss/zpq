@@ -21,7 +21,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from bench import engines, env, stalls
+from bench import engines, env, stalls, suites
 
 ROOT = engines.ROOT
 FINAL = ("ok", "failed", "wrong", "timeout")
@@ -43,21 +43,52 @@ def canonical_hash(path, ordered):
     return hashlib.sha256("\n".join(rows).encode()).hexdigest(), len(rows)
 
 
+def schema_digest(schema):
+    """Canonical SHA-256 of an observed typed column schema, or None if unavailable."""
+    if not schema:
+        return None
+    canon = [{"name": str(c["name"]), "type": str(c["type"])} for c in schema]
+    return hashlib.sha256(json.dumps(canon, separators=(",", ":"), sort_keys=True).encode()).hexdigest()
+
+
+def spec(case, kind, observed_schema=None, require_schema=False):
+    """What `zpq-check compare` is asked of one engine's answer. An exact-reference float-aggregate pin judges every
+    measured engine against the same independent exact truth (ruling 15781940); a legacy zpq-only pin (DECIMAL
+    contract) judges zpq arms while rival arms keep the case's truth."""
+    pin = case.get("pin")
+    if pin and pin.get("float_agg"):
+        out = {"compare": "pinned", "rows": suites.Raw(pin["rows"]), "why": pin["why"],
+               "column_types": pin["column_types"], "float_agg": pin["float_agg"],
+               "text_numbers": kind == "duckdb"}
+        if observed_schema is not None:
+            out["observed_schema"] = observed_schema
+        if require_schema:
+            out["require_observed_schema"] = True
+        return out
+    if pin and kind == "zpq":
+        return {"compare": "pinned", "rows": suites.Raw(pin["rows"]), "why": pin["why"]}
+    truth = case["truth"]
+    # DuckDB's JSON prints HUGEINT as a string; nothing else may.
+    return {"compare": truth["mode"], "sql": truth["sql"], "setup": truth["setup"], "ranks": truth["ranks"],
+            "text_numbers": kind == "duckdb"}
+
+
 class Judge:
     """A long-lived `zpq-check compare` on the housekeeping CPUs: its oracle hashes each input once."""
 
     def __init__(self, zpq_check, duckdb, python, cpus, cache):
         argv = [str(zpq_check), "compare", "--duckdb", str(duckdb), "--python", str(python),
                 "--threads", str(min(8, len(cpus)))] + (["--cache", str(cache)] if cache else ["--no-cache"])
+        preexec = (lambda: os.sched_setaffinity(0, set(cpus))) if cpus and hasattr(os, "sched_setaffinity") else None
         self.proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, cwd=ROOT,
-                                     preexec_fn=lambda: os.sched_setaffinity(0, set(cpus)))
+                                     preexec_fn=preexec)
 
-    def __call__(self, case, answer, parquet, text_numbers=False):
-        truth = case["truth"]
-        spec = {"compare": truth["mode"], "sql": truth["sql"], "setup": truth["setup"], "ranks": truth["ranks"],
-                "text_numbers": text_numbers}
-        req = {"fixture": case["inputs"][0], "answer": str(answer), "parquet": parquet, "spec": spec}
-        self.proc.stdin.write(json.dumps(req) + "\n")
+    def __call__(self, case, answer, parquet, kind="zpq", observed_schema=None, require_schema=None):
+        if require_schema is None:
+            require_schema = bool(case.get("pin", {}).get("float_agg")) and not parquet
+        req = {"fixture": case["inputs"][0], "answer": str(answer), "parquet": parquet,
+               "spec": spec(case, kind, observed_schema=observed_schema, require_schema=require_schema)}
+        self.proc.stdin.write(suites.dumps(req) + "\n")
         self.proc.stdin.flush()
         line = self.proc.stdout.readline()
         if not line:
@@ -67,7 +98,11 @@ class Judge:
 
     def close(self):
         self.proc.stdin.close()
-        self.proc.wait(timeout=60)
+        try:
+            self.proc.wait(timeout=60)
+        finally:
+            if self.proc.stdout:
+                self.proc.stdout.close()
 
 
 class Spawner:
@@ -103,15 +138,19 @@ def decodes(python, path):
 
 
 class Lane:
-    def __init__(self, run_dir, header, cases, spawner, judge, tmp):
+    def __init__(self, run_dir, header, cases, spawner, judge, tmp, schema_probe=None):
         self.dir, self.header, self.spawn, self.judge, self.tmp = Path(run_dir), header, spawner, judge, Path(tmp)
         self.cases = {c["id"]: c for c in cases}
         self.lane, self.reps, self.threads = header["lane"], header["reps"], len(header["placement"]["timing"])
         self.timing = header["placement"]["timing"]
+        self.housekeeping = header["placement"].get("housekeeping", self.timing)
         self.smoke = header.get("smoke", False)
         self.journal = self.dir / "journal.jsonl"
         self.done = {}
-        self.verdicts = {}  # (case, engine) -> {answer hash: (validation, check)}
+        self.verdicts = {}  # (case, engine) -> {(answer hash, schema hash): (validation, check)}
+        self.schema_probe = schema_probe or engines.probe_schema
+        self.schemas = {}  # (case, engine) -> probe result dict
+        self.last_schema = {}  # (case, engine) -> metadata for next journal record
         if self.journal.exists():
             for line in self.journal.read_text().splitlines():
                 r = json.loads(line)
@@ -119,8 +158,16 @@ class Lane:
 
     def note(self, r):
         self.done[(r["case"], r["engine"], r["rep"], r["round"])] = r
-        if r.get("answer_sha256") and r.get("method") == "full":
-            self.verdicts.setdefault((r["case"], r["engine"]), {})[r["answer_sha256"]] = (r["validation"], r["check"])
+        if r.get("answer_sha256") and r.get("method") == "full" and r.get("validation") in ("ok", "wrong"):
+            s_sha = r.get("schema_sha256")
+            s_src = r.get("schema_source")
+            obs = r.get("observed_schema")
+            if obs is not None and s_sha != schema_digest(obs):
+                return
+            if s_sha is not None and (not s_src or obs is None):
+                return
+            key = (r["answer_sha256"], s_sha, s_src)
+            self.verdicts.setdefault((r["case"], r["engine"]), {})[key] = (r["validation"], r["check"])
 
     def write(self, r):
         with self.journal.open("a") as f:
@@ -142,8 +189,33 @@ class Lane:
         return reasons, {"resident_fraction": round(resident, 6), "busy_cores": round(quiet["busy_cores"], 3),
                          "mem_available": available}
 
+    def observed_schema(self, case, engine):
+        """Actual engine-result schema collected once per (case, engine) outside timed work.
+
+        Returns `(schema, schema_sha256, source, error)`.
+        """
+        key = (case["id"], engine)
+        if key not in self.schemas:
+            if self.schema_probe is engines.probe_schema:
+                res = self.schema_probe(
+                    engine, self.header["engines"][engine], case, self.header["pyarrow_python"],
+                    self.tmp, cpus=self.housekeeping, threads=self.threads,
+                )
+            else:
+                res = self.schema_probe(
+                    engine, self.header["engines"][engine], case, self.header["pyarrow_python"],
+                    self.tmp, cpus=self.housekeeping,
+                )
+            self.schemas[key] = res
+        res = self.schemas[key]
+        if res.get("ok") and isinstance(res.get("schema"), list) and res["schema"]:
+            schema = res["schema"]
+            return schema, schema_digest(schema), res.get("source") or "probe", None
+        return None, None, None, res.get("reason") or "schema evidence unavailable"
+
     def judge_answer(self, case, engine, answer, parquet):
         """(validation, method, check, answer hash, rows)."""
+        self.last_schema.pop((case["id"], engine), None)
         if parquet:
             rows, why = decodes(self.header["pyarrow_python"], answer)
             if rows is None:
@@ -155,15 +227,47 @@ class Lane:
             except (ValueError, AttributeError) as error:
                 return "wrong", "full", f"answer is not JSON rows: {error}"[:300], None, None
         known = self.verdicts.get((case["id"], engine), {})
-        if digest in known:
-            return known[digest][0], "hash", known[digest][1], digest, rows
-        # DuckDB's JSON prints HUGEINT as a string; nothing else may.
-        ok, reason = self.judge(case, answer, parquet, self.header["engines"][engine]["kind"] == "duckdb")
+        kind = self.header["engines"][engine]["kind"]
+        needs_schema = bool(case.get("pin", {}).get("float_agg")) and not parquet
+        if needs_schema:
+            obs_schema, cur_schema_sha, schema_source, schema_err = self.observed_schema(case, engine)
+            self.last_schema[(case["id"], engine)] = {
+                "schema_sha256": cur_schema_sha,
+                "schema_source": schema_source,
+                "observed_schema": obs_schema,
+            }
+            if obs_schema is None:
+                # Never reuse cached verdicts without observed schema evidence; still distinguish
+                # proven value failure ("wrong") from unavailable schema evidence ("unjudged").
+                ok_vals, reason_vals = self.judge(
+                    case, answer, parquet, kind, observed_schema=None, require_schema=False,
+                )
+                if not ok_vals:
+                    return "wrong", "full", reason_vals or "", digest, rows
+                return "unjudged", "full", f"schema evidence unavailable: {schema_err}", digest, rows
+            cache_key = (digest, cur_schema_sha, schema_source)
+            if cache_key in known:
+                return known[cache_key][0], "hash", known[cache_key][1], digest, rows
+            ok, reason = self.judge(
+                case, answer, parquet, kind, observed_schema=obs_schema, require_schema=True,
+            )
+            return ("ok" if ok else "wrong"), "full", reason or "", digest, rows
+        if (digest, None, None) in known:
+            return known[(digest, None, None)][0], "hash", known[(digest, None, None)][1], digest, rows
+        ok, reason = self.judge(case, answer, parquet, kind)
         return ("ok" if ok else "wrong"), "full", reason or "", digest, rows
 
     def record(self, case, engine, rep, rnd, **fields):
         base = {"case": case["id"], "suite": case["suite"], "engine": engine, "lane": self.lane, "rep": rep,
                 "round": rnd, "at_ns": time.time_ns(), "status": "failed", "validation": "unchecked"}
+        meta = self.last_schema.get((case["id"], engine))
+        if meta and "schema_sha256" not in fields:
+            if meta["schema_sha256"] is not None:
+                fields["schema_sha256"] = meta["schema_sha256"]
+            if meta["schema_source"] is not None:
+                fields["schema_source"] = meta["schema_source"]
+            if meta["observed_schema"] is not None:
+                fields["observed_schema"] = meta["observed_schema"]
         self.write({**base, **fields})
 
     def fresh(self, case, engine, rep, rnd):
@@ -202,7 +306,7 @@ class Lane:
         validation, method, check, digest, rows = self.judge_answer(case, engine, target, parquet)
         if self.lane == "cold":
             env.evict(case["inputs"], attempts=1)
-        status = "ok" if validation == "ok" else "wrong"
+        status = "ok" if validation in ("ok", "unjudged") else "wrong"
         if status == "ok" and foreign["contended"] and not self.smoke:
             status, fields["reasons"] = "disturbed", ["contention-during"]
         self.record(case, engine, rep, rnd, status=status, validation=validation, method=method, check=check,
@@ -294,6 +398,7 @@ def header(args, cases, names, timing, housekeeping):
         "engines": {n: engines.describe(n, paths[n]) for n in names},
         "zpq_check_sha256": engines.sha256(args.zpq_check),
         "cases_sha256": hashlib.sha256(json.dumps(cases, sort_keys=True).encode()).hexdigest(),
+        "pinned_cases": [c["id"] for c in cases if c.get("pin")],
         "inputs": {p: {"bytes": os.path.getsize(p), "mtime_ns": os.stat(p).st_mtime_ns} for p in inputs},
         "argv": sys.argv,
     }

@@ -59,9 +59,12 @@ pub fn spawn(
             }
         }
     }
-    var actual = config;
-    if (builtin.os.tag == .wasi) actual.allocator = @import("wasm_stack.zig").allocator(config.stack_size);
-    return std.Thread.spawn(actual, function, args);
+    return std.Thread.spawn(placed(config), function, args);
+}
+
+/// `config` with a place for the stack where the system has none.
+fn placed(config: std.Thread.SpawnConfig) std.Thread.SpawnConfig {
+    return if (builtin.os.tag == .wasi) @import("wasm_stack.zig").config(config) else config;
 }
 
 /// Run `func(&ctxs[i])` for every context on a thread of its own. The threads come from a process-wide pool that
@@ -130,6 +133,31 @@ pub fn runTree(comptime Ctx: type, ctxs: []Ctx, config: std.Thread.SpawnConfig, 
     return true;
 }
 
+/// `func(&tasks[i])` for every task, exactly once, on up to `tasks.len` threads of `runTree`, or on the caller's when
+/// none starts. The threads claim tasks from a cursor, so no task is bound to a thread that may never start; tasks must
+/// not wait on one another.
+pub fn eachTask(comptime T: type, tasks: []T, config: std.Thread.SpawnConfig, comptime func: fn (*T) void) void {
+    if (tasks.len == 0) return;
+    const Claimer = struct {
+        tasks: []T,
+        next: *std.atomic.Value(usize),
+        fn run(c: *@This()) void {
+            while (true) {
+                const i = c.next.fetchAdd(1, .monotonic);
+                if (i >= c.tasks.len) return;
+                func(&c.tasks[i]);
+            }
+        }
+    };
+    var next: std.atomic.Value(usize) = .init(0);
+    var claimers: [256]Claimer = undefined;
+    const n = @min(tasks.len, claimers.len);
+    for (claimers[0..n]) |*c| c.* = .{ .tasks = tasks, .next = &next };
+    if (n > 1) _ = runTree(Claimer, claimers[0..n], config, Claimer.run);
+    // Whatever no thread claimed: everything when none started, nothing when one did.
+    claimers[0].run();
+}
+
 /// Threads kept for `runTree`. Each waits on its own futex word for one posted job, runs it, and returns itself to
 /// the idle list. Idle threads cost a sleeping stack each (reserved, touched only as deep as jobs went). A process
 /// that forks discards the parent's pool in the child, where its threads no longer exist. An embedding context
@@ -170,7 +198,7 @@ pub const Pool = struct {
                 if (state == exit_state) return;
                 freshThreadState();
                 s.job(s.arg);
-                s.state.store(idle_state, .release);
+                if (builtin.is_test) if (late_ns) |ns| @import("../clock.zig").sleepNs(ns);
                 release(s);
             }
         }
@@ -224,10 +252,7 @@ pub const Pool = struct {
             cancelSubtree(fresh, i);
             return false;
         }
-        const t = std.Thread.spawn(.{
-            .stack_size = stack_size,
-            .allocator = if (builtin.os.tag == .wasi) @import("wasm_stack.zig").allocator(stack_size) else null,
-        }, boot, .{ fresh, i }) catch {
+        const t = std.Thread.spawn(placed(.{ .stack_size = stack_size }), boot, .{ fresh, i }) catch {
             cancelSubtree(fresh, i);
             return false;
         };
@@ -258,6 +283,9 @@ pub const Pool = struct {
         cancel(arg);
     }
 
+    /// Test-only: so long a thread takes from the end of its job, which may be the region's, to being idle.
+    var late_ns: ?u64 = null;
+
     /// Test-only: every thread a region obtains counts as a spawn, warm or fresh, so injected failures stay exact.
     fn injectedFailure() bool {
         if (!builtin.is_test) return false;
@@ -267,9 +295,13 @@ pub const Pool = struct {
         return true;
     }
 
+    /// A thread back from its job. The region may have ended with that job, and then the pool may have been given up
+    /// before the thread gets here: it has been told to exit, and nobody may find it in a list any more.
     fn release(s: *Slot) void {
         lock.lockUncancelable(blocking.io);
         defer lock.unlock(blocking.io);
+        if (s.state.load(.monotonic) == exit_state) return;
+        s.state.store(idle_state, .release);
         s.next_idle = idle;
         idle = s;
     }
@@ -313,10 +345,12 @@ pub fn releasePool() bool {
     var list = Pool.all;
     Pool.all = null;
     Pool.idle = null;
+    // While the lock is held: `Pool.release` goes by it.
+    var next = list;
+    while (next) |s| : (next = s.next_all) s.state.store(Pool.exit_state, .release);
     Pool.lock.unlock(blocking.io);
     while (list) |s| {
         list = s.next_all;
-        s.state.store(Pool.exit_state, .release);
         blocking.io.futexWake(u32, &s.state.raw, 1);
         s.thread.join();
         std.heap.page_allocator.destroy(s);
@@ -324,11 +358,13 @@ pub fn releasePool() bool {
     return true;
 }
 
-/// The thread-local state a freshly spawned thread starts with. A pooled thread resets it before every job, so no
-/// job observes what an earlier region on the same thread left (a decode failure site, a forced batch size).
+/// Clears what a job may leave in its thread's own variables. Set by whoever owns such a variable before writing it.
+pub var forget: std.atomic.Value(?*const fn () void) = .init(null);
+
+/// A pooled thread starts every job as a freshly spawned one would, so no job observes what an earlier region on the
+/// same thread left (a decode failure site).
 fn freshThreadState() void {
-    @import("consumer.zig").setDecodeFailure(null);
-    @import("expr/eval.zig").forced_batch_rows = null;
+    if (forget.load(.acquire)) |clear| clear();
 }
 
 fn TreeNode(comptime Ctx: type, comptime func: fn (*Ctx) void) type {
@@ -385,6 +421,46 @@ test "runTree runs every context once, and only a started subtree when spawns fa
     for (none) |c| try std.testing.expectEqual(@as(usize, 0), c.runs);
 }
 
+test "eachTask runs every task once whichever spawns fail" {
+    const Task = struct {
+        runs: std.atomic.Value(usize) = .init(0),
+        fn bump(t: *@This()) void {
+            _ = t.runs.fetchAdd(1, .monotonic);
+        }
+    };
+    defer resetFailure();
+    for ([_]usize{ 1, 2, 13, 300 }) |len| {
+        for (0..len + 2) |starts| {
+            injectFailureAfter(starts);
+            var tasks: [300]Task = @splat(.{});
+            eachTask(Task, tasks[0..len], .{}, Task.bump);
+            for (tasks[0..len]) |*t| try std.testing.expectEqual(@as(usize, 1), t.runs.load(.monotonic));
+        }
+    }
+}
+
+test "the pool can be given up while threads are still on their way back from a job" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const Ctx = struct {
+        ran: bool = false,
+        fn run(c: *@This()) void {
+            c.ran = true;
+        }
+    };
+    Pool.late_ns = 2 * std.time.ns_per_ms;
+    defer Pool.late_ns = null;
+    for (0..10) |_| {
+        retainPool();
+        var ctxs: [4]Ctx = @splat(.{});
+        const started = runTree(Ctx, &ctxs, .{}, Ctx.run);
+        // Its threads are gone once this returns. One that is still listed would be used by the next region.
+        try std.testing.expect(releasePool());
+        try std.testing.expectEqual(null, Pool.idle);
+        try std.testing.expect(started);
+        for (ctxs) |c| try std.testing.expect(c.ran);
+    }
+}
+
 test "pooled regions reuse threads, nest, give every context its own thread and reset thread state" {
     const Ctx = struct {
         arrived: *std.atomic.Value(u32),
@@ -406,10 +482,16 @@ test "pooled regions reuse threads, nest, give every context its own thread and 
                 for (inner) |i| std.debug.assert(i.runs == 1);
                 c.holding.?.store(false, .release);
             } else if (c.holding) |h| while (h.load(.acquire)) std.atomic.spinLoopHint();
-            c.saw_stale = @import("expr/eval.zig").forced_batch_rows != null;
-            @import("expr/eval.zig").forced_batch_rows = 64;
+            c.saw_stale = left_behind;
+            left_behind = true;
+        }
+        threadlocal var left_behind = false;
+        fn clear() void {
+            left_behind = false;
         }
     };
+    const before = forget.swap(Ctx.clear, .acq_rel);
+    defer forget.store(before, .release);
     var arrived: std.atomic.Value(u32) = .init(0);
     var holding: std.atomic.Value(bool) = .init(true);
     var first: [8]Ctx = @splat(.{ .arrived = &arrived, .total = 8, .holding = &holding });

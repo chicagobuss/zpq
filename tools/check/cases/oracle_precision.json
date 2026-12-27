@@ -8,7 +8,7 @@
     {"id": "precision:mean", "query": {"aggregate": "avg(d) AS a"}, "oracle": {"compare": "agg", "sql": "SELECT sum(d), count(d) FROM '{path}'", "mean": {"scale": 2}}},
     {"id": "precision:group", "query": {"aggregate": "count(*) AS n", "group_by": "d"}, "oracle": {"compare": "group", "sql": "SELECT d, count(*) AS n FROM '{path}' GROUP BY d"}},
     {"id": "precision:nullable-flba-skips-null-values", "fixture": "nullable_flba", "query": {"aggregate": "sum(price) AS s, count(price) AS c, min(price) AS lo, max(price) AS hi"}, "oracle": {"compare": "agg", "sql": "SELECT sum(price), count(price), min(price), max(price) FROM '{path}'"}},
-    {"id": "precision:int96-signed-day-exact", "fixture": "int96_signed", "sql": "SELECT a FROM '{path}' WHERE a < 0", "emit": "rows", "axes": [{"jobs": 1}, {"jobs": 3}], "oracle": {"compare": "ordered", "sql": "SELECT CAST('-9357363680509551616000' AS HUGEINT) AS a"}},
+    {"id": "precision:int96-signed-day-exact", "fixture": "int96_signed", "sql": "SELECT a FROM '{path}' WHERE a < TIMESTAMP '1970-01-01 00:00:00'", "emit": "rows", "axes": [{"jobs": 1}, {"jobs": 3}], "oracle": {"compare": "ordered", "sql": "SELECT CAST('-9357363680509551616000' AS HUGEINT) AS a"}},
     {"id": "precision:alp-supported-count", "fixture": "alp", "sql": "SELECT count(float_plain) AS n FROM '{path}'", "axes": [{"jobs": 1}, {"jobs": 3}], "oracle": {"compare": "ordered", "sql": "SELECT 9024 AS n"}},
     {"id": "precision:alp-declared-refusal", "fixture": "alp", "sql": "SELECT sum(float_alp_1024) AS s FROM '{path}'", "axes": [{"jobs": 1}, {"jobs": 3}], "refuse": {"error": "UnsupportedEncoding", "diag": "unsupported encoding ALP (id 10)"}}
   ]

@@ -1,0 +1,414 @@
+{
+ "fixtures": [
+  {
+   "name": "em",
+   "copy": "COPY (SELECT k::INTEGER AS i, (k-3)::BIGINT AS b, ((k-3)/2.0)::DOUBLE AS d, ((k-3)*1.5)::DECIMAL(10,2) AS m, (k%3)::INTEGER AS z, (CASE WHEN k%4=0 THEN NULL ELSE (k*7-20)::SMALLINT END) AS sm, (CASE k%3 WHEN 0 THEN 'a' WHEN 1 THEN 'bb' ELSE NULL END) AS s, DATE '2020-01-01' + k::INTEGER AS dt, (k % 2 = 0) AS bl FROM range(12) t(k)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 5)"
+  }
+ ],
+ "cases": [
+  {
+   "id": "eng_explit:select:exp",
+   "fixture": "em",
+   "sql": "SELECT i, d + 1e1 AS a, 1.5e0 + d AS b, d * 1E-1 AS c, i * 2e2 AS e, -1e1 + d AS f, d - 1.5E+1 AS g FROM '{path}' ORDER BY i",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT i, d + 1e1 AS a, 1.5e0 + d AS b, d * 1E-1 AS c, i * 2e2 AS e, -1e1 + d AS f, d - 1.5E+1 AS g FROM '{path}' ORDER BY i"
+   },
+   "emit": "rows"
+  },
+  {
+   "id": "eng_explit:select:forms",
+   "fixture": "em",
+   "sql": "SELECT i, d + .5 AS a, d + 1. AS b, .25 * d AS c, i * 1_000 AS e, i + 0_1 AS g FROM '{path}' ORDER BY i",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT i, d + .5 AS a, d + 1. AS b, .25 * d AS c, i * 1_000 AS e, i + 0_1 AS g FROM '{path}' ORDER BY i"
+   },
+   "emit": "rows"
+  },
+  {
+   "id": "eng_explit:select:literals",
+   "fixture": "em",
+   "sql": "SELECT i, 1e1 + 1e1 AS a, 1e0 AS b, 2.5e-1 * 4 AS c, 1_0 + 1_0 AS e FROM '{path}' ORDER BY i",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT i, 1e1 + 1e1 AS a, 1e0 AS b, 2.5e-1 * 4 AS c, 1_0 + 1_0 AS e FROM '{path}' ORDER BY i"
+   },
+   "emit": "rows"
+  },
+  {
+   "id": "eng_explit:select:mod",
+   "fixture": "em",
+   "sql": "SELECT i, d % 0e0 AS a, d % 1e0 AS b, d % 2.5e0 AS c, b % 3e0 AS e, d % 1e-1 AS f FROM '{path}' ORDER BY i",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT i, d % 0e0 AS a, d % 1e0 AS b, d % 2.5e0 AS c, b % 3e0 AS e, d % 1e-1 AS f FROM '{path}' ORDER BY i"
+   },
+   "emit": "rows"
+  },
+  {
+   "id": "eng_explit:select:decimal",
+   "fixture": "em",
+   "sql": "SELECT i, m * 1e1 AS a, m + 1e-1 AS b, m * 2.5 AS c FROM '{path}' ORDER BY i",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT i, m * 1e1 AS a, m + 1e-1 AS b, m * 2.5 AS c FROM '{path}' ORDER BY i"
+   },
+   "emit": "rows"
+  },
+  {
+   "id": "eng_explit:select:cast",
+   "fixture": "em",
+   "sql": "SELECT i, CAST(d * 1e1 AS INTEGER) AS a, CAST(1e2 AS INTEGER) AS b, CAST(i + 1e0 AS BIGINT) AS c FROM '{path}' ORDER BY i",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT i, CAST(d * 1e1 AS INTEGER) AS a, CAST(1e2 AS INTEGER) AS b, CAST(i + 1e0 AS BIGINT) AS c FROM '{path}' ORDER BY i"
+   },
+   "emit": "rows"
+  },
+  {
+   "id": "eng_explit:where",
+   "fixture": "em",
+   "sql": "SELECT i FROM '{path}' WHERE d + 1e0 > 1e0 AND i * 1e1 < 6e1 ORDER BY i",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT i FROM '{path}' WHERE d + 1e0 > 1e0 AND i * 1e1 < 6e1 ORDER BY i"
+   },
+   "emit": "rows"
+  },
+  {
+   "id": "eng_explit:where:case",
+   "fixture": "em",
+   "sql": "SELECT i, CASE WHEN d > 5e-1 THEN 1e0 ELSE -1e0 END AS a, CASE WHEN i > 2 THEN i * 1e1 END AS b FROM '{path}' ORDER BY i",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT i, CASE WHEN d > 5e-1 THEN 1e0 ELSE -1e0 END AS a, CASE WHEN i > 2 THEN i * 1e1 END AS b FROM '{path}' ORDER BY i"
+   },
+   "emit": "rows"
+  },
+  {
+   "id": "eng_explit:agg",
+   "fixture": "em",
+   "sql": "SELECT sum(d * 1e1) AS a, max(i * 1e-1) AS b, avg(d + 1e0) AS c, sum(i * 1_0) AS e FROM '{path}'",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT sum(d * 1e1) AS a, max(i * 1e-1) AS b, avg(d + 1e0) AS c, sum(i * 1_0) AS e FROM '{path}'"
+   }
+  },
+  {
+   "id": "eng_explit:agg:group",
+   "fixture": "em",
+   "sql": "SELECT z, sum(d * 1e1) AS a, min(d + 1.5e0) AS b FROM '{path}' GROUP BY z ORDER BY z",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT z, sum(d * 1e1) AS a, min(d + 1.5e0) AS b FROM '{path}' GROUP BY z ORDER BY z"
+   }
+  },
+  {
+   "id": "eng_explit:agg:filter",
+   "fixture": "em",
+   "sql": "SELECT sum(i * 1e0) FILTER (WHERE d > 0e0) AS a, count(*) FILTER (WHERE m < 1.5e0) AS b FROM '{path}'",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT sum(i * 1e0) FILTER (WHERE d > 0e0) AS a, count(*) FILTER (WHERE m < 1.5e0) AS b FROM '{path}'"
+   }
+  },
+  {
+   "id": "eng_explit:window:order",
+   "fixture": "em",
+   "cli": [
+    "query",
+    "--query",
+    "SELECT i, row_number() OVER (ORDER BY d * 1e1 DESC, i) AS r, sum(d + 1e0) OVER (ORDER BY i * 1e0, i) AS s FROM '{path}' ORDER BY i",
+    "--format",
+    "parquet",
+    "-o",
+    "{out}"
+   ],
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "written_as",
+    "sql": "SELECT i, row_number() OVER (ORDER BY d * 1e1 DESC, i) AS r, sum(d + 1e0) OVER (ORDER BY i * 1e0, i) AS s FROM '{path}' ORDER BY i",
+    "types": [
+     "int32",
+     "int64",
+     "double"
+    ]
+   }
+  },
+  {
+   "id": "eng_explit:window:partition",
+   "fixture": "em",
+   "cli": [
+    "query",
+    "--query",
+    "SELECT i, rank() OVER (PARTITION BY z ORDER BY d * -1e0, i) AS r FROM '{path}' ORDER BY i",
+    "--format",
+    "parquet",
+    "-o",
+    "{out}"
+   ],
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "written_as",
+    "sql": "SELECT i, rank() OVER (PARTITION BY z ORDER BY d * -1e0, i) AS r FROM '{path}' ORDER BY i",
+    "types": [
+     "int32",
+     "int64"
+    ]
+   }
+  },
+  {
+   "id": "eng_explit:null:mod",
+   "fixture": "em",
+   "sql": "SELECT i, NULL % 0 AS a, NULL % z AS b, i % NULL AS c FROM '{path}' ORDER BY i",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT i, NULL % 0 AS a, NULL % z AS b, i % NULL AS c FROM '{path}' ORDER BY i"
+   },
+   "emit": "rows"
+  },
+  {
+   "id": "eng_explit:fragment:aggregate",
+   "fixture": "em",
+   "cli": [
+    "query",
+    "{path}",
+    "--aggregate",
+    "sum(d * 1_000.5) AS s, max(i * 1e-1) AS t, min(d + 2.5E1) AS u",
+    "--format",
+    "parquet",
+    "-o",
+    "{out}"
+   ],
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "written_as",
+    "sql": "SELECT sum(d * 1000.5) AS s, max(i * 1e-1) AS t, min(d + 2.5E1) AS u FROM '{path}'",
+    "types": [
+     "double",
+     "double",
+     "double"
+    ]
+   }
+  },
+  {
+   "id": "eng_explit:fragment:select",
+   "fixture": "em",
+   "cli": [
+    "query",
+    "{path}",
+    "--select",
+    "i, d * 1_000.5 AS a, i * 1e1 AS b, .5 + d AS c",
+    "--format",
+    "parquet",
+    "-o",
+    "{out}"
+   ],
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "written_as",
+    "sql": "SELECT i, d * 1000.5 AS a, i * 1e1 AS b, .5 + d AS c FROM '{path}' ORDER BY i",
+    "types": [
+     "int32",
+     "double",
+     "double",
+     "double"
+    ]
+   }
+  },
+  {
+   "id": "eng_explit:refuse:trailing-name:1e5AS",
+   "fixture": "em",
+   "cli": [
+    "query",
+    "{path}",
+    "--select",
+    "i, 1e5AS a",
+    "--format",
+    "parquet",
+    "-o",
+    "{out}"
+   ],
+   "axes": [
+    {
+     "jobs": 1
+    }
+   ],
+   "refuse": {
+    "error": "exit 2",
+    "diag": "invalid number"
+   }
+  },
+  {
+   "id": "eng_explit:refuse:trailing-name:12abc",
+   "fixture": "em",
+   "cli": [
+    "query",
+    "{path}",
+    "--select",
+    "i, 12abc AS a",
+    "--format",
+    "parquet",
+    "-o",
+    "{out}"
+   ],
+   "axes": [
+    {
+     "jobs": 1
+    }
+   ],
+   "refuse": {
+    "error": "exit 2",
+    "diag": "invalid number"
+   }
+  },
+  {
+   "id": "eng_explit:refuse:trailing-name:1.5e+x",
+   "fixture": "em",
+   "cli": [
+    "query",
+    "{path}",
+    "--select",
+    "i, 1.5e+x AS a",
+    "--format",
+    "parquet",
+    "-o",
+    "{out}"
+   ],
+   "axes": [
+    {
+     "jobs": 1
+    }
+   ],
+   "refuse": {
+    "error": "exit 2",
+    "diag": "invalid number"
+   }
+  }
+ ]
+}

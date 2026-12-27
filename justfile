@@ -21,6 +21,10 @@ build:
 build-debug:
     zig build
 
+# Watch the Debug CLI with the incremental linker's source-built BoringSSL dependency.
+cli-watch:
+    zig build cli -Doptimize=Debug -Dcli-boringssl-from-source=true --watch -fincremental --summary all
+
 # The CLI without the SQL frontend (`-Dsql=false`, no liteparser). CI builds it so the lean path keeps working.
 build-minimal:
     zig build -Dsql=false -Doptimize=ReleaseFast cli
@@ -78,15 +82,23 @@ test *args="":
 
 # Edit tier: core unit tests in ReleaseSafe; `just test-core decimal` narrows.
 test-core filter="":
-    zig build check -Dtier=edit {{ if filter != "" { "-Dtest-filter=" + filter } else { "" } }}
+    tools/check/run_tier.sh check -Dtier=edit {{ if filter != "" { "-Dtest-filter=" + filter } else { "" } }}
+
+# Watch one core test substring in Debug while editing.
+test-core-watch filter: fixtures
+    zig build test-core -Doptimize=Debug -Dtest-filter={{quote(filter)}} --watch -fincremental --summary all
+
+# Run the complete ReleaseSafe core suite before hand-back.
+test-core-full: fixtures
+    tools/check/run_tier.sh test-core -Doptimize=ReleaseSafe --summary all
 
 # Commit tier: run before every commit.
 check:
-    zig build check -Dtier=commit
+    tools/check/run_tier.sh check -Dtier=commit
 
 # Full tier: run before a release.
 full:
-    zig build check -Dtier=full
+    tools/check/run_tier.sh check -Dtier=full
 
 # The architecture check (and with --full, the full tier) across the hosts in your fleet inventory.
 fleet *args:
@@ -94,7 +106,7 @@ fleet *args:
 
 # apache/parquet-testing at tools/check/corpus.pin, and the generated fixtures (every tier runs this first).
 fixtures:
-    tools/check/fixtures.sh
+    PYTHON="${PYTHON:-.venv/bin/python}" tools/check/fixtures.sh
 
 # Lambda integration tests: the binary against an in-process fake runtime.
 test-integration:
@@ -109,12 +121,7 @@ libzpq:
 
 # Every apache/parquet-testing file against its declared outcome (tools/check/cases/corpus.json).
 corpus:
-    zig build check -Dtier=full -Dshard=corpus
-
-# Encoded-vs-materialized aggregate A/B fuzz (no gate runs it). Commit any crasher as a fixture with a case.
-idle seed="1234" queries="600":
-    zig build -Doptimize=ReleaseSafe cli
-    {{python}} tools/agg_ab_fuzz.py --zpq zig-out/bin/zpq --seed {{seed}} --queries {{queries}}
+    tools/check/run_tier.sh check -Dtier=full -Dshard=corpus
 
 # The joins suite (tools/joins_suite): 104 analyst join queries over s3://zpq-public-data against DuckDB's answers,
 # local and over S3, one score line. Needs ZPQ_TEST_PARQUET_DIR (or --data) and S3_* credentials. No gate runs it.

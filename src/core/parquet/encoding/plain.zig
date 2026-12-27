@@ -96,8 +96,11 @@ pub fn Decoder(comptime T: type) type {
             return n;
         }
 
-        pub fn remaining(self: *const Self) i64 {
-            return @intCast((self.bytes.len - self.pos) / elem_size);
+        /// Go on past `n` values, or as many as are left. Returns how many that were.
+        pub fn skip(self: *Self, n: usize) usize {
+            const some = @min(n, (self.bytes.len - self.pos) / elem_size);
+            self.pos += some * elem_size;
+            return some;
         }
     };
 }
@@ -136,10 +139,6 @@ pub const BooleanDecoder = struct {
         self.bit_pos += n;
         return n;
     }
-
-    pub fn remaining(self: *const BooleanDecoder) i64 {
-        return @intCast(self.bit_total - self.bit_pos);
-    }
 };
 
 /// PLAIN decoder for BYTE_ARRAY. On-disk format per value:
@@ -173,33 +172,6 @@ pub const ByteArrayDecoder = struct {
         }
         return i;
     }
-
-    /// The next value's length, without retaining its bytes.
-    pub fn writeOneLength(self: *ByteArrayDecoder) Error!u32 {
-        if (self.pos + 4 > self.bytes.len) return error.UnexpectedEndOfPage;
-        const len = readLe(u32, self.bytes[self.pos..][0..4]);
-        self.pos += 4;
-        const ulen: usize = len;
-        if (self.pos + ulen > self.bytes.len) return error.UnexpectedEndOfPage;
-        self.pos += ulen;
-        return len;
-    }
-
-    /// One length per dest slot. The bytes stay in the page.
-    pub fn writeLengths(self: *ByteArrayDecoder, dest: []u32) Error!usize {
-        var i: usize = 0;
-        while (i < dest.len) : (i += 1) {
-            if (self.pos >= self.bytes.len) break;
-            dest[i] = try self.writeOneLength();
-        }
-        return i;
-    }
-
-    pub fn remaining(self: *const ByteArrayDecoder) i64 {
-        // Cheap to compute? Not without walking. -1 = unknown.
-        if (self.pos >= self.bytes.len) return 0;
-        return -1;
-    }
 };
 
 /// PLAIN decoder for FIXED_LEN_BYTE_ARRAY. Values are raw fixed-size
@@ -225,10 +197,6 @@ pub const FixedLenByteArrayDecoder = struct {
         self.pos += n * self.type_length;
         return n;
     }
-
-    pub fn remaining(self: *const FixedLenByteArrayDecoder) i64 {
-        return @intCast((self.bytes.len - self.pos) / self.type_length);
-    }
 };
 
 // ============================================================
@@ -250,7 +218,7 @@ test "Decoder(i32) decodes raw little-endian ints" {
     try testing.expectEqual(@as(i32, 1), out[0]);
     try testing.expectEqual(@as(i32, 2), out[1]);
     try testing.expectEqual(@as(i32, -1), out[2]);
-    try testing.expectEqual(@as(i64, 0), dec.remaining());
+    try testing.expectEqual(@as(usize, 0), try dec.decode(&out));
 }
 
 test "plain fixed-width decode accepts a dictionary sitting in its output" {

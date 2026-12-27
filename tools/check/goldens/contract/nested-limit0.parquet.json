@@ -1,0 +1,1 @@
+{"names": ["a", "b"], "types": ["struct<v: int64>", "struct<v: int64>"], "nullable": [true, true], "rows": [], "row_groups": [], "column_orders": [1, 1], "stats_kept": true, "pushed": []}

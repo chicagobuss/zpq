@@ -22,8 +22,6 @@
 //! decision: the schema is in the footer, so the writer sets it from the data.
 
 const std = @import("std");
-const schema = @import("../schema.zig");
-
 pub const Kind = enum(u8) { null_only, boolean, int64, decimal, float64, date, timestamp, string, binary };
 
 pub const max_decimal_digits = 38;
@@ -83,6 +81,13 @@ pub const Type = struct {
         return o.bounded();
     }
 
+    /// True only if joining `b` changes nothing. Of two different kinds that isn't said.
+    pub fn holds(a: Type, b: Type) bool {
+        return a.kind == b.kind and a.tz == b.tz and
+            b.int_digits <= a.int_digits and b.scale <= a.scale and b.sig <= a.sig and
+            (a.nanos or !b.nanos) and (a.out_of_ns or !b.out_of_ns);
+    }
+
     fn bounded(t: Type) Type {
         var o = t;
         // Nanoseconds for one value and a range past them for another: no timestamp unit holds both.
@@ -133,6 +138,55 @@ pub fn parseInt(s: []const u8) ?i64 {
         return @intCast(-@as(i128, v));
     }
     return std.math.cast(i64, v);
+}
+
+/// The value of up to 8 digits, the last `len` of these bytes, or null if one isn't a digit.
+inline fn lastDigits(bytes: *const [8]u8, len: usize) ?u64 {
+    std.debug.assert(len > 0 and len <= 8);
+    // Those before them become zeros. The first digit is in the lowest byte.
+    var x = std.mem.readInt(u64, bytes, .little) ^ 0x3030303030303030;
+    x &= ~@as(u64, 0) << @intCast(64 - 8 * len);
+    if ((x | x +% 0x7676767676767676) & 0x8080808080808080 != 0) return null;
+    // Two neighbours become one number, three times.
+    x = (x * 10 + (x >> 8)) & 0x00ff00ff00ff00ff;
+    x = (x * 100 + (x >> 16)) & 0x0000ffff0000ffff;
+    return (x * 10_000 + (x >> 32)) & 0xffffffff;
+}
+
+const powers = blk: {
+    var out: [9]u64 = undefined;
+    for (&out, 0..) |*to, i| to.* = std.math.powi(u64, 10, i) catch unreachable;
+    break :blk out;
+};
+
+/// `parseInt(bytes[start..end])`, eight digits at a time. For that it loads bytes before the number too.
+pub inline fn parseIntAt(bytes: []const u8, start: usize, end: usize) ?i64 {
+    const len = end - start;
+    if (len -% 1 < 16 and end >= 8 and (bytes[start] != '0' or len == 1)) {
+        if (len <= 8) {
+            if (lastDigits(bytes[end - 8 ..][0..8], len)) |v| return @intCast(v);
+        } else if (lastDigits(bytes[start..][0..8], 8)) |first| {
+            if (lastDigits(bytes[end - 8 ..][0..8], len - 8)) |rest| return @intCast(first * powers[len - 8] + rest);
+        }
+    }
+    return parseInt(bytes[start..end]);
+}
+
+/// `parseDecimal(bytes[start..end], scale, max_int)`, quick for a value above 0 with as many digits behind the point as
+/// the column has.
+pub inline fn parseDecimalAt(bytes: []const u8, start: usize, end: usize, scale: u8, max_int: u8) ?i128 {
+    const len = end - start;
+    if (scale -% 1 < 8 and len > @as(usize, scale) + 1 and len <= 17 and end >= 8) {
+        const point = end - scale - 1;
+        if (bytes[point] == '.' and bytes[start] != '-' and point - start <= max_int) {
+            if (parseIntAt(bytes, start, point)) |whole| {
+                if (lastDigits(bytes[end - 8 ..][0..8], scale)) |part| {
+                    return @as(u64, @intCast(whole)) * powers[scale] + part;
+                }
+            }
+        }
+    }
+    return parseDecimal(bytes[start..end], scale, max_int);
 }
 
 pub const DecimalShape = struct { int_digits: u8, frac_digits: u8, sig: u8 };
@@ -487,17 +541,30 @@ pub fn classify(s: []const u8, utf8: bool) Type {
             return .{ .kind = .decimal, .int_digits = d.int_digits, .scale = d.frac_digits, .sig = d.sig };
         if (floatShape(s)) |sig| return .{ .kind = .float64, .sig = sig };
         if (parseDate(s)) |days| return .{ .kind = .date, .out_of_ns = !dateInNanos(days) };
-        if (parseTimestamp(s)) |t| {
-            const in_ns = t.nanosSinceEpoch() != null;
-            // Its own digits need nanoseconds it cannot have: no timestamp type holds it.
-            if (t.sub_micro and !in_ns) return .{ .kind = .string };
-            return .{ .kind = .timestamp, .nanos = t.sub_micro, .tz = t.tz, .out_of_ns = !in_ns };
-        }
+        if (parseTimestamp(s)) |t| return typeOfInstant(t);
         return .{ .kind = .string };
     }
     if (floatShape(s)) |sig| return .{ .kind = .float64, .sig = sig };
     if (parseBool(s)) |_| return .{ .kind = .boolean };
     return .{ .kind = .string };
+}
+
+/// `classify`, which first tries the kind that others of the same column had. No text is of two of these kinds.
+pub fn classifyAs(kind: Kind, s: []const u8, utf8: bool) Type {
+    if (utf8) switch (kind) {
+        .date => if (parseDate(s)) |days| return .{ .kind = .date, .out_of_ns = !dateInNanos(days) },
+        .timestamp => if (parseTimestamp(s)) |t| return typeOfInstant(t),
+        .boolean => if (parseBool(s) != null) return .{ .kind = .boolean },
+        else => {},
+    };
+    return classify(s, utf8);
+}
+
+fn typeOfInstant(t: Instant) Type {
+    const in_ns = t.nanosSinceEpoch() != null;
+    // Its own digits need nanoseconds it cannot have: no timestamp type holds it.
+    if (t.sub_micro and !in_ns) return .{ .kind = .string };
+    return .{ .kind = .timestamp, .nanos = t.sub_micro, .tz = t.tz, .out_of_ns = !in_ns };
 }
 
 /// Whether `s` is a value of `t` (the converters accept exactly this).
@@ -595,64 +662,6 @@ fn contains(list: []const []const u8, s: []const u8) bool {
 
 // ---------------------------------------------------------------- Parquet
 
-/// The Parquet leaf for a column of type `t`. Every CSV column is OPTIONAL (any field may be empty). A DECIMAL's
-/// precision here is its physical capacity (18 or 38); the writer sets the data's precision in the footer.
-pub fn schemaElement(name: []const u8, t: Type) schema.SchemaElement {
-    var e: schema.SchemaElement = .{
-        .name = name,
-        .type = .BYTE_ARRAY,
-        .repetition_type = .OPTIONAL,
-        .type_length = null,
-        .num_children = null,
-        .scale = null,
-        .precision = null,
-        .field_id = null,
-    };
-    switch (t.kind) {
-        .int64 => e.type = .INT64,
-        .decimal => {
-            const p: i32 = if (t.decimalInt64()) 18 else max_decimal_digits;
-            e.type = if (t.decimalInt64()) .INT64 else .FIXED_LEN_BYTE_ARRAY;
-            if (!t.decimalInt64()) e.type_length = 16;
-            e.scale = t.scale;
-            e.precision = p;
-            e.converted_type = .DECIMAL;
-            e.logical_type = .{ .DECIMAL = .{ .scale = t.scale, .precision = p } };
-        },
-        .float64 => e.type = .DOUBLE,
-        .date => {
-            e.type = .INT32;
-            e.converted_type = .DATE;
-            e.logical_type = .{ .DATE = .{} };
-        },
-        .timestamp => {
-            e.type = .INT64;
-            e.logical_type = .{ .TIMESTAMP = .{
-                .isAdjustedToUTC = t.tz,
-                .unit = if (t.nanos) .{ .NANOS = .{} } else .{ .MICROS = .{} },
-            } };
-            // Parquet's compatibility table annotates microseconds with the legacy TIMESTAMP_MICROS, local or UTC alike
-            // (readers of only the legacy annotation read local timestamps that way); nanoseconds have none.
-            if (!t.nanos) e.converted_type = .TIMESTAMP_MICROS;
-        },
-        .boolean => e.type = .BOOLEAN,
-        .string, .null_only => {
-            e.converted_type = .UTF8;
-            e.logical_type = .{ .STRING = .{} };
-        },
-        .binary => {},
-    }
-    return e;
-}
-
-/// The data's DECIMAL precision: the digit count of the largest unscaled magnitude, at least the scale and 1.
-pub fn decimalPrecision(t: Type, max_abs: u128) u8 {
-    var digits: u8 = 1;
-    var x = max_abs;
-    while (x >= 10) : (x /= 10) digits += 1;
-    return @max(digits, t.scale, 1);
-}
-
 // ---------------------------------------------------------------- tests
 
 const testing = std.testing;
@@ -664,6 +673,49 @@ test "csv integers are canonical text only" {
     try testing.expectEqual(@as(?i64, std.math.minInt(i64)), parseInt("-9223372036854775808"));
     for ([_][]const u8{ "", "-", "007", "+5", " 5", "5 ", "-0", "9223372036854775808", "1e3", "1.0", "0x10" }) |s|
         try testing.expectEqual(@as(?i64, null), parseInt(s));
+}
+
+test "csv numbers read many digits at a time are those read digit by digit, whatever stands around them" {
+    var prng = std.Random.DefaultPrng.init(7);
+    const random = prng.random();
+    var bytes: [64]u8 = undefined;
+    for (0..200_000) |_| {
+        random.bytes(&bytes);
+        const start = random.uintLessThan(usize, 20);
+        const end = start + random.uintLessThan(usize, 24);
+        for (bytes[start..end]) |*c| c.* = '0' + random.uintLessThan(u8, 10);
+        const scale = random.uintLessThan(u8, 10);
+        if (random.boolean() and end - start > scale) bytes[end - scale - @intFromBool(scale > 0)] = '.';
+        // Now and then one other character, anywhere.
+        if (end > start and random.uintLessThan(u8, 4) == 0) {
+            const others = "/:-.e \x00\xff\xb00";
+            bytes[start + random.uintLessThan(usize, end - start)] = others[random.uintLessThan(usize, others.len)];
+        }
+        const s = bytes[start..end];
+        const max_int = random.uintLessThan(u8, 19);
+        errdefer std.debug.print("{s} {d} {d}\n", .{ s, scale, max_int });
+        try testing.expectEqual(parseInt(s), parseIntAt(&bytes, start, end));
+        try testing.expectEqual(parseDecimal(s, scale, max_int), parseDecimalAt(&bytes, start, end, scale, max_int));
+    }
+}
+
+test "csv a value that a type holds changes nothing, and the kind tried first is the kind it has" {
+    const texts = [_][]const u8{
+        "0",          "9223372036854775808", "-7",                   "123456789012345678",            "7",
+        "0.5",        "-0.05",               "12.25",                "1e2",                           "1e400",
+        "2024-02-29", "2023-02-29",          "0001-01-01",           "2024-02-29 01:02:03.123456789", "true",
+        "",           "2024-02-29 01:02:03", "2024-02-29T01:02:03Z", "0001-01-01T00:00:00Z",          "FALSE",
+        "nan",        "a",                   "-",                    "0001-01-01 00:00",              "00",
+    };
+    for (texts) |x| for (texts) |y| {
+        const both = classify(x, true).join(classify(y, true));
+        for (texts) |z| {
+            const one = classify(z, true);
+            try testing.expectEqual(one, classifyAs(both.kind, z, true));
+            if (both.holds(one)) try testing.expectEqual(both, both.join(one));
+        }
+    };
+    try testing.expectEqual(Kind.binary, classifyAs(.date, "2024-02-29", false).kind);
 }
 
 test "csv decimals are exact at the column's scale; anything else widens" {
@@ -726,18 +778,13 @@ test "csv review P1-3: a DOUBLE holds its text's number, or the column is STRING
     try testing.expectEqual(Kind.float64, classify("0.000e-5", true).kind);
 }
 
-test "csv review P2-2 and P2-3: DECIMAL(38,38) is a decimal; microsecond timestamps carry TIMESTAMP_MICROS" {
+test "csv review P2-2: DECIMAL(38,38) is a decimal" {
     const s = "0.12345678901234567890123456789012345678";
     const t = classify(s, true);
     try testing.expectEqual(Kind.decimal, t.kind);
     try testing.expectEqual(@as(u32, 38), t.precision());
     const unscaled: i128 = 12345678901234567890123456789012345678;
     try testing.expectEqual(@as(?i128, unscaled), parseDecimal(s, 38, decimalIntCapacity(t)));
-    const micros: ?schema.ConvertedType = .TIMESTAMP_MICROS;
-    try testing.expectEqual(micros, schemaElement("t", .{ .kind = .timestamp }).converted_type);
-    try testing.expectEqual(micros, schemaElement("t", .{ .kind = .timestamp, .tz = true }).converted_type);
-    const nanos = schemaElement("t", .{ .kind = .timestamp, .nanos = true });
-    try testing.expectEqual(@as(?schema.ConvertedType, null), nanos.converted_type);
 }
 
 test "csv review P1-4: an exponent at the ends of i64 is text, never an overflow" {

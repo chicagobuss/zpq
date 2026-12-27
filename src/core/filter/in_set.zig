@@ -58,6 +58,10 @@ inline fn home(x: u64, bits: u6) usize {
     return @intCast((x *% 0x9E3779B97F4A7C15) >> @intCast(@as(u7, 64) - bits));
 }
 
+inline fn hashBits(comptime K: type, k: K) u64 {
+    return if (@bitSizeOf(K) > 64) @truncate(k ^ (k >> 64)) else @as(u64, k);
+}
+
 /// Slots `[0, 2^bits + window)` with each key at most `window - 1` past `home(key, bits)`; the window never wraps.
 /// Doubles the table until every key fits, which a load factor of 1/4 makes the first try almost always; null once it
 /// would pass the power of two at or above `max_growth` slots per key, as keys picked to share a home can force.
@@ -69,7 +73,7 @@ fn windowTable(comptime K: type, arena: std.mem.Allocator, keys: []const K, empt
         const slots = try arena.alloc(K, (@as(usize, 1) << @intCast(bits)) + window);
         @memset(slots, empty);
         for (keys) |k| {
-            const h = home(@as(u64, k), bits);
+            const h = home(hashBits(K, k), bits);
             for (slots[h..][0..window]) |*s| {
                 if (s.* == empty) {
                     s.* = k;
@@ -163,13 +167,13 @@ pub fn NumSet(comptime T: type) type {
             }
             if (is_int) {
                 const min = distinct[0];
-                const wide: i129 = @as(i129, distinct[distinct.len - 1]) - min + 1;
+                const wide: i130 = @as(i130, distinct[distinct.len - 1]) - min + 1;
                 if (wide <= bitmap_max_bits) {
                     const span: u64 = @intCast(wide);
                     const bits = try arena.alloc(u64, @intCast((span + 63) / 64));
                     @memset(bits, 0);
                     for (distinct) |v| {
-                        const off: u64 = @as(Bits, @bitCast(v -% min));
+                        const off: u64 = @intCast(@as(Bits, @bitCast(v -% min)));
                         bits[@intCast(off / 64)] |= @as(u64, 1) << @intCast(off % 64);
                     }
                     return .{ .how = .{ .bitmap = .{ .min = min, .max = distinct[distinct.len - 1], .bits = bits } } };
@@ -201,12 +205,12 @@ pub fn NumSet(comptime T: type) type {
                     // Both bounds, not one unsigned compare of `v - min`: that wraps back into range for a value near
                     // the other end of T. Out of range reads word 0, so the load needs no branch either.
                     const in_range = @intFromBool(v >= b.min) & @intFromBool(v <= b.max) == 1;
-                    const off: u64 = if (in_range) @as(Bits, @bitCast(v -% b.min)) else 0;
+                    const off: u64 = if (in_range) @intCast(@as(Bits, @bitCast(v -% b.min))) else 0;
                     return in_range and (b.bits[@intCast(off / 64)] >> @intCast(off % 64)) & 1 == 1;
                 },
                 .hash => |h| {
                     const key: Bits = @bitCast(if (is_int) v else v + 0.0);
-                    const at = home(@as(u64, key), h.bits);
+                    const at = home(hashBits(Bits, key), h.bits);
                     const slots: W = h.slots[at..][0..window].*;
                     // A NaN row has NaN bits, which no literal has; the empty marker matches free slots, so exclude it.
                     return @reduce(.Or, slots == @as(W, @splat(key))) and key != h.empty;
@@ -308,34 +312,6 @@ pub const StrSet = struct {
     }
 };
 
-/// `sel_word &= (row present) and (row's value in `set`) != negated` for the 64 rows `values[base..]` covers, a
-/// selection word at a time. Every row of a word is tested, selected or not, so the loop carries no branch on the
-/// selection.
-pub fn filterWords(
-    comptime T: type,
-    set: anytype,
-    negated: bool,
-    values: []const T,
-    def_levels: ?[]const u32,
-    max_def: u32,
-    mask: []u64,
-) void {
-    const n = values.len;
-    for (mask, 0..) |*word, w| {
-        if (word.* == 0) continue;
-        const base = w * 64;
-        const rows = values[base..@min(base + 64, n)];
-        var bits: u64 = 0;
-        for (rows, 0..) |v, j| bits |= @as(u64, @intFromBool(set.contains(v) != negated)) << @intCast(j);
-        if (def_levels) |dl| {
-            var present: u64 = 0;
-            for (dl[base..][0..rows.len], 0..) |d, j| present |= @as(u64, @intFromBool(d == max_def)) << @intCast(j);
-            bits &= present;
-        }
-        word.* &= bits;
-    }
-}
-
 const testing = std.testing;
 
 test "each numeric shape answers as == does" {
@@ -406,32 +382,6 @@ test "strings: direct and hashed, duplicates and the empty string" {
         try testing.expectEqual(k > str_direct_max, set.hashes.len > 0);
         for (lits) |l| try testing.expect(set.contains(l));
         try testing.expect(!set.contains("v1") and !set.contains("v0 ") and !set.contains("V0"));
-    }
-}
-
-test "filterWords: nulls, the incoming selection and NOT IN" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const a = arena_state.allocator();
-    const n = 200;
-    var vals: [n]i32 = undefined;
-    var defs: [n]u32 = undefined;
-    for (&vals, &defs, 0..) |*v, *d, i| {
-        v.* = @intCast(i % 17);
-        d.* = @intFromBool(i % 7 != 0);
-    }
-    const set = try NumSet(i32).init(a, &.{ 1, 4, 9, 16, 100, 2, 3, 5, 6, 7 });
-    for ([_]bool{ false, true }) |negated| {
-        var mask: [(n + 63) / 64]u64 = @splat(0);
-        for (0..n) |i| if (i % 3 != 0) {
-            mask[i / 64] |= @as(u64, 1) << @intCast(i % 64);
-        };
-        filterWords(i32, &set, negated, &vals, &defs, 1, &mask);
-        for (0..n) |i| {
-            const listed = set.contains(vals[i]);
-            const want = i % 3 != 0 and defs[i] == 1 and listed != negated;
-            try testing.expectEqual(want, (mask[i / 64] >> @intCast(i % 64)) & 1 == 1);
-        }
     }
 }
 

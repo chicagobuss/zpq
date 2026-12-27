@@ -1,0 +1,93 @@
+zpq query: filter, join, aggregate and rewrite Parquet and CSV files
+
+  zpq query --query "SELECT ... FROM 'FILE' ..." [options]
+  zpq query FILE... [options]
+  zpq query --query "UPDATE 'FILE' SET col = value WHERE ..." [-o FILE]
+
+FILE is a path, a quoted glob such as 'day-*.parquet', or a URL: s3:// for S3,
+and az://, abfss:// or https:// for Azure Blob Storage. zpq doesn't download
+files from other https:// addresses. CSV files have to be local.
+Rows go to stdout as NDJSON, one JSON object per line.
+
+What to ask:
+  -q, --query SQL             Run this SQL. The next six options do the same
+                              without SQL, so they don't go with it.
+  -c, --columns A,B           Keep only these columns. To put them in another
+                              order, use --select.
+  -s, --select EXPRS          Compute columns: "a * 2 AS b, upper(name) AS n".
+  -f, --filter EXPR           Keep the rows for which EXPR is true.
+  -a, --aggregate EXPRS       Sum up rows: "count(*) AS n, sum(x) AS total".
+  -g, --group-by EXPRS        Aggregate each group by itself.
+      --column-order A,B      Order the columns of a grouped answer.
+      --limit N               Give at most N rows. SQL has LIMIT for this; use
+                              one or the other.
+
+Where the answer goes:
+  -o, --output FILE           Write to FILE or a URL, as Parquet unless --format
+                              says otherwise. - is stdout.
+      --format FORMAT         ndjson, json, csv, arrow or parquet.
+      --no-fsync              Don't wait for the disk before the finished file
+                              gets its name. --fsync, the default, waits.
+
+How Parquet is written:
+      --codec CODEC           snappy, zstd, gzip, lz4 or uncompressed. Default:
+                              snappy, but a plain copy keeps what the file has.
+      --compress-priority P   size or speed. With speed, zstd saves time on
+                              pages where more work would gain little. Default:
+                              size.
+      --parquet-version V     v2, or v1 for readers that need it. Default: v2.
+      --row-group-size ROWS   Rows in a row group. Default: 131072.
+      --row-group-bytes SIZE  Bytes in a row group, uncompressed. Default: 64MB.
+      --bloom-filter COL[:P]  Write a Bloom filter for COL, with a share P of
+                              false positives. Readers can then skip row groups
+                              without the value they look for. Default for P:
+                              0.01. Repeat it for more columns.
+      --no-bloom-filters      Leave out the filters that zpq adds by itself.
+
+How CSV is read (zpq finds out all of this by itself):
+      --input-format FORMAT   auto, parquet or csv. Default: auto, which looks
+                              at the content first and then at the name.
+      --csv-delimiter C       The character between fields, or tab.
+      --csv-header            The first line has the column names.
+      --csv-no-header         The first line is data.
+      --csv-null TEXT         TEXT without quotes means NULL, too. Repeat it for
+                              more.
+      --csv-types COL:TYPE,...
+                              Set the types of these columns. A value that
+                              doesn't fit ends the query with an error.
+      --csv-strict            Choose the types from the first 4 MiB only. A
+                              later value that doesn't fit ends the query with
+                              an error.
+
+Speed, memory and trust:
+  -j, --threads N             Use N threads. Default: one for each CPU that zpq
+                              may use. The answer doesn't depend on it.
+      --max-memory SIZE       What a query may hold in memory, such as 500MB or
+                              2GB. A query that needs more ends with an error.
+                              Default: 80% of what is free on Linux, half of the
+                              RAM on macOS.
+      --trust-stats           Answer min, max, count(column) and some sums from
+                              the file's statistics. Faster, and only as correct
+                              as the program that wrote them. If they don't
+                              count NaN, >, >= and ORDER BY ... DESC LIMIT can
+                              leave out rows with NaN.
+      --scan-all              Test every row, whatever the file's metadata says
+                              can be skipped. Slower. For files whose writer you
+                              don't trust.
+      --max-expression-depth N
+                              Roughly how many constants a chain like 1 + 1 +
+                              ... may add up. Default: 1000.
+
+A look inside:
+      --explain               Print the plan as JSON and don't run the query.
+      --summary=json          At the end, print row counts and times as JSON on
+                              stderr. Errors come as JSON, too.
+      --profile FILE          Write a trace of the run for
+                              https://ui.perfetto.dev.
+      --profile-summary[=json]
+                              Print on stderr where the time went.
+
+Exit codes: 0 all went well. 1 it failed while running. 2 the query or an option
+can't be used. 141 the next program in the pipe stopped reading.
+
+First steps are in docs/getting-started.md, all the SQL in docs/capabilities.md.

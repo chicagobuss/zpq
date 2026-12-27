@@ -172,48 +172,29 @@ nothing to load. The full `zpq-lambda` binary, at about 10 MB zipped, measured 1
 
 ### What a cold start pays for, and the code layout it asks for
 
-Measured 2026-11-15/17 in us-west-2 at 3008 MB (Tracker `zpq-060/lambda/COLDSTART-REPORT.md`). A function's code is a
+Measured 2026-11-15/17 in us-west-2 at 3008 MB. A function's code is a
 read-only squashfs on a virtio disk, and the first touch of each 128 KiB block of the binary reads and decompresses that
 block, one at a time: ~0.85 ms on arm64, ~1.15 ms on x86_64, the same for 4 KiB as for 128 KiB, with no gain from
 parallel reads or prefetching. The CPU work of a cold start is a few milliseconds; the rest of Init and of the first
 invocation's extra Duration is one read per block touched. File size does not matter, only how many blocks the code
 that runs is spread over.
 
-So `zpq-lambda` is linked with each function in its own section and `src/lambda/layout.ld` puts the code a cold start
-runs first, in the order it first runs: start-up to the first `/next`, then a cold and a warm TPC-H Q1 over a local
-file, then over S3. That code is ~0.4 MB (local) and ~0.7 MB (S3) of a 9–12 MB .text, and laid out this way a cold
-start touches about a third of the blocks it did. `tools/lambda/layout.sh` regenerates the list (qemu-user runs both
-architectures' bootstraps against a stand-in for the runtime API); names the list no longer matches only cost locality,
-so regenerate it when start-up or the first request's code moves.
+So `zpq-lambda` is linked with each function in its own section, and `src/lambda/layout.ld` puts the code a cold start
+runs first, in the order it first runs: start-up to the first `/next` with its connection to S3, then a `count(*)` over
+S3, of a file of some size and of one that comes whole with its footer, then a plain sum of the two, TPC-H Q1, a
+statement with `ORDER BY`, and Q1 over a local file. Constants need no order: a first request reads next to none that
+start-up hasn't read.
 
-## Implications for zpq v2 architecture
+`tools/lambda/layout.sh` makes the list. It builds the program as it is shipped (stripped), has LLD write a map of it,
+and runs both architectures under qemu-user against a stand-in for the runtime API; the map says which function each
+address that ran belongs to. Names the list no longer matches cost locality, never correctness. But the cost is real:
+with a list of older code, a cold `count(*)` in 0.7.0 ran code in 45 blocks on x86_64 and 40 on arm64, start-up
+included; 0.6.4 needs 36 and 32. With a list of its own it needs 22 and 19.
+So make the list again on the last code before each release.
 
-These findings should drive the current architecture, not be appended to it:
-
-1. **Compile-time backend selection is mandatory.** The Lambda build must not link the io_uring code path at all.
-   Smaller binary, faster cold start, no risk of accidental ENOSYS panic if a runtime auto-detect ever guesses incorrectly.
-   When the io_uring backend lands (it doesn't exist yet), a per-binary build option, as `enable_sql` is, must exclude
-   it from the Lambda binary's import graph.
-2. **Treat io_uring as a workstation-only optimization.** Hot-path performance reasoning should stay grounded in
-   epoll-readiness terms because that's the lowest common denominator across our targets.
-3. **Own the event loop.** We don't depend on libxev (or any other event-loop library). Lambda needs an epoll wrapper
-   regardless — at ~150 LoC, that's the entire baseline. io_uring (CLI hot path) and kqueue (macOS dev) live in separate
-   files and ship on demand. Reasoning: Tier-1 "if we can't fix it, we don't use it" + binary-size discipline + the
-   S3-streaming workload is narrow enough to want a purpose-built loop.
-4. **Use raw socket helpers for the Lambda runtime API loop.** Low-frequency, plain HTTP/1.1, stays in epoll-land —
-   the probe (`probes/probe_lambda_caps/main.zig` at e76a1e3) has the pattern (~30 LoC of socket code). Don't reach for `std.http` or
-   `std.Io.Net` here; the runtime API is a poor fit for vtable-based abstractions.
-5. **Consider `MSG_ZEROCOPY` for S3 upload payloads.** `SO_ZEROCOPY` allowed means we can zero-copy *outbound* sends,
-   which is exactly the S3 multipart upload story. This is independent of io_uring availability.
-6. **Threading is fine at every memory tier, sized to the tier.** The affinity mask shows 2 CPUs at every tier up to
-   3008 MB, so it does not say how much CPU time a sandbox gets. `src/core/system.zig` caps parallelism at the memory
-   tier's vCPUs, rounded up (2 at 3008 MB), or at a cgroup CPU quota when one is visible.
-7. **`/tmp` is unsuitable for hot-path I/O.** 587 MB/s peak is half what we get on bare metal, and at 1024 MB Lambda
-   configs (the common case for small jobs) you get ~285 MB/s. Local spilling is viable for sort/agg, but the dominant
-   strategy remains "stream from S3 to S3 without touching /tmp."
-8. **Two benchmark tracks, formally.** Stop reporting one S3 throughput number. Native and Lambda environments differ
-   (and will diverge further when the CLI gains io_uring); the right comparison is `aws s3 cp` *running on the same
-   Lambda*, not on a workstation.
+`zpq-lambda` can also be built with `-Dsql=false` to omit the SQL grammar and tokenizer while keeping flag,
+`row_groups`, JSON join, and worker requests. Such a build reports `"sql": false` in `capabilities` and refuses `sql`
+requests and SQL fan-out parts with `SqlNotCompiledIn` before opening any file.
 
 ## Reproducing
 

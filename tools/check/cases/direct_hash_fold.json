@@ -1,0 +1,791 @@
+{
+  "setups": {"avg_exact": "CREATE MACRO p10(k) AS ('1' || repeat('0', k))::HUGEINT;\nCREATE MACRO avg_u(s, n, k) AS CASE WHEN n = 0 THEN NULL ELSE sign(s)::HUGEINT * ((abs(s)::HUGEINT * p10(k)) // n::HUGEINT + CASE WHEN 2 * ((abs(s)::HUGEINT * p10(k)) % n::HUGEINT) >= n::HUGEINT THEN 1 ELSE 0 END) END;\nCREATE MACRO un(x) AS replace(x::VARCHAR, '.', '')::HUGEINT;\nCREATE MACRO pad(u, sc) AS repeat('0', greatest(sc + 1 - length(abs(u)::VARCHAR), 0)) || abs(u)::VARCHAR;\nCREATE MACRO ds(u, sc) AS CASE WHEN u IS NULL THEN NULL ELSE (CASE WHEN u < 0 THEN '-' ELSE '' END) || (CASE WHEN sc = 0 THEN abs(u)::VARCHAR ELSE left(pad(u, sc), length(pad(u, sc)) - sc) || '.' || right(pad(u, sc), sc) END) END;"},
+  "fixtures": [
+    {
+      "name": "g2int",
+      "copy": "COPY (SELECT (i % 4096)::BIGINT AS k, ((i * 31) % 997 - 400)::INTEGER AS v1, ((i * 17) % 503 - 200)::INTEGER AS v2 FROM range(32768) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 4096)"
+    },
+    {
+      "name": "g2u64",
+      "copy": "COPY (SELECT CASE WHEN i % 16 = 0 THEN NULL ELSE (9223372036854775808::UBIGINT + (i % 64)::UBIGINT) END AS uk, (1 + (i % 7))::UBIGINT AS uv FROM range(8192) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 1024)"
+    },
+    {
+      "name": "g2dbl",
+      "copy": "COPY (SELECT CASE WHEN i % 16 = 0 THEN NULL ELSE (i % 16)::BIGINT END AS k, CASE WHEN i % 16 = 1 THEN NULL WHEN i % 16 = 2 THEN -0.0::DOUBLE WHEN i % 16 = 3 THEN 'inf'::DOUBLE WHEN i % 16 = 4 THEN '-inf'::DOUBLE WHEN i % 16 = 5 THEN CASE WHEN (i // 16) % 2 = 0 THEN 'inf'::DOUBLE ELSE '-inf'::DOUBLE END WHEN i % 16 = 6 THEN 'nan'::DOUBLE WHEN i % 16 = 7 THEN CASE (i // 16) % 4 WHEN 0 THEN 1e16::DOUBLE WHEN 1 THEN 1.0::DOUBLE WHEN 2 THEN -1e16::DOUBLE ELSE 2.5::DOUBLE END ELSE (((i * 7919) % 100003) / 16.0 - 3000.0)::DOUBLE END AS d FROM range(16384) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 2048)"
+    },
+    {
+      "name": "g2dim",
+      "copy": "COPY (SELECT i::INTEGER AS k, (i % 8)::INTEGER AS grp FROM range(4096) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 1024)"
+    },
+    {
+      "name": "g2dec",
+      "copy": "COPY (SELECT i % 64 AS k, CAST((((i // 64) % 2) * 2 - 1)::HUGEINT * 1000000000000000000000::HUGEINT + i AS DECIMAL(25,2)) AS d25, CAST(i AS DECIMAL(38,0)) AS d38 FROM range(65536) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 8192)"
+    },
+    {
+      "name": "g2mm",
+      "copy": "COPY (SELECT CASE WHEN i % 11 = 0 THEN NULL ELSE i % 8 END AS k, CASE i % 8 WHEN 0 THEN CASE WHEN (i // 8) % 2 = 0 THEN -0.0::DOUBLE ELSE 0.0::DOUBLE END WHEN 1 THEN CASE WHEN (i // 8) % 2 = 0 THEN 0.0::DOUBLE ELSE -0.0::DOUBLE END WHEN 2 THEN CASE WHEN (i // 8) % 2 = 0 THEN 'nan'::DOUBLE ELSE 1.0::DOUBLE END WHEN 3 THEN CASE (i // 8) % 3 WHEN 0 THEN 'inf'::DOUBLE WHEN 1 THEN '-inf'::DOUBLE ELSE 5.0::DOUBLE END WHEN 4 THEN NULL WHEN 5 THEN 'nan'::DOUBLE WHEN 6 THEN ((i * 7919) % 1000) / 8.0 - 60.0 ELSE CASE WHEN i % 3 = 0 THEN NULL ELSE -((i * 31) % 97) / 4.0 END END AS d, CASE WHEN i % 8 = 4 OR i % 5 = 0 THEN NULL ELSE (i * 7919) % 1000 - 500 END AS v FROM range(4096) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 512)"
+    },
+    {
+      "name": "g2two",
+      "copy": "COPY (SELECT CASE WHEN i % 13 = 0 THEN NULL ELSE i % 5 END::BIGINT AS k0, CASE WHEN i % 17 = 0 THEN NULL ELSE (i // 5) % 5 END::INTEGER AS k1, CASE WHEN i % 7 = 0 THEN NULL ELSE i % 1000 - 500 END::BIGINT AS v, CASE WHEN i % 11 = 0 THEN NULL ELSE ((i * 7919) % 1000) / 4.0 - 100.0 END::DOUBLE AS d FROM range(4096) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 512)"
+    },
+    {
+      "name": "g2hw",
+      "copy": "COPY (SELECT ((i // 16) % 20000) * 7919 AS k, (i % 97)::INTEGER AS v FROM range(600000) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 100000)"
+    },
+    {
+      "name": "g2dmem",
+      "copy": "COPY (SELECT (((i // 2) * 7919) % 1099511627776)::BIGINT AS k, ([1e16, 0.1, -1e16, 1.0, 3.3e-3, -0.7, 2.5e15, -2.5e15][(i % 8) + 1] * (1 + i % 13))::DOUBLE AS d FROM range(1200000) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 75000)"
+    },
+    {
+      "name": "g2dmem1",
+      "copy": "COPY (SELECT (((i // 2) * 7919) % 1099511627776)::BIGINT AS k, ([1e16, 0.1, -1e16, 1.0, 3.3e-3, -0.7, 2.5e15, -2.5e15][(i % 8) + 1] * (1 + i % 13))::DOUBLE AS d FROM range(1200000) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 1200000)"
+    },
+    {
+      "name": "g2expr",
+      "copy": "COPY (SELECT CASE WHEN i % 17 = 0 THEN NULL ELSE i % 50 END AS k, CASE WHEN i % 7 = 0 THEN NULL ELSE (i * 31) % 1000 - 500 END::BIGINT AS a, CASE WHEN i % 5 = 0 THEN NULL ELSE i % 13 - 6 END::INTEGER AS b, CASE WHEN i % 9 = 0 THEN NULL ELSE ((i * 7919) % 1000) / 8.0 - 60.0 END::DOUBLE AS d, CASE WHEN i % 11 = 0 THEN NULL ELSE 3037000499 END::BIGINT AS p, CASE WHEN i = 6000 THEN 3037000500 ELSE 3037000499 END::BIGINT AS q FROM range(8192) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 1024)"
+    },
+    {
+      "name": "g2str",
+      "copy": "COPY (SELECT CASE i % 9 WHEN 0 THEN NULL WHEN 1 THEN '' WHEN 2 THEN 'a' || (i % 37)::VARCHAR WHEN 3 THEN repeat('x', 23) || chr((65 + i % 5)::INTEGER) WHEN 4 THEN repeat('y', 24) || chr((65 + i % 5)::INTEGER) WHEN 5 THEN repeat('long key ', 14) || (i % 11)::VARCHAR WHEN 6 THEN '\u00e9' || repeat('\u00fc', 12) || (i % 3)::VARCHAR WHEN 7 THEN repeat('z', 200 + i % 4) ELSE 'k' || (i % 101)::VARCHAR END AS s, CASE WHEN i % 7 = 0 THEN NULL ELSE (i * 31) % 1000 - 500 END::BIGINT AS v, CASE WHEN i % 5 = 0 THEN NULL ELSE ((i * 7919) % 1000) / 8.0 - 60.0 END::DOUBLE AS d, CASE i % 6 WHEN 0 THEN NULL WHEN 1 THEN from_hex('ff00fe') WHEN 2 THEN from_hex(repeat('ff', 30)) WHEN 3 THEN ''::BLOB WHEN 4 THEN from_hex('00') ELSE from_hex('c3') END AS b FROM range(8192) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 1024)"
+    },
+    {
+      "name": "g2long",
+      "copy": "COPY (SELECT repeat('wide-key-', 13) || lpad((((i // 8) * 7919) % 250000)::VARCHAR, 8, '0') AS s, ((i * 31) % 1000 - 500)::BIGINT AS v, (((i * 7919) % 1000) / 8.0 - 60.0)::DOUBLE AS d FROM range(2000000) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 125000, STRING_DICTIONARY_PAGE_SIZE_LIMIT 1)"
+    },
+    {
+      "name": "g2spill",
+      "copy": "COPY (SELECT 'spilled-unique-key-' || lpad(((i * 7919) % 3000017)::VARCHAR, 12, '0') AS s, ((i * 31) % 1000 - 500)::BIGINT AS v FROM range(3000000) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 200000, STRING_DICTIONARY_PAGE_SIZE_LIMIT 1)"
+    },
+    {
+      "name": "g2repeat",
+      "copy": "COPY (SELECT 'repeated-long-group-key-' || lpad((hash(i) % 20011)::VARCHAR, 16, '0') AS s, ((i * 31) % 1000 - 500)::BIGINT AS v FROM range(2000000) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 250000, STRING_DICTIONARY_PAGE_SIZE_LIMIT 1)"
+    },
+    {
+      "name": "g2topk",
+      "copy": "COPY (SELECT CASE WHEN i % 101 = 0 THEN NULL ELSE ((i * 7919) % 300007)::BIGINT END AS k, (i % 120001)::BIGINT AS k2, ((i * 31) % 997 - 400)::BIGINT AS v, (((i * 7919) % 1000) / 4.0 - 100.0)::DOUBLE AS d FROM range(1000000) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 100000)"
+    },
+    {
+      "name": "g2decx",
+      "copy": "COPY (SELECT CASE WHEN i % 17 = 0 THEN NULL ELSE i % 300 END::BIGINT AS k, CASE WHEN i % 7 = 0 THEN NULL ELSE ((i * 7919) % 100000) / 100.0 END::DECIMAL(15,2) AS p, (((i * 31) % 11) / 100.0)::DECIMAL(15,2) AS disc, ((i * 13) % 1000 - 500)::BIGINT AS a, CASE WHEN i = 7000 THEN 99999999999999999 ELSE 999999999999999 END::DECIMAL(18,0) AS big, CASE WHEN (i % 300) % 10 = 3 THEN NULL ELSE i % 97 END::BIGINT AS v FROM range(16384) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 2048)"
+    },
+    {
+      "name": "g2dbl2",
+      "copy": "COPY (SELECT CASE WHEN i % 16 = 0 THEN NULL ELSE (i % 16)::BIGINT END AS k, CASE WHEN i % 16 = 1 THEN NULL WHEN i % 16 = 2 THEN -0.0::DOUBLE WHEN i % 16 = 3 THEN 'inf'::DOUBLE WHEN i % 16 = 4 THEN '-inf'::DOUBLE WHEN i % 16 = 5 THEN CASE WHEN (i // 16) % 2 = 0 THEN 'inf'::DOUBLE ELSE '-inf'::DOUBLE END WHEN i % 16 = 6 THEN 'nan'::DOUBLE WHEN i % 16 = 7 THEN CASE (i // 16) % 4 WHEN 0 THEN 1e16::DOUBLE WHEN 1 THEN 1.0::DOUBLE WHEN 2 THEN -1e16::DOUBLE ELSE 2.5::DOUBLE END ELSE (((i * 7919) % 100003) / 16.0 - 3000.0)::DOUBLE END AS d, CASE WHEN (i + 5) % 16 = 1 THEN NULL WHEN (i + 5) % 16 = 2 THEN -0.0::DOUBLE WHEN (i + 5) % 16 = 3 THEN 'inf'::DOUBLE WHEN (i + 5) % 16 = 4 THEN '-inf'::DOUBLE WHEN (i + 5) % 16 = 5 THEN CASE WHEN ((i + 5) // 16) % 2 = 0 THEN 'inf'::DOUBLE ELSE '-inf'::DOUBLE END WHEN (i + 5) % 16 = 6 THEN 'nan'::DOUBLE WHEN (i + 5) % 16 = 7 THEN CASE ((i + 5) // 16) % 4 WHEN 0 THEN 1e16::DOUBLE WHEN 1 THEN 1.0::DOUBLE WHEN 2 THEN -1e16::DOUBLE ELSE 2.5::DOUBLE END ELSE (((i * 7919) % 100003) / 16.0 - 3000.0)::DOUBLE END AS e FROM range(16384) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 2048)"
+    },
+    {
+      "name": "g2dbl4",
+      "copy": "COPY (SELECT CASE WHEN i % 16 = 0 THEN NULL ELSE (i % 16)::BIGINT END AS k, CASE WHEN i % 16 = 1 THEN NULL WHEN i % 16 = 2 THEN -0.0::DOUBLE WHEN i % 16 = 3 THEN 'inf'::DOUBLE WHEN i % 16 = 4 THEN '-inf'::DOUBLE WHEN i % 16 = 5 THEN CASE WHEN (i // 16) % 2 = 0 THEN 'inf'::DOUBLE ELSE '-inf'::DOUBLE END WHEN i % 16 = 6 THEN 'nan'::DOUBLE WHEN i % 16 = 7 THEN CASE (i // 16) % 4 WHEN 0 THEN 1e16::DOUBLE WHEN 1 THEN 1.0::DOUBLE WHEN 2 THEN -1e16::DOUBLE ELSE 2.5::DOUBLE END ELSE (((i * 7919) % 100003) / 16.0 - 3000.0)::DOUBLE END AS d, CASE WHEN (i + 5) % 16 = 1 THEN NULL WHEN (i + 5) % 16 = 2 THEN -0.0::DOUBLE WHEN (i + 5) % 16 = 3 THEN 'inf'::DOUBLE WHEN (i + 5) % 16 = 4 THEN '-inf'::DOUBLE WHEN (i + 5) % 16 = 5 THEN CASE WHEN ((i + 5) // 16) % 2 = 0 THEN 'inf'::DOUBLE ELSE '-inf'::DOUBLE END WHEN (i + 5) % 16 = 6 THEN 'nan'::DOUBLE WHEN (i + 5) % 16 = 7 THEN CASE ((i + 5) // 16) % 4 WHEN 0 THEN 1e16::DOUBLE WHEN 1 THEN 1.0::DOUBLE WHEN 2 THEN -1e16::DOUBLE ELSE 2.5::DOUBLE END ELSE (((i * 7919) % 100003) / 16.0 - 3000.0)::DOUBLE END AS e, CASE WHEN (i + 9) % 16 = 1 THEN NULL WHEN (i + 9) % 16 = 2 THEN -0.0::DOUBLE WHEN (i + 9) % 16 = 3 THEN 'inf'::DOUBLE WHEN (i + 9) % 16 = 4 THEN '-inf'::DOUBLE WHEN (i + 9) % 16 = 5 THEN CASE WHEN ((i + 9) // 16) % 2 = 0 THEN 'inf'::DOUBLE ELSE '-inf'::DOUBLE END WHEN (i + 9) % 16 = 6 THEN 'nan'::DOUBLE WHEN (i + 9) % 16 = 7 THEN CASE ((i + 9) // 16) % 4 WHEN 0 THEN 1e16::DOUBLE WHEN 1 THEN 1.0::DOUBLE WHEN 2 THEN -1e16::DOUBLE ELSE 2.5::DOUBLE END ELSE (((i * 7919) % 100003) / 16.0 - 3000.0)::DOUBLE END AS f, CASE WHEN (i + 13) % 16 = 1 THEN NULL WHEN (i + 13) % 16 = 2 THEN -0.0::DOUBLE WHEN (i + 13) % 16 = 3 THEN 'inf'::DOUBLE WHEN (i + 13) % 16 = 4 THEN '-inf'::DOUBLE WHEN (i + 13) % 16 = 5 THEN CASE WHEN ((i + 13) // 16) % 2 = 0 THEN 'inf'::DOUBLE ELSE '-inf'::DOUBLE END WHEN (i + 13) % 16 = 6 THEN 'nan'::DOUBLE WHEN (i + 13) % 16 = 7 THEN CASE ((i + 13) // 16) % 4 WHEN 0 THEN 1e16::DOUBLE WHEN 1 THEN 1.0::DOUBLE WHEN 2 THEN -1e16::DOUBLE ELSE 2.5::DOUBLE END ELSE (((i * 7919) % 100003) / 16.0 - 3000.0)::DOUBLE END AS g FROM range(16384) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 2048)"
+    },
+    {
+      "name": "g2band",
+      "copy": "COPY (SELECT CASE WHEN i % 101 = 0 THEN NULL ELSE ((i * 7919) % 300007)::BIGINT END AS k, CASE WHEN ((i * 7919) % 300007) % 1000 = 7 THEN NULL ELSE (((i * 7919) % 1000) / 4.0 - 100.0)::DOUBLE END AS d, CASE WHEN ((i * 7919) % 300007) % 1000 = 7 OR i % 13 = 0 THEN NULL ELSE ((i * 31) % 997 - 400)::BIGINT END AS v, CASE WHEN i % 7 = 0 THEN NULL ELSE 4611686018427387904 + i % 5 END::BIGINT AS w FROM range(1000000) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 100000)"
+    },
+    {
+      "name": "g2strrep",
+      "copy": "COPY (SELECT 'key-' || lpad(((i * 7919) % 250000)::VARCHAR, 46, '0') AS s, (i % 1000)::BIGINT AS v FROM range(1000000) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 100000)"
+    },
+    {
+      "name": "g2sketch",
+      "copy": "COPY (SELECT ((i * 7919) % 500000)::BIGINT AS k, (i % 997)::BIGINT AS v FROM range(2000000) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 100000)"
+    },
+    {
+      "name": "g2flt",
+      "copy": "COPY (SELECT (i % 10)::INTEGER AS k, CASE WHEN i % 10 = 9 THEN NULL ELSE (i % 10)::INTEGER END AS kn, CASE WHEN i % 10 = 9 THEN NULL ELSE 's' || (i % 10)::VARCHAR END AS s, CASE WHEN i % 7 = 0 THEN NULL ELSE ((i * 17) % 100 - 30)::BIGINT END AS v, (2147483648::UINTEGER + (i % 50)::UINTEGER)::UINTEGER AS u32v, (9223372036854775808::UBIGINT + (i % 19)::UBIGINT)::UBIGINT AS u64v, CASE WHEN i % 11 = 0 THEN NULL ELSE (((i * 31) % 41 - 20) * 0.25)::FLOAT END AS f32v, CASE WHEN i % 13 = 0 THEN NULL WHEN i % 6 = 0 THEN 1e16::DOUBLE WHEN i % 6 = 1 THEN 1.0::DOUBLE WHEN i % 6 = 2 THEN -1e16::DOUBLE WHEN i % 6 = 3 THEN 2.5::DOUBLE WHEN i % 6 = 4 THEN -0.0::DOUBLE ELSE ((i % 37) * 0.125)::DOUBLE END AS d, CASE WHEN i % 9 = 0 THEN NULL ELSE (((i * 23) % 53 - 20) * 0.5)::DOUBLE END AS db, CASE WHEN i % 5 = 0 THEN NULL ELSE (((i % 200) - 50) / 100.0)::DECIMAL(9,2) END AS dec9, CASE WHEN i % 6 = 0 THEN NULL ELSE (((i % 5000) * 10 - 10000) / 10000.0)::DECIMAL(18,4) END AS dec18, CASE WHEN i % 4 = 0 THEN NULL ELSE ((i % 900) / 100.0)::DECIMAL(38,4) END AS dec38, CASE WHEN i % 8 = 0 THEN NULL ELSE DATE '2022-01-01' + (i % 60)::INTEGER END AS dt, CASE WHEN i % 12 = 0 THEN NULL ELSE TIMESTAMP '2023-11-14 00:00:00' + INTERVAL (i % 100) SECOND END AS ts, CASE WHEN i % 14 = 0 THEN NULL ELSE TIMESTAMPTZ '2023-11-14 00:00:00+00' + INTERVAL (i % 70) SECOND END AS tstz, CASE WHEN i % 10 = 0 THEN NULL ELSE TIME '01:02:03' + INTERVAL (i % 50) SECOND END AS tm, CASE WHEN i % 7 = 0 THEN NULL ELSE (i % 3 = 0) END AS b, CASE WHEN i % 10 = 0 OR i % 4 = 0 THEN 0 ELSE (1 + (i % 5))::INTEGER END AS denom, CASE WHEN i % 10 = 0 THEN 0 WHEN i % 3 = 0 THEN NULL ELSE (i % 5)::INTEGER END AS flt FROM range(4096) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 1024)"
+    },
+    {
+      "name": "g2nostats",
+      "path": "ci/fixtures/parquet/duckdb_v*_dictionary.parquet"
+    },
+    {
+      "name": "g2deckey",
+      "copy": "COPY (SELECT CASE WHEN i % 13 = 0 THEN NULL ELSE ((i * 7919) % 601 - 300) / 100.0 END::DECIMAL(9,2) AS d9, CASE WHEN i % 17 = 0 THEN NULL WHEN i % 4001 = 1 THEN 99999999999999.9999::DECIMAL(18,4) WHEN i % 4001 = 2 THEN -99999999999999.9999::DECIMAL(18,4) ELSE (((i * 104729) % 90001 - 45000) / 10000.0)::DECIMAL(18,4) END AS d18, ((i % 211 - 105) / 1000.0)::DECIMAL(9,3) AS r9, (i % 7 - 3)::INTEGER AS r32, CASE WHEN i % 19 = 0 THEN NULL ELSE i % 5 END::BIGINT AS k, CASE WHEN i % 7 = 0 THEN NULL ELSE (i * 31) % 1000 - 500 END::BIGINT AS v, CASE WHEN i % 11 = 0 THEN NULL ELSE (i % 3 - 1) * 10.0 ** (i % 9 - 4) / 3 END::DOUBLE AS f FROM range(300000) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 30000)"
+    },
+    {
+      "name": "g2decdim",
+      "copy": "COPY (SELECT i::INTEGER AS k, CASE WHEN i % 9 = 0 THEN NULL ELSE (i % 40 - 20) / 4.0 END::DECIMAL(9,2) AS w FROM range(4096) t(i)) TO '{path}' (FORMAT PARQUET)"
+    },
+    {
+      "name": "g2decparts-0",
+      "copy": "COPY (SELECT ((i % 50 - 25) / 4.0)::DECIMAL(18,2) AS d, i AS v FROM range(4096) t(i)) TO '{path}' (FORMAT PARQUET)"
+    },
+    {
+      "name": "g2decparts-1",
+      "copy": "COPY (SELECT ((i % 60 - 25) / 4.0)::DECIMAL(25,2) AS d, i AS v FROM range(4096) t(i)) TO '{path}' (FORMAT PARQUET)"
+    },
+    {"name": "g2decparts", "glob": "g2decparts-*.parquet"},
+    {
+      "name": "g2drift-0",
+      "copy": "COPY (SELECT i::BIGINT AS k, i::DECIMAL(18,2) AS d, (i % 13)::DOUBLE AS b FROM range(600000) t(i)) TO '{path}' (FORMAT PARQUET)"
+    },
+    {
+      "name": "g2drift-1",
+      "copy": "COPY (SELECT i::BIGINT AS k, i::DECIMAL(18,2) AS d, (i % 13)::BIGINT AS b FROM range(600000) t(i)) TO '{path}' (FORMAT PARQUET)"
+    },
+    {"name": "g2drift", "glob": "g2drift-*.parquet"},
+    {
+      "name": "g2driftr-0",
+      "copy": "COPY (SELECT i::BIGINT AS h, (i % 50000)::INTEGER AS p, i::BIGINT AS k FROM range(600000) t(i)) TO '{path}' (FORMAT PARQUET)"
+    },
+    {
+      "name": "g2driftr-1",
+      "copy": "COPY (SELECT i::DOUBLE AS h, (i % 50000)::INTEGER AS p, i::BIGINT AS k FROM range(600000) t(i)) TO '{path}' (FORMAT PARQUET)"
+    },
+    {"name": "g2driftr", "glob": "g2driftr-*.parquet"},
+    {
+      "name": "g2driftb-0",
+      "copy": "COPY (SELECT (i % 2)::BIGINT AS h, (i % 50000)::INTEGER AS p, i::BIGINT AS k FROM range(600000) t(i)) TO '{path}' (FORMAT PARQUET)"
+    },
+    {
+      "name": "g2driftb-1",
+      "copy": "COPY (SELECT (i % 2)::BOOLEAN AS h, (i % 50000)::INTEGER AS p, i::BIGINT AS k FROM range(600000) t(i)) TO '{path}' (FORMAT PARQUET)"
+    },
+    {"name": "g2driftb", "glob": "g2driftb-*.parquet"},
+    {
+      "name": "g2intbigint-0",
+      "copy": "COPY (SELECT CASE i % 50 WHEN 1 THEN -2147483648 WHEN 2 THEN 2147483647 ELSE i END::INTEGER AS h, (i % 5000)::INTEGER AS p, i::BIGINT AS k FROM range(600000) t(i)) TO '{path}' (FORMAT PARQUET)"
+    },
+    {
+      "name": "g2intbigint-1",
+      "copy": "COPY (SELECT CASE i % 50 WHEN 1 THEN -9223372036854775808 WHEN 2 THEN 9223372036854775807 WHEN 3 THEN 2147483648 WHEN 4 THEN -2147483649 ELSE i END::BIGINT AS h, (i % 5000)::INTEGER AS p, i::BIGINT AS k FROM range(600000) t(i)) TO '{path}' (FORMAT PARQUET)"
+    },
+    {"name": "g2intbigint", "glob": "g2intbigint-*.parquet"},
+    {
+      "name": "g2bigintint-0",
+      "copy": "COPY (SELECT CASE i % 50 WHEN 1 THEN -9223372036854775808 WHEN 2 THEN 9223372036854775807 WHEN 3 THEN 2147483648 WHEN 4 THEN -2147483649 ELSE i END::BIGINT AS h, (i % 5000)::INTEGER AS p, i::BIGINT AS k FROM range(600000) t(i)) TO '{path}' (FORMAT PARQUET)"
+    },
+    {
+      "name": "g2bigintint-1",
+      "copy": "COPY (SELECT CASE i % 50 WHEN 1 THEN -2147483648 WHEN 2 THEN 2147483647 ELSE i END::INTEGER AS h, (i % 5000)::INTEGER AS p, i::BIGINT AS k FROM range(600000) t(i)) TO '{path}' (FORMAT PARQUET)"
+    },
+    {"name": "g2bigintint", "glob": "g2bigintint-*.parquet"},
+    {
+      "name": "g2floatdouble-0",
+      "copy": "COPY (SELECT CASE i % 50 WHEN 1 THEN 0.1::FLOAT WHEN 2 THEN 'NaN'::FLOAT WHEN 3 THEN '-0.0'::FLOAT WHEN 4 THEN 0::FLOAT ELSE (i + 0.1)::FLOAT END AS h, (i % 5000)::INTEGER AS p FROM range(300000) t(i)) TO '{path}' (FORMAT PARQUET)"
+    },
+    {
+      "name": "g2floatdouble-1",
+      "copy": "COPY (SELECT CASE i % 50 WHEN 1 THEN 0.1::DOUBLE WHEN 2 THEN 'NaN'::DOUBLE WHEN 3 THEN '-0.0'::DOUBLE WHEN 4 THEN 0::DOUBLE ELSE (i + 0.1)::DOUBLE END AS h, (i % 5000)::INTEGER AS p FROM range(300000) t(i)) TO '{path}' (FORMAT PARQUET)"
+    },
+    {"name": "g2floatdouble", "glob": "g2floatdouble-*.parquet"},
+    {
+      "name": "g2doublefloat-0",
+      "copy": "COPY (SELECT CASE i % 50 WHEN 1 THEN 0.1::DOUBLE WHEN 2 THEN 'NaN'::DOUBLE WHEN 3 THEN '-0.0'::DOUBLE WHEN 4 THEN 0::DOUBLE ELSE (i + 0.1)::DOUBLE END AS h, (i % 5000)::INTEGER AS p FROM range(300000) t(i)) TO '{path}' (FORMAT PARQUET)"
+    },
+    {
+      "name": "g2doublefloat-1",
+      "copy": "COPY (SELECT CASE i % 50 WHEN 1 THEN 0.1::FLOAT WHEN 2 THEN 'NaN'::FLOAT WHEN 3 THEN '-0.0'::FLOAT WHEN 4 THEN 0::FLOAT ELSE (i + 0.1)::FLOAT END AS h, (i % 5000)::INTEGER AS p FROM range(300000) t(i)) TO '{path}' (FORMAT PARQUET)"
+    },
+    {"name": "g2doublefloat", "glob": "g2doublefloat-*.parquet"},
+    {
+      "name": "g2overflow",
+      "copy": "COPY (SELECT k, (k / 100)::DECIMAL(18,2) AS d, CASE i WHEN 0 THEN -1e308 WHEN 4096 THEN 1e308 WHEN 4097 THEN 1e308 ELSE 0 END::DOUBLE AS v FROM (SELECT i, CASE WHEN i < 2048 THEN i WHEN i < 4095 THEN i - 2047 WHEN i = 4095 THEN 2048 WHEN i < 4098 THEN 0 ELSE i - 2049 END::BIGINT AS k FROM range(1004098) t(i))) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 2000000)"
+    },
+    {
+      "name": "g2t78",
+      "copy": "COPY (SELECT ((i // 4) % 1500000)::BIGINT AS k, ((i % 5) + 1)::INTEGER AS v FROM range(5850000) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 125000)"
+    }
+  ],
+  "cases": [
+    {
+      "id": "direct-hash-fold:int-exact",
+      "fixture": "g2int",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT k, count(*) AS c, sum(v1) AS s, avg(v2) AS av, min(v1) AS mn, max(v2) AS mx FROM '{path}' GROUP BY k ORDER BY c DESC, k ASC LIMIT 20",
+        "--summary=json"
+      ],
+      "axes": [
+        {"jobs": 1},
+        {"jobs": 4},
+        {"jobs": 16}
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT k, count(*) AS c, sum(v1) AS s, avg(v2) AS av, min(v1) AS mn, max(v2) AS mx FROM '{path}' GROUP BY k ORDER BY c DESC, k ASC LIMIT 20"
+      }
+    },
+    {
+      "id": "direct-hash-fold:int-typed",
+      "fixture": "g2int",
+      "sql": "SELECT k, count(*) AS c, sum(v1) AS s, avg(v2) AS av, min(v1) AS mn, max(v2) AS mx FROM '{path}' GROUP BY k ORDER BY c DESC, k ASC LIMIT 20",
+      "axes": [
+        {"jobs": 4}
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT k, count(*) AS c, sum(v1) AS s, avg(v2) AS av, min(v1) AS mn, max(v2) AS mx FROM '{path}' GROUP BY k ORDER BY c DESC, k ASC LIMIT 20"
+      },
+      "typed": {"compare": "parquet", "jobs": 4}
+    },
+    {
+      "id": "direct-hash-fold:uint64-null",
+      "fixture": "g2u64",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT uk, count(*) AS c, sum(uv) AS su FROM '{path}' GROUP BY uk ORDER BY uk ASC NULLS FIRST LIMIT 20",
+        "--summary=json"
+      ],
+      "axes": [
+        {"jobs": 1},
+        {"jobs": 4}
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT uk, count(*) AS c, sum(uv) AS su FROM '{path}' GROUP BY uk ORDER BY uk ASC NULLS FIRST LIMIT 20"
+      }
+    },
+    {
+      "id": "direct-hash-fold:uint64-typed",
+      "fixture": "g2u64",
+      "sql": "SELECT uk, count(*) AS c, sum(uv) AS su FROM '{path}' GROUP BY uk ORDER BY uk ASC NULLS FIRST LIMIT 20",
+      "axes": [
+        {"jobs": 4}
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT uk, count(*) AS c, sum(uv) AS su FROM '{path}' GROUP BY uk ORDER BY uk ASC NULLS FIRST LIMIT 20"
+      },
+      "typed": {"compare": "parquet", "jobs": 4}
+    },
+    {
+      "id": "direct-hash-fold:dbl-det",
+      "fixture": "g2dbl",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT k, count(*) AS c, count(d) AS cd, sum(d) AS sd, avg(d) AS ad FROM '{path}' GROUP BY k ORDER BY k ASC NULLS FIRST",
+        "--summary=json"
+      ],
+      "axes": [
+        {"jobs": 1},
+        {"jobs": 2},
+        {"jobs": 4},
+        {"jobs": 16}
+      ],
+      "same": "DOUBLE sums are folded in one fixed order with Neumaier compensation, so every worker count gives the same bytes and IEEE-754 bits at one memory limit."
+    },
+    {
+      "id": "direct-hash-fold:dbl-k7-exact-all-routes",
+      "fixture": "g2dbl",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT k, count(*) AS c, count(d) AS cd, sum(d) AS sd, avg(d) AS ad FROM '{path}' WHERE k = 7 GROUP BY k",
+        "--summary=json"
+      ],
+      "axes": [
+        {"jobs": 1},
+        {"jobs": 4},
+        {"jobs": 16},
+        {"jobs": 4, "max_memory": "64M"}
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT k, count(*) AS c, count(d) AS cd, CAST(SUM(CAST(d AS DECIMAL(38, 6))) AS DOUBLE) AS sd, CAST(SUM(CAST(d AS DECIMAL(38, 6))) AS DOUBLE) / count(d) AS ad FROM '{path}' WHERE k = 7 GROUP BY k"
+      }
+    },
+    {
+      "id": "direct-hash-fold:dbl-all-groups-default-exact",
+      "fixture": "g2dbl",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT k, count(*) AS c, count(d) AS cd, sum(d) AS sd, avg(d) AS ad FROM '{path}' GROUP BY k ORDER BY k ASC NULLS FIRST",
+        "--summary=json"
+      ],
+      "axes": [
+        {"jobs": 1},
+        {"jobs": 4},
+        {"jobs": 16}
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT k, count(*) AS c, count(d) AS cd, fsum(d) AS sd, fsum(d) / NULLIF(count(d), 0) AS ad FROM '{path}' GROUP BY k ORDER BY k ASC NULLS FIRST"
+      }
+    },
+    {
+      "id": "direct-hash-fold:cte-protect",
+      "fixture": "g2dbl",
+      "cli": [
+        "query",
+        "--query",
+        "WITH a AS (SELECT k, count(*) AS c, sum(d) AS sd FROM '{path}' WHERE k IS NOT NULL AND k >= 8 GROUP BY k) SELECT count(*) AS g, max(c) AS mc FROM a",
+        "--summary=json"
+      ],
+      "axes": [
+        {"jobs": 4}
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "WITH a AS (SELECT k, count(*) AS c, sum(d) AS sd FROM '{path}' WHERE k IS NOT NULL AND k >= 8 GROUP BY k) SELECT count(*) AS g, max(c) AS mc FROM a"
+      }
+    },
+    {
+      "id": "direct-hash-fold:join-protect",
+      "fixture": "g2int",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT d.grp, count(*) AS c, sum(t.v1) AS s FROM '{path}' t JOIN '{fixture:g2dim}' d ON t.k = d.k GROUP BY d.grp ORDER BY d.grp",
+        "--summary=json"
+      ],
+      "axes": [
+        {"jobs": 4}
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT d.grp, count(*) AS c, sum(t.v1) AS s FROM '{path}' t JOIN '{fixture:g2dim}' d ON t.k = d.k GROUP BY d.grp ORDER BY d.grp"
+      }
+    },
+    {
+      "id": "direct-hash-fold:budget-parity-8m",
+      "fixture": "g2int",
+      "max_memory": "8M",
+      "sql": "SELECT k, count(*) AS c, sum(v1) AS s FROM '{path}' GROUP BY k ORDER BY c DESC, k ASC LIMIT 20",
+      "axes": [
+        {"jobs": 4}
+      ],
+      "safe": ["ExceededMemoryBudget"]
+    },
+    {
+      "id": "direct-hash-fold:budget-parity-24m",
+      "fixture": "g2int",
+      "max_memory": "24M",
+      "sql": "SELECT k, count(*) AS c, sum(v1) AS s FROM '{path}' GROUP BY k ORDER BY c DESC, k ASC LIMIT 20",
+      "axes": [
+        {"jobs": 4}
+      ],
+      "safe": ["ExceededMemoryBudget"]
+    },
+    {
+      "id": "direct-hash-fold:hw-sizes-same-route",
+      "fixture": "g2hw",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT k, count(*) AS c, sum(v) AS s FROM '{path}' WHERE v < 30 GROUP BY k ORDER BY c DESC, k ASC LIMIT 10",
+        "--summary=json"
+      ],
+      "axes": [
+        {"jobs": 4, "force": {"ZPQ_HW_L2_BYTES": "64M"}},
+        {"jobs": 4, "force": {"ZPQ_HW_L2_BYTES": "64K"}},
+        {"jobs": 4, "force": {"ZPQ_HW_L2_BYTES": "0"}}
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT k, count(*) AS c, sum(v) AS s FROM '{path}' WHERE v < 30 GROUP BY k ORDER BY c DESC, k ASC LIMIT 10"
+      }
+    },
+    {
+      "id": "direct-hash-fold:dbl-tight-budget-one-route",
+      "fixture": "g2dmem",
+      "cli": ["query", "--query", "SELECT k, sum(d) AS s FROM '{path}' GROUP BY k ORDER BY k", "--summary=json"],
+      "axes": [
+        {"jobs": 1, "max_memory": "320M", "force": {"ZPQ_HW_L2_BYTES": "64M"}},
+        {"jobs": 4, "max_memory": "320M", "force": {"ZPQ_HW_L2_BYTES": "64M"}},
+        {"jobs": 16, "max_memory": "320M", "force": {"ZPQ_HW_L2_BYTES": "64M"}},
+        {"jobs": 1, "max_memory": "320M", "force": {"ZPQ_HW_L2_BYTES": "64K"}},
+        {"jobs": 4, "max_memory": "320M", "force": {"ZPQ_HW_L2_BYTES": "64K"}},
+        {"jobs": 16, "max_memory": "320M", "force": {"ZPQ_HW_L2_BYTES": "64K"}}
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT k, fsum(d) AS s FROM '{path}' GROUP BY k ORDER BY k"
+      }
+    },
+    {
+      "id": "direct-hash-fold:dbl-tight-budget-one-route-one-rg",
+      "fixture": "g2dmem1",
+      "cli": ["query", "--query", "SELECT k, sum(d) AS s FROM '{path}' GROUP BY k ORDER BY k", "--summary=json"],
+      "axes": [
+        {"jobs": 1, "max_memory": "310M", "force": {"ZPQ_HW_L2_BYTES": "64M"}},
+        {"jobs": 4, "max_memory": "310M", "force": {"ZPQ_HW_L2_BYTES": "64M"}},
+        {"jobs": 16, "max_memory": "310M", "force": {"ZPQ_HW_L2_BYTES": "64M"}},
+        {"jobs": 1, "max_memory": "310M", "force": {"ZPQ_HW_L2_BYTES": "64K"}},
+        {"jobs": 4, "max_memory": "310M", "force": {"ZPQ_HW_L2_BYTES": "64K"}},
+        {"jobs": 16, "max_memory": "310M", "force": {"ZPQ_HW_L2_BYTES": "64K"}}
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT k, fsum(d) AS s FROM '{path}' GROUP BY k ORDER BY k"
+      }
+    },
+    {
+      "id": "direct-hash-fold:decimal25-i128",
+      "fixture": "g2dec",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT k, sum(d25) AS s FROM '{path}' GROUP BY k ORDER BY k",
+        "--summary=json"
+      ],
+      "axes": [
+        {"jobs": 1},
+        {"jobs": 16}
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT k, sum(d25) AS s FROM '{path}' GROUP BY k ORDER BY k"
+      }
+    },
+    {
+      "id": "direct-hash-fold:decimal38-declined",
+      "fixture": "g2dec",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT k, sum(d38) AS s FROM '{path}' GROUP BY k ORDER BY k",
+        "--summary=json"
+      ],
+      "axes": [
+        {"jobs": 1},
+        {"jobs": 16}
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT k, sum(d38) AS s FROM '{path}' GROUP BY k ORDER BY k"
+      }
+    },
+    {
+      "id": "direct-hash-fold:minmax-double-specials",
+      "fixture": "g2mm",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT k, min(d) AS mn, max(d) AS mx, count(d) AS cd, count(*) AS c FROM '{path}' GROUP BY k ORDER BY k NULLS FIRST",
+        "--summary=json"
+      ],
+      "axes": [
+        {"jobs": 1},
+        {"jobs": 16}
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT k, min(d) AS mn, max(d) AS mx, count(d) AS cd, count(*) AS c FROM '{path}' GROUP BY k ORDER BY k NULLS FIRST"
+      }
+    },
+    {
+      "id": "direct-hash-fold:minmax-int-nulls",
+      "fixture": "g2mm",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT k, min(v) AS mn, max(v) AS mx FROM '{path}' GROUP BY k ORDER BY k NULLS FIRST",
+        "--summary=json"
+      ],
+      "axes": [
+        {"jobs": 1},
+        {"jobs": 16}
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT k, min(v) AS mn, max(v) AS mx FROM '{path}' GROUP BY k ORDER BY k NULLS FIRST"
+      }
+    },
+    {
+      "id": "direct-hash-fold:sum-avg-nulls",
+      "fixture": "g2mm",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT k, sum(v) AS s, avg(v) AS a, count(v) AS cv, count(*) AS c FROM '{path}' GROUP BY k ORDER BY k NULLS FIRST",
+        "--summary=json"
+      ],
+      "axes": [
+        {"jobs": 1},
+        {"jobs": 16}
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT k, sum(v) AS s, avg(v) AS a, count(v) AS cv, count(*) AS c FROM '{path}' GROUP BY k ORDER BY k NULLS FIRST"
+      }
+    },
+    {
+      "id": "direct-hash-fold:null-key-topk-asc-nulls-first",
+      "fixture": "g2mm",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT k, sum(v) AS s FROM '{path}' GROUP BY k ORDER BY k ASC NULLS FIRST LIMIT 3",
+        "--summary=json"
+      ],
+      "axes": [
+        {"jobs": 1},
+        {"jobs": 16}
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT k, sum(v) AS s FROM '{path}' GROUP BY k ORDER BY k ASC NULLS FIRST LIMIT 3"
+      }
+    },
+    {
+      "id": "direct-hash-fold:null-key-topk-asc-nulls-last",
+      "fixture": "g2mm",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT k, sum(v) AS s FROM '{path}' GROUP BY k ORDER BY k ASC NULLS LAST LIMIT 3",
+        "--summary=json"
+      ],
+      "axes": [
+        {"jobs": 1},
+        {"jobs": 16}
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT k, sum(v) AS s FROM '{path}' GROUP BY k ORDER BY k ASC NULLS LAST LIMIT 3"
+      }
+    },
+    {
+      "id": "direct-hash-fold:null-key-topk-desc-nulls-first",
+      "fixture": "g2mm",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT k, sum(v) AS s FROM '{path}' GROUP BY k ORDER BY k DESC NULLS FIRST LIMIT 3",
+        "--summary=json"
+      ],
+      "axes": [
+        {"jobs": 1},
+        {"jobs": 16}
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT k, sum(v) AS s FROM '{path}' GROUP BY k ORDER BY k DESC NULLS FIRST LIMIT 3"
+      }
+    },
+    {
+      "id": "direct-hash-fold:null-key-topk-desc-nulls-last",
+      "fixture": "g2mm",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT k, sum(v) AS s FROM '{path}' GROUP BY k ORDER BY k DESC NULLS LAST LIMIT 3",
+        "--summary=json"
+      ],
+      "axes": [
+        {"jobs": 1},
+        {"jobs": 16}
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT k, sum(v) AS s FROM '{path}' GROUP BY k ORDER BY k DESC NULLS LAST LIMIT 3"
+      }
+    },
+    {
+      "id": "direct-hash-fold:two-keys-int-nulls",
+      "fixture": "g2two",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT k0, k1, count(*) AS c, sum(v) AS s, count(v) AS cv FROM '{path}' GROUP BY k0, k1 ORDER BY k0 NULLS FIRST, k1 NULLS FIRST",
+        "--summary=json"
+      ],
+      "axes": [
+        {"jobs": 1},
+        {"jobs": 16}
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT k0, k1, count(*) AS c, sum(v) AS s, count(v) AS cv FROM '{path}' GROUP BY k0, k1 ORDER BY k0 NULLS FIRST, k1 NULLS FIRST"
+      }
+    },
+    {
+      "id": "direct-hash-fold:two-keys-double",
+      "fixture": "g2two",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT k0, k1, count(*) AS c, sum(d) AS s, avg(d) AS a FROM '{path}' GROUP BY k0, k1 ORDER BY k0 NULLS FIRST, k1 NULLS FIRST",
+        "--summary=json"
+      ],
+      "axes": [
+        {"jobs": 1},
+        {"jobs": 16}
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT k0, k1, count(*) AS c, sum(d) AS s, avg(d) AS a FROM '{path}' GROUP BY k0, k1 ORDER BY k0 NULLS FIRST, k1 NULLS FIRST"
+      }
+    },
+    {
+      "id": "direct-hash-fold:two-keys-topk",
+      "fixture": "g2two",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT k0, k1, sum(v) AS s FROM '{path}' GROUP BY k0, k1 ORDER BY k1 DESC NULLS LAST, k0 NULLS FIRST LIMIT 4",
+        "--summary=json"
+      ],
+      "axes": [
+        {"jobs": 1},
+        {"jobs": 16}
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT k0, k1, sum(v) AS s FROM '{path}' GROUP BY k0, k1 ORDER BY k1 DESC NULLS LAST, k0 NULLS FIRST LIMIT 4"
+      }
+    },
+    {"id": "direct-hash-fold:expr-sum-count-nulls", "fixture": "g2expr", "cli": ["query", "--query", "SELECT k, sum(a * b) AS s, count(a * b) AS cn, count(*) AS c FROM '{path}' GROUP BY k ORDER BY k NULLS FIRST", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT k, sum(a * b) AS s, count(a * b) AS cn, count(*) AS c FROM '{path}' GROUP BY k ORDER BY k NULLS FIRST"}},
+    {"id": "direct-hash-fold:expr-avg-max-nulls", "fixture": "g2expr", "cli": ["query", "--query", "SELECT k, avg(a + b) AS av, max(a - b) AS mx FROM '{path}' GROUP BY k ORDER BY k NULLS FIRST", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT k, avg(a + b) AS av, max(a - b) AS mx FROM '{path}' GROUP BY k ORDER BY k NULLS FIRST"}},
+    {"id": "direct-hash-fold:expr-min-beside-column", "fixture": "g2expr", "cli": ["query", "--query", "SELECT k, min(b * 3) AS mn, sum(a) AS sa FROM '{path}' GROUP BY k ORDER BY k NULLS FIRST", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT k, min(b * 3) AS mn, sum(a) AS sa FROM '{path}' GROUP BY k ORDER BY k NULLS FIRST"}},
+    {"id": "direct-hash-fold:expr-double", "fixture": "g2expr", "cli": ["query", "--query", "SELECT k, sum(d * 2.5) AS s, count(*) AS c FROM '{path}' GROUP BY k ORDER BY k NULLS FIRST", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT k, sum(d * 2.5) AS s, count(*) AS c FROM '{path}' GROUP BY k ORDER BY k NULLS FIRST"}},
+    {"id": "direct-hash-fold:expr-int-as-double", "fixture": "g2expr", "cli": ["query", "--query", "SELECT k, avg(d + a) AS av FROM '{path}' GROUP BY k ORDER BY k NULLS FIRST", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT k, avg(d + a) AS av FROM '{path}' GROUP BY k ORDER BY k NULLS FIRST"}},
+    {"id": "direct-hash-fold:expr-sum-past-int64", "fixture": "g2expr", "cli": ["query", "--query", "SELECT k, sum(p * p) AS s FROM '{path}' GROUP BY k ORDER BY k NULLS FIRST", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT k, sum(p * p) AS s FROM '{path}' GROUP BY k ORDER BY k NULLS FIRST"}},
+    {"id": "direct-hash-fold:having-topk", "fixture": "g2expr", "cli": ["query", "--query", "SELECT k, sum(a) AS s, count(*) AS c FROM '{path}' GROUP BY k HAVING count(*) > 154 ORDER BY s DESC, k LIMIT 5", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT k, sum(a) AS s, count(*) AS c FROM '{path}' GROUP BY k HAVING count(*) > 154 ORDER BY s DESC, k LIMIT 5"}},
+    {"id": "direct-hash-fold:having-expr-topk", "fixture": "g2expr", "cli": ["query", "--query", "SELECT k, sum(a * b) AS s FROM '{path}' GROUP BY k HAVING sum(a * b) < 0 ORDER BY s, k LIMIT 3", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT k, sum(a * b) AS s FROM '{path}' GROUP BY k HAVING sum(a * b) < 0 ORDER BY s, k LIMIT 3"}},
+    {"id": "direct-hash-fold:having-double-nulls", "fixture": "g2expr", "cli": ["query", "--query", "SELECT k, sum(d) AS s, avg(d) AS av FROM '{path}' GROUP BY k HAVING s IS NOT NULL AND av > 0 ORDER BY av DESC, k LIMIT 7", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT k, sum(d) AS s, avg(d) AS av FROM '{path}' GROUP BY k HAVING s IS NOT NULL AND av > 0 ORDER BY av DESC, k LIMIT 7"}},
+    {"id": "direct-hash-fold:having-drops-all-topk", "fixture": "g2expr", "cli": ["query", "--query", "SELECT k, sum(a) AS s FROM '{path}' GROUP BY k HAVING sum(a) > 100000000 ORDER BY s DESC LIMIT 5", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT k, sum(a) AS s FROM '{path}' GROUP BY k HAVING sum(a) > 100000000 ORDER BY s DESC LIMIT 5"}},
+    {"id": "direct-hash-fold:having-drops-all", "fixture": "g2expr", "cli": ["query", "--query", "SELECT k, count(*) AS c, max(a) AS m FROM '{path}' GROUP BY k HAVING count(*) < 0 OR m > 1000 ORDER BY k", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT k, count(*) AS c, max(a) AS m FROM '{path}' GROUP BY k HAVING count(*) < 0 OR m > 1000 ORDER BY k"}},
+    {"id": "direct-hash-fold:having-all-groups", "fixture": "g2expr", "cli": ["query", "--query", "SELECT k, sum(a) AS s, min(d) AS mn FROM '{path}' GROUP BY k HAVING s > 0 ORDER BY k NULLS FIRST", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT k, sum(a) AS s, min(d) AS mn FROM '{path}' GROUP BY k HAVING s > 0 ORDER BY k NULLS FIRST"}},
+    {"id": "direct-hash-fold:expr-mul-overflow", "fixture": "g2expr", "cli": ["query", "--query", "SELECT k, sum(q * q) AS s FROM '{path}' GROUP BY k ORDER BY k", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 16}], "refuse": {"error": "IntegerOverflowMul", "exit": 1, "binder_sql": "SELECT k, sum(q * q) AS s FROM '{path}' GROUP BY k ORDER BY k", "duck_error": "Out of Range Error:"}},
+    {"id": "direct-hash-fold:dbl-tight-budget-forced-no-limit", "fixture": "g2dmem", "cli": ["query", "--query", "SELECT k, sum(d) AS s FROM '{path}' GROUP BY k ORDER BY k", "--summary=json"], "axes": [{"jobs": 1, "max_memory": "256M"}, {"jobs": 4, "max_memory": "256M"}, {"jobs": 16, "max_memory": "256M"}], "oracle": {"compare": "ordered", "sql": "SELECT k, fsum(d) AS s FROM '{path}' GROUP BY k ORDER BY k"}},
+    {"id": "direct-hash-fold:str-int-nulls", "fixture": "g2str", "cli": ["query", "--query", "SELECT s, count(*) AS c, sum(v) AS sv, min(v) AS mn, count(v) AS cv FROM '{path}' GROUP BY s ORDER BY s NULLS FIRST", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT s, count(*) AS c, sum(v) AS sv, min(v) AS mn, count(v) AS cv FROM '{path}' GROUP BY s ORDER BY s NULLS FIRST"}},
+    {"id": "direct-hash-fold:str-double", "fixture": "g2str", "cli": ["query", "--query", "SELECT s, sum(d) AS sd, avg(d) AS ad, count(*) AS c FROM '{path}' GROUP BY s ORDER BY s NULLS FIRST", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT s, sum(d) AS sd, avg(d) AS ad, count(*) AS c FROM '{path}' GROUP BY s ORDER BY s NULLS FIRST"}},
+    {"id": "direct-hash-fold:str-topk-agg", "fixture": "g2str", "cli": ["query", "--query", "SELECT s, sum(v) AS sv FROM '{path}' GROUP BY s ORDER BY sv DESC, s LIMIT 5", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT s, sum(v) AS sv FROM '{path}' GROUP BY s ORDER BY sv DESC, s LIMIT 5"}},
+    {"id": "direct-hash-fold:str-topk-key", "fixture": "g2str", "cli": ["query", "--query", "SELECT s, count(*) AS c FROM '{path}' GROUP BY s ORDER BY s DESC NULLS LAST LIMIT 4", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT s, count(*) AS c FROM '{path}' GROUP BY s ORDER BY s DESC NULLS LAST LIMIT 4"}},
+    {"id": "direct-hash-fold:str-topk-key-nulls-first", "fixture": "g2str", "cli": ["query", "--query", "SELECT s, max(d) AS m FROM '{path}' GROUP BY s ORDER BY s NULLS FIRST LIMIT 3", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT s, max(d) AS m FROM '{path}' GROUP BY s ORDER BY s NULLS FIRST LIMIT 3"}},
+    {"id": "direct-hash-fold:str-having", "fixture": "g2str", "cli": ["query", "--query", "SELECT s, count(*) AS c, sum(v) AS sv FROM '{path}' GROUP BY s HAVING count(*) > 100 ORDER BY s", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT s, count(*) AS c, sum(v) AS sv FROM '{path}' GROUP BY s HAVING count(*) > 100 ORDER BY s"}},
+    {"id": "direct-hash-fold:str-blob-bytes", "fixture": "g2str", "cli": ["query", "--query", "SELECT b, count(*) AS c, sum(v) AS s FROM '{path}' GROUP BY b ORDER BY c DESC, s", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 16}], "same": "non-UTF-8 BLOB keys (0xFF, NUL, a 30-byte spilled key, empty vs NULL): zpq prints them as base64 and DuckDB escaped, so every point is held to the first one's bytes"},
+    {"id": "direct-hash-fold:str-113-byte-keys-budget", "fixture": "g2long", "cli": ["query", "--query", "SELECT s, sum(d) AS t FROM '{path}' GROUP BY s ORDER BY s", "--summary=json"], "axes": [{"jobs": 1, "max_memory": "1500M"}, {"jobs": 4, "max_memory": "1500M"}, {"jobs": 16, "max_memory": "1500M"}], "oracle": {"compare": "ordered", "sql": "SELECT s, fsum(d) AS t FROM '{path}' GROUP BY s ORDER BY s"}},
+    {"id": "direct-hash-fold:str-spilled-unique-folds", "fixture": "g2spill", "cli": ["query", "--query", "SELECT s, sum(v) AS t FROM '{path}' GROUP BY s HAVING sum(v) > 498 ORDER BY s", "--summary=json"], "axes": [{"jobs": 16}, {"jobs": 1}], "oracle": {"compare": "ordered", "sql": "SELECT s, sum(v) AS t FROM '{path}' GROUP BY s HAVING sum(v) > 498 ORDER BY s"}},
+    {"id": "direct-hash-fold:str-spilled-repeated-declines", "fixture": "g2repeat", "cli": ["query", "--query", "SELECT s, sum(v) AS t FROM '{path}' GROUP BY s ORDER BY t DESC, s LIMIT 10", "--summary=json"], "axes": [{"jobs": 16}, {"jobs": 1}], "oracle": {"compare": "ordered", "sql": "SELECT s, sum(v) AS t FROM '{path}' GROUP BY s ORDER BY t DESC, s LIMIT 10"}},
+    {"id": "direct-hash-fold:topk-200k-boundary-ties", "fixture": "g2topk", "cli": ["query", "--query", "SELECT k, count(*) AS c FROM '{path}' GROUP BY k ORDER BY c DESC LIMIT 100 OFFSET 199900", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 16}, {"jobs": 4}], "oracle": {"compare": "tied_rows", "ranks": [1], "sql": "SELECT k, count(*) AS c FROM '{path}' GROUP BY k ORDER BY c DESC LIMIT 100 OFFSET 199900"}},
+    {"id": "direct-hash-fold:topk-200k-key-desc-nulls", "fixture": "g2topk", "cli": ["query", "--query", "SELECT k, count(*) AS c, sum(v) AS s FROM '{path}' GROUP BY k ORDER BY c DESC, k DESC NULLS LAST LIMIT 200000", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 16}, {"jobs": 4}], "oracle": {"compare": "ordered", "sql": "SELECT k, count(*) AS c, sum(v) AS s FROM '{path}' GROUP BY k ORDER BY c DESC, k DESC NULLS LAST LIMIT 200000"}},
+    {"id": "direct-hash-fold:topk-offset-past-old-cap", "fixture": "g2topk", "cli": ["query", "--query", "SELECT k, sum(v) AS s FROM '{path}' GROUP BY k ORDER BY s DESC, k NULLS LAST LIMIT 1000 OFFSET 150000", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 16}, {"jobs": 4}], "oracle": {"compare": "ordered", "sql": "SELECT k, sum(v) AS s FROM '{path}' GROUP BY k ORDER BY s DESC, k NULLS LAST LIMIT 1000 OFFSET 150000"}},
+    {"id": "direct-hash-fold:topk-limit-past-groups", "fixture": "g2topk", "cli": ["query", "--query", "SELECT k2, count(*) AS c FROM '{path}' GROUP BY k2 ORDER BY c DESC, k2 LIMIT 200000", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 16}, {"jobs": 4}], "oracle": {"compare": "ordered", "sql": "SELECT k2, count(*) AS c FROM '{path}' GROUP BY k2 ORDER BY c DESC, k2 LIMIT 200000"}},
+    {"id": "direct-hash-fold:topk-double-bits", "fixture": "g2topk", "cli": ["query", "--query", "SELECT k, count(*) AS c, sum(d) AS sd, avg(d) AS ad FROM '{path}' GROUP BY k ORDER BY sd DESC, k NULLS LAST LIMIT 200000", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT k, count(*) AS c, sum(d) AS sd, avg(d) AS ad FROM '{path}' GROUP BY k ORDER BY sd DESC, k NULLS LAST LIMIT 200000"}},
+    {"id": "direct-hash-fold:topk-budget-160m", "fixture": "g2topk", "max_memory": "160M", "cli": ["query", "--query", "SELECT k, count(*) AS c, sum(d) AS sd, avg(d) AS ad FROM '{path}' GROUP BY k ORDER BY sd DESC, k NULLS LAST LIMIT 200000", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT k, count(*) AS c, sum(d) AS sd, avg(d) AS ad FROM '{path}' GROUP BY k ORDER BY sd DESC, k NULLS LAST LIMIT 200000"}},
+    {"id": "direct-hash-fold:topk-budget-112m", "fixture": "g2topk", "max_memory": "112M", "sql": "SELECT k, count(*) AS c, sum(d) AS sd, avg(d) AS ad FROM '{path}' GROUP BY k ORDER BY sd DESC, k NULLS LAST LIMIT 200000", "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT k, count(*) AS c, sum(d) AS sd, avg(d) AS ad FROM '{path}' GROUP BY k ORDER BY sd DESC, k NULLS LAST LIMIT 200000"}},
+    {"id": "direct-hash-fold:dec-expr-revenue", "fixture": "g2decx", "cli": ["query", "--query", "SELECT k, sum(p * (1 - disc)) AS r, count(p * 2) AS n FROM '{path}' GROUP BY k ORDER BY r DESC NULLS LAST, k NULLS FIRST LIMIT 25", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 16}, {"jobs": 4}], "oracle": {"compare": "ordered", "sql": "SELECT k, sum(p * (1 - disc)) AS r, count(p * 2) AS n FROM '{path}' GROUP BY k ORDER BY r DESC NULLS LAST, k NULLS FIRST LIMIT 25"}},
+    {"id": "direct-hash-fold:dec-expr-avg-topk", "fixture": "g2decx", "cli": ["query", "--query", "SELECT k, avg(p * (1 - disc)) AS ar FROM '{path}' GROUP BY k ORDER BY ar DESC NULLS LAST, k NULLS FIRST LIMIT 25", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 16}, {"jobs": 4}], "oracle": {"compare": "ordered", "sql": "SELECT k, CAST(ds(avg_u(sum(un(p * (1 - disc))), count(p * (1 - disc)), 4), 8) AS DECIMAL(38,8)) AS ar FROM '{path}' GROUP BY k ORDER BY ar DESC NULLS LAST, k NULLS FIRST LIMIT 25", "setup": "avg_exact"}},
+    {"id": "direct-hash-fold:dec-expr-half", "fixture": "g2decx", "cli": ["query", "--query", "SELECT k, sum(a * 0.5) AS h, count(*) AS c FROM '{path}' GROUP BY k ORDER BY k NULLS FIRST", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 16}, {"jobs": 4}], "oracle": {"compare": "ordered", "sql": "SELECT k, sum(a * 0.5) AS h, count(*) AS c FROM '{path}' GROUP BY k ORDER BY k NULLS FIRST"}},
+    {"id": "direct-hash-fold:dec-expr-past-i64", "fixture": "g2decx", "cli": ["query", "--query", "SELECT k, sum(CAST(big AS DECIMAL(38,0)) * 100000) AS s, count(*) AS c FROM '{path}' GROUP BY k ORDER BY k NULLS FIRST", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 16}, {"jobs": 4}], "oracle": {"compare": "ordered", "sql": "SELECT k, sum(CAST(big AS DECIMAL(38,0)) * 100000) AS s, count(*) AS c FROM '{path}' GROUP BY k ORDER BY k NULLS FIRST"}},
+    {"id": "direct-hash-fold:nulls-first-sum-offset", "fixture": "g2decx", "cli": ["query", "--query", "SELECT k, sum(v) AS s FROM '{path}' GROUP BY k ORDER BY s DESC NULLS FIRST, k NULLS FIRST LIMIT 40 OFFSET 3", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 16}, {"jobs": 4}], "oracle": {"compare": "ordered", "sql": "SELECT k, sum(v) AS s FROM '{path}' GROUP BY k ORDER BY s DESC NULLS FIRST, k NULLS FIRST LIMIT 40 OFFSET 3"}},
+    {"id": "direct-hash-fold:nulls-first-key-topk", "fixture": "g2topk", "cli": ["query", "--query", "SELECT k, count(*) AS c FROM '{path}' GROUP BY k ORDER BY k ASC NULLS FIRST, c LIMIT 150000", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 16}, {"jobs": 4}], "oracle": {"compare": "ordered", "sql": "SELECT k, count(*) AS c FROM '{path}' GROUP BY k ORDER BY k ASC NULLS FIRST, c LIMIT 150000"}},
+    {"id": "direct-hash-fold:dbl2-specials", "fixture": "g2dbl2", "cli": ["query", "--query", "SELECT k, count(*) AS c, count(d) AS cd, sum(d) AS sd, avg(d) AS ad, count(e) AS ce, sum(e) AS se, avg(e) AS ae FROM '{path}' GROUP BY k ORDER BY k NULLS FIRST", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 2}, {"jobs": 4}, {"jobs": 16}, {"jobs": 16, "force": {"ZPQ_HW_L2_BYTES": "65536"}}], "oracle": {"compare": "ordered", "sql": "SELECT k, count(*) AS c, count(d) AS cd, fsum(d) AS sd, fsum(d) / NULLIF(count(d), 0) AS ad, count(e) AS ce, fsum(e) AS se, fsum(e) / NULLIF(count(e), 0) AS ae FROM '{path}' GROUP BY k ORDER BY k NULLS FIRST"}},
+    {"id": "direct-hash-fold:dbl2-expr-topk", "fixture": "g2dbl2", "cli": ["query", "--query", "SELECT k, sum(d) AS sd, sum(e * 2) AS s2 FROM '{path}' WHERE k >= 8 GROUP BY k ORDER BY s2 DESC, k LIMIT 4", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 2}, {"jobs": 4}, {"jobs": 16}, {"jobs": 16, "force": {"ZPQ_HW_L2_BYTES": "65536"}}], "oracle": {"compare": "ordered", "sql": "SELECT k, fsum(d) AS sd, fsum(e * 2) AS s2 FROM '{path}' WHERE k >= 8 GROUP BY k ORDER BY s2 DESC, k LIMIT 4"}},
+    {"id": "direct-hash-fold:dbl2-topk-200k", "fixture": "g2topk", "cli": ["query", "--query", "SELECT k, sum(d) AS sd, sum(d * 2 + 1) AS s2, count(*) AS c FROM '{path}' GROUP BY k ORDER BY s2 DESC, k NULLS LAST LIMIT 200000", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}, {"jobs": 16, "force": {"ZPQ_HW_L2_BYTES": "65536"}}], "oracle": {"compare": "ordered", "sql": "SELECT k, fsum(d) AS sd, fsum(d * 2 + 1) AS s2, count(*) AS c FROM '{path}' GROUP BY k ORDER BY s2 DESC, k NULLS LAST LIMIT 200000"}},
+    {"id": "direct-hash-fold:dbl3-sums-fold", "fixture": "g2dbl2", "cli": ["query", "--query", "SELECT k, sum(d) AS sd, sum(e) AS se, sum(d + e) AS sde FROM '{path}' WHERE k >= 8 GROUP BY k ORDER BY k", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 2}, {"jobs": 4}, {"jobs": 16}, {"jobs": 16, "force": {"ZPQ_HW_L2_BYTES": "65536"}}], "oracle": {"compare": "ordered", "sql": "SELECT k, fsum(d) AS sd, fsum(e) AS se, fsum(d + e) AS sde FROM '{path}' WHERE k >= 8 GROUP BY k ORDER BY k"}},
+    {"id": "direct-hash-fold:dbl4-specials", "fixture": "g2dbl4", "cli": ["query", "--query", "SELECT k, count(*) AS c, sum(d) AS sd, sum(e) AS se, sum(f) AS sf, sum(g) AS sg, avg(d) AS ad, count(g) AS cg FROM '{path}' GROUP BY k ORDER BY k NULLS FIRST", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 2}, {"jobs": 4}, {"jobs": 16}, {"jobs": 16, "force": {"ZPQ_HW_L2_BYTES": "65536"}}], "oracle": {"compare": "ordered", "sql": "SELECT k, count(*) AS c, fsum(d) AS sd, fsum(e) AS se, fsum(f) AS sf, fsum(g) AS sg, fsum(d) / NULLIF(count(d), 0) AS ad, count(g) AS cg FROM '{path}' GROUP BY k ORDER BY k NULLS FIRST"}},
+    {"id": "direct-hash-fold:dbl3-specials", "fixture": "g2dbl4", "cli": ["query", "--query", "SELECT k, sum(d) AS sd, sum(e) AS se, avg(f) AS af, count(f) AS cf FROM '{path}' GROUP BY k ORDER BY k NULLS FIRST", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 2}, {"jobs": 4}, {"jobs": 16}, {"jobs": 16, "force": {"ZPQ_HW_L2_BYTES": "65536"}}], "oracle": {"compare": "ordered", "sql": "SELECT k, fsum(d) AS sd, fsum(e) AS se, fsum(f) / NULLIF(count(f), 0) AS af, count(f) AS cf FROM '{path}' GROUP BY k ORDER BY k NULLS FIRST"}},
+    {"id": "direct-hash-fold:dbl3-expr-topk", "fixture": "g2dbl4", "cli": ["query", "--query", "SELECT k, sum(d) AS sd, sum(e) AS se, sum(f * 2 - g) AS x FROM '{path}' WHERE k >= 8 GROUP BY k ORDER BY x DESC, k LIMIT 4", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 2}, {"jobs": 4}, {"jobs": 16}, {"jobs": 16, "force": {"ZPQ_HW_L2_BYTES": "65536"}}], "oracle": {"compare": "ordered", "sql": "SELECT k, fsum(d) AS sd, fsum(e) AS se, fsum(f * 2 - g) AS x FROM '{path}' WHERE k >= 8 GROUP BY k ORDER BY x DESC, k LIMIT 4"}},
+    {"id": "direct-hash-fold:dbl5-expr-folds", "fixture": "g2dbl4", "cli": ["query", "--query", "SELECT k, sum(d) AS sd, sum(e) AS se, sum(f) AS sf, sum(g) AS sg, sum(d + g) AS sdg FROM '{path}' WHERE k >= 8 GROUP BY k ORDER BY k", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 2}, {"jobs": 4}, {"jobs": 16}, {"jobs": 16, "force": {"ZPQ_HW_L2_BYTES": "65536"}}], "oracle": {"compare": "ordered", "sql": "SELECT k, fsum(d) AS sd, fsum(e) AS se, fsum(f) AS sf, fsum(g) AS sg, fsum(d + g) AS sdg FROM '{path}' WHERE k >= 8 GROUP BY k ORDER BY k"}},
+    {"id": "direct-hash-fold:incumbent-dbl-cut-ties", "fixture": "g2topk", "cli": ["query", "--query", "SELECT k, sum(d) AS s FROM '{path}' GROUP BY k ORDER BY s DESC LIMIT 100 OFFSET 50", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}], "oracle": {"compare": "tied_rows", "ranks": [1], "sql": "SELECT k, fsum(d) AS s FROM '{path}' GROUP BY k ORDER BY s DESC LIMIT 100 OFFSET 50"}},
+    {"id": "direct-hash-fold:incumbent-dbl-cut-key", "fixture": "g2topk", "cli": ["query", "--query", "SELECT k, sum(d) AS s, count(*) AS c FROM '{path}' GROUP BY k ORDER BY s ASC, k DESC NULLS LAST LIMIT 1000", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT k, fsum(d) AS s, count(*) AS c FROM '{path}' GROUP BY k ORDER BY s ASC, k DESC NULLS LAST LIMIT 1000"}},
+    {"id": "direct-hash-fold:incumbent-dbl-cut-sum-specials", "fixture": "g2dbl2", "cli": ["query", "--query", "SELECT k, sum(d) AS sd, sum(e) AS se FROM '{path}' GROUP BY k ORDER BY sd DESC, k LIMIT 6", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT k, fsum(d) AS sd, fsum(e) AS se FROM '{path}' GROUP BY k ORDER BY sd DESC, k LIMIT 6"}},
+    {"id": "direct-hash-fold:incumbent-dbl-cut-minmax-specials", "fixture": "g2dbl2", "cli": ["query", "--query", "SELECT k, min(e) AS mn, max(d) AS mx FROM '{path}' GROUP BY k ORDER BY mn ASC, k LIMIT 5", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT k, min(e) AS mn, max(d) AS mx FROM '{path}' GROUP BY k ORDER BY mn ASC, k LIMIT 5"}},
+    {"id": "direct-hash-fold:incumbent-dbl-cut-avg", "fixture": "g2dbl2", "cli": ["query", "--query", "SELECT k, avg(d) AS ad, count(d) AS cd FROM '{path}' GROUP BY k ORDER BY ad DESC, k LIMIT 7", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT k, fsum(d) / NULLIF(count(d), 0) AS ad, count(d) AS cd FROM '{path}' GROUP BY k ORDER BY ad DESC, k LIMIT 7"}},
+    {"id": "direct-hash-fold:key-cut-asc-offset", "fixture": "g2topk", "cli": ["query", "--query", "SELECT k, count(*) AS c, sum(v) AS s FROM '{path}' GROUP BY k ORDER BY k LIMIT 1000 OFFSET 100", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT k, count(*) AS c, sum(v) AS s FROM '{path}' GROUP BY k ORDER BY k LIMIT 1000 OFFSET 100"}},
+    {"id": "direct-hash-fold:key-cut-desc-nulls-last", "fixture": "g2topk", "cli": ["query", "--query", "SELECT k, count(*) AS c FROM '{path}' GROUP BY k ORDER BY k DESC NULLS LAST LIMIT 500", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT k, count(*) AS c FROM '{path}' GROUP BY k ORDER BY k DESC NULLS LAST LIMIT 500"}},
+    {"id": "direct-hash-fold:key-cut-desc-reaches-null", "fixture": "g2decx", "cli": ["query", "--query", "SELECT k, count(*) AS c, sum(a) AS s FROM '{path}' GROUP BY k ORDER BY k DESC LIMIT 300 OFFSET 1", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT k, count(*) AS c, sum(a) AS s FROM '{path}' GROUP BY k ORDER BY k DESC LIMIT 300 OFFSET 1"}},
+    {"id": "direct-hash-fold:key-cut-partial-key-ties", "fixture": "g2decx", "cli": ["query", "--query", "SELECT v, k, count(*) AS c FROM '{path}' GROUP BY v, k ORDER BY v LIMIT 50 OFFSET 10", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}], "oracle": {"compare": "tied_rows", "sql": "SELECT v, k, count(*) AS c FROM '{path}' GROUP BY v, k ORDER BY v LIMIT 50 OFFSET 10", "ranks": [0]}},
+    {"id": "direct-hash-fold:key-cut-two-keys", "fixture": "g2topk", "cli": ["query", "--query", "SELECT k2, k, count(*) AS c FROM '{path}' GROUP BY k2, k ORDER BY k2 DESC, k NULLS LAST LIMIT 2000", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT k2, k, count(*) AS c FROM '{path}' GROUP BY k2, k ORDER BY k2 DESC, k NULLS LAST LIMIT 2000"}},
+    {"id": "direct-hash-fold:key-cut-double-payload", "fixture": "g2topk", "cli": ["query", "--query", "SELECT k, sum(d) AS sd, count(*) AS c FROM '{path}' GROUP BY k ORDER BY k DESC NULLS LAST LIMIT 100", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT k, fsum(d) AS sd, count(*) AS c FROM '{path}' GROUP BY k ORDER BY k DESC NULLS LAST LIMIT 100"}},
+    {"id": "direct-hash-fold:key-cut-string-key", "fixture": "g2long", "cli": ["query", "--query", "SELECT s, count(*) AS c, sum(v) AS t FROM '{path}' GROUP BY s ORDER BY s DESC LIMIT 50", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT s, count(*) AS c, sum(v) AS t FROM '{path}' GROUP BY s ORDER BY s DESC LIMIT 50"}},
+    {"id": "direct-hash-fold:key-cut-distinct-payload", "fixture": "g2decx", "cli": ["query", "--query", "SELECT k, count(*) AS c, count(DISTINCT v) AS dv FROM '{path}' GROUP BY k ORDER BY k LIMIT 40 OFFSET 7", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT k, count(*) AS c, count(DISTINCT v) AS dv FROM '{path}' GROUP BY k ORDER BY k LIMIT 40 OFFSET 7"}},
+    {"id": "direct-hash-fold:key-cut-nulls-first-uncut", "fixture": "g2decx", "cli": ["query", "--query", "SELECT k, count(*) AS c FROM '{path}' GROUP BY k ORDER BY k NULLS FIRST LIMIT 5", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT k, count(*) AS c FROM '{path}' GROUP BY k ORDER BY k NULLS FIRST LIMIT 5"}},
+    {"id": "direct-hash-fold:lanes-many-nulls", "fixture": "g2expr", "cli": ["query", "--query", "SELECT k, sum(a) AS sa, sum(b) AS sb, sum(a * 2) AS s2, sum(a * 3) AS s3, sum(a + b) AS sab, min(b) AS mb, max(a) AS xa, count(b) AS cb FROM '{path}' GROUP BY k ORDER BY k NULLS FIRST", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT k, sum(a) AS sa, sum(b) AS sb, sum(a * 2) AS s2, sum(a * 3) AS s3, sum(a + b) AS sab, min(b) AS mb, max(a) AS xa, count(b) AS cb FROM '{path}' GROUP BY k ORDER BY k NULLS FIRST"}},
+    {"id": "direct-hash-fold:lanes-five-topk", "fixture": "g2topk", "cli": ["query", "--query", "SELECT k, sum(v) AS s1, sum(v * 2) AS s2, sum(v + 1) AS s3, sum(k2) AS s4, sum(v - k2) AS s5, count(*) AS c FROM '{path}' GROUP BY k ORDER BY s1 DESC, k NULLS LAST LIMIT 1000", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT k, sum(v) AS s1, sum(v * 2) AS s2, sum(v + 1) AS s3, sum(k2) AS s4, sum(v - k2) AS s5, count(*) AS c FROM '{path}' GROUP BY k ORDER BY s1 DESC, k NULLS LAST LIMIT 1000"}},
+    {"id": "direct-hash-fold:lanes-three-past-i64", "fixture": "g2expr", "cli": ["query", "--query", "SELECT k, sum(a) AS sa, sum(b) AS sb, sum(p * p) AS pp FROM '{path}' GROUP BY k ORDER BY k NULLS FIRST", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT k, sum(a) AS sa, sum(b) AS sb, sum(p * p) AS pp FROM '{path}' GROUP BY k ORDER BY k NULLS FIRST"}},
+    {"id": "direct-hash-fold:dbl5-specials", "fixture": "g2dbl4", "cli": ["query", "--query", "SELECT k, sum(d) AS s0, sum(e) AS s1, sum(f) AS s2, sum(g) AS s3, sum(d * 2) AS s4 FROM '{path}' GROUP BY k ORDER BY k NULLS FIRST", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}, {"jobs": 16, "force": {"ZPQ_HW_L2_BYTES": "65536"}}], "oracle": {"compare": "ordered", "sql": "SELECT k, fsum(d) AS s0, fsum(e) AS s1, fsum(f) AS s2, fsum(g) AS s3, fsum(d * 2) AS s4 FROM '{path}' GROUP BY k ORDER BY k NULLS FIRST"}},
+    {"id": "direct-hash-fold:dbl8-specials", "fixture": "g2dbl4", "cli": ["query", "--query", "SELECT k, sum(d) AS s0, sum(e) AS s1, sum(f) AS s2, sum(g) AS s3, sum(d * 2) AS s4, sum(e + f) AS s5, sum(g - d) AS s6, sum(d * e) AS s7 FROM '{path}' GROUP BY k ORDER BY k NULLS FIRST", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}, {"jobs": 16, "force": {"ZPQ_HW_L2_BYTES": "65536"}}], "oracle": {"compare": "ordered", "sql": "SELECT k, fsum(d) AS s0, fsum(e) AS s1, fsum(f) AS s2, fsum(g) AS s3, fsum(d * 2) AS s4, fsum(e + f) AS s5, fsum(g - d) AS s6, fsum(d * e) AS s7 FROM '{path}' GROUP BY k ORDER BY k NULLS FIRST"}},
+    {"id": "direct-hash-fold:dbl9-falls-back", "fixture": "g2dbl4", "cli": ["query", "--query", "SELECT k, sum(d) AS s0, sum(e) AS s1, sum(f) AS s2, sum(g) AS s3, sum(d * 2) AS s4, sum(e + f) AS s5, sum(g - d) AS s6, sum(d * e) AS s7, sum(f * g) AS s8 FROM '{path}' GROUP BY k ORDER BY k NULLS FIRST", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}, {"jobs": 16, "force": {"ZPQ_HW_L2_BYTES": "65536"}}], "oracle": {"compare": "ordered", "sql": "SELECT k, fsum(d) AS s0, fsum(e) AS s1, fsum(f) AS s2, fsum(g) AS s3, fsum(d * 2) AS s4, fsum(e + f) AS s5, fsum(g - d) AS s6, fsum(d * e) AS s7, fsum(f * g) AS s8 FROM '{path}' GROUP BY k ORDER BY k NULLS FIRST"}},
+    {"id": "direct-hash-fold:band-dbl-incumbent-larger", "fixture": "g2band", "max_memory": "384M", "cli": ["query", "--query", "SELECT k, count(*) AS c, sum(d) AS sd, avg(d) AS ad, count(d) AS cd FROM '{path}' GROUP BY k ORDER BY k NULLS FIRST", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT k, count(*) AS c, sum(d) AS sd, avg(d) AS ad, count(d) AS cd FROM '{path}' GROUP BY k ORDER BY k NULLS FIRST"}},
+    {"id": "direct-hash-fold:band-int-incumbent-larger", "fixture": "g2band", "max_memory": "512M", "cli": ["query", "--query", "SELECT k, sum(v) AS sv, min(v) AS mn, max(v) AS mx, count(v) AS cv, avg(v) AS av FROM '{path}' GROUP BY k ORDER BY k NULLS FIRST", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT k, sum(v) AS sv, min(v) AS mn, max(v) AS mx, count(v) AS cv, avg(v) AS av FROM '{path}' GROUP BY k ORDER BY k NULLS FIRST"}},
+    {"id": "direct-hash-fold:band-past-i64-falls-back", "fixture": "g2band", "max_memory": "384M", "cli": ["query", "--query", "SELECT k, sum(w) AS sw, sum(v) AS sv, count(*) AS c FROM '{path}' GROUP BY k ORDER BY k NULLS FIRST", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT k, sum(w) AS sw, sum(v) AS sv, count(*) AS c FROM '{path}' GROUP BY k ORDER BY k NULLS FIRST"}},
+    {"id": "direct-hash-fold:shared-strings-first", "fixture": "g2strrep", "cli": ["query", "--query", "SELECT s, sum(v) AS sv, count(*) AS c FROM '{path}' GROUP BY s ORDER BY sv DESC, s LIMIT 20", "--summary=json"], "axes": [{"jobs": 16, "max_memory": "160M"}, {"jobs": 16, "max_memory": "200M"}, {"jobs": 1, "max_memory": "112M"}], "oracle": {"compare": "ordered", "sql": "SELECT s, sum(v) AS sv, count(*) AS c FROM '{path}' GROUP BY s ORDER BY sv DESC, s LIMIT 20"}},
+    {"id": "direct-hash-fold:margin-sketch", "fixture": "g2sketch", "cli": ["query", "--query", "SELECT k, count(*) AS c, sum(v) AS sv FROM '{path}' WHERE v >= 0 GROUP BY k ORDER BY c DESC, k ASC LIMIT 10", "--summary=json"], "axes": [{"jobs": 1, "max_memory": "64M"}], "oracle": {"compare": "ordered", "sql": "SELECT k, count(*) AS c, sum(v) AS sv FROM '{path}' WHERE v >= 0 GROUP BY k ORDER BY c DESC, k ASC LIMIT 10"}},
+    {"id": "direct-hash-fold:mix-specials-minmax", "fixture": "g2dbl4", "cli": ["query", "--query", "SELECT k, count(*) AS c, sum(d) AS sd, min(e) AS mn, max(f) AS mx, sum(k) AS sk, avg(g) AS ag, count(e) AS ce FROM '{path}' GROUP BY k ORDER BY k NULLS FIRST", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 2}, {"jobs": 4}, {"jobs": 16}, {"jobs": 16, "force": {"ZPQ_HW_L2_BYTES": "65536"}}], "oracle": {"compare": "ordered", "sql": "SELECT k, count(*) AS c, fsum(d) AS sd, min(e) AS mn, max(f) AS mx, sum(k) AS sk, fsum(g) / NULLIF(count(g), 0) AS ag, count(e) AS ce FROM '{path}' GROUP BY k ORDER BY k NULLS FIRST"}},
+    {"id": "direct-hash-fold:mix-null-groups", "fixture": "g2band", "cli": ["query", "--query", "SELECT k, count(*) AS c, sum(v) AS sv, avg(v) AS av, count(v) AS cv, max(v) AS xv, sum(d) AS sd, avg(d) AS ad, count(d) AS cd FROM '{path}' GROUP BY k ORDER BY k NULLS FIRST", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 2}, {"jobs": 4}, {"jobs": 16}, {"jobs": 16, "force": {"ZPQ_HW_L2_BYTES": "65536"}}], "oracle": {"compare": "ordered", "sql": "SELECT k, count(*) AS c, sum(v) AS sv, avg(v) AS av, count(v) AS cv, max(v) AS xv, fsum(d) AS sd, fsum(d) / NULLIF(count(d), 0) AS ad, count(d) AS cd FROM '{path}' GROUP BY k ORDER BY k NULLS FIRST"}},
+    {"id": "direct-hash-fold:mix-eight-lanes-topk", "fixture": "g2band", "cli": ["query", "--query", "SELECT k, sum(d) AS s0, sum(d * 2) AS s1, sum(v) AS s2, sum(v * 3) AS s3, min(v) AS s4, max(v) AS s5, min(d) AS s6, max(d) AS s7, sum(v + 1) AS s8, count(*) AS c FROM '{path}' GROUP BY k ORDER BY s0 DESC NULLS LAST, k NULLS FIRST LIMIT 500", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 2}, {"jobs": 4}, {"jobs": 16}, {"jobs": 16, "force": {"ZPQ_HW_L2_BYTES": "65536"}}], "oracle": {"compare": "ordered", "sql": "SELECT k, fsum(d) AS s0, fsum(d * 2) AS s1, sum(v) AS s2, sum(v * 3) AS s3, min(v) AS s4, max(v) AS s5, min(d) AS s6, max(d) AS s7, sum(v + 1) AS s8, count(*) AS c FROM '{path}' GROUP BY k ORDER BY s0 DESC NULLS LAST, k NULLS FIRST LIMIT 500"}},
+    {"id": "direct-hash-fold:mix-two-keys", "fixture": "g2topk", "cli": ["query", "--query", "SELECT k, k2, sum(v) AS sv, sum(d) AS sd, max(d) AS xd FROM '{path}' GROUP BY k, k2 ORDER BY sd DESC, k NULLS FIRST, k2 LIMIT 1000", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 2}, {"jobs": 4}, {"jobs": 16}, {"jobs": 16, "force": {"ZPQ_HW_L2_BYTES": "65536"}}], "oracle": {"compare": "ordered", "sql": "SELECT k, k2, sum(v) AS sv, fsum(d) AS sd, max(d) AS xd FROM '{path}' GROUP BY k, k2 ORDER BY sd DESC, k NULLS FIRST, k2 LIMIT 1000"}},
+    {"id": "direct-hash-fold:mix-string-key", "fixture": "g2long", "cli": ["query", "--query", "SELECT s, count(*) AS c, sum(v) AS sv, sum(d) AS sd, min(v) AS mv FROM '{path}' GROUP BY s ORDER BY sd DESC, s LIMIT 1000", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 2}, {"jobs": 4}, {"jobs": 16}, {"jobs": 16, "force": {"ZPQ_HW_L2_BYTES": "65536"}}], "oracle": {"compare": "ordered", "sql": "SELECT s, count(*) AS c, sum(v) AS sv, fsum(d) AS sd, min(v) AS mv FROM '{path}' GROUP BY s ORDER BY sd DESC, s LIMIT 1000"}},
+    {"id": "direct-hash-fold:mix-lane-overflow-falls-back", "fixture": "g2expr", "cli": ["query", "--query", "SELECT k, sum(p * p) AS pp, sum(d) AS sd FROM '{path}' GROUP BY k ORDER BY k NULLS FIRST", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 2}, {"jobs": 4}, {"jobs": 16}, {"jobs": 16, "force": {"ZPQ_HW_L2_BYTES": "65536"}}], "oracle": {"compare": "ordered", "sql": "SELECT k, sum(p * p) AS pp, fsum(d) AS sd FROM '{path}' GROUP BY k ORDER BY k NULLS FIRST"}},
+    {"id": "direct-hash-fold:mix-wide-lane-declines", "fixture": "g2band", "cli": ["query", "--query", "SELECT k, sum(w) AS sw, sum(d) AS sd FROM '{path}' GROUP BY k ORDER BY k NULLS FIRST", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 2}, {"jobs": 4}, {"jobs": 16}, {"jobs": 16, "force": {"ZPQ_HW_L2_BYTES": "65536"}}], "oracle": {"compare": "ordered", "sql": "SELECT k, sum(w) AS sw, fsum(d) AS sd FROM '{path}' GROUP BY k ORDER BY k NULLS FIRST"}},
+    {"id": "direct-hash-fold:hi-6aggs-mix4", "fixture": "g2flt", "cli": ["query", "--query", "SELECT k, count(*) AS c, sum(d) AS sf, avg(db) AS af, min(d) AS mn, max(db) AS mx, sum(dec18) AS sd FROM '{path}' GROUP BY k ORDER BY k", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT k, count(*) AS c, fsum(d) AS sf, fsum(db) / NULLIF(count(db), 0) AS af, min(d) AS mn, max(db) AS mx, sum(dec18) AS sd FROM '{path}' GROUP BY k ORDER BY k"}},
+    {"id": "direct-hash-fold:filter-int-count-star", "fixture": "g2flt", "cli": ["query", "--query", "SELECT kn, count(*) AS tot, count(*) FILTER (WHERE flt > 1) AS cf, count(v) FILTER (WHERE flt > 1) AS cv, sum(v) FILTER (WHERE flt > 1) AS sv, avg(v) FILTER (WHERE flt > 1) AS av, min(v) FILTER (WHERE flt > 1) AS mn, max(v) FILTER (WHERE flt > 1) AS mx FROM '{path}' GROUP BY kn ORDER BY kn NULLS FIRST", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT kn, count(*) AS tot, count(*) FILTER (WHERE flt > 1) AS cf, count(v) FILTER (WHERE flt > 1) AS cv, sum(v) FILTER (WHERE flt > 1) AS sv, avg(v) FILTER (WHERE flt > 1) AS av, min(v) FILTER (WHERE flt > 1) AS mn, max(v) FILTER (WHERE flt > 1) AS mx FROM '{path}' GROUP BY kn ORDER BY kn NULLS FIRST"}},
+    {"id": "direct-hash-fold:filter-all-false-and-nulls", "fixture": "g2flt", "cli": ["query", "--query", "SELECT kn, count(*) FILTER (WHERE flt > 99) AS cf, count(v) FILTER (WHERE flt > 99) AS cv, sum(v) FILTER (WHERE flt > 99) AS sv, avg(v) FILTER (WHERE flt > 99) AS av, min(v) FILTER (WHERE flt > 99) AS mn, max(v) FILTER (WHERE flt > 99) AS mx, count(*) FILTER (WHERE flt IS NULL) AS cn FROM '{path}' GROUP BY kn ORDER BY kn NULLS FIRST", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT kn, count(*) FILTER (WHERE flt > 99) AS cf, count(v) FILTER (WHERE flt > 99) AS cv, sum(v) FILTER (WHERE flt > 99) AS sv, avg(v) FILTER (WHERE flt > 99) AS av, min(v) FILTER (WHERE flt > 99) AS mn, max(v) FILTER (WHERE flt > 99) AS mx, count(*) FILTER (WHERE flt IS NULL) AS cn FROM '{path}' GROUP BY kn ORDER BY kn NULLS FIRST"}},
+    {"id": "direct-hash-fold:filter-outer-where-and-expr-div0", "fixture": "g2flt", "cli": ["query", "--query", "SELECT kn, sum(100 // denom) FILTER (WHERE denom <> 0) AS sdiv, count(*) FILTER (WHERE denom > 1) AS cd FROM '{path}' WHERE k <> 5 GROUP BY kn ORDER BY kn NULLS FIRST", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT kn, sum(CASE WHEN denom <> 0 THEN 100 // denom END) AS sdiv, count(*) FILTER (WHERE denom > 1) AS cd FROM '{path}' WHERE k <> 5 GROUP BY kn ORDER BY kn NULLS FIRST"}},
+    {"id": "direct-hash-fold:filter-dbl-det", "fixture": "g2flt", "cli": ["query", "--query", "SELECT k, count(*) FILTER (WHERE flt > 1) AS cf, count(d) FILTER (WHERE flt > 1) AS cd, sum(d) FILTER (WHERE flt > 1) AS sd, avg(db) FILTER (WHERE flt > 1) AS ab FROM '{path}' GROUP BY k ORDER BY k", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}, {"jobs": 16, "force": {"ZPQ_HW_L2_BYTES": "0"}}], "oracle": {"compare": "ordered", "sql": "SELECT k, count(*) FILTER (WHERE flt > 1) AS cf, count(d) FILTER (WHERE flt > 1) AS cd, fsum(d) FILTER (WHERE flt > 1) AS sd, fsum(db) FILTER (WHERE flt > 1) / NULLIF(count(db) FILTER (WHERE flt > 1), 0) AS ab FROM '{path}' GROUP BY k ORDER BY k"}},
+    {"id": "direct-hash-fold:filter-dec-narrow", "fixture": "g2flt", "cli": ["query", "--query", "SELECT kn, sum(dec9) FILTER (WHERE flt > 0) AS s9, avg(dec18) FILTER (WHERE flt > 1) AS a18 FROM '{path}' GROUP BY kn ORDER BY kn NULLS FIRST", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT kn, sum(dec9) FILTER (WHERE flt > 0) AS s9, CAST(ds(avg_u(sum(un(dec18)) FILTER (WHERE flt > 1), count(dec18) FILTER (WHERE flt > 1), 4), 8) AS DECIMAL(38,8)) AS a18 FROM '{path}' GROUP BY kn ORDER BY kn NULLS FIRST", "setup": "avg_exact"}},
+    {"id": "direct-hash-fold:filter-dec38-decline", "fixture": "g2flt", "cli": ["query", "--query", "SELECT kn, sum(dec38) FILTER (WHERE flt > 0) AS s38 FROM '{path}' GROUP BY kn ORDER BY kn NULLS FIRST", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT kn, sum(dec38) FILTER (WHERE flt > 0) AS s38 FROM '{path}' GROUP BY kn ORDER BY kn NULLS FIRST"}},
+    {"id": "direct-hash-fold:filter-uint64-decline", "fixture": "g2flt", "cli": ["query", "--query", "SELECT k, count(*) AS c, sum(u64v) FILTER (WHERE flt > 1) AS su64 FROM '{path}' GROUP BY k ORDER BY k", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT k, count(*) AS c, sum(u64v) FILTER (WHERE flt > 1) AS su64 FROM '{path}' GROUP BY k ORDER BY k"}},
+    {"id": "direct-hash-fold:filter-uint32-decline", "fixture": "g2flt", "cli": ["query", "--query", "SELECT k, sum(u32v) FILTER (WHERE flt > 1) AS su32 FROM '{path}' GROUP BY k ORDER BY k", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT k, sum(u32v) FILTER (WHERE flt > 1) AS su32 FROM '{path}' GROUP BY k ORDER BY k"}},
+    {"id": "direct-hash-fold:unfiltered-unsigned-keep-u64sum", "fixture": "g2flt", "cli": ["query", "--query", "SELECT k, count(*) AS c, sum(u64v) AS su64 FROM '{path}' GROUP BY k ORDER BY k", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT k, count(*) AS c, sum(u64v) AS su64 FROM '{path}' GROUP BY k ORDER BY k"}},
+    {"id": "direct-hash-fold:unfiltered-unsigned-keep-u32", "fixture": "g2flt", "cli": ["query", "--query", "SELECT k, sum(u32v) AS su32, max(u32v) AS xu32 FROM '{path}' GROUP BY k ORDER BY k", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT k, sum(u32v) AS su32, max(u32v) AS xu32 FROM '{path}' GROUP BY k ORDER BY k"}},
+    {"id": "direct-hash-fold:unfiltered-unsigned-keep-u64minmax", "fixture": "g2flt", "cli": ["query", "--query", "SELECT k, min(u64v) AS mn64, max(u64v) AS mx64 FROM '{path}' GROUP BY k ORDER BY k", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT k, min(u64v) AS mn64, max(u64v) AS mx64 FROM '{path}' GROUP BY k ORDER BY k"}},
+    {"id": "direct-hash-fold:filter-temporal-f32", "fixture": "g2flt", "cli": ["query", "--query", "SELECT kn, min(dt) FILTER (WHERE flt > 0) AS mdt, max(ts) FILTER (WHERE flt > 0) AS xts, min(tstz) FILTER (WHERE flt > 0) AS mtz, min(f32v) FILTER (WHERE flt > 0) AS mf32, max(f32v) FILTER (WHERE flt > 0) AS xf32 FROM '{path}' GROUP BY kn ORDER BY kn NULLS FIRST", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT kn, date_diff('day', DATE '1970-01-01', min(dt) FILTER (WHERE flt > 0)) AS mdt, epoch_us(max(ts) FILTER (WHERE flt > 0)) AS xts, epoch_us(min(tstz) FILTER (WHERE flt > 0)) AS mtz, min(f32v) FILTER (WHERE flt > 0) AS mf32, max(f32v) FILTER (WHERE flt > 0) AS xf32 FROM '{path}' GROUP BY kn ORDER BY kn NULLS FIRST"}},
+    {"id": "direct-hash-fold:filter-time-bool-str-decline", "fixture": "g2flt", "cli": ["query", "--query", "SELECT kn, min(tm) FILTER (WHERE flt > 0) AS mtm, min(b) FILTER (WHERE flt > 0) AS mb, min(s) FILTER (WHERE flt > 0) AS ms FROM '{path}' GROUP BY kn ORDER BY kn NULLS FIRST", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT kn, datediff('microsecond', TIME '00:00:00', min(tm) FILTER (WHERE flt > 0)) AS mtm, min(b) FILTER (WHERE flt > 0) AS mb, min(s) FILTER (WHERE flt > 0) AS ms FROM '{path}' GROUP BY kn ORDER BY kn NULLS FIRST"}},
+    {"id": "direct-hash-fold:filter-str-and-two-key", "fixture": "g2flt", "cli": ["query", "--query", "SELECT s, count(*) FILTER (WHERE flt > 0) AS cf, sum(d) FILTER (WHERE flt > 1) AS sd, sum(dec18) FILTER (WHERE flt > 1) AS sdec FROM '{path}' GROUP BY s ORDER BY s NULLS FIRST", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT s, count(*) FILTER (WHERE flt > 0) AS cf, fsum(d) FILTER (WHERE flt > 1) AS sd, sum(dec18) FILTER (WHERE flt > 1) AS sdec FROM '{path}' GROUP BY s ORDER BY s NULLS FIRST"}},
+    {"id": "direct-hash-fold:leave-fold-draw-fallback", "fixture": "g2topk", "max_memory": "126M", "cli": ["query", "--query", "SELECT k, count(*) AS c, sum(v) AS s1, min(v) AS mn1, max(v) AS mx1, avg(v) AS a1, sum(k2) AS s2, min(k2) AS mn2, max(k2) AS mx2 FROM '{path}' GROUP BY k ORDER BY c DESC, k ASC NULLS LAST LIMIT 16384", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT k, count(*) AS c, sum(v) AS s1, min(v) AS mn1, max(v) AS mx1, avg(v) AS a1, sum(k2) AS s2, min(k2) AS mn2, max(k2) AS mx2 FROM '{path}' GROUP BY k ORDER BY c DESC, k ASC NULLS LAST LIMIT 16384"}},
+    {"id": "direct-hash-fold:leave-fold-wide-proj-auto", "fixture": "g2topk", "max_memory": "256M", "cli": ["query", "--query", "SELECT k, k AS k_1, k AS k_2, k AS k_3, k AS k_4, k AS k_5, k AS k_6, k AS k_7, k AS k_8, k AS k_9, k AS k_10, k AS k_11, k AS k_12, k AS k_13, k AS k_14, k AS k_15, k AS k_16, k AS k_17, k AS k_18, k AS k_19, k AS k_20, k AS k_21, k AS k_22, k AS k_23, k AS k_24, k AS k_25, k AS k_26, k AS k_27, k AS k_28, k AS k_29, k AS k_30, k AS k_31, k AS k_32, count(*) AS c, sum(v) AS s1, min(v) AS mn1, max(v) AS mx1, avg(v) AS a1, sum(k2) AS s2, min(k2) AS mn2, max(k2) AS mx2 FROM '{path}' GROUP BY k ORDER BY c DESC, k ASC NULLS LAST LIMIT 16384", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT k, k AS k_1, k AS k_2, k AS k_3, k AS k_4, k AS k_5, k AS k_6, k AS k_7, k AS k_8, k AS k_9, k AS k_10, k AS k_11, k AS k_12, k AS k_13, k AS k_14, k AS k_15, k AS k_16, k AS k_17, k AS k_18, k AS k_19, k AS k_20, k AS k_21, k AS k_22, k AS k_23, k AS k_24, k AS k_25, k AS k_26, k AS k_27, k AS k_28, k AS k_29, k AS k_30, k AS k_31, k AS k_32, count(*) AS c, sum(v) AS s1, min(v) AS mn1, max(v) AS mx1, avg(v) AS a1, sum(k2) AS s2, min(k2) AS mn2, max(k2) AS mx2 FROM '{path}' GROUP BY k ORDER BY c DESC, k ASC NULLS LAST LIMIT 16384"}},
+    {"id": "direct-hash-fold:codes-without-encoding-stats", "fixture": "g2nostats", "cli": ["query", "--query", "SELECT k, count(*) AS c, sum(v) AS s FROM '{path}' GROUP BY k ORDER BY s DESC, k LIMIT 10", "--summary=json"], "force": {"ZPQ_HW_L2_BYTES": "64K"}, "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT k, count(*) AS c, sum(v) AS s FROM '{path}' GROUP BY k ORDER BY s DESC, k LIMIT 10"}},
+    {"id": "direct-hash-fold:tight-budget-78m", "fixture": "g2t78", "max_memory": "78M", "cli": ["query", "--query", "SELECT k, count(*) AS c, sum(v) AS s FROM '{path}' GROUP BY k ORDER BY s DESC, k LIMIT 20", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT k, count(*) AS c, sum(v) AS s FROM '{path}' GROUP BY k ORDER BY s DESC, k LIMIT 20"}},
+    {"id": "direct-hash-fold:dec-key-int32", "fixture": "g2deckey", "cli": ["query", "--query", "SELECT d9, count(*) AS c, sum(v) AS sv, min(v) AS mn FROM '{path}' GROUP BY d9 ORDER BY d9 NULLS FIRST", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT d9, count(*) AS c, sum(v) AS sv, min(v) AS mn FROM '{path}' GROUP BY d9 ORDER BY d9 NULLS FIRST"}},
+    {"id": "direct-hash-fold:dec-key-int64", "fixture": "g2deckey", "cli": ["query", "--query", "SELECT d18, count(*) AS c, max(v) AS mx FROM '{path}' GROUP BY d18 ORDER BY d18 DESC NULLS LAST", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT d18, count(*) AS c, max(v) AS mx FROM '{path}' GROUP BY d18 ORDER BY d18 DESC NULLS LAST"}},
+    {"id": "direct-hash-fold:dec-key-double-declines", "fixture": "g2deckey", "cli": ["query", "--query", "SELECT d9, sum(f) AS sf, avg(f) AS af, min(v) AS mn FROM '{path}' GROUP BY d9 ORDER BY d9", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 16}, {"jobs": 4}], "oracle": {"compare": "ordered", "sql": "SELECT d9, fsum(f) AS sf, fsum(f) / NULLIF(count(f), 0) AS af, min(v) AS mn FROM '{path}' GROUP BY d9 ORDER BY d9"}},
+    {"id": "direct-hash-fold:double-partials-overflow-decimal", "fixture": "g2overflow", "cli": ["query", "--query", "SELECT d AS g, count(*) AS c, sum(v) AS s, avg(v) AS a FROM '{path}' GROUP BY g HAVING s <> 0", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 16}, {"jobs": 1, "max_memory": "560M"}, {"jobs": 16, "max_memory": "560M"}], "oracle": {"compare": "ordered", "sql": "SELECT d AS g, count(*) AS c, sum(v) AS s, avg(v) AS a FROM '{path}' GROUP BY g HAVING s <> 0"}},
+    {"id": "direct-hash-fold:double-partials-overflow-computed", "fixture": "g2overflow", "cli": ["query", "--query", "SELECT k + 1 AS g, count(*) AS c, sum(v) AS s, avg(v) AS a FROM '{path}' GROUP BY g HAVING s <> 0", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 16}, {"jobs": 1, "max_memory": "560M"}, {"jobs": 16, "max_memory": "560M"}], "oracle": {"compare": "ordered", "sql": "SELECT k + 1 AS g, count(*) AS c, sum(v) AS s, avg(v) AS a FROM '{path}' GROUP BY g HAVING s <> 0"}},
+    {"id": "direct-hash-fold:double-partials-overflow-rerun-having", "fixture": "g2overflow", "cli": ["query", "--query", "SELECT k AS g, count(*) AS c, sum(v) AS s, avg(v) AS a FROM '{path}' GROUP BY g HAVING s <> 0", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 16}, {"jobs": 1, "max_memory": "560M"}, {"jobs": 16, "max_memory": "560M"}], "oracle": {"compare": "ordered", "sql": "SELECT k AS g, count(*) AS c, sum(v) AS s, avg(v) AS a FROM '{path}' GROUP BY g HAVING s <> 0"}},
+    {"id": "direct-hash-fold:double-partials-overflow-rerun-topk", "fixture": "g2overflow", "cli": ["query", "--query", "SELECT k AS g, sum(v) AS s, min(v) AS mn FROM '{path}' GROUP BY g ORDER BY s DESC, g LIMIT 3", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 16}, {"jobs": 1, "max_memory": "560M"}, {"jobs": 16, "max_memory": "560M"}], "oracle": {"compare": "ordered", "sql": "SELECT k AS g, sum(v) AS s, min(v) AS mn FROM '{path}' GROUP BY g ORDER BY s DESC, g LIMIT 3"}},
+    {"id": "direct-hash-fold:dec-key-topk-key", "fixture": "g2deckey", "cli": ["query", "--query", "SELECT d18, sum(v) AS s FROM '{path}' GROUP BY d18 ORDER BY d18 DESC NULLS FIRST LIMIT 6 OFFSET 1", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT d18, sum(v) AS s FROM '{path}' GROUP BY d18 ORDER BY d18 DESC NULLS FIRST LIMIT 6 OFFSET 1"}},
+    {"id": "direct-hash-fold:dec-key-having", "fixture": "g2deckey", "cli": ["query", "--query", "SELECT d18, count(*) AS c, sum(v) AS s FROM '{path}' GROUP BY d18 HAVING d18 > 1.25 AND c > 2 ORDER BY s DESC NULLS LAST, d18 LIMIT 9", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT d18, count(*) AS c, sum(v) AS s FROM '{path}' GROUP BY d18 HAVING d18 > 1.25 AND c > 2 ORDER BY s DESC NULLS LAST, d18 LIMIT 9"}},
+    {"id": "direct-hash-fold:dec-key-beside-null", "fixture": "g2deckey", "cli": ["query", "--query", "SELECT d9, k, count(*) AS c FROM '{path}' GROUP BY d9, k ORDER BY d9 NULLS FIRST, k NULLS FIRST", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT d9, k, count(*) AS c FROM '{path}' GROUP BY d9, k ORDER BY d9 NULLS FIRST, k NULLS FIRST"}},
+    {"id": "direct-hash-fold:dec-key-int32-pair", "fixture": "g2deckey", "cli": ["query", "--query", "SELECT r9, r32, count(*) AS c, sum(v) AS s FROM '{path}' GROUP BY r9, r32 ORDER BY r9, r32 DESC", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT r9, r32, count(*) AS c, sum(v) AS s FROM '{path}' GROUP BY r9, r32 ORDER BY r9, r32 DESC"}},
+    {"id": "direct-hash-fold:dec-key-join-payload", "fixture": "g2int", "cli": ["query", "--query", "SELECT d.w, count(*) AS c, sum(t.v1) AS s FROM '{path}' t JOIN '{fixture:g2decdim}' d ON t.k = d.k GROUP BY d.w ORDER BY d.w NULLS FIRST", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT d.w, count(*) AS c, sum(t.v1) AS s FROM '{path}' t JOIN '{fixture:g2decdim}' d ON t.k = d.k GROUP BY d.w ORDER BY d.w NULLS FIRST"}},
+    {"id": "direct-hash-fold:dec-key-past-18-declines", "fixture": "g2dec", "cli": ["query", "--query", "SELECT d25, count(*) AS c FROM '{path}' GROUP BY d25 ORDER BY d25 LIMIT 5", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT d25, count(*) AS c FROM '{path}' GROUP BY d25 ORDER BY d25 LIMIT 5"}},
+    {"id": "direct-hash-fold:dec-key-bytes-in-second-file", "fixture": "g2decparts", "cli": ["query", "--query", "SELECT d, count(*) AS c, sum(v) AS s FROM '{path}' GROUP BY d ORDER BY d", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT d, count(*) AS c, sum(v) AS s FROM '{path}' GROUP BY d ORDER BY d"}},
+    {"id": "direct-hash-fold:four-int-keys-decline", "fixture": "g2deckey", "cli": ["query", "--query", "SELECT k, r32, v % 2 AS m, v % 3 AS n, count(*) AS c FROM '{path}' GROUP BY k, r32, m, n ORDER BY k NULLS FIRST, r32, m NULLS FIRST, n NULLS FIRST", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT k, r32, v % 2 AS m, v % 3 AS n, count(*) AS c FROM '{path}' GROUP BY k, r32, m, n ORDER BY k NULLS FIRST, r32, m NULLS FIRST, n NULLS FIRST"}},
+    {"id": "direct-hash-fold:dec-key-auto", "fixture": "g2deckey", "cli": ["query", "--query", "SELECT d18, k, count(*) AS c, sum(v) AS s FROM '{path}' GROUP BY d18, k ORDER BY s DESC NULLS LAST, d18, k LIMIT 10", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT d18, k, count(*) AS c, sum(v) AS s FROM '{path}' GROUP BY d18, k ORDER BY s DESC NULLS LAST, d18, k LIMIT 10"}, "force": {"ZPQ_HW_L2_BYTES": "64K"}},
+    {"id": "direct-hash-fold:dec-key-typed", "fixture": "g2deckey", "sql": "SELECT d9, d18, count(*) AS c FROM '{path}' GROUP BY d9, d18 ORDER BY d9, d18", "axes": [{"jobs": 4}], "oracle": {"compare": "ordered", "sql": "SELECT d9, d18, count(*) AS c FROM '{path}' GROUP BY d9, d18 ORDER BY d9, d18"}, "typed": {"compare": "parquet", "jobs": 4}},
+    {"id": "direct-hash-fold:drift-beside-plain-key", "fixture": "g2drift", "cli": ["query", "--query", "SELECT k, b, count(*) AS c FROM '{path}' GROUP BY k, b ORDER BY k, b LIMIT 4", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT k, b, count(*) AS c FROM read_parquet('{path}', union_by_name=true) GROUP BY k, b ORDER BY k, b LIMIT 4"}},
+    {"id": "direct-hash-fold:drift-beside-dec-key", "fixture": "g2drift", "cli": ["query", "--query", "SELECT d, b, count(*) AS c FROM '{path}' GROUP BY d, b ORDER BY d, b LIMIT 4", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT d, b, count(*) AS c FROM read_parquet('{path}', union_by_name=true) GROUP BY d, b ORDER BY d, b LIMIT 4"}},
+    {"id": "direct-hash-fold:drift-key-alone", "fixture": "g2drift", "cli": ["query", "--query", "SELECT b, count(*) AS c FROM '{path}' GROUP BY b ORDER BY b", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT b, count(*) AS c FROM read_parquet('{path}', union_by_name=true) GROUP BY b ORDER BY b"}},
+    {"id": "direct-hash-fold:drift-bigint-double-two-keys", "fixture": "g2driftr", "cli": ["query", "--query", "SELECT h, p, count(*) AS c FROM '{path}' GROUP BY h, p ORDER BY c DESC, h, p LIMIT 3", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT h, p, count(*) AS c FROM read_parquet('{path}', union_by_name=true) GROUP BY h, p ORDER BY c DESC, h, p LIMIT 3"}},
+    {"id": "direct-hash-fold:drift-bigint-boolean-two-keys", "fixture": "g2driftb", "cli": ["query", "--query", "SELECT h, p, count(*) AS c FROM '{path}' GROUP BY h, p ORDER BY c DESC, h, p LIMIT 3", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 16}], "refuse": {"error": "SchemaMismatch", "diag": "column `h` is BIGINT in", "exit": 1, "no_output": true}},
+    {"id": "direct-hash-fold:drift-bigint-double-lone-key", "fixture": "g2driftr", "cli": ["query", "--query", "SELECT h, count(*) AS c FROM '{path}' GROUP BY h ORDER BY c DESC, h LIMIT 3", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT h, count(*) AS c FROM read_parquet('{path}', union_by_name=true) GROUP BY h ORDER BY c DESC, h LIMIT 3"}},
+    {"id": "direct-hash-fold:drift-bigint-boolean-lone-key", "fixture": "g2driftb", "cli": ["query", "--query", "SELECT h, count(*) AS c FROM '{path}' GROUP BY h ORDER BY c DESC, h LIMIT 3", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 16}], "refuse": {"error": "SchemaMismatch", "diag": "column `h` is BIGINT in", "exit": 1, "no_output": true}},
+    {"id": "direct-hash-fold:drift-bigint-double-count-distinct", "fixture": "g2driftr", "cli": ["query", "--query", "SELECT count(DISTINCT (h)) AS d FROM '{path}'", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT count(DISTINCT (h)) AS d FROM read_parquet('{path}', union_by_name=true)"}},
+    {"id": "direct-hash-fold:drift-bigint-boolean-count-distinct", "fixture": "g2driftb", "cli": ["query", "--query", "SELECT count(DISTINCT h) AS d FROM '{path}'", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 16}], "refuse": {"error": "SchemaMismatch", "diag": "column `h` is BIGINT in", "exit": 1, "no_output": true}},
+    {"id": "direct-hash-fold:widen-int-bigint-low", "fixture": "g2intbigint", "cli": ["query", "--query", "SELECT h, count(*) AS c FROM '{path}' GROUP BY h ORDER BY h LIMIT 6", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT h, count(*) AS c FROM read_parquet('{path}', union_by_name=true) GROUP BY h ORDER BY h LIMIT 6"}},
+    {"id": "direct-hash-fold:widen-int-bigint-high", "fixture": "g2intbigint", "cli": ["query", "--query", "SELECT h, count(*) AS c FROM '{path}' GROUP BY h ORDER BY h DESC LIMIT 6", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT h, count(*) AS c FROM read_parquet('{path}', union_by_name=true) GROUP BY h ORDER BY h DESC LIMIT 6"}},
+    {"id": "direct-hash-fold:widen-int-bigint-count-cut", "fixture": "g2intbigint", "cli": ["query", "--query", "SELECT h, count(*) AS c FROM '{path}' GROUP BY h ORDER BY c DESC, h LIMIT 6", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT h, count(*) AS c FROM read_parquet('{path}', union_by_name=true) GROUP BY h ORDER BY c DESC, h LIMIT 6"}},
+    {"id": "direct-hash-fold:widen-int-bigint-two-keys", "fixture": "g2intbigint", "cli": ["query", "--query", "SELECT h, p, count(*) AS c FROM '{path}' GROUP BY h, p ORDER BY c DESC, h, p LIMIT 6", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT h, p, count(*) AS c FROM read_parquet('{path}', union_by_name=true) GROUP BY h, p ORDER BY c DESC, h, p LIMIT 6"}},
+    {"id": "direct-hash-fold:widen-int-bigint-count-distinct", "fixture": "g2intbigint", "cli": ["query", "--query", "SELECT count(DISTINCT h) AS d FROM '{path}'", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT count(DISTINCT h) AS d FROM read_parquet('{path}', union_by_name=true)"}},
+    {"id": "direct-hash-fold:widen-int-bigint-count-sum", "fixture": "g2intbigint", "cli": ["query", "--query", "SELECT h, count(*) AS c, sum(k) AS s FROM '{path}' GROUP BY h", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 16}], "oracle": {"compare": "group", "sql": "SELECT h, count(*) AS c, sum(k) AS s FROM read_parquet('{path}', union_by_name=true) GROUP BY h"}},
+    {"id": "direct-hash-fold:widen-bigint-int-low", "fixture": "g2bigintint", "cli": ["query", "--query", "SELECT h, count(*) AS c FROM '{path}' GROUP BY h ORDER BY h LIMIT 6", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT h, count(*) AS c FROM read_parquet('{path}', union_by_name=true) GROUP BY h ORDER BY h LIMIT 6"}},
+    {"id": "direct-hash-fold:widen-bigint-int-high", "fixture": "g2bigintint", "cli": ["query", "--query", "SELECT h, count(*) AS c FROM '{path}' GROUP BY h ORDER BY h DESC LIMIT 6", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT h, count(*) AS c FROM read_parquet('{path}', union_by_name=true) GROUP BY h ORDER BY h DESC LIMIT 6"}},
+    {"id": "direct-hash-fold:widen-bigint-int-count-cut", "fixture": "g2bigintint", "cli": ["query", "--query", "SELECT h, count(*) AS c FROM '{path}' GROUP BY h ORDER BY c DESC, h LIMIT 6", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT h, count(*) AS c FROM read_parquet('{path}', union_by_name=true) GROUP BY h ORDER BY c DESC, h LIMIT 6"}},
+    {"id": "direct-hash-fold:widen-bigint-int-two-keys", "fixture": "g2bigintint", "cli": ["query", "--query", "SELECT h, p, count(*) AS c FROM '{path}' GROUP BY h, p ORDER BY c DESC, h, p LIMIT 6", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT h, p, count(*) AS c FROM read_parquet('{path}', union_by_name=true) GROUP BY h, p ORDER BY c DESC, h, p LIMIT 6"}},
+    {"id": "direct-hash-fold:widen-bigint-int-count-distinct", "fixture": "g2bigintint", "cli": ["query", "--query", "SELECT count(DISTINCT h) AS d FROM '{path}'", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT count(DISTINCT h) AS d FROM read_parquet('{path}', union_by_name=true)"}},
+    {"id": "direct-hash-fold:widen-bigint-int-count-sum", "fixture": "g2bigintint", "cli": ["query", "--query", "SELECT h, count(*) AS c, sum(k) AS s FROM '{path}' GROUP BY h", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 16}], "oracle": {"compare": "group", "sql": "SELECT h, count(*) AS c, sum(k) AS s FROM read_parquet('{path}', union_by_name=true) GROUP BY h"}},
+    {"id": "direct-hash-fold:widen-float-double-low", "fixture": "g2floatdouble", "cli": ["query", "--query", "SELECT h, count(*) AS c FROM '{path}' GROUP BY h ORDER BY h LIMIT 6", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT h, count(*) AS c FROM read_parquet('{path}', union_by_name=true) GROUP BY h ORDER BY h LIMIT 6"}},
+    {"id": "direct-hash-fold:widen-float-double-high", "fixture": "g2floatdouble", "cli": ["query", "--query", "SELECT h, count(*) AS c FROM '{path}' GROUP BY h ORDER BY h DESC LIMIT 6", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT h, count(*) AS c FROM read_parquet('{path}', union_by_name=true) GROUP BY h ORDER BY h DESC LIMIT 6"}},
+    {"id": "direct-hash-fold:widen-float-double-count-cut", "fixture": "g2floatdouble", "cli": ["query", "--query", "SELECT h, count(*) AS c FROM '{path}' GROUP BY h ORDER BY c DESC, h LIMIT 6", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT h, count(*) AS c FROM read_parquet('{path}', union_by_name=true) GROUP BY h ORDER BY c DESC, h LIMIT 6"}},
+    {"id": "direct-hash-fold:widen-float-double-two-keys", "fixture": "g2floatdouble", "cli": ["query", "--query", "SELECT h, p, count(*) AS c FROM '{path}' GROUP BY h, p ORDER BY c DESC, h, p LIMIT 6", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT h, p, count(*) AS c FROM read_parquet('{path}', union_by_name=true) GROUP BY h, p ORDER BY c DESC, h, p LIMIT 6"}},
+    {"id": "direct-hash-fold:widen-float-double-count-distinct", "fixture": "g2floatdouble", "cli": ["query", "--query", "SELECT count(DISTINCT h) AS d FROM '{path}'", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT count(DISTINCT h) AS d FROM read_parquet('{path}', union_by_name=true)"}},
+    {"id": "direct-hash-fold:widen-double-float-low", "fixture": "g2doublefloat", "cli": ["query", "--query", "SELECT h, count(*) AS c FROM '{path}' GROUP BY h ORDER BY h LIMIT 6", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT h, count(*) AS c FROM read_parquet('{path}', union_by_name=true) GROUP BY h ORDER BY h LIMIT 6"}},
+    {"id": "direct-hash-fold:widen-double-float-high", "fixture": "g2doublefloat", "cli": ["query", "--query", "SELECT h, count(*) AS c FROM '{path}' GROUP BY h ORDER BY h DESC LIMIT 6", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT h, count(*) AS c FROM read_parquet('{path}', union_by_name=true) GROUP BY h ORDER BY h DESC LIMIT 6"}},
+    {"id": "direct-hash-fold:widen-double-float-count-cut", "fixture": "g2doublefloat", "cli": ["query", "--query", "SELECT h, count(*) AS c FROM '{path}' GROUP BY h ORDER BY c DESC, h LIMIT 6", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT h, count(*) AS c FROM read_parquet('{path}', union_by_name=true) GROUP BY h ORDER BY c DESC, h LIMIT 6"}},
+    {"id": "direct-hash-fold:widen-double-float-two-keys", "fixture": "g2doublefloat", "cli": ["query", "--query", "SELECT h, p, count(*) AS c FROM '{path}' GROUP BY h, p ORDER BY c DESC, h, p LIMIT 6", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT h, p, count(*) AS c FROM read_parquet('{path}', union_by_name=true) GROUP BY h, p ORDER BY c DESC, h, p LIMIT 6"}},
+    {"id": "direct-hash-fold:widen-double-float-count-distinct", "fixture": "g2doublefloat", "cli": ["query", "--query", "SELECT count(DISTINCT h) AS d FROM '{path}'", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT count(DISTINCT h) AS d FROM read_parquet('{path}', union_by_name=true)"}},
+    {"id": "direct-hash-fold:hidden-having-int-multi", "fixture": "g2int", "cli": ["query", "--query", "SELECT k FROM '{path}' GROUP BY k HAVING sum(v1) > 0 AND count(*) >= 8 AND min(v2) > -200 AND max(v1) < 600 AND avg(v2) > -50 ORDER BY k", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT k FROM '{path}' GROUP BY k HAVING sum(v1) > 0 AND count(*) >= 8 AND min(v2) > -200 AND max(v1) < 600 AND avg(v2) > -50 ORDER BY k"}},
+    {"id": "direct-hash-fold:hidden-having-mixed-shown", "fixture": "g2flt", "cli": ["query", "--query", "SELECT kn, count(*) AS c, min(v) AS mn FROM '{path}' GROUP BY kn HAVING sum(v) > 0 AND max(v) > 20 ORDER BY kn NULLS FIRST", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 16}, {"jobs": 4}], "oracle": {"compare": "ordered", "sql": "SELECT kn, count(*) AS c, min(v) AS mn FROM '{path}' GROUP BY kn HAVING sum(v) > 0 AND max(v) > 20 ORDER BY kn NULLS FIRST"}},
+    {"id": "direct-hash-fold:hidden-having-dec", "fixture": "g2decx", "cli": ["query", "--query", "SELECT k FROM '{path}' GROUP BY k HAVING sum(p) > 25000 AND avg(p) > 400 ORDER BY k NULLS FIRST", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 16}, {"jobs": 4}], "oracle": {"compare": "ordered", "sql": "SELECT k FROM '{path}' GROUP BY k HAVING sum(p) > 25000 AND avg(p) > 400 ORDER BY k NULLS FIRST"}},
+    {"id": "direct-hash-fold:hidden-having-dbl-nulls", "fixture": "g2mm", "cli": ["query", "--query", "SELECT k FROM '{path}' GROUP BY k HAVING sum(d) IS NULL OR sum(v) > 0 ORDER BY k NULLS FIRST", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 16}, {"jobs": 4}], "oracle": {"compare": "ordered", "sql": "SELECT k FROM '{path}' GROUP BY k HAVING fsum(d) IS NULL OR sum(v) > 0 ORDER BY k NULLS FIRST"}},
+    {"id": "direct-hash-fold:hidden-having-dbl-avg", "fixture": "g2mm", "cli": ["query", "--query", "SELECT k, count(v) AS cv FROM '{path}' GROUP BY k HAVING sum(v) IS NOT NULL AND avg(d) < 0 ORDER BY k NULLS FIRST", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 16}, {"jobs": 4}], "oracle": {"compare": "ordered", "sql": "SELECT k, count(v) AS cv FROM '{path}' GROUP BY k HAVING sum(v) IS NOT NULL AND (fsum(d) / NULLIF(count(d), 0)) < 0 ORDER BY k NULLS FIRST"}},
+    {"id": "direct-hash-fold:hidden-having-empty", "fixture": "g2flt", "cli": ["query", "--query", "SELECT kn FROM '{path}' GROUP BY kn HAVING sum(v) > 999999999", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 16}, {"jobs": 4}], "oracle": {"compare": "ordered", "sql": "SELECT kn FROM '{path}' GROUP BY kn HAVING sum(v) > 999999999"}},
+    {"id": "direct-hash-fold:hidden-having-all", "fixture": "g2flt", "cli": ["query", "--query", "SELECT kn FROM '{path}' GROUP BY kn HAVING count(*) >= 1 ORDER BY kn NULLS FIRST", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 16}, {"jobs": 4}], "oracle": {"compare": "ordered", "sql": "SELECT kn FROM '{path}' GROUP BY kn HAVING count(*) >= 1 ORDER BY kn NULLS FIRST"}},
+    {"id": "direct-hash-fold:hidden-order-limit", "fixture": "g2topk", "cli": ["query", "--query", "SELECT k FROM '{path}' GROUP BY k ORDER BY sum(v) DESC, k ASC NULLS LAST LIMIT 20", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 16}, {"jobs": 4}], "oracle": {"compare": "ordered", "sql": "SELECT k FROM '{path}' GROUP BY k ORDER BY sum(v) DESC, k ASC NULLS LAST LIMIT 20"}},
+    {"id": "direct-hash-fold:hidden-having-order-limit", "fixture": "g2topk", "cli": ["query", "--query", "SELECT k FROM '{path}' GROUP BY k HAVING sum(v) > 500 ORDER BY avg(v) DESC, k ASC NULLS LAST LIMIT 15", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 16}, {"jobs": 4}], "oracle": {"compare": "ordered", "sql": "SELECT k FROM '{path}' GROUP BY k HAVING sum(v) > 500 ORDER BY avg(v) DESC, k ASC NULLS LAST LIMIT 15"}},
+    {"id": "direct-hash-fold:hidden-having-tight-mem", "fixture": "g2topk", "cli": ["query", "--query", "SELECT k FROM '{path}' GROUP BY k HAVING sum(v) > 1500 ORDER BY k NULLS FIRST", "--summary=json"], "axes": [{"jobs": 1, "max_memory": "64M"}, {"jobs": 16, "max_memory": "64M"}, {"jobs": 1, "max_memory": "128M"}, {"jobs": 16, "max_memory": "128M"}, {"jobs": 4}], "oracle": {"compare": "ordered", "sql": "SELECT k FROM '{path}' GROUP BY k HAVING sum(v) > 1500 ORDER BY k NULLS FIRST"}},
+    {"id": "direct-hash-fold:post-order-span", "fixture": "g2int", "cli": ["query", "--query", "SELECT k, max(v2) - min(v1) AS d FROM '{path}' GROUP BY k ORDER BY d DESC, k ASC LIMIT 20", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 16}, {"jobs": 4}], "oracle": {"compare": "ordered", "sql": "SELECT k, max(v2) - min(v1) AS d FROM '{path}' GROUP BY k ORDER BY d DESC, k ASC LIMIT 20"}},
+    {"id": "direct-hash-fold:post-order-ratio-offset", "fixture": "g2int", "cli": ["query", "--query", "SELECT k, sum(v1) * 100.0 / count(*) AS r FROM '{path}' GROUP BY k ORDER BY r DESC NULLS FIRST, k ASC LIMIT 10 OFFSET 5", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 16}, {"jobs": 4}], "oracle": {"compare": "ordered", "sql": "SELECT k, sum(v1) * 100.0 / count(*) AS r FROM '{path}' GROUP BY k ORDER BY r DESC NULLS FIRST, k ASC LIMIT 10 OFFSET 5"}},
+    {"id": "direct-hash-fold:post-having-and-limit", "fixture": "g2topk", "cli": ["query", "--query", "SELECT k, max(v) - min(v) AS span FROM '{path}' GROUP BY k HAVING max(v) - min(v) > 50 ORDER BY span DESC, k ASC LIMIT 15", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 16}, {"jobs": 4}], "oracle": {"compare": "ordered", "sql": "SELECT k, max(v) - min(v) AS span FROM '{path}' GROUP BY k HAVING max(v) - min(v) > 50 ORDER BY span DESC, k ASC LIMIT 15"}},
+    {"id": "direct-hash-fold:post-having-no-limit", "fixture": "g2flt", "cli": ["query", "--query", "SELECT kn, max(v) - min(v) AS span FROM '{path}' GROUP BY kn HAVING max(v) - min(v) > 10 ORDER BY kn NULLS FIRST", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 16}, {"jobs": 4}], "oracle": {"compare": "ordered", "sql": "SELECT kn, max(v) - min(v) AS span FROM '{path}' GROUP BY kn HAVING max(v) - min(v) > 10 ORDER BY kn NULLS FIRST"}}
+  ]
+}

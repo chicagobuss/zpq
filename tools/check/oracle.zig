@@ -2,10 +2,13 @@
 //!
 //! DuckDB runs with no init file (`-no-init`: ~/.duckdbrc could change any default) and only TZ, LC_ALL=C and PATH
 //! in its environment. A cache key is that configuration, the DuckDB binary's sha256, the SQL verbatim, and the
-//! sha256 of every file a quoted literal in it names (a glob by its sorted matches). A named file that cannot be
-//! hashed makes the question uncacheable. An entry is used only when its stored key matches exactly, its answer
-//! matches its stored digest, and the answer decodes; anything else is a miss that asks DuckDB again. Commit runs
-//! use the cache; full runs pass no cache directory.
+//! sha256 of every file a quoted literal in it names (a glob by its sorted matches), each with its absolute path:
+//! the answer may depend on the path, so the key never drops it. Literals are found by lexing the SQL, so a quote in
+//! a comment, a doubled quote or a quoted identifier cannot hide a file. A named file that cannot be hashed, or a
+//! literal using `?` or `[` (a glob this key cannot list), makes the question uncacheable. An entry is used only
+//! when its stored key matches exactly, its answer matches its stored digest, and the answer decodes; anything
+//! else is a miss that asks DuckDB again. Commit runs use the cache; full runs pass no cache directory. Hits across
+//! worktrees come from the runner's fixed work directory, not from the key.
 
 const std = @import("std");
 const compare = @import("compare.zig");
@@ -151,30 +154,98 @@ pub const Oracle = struct {
         try std.Io.Dir.cwd().rename(tmp, std.Io.Dir.cwd(), path, self.io);
     }
 
-    /// The bytes that decide an answer, or null when a file the SQL names cannot be hashed (no cache then).
+    /// The bytes that decide an answer, or null when the question cannot be keyed (no cache then).
     pub fn keyMaterial(self: *Oracle, arena: std.mem.Allocator, sql: []const u8) !?[]const u8 {
         return self.keyMaterialAfter(arena, "", sql);
     }
 
     fn keyMaterialAfter(self: *Oracle, arena: std.mem.Allocator, setup: []const u8, sql: []const u8) !?[]const u8 {
-        var out: std.ArrayList(u8) = .empty;
-        try out.print(arena, "zpq-oracle v3\nduckdb {s} -no-agent -no-init threads={d}\nTZ={s} LC_ALL=C\nsetup " ++
-            "{d}:{s}\nsql {d}:{s}\n", .{
-            &self.duckdb_sha, self.threads, self.tz, setup.len, setup, sql.len, sql,
-        });
-        const both = try std.mem.concat(arena, u8, &.{ setup, "\n", sql });
+        var files: std.ArrayList(u8) = .empty;
+        if (!try self.scan(arena, setup, &files) or !try self.scan(arena, sql, &files)) return null;
+        return try std.fmt.allocPrint(
+            arena,
+            "zpq-oracle v4\nduckdb {s} -no-agent -no-init threads={d}\nTZ={s} LC_ALL=C\nsetup {d}:{s}\nsql {d}:{s}\n{s}",
+            .{ &self.duckdb_sha, self.threads, self.tz, setup.len, setup, sql.len, sql, files.items },
+        );
+    }
+
+    /// One `file` line in `files` for every quoted literal in `text` that names a file. False: unkeyable.
+    fn scan(self: *Oracle, arena: std.mem.Allocator, text: []const u8, files: *std.ArrayList(u8)) !bool {
+        // DuckDB ends a `--` comment at a lone carriage return, this scanner only at a newline: refuse the question.
+        if (std.mem.indexOfScalar(u8, text, '\r') != null) return false;
         var i: usize = 0;
-        while (std.mem.indexOfScalarPos(u8, both, i, '\'')) |start| {
-            const end = std.mem.indexOfScalarPos(u8, both, start + 1, '\'') orelse break;
-            const literal = both[start + 1 .. end];
-            i = end + 1;
-            switch (try self.contentOf(arena, literal)) {
-                .not_a_file => {},
-                .unhashable => return null,
-                .hashed => |h| try out.print(arena, "file {d}:{s} {s}\n", .{ literal.len, literal, h }),
-            }
+        while (i < text.len) {
+            const c = text[i];
+            if (c == '-' and std.mem.startsWith(u8, text[i..], "--")) {
+                i = std.mem.indexOfScalarPos(u8, text, i, '\n') orelse text.len;
+            } else if (c == '/' and std.mem.startsWith(u8, text[i..], "/*")) {
+                // Block comments nest, as in DuckDB.
+                var depth: usize = 0;
+                while (i < text.len) {
+                    if (std.mem.startsWith(u8, text[i..], "/*")) {
+                        depth += 1;
+                        i += 2;
+                    } else if (std.mem.startsWith(u8, text[i..], "*/")) {
+                        depth -= 1;
+                        i += 2;
+                        if (depth == 0) break;
+                    } else i += 1;
+                }
+                if (depth != 0) return false;
+            } else if (c == '"') {
+                // A quoted identifier can name a file (`FROM "dir/f.parquet"`): hash it as a literal would be. One
+                // used as a function name is not scanned.
+                const end = closing(text, i, '"') orelse return false;
+                const raw = text[i + 1 .. end];
+                const name = if (std.mem.indexOf(u8, raw, "\"\"") == null) raw else try std.mem.replaceOwned(u8, arena, raw, "\"\"", "\"");
+                if (!try self.keyFile(arena, name, files)) return false;
+                i = end + 1;
+                const k = skipTrivia(text, i);
+                if (k < text.len and text[k] == '(') return false;
+            } else if (c == '\'') {
+                // E'..' and U&'..' have escapes this scanner does not undo.
+                if (i > 0 and (text[i - 1] == '&' or (std.ascii.toLower(text[i - 1]) == 'e' and
+                    (i < 2 or !isWordChar(text[i - 2]))))) return false;
+                const end = closing(text, i, '\'') orelse return false;
+                const raw = text[i + 1 .. end];
+                const literal = if (std.mem.indexOf(u8, raw, "''") == null) raw else try std.mem.replaceOwned(u8, arena, raw, "''", "'");
+                if (!try self.keyFile(arena, literal, files)) return false;
+                i = end + 1;
+            } else if (c == '$') {
+                // Dollar quoting (`$$..$$`, `$tag$..$tag$`) is not scanned; a `$1` parameter is fine.
+                if (i + 1 < text.len and text[i + 1] == '$') return false;
+                var j = i + 1;
+                while (j < text.len and isWordChar(text[j])) j += 1;
+                if (j > i + 1 and !std.ascii.isDigit(text[i + 1]) and j < text.len and text[j] == '$') return false;
+                i += 1;
+            } else if (isWordChar(c)) {
+                var j = i;
+                while (j < text.len and isWordChar(text[j])) j += 1;
+                const word = text[i..j];
+                // Functions that can show a file's modification time or size, which the key does not hold.
+                inline for (.{ "glob", "read_blob", "read_text", "last_modified" }) |w| {
+                    if (std.ascii.eqlIgnoreCase(word, w)) return false;
+                }
+                // A file reader's arguments must be plain: a computed path (`'dir/' || 'f'`, `concat(..)`, a column)
+                // names a file this scanner never sees.
+                if (isFileReader(word)) {
+                    const k = skipTrivia(text, j);
+                    if (k < text.len and text[k] == '(' and !plainArgs(text, k)) return false;
+                }
+                i = j;
+            } else i += 1;
         }
-        return out.items;
+        return true;
+    }
+
+    /// One `file` line for `name` when it names a file. False: unkeyable.
+    fn keyFile(self: *Oracle, arena: std.mem.Allocator, name: []const u8, files: *std.ArrayList(u8)) !bool {
+        switch (try self.contentOf(arena, name)) {
+            .not_a_file => {},
+            .unhashable => return false,
+            .hashed => |h| try files.print(arena, "file {d}:{s} {s}\n", .{ name.len, name, h }),
+        }
+        return true;
     }
 
     const Content = union(enum) { not_a_file, unhashable, hashed: []const u8 };
@@ -190,8 +261,14 @@ pub const Oracle = struct {
     }
 
     fn contentOf(self: *Oracle, arena: std.mem.Allocator, literal: []const u8) !Content {
-        if (literal.len == 0 or std.mem.indexOfScalar(u8, literal, '\n') != null) return .not_a_file;
+        if (literal.len == 0) return .not_a_file;
+        // Only a last-component `*` is expanded here; `?` and `[..]` would match files this key never lists.
+        if (std.mem.indexOfAny(u8, literal, "?[") != null) return .unhashable;
         if (std.mem.indexOfScalar(u8, literal, '*') == null) {
+            // A symlink's target can change under an unchanged path; the key holds the target's bytes only now.
+            if (std.Io.Dir.cwd().statFile(self.io, literal, .{ .follow_symlinks = false })) |st| {
+                if (st.kind == .sym_link) return .unhashable;
+            } else |_| {}
             const h = self.hashOf(literal) catch |err| return switch (err) {
                 error.FileNotFound, error.IsDir, error.NotDir, error.NameTooLong, error.BadPathName => .not_a_file,
                 else => .unhashable,
@@ -208,6 +285,83 @@ pub const Oracle = struct {
         return .{ .hashed = out.items };
     }
 };
+
+fn isWordChar(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '_';
+}
+
+/// The index of the first byte at or after `i` that is not whitespace or inside a comment: DuckDB allows both between
+/// a function's name and its `(`.
+fn skipTrivia(text: []const u8, start: usize) usize {
+    var i = start;
+    while (i < text.len) {
+        if (std.ascii.isWhitespace(text[i])) {
+            i += 1;
+        } else if (std.mem.startsWith(u8, text[i..], "--")) {
+            i = std.mem.indexOfScalarPos(u8, text, i, '\n') orelse text.len;
+        } else if (std.mem.startsWith(u8, text[i..], "/*")) {
+            var depth: usize = 0;
+            while (i < text.len) {
+                if (std.mem.startsWith(u8, text[i..], "/*")) {
+                    depth += 1;
+                    i += 2;
+                } else if (std.mem.startsWith(u8, text[i..], "*/")) {
+                    depth -= 1;
+                    i += 2;
+                    if (depth == 0) break;
+                } else i += 1;
+            }
+        } else break;
+    }
+    return i;
+}
+
+/// A table function that opens the files its arguments name.
+fn isFileReader(w: []const u8) bool {
+    const lower = std.ascii.startsWithIgnoreCase;
+    return lower(w, "read_") or lower(w, "parquet_") or std.ascii.endsWithIgnoreCase(w, "_scan") or
+        std.ascii.eqlIgnoreCase(w, "sniff_csv");
+}
+
+/// Whether the argument list opening at `text[open]` holds only string literals, numbers, `true`/`false`/`null`,
+/// option names (`name = value`, `name := value`), lists and struct braces: no operator, call, column or quoted name.
+fn plainArgs(text: []const u8, open: usize) bool {
+    var i = open + 1;
+    while (i < text.len) {
+        const c = text[i];
+        if (std.ascii.isWhitespace(c) or c == ',' or c == '[' or c == ']' or c == '{' or c == '}' or c == ':' or c == '=') {
+            i += 1;
+        } else if (c == ')') {
+            return true;
+        } else if (c == '\'') {
+            if (i > 0 and (isWordChar(text[i - 1]) or text[i - 1] == '&')) return false;
+            i = (closing(text, i, '\'') orelse return false) + 1;
+        } else if (std.ascii.isDigit(c)) {
+            while (i < text.len and (std.ascii.isDigit(text[i]) or text[i] == '.')) i += 1;
+        } else if (isWordChar(c)) {
+            var j = i;
+            while (j < text.len and isWordChar(text[j])) j += 1;
+            const word = text[i..j];
+            var k = j;
+            while (k < text.len and std.ascii.isWhitespace(text[k])) k += 1;
+            const named = k < text.len and (text[k] == '=' or (text[k] == ':' and k + 1 < text.len and text[k + 1] == '='));
+            const constant = std.ascii.eqlIgnoreCase(word, "true") or std.ascii.eqlIgnoreCase(word, "false") or
+                std.ascii.eqlIgnoreCase(word, "null");
+            if (!named and !constant) return false;
+            i = j;
+        } else return false;
+    }
+    return false;
+}
+
+/// Index of the quote closing the one at `open`, undoing a doubled quote; null when unterminated.
+fn closing(text: []const u8, open: usize, quote: u8) ?usize {
+    var j = open + 1;
+    while (true) {
+        j = std.mem.indexOfScalarPos(u8, text, j, quote) orelse return null;
+        if (j + 1 < text.len and text[j + 1] == quote) j += 2 else return j;
+    }
+}
 
 /// A file is hashed again when its inode, size or mtime moves; the caller keeps inputs immutable otherwise.
 pub const Memo = struct {
@@ -234,8 +388,10 @@ pub fn globFiles(arena: std.mem.Allocator, io: std.Io, pattern: []const u8) ![]c
     var names: std.ArrayList([]const u8) = .empty;
     var it = dir.iterate();
     while (try it.next(io)) |entry| {
-        if (entry.kind != .file) continue;
         if (!wildMatch(base, entry.name)) continue;
+        // DuckDB lists a symlink among the matches; its target is not hashed here.
+        if (entry.kind == .sym_link) return error.UnsupportedGlob;
+        if (entry.kind != .file) continue;
         try names.append(arena, try std.fmt.allocPrint(arena, "{s}/{s}", .{ dir_path, entry.name }));
     }
     std.mem.sort([]const u8, names.items, {}, compare.lessText);
@@ -535,7 +691,89 @@ test "a truncated, foreign, corrupted or undecodable entry is a miss that asks D
     }
 }
 
-test "paths stay in the key: the same bytes under two names are two questions" {
+fn keyOf(o: *Oracle, a: std.mem.Allocator, comptime fmt: []const u8, args: anytype) !?[]const u8 {
+    return o.keyMaterial(a, try std.fmt.allocPrint(a, fmt, args));
+}
+
+test "the key holds each file's absolute path and hash, and the SQL as written" {
+    const io = testing.io;
+    var box = try Sandbox.init();
+    defer box.deinit();
+    var box2 = try Sandbox.init();
+    defer box2.deinit();
+    const a = box.arena_state.allocator();
+    const duck = try fakeDuck(io, box.root, "1");
+    defer testing.allocator.free(duck);
+    var o = try Oracle.init(testing.allocator, io, duck, null, "");
+    const f = try box.file("f.parquet", "same");
+    const g = try box.file("g.parquet", "same");
+    const f2 = try box2.file("f.parquet", "same");
+    const k = (try keyOf(&o, a, "SELECT count(*) AS n FROM '{s}'", .{f})).?;
+    try testing.expect(std.mem.startsWith(u8, k, "zpq-oracle v4\n"));
+    try testing.expect(std.mem.indexOf(u8, k, f) != null and std.mem.indexOf(u8, k, &sha("same")) != null);
+    // Verify 3: nothing is rewritten, so no token can stand for two things.
+    try testing.expect(std.mem.indexOf(u8, k, try std.fmt.allocPrint(a, "FROM '{s}'", .{f})) != null);
+    // Round 1 #1: an equal-content file at another path is another question, and so is a predicate naming it.
+    const kg = (try keyOf(&o, a, "SELECT count(*) AS n FROM '{s}'", .{g})).?;
+    try testing.expect(!std.mem.eql(u8, k, kg));
+    const pf = (try keyOf(&o, a, "SELECT count(*) FROM read_parquet('{s}/*.parquet', filename=true) WHERE filename = '{s}'", .{ box.root, f })).?;
+    const pg = (try keyOf(&o, a, "SELECT count(*) FROM read_parquet('{s}/*.parquet', filename=true) WHERE filename = '{s}'", .{ box.root, g })).?;
+    try testing.expect(!std.mem.eql(u8, pf, pg));
+    // Verify 1, 2, 5: the same bytes under another root are another question, whatever the SQL does with the path:
+    // a string function on the file-name column, a path built beside the table path, a Hive partition in the directory.
+    inline for (.{
+        "SELECT length(t.filename) AS n FROM read_parquet('{0s}', filename=true) AS t",
+        "SELECT '/w' || '/a-other/f' AS p FROM read_parquet('{0s}') LIMIT 1",
+        "SELECT year AS y FROM read_parquet('{0s}', hive_partitioning=true)",
+    }) |sql| {
+        const x = (try keyOf(&o, a, sql, .{f})).?;
+        const y = (try keyOf(&o, a, sql, .{f2})).?;
+        try testing.expect(!std.mem.eql(u8, x, y));
+    }
+    // Round 1 #3, Verify 3: placeholder-looking text in the SQL is only text.
+    const lookalike = (try keyOf(&o, a, "SELECT count(*) AS n FROM '<file#0:{s}>'", .{&sha("same")})).?;
+    try testing.expect(!std.mem.eql(u8, k, lookalike));
+    const t1 = (try o.keyMaterial(a, "SELECT '/w/a/f' = ('$' || 'ROOT/f') AS b")).?;
+    const t2 = (try o.keyMaterial(a, "SELECT '$ROOT/f' = ('$' || 'ROOT/f') AS b")).?;
+    try testing.expect(!std.mem.eql(u8, t1, t2));
+    // Round 1 #4: a bare glob, an absolute glob and two patterns in one directory are different questions.
+    const bare = (try o.keyMaterial(a, "SELECT filename FROM read_parquet('*.parquet', filename=true)")).?;
+    const abs1 = (try keyOf(&o, a, "SELECT filename FROM read_parquet('{s}/*.parquet', filename=true)", .{box.root})).?;
+    const abs2 = (try keyOf(&o, a, "SELECT filename FROM read_parquet('{s}/f*.parquet', filename=true)", .{box.root})).?;
+    try testing.expect(!std.mem.eql(u8, bare, abs1) and !std.mem.eql(u8, abs1, abs2));
+    // A glob is keyed by its matches' names and bytes.
+    _ = try box.file("g.parquet", "changed");
+    try testing.expect(!std.mem.eql(u8, abs1, (try keyOf(&o, a, "SELECT filename FROM read_parquet('{s}/*.parquet', filename=true)", .{box.root})).?));
+}
+
+test "the same fixtures at the same path hit from another oracle, and an answer naming the path is the path asked" {
+    const io = testing.io;
+    var box = try Sandbox.init();
+    defer box.deinit();
+    var box2 = try Sandbox.init();
+    defer box2.deinit();
+    const a = box.arena_state.allocator();
+    const cache = try std.fmt.allocPrint(a, "{s}/cache", .{box.root});
+    const f = try box.file("f.parquet", "same");
+    const f2 = try box2.file("f.parquet", "same");
+    // Round 1 #2: data that looks like a path under the asked file is returned as stored, never rewritten.
+    const duck = try fakeDuck(io, box.root, try std.fmt.allocPrint(a, "\"{s}.backup\"", .{f}));
+    defer testing.allocator.free(duck);
+    const sql = "SELECT a FROM read_parquet('{s}', filename=true)";
+    var o = try Oracle.init(testing.allocator, io, duck, cache, "");
+    var o2 = try Oracle.init(testing.allocator, io, duck, cache, "");
+    const first = try o.ask(a, try std.fmt.allocPrint(a, sql, .{f}));
+    const again = try o2.ask(a, try std.fmt.allocPrint(a, sql, .{f}));
+    try testing.expectEqual(@as(usize, 1), try calls(io, a, box.root));
+    try testing.expectEqual(@as(usize, 1), o2.hits);
+    try testing.expectEqualStrings(first.rows[0].get("a").?.string, again.rows[0].get("a").?.string);
+    // The identical file at another path is another question: DuckDB is asked, not answered from the first.
+    _ = try o2.ask(a, try std.fmt.allocPrint(a, sql, .{f2}));
+    try testing.expectEqual(@as(usize, 2), try calls(io, a, box.root));
+    try testing.expectEqual(@as(usize, 1), o2.hits);
+}
+
+test "a file literal is found in lexical context: comments, doubled quotes, quoted identifiers, odd names" {
     const io = testing.io;
     var box = try Sandbox.init();
     defer box.deinit();
@@ -543,17 +781,98 @@ test "paths stay in the key: the same bytes under two names are two questions" {
     const duck = try fakeDuck(io, box.root, "1");
     defer testing.allocator.free(duck);
     var o = try Oracle.init(testing.allocator, io, duck, null, "");
-    const one = try box.file("one.parquet", "same");
-    const two = try box.file("two.parquet", "same");
-    const k1 = (try o.keyMaterial(a, try std.fmt.allocPrint(a, "SELECT '{s}' AS p", .{one}))).?;
-    const k2 = (try o.keyMaterial(a, try std.fmt.allocPrint(a, "SELECT '{s}' AS p", .{two}))).?;
-    try testing.expect(!std.mem.eql(u8, k1, k2));
-    try testing.expect(std.mem.indexOf(u8, k1, one) != null);
-    // A glob is keyed by every file it matches.
-    const glob = try std.fmt.allocPrint(a, "SELECT * FROM '{s}/*.parquet'", .{box.root});
-    const g1 = (try o.keyMaterial(a, glob)).?;
-    _ = try box.file("two.parquet", "changed");
-    try testing.expect(!std.mem.eql(u8, g1, (try o.keyMaterial(a, glob)).?));
+    const f = try box.file("f.parquet", "one");
+    const h = &sha("one");
+    // Round 1 #5: an apostrophe in a comment must not pair with the path's quote.
+    const k1 = (try keyOf(&o, a, "SELECT count(*) AS n /* it's intentional */ FROM '{s}'", .{f})).?;
+    try testing.expect(std.mem.indexOf(u8, k1, h) != null);
+    const k2 = (try keyOf(&o, a, "SELECT count(*) AS n -- it's\nFROM '{s}'", .{f})).?;
+    try testing.expect(std.mem.indexOf(u8, k2, h) != null);
+    const k3 = (try keyOf(&o, a, "SELECT 'don''t' AS s, count(*) FROM '{s}'", .{f})).?;
+    try testing.expect(std.mem.indexOf(u8, k3, h) != null);
+    const k4 = (try keyOf(&o, a, "SELECT \"it's\" /* /* nested */ ' */ FROM '{s}'", .{f})).?;
+    try testing.expect(std.mem.indexOf(u8, k4, h) != null);
+    // A filename with a quote is SQL-escaped by doubling, and still found; so is one with a newline.
+    const quoted = try box.file("it's.parquet", "two");
+    const doubled = try std.mem.replaceOwned(u8, a, quoted, "'", "''");
+    const k5 = (try keyOf(&o, a, "SELECT count(*) FROM '{s}'", .{doubled})).?;
+    try testing.expect(std.mem.indexOf(u8, k5, &sha("two")) != null);
+    const nl = try box.file("a\nb.parquet", "three");
+    const k6 = (try keyOf(&o, a, "SELECT count(*) FROM '{s}'", .{nl})).?;
+    try testing.expect(std.mem.indexOf(u8, k6, &sha("three")) != null);
+    // Escapes this scanner does not undo make the question uncacheable.
+    try testing.expect((try keyOf(&o, a, "SELECT E'a\\'b' FROM '{s}'", .{f})) == null);
+    try testing.expect((try keyOf(&o, a, "SELECT $$x$$ FROM '{s}'", .{f})) == null);
+    try testing.expect((try keyOf(&o, a, "SELECT 1 FROM '{s}' /* open", .{f})) == null);
+}
+
+test "a literal with ? or [..] is uncacheable: its matches are not listed, with or without a directory" {
+    const io = testing.io;
+    var box = try Sandbox.init();
+    defer box.deinit();
+    const a = box.arena_state.allocator();
+    const duck = try fakeDuck(io, box.root, "1");
+    defer testing.allocator.free(duck);
+    var o = try Oracle.init(testing.allocator, io, duck, null, "");
+    _ = try box.file("f1.parquet", "one");
+    // Round 1 #6, Verify 4
+    try testing.expect((try keyOf(&o, a, "SELECT count(*) FROM '{s}/f?.parquet'", .{box.root})) == null);
+    try testing.expect((try keyOf(&o, a, "SELECT count(*) FROM '{s}/f[12].parquet'", .{box.root})) == null);
+    try testing.expect((try o.keyMaterial(a, "SELECT count(*) FROM glob('f?')")) == null);
+    try testing.expect((try o.keyMaterial(a, "SELECT count(*) FROM read_parquet('f[12]')")) == null);
+    try testing.expect((try keyOf(&o, a, "SELECT count(*) FROM '{s}/f*.parquet'", .{box.root})) != null);
+    try testing.expect((try o.keyMaterial(a, "SELECT 1 AS q")) != null);
+}
+
+test "Verify 2: a file named in a way this scanner cannot follow, or a view of its metadata, is uncacheable" {
+    const io = testing.io;
+    var box = try Sandbox.init();
+    defer box.deinit();
+    const a = box.arena_state.allocator();
+    const duck = try fakeDuck(io, box.root, "1");
+    defer testing.allocator.free(duck);
+    var o = try Oracle.init(testing.allocator, io, duck, null, "");
+    const f = try box.file("tiny.parquet", "one");
+    const h = &sha("one");
+    // 1. A double-quoted table name is hashed like a literal; a CR ends a comment in DuckDB but not here.
+    const q = (try keyOf(&o, a, "SELECT count(*) FROM \"{s}\"", .{f})).?;
+    try testing.expect(std.mem.indexOf(u8, q, h) != null);
+    try testing.expect((try keyOf(&o, a, "SELECT count(*) -- comment\rFROM '{s}'", .{f})) == null);
+    try testing.expect((try keyOf(&o, a, "SELECT \"read_parquet\"('{s}')", .{f})) == null);
+    // 2. A computed path: the file DuckDB opens is never a literal.
+    try testing.expect((try keyOf(&o, a, "SELECT count(*) FROM read_parquet('{s}/' || 'tiny.parquet')", .{box.root})) == null);
+    try testing.expect((try keyOf(&o, a, "SELECT count(*) FROM read_parquet(concat('{s}', '/tiny.parquet'))", .{box.root})) == null);
+    try testing.expect((try o.keyMaterial(a, "SELECT count(*) FROM read_csv(p) t, (SELECT 'x' AS p)")) == null);
+    // Verify 3: a comment between the reader's name and its `(` does not hide its arguments.
+    try testing.expect((try keyOf(&o, a, "SELECT count(*) FROM read_parquet /* fixture */ ('{s}/' || 'tiny.parquet')", .{box.root})) == null);
+    try testing.expect((try keyOf(&o, a, "SELECT count(*) FROM read_parquet -- note\n ('{s}/' || 'tiny.parquet')", .{box.root})) == null);
+    try testing.expect((try keyOf(&o, a, "SELECT count(*) FROM read_parquet /* a */ /* b */ ('{s}')", .{f})) != null);
+    try testing.expect((try keyOf(&o, a, "SELECT \"read_parquet\" /* c */ ('{s}')", .{f})) == null);
+    // Plain arguments stay cacheable: literals, lists, options.
+    try testing.expect((try keyOf(&o, a, "SELECT count(*) FROM read_parquet(['{s}'], filename=true, union_by_name = true)", .{f})) != null);
+    // 4. Anything that can show a file's modification time or size.
+    try testing.expect((try keyOf(&o, a, "SELECT last_modified FROM read_blob('{s}')", .{f})) == null);
+    try testing.expect((try keyOf(&o, a, "SELECT size FROM read_text('{s}')", .{f})) == null);
+    try testing.expect((try keyOf(&o, a, "SELECT * FROM GLOB('{s}')", .{f})) == null);
+    try testing.expect((try keyOf(&o, a, "SELECT last_modified FROM x", .{})) == null);
+}
+
+test "Verify 2: a symlink, named or matched by a glob, is uncacheable" {
+    const io = testing.io;
+    var box = try Sandbox.init();
+    defer box.deinit();
+    const a = box.arena_state.allocator();
+    const duck = try fakeDuck(io, box.root, "1");
+    defer testing.allocator.free(duck);
+    var o = try Oracle.init(testing.allocator, io, duck, null, "");
+    const target = try box.file("target.parquet", "one");
+    const link = try std.fmt.allocPrint(a, "{s}/link.parquet", .{box.root});
+    try std.Io.Dir.cwd().symLink(io, target, link, .{});
+    try testing.expect((try keyOf(&o, a, "SELECT count(*) FROM '{s}'", .{target})) != null);
+    try testing.expect((try keyOf(&o, a, "SELECT count(*) FROM '{s}'", .{link})) == null);
+    try testing.expect((try keyOf(&o, a, "SELECT count(*) FROM '{s}/li*.parquet'", .{box.root})) == null);
+    // A glob that matches only regular files is still keyed.
+    try testing.expect((try keyOf(&o, a, "SELECT count(*) FROM '{s}/ta*.parquet'", .{box.root})) != null);
 }
 
 test "a named file that cannot be hashed makes the question uncacheable" {

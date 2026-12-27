@@ -1,0 +1,912 @@
+{
+ "fixtures": [
+  {
+   "name": "hg",
+   "copy": "COPY (SELECT (i % 997)::INTEGER AS g, i::BIGINT AS id, (CASE i % 3 WHEN 0 THEN 3000000000000000000 WHEN 1 THEN -2999999999999999999 ELSE i END)::BIGINT AS v, (CASE WHEN i % 11 = 0 THEN NULL ELSE 4000000000000000000 END)::BIGINT AS w, (CASE i % 4 WHEN 0 THEN 9000000000000000000 WHEN 1 THEN -9000000000000000000 WHEN 2 THEN 9000000000000000000 ELSE -8999999999999999990 END)::BIGINT AS c FROM range(30000) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 10000)"
+  },
+  {
+   "name": "hu",
+   "copy": "COPY (SELECT (i % 97)::INTEGER AS g, i::BIGINT AS id, (CASE WHEN i % 7 = 0 THEN NULL WHEN i % 5 = 0 THEN 18446744073709551615::UBIGINT - (i % 13)::UBIGINT WHEN i % 5 = 1 THEN 9223372036854775808::UBIGINT + (i % 101)::UBIGINT ELSE (i % 1000)::UBIGINT END) AS u FROM range(30000) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 10000)"
+  }
+ ],
+ "cases": [
+  {
+   "id": "agg_wide_sum_cast:parquet:plain",
+   "fixture": "hg",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "written_as",
+    "sql": "SELECT sum(CAST(w AS DECIMAL(38,0))) AS s FROM '{path}'",
+    "types": [
+     "decimal128(38, 0)"
+    ]
+   },
+   "cli": [
+    "query",
+    "--query",
+    "SELECT sum(CAST(w AS DECIMAL(38,0))) AS s FROM '{path}'",
+    "--format",
+    "parquet",
+    "-o",
+    "{out}"
+   ]
+  },
+  {
+   "id": "agg_wide_sum_cast:parquet:cancel",
+   "fixture": "hg",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "written_as",
+    "sql": "SELECT sum(CAST(c AS DECIMAL(38,0))) AS s, sum(CAST(v AS DECIMAL(38,0))) AS t FROM '{path}'",
+    "types": [
+     "decimal128(38, 0)",
+     "decimal128(38, 0)"
+    ]
+   },
+   "cli": [
+    "query",
+    "--query",
+    "SELECT sum(CAST(c AS DECIMAL(38,0))) AS s, sum(CAST(v AS DECIMAL(38,0))) AS t FROM '{path}'",
+    "--format",
+    "parquet",
+    "-o",
+    "{out}"
+   ]
+  },
+  {
+   "id": "agg_wide_sum_cast:parquet:group",
+   "fixture": "hg",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "written_as",
+    "sql": "SELECT g, sum(CAST(w AS DECIMAL(38,0))) AS s FROM '{path}' GROUP BY g ORDER BY g",
+    "types": [
+     "int32",
+     "decimal128(38, 0)"
+    ]
+   },
+   "cli": [
+    "query",
+    "--query",
+    "SELECT g, sum(CAST(w AS DECIMAL(38,0))) AS s FROM '{path}' GROUP BY g ORDER BY g",
+    "--format",
+    "parquet",
+    "-o",
+    "{out}"
+   ]
+  },
+  {
+   "id": "agg_wide_sum_cast:parquet:group-cancel",
+   "fixture": "hg",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "written_as",
+    "sql": "SELECT g, sum(CAST(c AS DECIMAL(38,0))) AS s FROM '{path}' GROUP BY g ORDER BY g",
+    "types": [
+     "int32",
+     "decimal128(38, 0)"
+    ]
+   },
+   "cli": [
+    "query",
+    "--query",
+    "SELECT g, sum(CAST(c AS DECIMAL(38,0))) AS s FROM '{path}' GROUP BY g ORDER BY g",
+    "--format",
+    "parquet",
+    "-o",
+    "{out}"
+   ]
+  },
+  {
+   "id": "agg_wide_sum_cast:parquet:group-wide",
+   "fixture": "hg",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "written_as",
+    "sql": "SELECT id % 5000 AS k, sum(CAST(w AS DECIMAL(38,0))) AS s FROM '{path}' GROUP BY k ORDER BY k",
+    "types": [
+     "int64",
+     "decimal128(38, 0)"
+    ]
+   },
+   "cli": [
+    "query",
+    "--query",
+    "SELECT id % 5000 AS k, sum(CAST(w AS DECIMAL(38,0))) AS s FROM '{path}' GROUP BY k ORDER BY k",
+    "--format",
+    "parquet",
+    "-o",
+    "{out}"
+   ]
+  },
+  {
+   "id": "agg_wide_sum_cast:parquet:avg",
+   "fixture": "hg",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "written_as",
+    "setup": "avg_u",
+    "sql": "SELECT g, CAST(avg_u(sum(c::HUGEINT), count(c), 0) AS DECIMAL(38,0)) AS a FROM '{path}' GROUP BY g ORDER BY g",
+    "types": [
+     "int32",
+     "decimal128(38, 0)"
+    ]
+   },
+   "cli": [
+    "query",
+    "--query",
+    "SELECT g, avg(CAST(c AS DECIMAL(38,0))) AS a FROM '{path}' GROUP BY g ORDER BY g",
+    "--format",
+    "parquet",
+    "-o",
+    "{out}"
+   ]
+  },
+  {
+   "id": "agg_wide_sum_cast:parquet:having",
+   "fixture": "hg",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "written_as",
+    "sql": "SELECT g, sum(CAST(w AS DECIMAL(38,0))) AS s FROM '{path}' GROUP BY g HAVING sum(CAST(w AS DECIMAL(38,0))) > 100000000000000000000 ORDER BY g LIMIT 10",
+    "types": [
+     "int32",
+     "decimal128(38, 0)"
+    ]
+   },
+   "cli": [
+    "query",
+    "--query",
+    "SELECT g, sum(CAST(w AS DECIMAL(38,0))) AS s FROM '{path}' GROUP BY g HAVING sum(CAST(w AS DECIMAL(38,0))) > 100000000000000000000 ORDER BY g LIMIT 10",
+    "--format",
+    "parquet",
+    "-o",
+    "{out}"
+   ]
+  },
+  {
+   "id": "agg_wide_sum_cast:parquet:order-by-sum",
+   "fixture": "hg",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "written_as",
+    "sql": "SELECT g, sum(CAST(c AS DECIMAL(38,0))) AS s FROM '{path}' GROUP BY g ORDER BY s DESC, g LIMIT 10",
+    "types": [
+     "int32",
+     "decimal128(38, 0)"
+    ]
+   },
+   "cli": [
+    "query",
+    "--query",
+    "SELECT g, sum(CAST(c AS DECIMAL(38,0))) AS s FROM '{path}' GROUP BY g ORDER BY s DESC, g LIMIT 10",
+    "--format",
+    "parquet",
+    "-o",
+    "{out}"
+   ]
+  },
+  {
+   "id": "agg_wide_sum_cast:parquet:minmax",
+   "fixture": "hg",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "written_as",
+    "sql": "SELECT g, min(CAST(w AS DECIMAL(38,0))) AS lo, max(CAST(c AS DECIMAL(38,0))) AS hi, count(*) AS n FROM '{path}' GROUP BY g ORDER BY g LIMIT 10",
+    "types": [
+     "int32",
+     "decimal128(38, 0)",
+     "decimal128(38, 0)",
+     "int64"
+    ]
+   },
+   "cli": [
+    "query",
+    "--query",
+    "SELECT g, min(CAST(w AS DECIMAL(38,0))) AS lo, max(CAST(c AS DECIMAL(38,0))) AS hi, count(*) AS n FROM '{path}' GROUP BY g ORDER BY g LIMIT 10",
+    "--format",
+    "parquet",
+    "-o",
+    "{out}"
+   ]
+  },
+  {
+   "id": "agg_wide_sum_cast:parquet:cte",
+   "fixture": "hg",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "written_as",
+    "sql": "WITH c AS (SELECT g, CAST(w AS DECIMAL(38,0)) AS d FROM '{path}') SELECT g, sum(d) AS s FROM c GROUP BY g ORDER BY g",
+    "types": [
+     "int32",
+     "decimal128(38, 0)"
+    ]
+   },
+   "cli": [
+    "query",
+    "--query",
+    "WITH c AS (SELECT g, CAST(w AS DECIMAL(38,0)) AS d FROM '{path}') SELECT g, sum(d) AS s FROM c GROUP BY g ORDER BY g",
+    "--format",
+    "parquet",
+    "-o",
+    "{out}"
+   ]
+  },
+  {
+   "id": "agg_wide_sum_cast:parquet:cte-scalar",
+   "fixture": "hg",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "written_as",
+    "sql": "WITH c AS (SELECT CAST(w AS DECIMAL(38,0)) AS d FROM '{path}') SELECT sum(d) AS s FROM c",
+    "types": [
+     "decimal128(38, 0)"
+    ]
+   },
+   "cli": [
+    "query",
+    "--query",
+    "WITH c AS (SELECT CAST(w AS DECIMAL(38,0)) AS d FROM '{path}') SELECT sum(d) AS s FROM c",
+    "--format",
+    "parquet",
+    "-o",
+    "{out}"
+   ]
+  },
+  {
+   "id": "agg_wide_sum_cast:parquet:derived",
+   "fixture": "hg",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "written_as",
+    "sql": "SELECT sum(d) AS s FROM (SELECT CAST(w AS DECIMAL(38,0)) AS d FROM '{path}' WHERE g < 10)",
+    "types": [
+     "decimal128(38, 0)"
+    ]
+   },
+   "cli": [
+    "query",
+    "--query",
+    "SELECT sum(d) AS s FROM (SELECT CAST(w AS DECIMAL(38,0)) AS d FROM '{path}' WHERE g < 10)",
+    "--format",
+    "parquet",
+    "-o",
+    "{out}"
+   ]
+  },
+  {
+   "id": "agg_wide_sum_cast:parquet:derived-expr",
+   "fixture": "hg",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "written_as",
+    "sql": "SELECT sum(d + 1) AS s FROM (SELECT CAST(w AS DECIMAL(38,0)) AS d FROM '{path}')",
+    "types": [
+     "decimal128(38, 0)"
+    ]
+   },
+   "cli": [
+    "query",
+    "--query",
+    "SELECT sum(d + 1) AS s FROM (SELECT CAST(w AS DECIMAL(38,0)) AS d FROM '{path}')",
+    "--format",
+    "parquet",
+    "-o",
+    "{out}"
+   ]
+  },
+  {
+   "id": "agg_wide_sum_cast:parquet:times",
+   "fixture": "hg",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "written_as",
+    "sql": "SELECT g, sum(CAST(w AS DECIMAL(38,0)) * 3) AS s FROM '{path}' GROUP BY g ORDER BY g LIMIT 20",
+    "types": [
+     "int32",
+     "decimal128(38, 0)"
+    ]
+   },
+   "cli": [
+    "query",
+    "--query",
+    "SELECT g, sum(CAST(w AS DECIMAL(38,0)) * 3) AS s FROM '{path}' GROUP BY g ORDER BY g LIMIT 20",
+    "--format",
+    "parquet",
+    "-o",
+    "{out}"
+   ]
+  },
+  {
+   "id": "agg_wide_sum_cast:parquet:union",
+   "fixture": "hg",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "written_as",
+    "sql": "SELECT sum(d) AS s FROM (SELECT CAST(w AS DECIMAL(38,0)) AS d FROM '{path}' UNION ALL SELECT CAST(c AS DECIMAL(38,0)) AS d FROM '{path}')",
+    "types": [
+     "decimal128(38, 0)"
+    ]
+   },
+   "cli": [
+    "query",
+    "--query",
+    "SELECT sum(d) AS s FROM (SELECT CAST(w AS DECIMAL(38,0)) AS d FROM '{path}' UNION ALL SELECT CAST(c AS DECIMAL(38,0)) AS d FROM '{path}')",
+    "--format",
+    "parquet",
+    "-o",
+    "{out}"
+   ]
+  },
+  {
+   "id": "agg_wide_sum_cast:parquet:union-group",
+   "fixture": "hg",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "written_as",
+    "sql": "SELECT g, sum(d) AS s FROM (SELECT CAST(g AS BIGINT) AS g, CAST(w AS DECIMAL(38,0)) AS d FROM '{path}' UNION ALL SELECT CAST(g AS BIGINT) AS g, CAST(v AS DECIMAL(38,0)) AS d FROM '{path}') GROUP BY g ORDER BY g LIMIT 30",
+    "types": [
+     "int64",
+     "decimal128(38, 0)"
+    ]
+   },
+   "cli": [
+    "query",
+    "--query",
+    "SELECT g, sum(d) AS s FROM (SELECT CAST(g AS BIGINT) AS g, CAST(w AS DECIMAL(38,0)) AS d FROM '{path}' UNION ALL SELECT CAST(g AS BIGINT) AS g, CAST(v AS DECIMAL(38,0)) AS d FROM '{path}') GROUP BY g ORDER BY g LIMIT 30",
+    "--format",
+    "parquet",
+    "-o",
+    "{out}"
+   ]
+  },
+  {
+   "id": "agg_wide_sum_cast:parquet:cte-union",
+   "fixture": "hg",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "written_as",
+    "sql": "WITH a AS (SELECT CAST(g AS BIGINT) AS g, CAST(w AS DECIMAL(38,0)) AS d FROM '{path}'), b AS (SELECT CAST(g AS BIGINT) AS g, CAST(c AS DECIMAL(38,0)) AS d FROM '{path}') SELECT g, sum(d) AS s FROM (SELECT * FROM a UNION ALL SELECT * FROM b) GROUP BY g ORDER BY g LIMIT 20",
+    "types": [
+     "int64",
+     "decimal128(38, 0)"
+    ]
+   },
+   "cli": [
+    "query",
+    "--query",
+    "WITH a AS (SELECT CAST(g AS BIGINT) AS g, CAST(w AS DECIMAL(38,0)) AS d FROM '{path}'), b AS (SELECT CAST(g AS BIGINT) AS g, CAST(c AS DECIMAL(38,0)) AS d FROM '{path}') SELECT g, sum(d) AS s FROM (SELECT * FROM a UNION ALL SELECT * FROM b) GROUP BY g ORDER BY g LIMIT 20",
+    "--format",
+    "parquet",
+    "-o",
+    "{out}"
+   ]
+  },
+  {
+   "id": "agg_wide_sum_cast:parquet:nested",
+   "fixture": "hg",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "written_as",
+    "sql": "WITH c AS (SELECT g, sum(CAST(w AS DECIMAL(38,0))) AS s FROM '{path}' GROUP BY g) SELECT sum(s) AS t, max(s) AS m FROM c",
+    "types": [
+     "decimal128(38, 0)",
+     "decimal128(38, 0)"
+    ]
+   },
+   "cli": [
+    "query",
+    "--query",
+    "WITH c AS (SELECT g, sum(CAST(w AS DECIMAL(38,0))) AS s FROM '{path}' GROUP BY g) SELECT sum(s) AS t, max(s) AS m FROM c",
+    "--format",
+    "parquet",
+    "-o",
+    "{out}"
+   ]
+  },
+  {
+   "id": "agg_wide_sum_cast:parquet:case",
+   "fixture": "hg",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "written_as",
+    "sql": "SELECT g, sum(CASE WHEN g < 500 THEN CAST(w AS DECIMAL(38,0)) ELSE CAST(c AS DECIMAL(38,0)) END) AS s FROM '{path}' GROUP BY g ORDER BY g LIMIT 20",
+    "types": [
+     "int32",
+     "decimal128(38, 0)"
+    ]
+   },
+   "cli": [
+    "query",
+    "--query",
+    "SELECT g, sum(CASE WHEN g < 500 THEN CAST(w AS DECIMAL(38,0)) ELSE CAST(c AS DECIMAL(38,0)) END) AS s FROM '{path}' GROUP BY g ORDER BY g LIMIT 20",
+    "--format",
+    "parquet",
+    "-o",
+    "{out}"
+   ]
+  },
+  {
+   "id": "agg_wide_sum_cast:parquet:filter",
+   "fixture": "hg",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "written_as",
+    "sql": "SELECT sum(CAST(w AS DECIMAL(38,0))) FILTER (WHERE g < 100) AS s FROM '{path}'",
+    "types": [
+     "decimal128(38, 0)"
+    ]
+   },
+   "cli": [
+    "query",
+    "--query",
+    "SELECT sum(CAST(w AS DECIMAL(38,0))) FILTER (WHERE g < 100) AS s FROM '{path}'",
+    "--format",
+    "parquet",
+    "-o",
+    "{out}"
+   ]
+  },
+  {
+   "id": "agg_wide_sum_cast:parquet:window",
+   "fixture": "hg",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "written_as",
+    "sql": "SELECT id, sum(CAST(w AS DECIMAL(38,0))) OVER (PARTITION BY g) AS s FROM '{path}' WHERE id < 2000 ORDER BY id",
+    "types": [
+     "int64",
+     "decimal128(38, 0)"
+    ]
+   },
+   "cli": [
+    "query",
+    "--query",
+    "SELECT id, sum(CAST(w AS DECIMAL(38,0))) OVER (PARTITION BY g) AS s FROM '{path}' WHERE id < 2000 ORDER BY id",
+    "--format",
+    "parquet",
+    "-o",
+    "{out}"
+   ]
+  },
+  {
+   "id": "agg_wide_sum_cast:parquet:window-cumulative",
+   "fixture": "hg",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "written_as",
+    "sql": "SELECT id, sum(CAST(w AS DECIMAL(38,0))) OVER (PARTITION BY g ORDER BY id) AS s FROM '{path}' WHERE id < 2000 ORDER BY id",
+    "types": [
+     "int64",
+     "decimal128(38, 0)"
+    ]
+   },
+   "cli": [
+    "query",
+    "--query",
+    "SELECT id, sum(CAST(w AS DECIMAL(38,0))) OVER (PARTITION BY g ORDER BY id) AS s FROM '{path}' WHERE id < 2000 ORDER BY id",
+    "--format",
+    "parquet",
+    "-o",
+    "{out}"
+   ]
+  },
+  {
+   "id": "agg_wide_sum_cast:parquet:window-cancel",
+   "fixture": "hg",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "written_as",
+    "sql": "SELECT id, sum(CAST(c AS DECIMAL(38,0))) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) AS s FROM '{path}' WHERE id < 200 ORDER BY id",
+    "types": [
+     "int64",
+     "decimal128(38, 0)"
+    ]
+   },
+   "cli": [
+    "query",
+    "--query",
+    "SELECT id, sum(CAST(c AS DECIMAL(38,0))) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) AS s FROM '{path}' WHERE id < 200 ORDER BY id",
+    "--format",
+    "parquet",
+    "-o",
+    "{out}"
+   ]
+  },
+  {
+   "id": "agg_wide_sum_cast:parquet:u64-plain",
+   "fixture": "hu",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "written_as",
+    "sql": "SELECT sum(CAST(u AS DECIMAL(38,0))) AS s, count(CAST(u AS DECIMAL(38,0))) AS c FROM '{path}'",
+    "types": [
+     "decimal128(38, 0)",
+     "int64"
+    ]
+   },
+   "cli": [
+    "query",
+    "--query",
+    "SELECT sum(CAST(u AS DECIMAL(38,0))) AS s, count(CAST(u AS DECIMAL(38,0))) AS c FROM '{path}'",
+    "--format",
+    "parquet",
+    "-o",
+    "{out}"
+   ]
+  },
+  {
+   "id": "agg_wide_sum_cast:parquet:u64-group",
+   "fixture": "hu",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "written_as",
+    "sql": "SELECT g, sum(CAST(u AS DECIMAL(38,0))) AS s FROM '{path}' GROUP BY g ORDER BY g",
+    "types": [
+     "int32",
+     "decimal128(38, 0)"
+    ]
+   },
+   "cli": [
+    "query",
+    "--query",
+    "SELECT g, sum(CAST(u AS DECIMAL(38,0))) AS s FROM '{path}' GROUP BY g ORDER BY g",
+    "--format",
+    "parquet",
+    "-o",
+    "{out}"
+   ]
+  },
+  {
+   "id": "agg_wide_sum_cast:parquet:u64-minmax",
+   "fixture": "hu",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "written_as",
+    "sql": "SELECT min(CAST(u AS DECIMAL(38,0))) AS lo, max(CAST(u AS DECIMAL(38,0))) AS hi FROM '{path}'",
+    "types": [
+     "decimal128(38, 0)",
+     "decimal128(38, 0)"
+    ]
+   },
+   "cli": [
+    "query",
+    "--query",
+    "SELECT min(CAST(u AS DECIMAL(38,0))) AS lo, max(CAST(u AS DECIMAL(38,0))) AS hi FROM '{path}'",
+    "--format",
+    "parquet",
+    "-o",
+    "{out}"
+   ]
+  },
+  {
+   "id": "agg_wide_sum_cast:parquet:u64-filter",
+   "fixture": "hu",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "written_as",
+    "sql": "SELECT sum(CAST(u AS DECIMAL(38,0))) FILTER (WHERE g < 10) AS s FROM '{path}'",
+    "types": [
+     "decimal128(38, 0)"
+    ]
+   },
+   "cli": [
+    "query",
+    "--query",
+    "SELECT sum(CAST(u AS DECIMAL(38,0))) FILTER (WHERE g < 10) AS s FROM '{path}'",
+    "--format",
+    "parquet",
+    "-o",
+    "{out}"
+   ]
+  },
+  {
+   "id": "agg_wide_sum_cast:parquet:u64-cte",
+   "fixture": "hu",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "written_as",
+    "sql": "WITH c AS (SELECT g, CAST(u AS DECIMAL(38,0)) AS d FROM '{path}') SELECT g, sum(d) AS s FROM c GROUP BY g ORDER BY g",
+    "types": [
+     "int32",
+     "decimal128(38, 0)"
+    ]
+   },
+   "cli": [
+    "query",
+    "--query",
+    "WITH c AS (SELECT g, CAST(u AS DECIMAL(38,0)) AS d FROM '{path}') SELECT g, sum(d) AS s FROM c GROUP BY g ORDER BY g",
+    "--format",
+    "parquet",
+    "-o",
+    "{out}"
+   ]
+  },
+  {
+   "id": "agg_wide_sum_cast:parquet:u64-project",
+   "fixture": "hu",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "written_as",
+    "sql": "SELECT id, CAST(u AS DECIMAL(38,0)) AS d FROM '{path}' WHERE id < 200 ORDER BY id",
+    "types": [
+     "int64",
+     "decimal128(38, 0)"
+    ]
+   },
+   "cli": [
+    "query",
+    "--query",
+    "SELECT id, CAST(u AS DECIMAL(38,0)) AS d FROM '{path}' WHERE id < 200 ORDER BY id",
+    "--format",
+    "parquet",
+    "-o",
+    "{out}"
+   ]
+  },
+  {
+   "id": "agg_wide_sum_cast:parquet:u64-window",
+   "fixture": "hu",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "written_as",
+    "sql": "SELECT id, sum(CAST(u AS DECIMAL(38,0))) OVER (PARTITION BY g) AS s FROM '{path}' WHERE id < 2000 ORDER BY id",
+    "types": [
+     "int64",
+     "decimal128(38, 0)"
+    ]
+   },
+   "cli": [
+    "query",
+    "--query",
+    "SELECT id, sum(CAST(u AS DECIMAL(38,0))) OVER (PARTITION BY g) AS s FROM '{path}' WHERE id < 2000 ORDER BY id",
+    "--format",
+    "parquet",
+    "-o",
+    "{out}"
+   ]
+  },
+  {
+   "id": "agg_wide_sum_cast:parquet:u64-narrow",
+   "fixture": "hu",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "written_as",
+    "sql": "SELECT sum(TRY_CAST(u AS DECIMAL(20,0))) AS s, count(TRY_CAST(u AS DECIMAL(19,0))) AS c FROM '{path}'",
+    "types": [
+     "decimal128(38, 0)",
+     "int64"
+    ]
+   },
+   "cli": [
+    "query",
+    "--query",
+    "SELECT sum(TRY_CAST(u AS DECIMAL(20,0))) AS s, count(TRY_CAST(u AS DECIMAL(19,0))) AS c FROM '{path}'",
+    "--format",
+    "parquet",
+    "-o",
+    "{out}"
+   ]
+  }
+ ],
+ "setups": {
+  "avg_u": "CREATE MACRO p10(k) AS ('1' || repeat('0', k))::HUGEINT;\nCREATE MACRO avg_u(s, n, k) AS CASE WHEN n = 0 THEN NULL ELSE sign(s)::HUGEINT * ((abs(s)::HUGEINT * p10(k)) // n::HUGEINT + CASE WHEN 2 * ((abs(s)::HUGEINT * p10(k)) % n::HUGEINT) >= n::HUGEINT THEN 1 ELSE 0 END) END;"
+ }
+}

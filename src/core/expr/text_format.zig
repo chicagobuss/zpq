@@ -12,10 +12,6 @@ pub fn writeInt(out: *std.ArrayList(u8), gpa: std.mem.Allocator, v: i128) std.me
     try out.appendSlice(gpa, std.fmt.bufPrint(&buf, "{d}", .{v}) catch unreachable);
 }
 
-pub fn writeBool(out: *std.ArrayList(u8), gpa: std.mem.Allocator, v: bool) std.mem.Allocator.Error!void {
-    try out.appendSlice(gpa, if (v) "true" else "false");
-}
-
 /// A DECIMAL's unscaled value at `scale` digits after the point (none, and no point, at scale 0): `0.05`, `-12345.60`, `0.00`.
 pub fn writeDecimal(out: *std.ArrayList(u8), gpa: std.mem.Allocator, unscaled: i128, scale: u8) std.mem.Allocator.Error!void {
     var buf: [48]u8 = undefined;
@@ -116,33 +112,71 @@ pub fn writeTimestamp(out: *std.ArrayList(u8), gpa: std.mem.Allocator, unit: ast
     // DuckDB reads Parquet milliseconds as microseconds, an error where they do not fit. Nothing else is refused: a
     // time below its documented minimum (290309-12-22 BC) still prints, as a UTC-adjusted one always did.
     if (unit == .ts_ms) _ = std.math.mul(i64, v, 1000) catch return error.ConversionOutOfRange;
-    const per_sec: i64 = switch (unit) {
-        .ts_ms => 1_000,
-        .ts_us => 1_000_000,
-        .ts_ns => 1_000_000_000,
+    const per_day = perSecond(unit) * 86_400;
+    if (try writeCivil(out, gpa, @divFloor(v, per_day))) try out.appendSlice(gpa, " (BC)");
+    try out.append(gpa, ' ');
+    try writeClock(out, gpa, unit, @intCast(@mod(v, per_day)));
+    if (utc) try out.appendSlice(gpa, "+00");
+}
+
+/// A TIME counted in `unit` since midnight, as a TIMESTAMP's time is written. `24:00:00` is the last one SQL has.
+pub fn writeTime(out: *std.ArrayList(u8), gpa: std.mem.Allocator, unit: ast.Temporal, utc: bool, v: i64) error{ OutOfMemory, ConversionOutOfRange }!void {
+    if (v < 0 or v > perSecond(unit) * 86_400) return error.ConversionOutOfRange;
+    try writeClock(out, gpa, unit, @intCast(v));
+    if (utc) try out.appendSlice(gpa, "+00");
+}
+
+fn perSecond(unit: ast.Temporal) i64 {
+    return switch (unit) {
+        .ts_ms, .time_ms => 1_000,
+        .ts_us, .time_us => 1_000_000,
+        .ts_ns, .time_ns => 1_000_000_000,
         .date => unreachable,
     };
-    const secs = @divFloor(v, per_sec);
-    const frac: u64 = @intCast(@mod(v, per_sec));
-    const days = @divFloor(secs, 86_400);
-    const of_day: u64 = @intCast(@mod(secs, 86_400));
-    const bc = try writeCivil(out, gpa, days);
-    if (bc) try out.appendSlice(gpa, " (BC)");
+}
+
+fn writeClock(out: *std.ArrayList(u8), gpa: std.mem.Allocator, unit: ast.Temporal, of_day: u64) std.mem.Allocator.Error!void {
+    const per_sec: u64 = @intCast(perSecond(unit));
+    const secs = of_day / per_sec;
     var buf: [16]u8 = undefined;
-    try out.appendSlice(gpa, std.fmt.bufPrint(&buf, " {d:0>2}:{d:0>2}:{d:0>2}", .{ of_day / 3600, of_day / 60 % 60, of_day % 60 }) catch unreachable);
-    if (frac != 0) {
-        const width: usize = switch (unit) {
-            .ts_ms => 3,
-            .ts_us => 6,
-            .ts_ns => 9,
-            .date => unreachable,
-        };
-        var fb: [9]u8 = undefined;
-        const text = std.fmt.bufPrint(&fb, "{d:0>[1]}", .{ frac, width }) catch unreachable;
-        try out.append(gpa, '.');
-        try out.appendSlice(gpa, std.mem.trimEnd(u8, text, "0"));
+    try out.appendSlice(gpa, std.fmt.bufPrint(&buf, "{d:0>2}:{d:0>2}:{d:0>2}", .{ secs / 3600, secs / 60 % 60, secs % 60 }) catch unreachable);
+    const frac = of_day % per_sec;
+    if (frac == 0) return;
+    const width = std.math.log10_int(per_sec);
+    var fb: [9]u8 = undefined;
+    const text = std.fmt.bufPrint(&fb, "{d:0>[1]}", .{ frac, width }) catch unreachable;
+    try out.append(gpa, '.');
+    try out.appendSlice(gpa, std.mem.trimEnd(u8, text, "0"));
+}
+
+/// A BLOB as DuckDB 2.0 prints it: printable ASCII except `"`, `'` and `\` as itself, every other byte as `\xHH`.
+pub fn writeBlob(out: *std.ArrayList(u8), gpa: std.mem.Allocator, value: []const u8) std.mem.Allocator.Error!void {
+    const hex = "0123456789ABCDEF";
+    for (value) |b| {
+        if (b >= 0x20 and b <= 0x7E and b != '"' and b != '\'' and b != '\\') {
+            try out.append(gpa, b);
+        } else {
+            try out.appendSlice(gpa, &.{ '\\', 'x', hex[b >> 4], hex[b & 0x0F] });
+        }
     }
-    if (utc) try out.appendSlice(gpa, "+00");
+}
+
+/// A UUID (16 bytes) as DuckDB 2.0 prints it: lowercase canonical `8-4-4-4-12`.
+pub fn writeUuid(out: *std.ArrayList(u8), gpa: std.mem.Allocator, value: []const u8) error{ OutOfMemory, InvalidBinaryValue }!void {
+    if (value.len != 16) return error.InvalidBinaryValue;
+    const hex = "0123456789abcdef";
+    var buf: [36]u8 = undefined;
+    var p: usize = 0;
+    for (value, 0..) |b, i| {
+        if (i == 4 or i == 6 or i == 8 or i == 10) {
+            buf[p] = '-';
+            p += 1;
+        }
+        buf[p] = hex[b >> 4];
+        buf[p + 1] = hex[b & 0x0F];
+        p += 2;
+    }
+    try out.appendSlice(gpa, &buf);
 }
 
 fn expectFloat(comptime T: type, x: T, want: []const u8) !void {
@@ -253,6 +287,54 @@ test "DECIMAL, DATE and TIMESTAMP text is DuckDB 2.0.0's" {
         try writeTimestamp(&out, a, c.u, c.z, c.v);
         try testing.expectEqualStrings(c.want, out.items);
     }
+}
+
+test "TIME text is DuckDB 2.0.1's" {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    const a = testing.allocator;
+    const times = [_]struct { u: ast.Temporal, z: bool = false, v: i64, want: []const u8 }{
+        .{ .u = .time_ms, .v = 0, .want = "00:00:00" },
+        .{ .u = .time_ms, .v = 3723500, .want = "01:02:03.5" },
+        .{ .u = .time_us, .v = 3723000001, .want = "01:02:03.000001" },
+        .{ .u = .time_us, .z = true, .v = 3723000000, .want = "01:02:03+00" },
+        .{ .u = .time_ns, .v = 86399999999999, .want = "23:59:59.999999999" },
+        .{ .u = .time_us, .v = 86400000000, .want = "24:00:00" },
+    };
+    for (times) |c| {
+        out.clearRetainingCapacity();
+        try writeTime(&out, a, c.u, c.z, c.v);
+        try testing.expectEqualStrings(c.want, out.items);
+    }
+    // A file can hold a count that is no time of day.
+    try testing.expectError(error.ConversionOutOfRange, writeTime(&out, a, .time_us, false, -1));
+    try testing.expectError(error.ConversionOutOfRange, writeTime(&out, a, .time_ms, false, 86400001));
+}
+
+test "BLOB text is DuckDB 2.0.1's" {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    const a = testing.allocator;
+    const cases = [_]struct { v: []const u8, want: []const u8 }{
+        .{ .v = "", .want = "" },
+        .{ .v = "abc ~!", .want = "abc ~!" },
+        .{ .v = &.{ 0x00, 0x0A, '"', '\'', '\\', 0x7F, 0x80, 0xFF, 'a' }, .want = "\\x00\\x0A\\x22\\x27\\x5C\\x7F\\x80\\xFFa" },
+    };
+    for (cases) |c| {
+        out.clearRetainingCapacity();
+        try writeBlob(&out, a, c.v);
+        try testing.expectEqualStrings(c.want, out.items);
+    }
+}
+
+test "UUID text is DuckDB 2.0.1's" {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    const a = testing.allocator;
+    try writeUuid(&out, a, &.{ 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff });
+    try testing.expectEqualStrings("00112233-4455-6677-8899-aabbccddeeff", out.items);
+    out.clearRetainingCapacity();
+    try testing.expectError(error.InvalidBinaryValue, writeUuid(&out, a, "short"));
 }
 
 test "a millisecond count that overflows microseconds is a conversion error in text; a time below the TIMESTAMP minimum prints" {

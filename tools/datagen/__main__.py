@@ -6,7 +6,8 @@ from . import contracts, corrupt, parquet, scenarios, sparse
 
 SCENARIOS = {
     name: getattr(scenarios, name) for name in (
-        'bloom', 'census', 'count_certificate', 'decimal_exact', 'dotted_twin', 'full_match',
+        'bloom', 'census', 'count_certificate', 'decimal_exact', 'dictionary_fallback', 'dotted_twin',
+        'struct_fields', 'full_match',
         'filtered_records', 'filtered_records_ordered', 'group_stream', 'json_escape', 'list_int64',
         'many_tiny', 'min_fill', 'm1_finish',
         'mixed_codec', 'nested', 'nested_key',

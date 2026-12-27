@@ -1,10 +1,451 @@
 # Changelog
 
+## 0.7.0 — 2026-12-29
+
+zpq 0.7.0 has one planner and one query engine, with joins built in. A query that filters orders,
+joins them to customers and ranks regions can use the customer keys to skip pages of orders. If you
+ask for the top twenty customers, zpq can wait until it knows which twenty before reading their addresses.
+
+The CLI, libzpq, WebAssembly and Lambda all use it, and the previous engine is gone. Requests that a 0.6 coordinator
+sends to its workers are translated for the new one.
+There is no Windows build of 0.7.0. [0.6.4](https://github.com/chicagobuss/zpq/releases/tag/v0.6.4) runs on Windows, but Parquet files that it writes can
+carry incorrect statistics. [Which files, and what to do](docs/statistics-trust.md#files-written-by-060-to-064).
+
+### How much faster?
+
+With 16 workers and warm inputs, 0.7.0 was faster on 369 of 464 cases, including
+40 of 43 ClickBench queries. The geometric mean of the per-query time ratios
+(0.7.0 ÷ 0.6.4) was 0.72 overall and 0.58 on ClickBench.
+
+The table sums wall times in seconds, so long queries count for more. A speedup of 2×
+means 0.7.0 took half as long. Ratios use the unrounded times.
+
+| Suite | Faster on 0.7.0 | 0.7.0 | 0.6.4 | Speedup |
+|---|---:|---:|---:|---:|
+| ClickBench | 40/43 | 8.37 | 12.92 | 1.54× |
+| Study | 307/390 | 27.67 | 37.41 | 1.35× |
+| Local reads | 7/14 | 0.207 | 0.204 | 0.99× |
+| PDS-H | 7/8 | 0.802 | 1.01 | 1.26× |
+| Votes | 1/1 | 0.066 | 0.070 | 1.07× |
+| All reads | 362/456 | 37.11 | 51.62 | 1.39× |
+| Disk writes | 7/8 | 0.611 | 0.666 | 1.09× |
+
+Study runs 15 query shapes across 26 datasets. PDS-H runs Q1 and Q6 on four versions of the
+lineitem table. The eight disk writes are separate from the read totals.
+
+Each query ran in a fresh process after warm-up. Wall time includes startup and excludes answer
+checking. The input was in the page cache (for ClickBench, the pages needed by the query).
+Times are medians of three runs on the same machine, 0.6.4 on 13 December and 0.7.0 on
+26 December. For 19 cases of 0.7.0 we took five, because the slowest of the first three took over
+20% longer than the fastest. In 0.6.4 that was so for 24 cases, which we didn't run again. The
+same query typically varies by about 4% from run to run. A few fixes came after these runs and
+haven't been timed. They change copies that put small row groups together, how zpq skips row groups
+in files with Bloom filters and in remote files with dictionaries, and how a file's columns are
+looked up.
+
+When the files have to come from disk, the gain is much smaller. With none of the input in the page
+cache, 0.7.0 was faster on 285 of 463 cases, including 32 of 42 ClickBench queries, and took 66.6 s
+in total instead of 73.8 s (medians of three runs each, or five for 19 cases of 0.7.0). In 13 cases
+of 0.7.0 the disk had slowed down to about 60 MB/s in some runs. We left those out and ran 11 of
+the cases again. The geometric mean was 0.93 overall and 0.82 on ClickBench. 59 cases were slower
+by more than 10% and more than 5 ms, the worst by 1.6× (Study `rg64k_10m/q09_grp_cd`, from 191 to
+301 ms). ClickBench 22 isn't counted, because our check for disturbed runs rejected it for both
+versions. Its steady runs took about 2.2 s with a build a few hours older, against 1.8 s in 0.6.4.
+
+### What's new
+
+- Read and write Parquet on Azure Blob Storage, including `az://container/path`, ABFS and Blob HTTPS
+  URLs. Write Parquet straight to Azure or S3 with `-o` or a write request's `output_url`. Other
+  output formats require a local destination. See [remote output](docs/remote-output.md) for
+  permissions, retries and cleanup after an interrupted upload.
+- Query [local CSV](docs/csv.md) with the same SELECTs as Parquet, including joins between the two,
+  globs, windows, `ORDER BY` and `LIMIT`. Type inference looks at the whole file by default.
+  `--explain` covers these queries, CTEs, subqueries and set operations too.
+- Join more than 64 tables, join repeated keys on both sides, and use cycles, expression keys and
+  non-equality conditions. CTEs, windows and grouping sets run in memory. A scalar subquery can
+  supply a value in a join condition. See [SQL support and limits](docs/capabilities.md).
+- Add an INTERVAL to a DATE or TIMESTAMP column in a condition too: `WHERE due + INTERVAL 1 MONTH < DATE '2026-01-31'`.
+- Stream Arrow IPC to stdout or a local file with `--format arrow`. Buffers are 64-byte aligned. A batch ends
+  with 65,536 rows, or with the row that brings its values to 1 MiB (batch cut boundaries can differ from
+  0.6.4), so the stream has the same bytes for every `-j` and `--max-memory`. Read whole Parquet structs or
+  name nested fields with `--columns`. Across different Parquet schemas, counts and NULL tests can work even
+  when a column's values have incompatible types.
+- Use `sum`, `avg` and `avg_state` on BOOLEAN. Several quantiles of the same column share work.
+  An OR filter can skip a group or page when every branch rules it out.
+- [Lambda fan-out](docs/lambda-and-s3.md) sizes work by the bytes to read and waits for capacity
+  after throttling. Lambda also accepts `sql` requests (0.6.4 did not). **Upgrade workers first, all of a function
+  together, then coordinators.** A 0.6.4 coordinator can use new workers
+  ([what it refuses while workers are mixed](docs/lambda-and-s3.md)). A new coordinator refuses 0.6.4 workers with
+  `UnsupportedPartialVersion` and an upgrade hint.
+  Worker refusals report `WorkerRefused: <Reason>`. In fan-out aggregates, `count(distinct ...)`, `stddev` and empty
+  files now work; integer counts and sums print as integers instead of `2000.0`; `--group-by "(g)"` names the key `g`;
+  an unknown `--order-by` without groups is refused (`UnknownOrderColumn`); and a duplicate key, two aggregates with the
+  same name (0.6.4 returned only the last) or an aggregate colliding with a group key is refused
+  (`DuplicateOutputColumn`). A JSON join with `"join_strategy":"replicated"` also takes globs, local files, text keys,
+  and a joined table larger than 64 MiB if it fits into the worker's memory.
+  An aligned join with `scan_all` now fails with `DuplicateBuildKey` for a repeated key outside the inputs' keys too:
+  0.6 never read such rows, because it believed the inputs' footers even then.
+  SQL, aggregate flags and JSON joins share one protocol (`prepare_partial` and `partial`). If workers share a remote
+  path, the store must supply a strong ETag. Otherwise use `--workers 1` or separate files. An Azure SAS in a URL is
+  part of what the workers get and send back, and patterns and joins can't use it. Set `AZURE_STORAGE_SAS_TOKEN` for
+  the functions instead.
+- Build both the CLI and `zpq-lambda` with `-Dsql=false` on the single engine without the SQL grammar and tokenizer.
+  Flag, `row_groups`, JSON join, and worker requests continue to run; SQL requests and SQL fan-out parts are refused
+  with `SqlNotCompiledIn`, and `capabilities` reports `"sql": false` (`libzpq` still includes SQL).
+
+### Changes for existing scripts
+
+- **Order and names.** Without `ORDER BY`, [join order](docs/output-format.md#join-order) normally
+  follows the largest eligible input by row count, then its matches in input order. Specify the
+  order you need. Give computed and window columns explicit aliases if you depend on their spelling.
+  An exact match takes precedence when column names differ only by case.
+  In a join, `p.x` is field `x` of a struct `p`, if one of the tables has one and table `p` has no column `x`. 0.6.4 took
+  field `x` of another struct in table `p`. In `ON`, `a.a.x` is field `x` of struct `a` in table `a`, where 0.6.4 took
+  column `x` of that table if there was one. If the table also has a column named `a.x`, `a.a.x` is refused as ambiguous.
+  A field of any joined table is named by its path, as in `"st.a"`, where 0.6.4 wrote `"a"` for all tables but one.
+  In `SELECT t.*`, `t` has to be the table's alias, or its name if it has none. 0.6.4 took any name there.
+- **Errors.** Unsupported queries refused before execution exit 2, including incompatible join keys,
+  `FULL JOIN`, `NATURAL JOIN`, `RIGHT JOIN ... USING`, incompatible set operations, `WindowDefaultType`,
+  `WindowTimestampDefault`, `BadS3Url` and `AmbiguousColumn`. File and execution errors can exit 1.
+  Error messages name the column (and include `"column"` in JSON responses). An error can arrive before the header.
+  Many messages have new wording, and an internal name such as `UnsupportedQuery` no longer follows a sentence. If a script
+  reads errors, use the `code` that `--summary=json` gives.
+  `WITH … UPDATE` is refused instead of ignoring the WITH. Deeply nested FROM subqueries can reach the parser limit
+  around 164 levels. The binder limits computed expressions to 33 levels (depth 33 is accepted; 0.6.4 refused at 33).
+  `EXISTS` with `LIMIT` or under `OR` is refused.
+- **Stray commas beside ROLLUP, CUBE and GROUPING SETS.** 0.6.4 let two of them pass that are refused now, as they
+  always were in other queries: one before `FROM` (`SELECT i, FROM t GROUP BY CUBE (i)`) and one before an `OFFSET`
+  without `LIMIT` (`GROUP BY ROLLUP (i), OFFSET 1`). Take the comma out. One after the last key still works at the end
+  of the query and before `HAVING`, `ORDER BY` and `LIMIT`.
+- **Lambda requests that ask for nothing.** A request with inputs but without `sql`, `aggregate`, `group_by` or
+  `output_url` is refused with `NoOperation`, as libzpq always did. 0.6.4 scanned the first file for a column named `int8`.
+  It did the same with an event that was a Parquet file itself; that's `bad_json` (`NotAnObject`) now.
+- **Help.** `zpq --help` now fits on a screen, and each command has its own: `zpq query --help`. The details are in `man zpq`.
+- **Types.** Boolean arithmetic such as `flag + 1` is refused. In SQL, comparing text to an unquoted whole number
+  with `=`, `<>` or `IN` converts the text (`ConversionInvalid`, exit 1 if non-numeric), so `s = 1` finds `01` too.
+  0.6.4 compared the texts. `<` and `>`, and a number such as `1.0` or `1e0`, are refused with exit 2, advising to quote
+  the number. `s = '1'` is unchanged. `--filter` compares as before: `--filter 's = 1'` still compares the texts, and
+  `s < 2` and `s = 1.0` still work there. In SQL, comparing a DATE, TIMESTAMP or TIME to a number, quoted or not, is
+  refused with exit 2: write `d > DATE '2026-01-31'`, and `t > '12:00:00'` for a TIME. `--filter` and `--select` still
+  compare with the stored number. In SQL, comparing text to TRUE or FALSE is refused with exit 2 as well: write
+  `s = 'true'`.
+  An empty integer UNION branch may
+  need a CAST to combine with text or DECIMAL. INTERVAL supports counting but not grouping,
+  comparison, `CAST` or `string_agg`. For TIMESTAMP_NS, `dayname`, `monthname`, `last_day`, `date_trunc` and
+  casts to DATE or TIMESTAMP round to microseconds first. Numeric extraction drops the fraction below a microsecond.
+  Cast to TIMESTAMP before using `strftime`.
+- **Subqueries and UUIDs.** `EXISTS (SELECT s.nope ...)` with a column that doesn't exist is an error. 0.6.4 ignored it.
+  An aggregate function in the ORDER BY of an `EXISTS` subquery is refused. 0.6.4 ignored it, which could give incorrect
+  rows.
+  Comparing a UUID column with a text column is refused; 0.6.4 compared the 16 bytes, so a text never matched. Write
+  `CAST(u AS VARCHAR) = s`. `string_agg` of a UUID is refused too, and so is `LIKE` on a UUID or a
+  `FIXED_LEN_BYTE_ARRAY` that a subselect computes, as it always was on such a column. 0.6.4 took the raw bytes as text.
+  Here too, `CAST(u AS VARCHAR)` gives you the text of a UUID; for the other type, write `decode(x)`.
+- **Text that isn't marked as text.** Many Parquet files don't say that a column holds text, ClickBench's public files
+  among them. `zpq schema` shows such a column as `BYTE_ARRAY` without `STRING`. In SQL, its type is BLOB.
+  In both `SELECT` and `UPDATE`, comparing the column with a number (`bin = 1`, `bin < 5`) or casting it to a number
+  with `CAST` or `TRY_CAST` is refused with exit 2. 0.6.4 answered some of these queries.
+  To compare as text, quote the number (`bin = '1'`). For numbers stored as text, write
+  `CAST(decode(bin) AS BIGINT) = 1`. If the text also contains other values, use
+  `TRY_CAST(decode(bin) AS BIGINT) = 1` to skip them. In a script that also runs on 0.6.4, write
+  `CAST(CAST(bin AS VARCHAR) AS BIGINT) = 1` for numeric text. `--filter` and `--select` still take `bin = 1`.
+  `CAST(bin AS VARCHAR)` now writes quotes, backslashes and all bytes outside printable ASCII as `\xHH`, as DuckDB
+  does. From `aé` it makes `a\xC3\xA9`, so a comparison with `'aé'` finds nothing. 0.6.4 gave the text itself; now
+  `decode(bin)` does. `bin = 'aé'` works in both versions.
+  What `||`, CASE and functions such as `upper` or `regexp_replace` make of such a column is a BLOB too. The values are
+  the same, but 0.6.4 marked them as text in Parquet and Arrow. To get that, write `decode(upper(bin))`.
+- **TIME columns.** `median`, `quantile_cont`, `stddev`, `variance` and arithmetic such as `t + 1` on a TIME are refused
+  with exit 2. In SQL, so are `sum`, `avg`, `avg_state` and casts to a number. 0.6.4 used the stored integers, so the
+  `avg` of a TIME in milliseconds came out as 2500 for 2.5 seconds. In `--aggregate`, `sum`, `avg` and `avg_state`
+  still do. `min`, `max` and `count` work everywhere. `CAST(t AS VARCHAR)` now gives `00:00:01`, where 0.6.4 gave
+  `1000`. To calculate with a TIME, take the seconds from that text ([docs/capabilities.md](docs/capabilities.md) has
+  the query).
+- **Defaults of `lag` and `lead`.** A BLOB or TIME column takes only NULL. 0.6.4 also took a text for a BLOB and a
+  number for a TIME. A DECIMAL column now takes a number with a decimal point: `0.0` for a DECIMAL(10, 2), not `0`.
+  A default that doesn't fit the column is now refused with an offset of 0 as well. 0.6.4 mostly ignored it there,
+  because `lag(x, 0, ...)` never uses it. Leave it out.
+- **Averages of DECIMALs.** `avg` is one value everywhere now: the DECIMAL that is printed. In 0.6.4, `HAVING`, `ORDER BY`,
+  `QUALIFY`, windows and arithmetic used a DOUBLE with more digits. The DECIMAL has up to four more decimals than the
+  column. Over DECIMAL(38,s) there is no room for more, so it keeps s decimals, and every `sum` of DECIMALs is such a
+  column. An example: the mean of the daily totals 10.00, 10.00, 10.00 and 10.01 is 10.0025. `avg(total)` is 10.00, so
+  `HAVING avg(total) > 10.00` leaves that group out, where 0.6.4 kept it. `avg(CAST(total AS DOUBLE))` is 10.0025 and keeps it.
+- **Sums and averages of FLOATs and DOUBLEs.** They round only at the end, as variances and standard deviations do.
+  Variances and standard deviations for many groups take less memory than in 0.6.4 all the same: 175 MiB
+  instead of 362 for a million groups over 4 million rows, without the pages of the input file. Only groups whose
+  values lie more than about 2^43 apart can take more. Results can differ substantially for values that nearly cancel
+  or have little spread around a large mean. The sum or average of nothing but `-0.0` is now `-0`, where 0.6.4 gave
+  `0`.
+- **FLOAT.** Grouping keys, `min` and `max` print at FLOAT precision. `abs`, `floor`, `ceil`, `coalesce`, `greatest`,
+  `least` and `CASE` of FLOATs alone now return a FLOAT, as in DuckDB. 0.6.4 returned a DOUBLE and printed `0.1` as
+  `0.10000000149011612`. `-f`, `round(f)` and arithmetic such as `f + 1` still return a DOUBLE. In HAVING,
+  arithmetic on an unsigned 64-bit aggregate beside a FLOAT compares as FLOAT, as in WHERE and in DuckDB:
+  `max(u) - 1 = max(f)` holds for 16777217 and 16777216.0. 0.6.4 compared them as DOUBLE.
+  In SQL, a number with an exponent is a DOUBLE, as in DuckDB: `f = 0.1` still finds a stored 0.1, but `f = 1e-1` no
+  longer does. A `lag` or `lead` default past FLOAT's range (such as `1e40`) is now refused with `WindowDefaultType`,
+  as in DuckDB; 0.6.4 returned `Infinity`.
+  A number without an exponent is rounded to FLOAT beside a FLOAT16 too, so `x = 1.50000001` finds a stored 1.5, as in
+  DuckDB. 0.6.4 compared FLOAT16 as DOUBLE in subqueries, CTEs, `UNION ALL`, HAVING and QUALIFY, and found nothing. In
+  HAVING it did the same with a FLOAT. A FLOAT16 that a UNION, EXCEPT or INTERSECT combines with integers or DOUBLEs is
+  a DOUBLE in both versions, and the number isn't rounded there.
+- **Column types in Parquet results.** The keys of `ROLLUP`, `CUBE` and `GROUPING SETS` keep their column's type. 0.6.4
+  wrote INT8, INT16 and INT32 keys as INT64. Arithmetic on a CSV file's decimal numbers gives a smaller precision: for a
+  column with 1.2 and 1.3, `x * 2` is DECIMAL(12,1), where 0.6.4 wrote DECIMAL(28,1).
+  A product of aggregates has the type of the same product of columns: for a DECIMAL(10,2), `max(d) * 2` is
+  DECIMAL(20,2), as `d * 2` already was. 0.6.4 wrote DECIMAL(18,2), as DuckDB does. `avg(d) * 2` is a DECIMAL now, not a
+  DOUBLE.
+- **Average state.** In outer JSON and NDJSON results, `avg_state(x) AS a` gives a sum and count.
+  CSV, Parquet, Arrow, derived tables, CTEs and UNION arms expose `a__sum` and `a__count`. Avoid
+  names that collide even after ASCII case folding. HAVING and ORDER BY read the mean.
+  Use `avg` inside expressions and scalar subqueries. For integer totals beyond
+  2^53, merge separate `sum` and `count` results to keep the low bits.
+- **Memory.** Try `--max-memory 40MB`. This working budget includes remote upload buffers and
+  decoded structured plans. Large joins, groups or writes may need a higher limit. Leave room for
+  the binary, thread stacks, mapped pages and allocator overhead. A small limit can slow uploads.
+- **Parquet.** Listing every column in file order (with SQL `SELECT` or `--select`) can copy pages with their existing
+  codec, encodings and missing page indexes, without adding automatic Bloom filters. Ask for `--parquet-version v1` to re-encode
+  where possible. If a group’s bounds imply every row passes, zpq can omit the filter. Use `--scan-all` for suspect statistics.
+  With `--filter` and only some of the columns in `--columns`, row groups that the filter keeps whole are encoded again.
+  0.6.4 copied them if they already had the output's codec (Snappy by default). The rows are the same, but it takes more
+  CPU time, the file can have another size, and it doesn't share blocks with its input on btrfs or XFS.
+- **NaN with `--trust-stats`.** If a file doesn't say how many NaN a FLOAT or DOUBLE column has,
+  `ORDER BY x DESC LIMIT n` can now leave out rows with NaN, as `>` and `>=` already did. 0.6.4 kept them.
+- **False page indexes.** If a file's page index gives a false min or max for a page, `WHERE` and `--filter` can leave
+  out rows that match. In 0.6.4 that could happen to aggregates, GROUP BY, DISTINCT and joins on local files. Now it can
+  happen to any SELECT, on files in S3 too. `--scan-all` ignores the page index and finds them.
+- **Old zstd data.** Pages with zstd frames from before zstd 1.0 (2016) are refused. Their decoders have known
+  out-of-bounds reads, so zpq no longer contains them.
+- **Parquet files from 0.6.0 to 0.6.4.** They can carry incorrect statistics if zpq joined small row groups or ran
+  `UPDATE`, and a filter on such a file can then miss rows. Read them with `--scan-all`, and write them again from their
+  original inputs with 0.7.0. If those are gone, `zpq query damaged.parquet --scan-all -o repaired.parquet` leaves the
+  statistics out. [Which files, and more on the repair](docs/statistics-trust.md#files-written-by-060-to-064).
+- **Damaged statistics.** A bound that is longer or shorter than the column's values, such as 9 bytes for an INT64, is no
+  longer used or copied. 0.6.4 read its first bytes, so filters on DECIMAL columns could miss rows and `--trust-stats`
+  could give an incorrect `min` or `max`. No writer that we know of makes such files.
+- **Damaged pages.** A query can now stop at a damaged page of a column that it joins or groups by, or at a damaged page
+  header, although a condition on another column rules out every row there. 0.6.4 skipped the page and answered. Some
+  other queries now answer where 0.6.4 stopped.
+- **Copies.** A plain copy can keep the statistics of the original file, also those in the page headers. With `--scan-all`
+  it leaves out the original's statistics, page indexes, Bloom filters and `encoding_stats`, the footer's counts of how
+  the pages are encoded. Where it merges row groups, it counts the pages afresh. 0.6.4 copied all four, so if one of
+  them was false, a filter on the copy could still miss rows.
+- **Diagnostics.** Join summaries count all inputs, printed rows report input file sizes, and some
+  [summary and profile fields](docs/cli-output-contract.md#changes-to-diagnostics-in-070) have changed or gone away.
+  A [profile](docs/profiling.md) has the phases, the workers and every request to a store but listings. It no longer has
+  single column chunks and pages, the opening of local files, or how many pages zstd compressed at which level.
+  `zpq inspect` names a file that it can't read only on stderr, no longer on stdout too. With `--format json` it's still in both.
+- **`--explain`.** It works for every query zpq runs now, not only for aggregates, and prints other fields: `workers`,
+  `max_memory` and `plan`, a list of lines for people that can change with every release. `strategy`, `winner`,
+  `candidates`, `ndv`, `facts` and the other fields about 0.6's strategies are gone.
+- **Lambda and libzpq.** A request with `aggregate` or `group_by` can now write its result to S3 or Azure with
+  `output_url`, not only to a local path. The response to any such request is now that of a write: it has `"output"` and
+  the counts, but no longer the result in `"agg"`. A request with a `plan` refuses `output_url`. With a local path,
+  0.6.4 answered it and also wrote the result there as Parquet. A request that returns an Arrow stream, or asks for
+  neither rows nor groups, refuses `profile_url`. Oversized profiles are omitted with `"profile_omitted": true` instead
+  of exceeding the response limit. `max_result_bytes` also limits the response to a request with `output_url`: if it
+  would be longer, the request fails with `ResultTooLarge` and an earlier file of that name stays. 0.6.4 ignored the
+  limit there. In a Lambda request, a `*` in `inputs` or `s3_url` is a pattern, as on the command line. 0.6.4 looked for
+  a file with that name.
+  An Arrow stream from libzpq (experimental) whose request names no `max_memory` now gets half of the memory that its
+  context has left, not all of it, so that several can be open at once. Name `max_memory` if a large sort or GROUP BY
+  needs more ([memory for streams](docs/libzpq.md#memory-for-streams)).
+  Many refused requests have another `reason` in their JSON error, such as `AmbiguousColumn` instead of
+  `AmbiguousJoinColumn`, `UnsupportedQuery` instead of `UnsupportedStatement`, or `NestedColumnSelected` instead of
+  `UnknownColumn` for a struct or a list in a condition (`WHERE a = 1`). If your code goes by these names, compare it
+  with [the list](docs/lambda_requests.md#reasons-that-changed-in-070).
+- **Requests to S3 and Azure.** Reading from S3 or Azure, zpq now fetches large ranges in parts of 1 MB or more side by
+  side: over 365 test queries on S3 it read 42% fewer bytes than 0.6.4 but sent about a third more requests, and a
+  single query can send several times as many (finding one row by its id in a 169 MB file written by pyarrow took 43
+  requests instead of 7, for the same bytes). If your store charges per request, set `ZPQ_S3_IN_FLIGHT=8` to get
+  fewer and larger parts: that query then sends 9, though queries that read a lot can take longer.
+  Close to the bucket, 16 is often as fast as the default of 64 ([settings](docs/execution_knobs.md)).
+  A large LIMIT or OFFSET without a filter now reads ahead, which helps most where a file has large row groups. In our
+  42 test queries it never read more bytes than 0.6.4.
+- **Settings.** `--cache`, `--fast-levels` and `--unordered` are accepted but have no effect.
+  Check [environment settings](docs/execution_knobs.md) for obsolete overrides. Build from source
+  with Zig 0.17.1 or a later 0.17 release.
+
+### Where queries took longer
+
+With warm inputs, 95 cases took longer than in 0.6.4, 42 of them by more than 10% and more than 5 ms.
+Most of the 42 are from Study: 15 look for the ten groups with the most rows, and 14 count distinct values, as
+ClickBench 8 does. The largest slowdown is 1.8×, from 30 to 54 ms.
+
+The table gives wall times in milliseconds, largest relative slowdown first (by the unrounded times). ClickBench
+starts at query 0. Study names identify the dataset and query shape in [the benchmark suite](bench/suites.py).
+
+| Query | 0.7.0 | 0.6.4 |
+|---|---:|---:|
+| Study `i32_100k/q02_topc_w30` | 54 | 30 |
+| Study `card100k/q02_topc_w30` | 53 | 31 |
+| Study `carduniq/q09_grp_cd` | 264 | 153 |
+| Study `compzipf/q01_topc` | 115 | 69 |
+| Study `sorted10m/q01_topc` | 82 | 53 |
+| Study `comp100k/q01_topc` | 36 | 23 |
+| ClickBench 8 | 316 | 217 |
+| Study `comp100k/q06_grp_full` | 97 | 67 |
+| Study `card10m/q09_grp_cd` | 223 | 158 |
+| Study `sstr100k/q02_topc_w30` | 88 | 64 |
+| Study `files50_100k/q01_topc` | 43 | 32 |
+| Study `rg64k_10m/q09_grp_cd` | 223 | 164 |
+| Study `sstr10m/q07_cd_x` | 21 | 15 |
+| Study `sorted10m/q09_grp_cd` | 195 | 144 |
+| Study `nulls100k/q09_grp_cd` | 257 | 192 |
+| Study `sstr10m/q02_topc_w30` | 89 | 67 |
+| Study `files50_100k/q02_topc_w30` | 49 | 37 |
+| Local reads `bench100/B1_fullscan` | 34 | 26 |
+| Study `sorted10m/q02_topc_w30` | 46 | 36 |
+| Study `plainsstr100k/q07_cd_x` | 45 | 36 |
+| Study `sstr10m/q14_topsum` | 240 | 189 |
+| Study `comp100k/q14_topsum` | 72 | 57 |
+| Study `plain100k/q07_cd_x` | 46 | 37 |
+| Study `nulls100k/q02_topc_w30` | 54 | 43 |
+| Study `plainsstr100k/q02_topc_w30` | 81 | 65 |
+| Study `sorted10m/q08_cd_k` | 70 | 57 |
+| Study `i32_100k/q09_grp_cd` | 169 | 140 |
+| Study `sstr10m/q03_topc_w1` | 39 | 32 |
+| Study `sstr100k/q03_topc_w1` | 37 | 31 |
+| Study `card100k/q09_grp_cd` | 170 | 143 |
+| Study `plain100k/q09_grp_cd` | 155 | 135 |
+| ClickBench 22 | 509 | 441 |
+| Study `sstr10m/q09_grp_cd` | 393 | 342 |
+| Study `files50_100k/q09_grp_cd` | 168 | 146 |
+| Study `compzipf/q02_topc_w30` | 67 | 59 |
+| Study `nullszipf/q14_topsum` | 110 | 97 |
+| Study `heavy/q14_topsum` | 145 | 127 |
+| Study `compzipf/q06_grp_full` | 153 | 135 |
+| Study `sstr100k/q14_topsum` | 211 | 186 |
+| Study `compzipf/q14_topsum` | 118 | 104 |
+| Study `carduniq/q14_topsum` | 161 | 143 |
+| PDS-H `ours-snappy-sf10/1` | 88 | 78 |
+
+### Fixed
+
+- A moving `sum` or `avg` over a frame of months, such as
+  `RANGE BETWEEN INTERVAL 1 MONTH PRECEDING AND CURRENT ROW`, could be incorrect in 0.6.4 when the rows
+  are ordered by a TIMESTAMP with times of day. Rows on days that the month at the other end of the
+  frame doesn't have were affected: on 29, 30 and 31 March such a frame starts on 28 February again.
+  `count`, `min` and `max` were correct.
+- Files that store a column in different integer types: 0.6.4 could read a value as the type of the first file. A
+  UINT64 value above 9223372036854775807 became negative if a file with a signed or a smaller type came first, and a
+  negative number became a huge one if a UINT64 file came first. Sums, `min`, `max`, groups and filters could be
+  incorrect then, also with `--scan-all`. Now the types of all files decide, in any order: UINT64 beside smaller
+  unsigned types stays UINT64, and a signed type beside an unsigned one gives BIGINT. If a UINT64 value doesn't fit
+  BIGINT, the query ends with `IntegerNotBigint` (exit 1). It does so even if the UINT64 file comes first, where 0.6.4
+  was right as long as no number was negative. Then read each file in its own SELECT, with `CAST(v AS DECIMAL(20, 0))`,
+  and combine them with `UNION ALL`. `SELECT v` and `-o` now read such files as well; 0.6.4 refused both with a schema
+  mismatch. [docs/capabilities.md](docs/capabilities.md) has the rule for all number types.
+- In an `UPDATE`, casting an unannotated `BYTE_ARRAY` column to `VARCHAR` now escapes binary bytes as in `SELECT`.
+  In 0.6.4, `WHERE CAST(bin AS VARCHAR) < 'K'` compared the raw bytes and could change rows the condition excluded.
+- An `UPDATE` could change other rows than a `SELECT` with the same `WHERE` shows. In `a.parquet`, `a.v` is column `v`
+  to a `SELECT`, but to an `UPDATE` it was a column named `a.v`, or field `v` of a struct `a`. Where the two differ, the
+  `UPDATE` is now refused as ambiguous and the file stays as it was. The message says how to write either column, if
+  there is a way. A name that a `SELECT` refuses, for instance as ambiguous, is refused in an `UPDATE` as well.
+- `UPDATE ... --scan-all` now believes no statistics, Bloom filters or dictionaries when it looks for its rows. 0.6.4
+  still believed them: false statistics or a false Bloom filter could leave matching rows unchanged, and false
+  statistics could also change rows that don't match.
+- `UPDATE` now clears `is_min_value_exact` and `is_max_value_exact` whenever a replaced value is equivalent to a chunk
+  bound in the column's order, not only byte-identical to it. In 0.6.4, replacing `+0.0` when `min_value` was `-0.0`
+  (or `-0.0` against `+0.0`, or a `BYTE_ARRAY` DECIMAL with different leading sign bytes) left the exact flag true,
+  so other readers could return an incorrect `min` or `max`.
+- `UPDATE` on a `UINT_8` or `UINT_16` column now refuses values from `2^31` to `2^32 - 1` instead of writing an
+  out-of-range integer.
+- `UPDATE` now adjusts a `FLOAT` or `DOUBLE` column chunk's `nan_count` instead of dropping it. In 0.6.4, losing
+  `nan_count` while keeping finite bounds let readers that rely on those bounds (and zpq with `--trust-stats`) miss
+  `NaN` rows or return an incorrect `max`.
+- `UPDATE` now refuses setting a non-`NULL` value on a Parquet `NULL` (`LogicalType::UNKNOWN`) column instead of
+  writing a value that cannot be decoded.
+- `UPDATE` now patches per-page `OffsetIndex` unencoded byte counts whenever any edited page changes length, even when
+  opposing page changes cancel across the chunk.
+- A file that `UPDATE` changed in 0.6.0 to 0.6.4 can still have a bound marked exact that isn't, or lack its
+  `nan_count`. A plain copy or another `UPDATE` can keep both faults.
+  [Files written by 0.6.0 to 0.6.4](docs/statistics-trust.md#files-written-by-060-to-064) says how to write such a file
+  again with correct statistics.
+- In 0.6.4, `--profile` or `profile_url` naming an input or output could replace the data with a
+  trace, even on a failed request. zpq now checks named and expanded inputs and the destination,
+  including redirected stdout when it carries the answer. The CLI exits 2. Requests report
+  `ProfileUrlConflict`.
+- A join with `-o` naming its right-hand input could replace that file with the result. zpq now
+  checks every input and refuses the collision before writing.
+- An S3-compatible store could return HTTP 200 with a namespaced XML error while completing a
+  multipart upload. 0.6.4 could report success without writing the object. zpq now checks the
+  completion body and never guesses another writer's upload ID.
+- A glob on S3 could read only some of the files in 0.6.4, without an error, if the store's list reply was cut off, was
+  marked truncated without a continuation token, or had an entry without a name. It could ask without end if the store
+  sent an empty token or one that it had sent before. Now zpq fails with an error in these cases, and takes an empty
+  token at the end of a complete list for what it is.
+- One failed list request, such as a 503 from a busy store or a connection that closed early, ended `zpq query` and
+  `zpq inspect` in 0.6.4. zpq now sends the request again, up to eight times.
+- A pattern takes one `*`, in the file name. For two of them there (`d/a**.parquet`), 0.6.4 said that no files matched,
+  even if there were some. zpq now refuses the pattern (`BadArgs`) and says why. The code for a pattern without a match
+  is `NoFiles` now, not `NoMatches`.
+- Copying several small Parquet files into one could fail in 0.6.4 if the files spell a nullable column differently,
+  such as `s` and `S`: `SELECT *` over them with `-o` ended with an error such as `ShortDecode`, though the files are
+  valid. In rare cases it ended with exit 0 and a file that nothing can read. If you have combined such files with
+  0.6.4, read the result once to check it. 0.7.0 copies all rows and NULLs, and the column is called as in the first
+  file. Only dictionary-coded columns in data pages of version 1 were affected.
+- Repeated or joined columns no longer produce duplicate Parquet field IDs. Copying part of a MAP
+  or VARIANT drops the annotation that made some outputs unreadable. Integer `round(max(x), -1)`
+  keeps the integer type. Unsigned arithmetic over extrema checks the unsigned range.
+- Fixed mixed numeric comparisons and conversions near precision limits, overflowing intermediate
+  sums, duplicate keys in IN subqueries and name collisions in windows and set operations.
+  A constant-false WHERE over dictionary groups produces no groups. Structured plans reject a
+  binary `neg` operator.
+  A FLOAT or DOUBLE `>` or `>=` filter could miss a damaged file whose footer overstated its rows.
+- A condition on two TIME columns of different units, such as `ms = us`, returned incorrect rows in 0.6.4, which
+  compared the stored integers. zpq now compares the times.
+- In a query over several files, 0.6.4 could read an integer column with the first file's sign. With the UINT8 value `1`
+  in the first file and the INT8 value `-1` in the second, `sum(k)` gave 4294967296 instead of 0, `GROUP BY k` had a
+  group 4294967295, and `WHERE k < 0` found no rows. zpq now keeps the numbers of both files as they are.
+- If a column was BOOLEAN in the first file and an integer in the second, 0.6.4 grouped the integers as BOOLEAN: `0` to
+  `3` gave one group `false` and three groups `true`. If the integers came first, `true` and `false` became `1` and `0`.
+  zpq now refuses to read such a column across the files (`SchemaMismatch`) and says how to combine them.
+- If files store a TIMESTAMP or TIME column in different units, 0.6.4 mixed the numbers: after a file in milliseconds, a
+  date of 2025 in microseconds was taken for one in the year 56973. So `min`, `max`, groups and `WHERE` could be
+  incorrect. A query that uses such a column is now refused with a message that names the files.
+- An Arrow stream from libzpq could hang the program in 0.6.4: if an exception left `with zpq.Zpq() as z:` while a
+  stream was open, if DuckDB joined two streams of one context, or if a stream was released while it waited for memory.
+  Now streams share their context's memory, and closing the context ends them. A request that would wait for a stream
+  that nobody reads fails with `StreamsHoldMemory` after 30 s.
+- An Arrow stream from libzpq now takes only ordinary queries. A request with an `operation` or a `plan`, which are for
+  workers and their coordinator, is refused with `ArrowOperationConflict`. In 0.6.4 a stream of `capabilities` ended
+  without rows or an explanation.
+- In 0.6.4, opening a second libzpq context replaced a SIGPIPE or SIGIO handler that the program had installed after
+  opening the first.
+- Fixed a hang on threaded WebAssembly reads of Snappy data and a failure in libzpq on macOS
+  caller threads with 4 MiB of free stack.
+
+### Known limits
+
+- With a coordinator of zpq 0.6, `min` and `max` of a TIMESTAMP or TIME can be incorrect if some files store it in
+  milliseconds and others in microseconds or nanoseconds: the workers' answers are compared as bare numbers. 0.6.4's own
+  workers do the same. A coordinator of 0.7.0 refuses such a query with `SchemaMismatch`. Query the files of each unit
+  separately.
+- A subselect with a large `LIMIT` holds the rows that it lets through if it also has a `WHERE` or an `OFFSET`. 0.6.4
+  passed them on. Only the columns that the query uses count: two BIGINT columns take about 18 MB for a million rows. So
+  `SELECT k, sum(v) FROM (SELECT * FROM t WHERE v > 0 LIMIT 10000000) GROUP BY k` over 4 million rows needs 65 MB, where
+  0.6.4 needed 2. With less it's refused with `ExceededMemoryBudget`. Raise `--max-memory`, or leave out a `LIMIT` that
+  keeps every row anyway.
+- Some Parquet files are no longer copied as they are: those with a DECIMAL stored as `BYTE_ARRAY` or in more than 16
+  bytes, and those with a column of the NULL type that isn't stored as `INT32`. It makes no difference whether you ask
+  for that column. The values are the same, but INT96 is written as a TIMESTAMP in nanoseconds, which refuses years
+  before 1677 and after 2262, and FLOAT16 next to an INT96 is written as DOUBLE. Lists, maps, and a DECIMAL with more
+  than 38 digits or in more than 16 bytes are refused. Name the columns without them (`--columns a,b`). If you need the
+  lists or maps, first write the file again with another tool, so that each DECIMAL has at most 38 digits and is stored
+  as `INT32`, `INT64` or up to 16 bytes, and the NULL column as `INT32`. DuckDB and PyArrow do that for most files, but
+  DuckDB turns a DECIMAL with more than 38 digits into a DOUBLE.
+- `UNION`, `UNION ALL`, `INTERSECT` and `EXCEPT` refuse an INT96 column beside a TIMESTAMP in nanoseconds. 0.6.4
+  answered them. Write `epoch_ns(t)` in every SELECT to combine the exact nanoseconds as a BIGINT.
+  `CAST(t AS TIMESTAMP)` in every SELECT gives a TIMESTAMP in microseconds. It cuts INT96 but rounds the other type, so
+  the same moment can come out one microsecond apart and count as two.
+- `regexp_extract` and `regexp_replace` can take a longer match than DuckDB for a repeated group that can match nothing
+  and has another choice after that, such as `(|a)+`. 0.6.4 did the same.
+  [docs/capabilities.md](docs/capabilities.md) has examples.
+
 ## 0.6.4 — 2026-12-13
 
 Bug fixes for zpq 0.6. For what 0.6 introduced, see 0.6.0 below.
 
-**Wrong answers fixed:**
+**Incorrect answers fixed:**
 
 - A `WHERE` that combined `IS NOT NULL` with an expression, a join or an `IN (SELECT ...)` on the same column could return wrong counts, sums and groups. For example, `count(*)` with `WHERE v IS NOT NULL AND v % 5 = 3` could return 0. It affected 0.6.0 to 0.6.3 on files with page indexes, which includes files written by zpq. With `--trust-stats`, a range such as `v >= 0` in place of `IS NOT NULL` had the same effect.
 - A `GROUP BY` with `count(*)` over a dictionary-coded key with a constant-false `WHERE` (such as `WHERE 1 = 2` or `WHERE 1 = 0`) could return every group with its full count instead of 0 rows, and `SELECT DISTINCT` over a dictionary-coded key with a constant-false `WHERE` could return every key instead of 0 rows.
@@ -56,7 +497,7 @@ Faster queries over many files and over AWS Cost and Usage Report (CUR) exports,
 
 Bug fixes and one performance improvement for zpq 0.6. For what 0.6 introduced, see 0.6.0 below.
 
-**Wrong answers fixed:**
+**Incorrect answers fixed:**
 
 - **A bare `avg()` of a DECIMAL column compares its exact average in QUALIFY too, and a window function reads it as a DOUBLE.** `QUALIFY avg(x) = 0.333333` no longer keeps a group whose average is 1/3, whether the average is written out or named by its alias; before, QUALIFY compared the mean rounded to the printed scale. The same DOUBLE is read where a bare `avg()` sits beside a window function, as in `avg(x) + row_number() OVER (...)`, and where it is a window function's argument, as in `min(avg(x)) OVER ()` or `lag(avg(x)) OVER (ORDER BY g)`, as in DuckDB. `sum(avg(x))` and `avg(avg(x))` over a window are refused by name, as a window SUM or AVG of any DOUBLE is; before, they added the rounded means. What a bare `avg()` prints is unchanged.
 
@@ -582,7 +1023,7 @@ Bug fixes for zpq 0.6. For what 0.6 introduced, see 0.6.0 below.
   went from 354 to 215 ms hot and from 384 to 234 ms cold in the release benchmark, and Q09 from 440 to 370 ms cold
   (flat hot); other `COUNT(DISTINCT)` queries are unchanged.
 
-## 0.5.1 (2026-10-31)
+## 0.5.1 — 2026-10-31
 
 0.5.1 brings Arrow to libzpq: answers come back as Arrow C Data streams, with typed columns, exact DECIMALs and no
 JSON in between, and a Spark DataSource V2 uses them to run Parquet scans and partial aggregates inside zpq. Files
@@ -715,7 +1156,7 @@ Three small queries are slower than in 0.5.0, each by under 3 ms (fastest of fiv
 - the study's clust100k q05, hot: about +9% (6.8 → 7.5 ms);
 - PDS-H SF1 (publisher) q1, hot: about +6% (26.7 → 28.4 ms).
 
-## 0.5.0 (2026-10-28)
+## 0.5.0 — 2026-10-28
 
 **Read "What to do" first if you script zpq or rely on its answers.** 0.5.0 changes what `zpq query` prints, fixes
 answers that 0.4.1 got incorrect without an error, and turns `--max-memory` into a real ceiling. It adds a C library
@@ -949,7 +1390,7 @@ What changed underneath:
   cuts for `ORDER BY count(*) DESC LIMIT n`, and a dense fold over a dictionary domain. Every strategy is exact.
 - GROUP BY removes integer expression keys fixed by retained bare keys when schema ranges prove every operation
   fault-free, reconstructing their outputs per group. NULLs, output types and float reduction order are preserved;
-  potentially faulting expressions keep per-row evaluation. See [dependent group keys](docs/dependent-group-keys.md).
+  potentially faulting expressions keep per-row evaluation.
 - GROUP BY state is stored at the width each reduction needs, and group lookups cache their hashes. A count over
   long, near-unique composite keys can move each worker's groups to private partition runs, funded from the query's
   memory budget, instead of one shared table.
@@ -1411,7 +1852,7 @@ musl). It installs the binary, completions, man page and a test fixture. It is n
 - `--cache` (libzpq `"cache": true`) reads local inputs through the page cache, never `O_DIRECT`, so the next query on
   the file runs warm.
 
-## 0.4.1
+## 0.4.1 — 2026-10-14
 
 **Fixes incorrect results from 0.4.0. Upgrade if you use `zpq query --query` with `NOT`.**
 

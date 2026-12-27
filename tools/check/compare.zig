@@ -4,26 +4,21 @@
 //! - Integers compare exactly, including integral results an oracle widens to DECIMAL or HUGEINT, so two large
 //!   sums one apart never pass.
 //! - DECIMAL compares exactly against DECIMAL (lane `exact`). Elsewhere a fractional zpq number is a float.
-//! - Floats compare with a relative tolerance (`rel_tol`, absolute below 1.0): engines sum in different orders.
+//! - Floating-point values compare at their declared precision.
 //!   NaN equals NaN and each infinity itself, and each equals its token text ("NaN", "Infinity", "-Infinity").
 //! - Booleans keep their type: true never equals 1.
 //! - Temporals compare exactly, as the text the engines print.
 //! - A decimal average is the exact mean rounded half away from zero at the result's scale (`decimalMean`).
 //!
-//! Row comparisons (`sameMultiset`, `sameOrdered`) require equal `canon` keys, where floats round to `float_digits`
-//! significant digits. `exactKey` is raw value equality: a float is its exact binary value, so DECIMAL 0.1 never
+//! Row comparisons use lossless canonical keys. `exactKey` compares the exact binary value of a float, so DECIMAL 0.1 never
 //! equals DOUBLE 0.1, and NaN equals nothing. Parse every input with `parse` so decimal digits survive.
 
 const std = @import("std");
 
-pub const rel_tol = 1e-4;
-/// Significant digits a float keeps in `canon`: ample for f32 (about 7), coarse enough to absorb summation order.
-pub const float_digits = 6;
-
 /// i512 holds a 40-digit DECIMAL sum scaled by 10^38 with room to spare; wider inputs fail rather than wrap.
 pub const Big = i512;
 
-pub const Lane = enum { plain, exact };
+pub const Lane = enum { plain, exact, binary32, binary64 };
 
 pub const Dec = struct {
     /// Never divisible by 10 when scale > 0: equal decimals have equal fields.
@@ -196,9 +191,11 @@ pub fn fromZpq(raw: std.json.Value, lane: Lane) !Val {
     return switch (raw) {
         .null => .null,
         .bool => |b| .{ .boolean = b },
-        .number_string => |s| if (!isFractional(s)) .{ .int = try std.fmt.parseInt(Big, s, 10) } else switch (lane) {
+        .number_string => |s| switch (lane) {
             .exact => exactNumber(s),
-            .plain => floatOfText(s),
+            .binary32 => fromFloat(try std.fmt.parseFloat(f32, s)),
+            .binary64 => floatOfText(s),
+            .plain => if (isFractional(s)) floatOfText(s) else .{ .int = try std.fmt.parseInt(Big, s, 10) },
         },
         .integer => |n| .{ .int = n },
         .float => |f| fromFloat(f),
@@ -222,7 +219,11 @@ pub fn fromOracle(raw: std.json.Value, type_name: []const u8) !Val {
         else => null,
     };
     if (startsWithIgnoreCase(t, "DECIMAL")) return exactNumber(text orelse return error.BadOracleValue);
-    if (startsWithAny(t, &.{ "DOUBLE", "FLOAT", "REAL" })) return floatOfText(text orelse return error.BadOracleValue);
+    if (isFloatType(t)) {
+        const s = text orelse return error.BadOracleValue;
+        if (specialOf(s)) |sp| return .{ .special = sp };
+        return fromZpq(.{ .number_string = s }, laneOf(t));
+    }
     if (startsWithIgnoreCase(t, "BOOL")) return switch (raw) {
         .bool => |b| .{ .boolean = b },
         else => error.BadOracleValue,
@@ -265,25 +266,11 @@ pub fn isFloatType(type_name: []const u8) bool {
 }
 
 pub fn laneOf(type_name: []const u8) Lane {
-    return if (startsWithIgnoreCase(type_name, "DECIMAL")) .exact else .plain;
+    if (!isFloatType(type_name)) return .exact;
+    return if (startsWithIgnoreCase(type_name, "DOUBLE")) .binary64 else .binary32;
 }
 
-fn toFloat(v: Val) ?f64 {
-    return switch (v) {
-        .int => |n| bigToFloat(n),
-        .dec => |d| decToFloat(d),
-        .float => |f| f,
-        else => null,
-    };
-}
-
-fn decToFloat(d: Dec) f64 {
-    var buf: [200]u8 = undefined;
-    const text = decText(&buf, d);
-    return std.fmt.parseFloat(f64, text) catch unreachable;
-}
-
-/// `unscaled` with the point `scale` digits from the right.
+/// `unscaled` with the point `scale` digits from the right into a caller-provided slice.
 pub fn decText(buf: []u8, d: Dec) []const u8 {
     var digits_buf: [180]u8 = undefined;
     const digits = std.fmt.bufPrint(&digits_buf, "{d}", .{@abs(d.unscaled)}) catch unreachable;
@@ -309,6 +296,52 @@ pub fn decText(buf: []u8, d: Dec) []const u8 {
     return buf[0 .. n + d.scale];
 }
 
+/// Write `unscaled` with the decimal point `scale` digits from the right, supporting any `u16` scale.
+pub fn writeDec(w: anytype, d: Dec) !void {
+    var digits_buf: [180]u8 = undefined;
+    const digits = std.fmt.bufPrint(&digits_buf, "{d}", .{@abs(d.unscaled)}) catch unreachable;
+    if (d.unscaled < 0) try w.writeByte('-');
+    if (digits.len <= d.scale) {
+        try w.writeAll("0.");
+        var zeros: usize = d.scale - digits.len;
+        const z64: [64]u8 = @splat('0');
+        while (zeros >= z64.len) : (zeros -= z64.len) try w.writeAll(&z64);
+        if (zeros > 0) try w.writeAll(z64[0..zeros]);
+        try w.writeAll(digits);
+        return;
+    }
+    const whole = digits.len - d.scale;
+    try w.writeAll(digits[0..whole]);
+    try w.writeByte('.');
+    try w.writeAll(digits[whole..]);
+}
+
+/// Allocate the exact decimal text for any supported `u16` scale (no fixed buffer limit).
+pub fn decTextAlloc(arena: std.mem.Allocator, d: Dec) ![]const u8 {
+    var digits_buf: [180]u8 = undefined;
+    const digits = std.fmt.bufPrint(&digits_buf, "{d}", .{@abs(d.unscaled)}) catch unreachable;
+    const sign: usize = if (d.unscaled < 0) 1 else 0;
+    const need: usize = if (digits.len <= d.scale)
+        sign + 2 + @as(usize, d.scale)
+    else
+        sign + digits.len + 1;
+    const buf = try arena.alloc(u8, need);
+    return decText(buf, d);
+}
+
+/// Convert any `Dec` to `f64` via scientific notation (bounded to <=163 bytes for all i512 + u16 scale).
+pub fn decToFloat(d: Dec) f64 {
+    var digits_buf: [180]u8 = undefined;
+    const digits = std.fmt.bufPrint(&digits_buf, "{d}", .{@abs(d.unscaled)}) catch unreachable;
+    var sci_buf: [200]u8 = undefined;
+    const sci = std.fmt.bufPrint(&sci_buf, "{s}{s}e-{d}", .{
+        if (d.unscaled < 0) "-" else "",
+        digits,
+        d.scale,
+    }) catch unreachable;
+    return std.fmt.parseFloat(f64, sci) catch unreachable;
+}
+
 /// Whether zpq's `got` equals the oracle's `want` under the policy.
 pub fn same(got_in: Val, want_in: Val) bool {
     // As the old policy did, a non-finite float compares as its token text.
@@ -316,9 +349,6 @@ pub fn same(got_in: Val, want_in: Val) bool {
     const want: Val = if (want_in == .special) .{ .text = want_in.special.token() } else want_in;
     if (got == .boolean or want == .boolean) {
         return got == .boolean and want == .boolean and got.boolean == want.boolean;
-    }
-    if (got == .float or want == .float) {
-        if (toFloat(got)) |g| if (toFloat(want)) |w| return @abs(g - w) <= rel_tol * @max(1.0, @abs(w));
     }
     return exactEqual(got, want);
 }
@@ -357,11 +387,6 @@ pub fn jsonEqual(a: std.json.Value, b: std.json.Value) bool {
     }
     const x = scalarOf(a) catch return false;
     const y = scalarOf(b) catch return false;
-    if (x == .float or y == .float) {
-        const fx = toFloat(x) orelse return false;
-        const fy = toFloat(y) orelse return false;
-        return fx == fy;
-    }
     return exactEqual(x, y);
 }
 
@@ -380,11 +405,506 @@ fn scalarOf(v: std.json.Value) !Val {
     };
 }
 
-/// The float rounded to `float_digits` significant digits, as canon() sees it.
-pub fn roundFloat(f: f64) Val {
-    var buf: [64]u8 = undefined;
-    const text = std.fmt.bufPrint(&buf, "{e:.5}", .{f}) catch unreachable;
-    return fromFloat(std.fmt.parseFloat(f64, text) catch unreachable);
+pub const FloatPrecision = enum {
+    binary32,
+    binary64,
+
+    pub fn sigMinus1(self: FloatPrecision) i32 {
+        return switch (self) {
+            .binary32 => 23,
+            .binary64 => 52,
+        };
+    }
+
+    pub fn minSubnormalExp(self: FloatPrecision) i32 {
+        return switch (self) {
+            .binary32 => -149,
+            .binary64 => -1074,
+        };
+    }
+};
+
+pub fn floatPrecisionOf(type_name: []const u8) ?FloatPrecision {
+    if (!isFloatType(type_name)) return null;
+    return if (startsWithIgnoreCase(type_name, "DOUBLE")) .binary64 else .binary32;
+}
+
+pub const Rational = struct {
+    num: std.math.big.int.Managed,
+    /// Strictly positive denominator.
+    den: std.math.big.int.Managed,
+};
+
+fn isAsciiDigits(s: []const u8) bool {
+    if (s.len == 0) return false;
+    for (s) |c| if (c < '0' or c > '9') return false;
+    return true;
+}
+
+fn parseBigIntStrict(arena: std.mem.Allocator, text: []const u8, allow_sign: bool) !std.math.big.int.Managed {
+    if (text.len == 0) return error.BadRational;
+    var negative = false;
+    var digits = text;
+    if (allow_sign and (text[0] == '-' or text[0] == '+')) {
+        negative = text[0] == '-';
+        digits = text[1..];
+    }
+    if (!isAsciiDigits(digits)) return error.BadRational;
+    var out = try std.math.big.int.Managed.init(arena);
+    try out.setString(10, digits);
+    if (negative and !out.eqlZero()) out.negate();
+    return out;
+}
+
+/// Parse an exact rational ("num/den"), integer ("num"), decimal ("12.34"), or scientific decimal ("5e-324")
+/// string without binary rounding or fixed-width overflow.
+pub fn parseRational(arena: std.mem.Allocator, text: []const u8) !Rational {
+    if (text.len == 0) return error.BadRational;
+    if (std.mem.indexOfScalar(u8, text, '/')) |slash| {
+        const num = try parseBigIntStrict(arena, text[0..slash], true);
+        const den = try parseBigIntStrict(arena, text[slash + 1 ..], false);
+        if (den.eqlZero() or !den.isPositive()) return error.BadRational;
+        return .{ .num = num, .den = den };
+    }
+    var exp10: i32 = 0;
+    var mantissa_text = text;
+    if (std.mem.indexOfAny(u8, text, "eE")) |e_idx| {
+        mantissa_text = text[0..e_idx];
+        const exp_str = text[e_idx + 1 ..];
+        if (exp_str.len == 0) return error.BadRational;
+        exp10 = std.fmt.parseInt(i32, exp_str, 10) catch return error.BadRational;
+        if (exp10 > 2000 or exp10 < -2000) return error.BadRational;
+    }
+    if (mantissa_text.len == 0) return error.BadRational;
+    const negative = mantissa_text[0] == '-';
+    const start: usize = if (mantissa_text[0] == '-' or mantissa_text[0] == '+') 1 else 0;
+    const body = mantissa_text[start..];
+    var frac_len: i32 = 0;
+    var digits_buf: []const u8 = body;
+    if (std.mem.indexOfScalar(u8, body, '.')) |dot| {
+        const int_part = body[0..dot];
+        const frac_part = body[dot + 1 ..];
+        if (int_part.len == 0 and frac_part.len == 0) return error.BadRational;
+        if (int_part.len != 0 and !isAsciiDigits(int_part)) return error.BadRational;
+        if (frac_part.len != 0 and !isAsciiDigits(frac_part)) return error.BadRational;
+        const combined = try arena.alloc(u8, int_part.len + frac_part.len);
+        @memcpy(combined[0..int_part.len], int_part);
+        @memcpy(combined[int_part.len..], frac_part);
+        digits_buf = combined;
+        frac_len = @intCast(frac_part.len);
+    } else {
+        if (!isAsciiDigits(body)) return error.BadRational;
+    }
+    var num = try std.math.big.int.Managed.init(arena);
+    try num.setString(10, digits_buf);
+    if (negative and !num.eqlZero()) num.negate();
+    var den = try std.math.big.int.Managed.initSet(arena, 1);
+    const net_exp = exp10 - frac_len;
+    if (!num.eqlZero()) {
+        if (net_exp > 0) {
+            var p10 = try std.math.big.int.Managed.initSet(arena, 10);
+            try p10.pow(&p10, @intCast(net_exp));
+            try num.mul(&num, &p10);
+        } else if (net_exp < 0) {
+            try den.set(10);
+            try den.pow(&den, @intCast(-net_exp));
+        }
+    }
+    return .{ .num = num, .den = den };
+}
+
+/// Exact decimal equality between two numeric strings (supports scientific notation like `5e-324` and `1e308`
+/// with zero binary narrowing and zero fixed-width overflow).
+pub fn exactDecimalEqual(arena: std.mem.Allocator, a_text: []const u8, b_text: []const u8) !bool {
+    const a = try parseRational(arena, a_text);
+    const b = try parseRational(arena, b_text);
+    return (try rationalCmp(arena, a, b)) == .eq;
+}
+
+/// Exact integer `u` such that 1 ULP of `r` at `precision` equals `2^u`.
+pub fn ulpExponent(arena: std.mem.Allocator, r: Rational, precision: FloatPrecision) !i32 {
+    const e_min = precision.minSubnormalExp();
+    if (r.num.eqlZero()) return e_min;
+    const k: i32 = @as(i32, @intCast(r.num.bitCountAbs())) - @as(i32, @intCast(r.den.bitCountAbs()));
+    var lhs = try r.num.clone();
+    lhs.abs();
+    var rhs = try r.den.clone();
+    if (k < 0) {
+        try lhs.shiftLeft(&lhs, @intCast(-k));
+    } else if (k > 0) {
+        try rhs.shiftLeft(&rhs, @intCast(k));
+    }
+    const e: i32 = if (lhs.orderAbs(rhs) == .lt) k - 1 else k;
+    _ = arena;
+    return @max(e - precision.sigMinus1(), e_min);
+}
+
+pub fn rationalCmp(arena: std.mem.Allocator, a: Rational, b: Rational) !std.math.Order {
+    var lhs = try std.math.big.int.Managed.init(arena);
+    try lhs.mul(&a.num, &b.den);
+    var rhs = try std.math.big.int.Managed.init(arena);
+    try rhs.mul(&b.num, &a.den);
+    return lhs.order(rhs);
+}
+
+/// True iff |a - b| <= max_ulps * min(ulp(a, precision), ulp(b, precision)).
+pub fn rationalsWithinUlps(
+    arena: std.mem.Allocator,
+    a: Rational,
+    b: Rational,
+    precision: FloatPrecision,
+    max_ulps: u32,
+) !bool {
+    const ua = try ulpExponent(arena, a, precision);
+    const ub = try ulpExponent(arena, b, precision);
+    const u = @min(ua, ub);
+
+    var lhs = try std.math.big.int.Managed.init(arena);
+    try lhs.mul(&a.num, &b.den);
+    var rhs = try std.math.big.int.Managed.init(arena);
+    try rhs.mul(&b.num, &a.den);
+    var diff = try std.math.big.int.Managed.init(arena);
+    try diff.sub(&lhs, &rhs);
+    diff.abs();
+
+    var bound = try std.math.big.int.Managed.initSet(arena, max_ulps);
+    try bound.mul(&bound, &a.den);
+    try bound.mul(&bound, &b.den);
+
+    if (u < 0) {
+        try diff.shiftLeft(&diff, @intCast(-u));
+    } else if (u > 0) {
+        try bound.shiftLeft(&bound, @intCast(u));
+    }
+    return diff.orderAbs(bound) != .gt;
+}
+
+const Dyadic = struct {
+    /// Exact value is `mantissa * 2^exp`.
+    mantissa: i128,
+    exp: i32,
+};
+
+fn dyadicFromF64(f: f64) Dyadic {
+    const bits: u64 = @bitCast(f);
+    if ((bits & 0x7fff_ffff_ffff_ffff) == 0) return .{ .mantissa = 0, .exp = 0 };
+    const neg = (bits >> 63) != 0;
+    const biased: i32 = @intCast((bits >> 52) & 0x7ff);
+    var mag: u64 = bits & ((@as(u64, 1) << 52) - 1);
+    const exp: i32 = if (biased == 0) -1074 else blk: {
+        mag |= (@as(u64, 1) << 52);
+        break :blk biased - 1075;
+    };
+    const signed: i128 = if (neg) -@as(i128, mag) else @as(i128, mag);
+    return .{ .mantissa = signed, .exp = exp };
+}
+
+fn dyadicFromF32(f: f32) Dyadic {
+    const bits: u32 = @bitCast(f);
+    if ((bits & 0x7fff_ffff) == 0) return .{ .mantissa = 0, .exp = 0 };
+    const neg = (bits >> 31) != 0;
+    const biased: i32 = @intCast((bits >> 23) & 0xff);
+    var mag: u32 = bits & ((@as(u32, 1) << 23) - 1);
+    const exp: i32 = if (biased == 0) -149 else blk: {
+        mag |= (@as(u32, 1) << 23);
+        break :blk biased - 150;
+    };
+    const signed: i128 = if (neg) -@as(i128, mag) else @as(i128, mag);
+    return .{ .mantissa = signed, .exp = exp };
+}
+
+fn parseObservedText(raw: std.json.Value, text_numbers: bool) ?[]const u8 {
+    return switch (raw) {
+        .number_string => |s| s,
+        .string => |s| if (text_numbers) s else null,
+        else => null,
+    };
+}
+
+/// Parse an observed JSON float at its declared precision (f32 for FLOAT/REAL, f64 for DOUBLE), returning null for
+/// JSON null and error.NonFiniteOrBadFloat for non-numeric or non-finite values.
+pub fn parseObservedFloat(raw: std.json.Value, precision: FloatPrecision, text_numbers: bool) !?f64 {
+    if (raw == .null) return null;
+    switch (raw) {
+        .integer => |n| {
+            const f: f64 = switch (precision) {
+                .binary32 => @as(f64, @as(f32, @floatFromInt(n))),
+                .binary64 => @floatFromInt(n),
+            };
+            if (!std.math.isFinite(f)) return error.NonFiniteOrBadFloat;
+            return f;
+        },
+        .float => |f_in| {
+            const f: f64 = switch (precision) {
+                .binary32 => @as(f64, @as(f32, @floatCast(f_in))),
+                .binary64 => f_in,
+            };
+            if (!std.math.isFinite(f)) return error.NonFiniteOrBadFloat;
+            return f;
+        },
+        else => {},
+    }
+    const text = parseObservedText(raw, text_numbers) orelse return error.NonFiniteOrBadFloat;
+    const f: f64 = switch (precision) {
+        .binary32 => @as(f64, std.fmt.parseFloat(f32, text) catch return error.NonFiniteOrBadFloat),
+        .binary64 => std.fmt.parseFloat(f64, text) catch return error.NonFiniteOrBadFloat,
+    };
+    if (!std.math.isFinite(f)) return error.NonFiniteOrBadFloat;
+    return f;
+}
+
+/// Round an exact rational to the nearest-even finite IEEE-754 float at `precision` (returned widened to f64).
+pub fn rationalToNearestEven(arena: std.mem.Allocator, exact: Rational, precision: FloatPrecision) !f64 {
+    if (exact.num.eqlZero()) return 0.0;
+    const neg = !exact.num.isPositive();
+    const u = try ulpExponent(arena, exact, precision);
+
+    var num_scaled = try exact.num.clone();
+    num_scaled.abs();
+    var den_scaled = try exact.den.clone();
+    if (u < 0) {
+        try num_scaled.shiftLeft(&num_scaled, @intCast(-u));
+    } else if (u > 0) {
+        try den_scaled.shiftLeft(&den_scaled, @intCast(u));
+    }
+
+    var q = try std.math.big.int.Managed.init(arena);
+    var r = try std.math.big.int.Managed.init(arena);
+    try q.divFloor(&r, &num_scaled, &den_scaled);
+
+    var two_r = try r.clone();
+    try two_r.shiftLeft(&two_r, 1);
+    const cmp = two_r.orderAbs(den_scaled);
+    var q_u64: u64 = q.toInt(u64) catch return if (neg) -std.math.inf(f64) else std.math.inf(f64);
+    if (cmp == .gt or (cmp == .eq and (q_u64 & 1) == 1)) {
+        q_u64 += 1;
+    }
+
+    const out: f64 = switch (precision) {
+        .binary32 => @as(f64, std.math.ldexp(@as(f32, @floatFromInt(q_u64)), u)),
+        .binary64 => std.math.ldexp(@as(f64, @floatFromInt(q_u64)), u),
+    };
+    return if (neg) -out else out;
+}
+
+/// True iff the pinned displayed float value in `raw` equals the exact nearest-even rounding of `exact_text` at
+/// `precision` (rejects contradictory pins where displayed rows and exact rationals disagree).
+pub fn observedMatchesExactRounded(
+    arena: std.mem.Allocator,
+    raw: std.json.Value,
+    exact_text: []const u8,
+    precision: FloatPrecision,
+) !bool {
+    const exact = try parseRational(arena, exact_text);
+    const got = parseObservedFloat(raw, precision, false) catch return false;
+    const got_f64 = got orelse return false;
+    const want_f64 = try rationalToNearestEven(arena, exact, precision);
+    if (!std.math.isFinite(want_f64)) return false;
+    if (got_f64 == 0.0 and want_f64 == 0.0) return true;
+    return switch (precision) {
+        .binary32 => @as(u32, @bitCast(@as(f32, @floatCast(got_f64)))) == @as(u32, @bitCast(@as(f32, @floatCast(want_f64)))),
+        .binary64 => @as(u64, @bitCast(got_f64)) == @as(u64, @bitCast(want_f64)),
+    };
+}
+
+/// Canonical exact-reference float-aggregate test (ruling 15781940):
+/// True iff `|observed - exact| <= max_ulps * ulp(exact, precision)` evaluated in exact rational arithmetic.
+pub fn observedWithinUlps(
+    arena: std.mem.Allocator,
+    raw: std.json.Value,
+    exact_text: []const u8,
+    precision: FloatPrecision,
+    max_ulps: u32,
+    text_numbers: bool,
+) !bool {
+    const exact = try parseRational(arena, exact_text);
+    const observed_opt = parseObservedFloat(raw, precision, text_numbers) catch return false;
+    const observed_f64 = observed_opt orelse return false;
+    const dyadic: Dyadic = switch (precision) {
+        .binary32 => dyadicFromF32(@floatCast(observed_f64)),
+        .binary64 => dyadicFromF64(observed_f64),
+    };
+    const u = try ulpExponent(arena, exact, precision);
+
+    if (dyadic.mantissa == 0) {
+        var abs_p = try exact.num.clone();
+        abs_p.abs();
+        var bound = try std.math.big.int.Managed.initSet(arena, max_ulps);
+        try bound.mul(&bound, &exact.den);
+        if (u < 0) {
+            try abs_p.shiftLeft(&abs_p, @intCast(-u));
+        } else if (u > 0) {
+            try bound.shiftLeft(&bound, @intCast(u));
+        }
+        return abs_p.orderAbs(bound) != .gt;
+    }
+
+    // Short-circuit gross exponent mismatches so extreme values never shift giant BigInts.
+    const mag_u128: u128 = @abs(dyadic.mantissa);
+    const obs_bits: i32 = @intCast(128 - @clz(mag_u128));
+    const e_obs: i32 = dyadic.exp + obs_bits - 1;
+    const e_exact_hi: i32 = u + precision.sigMinus1();
+    if (e_obs > @max(e_exact_hi, u + 4) + 3) return false;
+    if (!exact.num.eqlZero() and e_exact_hi > u + 4 and e_obs < e_exact_hi - 3) return false;
+
+    const w: i32 = @min(@min(dyadic.exp, u), 0);
+    var a_val = try std.math.big.int.Managed.initSet(arena, dyadic.mantissa);
+    try a_val.mul(&a_val, &exact.den);
+    const shift_a: usize = @intCast(dyadic.exp - w);
+    if (shift_a > 0) try a_val.shiftLeft(&a_val, shift_a);
+
+    var b_val = try exact.num.clone();
+    const shift_b: usize = @intCast(-w);
+    if (shift_b > 0) try b_val.shiftLeft(&b_val, shift_b);
+
+    var diff = try std.math.big.int.Managed.init(arena);
+    try diff.sub(&a_val, &b_val);
+    diff.abs();
+
+    var bound = try std.math.big.int.Managed.initSet(arena, max_ulps);
+    try bound.mul(&bound, &exact.den);
+    const shift_c: usize = @intCast(u - w);
+    if (shift_c > 0) try bound.shiftLeft(&bound, shift_c);
+
+    return diff.orderAbs(bound) != .gt;
+}
+
+/// Finite binary64 values in numerical order, with both zeros at rank zero.
+fn floatRank(x: f64) i65 {
+    const magnitude: i65 = @as(u64, @bitCast(@abs(x)));
+    return if (x < 0) -magnitude else magnitude;
+}
+
+pub fn withinUlps(x: f64, y: f64, max_ulps: u32) bool {
+    if (x == y) return true;
+    if (!std.math.isFinite(x) or !std.math.isFinite(y)) return false;
+    return @abs(floatRank(x) - floatRank(y)) <= max_ulps;
+}
+
+test "ULP distance spans binade and zero boundaries" {
+    const adjacent: f64 = @bitCast(@as(u64, @bitCast(@as(f64, 123456.5))) - 1);
+    try std.testing.expect(withinUlps(123456.5, adjacent, 1));
+    try std.testing.expect(!withinUlps(123456.5, adjacent, 0));
+    const tiny: f64 = @bitCast(@as(u64, 1));
+    try std.testing.expect(withinUlps(-tiny, tiny, 2));
+    try std.testing.expect(!withinUlps(-tiny, tiny, 1));
+    try std.testing.expect(!withinUlps(std.math.inf(f64), std.math.floatMax(f64), 1));
+    try std.testing.expect(!withinUlps(1.0, 1.0000001, 32));
+}
+
+test "exact rational ULP bound handles exact 4 pass, 5 fail, FLOAT vs DOUBLE, and binade boundaries" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    // 1.0 in binary64: ulp(1.0) = 2^-52. Exactly +4/-4 ULP pass; +5/-5 ULP fail.
+    const one_bits: u64 = @bitCast(@as(f64, 1.0));
+    const plus4_f64: f64 = @bitCast(one_bits + 4);
+    const plus5_f64: f64 = @bitCast(one_bits + 5);
+    try testing.expect(try observedWithinUlps(a, .{ .float = plus4_f64 }, "1/1", .binary64, 4, false));
+    try testing.expect(!try observedWithinUlps(a, .{ .float = plus5_f64 }, "1/1", .binary64, 4, false));
+
+    // Exact-rational midpoint boundary: exact = 1 + 2/5 * 2^-52 (rounds to 1.0).
+    // 1.0 - 4*2^-53? Wait: below 1.0, step is 2^-53; 1.0 - 8*2^-53 = 1 - 4*2^-52 is 4.4 ULP from exact -> MUST FAIL!
+    // (Whereas naive rounded-pin 1.0 ± 4 steps would have misclassified it.)
+    const exact_above = "22517998136852482/22517998136852480"; // 1 + 0.4 * 2^-52
+    const minus4_steps: f64 = @bitCast(one_bits - 8); // 1 - 4 * 2^-52 -> distance 4.4 * 2^-52 > 4 ULP
+    const minus3_steps: f64 = @bitCast(one_bits - 7); // 1 - 3.5 * 2^-52 -> distance 3.9 * 2^-52 <= 4 ULP
+    try testing.expect(!try observedWithinUlps(a, .{ .float = minus4_steps }, exact_above, .binary64, 4, false));
+    try testing.expect(try observedWithinUlps(a, .{ .float = minus3_steps }, exact_above, .binary64, 4, false));
+
+    // Binade crossing just below 1.0: exact = 1 - 3/8 * 2^-53 (ulp(exact) = 2^-53, rounds to 1.0).
+    // 1.0 + 1*2^-52 = 1 + 2*2^-53 (distance 2.375 ulp -> PASS);
+    // 1.0 + 2*2^-52 = 1 + 4*2^-53 (distance 4.375 ulp -> FAIL, even though only 2 f64 steps above rounded 1.0!).
+    const just_below_one = "72057594037927933/72057594037927936"; // 1 - 3/8 * 2^-53
+    const one_plus_1f64: f64 = @bitCast(one_bits + 1);
+    const one_plus_2f64: f64 = @bitCast(one_bits + 2);
+    try testing.expect(try observedWithinUlps(a, .{ .float = one_plus_1f64 }, just_below_one, .binary64, 4, false));
+    try testing.expect(!try observedWithinUlps(a, .{ .float = one_plus_2f64 }, just_below_one, .binary64, 4, false));
+
+    // Typed binary32 (FLOAT) precision: ulp(1.0f32) = 2^-23.
+    const one_f32_bits: u32 = @bitCast(@as(f32, 1.0));
+    const f32_plus4: f32 = @bitCast(one_f32_bits + 4);
+    const f32_plus5: f32 = @bitCast(one_f32_bits + 5);
+    try testing.expect(try observedWithinUlps(a, .{ .float = @as(f64, f32_plus4) }, "1/1", .binary32, 4, false));
+    try testing.expect(!try observedWithinUlps(a, .{ .float = @as(f64, f32_plus5) }, "1/1", .binary32, 4, false));
+    // A value 4 f32-ULP away MUST FAIL when declared DOUBLE (binary64).
+    try testing.expect(!try observedWithinUlps(a, .{ .float = @as(f64, f32_plus4) }, "1/1", .binary64, 4, false));
+
+    // Zero, subnormal, non-finite, null, and text_numbers handling.
+    const sub4: f64 = @bitCast(@as(u64, 4));
+    const sub5: f64 = @bitCast(@as(u64, 5));
+    try testing.expect(try observedWithinUlps(a, .{ .float = sub4 }, "0", .binary64, 4, false));
+    try testing.expect(!try observedWithinUlps(a, .{ .float = sub5 }, "0", .binary64, 4, false));
+    try testing.expect(try observedWithinUlps(a, .{ .float = -0.0 }, "0", .binary64, 4, false));
+    try testing.expect(!try observedWithinUlps(a, .{ .float = std.math.inf(f64) }, "1/1", .binary64, 4, false));
+    try testing.expect(!try observedWithinUlps(a, .null, "1/1", .binary64, 4, false));
+    try testing.expect(!try observedWithinUlps(a, .{ .string = "1.0" }, "1/1", .binary64, 4, false));
+    try testing.expect(try observedWithinUlps(a, .{ .string = "1.0" }, "1/1", .binary64, 4, true));
+
+    // Sealed PDS-H Q1 candidate value (0.9396 ULP from exact): PASS under 4 ULP, FAIL under 0 ULP.
+    try testing.expect(try observedWithinUlps(
+        a,
+        .{ .number_string = "0.050001024786598104" },
+        "320079215903470933709309/6401453115602194281791488",
+        .binary64,
+        4,
+        false,
+    ));
+    try testing.expect(!try observedWithinUlps(
+        a,
+        .{ .number_string = "0.050001024786598104" },
+        "320079215903470933709309/6401453115602194281791488",
+        .binary64,
+        0,
+        false,
+    ));
+
+    // Direct rational peer comparison: 4 ULP pass, 5 ULP fail.
+    const r0 = try parseRational(a, "1/1");
+    const r4 = try parseRational(a, "4503599627370500/4503599627370496"); // 1 + 4 * 2^-52
+    const r5 = try parseRational(a, "4503599627370501/4503599627370496"); // 1 + 5 * 2^-52
+    try testing.expect(try rationalsWithinUlps(a, r0, r4, .binary64, 4));
+    try testing.expect(!try rationalsWithinUlps(a, r0, r5, .binary64, 4));
+
+    // Exact nearest-even pin consistency check (catches contradictory pins like row=1.0 vs exact=2).
+    try testing.expect(try observedMatchesExactRounded(a, .{ .number_string = "0.0500010247865981" }, "320079215903470933709309/6401453115602194281791488", .binary64));
+    try testing.expect(!try observedMatchesExactRounded(a, .{ .number_string = "0.050001024786598104" }, "320079215903470933709309/6401453115602194281791488", .binary64));
+    try testing.expect(!try observedMatchesExactRounded(a, .{ .number_string = "1.0" }, "2", .binary64));
+    // Halfway tie to even: 1 + 0.5*2^-52 rounds to 1.0 (even); 1 + 1.5*2^-52 rounds to 1 + 2*2^-52 (even).
+    try testing.expect(try observedMatchesExactRounded(a, .{ .float = 1.0 }, "9007199254740993/9007199254740992", .binary64));
+    try testing.expect(try observedMatchesExactRounded(a, .{ .float = @as(f64, @bitCast(one_bits + 2)) }, "9007199254740995/9007199254740992", .binary64));
+    // Binade rollover: 1 - 0.25*2^-53 rounds up to 1.0.
+    try testing.expect(try observedMatchesExactRounded(a, .{ .float = 1.0 }, "36028797018963967/36028797018963968", .binary64));
+
+    // Exact decimal equality without narrowing (handles subnormals and extreme exponents safely).
+    try testing.expect(try exactDecimalEqual(a, "1.0", "1.00"));
+    try testing.expect(!try exactDecimalEqual(a, "1.00000001", "1.0"));
+    try testing.expect(try exactDecimalEqual(a, "5e-324", "5.0e-324"));
+    try testing.expect(!try exactDecimalEqual(a, "5e-324", "1e-323"));
+    try testing.expect(try exactDecimalEqual(a, "1e308", "1.0E+308"));
+
+    // Arbitrary-scale decimal formatting must never overflow a fixed stack buffer (subnormals & beyond).
+    const sub_neg = try exactNumber("-2.5e-323");
+    const sub_pos = try exactNumber("2.5e-323");
+    const c_neg = try canon(a, sub_neg);
+    const c_pos = try canon(a, sub_pos);
+    try testing.expect(std.mem.startsWith(u8, c_neg, "d-0.0000"));
+    try testing.expect(std.mem.endsWith(u8, c_neg, "25"));
+    try testing.expectEqual(@as(usize, 1 + 1 + 2 + 324), c_neg.len);
+    try testing.expect(std.mem.startsWith(u8, c_pos, "d0.0000"));
+    try testing.expectEqual(@as(usize, 1 + 2 + 324), c_pos.len);
+
+    // Beyond subnormal scale (scale=1024 and scale=4096) formats cleanly via decTextAlloc/canon/exactKey/decToFloat.
+    const tiny_1024: Val = .{ .dec = .{ .unscaled = -7, .scale = 1024 } };
+    const t1024 = try decTextAlloc(a, tiny_1024.dec);
+    try testing.expectEqual(@as(usize, 1 + 2 + 1024), t1024.len);
+    try testing.expect(std.mem.endsWith(u8, t1024, "0007"));
+    var nan_idx: usize = 0;
+    const x1024 = try exactKey(a, tiny_1024, &nan_idx);
+    try testing.expectEqual(@as(usize, 1 + t1024.len), x1024.len);
+    try testing.expectEqual(@as(f64, -2.5e-323), decToFloat(sub_neg.dec));
+    try testing.expectEqual(@as(f64, 0.0), decToFloat(tiny_1024.dec));
 }
 
 /// A key under which equal values compare equal and sort together.
@@ -393,15 +913,8 @@ pub fn canon(arena: std.mem.Allocator, v: Val) ![]const u8 {
         .null => "n",
         .boolean => |b| if (b) "b1" else "b0",
         .int => |n| std.fmt.allocPrint(arena, "i{d}", .{n}),
-        .dec => |d| blk: {
-            var buf: [200]u8 = undefined;
-            break :blk std.fmt.allocPrint(arena, "d{s}", .{decText(&buf, d)});
-        },
-        .float => |f| switch (roundFloat(f)) {
-            .int => |n| std.fmt.allocPrint(arena, "i{d}", .{n}),
-            .float => |r| std.fmt.allocPrint(arena, "f{e}", .{r}),
-            else => unreachable,
-        },
+        .dec => |d| std.fmt.allocPrint(arena, "d{s}", .{try decTextAlloc(arena, d)}),
+        .float => |f| std.fmt.allocPrint(arena, "f{e}", .{f}),
         .text => |s| std.fmt.allocPrint(arena, "s{s}", .{s}),
         .nested => |j| blk: {
             var out: std.Io.Writer.Allocating = .init(arena);
@@ -442,10 +955,7 @@ fn canonJson(w: *std.Io.Writer, v: std.json.Value) !void {
                 .null => try w.writeAll("null"),
                 .boolean => |b| try w.writeAll(if (b) "true" else "false"),
                 .int => |n| try w.print("{d}", .{n}),
-                .dec => |d| {
-                    var buf: [200]u8 = undefined;
-                    try w.writeAll(decText(&buf, d));
-                },
+                .dec => |d| try writeDec(w, d),
                 .float => |f| try w.print("{e}", .{f}),
                 .text => |t| try w.print("\"{s}\"", .{t}),
                 .special => |x| try w.print("\"{s}\"", .{x.token()}),
@@ -509,59 +1019,6 @@ pub fn sameMultiset(arena: std.mem.Allocator, got: []const []const Val, want: []
     return null;
 }
 
-/// Equal multisets of rows under the scalar policy (`same`): the comparison `modeTiedRows` already makes position by
-/// position, made independent of the order the two engines emit unordered rows in. Rows meet by the `canon` keys of
-/// their columns that are not floats (`float_cols` marks the oracle's DOUBLE, FLOAT and REAL columns); within one key a
-/// row takes the first unclaimed oracle row whose columns are all `same`.
-pub fn sameMultisetNear(
-    arena: std.mem.Allocator,
-    got: []const []const Val,
-    want: []const []const Val,
-    float_cols: []const bool,
-) !?[]const u8 {
-    if (got.len != want.len) return try std.fmt.allocPrint(arena, "zpq={d} rows oracle={d}", .{ got.len, want.len });
-    var buckets: std.StringHashMapUnmanaged(std.ArrayList(usize)) = .empty;
-    for (want, 0..) |row, i| {
-        const entry = try buckets.getOrPut(arena, try fixedKey(arena, row, float_cols));
-        if (!entry.found_existing) entry.value_ptr.* = .empty;
-        try entry.value_ptr.append(arena, i);
-    }
-    const taken = try arena.alloc(bool, want.len);
-    @memset(taken, false);
-    for (got) |row| {
-        const hit: ?usize = blk: {
-            const bucket = buckets.get(try fixedKey(arena, row, float_cols)) orelse break :blk null;
-            for (bucket.items) |i| if (!taken[i] and rowSame(row, want[i])) break :blk i;
-            break :blk null;
-        };
-        const i = hit orelse return try std.fmt.allocPrint(arena, "row zpq={s} has no oracle row within tolerance", .{
-            clip(try rowKey(arena, row)),
-        });
-        taken[i] = true;
-    }
-    return null;
-}
-
-/// A row's key over the columns that never compare by tolerance.
-fn fixedKey(arena: std.mem.Allocator, row: []const Val, float_cols: []const bool) ![]const u8 {
-    var out: std.ArrayList(u8) = .empty;
-    for (row, 0..) |v, c| {
-        if (c < float_cols.len and float_cols[c]) {
-            try out.appendSlice(arena, "~|");
-            continue;
-        }
-        const k = try canon(arena, v);
-        try out.print(arena, "{d}:{s}|", .{ k.len, k });
-    }
-    return out.items;
-}
-
-fn rowSame(got: []const Val, want: []const Val) bool {
-    if (got.len != want.len) return false;
-    for (got, want) |g, w| if (!same(g, w)) return false;
-    return true;
-}
-
 /// Equal rows in order: each pair's `canon` keys must be identical.
 pub fn sameOrdered(arena: std.mem.Allocator, got: []const []const Val, want: []const []const Val) !?[]const u8 {
     if (got.len != want.len) return try std.fmt.allocPrint(arena, "zpq={d} rows oracle={d}", .{ got.len, want.len });
@@ -582,10 +1039,7 @@ pub fn sameOrdered(arena: std.mem.Allocator, got: []const []const Val, want: []c
 pub fn exactKey(arena: std.mem.Allocator, v: Val, nan: *usize) ![]const u8 {
     return switch (v) {
         .int => |n| std.fmt.allocPrint(arena, "x{d}", .{n}),
-        .dec => |d| blk: {
-            var buf: [200]u8 = undefined;
-            break :blk std.fmt.allocPrint(arena, "x{s}", .{decText(&buf, d)});
-        },
+        .dec => |d| std.fmt.allocPrint(arena, "x{s}", .{try decTextAlloc(arena, d)}),
         .float => |f| std.fmt.allocPrint(arena, "x{s}", .{try exactFloatText(arena, f)}),
         .special => |x| switch (x) {
             .nan => blk: {
@@ -728,6 +1182,7 @@ test "the comparator cases each rule exists for" {
             .expect = false,
         },
         .{ .got = try P.z(a, big, .plain), .want = try P.o(a, "\"" ++ big ++ "\"", "HUGEINT"), .expect = true },
+        .{ .got = try P.z(a, "9007199254740992.1", laneOf("BIGINT")), .want = try P.o(a, "9007199254740992", "BIGINT"), .expect = false },
         .{ .got = try P.z(a, "6", .plain), .want = try P.o(a, "\"6\"", "DECIMAL(10,0)"), .expect = true },
         .{ .got = try P.z(a, "1.10", .exact), .want = try P.o(a, "\"1.1\"", "DECIMAL(5,2)"), .expect = true },
         .{
@@ -749,7 +1204,7 @@ test "the comparator cases each rule exists for" {
             .expect = false,
         },
         .{ .got = try P.z(a, "1.1", .plain), .want = try P.o(a, "1.10", "DOUBLE"), .expect = true },
-        .{ .got = try P.z(a, "100.00001", .plain), .want = try P.o(a, "100.0", "DOUBLE"), .expect = true },
+        .{ .got = try P.z(a, "100.00001", .plain), .want = try P.o(a, "100.0", "DOUBLE"), .expect = false },
         .{ .got = try P.z(a, "100.1", .plain), .want = try P.o(a, "100.0", "DOUBLE"), .expect = false },
         .{ .got = try P.z(a, "NaN", .plain), .want = try P.o(a, "NaN", "DOUBLE"), .expect = true },
         .{ .got = try P.z(a, "Infinity", .plain), .want = try P.o(a, "Infinity", "DOUBLE"), .expect = true },
@@ -770,23 +1225,9 @@ test "the comparator cases each rule exists for" {
     for (cases, 0..) |c, i| {
         errdefer std.debug.print("case {d}\n", .{i});
         try testing.expectEqual(c.expect, same(c.got, c.want));
-        // canon agrees with same() wherever no tolerance is involved
-        if (c.got != .float and c.want != .float) {
-            try testing.expectEqual(c.expect, std.mem.eql(u8, try canon(a, c.got), try canon(a, c.want)));
-        }
+        try testing.expectEqual(c.expect, std.mem.eql(u8, try canon(a, c.got), try canon(a, c.want)));
     }
-    // canon rounds floats to six significant digits, so summation-order noise collapses
-    try testing.expectEqualStrings(try canon(a, try P.z(a, "0.30000000000000004", .plain)), try canon(a, try P.z(
-        a,
-        "0.3",
-        .plain,
-    )));
-    try testing.expect(!std.mem.eql(u8, try canon(a, try P.z(a, "0.300001", .plain)), try canon(a, try P.z(
-        a,
-        "0.3",
-        .plain,
-    ))));
-    try testing.expectEqualStrings(try canon(a, try P.z(a, "1234567.4", .plain)), try canon(a, .{ .int = 1234570 }));
+    try testing.expect(!std.mem.eql(u8, try canon(a, try P.z(a, "0.30000000000000004", .plain)), try canon(a, try P.z(a, "0.3", .plain))));
 }
 
 test "decimal means round half away from zero at the result's scale" {
@@ -826,53 +1267,6 @@ test "bare non-finite tokens become floats, distinct from the strings that spell
     try testing.expectEqualStrings("a\"NaN", (try fromZpq(items[4], .plain)).text);
     // The policy still lets a float NaN equal the token text, as the old comparer did.
     try testing.expect(same(try fromZpq(items[0], .plain), try fromZpq(items[1], .plain)));
-}
-
-test "row comparisons need equal canonical values, not values within the scalar tolerance" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const a = arena_state.allocator();
-    const got = [_][]const Val{&.{ .{ .int = 1 }, .{ .float = 0.300001 } }};
-    const want = [_][]const Val{&.{ .{ .int = 1 }, .{ .float = 0.3 } }};
-    try testing.expect(same(got[0][1], want[0][1])); // within 1e-4: a scalar answer passes
-    try testing.expect((try sameMultiset(a, &got, &want)) != null);
-    try testing.expect((try sameOrdered(a, &got, &want)) != null);
-    const near = [_][]const Val{&.{ .{ .int = 1 }, .{ .float = 0.30000000000000004 } }};
-    try testing.expect((try sameOrdered(a, &near, &want)) == null);
-}
-
-test "rows within the scalar tolerance match in any row order, rows beyond it do not" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const a = arena_state.allocator();
-    const float_cols = [_]bool{ false, true, false };
-    // zpq's decimal averages carry fewer digits than the oracle's doubles (0.050007 against 0.05000657): equal within
-    // the scalar tolerance, different at six significant digits, so no canonical comparison accepts them.
-    const zpq = [_][]const Val{
-        &.{ .{ .text = "A" }, .{ .float = 0.050007 }, .{ .int = 14804077 } },
-        &.{ .{ .text = "R" }, .{ .float = 0.049997 }, .{ .int = 14808183 } },
-    };
-    const oracle = [_][]const Val{
-        &.{ .{ .text = "A" }, .{ .float = 0.05000657454 }, .{ .int = 14804077 } },
-        &.{ .{ .text = "R" }, .{ .float = 0.04999679231 }, .{ .int = 14808183 } },
-    };
-    const swapped = [_][]const Val{ oracle[1], oracle[0] };
-    try testing.expect((try sameMultiset(a, &zpq, &oracle)) != null);
-    try testing.expect((try sameMultisetNear(a, &zpq, &oracle, &float_cols)) == null);
-    try testing.expect((try sameMultisetNear(a, &zpq, &swapped, &float_cols)) == null);
-    // A float beyond the tolerance, an integer one apart, or a row claimed twice still fails.
-    const far = [_][]const Val{ oracle[0], &.{ .{ .text = "R" }, .{ .float = 0.06 }, .{ .int = 14808183 } } };
-    const off_by_one = [_][]const Val{ oracle[0], &.{ .{ .text = "R" }, .{ .float = 0.04999679231 }, .{ .int = 14808184 } } };
-    const twice = [_][]const Val{ oracle[0], oracle[0] };
-    try testing.expect((try sameMultisetNear(a, &zpq, &far, &float_cols)) != null);
-    try testing.expect((try sameMultisetNear(a, &zpq, &off_by_one, &float_cols)) != null);
-    try testing.expect((try sameMultisetNear(a, &zpq, &twice, &float_cols)) != null);
-    // Rows that differ only in a float pair up one to one.
-    const ties_got = [_][]const Val{ &.{ .{ .text = "K" }, .{ .float = 1.5 }, .{ .int = 1 } }, &.{ .{ .text = "K" }, .{ .float = 2.5 }, .{ .int = 1 } } };
-    const ties_want = [_][]const Val{ ties_got[1], ties_got[0] };
-    const ties_bad = [_][]const Val{ ties_got[1], ties_got[1] };
-    try testing.expect((try sameMultisetNear(a, &ties_got, &ties_want, &float_cols)) == null);
-    try testing.expect((try sameMultisetNear(a, &ties_got, &ties_bad, &float_cols)) != null);
 }
 
 test "raw equality is exact: a binary 0.1 is not the DECIMAL 0.1, and NaN equals nothing" {
@@ -918,6 +1312,15 @@ test "nested values compare structurally and by exact number" {
     try testing.expect(list == .nested and same(list, try fromOracle(try parse(a, "[0,null,3]"), "BIGINT[]")));
     try testing.expect(!same(list, try fromOracle(try parse(a, "[0,null,4]"), "BIGINT[]")));
     _ = zv;
+}
+
+test "answer values and written types are exact" {
+    try testing.expect(!same(.null, .{ .text = "" }));
+    try testing.expect(!same(.null, .{ .text = "NULL" }));
+    try testing.expect(same(.null, .null));
+    try testing.expect(!same(.{ .int = 1000000000 }, .{ .int = 1000000001 }));
+    try testing.expect(!same(try exactNumber("1.50"), try exactNumber("1.51")));
+    try testing.expect(same(try exactNumber("1.50"), try exactNumber("1.5")));
 }
 
 test "a wide integer converts to the f64 an exact conversion gives, ties and sticky bits included" {

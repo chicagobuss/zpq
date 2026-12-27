@@ -1,0 +1,1923 @@
+{
+  "scale": "0.1",
+  "memory": "256MB",
+  "duckdb": "2.0.1",
+  "queries": [
+    {
+      "suite": "h",
+      "n": 1,
+      "order_not_checked": [],
+      "accept": [
+        {
+          "column": "avg_qty",
+          "duck": "DOUBLE",
+          "written": "DECIMAL(19,6)",
+          "why": "DuckDB averages a DECIMAL as DOUBLE; zpq writes that DECIMAL"
+        },
+        {
+          "column": "avg_price",
+          "duck": "DOUBLE",
+          "written": "DECIMAL(19,6)",
+          "why": "DuckDB averages a DECIMAL as DOUBLE; zpq writes that DECIMAL"
+        },
+        {
+          "column": "avg_disc",
+          "duck": "DOUBLE",
+          "written": "DECIMAL(19,6)",
+          "why": "DuckDB averages a DECIMAL as DOUBLE; zpq writes that DECIMAL"
+        }
+      ],
+      "j1": "answered",
+      "rows": 4,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "h",
+      "n": 2,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 44,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "h",
+      "n": 3,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 10,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "h",
+      "n": 4,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 5,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "h",
+      "n": 5,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 5,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "h",
+      "n": 6,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 1,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "h",
+      "n": 7,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 4,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "h",
+      "n": 8,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 2,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "h",
+      "n": 9,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 175,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "h",
+      "n": 10,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 20,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "h",
+      "n": 11,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 2541,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "h",
+      "n": 12,
+      "order_not_checked": [],
+      "accept": [
+        {
+          "column": "high_line_count",
+          "duck": "HUGEINT",
+          "written": "BIGINT",
+          "why": "DuckDB's integer sum is HUGEINT; zpq writes BIGINT"
+        },
+        {
+          "column": "low_line_count",
+          "duck": "HUGEINT",
+          "written": "BIGINT",
+          "why": "DuckDB's integer sum is HUGEINT; zpq writes BIGINT"
+        }
+      ],
+      "j1": "answered",
+      "rows": 2,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "h",
+      "n": 13,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 37,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "h",
+      "n": 14,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 1,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "h",
+      "n": 15,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 1,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "h",
+      "n": 16,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 2762,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "h",
+      "n": 17,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 1,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "h",
+      "n": 18,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 5,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "h",
+      "n": 19,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 1,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "h",
+      "n": 20,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 9,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "h",
+      "n": 21,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 47,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "h",
+      "n": 22,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 7,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 1,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 100,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 2,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 2513,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 3,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 15,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 4,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 1,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 5,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 100,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 6,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 12,
+      "j16": "answered",
+      "mem": "answered",
+      "order": "refused:invalid value in filter"
+    },
+    {
+      "suite": "ds",
+      "n": 7,
+      "order_not_checked": [],
+      "accept": [
+        {
+          "column": "agg2",
+          "duck": "DOUBLE",
+          "written": "DECIMAL(11,6)",
+          "why": "DuckDB averages a DECIMAL as DOUBLE; zpq writes that DECIMAL"
+        },
+        {
+          "column": "agg3",
+          "duck": "DOUBLE",
+          "written": "DECIMAL(11,6)",
+          "why": "DuckDB averages a DECIMAL as DOUBLE; zpq writes that DECIMAL"
+        },
+        {
+          "column": "agg4",
+          "duck": "DOUBLE",
+          "written": "DECIMAL(11,6)",
+          "why": "DuckDB averages a DECIMAL as DOUBLE; zpq writes that DECIMAL"
+        }
+      ],
+      "j1": "answered",
+      "rows": 100,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 8,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 0,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 9,
+      "order_not_checked": [],
+      "accept": [
+        {
+          "column": "bucket1",
+          "duck": "DOUBLE",
+          "written": "DECIMAL(11,6)",
+          "why": "DuckDB averages a DECIMAL as DOUBLE; zpq writes that DECIMAL"
+        },
+        {
+          "column": "bucket2",
+          "duck": "DOUBLE",
+          "written": "DECIMAL(11,6)",
+          "why": "DuckDB averages a DECIMAL as DOUBLE; zpq writes that DECIMAL"
+        },
+        {
+          "column": "bucket3",
+          "duck": "DOUBLE",
+          "written": "DECIMAL(11,6)",
+          "why": "DuckDB averages a DECIMAL as DOUBLE; zpq writes that DECIMAL"
+        },
+        {
+          "column": "bucket4",
+          "duck": "DOUBLE",
+          "written": "DECIMAL(11,6)",
+          "why": "DuckDB averages a DECIMAL as DOUBLE; zpq writes that DECIMAL"
+        },
+        {
+          "column": "bucket5",
+          "duck": "DOUBLE",
+          "written": "DECIMAL(11,6)",
+          "why": "DuckDB averages a DECIMAL as DOUBLE; zpq writes that DECIMAL"
+        }
+      ],
+      "j1": "answered",
+      "rows": 1,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 10,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "refused:a subquery in an expression can't be run here yet",
+      "j16": "refused:a subquery in an expression can't be run here yet",
+      "mem": "refused:a subquery in an expression can't be run here yet"
+    },
+    {
+      "suite": "ds",
+      "n": 11,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 6,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 12,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 100,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 13,
+      "order_not_checked": [],
+      "accept": [
+        {
+          "column": "avg2",
+          "duck": "DOUBLE",
+          "written": "DECIMAL(11,6)",
+          "why": "DuckDB averages a DECIMAL as DOUBLE; zpq writes that DECIMAL"
+        },
+        {
+          "column": "avg3",
+          "duck": "DOUBLE",
+          "written": "DECIMAL(11,6)",
+          "why": "DuckDB averages a DECIMAL as DOUBLE; zpq writes that DECIMAL"
+        }
+      ],
+      "j1": "answered",
+      "rows": 1,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 14,
+      "order_not_checked": [],
+      "accept": [
+        {
+          "column": "sum_number_sales",
+          "duck": "HUGEINT",
+          "written": "BIGINT",
+          "why": "DuckDB's integer sum is HUGEINT; zpq writes BIGINT"
+        }
+      ],
+      "j1": "answered",
+      "rows": 100,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 15,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 33,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 16,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 1,
+      "j16": "answered",
+      "mem": "answered",
+      "order": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 17,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 1,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 18,
+      "order_not_checked": [],
+      "accept": [
+        {
+          "column": "agg1",
+          "duck": "DOUBLE",
+          "written": "DECIMAL(16,6)",
+          "why": "DuckDB averages a DECIMAL as DOUBLE; zpq writes that DECIMAL"
+        },
+        {
+          "column": "agg2",
+          "duck": "DOUBLE",
+          "written": "DECIMAL(16,6)",
+          "why": "DuckDB averages a DECIMAL as DOUBLE; zpq writes that DECIMAL"
+        },
+        {
+          "column": "agg3",
+          "duck": "DOUBLE",
+          "written": "DECIMAL(16,6)",
+          "why": "DuckDB averages a DECIMAL as DOUBLE; zpq writes that DECIMAL"
+        },
+        {
+          "column": "agg4",
+          "duck": "DOUBLE",
+          "written": "DECIMAL(16,6)",
+          "why": "DuckDB averages a DECIMAL as DOUBLE; zpq writes that DECIMAL"
+        },
+        {
+          "column": "agg5",
+          "duck": "DOUBLE",
+          "written": "DECIMAL(16,6)",
+          "why": "DuckDB averages a DECIMAL as DOUBLE; zpq writes that DECIMAL"
+        },
+        {
+          "column": "agg6",
+          "duck": "DOUBLE",
+          "written": "DECIMAL(16,6)",
+          "why": "DuckDB averages a DECIMAL as DOUBLE; zpq writes that DECIMAL"
+        },
+        {
+          "column": "agg7",
+          "duck": "DOUBLE",
+          "written": "DECIMAL(16,6)",
+          "why": "DuckDB averages a DECIMAL as DOUBLE; zpq writes that DECIMAL"
+        }
+      ],
+      "j1": "answered",
+      "rows": 100,
+      "j16": "answered",
+      "mem": "answered",
+      "order": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 19,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 10,
+      "j16": "answered",
+      "mem": "answered",
+      "order": "refused:zpq has no function \"substring\" zpq query: unknown scalar function in expression"
+    },
+    {
+      "suite": "ds",
+      "n": 20,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 100,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 21,
+      "order_not_checked": [],
+      "accept": [
+        {
+          "column": "inv_before",
+          "duck": "HUGEINT",
+          "written": "BIGINT",
+          "why": "DuckDB's integer sum is HUGEINT; zpq writes BIGINT"
+        },
+        {
+          "column": "inv_after",
+          "duck": "HUGEINT",
+          "written": "BIGINT",
+          "why": "DuckDB's integer sum is HUGEINT; zpq writes BIGINT"
+        }
+      ],
+      "j1": "answered",
+      "rows": 32,
+      "j16": "answered",
+      "mem": "answered",
+      "order": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 22,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 100,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 23,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 1,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 24,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 0,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 25,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 0,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 26,
+      "order_not_checked": [],
+      "accept": [
+        {
+          "column": "agg2",
+          "duck": "DOUBLE",
+          "written": "DECIMAL(11,6)",
+          "why": "DuckDB averages a DECIMAL as DOUBLE; zpq writes that DECIMAL"
+        },
+        {
+          "column": "agg3",
+          "duck": "DOUBLE",
+          "written": "DECIMAL(11,6)",
+          "why": "DuckDB averages a DECIMAL as DOUBLE; zpq writes that DECIMAL"
+        },
+        {
+          "column": "agg4",
+          "duck": "DOUBLE",
+          "written": "DECIMAL(11,6)",
+          "why": "DuckDB averages a DECIMAL as DOUBLE; zpq writes that DECIMAL"
+        }
+      ],
+      "j1": "answered",
+      "rows": 100,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 27,
+      "order_not_checked": [],
+      "accept": [
+        {
+          "column": "g_state",
+          "duck": "INTEGER",
+          "written": "BIGINT",
+          "why": "DuckDB's integer literal is INTEGER; zpq writes BIGINT"
+        },
+        {
+          "column": "agg2",
+          "duck": "DOUBLE",
+          "written": "DECIMAL(11,6)",
+          "why": "DuckDB averages a DECIMAL as DOUBLE; zpq writes that DECIMAL"
+        },
+        {
+          "column": "agg3",
+          "duck": "DOUBLE",
+          "written": "DECIMAL(11,6)",
+          "why": "DuckDB averages a DECIMAL as DOUBLE; zpq writes that DECIMAL"
+        },
+        {
+          "column": "agg4",
+          "duck": "DOUBLE",
+          "written": "DECIMAL(11,6)",
+          "why": "DuckDB averages a DECIMAL as DOUBLE; zpq writes that DECIMAL"
+        }
+      ],
+      "j1": "answered",
+      "rows": 100,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 28,
+      "order_not_checked": [],
+      "accept": [
+        {
+          "column": "B1_LP",
+          "duck": "DOUBLE",
+          "written": "DECIMAL(11,6)",
+          "why": "DuckDB averages a DECIMAL as DOUBLE; zpq writes that DECIMAL"
+        },
+        {
+          "column": "B2_LP",
+          "duck": "DOUBLE",
+          "written": "DECIMAL(11,6)",
+          "why": "DuckDB averages a DECIMAL as DOUBLE; zpq writes that DECIMAL"
+        },
+        {
+          "column": "B3_LP",
+          "duck": "DOUBLE",
+          "written": "DECIMAL(11,6)",
+          "why": "DuckDB averages a DECIMAL as DOUBLE; zpq writes that DECIMAL"
+        },
+        {
+          "column": "B4_LP",
+          "duck": "DOUBLE",
+          "written": "DECIMAL(11,6)",
+          "why": "DuckDB averages a DECIMAL as DOUBLE; zpq writes that DECIMAL"
+        },
+        {
+          "column": "B5_LP",
+          "duck": "DOUBLE",
+          "written": "DECIMAL(11,6)",
+          "why": "DuckDB averages a DECIMAL as DOUBLE; zpq writes that DECIMAL"
+        },
+        {
+          "column": "B6_LP",
+          "duck": "DOUBLE",
+          "written": "DECIMAL(11,6)",
+          "why": "DuckDB averages a DECIMAL as DOUBLE; zpq writes that DECIMAL"
+        }
+      ],
+      "j1": "answered",
+      "rows": 1,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 29,
+      "order_not_checked": [],
+      "accept": [
+        {
+          "column": "store_sales_quantity",
+          "duck": "HUGEINT",
+          "written": "BIGINT",
+          "why": "DuckDB's integer sum is HUGEINT; zpq writes BIGINT"
+        },
+        {
+          "column": "store_returns_quantity",
+          "duck": "HUGEINT",
+          "written": "BIGINT",
+          "why": "DuckDB's integer sum is HUGEINT; zpq writes BIGINT"
+        },
+        {
+          "column": "catalog_sales_quantity",
+          "duck": "HUGEINT",
+          "written": "BIGINT",
+          "why": "DuckDB's integer sum is HUGEINT; zpq writes BIGINT"
+        }
+      ],
+      "j1": "answered",
+      "rows": 1,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 30,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 21,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 31,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 3,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 32,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 1,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 33,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 100,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 34,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 51,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 35,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "refused:a subquery in an expression can't be run here yet",
+      "j16": "refused:a subquery in an expression can't be run here yet",
+      "mem": "refused:a subquery in an expression can't be run here yet"
+    },
+    {
+      "suite": "ds",
+      "n": 36,
+      "order_not_checked": [],
+      "accept": [
+        {
+          "column": "lochierarchy",
+          "duck": "INTEGER",
+          "written": "BIGINT",
+          "why": "DuckDB's integer literal is INTEGER; zpq writes BIGINT"
+        }
+      ],
+      "j1": "answered",
+      "rows": 100,
+      "j16": "answered",
+      "mem": "answered",
+      "order": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 37,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 0,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 38,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 1,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 39,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 5,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 40,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 44,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 41,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 0,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 42,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 4,
+      "j16": "answered",
+      "mem": "answered",
+      "order": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 43,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 1,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 44,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 0,
+      "j16": "answered",
+      "mem": "answered",
+      "order": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 45,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "refused:IN (SELECT ...) is only supported in WHERE and ON, by itself or joined to other conditions by AND",
+      "j16": "refused:IN (SELECT ...) is only supported in WHERE and ON, by itself or joined to other conditions by AND",
+      "mem": "refused:IN (SELECT ...) is only supported in WHERE and ON, by itself or joined to other conditions by AND"
+    },
+    {
+      "suite": "ds",
+      "n": 46,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 100,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 47,
+      "order_not_checked": [],
+      "accept": [
+        {
+          "column": "avg_monthly_sales",
+          "duck": "DOUBLE",
+          "written": "DECIMAL(38,2)",
+          "why": "DuckDB averages a DECIMAL as DOUBLE; zpq writes that DECIMAL"
+        },
+        {
+          "column": "ord1",
+          "duck": "INTEGER",
+          "written": "BIGINT",
+          "why": "DuckDB's integer literal is INTEGER; zpq writes BIGINT"
+        },
+        {
+          "column": "ord2",
+          "duck": "INTEGER",
+          "written": "BIGINT",
+          "why": "DuckDB's integer literal is INTEGER; zpq writes BIGINT"
+        },
+        {
+          "column": "ord3",
+          "duck": "INTEGER",
+          "written": "BIGINT",
+          "why": "DuckDB's integer literal is INTEGER; zpq writes BIGINT"
+        },
+        {
+          "column": "ord4",
+          "duck": "INTEGER",
+          "written": "BIGINT",
+          "why": "DuckDB's integer literal is INTEGER; zpq writes BIGINT"
+        },
+        {
+          "column": "ord5",
+          "duck": "INTEGER",
+          "written": "BIGINT",
+          "why": "DuckDB's integer literal is INTEGER; zpq writes BIGINT"
+        },
+        {
+          "column": "ord6",
+          "duck": "INTEGER",
+          "written": "BIGINT",
+          "why": "DuckDB's integer literal is INTEGER; zpq writes BIGINT"
+        },
+        {
+          "column": "ord7",
+          "duck": "INTEGER",
+          "written": "BIGINT",
+          "why": "DuckDB's integer literal is INTEGER; zpq writes BIGINT"
+        },
+        {
+          "column": "ord8",
+          "duck": "INTEGER",
+          "written": "BIGINT",
+          "why": "DuckDB's integer literal is INTEGER; zpq writes BIGINT"
+        },
+        {
+          "column": "ord9",
+          "duck": "INTEGER",
+          "written": "BIGINT",
+          "why": "DuckDB's integer literal is INTEGER; zpq writes BIGINT"
+        },
+        {
+          "column": "ord10",
+          "duck": "INTEGER",
+          "written": "BIGINT",
+          "why": "DuckDB's integer literal is INTEGER; zpq writes BIGINT"
+        }
+      ],
+      "j1": "answered",
+      "rows": 100,
+      "j16": "answered",
+      "mem": "answered",
+      "order": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 48,
+      "order_not_checked": [],
+      "accept": [
+        {
+          "column": "sum(ss_quantity)",
+          "duck": "HUGEINT",
+          "written": "BIGINT",
+          "why": "DuckDB's integer sum is HUGEINT; zpq writes BIGINT"
+        }
+      ],
+      "j1": "answered",
+      "rows": 1,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 49,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 6,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 50,
+      "order_not_checked": [],
+      "accept": [
+        {
+          "column": "30 days",
+          "duck": "HUGEINT",
+          "written": "BIGINT",
+          "why": "DuckDB's integer sum is HUGEINT; zpq writes BIGINT"
+        },
+        {
+          "column": "31-60 days",
+          "duck": "HUGEINT",
+          "written": "BIGINT",
+          "why": "DuckDB's integer sum is HUGEINT; zpq writes BIGINT"
+        },
+        {
+          "column": "61-90 days",
+          "duck": "HUGEINT",
+          "written": "BIGINT",
+          "why": "DuckDB's integer sum is HUGEINT; zpq writes BIGINT"
+        },
+        {
+          "column": "91-120 days",
+          "duck": "HUGEINT",
+          "written": "BIGINT",
+          "why": "DuckDB's integer sum is HUGEINT; zpq writes BIGINT"
+        },
+        {
+          "column": ">120 days",
+          "duck": "HUGEINT",
+          "written": "BIGINT",
+          "why": "DuckDB's integer sum is HUGEINT; zpq writes BIGINT"
+        }
+      ],
+      "j1": "answered",
+      "rows": 1,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 51,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "refused:zpq has no FULL JOIN",
+      "j16": "refused:zpq has no FULL JOIN",
+      "mem": "refused:zpq has no FULL JOIN",
+      "order": "refused:zpq has no FULL JOIN"
+    },
+    {
+      "suite": "ds",
+      "n": 52,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 11,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 53,
+      "order_not_checked": [],
+      "accept": [
+        {
+          "column": "avg_quarterly_sales",
+          "duck": "DOUBLE",
+          "written": "DECIMAL(38,2)",
+          "why": "DuckDB averages a DECIMAL as DOUBLE; zpq writes that DECIMAL"
+        }
+      ],
+      "j1": "answered",
+      "rows": 100,
+      "j16": "answered",
+      "mem": "answered",
+      "order": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 54,
+      "order_not_checked": [],
+      "accept": [
+        {
+          "column": "SEGMENT",
+          "duck": "INTEGER",
+          "written": "BIGINT",
+          "why": "DuckDB's integer literal is INTEGER; zpq writes BIGINT"
+        },
+        {
+          "column": "segment_base",
+          "duck": "INTEGER",
+          "written": "BIGINT",
+          "why": "DuckDB's integer literal is INTEGER; zpq writes BIGINT"
+        }
+      ],
+      "j1": "answered",
+      "rows": 0,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 55,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 20,
+      "j16": "answered",
+      "mem": "answered",
+      "order": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 56,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 37,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 57,
+      "order_not_checked": [],
+      "accept": [
+        {
+          "column": "avg_monthly_sales",
+          "duck": "DOUBLE",
+          "written": "DECIMAL(38,2)",
+          "why": "DuckDB averages a DECIMAL as DOUBLE; zpq writes that DECIMAL"
+        },
+        {
+          "column": "ord1",
+          "duck": "INTEGER",
+          "written": "BIGINT",
+          "why": "DuckDB's integer literal is INTEGER; zpq writes BIGINT"
+        },
+        {
+          "column": "ord2",
+          "duck": "INTEGER",
+          "written": "BIGINT",
+          "why": "DuckDB's integer literal is INTEGER; zpq writes BIGINT"
+        },
+        {
+          "column": "ord3",
+          "duck": "INTEGER",
+          "written": "BIGINT",
+          "why": "DuckDB's integer literal is INTEGER; zpq writes BIGINT"
+        },
+        {
+          "column": "ord4",
+          "duck": "INTEGER",
+          "written": "BIGINT",
+          "why": "DuckDB's integer literal is INTEGER; zpq writes BIGINT"
+        },
+        {
+          "column": "ord5",
+          "duck": "INTEGER",
+          "written": "BIGINT",
+          "why": "DuckDB's integer literal is INTEGER; zpq writes BIGINT"
+        },
+        {
+          "column": "ord6",
+          "duck": "INTEGER",
+          "written": "BIGINT",
+          "why": "DuckDB's integer literal is INTEGER; zpq writes BIGINT"
+        },
+        {
+          "column": "ord7",
+          "duck": "INTEGER",
+          "written": "BIGINT",
+          "why": "DuckDB's integer literal is INTEGER; zpq writes BIGINT"
+        },
+        {
+          "column": "ord8",
+          "duck": "INTEGER",
+          "written": "BIGINT",
+          "why": "DuckDB's integer literal is INTEGER; zpq writes BIGINT"
+        },
+        {
+          "column": "ord9",
+          "duck": "INTEGER",
+          "written": "BIGINT",
+          "why": "DuckDB's integer literal is INTEGER; zpq writes BIGINT"
+        }
+      ],
+      "j1": "answered",
+      "rows": 100,
+      "j16": "answered",
+      "mem": "answered",
+      "order": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 58,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 0,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 59,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 100,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 60,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 100,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 61,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 1,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 62,
+      "order_not_checked": [],
+      "accept": [
+        {
+          "column": "30 days",
+          "duck": "HUGEINT",
+          "written": "BIGINT",
+          "why": "DuckDB's integer sum is HUGEINT; zpq writes BIGINT"
+        },
+        {
+          "column": "31-60 days",
+          "duck": "HUGEINT",
+          "written": "BIGINT",
+          "why": "DuckDB's integer sum is HUGEINT; zpq writes BIGINT"
+        },
+        {
+          "column": "61-90 days",
+          "duck": "HUGEINT",
+          "written": "BIGINT",
+          "why": "DuckDB's integer sum is HUGEINT; zpq writes BIGINT"
+        },
+        {
+          "column": "91-120 days",
+          "duck": "HUGEINT",
+          "written": "BIGINT",
+          "why": "DuckDB's integer sum is HUGEINT; zpq writes BIGINT"
+        },
+        {
+          "column": ">120 days",
+          "duck": "HUGEINT",
+          "written": "BIGINT",
+          "why": "DuckDB's integer sum is HUGEINT; zpq writes BIGINT"
+        }
+      ],
+      "j1": "answered",
+      "rows": 6,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 63,
+      "order_not_checked": [],
+      "accept": [
+        {
+          "column": "avg_monthly_sales",
+          "duck": "DOUBLE",
+          "written": "DECIMAL(38,2)",
+          "why": "DuckDB averages a DECIMAL as DOUBLE; zpq writes that DECIMAL"
+        }
+      ],
+      "j1": "answered",
+      "rows": 100,
+      "j16": "answered",
+      "mem": "answered",
+      "order": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 64,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 0,
+      "j16": "answered",
+      "mem": "answered",
+      "order": "refused:zpq has no function count_star zpq query: unknown scalar function in expression"
+    },
+    {
+      "suite": "ds",
+      "n": 65,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 0,
+      "j16": "answered",
+      "mem": "answered",
+      "order": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 66,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 1,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 67,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 100,
+      "j16": "answered",
+      "mem": "answered",
+      "order": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 68,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 100,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 69,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 72,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 70,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 3,
+      "j16": "answered",
+      "mem": "answered",
+      "order": "refused:sql parse error: near \"SELECT\": syntax error zpq query: invalid SQL"
+    },
+    {
+      "suite": "ds",
+      "n": 71,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 58,
+      "j16": "answered",
+      "mem": "answered",
+      "order": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 72,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "refused:type mismatch in expression `DATE > BIGINT`: compare a DATE or TIMESTAMP with one of its own type (`ts > TIMESTAMP '2024-01-31 12:00:00'`) a",
+      "j16": "refused:type mismatch in expression `DATE > BIGINT`: compare a DATE or TIMESTAMP with one of its own type (`ts > TIMESTAMP '2024-01-31 12:00:00'`) a",
+      "mem": "refused:type mismatch in expression `DATE > BIGINT`: compare a DATE or TIMESTAMP with one of its own type (`ts > TIMESTAMP '2024-01-31 12:00:00'`) a"
+    },
+    {
+      "suite": "ds",
+      "n": 73,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 1,
+      "j16": "answered",
+      "mem": "answered",
+      "order": "refused:zpq has no function count_star zpq query: unknown scalar function in expression"
+    },
+    {
+      "suite": "ds",
+      "n": 74,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 7,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 75,
+      "order_not_checked": [],
+      "accept": [
+        {
+          "column": "prev_yr_cnt",
+          "duck": "HUGEINT",
+          "written": "BIGINT",
+          "why": "DuckDB's integer sum is HUGEINT; zpq writes BIGINT"
+        },
+        {
+          "column": "curr_yr_cnt",
+          "duck": "HUGEINT",
+          "written": "BIGINT",
+          "why": "DuckDB's integer sum is HUGEINT; zpq writes BIGINT"
+        },
+        {
+          "column": "sales_cnt_diff",
+          "duck": "HUGEINT",
+          "written": "BIGINT",
+          "why": "DuckDB's integer sum is HUGEINT; zpq writes BIGINT"
+        }
+      ],
+      "j1": "answered",
+      "rows": 23,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 76,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 100,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 77,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 10,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 78,
+      "order_not_checked": [],
+      "accept": [
+        {
+          "column": "store_qty",
+          "duck": "HUGEINT",
+          "written": "BIGINT",
+          "why": "DuckDB's integer sum is HUGEINT; zpq writes BIGINT"
+        },
+        {
+          "column": "other_chan_qty",
+          "duck": "HUGEINT",
+          "written": "BIGINT",
+          "why": "DuckDB's integer sum is HUGEINT; zpq writes BIGINT"
+        },
+        {
+          "column": "ord0",
+          "duck": "HUGEINT",
+          "written": "BIGINT",
+          "why": "DuckDB's integer sum is HUGEINT; zpq writes BIGINT"
+        }
+      ],
+      "j1": "answered",
+      "rows": 100,
+      "j16": "answered",
+      "mem": "answered",
+      "order": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 79,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 100,
+      "j16": "answered",
+      "mem": "answered",
+      "order": "refused:zpq has no function \"substring\" zpq query: unknown scalar function in expression"
+    },
+    {
+      "suite": "ds",
+      "n": 80,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 100,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 81,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 34,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 82,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 0,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 83,
+      "order_not_checked": [],
+      "accept": [
+        {
+          "column": "sr_item_qty",
+          "duck": "HUGEINT",
+          "written": "BIGINT",
+          "why": "DuckDB's integer sum is HUGEINT; zpq writes BIGINT"
+        },
+        {
+          "column": "cr_item_qty",
+          "duck": "HUGEINT",
+          "written": "BIGINT",
+          "why": "DuckDB's integer sum is HUGEINT; zpq writes BIGINT"
+        },
+        {
+          "column": "wr_item_qty",
+          "duck": "HUGEINT",
+          "written": "BIGINT",
+          "why": "DuckDB's integer sum is HUGEINT; zpq writes BIGINT"
+        }
+      ],
+      "j1": "answered",
+      "rows": 6,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 84,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 4,
+      "j16": "answered",
+      "mem": "answered",
+      "order": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 85,
+      "order_not_checked": [],
+      "accept": [
+        {
+          "column": "avg2",
+          "duck": "DOUBLE",
+          "written": "DECIMAL(11,6)",
+          "why": "DuckDB averages a DECIMAL as DOUBLE; zpq writes that DECIMAL"
+        },
+        {
+          "column": "avg(wr_fee)",
+          "duck": "DOUBLE",
+          "written": "DECIMAL(11,6)",
+          "why": "DuckDB averages a DECIMAL as DOUBLE; zpq writes that DECIMAL"
+        }
+      ],
+      "j1": "answered",
+      "rows": 0,
+      "j16": "answered",
+      "mem": "answered",
+      "order": "refused:zpq has no function \"substring\" zpq query: unknown scalar function in expression"
+    },
+    {
+      "suite": "ds",
+      "n": 86,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 100,
+      "j16": "answered",
+      "mem": "answered",
+      "order": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 87,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 1,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 88,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 1,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 89,
+      "order_not_checked": [],
+      "accept": [
+        {
+          "column": "avg_monthly_sales",
+          "duck": "DOUBLE",
+          "written": "DECIMAL(38,2)",
+          "why": "DuckDB averages a DECIMAL as DOUBLE; zpq writes that DECIMAL"
+        },
+        {
+          "column": "ord2",
+          "duck": "INTEGER",
+          "written": "BIGINT",
+          "why": "DuckDB's integer literal is INTEGER; zpq writes BIGINT"
+        },
+        {
+          "column": "ord3",
+          "duck": "INTEGER",
+          "written": "BIGINT",
+          "why": "DuckDB's integer literal is INTEGER; zpq writes BIGINT"
+        },
+        {
+          "column": "ord4",
+          "duck": "INTEGER",
+          "written": "BIGINT",
+          "why": "DuckDB's integer literal is INTEGER; zpq writes BIGINT"
+        },
+        {
+          "column": "ord5",
+          "duck": "INTEGER",
+          "written": "BIGINT",
+          "why": "DuckDB's integer literal is INTEGER; zpq writes BIGINT"
+        },
+        {
+          "column": "ord6",
+          "duck": "INTEGER",
+          "written": "BIGINT",
+          "why": "DuckDB's integer literal is INTEGER; zpq writes BIGINT"
+        },
+        {
+          "column": "ord7",
+          "duck": "INTEGER",
+          "written": "BIGINT",
+          "why": "DuckDB's integer literal is INTEGER; zpq writes BIGINT"
+        },
+        {
+          "column": "ord8",
+          "duck": "INTEGER",
+          "written": "BIGINT",
+          "why": "DuckDB's integer literal is INTEGER; zpq writes BIGINT"
+        }
+      ],
+      "j1": "answered",
+      "rows": 100,
+      "j16": "answered",
+      "mem": "answered",
+      "order": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 90,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 1,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 91,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 0,
+      "j16": "answered",
+      "mem": "answered",
+      "order": "refused:sql parse error: near \"~\": syntax error zpq query: invalid SQL"
+    },
+    {
+      "suite": "ds",
+      "n": 92,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 1,
+      "j16": "answered",
+      "mem": "answered",
+      "order": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 93,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 0,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 94,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 1,
+      "j16": "answered",
+      "mem": "answered",
+      "order": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 95,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 1,
+      "j16": "answered",
+      "mem": "answered",
+      "order": "refused:sql parse error: near \"SELECT\": syntax error zpq query: invalid SQL"
+    },
+    {
+      "suite": "ds",
+      "n": 96,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 1,
+      "j16": "answered",
+      "mem": "answered",
+      "order": "refused:zpq has no function count_star zpq query: unknown scalar function in expression"
+    },
+    {
+      "suite": "ds",
+      "n": 97,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "refused:zpq has no FULL JOIN",
+      "j16": "refused:zpq has no FULL JOIN",
+      "mem": "refused:zpq has no FULL JOIN"
+    },
+    {
+      "suite": "ds",
+      "n": 98,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 250,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 99,
+      "order_not_checked": [],
+      "accept": [
+        {
+          "column": "30 days",
+          "duck": "HUGEINT",
+          "written": "BIGINT",
+          "why": "DuckDB's integer sum is HUGEINT; zpq writes BIGINT"
+        },
+        {
+          "column": "31-60 days",
+          "duck": "HUGEINT",
+          "written": "BIGINT",
+          "why": "DuckDB's integer sum is HUGEINT; zpq writes BIGINT"
+        },
+        {
+          "column": "61-90 days",
+          "duck": "HUGEINT",
+          "written": "BIGINT",
+          "why": "DuckDB's integer sum is HUGEINT; zpq writes BIGINT"
+        },
+        {
+          "column": "91-120 days",
+          "duck": "HUGEINT",
+          "written": "BIGINT",
+          "why": "DuckDB's integer sum is HUGEINT; zpq writes BIGINT"
+        },
+        {
+          "column": ">120 days",
+          "duck": "HUGEINT",
+          "written": "BIGINT",
+          "why": "DuckDB's integer sum is HUGEINT; zpq writes BIGINT"
+        }
+      ],
+      "j1": "answered",
+      "rows": 6,
+      "j16": "answered",
+      "mem": "answered"
+    }
+  ],
+  "shown": [
+    {
+      "change": "value",
+      "query": "h 1",
+      "result": "2 rows differ"
+    },
+    {
+      "change": "drop",
+      "query": "ds 2",
+      "result": "53 rows, the query has 2513"
+    },
+    {
+      "change": "swap",
+      "query": "h 1",
+      "result": "sort columns differ"
+    },
+    {
+      "change": "type",
+      "query": "h 1",
+      "result": "column sum_qty is VARCHAR, the query is DECIMAL(38,2)"
+    },
+    {
+      "change": "alias",
+      "query": "h 1",
+      "result": "column sum_qty_wrong, the query has sum_qty"
+    },
+    {
+      "change": "sum",
+      "query": "h 12",
+      "result": "4 rows differ"
+    },
+    {
+      "change": "ord_avg",
+      "query": "ds 47",
+      "result": "2 rows differ"
+    },
+    {
+      "change": "ord_swap",
+      "query": "ds 47",
+      "result": "sort columns differ"
+    }
+  ]
+}

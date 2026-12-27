@@ -129,8 +129,9 @@ def main(argv=None):
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8099)
     ap.add_argument("--max-memory", help="each query's budget when its request names none, e.g. 4GB")
+    ap.add_argument("--max-expression-depth", type=int, help="how deep a SQL query's expressions may nest (default 1000)")
     args = ap.parse_args(argv)
-    z = zpq.Zpq(max_memory=args.max_memory)
+    z = zpq.Zpq(max_memory=args.max_memory, max_expression_depth=args.max_expression_depth)
     server = make_server(z, args.host, args.port)
     print(f"zpq service on http://{args.host}:{server.server_address[1]}", file=sys.stderr, flush=True)
     try:

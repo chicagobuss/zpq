@@ -39,6 +39,10 @@
   {
    "name": "nat",
    "copy": "COPY (SELECT n::INTEGER AS n_nationkey, 'NATION' || n AS n_name, (n % 3)::INTEGER AS n_regionkey FROM range(0, 10) t(n)) TO '{path}' (FORMAT PARQUET)"
+  },
+  {
+   "name": "wc",
+   "path": "ci/fixtures/parquet/sql_windows_const.parquet"
   }
  ],
  "cases": [
@@ -1770,7 +1774,7 @@
    "refuse": {
     "error": "UnknownColumn",
     "diag": "unknown column",
-    "exit": 1,
+    "exit": 2,
     "binder_sql": "WITH b AS (SELECT a FROM '{fixture:f2}' WHERE a > 0) SELECT a FROM b WHERE b > 10"
    }
   },
@@ -1786,7 +1790,7 @@
    "refuse": {
     "error": "UnknownColumn",
     "diag": "unknown column",
-    "exit": 1,
+    "exit": 2,
     "binder_sql": "WITH b AS (SELECT a FROM '{fixture:f2}' WHERE a > 0) SELECT b + 1 AS x FROM b"
    }
   },
@@ -1826,7 +1830,7 @@
    "refuse": {
     "error": "UnknownColumn",
     "diag": "unknown column",
-    "exit": 1,
+    "exit": 2,
     "binder_sql": "WITH c AS (SELECT a FROM '{fixture:fkw}' WHERE a > 0) SELECT first FROM c"
    }
   },
@@ -1866,7 +1870,7 @@
    "refuse": {
     "error": "UnknownColumn",
     "diag": "unknown column",
-    "exit": 1,
+    "exit": 2,
     "binder_sql": "SELECT a FROM (SELECT a FROM '{fixture:f2}' WHERE a > 0) b WHERE b > 10"
    }
   },
@@ -1882,7 +1886,7 @@
    "refuse": {
     "error": "UnknownColumn",
     "diag": "unknown column",
-    "exit": 1,
+    "exit": 2,
     "binder_sql": "SELECT b + 1 AS x FROM (SELECT a FROM '{fixture:f2}' WHERE a > 0) b"
    }
   },
@@ -1922,7 +1926,7 @@
    "refuse": {
     "error": "UnknownColumn",
     "diag": "unknown column",
-    "exit": 1,
+    "exit": 2,
     "binder_sql": "SELECT first FROM (SELECT a FROM '{fixture:fkw}' WHERE a > 0) c"
    }
   },
@@ -3074,23 +3078,7 @@
     "duck_error": "Parser Error:"
    }
   },
-  {
-   "id": "sql_cte:refuse:syntax",
-   "fixture": "cf",
-   "cli": [
-    "query",
-    "--query",
-    "WITH c (SELECT 1 AS x FROM '{fixture:cd}') SELECT x FROM c",
-    "--summary=json"
-   ],
-   "refuse": {
-    "error": "SqlParseError",
-    "diag": "does not parse",
-    "exit": 2,
-    "binder_sql": "WITH c (SELECT 1 AS x FROM '{fixture:cd}') SELECT x FROM c",
-    "duck_error": "Parser Error:"
-   }
-  },
+  {"id": "sql_cte:refuse:syntax", "fixture": "cf", "cli": ["query", "--query", "WITH c (SELECT 1 AS x FROM '{fixture:cd}') SELECT x FROM c", "--summary=json"], "refuse": {"error": "SqlParseError", "diag": "syntax error", "exit": 2, "binder_sql": "WITH c (SELECT 1 AS x FROM '{fixture:cd}') SELECT x FROM c", "duck_error": "Parser Error:"}},
   {
    "id": "sql_cte:refuse:lateral",
    "fixture": "cf",
@@ -3106,35 +3094,13 @@
     "exit": 2
    }
   },
+  {"id": "sql_cte:refuse:correlated-derived", "fixture": "cf", "cli": ["query", "--query", "SELECT x.g, t.m FROM '{fixture:cf}' x, (SELECT max(v) AS m FROM '{fixture:cf}' y WHERE y.g = x.g) t", "--summary=json"], "refuse": {"error": "UnknownColumn", "diag": "unknown column `x.g`", "exit": 2}},
   {
-   "id": "sql_cte:refuse:correlated-derived",
+   "id": "sql_cte:rows:self-join",
    "fixture": "cf",
-   "cli": [
-    "query",
-    "--query",
-    "SELECT x.g, t.m FROM '{fixture:cf}' x, (SELECT max(v) AS m FROM '{fixture:cf}' y WHERE y.g = x.g) t",
-    "--summary=json"
-   ],
-   "refuse": {
-    "error": "LateralNotSupported",
-    "diag": "LATERAL",
-    "exit": 2
-   }
-  },
-  {
-   "id": "sql_cte:refuse:row-join",
-   "fixture": "cf",
-   "cli": [
-    "query",
-    "--query",
-    "WITH c AS (SELECT g, sum(v) AS s FROM '{fixture:cf}' GROUP BY g) SELECT a.g, a.s FROM c a, c b WHERE a.g = b.g",
-    "--summary=json"
-   ],
-   "refuse": {
-    "error": "JoinRowsFloat",
-    "diag": "do not show a FLOAT or DOUBLE column",
-    "exit": 1
-   }
+   "cli": ["query", "--query", "WITH c AS (SELECT g, sum(v) AS s FROM '{fixture:cf}' GROUP BY g) SELECT a.g, a.s FROM c a, c b WHERE a.g = b.g ORDER BY a.g"],
+   "axes": [{"jobs": 1}, {"jobs": 4}],
+   "oracle": {"compare": "ordered", "sql": "WITH c AS (SELECT g, sum(v) AS s FROM '{fixture:cf}' GROUP BY g) SELECT a.g, a.s FROM c a, c b WHERE a.g = b.g ORDER BY a.g"}
   },
   {
    "id": "sql_cte:rows:in-subquery",
@@ -3157,35 +3123,29 @@
     "sql": "SELECT id FROM '{fixture:cf}' WHERE g IN (SELECT pk FROM '{fixture:cd}' WHERE pk > 2) ORDER BY id LIMIT 40 OFFSET 5"
    }
   },
+  {"id": "sql_cte:refuse:explain", "fixture": "cf", "cli": ["query", "--query", "WITH c AS (SELECT g FROM '{fixture:cf}') SELECT count(*) AS n FROM c", "--summary=json", "--explain"], "oracle": {"compare": "plan", "holds": {"explain": true}}},
   {
-   "id": "sql_cte:refuse:explain",
+   "id": "sql_cte:scalar-subquery",
    "fixture": "cf",
    "cli": [
     "query",
     "--query",
-    "WITH c AS (SELECT g FROM '{fixture:cf}') SELECT count(*) AS n FROM c",
-    "--summary=json",
-    "--explain"
+    "WITH c AS (SELECT g, sum(v) AS s FROM '{fixture:cf}' GROUP BY g) SELECT g, s FROM c WHERE s > (SELECT avg(s) FROM c) ORDER BY g"
    ],
-   "refuse": {
-    "error": "BadArgs",
-    "diag": "--explain is not supported",
-    "exit": 2
-   }
-  },
-  {
-   "id": "sql_cte:refuse:scalar-subquery",
-   "fixture": "cf",
-   "cli": [
-    "query",
-    "--query",
-    "WITH c AS (SELECT g, sum(v) AS s FROM '{fixture:cf}' GROUP BY g) SELECT g, s FROM c WHERE s > (SELECT avg(s) FROM c)",
-    "--summary=json"
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    },
+    {
+     "jobs": 16
+    }
    ],
-   "refuse": {
-    "error": "SubqueryNotSupported",
-    "diag": "subqueries are not supported",
-    "exit": 1
+   "oracle": {
+    "compare": "ordered",
+    "sql": "WITH c AS (SELECT g, sum(v) AS s FROM '{fixture:cf}' GROUP BY g) SELECT g, s FROM c WHERE s > (SELECT avg(s) FROM c) ORDER BY g"
    }
   },
   {
@@ -3201,6 +3161,364 @@
     "error": "DuplicateOutputColumn",
     "diag": "more than once",
     "exit": 2
+   }
+  },
+  {"id": "sql_cte:memory-of-a-constant-column", "fixture": "wc", "cli": ["query", "--query", "WITH a AS (SELECT x FROM '{fixture:wc}') SELECT count(*) AS n, min(x) AS mn FROM a", "--max-memory", "56M", "--summary=json"], "axes": [{"jobs": 16}, {"jobs": 4}, {"jobs": 1}], "oracle": {"compare": "ordered", "sql": "WITH a AS (SELECT x FROM '{fixture:wc}') SELECT count(*) AS n, min(x) AS mn FROM a"}},
+  {
+   "id": "sql_cte:window-over-agg-staged",
+   "fixture": "cf",
+   "cli": [
+    "query",
+    "--query",
+    "WITH a AS (SELECT g, sum(v) AS sv, row_number() OVER (ORDER BY sum(v)) AS rn FROM '{fixture:cf}' GROUP BY g), b AS (SELECT g, count(*) AS cnt FROM a GROUP BY g) SELECT g, cnt FROM b ORDER BY g"
+   ],
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    },
+    {
+     "jobs": 16
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "WITH a AS (SELECT g, sum(v) AS sv, row_number() OVER (ORDER BY sum(v)) AS rn FROM '{fixture:cf}' GROUP BY g), b AS (SELECT g, count(*) AS cnt FROM a GROUP BY g) SELECT g, cnt FROM b ORDER BY g"
+   }
+  },
+  {
+   "id": "sql_cte:union-then-agg-staged",
+   "fixture": "cf",
+   "cli": [
+    "query",
+    "--query",
+    "WITH u AS (SELECT g FROM '{fixture:cf}' WHERE g = 1 UNION SELECT g FROM '{fixture:cf}' WHERE g = 2), b AS (SELECT g, count(*) AS cnt FROM u GROUP BY g) SELECT g, cnt FROM b ORDER BY g"
+   ],
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    },
+    {
+     "jobs": 16
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "WITH u AS (SELECT g FROM '{fixture:cf}' WHERE g = 1 UNION SELECT g FROM '{fixture:cf}' WHERE g = 2), b AS (SELECT g, count(*) AS cnt FROM u GROUP BY g) SELECT g, cnt FROM b ORDER BY g"
+   }
+  },
+  {
+   "id": "sql_cte:r56-alias-delimiters",
+   "fixture": "cf",
+   "cli": [
+    "query",
+    "--query",
+    "SELECT g AS `grp`, sum(v) AS 'tot' FROM (SELECT g, v FROM '{fixture:cf}') GROUP BY g ORDER BY g"
+   ],
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 4
+    },
+    {
+     "jobs": 16
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT g AS `grp`, sum(v) AS 'tot' FROM (SELECT g, v FROM '{fixture:cf}') GROUP BY g ORDER BY g"
+   }
+  },
+  {
+   "id": "sql_cte:r56-alias-brackets",
+   "fixture": "cf",
+   "cli": [
+    "query",
+    "--query",
+    "SELECT g AS [grp], sum(v) AS [tot] FROM (SELECT g, v FROM '{fixture:cf}') GROUP BY g ORDER BY g"
+   ],
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 4
+    },
+    {
+     "jobs": 16
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT g AS \"grp\", sum(v) AS \"tot\" FROM (SELECT g, v FROM '{fixture:cf}') GROUP BY g ORDER BY g"
+   }
+  },
+  {
+   "id": "sql_cte:r56-div-in-literal",
+   "fixture": "cf",
+   "cli": [
+    "query",
+    "--query",
+    "SELECT id, tag, pct, kw FROM (SELECT id, 'a/b' AS tag, '100%' AS pct, 'intdiv' AS kw FROM '{fixture:cf}' WHERE id <= 5) ORDER BY id"
+   ],
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 4
+    },
+    {
+     "jobs": 16
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT id, tag, pct, kw FROM (SELECT id, 'a/b' AS tag, '100%' AS pct, 'intdiv' AS kw FROM '{fixture:cf}' WHERE id <= 5) ORDER BY id"
+   }
+  },
+  {
+   "id": "sql_cte:r56-const-agg-having",
+   "fixture": "cf",
+   "cli": [
+    "query",
+    "--query",
+    "SELECT sum(c) AS tot FROM (SELECT 1.50 AS c, g FROM '{fixture:cf}') HAVING count(g) > 0"
+   ],
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 4
+    },
+    {
+     "jobs": 16
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT sum(c) AS tot FROM (SELECT 1.50 AS c, g FROM '{fixture:cf}') HAVING count(g) > 0"
+   }
+  },
+  {
+   "id": "sql_cte:r56-const-agg-having-false",
+   "fixture": "cf",
+   "cli": [
+    "query",
+    "--query",
+    "SELECT sum(c) AS tot FROM (SELECT 1.50 AS c, g FROM '{fixture:cf}') HAVING count(g) > 99999"
+   ],
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 4
+    },
+    {
+     "jobs": 16
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT sum(c) AS tot FROM (SELECT 1.50 AS c, g FROM '{fixture:cf}') HAVING count(g) > 99999"
+   }
+  },
+  {
+   "id": "sql_cte:grouped-projection-nullable",
+   "fixture": "cf",
+   "cli": [
+    "query",
+    "--query",
+    "SELECT count(*) AS n, max(c) AS m FROM (SELECT s, count(*) AS c FROM '{fixture:cf}' GROUP BY s) t"
+   ],
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 16
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT count(*) AS n, max(c) AS m FROM (SELECT s, count(*) AS c FROM '{fixture:cf}' GROUP BY s) t"
+   }
+  },
+  {
+   "id": "sql_cte:grouped-projection-empty",
+   "fixture": "cf",
+   "cli": [
+    "query",
+    "--query",
+    "SELECT count(*) AS n FROM (SELECT s, count(*) AS c FROM '{fixture:cf}' WHERE id < 0 GROUP BY s) t"
+   ],
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 16
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT count(*) AS n FROM (SELECT s, count(*) AS c FROM '{fixture:cf}' WHERE id < 0 GROUP BY s) t"
+   }
+  },
+  {
+   "id": "sql_cte:grouped-projection-partial",
+   "fixture": "cf",
+   "cli": [
+    "query",
+    "--query",
+    "WITH t AS (SELECT s, g FROM '{fixture:cf}' GROUP BY s, g) SELECT max(g) AS m FROM t"
+   ],
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 16
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "WITH t AS (SELECT s, g FROM '{fixture:cf}' GROUP BY s, g) SELECT max(g) AS m FROM t"
+   }
+  },
+  {
+   "id": "sql_cte:grouped-projection-count-only",
+   "fixture": "cf",
+   "cli": [
+    "query",
+    "--query",
+    "SELECT count(*) AS n FROM (SELECT s, g FROM '{fixture:cf}' GROUP BY s, g) t"
+   ],
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 16
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT count(*) AS n FROM (SELECT s, g FROM '{fixture:cf}' GROUP BY s, g) t"
+   }
+  },
+  {
+   "id": "sql_cte:grouped-projection-fold",
+   "fixture": "f2",
+   "cli": [
+    "query",
+    "--query",
+    "SELECT count(*) AS n FROM (SELECT b FROM '{fixture:f2}' GROUP BY b) t"
+   ],
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 16
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT count(*) AS n FROM (SELECT b FROM '{fixture:f2}' GROUP BY b) t"
+   }
+  },
+  {
+   "id": "sql_cte:grouped-projection-inner-filter",
+   "fixture": "cf",
+   "cli": [
+    "query",
+    "--query",
+    "SELECT max(filtered) AS n FROM (SELECT s, count(*) FILTER (WHERE id > 10) AS filtered FROM '{fixture:cf}' GROUP BY s) t"
+   ],
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 16
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT max(filtered) AS n FROM (SELECT s, count(*) FILTER (WHERE id > 10) AS filtered FROM '{fixture:cf}' GROUP BY s) t"
+   }
+  },
+  {
+   "id": "sql_cte:grouped-projection-outer-filter",
+   "fixture": "cf",
+   "cli": [
+    "query",
+    "--query",
+    "SELECT count(*) FILTER (WHERE s = 's1') AS n FROM (SELECT s, count(*) AS c FROM '{fixture:cf}' GROUP BY s) t"
+   ],
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 16
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT count(*) FILTER (WHERE s = 's1') AS n FROM (SELECT s, count(*) AS c FROM '{fixture:cf}' GROUP BY s) t"
+   }
+  },
+  {
+   "id": "sql_cte:grouped-projection-nullable-number",
+   "fixture": "f2",
+   "cli": [
+    "query",
+    "--query",
+    "SELECT count(*) AS n FROM (SELECT a FROM '{fixture:f2}' GROUP BY a) t"
+   ],
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 16
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT count(*) AS n FROM (SELECT a FROM '{fixture:f2}' GROUP BY a) t"
+   }
+  },
+  {
+   "id": "sql_cte:grouped-projection-nullable-text",
+   "fixture": "cf",
+   "cli": [
+    "query",
+    "--query",
+    "SELECT count(*) AS n FROM (SELECT s FROM '{fixture:cf}' GROUP BY s) t"
+   ],
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 16
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT count(*) AS n FROM (SELECT s FROM '{fixture:cf}' GROUP BY s) t"
    }
   }
  ]

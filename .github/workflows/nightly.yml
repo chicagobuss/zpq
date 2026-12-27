@@ -1,0 +1,125 @@
+name: Nightly answers
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Exact commit to check
+        required: true
+      mode:
+        description: Full tiers and fuzz, fuzz only, or runner smoke
+        type: choice
+        options: [full, fuzz, smoke]
+        default: full
+        required: true
+
+permissions:
+  contents: read
+
+# Dispatched on the private forge by the build host. Only the controller
+# owns the schedule, fleet inventory, host locks and runner lifetimes.
+# Each job ends well inside Forgejo's 3-hour cutoff so our timeout fires first
+# and Evidence still uploads its receipts. Group and batch lists match
+# tools/check/shards.json ("nightly") and are checked in check-self.
+jobs:
+  x86:
+    name: x86 (${{ matrix.group }})
+    if: github.server_url != 'https://github.com' && inputs.mode != 'fuzz'
+    runs-on: zpq-night-x86
+    timeout-minutes: 170
+    strategy:
+      fail-fast: false
+      matrix:
+        group: ["night-units", "night-cases", "night-mixed", "night-cpu", "night-depth", "night-deep"]
+    env:
+      EXPECT_SHA: ${{ inputs.sha }}
+      MODE: ${{ inputs.mode }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Prepare
+        run: bash tools/check/nightly.sh prepare x86_64 "${{ matrix.group }}"
+      - name: Full x86
+        if: inputs.mode == 'full'
+        timeout-minutes: 160
+        run: bash tools/check/nightly.sh shard "${{ matrix.group }}"
+      - name: Evidence
+        if: always()
+        uses: christopherhx/gitea-upload-artifact@81f940d004763f986ba3582c007fd842dd5cb0d7
+        with:
+          name: answers-x86-${{ matrix.group }}
+          path: |
+            zig-out/nightly/
+            zig-out/receipts/*.json
+            zig-out/receipts/*.log
+          if-no-files-found: error
+  fuzz:
+    name: fuzz (${{ matrix.batch }})
+    needs: [x86]
+    if: always() && github.server_url != 'https://github.com'
+    runs-on: zpq-night-x86
+    timeout-minutes: 170
+    strategy:
+      fail-fast: false
+      matrix:
+        batch: ["fuzz-1", "fuzz-2", "fuzz-3"]
+    env:
+      EXPECT_SHA: ${{ inputs.sha }}
+      MODE: ${{ inputs.mode }}
+      NIGHTLY_SECONDS: "3600"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Prepare
+        run: bash tools/check/nightly.sh prepare x86_64 "${{ matrix.batch }}"
+      - name: Fuzz binary
+        if: inputs.mode != 'smoke'
+        run: bash tools/check/nightly.sh binary
+      - name: Long fuzzers
+        if: inputs.mode != 'smoke'
+        timeout-minutes: 160
+        run: .venv/bin/python tools/check/nightly_fuzz.py
+      - name: Evidence
+        if: always()
+        uses: christopherhx/gitea-upload-artifact@81f940d004763f986ba3582c007fd842dd5cb0d7
+        with:
+          name: answers-x86-${{ matrix.batch }}
+          path: |
+            zig-out/nightly/
+            zig-out/receipts/*.json
+            zig-out/receipts/*.log
+          if-no-files-found: error
+  arm:
+    name: arm (${{ matrix.group }})
+    if: github.server_url != 'https://github.com' && inputs.mode != 'fuzz'
+    # Some Forgejo versions pick a runner before evaluating the job guard.
+    runs-on: ${{ inputs.mode == 'fuzz' && 'zpq-night-x86' || 'zpq-night-arm' }}
+    timeout-minutes: 170
+    strategy:
+      fail-fast: false
+      matrix:
+        group: ["night-units", "night-cases", "night-mixed", "night-cpu", "night-depth", "night-deep"]
+    env:
+      EXPECT_SHA: ${{ inputs.sha }}
+      MODE: ${{ inputs.mode }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Prepare
+        run: bash tools/check/nightly.sh prepare aarch64 "${{ matrix.group }}"
+      - name: Full ARM
+        if: inputs.mode == 'full'
+        timeout-minutes: 160
+        run: bash tools/check/nightly.sh shard "${{ matrix.group }}"
+      - name: Evidence
+        if: always()
+        uses: christopherhx/gitea-upload-artifact@81f940d004763f986ba3582c007fd842dd5cb0d7
+        with:
+          name: answers-arm-${{ matrix.group }}
+          path: |
+            zig-out/nightly/
+            zig-out/receipts/*.json
+            zig-out/receipts/*.log
+          if-no-files-found: error

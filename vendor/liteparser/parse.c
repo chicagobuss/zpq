@@ -7,7 +7,7 @@
 ** Adapted from SQLite's parse.y. All SQLite-internal dependencies removed.
 ** Grammar actions build an AST using arena-allocated nodes.
 */
-#line 49 "lp_parse.y"
+#line 40 "lp_parse.y"
 
 #include "liteparser.h"
 #include "liteparser_internal.h"
@@ -23,6 +23,19 @@
 #define YYPARSEFREENEVERNULL 1
 #define YYMALLOCARGTYPE size_t
 
+static void lp_unexpected(LpParseContext *ctx, LpToken TOKEN){
+  if( TOKEN.z[0] ){
+    LpSrcPos end = TOKEN.pos;
+    end.col += TOKEN.n;
+    end.offset += TOKEN.n;
+    lp_error(ctx, LP_ERR_SYNTAX, end, "%u:%u: near \"%.*s\": syntax error",
+             TOKEN.pos.line, TOKEN.pos.col, TOKEN.n, TOKEN.z);
+  }else{
+    lp_error(ctx, LP_ERR_INCOMPLETE, ctx->cur_pos, "%u:%u: incomplete input",
+             ctx->cur_pos.line, ctx->cur_pos.col);
+  }
+}
+
 static void *lp_parser_stack_realloc(void *pOld, size_t newSize, LpParseContext *ctx){
   (void)ctx;
   return realloc(pOld, newSize);
@@ -33,7 +46,7 @@ static void lp_parser_stack_free(void *pOld, LpParseContext *ctx){
 }
 static int lp_parser_stack_limit(LpParseContext *ctx){
   (void)ctx;
-  return 1000; /* reasonable parser depth limit */
+  return LP_PARSER_STACK_LIMIT;
 }
 
 /* Helper to convert token code to binary op */
@@ -61,12 +74,19 @@ static LpBinOp token_to_binop(int tk) {
   }
 }
 
-#line 401 "lp_parse.y"
+#line 410 "lp_parse.y"
 
   /* Helper for compound select double-linking.
   ** In our AST, compounds are represented as binary trees, not linked lists.
   ** No special handling needed beyond what the grammar provides. */
-#line 70 "lp_parse.c"
+#line 570 "lp_parse.y"
+
+  /* ON or USING after the first table: there is no join they could belong to. */
+  static void lp_error_no_join(LpParseContext *ctx) {
+    lp_error(ctx, LP_ERR_SYNTAX, ctx->cur_pos, "%u:%u: a JOIN is required before ON or USING",
+             ctx->cur_pos.line, ctx->cur_pos.col);
+  }
+#line 90 "lp_parse.c"
 /**************** End of %include directives **********************************/
 /* These constants specify the various numeric values for terminal symbols.
 ***************** Begin token definitions *************************************/
@@ -107,157 +127,179 @@ static LpBinOp token_to_binop(int tk) {
 #define TK_BY                             34
 #define TK_CASCADE                        35
 #define TK_CAST                           36
-#define TK_CONFLICT                       37
-#define TK_DATABASE                       38
-#define TK_DESC                           39
-#define TK_DETACH                         40
-#define TK_EACH                           41
-#define TK_FAIL                           42
-#define TK_OR                             43
-#define TK_AND                            44
-#define TK_IS                             45
-#define TK_ISNOT                          46
-#define TK_MATCH                          47
-#define TK_LIKE_KW                        48
-#define TK_BETWEEN                        49
-#define TK_IN                             50
-#define TK_ISNULL                         51
-#define TK_NOTNULL                        52
-#define TK_NE                             53
-#define TK_EQ                             54
-#define TK_GT                             55
-#define TK_LE                             56
-#define TK_LT                             57
-#define TK_GE                             58
-#define TK_ESCAPE                         59
-#define TK_ID                             60
-#define TK_COLUMNKW                       61
-#define TK_DO                             62
-#define TK_FOR                            63
-#define TK_IGNORE                         64
-#define TK_INITIALLY                      65
-#define TK_INSTEAD                        66
-#define TK_NO                             67
-#define TK_KEY                            68
-#define TK_OF                             69
-#define TK_OFFSET                         70
-#define TK_PRAGMA                         71
-#define TK_RAISE                          72
-#define TK_RECURSIVE                      73
-#define TK_REPLACE                        74
-#define TK_RESTRICT                       75
-#define TK_ROW                            76
-#define TK_ROWS                           77
-#define TK_TRIGGER                        78
-#define TK_VACUUM                         79
-#define TK_VIEW                           80
-#define TK_VIRTUAL                        81
-#define TK_WITH                           82
-#define TK_NULLS                          83
-#define TK_FIRST                          84
-#define TK_LAST                           85
-#define TK_CURRENT                        86
-#define TK_FOLLOWING                      87
-#define TK_PARTITION                      88
-#define TK_PRECEDING                      89
-#define TK_RANGE                          90
-#define TK_UNBOUNDED                      91
-#define TK_EXCLUDE                        92
-#define TK_GROUPS                         93
-#define TK_OTHERS                         94
-#define TK_TIES                           95
-#define TK_WITHIN                         96
-#define TK_GENERATED                      97
-#define TK_ALWAYS                         98
-#define TK_MATERIALIZED                   99
-#define TK_REINDEX                        100
-#define TK_RENAME                         101
-#define TK_CTIME_KW                       102
-#define TK_ANY                            103
-#define TK_BITAND                         104
-#define TK_BITOR                          105
-#define TK_LSHIFT                         106
-#define TK_RSHIFT                         107
-#define TK_PLUS                           108
-#define TK_MINUS                          109
-#define TK_STAR                           110
-#define TK_SLASH                          111
-#define TK_REM                            112
-#define TK_CONCAT                         113
-#define TK_PTR                            114
-#define TK_COLLATE                        115
-#define TK_BITNOT                         116
-#define TK_ON                             117
-#define TK_INDEXED                        118
-#define TK_STRING                         119
-#define TK_JOIN_KW                        120
-#define TK_CONSTRAINT                     121
-#define TK_DEFAULT                        122
-#define TK_NULL                           123
-#define TK_PRIMARY                        124
-#define TK_UNIQUE                         125
-#define TK_CHECK                          126
-#define TK_REFERENCES                     127
-#define TK_AUTOINCR                       128
-#define TK_INSERT                         129
-#define TK_DELETE                         130
-#define TK_UPDATE                         131
-#define TK_SET                            132
-#define TK_DEFERRABLE                     133
-#define TK_FOREIGN                        134
-#define TK_DROP                           135
-#define TK_UNION                          136
-#define TK_ALL                            137
-#define TK_EXCEPT                         138
-#define TK_INTERSECT                      139
-#define TK_SELECT                         140
-#define TK_VALUES                         141
-#define TK_DISTINCT                       142
-#define TK_DOT                            143
-#define TK_FROM                           144
-#define TK_JOIN                           145
-#define TK_USING                          146
-#define TK_ORDER                          147
-#define TK_GROUP                          148
-#define TK_HAVING                         149
-#define TK_LIMIT                          150
-#define TK_WHERE                          151
-#define TK_RETURNING                      152
-#define TK_INTO                           153
-#define TK_NOTHING                        154
-#define TK_FLOAT                          155
-#define TK_BLOB                           156
-#define TK_INTEGER                        157
-#define TK_VARIABLE                       158
-#define TK_CASE                           159
-#define TK_WHEN                           160
-#define TK_THEN                           161
-#define TK_ELSE                           162
-#define TK_INDEX                          163
-#define TK_ALTER                          164
-#define TK_ADD                            165
-#define TK_WINDOW                         166
-#define TK_OVER                           167
-#define TK_FILTER                         168
-#define TK_COLUMN                         169
-#define TK_AGG_FUNCTION                   170
-#define TK_AGG_COLUMN                     171
-#define TK_TRUEFALSE                      172
-#define TK_FUNCTION                       173
-#define TK_UPLUS                          174
-#define TK_UMINUS                         175
-#define TK_TRUTH                          176
-#define TK_REGISTER                       177
-#define TK_VECTOR                         178
-#define TK_SELECT_COLUMN                  179
-#define TK_IF_NULL_ROW                    180
-#define TK_ASTERISK                       181
-#define TK_SPAN                           182
-#define TK_ERROR                          183
-#define TK_QNUMBER                        184
-#define TK_SPACE                          185
-#define TK_COMMENT                        186
-#define TK_ILLEGAL                        187
+#define TK_INTDIV                         37
+#define TK_INTERVAL_UNIT                  38
+#define TK_CAST_OP                        39
+#define TK_CONFLICT                       40
+#define TK_DATABASE                       41
+#define TK_DESC                           42
+#define TK_DETACH                         43
+#define TK_EACH                           44
+#define TK_FAIL                           45
+#define TK_OR                             46
+#define TK_AND                            47
+#define TK_IS                             48
+#define TK_ISNOT                          49
+#define TK_MATCH                          50
+#define TK_LIKE_KW                        51
+#define TK_BETWEEN                        52
+#define TK_IN                             53
+#define TK_ISNULL                         54
+#define TK_NOTNULL                        55
+#define TK_NE                             56
+#define TK_EQ                             57
+#define TK_GT                             58
+#define TK_LE                             59
+#define TK_LT                             60
+#define TK_GE                             61
+#define TK_ESCAPE                         62
+#define TK_ID                             63
+#define TK_COLUMNKW                       64
+#define TK_DO                             65
+#define TK_FOR                            66
+#define TK_IGNORE                         67
+#define TK_INITIALLY                      68
+#define TK_INSTEAD                        69
+#define TK_NO                             70
+#define TK_KEY                            71
+#define TK_OF                             72
+#define TK_OFFSET                         73
+#define TK_PRAGMA                         74
+#define TK_RAISE                          75
+#define TK_RECURSIVE                      76
+#define TK_REPLACE                        77
+#define TK_RESTRICT                       78
+#define TK_ROW                            79
+#define TK_ROWS                           80
+#define TK_TRIGGER                        81
+#define TK_VACUUM                         82
+#define TK_VIEW                           83
+#define TK_VIRTUAL                        84
+#define TK_WITH                           85
+#define TK_NULLS                          86
+#define TK_FIRST                          87
+#define TK_LAST                           88
+#define TK_CURRENT                        89
+#define TK_FOLLOWING                      90
+#define TK_PARTITION                      91
+#define TK_PRECEDING                      92
+#define TK_RANGE                          93
+#define TK_UNBOUNDED                      94
+#define TK_EXCLUDE                        95
+#define TK_GROUPS                         96
+#define TK_OTHERS                         97
+#define TK_TIES                           98
+#define TK_WITHIN                         99
+#define TK_GENERATED                      100
+#define TK_ALWAYS                         101
+#define TK_MATERIALIZED                   102
+#define TK_REINDEX                        103
+#define TK_RENAME                         104
+#define TK_CTIME_KW                       105
+#define TK_ANY                            106
+#define TK_BITAND                         107
+#define TK_BITOR                          108
+#define TK_LSHIFT                         109
+#define TK_RSHIFT                         110
+#define TK_PLUS                           111
+#define TK_MINUS                          112
+#define TK_STAR                           113
+#define TK_SLASH                          114
+#define TK_REM                            115
+#define TK_CONCAT                         116
+#define TK_PTR                            117
+#define TK_COLLATE                        118
+#define TK_BITNOT                         119
+#define TK_ON                             120
+#define TK_INDEXED                        121
+#define TK_STRING                         122
+#define TK_JOIN_KW                        123
+#define TK_CONSTRAINT                     124
+#define TK_DEFAULT                        125
+#define TK_NULL                           126
+#define TK_PRIMARY                        127
+#define TK_UNIQUE                         128
+#define TK_CHECK                          129
+#define TK_REFERENCES                     130
+#define TK_AUTOINCR                       131
+#define TK_INSERT                         132
+#define TK_DELETE                         133
+#define TK_UPDATE                         134
+#define TK_SET                            135
+#define TK_DEFERRABLE                     136
+#define TK_FOREIGN                        137
+#define TK_DROP                           138
+#define TK_UNION                          139
+#define TK_DISTINCT                       140
+#define TK_ALL                            141
+#define TK_EXCEPT                         142
+#define TK_SETS_ALL                       143
+#define TK_BY_NAME                        144
+#define TK_INTERSECT                      145
+#define TK_SELECT                         146
+#define TK_DISTINCT_ON                    147
+#define TK_ARM_LP                         148
+#define TK_VALUES                         149
+#define TK_DOT                            150
+#define TK_STAR_EXCLUDE                   151
+#define TK_LAST_COMMA                     152
+#define TK_STAR_CHANGE                    153
+#define TK_FROM                           154
+#define TK_LATERAL                        155
+#define TK_JOIN                           156
+#define TK_USING                          157
+#define TK_ORDER                          158
+#define TK_GROUP                          159
+#define TK_HAVING                         160
+#define TK_QUALIFY                        161
+#define TK_LIMIT                          162
+#define TK_OFFSET_CLAUSE                  163
+#define TK_WHERE                          164
+#define TK_RETURNING                      165
+#define TK_INTO                           166
+#define TK_NOTHING                        167
+#define TK_FLOAT                          168
+#define TK_BLOB                           169
+#define TK_INTEGER                        170
+#define TK_VARIABLE                       171
+#define TK_GROUPING_SETS                  172
+#define TK_CASE                           173
+#define TK_WHEN                           174
+#define TK_THEN                           175
+#define TK_ELSE                           176
+#define TK_INDEX                          177
+#define TK_ALTER                          178
+#define TK_ADD                            179
+#define TK_WINDOW                         180
+#define TK_OVER                           181
+#define TK_FILTER                         182
+#define TK_COLUMN                         183
+#define TK_AGG_FUNCTION                   184
+#define TK_AGG_COLUMN                     185
+#define TK_TRUEFALSE                      186
+#define TK_FUNCTION                       187
+#define TK_UPLUS                          188
+#define TK_UMINUS                         189
+#define TK_TRUTH                          190
+#define TK_REGISTER                       191
+#define TK_VECTOR                         192
+#define TK_SELECT_COLUMN                  193
+#define TK_IF_NULL_ROW                    194
+#define TK_ASTERISK                       195
+#define TK_SPAN                           196
+#define TK_ERROR                          197
+#define TK_TRY_CAST                       198
+#define TK_POSITION                       199
+#define TK_POSITION_IN                    200
+#define TK_EXTRACT                        201
+#define TK_SUBSTRING                      202
+#define TK_QNUMBER                        203
+#define TK_TYPED_LIT                      204
+#define TK_INTERVAL                       205
+#define TK_PRECISION                      206
+#define TK_SPACE                          207
+#define TK_COMMENT                        208
+#define TK_ILLEGAL                        209
 #endif
 /**************** End token definitions ***************************************/
 
@@ -322,24 +364,28 @@ static LpBinOp token_to_binop(int tk) {
 #endif
 /************* Begin control #defines *****************************************/
 #define YYCODETYPE unsigned short int
-#define YYNOCODE 322
+#define YYNOCODE 358
 #define YYACTIONTYPE unsigned short int
-#define YYWILDCARD 103
+#define YYWILDCARD 106
 #define lp_ParserTOKENTYPE LpToken
 typedef union {
   int yyinit;
   lp_ParserTOKENTYPE yy0;
-  int yy144;
-  const char* yy168;
-  struct {LpNode *pOn; LpNodeList *pUsing;} yy211;
-  LpNode* yy213;
-  struct {int type; LpNode *expr;} yy376;
-  struct {int value; int mask;} yy383;
-  LpNodeList* yy485;
-  struct {LpToken name; LpToken schema; LpToken alias;} yy498;
-  struct {LpToken name; LpToken schema;} yy556;
-  struct {int event; LpNodeList *cols;} yy598;
-  struct {LpNode *where; LpNodeList *ret;} yy606;
+  struct {LpNodeList *list; int all;} yy12;
+  struct {LpToken name; LpToken schema;} yy16;
+  struct {LpNode *where; LpNodeList *ret;} yy30;
+  struct {int event; LpNodeList *cols;} yy46;
+  struct {LpToken alias; LpNodeList *cols;} yy48;
+  int yy172;
+  struct {LpNode *pOn; LpNodeList *pUsing;} yy175;
+  struct {int is; LpNodeList *on;} yy232;
+  LpNodeList* yy241;
+  struct {LpToken at; LpNodeList *names; LpNodeList *changes;} yy378;
+  struct {int type; LpNode *expr;} yy424;
+  struct {LpToken name; LpToken schema; LpToken alias;} yy426;
+  struct {int value; int mask;} yy539;
+  const char* yy556;
+  LpNode* yy661;
 } YYMINORTYPE;
 #ifndef YYSTACKDEPTH
 #define YYSTACKDEPTH 50
@@ -367,18 +413,18 @@ typedef union {
 #undef YYERRSYMDT
 #undef YYFALLBACK
 #define YYFALLBACK 1
-#define YYNSTATE             580
-#define YYNRULE              416
-#define YYNRULE_WITH_ACTION  349
-#define YYNTOKEN             188
-#define YY_MAX_SHIFT         579
-#define YY_MIN_SHIFTREDUCE   851
-#define YY_MAX_SHIFTREDUCE   1266
-#define YY_ERROR_ACTION      1267
-#define YY_ACCEPT_ACTION     1268
-#define YY_NO_ACTION         1269
-#define YY_MIN_REDUCE        1270
-#define YY_MAX_REDUCE        1685
+#define YYNSTATE             694
+#define YYNRULE              486
+#define YYNRULE_WITH_ACTION  412
+#define YYNTOKEN             210
+#define YY_MAX_SHIFT         693
+#define YY_MIN_SHIFTREDUCE   1011
+#define YY_MAX_SHIFTREDUCE   1496
+#define YY_ERROR_ACTION      1497
+#define YY_ACCEPT_ACTION     1498
+#define YY_NO_ACTION         1499
+#define YY_MIN_REDUCE        1500
+#define YY_MAX_REDUCE        1985
 #define YY_MIN_DSTRCTR       0
 #define YY_MAX_DSTRCTR       0
 /************* End control #defines *******************************************/
@@ -463,655 +509,893 @@ typedef union {
 **  yy_default[]       Default action for each state.
 **
 *********** Begin parsing tables **********************************************/
-#define YY_ACTTAB_COUNT (2279)
+#define YY_ACTTAB_COUNT (3308)
 static const YYACTIONTYPE yy_action[] = {
- /*     0 */   573, 1640,  480,  573, 1358, 1303,  573,  281,  281, 1314,
- /*    10 */   573, 1591,  573,  380,  573,    7,  570,  573,  559,  412,
- /*    20 */   570, 1306,  559,   51,   51,  521,   51,   51,  555,   82,
- /*    30 */    82,  989,  293,   51,   51,   82,   82,   61,   61,  990,
- /*    40 */    82,   82, 1305,  137,  138,   91,  417, 1239, 1239, 1073,
- /*    50 */  1076, 1062, 1063,  135,  135,  136,  136,  136,  136,  412,
- /*    60 */   287,  287,  181,  287,  287,  547,  533,  287,  287,  130,
- /*    70 */   127,  234,  554,  570,  522,  559,  570,  554,  559,  381,
- /*    80 */   570,  528,  559,  137,  138,   91,  556, 1239, 1239, 1073,
- /*    90 */  1076, 1062, 1063,  135,  135,  136,  136,  136,  136, 1616,
- /*   100 */   130,  127,  234, 1177,  134,  134,  134,  134,  133,  133,
- /*   110 */   132,  132,  132,  131,  128,  450, 1176,  888, 1026, 1178,
- /*   120 */  1560, 1598,  379,  450, 1598,  541,   44, 1184, 1645, 1183,
- /*   130 */   489, 1600,  412,  378,  486,  130,  127,  234,  112,  136,
- /*   140 */   136,  136,  136,  129,  134,  134,  134,  134,  133,  133,
- /*   150 */   132,  132,  132,  131,  128,  450,  137,  138,   91, 1049,
- /*   160 */  1239, 1239, 1073, 1076, 1062, 1063,  135,  135,  136,  136,
- /*   170 */   136,  136,   44,  343, 1215,  888, 1038,  520, 1590, 1584,
- /*   180 */  1035,  529,    7,  139,  319,  564, 1215,  328,  134,  134,
- /*   190 */   134,  134,  133,  133,  132,  132,  132,  131,  128,  450,
- /*   200 */   136,  136,  136,  136,  133,  133,  132,  132,  132,  131,
- /*   210 */   128,  450, 1036, 1037, 1039,  516,  214,  134,  134,  134,
- /*   220 */   134,  133,  133,  132,  132,  132,  131,  128,  450,  400,
- /*   230 */   319,  564, 1215, 1216, 1215,  256,  460,  412,  508,  505,
- /*   240 */   504, 1199,  950,  868, 1215, 1216, 1215,  949,  503,  134,
- /*   250 */   134,  134,  134,  133,  133,  132,  132,  132,  131,  128,
- /*   260 */   450,  137,  138,   91,  495, 1239, 1239, 1073, 1076, 1062,
- /*   270 */  1063,  135,  135,  136,  136,  136,  136,  573, 1523,   96,
- /*   280 */   530,  156,  412,  567,  567,  567,   93,   94,  134,  134,
- /*   290 */   134,  134,  133,  133,  132,  132,  132,  131,  128,  450,
- /*   300 */    81,   81,  527,  467,  469,  345,  137,  138,   91,  416,
- /*   310 */  1239, 1239, 1073, 1076, 1062, 1063,  135,  135,  136,  136,
- /*   320 */   136,  136,  134,  134,  134,  134,  133,  133,  132,  132,
- /*   330 */   132,  131,  128,  450,  550,  573,  429,  287,  287,  132,
- /*   340 */   132,  132,  131,  128,  450,  229,  519, 1095,  123,  565,
- /*   350 */   570,    4,  559,  157,  909,  263,  231,  429,   82,   82,
- /*   360 */   543,  447,  446,  386,  197,  568,  572,  134,  134,  134,
- /*   370 */   134,  133,  133,  132,  132,  132,  131,  128,  450,  542,
- /*   380 */   130,  127,  234,  227, 1137, 1515,  512,  412, 1191,  451,
- /*   390 */  1620,  579,    2, 1273,  910,  554,  319,  564,  320, 1138,
- /*   400 */   154,  562, 1215,  377,  553,  573,  330, 1355, 1247, 1215,
- /*   410 */  1247,  137,  138,   91, 1139, 1239, 1239, 1073, 1076, 1062,
- /*   420 */  1063,  135,  135,  136,  136,  136,  136,  212,   82,   82,
- /*   430 */   573, 1049, 1059, 1059, 1074, 1077,  929,  121,  121,  954,
- /*   440 */   526, 1190,  287,  287,  495,  122,  930,  451,  574,  451,
- /*   450 */   238,  434, 1035,   82,   82,  570,  302,  559,  214,  955,
- /*   460 */  1215, 1216, 1215,   22,   22,  315,  391, 1215, 1216, 1215,
- /*   470 */   242,  405,  134,  134,  134,  134,  133,  133,  132,  132,
- /*   480 */   132,  131,  128,  450, 1036, 1037, 1039, 1040,   35, 1559,
- /*   490 */   554,  287,  287,  412,  374, 1049, 1254,  359, 1588,  438,
- /*   500 */   454,  274,    7, 1353,  570,  547,  559, 1290, 1064,  109,
- /*   510 */   523, 1589, 1038, 1199,  198,    7, 1035,  137,  138,   91,
- /*   520 */   219, 1239, 1239, 1073, 1076, 1062, 1063,  135,  135,  136,
- /*   530 */   136,  136,  136,  431, 1342, 1215, 1321,  412,  287,  287,
- /*   540 */   532,  509,  287,  287, 1342,  287,  287,  429, 1036, 1037,
- /*   550 */  1039,  570, 1215,  559, 1467,  570, 1215,  559,  570,  159,
- /*   560 */   559,  137,  138,   91, 1115, 1239, 1239, 1073, 1076, 1062,
- /*   570 */  1063,  135,  135,  136,  136,  136,  136, 1199,  134,  134,
- /*   580 */   134,  134,  133,  133,  132,  132,  132,  131,  128,  450,
- /*   590 */   458,  372, 1613, 1215, 1216, 1215,   44,  880,  232,  402,
- /*   600 */  1215,  385,   40,  557,  123,  565, 1026,    4,  458,  457,
- /*   610 */  1215, 1216, 1215,   45, 1215, 1216, 1215,  213,  548, 1583,
- /*   620 */   573,  568,  134,  134,  134,  134,  133,  133,  132,  132,
- /*   630 */   132,  131,  128,  450,  287,  287,  459, 1215,  287,  287,
- /*   640 */  1215,  977,  412,  145,  145,  451,  893,  570, 1570,  559,
- /*   650 */    46,  570, 1294,  559,  319,  564,  880,  562, 1215, 1216,
- /*   660 */  1215,  343,  464,  331, 1292,  476,  137,  138,   91,    5,
- /*   670 */  1239, 1239, 1073, 1076, 1062, 1063,  135,  135,  136,  136,
- /*   680 */   136,  136,  458,  469,  345,  181,  412, 1049, 1347, 1347,
- /*   690 */   885,  289,  282,  121,  121, 1215, 1216, 1215, 1215, 1216,
- /*   700 */  1215,  122, 1587,  451,  574,  451,    7, 1215, 1035, 1118,
- /*   710 */   137,  138,   91, 1117, 1239, 1239, 1073, 1076, 1062, 1063,
- /*   720 */   135,  135,  136,  136,  136,  136, 1215,  134,  134,  134,
- /*   730 */   134,  133,  133,  132,  132,  132,  131,  128,  450,  573,
- /*   740 */  1036, 1037, 1039, 1040,   35,    3,  490,  256, 1177, 1325,
- /*   750 */   508,  505,  504,  495,  130,  127,  234,  397, 1263,  537,
- /*   760 */   503, 1176,   82,   82, 1178, 1215, 1216, 1215, 1571, 1199,
- /*   770 */   573,  134,  134,  134,  134,  133,  133,  132,  132,  132,
- /*   780 */   131,  128,  450, 1215, 1215, 1216, 1215,  387,  111,  383,
- /*   790 */  1215,  412,  429,   19,   19, 1198,  455,  436, 1522,  316,
- /*   800 */   545, 1590,  363,  376,  571,    7,  942,  943,  424,  573,
- /*   810 */  1586,  976, 1634,  573,    7,  137,  138,   91,  536, 1239,
- /*   820 */  1239, 1073, 1076, 1062, 1063,  135,  135,  136,  136,  136,
- /*   830 */   136,  573,   19,   19,  573,  412,   19,   19, 1264, 1050,
- /*   840 */  1177, 1215, 1216, 1215,  376,  319,  564,  430, 1215, 1216,
- /*   850 */  1215,  432,  266, 1176,   82,   82, 1178,  147,  147,  137,
- /*   860 */   138,   91,  297, 1239, 1239, 1073, 1076, 1062, 1063,  135,
- /*   870 */   135,  136,  136,  136,  136,  511,  134,  134,  134,  134,
- /*   880 */   133,  133,  132,  132,  132,  131,  128,  450, 1236, 1528,
- /*   890 */   989,  444,   48,  433,  573, 1345, 1345,  335,  990,  273,
- /*   900 */   290,  371,  514,  366,  513,  261,  478, 1528, 1530,  376,
- /*   910 */   495,  362,  573, 1582,  573,  376, 1449,   19,   19,   38,
- /*   920 */   134,  134,  134,  134,  133,  133,  132,  132,  132,  131,
- /*   930 */   128,  450,  305,  288,  288,   19,   19,   19,   19,  573,
- /*   940 */   412,  448,  448,  448, 1031,  461,  570, 1236,  559,  461,
- /*   950 */   437,   39,  206,  376, 1581, 1354,  376,   50,  357,  332,
- /*   960 */   412,  334,   66,   66,  137,  138,   91,  429, 1239, 1239,
- /*   970 */  1073, 1076, 1062, 1063,  135,  135,  136,  136,  136,  136,
- /*   980 */   573, 1528,  295, 1215,  137,  138,   91,  426, 1239, 1239,
- /*   990 */  1073, 1076, 1062, 1063,  135,  135,  136,  136,  136,  136,
- /*  1000 */  1177,   47, 1294,   19,   19, 1268,    1,    1,  579,    2,
- /*  1010 */  1273,  544,  575, 1176,  575,  320, 1178,  154,  207, 1581,
- /*  1020 */   352,  376,  355, 1568, 1355,  134,  134,  134,  134,  133,
- /*  1030 */   133,  132,  132,  132,  131,  128,  450,  342,  573,  500,
- /*  1040 */   376, 1215, 1216, 1215,  333,  134,  134,  134,  134,  133,
- /*  1050 */   133,  132,  132,  132,  131,  128,  450, 1218,  573,  287,
- /*  1060 */   287,   19,   19, 1581,  323,  376,  573,  260, 1261, 1674,
- /*  1070 */   535, 1674,  570,  573,  559,  412,  549, 1261, 1675, 1136,
- /*  1080 */  1675,   82,   82,  131,  128,  450,  324,  242,   49,   67,
- /*  1090 */    67, 1122, 1121,  492,  529,  412,   21,   21, 1324,  137,
- /*  1100 */   138,   91,  115, 1239, 1239, 1073, 1076, 1062, 1063,  135,
- /*  1110 */   135,  136,  136,  136,  136,  573, 1218,  454,  445,  137,
- /*  1120 */   138,   91,  214, 1239, 1239, 1073, 1076, 1062, 1063,  135,
- /*  1130 */   135,  136,  136,  136,  136,  411,  478,  418,   82,   82,
- /*  1140 */   259,  258,  257,    6,  478, 1449,  141,  478,  111, 1259,
- /*  1150 */  1581,  327,  376,  362,  857,  858,  859,  306, 1259,  306,
- /*  1160 */   134,  134,  134,  134,  133,  133,  132,  132,  132,  131,
- /*  1170 */   128,  450,  573,  495,  573,  449,   10,  573,  266, 1137,
- /*  1180 */   134,  134,  134,  134,  133,  133,  132,  132,  132,  131,
- /*  1190 */   128,  450,  108,  530, 1138,   53,   53,   68,   68,  296,
- /*  1200 */    54,   54,  573,  296,  573, 1677,  398, 1381,  314, 1139,
- /*  1210 */   412,  284,  298,  975, 1236,  215,  427,  209, 1350, 1449,
- /*  1220 */   301,  531,  468,  303, 1574,   69,   69,   70,   70,  573,
- /*  1230 */   412,  561,  409,  408,  137,  138,   91,  119, 1239, 1239,
- /*  1240 */  1073, 1076, 1062, 1063,  135,  135,  136,  136,  136,  136,
- /*  1250 */   412,  900,   71,   71,  137,  138,   91,  125, 1239, 1239,
- /*  1260 */  1073, 1076, 1062, 1063,  135,  135,  136,  136,  136,  136,
- /*  1270 */   573, 1323, 1466, 1236,  137,  126,   91, 1449, 1239, 1239,
- /*  1280 */  1073, 1076, 1062, 1063,  135,  135,  136,  136,  136,  136,
- /*  1290 */   428,  429, 1449,   72,   72,  134,  134,  134,  134,  133,
- /*  1300 */   133,  132,  132,  132,  131,  128,  450,  573,  233,  372,
- /*  1310 */  1613,  495, 1295,  419,  336,  134,  134,  134,  134,  133,
- /*  1320 */   133,  132,  132,  132,  131,  128,  450,  573, 1465,  573,
- /*  1330 */    73,   73, 1548,  975,  573,  134,  134,  134,  134,  133,
- /*  1340 */   133,  132,  132,  132,  131,  128,  450,  573,  491,  573,
- /*  1350 */    55,   55,   56,   56,  573,  412,  350,   57,   57,    6,
- /*  1360 */  1379,  304,  292,  442, 1392,  372, 1613,  566,  419,  227,
- /*  1370 */    59,   59,   60,   60,  573,  412,  573,   74,   74,  550,
- /*  1380 */   138,   91,  374, 1239, 1239, 1073, 1076, 1062, 1063,  135,
- /*  1390 */   135,  136,  136,  136,  136,  573,  321,   75,   75,   76,
- /*  1400 */    76,   91,  474, 1239, 1239, 1073, 1076, 1062, 1063,  135,
- /*  1410 */   135,  136,  136,  136,  136,  420,  183,  462,   20,   20,
- /*  1420 */   975,  441, 1393,  463,  286,  231,  322, 1235,  410,   97,
- /*  1430 */   218,  573,  484,  573,  410,  573,  487,  221,  485,  347,
- /*  1440 */   134,  134,  134,  134,  133,  133,  132,  132,  132,  131,
- /*  1450 */   128,  450, 1215,  573,   77,   77,  143,  143,  144,  144,
- /*  1460 */   134,  134,  134,  134,  133,  133,  132,  132,  132,  131,
- /*  1470 */   128,  450,  260,  205,  471,  573,   78,   78,  397, 1260,
- /*  1480 */   123,  565,  573,    4,  573,  410, 1389,  578,  222, 1273,
- /*  1490 */  1644,  482,  918,  573,  320,  573,  154,  568,   62,   62,
- /*  1500 */   447,  446,  573, 1355,  573,   79,   79,   63,   63, 1244,
- /*  1510 */  1215, 1216, 1215,  573, 1246,  233,   80,   80,   64,   64,
- /*  1520 */   351,  451, 1245,  108,  475,  169,  169,  170,  170,  246,
- /*  1530 */   120,  573,  117,  562,  573,  410,   87,   87,  287,  287,
- /*  1540 */   975,  573,  418,   44,  573,  318,  222, 1247,  573, 1247,
- /*  1550 */   573,  570,  531,  559,   65,   65,  410,   83,   83, 1264,
- /*  1560 */   160,  354,   16, 1049,  146,  146,  242,   84,   84,  121,
- /*  1570 */   121,  167,  167,  148,  148,  165, 1154,  122,  399,  451,
- /*  1580 */   574,  451,  573,  356, 1035,  573,  950,  573, 1606,  573,
- /*  1590 */   483,  949,  341,   23,  111,  896,  454,  123,  565,  470,
- /*  1600 */     4,  319,  564,  908,  907,  142,  142,  573,  168,  168,
- /*  1610 */   161,  161,  152,  152,  568,  525, 1036, 1037, 1039, 1040,
- /*  1620 */    35,  560,  340,  472, 1028,  370,  265,    9,  573,  358,
- /*  1630 */   151,  151,  573,  422,  477,  369,  265,  573,  451,  573,
- /*  1640 */  1338,  479,  573,  265,  573, 1199,  299,  573,  248, 1322,
- /*  1650 */   562,  149,  149, 1102,  896,  150,  150,  346,  365,  111,
- /*  1660 */    86,   86,   88,   88,  539,   85,   85,   52,   52,  538,
- /*  1670 */    58,   58,  501, 1041,  262,  360,  375,  111,  915,  916,
- /*  1680 */  1049,  164, 1402,  111,  992,  993,  121,  121,  496,  123,
- /*  1690 */   565, 1098,    4,  262,  122, 1159,  451,  574,  451,  517,
- /*  1700 */  1448, 1035,  980,  948,  265,  125,  568,  946,  878,  125,
- /*  1710 */   158, 1114, 1102, 1114, 1113,  947, 1113,  125, 1375, 1387,
- /*  1720 */  1453, 1302, 1293, 1282, 1281, 1283, 1626,  166,  279, 1372,
- /*  1730 */   451,  224, 1041, 1036, 1037, 1039, 1040,   35,  311,   12,
- /*  1740 */   396,  237,  562,  312,  313, 1429, 1434,  294, 1422,  339,
- /*  1750 */   338, 1439,  300, 1438,  344,  481,  539,  506,  403,  368,
- /*  1760 */  1321,  540, 1199,  228, 1519, 1518,  390,  210,  211, 1629,
- /*  1770 */  1384, 1385, 1049, 1383, 1382,  563, 1254, 1567,  121,  121,
- /*  1780 */   269,  123,  565, 1565,    4,  223,  122,  235,  451,  574,
- /*  1790 */   451, 1251,  421, 1035,  185,   92,   96,  220,  568, 1524,
- /*  1800 */   195,  179,  188,  465,  190,  466,   95,  191,  192, 1435,
- /*  1810 */    13,  499,  193,  109,  244,  401, 1441, 1440,   14, 1444,
- /*  1820 */   199,  250,  451,  488,  473, 1036, 1037, 1039, 1040,   35,
- /*  1830 */   404,  494,  102, 1513,  562,  280,  203,  252,  497, 1535,
- /*  1840 */   349,  353,  253,  515, 1284,  406,  254, 1341,  539, 1340,
- /*  1850 */  1339,  435, 1332,  538, 1199,  104,  900, 1643, 1642,  439,
- /*  1860 */   407,  229, 1310, 1311, 1049, 1612,  440,  367,  524, 1309,
- /*  1870 */   121,  121, 1308,  309,  310,  268,  267, 1331,  122,  373,
- /*  1880 */   451,  574,  451, 1594,  443, 1035, 1407,  140,  550,   11,
- /*  1890 */   123,  565, 1406,    4,  384,  116, 1593, 1500,  317,  110,
- /*  1900 */   534,   42,  576, 1364,  388,  382, 1208,  568,  216, 1363,
- /*  1910 */   389,  275,  278,  277,  577, 1279, 1274, 1036, 1037, 1039,
- /*  1920 */  1040,   35, 1619, 1203,  453, 1552, 1553,  291,  171,  414,
- /*  1930 */   415,  451,  395,  395,  394,  276,  392,  172, 1551, 1211,
- /*  1940 */  1550,   89,  155,  562,  173,  853, 1199,  225,  307,  226,
- /*  1950 */   452,  217,  239,  236,  326,  186, 1112, 1110,  329,  187,
- /*  1960 */   175,  184,  325,  189,  932, 1235,  243,  337, 1128,  194,
- /*  1970 */   176,  177,  423, 1049,  425,  196,  178,   98,   99,  121,
- /*  1980 */   121,  100,  101, 1130,  245,  247, 1127,  122,  162,  451,
- /*  1990 */   574,  451,   24,  241, 1035,  249,  265,  348,  493,   90,
- /*  2000 */   565,  174,    4,  251,   43, 1119, 1249,  201,   15,  867,
- /*  2010 */   498,  200,  369,  552,  255,  202,  568,  502,  103,   25,
- /*  2020 */   507,  361,  240,   26,  898,  105, 1036, 1037, 1039, 1040,
- /*  2030 */    35,  364,  911,  510,  308,  163,  180,  106,  518,   27,
- /*  2040 */   451, 1196, 1079,  230, 1161,  107,   17, 1160,  283,  285,
- /*  2050 */   984,  264,  562,  204,  978, 1199,   28,  413,  125, 1182,
- /*  2060 */    41,   29,  319,  564,   30, 1180,   31,    8, 1185, 1188,
- /*  2070 */  1189,   32, 1166,  208,  546,   33,  111, 1093, 1080, 1078,
- /*  2080 */  1082,   34, 1049,  558, 1135,  118,  456,  113,  121,  121,
- /*  2090 */   114,  270, 1083,   36,   18,  124,  122, 1042,  451,  574,
- /*  2100 */   451, 1203,  453, 1035,   37,  291,  879,  393,  271,  569,
- /*  2110 */   395,  395,  394,  276,  392,  941,  272, 1211,  182,  291,
- /*  2120 */  1635,  153,  551, 1204,  395,  395,  394,  276,  392,  851,
- /*  2130 */   239, 1211,  326, 1269, 1269, 1036, 1037, 1039, 1040,   35,
- /*  2140 */   325, 1269, 1269, 1269,  239, 1269,  326, 1269, 1269, 1269,
- /*  2150 */  1269, 1269, 1269, 1269,  325, 1269, 1269, 1269, 1269, 1269,
- /*  2160 */  1269, 1269, 1269, 1269, 1199, 1269, 1269, 1269, 1269, 1269,
- /*  2170 */  1269,  241, 1269, 1269, 1269, 1269, 1269, 1269, 1269,  174,
- /*  2180 */  1269, 1269,   43, 1269, 1269,  241, 1269, 1269, 1269, 1269,
- /*  2190 */  1269, 1269, 1269,  174, 1269, 1269,   43, 1269, 1269, 1269,
- /*  2200 */   240, 1269, 1269, 1269, 1269, 1269, 1269, 1269, 1269, 1269,
- /*  2210 */  1269, 1269, 1269, 1269,  240, 1269, 1269, 1269, 1269, 1269,
- /*  2220 */  1269, 1269, 1269, 1269, 1269, 1269, 1269, 1269, 1269, 1269,
- /*  2230 */  1269, 1269, 1269, 1269, 1269,  413, 1269, 1269, 1269, 1269,
- /*  2240 */   319,  564, 1269, 1269, 1269, 1269, 1269, 1269, 1269,  413,
- /*  2250 */  1269, 1269, 1269, 1269,  319,  564, 1269, 1269, 1269, 1269,
- /*  2260 */  1269, 1269, 1269, 1269,  456, 1269, 1269, 1269, 1269, 1269,
- /*  2270 */  1269, 1269, 1269, 1269, 1269, 1269, 1269, 1269,  456,
+ /*     0 */  1864,  165,  162,  282,   18,  680, 1577, 1577, 1498,    1,
+ /*    10 */     1,  693,    3, 1503, 1913,  693,    3, 1503,  380,  480,
+ /*    20 */   190, 1833,  380, 1533,  190,  136,  541, 1585,  103,  103,
+ /*    30 */  1524, 1585,  165,  162,  282, 1933,  622,  167,  435,  374,
+ /*    40 */   689,  374,  689, 1544,  541,  540,  173,  174,  112,  374,
+ /*    50 */  1466, 1466, 1276, 1279, 1265, 1266,  171,  171,  172,  172,
+ /*    60 */   172,  172,  376,  449,  680,  449,  376,  449,  369,  449,
+ /*    70 */   680,  376,  449,  175,  449,  156,  669,  503,    5, 1252,
+ /*    80 */   671,  656,  680,    7,  671,  656, 1438,   62,   62,  671,
+ /*    90 */   656, 1438,  675,  103,  103,   33,  313,  274,    7,  290,
+ /*   100 */   680,  196,  680,  290,   56,   28,   28,  170,  170,  170,
+ /*   110 */   170,  169,  169,  168,  168,  168,  166,  163,  533,  534,
+ /*   120 */   496,  641,   55,   60,   60,   98,   98,  523,  533,  438,
+ /*   130 */   541,  666,  537,  514,  529,  528,  537,  167,  494,  374,
+ /*   140 */   657,   55, 1040, 1473, 1438, 1439, 1438,  578, 1475, 1438,
+ /*   150 */  1439, 1438,  359,  449,  657,  449, 1474,  680,  674,  674,
+ /*   160 */   674, 1245,  542,  135,  680,  437,  333,  154,  154,  252,
+ /*   170 */   671,  656, 1438,  680,  551,  155,  680,  534,  681,  534,
+ /*   180 */    60,   60, 1230,  261,  647,   17,  668,   60,   60,  568,
+ /*   190 */   257, 1476,  485, 1476,  489, 1739,  103,  103,  459,  103,
+ /*   200 */   103, 1040,  261,  473,   17,  668,  192,  170,  170,  170,
+ /*   210 */   170,  169,  169,  168,  168,  168,  166,  163,  533,  376,
+ /*   220 */   449, 1130,  449,  244, 1231, 1232, 1234, 1235,  672,   46,
+ /*   230 */  1438, 1439, 1438, 1871,  440,  257,  523,  671,  656,  523,
+ /*   240 */   165,  162,  282,  167,  480,  374,  642, 1856,  468,  648,
+ /*   250 */   379,  449,  601,  449,  663,  661, 1177,  660,  658, 1409,
+ /*   260 */   688,  481,  167,  648,  374, 1165,  605, 1178,  671,  656,
+ /*   270 */  1536,  173,  174,  112,  480, 1466, 1466, 1276, 1279, 1265,
+ /*   280 */  1266,  171,  171,  172,  172,  172,  172, 1855,  270,  437,
+ /*   290 */  1871,  635,  167, 1438,  374,  552,  405, 1873, 1603,  439,
+ /*   300 */   374,  173,  174,  112, 1535, 1466, 1466, 1276, 1279, 1265,
+ /*   310 */  1266,  171,  171,  172,  172,  172,  172,  169,  169,  168,
+ /*   320 */   168,  168,  166,  163,  533,  612,  508,  261,  563,   17,
+ /*   330 */   668,  423,  170,  170,  170,  170,  169,  169,  168,  168,
+ /*   340 */   168,  166,  163,  533, 1318, 1387, 1438, 1386,   31,   31,
+ /*   350 */   615, 1438, 1439, 1438, 1938,  261,  480,   17,  668,   57,
+ /*   360 */  1405, 1889,  170,  170,  170,  170,  169,  169,  168,  168,
+ /*   370 */   168,  166,  163,  533,  167,  544,  374,  166,  163,  533,
+ /*   380 */   544,  221,  480,  173,  174,  112, 1164, 1466, 1466, 1276,
+ /*   390 */  1279, 1265, 1266,  171,  171,  172,  172,  172,  172, 1438,
+ /*   400 */   167,  325,  374,  145, 1438, 1439, 1438,  594,  679,  173,
+ /*   410 */   174,  112,  388, 1466, 1466, 1276, 1279, 1265, 1266,  171,
+ /*   420 */   171,  172,  172,  172,  172,  505, 1861, 1438,  237,  144,
+ /*   430 */    18,  324,  340,  431,  597,  426,  596,  309, 1438,  156,
+ /*   440 */   669,  680,    5,  422,  170,  170,  170,  170,  169,  169,
+ /*   450 */   168,  168,  168,  166,  163,  533,  675, 1438, 1439, 1438,
+ /*   460 */  1262, 1262, 1277, 1280,   98,   98,  552,  405,  343, 1438,
+ /*   470 */   170,  170,  170,  170,  169,  169,  168,  168,  168,  166,
+ /*   480 */   163,  533,  454,  534,  454, 1438, 1439, 1438,  304,  346,
+ /*   490 */   614,  591,  588,  587,  346,  666, 1438, 1439, 1438,  671,
+ /*   500 */   656,  586,  118,  376,  449,   55,  449,  304,  604, 1863,
+ /*   510 */   591,  588,  587,   18, 1572, 1796, 1551,  146, 1575, 1575,
+ /*   520 */   586,  671,  656, 1618, 1572, 1245,  445, 1438, 1439, 1438,
+ /*   530 */   578,  154,  154,  167, 1740,  374, 1267, 1380,  680,  155,
+ /*   540 */   627,  534,  681,  534,  624,  480, 1230,  279,  631,  613,
+ /*   550 */  1379, 1380, 1801, 1381,  172,  172,  172,  172,  164,  488,
+ /*   560 */  1623,  103,  103,  167, 1379,  374,  261, 1381,   17,  668,
+ /*   570 */  1801, 1803,  173,  174,  112, 1832, 1466, 1466, 1276, 1279,
+ /*   580 */  1265, 1266,  171,  171,  172,  172,  172,  172, 1231, 1232,
+ /*   590 */  1234, 1235,  672,   46,  165,  162,  282,  115,  446, 1438,
+ /*   600 */   437,  370, 1438,  170,  170,  170,  170,  169,  169,  168,
+ /*   610 */   168,  168,  166,  163,  533,  630, 1380, 1714,  663,  661,
+ /*   620 */  1221,  660,  658, 1409,  688,  481,  280,  638,   55, 1379,
+ /*   630 */   238,  275, 1381,  170,  170,  170,  170,  169,  169,  168,
+ /*   640 */   168,  168,  166,  163,  533,  480,  625, 1248,   25,   44,
+ /*   650 */   116,  221,   55,  501,  316,   51, 1801, 1438, 1439, 1438,
+ /*   660 */  1438, 1439, 1438,  167, 1221,  374,  165,  162,  282,  578,
+ /*   670 */   480, 1438,  173,  174,  112,  403, 1466, 1466, 1276, 1279,
+ /*   680 */  1265, 1266,  171,  171,  172,  172,  172,  172,  167,  261,
+ /*   690 */   374,   17,  668, 1460,  629,  498, 1438,  173,  174,  112,
+ /*   700 */   204, 1466, 1466, 1276, 1279, 1265, 1266,  171,  171,  172,
+ /*   710 */   172,  172,  172,  261, 1795,   17,  668,  624,  332,  403,
+ /*   720 */   547,  391, 1854,  444,  437,  486,  167,  578,  374, 1438,
+ /*   730 */  1439, 1438,  390,  170,  170,  170,  170,  169,  169,  168,
+ /*   740 */   168,  168,  166,  163,  533, 1120, 1121,  172,  172,  172,
+ /*   750 */   172,  680, 1460,  480, 1438, 1439, 1438,  419,  170,  170,
+ /*   760 */   170,  170,  169,  169,  168,  168,  168,  166,  163,  533,
+ /*   770 */   131,  167, 1584,  374,  103,  103,  651,  565,  639, 1863,
+ /*   780 */   173,  174,  112,   18, 1466, 1466, 1276, 1279, 1265, 1266,
+ /*   790 */   171,  171,  172,  172,  172,  172,  170,  170,  170,  170,
+ /*   800 */   169,  169,  168,  168,  168,  166,  163,  533, 1490, 1973,
+ /*   810 */   680, 1973,    6,  134,  646,  680,  264,  193,  130,  625,
+ /*   820 */     2,  572,  257, 1976,  466,  569,  543,  623,  279,  167,
+ /*   830 */   613,  374,  194,  181,  181,  479,  480, 1843,  183,  183,
+ /*   840 */   592,  170,  170,  170,  170,  169,  169,  168,  168,  168,
+ /*   850 */   166,  163,  533, 1438,  167,  626,  374,  356, 1438,  356,
+ /*   860 */   680, 1438,  480,  173,  174,  112, 1053, 1466, 1466, 1276,
+ /*   870 */  1279, 1265, 1266,  171,  171,  172,  172,  172,  172,  566,
+ /*   880 */   167, 1844,  374,  103,  103, 1490, 1974,  157, 1974,  173,
+ /*   890 */   174,  112, 1488, 1466, 1466, 1276, 1279, 1265, 1266,  171,
+ /*   900 */   171,  172,  172,  172,  172,  168,  168,  168,  166,  163,
+ /*   910 */   533, 1438, 1439, 1438,  501,  680, 1438, 1439, 1438, 1438,
+ /*   920 */  1439, 1438,  417,  646,  170,  170,  170,  170,  169,  169,
+ /*   930 */   168,  168,  168,  166,  163,  533,  645,  538,   84,   84,
+ /*   940 */   526,  526,  526,  680,  480,  619,  277,  603, 1045,  177,
+ /*   950 */   170,  170,  170,  170,  169,  169,  168,  168,  168,  166,
+ /*   960 */   163,  533,  167, 1438,  374,  561,   85,   85, 1714, 1488,
+ /*   970 */   480,  173,  174,  112,  599, 1466, 1466, 1276, 1279, 1265,
+ /*   980 */  1266,  171,  171,  172,  172,  172,  172,  412,  167,  415,
+ /*   990 */   374,  352,  680,  402,  680, 1633,  368,  173,  174,  112,
+ /*  1000 */  1841, 1466, 1466, 1276, 1279, 1265, 1266,  171,  171,  172,
+ /*  1010 */   172,  172,  172,  362, 1177,   28,   28,  103,  103,  561,
+ /*  1020 */   650, 1438, 1439, 1438,  680, 1178,  376,  449,  578,  449,
+ /*  1030 */   502,  680,  170,  170,  170,  170,  169,  169,  168,  168,
+ /*  1040 */   168,  166,  163,  533,  671,  656,  499,  102,  102,  687,
+ /*  1050 */   345,  286,  480,  680,   30,   30, 1401,  371,  170,  170,
+ /*  1060 */   170,  170,  169,  169,  168,  168,  168,  166,  163,  533,
+ /*  1070 */   167,  383,  374, 1580,  529,  528,   63,   63,  480,  173,
+ /*  1080 */   174,  112, 1246, 1466, 1466, 1276, 1279, 1265, 1266,  171,
+ /*  1090 */   171,  172,  172,  172,  172,  683,  167,  684,  374, 1583,
+ /*  1100 */  1483,  680,  384,  680,  348,  173,  174,  112,  545, 1466,
+ /*  1110 */  1466, 1276, 1279, 1265, 1266,  171,  171,  172,  172,  172,
+ /*  1120 */   172,  478,  447,  561,   28,   28,   86,   86, 1525,  490,
+ /*  1130 */   682, 1476,  680, 1476,  376,  449,  336,  449, 1163,  504,
+ /*  1140 */   170,  170,  170,  170,  169,  169,  168,  168,  168,  166,
+ /*  1150 */   163,  533,  671,  656,  450,   64,   64,  442,  680,  561,
+ /*  1160 */   480,  676,  676,  676, 1226,  578,  170,  170,  170,  170,
+ /*  1170 */   169,  169,  168,  168,  168,  166,  163,  533,  167, 1441,
+ /*  1180 */   374,   87,   87,  387,  637,  641,  480,  173,  174,  112,
+ /*  1190 */  1733, 1466, 1466, 1276, 1279, 1265, 1266,  171,  171,  172,
+ /*  1200 */   172,  172,  172,  636,  167, 1847,  374, 1520,  351,  680,
+ /*  1210 */   410,  680, 1394,  173,  174,  112,  680, 1466, 1466, 1276,
+ /*  1220 */  1279, 1265, 1266,  171,  171,  172,  172,  172,  172,  433,
+ /*  1230 */  1886, 1732,   28,   28,   88,   88,  281,  396, 1441,   89,
+ /*  1240 */    89,  680,  376,  449,  353,  449, 1821,  355,  170,  170,
+ /*  1250 */   170,  170,  169,  169,  168,  168,  168,  166,  163,  533,
+ /*  1260 */   671,  656,  465, 1492,   90,   90,  680,  614,  480, 1163,
+ /*  1270 */   433, 1886, 1407, 1393,  170,  170,  170,  170,  169,  169,
+ /*  1280 */   168,  168,  168,  166,  163,  533,  167, 1650,  374,   91,
+ /*  1290 */    91,  527,  527,  527,  480,  173,  174,  112, 1406, 1466,
+ /*  1300 */  1466, 1276, 1279, 1265, 1266,  171,  171,  172,  172,  172,
+ /*  1310 */   172, 1857,  167,  435,  374,  606,  680, 1325, 1324,  575,
+ /*  1320 */   680,  173,  174,  112,  680, 1466, 1466, 1276, 1279, 1265,
+ /*  1330 */  1266,  171,  171,  172,  172,  172,  172, 1624,  608,   28,
+ /*  1340 */    28, 1714,  141,   65,   65,  501, 1493,   66,   66,  680,
+ /*  1350 */   376,  449,  513,  449,  510,  680,  170,  170,  170,  170,
+ /*  1360 */   169,  169,  168,  168,  168,  166,  163,  533,  671,  656,
+ /*  1370 */   465, 1489,   67,   67,  680, 1714,  480,  680,   68,   68,
+ /*  1380 */  1404,  501,  170,  170,  170,  170,  169,  169,  168,  168,
+ /*  1390 */   168,  166,  163,  533,  167, 1651,  374,   70,   70,  501,
+ /*  1400 */    92,   92,  480,  173,  174,  112, 1403, 1466, 1466, 1276,
+ /*  1410 */  1279, 1265, 1266,  171,  171,  172,  172,  172,  172,  500,
+ /*  1420 */   167, 1362,  374,  618,  255,  680,  501,  567,  680,  173,
+ /*  1430 */   174,  112,  680, 1466, 1466, 1276, 1279, 1265, 1266,  171,
+ /*  1440 */   171,  172,  172,  172,  172,  128, 1102,  678,   28,   28,
+ /*  1450 */  1107,   93,   93,  574, 1493,  104,  104,  570,  376,  449,
+ /*  1460 */   256,  449, 1589,  249,  170,  170,  170,  170,  169,  169,
+ /*  1470 */   168,  168,  168,  166,  163,  533,  671,  656,  347,  671,
+ /*  1480 */   656,  139, 1714,  680,  480,  680,   21, 1714,  316,  407,
+ /*  1490 */   170,  170,  170,  170,  169,  169,  168,  168,  168,  166,
+ /*  1500 */   163,  533,  167, 1647,  374,  354,   94,   94,   95,   95,
+ /*  1510 */   480,  173,  174,  112, 1339, 1466, 1466, 1276, 1279, 1265,
+ /*  1520 */  1266,  171,  171,  172,  172,  172,  172, 1460,  167,   49,
+ /*  1530 */   374,  654, 1860,  680,  477,  476,   18,  173,  174,  112,
+ /*  1540 */   437, 1466, 1466, 1276, 1279, 1265, 1266,  171,  171,  172,
+ /*  1550 */   172,  172,  172, 1017, 1018, 1019,   28,   28, 1714,  583,
+ /*  1560 */   517,  307,  306,  305,   50,  518,  376,  449, 1163,  449,
+ /*  1570 */   680,  250,  170,  170,  170,  170,  169,  169,  168,  168,
+ /*  1580 */   168,  166,  163,  533,  671,  656, 1460, 1060,   27,  411,
+ /*  1590 */   308,  680,  480,   96,   96,  437,  198,  258,  170,  170,
+ /*  1600 */   170,  170,  169,  169,  168,  168,  168,  166,  163,  533,
+ /*  1610 */   167, 1937,  374, 1078,   97,   97,  153,  480,  143,  173,
+ /*  1620 */   174,  112,  437, 1466, 1466, 1276, 1279, 1265, 1266,  171,
+ /*  1630 */   171,  172,  172,  172,  172,  167,  519,  374, 1862,  677,
+ /*  1640 */   662,  490,   18,   24,  173,  174,  112, 1555, 1466, 1466,
+ /*  1650 */  1276, 1279, 1265, 1266,  171,  171,  172,  172,  172,  172,
+ /*  1660 */   487, 1524, 1854, 1321,  437,  148,  281, 1320,  673,  490,
+ /*  1670 */    26,  680,  414, 1522,  376,  449,  422,  449,  680,  339,
+ /*  1680 */   170,  170,  170,  170,  169,  169,  168,  168,  168,  166,
+ /*  1690 */   163,  533,  671,  656,  179,  179,  610, 1121,  416, 1163,
+ /*  1700 */   480,  180,  180,  573,  418,  170,  170,  170,  170,  169,
+ /*  1710 */   169,  168,  168,  168,  166,  163,  533, 1854,  167,  437,
+ /*  1720 */   374,  492,  223,  338,  274,  480,  680,  173,  174,  112,
+ /*  1730 */   259, 1466, 1466, 1276, 1279, 1265, 1266,  171,  171,  172,
+ /*  1740 */   172,  172,  172,  167, 1854,  374,  437,  680, 1568,   29,
+ /*  1750 */    29, 1859,  173,  174,  112,   18, 1466, 1466, 1276, 1279,
+ /*  1760 */  1265, 1266,  171,  171,  172,  172,  172,  172,  546, 1028,
+ /*  1770 */    28,   28,  342,  152,  554,  119,  263,  553,  680,  491,
+ /*  1780 */  1419,  478,  532,  176,  160,  649,  308,  478,  170,  170,
+ /*  1790 */   170,  170,  169,  169,  168,  168,  168,  166,  163,  533,
+ /*  1800 */   530,   71,   71, 1554,  680,  130,  381, 1927,  156,  669,
+ /*  1810 */   400,    5,  680,  170,  170,  170,  170,  169,  169,  168,
+ /*  1820 */   168,  168,  166,  163,  533,  675,  680,   99,   99,  312,
+ /*  1830 */  1340,  680,  550, 1340, 1553,   73,   73,  652,  680,  395,
+ /*  1840 */   275,   20,  626,  159, 1069, 1341,  680,  382, 1341,   72,
+ /*  1850 */    72,  692,  534, 1503,  100,  100,  487, 1552,  380,  530,
+ /*  1860 */   190,   74,   74, 1342,  666, 1245, 1342, 1585,  620,  103,
+ /*  1870 */   103,  132,  376,  449,  680,  449, 1298, 1048,  633,  595,
+ /*  1880 */  1075, 1076, 1233,  632, 1731, 1089, 1230, 1070,  665,  521,
+ /*  1890 */   671,  656,  425,  680, 1245, 1090, 1459,  103,  103,  140,
+ /*  1900 */   154,  154,  376,  449,  392,  449,  394,  436,  155,  522,
+ /*  1910 */   534,  681,  534,  558,  480, 1230,   75,   75,  515, 1245,
+ /*  1920 */   671,  656, 1626,  433, 1886, 1788,  478,  620, 1231, 1232,
+ /*  1930 */  1234,  478,  167,  557,  374, 1048, 1233,  524, 1241,  290,
+ /*  1940 */  1230,  173,  174,  112,  506, 1466, 1466, 1276, 1279, 1265,
+ /*  1950 */  1266,  171,  171,  172,  172,  172,  172, 1231, 1232, 1234,
+ /*  1960 */  1235,  672,   46, 1409,  688,  481,  516,  378, 1357,  269,
+ /*  1970 */   467,  430,  537,  680,  201, 1317,   13, 1317,  266,  478,
+ /*  1980 */   478,  429, 1231, 1232, 1234,  621,  470,  663,  661,  139,
+ /*  1990 */   660,  658, 1409,  688,  481,  555,  103,  103, 1463, 1316,
+ /*  2000 */   393, 1316,  170,  170,  170,  170,  169,  169,  168,  168,
+ /*  2010 */   168,  166,  163,  533,  480,  294, 1631, 1409,  688,  481,
+ /*  2020 */  1110,  376,  449, 1111,  449,  269,  653,  401,  349,  139,
+ /*  2030 */  1660, 1223,  167,  315,  374,  680,  525, 1068, 1067,  671,
+ /*  2040 */   656,  173,  161,  112, 1380, 1466, 1466, 1276, 1279, 1265,
+ /*  2050 */  1266,  171,  171,  172,  172,  172,  172, 1379,   61,   61,
+ /*  2060 */  1381,  559,  680,  248,  560,  680,  315,  680,  616,  680,
+ /*  2070 */   156,  669,  680,    5,  680, 1713,  562,  680,  315,  406,
+ /*  2080 */   584,  139,  310, 1180, 1181,   76,   76,  675,   77,   77,
+ /*  2090 */    78,   78,   79,   79,  680,   80,   80,  101,  101, 1627,
+ /*  2100 */    81,   81,  170,  170,  170,  170,  169,  169,  168,  168,
+ /*  2110 */   168,  166,  163,  533,  534,  157, 1879,  209,  209,  680,
+ /*  2120 */   420, 1645,  139,  680, 1056,  680,  666,  680,  205,  680,
+ /*  2130 */   139,  680,  659, 1301,  680,  310,  680, 1305, 1236,  664,
+ /*  2140 */   633,  296,  210,  210,  680,  634,  111,  111,   82,   82,
+ /*  2150 */   105,  105,   83,   83,  182,  182, 1245,  106,  106,  207,
+ /*  2160 */   207,  680,  154,  154,  680, 1718, 1105,  184,  184, 1106,
+ /*  2170 */   155,  680,  534,  681,  534,  680, 1532, 1230,  680, 1115,
+ /*  2180 */   680,  157,  509, 1056,  178,  178, 1523,  208,  208, 1512,
+ /*  2190 */   156,  669,  680,    5,  199,  199, 1305, 1236,  200,  200,
+ /*  2200 */  1511,  188,  188,  187,  187,  680, 1513,  675,  680, 1132,
+ /*  2210 */  1919, 1459,  680,  579,  330,  185,  185, 1613,  364, 1231,
+ /*  2220 */  1232, 1234, 1235,  672,   46, 1133,  365, 1459,  186,  186,
+ /*  2230 */     9,  108,  108,  366,  534,  113,  113,  271,  680, 1151,
+ /*  2240 */   680,  315, 1470,  680,  367, 1149,  666,  315,  464,  663,
+ /*  2250 */   661, 1694,  660,  658, 1409,  688,  481,  285,  344,  398,
+ /*  2260 */   633,  107,  107,   59,   59,  632,   69,   69, 1687, 1168,
+ /*  2270 */  1119,  315,  157, 1117,  399,  157, 1245, 1118, 1038,  157,
+ /*  2280 */   195, 1699,  154,  154, 1420, 1704,  197, 1703,  350,  471,
+ /*  2290 */   155,  404,  534,  681,  534,  564,  480, 1230,  276,  589,
+ /*  2300 */  1551,   58,  428, 1792, 1791, 1643, 1641,  611, 1642,  617,
+ /*  2310 */  1635, 1674,  253,  254,  167, 1602,  374,  667, 1911, 1634,
+ /*  2320 */  1605, 1601, 1922, 1483,  174,  112,  283, 1466, 1466, 1276,
+ /*  2330 */  1279, 1265, 1266,  171,  171,  172,  172,  172,  172, 1231,
+ /*  2340 */  1232, 1234, 1235,  672,   46,  453,  319, 1840, 1838, 1480,
+ /*  2350 */   225,  493, 1797,  118,  156,  669,  265,    5,  235,  114,
+ /*  2360 */   117,  219, 1700,  228,  548,  230,  549,   10,  231,  663,
+ /*  2370 */   661,  675,  660,  658, 1409,  688,  481,  232,  233,  582,
+ /*  2380 */   469,  292,  131, 1706,  170,  170,  170,  170,  169,  169,
+ /*  2390 */   168,  168,  168,  166,  163,  533,  480,  556,  534, 1705,
+ /*  2400 */    11, 1709,  472,  239, 1786,  571,  298,  124, 1808,  577,
+ /*  2410 */   666,  409,  243,  331,  167,  580,  374,  300,  474,  413,
+ /*  2420 */  1514,  301,  302,  598, 1571,  112, 1570, 1466, 1466, 1276,
+ /*  2430 */  1279, 1265, 1266,  171,  171,  172,  172,  172,  172,  507,
+ /*  2440 */  1245, 1562, 1569,  126, 1060,  686,  154,  154, 1540, 1936,
+ /*  2450 */  1935,  475, 1541,  427,  155, 1539,  534,  681,  534, 1561,
+ /*  2460 */  1538, 1230,  277, 1885, 1907,  511,  156,  669,  607,    5,
+ /*  2470 */   512,  360,  361,  434,  317,  318, 1186,  650,  134, 1867,
+ /*  2480 */    22,  372, 1866,  675,  170,  170,  170,  170,  169,  169,
+ /*  2490 */   168,  168,  168,  166,  163,  533,  441,  443,  520, 1773,
+ /*  2500 */   142,  375,  373, 1231, 1232, 1234, 1235,  672,   46,  531,
+ /*  2510 */   534,  202, 1665, 1664,  377,  133,  260,  628,  451, 1906,
+ /*  2520 */  1905,  452,  666, 1904, 1903,   53,  690, 1431,  326,  328,
+ /*  2530 */   329,  691,  211,  663,  661, 1509,  660,  658, 1409,  688,
+ /*  2540 */   481, 1504, 1825, 1826, 1824,  483, 1013,  484,  212, 1823,
+ /*  2550 */   109,  224, 1245,  213,  191,  535,  262,  226,  154,  154,
+ /*  2560 */   363,  272,  273,  284,  389,  227,  155,  357,  534,  681,
+ /*  2570 */   534,  215, 1315, 1230, 1313, 1459,  229, 1092,  156,  669,
+ /*  2580 */   397,    5,  291, 1331,  234,  216,  217,  495,  120,  121,
+ /*  2590 */   236,  218,  122,  497,  123,  675, 1333,  293,  295, 1330,
+ /*  2600 */   203,   34,  297,  408, 1478, 1322,  315,  299,  240,  576,
+ /*  2610 */   241,   12, 1027,  581,  429, 1231, 1232, 1234, 1235,  672,
+ /*  2620 */    46,  303,  534,  242,  125,  585,   35,  590,  421,   36,
+ /*  2630 */  1058,  593,  424,  127,  666,  432,  220, 1071,  600,  358,
+ /*  2640 */    37,  129,  602,  609, 1399,  663,  661,  206,  660,  658,
+ /*  2650 */  1409,  688,  481, 1364,   14,   38,  616, 1363,  278,  267,
+ /*  2660 */   311, 1131,  268,   15, 1245,  334,  245,  246, 1172,  335,
+ /*  2670 */   154,  154,  337,  314,  247, 1166, 1383,   32,  155, 1388,
+ /*  2680 */   534,  681,  534, 1385,   39, 1230, 1391,   40,   41, 1392,
+ /*  2690 */   110,  669,   42,    5,   19, 1369,   52,  640,  137,  644,
+ /*  2700 */   251, 1296,  157, 1283, 1281, 1249,   45,  675,  139, 1282,
+ /*  2710 */    43, 1247,  138, 1285,  655, 1408,    8,  320,  149,  150,
+ /*  2720 */   147, 1402, 1286, 1338,  151,  321,   47, 1231, 1232, 1234,
+ /*  2730 */  1235,  672,   46,  670,  534,   16,   48,   23,  322, 1237,
+ /*  2740 */  1039,  158,  685, 1421,  448,  455,  666, 1108,  456,  323,
+ /*  2750 */   457, 1412,  222, 1410,  189,  461,  458,  663,  661, 1427,
+ /*  2760 */   660,  658, 1409,  688,  481, 1928, 1011, 1499, 1499, 1499,
+ /*  2770 */  1499, 1499, 1499, 1499, 1499, 1499, 1245, 1499, 1499, 1499,
+ /*  2780 */  1499, 1499,  154,  154, 1499, 1499, 1499, 1499, 1499, 1499,
+ /*  2790 */   155, 1499,  534,  681,  534, 1499, 1499, 1230, 1499, 1499,
+ /*  2800 */  1499, 1499,  156,  669, 1499,    5, 1499, 1499, 1499, 1499,
+ /*  2810 */  1499,  643, 1499, 1499, 1499, 1499, 1499, 1499, 1499,  675,
+ /*  2820 */  1499, 1499, 1499, 1499, 1499, 1499, 1499, 1499, 1499, 1499,
+ /*  2830 */  1499, 1499, 1499, 1499, 1499, 1499, 1499, 1499, 1499, 1231,
+ /*  2840 */  1232, 1234, 1235,  672,   46, 1499,  534, 1499, 1499, 1499,
+ /*  2850 */  1499, 1499, 1499, 1499, 1499, 1499, 1499, 1499,  666, 1499,
+ /*  2860 */  1499, 1499, 1499, 1499, 1499, 1499, 1499, 1499, 1499,  663,
+ /*  2870 */   661, 1499,  660,  658, 1409,  688,  481, 1499, 1499, 1499,
+ /*  2880 */  1499, 1499, 1499, 1499, 1499, 1499, 1499, 1499, 1245, 1499,
+ /*  2890 */  1499, 1499, 1499, 1499,  154,  154, 1499, 1499, 1499, 1499,
+ /*  2900 */  1499, 1499,  155, 1499,  534,  681,  534, 1499, 1499, 1230,
+ /*  2910 */  1499, 1499, 1499, 1499,  156,  669, 1499,    4, 1499, 1499,
+ /*  2920 */  1499, 1499, 1499, 1499, 1499, 1499, 1499, 1499, 1499, 1499,
+ /*  2930 */  1499,  675, 1499, 1499, 1499, 1499, 1499, 1499, 1499, 1499,
+ /*  2940 */  1499, 1499, 1499, 1499, 1499, 1499, 1499, 1499, 1499, 1499,
+ /*  2950 */  1499, 1231, 1232, 1234, 1235,  672,   46, 1499,  534, 1499,
+ /*  2960 */  1499, 1499, 1499, 1499, 1499, 1499, 1499, 1499, 1499, 1499,
+ /*  2970 */   666, 1499, 1499, 1499, 1499, 1499, 1499, 1499, 1499, 1499,
+ /*  2980 */  1499,  663,  661, 1499,  660,  658, 1409,  688,  481, 1499,
+ /*  2990 */  1499, 1499, 1499, 1499, 1499, 1499, 1499, 1499, 1499, 1499,
+ /*  3000 */  1245, 1499, 1499, 1499, 1499, 1499,  154,  154, 1499, 1499,
+ /*  3010 */  1499, 1499, 1499, 1499,  155, 1499,  534,  681,  534, 1499,
+ /*  3020 */  1499, 1230, 1499, 1499, 1499, 1499, 1499, 1499, 1499, 1499,
+ /*  3030 */  1499, 1499, 1499, 1499, 1499, 1499, 1499, 1499, 1499, 1499,
+ /*  3040 */  1499, 1499, 1499, 1499, 1499, 1499, 1499, 1499, 1499, 1499,
+ /*  3050 */  1499, 1499, 1499, 1499, 1499, 1499, 1499, 1499, 1499, 1499,
+ /*  3060 */  1499, 1499, 1499, 1231, 1232, 1234, 1235,  672,   46, 1499,
+ /*  3070 */  1499, 1499, 1499, 1499, 1499, 1499, 1499, 1499, 1499, 1499,
+ /*  3080 */  1499, 1499, 1499, 1499, 1499, 1499, 1499, 1499, 1499, 1499,
+ /*  3090 */  1499, 1499, 1499,  663,  661, 1499,  660,  658, 1409,  688,
+ /*  3100 */   481, 1912, 1426,  536, 1499, 1499,  341, 1499, 1499, 1499,
+ /*  3110 */  1499,  463,  463,  462,  327,  460, 1426,  536, 1434, 1499,
+ /*  3120 */   341, 1499, 1499, 1499, 1499,  463,  463,  462,  327,  460,
+ /*  3130 */  1499,  287, 1434,  386,  341, 1499, 1499, 1499, 1499,  463,
+ /*  3140 */   463,  462,  327,  460,  385,  287, 1434,  386, 1499, 1499,
+ /*  3150 */  1499, 1499, 1499, 1499, 1499, 1499, 1499, 1499,  385,  287,
+ /*  3160 */  1499,  386, 1499, 1499, 1499, 1499, 1499, 1499, 1499, 1499,
+ /*  3170 */  1499, 1499,  385, 1499, 1499,  289, 1499, 1499, 1499, 1499,
+ /*  3180 */  1499, 1499, 1499,  214, 1499, 1499,   54, 1499, 1499,  289,
+ /*  3190 */  1499, 1499, 1499, 1499, 1499, 1499, 1499,  214, 1499, 1499,
+ /*  3200 */    54, 1499, 1499,  289,  288, 1499, 1499, 1499, 1499, 1499,
+ /*  3210 */  1499,  214, 1499, 1499,   54, 1499, 1499, 1499,  288, 1499,
+ /*  3220 */  1499, 1499, 1499, 1499, 1499, 1499, 1499, 1499, 1499, 1499,
+ /*  3230 */  1499, 1499,  288, 1499, 1499, 1499, 1499, 1499, 1499,  482,
+ /*  3240 */  1499, 1499, 1499, 1499, 1499, 1499, 1499,  261, 1499,   17,
+ /*  3250 */   668, 1499, 1499,  482, 1499, 1499, 1499, 1499, 1499, 1499,
+ /*  3260 */  1499,  261, 1499,   17,  668, 1499, 1499,  482, 1499, 1499,
+ /*  3270 */  1499, 1499, 1499, 1499, 1499,  261, 1499,   17,  668,  539,
+ /*  3280 */  1499, 1499, 1499, 1499, 1499, 1499, 1499, 1499, 1499, 1499,
+ /*  3290 */  1499, 1499, 1499,  539, 1499, 1499, 1499, 1499, 1499, 1499,
+ /*  3300 */  1499, 1499, 1499, 1499, 1499, 1499, 1499,  539,
 };
 static const YYCODETYPE yy_lookahead[] = {
- /*     0 */   196,  218,  196,  196,  243,  219,  196,  242,  243,  226,
- /*    10 */   196,  312,  196,  222,  196,  316,  255,  196,  257,   19,
- /*    20 */   255,  219,  257,  219,  220,  207,  219,  220,  207,  219,
- /*    30 */   220,   31,  207,  219,  220,  219,  220,  219,  220,   39,
- /*    40 */   219,  220,  219,   43,   44,   45,  201,   47,   48,   49,
- /*    50 */    50,   51,   52,   53,   54,   55,   56,   57,   58,   19,
- /*    60 */   242,  243,  196,  242,  243,  196,  256,  242,  243,  278,
- /*    70 */   279,  280,  256,  255,  256,  257,  255,  256,  257,  222,
- /*    80 */   255,  265,  257,   43,   44,   45,  265,   47,   48,   49,
- /*    90 */    50,   51,   52,   53,   54,   55,   56,   57,   58,  196,
- /*   100 */   278,  279,  280,   77,  104,  105,  106,  107,  108,  109,
- /*   110 */   110,  111,  112,  113,  114,  115,   90,   60,   74,   93,
- /*   120 */   298,  317,  318,  115,  317,  318,   82,   87,  233,   89,
- /*   130 */   285,  317,   19,  319,  289,  278,  279,  280,   25,   55,
- /*   140 */    56,   57,   58,   59,  104,  105,  106,  107,  108,  109,
- /*   150 */   110,  111,  112,  113,  114,  115,   43,   44,   45,  102,
- /*   160 */    47,   48,   49,   50,   51,   52,   53,   54,   55,   56,
- /*   170 */    57,   58,   82,  129,   60,  118,  119,  311,  312,  310,
- /*   180 */   123,   19,  316,   70,  140,  141,   60,  196,  104,  105,
- /*   190 */   106,  107,  108,  109,  110,  111,  112,  113,  114,  115,
- /*   200 */    55,   56,   57,   58,  108,  109,  110,  111,  112,  113,
- /*   210 */   114,  115,  155,  156,  157,  110,  196,  104,  105,  106,
- /*   220 */   107,  108,  109,  110,  111,  112,  113,  114,  115,  209,
- /*   230 */   140,  141,  118,  119,  120,  121,  273,   19,  124,  125,
- /*   240 */   126,  184,  137,   21,  118,  119,  120,  142,  134,  104,
- /*   250 */   105,  106,  107,  108,  109,  110,  111,  112,  113,  114,
- /*   260 */   115,   43,   44,   45,  196,   47,   48,   49,   50,   51,
- /*   270 */    52,   53,   54,   55,   56,   57,   58,  196,  287,  153,
- /*   280 */   118,   25,   19,  213,  214,  215,   68,   24,  104,  105,
- /*   290 */   106,  107,  108,  109,  110,  111,  112,  113,  114,  115,
- /*   300 */   219,  220,  207,   81,  130,  131,   43,   44,   45,  241,
- /*   310 */    47,   48,   49,   50,   51,   52,   53,   54,   55,   56,
- /*   320 */    57,   58,  104,  105,  106,  107,  108,  109,  110,  111,
- /*   330 */   112,  113,  114,  115,  147,  196,  196,  242,  243,  110,
- /*   340 */   111,  112,  113,  114,  115,  167,  168,  125,   19,   20,
- /*   350 */   255,   22,  257,  166,   35,  260,  261,  196,  219,  220,
- /*   360 */    67,  108,  109,  282,   22,   36,  196,  104,  105,  106,
- /*   370 */   107,  108,  109,  110,  111,  112,  113,  114,  115,   86,
- /*   380 */   278,  279,  280,   25,   12,  163,   67,   19,   95,   60,
- /*   390 */   190,  191,  192,  193,   75,  256,  140,  141,  198,   27,
- /*   400 */   200,   72,   60,  196,  265,  196,  266,  207,  155,   60,
- /*   410 */   157,   43,   44,   45,   42,   47,   48,   49,   50,   51,
- /*   420 */    52,   53,   54,   55,   56,   57,   58,  266,  219,  220,
- /*   430 */   196,  102,   47,   48,   49,   50,   64,  108,  109,  110,
- /*   440 */   196,  148,  242,  243,  196,  116,   74,  118,  119,  120,
- /*   450 */    15,  132,  123,  219,  220,  255,  207,  257,  196,  110,
- /*   460 */   118,  119,  120,  219,  220,  256,  204,  118,  119,  120,
- /*   470 */   270,  209,  104,  105,  106,  107,  108,  109,  110,  111,
- /*   480 */   112,  113,  114,  115,  155,  156,  157,  158,  159,  241,
- /*   490 */   256,  242,  243,   19,  196,  102,   61,   23,  312,  265,
- /*   500 */   300,   26,  316,  207,  255,  196,  257,  207,  123,  151,
- /*   510 */   207,  312,  119,  184,   22,  316,  123,   43,   44,   45,
- /*   520 */   152,   47,   48,   49,   50,   51,   52,   53,   54,   55,
- /*   530 */    56,   57,   58,  235,  226,   60,  228,   19,  242,  243,
- /*   540 */   196,   23,  242,  243,  236,  242,  243,  196,  155,  156,
- /*   550 */   157,  255,   60,  257,  277,  255,   60,  257,  255,   22,
- /*   560 */   257,   43,   44,   45,   11,   47,   48,   49,   50,   51,
- /*   570 */    52,   53,   54,   55,   56,   57,   58,  184,  104,  105,
- /*   580 */   106,  107,  108,  109,  110,  111,  112,  113,  114,  115,
- /*   590 */   196,  314,  315,  118,  119,  120,   82,   60,  196,  207,
- /*   600 */    60,  196,   22,  207,   19,   20,   74,   22,  214,  215,
- /*   610 */   118,  119,  120,   73,  118,  119,  120,  266,  309,  310,
- /*   620 */   196,   36,  104,  105,  106,  107,  108,  109,  110,  111,
- /*   630 */   112,  113,  114,  115,  242,  243,  122,   60,  242,  243,
- /*   640 */    60,  145,   19,  219,  220,   60,   23,  255,  196,  257,
- /*   650 */    73,  255,  196,  257,  140,  141,  119,   72,  118,  119,
- /*   660 */   120,  129,  130,  131,  208,  273,   43,   44,   45,   22,
- /*   670 */    47,   48,   49,   50,   51,   52,   53,   54,   55,   56,
- /*   680 */    57,   58,  288,  130,  131,  196,   19,  102,  238,  239,
- /*   690 */    23,   22,  216,  108,  109,  118,  119,  120,  118,  119,
- /*   700 */   120,  116,  312,  118,  119,  120,  316,   60,  123,   29,
- /*   710 */    43,   44,   45,   33,   47,   48,   49,   50,   51,   52,
- /*   720 */    53,   54,   55,   56,   57,   58,   60,  104,  105,  106,
- /*   730 */   107,  108,  109,  110,  111,  112,  113,  114,  115,  196,
- /*   740 */   155,  156,  157,  158,  159,   22,   66,  121,   77,  229,
- /*   750 */   124,  125,  126,  196,  278,  279,  280,   22,   23,   88,
- /*   760 */   134,   90,  219,  220,   93,  118,  119,  120,  196,  184,
- /*   770 */   196,  104,  105,  106,  107,  108,  109,  110,  111,  112,
- /*   780 */   113,  114,  115,   60,  118,  119,  120,  252,   25,  254,
- /*   790 */    60,   19,  196,  219,  220,   23,  196,   19,  241,  256,
- /*   800 */   311,  312,   24,  196,  136,  316,  138,  139,  234,  196,
- /*   810 */   312,  145,  143,  196,  316,   43,   44,   45,  147,   47,
- /*   820 */    48,   49,   50,   51,   52,   53,   54,   55,   56,   57,
- /*   830 */    58,  196,  219,  220,  196,   19,  219,  220,  103,   23,
- /*   840 */    77,  118,  119,  120,  196,  140,  141,  234,  118,  119,
- /*   850 */   120,  234,   24,   90,  219,  220,   93,  219,  220,   43,
- /*   860 */    44,   45,  266,   47,   48,   49,   50,   51,   52,   53,
- /*   870 */    54,   55,   56,   57,   58,   97,  104,  105,  106,  107,
- /*   880 */   108,  109,  110,  111,  112,  113,  114,  115,   60,  196,
- /*   890 */    31,  256,  244,  115,  196,  238,  239,   16,   39,  121,
- /*   900 */   122,  123,  124,  125,  126,  127,  196,  214,  215,  196,
- /*   910 */   196,  133,  196,  306,  196,  308,  196,  219,  220,   22,
- /*   920 */   104,  105,  106,  107,  108,  109,  110,  111,  112,  113,
- /*   930 */   114,  115,  234,  242,  243,  219,  220,  219,  220,  196,
- /*   940 */    19,  213,  214,  215,   23,  264,  255,  119,  257,  268,
- /*   950 */   234,   54,  234,  196,  306,  241,  308,  244,   16,   78,
- /*   960 */    19,   80,  219,  220,   43,   44,   45,  196,   47,   48,
- /*   970 */    49,   50,   51,   52,   53,   54,   55,   56,   57,   58,
- /*   980 */   196,  288,  272,   60,   43,   44,   45,  267,   47,   48,
- /*   990 */    49,   50,   51,   52,   53,   54,   55,   56,   57,   58,
- /*  1000 */    77,  244,  196,  219,  220,  188,  189,  190,  191,  192,
- /*  1010 */   193,   88,  206,   90,  208,  198,   93,  200,  234,  306,
- /*  1020 */    78,  308,   80,  196,  207,  104,  105,  106,  107,  108,
- /*  1030 */   109,  110,  111,  112,  113,  114,  115,  266,  196,   19,
- /*  1040 */   196,  118,  119,  120,  163,  104,  105,  106,  107,  108,
- /*  1050 */   109,  110,  111,  112,  113,  114,  115,   60,  196,  242,
- /*  1060 */   243,  219,  220,  306,  196,  308,  196,   47,   22,   23,
- /*  1070 */   147,   25,  255,  196,  257,   19,  234,   22,   23,   23,
- /*  1080 */    25,  219,  220,  113,  114,  115,  196,  270,  244,  219,
- /*  1090 */   220,  129,  130,  131,   19,   19,  219,  220,  229,   43,
- /*  1100 */    44,   45,  161,   47,   48,   49,   50,   51,   52,   53,
- /*  1110 */    54,   55,   56,   57,   58,  196,  119,  300,  256,   43,
- /*  1120 */    44,   45,  196,   47,   48,   49,   50,   51,   52,   53,
- /*  1130 */    54,   55,   56,   57,   58,  209,  196,  117,  219,  220,
- /*  1140 */   129,  130,  131,  216,  196,  196,   22,  196,   25,  103,
- /*  1150 */   306,  196,  308,  133,    7,    8,    9,  231,  103,  233,
- /*  1160 */   104,  105,  106,  107,  108,  109,  110,  111,  112,  113,
- /*  1170 */   114,  115,  196,  196,  196,  256,   22,  196,   24,   12,
- /*  1180 */   104,  105,  106,  107,  108,  109,  110,  111,  112,  113,
- /*  1190 */   114,  115,  117,  118,   27,  219,  220,  219,  220,  264,
- /*  1200 */   219,  220,  196,  268,  196,  303,  304,  263,  264,   42,
- /*  1210 */    19,   23,  272,   25,   60,   24,  267,  290,  241,  196,
- /*  1220 */   272,  146,  295,  272,  196,  219,  220,  219,  220,  196,
- /*  1230 */    19,   64,  108,  109,   43,   44,   45,  161,   47,   48,
- /*  1240 */    49,   50,   51,   52,   53,   54,   55,   56,   57,   58,
- /*  1250 */    19,  128,  219,  220,   43,   44,   45,   25,   47,   48,
- /*  1260 */    49,   50,   51,   52,   53,   54,   55,   56,   57,   58,
- /*  1270 */   196,  229,  277,  119,   43,   44,   45,  196,   47,   48,
- /*  1280 */    49,   50,   51,   52,   53,   54,   55,   56,   57,   58,
- /*  1290 */   267,  196,  196,  219,  220,  104,  105,  106,  107,  108,
- /*  1300 */   109,  110,  111,  112,  113,  114,  115,  196,  120,  314,
- /*  1310 */   315,  196,  211,  212,  196,  104,  105,  106,  107,  108,
- /*  1320 */   109,  110,  111,  112,  113,  114,  115,  196,  277,  196,
- /*  1330 */   219,  220,  196,  145,  196,  104,  105,  106,  107,  108,
- /*  1340 */   109,  110,  111,  112,  113,  114,  115,  196,  267,  196,
- /*  1350 */   219,  220,  219,  220,  196,   19,  241,  219,  220,  216,
- /*  1360 */   262,  266,  101,  267,  196,  314,  315,  211,  212,   25,
- /*  1370 */   219,  220,  219,  220,  196,   19,  196,  219,  220,  147,
- /*  1380 */    44,   45,  196,   47,   48,   49,   50,   51,   52,   53,
- /*  1390 */    54,   55,   56,   57,   58,  196,  135,  219,  220,  219,
- /*  1400 */   220,   45,  117,   47,   48,   49,   50,   51,   52,   53,
- /*  1410 */    54,   55,   56,   57,   58,  301,  302,  247,  219,  220,
- /*  1420 */    25,  235,  196,  247,  260,  261,  165,   25,  258,  151,
- /*  1430 */   152,  196,  196,  196,  258,  196,  196,  152,  295,  196,
- /*  1440 */   104,  105,  106,  107,  108,  109,  110,  111,  112,  113,
- /*  1450 */   114,  115,   60,  196,  219,  220,  219,  220,  219,  220,
- /*  1460 */   104,  105,  106,  107,  108,  109,  110,  111,  112,  113,
- /*  1470 */   114,  115,   47,  259,  247,  196,  219,  220,   22,   23,
- /*  1480 */    19,   20,  196,   22,  196,  258,  196,  191,  144,  193,
- /*  1490 */    23,   19,   25,  196,  198,  196,  200,   36,  219,  220,
- /*  1500 */   108,  109,  196,  207,  196,  219,  220,  219,  220,  117,
- /*  1510 */   118,  119,  120,  196,  122,  120,  219,  220,  219,  220,
- /*  1520 */   196,   60,  130,  117,  247,  219,  220,  219,  220,   24,
- /*  1530 */   160,  196,  162,   72,  196,  258,  219,  220,  242,  243,
- /*  1540 */   145,  196,  117,   82,  196,  247,  144,  155,  196,  157,
- /*  1550 */   196,  255,  146,  257,  219,  220,  258,  219,  220,  103,
- /*  1560 */    22,  196,   24,  102,  219,  220,  270,  219,  220,  108,
- /*  1570 */   109,  219,  220,  219,  220,   23,   23,  116,   25,  118,
- /*  1580 */   119,  120,  196,  196,  123,  196,  137,  196,  321,  196,
- /*  1590 */   118,  142,   23,   22,   25,   60,  300,   19,   20,  131,
- /*  1600 */    22,  140,  141,  122,  123,  219,  220,  196,  219,  220,
- /*  1610 */   219,  220,  219,  220,   36,   19,  155,  156,  157,  158,
- /*  1620 */   159,  239,  154,  131,   23,  123,   25,   49,  196,  196,
- /*  1630 */   219,  220,  196,   62,   23,  133,   25,  196,   60,  196,
- /*  1640 */   196,   23,  196,   25,  196,  184,  154,  196,  143,  196,
- /*  1650 */    72,  219,  220,   60,  119,  219,  220,   23,  196,   25,
- /*  1660 */   219,  220,  219,  220,   86,  219,  220,  219,  220,   91,
- /*  1670 */   219,  220,   23,   60,   25,   23,  196,   25,    7,    8,
- /*  1680 */   102,   23,  196,   25,   84,   85,  108,  109,  292,   19,
- /*  1690 */    20,   23,   22,   25,  116,   99,  118,  119,  120,  147,
- /*  1700 */   196,  123,   23,   23,   25,   25,   36,   23,   23,   25,
- /*  1710 */    25,  155,  119,  157,  155,   23,  157,   25,  196,  196,
- /*  1720 */   196,  196,  196,  196,  196,  196,  196,  245,  291,  259,
- /*  1730 */    60,  217,  119,  155,  156,  157,  158,  159,  259,  246,
- /*  1740 */   194,  299,   72,  259,  259,  271,  275,  248,  271,  249,
- /*  1750 */   296,  275,  249,  275,  248,  296,   86,  223,  275,  222,
- /*  1760 */   228,   91,  184,  232,  222,  222,  248,  252,  252,  199,
- /*  1770 */   263,  263,  102,  263,  263,  284,   61,  203,  108,  109,
- /*  1780 */   143,   19,   20,  203,   22,  246,  116,  299,  118,  119,
- /*  1790 */   120,   38,  203,  123,  299,  297,  153,  152,   36,  287,
- /*  1800 */    22,   43,  237,   18,  240,  203,  297,  240,  240,  276,
- /*  1810 */   274,   18,  240,  151,  202,  249,  276,  276,  274,  237,
- /*  1820 */   237,  202,   60,  203,  249,  155,  156,  157,  158,  159,
- /*  1830 */   249,   63,  160,  249,   72,  203,   22,  202,  224,  294,
- /*  1840 */   293,  203,  202,  117,  203,  224,  202,  221,   86,  221,
- /*  1850 */   221,   65,  230,   91,  184,   22,  128,  227,  227,   24,
- /*  1860 */   224,  167,  223,  221,  102,  315,  115,  221,  307,  221,
- /*  1870 */   108,  109,  221,  286,  286,   92,  203,  230,  116,  224,
- /*  1880 */   118,  119,  120,  320,   83,  123,  269,  150,  147,   22,
- /*  1890 */    19,   20,  269,   22,  203,  160,  320,  281,  283,  149,
- /*  1900 */   148,   25,  205,  253,  250,  252,   13,   36,  251,  253,
- /*  1910 */   249,  197,    6,  197,  195,  195,  195,  155,  156,  157,
- /*  1920 */   158,  159,    0,    1,    2,  216,  216,    5,  210,  305,
- /*  1930 */   305,   60,   10,   11,   12,   13,   14,  210,  216,   17,
- /*  1940 */   216,  216,  225,   72,  210,    4,  184,  217,  225,  217,
- /*  1950 */     3,   22,   30,   15,   32,   16,   23,   23,  141,  153,
- /*  1960 */   132,  302,   40,  144,   20,   25,  146,   16,    1,  144,
- /*  1970 */   132,  132,   62,  102,   37,  153,  132,   54,   54,  108,
- /*  1980 */   109,   54,   54,  118,   34,   24,    1,  116,    5,  118,
- /*  1990 */   119,  120,   22,   71,  123,  117,   25,  163,   41,   19,
- /*  2000 */    20,   79,   22,  143,   82,   69,   76,  117,   24,   20,
- /*  2010 */    19,   69,  133,  142,  127,   22,   36,   68,   22,   22,
- /*  2020 */    68,   23,  100,   22,   60,   22,  155,  156,  157,  158,
- /*  2030 */   159,   24,   28,   98,   68,   23,   37,  151,   22,   34,
- /*  2040 */    60,   23,   23,  143,   23,   25,   22,   99,   23,   23,
- /*  2050 */   118,   34,   72,   22,  145,  184,   34,  135,   25,   87,
- /*  2060 */    22,   34,  140,  141,   34,   89,   34,   44,   76,   94,
- /*  2070 */    76,   34,   23,   25,   24,   34,   25,   23,   23,   23,
- /*  2080 */    23,   22,  102,   25,   23,   25,  164,  144,  108,  109,
- /*  2090 */   144,   22,   11,   22,   22,   22,  116,   23,  118,  119,
- /*  2100 */   120,    1,    2,  123,   22,    5,   23,   15,  143,   25,
- /*  2110 */    10,   11,   12,   13,   14,  137,  143,   17,   25,    5,
- /*  2120 */   143,   23,  142,    1,   10,   11,   12,   13,   14,    1,
- /*  2130 */    30,   17,   32,  322,  322,  155,  156,  157,  158,  159,
- /*  2140 */    40,  322,  322,  322,   30,  322,   32,  322,  322,  322,
- /*  2150 */   322,  322,  322,  322,   40,  322,  322,  322,  322,  322,
- /*  2160 */   322,  322,  322,  322,  184,  322,  322,  322,  322,  322,
- /*  2170 */   322,   71,  322,  322,  322,  322,  322,  322,  322,   79,
- /*  2180 */   322,  322,   82,  322,  322,   71,  322,  322,  322,  322,
- /*  2190 */   322,  322,  322,   79,  322,  322,   82,  322,  322,  322,
- /*  2200 */   100,  322,  322,  322,  322,  322,  322,  322,  322,  322,
- /*  2210 */   322,  322,  322,  322,  100,  322,  322,  322,  322,  322,
- /*  2220 */   322,  322,  322,  322,  322,  322,  322,  322,  322,  322,
- /*  2230 */   322,  322,  322,  322,  322,  135,  322,  322,  322,  322,
- /*  2240 */   140,  141,  322,  322,  322,  322,  322,  322,  322,  135,
- /*  2250 */   322,  322,  322,  322,  140,  141,  322,  322,  322,  322,
- /*  2260 */   322,  322,  322,  322,  164,  322,  322,  322,  322,  322,
- /*  2270 */   322,  322,  322,  322,  322,  322,  322,  322,  164,  322,
- /*  2280 */   322,  322,  322,  322,  322,  322,  322,  322,  322,  322,
- /*  2290 */   322,  322,  322,  322,  322,  322,  322,  322,  322,  322,
- /*  2300 */   322,  322,  322,  322,  322,  322,  322,  322,  322,  322,
- /*  2310 */   322,  322,  322,  322,  322,  322,  322,  322,  188,  188,
- /*  2320 */   188,  188,  188,  188,  188,  188,  188,  188,  188,  188,
- /*  2330 */   188,  188,  188,  188,  188,  188,  188,  188,  188,  188,
- /*  2340 */   188,  188,  188,  188,  188,  188,  188,  188,  188,  188,
- /*  2350 */   188,  188,  188,  188,  188,  188,  188,  188,  188,  188,
- /*  2360 */   188,  188,  188,  188,  188,  188,  188,  188,  188,  188,
- /*  2370 */   188,  188,  188,  188,  188,  188,  188,  188,  188,  188,
- /*  2380 */   188,  188,  188,  188,  188,  188,  188,  188,  188,  188,
- /*  2390 */   188,  188,  188,  188,  188,  188,  188,  188,  188,  188,
- /*  2400 */   188,  188,  188,  188,  188,  188,  188,  188,  188,  188,
- /*  2410 */   188,  188,  188,  188,  188,  188,  188,  188,  188,  188,
- /*  2420 */   188,  188,  188,  188,  188,  188,  188,  188,  188,  188,
- /*  2430 */   188,  188,  188,  188,  188,  188,  188,  188,  188,  188,
- /*  2440 */   188,  188,  188,  188,  188,  188,  188,  188,  188,  188,
- /*  2450 */   188,  188,  188,  188,  188,  188,  188,  188,  188,  188,
- /*  2460 */   188,  188,  188,  188,  188,  188,  188,
+ /*     0 */   346,  312,  313,  314,  350,  218,  260,  261,  210,  211,
+ /*    10 */   212,  213,  214,  215,  212,  213,  214,  215,  220,   19,
+ /*    20 */   222,  332,  220,  241,  222,   25,  218,  229,  241,  242,
+ /*    30 */   218,  229,  312,  313,  314,  240,  229,   37,  218,   39,
+ /*    40 */   228,   39,  230,  248,  236,  237,   46,   47,   48,   39,
+ /*    50 */    50,   51,   52,   53,   54,   55,   56,   57,   58,   59,
+ /*    60 */    60,   61,  264,  265,  218,  267,  264,  265,  281,  267,
+ /*    70 */   218,  264,  265,   73,  267,   19,   20,  257,   22,   23,
+ /*    80 */   282,  283,  218,  238,  282,  283,   63,  241,  242,  282,
+ /*    90 */   283,   63,   36,  241,  242,   22,  289,  290,  238,  301,
+ /*   100 */   218,   22,  218,  301,   76,  241,  242,  107,  108,  109,
+ /*   110 */   110,  111,  112,  113,  114,  115,  116,  117,  118,   63,
+ /*   120 */   256,  218,   85,  241,  242,  241,  242,  281,  118,  218,
+ /*   130 */   322,   75,  334,  281,  111,  112,  334,   37,   65,   39,
+ /*   140 */   294,   85,   63,  120,  121,  122,  123,  218,  125,  121,
+ /*   150 */   122,  123,  264,  265,  308,  267,  133,  218,  235,  236,
+ /*   160 */   237,  105,  125,  163,  218,  218,  238,  111,  112,  324,
+ /*   170 */   282,  283,   63,  218,  329,  119,  218,  121,  122,  123,
+ /*   180 */   241,  242,  126,  146,  229,  148,  149,  241,  242,  329,
+ /*   190 */   218,  168,  263,  170,  310,  311,  241,  242,  226,  241,
+ /*   200 */   242,  122,  146,  231,  148,  149,   25,  107,  108,  109,
+ /*   210 */   110,  111,  112,  113,  114,  115,  116,  117,  118,  264,
+ /*   220 */   265,   23,  267,   25,  168,  169,  170,  171,  172,  173,
+ /*   230 */   121,  122,  123,  351,  352,  218,  281,  282,  283,  281,
+ /*   240 */   312,  313,  314,   37,   19,   39,  343,  344,  231,  294,
+ /*   250 */   264,  265,  294,  267,  198,  199,   31,  201,  202,  203,
+ /*   260 */   204,  205,   37,  308,   39,  156,  308,   42,  282,  283,
+ /*   270 */   241,   46,   47,   48,   19,   50,   51,   52,   53,   54,
+ /*   280 */    55,   56,   57,   58,   59,   60,   61,  340,  270,  342,
+ /*   290 */   351,  352,   37,   63,   39,  133,  134,  351,  280,  353,
+ /*   300 */    39,   46,   47,   48,  241,   50,   51,   52,   53,   54,
+ /*   310 */    55,   56,   57,   58,   59,   60,   61,  111,  112,  113,
+ /*   320 */   114,  115,  116,  117,  118,  218,   19,  146,  218,  148,
+ /*   330 */   149,   24,  107,  108,  109,  110,  111,  112,  113,  114,
+ /*   340 */   115,  116,  117,  118,   11,   90,   63,   92,  241,  242,
+ /*   350 */   152,  121,  122,  123,  255,  146,   19,  148,  149,   76,
+ /*   360 */    23,  218,  107,  108,  109,  110,  111,  112,  113,  114,
+ /*   370 */   115,  116,  117,  118,   37,  293,   39,  116,  117,  118,
+ /*   380 */   298,  218,   19,   46,   47,   48,  156,   50,   51,   52,
+ /*   390 */    53,   54,   55,   56,   57,   58,   59,   60,   61,   63,
+ /*   400 */    37,   26,   39,   66,  121,  122,  123,  100,  218,   46,
+ /*   410 */    47,   48,  218,   50,   51,   52,   53,   54,   55,   56,
+ /*   420 */    57,   58,   59,   60,   61,  118,  346,   63,   22,   66,
+ /*   430 */   350,  124,  125,  126,  127,  128,  129,  130,   63,   19,
+ /*   440 */    20,  218,   22,  136,  107,  108,  109,  110,  111,  112,
+ /*   450 */   113,  114,  115,  116,  117,  118,   36,  121,  122,  123,
+ /*   460 */    50,   51,   52,   53,  241,  242,  133,  134,  229,   63,
+ /*   470 */   107,  108,  109,  110,  111,  112,  113,  114,  115,  116,
+ /*   480 */   117,  118,  265,   63,  267,  121,  122,  123,  124,  293,
+ /*   490 */   218,  127,  128,  129,  298,   75,  121,  122,  123,  282,
+ /*   500 */   283,  137,  166,  264,  265,   85,  267,  124,  345,  346,
+ /*   510 */   127,  128,  129,  350,  248,  321,  250,  154,  260,  261,
+ /*   520 */   137,  282,  283,  218,  258,  105,  244,  121,  122,  123,
+ /*   530 */   218,  111,  112,   37,  311,   39,  126,   80,  218,  119,
+ /*   540 */   218,  121,  122,  123,   19,   19,  126,  151,   91,  153,
+ /*   550 */    93,   80,  218,   96,   58,   59,   60,   61,   62,  287,
+ /*   560 */   288,  241,  242,   37,   93,   39,  146,   96,  148,  149,
+ /*   570 */   236,  237,   46,   47,   48,  263,   50,   51,   52,   53,
+ /*   580 */    54,   55,   56,   57,   58,   59,   60,   61,  168,  169,
+ /*   590 */   170,  171,  172,  173,  312,  313,  314,   71,  244,   63,
+ /*   600 */   218,  281,   63,  107,  108,  109,  110,  111,  112,  113,
+ /*   610 */   114,  115,  116,  117,  118,  158,   80,  218,  198,  199,
+ /*   620 */    77,  201,  202,  203,  204,  205,  218,   91,   85,   93,
+ /*   630 */    22,   25,   96,  107,  108,  109,  110,  111,  112,  113,
+ /*   640 */   114,  115,  116,  117,  118,   19,  121,   23,  266,   25,
+ /*   650 */    24,  218,   85,  218,   24,   22,  322,  121,  122,  123,
+ /*   660 */   121,  122,  123,   37,   77,   39,  312,  313,  314,  218,
+ /*   670 */    19,   63,   46,   47,   48,  132,   50,   51,   52,   53,
+ /*   680 */    54,   55,   56,   57,   58,   59,   60,   61,   37,  146,
+ /*   690 */    39,  148,  149,   63,  158,  296,   63,   46,   47,   48,
+ /*   700 */    23,   50,   51,   52,   53,   54,   55,   56,   57,   58,
+ /*   710 */    59,   60,   61,  146,  263,  148,  149,   19,  113,  132,
+ /*   720 */   133,  134,  340,  218,  342,  223,   37,  218,   39,  121,
+ /*   730 */   122,  123,  297,  107,  108,  109,  110,  111,  112,  113,
+ /*   740 */   114,  115,  116,  117,  118,  140,  141,   58,   59,   60,
+ /*   750 */    61,  218,  122,   19,  121,  122,  123,   23,  107,  108,
+ /*   760 */   109,  110,  111,  112,  113,  114,  115,  116,  117,  118,
+ /*   770 */   164,   37,  263,   39,  241,  242,  152,   19,  345,  346,
+ /*   780 */    46,   47,   48,  350,   50,   51,   52,   53,   54,   55,
+ /*   790 */    56,   57,   58,   59,   60,   61,  107,  108,  109,  110,
+ /*   800 */   111,  112,  113,  114,  115,  116,  117,  118,   22,   23,
+ /*   810 */   218,   25,   22,  161,  281,  218,  165,   22,  120,  121,
+ /*   820 */    22,  319,  218,  337,  338,  323,  304,  294,  151,   37,
+ /*   830 */   153,   39,  180,  241,  242,  231,   19,  218,  241,  242,
+ /*   840 */    23,  107,  108,  109,  110,  111,  112,  113,  114,  115,
+ /*   850 */   116,  117,  118,   63,   37,  157,   39,  253,   63,  255,
+ /*   860 */   218,   63,   19,   46,   47,   48,   23,   50,   51,   52,
+ /*   870 */    53,   54,   55,   56,   57,   58,   59,   60,   61,  121,
+ /*   880 */    37,  218,   39,  241,  242,   22,   23,   25,   25,   46,
+ /*   890 */    47,   48,  106,   50,   51,   52,   53,   54,   55,   56,
+ /*   900 */    57,   58,   59,   60,   61,  113,  114,  115,  116,  117,
+ /*   910 */   118,  121,  122,  123,  218,  218,  121,  122,  123,  121,
+ /*   920 */   122,  123,   16,  281,  107,  108,  109,  110,  111,  112,
+ /*   930 */   113,  114,  115,  116,  117,  118,  294,  218,  241,  242,
+ /*   940 */   235,  236,  237,  218,   19,  155,  181,  182,   23,   22,
+ /*   950 */   107,  108,  109,  110,  111,  112,  113,  114,  115,  116,
+ /*   960 */   117,  118,   37,   63,   39,  218,  241,  242,  218,  106,
+ /*   970 */    19,   46,   47,   48,   23,   50,   51,   52,   53,   54,
+ /*   980 */    55,   56,   57,   58,   59,   60,   61,   81,   37,   83,
+ /*   990 */    39,  229,  218,  297,  218,  292,  293,   46,   47,   48,
+ /*  1000 */   218,   50,   51,   52,   53,   54,   55,   56,   57,   58,
+ /*  1010 */    59,   60,   61,  113,   31,  241,  242,  241,  242,  218,
+ /*  1020 */   158,  121,  122,  123,  218,   42,  264,  265,  218,  267,
+ /*  1030 */   256,  218,  107,  108,  109,  110,  111,  112,  113,  114,
+ /*  1040 */   115,  116,  117,  118,  282,  283,  296,  241,  242,  122,
+ /*  1050 */   303,   15,   19,  218,  241,  242,   23,  281,  107,  108,
+ /*  1060 */   109,  110,  111,  112,  113,  114,  115,  116,  117,  118,
+ /*  1070 */    37,  218,   39,  263,  111,  112,  241,  242,   19,   46,
+ /*  1080 */    47,   48,   23,   50,   51,   52,   53,   54,   55,   56,
+ /*  1090 */    57,   58,   59,   60,   61,  168,   37,  170,   39,  229,
+ /*  1100 */    64,  218,  218,  218,  303,   46,   47,   48,  271,   50,
+ /*  1110 */    51,   52,   53,   54,   55,   56,   57,   58,   59,   60,
+ /*  1120 */    61,  284,  316,  218,  241,  242,  241,  242,  233,  234,
+ /*  1130 */   203,  168,  218,  170,  264,  265,   23,  267,   25,  256,
+ /*  1140 */   107,  108,  109,  110,  111,  112,  113,  114,  115,  116,
+ /*  1150 */   117,  118,  282,  283,  276,  241,  242,  279,  218,  218,
+ /*  1160 */    19,  235,  236,  237,   23,  218,  107,  108,  109,  110,
+ /*  1170 */   111,  112,  113,  114,  115,  116,  117,  118,   37,   63,
+ /*  1180 */    39,  241,  242,  218,   70,  218,   19,   46,   47,   48,
+ /*  1190 */   309,   50,   51,   52,   53,   54,   55,   56,   57,   58,
+ /*  1200 */    59,   60,   61,   89,   37,  218,   39,  229,  303,  218,
+ /*  1210 */   263,  218,   98,   46,   47,   48,  218,   50,   51,   52,
+ /*  1220 */    53,   54,   55,   56,   57,   58,   59,   60,   61,  348,
+ /*  1230 */   349,  309,  241,  242,  241,  242,  123,  218,  122,  241,
+ /*  1240 */   242,  218,  264,  265,  303,  267,  218,  256,  107,  108,
+ /*  1250 */   109,  110,  111,  112,  113,  114,  115,  116,  117,  118,
+ /*  1260 */   282,  283,   22,   23,  241,  242,  218,  218,   19,  156,
+ /*  1270 */   348,  349,   23,  159,  107,  108,  109,  110,  111,  112,
+ /*  1280 */   113,  114,  115,  116,  117,  118,   37,  218,   39,  241,
+ /*  1290 */   242,  235,  236,  237,   19,   46,   47,   48,   23,   50,
+ /*  1300 */    51,   52,   53,   54,   55,   56,   57,   58,   59,   60,
+ /*  1310 */    61,  344,   37,  218,   39,  229,  218,  132,  133,  134,
+ /*  1320 */   218,   46,   47,   48,  218,   50,   51,   52,   53,   54,
+ /*  1330 */    55,   56,   57,   58,   59,   60,   61,  288,   19,  241,
+ /*  1340 */   242,  218,  175,  241,  242,  218,  106,  241,  242,  218,
+ /*  1350 */   264,  265,  257,  267,  256,  218,  107,  108,  109,  110,
+ /*  1360 */   111,  112,  113,  114,  115,  116,  117,  118,  282,  283,
+ /*  1370 */    22,   23,  241,  242,  218,  218,   19,  218,  241,  242,
+ /*  1380 */    23,  218,  107,  108,  109,  110,  111,  112,  113,  114,
+ /*  1390 */   115,  116,  117,  118,   37,  218,   39,  241,  242,  218,
+ /*  1400 */   241,  242,   19,   46,   47,   48,   23,   50,   51,   52,
+ /*  1410 */    53,   54,   55,   56,   57,   58,   59,   60,   61,  296,
+ /*  1420 */    37,  102,   39,  229,  297,  218,  218,  218,  218,   46,
+ /*  1430 */    47,   48,  218,   50,   51,   52,   53,   54,   55,   56,
+ /*  1440 */    57,   58,   59,   60,   61,   22,  140,  141,  241,  242,
+ /*  1450 */   144,  241,  242,  296,  106,  241,  242,  218,  264,  265,
+ /*  1460 */   297,  267,  265,  256,  107,  108,  109,  110,  111,  112,
+ /*  1470 */   113,  114,  115,  116,  117,  118,  282,  283,  297,  282,
+ /*  1480 */   283,   25,  218,  218,   19,  218,   22,  218,   24,  218,
+ /*  1490 */   107,  108,  109,  110,  111,  112,  113,  114,  115,  116,
+ /*  1500 */   117,  118,   37,  218,   39,  297,  241,  242,  241,  242,
+ /*  1510 */    19,   46,   47,   48,   23,   50,   51,   52,   53,   54,
+ /*  1520 */    55,   56,   57,   58,   59,   60,   61,   63,   37,   22,
+ /*  1530 */    39,  229,  346,  218,  111,  112,  350,   46,   47,   48,
+ /*  1540 */   218,   50,   51,   52,   53,   54,   55,   56,   57,   58,
+ /*  1550 */    59,   60,   61,    7,    8,    9,  241,  242,  218,   19,
+ /*  1560 */   296,  132,  133,  134,   57,  296,  264,  265,   25,  267,
+ /*  1570 */   218,  256,  107,  108,  109,  110,  111,  112,  113,  114,
+ /*  1580 */   115,  116,  117,  118,  282,  283,  122,  131,  266,  218,
+ /*  1590 */    50,  218,   19,  241,  242,  218,   22,   24,  107,  108,
+ /*  1600 */   109,  110,  111,  112,  113,  114,  115,  116,  117,  118,
+ /*  1610 */    37,   23,   39,   25,  241,  242,  174,   19,  176,   46,
+ /*  1620 */    47,   48,  218,   50,   51,   52,   53,   54,   55,   56,
+ /*  1630 */    57,   58,   59,   60,   61,   37,  296,   39,  346,  229,
+ /*  1640 */   233,  234,  350,  266,   46,   47,   48,  251,   50,   51,
+ /*  1650 */    52,   53,   54,   55,   56,   57,   58,   59,   60,   61,
+ /*  1660 */   120,  218,  340,   29,  342,  200,  123,   33,  233,  234,
+ /*  1670 */   266,  218,  218,  230,  264,  265,  136,  267,  218,   22,
+ /*  1680 */   107,  108,  109,  110,  111,  112,  113,  114,  115,  116,
+ /*  1690 */   117,  118,  282,  283,  241,  242,  140,  141,  218,  156,
+ /*  1700 */    19,  241,  242,   69,  218,  107,  108,  109,  110,  111,
+ /*  1710 */   112,  113,  114,  115,  116,  117,  118,  340,   37,  342,
+ /*  1720 */    39,  335,  336,  289,  290,   19,  218,   46,   47,   48,
+ /*  1730 */    24,   50,   51,   52,   53,   54,   55,   56,   57,   58,
+ /*  1740 */    59,   60,   61,   37,  340,   39,  342,  218,  218,  241,
+ /*  1750 */   242,  346,   46,   47,   48,  350,   50,   51,   52,   53,
+ /*  1760 */    54,   55,   56,   57,   58,   59,   60,   61,  271,   21,
+ /*  1770 */   241,  242,  104,  175,  271,  164,  165,  134,  218,  139,
+ /*  1780 */   206,  284,  142,  162,  163,  256,   50,  284,  107,  108,
+ /*  1790 */   109,  110,  111,  112,  113,  114,  115,  116,  117,  118,
+ /*  1800 */    63,  241,  242,  251,  218,  120,  138,  150,   19,   20,
+ /*  1810 */   167,   22,  218,  107,  108,  109,  110,  111,  112,  113,
+ /*  1820 */   114,  115,  116,  117,  118,   36,  218,  241,  242,   24,
+ /*  1830 */    12,  218,   84,   12,  251,  241,  242,  229,  218,   16,
+ /*  1840 */    25,   52,  157,  162,   35,   27,  218,  179,   27,  241,
+ /*  1850 */   242,  213,   63,  215,  241,  242,  120,  218,  220,  122,
+ /*  1860 */   222,  241,  242,   45,   75,  105,   45,  229,   63,  241,
+ /*  1870 */   242,   25,  264,  265,  218,  267,  128,   63,   89,   70,
+ /*  1880 */     7,    8,  122,   94,  309,   67,  126,   78,   67,  281,
+ /*  1890 */   282,  283,  218,  218,  105,   77,   25,  241,  242,   25,
+ /*  1900 */   111,  112,  264,  265,   81,  267,   83,  218,  119,  281,
+ /*  1910 */   121,  122,  123,  271,   19,  126,  241,  242,  271,  105,
+ /*  1920 */   282,  283,  218,  348,  349,  177,  284,  122,  168,  169,
+ /*  1930 */   170,  284,   37,  120,   39,  121,  122,  281,   23,  301,
+ /*  1940 */   126,   46,   47,   48,  135,   50,   51,   52,   53,   54,
+ /*  1950 */    55,   56,   57,   58,   59,   60,   61,  168,  169,  170,
+ /*  1960 */   171,  172,  173,  203,  204,  205,  271,  271,   23,  154,
+ /*  1970 */    25,  126,  334,  218,   22,  168,   24,  170,  165,  284,
+ /*  1980 */   284,  136,  168,  169,  170,  218,  229,  198,  199,   25,
+ /*  1990 */   201,  202,  203,  204,  205,  134,  241,  242,  152,  168,
+ /*  2000 */   177,  170,  107,  108,  109,  110,  111,  112,  113,  114,
+ /*  2010 */   115,  116,  117,  118,   19,   24,  291,  203,  204,  205,
+ /*  2020 */   140,  264,  265,  143,  267,  154,  152,   23,  167,   25,
+ /*  2030 */   218,   23,   37,   25,   39,  218,  281,  125,  126,  282,
+ /*  2040 */   283,   46,   47,   48,   80,   50,   51,   52,   53,   54,
+ /*  2050 */    55,   56,   57,   58,   59,   60,   61,   93,  241,  242,
+ /*  2060 */    96,  304,  218,  285,   23,  218,   25,  218,  153,  218,
+ /*  2070 */    19,   20,  218,   22,  218,  218,   23,  218,   25,   23,
+ /*  2080 */    23,   25,   25,   87,   88,  241,  242,   36,  241,  242,
+ /*  2090 */   241,  242,  241,  242,  218,  241,  242,  241,  242,  218,
+ /*  2100 */   241,  242,  107,  108,  109,  110,  111,  112,  113,  114,
+ /*  2110 */   115,  116,  117,  118,   63,   25,  355,  241,  242,  218,
+ /*  2120 */    23,  218,   25,  218,   63,  218,   75,  218,   23,  218,
+ /*  2130 */    25,  218,  218,   23,  218,   25,  218,   63,   63,  261,
+ /*  2140 */    89,  150,  241,  242,  218,   94,  241,  242,  241,  242,
+ /*  2150 */   241,  242,  241,  242,  241,  242,  105,  241,  242,  241,
+ /*  2160 */   242,  218,  111,  112,  218,  218,  140,  241,  242,  143,
+ /*  2170 */   119,  218,  121,  122,  123,  218,  218,  126,  218,   23,
+ /*  2180 */   218,   25,  286,  122,  241,  242,  218,  241,  242,  218,
+ /*  2190 */    19,   20,  218,   22,  241,  242,  122,  122,  241,  242,
+ /*  2200 */   218,  241,  242,  241,  242,  218,  218,   36,  218,   23,
+ /*  2210 */   218,   25,  218,  326,  325,  241,  242,  285,  295,  168,
+ /*  2220 */   169,  170,  171,  172,  173,   23,  295,   25,  241,  242,
+ /*  2230 */   280,  241,  242,  285,   63,  241,  242,  239,  218,   23,
+ /*  2240 */   218,   25,  152,  218,  285,   23,   75,   25,  216,  198,
+ /*  2250 */   199,  302,  201,  202,  203,  204,  205,  333,  272,  330,
+ /*  2260 */    89,  241,  242,  241,  242,   94,  241,  242,  302,   23,
+ /*  2270 */    23,   25,   25,   23,  273,   25,  105,   23,   23,   25,
+ /*  2280 */    25,  306,  111,  112,   23,  306,   25,  306,  273,  306,
+ /*  2290 */   119,  272,  121,  122,  123,  330,   19,  126,  254,  245,
+ /*  2300 */   250,  268,  244,  244,  244,  292,  292,  286,  292,  286,
+ /*  2310 */   292,  300,  277,  277,   37,  278,   39,  318,  357,  292,
+ /*  2320 */   278,  278,  221,   64,   47,   48,  333,   50,   51,   52,
+ /*  2330 */    53,   54,   55,   56,   57,   58,   59,   60,   61,  168,
+ /*  2340 */   169,  170,  171,  172,  173,  272,  150,  225,  225,   41,
+ /*  2350 */   333,  225,  321,  166,   19,   20,  165,   22,   22,  331,
+ /*  2360 */   331,   46,  307,  259,   18,  262,  225,  305,  262,  198,
+ /*  2370 */   199,   36,  201,  202,  203,  204,  205,  262,  262,   18,
+ /*  2380 */   273,  224,  164,  307,  107,  108,  109,  110,  111,  112,
+ /*  2390 */   113,  114,  115,  116,  117,  118,   19,  273,   63,  307,
+ /*  2400 */   305,  259,  273,  259,  273,  225,  224,  174,  328,   66,
+ /*  2410 */    75,  327,   22,  225,   37,  246,   39,  224,  246,  225,
+ /*  2420 */   225,  224,  224,  120,  243,   48,  243,   50,   51,   52,
+ /*  2430 */    53,   54,   55,   56,   57,   58,   59,   60,   61,   68,
+ /*  2440 */   105,  252,  243,   22,  131,   22,  111,  112,  245,  249,
+ /*  2450 */   249,  246,  243,  243,  119,  243,  121,  122,  123,  252,
+ /*  2460 */   243,  126,  181,  349,  356,   24,   19,   20,  341,   22,
+ /*  2470 */   118,  320,  320,  246,  225,   95,  141,  158,  161,  354,
+ /*  2480 */    22,  277,  354,   36,  107,  108,  109,  110,  111,  112,
+ /*  2490 */   113,  114,  115,  116,  117,  118,  276,  225,   86,  315,
+ /*  2500 */   174,  277,  317,  168,  169,  170,  171,  172,  173,  145,
+ /*  2510 */    63,  269,  299,  299,  277,  160,  275,  159,  274,  356,
+ /*  2520 */   356,  273,   75,  356,  356,   25,  227,   13,  219,  219,
+ /*  2530 */     6,  217,  232,  198,  199,  217,  201,  202,  203,  204,
+ /*  2540 */   205,  217,  238,  238,  238,  339,    4,  339,  232,  238,
+ /*  2550 */   238,  336,  105,  232,  247,    3,   22,   16,  111,  112,
+ /*  2560 */   113,  239,  239,   15,  149,  166,  119,  247,  121,  122,
+ /*  2570 */   123,  135,   23,  126,   23,   25,  154,   20,   19,   20,
+ /*  2580 */    16,   22,  157,    1,  154,  135,  135,   65,   57,   57,
+ /*  2590 */   166,  135,   57,   40,   57,   36,  121,   34,   24,    1,
+ /*  2600 */     5,   22,  120,  177,   79,   72,   25,  150,   72,   44,
+ /*  2610 */   120,   24,   20,   19,  136,  168,  169,  170,  171,  172,
+ /*  2620 */   173,  130,   63,   22,   22,   71,   22,   71,   23,   22,
+ /*  2630 */    63,  101,   24,   22,   75,   38,   40,   28,  158,   71,
+ /*  2640 */    34,  164,   22,  147,   23,  198,  199,   23,  201,  202,
+ /*  2650 */   203,  204,  205,   23,   22,   22,  153,  102,  150,   22,
+ /*  2660 */   150,   23,   22,   22,  105,   23,   22,   22,  121,   23,
+ /*  2670 */   111,  112,   23,   34,   22,  156,   92,   34,  119,   79,
+ /*  2680 */   121,  122,  123,   90,   34,  126,   97,   34,   34,   79,
+ /*  2690 */    19,   20,   34,   22,   47,   23,   22,   24,  154,  140,
+ /*  2700 */    25,   23,   25,   23,   23,   23,   22,   36,   25,   23,
+ /*  2710 */    34,   23,  154,   23,   25,   23,   22,   22,   22,   22,
+ /*  2720 */   154,   23,   11,   23,   25,   22,   22,  168,  169,  170,
+ /*  2730 */   171,  172,  173,   25,   63,   22,   22,   22,  150,   23,
+ /*  2740 */    23,   22,  170,   23,   23,   38,   75,  144,   38,  150,
+ /*  2750 */    38,   23,   25,  122,   23,   15,   38,  198,  199,    1,
+ /*  2760 */   201,  202,  203,  204,  205,  150,    1,  358,  358,  358,
+ /*  2770 */   358,  358,  358,  358,  358,  358,  105,  358,  358,  358,
+ /*  2780 */   358,  358,  111,  112,  358,  358,  358,  358,  358,  358,
+ /*  2790 */   119,  358,  121,  122,  123,  358,  358,  126,  358,  358,
+ /*  2800 */   358,  358,   19,   20,  358,   22,  358,  358,  358,  358,
+ /*  2810 */   358,  140,  358,  358,  358,  358,  358,  358,  358,   36,
+ /*  2820 */   358,  358,  358,  358,  358,  358,  358,  358,  358,  358,
+ /*  2830 */   358,  358,  358,  358,  358,  358,  358,  358,  358,  168,
+ /*  2840 */   169,  170,  171,  172,  173,  358,   63,  358,  358,  358,
+ /*  2850 */   358,  358,  358,  358,  358,  358,  358,  358,   75,  358,
+ /*  2860 */   358,  358,  358,  358,  358,  358,  358,  358,  358,  198,
+ /*  2870 */   199,  358,  201,  202,  203,  204,  205,  358,  358,  358,
+ /*  2880 */   358,  358,  358,  358,  358,  358,  358,  358,  105,  358,
+ /*  2890 */   358,  358,  358,  358,  111,  112,  358,  358,  358,  358,
+ /*  2900 */   358,  358,  119,  358,  121,  122,  123,  358,  358,  126,
+ /*  2910 */   358,  358,  358,  358,   19,   20,  358,   22,  358,  358,
+ /*  2920 */   358,  358,  358,  358,  358,  358,  358,  358,  358,  358,
+ /*  2930 */   358,   36,  358,  358,  358,  358,  358,  358,  358,  358,
+ /*  2940 */   358,  358,  358,  358,  358,  358,  358,  358,  358,  358,
+ /*  2950 */   358,  168,  169,  170,  171,  172,  173,  358,   63,  358,
+ /*  2960 */   358,  358,  358,  358,  358,  358,  358,  358,  358,  358,
+ /*  2970 */    75,  358,  358,  358,  358,  358,  358,  358,  358,  358,
+ /*  2980 */   358,  198,  199,  358,  201,  202,  203,  204,  205,  358,
+ /*  2990 */   358,  358,  358,  358,  358,  358,  358,  358,  358,  358,
+ /*  3000 */   105,  358,  358,  358,  358,  358,  111,  112,  358,  358,
+ /*  3010 */   358,  358,  358,  358,  119,  358,  121,  122,  123,  358,
+ /*  3020 */   358,  126,  358,  358,  358,  358,  358,  358,  358,  358,
+ /*  3030 */   358,  358,  358,  358,  358,  358,  358,  358,  358,  358,
+ /*  3040 */   358,  358,  358,  358,  358,  358,  358,  358,  358,  358,
+ /*  3050 */   358,  358,  358,  358,  358,  358,  358,  358,  358,  358,
+ /*  3060 */   358,  358,  358,  168,  169,  170,  171,  172,  173,  358,
+ /*  3070 */   358,  358,  358,  358,  358,  358,  358,  358,  358,  358,
+ /*  3080 */   358,  358,  358,  358,  358,  358,  358,  358,  358,  358,
+ /*  3090 */   358,  358,  358,  198,  199,  358,  201,  202,  203,  204,
+ /*  3100 */   205,    0,    1,    2,  358,  358,    5,  358,  358,  358,
+ /*  3110 */   358,   10,   11,   12,   13,   14,    1,    2,   17,  358,
+ /*  3120 */     5,  358,  358,  358,  358,   10,   11,   12,   13,   14,
+ /*  3130 */   358,   30,   17,   32,    5,  358,  358,  358,  358,   10,
+ /*  3140 */    11,   12,   13,   14,   43,   30,   17,   32,  358,  358,
+ /*  3150 */   358,  358,  358,  358,  358,  358,  358,  358,   43,   30,
+ /*  3160 */   358,   32,  358,  358,  358,  358,  358,  358,  358,  358,
+ /*  3170 */   358,  358,   43,  358,  358,   74,  358,  358,  358,  358,
+ /*  3180 */   358,  358,  358,   82,  358,  358,   85,  358,  358,   74,
+ /*  3190 */   358,  358,  358,  358,  358,  358,  358,   82,  358,  358,
+ /*  3200 */    85,  358,  358,   74,  103,  358,  358,  358,  358,  358,
+ /*  3210 */   358,   82,  358,  358,   85,  358,  358,  358,  103,  358,
+ /*  3220 */   358,  358,  358,  358,  358,  358,  358,  358,  358,  358,
+ /*  3230 */   358,  358,  103,  358,  358,  358,  358,  358,  358,  138,
+ /*  3240 */   358,  358,  358,  358,  358,  358,  358,  146,  358,  148,
+ /*  3250 */   149,  358,  358,  138,  358,  358,  358,  358,  358,  358,
+ /*  3260 */   358,  146,  358,  148,  149,  358,  358,  138,  358,  358,
+ /*  3270 */   358,  358,  358,  358,  358,  146,  358,  148,  149,  178,
+ /*  3280 */   358,  358,  358,  358,  358,  358,  358,  358,  358,  358,
+ /*  3290 */   358,  358,  358,  178,  358,  358,  358,  358,  358,  358,
+ /*  3300 */   358,  358,  358,  358,  358,  358,  358,  178,  358,  358,
+ /*  3310 */   358,  358,  358,  358,  358,  358,  358,  358,  358,  358,
+ /*  3320 */   358,  358,  358,  358,  358,  358,  358,  358,  358,  358,
+ /*  3330 */   358,  358,  358,  358,  358,  358,  358,  358,  358,  358,
+ /*  3340 */   358,  358,  358,  358,  358,  210,  210,  210,  210,  210,
+ /*  3350 */   210,  210,  210,  210,  210,  210,  210,  210,  210,  210,
+ /*  3360 */   210,  210,  210,  210,  210,  210,  210,  210,  210,  210,
+ /*  3370 */   210,  210,  210,  210,  210,  210,  210,  210,  210,  210,
+ /*  3380 */   210,  210,  210,  210,  210,  210,  210,  210,  210,  210,
+ /*  3390 */   210,  210,  210,  210,  210,  210,  210,  210,  210,  210,
+ /*  3400 */   210,  210,  210,  210,  210,  210,  210,  210,  210,  210,
+ /*  3410 */   210,  210,  210,  210,  210,  210,  210,  210,  210,  210,
+ /*  3420 */   210,  210,  210,  210,  210,  210,  210,  210,  210,  210,
+ /*  3430 */   210,  210,  210,  210,  210,  210,  210,  210,  210,  210,
+ /*  3440 */   210,  210,  210,  210,  210,  210,  210,  210,  210,  210,
+ /*  3450 */   210,  210,  210,  210,  210,  210,  210,  210,  210,  210,
+ /*  3460 */   210,  210,  210,  210,  210,  210,  210,  210,  210,  210,
+ /*  3470 */   210,  210,  210,  210,  210,  210,  210,  210,  210,  210,
+ /*  3480 */   210,  210,  210,  210,  210,  210,  210,  210,  210,  210,
+ /*  3490 */   210,  210,  210,  210,  210,  210,  210,  210,  210,  210,
+ /*  3500 */   210,  210,  210,  210,  210,  210,  210,  210,  210,  210,
+ /*  3510 */   210,  210,  210,  210,  210,  210,  210,  210,
 };
-#define YY_SHIFT_COUNT    (579)
+#define YY_SHIFT_COUNT    (693)
 #define YY_SHIFT_MIN      (0)
-#define YY_SHIFT_MAX      (2128)
+#define YY_SHIFT_MAX      (3129)
 static const unsigned short int yy_shift_ofst[] = {
- /*     0 */  2100, 1922, 2114, 1461, 1461,   90,   44, 1578, 1670, 1762,
- /*    10 */   585,  585,  585,  514,   90,   90,   90,   90,   90,    0,
- /*    20 */     0,  218, 1211,  585,  585,  585,  585,  585,  585,  585,
- /*    30 */   585,  585,  585,  585,  585,  585,  585,  585, 1392, 1392,
- /*    40 */   923,  923,  114,  540,  577,  730,  730,  256,  256,  256,
- /*    50 */   256,   40,  113,  263,  368,  474,  518,  623,  667,  772,
- /*    60 */   816,  921,  941, 1056, 1076, 1191, 1211, 1211, 1211, 1211,
- /*    70 */  1211, 1211, 1211, 1211, 1211, 1211, 1211, 1211, 1211, 1211,
- /*    80 */  1211, 1211, 1211, 1211, 1231, 1211, 1336, 1356, 1356,  329,
- /*    90 */  1871, 1980,  585,  585,  585,  585,  585,  585,  585,  585,
- /*   100 */   585,  585,  585,  585,  585,  585,  585,  585,  585,  585,
- /*   110 */   585,  585,  585,  585,  585,  585,  585,  585,  585,  585,
- /*   120 */   585,  585,  585,  585,  585,  585,  585,  585,  585,  585,
- /*   130 */   585,  585,  585,  585,  585,  585,  585,  585,  585,  585,
- /*   140 */   585,  585,   84,  145,  145,  145,  145,  145,  145,  145,
- /*   150 */   184,   96,  229,  475,  222, 1020,  730,  730,  253,  253,
- /*   160 */   730,  970,  174,  178,  178,  178,  705,    8,    8, 2279,
- /*   170 */  2279,  778,  778,  778,  126,  342,  342,  342,  342,  372,
- /*   180 */   372,  671,  475, 1046, 1055,  730,  730,  730,  730,  730,
- /*   190 */   730,  730,  730,  730,  730,  730,  730,  730,  730,  730,
- /*   200 */   730,  730,  730,  730,  730, 1075,  763,  763,  730,  553,
- /*   210 */    26,   26,  162,  162,  997,  997,  187, 2279, 2279, 2279,
- /*   220 */  2279, 2279, 2279, 2279,   57,  393,  393,  492,  626,  580,
- /*   230 */   349,  647,  496,  666,  723,  730,  730,  730,  730,  730,
- /*   240 */   730,  730,  532,  730,  730,  730,  730,  730,  730,  730,
- /*   250 */   730,  730,  730,  730,  730,  730,  730,  319,  319,  319,
- /*   260 */   730,  730,  730, 1188,  730,  730,  730, 1154,  293,  730,
- /*   270 */  1167,  730,  730,  730,  730,  730,  730,  730,  730,  962,
- /*   280 */   680,  668,  828,  828,  828,  828, 1395,  668,  668,  105,
- /*   290 */  1124, 1147,  435, 1285, 1278, 1344, 1278, 1472,  358, 1285,
- /*   300 */  1285,  358, 1285, 1344, 1472, 1123, 1467, 1425,  859,  859,
- /*   310 */   859, 1406, 1406, 1406, 1406, 1232, 1232, 1370, 1402, 1449,
- /*   320 */  1538, 1715, 1715, 1637, 1637, 1753, 1753, 1637, 1643, 1645,
- /*   330 */  1778, 1758, 1785, 1785, 1785, 1785, 1637, 1793, 1662, 1645,
- /*   340 */  1645, 1662, 1778, 1758, 1662, 1758, 1662, 1637, 1793, 1672,
- /*   350 */  1768, 1637, 1793, 1814, 1637, 1793, 1637, 1793, 1814, 1726,
- /*   360 */  1726, 1726, 1786, 1833, 1833, 1814, 1726, 1728, 1726, 1786,
- /*   370 */  1726, 1726, 1694, 1835, 1751, 1751, 1814, 1637, 1783, 1783,
- /*   380 */  1801, 1801, 1737, 1741, 1867, 1637, 1735, 1737, 1750, 1752,
- /*   390 */  1662, 1876, 1893, 1893, 1906, 1906, 1906, 2279, 2279, 2279,
- /*   400 */  2279, 2279, 2279, 2279, 2279, 2279, 2279, 2279, 2279, 2279,
- /*   410 */  2279, 2279,  385,  881,  735, 1456, 1261,  942, 1011,  537,
- /*   420 */  1553,  897, 1468, 1492, 1569, 1571, 1601, 1611, 1618, 1505,
- /*   430 */  1634, 1649, 1652, 1535, 1481, 1671, 1502, 1658, 1552, 1596,
- /*   440 */  1593, 1668, 1679, 1600, 1680, 1684, 1556, 1559, 1685, 1692,
- /*   450 */  1613,  669, 1941, 1947, 1929, 1938, 1939, 1933, 1934, 1817,
- /*   460 */  1806, 1828, 1940, 1940, 1819, 1944, 1820, 1951, 1967, 1825,
- /*   470 */  1838, 1940, 1839, 1910, 1937, 1940, 1822, 1923, 1924, 1927,
- /*   480 */  1928, 1844, 1865, 1950, 1961, 1985, 1983, 1970, 1878, 1834,
- /*   490 */  1936, 1971, 1942, 1930, 1957, 1860, 1890, 1984, 1989, 1991,
- /*   500 */  1879, 1887, 1993, 1949, 1996, 1997, 1998, 2001, 1952, 1964,
- /*   510 */  2007, 1935, 2004, 2003, 1966, 1999, 2012, 2005, 1886, 2016,
- /*   520 */  2018, 2019, 2020, 2021, 2024, 1948, 1900, 2025, 2026, 1932,
- /*   530 */  2017, 2031, 1909, 2033, 2022, 2027, 2030, 2032, 1976, 1992,
- /*   540 */  1972, 2023, 1994, 1975, 2037, 2049, 2038, 2050, 2048, 2051,
- /*   550 */  2041, 1943, 1946, 2054, 2033, 2055, 2056, 2057, 2059, 2058,
- /*   560 */  2060, 2061, 2069, 2081, 2071, 2072, 2074, 2083, 2073, 2082,
- /*   570 */  2084, 1978, 1965, 1973, 1977, 2093, 2098, 2092, 2122, 2128,
+ /*     0 */  3115, 3101,  420, 3129,   56,  420,  567,  543, 2783, 2783,
+ /*    10 */    37,  567,  567,  567,  567,  567,  567,  567, 1789, 2051,
+ /*    20 */  2171, 2783, 2783, 2895,  181,  181,  181,  181,  225,  225,
+ /*    30 */   526, 1895, 2335, 2783, 2783, 2783, 2783, 2783, 2783, 2783,
+ /*    40 */  2783, 2783, 2783, 2783, 2895, 2783, 2783, 2783, 2783,   23,
+ /*    50 */    23,  536,  536,  364,   28,  283,  539,  539,  209,    0,
+ /*    60 */   255,  337,  363,  626,  651,  734,  817,  843,  925,  951,
+ /*    70 */  1033, 1059, 1141, 1167, 1249, 1275, 1357, 1383, 1465, 1573,
+ /*    80 */  1491, 1598, 1706, 1681, 1895, 1895, 1895, 1895, 1895, 1895,
+ /*    90 */  1895, 1895, 1895, 1895, 1895, 1895, 1895, 1895, 1895, 1895,
+ /*   100 */  1895, 1895, 1895, 1895, 1895, 1895, 1995, 1895, 2277, 2447,
+ /*   110 */  2559, 2377, 2671, 2377, 2783, 2783, 2783, 2783, 2783, 2783,
+ /*   120 */  2783, 2783, 2783, 2783, 2783, 2783, 2783, 2783, 2783, 2783,
+ /*   130 */  2783, 2783, 2783, 2783, 2783, 2783, 2783, 2783, 2783, 2783,
+ /*   140 */  2783, 2783, 2783, 2783, 2783, 2783, 2783, 2783, 2783, 2783,
+ /*   150 */  2783, 2783, 2783, 2783, 2783, 2783, 2783, 2783, 2783, 2783,
+ /*   160 */  2783, 2783, 2783, 2783, 2783, 2783, 2783, 2783, 2783, 2783,
+ /*   170 */  2783, 2783, 2783, 2783, 2783, 2783, 2783, 2783,  496,  689,
+ /*   180 */   689,  689,  689,  689,  689,  689,  100,  206,  792,  375,
+ /*   190 */  1748, 1540,  539,  539,  539,  963,  963,  963,  963,  261,
+ /*   200 */   261,  539,  209,  162,  765,  765,  765,   10,   10,    2,
+ /*   210 */     2,  307,  307,  307,  336,  406,  406,  406,  406, 1818,
+ /*   220 */  1818,  457,  375,  786,  863,  539,  539,  539,  539,  539,
+ /*   230 */   539,  539,  539,  539,  539,  539,  539,  539,  539,  539,
+ /*   240 */   539,  539,  539,  539,  539,  539,  539,  539,  698, 1964,
+ /*   250 */  1964,  539,  333,  471,  471,  525,  525, 1116, 1116, 1116,
+ /*   260 */   652, 1556, 3308, 3308, 3308, 3308, 3308, 3308, 3308, 3308,
+ /*   270 */  3308, 1814, 1760, 1760,  790,  608,  383,  633,  900,  795,
+ /*   280 */   109,  230,  798,  539,  539,  539,  539,  539,  539,  539,
+ /*   290 */   587,  539,  539,  539,  539,  539,  539,  539,  539,  539,
+ /*   300 */   539,  539,  539,  539,  539, 1809, 1809, 1809,  539,  539,
+ /*   310 */   539,  539,  539, 1113,  539,  539,  539, 1464, 1114,  539,
+ /*   320 */   539, 1821,  539,  539,  539,  539,  539,  539,  539,  539,
+ /*   330 */  1185, 1634,  677,  630, 1805, 1805,  630,  630, 1543,  605,
+ /*   340 */  1423, 1546, 1036, 1813, 1611, 1815, 1611,  758,  606, 1813,
+ /*   350 */  1813,  606, 1813, 1815,  758, 1456, 1588, 1736,  983, 1640,
+ /*   360 */   983,  983,  396,  396, 1685, 1685, 1685, 1685, 1685, 1846,
+ /*   370 */   862,  862, 1621, 1442, 1737, 1621, 1640, 1621, 1871, 1640,
+ /*   380 */  1952, 2259, 2259, 2196, 2196, 2308, 2308, 2196, 2187, 2191,
+ /*   390 */  2336, 2315, 2346, 2346, 2346, 2346, 2196, 2361, 2218, 2191,
+ /*   400 */  2191, 2218, 2336, 2315, 2218, 2315, 2218, 2196, 2361, 2233,
+ /*   410 */  2343, 2196, 2361, 2390, 2196, 2361, 2196, 2361, 2390, 2303,
+ /*   420 */  2303, 2303, 2371, 2421, 2421, 2390, 2303, 2313, 2303, 2371,
+ /*   430 */  2303, 2303, 2423, 2281, 2441, 2352, 2352, 2390, 2196, 2380,
+ /*   440 */  2380, 2319, 2317, 2458, 2196, 2412, 2412, 2326, 2319, 2364,
+ /*   450 */  2319, 2355, 2358, 2218, 2364, 2423, 2423, 2423, 2423, 2500,
+ /*   460 */  2514, 2514, 2524, 2524, 2524, 3308, 3308, 3308, 3308, 3308,
+ /*   470 */  3308, 3308, 3308, 3308, 3308, 3308, 3308, 3308, 3308, 3308,
+ /*   480 */   410,  927, 1823, 1240, 1348, 1668,  906, 1429,  198,  624,
+ /*   490 */    79, 1306, 1945, 1507, 1643, 1861, 2004,   73, 2008, 2041,
+ /*   500 */  2053, 1991, 2056, 2057, 2097, 2061, 1912, 1873, 1845, 1915,
+ /*   510 */  2105, 1319, 2074, 2110, 2156, 2186, 2202, 2216, 2222, 2246,
+ /*   520 */  1996, 1874, 2247, 2090, 2250, 2254, 2255, 2261, 1807, 1831,
+ /*   530 */  1574, 1880, 2026, 2075, 1657, 2542, 2552, 2534, 2548, 2541,
+ /*   540 */  2549, 2551, 2415, 2399, 2436, 2550, 2550, 2422, 2557, 2425,
+ /*   550 */  2564, 2582, 2430, 2450, 2550, 2451, 2522, 2553, 2550, 2424,
+ /*   560 */  2531, 2532, 2535, 2537, 2456, 2475, 2563, 2574, 2598, 2595,
+ /*   570 */  2579, 2482, 2426, 2533, 2581, 2536, 2525, 2565, 2457, 2490,
+ /*   580 */  2587, 2592, 2594, 2478, 2491, 2601, 2554, 2602, 2604, 2605,
+ /*   590 */  2607, 2556, 2567, 2608, 2530, 2609, 2611, 2568, 2596, 2597,
+ /*   600 */  2606, 2480, 2477, 2620, 2621, 2624, 2630, 2632, 2555, 2633,
+ /*   610 */  2496, 2503, 2508, 2637, 2510, 2638, 2640, 2503, 2642, 2641,
+ /*   620 */  2644, 2645, 2646, 2649, 2547, 2639, 2652, 2519, 2643, 2650,
+ /*   630 */  2653, 2654, 2584, 2600, 2593, 2647, 2610, 2589, 2658, 2672,
+ /*   640 */  2674, 2673, 2675, 2544, 2558, 2678, 2677, 2680, 2681, 2683,
+ /*   650 */  2676, 2682, 2686, 2688, 2690, 2684, 2689, 2692, 2694, 2566,
+ /*   660 */  2695, 2696, 2698, 2697, 2699, 2700, 2703, 2711, 2704, 2713,
+ /*   670 */  2714, 2708, 2715, 2716, 2717, 2719, 2720, 2721, 2603, 2588,
+ /*   680 */  2599, 2615, 2707, 2710, 2712, 2728, 2572, 2718, 2631, 2727,
+ /*   690 */  2731, 2740, 2758, 2765,
 };
-#define YY_REDUCE_COUNT (411)
-#define YY_REDUCE_MIN   (-301)
-#define YY_REDUCE_MAX   (1734)
+#define YY_REDUCE_COUNT (479)
+#define YY_REDUCE_MIN   (-346)
+#define YY_REDUCE_MAX   (2324)
 static const short yy_reduce_ofst[] = {
- /*     0 */   817,  200, 1296, -179, -182,   95,  392, -196, -186, -193,
- /*    10 */  -184,  139,  234, -175,  249,  296,  300,  303,  396, -209,
- /*    20 */  -143, -178,  476,  574,  613,  617,  698,  716, -190,  718,
- /*    30 */   784,  209,  543,  842,  635,   81,  862,  919,  394,  693,
- /*    40 */  -134,  489,  926,  648,  713,  757,  844, -235,  691, -235,
- /*    50 */   691,  102,  102,  102,  102,  102,  102,  102,  102,  102,
- /*    60 */   102,  102,  102,  102,  102,  102,  102,  102,  102,  102,
- /*    70 */   102,  102,  102,  102,  102,  102,  102,  102,  102,  102,
- /*    80 */   102,  102,  102,  102,  102,  102,  102,  102,  102,  244,
- /*    90 */   424,  638,  743,  870,  877,  976,  978,  981, 1006, 1008,
- /*   100 */  1033, 1074, 1111, 1131, 1133, 1138, 1151, 1153, 1158, 1178,
- /*   110 */  1180, 1199, 1235, 1237, 1239, 1257, 1279, 1286, 1288, 1297,
- /*   120 */  1299, 1306, 1308, 1317, 1335, 1338, 1345, 1348, 1352, 1354,
- /*   130 */  1386, 1389, 1391, 1393, 1411, 1432, 1436, 1441, 1443, 1446,
- /*   140 */  1448, 1451,  102,  102,  102,  102,  102,  102,  102,  102,
- /*   150 */   102,  102,  102,  806, -155,  308,  607,  309,   70,  728,
- /*   160 */   262,  102,  927,  277,  995, 1051, -239,  102,  102,  102,
- /*   170 */   102, -217, -217, -217,   -9,  710,  940,  948,  951,  450,
- /*   180 */   657, -301,  456,  902,  902,   20,   68,  140,  161,  351,
- /*   190 */   248,  557,  714,  977,  596,  720,  771,  949, 1023, 1095,
- /*   200 */  1081, 1115,  298, 1186, 1096,  944,  186,  199, -131, 1143,
- /*   210 */   390,  498,  681,  935, 1101, 1156,  535, 1114, 1170, 1176,
- /*   220 */  1227, 1277, 1164, 1298, -214, -198, -177, -194, -105,  -97,
- /*   230 */   170,  207,  344,  402,  405,  452,  572,  600,  827,  868,
- /*   240 */   890,  955,  -37, 1028, 1118, 1136, 1168, 1226, 1236, 1240,
- /*   250 */  1243, 1290, 1324, 1365, 1387, 1433, 1444,  520,  869, 1042,
- /*   260 */  1453, 1462, 1480, 1098, 1486, 1504, 1522, 1214, 1267, 1523,
- /*   270 */  1382, 1524,  170, 1525, 1526, 1527, 1528, 1529, 1530, 1396,
- /*   280 */  1437, 1482, 1470, 1479, 1484, 1485, 1098, 1482, 1482, 1493,
- /*   290 */  1514, 1546, 1442, 1471, 1474, 1499, 1477, 1454, 1500, 1476,
- /*   300 */  1478, 1503, 1483, 1506, 1459, 1534, 1531, 1532, 1537, 1542,
- /*   310 */  1543, 1507, 1508, 1510, 1511, 1515, 1516, 1491, 1518, 1539,
- /*   320 */  1570, 1488, 1495, 1574, 1580, 1498, 1509, 1589, 1512, 1533,
- /*   330 */  1536, 1565, 1564, 1567, 1568, 1572, 1602, 1612, 1566, 1540,
- /*   340 */  1541, 1575, 1544, 1582, 1581, 1583, 1584, 1620, 1619, 1545,
- /*   350 */  1547, 1632, 1635, 1614, 1638, 1640, 1641, 1644, 1621, 1626,
- /*   360 */  1628, 1629, 1622, 1630, 1631, 1636, 1642, 1639, 1646, 1647,
- /*   370 */  1648, 1651, 1550, 1561, 1587, 1588, 1655, 1673, 1563, 1576,
- /*   380 */  1617, 1623, 1650, 1653, 1616, 1691, 1615, 1656, 1657, 1654,
- /*   390 */  1661, 1697, 1714, 1716, 1719, 1720, 1721, 1624, 1625, 1659,
- /*   400 */  1718, 1709, 1710, 1722, 1724, 1727, 1717, 1723, 1730, 1732,
- /*   410 */  1725, 1734,
+ /*     0 */  -202, -198,  -45, 1638, 1608, 1608, -193, 1757, -154,  -42,
+ /*    10 */   239,  762,  870,  978, 1086, 1194, 1302, 1410, -118,  -54,
+ /*    20 */   -61,  533,  642, -116, -112,  -14, -112,  -14,  282,  354,
+ /*    30 */  -311,  -72, -213, -136,  774,  883,  991, 1098, -148, 1207,
+ /*    40 */  1315,  320,  776, 1529,  223, 1628,  806, 1656, 1755, -192,
+ /*    50 */   334,  163,  433,  604,  382, 1322, 1377, 1404,  217, -280,
+ /*    60 */  -280, -280, -280, -280, -280, -280, -280, -280, -280, -280,
+ /*    70 */  -280, -280, -280, -280, -280, -280, -280, -280, -280, -280,
+ /*    80 */  -280, -280, -280, -280, -280, -280, -280, -280, -280, -280,
+ /*    90 */  -280, -280, -280, -280, -280, -280, -280, -280, -280, -280,
+ /*   100 */  -280, -280, -280, -280, -280, -280, -280, -280, -280,  107,
+ /*   110 */   592, -280,  597, -280,  697,  725,  813,  835,  885,  914,
+ /*   120 */   940,  993,  998, 1023, 1048, 1102, 1106, 1131, 1137, 1156,
+ /*   130 */  1159, 1210, 1214, 1265, 1267, 1352, 1373, 1453, 1460, 1508,
+ /*   140 */  1560, 1586, 1594, 1613, 1620, 1675, 1817, 1844, 1847, 1849,
+ /*   150 */  1851, 1854, 1856, 1859, 1876, 1901, 1905, 1214, 1907, 1909,
+ /*   160 */  1911, 1913, 1916, 1918, 1926, 1943, 1946, 1953, 1957, 1960,
+ /*   170 */  1962, 1974, 1987, 1990, 1994, 2020, 2022, 2025, -280, -280,
+ /*   180 */  -280, -280, -280, -280, -280, -280, -280, -280, -280, -188,
+ /*   190 */   502,  266,  -53,  272,  -97,  -77,  705,  926, 1056, -280,
+ /*   200 */  -280,  -28, 1197, -155,  881,  922, 1575, -280, -280, -280,
+ /*   210 */  -280, -205, -205, -205,  194,  747,  801,  905,  941, -254,
+ /*   220 */   258, -346, 1443,  486,  486,   17,  -71,  435, 1127, 1163,
+ /*   230 */   312,  451,  509,  810, 1181,  399,  696,  750, 1123, 1208,
+ /*   240 */  1157,  947, -180, 1095, 1049, 1264, 1269, 1340,  703,   80,
+ /*   250 */  1292,  967, -140, 1186, 1405,   82,  196,  895, 1407, 1435,
+ /*   260 */   878,   18, 1386,  837, 1497, 1503, 1642, 1647, 1695, 1434,
+ /*   270 */  1696, -218,   29,   63,  -89,  110,   99,  143,  190,  305,
+ /*   280 */   322,  408,  505,  619,  663,  719,  782,  853,  884,  965,
+ /*   290 */   522,  987, 1019, 1028, 1069, 1177, 1209, 1239, 1271, 1285,
+ /*   300 */  1371, 1454, 1480, 1486, 1530, 1396, 1552, 1583, 1639, 1674,
+ /*   310 */  1689, 1704, 1767, 1725, 1812, 1857, 1881, 1778, 1761, 1903,
+ /*   320 */  1914, 1878, 1947,  190, 1958, 1968, 1971, 1982, 1988, 1992,
+ /*   330 */  1887, 1889, 1896, 1932, 1923, 1931, 1948, 1959, 1725, 1950,
+ /*   340 */  1998, 2032, 1924, 1975, 1949, 1986, 1966, 1929, 2001, 1979,
+ /*   350 */  1981, 2015, 1983, 2019, 1965, 2054, 2044, 2050, 2058, 2033,
+ /*   360 */  2059, 2060, 2021, 2023, 2013, 2014, 2016, 2018, 2027, 2011,
+ /*   370 */  2035, 2036, 2037, 1999, 1961, 2042, 2033, 2043, 2073, 2033,
+ /*   380 */  2101, 1993, 2017, 2122, 2123, 2028, 2029, 2126, 2031, 2055,
+ /*   390 */  2062, 2104, 2103, 2106, 2115, 2116, 2141, 2157, 2107, 2076,
+ /*   400 */  2092, 2124, 2095, 2142, 2129, 2144, 2131, 2180, 2182, 2080,
+ /*   410 */  2084, 2188, 2193, 2169, 2194, 2197, 2195, 2198, 2172, 2181,
+ /*   420 */  2183, 2199, 2189, 2200, 2201, 2205, 2209, 2203, 2210, 2207,
+ /*   430 */  2212, 2217, 2108, 2114, 2127, 2151, 2152, 2227, 2249, 2125,
+ /*   440 */  2128, 2204, 2220, 2184, 2272, 2213, 2214, 2185, 2224, 2242,
+ /*   450 */  2237, 2241, 2244, 2248, 2242, 2163, 2164, 2167, 2168, 2299,
+ /*   460 */  2309, 2310, 2314, 2318, 2324, 2206, 2208, 2215, 2300, 2304,
+ /*   470 */  2305, 2306, 2311, 2316, 2307, 2320, 2322, 2323, 2312, 2321,
 };
 static const YYACTIONTYPE yy_default[] = {
- /*     0 */  1684, 1684, 1684, 1508, 1267, 1380, 1267, 1267, 1267, 1267,
- /*    10 */  1508, 1508, 1508, 1267, 1267, 1267, 1267, 1267, 1267, 1410,
- /*    20 */  1410, 1562, 1300, 1267, 1267, 1267, 1267, 1267, 1267, 1267,
- /*    30 */  1267, 1267, 1267, 1267, 1267, 1507, 1267, 1267, 1267, 1267,
- /*    40 */  1592, 1592, 1267, 1267, 1267, 1267, 1267, 1576, 1575, 1267,
- /*    50 */  1267, 1267, 1419, 1267, 1426, 1267, 1267, 1267, 1267, 1267,
- /*    60 */  1509, 1510, 1267, 1267, 1267, 1267, 1561, 1563, 1525, 1433,
- /*    70 */  1432, 1431, 1430, 1545, 1398, 1424, 1417, 1421, 1504, 1505,
- /*    80 */  1503, 1659, 1510, 1509, 1267, 1420, 1471, 1488, 1470, 1267,
- /*    90 */  1267, 1267, 1267, 1267, 1267, 1267, 1267, 1267, 1267, 1267,
- /*   100 */  1267, 1267, 1267, 1267, 1267, 1267, 1267, 1267, 1267, 1267,
- /*   110 */  1267, 1267, 1267, 1267, 1267, 1267, 1267, 1267, 1267, 1267,
- /*   120 */  1267, 1267, 1267, 1267, 1267, 1267, 1267, 1267, 1267, 1267,
- /*   130 */  1267, 1267, 1267, 1267, 1267, 1267, 1267, 1267, 1267, 1267,
- /*   140 */  1267, 1267, 1479, 1487, 1486, 1485, 1494, 1484, 1480, 1473,
- /*   150 */  1472, 1474, 1475, 1291, 1288, 1343, 1267, 1267, 1267, 1267,
- /*   160 */  1267, 1476, 1300, 1464, 1463, 1462, 1267, 1491, 1477, 1490,
- /*   170 */  1489, 1569, 1633, 1632, 1526, 1267, 1267, 1267, 1267, 1267,
- /*   180 */  1267, 1592, 1267, 1267, 1267, 1267, 1267, 1267, 1267, 1267,
- /*   190 */  1267, 1267, 1267, 1267, 1267, 1267, 1267, 1267, 1267, 1267,
- /*   200 */  1267, 1267, 1267, 1267, 1267, 1400, 1592, 1592, 1267, 1300,
- /*   210 */  1592, 1592, 1401, 1401, 1296, 1296, 1404, 1676, 1371, 1371,
- /*   220 */  1371, 1371, 1380, 1371, 1267, 1267, 1267, 1267, 1267, 1267,
- /*   230 */  1267, 1267, 1267, 1267, 1267, 1267, 1267, 1267, 1267, 1566,
- /*   240 */  1564, 1267, 1267, 1267, 1267, 1267, 1267, 1267, 1267, 1267,
- /*   250 */  1267, 1267, 1267, 1267, 1267, 1267, 1267, 1267, 1267, 1267,
- /*   260 */  1267, 1267, 1267, 1267, 1267, 1267, 1267, 1376, 1267, 1267,
- /*   270 */  1267, 1267, 1267, 1267, 1267, 1267, 1267, 1267, 1625, 1267,
- /*   280 */  1539, 1357, 1376, 1376, 1376, 1376, 1378, 1650, 1356, 1370,
- /*   290 */  1301, 1275, 1672, 1436, 1425, 1377, 1425, 1669, 1423, 1436,
- /*   300 */  1436, 1423, 1436, 1377, 1669, 1318, 1647, 1313, 1410, 1410,
- /*   310 */  1410, 1400, 1400, 1400, 1400, 1404, 1404, 1506, 1377, 1370,
- /*   320 */  1267, 1672, 1672, 1386, 1386, 1671, 1671, 1386, 1526, 1443,
- /*   330 */  1446, 1346, 1352, 1352, 1352, 1352, 1386, 1285, 1423, 1443,
- /*   340 */  1443, 1423, 1446, 1346, 1423, 1346, 1423, 1386, 1285, 1544,
- /*   350 */  1667, 1386, 1285, 1516, 1386, 1285, 1386, 1285, 1516, 1344,
- /*   360 */  1344, 1344, 1333, 1267, 1267, 1516, 1344, 1318, 1344, 1333,
- /*   370 */  1344, 1344, 1614, 1267, 1520, 1520, 1516, 1386, 1605, 1605,
- /*   380 */  1413, 1413, 1418, 1404, 1511, 1386, 1267, 1418, 1416, 1414,
- /*   390 */  1423, 1336, 1628, 1628, 1624, 1624, 1624, 1681, 1681, 1676,
- /*   400 */  1641, 1300, 1300, 1300, 1300, 1641, 1320, 1320, 1301, 1301,
- /*   410 */  1300, 1641, 1267, 1267, 1267, 1267, 1267, 1267, 1267, 1636,
- /*   420 */  1267, 1527, 1267, 1267, 1267, 1267, 1267, 1267, 1267, 1390,
- /*   430 */  1267, 1267, 1267, 1267, 1267, 1267, 1267, 1267, 1267, 1577,
- /*   440 */  1267, 1267, 1267, 1267, 1267, 1267, 1267, 1267, 1267, 1267,
- /*   450 */  1267, 1451, 1267, 1271, 1572, 1267, 1267, 1267, 1267, 1267,
- /*   460 */  1267, 1267, 1427, 1428, 1267, 1267, 1267, 1267, 1267, 1267,
- /*   470 */  1267, 1442, 1267, 1267, 1267, 1437, 1267, 1267, 1267, 1267,
- /*   480 */  1267, 1267, 1267, 1267, 1391, 1267, 1267, 1267, 1267, 1267,
- /*   490 */  1267, 1543, 1542, 1267, 1267, 1388, 1267, 1267, 1267, 1267,
- /*   500 */  1267, 1267, 1267, 1267, 1267, 1267, 1267, 1267, 1267, 1316,
- /*   510 */  1267, 1267, 1267, 1267, 1267, 1267, 1267, 1267, 1267, 1267,
- /*   520 */  1267, 1267, 1267, 1267, 1267, 1267, 1267, 1267, 1267, 1267,
- /*   530 */  1267, 1267, 1267, 1415, 1267, 1267, 1267, 1267, 1267, 1267,
- /*   540 */  1267, 1267, 1267, 1267, 1267, 1267, 1267, 1267, 1611, 1405,
- /*   550 */  1267, 1267, 1267, 1267, 1660, 1267, 1267, 1267, 1267, 1653,
- /*   560 */  1267, 1267, 1267, 1267, 1267, 1267, 1267, 1267, 1267, 1267,
- /*   570 */  1652, 1359, 1452, 1267, 1457, 1289, 1267, 1280, 1267, 1267,
+ /*     0 */  1983, 1983, 1781, 1983, 1497, 1497, 1632, 1497, 1781, 1781,
+ /*    10 */  1497, 1497, 1497, 1497, 1497, 1497, 1497, 1497, 1497, 1497,
+ /*    20 */  1497, 1781, 1781, 1497, 1849, 1848, 1497, 1497, 1668, 1668,
+ /*    30 */  1835, 1530, 1497, 1497, 1497, 1497, 1497, 1497, 1497, 1497,
+ /*    40 */  1497, 1497, 1497, 1497, 1497, 1497, 1780, 1497, 1497, 1497,
+ /*    50 */  1497, 1865, 1865, 1497, 1497, 1497, 1497, 1497, 1497, 1681,
+ /*    60 */  1497, 1497, 1783, 1497, 1691, 1497, 1497, 1497, 1497, 1497,
+ /*    70 */  1497, 1782, 1783, 1497, 1497, 1497, 1497, 1497, 1497, 1497,
+ /*    80 */  1497, 1497, 1497, 1685, 1834, 1836, 1798, 1698, 1697, 1696,
+ /*    90 */  1695, 1818, 1656, 1689, 1677, 1679, 1684, 1683, 1954, 1777,
+ /*   100 */  1778, 1776, 1956, 1783, 1782, 1686, 1497, 1682, 1743, 1497,
+ /*   110 */  1497, 1761, 1497, 1742, 1497, 1497, 1497, 1497, 1497, 1497,
+ /*   120 */  1497, 1497, 1497, 1497, 1497, 1497, 1497, 1497, 1497, 1497,
+ /*   130 */  1497, 1497, 1951, 1497, 1497, 1497, 1497, 1497, 1497, 1497,
+ /*   140 */  1497, 1497, 1497, 1497, 1497, 1497, 1497, 1497, 1497, 1497,
+ /*   150 */  1497, 1497, 1497, 1497, 1497, 1497, 1497, 1497, 1497, 1497,
+ /*   160 */  1497, 1497, 1497, 1497, 1497, 1497, 1497, 1497, 1497, 1497,
+ /*   170 */  1497, 1497, 1497, 1497, 1497, 1497, 1497, 1497, 1752, 1760,
+ /*   180 */  1759, 1758, 1767, 1757, 1753, 1745, 1744, 1746, 1747, 1521,
+ /*   190 */  1518, 1573, 1497, 1497, 1497, 1497, 1497, 1497, 1497, 1749,
+ /*   200 */  1748, 1497, 1497, 1530, 1729, 1728, 1727, 1764, 1750, 1763,
+ /*   210 */  1762, 1842, 1926, 1925, 1799, 1497, 1497, 1497, 1497, 1497,
+ /*   220 */  1497, 1865, 1497, 1497, 1497, 1497, 1497, 1497, 1497, 1497,
+ /*   230 */  1497, 1497, 1497, 1497, 1497, 1497, 1497, 1497, 1497, 1497,
+ /*   240 */  1497, 1497, 1497, 1497, 1497, 1497, 1497, 1497, 1658, 1865,
+ /*   250 */  1865, 1497, 1530, 1865, 1865, 1659, 1659, 1526, 1526, 1526,
+ /*   260 */  1678, 1611, 1975, 1612, 1612, 1612, 1612, 1612, 1612, 1632,
+ /*   270 */  1612, 1497, 1497, 1497, 1497, 1497, 1497, 1497, 1497, 1497,
+ /*   280 */  1497, 1497, 1497, 1497, 1497, 1497, 1497, 1839, 1837, 1497,
+ /*   290 */  1497, 1497, 1497, 1497, 1497, 1497, 1497, 1497, 1497, 1497,
+ /*   300 */  1497, 1497, 1497, 1497, 1497, 1497, 1497, 1497, 1497, 1497,
+ /*   310 */  1497, 1497, 1497, 1497, 1497, 1497, 1497, 1628, 1497, 1497,
+ /*   320 */  1497, 1497, 1497, 1497, 1497, 1497, 1497, 1497, 1497, 1918,
+ /*   330 */  1497, 1812, 1497, 1628, 1636, 1636, 1628, 1628, 1630, 1611,
+ /*   340 */  1531, 1505, 1971, 1701, 1690, 1629, 1690, 1968, 1688, 1701,
+ /*   350 */  1701, 1688, 1701, 1629, 1968, 1548, 1940, 1543, 1668, 1587,
+ /*   360 */  1668, 1668, 1615, 1614, 1658, 1658, 1658, 1658, 1658, 1673,
+ /*   370 */  1662, 1662, 1680, 1779, 1497, 1680, 1943, 1680, 1629, 1586,
+ /*   380 */  1497, 1971, 1971, 1644, 1644, 1970, 1970, 1644, 1799, 1708,
+ /*   390 */  1711, 1576, 1582, 1582, 1582, 1582, 1644, 1515, 1688, 1708,
+ /*   400 */  1708, 1688, 1711, 1576, 1688, 1576, 1688, 1644, 1515, 1817,
+ /*   410 */  1966, 1644, 1515, 1789, 1644, 1515, 1644, 1515, 1789, 1574,
+ /*   420 */  1574, 1574, 1563, 1497, 1497, 1789, 1574, 1548, 1574, 1563,
+ /*   430 */  1574, 1574, 1900, 1887, 1497, 1793, 1793, 1789, 1644, 1878,
+ /*   440 */  1878, 1662, 1678, 1784, 1644, 1671, 1671, 1497, 1662, 1944,
+ /*   450 */  1662, 1676, 1672, 1688, 1588, 1900, 1900, 1900, 1900, 1566,
+ /*   460 */  1921, 1921, 1917, 1917, 1917, 1980, 1980, 1975, 1934, 1530,
+ /*   470 */  1530, 1530, 1530, 1934, 1550, 1550, 1531, 1531, 1530, 1934,
+ /*   480 */  1497, 1497, 1497, 1497, 1497, 1497, 1497, 1497, 1497, 1497,
+ /*   490 */  1929, 1590, 1497, 1800, 1497, 1497, 1497, 1497, 1497, 1497,
+ /*   500 */  1497, 1648, 1497, 1497, 1497, 1497, 1497, 1497, 1497, 1497,
+ /*   510 */  1497, 1850, 1497, 1497, 1497, 1497, 1497, 1497, 1497, 1497,
+ /*   520 */  1497, 1497, 1497, 1957, 1497, 1497, 1497, 1497, 1497, 1497,
+ /*   530 */  1985, 1598, 1593, 1497, 1716, 1497, 1501, 1845, 1497, 1497,
+ /*   540 */  1497, 1497, 1497, 1497, 1497, 1692, 1693, 1497, 1497, 1497,
+ /*   550 */  1497, 1497, 1497, 1497, 1707, 1497, 1497, 1497, 1702, 1497,
+ /*   560 */  1497, 1497, 1497, 1497, 1497, 1497, 1497, 1649, 1497, 1497,
+ /*   570 */  1497, 1497, 1497, 1497, 1816, 1815, 1497, 1497, 1646, 1497,
+ /*   580 */  1497, 1497, 1497, 1497, 1497, 1497, 1497, 1497, 1497, 1497,
+ /*   590 */  1497, 1497, 1546, 1497, 1497, 1497, 1497, 1497, 1497, 1497,
+ /*   600 */  1497, 1958, 1497, 1497, 1497, 1497, 1497, 1497, 1497, 1497,
+ /*   610 */  1609, 1617, 1497, 1497, 1625, 1497, 1497, 1616, 1497, 1497,
+ /*   620 */  1639, 1637, 1497, 1497, 1497, 1497, 1497, 1497, 1497, 1497,
+ /*   630 */  1497, 1497, 1497, 1497, 1497, 1497, 1497, 1497, 1497, 1497,
+ /*   640 */  1497, 1497, 1884, 1497, 1497, 1497, 1957, 1497, 1497, 1663,
+ /*   650 */  1497, 1497, 1497, 1497, 1497, 1497, 1947, 1497, 1497, 1497,
+ /*   660 */  1497, 1497, 1497, 1497, 1497, 1497, 1497, 1497, 1497, 1497,
+ /*   670 */  1497, 1946, 1497, 1497, 1497, 1497, 1497, 1497, 1592, 1717,
+ /*   680 */  1497, 1722, 1497, 1497, 1497, 1497, 1497, 1902, 1497, 1519,
+ /*   690 */  1497, 1510, 1497, 1497,
 };
 /********** End of lemon-generated parsing tables *****************************/
 
@@ -1133,53 +1417,56 @@ static const YYACTIONTYPE yy_default[] = {
 static const YYCODETYPE yyFallback[] = {
     0,  /*          $ => nothing */
     0,  /*       SEMI => nothing */
-   60,  /*    EXPLAIN => ID */
-   60,  /*      QUERY => ID */
-   60,  /*       PLAN => ID */
-   60,  /*      BEGIN => ID */
+   63,  /*    EXPLAIN => ID */
+   63,  /*      QUERY => ID */
+   63,  /*       PLAN => ID */
+   63,  /*      BEGIN => ID */
     0,  /* TRANSACTION => nothing */
-   60,  /*   DEFERRED => ID */
-   60,  /*  IMMEDIATE => ID */
-   60,  /*  EXCLUSIVE => ID */
+   63,  /*   DEFERRED => ID */
+   63,  /*  IMMEDIATE => ID */
+   63,  /*  EXCLUSIVE => ID */
     0,  /*     COMMIT => nothing */
-   60,  /*        END => ID */
-   60,  /*   ROLLBACK => ID */
-   60,  /*  SAVEPOINT => ID */
-   60,  /*    RELEASE => ID */
+   63,  /*        END => ID */
+   63,  /*   ROLLBACK => ID */
+   63,  /*  SAVEPOINT => ID */
+   63,  /*    RELEASE => ID */
     0,  /*         TO => nothing */
     0,  /*      TABLE => nothing */
     0,  /*     CREATE => nothing */
-   60,  /*         IF => ID */
+   63,  /*         IF => ID */
     0,  /*        NOT => nothing */
     0,  /*     EXISTS => nothing */
-   60,  /*       TEMP => ID */
+   63,  /*       TEMP => ID */
     0,  /*         LP => nothing */
     0,  /*         RP => nothing */
     0,  /*         AS => nothing */
     0,  /*      COMMA => nothing */
-   60,  /*    WITHOUT => ID */
-   60,  /*      ABORT => ID */
-   60,  /*     ACTION => ID */
-   60,  /*      AFTER => ID */
-   60,  /*    ANALYZE => ID */
-   60,  /*        ASC => ID */
-   60,  /*     ATTACH => ID */
-   60,  /*     BEFORE => ID */
-   60,  /*         BY => ID */
-   60,  /*    CASCADE => ID */
-   60,  /*       CAST => ID */
-   60,  /*   CONFLICT => ID */
-   60,  /*   DATABASE => ID */
-   60,  /*       DESC => ID */
-   60,  /*     DETACH => ID */
-   60,  /*       EACH => ID */
-   60,  /*       FAIL => ID */
+   63,  /*    WITHOUT => ID */
+   63,  /*      ABORT => ID */
+   63,  /*     ACTION => ID */
+   63,  /*      AFTER => ID */
+   63,  /*    ANALYZE => ID */
+   63,  /*        ASC => ID */
+   63,  /*     ATTACH => ID */
+   63,  /*     BEFORE => ID */
+   63,  /*         BY => ID */
+   63,  /*    CASCADE => ID */
+   63,  /*       CAST => ID */
+    0,  /*     INTDIV => nothing */
+   63,  /* INTERVAL_UNIT => ID */
+    0,  /*    CAST_OP => nothing */
+   63,  /*   CONFLICT => ID */
+   63,  /*   DATABASE => ID */
+   63,  /*       DESC => ID */
+   63,  /*     DETACH => ID */
+   63,  /*       EACH => ID */
+   63,  /*       FAIL => ID */
     0,  /*         OR => nothing */
     0,  /*        AND => nothing */
     0,  /*         IS => nothing */
     0,  /*      ISNOT => nothing */
-   60,  /*      MATCH => ID */
-   60,  /*    LIKE_KW => ID */
+   63,  /*      MATCH => ID */
+   63,  /*    LIKE_KW => ID */
     0,  /*    BETWEEN => nothing */
     0,  /*         IN => nothing */
     0,  /*     ISNULL => nothing */
@@ -1192,48 +1479,48 @@ static const YYCODETYPE yyFallback[] = {
     0,  /*         GE => nothing */
     0,  /*     ESCAPE => nothing */
     0,  /*         ID => nothing */
-   60,  /*   COLUMNKW => ID */
-   60,  /*         DO => ID */
-   60,  /*        FOR => ID */
-   60,  /*     IGNORE => ID */
-   60,  /*  INITIALLY => ID */
-   60,  /*    INSTEAD => ID */
-   60,  /*         NO => ID */
-   60,  /*        KEY => ID */
-   60,  /*         OF => ID */
-   60,  /*     OFFSET => ID */
-   60,  /*     PRAGMA => ID */
-   60,  /*      RAISE => ID */
-   60,  /*  RECURSIVE => ID */
-   60,  /*    REPLACE => ID */
-   60,  /*   RESTRICT => ID */
-   60,  /*        ROW => ID */
-   60,  /*       ROWS => ID */
-   60,  /*    TRIGGER => ID */
-   60,  /*     VACUUM => ID */
-   60,  /*       VIEW => ID */
-   60,  /*    VIRTUAL => ID */
-   60,  /*       WITH => ID */
-   60,  /*      NULLS => ID */
-   60,  /*      FIRST => ID */
-   60,  /*       LAST => ID */
-   60,  /*    CURRENT => ID */
-   60,  /*  FOLLOWING => ID */
-   60,  /*  PARTITION => ID */
-   60,  /*  PRECEDING => ID */
-   60,  /*      RANGE => ID */
-   60,  /*  UNBOUNDED => ID */
-   60,  /*    EXCLUDE => ID */
-   60,  /*     GROUPS => ID */
-   60,  /*     OTHERS => ID */
-   60,  /*       TIES => ID */
-   60,  /*     WITHIN => ID */
-   60,  /*  GENERATED => ID */
-   60,  /*     ALWAYS => ID */
-   60,  /* MATERIALIZED => ID */
-   60,  /*    REINDEX => ID */
-   60,  /*     RENAME => ID */
-   60,  /*   CTIME_KW => ID */
+   63,  /*   COLUMNKW => ID */
+   63,  /*         DO => ID */
+   63,  /*        FOR => ID */
+   63,  /*     IGNORE => ID */
+   63,  /*  INITIALLY => ID */
+   63,  /*    INSTEAD => ID */
+   63,  /*         NO => ID */
+   63,  /*        KEY => ID */
+   63,  /*         OF => ID */
+   63,  /*     OFFSET => ID */
+   63,  /*     PRAGMA => ID */
+   63,  /*      RAISE => ID */
+   63,  /*  RECURSIVE => ID */
+   63,  /*    REPLACE => ID */
+   63,  /*   RESTRICT => ID */
+   63,  /*        ROW => ID */
+   63,  /*       ROWS => ID */
+   63,  /*    TRIGGER => ID */
+   63,  /*     VACUUM => ID */
+   63,  /*       VIEW => ID */
+   63,  /*    VIRTUAL => ID */
+   63,  /*       WITH => ID */
+   63,  /*      NULLS => ID */
+   63,  /*      FIRST => ID */
+   63,  /*       LAST => ID */
+   63,  /*    CURRENT => ID */
+   63,  /*  FOLLOWING => ID */
+   63,  /*  PARTITION => ID */
+   63,  /*  PRECEDING => ID */
+   63,  /*      RANGE => ID */
+   63,  /*  UNBOUNDED => ID */
+   63,  /*    EXCLUDE => ID */
+   63,  /*     GROUPS => ID */
+   63,  /*     OTHERS => ID */
+   63,  /*       TIES => ID */
+   63,  /*     WITHIN => ID */
+   63,  /*  GENERATED => ID */
+   63,  /*     ALWAYS => ID */
+   63,  /* MATERIALIZED => ID */
+   63,  /*    REINDEX => ID */
+   63,  /*     RENAME => ID */
+   63,  /*   CTIME_KW => ID */
     0,  /*        ANY => nothing */
     0,  /*     BITAND => nothing */
     0,  /*      BITOR => nothing */
@@ -1268,20 +1555,30 @@ static const YYCODETYPE yyFallback[] = {
     0,  /*    FOREIGN => nothing */
     0,  /*       DROP => nothing */
     0,  /*      UNION => nothing */
+    0,  /*   DISTINCT => nothing */
     0,  /*        ALL => nothing */
     0,  /*     EXCEPT => nothing */
+    0,  /*   SETS_ALL => nothing */
+    0,  /*    BY_NAME => nothing */
     0,  /*  INTERSECT => nothing */
     0,  /*     SELECT => nothing */
+    0,  /* DISTINCT_ON => nothing */
+    0,  /*     ARM_LP => nothing */
     0,  /*     VALUES => nothing */
-    0,  /*   DISTINCT => nothing */
     0,  /*        DOT => nothing */
+    0,  /* STAR_EXCLUDE => nothing */
+    0,  /* LAST_COMMA => nothing */
+    0,  /* STAR_CHANGE => nothing */
     0,  /*       FROM => nothing */
+    0,  /*    LATERAL => nothing */
     0,  /*       JOIN => nothing */
     0,  /*      USING => nothing */
     0,  /*      ORDER => nothing */
     0,  /*      GROUP => nothing */
     0,  /*     HAVING => nothing */
+    0,  /*    QUALIFY => nothing */
     0,  /*      LIMIT => nothing */
+    0,  /* OFFSET_CLAUSE => nothing */
     0,  /*      WHERE => nothing */
     0,  /*  RETURNING => nothing */
     0,  /*       INTO => nothing */
@@ -1290,6 +1587,7 @@ static const YYCODETYPE yyFallback[] = {
     0,  /*       BLOB => nothing */
     0,  /*    INTEGER => nothing */
     0,  /*   VARIABLE => nothing */
+    0,  /* GROUPING_SETS => nothing */
     0,  /*       CASE => nothing */
     0,  /*       WHEN => nothing */
     0,  /*       THEN => nothing */
@@ -1315,7 +1613,15 @@ static const YYCODETYPE yyFallback[] = {
     0,  /*   ASTERISK => nothing */
     0,  /*       SPAN => nothing */
     0,  /*      ERROR => nothing */
+   63,  /*   TRY_CAST => ID */
+   63,  /*   POSITION => ID */
+    0,  /* POSITION_IN => nothing */
+   63,  /*    EXTRACT => ID */
+   63,  /*  SUBSTRING => ID */
     0,  /*    QNUMBER => nothing */
+   63,  /*  TYPED_LIT => ID */
+   63,  /*   INTERVAL => ID */
+   63,  /*  PRECISION => ID */
     0,  /*      SPACE => nothing */
     0,  /*    COMMENT => nothing */
     0,  /*    ILLEGAL => nothing */
@@ -1439,291 +1745,327 @@ static const char *const yyTokenName[] = {
   /*   34 */ "BY",
   /*   35 */ "CASCADE",
   /*   36 */ "CAST",
-  /*   37 */ "CONFLICT",
-  /*   38 */ "DATABASE",
-  /*   39 */ "DESC",
-  /*   40 */ "DETACH",
-  /*   41 */ "EACH",
-  /*   42 */ "FAIL",
-  /*   43 */ "OR",
-  /*   44 */ "AND",
-  /*   45 */ "IS",
-  /*   46 */ "ISNOT",
-  /*   47 */ "MATCH",
-  /*   48 */ "LIKE_KW",
-  /*   49 */ "BETWEEN",
-  /*   50 */ "IN",
-  /*   51 */ "ISNULL",
-  /*   52 */ "NOTNULL",
-  /*   53 */ "NE",
-  /*   54 */ "EQ",
-  /*   55 */ "GT",
-  /*   56 */ "LE",
-  /*   57 */ "LT",
-  /*   58 */ "GE",
-  /*   59 */ "ESCAPE",
-  /*   60 */ "ID",
-  /*   61 */ "COLUMNKW",
-  /*   62 */ "DO",
-  /*   63 */ "FOR",
-  /*   64 */ "IGNORE",
-  /*   65 */ "INITIALLY",
-  /*   66 */ "INSTEAD",
-  /*   67 */ "NO",
-  /*   68 */ "KEY",
-  /*   69 */ "OF",
-  /*   70 */ "OFFSET",
-  /*   71 */ "PRAGMA",
-  /*   72 */ "RAISE",
-  /*   73 */ "RECURSIVE",
-  /*   74 */ "REPLACE",
-  /*   75 */ "RESTRICT",
-  /*   76 */ "ROW",
-  /*   77 */ "ROWS",
-  /*   78 */ "TRIGGER",
-  /*   79 */ "VACUUM",
-  /*   80 */ "VIEW",
-  /*   81 */ "VIRTUAL",
-  /*   82 */ "WITH",
-  /*   83 */ "NULLS",
-  /*   84 */ "FIRST",
-  /*   85 */ "LAST",
-  /*   86 */ "CURRENT",
-  /*   87 */ "FOLLOWING",
-  /*   88 */ "PARTITION",
-  /*   89 */ "PRECEDING",
-  /*   90 */ "RANGE",
-  /*   91 */ "UNBOUNDED",
-  /*   92 */ "EXCLUDE",
-  /*   93 */ "GROUPS",
-  /*   94 */ "OTHERS",
-  /*   95 */ "TIES",
-  /*   96 */ "WITHIN",
-  /*   97 */ "GENERATED",
-  /*   98 */ "ALWAYS",
-  /*   99 */ "MATERIALIZED",
-  /*  100 */ "REINDEX",
-  /*  101 */ "RENAME",
-  /*  102 */ "CTIME_KW",
-  /*  103 */ "ANY",
-  /*  104 */ "BITAND",
-  /*  105 */ "BITOR",
-  /*  106 */ "LSHIFT",
-  /*  107 */ "RSHIFT",
-  /*  108 */ "PLUS",
-  /*  109 */ "MINUS",
-  /*  110 */ "STAR",
-  /*  111 */ "SLASH",
-  /*  112 */ "REM",
-  /*  113 */ "CONCAT",
-  /*  114 */ "PTR",
-  /*  115 */ "COLLATE",
-  /*  116 */ "BITNOT",
-  /*  117 */ "ON",
-  /*  118 */ "INDEXED",
-  /*  119 */ "STRING",
-  /*  120 */ "JOIN_KW",
-  /*  121 */ "CONSTRAINT",
-  /*  122 */ "DEFAULT",
-  /*  123 */ "NULL",
-  /*  124 */ "PRIMARY",
-  /*  125 */ "UNIQUE",
-  /*  126 */ "CHECK",
-  /*  127 */ "REFERENCES",
-  /*  128 */ "AUTOINCR",
-  /*  129 */ "INSERT",
-  /*  130 */ "DELETE",
-  /*  131 */ "UPDATE",
-  /*  132 */ "SET",
-  /*  133 */ "DEFERRABLE",
-  /*  134 */ "FOREIGN",
-  /*  135 */ "DROP",
-  /*  136 */ "UNION",
-  /*  137 */ "ALL",
-  /*  138 */ "EXCEPT",
-  /*  139 */ "INTERSECT",
-  /*  140 */ "SELECT",
-  /*  141 */ "VALUES",
-  /*  142 */ "DISTINCT",
-  /*  143 */ "DOT",
-  /*  144 */ "FROM",
-  /*  145 */ "JOIN",
-  /*  146 */ "USING",
-  /*  147 */ "ORDER",
-  /*  148 */ "GROUP",
-  /*  149 */ "HAVING",
-  /*  150 */ "LIMIT",
-  /*  151 */ "WHERE",
-  /*  152 */ "RETURNING",
-  /*  153 */ "INTO",
-  /*  154 */ "NOTHING",
-  /*  155 */ "FLOAT",
-  /*  156 */ "BLOB",
-  /*  157 */ "INTEGER",
-  /*  158 */ "VARIABLE",
-  /*  159 */ "CASE",
-  /*  160 */ "WHEN",
-  /*  161 */ "THEN",
-  /*  162 */ "ELSE",
-  /*  163 */ "INDEX",
-  /*  164 */ "ALTER",
-  /*  165 */ "ADD",
-  /*  166 */ "WINDOW",
-  /*  167 */ "OVER",
-  /*  168 */ "FILTER",
-  /*  169 */ "COLUMN",
-  /*  170 */ "AGG_FUNCTION",
-  /*  171 */ "AGG_COLUMN",
-  /*  172 */ "TRUEFALSE",
-  /*  173 */ "FUNCTION",
-  /*  174 */ "UPLUS",
-  /*  175 */ "UMINUS",
-  /*  176 */ "TRUTH",
-  /*  177 */ "REGISTER",
-  /*  178 */ "VECTOR",
-  /*  179 */ "SELECT_COLUMN",
-  /*  180 */ "IF_NULL_ROW",
-  /*  181 */ "ASTERISK",
-  /*  182 */ "SPAN",
-  /*  183 */ "ERROR",
-  /*  184 */ "QNUMBER",
-  /*  185 */ "SPACE",
-  /*  186 */ "COMMENT",
-  /*  187 */ "ILLEGAL",
-  /*  188 */ "input",
-  /*  189 */ "cmdlist",
-  /*  190 */ "ecmd",
-  /*  191 */ "cmdx",
-  /*  192 */ "explain",
-  /*  193 */ "cmd",
-  /*  194 */ "transtype",
-  /*  195 */ "trans_opt",
-  /*  196 */ "nm",
-  /*  197 */ "savepoint_opt",
-  /*  198 */ "create_table",
-  /*  199 */ "create_table_args",
-  /*  200 */ "createkw",
-  /*  201 */ "temp",
-  /*  202 */ "ifnotexists",
-  /*  203 */ "dbnm",
-  /*  204 */ "columnlist",
-  /*  205 */ "conslist_opt",
-  /*  206 */ "table_option_set",
-  /*  207 */ "select",
-  /*  208 */ "table_option",
-  /*  209 */ "columnname",
-  /*  210 */ "carglist",
-  /*  211 */ "typetoken",
-  /*  212 */ "typename",
-  /*  213 */ "signed",
-  /*  214 */ "plus_num",
-  /*  215 */ "minus_num",
-  /*  216 */ "scanpt",
-  /*  217 */ "scantok",
-  /*  218 */ "ccons",
-  /*  219 */ "term",
-  /*  220 */ "expr",
-  /*  221 */ "onconf",
-  /*  222 */ "sortorder",
-  /*  223 */ "autoinc",
-  /*  224 */ "eidlist_opt",
-  /*  225 */ "refargs",
-  /*  226 */ "defer_subclause",
-  /*  227 */ "generated",
-  /*  228 */ "refarg",
-  /*  229 */ "refact",
-  /*  230 */ "init_deferred_pred_opt",
-  /*  231 */ "conslist",
-  /*  232 */ "tconscomma",
-  /*  233 */ "tcons",
-  /*  234 */ "sortlist",
-  /*  235 */ "eidlist",
-  /*  236 */ "defer_subclause_opt",
-  /*  237 */ "orconf",
-  /*  238 */ "resolvetype",
-  /*  239 */ "raisetype",
-  /*  240 */ "ifexists",
-  /*  241 */ "fullname",
-  /*  242 */ "selectnowith",
-  /*  243 */ "oneselect",
-  /*  244 */ "wqlist",
-  /*  245 */ "multiselect_op",
-  /*  246 */ "distinct",
-  /*  247 */ "selcollist",
-  /*  248 */ "from",
-  /*  249 */ "where_opt",
-  /*  250 */ "groupby_opt",
-  /*  251 */ "having_opt",
-  /*  252 */ "orderby_opt",
-  /*  253 */ "limit_opt",
-  /*  254 */ "window_clause",
-  /*  255 */ "values",
-  /*  256 */ "nexprlist",
-  /*  257 */ "mvalues",
-  /*  258 */ "sclp",
-  /*  259 */ "as",
-  /*  260 */ "seltablist",
-  /*  261 */ "stl_prefix",
-  /*  262 */ "joinop",
-  /*  263 */ "on_using",
-  /*  264 */ "indexed_by",
-  /*  265 */ "exprlist",
-  /*  266 */ "xfullname",
-  /*  267 */ "idlist",
-  /*  268 */ "indexed_opt",
-  /*  269 */ "nulls",
-  /*  270 */ "with",
-  /*  271 */ "where_opt_ret",
-  /*  272 */ "setlist",
-  /*  273 */ "insert_cmd",
-  /*  274 */ "idlist_opt",
-  /*  275 */ "upsert",
-  /*  276 */ "returning",
-  /*  277 */ "filter_over",
-  /*  278 */ "likeop",
-  /*  279 */ "between_op",
-  /*  280 */ "in_op",
-  /*  281 */ "paren_exprlist",
-  /*  282 */ "case_operand",
-  /*  283 */ "case_exprlist",
-  /*  284 */ "case_else",
-  /*  285 */ "uniqueflag",
-  /*  286 */ "collate",
-  /*  287 */ "vinto",
-  /*  288 */ "nmnum",
-  /*  289 */ "trigger_decl",
-  /*  290 */ "trigger_cmd_list",
-  /*  291 */ "trigger_time",
-  /*  292 */ "trigger_event",
-  /*  293 */ "foreach_clause",
-  /*  294 */ "when_clause",
-  /*  295 */ "trigger_cmd",
-  /*  296 */ "tridxby",
-  /*  297 */ "database_kw_opt",
-  /*  298 */ "key_opt",
-  /*  299 */ "kwcolumn_opt",
-  /*  300 */ "create_vtab",
-  /*  301 */ "vtabarglist",
-  /*  302 */ "vtabarg",
-  /*  303 */ "vtabargtoken",
-  /*  304 */ "lp",
-  /*  305 */ "anylist",
-  /*  306 */ "wqitem",
-  /*  307 */ "wqas",
-  /*  308 */ "withnm",
-  /*  309 */ "windowdefn_list",
-  /*  310 */ "windowdefn",
-  /*  311 */ "window",
-  /*  312 */ "frame_opt",
-  /*  313 */ "part_opt",
-  /*  314 */ "filter_clause",
-  /*  315 */ "over_clause",
-  /*  316 */ "range_or_rows",
-  /*  317 */ "frame_bound",
-  /*  318 */ "frame_bound_s",
-  /*  319 */ "frame_bound_e",
-  /*  320 */ "frame_exclude_opt",
-  /*  321 */ "frame_exclude",
+  /*   37 */ "INTDIV",
+  /*   38 */ "INTERVAL_UNIT",
+  /*   39 */ "CAST_OP",
+  /*   40 */ "CONFLICT",
+  /*   41 */ "DATABASE",
+  /*   42 */ "DESC",
+  /*   43 */ "DETACH",
+  /*   44 */ "EACH",
+  /*   45 */ "FAIL",
+  /*   46 */ "OR",
+  /*   47 */ "AND",
+  /*   48 */ "IS",
+  /*   49 */ "ISNOT",
+  /*   50 */ "MATCH",
+  /*   51 */ "LIKE_KW",
+  /*   52 */ "BETWEEN",
+  /*   53 */ "IN",
+  /*   54 */ "ISNULL",
+  /*   55 */ "NOTNULL",
+  /*   56 */ "NE",
+  /*   57 */ "EQ",
+  /*   58 */ "GT",
+  /*   59 */ "LE",
+  /*   60 */ "LT",
+  /*   61 */ "GE",
+  /*   62 */ "ESCAPE",
+  /*   63 */ "ID",
+  /*   64 */ "COLUMNKW",
+  /*   65 */ "DO",
+  /*   66 */ "FOR",
+  /*   67 */ "IGNORE",
+  /*   68 */ "INITIALLY",
+  /*   69 */ "INSTEAD",
+  /*   70 */ "NO",
+  /*   71 */ "KEY",
+  /*   72 */ "OF",
+  /*   73 */ "OFFSET",
+  /*   74 */ "PRAGMA",
+  /*   75 */ "RAISE",
+  /*   76 */ "RECURSIVE",
+  /*   77 */ "REPLACE",
+  /*   78 */ "RESTRICT",
+  /*   79 */ "ROW",
+  /*   80 */ "ROWS",
+  /*   81 */ "TRIGGER",
+  /*   82 */ "VACUUM",
+  /*   83 */ "VIEW",
+  /*   84 */ "VIRTUAL",
+  /*   85 */ "WITH",
+  /*   86 */ "NULLS",
+  /*   87 */ "FIRST",
+  /*   88 */ "LAST",
+  /*   89 */ "CURRENT",
+  /*   90 */ "FOLLOWING",
+  /*   91 */ "PARTITION",
+  /*   92 */ "PRECEDING",
+  /*   93 */ "RANGE",
+  /*   94 */ "UNBOUNDED",
+  /*   95 */ "EXCLUDE",
+  /*   96 */ "GROUPS",
+  /*   97 */ "OTHERS",
+  /*   98 */ "TIES",
+  /*   99 */ "WITHIN",
+  /*  100 */ "GENERATED",
+  /*  101 */ "ALWAYS",
+  /*  102 */ "MATERIALIZED",
+  /*  103 */ "REINDEX",
+  /*  104 */ "RENAME",
+  /*  105 */ "CTIME_KW",
+  /*  106 */ "ANY",
+  /*  107 */ "BITAND",
+  /*  108 */ "BITOR",
+  /*  109 */ "LSHIFT",
+  /*  110 */ "RSHIFT",
+  /*  111 */ "PLUS",
+  /*  112 */ "MINUS",
+  /*  113 */ "STAR",
+  /*  114 */ "SLASH",
+  /*  115 */ "REM",
+  /*  116 */ "CONCAT",
+  /*  117 */ "PTR",
+  /*  118 */ "COLLATE",
+  /*  119 */ "BITNOT",
+  /*  120 */ "ON",
+  /*  121 */ "INDEXED",
+  /*  122 */ "STRING",
+  /*  123 */ "JOIN_KW",
+  /*  124 */ "CONSTRAINT",
+  /*  125 */ "DEFAULT",
+  /*  126 */ "NULL",
+  /*  127 */ "PRIMARY",
+  /*  128 */ "UNIQUE",
+  /*  129 */ "CHECK",
+  /*  130 */ "REFERENCES",
+  /*  131 */ "AUTOINCR",
+  /*  132 */ "INSERT",
+  /*  133 */ "DELETE",
+  /*  134 */ "UPDATE",
+  /*  135 */ "SET",
+  /*  136 */ "DEFERRABLE",
+  /*  137 */ "FOREIGN",
+  /*  138 */ "DROP",
+  /*  139 */ "UNION",
+  /*  140 */ "DISTINCT",
+  /*  141 */ "ALL",
+  /*  142 */ "EXCEPT",
+  /*  143 */ "SETS_ALL",
+  /*  144 */ "BY_NAME",
+  /*  145 */ "INTERSECT",
+  /*  146 */ "SELECT",
+  /*  147 */ "DISTINCT_ON",
+  /*  148 */ "ARM_LP",
+  /*  149 */ "VALUES",
+  /*  150 */ "DOT",
+  /*  151 */ "STAR_EXCLUDE",
+  /*  152 */ "LAST_COMMA",
+  /*  153 */ "STAR_CHANGE",
+  /*  154 */ "FROM",
+  /*  155 */ "LATERAL",
+  /*  156 */ "JOIN",
+  /*  157 */ "USING",
+  /*  158 */ "ORDER",
+  /*  159 */ "GROUP",
+  /*  160 */ "HAVING",
+  /*  161 */ "QUALIFY",
+  /*  162 */ "LIMIT",
+  /*  163 */ "OFFSET_CLAUSE",
+  /*  164 */ "WHERE",
+  /*  165 */ "RETURNING",
+  /*  166 */ "INTO",
+  /*  167 */ "NOTHING",
+  /*  168 */ "FLOAT",
+  /*  169 */ "BLOB",
+  /*  170 */ "INTEGER",
+  /*  171 */ "VARIABLE",
+  /*  172 */ "GROUPING_SETS",
+  /*  173 */ "CASE",
+  /*  174 */ "WHEN",
+  /*  175 */ "THEN",
+  /*  176 */ "ELSE",
+  /*  177 */ "INDEX",
+  /*  178 */ "ALTER",
+  /*  179 */ "ADD",
+  /*  180 */ "WINDOW",
+  /*  181 */ "OVER",
+  /*  182 */ "FILTER",
+  /*  183 */ "COLUMN",
+  /*  184 */ "AGG_FUNCTION",
+  /*  185 */ "AGG_COLUMN",
+  /*  186 */ "TRUEFALSE",
+  /*  187 */ "FUNCTION",
+  /*  188 */ "UPLUS",
+  /*  189 */ "UMINUS",
+  /*  190 */ "TRUTH",
+  /*  191 */ "REGISTER",
+  /*  192 */ "VECTOR",
+  /*  193 */ "SELECT_COLUMN",
+  /*  194 */ "IF_NULL_ROW",
+  /*  195 */ "ASTERISK",
+  /*  196 */ "SPAN",
+  /*  197 */ "ERROR",
+  /*  198 */ "TRY_CAST",
+  /*  199 */ "POSITION",
+  /*  200 */ "POSITION_IN",
+  /*  201 */ "EXTRACT",
+  /*  202 */ "SUBSTRING",
+  /*  203 */ "QNUMBER",
+  /*  204 */ "TYPED_LIT",
+  /*  205 */ "INTERVAL",
+  /*  206 */ "PRECISION",
+  /*  207 */ "SPACE",
+  /*  208 */ "COMMENT",
+  /*  209 */ "ILLEGAL",
+  /*  210 */ "input",
+  /*  211 */ "cmdlist",
+  /*  212 */ "ecmd",
+  /*  213 */ "cmdx",
+  /*  214 */ "explain",
+  /*  215 */ "cmd",
+  /*  216 */ "transtype",
+  /*  217 */ "trans_opt",
+  /*  218 */ "nm",
+  /*  219 */ "savepoint_opt",
+  /*  220 */ "create_table",
+  /*  221 */ "create_table_args",
+  /*  222 */ "createkw",
+  /*  223 */ "temp",
+  /*  224 */ "ifnotexists",
+  /*  225 */ "dbnm",
+  /*  226 */ "columnlist",
+  /*  227 */ "conslist_opt",
+  /*  228 */ "table_option_set",
+  /*  229 */ "select",
+  /*  230 */ "table_option",
+  /*  231 */ "columnname",
+  /*  232 */ "carglist",
+  /*  233 */ "typetoken",
+  /*  234 */ "typename",
+  /*  235 */ "signed",
+  /*  236 */ "plus_num",
+  /*  237 */ "minus_num",
+  /*  238 */ "scanpt",
+  /*  239 */ "scantok",
+  /*  240 */ "ccons",
+  /*  241 */ "term",
+  /*  242 */ "expr",
+  /*  243 */ "onconf",
+  /*  244 */ "sortorder",
+  /*  245 */ "autoinc",
+  /*  246 */ "eidlist_opt",
+  /*  247 */ "refargs",
+  /*  248 */ "defer_subclause",
+  /*  249 */ "generated",
+  /*  250 */ "refarg",
+  /*  251 */ "refact",
+  /*  252 */ "init_deferred_pred_opt",
+  /*  253 */ "conslist",
+  /*  254 */ "tconscomma",
+  /*  255 */ "tcons",
+  /*  256 */ "sortlist",
+  /*  257 */ "eidlist",
+  /*  258 */ "defer_subclause_opt",
+  /*  259 */ "orconf",
+  /*  260 */ "resolvetype",
+  /*  261 */ "raisetype",
+  /*  262 */ "ifexists",
+  /*  263 */ "fullname",
+  /*  264 */ "selectnowith",
+  /*  265 */ "oneselect",
+  /*  266 */ "wqlist",
+  /*  267 */ "selectintersect",
+  /*  268 */ "union_except_op",
+  /*  269 */ "intersect_op",
+  /*  270 */ "seldistinct",
+  /*  271 */ "selcollist",
+  /*  272 */ "from",
+  /*  273 */ "where_opt",
+  /*  274 */ "groupby_opt",
+  /*  275 */ "having_opt",
+  /*  276 */ "qualify_opt",
+  /*  277 */ "orderby_opt",
+  /*  278 */ "limit_opt",
+  /*  279 */ "window_clause",
+  /*  280 */ "distinct",
+  /*  281 */ "nexprlist",
+  /*  282 */ "values",
+  /*  283 */ "mvalues",
+  /*  284 */ "sclp",
+  /*  285 */ "as",
+  /*  286 */ "exclude",
+  /*  287 */ "excluded",
+  /*  288 */ "excludedname",
+  /*  289 */ "seltablist",
+  /*  290 */ "stl_prefix",
+  /*  291 */ "joinop",
+  /*  292 */ "on_using",
+  /*  293 */ "indexed_by",
+  /*  294 */ "exprlist",
+  /*  295 */ "subq_as",
+  /*  296 */ "idlist",
+  /*  297 */ "xfullname",
+  /*  298 */ "indexed_opt",
+  /*  299 */ "nulls",
+  /*  300 */ "group_comma",
+  /*  301 */ "with",
+  /*  302 */ "where_opt_ret",
+  /*  303 */ "setlist",
+  /*  304 */ "insert_cmd",
+  /*  305 */ "idlist_opt",
+  /*  306 */ "upsert",
+  /*  307 */ "returning",
+  /*  308 */ "arglist",
+  /*  309 */ "filter_over",
+  /*  310 */ "sets",
+  /*  311 */ "set",
+  /*  312 */ "likeop",
+  /*  313 */ "between_op",
+  /*  314 */ "in_op",
+  /*  315 */ "paren_exprlist",
+  /*  316 */ "case_operand",
+  /*  317 */ "case_exprlist",
+  /*  318 */ "case_else",
+  /*  319 */ "uniqueflag",
+  /*  320 */ "collate",
+  /*  321 */ "vinto",
+  /*  322 */ "nmnum",
+  /*  323 */ "trigger_decl",
+  /*  324 */ "trigger_cmd_list",
+  /*  325 */ "trigger_time",
+  /*  326 */ "trigger_event",
+  /*  327 */ "foreach_clause",
+  /*  328 */ "when_clause",
+  /*  329 */ "trigger_cmd",
+  /*  330 */ "tridxby",
+  /*  331 */ "database_kw_opt",
+  /*  332 */ "key_opt",
+  /*  333 */ "kwcolumn_opt",
+  /*  334 */ "create_vtab",
+  /*  335 */ "vtabarglist",
+  /*  336 */ "vtabarg",
+  /*  337 */ "vtabargtoken",
+  /*  338 */ "lp",
+  /*  339 */ "anylist",
+  /*  340 */ "wqitem",
+  /*  341 */ "wqas",
+  /*  342 */ "withnm",
+  /*  343 */ "windowdefn_list",
+  /*  344 */ "windowdefn",
+  /*  345 */ "window",
+  /*  346 */ "frame_opt",
+  /*  347 */ "part_opt",
+  /*  348 */ "filter_clause",
+  /*  349 */ "over_clause",
+  /*  350 */ "range_or_rows",
+  /*  351 */ "frame_bound",
+  /*  352 */ "frame_bound_s",
+  /*  353 */ "frame_bound_e",
+  /*  354 */ "frame_exclude_opt",
+  /*  355 */ "frame_exclude",
+  /*  356 */ "interval_prec",
+  /*  357 */ "cast_type",
 };
 #endif /* defined(YYCOVERAGE) || !defined(NDEBUG) */
 
@@ -1819,334 +2161,404 @@ static const char *const yyRuleName[] = {
  /*  85 */ "cmd ::= select",
  /*  86 */ "select ::= WITH wqlist selectnowith",
  /*  87 */ "select ::= WITH RECURSIVE wqlist selectnowith",
- /*  88 */ "selectnowith ::= selectnowith multiselect_op oneselect",
- /*  89 */ "multiselect_op ::= UNION",
- /*  90 */ "multiselect_op ::= UNION ALL",
- /*  91 */ "multiselect_op ::= EXCEPT",
- /*  92 */ "multiselect_op ::= INTERSECT",
- /*  93 */ "oneselect ::= SELECT distinct selcollist from where_opt groupby_opt having_opt orderby_opt limit_opt",
- /*  94 */ "oneselect ::= SELECT distinct selcollist from where_opt groupby_opt having_opt window_clause orderby_opt limit_opt",
- /*  95 */ "values ::= VALUES LP nexprlist RP",
- /*  96 */ "mvalues ::= values COMMA LP nexprlist RP",
- /*  97 */ "mvalues ::= mvalues COMMA LP nexprlist RP",
- /*  98 */ "distinct ::= DISTINCT",
- /*  99 */ "distinct ::= ALL",
- /* 100 */ "distinct ::=",
- /* 101 */ "sclp ::=",
- /* 102 */ "selcollist ::= sclp scanpt expr scanpt as",
- /* 103 */ "selcollist ::= sclp scanpt STAR",
- /* 104 */ "selcollist ::= sclp scanpt nm DOT STAR",
- /* 105 */ "as ::= AS nm",
- /* 106 */ "as ::=",
- /* 107 */ "from ::=",
- /* 108 */ "from ::= FROM seltablist",
- /* 109 */ "stl_prefix ::= seltablist joinop",
- /* 110 */ "stl_prefix ::=",
- /* 111 */ "seltablist ::= stl_prefix nm dbnm as on_using",
- /* 112 */ "seltablist ::= stl_prefix nm dbnm as indexed_by on_using",
- /* 113 */ "seltablist ::= stl_prefix nm dbnm LP exprlist RP as on_using",
- /* 114 */ "seltablist ::= stl_prefix LP select RP as on_using",
- /* 115 */ "seltablist ::= stl_prefix LP seltablist RP as on_using",
- /* 116 */ "dbnm ::=",
- /* 117 */ "dbnm ::= DOT nm",
- /* 118 */ "fullname ::= nm",
- /* 119 */ "fullname ::= nm DOT nm",
- /* 120 */ "xfullname ::= nm",
- /* 121 */ "xfullname ::= nm DOT nm",
- /* 122 */ "xfullname ::= nm AS nm",
- /* 123 */ "xfullname ::= nm DOT nm AS nm",
- /* 124 */ "joinop ::= COMMA|JOIN",
- /* 125 */ "joinop ::= JOIN_KW JOIN",
- /* 126 */ "joinop ::= JOIN_KW nm JOIN",
- /* 127 */ "joinop ::= JOIN_KW nm nm JOIN",
- /* 128 */ "on_using ::= ON expr",
- /* 129 */ "on_using ::= USING LP idlist RP",
- /* 130 */ "on_using ::=",
- /* 131 */ "indexed_opt ::=",
- /* 132 */ "indexed_by ::= INDEXED BY nm",
- /* 133 */ "indexed_by ::= NOT INDEXED",
- /* 134 */ "orderby_opt ::=",
- /* 135 */ "orderby_opt ::= ORDER BY sortlist",
- /* 136 */ "sortlist ::= sortlist COMMA expr sortorder nulls",
- /* 137 */ "sortlist ::= expr sortorder nulls",
- /* 138 */ "sortorder ::= ASC",
- /* 139 */ "sortorder ::= DESC",
- /* 140 */ "sortorder ::=",
- /* 141 */ "nulls ::= NULLS FIRST",
- /* 142 */ "nulls ::= NULLS LAST",
- /* 143 */ "nulls ::=",
- /* 144 */ "groupby_opt ::=",
- /* 145 */ "groupby_opt ::= GROUP BY nexprlist",
- /* 146 */ "having_opt ::=",
- /* 147 */ "having_opt ::= HAVING expr",
- /* 148 */ "limit_opt ::=",
- /* 149 */ "limit_opt ::= LIMIT expr",
- /* 150 */ "limit_opt ::= LIMIT expr OFFSET expr",
- /* 151 */ "limit_opt ::= LIMIT expr COMMA expr",
- /* 152 */ "cmd ::= with DELETE FROM xfullname indexed_opt where_opt_ret",
- /* 153 */ "where_opt ::=",
- /* 154 */ "where_opt ::= WHERE expr",
- /* 155 */ "where_opt_ret ::=",
- /* 156 */ "where_opt_ret ::= WHERE expr",
- /* 157 */ "where_opt_ret ::= RETURNING selcollist",
- /* 158 */ "where_opt_ret ::= WHERE expr RETURNING selcollist",
- /* 159 */ "cmd ::= with UPDATE orconf xfullname indexed_opt SET setlist from where_opt_ret",
- /* 160 */ "setlist ::= setlist COMMA nm EQ expr",
- /* 161 */ "setlist ::= setlist COMMA LP idlist RP EQ expr",
- /* 162 */ "setlist ::= nm EQ expr",
- /* 163 */ "setlist ::= LP idlist RP EQ expr",
- /* 164 */ "cmd ::= with insert_cmd INTO xfullname idlist_opt select upsert",
- /* 165 */ "cmd ::= with insert_cmd INTO xfullname idlist_opt DEFAULT VALUES returning",
- /* 166 */ "upsert ::=",
- /* 167 */ "upsert ::= RETURNING selcollist",
- /* 168 */ "upsert ::= ON CONFLICT LP sortlist RP where_opt DO UPDATE SET setlist where_opt upsert",
- /* 169 */ "upsert ::= ON CONFLICT LP sortlist RP where_opt DO NOTHING upsert",
- /* 170 */ "upsert ::= ON CONFLICT DO NOTHING returning",
- /* 171 */ "upsert ::= ON CONFLICT DO UPDATE SET setlist where_opt returning",
- /* 172 */ "returning ::= RETURNING selcollist",
- /* 173 */ "returning ::=",
- /* 174 */ "insert_cmd ::= INSERT orconf",
- /* 175 */ "insert_cmd ::= REPLACE",
- /* 176 */ "idlist_opt ::=",
- /* 177 */ "idlist_opt ::= LP idlist RP",
- /* 178 */ "idlist ::= idlist COMMA nm",
- /* 179 */ "idlist ::= nm",
- /* 180 */ "expr ::= LP expr RP",
- /* 181 */ "expr ::= ID|INDEXED|JOIN_KW",
- /* 182 */ "expr ::= nm DOT nm",
- /* 183 */ "expr ::= nm DOT nm DOT nm",
- /* 184 */ "term ::= NULL",
- /* 185 */ "term ::= FLOAT",
- /* 186 */ "term ::= BLOB",
- /* 187 */ "term ::= STRING",
- /* 188 */ "term ::= INTEGER",
- /* 189 */ "expr ::= VARIABLE",
- /* 190 */ "expr ::= expr COLLATE ID|STRING",
- /* 191 */ "expr ::= CAST LP expr AS typetoken RP",
- /* 192 */ "expr ::= ID|INDEXED|JOIN_KW LP distinct exprlist RP",
- /* 193 */ "expr ::= ID|INDEXED|JOIN_KW LP distinct exprlist ORDER BY sortlist RP",
- /* 194 */ "expr ::= ID|INDEXED|JOIN_KW LP STAR RP",
- /* 195 */ "expr ::= ID|INDEXED|JOIN_KW LP distinct exprlist RP filter_over",
- /* 196 */ "expr ::= ID|INDEXED|JOIN_KW LP distinct exprlist ORDER BY sortlist RP filter_over",
- /* 197 */ "expr ::= ID|INDEXED|JOIN_KW LP STAR RP filter_over",
- /* 198 */ "term ::= CTIME_KW",
- /* 199 */ "expr ::= LP nexprlist COMMA expr RP",
- /* 200 */ "expr ::= expr AND expr",
- /* 201 */ "expr ::= expr OR expr",
- /* 202 */ "expr ::= expr LT|GT|GE|LE expr",
- /* 203 */ "expr ::= expr EQ|NE expr",
- /* 204 */ "expr ::= expr BITAND|BITOR|LSHIFT|RSHIFT expr",
- /* 205 */ "expr ::= expr PLUS|MINUS expr",
- /* 206 */ "expr ::= expr STAR|SLASH|REM expr",
- /* 207 */ "expr ::= expr CONCAT expr",
- /* 208 */ "likeop ::= NOT LIKE_KW|MATCH",
- /* 209 */ "expr ::= expr likeop expr",
- /* 210 */ "expr ::= expr likeop expr ESCAPE expr",
- /* 211 */ "expr ::= expr ISNULL",
- /* 212 */ "expr ::= expr NOTNULL",
- /* 213 */ "expr ::= expr NOT NULL",
- /* 214 */ "expr ::= expr IS expr",
- /* 215 */ "expr ::= expr IS NOT expr",
- /* 216 */ "expr ::= expr IS NOT DISTINCT FROM expr",
- /* 217 */ "expr ::= expr IS DISTINCT FROM expr",
- /* 218 */ "expr ::= NOT expr",
- /* 219 */ "expr ::= BITNOT expr",
- /* 220 */ "expr ::= PLUS|MINUS expr",
- /* 221 */ "expr ::= expr PTR expr",
- /* 222 */ "between_op ::= BETWEEN",
- /* 223 */ "between_op ::= NOT BETWEEN",
- /* 224 */ "expr ::= expr between_op expr AND expr",
- /* 225 */ "in_op ::= IN",
- /* 226 */ "in_op ::= NOT IN",
- /* 227 */ "expr ::= expr in_op LP exprlist RP",
- /* 228 */ "expr ::= LP select RP",
- /* 229 */ "expr ::= expr in_op LP select RP",
- /* 230 */ "expr ::= expr in_op nm dbnm paren_exprlist",
- /* 231 */ "expr ::= EXISTS LP select RP",
- /* 232 */ "expr ::= CASE case_operand case_exprlist case_else END",
- /* 233 */ "case_exprlist ::= case_exprlist WHEN expr THEN expr",
- /* 234 */ "case_exprlist ::= WHEN expr THEN expr",
- /* 235 */ "case_else ::= ELSE expr",
- /* 236 */ "case_else ::=",
- /* 237 */ "case_operand ::=",
- /* 238 */ "exprlist ::=",
- /* 239 */ "nexprlist ::= nexprlist COMMA expr",
- /* 240 */ "nexprlist ::= expr",
- /* 241 */ "paren_exprlist ::=",
- /* 242 */ "paren_exprlist ::= LP exprlist RP",
- /* 243 */ "cmd ::= createkw uniqueflag INDEX ifnotexists nm dbnm ON nm LP sortlist RP where_opt",
- /* 244 */ "uniqueflag ::= UNIQUE",
- /* 245 */ "uniqueflag ::=",
- /* 246 */ "eidlist_opt ::=",
- /* 247 */ "eidlist_opt ::= LP eidlist RP",
- /* 248 */ "eidlist ::= eidlist COMMA nm collate sortorder",
- /* 249 */ "eidlist ::= nm collate sortorder",
- /* 250 */ "collate ::=",
- /* 251 */ "collate ::= COLLATE ID|STRING",
- /* 252 */ "cmd ::= DROP INDEX ifexists fullname",
- /* 253 */ "cmd ::= VACUUM vinto",
- /* 254 */ "cmd ::= VACUUM nm vinto",
- /* 255 */ "vinto ::= INTO expr",
- /* 256 */ "vinto ::=",
- /* 257 */ "cmd ::= PRAGMA nm dbnm",
- /* 258 */ "cmd ::= PRAGMA nm dbnm EQ nmnum",
- /* 259 */ "cmd ::= PRAGMA nm dbnm LP nmnum RP",
- /* 260 */ "cmd ::= PRAGMA nm dbnm EQ minus_num",
- /* 261 */ "cmd ::= PRAGMA nm dbnm LP minus_num RP",
- /* 262 */ "plus_num ::= PLUS INTEGER|FLOAT",
- /* 263 */ "minus_num ::= MINUS INTEGER|FLOAT",
- /* 264 */ "cmd ::= createkw trigger_decl BEGIN trigger_cmd_list END",
- /* 265 */ "trigger_decl ::= temp TRIGGER ifnotexists nm dbnm trigger_time trigger_event ON fullname foreach_clause when_clause",
- /* 266 */ "trigger_time ::= BEFORE",
- /* 267 */ "trigger_time ::= AFTER",
- /* 268 */ "trigger_time ::= INSTEAD OF",
- /* 269 */ "trigger_time ::=",
- /* 270 */ "trigger_event ::= DELETE",
- /* 271 */ "trigger_event ::= INSERT",
- /* 272 */ "trigger_event ::= UPDATE",
- /* 273 */ "trigger_event ::= UPDATE OF idlist",
- /* 274 */ "when_clause ::=",
- /* 275 */ "when_clause ::= WHEN expr",
- /* 276 */ "trigger_cmd_list ::= trigger_cmd_list trigger_cmd SEMI",
- /* 277 */ "trigger_cmd_list ::= trigger_cmd SEMI",
- /* 278 */ "tridxby ::= INDEXED BY nm",
- /* 279 */ "tridxby ::= NOT INDEXED",
- /* 280 */ "trigger_cmd ::= UPDATE orconf xfullname tridxby SET setlist from where_opt scanpt",
- /* 281 */ "trigger_cmd ::= scanpt insert_cmd INTO xfullname idlist_opt select upsert scanpt",
- /* 282 */ "trigger_cmd ::= DELETE FROM xfullname tridxby where_opt scanpt",
- /* 283 */ "trigger_cmd ::= scanpt select scanpt",
- /* 284 */ "expr ::= RAISE LP IGNORE RP",
- /* 285 */ "expr ::= RAISE LP raisetype COMMA expr RP",
- /* 286 */ "raisetype ::= ROLLBACK",
- /* 287 */ "raisetype ::= ABORT",
- /* 288 */ "raisetype ::= FAIL",
- /* 289 */ "cmd ::= DROP TRIGGER ifexists fullname",
- /* 290 */ "cmd ::= ATTACH database_kw_opt expr AS expr key_opt",
- /* 291 */ "cmd ::= DETACH database_kw_opt expr",
- /* 292 */ "key_opt ::=",
- /* 293 */ "key_opt ::= KEY expr",
- /* 294 */ "cmd ::= REINDEX",
- /* 295 */ "cmd ::= REINDEX nm dbnm",
- /* 296 */ "cmd ::= ANALYZE",
- /* 297 */ "cmd ::= ANALYZE nm dbnm",
- /* 298 */ "cmd ::= ALTER TABLE fullname RENAME TO nm",
- /* 299 */ "cmd ::= ALTER TABLE fullname ADD kwcolumn_opt columnname carglist",
- /* 300 */ "cmd ::= ALTER TABLE fullname DROP kwcolumn_opt nm",
- /* 301 */ "cmd ::= ALTER TABLE fullname RENAME kwcolumn_opt nm TO nm",
- /* 302 */ "cmd ::= create_vtab",
- /* 303 */ "cmd ::= create_vtab LP vtabarglist RP",
- /* 304 */ "create_vtab ::= createkw VIRTUAL TABLE ifnotexists nm dbnm USING nm",
- /* 305 */ "with ::= WITH wqlist",
- /* 306 */ "with ::= WITH RECURSIVE wqlist",
- /* 307 */ "wqas ::= AS",
- /* 308 */ "wqas ::= AS MATERIALIZED",
- /* 309 */ "wqas ::= AS NOT MATERIALIZED",
- /* 310 */ "wqitem ::= withnm eidlist_opt wqas LP select RP",
- /* 311 */ "wqlist ::= wqitem",
- /* 312 */ "wqlist ::= wqlist COMMA wqitem",
- /* 313 */ "windowdefn_list ::= windowdefn",
- /* 314 */ "windowdefn_list ::= windowdefn_list COMMA windowdefn",
- /* 315 */ "windowdefn ::= nm AS LP window RP",
- /* 316 */ "window ::= PARTITION BY nexprlist orderby_opt frame_opt",
- /* 317 */ "window ::= nm PARTITION BY nexprlist orderby_opt frame_opt",
- /* 318 */ "window ::= ORDER BY sortlist frame_opt",
- /* 319 */ "window ::= nm ORDER BY sortlist frame_opt",
- /* 320 */ "window ::= frame_opt",
- /* 321 */ "window ::= nm frame_opt",
- /* 322 */ "frame_opt ::=",
- /* 323 */ "frame_opt ::= range_or_rows frame_bound_s frame_exclude_opt",
- /* 324 */ "frame_opt ::= range_or_rows BETWEEN frame_bound_s AND frame_bound_e frame_exclude_opt",
- /* 325 */ "range_or_rows ::= RANGE",
- /* 326 */ "range_or_rows ::= ROWS",
- /* 327 */ "range_or_rows ::= GROUPS",
- /* 328 */ "frame_bound_s ::= frame_bound",
- /* 329 */ "frame_bound_s ::= UNBOUNDED PRECEDING",
- /* 330 */ "frame_bound_e ::= frame_bound",
- /* 331 */ "frame_bound_e ::= UNBOUNDED FOLLOWING",
- /* 332 */ "frame_bound ::= expr PRECEDING",
- /* 333 */ "frame_bound ::= expr FOLLOWING",
- /* 334 */ "frame_bound ::= CURRENT ROW",
- /* 335 */ "frame_exclude_opt ::=",
- /* 336 */ "frame_exclude_opt ::= EXCLUDE frame_exclude",
- /* 337 */ "frame_exclude ::= NO OTHERS",
- /* 338 */ "frame_exclude ::= CURRENT ROW",
- /* 339 */ "frame_exclude ::= GROUP",
- /* 340 */ "frame_exclude ::= TIES",
- /* 341 */ "window_clause ::= WINDOW windowdefn_list",
- /* 342 */ "filter_over ::= filter_clause over_clause",
- /* 343 */ "filter_over ::= over_clause",
- /* 344 */ "filter_over ::= filter_clause",
- /* 345 */ "over_clause ::= OVER LP window RP",
- /* 346 */ "over_clause ::= OVER nm",
- /* 347 */ "filter_clause ::= FILTER LP WHERE expr RP",
- /* 348 */ "term ::= QNUMBER",
- /* 349 */ "input ::= cmdlist",
- /* 350 */ "cmdlist ::= cmdlist ecmd",
- /* 351 */ "cmdlist ::= ecmd",
- /* 352 */ "ecmd ::= SEMI",
- /* 353 */ "ecmd ::= explain cmdx SEMI",
- /* 354 */ "trans_opt ::=",
- /* 355 */ "trans_opt ::= TRANSACTION",
- /* 356 */ "trans_opt ::= TRANSACTION nm",
- /* 357 */ "savepoint_opt ::= SAVEPOINT",
- /* 358 */ "savepoint_opt ::=",
- /* 359 */ "cmd ::= create_table create_table_args",
- /* 360 */ "createkw ::= CREATE",
- /* 361 */ "table_option_set ::= table_option",
- /* 362 */ "columnlist ::= columnlist COMMA columnname carglist",
- /* 363 */ "columnlist ::= columnname carglist",
- /* 364 */ "nm ::= ID|INDEXED|JOIN_KW",
- /* 365 */ "nm ::= STRING",
- /* 366 */ "typetoken ::= typename",
- /* 367 */ "typename ::= ID|STRING",
- /* 368 */ "signed ::= plus_num",
- /* 369 */ "signed ::= minus_num",
- /* 370 */ "carglist ::= carglist ccons",
- /* 371 */ "carglist ::=",
- /* 372 */ "ccons ::= GENERATED ALWAYS AS generated",
- /* 373 */ "ccons ::= AS generated",
- /* 374 */ "conslist_opt ::= COMMA conslist",
- /* 375 */ "conslist ::= conslist tconscomma tcons",
- /* 376 */ "conslist ::= tcons",
- /* 377 */ "tconscomma ::=",
- /* 378 */ "defer_subclause_opt ::= defer_subclause",
- /* 379 */ "resolvetype ::= raisetype",
- /* 380 */ "select ::= selectnowith",
- /* 381 */ "selectnowith ::= oneselect",
- /* 382 */ "oneselect ::= values",
- /* 383 */ "oneselect ::= mvalues",
- /* 384 */ "sclp ::= selcollist COMMA",
- /* 385 */ "as ::= ID|STRING",
- /* 386 */ "indexed_opt ::= indexed_by",
- /* 387 */ "expr ::= term",
- /* 388 */ "likeop ::= LIKE_KW|MATCH",
- /* 389 */ "case_operand ::= expr",
- /* 390 */ "exprlist ::= nexprlist",
- /* 391 */ "nmnum ::= plus_num",
- /* 392 */ "nmnum ::= nm",
- /* 393 */ "nmnum ::= ON",
- /* 394 */ "nmnum ::= DELETE",
- /* 395 */ "nmnum ::= DEFAULT",
- /* 396 */ "plus_num ::= INTEGER|FLOAT",
- /* 397 */ "foreach_clause ::=",
- /* 398 */ "foreach_clause ::= FOR EACH ROW",
- /* 399 */ "tridxby ::=",
- /* 400 */ "database_kw_opt ::= DATABASE",
- /* 401 */ "database_kw_opt ::=",
- /* 402 */ "kwcolumn_opt ::=",
- /* 403 */ "kwcolumn_opt ::= COLUMNKW",
- /* 404 */ "vtabarglist ::= vtabarg",
- /* 405 */ "vtabarglist ::= vtabarglist COMMA vtabarg",
- /* 406 */ "vtabarg ::=",
- /* 407 */ "vtabarg ::= vtabarg vtabargtoken",
- /* 408 */ "vtabargtoken ::= ANY",
- /* 409 */ "vtabargtoken ::= lp anylist RP",
- /* 410 */ "lp ::= LP",
- /* 411 */ "anylist ::=",
- /* 412 */ "anylist ::= anylist LP anylist RP",
- /* 413 */ "anylist ::= anylist ANY",
- /* 414 */ "with ::=",
- /* 415 */ "withnm ::= nm",
+ /*  88 */ "selectnowith ::= selectnowith union_except_op selectintersect",
+ /*  89 */ "selectintersect ::= selectintersect intersect_op oneselect",
+ /*  90 */ "union_except_op ::= UNION",
+ /*  91 */ "union_except_op ::= UNION DISTINCT",
+ /*  92 */ "union_except_op ::= UNION ALL",
+ /*  93 */ "union_except_op ::= EXCEPT",
+ /*  94 */ "union_except_op ::= EXCEPT DISTINCT",
+ /*  95 */ "union_except_op ::= EXCEPT SETS_ALL",
+ /*  96 */ "union_except_op ::= UNION BY_NAME",
+ /*  97 */ "union_except_op ::= UNION ALL BY_NAME",
+ /*  98 */ "intersect_op ::= INTERSECT",
+ /*  99 */ "intersect_op ::= INTERSECT DISTINCT",
+ /* 100 */ "intersect_op ::= INTERSECT SETS_ALL",
+ /* 101 */ "oneselect ::= SELECT seldistinct selcollist from where_opt groupby_opt having_opt qualify_opt orderby_opt limit_opt",
+ /* 102 */ "oneselect ::= SELECT seldistinct selcollist from where_opt groupby_opt having_opt window_clause qualify_opt orderby_opt limit_opt",
+ /* 103 */ "seldistinct ::= distinct",
+ /* 104 */ "seldistinct ::= DISTINCT DISTINCT_ON LP nexprlist RP",
+ /* 105 */ "oneselect ::= ARM_LP select RP orderby_opt limit_opt",
+ /* 106 */ "values ::= VALUES LP nexprlist RP",
+ /* 107 */ "mvalues ::= values COMMA LP nexprlist RP",
+ /* 108 */ "mvalues ::= mvalues COMMA LP nexprlist RP",
+ /* 109 */ "distinct ::= DISTINCT",
+ /* 110 */ "distinct ::= ALL",
+ /* 111 */ "distinct ::=",
+ /* 112 */ "sclp ::=",
+ /* 113 */ "selcollist ::= sclp scanpt expr scanpt as",
+ /* 114 */ "selcollist ::= sclp scanpt STAR",
+ /* 115 */ "selcollist ::= sclp scanpt nm DOT STAR",
+ /* 116 */ "selcollist ::= sclp scanpt STAR exclude",
+ /* 117 */ "selcollist ::= sclp scanpt nm DOT STAR exclude",
+ /* 118 */ "exclude ::= STAR_EXCLUDE nm",
+ /* 119 */ "exclude ::= STAR_EXCLUDE LP excluded RP",
+ /* 120 */ "exclude ::= STAR_EXCLUDE LP excluded LAST_COMMA RP",
+ /* 121 */ "exclude ::= STAR_CHANGE LP selcollist RP",
+ /* 122 */ "exclude ::= exclude STAR_CHANGE LP selcollist RP",
+ /* 123 */ "excluded ::= excludedname",
+ /* 124 */ "excluded ::= excluded COMMA excludedname",
+ /* 125 */ "excludedname ::= nm",
+ /* 126 */ "excludedname ::= nm DOT nm",
+ /* 127 */ "as ::= AS nm",
+ /* 128 */ "as ::=",
+ /* 129 */ "from ::=",
+ /* 130 */ "from ::= FROM seltablist",
+ /* 131 */ "stl_prefix ::= seltablist joinop",
+ /* 132 */ "stl_prefix ::=",
+ /* 133 */ "seltablist ::= stl_prefix nm dbnm as on_using",
+ /* 134 */ "seltablist ::= stl_prefix nm dbnm as indexed_by on_using",
+ /* 135 */ "seltablist ::= stl_prefix nm dbnm LP exprlist RP as on_using",
+ /* 136 */ "subq_as ::=",
+ /* 137 */ "subq_as ::= AS nm",
+ /* 138 */ "subq_as ::= AS nm LP idlist RP",
+ /* 139 */ "subq_as ::= ID|STRING",
+ /* 140 */ "subq_as ::= ID|STRING LP idlist RP",
+ /* 141 */ "seltablist ::= stl_prefix LP select RP subq_as on_using",
+ /* 142 */ "seltablist ::= stl_prefix LP seltablist RP as on_using",
+ /* 143 */ "seltablist ::= stl_prefix LATERAL LP select RP subq_as on_using",
+ /* 144 */ "dbnm ::=",
+ /* 145 */ "dbnm ::= DOT nm",
+ /* 146 */ "fullname ::= nm",
+ /* 147 */ "fullname ::= nm DOT nm",
+ /* 148 */ "xfullname ::= nm",
+ /* 149 */ "xfullname ::= nm DOT nm",
+ /* 150 */ "xfullname ::= nm AS nm",
+ /* 151 */ "xfullname ::= nm DOT nm AS nm",
+ /* 152 */ "joinop ::= COMMA|JOIN",
+ /* 153 */ "joinop ::= JOIN_KW JOIN",
+ /* 154 */ "joinop ::= JOIN_KW nm JOIN",
+ /* 155 */ "joinop ::= JOIN_KW nm nm JOIN",
+ /* 156 */ "on_using ::= ON expr",
+ /* 157 */ "on_using ::= USING LP idlist RP",
+ /* 158 */ "on_using ::=",
+ /* 159 */ "indexed_opt ::=",
+ /* 160 */ "indexed_by ::= INDEXED BY nm",
+ /* 161 */ "indexed_by ::= NOT INDEXED",
+ /* 162 */ "orderby_opt ::=",
+ /* 163 */ "orderby_opt ::= ORDER BY sortlist",
+ /* 164 */ "sortlist ::= sortlist COMMA expr sortorder nulls",
+ /* 165 */ "sortlist ::= expr sortorder nulls",
+ /* 166 */ "sortorder ::= ASC",
+ /* 167 */ "sortorder ::= DESC",
+ /* 168 */ "sortorder ::=",
+ /* 169 */ "nulls ::= NULLS FIRST",
+ /* 170 */ "nulls ::= NULLS LAST",
+ /* 171 */ "nulls ::=",
+ /* 172 */ "groupby_opt ::=",
+ /* 173 */ "groupby_opt ::= GROUP BY nexprlist",
+ /* 174 */ "groupby_opt ::= GROUP BY nexprlist group_comma",
+ /* 175 */ "groupby_opt ::= GROUP BY ALL",
+ /* 176 */ "having_opt ::=",
+ /* 177 */ "having_opt ::= HAVING expr",
+ /* 178 */ "qualify_opt ::=",
+ /* 179 */ "qualify_opt ::= QUALIFY expr",
+ /* 180 */ "limit_opt ::=",
+ /* 181 */ "limit_opt ::= LIMIT expr",
+ /* 182 */ "limit_opt ::= LIMIT expr OFFSET expr",
+ /* 183 */ "limit_opt ::= LIMIT expr COMMA expr",
+ /* 184 */ "limit_opt ::= LIMIT expr OFFSET_CLAUSE expr",
+ /* 185 */ "limit_opt ::= OFFSET_CLAUSE expr",
+ /* 186 */ "limit_opt ::= OFFSET_CLAUSE expr LIMIT expr",
+ /* 187 */ "cmd ::= with DELETE FROM xfullname indexed_opt where_opt_ret",
+ /* 188 */ "where_opt ::=",
+ /* 189 */ "where_opt ::= WHERE expr",
+ /* 190 */ "where_opt_ret ::=",
+ /* 191 */ "where_opt_ret ::= WHERE expr",
+ /* 192 */ "where_opt_ret ::= RETURNING selcollist",
+ /* 193 */ "where_opt_ret ::= WHERE expr RETURNING selcollist",
+ /* 194 */ "cmd ::= with UPDATE orconf xfullname indexed_opt SET setlist from where_opt_ret",
+ /* 195 */ "setlist ::= setlist COMMA nm EQ expr",
+ /* 196 */ "setlist ::= setlist COMMA LP idlist RP EQ expr",
+ /* 197 */ "setlist ::= nm EQ expr",
+ /* 198 */ "setlist ::= LP idlist RP EQ expr",
+ /* 199 */ "cmd ::= with insert_cmd INTO xfullname idlist_opt select upsert",
+ /* 200 */ "cmd ::= with insert_cmd INTO xfullname idlist_opt DEFAULT VALUES returning",
+ /* 201 */ "upsert ::=",
+ /* 202 */ "upsert ::= RETURNING selcollist",
+ /* 203 */ "upsert ::= ON CONFLICT LP sortlist RP where_opt DO UPDATE SET setlist where_opt upsert",
+ /* 204 */ "upsert ::= ON CONFLICT LP sortlist RP where_opt DO NOTHING upsert",
+ /* 205 */ "upsert ::= ON CONFLICT DO NOTHING returning",
+ /* 206 */ "upsert ::= ON CONFLICT DO UPDATE SET setlist where_opt returning",
+ /* 207 */ "returning ::= RETURNING selcollist",
+ /* 208 */ "returning ::=",
+ /* 209 */ "insert_cmd ::= INSERT orconf",
+ /* 210 */ "insert_cmd ::= REPLACE",
+ /* 211 */ "idlist_opt ::=",
+ /* 212 */ "idlist_opt ::= LP idlist RP",
+ /* 213 */ "idlist ::= idlist COMMA nm",
+ /* 214 */ "idlist ::= nm",
+ /* 215 */ "expr ::= LP expr RP",
+ /* 216 */ "expr ::= ID|INDEXED|JOIN_KW",
+ /* 217 */ "expr ::= nm DOT nm",
+ /* 218 */ "expr ::= nm DOT nm DOT nm",
+ /* 219 */ "term ::= NULL",
+ /* 220 */ "term ::= FLOAT",
+ /* 221 */ "term ::= BLOB",
+ /* 222 */ "term ::= STRING",
+ /* 223 */ "term ::= INTEGER",
+ /* 224 */ "expr ::= VARIABLE",
+ /* 225 */ "expr ::= expr COLLATE ID|STRING",
+ /* 226 */ "expr ::= CAST LP expr AS typetoken RP",
+ /* 227 */ "expr ::= ID|INDEXED|JOIN_KW LP distinct arglist RP",
+ /* 228 */ "expr ::= ID|INDEXED|JOIN_KW LP distinct exprlist ORDER BY sortlist RP",
+ /* 229 */ "expr ::= ID|INDEXED|JOIN_KW LP STAR RP",
+ /* 230 */ "expr ::= ID|INDEXED|JOIN_KW LP STAR exclude RP",
+ /* 231 */ "expr ::= ID|INDEXED|JOIN_KW LP distinct arglist RP filter_over",
+ /* 232 */ "expr ::= ID|INDEXED|JOIN_KW LP distinct exprlist ORDER BY sortlist RP filter_over",
+ /* 233 */ "expr ::= ID|INDEXED|JOIN_KW LP STAR RP filter_over",
+ /* 234 */ "term ::= CTIME_KW",
+ /* 235 */ "expr ::= LP nexprlist COMMA expr RP",
+ /* 236 */ "expr ::= LP nexprlist LAST_COMMA RP",
+ /* 237 */ "expr ::= GROUPING_SETS LP sets RP",
+ /* 238 */ "expr ::= GROUPING_SETS LP sets LAST_COMMA RP",
+ /* 239 */ "sets ::= set",
+ /* 240 */ "sets ::= sets COMMA set",
+ /* 241 */ "set ::= LP RP",
+ /* 242 */ "expr ::= expr AND expr",
+ /* 243 */ "expr ::= expr OR expr",
+ /* 244 */ "expr ::= expr LT|GT|GE|LE expr",
+ /* 245 */ "expr ::= expr EQ|NE expr",
+ /* 246 */ "expr ::= expr BITAND|BITOR|LSHIFT|RSHIFT expr",
+ /* 247 */ "expr ::= expr PLUS|MINUS expr",
+ /* 248 */ "expr ::= expr STAR|SLASH|REM expr",
+ /* 249 */ "expr ::= expr INTDIV expr",
+ /* 250 */ "expr ::= expr CONCAT expr",
+ /* 251 */ "likeop ::= NOT LIKE_KW|MATCH",
+ /* 252 */ "expr ::= expr likeop expr",
+ /* 253 */ "expr ::= expr likeop expr ESCAPE expr",
+ /* 254 */ "expr ::= expr ISNULL",
+ /* 255 */ "expr ::= expr NOTNULL",
+ /* 256 */ "expr ::= expr NOT NULL",
+ /* 257 */ "expr ::= expr IS expr",
+ /* 258 */ "expr ::= expr IS NOT expr",
+ /* 259 */ "expr ::= expr IS NOT DISTINCT FROM expr",
+ /* 260 */ "expr ::= expr IS DISTINCT FROM expr",
+ /* 261 */ "expr ::= NOT expr",
+ /* 262 */ "expr ::= BITNOT expr",
+ /* 263 */ "expr ::= PLUS|MINUS expr",
+ /* 264 */ "expr ::= expr PTR expr",
+ /* 265 */ "between_op ::= BETWEEN",
+ /* 266 */ "between_op ::= NOT BETWEEN",
+ /* 267 */ "expr ::= expr between_op expr AND expr",
+ /* 268 */ "in_op ::= IN",
+ /* 269 */ "in_op ::= NOT IN",
+ /* 270 */ "expr ::= expr in_op LP arglist RP",
+ /* 271 */ "expr ::= LP select RP",
+ /* 272 */ "expr ::= expr in_op LP select RP",
+ /* 273 */ "expr ::= expr in_op nm dbnm paren_exprlist",
+ /* 274 */ "expr ::= EXISTS LP select RP",
+ /* 275 */ "expr ::= CASE case_operand case_exprlist case_else END",
+ /* 276 */ "case_exprlist ::= case_exprlist WHEN expr THEN expr",
+ /* 277 */ "case_exprlist ::= WHEN expr THEN expr",
+ /* 278 */ "case_else ::= ELSE expr",
+ /* 279 */ "case_else ::=",
+ /* 280 */ "case_operand ::=",
+ /* 281 */ "exprlist ::=",
+ /* 282 */ "nexprlist ::= nexprlist COMMA expr",
+ /* 283 */ "nexprlist ::= expr",
+ /* 284 */ "paren_exprlist ::=",
+ /* 285 */ "paren_exprlist ::= LP exprlist RP",
+ /* 286 */ "cmd ::= createkw uniqueflag INDEX ifnotexists nm dbnm ON nm LP sortlist RP where_opt",
+ /* 287 */ "uniqueflag ::= UNIQUE",
+ /* 288 */ "uniqueflag ::=",
+ /* 289 */ "eidlist_opt ::=",
+ /* 290 */ "eidlist_opt ::= LP eidlist RP",
+ /* 291 */ "eidlist ::= eidlist COMMA nm collate sortorder",
+ /* 292 */ "eidlist ::= nm collate sortorder",
+ /* 293 */ "collate ::=",
+ /* 294 */ "collate ::= COLLATE ID|STRING",
+ /* 295 */ "cmd ::= DROP INDEX ifexists fullname",
+ /* 296 */ "cmd ::= VACUUM vinto",
+ /* 297 */ "cmd ::= VACUUM nm vinto",
+ /* 298 */ "vinto ::= INTO expr",
+ /* 299 */ "vinto ::=",
+ /* 300 */ "cmd ::= PRAGMA nm dbnm",
+ /* 301 */ "cmd ::= PRAGMA nm dbnm EQ nmnum",
+ /* 302 */ "cmd ::= PRAGMA nm dbnm LP nmnum RP",
+ /* 303 */ "cmd ::= PRAGMA nm dbnm EQ minus_num",
+ /* 304 */ "cmd ::= PRAGMA nm dbnm LP minus_num RP",
+ /* 305 */ "plus_num ::= PLUS INTEGER|FLOAT",
+ /* 306 */ "minus_num ::= MINUS INTEGER|FLOAT",
+ /* 307 */ "cmd ::= createkw trigger_decl BEGIN trigger_cmd_list END",
+ /* 308 */ "trigger_decl ::= temp TRIGGER ifnotexists nm dbnm trigger_time trigger_event ON fullname foreach_clause when_clause",
+ /* 309 */ "trigger_time ::= BEFORE",
+ /* 310 */ "trigger_time ::= AFTER",
+ /* 311 */ "trigger_time ::= INSTEAD OF",
+ /* 312 */ "trigger_time ::=",
+ /* 313 */ "trigger_event ::= DELETE",
+ /* 314 */ "trigger_event ::= INSERT",
+ /* 315 */ "trigger_event ::= UPDATE",
+ /* 316 */ "trigger_event ::= UPDATE OF idlist",
+ /* 317 */ "when_clause ::=",
+ /* 318 */ "when_clause ::= WHEN expr",
+ /* 319 */ "trigger_cmd_list ::= trigger_cmd_list trigger_cmd SEMI",
+ /* 320 */ "trigger_cmd_list ::= trigger_cmd SEMI",
+ /* 321 */ "tridxby ::= INDEXED BY nm",
+ /* 322 */ "tridxby ::= NOT INDEXED",
+ /* 323 */ "trigger_cmd ::= UPDATE orconf xfullname tridxby SET setlist from where_opt scanpt",
+ /* 324 */ "trigger_cmd ::= scanpt insert_cmd INTO xfullname idlist_opt select upsert scanpt",
+ /* 325 */ "trigger_cmd ::= DELETE FROM xfullname tridxby where_opt scanpt",
+ /* 326 */ "trigger_cmd ::= scanpt select scanpt",
+ /* 327 */ "expr ::= RAISE LP IGNORE RP",
+ /* 328 */ "expr ::= RAISE LP raisetype COMMA expr RP",
+ /* 329 */ "raisetype ::= ROLLBACK",
+ /* 330 */ "raisetype ::= ABORT",
+ /* 331 */ "raisetype ::= FAIL",
+ /* 332 */ "cmd ::= DROP TRIGGER ifexists fullname",
+ /* 333 */ "cmd ::= ATTACH database_kw_opt expr AS expr key_opt",
+ /* 334 */ "cmd ::= DETACH database_kw_opt expr",
+ /* 335 */ "key_opt ::=",
+ /* 336 */ "key_opt ::= KEY expr",
+ /* 337 */ "cmd ::= REINDEX",
+ /* 338 */ "cmd ::= REINDEX nm dbnm",
+ /* 339 */ "cmd ::= ANALYZE",
+ /* 340 */ "cmd ::= ANALYZE nm dbnm",
+ /* 341 */ "cmd ::= ALTER TABLE fullname RENAME TO nm",
+ /* 342 */ "cmd ::= ALTER TABLE fullname ADD kwcolumn_opt columnname carglist",
+ /* 343 */ "cmd ::= ALTER TABLE fullname DROP kwcolumn_opt nm",
+ /* 344 */ "cmd ::= ALTER TABLE fullname RENAME kwcolumn_opt nm TO nm",
+ /* 345 */ "cmd ::= create_vtab",
+ /* 346 */ "cmd ::= create_vtab LP vtabarglist RP",
+ /* 347 */ "create_vtab ::= createkw VIRTUAL TABLE ifnotexists nm dbnm USING nm",
+ /* 348 */ "with ::= WITH wqlist",
+ /* 349 */ "with ::= WITH RECURSIVE wqlist",
+ /* 350 */ "wqas ::= AS",
+ /* 351 */ "wqas ::= AS MATERIALIZED",
+ /* 352 */ "wqas ::= AS NOT MATERIALIZED",
+ /* 353 */ "wqitem ::= withnm eidlist_opt wqas LP select RP",
+ /* 354 */ "wqlist ::= wqitem",
+ /* 355 */ "wqlist ::= wqlist COMMA wqitem",
+ /* 356 */ "windowdefn_list ::= windowdefn",
+ /* 357 */ "windowdefn_list ::= windowdefn_list COMMA windowdefn",
+ /* 358 */ "windowdefn ::= nm AS LP window RP",
+ /* 359 */ "window ::= PARTITION BY nexprlist orderby_opt frame_opt",
+ /* 360 */ "window ::= nm PARTITION BY nexprlist orderby_opt frame_opt",
+ /* 361 */ "window ::= ORDER BY sortlist frame_opt",
+ /* 362 */ "window ::= nm ORDER BY sortlist frame_opt",
+ /* 363 */ "window ::= frame_opt",
+ /* 364 */ "window ::= nm frame_opt",
+ /* 365 */ "frame_opt ::=",
+ /* 366 */ "frame_opt ::= range_or_rows frame_bound_s frame_exclude_opt",
+ /* 367 */ "frame_opt ::= range_or_rows BETWEEN frame_bound_s AND frame_bound_e frame_exclude_opt",
+ /* 368 */ "range_or_rows ::= RANGE",
+ /* 369 */ "range_or_rows ::= ROWS",
+ /* 370 */ "range_or_rows ::= GROUPS",
+ /* 371 */ "frame_bound_s ::= frame_bound",
+ /* 372 */ "frame_bound_s ::= UNBOUNDED PRECEDING",
+ /* 373 */ "frame_bound_e ::= frame_bound",
+ /* 374 */ "frame_bound_e ::= UNBOUNDED FOLLOWING",
+ /* 375 */ "frame_bound ::= expr PRECEDING",
+ /* 376 */ "frame_bound ::= expr FOLLOWING",
+ /* 377 */ "frame_bound ::= CURRENT ROW",
+ /* 378 */ "frame_exclude_opt ::=",
+ /* 379 */ "frame_exclude_opt ::= EXCLUDE frame_exclude",
+ /* 380 */ "frame_exclude ::= NO OTHERS",
+ /* 381 */ "frame_exclude ::= CURRENT ROW",
+ /* 382 */ "frame_exclude ::= GROUP",
+ /* 383 */ "frame_exclude ::= TIES",
+ /* 384 */ "window_clause ::= WINDOW windowdefn_list",
+ /* 385 */ "filter_over ::= filter_clause over_clause",
+ /* 386 */ "filter_over ::= over_clause",
+ /* 387 */ "filter_over ::= filter_clause",
+ /* 388 */ "over_clause ::= OVER LP window RP",
+ /* 389 */ "over_clause ::= OVER nm",
+ /* 390 */ "filter_clause ::= FILTER LP WHERE expr RP",
+ /* 391 */ "expr ::= TRY_CAST LP expr AS typetoken RP",
+ /* 392 */ "expr ::= POSITION LP expr POSITION_IN expr RP",
+ /* 393 */ "expr ::= EXTRACT LP nm FROM expr RP",
+ /* 394 */ "expr ::= SUBSTRING LP expr FROM expr RP",
+ /* 395 */ "expr ::= SUBSTRING LP expr FROM expr FOR expr RP",
+ /* 396 */ "expr ::= SUBSTRING LP expr FOR expr RP",
+ /* 397 */ "expr ::= SUBSTRING LP arglist RP",
+ /* 398 */ "term ::= QNUMBER",
+ /* 399 */ "term ::= TYPED_LIT STRING",
+ /* 400 */ "interval_prec ::=",
+ /* 401 */ "interval_prec ::= LP INTEGER RP",
+ /* 402 */ "term ::= INTERVAL STRING",
+ /* 403 */ "term ::= INTERVAL STRING INTERVAL_UNIT interval_prec",
+ /* 404 */ "term ::= INTERVAL INTEGER INTERVAL_UNIT interval_prec",
+ /* 405 */ "term ::= INTERVAL FLOAT INTERVAL_UNIT interval_prec",
+ /* 406 */ "term ::= INTERVAL QNUMBER INTERVAL_UNIT interval_prec",
+ /* 407 */ "term ::= INTERVAL LP expr RP INTERVAL_UNIT interval_prec",
+ /* 408 */ "cast_type ::= ID|STRING PRECISION",
+ /* 409 */ "cast_type ::= ID|STRING LP signed RP",
+ /* 410 */ "cast_type ::= ID|STRING LP signed COMMA signed RP",
+ /* 411 */ "expr ::= expr CAST_OP cast_type",
+ /* 412 */ "input ::= cmdlist",
+ /* 413 */ "cmdlist ::= cmdlist ecmd",
+ /* 414 */ "cmdlist ::= ecmd",
+ /* 415 */ "ecmd ::= SEMI",
+ /* 416 */ "ecmd ::= explain cmdx SEMI",
+ /* 417 */ "trans_opt ::=",
+ /* 418 */ "trans_opt ::= TRANSACTION",
+ /* 419 */ "trans_opt ::= TRANSACTION nm",
+ /* 420 */ "savepoint_opt ::= SAVEPOINT",
+ /* 421 */ "savepoint_opt ::=",
+ /* 422 */ "cmd ::= create_table create_table_args",
+ /* 423 */ "createkw ::= CREATE",
+ /* 424 */ "table_option_set ::= table_option",
+ /* 425 */ "columnlist ::= columnlist COMMA columnname carglist",
+ /* 426 */ "columnlist ::= columnname carglist",
+ /* 427 */ "nm ::= ID|INDEXED|JOIN_KW",
+ /* 428 */ "nm ::= STRING",
+ /* 429 */ "typetoken ::= typename",
+ /* 430 */ "typename ::= ID|STRING",
+ /* 431 */ "signed ::= plus_num",
+ /* 432 */ "signed ::= minus_num",
+ /* 433 */ "carglist ::= carglist ccons",
+ /* 434 */ "carglist ::=",
+ /* 435 */ "ccons ::= GENERATED ALWAYS AS generated",
+ /* 436 */ "ccons ::= AS generated",
+ /* 437 */ "conslist_opt ::= COMMA conslist",
+ /* 438 */ "conslist ::= conslist tconscomma tcons",
+ /* 439 */ "conslist ::= tcons",
+ /* 440 */ "tconscomma ::=",
+ /* 441 */ "defer_subclause_opt ::= defer_subclause",
+ /* 442 */ "resolvetype ::= raisetype",
+ /* 443 */ "select ::= selectnowith",
+ /* 444 */ "selectnowith ::= selectintersect",
+ /* 445 */ "selectintersect ::= oneselect",
+ /* 446 */ "oneselect ::= values",
+ /* 447 */ "oneselect ::= mvalues",
+ /* 448 */ "sclp ::= selcollist COMMA",
+ /* 449 */ "as ::= ID|STRING",
+ /* 450 */ "indexed_opt ::= indexed_by",
+ /* 451 */ "group_comma ::= COMMA",
+ /* 452 */ "group_comma ::= LAST_COMMA",
+ /* 453 */ "expr ::= term",
+ /* 454 */ "set ::= expr",
+ /* 455 */ "likeop ::= LIKE_KW|MATCH",
+ /* 456 */ "case_operand ::= expr",
+ /* 457 */ "exprlist ::= nexprlist",
+ /* 458 */ "arglist ::= exprlist",
+ /* 459 */ "arglist ::= nexprlist LAST_COMMA",
+ /* 460 */ "nmnum ::= plus_num",
+ /* 461 */ "nmnum ::= nm",
+ /* 462 */ "nmnum ::= ON",
+ /* 463 */ "nmnum ::= DELETE",
+ /* 464 */ "nmnum ::= DEFAULT",
+ /* 465 */ "plus_num ::= INTEGER|FLOAT",
+ /* 466 */ "foreach_clause ::=",
+ /* 467 */ "foreach_clause ::= FOR EACH ROW",
+ /* 468 */ "tridxby ::=",
+ /* 469 */ "database_kw_opt ::= DATABASE",
+ /* 470 */ "database_kw_opt ::=",
+ /* 471 */ "kwcolumn_opt ::=",
+ /* 472 */ "kwcolumn_opt ::= COLUMNKW",
+ /* 473 */ "vtabarglist ::= vtabarg",
+ /* 474 */ "vtabarglist ::= vtabarglist COMMA vtabarg",
+ /* 475 */ "vtabarg ::=",
+ /* 476 */ "vtabarg ::= vtabarg vtabargtoken",
+ /* 477 */ "vtabargtoken ::= ANY",
+ /* 478 */ "vtabargtoken ::= lp anylist RP",
+ /* 479 */ "lp ::= LP",
+ /* 480 */ "anylist ::=",
+ /* 481 */ "anylist ::= anylist LP anylist RP",
+ /* 482 */ "anylist ::= anylist ANY",
+ /* 483 */ "with ::=",
+ /* 484 */ "withnm ::= nm",
+ /* 485 */ "cast_type ::= ID|STRING",
 };
 #endif /* NDEBUG */
 
@@ -2513,10 +2925,10 @@ static void yyStackOverflow(yyParser *yypParser){
    /* Here code is inserted which will execute if the parser
    ** stack every overflows */
 /******** Begin %stack_overflow code ******************************************/
-#line 41 "lp_parse.y"
+#line 32 "lp_parse.y"
 
   lp_error(ctx, LP_ERR_STACK_OVERFLOW, ctx->cur_pos, "parser stack overflow");
-#line 2520 "lp_parse.c"
+#line 2932 "lp_parse.c"
 /******** End %stack_overflow code ********************************************/
    lp_ParserARG_STORE /* Suppress warning about unused %extra_argument var */
    lp_ParserCTX_STORE
@@ -2582,422 +2994,492 @@ static void yy_shift(
 /* For rule J, yyRuleInfoLhs[J] contains the symbol on the left-hand side
 ** of that rule */
 static const YYCODETYPE yyRuleInfoLhs[] = {
-   190,  /* (0) ecmd ::= cmdx SEMI */
-   192,  /* (1) explain ::= EXPLAIN */
-   192,  /* (2) explain ::= EXPLAIN QUERY PLAN */
-   191,  /* (3) cmdx ::= cmd */
-   193,  /* (4) cmd ::= BEGIN transtype trans_opt */
-   194,  /* (5) transtype ::= */
-   194,  /* (6) transtype ::= DEFERRED */
-   194,  /* (7) transtype ::= IMMEDIATE */
-   194,  /* (8) transtype ::= EXCLUSIVE */
-   193,  /* (9) cmd ::= COMMIT|END trans_opt */
-   193,  /* (10) cmd ::= ROLLBACK trans_opt */
-   193,  /* (11) cmd ::= SAVEPOINT nm */
-   193,  /* (12) cmd ::= RELEASE savepoint_opt nm */
-   193,  /* (13) cmd ::= ROLLBACK trans_opt TO savepoint_opt nm */
-   198,  /* (14) create_table ::= createkw temp TABLE ifnotexists nm dbnm */
-   202,  /* (15) ifnotexists ::= */
-   202,  /* (16) ifnotexists ::= IF NOT EXISTS */
-   201,  /* (17) temp ::= TEMP */
-   201,  /* (18) temp ::= */
-   199,  /* (19) create_table_args ::= LP columnlist conslist_opt RP table_option_set */
-   199,  /* (20) create_table_args ::= AS select */
-   206,  /* (21) table_option_set ::= */
-   206,  /* (22) table_option_set ::= table_option_set COMMA table_option */
-   208,  /* (23) table_option ::= WITHOUT nm */
-   208,  /* (24) table_option ::= nm */
-   209,  /* (25) columnname ::= nm typetoken */
-   211,  /* (26) typetoken ::= */
-   211,  /* (27) typetoken ::= typename LP signed RP */
-   211,  /* (28) typetoken ::= typename LP signed COMMA signed RP */
-   212,  /* (29) typename ::= typename ID|STRING */
-   216,  /* (30) scanpt ::= */
-   217,  /* (31) scantok ::= */
-   218,  /* (32) ccons ::= CONSTRAINT nm */
-   218,  /* (33) ccons ::= DEFAULT scantok term */
-   218,  /* (34) ccons ::= DEFAULT LP expr RP */
-   218,  /* (35) ccons ::= DEFAULT PLUS scantok term */
-   218,  /* (36) ccons ::= DEFAULT MINUS scantok term */
-   218,  /* (37) ccons ::= DEFAULT scantok ID|INDEXED */
-   218,  /* (38) ccons ::= NULL onconf */
-   218,  /* (39) ccons ::= NOT NULL onconf */
-   218,  /* (40) ccons ::= PRIMARY KEY sortorder onconf autoinc */
-   218,  /* (41) ccons ::= UNIQUE onconf */
-   218,  /* (42) ccons ::= CHECK LP expr RP */
-   218,  /* (43) ccons ::= REFERENCES nm eidlist_opt refargs */
-   218,  /* (44) ccons ::= defer_subclause */
-   218,  /* (45) ccons ::= COLLATE ID|STRING */
-   227,  /* (46) generated ::= LP expr RP */
-   227,  /* (47) generated ::= LP expr RP ID */
-   223,  /* (48) autoinc ::= */
-   223,  /* (49) autoinc ::= AUTOINCR */
-   225,  /* (50) refargs ::= */
-   225,  /* (51) refargs ::= refargs refarg */
-   228,  /* (52) refarg ::= MATCH nm */
-   228,  /* (53) refarg ::= ON INSERT refact */
-   228,  /* (54) refarg ::= ON DELETE refact */
-   228,  /* (55) refarg ::= ON UPDATE refact */
-   229,  /* (56) refact ::= SET NULL */
-   229,  /* (57) refact ::= SET DEFAULT */
-   229,  /* (58) refact ::= CASCADE */
-   229,  /* (59) refact ::= RESTRICT */
-   229,  /* (60) refact ::= NO ACTION */
-   226,  /* (61) defer_subclause ::= NOT DEFERRABLE init_deferred_pred_opt */
-   226,  /* (62) defer_subclause ::= DEFERRABLE init_deferred_pred_opt */
-   230,  /* (63) init_deferred_pred_opt ::= */
-   230,  /* (64) init_deferred_pred_opt ::= INITIALLY DEFERRED */
-   230,  /* (65) init_deferred_pred_opt ::= INITIALLY IMMEDIATE */
-   205,  /* (66) conslist_opt ::= */
-   232,  /* (67) tconscomma ::= COMMA */
-   233,  /* (68) tcons ::= CONSTRAINT nm */
-   233,  /* (69) tcons ::= PRIMARY KEY LP sortlist autoinc RP onconf */
-   233,  /* (70) tcons ::= UNIQUE LP sortlist RP onconf */
-   233,  /* (71) tcons ::= CHECK LP expr RP onconf */
-   233,  /* (72) tcons ::= FOREIGN KEY LP eidlist RP REFERENCES nm eidlist_opt refargs defer_subclause_opt */
-   236,  /* (73) defer_subclause_opt ::= */
-   221,  /* (74) onconf ::= */
-   221,  /* (75) onconf ::= ON CONFLICT resolvetype */
-   237,  /* (76) orconf ::= */
-   237,  /* (77) orconf ::= OR resolvetype */
-   238,  /* (78) resolvetype ::= IGNORE */
-   238,  /* (79) resolvetype ::= REPLACE */
-   193,  /* (80) cmd ::= DROP TABLE ifexists fullname */
-   240,  /* (81) ifexists ::= IF EXISTS */
-   240,  /* (82) ifexists ::= */
-   193,  /* (83) cmd ::= createkw temp VIEW ifnotexists nm dbnm eidlist_opt AS select */
-   193,  /* (84) cmd ::= DROP VIEW ifexists fullname */
-   193,  /* (85) cmd ::= select */
-   207,  /* (86) select ::= WITH wqlist selectnowith */
-   207,  /* (87) select ::= WITH RECURSIVE wqlist selectnowith */
-   242,  /* (88) selectnowith ::= selectnowith multiselect_op oneselect */
-   245,  /* (89) multiselect_op ::= UNION */
-   245,  /* (90) multiselect_op ::= UNION ALL */
-   245,  /* (91) multiselect_op ::= EXCEPT */
-   245,  /* (92) multiselect_op ::= INTERSECT */
-   243,  /* (93) oneselect ::= SELECT distinct selcollist from where_opt groupby_opt having_opt orderby_opt limit_opt */
-   243,  /* (94) oneselect ::= SELECT distinct selcollist from where_opt groupby_opt having_opt window_clause orderby_opt limit_opt */
-   255,  /* (95) values ::= VALUES LP nexprlist RP */
-   257,  /* (96) mvalues ::= values COMMA LP nexprlist RP */
-   257,  /* (97) mvalues ::= mvalues COMMA LP nexprlist RP */
-   246,  /* (98) distinct ::= DISTINCT */
-   246,  /* (99) distinct ::= ALL */
-   246,  /* (100) distinct ::= */
-   258,  /* (101) sclp ::= */
-   247,  /* (102) selcollist ::= sclp scanpt expr scanpt as */
-   247,  /* (103) selcollist ::= sclp scanpt STAR */
-   247,  /* (104) selcollist ::= sclp scanpt nm DOT STAR */
-   259,  /* (105) as ::= AS nm */
-   259,  /* (106) as ::= */
-   248,  /* (107) from ::= */
-   248,  /* (108) from ::= FROM seltablist */
-   261,  /* (109) stl_prefix ::= seltablist joinop */
-   261,  /* (110) stl_prefix ::= */
-   260,  /* (111) seltablist ::= stl_prefix nm dbnm as on_using */
-   260,  /* (112) seltablist ::= stl_prefix nm dbnm as indexed_by on_using */
-   260,  /* (113) seltablist ::= stl_prefix nm dbnm LP exprlist RP as on_using */
-   260,  /* (114) seltablist ::= stl_prefix LP select RP as on_using */
-   260,  /* (115) seltablist ::= stl_prefix LP seltablist RP as on_using */
-   203,  /* (116) dbnm ::= */
-   203,  /* (117) dbnm ::= DOT nm */
-   241,  /* (118) fullname ::= nm */
-   241,  /* (119) fullname ::= nm DOT nm */
-   266,  /* (120) xfullname ::= nm */
-   266,  /* (121) xfullname ::= nm DOT nm */
-   266,  /* (122) xfullname ::= nm AS nm */
-   266,  /* (123) xfullname ::= nm DOT nm AS nm */
-   262,  /* (124) joinop ::= COMMA|JOIN */
-   262,  /* (125) joinop ::= JOIN_KW JOIN */
-   262,  /* (126) joinop ::= JOIN_KW nm JOIN */
-   262,  /* (127) joinop ::= JOIN_KW nm nm JOIN */
-   263,  /* (128) on_using ::= ON expr */
-   263,  /* (129) on_using ::= USING LP idlist RP */
-   263,  /* (130) on_using ::= */
-   268,  /* (131) indexed_opt ::= */
-   264,  /* (132) indexed_by ::= INDEXED BY nm */
-   264,  /* (133) indexed_by ::= NOT INDEXED */
-   252,  /* (134) orderby_opt ::= */
-   252,  /* (135) orderby_opt ::= ORDER BY sortlist */
-   234,  /* (136) sortlist ::= sortlist COMMA expr sortorder nulls */
-   234,  /* (137) sortlist ::= expr sortorder nulls */
-   222,  /* (138) sortorder ::= ASC */
-   222,  /* (139) sortorder ::= DESC */
-   222,  /* (140) sortorder ::= */
-   269,  /* (141) nulls ::= NULLS FIRST */
-   269,  /* (142) nulls ::= NULLS LAST */
-   269,  /* (143) nulls ::= */
-   250,  /* (144) groupby_opt ::= */
-   250,  /* (145) groupby_opt ::= GROUP BY nexprlist */
-   251,  /* (146) having_opt ::= */
-   251,  /* (147) having_opt ::= HAVING expr */
-   253,  /* (148) limit_opt ::= */
-   253,  /* (149) limit_opt ::= LIMIT expr */
-   253,  /* (150) limit_opt ::= LIMIT expr OFFSET expr */
-   253,  /* (151) limit_opt ::= LIMIT expr COMMA expr */
-   193,  /* (152) cmd ::= with DELETE FROM xfullname indexed_opt where_opt_ret */
-   249,  /* (153) where_opt ::= */
-   249,  /* (154) where_opt ::= WHERE expr */
-   271,  /* (155) where_opt_ret ::= */
-   271,  /* (156) where_opt_ret ::= WHERE expr */
-   271,  /* (157) where_opt_ret ::= RETURNING selcollist */
-   271,  /* (158) where_opt_ret ::= WHERE expr RETURNING selcollist */
-   193,  /* (159) cmd ::= with UPDATE orconf xfullname indexed_opt SET setlist from where_opt_ret */
-   272,  /* (160) setlist ::= setlist COMMA nm EQ expr */
-   272,  /* (161) setlist ::= setlist COMMA LP idlist RP EQ expr */
-   272,  /* (162) setlist ::= nm EQ expr */
-   272,  /* (163) setlist ::= LP idlist RP EQ expr */
-   193,  /* (164) cmd ::= with insert_cmd INTO xfullname idlist_opt select upsert */
-   193,  /* (165) cmd ::= with insert_cmd INTO xfullname idlist_opt DEFAULT VALUES returning */
-   275,  /* (166) upsert ::= */
-   275,  /* (167) upsert ::= RETURNING selcollist */
-   275,  /* (168) upsert ::= ON CONFLICT LP sortlist RP where_opt DO UPDATE SET setlist where_opt upsert */
-   275,  /* (169) upsert ::= ON CONFLICT LP sortlist RP where_opt DO NOTHING upsert */
-   275,  /* (170) upsert ::= ON CONFLICT DO NOTHING returning */
-   275,  /* (171) upsert ::= ON CONFLICT DO UPDATE SET setlist where_opt returning */
-   276,  /* (172) returning ::= RETURNING selcollist */
-   276,  /* (173) returning ::= */
-   273,  /* (174) insert_cmd ::= INSERT orconf */
-   273,  /* (175) insert_cmd ::= REPLACE */
-   274,  /* (176) idlist_opt ::= */
-   274,  /* (177) idlist_opt ::= LP idlist RP */
-   267,  /* (178) idlist ::= idlist COMMA nm */
-   267,  /* (179) idlist ::= nm */
-   220,  /* (180) expr ::= LP expr RP */
-   220,  /* (181) expr ::= ID|INDEXED|JOIN_KW */
-   220,  /* (182) expr ::= nm DOT nm */
-   220,  /* (183) expr ::= nm DOT nm DOT nm */
-   219,  /* (184) term ::= NULL */
-   219,  /* (185) term ::= FLOAT */
-   219,  /* (186) term ::= BLOB */
-   219,  /* (187) term ::= STRING */
-   219,  /* (188) term ::= INTEGER */
-   220,  /* (189) expr ::= VARIABLE */
-   220,  /* (190) expr ::= expr COLLATE ID|STRING */
-   220,  /* (191) expr ::= CAST LP expr AS typetoken RP */
-   220,  /* (192) expr ::= ID|INDEXED|JOIN_KW LP distinct exprlist RP */
-   220,  /* (193) expr ::= ID|INDEXED|JOIN_KW LP distinct exprlist ORDER BY sortlist RP */
-   220,  /* (194) expr ::= ID|INDEXED|JOIN_KW LP STAR RP */
-   220,  /* (195) expr ::= ID|INDEXED|JOIN_KW LP distinct exprlist RP filter_over */
-   220,  /* (196) expr ::= ID|INDEXED|JOIN_KW LP distinct exprlist ORDER BY sortlist RP filter_over */
-   220,  /* (197) expr ::= ID|INDEXED|JOIN_KW LP STAR RP filter_over */
-   219,  /* (198) term ::= CTIME_KW */
-   220,  /* (199) expr ::= LP nexprlist COMMA expr RP */
-   220,  /* (200) expr ::= expr AND expr */
-   220,  /* (201) expr ::= expr OR expr */
-   220,  /* (202) expr ::= expr LT|GT|GE|LE expr */
-   220,  /* (203) expr ::= expr EQ|NE expr */
-   220,  /* (204) expr ::= expr BITAND|BITOR|LSHIFT|RSHIFT expr */
-   220,  /* (205) expr ::= expr PLUS|MINUS expr */
-   220,  /* (206) expr ::= expr STAR|SLASH|REM expr */
-   220,  /* (207) expr ::= expr CONCAT expr */
-   278,  /* (208) likeop ::= NOT LIKE_KW|MATCH */
-   220,  /* (209) expr ::= expr likeop expr */
-   220,  /* (210) expr ::= expr likeop expr ESCAPE expr */
-   220,  /* (211) expr ::= expr ISNULL */
-   220,  /* (212) expr ::= expr NOTNULL */
-   220,  /* (213) expr ::= expr NOT NULL */
-   220,  /* (214) expr ::= expr IS expr */
-   220,  /* (215) expr ::= expr IS NOT expr */
-   220,  /* (216) expr ::= expr IS NOT DISTINCT FROM expr */
-   220,  /* (217) expr ::= expr IS DISTINCT FROM expr */
-   220,  /* (218) expr ::= NOT expr */
-   220,  /* (219) expr ::= BITNOT expr */
-   220,  /* (220) expr ::= PLUS|MINUS expr */
-   220,  /* (221) expr ::= expr PTR expr */
-   279,  /* (222) between_op ::= BETWEEN */
-   279,  /* (223) between_op ::= NOT BETWEEN */
-   220,  /* (224) expr ::= expr between_op expr AND expr */
-   280,  /* (225) in_op ::= IN */
-   280,  /* (226) in_op ::= NOT IN */
-   220,  /* (227) expr ::= expr in_op LP exprlist RP */
-   220,  /* (228) expr ::= LP select RP */
-   220,  /* (229) expr ::= expr in_op LP select RP */
-   220,  /* (230) expr ::= expr in_op nm dbnm paren_exprlist */
-   220,  /* (231) expr ::= EXISTS LP select RP */
-   220,  /* (232) expr ::= CASE case_operand case_exprlist case_else END */
-   283,  /* (233) case_exprlist ::= case_exprlist WHEN expr THEN expr */
-   283,  /* (234) case_exprlist ::= WHEN expr THEN expr */
-   284,  /* (235) case_else ::= ELSE expr */
-   284,  /* (236) case_else ::= */
-   282,  /* (237) case_operand ::= */
-   265,  /* (238) exprlist ::= */
-   256,  /* (239) nexprlist ::= nexprlist COMMA expr */
-   256,  /* (240) nexprlist ::= expr */
-   281,  /* (241) paren_exprlist ::= */
-   281,  /* (242) paren_exprlist ::= LP exprlist RP */
-   193,  /* (243) cmd ::= createkw uniqueflag INDEX ifnotexists nm dbnm ON nm LP sortlist RP where_opt */
-   285,  /* (244) uniqueflag ::= UNIQUE */
-   285,  /* (245) uniqueflag ::= */
-   224,  /* (246) eidlist_opt ::= */
-   224,  /* (247) eidlist_opt ::= LP eidlist RP */
-   235,  /* (248) eidlist ::= eidlist COMMA nm collate sortorder */
-   235,  /* (249) eidlist ::= nm collate sortorder */
-   286,  /* (250) collate ::= */
-   286,  /* (251) collate ::= COLLATE ID|STRING */
-   193,  /* (252) cmd ::= DROP INDEX ifexists fullname */
-   193,  /* (253) cmd ::= VACUUM vinto */
-   193,  /* (254) cmd ::= VACUUM nm vinto */
-   287,  /* (255) vinto ::= INTO expr */
-   287,  /* (256) vinto ::= */
-   193,  /* (257) cmd ::= PRAGMA nm dbnm */
-   193,  /* (258) cmd ::= PRAGMA nm dbnm EQ nmnum */
-   193,  /* (259) cmd ::= PRAGMA nm dbnm LP nmnum RP */
-   193,  /* (260) cmd ::= PRAGMA nm dbnm EQ minus_num */
-   193,  /* (261) cmd ::= PRAGMA nm dbnm LP minus_num RP */
-   214,  /* (262) plus_num ::= PLUS INTEGER|FLOAT */
-   215,  /* (263) minus_num ::= MINUS INTEGER|FLOAT */
-   193,  /* (264) cmd ::= createkw trigger_decl BEGIN trigger_cmd_list END */
-   289,  /* (265) trigger_decl ::= temp TRIGGER ifnotexists nm dbnm trigger_time trigger_event ON fullname foreach_clause when_clause */
-   291,  /* (266) trigger_time ::= BEFORE */
-   291,  /* (267) trigger_time ::= AFTER */
-   291,  /* (268) trigger_time ::= INSTEAD OF */
-   291,  /* (269) trigger_time ::= */
-   292,  /* (270) trigger_event ::= DELETE */
-   292,  /* (271) trigger_event ::= INSERT */
-   292,  /* (272) trigger_event ::= UPDATE */
-   292,  /* (273) trigger_event ::= UPDATE OF idlist */
-   294,  /* (274) when_clause ::= */
-   294,  /* (275) when_clause ::= WHEN expr */
-   290,  /* (276) trigger_cmd_list ::= trigger_cmd_list trigger_cmd SEMI */
-   290,  /* (277) trigger_cmd_list ::= trigger_cmd SEMI */
-   296,  /* (278) tridxby ::= INDEXED BY nm */
-   296,  /* (279) tridxby ::= NOT INDEXED */
-   295,  /* (280) trigger_cmd ::= UPDATE orconf xfullname tridxby SET setlist from where_opt scanpt */
-   295,  /* (281) trigger_cmd ::= scanpt insert_cmd INTO xfullname idlist_opt select upsert scanpt */
-   295,  /* (282) trigger_cmd ::= DELETE FROM xfullname tridxby where_opt scanpt */
-   295,  /* (283) trigger_cmd ::= scanpt select scanpt */
-   220,  /* (284) expr ::= RAISE LP IGNORE RP */
-   220,  /* (285) expr ::= RAISE LP raisetype COMMA expr RP */
-   239,  /* (286) raisetype ::= ROLLBACK */
-   239,  /* (287) raisetype ::= ABORT */
-   239,  /* (288) raisetype ::= FAIL */
-   193,  /* (289) cmd ::= DROP TRIGGER ifexists fullname */
-   193,  /* (290) cmd ::= ATTACH database_kw_opt expr AS expr key_opt */
-   193,  /* (291) cmd ::= DETACH database_kw_opt expr */
-   298,  /* (292) key_opt ::= */
-   298,  /* (293) key_opt ::= KEY expr */
-   193,  /* (294) cmd ::= REINDEX */
-   193,  /* (295) cmd ::= REINDEX nm dbnm */
-   193,  /* (296) cmd ::= ANALYZE */
-   193,  /* (297) cmd ::= ANALYZE nm dbnm */
-   193,  /* (298) cmd ::= ALTER TABLE fullname RENAME TO nm */
-   193,  /* (299) cmd ::= ALTER TABLE fullname ADD kwcolumn_opt columnname carglist */
-   193,  /* (300) cmd ::= ALTER TABLE fullname DROP kwcolumn_opt nm */
-   193,  /* (301) cmd ::= ALTER TABLE fullname RENAME kwcolumn_opt nm TO nm */
-   193,  /* (302) cmd ::= create_vtab */
-   193,  /* (303) cmd ::= create_vtab LP vtabarglist RP */
-   300,  /* (304) create_vtab ::= createkw VIRTUAL TABLE ifnotexists nm dbnm USING nm */
-   270,  /* (305) with ::= WITH wqlist */
-   270,  /* (306) with ::= WITH RECURSIVE wqlist */
-   307,  /* (307) wqas ::= AS */
-   307,  /* (308) wqas ::= AS MATERIALIZED */
-   307,  /* (309) wqas ::= AS NOT MATERIALIZED */
-   306,  /* (310) wqitem ::= withnm eidlist_opt wqas LP select RP */
-   244,  /* (311) wqlist ::= wqitem */
-   244,  /* (312) wqlist ::= wqlist COMMA wqitem */
-   309,  /* (313) windowdefn_list ::= windowdefn */
-   309,  /* (314) windowdefn_list ::= windowdefn_list COMMA windowdefn */
-   310,  /* (315) windowdefn ::= nm AS LP window RP */
-   311,  /* (316) window ::= PARTITION BY nexprlist orderby_opt frame_opt */
-   311,  /* (317) window ::= nm PARTITION BY nexprlist orderby_opt frame_opt */
-   311,  /* (318) window ::= ORDER BY sortlist frame_opt */
-   311,  /* (319) window ::= nm ORDER BY sortlist frame_opt */
-   311,  /* (320) window ::= frame_opt */
-   311,  /* (321) window ::= nm frame_opt */
-   312,  /* (322) frame_opt ::= */
-   312,  /* (323) frame_opt ::= range_or_rows frame_bound_s frame_exclude_opt */
-   312,  /* (324) frame_opt ::= range_or_rows BETWEEN frame_bound_s AND frame_bound_e frame_exclude_opt */
-   316,  /* (325) range_or_rows ::= RANGE */
-   316,  /* (326) range_or_rows ::= ROWS */
-   316,  /* (327) range_or_rows ::= GROUPS */
-   318,  /* (328) frame_bound_s ::= frame_bound */
-   318,  /* (329) frame_bound_s ::= UNBOUNDED PRECEDING */
-   319,  /* (330) frame_bound_e ::= frame_bound */
-   319,  /* (331) frame_bound_e ::= UNBOUNDED FOLLOWING */
-   317,  /* (332) frame_bound ::= expr PRECEDING */
-   317,  /* (333) frame_bound ::= expr FOLLOWING */
-   317,  /* (334) frame_bound ::= CURRENT ROW */
-   320,  /* (335) frame_exclude_opt ::= */
-   320,  /* (336) frame_exclude_opt ::= EXCLUDE frame_exclude */
-   321,  /* (337) frame_exclude ::= NO OTHERS */
-   321,  /* (338) frame_exclude ::= CURRENT ROW */
-   321,  /* (339) frame_exclude ::= GROUP */
-   321,  /* (340) frame_exclude ::= TIES */
-   254,  /* (341) window_clause ::= WINDOW windowdefn_list */
-   277,  /* (342) filter_over ::= filter_clause over_clause */
-   277,  /* (343) filter_over ::= over_clause */
-   277,  /* (344) filter_over ::= filter_clause */
-   315,  /* (345) over_clause ::= OVER LP window RP */
-   315,  /* (346) over_clause ::= OVER nm */
-   314,  /* (347) filter_clause ::= FILTER LP WHERE expr RP */
-   219,  /* (348) term ::= QNUMBER */
-   188,  /* (349) input ::= cmdlist */
-   189,  /* (350) cmdlist ::= cmdlist ecmd */
-   189,  /* (351) cmdlist ::= ecmd */
-   190,  /* (352) ecmd ::= SEMI */
-   190,  /* (353) ecmd ::= explain cmdx SEMI */
-   195,  /* (354) trans_opt ::= */
-   195,  /* (355) trans_opt ::= TRANSACTION */
-   195,  /* (356) trans_opt ::= TRANSACTION nm */
-   197,  /* (357) savepoint_opt ::= SAVEPOINT */
-   197,  /* (358) savepoint_opt ::= */
-   193,  /* (359) cmd ::= create_table create_table_args */
-   200,  /* (360) createkw ::= CREATE */
-   206,  /* (361) table_option_set ::= table_option */
-   204,  /* (362) columnlist ::= columnlist COMMA columnname carglist */
-   204,  /* (363) columnlist ::= columnname carglist */
-   196,  /* (364) nm ::= ID|INDEXED|JOIN_KW */
-   196,  /* (365) nm ::= STRING */
-   211,  /* (366) typetoken ::= typename */
-   212,  /* (367) typename ::= ID|STRING */
-   213,  /* (368) signed ::= plus_num */
-   213,  /* (369) signed ::= minus_num */
-   210,  /* (370) carglist ::= carglist ccons */
-   210,  /* (371) carglist ::= */
-   218,  /* (372) ccons ::= GENERATED ALWAYS AS generated */
-   218,  /* (373) ccons ::= AS generated */
-   205,  /* (374) conslist_opt ::= COMMA conslist */
-   231,  /* (375) conslist ::= conslist tconscomma tcons */
-   231,  /* (376) conslist ::= tcons */
-   232,  /* (377) tconscomma ::= */
-   236,  /* (378) defer_subclause_opt ::= defer_subclause */
-   238,  /* (379) resolvetype ::= raisetype */
-   207,  /* (380) select ::= selectnowith */
-   242,  /* (381) selectnowith ::= oneselect */
-   243,  /* (382) oneselect ::= values */
-   243,  /* (383) oneselect ::= mvalues */
-   258,  /* (384) sclp ::= selcollist COMMA */
-   259,  /* (385) as ::= ID|STRING */
-   268,  /* (386) indexed_opt ::= indexed_by */
-   220,  /* (387) expr ::= term */
-   278,  /* (388) likeop ::= LIKE_KW|MATCH */
-   282,  /* (389) case_operand ::= expr */
-   265,  /* (390) exprlist ::= nexprlist */
-   288,  /* (391) nmnum ::= plus_num */
-   288,  /* (392) nmnum ::= nm */
-   288,  /* (393) nmnum ::= ON */
-   288,  /* (394) nmnum ::= DELETE */
-   288,  /* (395) nmnum ::= DEFAULT */
-   214,  /* (396) plus_num ::= INTEGER|FLOAT */
-   293,  /* (397) foreach_clause ::= */
-   293,  /* (398) foreach_clause ::= FOR EACH ROW */
-   296,  /* (399) tridxby ::= */
-   297,  /* (400) database_kw_opt ::= DATABASE */
-   297,  /* (401) database_kw_opt ::= */
-   299,  /* (402) kwcolumn_opt ::= */
-   299,  /* (403) kwcolumn_opt ::= COLUMNKW */
-   301,  /* (404) vtabarglist ::= vtabarg */
-   301,  /* (405) vtabarglist ::= vtabarglist COMMA vtabarg */
-   302,  /* (406) vtabarg ::= */
-   302,  /* (407) vtabarg ::= vtabarg vtabargtoken */
-   303,  /* (408) vtabargtoken ::= ANY */
-   303,  /* (409) vtabargtoken ::= lp anylist RP */
-   304,  /* (410) lp ::= LP */
-   305,  /* (411) anylist ::= */
-   305,  /* (412) anylist ::= anylist LP anylist RP */
-   305,  /* (413) anylist ::= anylist ANY */
-   270,  /* (414) with ::= */
-   308,  /* (415) withnm ::= nm */
+   212,  /* (0) ecmd ::= cmdx SEMI */
+   214,  /* (1) explain ::= EXPLAIN */
+   214,  /* (2) explain ::= EXPLAIN QUERY PLAN */
+   213,  /* (3) cmdx ::= cmd */
+   215,  /* (4) cmd ::= BEGIN transtype trans_opt */
+   216,  /* (5) transtype ::= */
+   216,  /* (6) transtype ::= DEFERRED */
+   216,  /* (7) transtype ::= IMMEDIATE */
+   216,  /* (8) transtype ::= EXCLUSIVE */
+   215,  /* (9) cmd ::= COMMIT|END trans_opt */
+   215,  /* (10) cmd ::= ROLLBACK trans_opt */
+   215,  /* (11) cmd ::= SAVEPOINT nm */
+   215,  /* (12) cmd ::= RELEASE savepoint_opt nm */
+   215,  /* (13) cmd ::= ROLLBACK trans_opt TO savepoint_opt nm */
+   220,  /* (14) create_table ::= createkw temp TABLE ifnotexists nm dbnm */
+   224,  /* (15) ifnotexists ::= */
+   224,  /* (16) ifnotexists ::= IF NOT EXISTS */
+   223,  /* (17) temp ::= TEMP */
+   223,  /* (18) temp ::= */
+   221,  /* (19) create_table_args ::= LP columnlist conslist_opt RP table_option_set */
+   221,  /* (20) create_table_args ::= AS select */
+   228,  /* (21) table_option_set ::= */
+   228,  /* (22) table_option_set ::= table_option_set COMMA table_option */
+   230,  /* (23) table_option ::= WITHOUT nm */
+   230,  /* (24) table_option ::= nm */
+   231,  /* (25) columnname ::= nm typetoken */
+   233,  /* (26) typetoken ::= */
+   233,  /* (27) typetoken ::= typename LP signed RP */
+   233,  /* (28) typetoken ::= typename LP signed COMMA signed RP */
+   234,  /* (29) typename ::= typename ID|STRING */
+   238,  /* (30) scanpt ::= */
+   239,  /* (31) scantok ::= */
+   240,  /* (32) ccons ::= CONSTRAINT nm */
+   240,  /* (33) ccons ::= DEFAULT scantok term */
+   240,  /* (34) ccons ::= DEFAULT LP expr RP */
+   240,  /* (35) ccons ::= DEFAULT PLUS scantok term */
+   240,  /* (36) ccons ::= DEFAULT MINUS scantok term */
+   240,  /* (37) ccons ::= DEFAULT scantok ID|INDEXED */
+   240,  /* (38) ccons ::= NULL onconf */
+   240,  /* (39) ccons ::= NOT NULL onconf */
+   240,  /* (40) ccons ::= PRIMARY KEY sortorder onconf autoinc */
+   240,  /* (41) ccons ::= UNIQUE onconf */
+   240,  /* (42) ccons ::= CHECK LP expr RP */
+   240,  /* (43) ccons ::= REFERENCES nm eidlist_opt refargs */
+   240,  /* (44) ccons ::= defer_subclause */
+   240,  /* (45) ccons ::= COLLATE ID|STRING */
+   249,  /* (46) generated ::= LP expr RP */
+   249,  /* (47) generated ::= LP expr RP ID */
+   245,  /* (48) autoinc ::= */
+   245,  /* (49) autoinc ::= AUTOINCR */
+   247,  /* (50) refargs ::= */
+   247,  /* (51) refargs ::= refargs refarg */
+   250,  /* (52) refarg ::= MATCH nm */
+   250,  /* (53) refarg ::= ON INSERT refact */
+   250,  /* (54) refarg ::= ON DELETE refact */
+   250,  /* (55) refarg ::= ON UPDATE refact */
+   251,  /* (56) refact ::= SET NULL */
+   251,  /* (57) refact ::= SET DEFAULT */
+   251,  /* (58) refact ::= CASCADE */
+   251,  /* (59) refact ::= RESTRICT */
+   251,  /* (60) refact ::= NO ACTION */
+   248,  /* (61) defer_subclause ::= NOT DEFERRABLE init_deferred_pred_opt */
+   248,  /* (62) defer_subclause ::= DEFERRABLE init_deferred_pred_opt */
+   252,  /* (63) init_deferred_pred_opt ::= */
+   252,  /* (64) init_deferred_pred_opt ::= INITIALLY DEFERRED */
+   252,  /* (65) init_deferred_pred_opt ::= INITIALLY IMMEDIATE */
+   227,  /* (66) conslist_opt ::= */
+   254,  /* (67) tconscomma ::= COMMA */
+   255,  /* (68) tcons ::= CONSTRAINT nm */
+   255,  /* (69) tcons ::= PRIMARY KEY LP sortlist autoinc RP onconf */
+   255,  /* (70) tcons ::= UNIQUE LP sortlist RP onconf */
+   255,  /* (71) tcons ::= CHECK LP expr RP onconf */
+   255,  /* (72) tcons ::= FOREIGN KEY LP eidlist RP REFERENCES nm eidlist_opt refargs defer_subclause_opt */
+   258,  /* (73) defer_subclause_opt ::= */
+   243,  /* (74) onconf ::= */
+   243,  /* (75) onconf ::= ON CONFLICT resolvetype */
+   259,  /* (76) orconf ::= */
+   259,  /* (77) orconf ::= OR resolvetype */
+   260,  /* (78) resolvetype ::= IGNORE */
+   260,  /* (79) resolvetype ::= REPLACE */
+   215,  /* (80) cmd ::= DROP TABLE ifexists fullname */
+   262,  /* (81) ifexists ::= IF EXISTS */
+   262,  /* (82) ifexists ::= */
+   215,  /* (83) cmd ::= createkw temp VIEW ifnotexists nm dbnm eidlist_opt AS select */
+   215,  /* (84) cmd ::= DROP VIEW ifexists fullname */
+   215,  /* (85) cmd ::= select */
+   229,  /* (86) select ::= WITH wqlist selectnowith */
+   229,  /* (87) select ::= WITH RECURSIVE wqlist selectnowith */
+   264,  /* (88) selectnowith ::= selectnowith union_except_op selectintersect */
+   267,  /* (89) selectintersect ::= selectintersect intersect_op oneselect */
+   268,  /* (90) union_except_op ::= UNION */
+   268,  /* (91) union_except_op ::= UNION DISTINCT */
+   268,  /* (92) union_except_op ::= UNION ALL */
+   268,  /* (93) union_except_op ::= EXCEPT */
+   268,  /* (94) union_except_op ::= EXCEPT DISTINCT */
+   268,  /* (95) union_except_op ::= EXCEPT SETS_ALL */
+   268,  /* (96) union_except_op ::= UNION BY_NAME */
+   268,  /* (97) union_except_op ::= UNION ALL BY_NAME */
+   269,  /* (98) intersect_op ::= INTERSECT */
+   269,  /* (99) intersect_op ::= INTERSECT DISTINCT */
+   269,  /* (100) intersect_op ::= INTERSECT SETS_ALL */
+   265,  /* (101) oneselect ::= SELECT seldistinct selcollist from where_opt groupby_opt having_opt qualify_opt orderby_opt limit_opt */
+   265,  /* (102) oneselect ::= SELECT seldistinct selcollist from where_opt groupby_opt having_opt window_clause qualify_opt orderby_opt limit_opt */
+   270,  /* (103) seldistinct ::= distinct */
+   270,  /* (104) seldistinct ::= DISTINCT DISTINCT_ON LP nexprlist RP */
+   265,  /* (105) oneselect ::= ARM_LP select RP orderby_opt limit_opt */
+   282,  /* (106) values ::= VALUES LP nexprlist RP */
+   283,  /* (107) mvalues ::= values COMMA LP nexprlist RP */
+   283,  /* (108) mvalues ::= mvalues COMMA LP nexprlist RP */
+   280,  /* (109) distinct ::= DISTINCT */
+   280,  /* (110) distinct ::= ALL */
+   280,  /* (111) distinct ::= */
+   284,  /* (112) sclp ::= */
+   271,  /* (113) selcollist ::= sclp scanpt expr scanpt as */
+   271,  /* (114) selcollist ::= sclp scanpt STAR */
+   271,  /* (115) selcollist ::= sclp scanpt nm DOT STAR */
+   271,  /* (116) selcollist ::= sclp scanpt STAR exclude */
+   271,  /* (117) selcollist ::= sclp scanpt nm DOT STAR exclude */
+   286,  /* (118) exclude ::= STAR_EXCLUDE nm */
+   286,  /* (119) exclude ::= STAR_EXCLUDE LP excluded RP */
+   286,  /* (120) exclude ::= STAR_EXCLUDE LP excluded LAST_COMMA RP */
+   286,  /* (121) exclude ::= STAR_CHANGE LP selcollist RP */
+   286,  /* (122) exclude ::= exclude STAR_CHANGE LP selcollist RP */
+   287,  /* (123) excluded ::= excludedname */
+   287,  /* (124) excluded ::= excluded COMMA excludedname */
+   288,  /* (125) excludedname ::= nm */
+   288,  /* (126) excludedname ::= nm DOT nm */
+   285,  /* (127) as ::= AS nm */
+   285,  /* (128) as ::= */
+   272,  /* (129) from ::= */
+   272,  /* (130) from ::= FROM seltablist */
+   290,  /* (131) stl_prefix ::= seltablist joinop */
+   290,  /* (132) stl_prefix ::= */
+   289,  /* (133) seltablist ::= stl_prefix nm dbnm as on_using */
+   289,  /* (134) seltablist ::= stl_prefix nm dbnm as indexed_by on_using */
+   289,  /* (135) seltablist ::= stl_prefix nm dbnm LP exprlist RP as on_using */
+   295,  /* (136) subq_as ::= */
+   295,  /* (137) subq_as ::= AS nm */
+   295,  /* (138) subq_as ::= AS nm LP idlist RP */
+   295,  /* (139) subq_as ::= ID|STRING */
+   295,  /* (140) subq_as ::= ID|STRING LP idlist RP */
+   289,  /* (141) seltablist ::= stl_prefix LP select RP subq_as on_using */
+   289,  /* (142) seltablist ::= stl_prefix LP seltablist RP as on_using */
+   289,  /* (143) seltablist ::= stl_prefix LATERAL LP select RP subq_as on_using */
+   225,  /* (144) dbnm ::= */
+   225,  /* (145) dbnm ::= DOT nm */
+   263,  /* (146) fullname ::= nm */
+   263,  /* (147) fullname ::= nm DOT nm */
+   297,  /* (148) xfullname ::= nm */
+   297,  /* (149) xfullname ::= nm DOT nm */
+   297,  /* (150) xfullname ::= nm AS nm */
+   297,  /* (151) xfullname ::= nm DOT nm AS nm */
+   291,  /* (152) joinop ::= COMMA|JOIN */
+   291,  /* (153) joinop ::= JOIN_KW JOIN */
+   291,  /* (154) joinop ::= JOIN_KW nm JOIN */
+   291,  /* (155) joinop ::= JOIN_KW nm nm JOIN */
+   292,  /* (156) on_using ::= ON expr */
+   292,  /* (157) on_using ::= USING LP idlist RP */
+   292,  /* (158) on_using ::= */
+   298,  /* (159) indexed_opt ::= */
+   293,  /* (160) indexed_by ::= INDEXED BY nm */
+   293,  /* (161) indexed_by ::= NOT INDEXED */
+   277,  /* (162) orderby_opt ::= */
+   277,  /* (163) orderby_opt ::= ORDER BY sortlist */
+   256,  /* (164) sortlist ::= sortlist COMMA expr sortorder nulls */
+   256,  /* (165) sortlist ::= expr sortorder nulls */
+   244,  /* (166) sortorder ::= ASC */
+   244,  /* (167) sortorder ::= DESC */
+   244,  /* (168) sortorder ::= */
+   299,  /* (169) nulls ::= NULLS FIRST */
+   299,  /* (170) nulls ::= NULLS LAST */
+   299,  /* (171) nulls ::= */
+   274,  /* (172) groupby_opt ::= */
+   274,  /* (173) groupby_opt ::= GROUP BY nexprlist */
+   274,  /* (174) groupby_opt ::= GROUP BY nexprlist group_comma */
+   274,  /* (175) groupby_opt ::= GROUP BY ALL */
+   275,  /* (176) having_opt ::= */
+   275,  /* (177) having_opt ::= HAVING expr */
+   276,  /* (178) qualify_opt ::= */
+   276,  /* (179) qualify_opt ::= QUALIFY expr */
+   278,  /* (180) limit_opt ::= */
+   278,  /* (181) limit_opt ::= LIMIT expr */
+   278,  /* (182) limit_opt ::= LIMIT expr OFFSET expr */
+   278,  /* (183) limit_opt ::= LIMIT expr COMMA expr */
+   278,  /* (184) limit_opt ::= LIMIT expr OFFSET_CLAUSE expr */
+   278,  /* (185) limit_opt ::= OFFSET_CLAUSE expr */
+   278,  /* (186) limit_opt ::= OFFSET_CLAUSE expr LIMIT expr */
+   215,  /* (187) cmd ::= with DELETE FROM xfullname indexed_opt where_opt_ret */
+   273,  /* (188) where_opt ::= */
+   273,  /* (189) where_opt ::= WHERE expr */
+   302,  /* (190) where_opt_ret ::= */
+   302,  /* (191) where_opt_ret ::= WHERE expr */
+   302,  /* (192) where_opt_ret ::= RETURNING selcollist */
+   302,  /* (193) where_opt_ret ::= WHERE expr RETURNING selcollist */
+   215,  /* (194) cmd ::= with UPDATE orconf xfullname indexed_opt SET setlist from where_opt_ret */
+   303,  /* (195) setlist ::= setlist COMMA nm EQ expr */
+   303,  /* (196) setlist ::= setlist COMMA LP idlist RP EQ expr */
+   303,  /* (197) setlist ::= nm EQ expr */
+   303,  /* (198) setlist ::= LP idlist RP EQ expr */
+   215,  /* (199) cmd ::= with insert_cmd INTO xfullname idlist_opt select upsert */
+   215,  /* (200) cmd ::= with insert_cmd INTO xfullname idlist_opt DEFAULT VALUES returning */
+   306,  /* (201) upsert ::= */
+   306,  /* (202) upsert ::= RETURNING selcollist */
+   306,  /* (203) upsert ::= ON CONFLICT LP sortlist RP where_opt DO UPDATE SET setlist where_opt upsert */
+   306,  /* (204) upsert ::= ON CONFLICT LP sortlist RP where_opt DO NOTHING upsert */
+   306,  /* (205) upsert ::= ON CONFLICT DO NOTHING returning */
+   306,  /* (206) upsert ::= ON CONFLICT DO UPDATE SET setlist where_opt returning */
+   307,  /* (207) returning ::= RETURNING selcollist */
+   307,  /* (208) returning ::= */
+   304,  /* (209) insert_cmd ::= INSERT orconf */
+   304,  /* (210) insert_cmd ::= REPLACE */
+   305,  /* (211) idlist_opt ::= */
+   305,  /* (212) idlist_opt ::= LP idlist RP */
+   296,  /* (213) idlist ::= idlist COMMA nm */
+   296,  /* (214) idlist ::= nm */
+   242,  /* (215) expr ::= LP expr RP */
+   242,  /* (216) expr ::= ID|INDEXED|JOIN_KW */
+   242,  /* (217) expr ::= nm DOT nm */
+   242,  /* (218) expr ::= nm DOT nm DOT nm */
+   241,  /* (219) term ::= NULL */
+   241,  /* (220) term ::= FLOAT */
+   241,  /* (221) term ::= BLOB */
+   241,  /* (222) term ::= STRING */
+   241,  /* (223) term ::= INTEGER */
+   242,  /* (224) expr ::= VARIABLE */
+   242,  /* (225) expr ::= expr COLLATE ID|STRING */
+   242,  /* (226) expr ::= CAST LP expr AS typetoken RP */
+   242,  /* (227) expr ::= ID|INDEXED|JOIN_KW LP distinct arglist RP */
+   242,  /* (228) expr ::= ID|INDEXED|JOIN_KW LP distinct exprlist ORDER BY sortlist RP */
+   242,  /* (229) expr ::= ID|INDEXED|JOIN_KW LP STAR RP */
+   242,  /* (230) expr ::= ID|INDEXED|JOIN_KW LP STAR exclude RP */
+   242,  /* (231) expr ::= ID|INDEXED|JOIN_KW LP distinct arglist RP filter_over */
+   242,  /* (232) expr ::= ID|INDEXED|JOIN_KW LP distinct exprlist ORDER BY sortlist RP filter_over */
+   242,  /* (233) expr ::= ID|INDEXED|JOIN_KW LP STAR RP filter_over */
+   241,  /* (234) term ::= CTIME_KW */
+   242,  /* (235) expr ::= LP nexprlist COMMA expr RP */
+   242,  /* (236) expr ::= LP nexprlist LAST_COMMA RP */
+   242,  /* (237) expr ::= GROUPING_SETS LP sets RP */
+   242,  /* (238) expr ::= GROUPING_SETS LP sets LAST_COMMA RP */
+   310,  /* (239) sets ::= set */
+   310,  /* (240) sets ::= sets COMMA set */
+   311,  /* (241) set ::= LP RP */
+   242,  /* (242) expr ::= expr AND expr */
+   242,  /* (243) expr ::= expr OR expr */
+   242,  /* (244) expr ::= expr LT|GT|GE|LE expr */
+   242,  /* (245) expr ::= expr EQ|NE expr */
+   242,  /* (246) expr ::= expr BITAND|BITOR|LSHIFT|RSHIFT expr */
+   242,  /* (247) expr ::= expr PLUS|MINUS expr */
+   242,  /* (248) expr ::= expr STAR|SLASH|REM expr */
+   242,  /* (249) expr ::= expr INTDIV expr */
+   242,  /* (250) expr ::= expr CONCAT expr */
+   312,  /* (251) likeop ::= NOT LIKE_KW|MATCH */
+   242,  /* (252) expr ::= expr likeop expr */
+   242,  /* (253) expr ::= expr likeop expr ESCAPE expr */
+   242,  /* (254) expr ::= expr ISNULL */
+   242,  /* (255) expr ::= expr NOTNULL */
+   242,  /* (256) expr ::= expr NOT NULL */
+   242,  /* (257) expr ::= expr IS expr */
+   242,  /* (258) expr ::= expr IS NOT expr */
+   242,  /* (259) expr ::= expr IS NOT DISTINCT FROM expr */
+   242,  /* (260) expr ::= expr IS DISTINCT FROM expr */
+   242,  /* (261) expr ::= NOT expr */
+   242,  /* (262) expr ::= BITNOT expr */
+   242,  /* (263) expr ::= PLUS|MINUS expr */
+   242,  /* (264) expr ::= expr PTR expr */
+   313,  /* (265) between_op ::= BETWEEN */
+   313,  /* (266) between_op ::= NOT BETWEEN */
+   242,  /* (267) expr ::= expr between_op expr AND expr */
+   314,  /* (268) in_op ::= IN */
+   314,  /* (269) in_op ::= NOT IN */
+   242,  /* (270) expr ::= expr in_op LP arglist RP */
+   242,  /* (271) expr ::= LP select RP */
+   242,  /* (272) expr ::= expr in_op LP select RP */
+   242,  /* (273) expr ::= expr in_op nm dbnm paren_exprlist */
+   242,  /* (274) expr ::= EXISTS LP select RP */
+   242,  /* (275) expr ::= CASE case_operand case_exprlist case_else END */
+   317,  /* (276) case_exprlist ::= case_exprlist WHEN expr THEN expr */
+   317,  /* (277) case_exprlist ::= WHEN expr THEN expr */
+   318,  /* (278) case_else ::= ELSE expr */
+   318,  /* (279) case_else ::= */
+   316,  /* (280) case_operand ::= */
+   294,  /* (281) exprlist ::= */
+   281,  /* (282) nexprlist ::= nexprlist COMMA expr */
+   281,  /* (283) nexprlist ::= expr */
+   315,  /* (284) paren_exprlist ::= */
+   315,  /* (285) paren_exprlist ::= LP exprlist RP */
+   215,  /* (286) cmd ::= createkw uniqueflag INDEX ifnotexists nm dbnm ON nm LP sortlist RP where_opt */
+   319,  /* (287) uniqueflag ::= UNIQUE */
+   319,  /* (288) uniqueflag ::= */
+   246,  /* (289) eidlist_opt ::= */
+   246,  /* (290) eidlist_opt ::= LP eidlist RP */
+   257,  /* (291) eidlist ::= eidlist COMMA nm collate sortorder */
+   257,  /* (292) eidlist ::= nm collate sortorder */
+   320,  /* (293) collate ::= */
+   320,  /* (294) collate ::= COLLATE ID|STRING */
+   215,  /* (295) cmd ::= DROP INDEX ifexists fullname */
+   215,  /* (296) cmd ::= VACUUM vinto */
+   215,  /* (297) cmd ::= VACUUM nm vinto */
+   321,  /* (298) vinto ::= INTO expr */
+   321,  /* (299) vinto ::= */
+   215,  /* (300) cmd ::= PRAGMA nm dbnm */
+   215,  /* (301) cmd ::= PRAGMA nm dbnm EQ nmnum */
+   215,  /* (302) cmd ::= PRAGMA nm dbnm LP nmnum RP */
+   215,  /* (303) cmd ::= PRAGMA nm dbnm EQ minus_num */
+   215,  /* (304) cmd ::= PRAGMA nm dbnm LP minus_num RP */
+   236,  /* (305) plus_num ::= PLUS INTEGER|FLOAT */
+   237,  /* (306) minus_num ::= MINUS INTEGER|FLOAT */
+   215,  /* (307) cmd ::= createkw trigger_decl BEGIN trigger_cmd_list END */
+   323,  /* (308) trigger_decl ::= temp TRIGGER ifnotexists nm dbnm trigger_time trigger_event ON fullname foreach_clause when_clause */
+   325,  /* (309) trigger_time ::= BEFORE */
+   325,  /* (310) trigger_time ::= AFTER */
+   325,  /* (311) trigger_time ::= INSTEAD OF */
+   325,  /* (312) trigger_time ::= */
+   326,  /* (313) trigger_event ::= DELETE */
+   326,  /* (314) trigger_event ::= INSERT */
+   326,  /* (315) trigger_event ::= UPDATE */
+   326,  /* (316) trigger_event ::= UPDATE OF idlist */
+   328,  /* (317) when_clause ::= */
+   328,  /* (318) when_clause ::= WHEN expr */
+   324,  /* (319) trigger_cmd_list ::= trigger_cmd_list trigger_cmd SEMI */
+   324,  /* (320) trigger_cmd_list ::= trigger_cmd SEMI */
+   330,  /* (321) tridxby ::= INDEXED BY nm */
+   330,  /* (322) tridxby ::= NOT INDEXED */
+   329,  /* (323) trigger_cmd ::= UPDATE orconf xfullname tridxby SET setlist from where_opt scanpt */
+   329,  /* (324) trigger_cmd ::= scanpt insert_cmd INTO xfullname idlist_opt select upsert scanpt */
+   329,  /* (325) trigger_cmd ::= DELETE FROM xfullname tridxby where_opt scanpt */
+   329,  /* (326) trigger_cmd ::= scanpt select scanpt */
+   242,  /* (327) expr ::= RAISE LP IGNORE RP */
+   242,  /* (328) expr ::= RAISE LP raisetype COMMA expr RP */
+   261,  /* (329) raisetype ::= ROLLBACK */
+   261,  /* (330) raisetype ::= ABORT */
+   261,  /* (331) raisetype ::= FAIL */
+   215,  /* (332) cmd ::= DROP TRIGGER ifexists fullname */
+   215,  /* (333) cmd ::= ATTACH database_kw_opt expr AS expr key_opt */
+   215,  /* (334) cmd ::= DETACH database_kw_opt expr */
+   332,  /* (335) key_opt ::= */
+   332,  /* (336) key_opt ::= KEY expr */
+   215,  /* (337) cmd ::= REINDEX */
+   215,  /* (338) cmd ::= REINDEX nm dbnm */
+   215,  /* (339) cmd ::= ANALYZE */
+   215,  /* (340) cmd ::= ANALYZE nm dbnm */
+   215,  /* (341) cmd ::= ALTER TABLE fullname RENAME TO nm */
+   215,  /* (342) cmd ::= ALTER TABLE fullname ADD kwcolumn_opt columnname carglist */
+   215,  /* (343) cmd ::= ALTER TABLE fullname DROP kwcolumn_opt nm */
+   215,  /* (344) cmd ::= ALTER TABLE fullname RENAME kwcolumn_opt nm TO nm */
+   215,  /* (345) cmd ::= create_vtab */
+   215,  /* (346) cmd ::= create_vtab LP vtabarglist RP */
+   334,  /* (347) create_vtab ::= createkw VIRTUAL TABLE ifnotexists nm dbnm USING nm */
+   301,  /* (348) with ::= WITH wqlist */
+   301,  /* (349) with ::= WITH RECURSIVE wqlist */
+   341,  /* (350) wqas ::= AS */
+   341,  /* (351) wqas ::= AS MATERIALIZED */
+   341,  /* (352) wqas ::= AS NOT MATERIALIZED */
+   340,  /* (353) wqitem ::= withnm eidlist_opt wqas LP select RP */
+   266,  /* (354) wqlist ::= wqitem */
+   266,  /* (355) wqlist ::= wqlist COMMA wqitem */
+   343,  /* (356) windowdefn_list ::= windowdefn */
+   343,  /* (357) windowdefn_list ::= windowdefn_list COMMA windowdefn */
+   344,  /* (358) windowdefn ::= nm AS LP window RP */
+   345,  /* (359) window ::= PARTITION BY nexprlist orderby_opt frame_opt */
+   345,  /* (360) window ::= nm PARTITION BY nexprlist orderby_opt frame_opt */
+   345,  /* (361) window ::= ORDER BY sortlist frame_opt */
+   345,  /* (362) window ::= nm ORDER BY sortlist frame_opt */
+   345,  /* (363) window ::= frame_opt */
+   345,  /* (364) window ::= nm frame_opt */
+   346,  /* (365) frame_opt ::= */
+   346,  /* (366) frame_opt ::= range_or_rows frame_bound_s frame_exclude_opt */
+   346,  /* (367) frame_opt ::= range_or_rows BETWEEN frame_bound_s AND frame_bound_e frame_exclude_opt */
+   350,  /* (368) range_or_rows ::= RANGE */
+   350,  /* (369) range_or_rows ::= ROWS */
+   350,  /* (370) range_or_rows ::= GROUPS */
+   352,  /* (371) frame_bound_s ::= frame_bound */
+   352,  /* (372) frame_bound_s ::= UNBOUNDED PRECEDING */
+   353,  /* (373) frame_bound_e ::= frame_bound */
+   353,  /* (374) frame_bound_e ::= UNBOUNDED FOLLOWING */
+   351,  /* (375) frame_bound ::= expr PRECEDING */
+   351,  /* (376) frame_bound ::= expr FOLLOWING */
+   351,  /* (377) frame_bound ::= CURRENT ROW */
+   354,  /* (378) frame_exclude_opt ::= */
+   354,  /* (379) frame_exclude_opt ::= EXCLUDE frame_exclude */
+   355,  /* (380) frame_exclude ::= NO OTHERS */
+   355,  /* (381) frame_exclude ::= CURRENT ROW */
+   355,  /* (382) frame_exclude ::= GROUP */
+   355,  /* (383) frame_exclude ::= TIES */
+   279,  /* (384) window_clause ::= WINDOW windowdefn_list */
+   309,  /* (385) filter_over ::= filter_clause over_clause */
+   309,  /* (386) filter_over ::= over_clause */
+   309,  /* (387) filter_over ::= filter_clause */
+   349,  /* (388) over_clause ::= OVER LP window RP */
+   349,  /* (389) over_clause ::= OVER nm */
+   348,  /* (390) filter_clause ::= FILTER LP WHERE expr RP */
+   242,  /* (391) expr ::= TRY_CAST LP expr AS typetoken RP */
+   242,  /* (392) expr ::= POSITION LP expr POSITION_IN expr RP */
+   242,  /* (393) expr ::= EXTRACT LP nm FROM expr RP */
+   242,  /* (394) expr ::= SUBSTRING LP expr FROM expr RP */
+   242,  /* (395) expr ::= SUBSTRING LP expr FROM expr FOR expr RP */
+   242,  /* (396) expr ::= SUBSTRING LP expr FOR expr RP */
+   242,  /* (397) expr ::= SUBSTRING LP arglist RP */
+   241,  /* (398) term ::= QNUMBER */
+   241,  /* (399) term ::= TYPED_LIT STRING */
+   356,  /* (400) interval_prec ::= */
+   356,  /* (401) interval_prec ::= LP INTEGER RP */
+   241,  /* (402) term ::= INTERVAL STRING */
+   241,  /* (403) term ::= INTERVAL STRING INTERVAL_UNIT interval_prec */
+   241,  /* (404) term ::= INTERVAL INTEGER INTERVAL_UNIT interval_prec */
+   241,  /* (405) term ::= INTERVAL FLOAT INTERVAL_UNIT interval_prec */
+   241,  /* (406) term ::= INTERVAL QNUMBER INTERVAL_UNIT interval_prec */
+   241,  /* (407) term ::= INTERVAL LP expr RP INTERVAL_UNIT interval_prec */
+   357,  /* (408) cast_type ::= ID|STRING PRECISION */
+   357,  /* (409) cast_type ::= ID|STRING LP signed RP */
+   357,  /* (410) cast_type ::= ID|STRING LP signed COMMA signed RP */
+   242,  /* (411) expr ::= expr CAST_OP cast_type */
+   210,  /* (412) input ::= cmdlist */
+   211,  /* (413) cmdlist ::= cmdlist ecmd */
+   211,  /* (414) cmdlist ::= ecmd */
+   212,  /* (415) ecmd ::= SEMI */
+   212,  /* (416) ecmd ::= explain cmdx SEMI */
+   217,  /* (417) trans_opt ::= */
+   217,  /* (418) trans_opt ::= TRANSACTION */
+   217,  /* (419) trans_opt ::= TRANSACTION nm */
+   219,  /* (420) savepoint_opt ::= SAVEPOINT */
+   219,  /* (421) savepoint_opt ::= */
+   215,  /* (422) cmd ::= create_table create_table_args */
+   222,  /* (423) createkw ::= CREATE */
+   228,  /* (424) table_option_set ::= table_option */
+   226,  /* (425) columnlist ::= columnlist COMMA columnname carglist */
+   226,  /* (426) columnlist ::= columnname carglist */
+   218,  /* (427) nm ::= ID|INDEXED|JOIN_KW */
+   218,  /* (428) nm ::= STRING */
+   233,  /* (429) typetoken ::= typename */
+   234,  /* (430) typename ::= ID|STRING */
+   235,  /* (431) signed ::= plus_num */
+   235,  /* (432) signed ::= minus_num */
+   232,  /* (433) carglist ::= carglist ccons */
+   232,  /* (434) carglist ::= */
+   240,  /* (435) ccons ::= GENERATED ALWAYS AS generated */
+   240,  /* (436) ccons ::= AS generated */
+   227,  /* (437) conslist_opt ::= COMMA conslist */
+   253,  /* (438) conslist ::= conslist tconscomma tcons */
+   253,  /* (439) conslist ::= tcons */
+   254,  /* (440) tconscomma ::= */
+   258,  /* (441) defer_subclause_opt ::= defer_subclause */
+   260,  /* (442) resolvetype ::= raisetype */
+   229,  /* (443) select ::= selectnowith */
+   264,  /* (444) selectnowith ::= selectintersect */
+   267,  /* (445) selectintersect ::= oneselect */
+   265,  /* (446) oneselect ::= values */
+   265,  /* (447) oneselect ::= mvalues */
+   284,  /* (448) sclp ::= selcollist COMMA */
+   285,  /* (449) as ::= ID|STRING */
+   298,  /* (450) indexed_opt ::= indexed_by */
+   300,  /* (451) group_comma ::= COMMA */
+   300,  /* (452) group_comma ::= LAST_COMMA */
+   242,  /* (453) expr ::= term */
+   311,  /* (454) set ::= expr */
+   312,  /* (455) likeop ::= LIKE_KW|MATCH */
+   316,  /* (456) case_operand ::= expr */
+   294,  /* (457) exprlist ::= nexprlist */
+   308,  /* (458) arglist ::= exprlist */
+   308,  /* (459) arglist ::= nexprlist LAST_COMMA */
+   322,  /* (460) nmnum ::= plus_num */
+   322,  /* (461) nmnum ::= nm */
+   322,  /* (462) nmnum ::= ON */
+   322,  /* (463) nmnum ::= DELETE */
+   322,  /* (464) nmnum ::= DEFAULT */
+   236,  /* (465) plus_num ::= INTEGER|FLOAT */
+   327,  /* (466) foreach_clause ::= */
+   327,  /* (467) foreach_clause ::= FOR EACH ROW */
+   330,  /* (468) tridxby ::= */
+   331,  /* (469) database_kw_opt ::= DATABASE */
+   331,  /* (470) database_kw_opt ::= */
+   333,  /* (471) kwcolumn_opt ::= */
+   333,  /* (472) kwcolumn_opt ::= COLUMNKW */
+   335,  /* (473) vtabarglist ::= vtabarg */
+   335,  /* (474) vtabarglist ::= vtabarglist COMMA vtabarg */
+   336,  /* (475) vtabarg ::= */
+   336,  /* (476) vtabarg ::= vtabarg vtabargtoken */
+   337,  /* (477) vtabargtoken ::= ANY */
+   337,  /* (478) vtabargtoken ::= lp anylist RP */
+   338,  /* (479) lp ::= LP */
+   339,  /* (480) anylist ::= */
+   339,  /* (481) anylist ::= anylist LP anylist RP */
+   339,  /* (482) anylist ::= anylist ANY */
+   301,  /* (483) with ::= */
+   342,  /* (484) withnm ::= nm */
+   357,  /* (485) cast_type ::= ID|STRING */
 };
 
 /* For rule J, yyRuleInfoNRhs[J] contains the negative of the number
@@ -3091,334 +3573,404 @@ static const signed char yyRuleInfoNRhs[] = {
    -1,  /* (85) cmd ::= select */
    -3,  /* (86) select ::= WITH wqlist selectnowith */
    -4,  /* (87) select ::= WITH RECURSIVE wqlist selectnowith */
-   -3,  /* (88) selectnowith ::= selectnowith multiselect_op oneselect */
-   -1,  /* (89) multiselect_op ::= UNION */
-   -2,  /* (90) multiselect_op ::= UNION ALL */
-   -1,  /* (91) multiselect_op ::= EXCEPT */
-   -1,  /* (92) multiselect_op ::= INTERSECT */
-   -9,  /* (93) oneselect ::= SELECT distinct selcollist from where_opt groupby_opt having_opt orderby_opt limit_opt */
-  -10,  /* (94) oneselect ::= SELECT distinct selcollist from where_opt groupby_opt having_opt window_clause orderby_opt limit_opt */
-   -4,  /* (95) values ::= VALUES LP nexprlist RP */
-   -5,  /* (96) mvalues ::= values COMMA LP nexprlist RP */
-   -5,  /* (97) mvalues ::= mvalues COMMA LP nexprlist RP */
-   -1,  /* (98) distinct ::= DISTINCT */
-   -1,  /* (99) distinct ::= ALL */
-    0,  /* (100) distinct ::= */
-    0,  /* (101) sclp ::= */
-   -5,  /* (102) selcollist ::= sclp scanpt expr scanpt as */
-   -3,  /* (103) selcollist ::= sclp scanpt STAR */
-   -5,  /* (104) selcollist ::= sclp scanpt nm DOT STAR */
-   -2,  /* (105) as ::= AS nm */
-    0,  /* (106) as ::= */
-    0,  /* (107) from ::= */
-   -2,  /* (108) from ::= FROM seltablist */
-   -2,  /* (109) stl_prefix ::= seltablist joinop */
-    0,  /* (110) stl_prefix ::= */
-   -5,  /* (111) seltablist ::= stl_prefix nm dbnm as on_using */
-   -6,  /* (112) seltablist ::= stl_prefix nm dbnm as indexed_by on_using */
-   -8,  /* (113) seltablist ::= stl_prefix nm dbnm LP exprlist RP as on_using */
-   -6,  /* (114) seltablist ::= stl_prefix LP select RP as on_using */
-   -6,  /* (115) seltablist ::= stl_prefix LP seltablist RP as on_using */
-    0,  /* (116) dbnm ::= */
-   -2,  /* (117) dbnm ::= DOT nm */
-   -1,  /* (118) fullname ::= nm */
-   -3,  /* (119) fullname ::= nm DOT nm */
-   -1,  /* (120) xfullname ::= nm */
-   -3,  /* (121) xfullname ::= nm DOT nm */
-   -3,  /* (122) xfullname ::= nm AS nm */
-   -5,  /* (123) xfullname ::= nm DOT nm AS nm */
-   -1,  /* (124) joinop ::= COMMA|JOIN */
-   -2,  /* (125) joinop ::= JOIN_KW JOIN */
-   -3,  /* (126) joinop ::= JOIN_KW nm JOIN */
-   -4,  /* (127) joinop ::= JOIN_KW nm nm JOIN */
-   -2,  /* (128) on_using ::= ON expr */
-   -4,  /* (129) on_using ::= USING LP idlist RP */
-    0,  /* (130) on_using ::= */
-    0,  /* (131) indexed_opt ::= */
-   -3,  /* (132) indexed_by ::= INDEXED BY nm */
-   -2,  /* (133) indexed_by ::= NOT INDEXED */
-    0,  /* (134) orderby_opt ::= */
-   -3,  /* (135) orderby_opt ::= ORDER BY sortlist */
-   -5,  /* (136) sortlist ::= sortlist COMMA expr sortorder nulls */
-   -3,  /* (137) sortlist ::= expr sortorder nulls */
-   -1,  /* (138) sortorder ::= ASC */
-   -1,  /* (139) sortorder ::= DESC */
-    0,  /* (140) sortorder ::= */
-   -2,  /* (141) nulls ::= NULLS FIRST */
-   -2,  /* (142) nulls ::= NULLS LAST */
-    0,  /* (143) nulls ::= */
-    0,  /* (144) groupby_opt ::= */
-   -3,  /* (145) groupby_opt ::= GROUP BY nexprlist */
-    0,  /* (146) having_opt ::= */
-   -2,  /* (147) having_opt ::= HAVING expr */
-    0,  /* (148) limit_opt ::= */
-   -2,  /* (149) limit_opt ::= LIMIT expr */
-   -4,  /* (150) limit_opt ::= LIMIT expr OFFSET expr */
-   -4,  /* (151) limit_opt ::= LIMIT expr COMMA expr */
-   -6,  /* (152) cmd ::= with DELETE FROM xfullname indexed_opt where_opt_ret */
-    0,  /* (153) where_opt ::= */
-   -2,  /* (154) where_opt ::= WHERE expr */
-    0,  /* (155) where_opt_ret ::= */
-   -2,  /* (156) where_opt_ret ::= WHERE expr */
-   -2,  /* (157) where_opt_ret ::= RETURNING selcollist */
-   -4,  /* (158) where_opt_ret ::= WHERE expr RETURNING selcollist */
-   -9,  /* (159) cmd ::= with UPDATE orconf xfullname indexed_opt SET setlist from where_opt_ret */
-   -5,  /* (160) setlist ::= setlist COMMA nm EQ expr */
-   -7,  /* (161) setlist ::= setlist COMMA LP idlist RP EQ expr */
-   -3,  /* (162) setlist ::= nm EQ expr */
-   -5,  /* (163) setlist ::= LP idlist RP EQ expr */
-   -7,  /* (164) cmd ::= with insert_cmd INTO xfullname idlist_opt select upsert */
-   -8,  /* (165) cmd ::= with insert_cmd INTO xfullname idlist_opt DEFAULT VALUES returning */
-    0,  /* (166) upsert ::= */
-   -2,  /* (167) upsert ::= RETURNING selcollist */
-  -12,  /* (168) upsert ::= ON CONFLICT LP sortlist RP where_opt DO UPDATE SET setlist where_opt upsert */
-   -9,  /* (169) upsert ::= ON CONFLICT LP sortlist RP where_opt DO NOTHING upsert */
-   -5,  /* (170) upsert ::= ON CONFLICT DO NOTHING returning */
-   -8,  /* (171) upsert ::= ON CONFLICT DO UPDATE SET setlist where_opt returning */
-   -2,  /* (172) returning ::= RETURNING selcollist */
-    0,  /* (173) returning ::= */
-   -2,  /* (174) insert_cmd ::= INSERT orconf */
-   -1,  /* (175) insert_cmd ::= REPLACE */
-    0,  /* (176) idlist_opt ::= */
-   -3,  /* (177) idlist_opt ::= LP idlist RP */
-   -3,  /* (178) idlist ::= idlist COMMA nm */
-   -1,  /* (179) idlist ::= nm */
-   -3,  /* (180) expr ::= LP expr RP */
-   -1,  /* (181) expr ::= ID|INDEXED|JOIN_KW */
-   -3,  /* (182) expr ::= nm DOT nm */
-   -5,  /* (183) expr ::= nm DOT nm DOT nm */
-   -1,  /* (184) term ::= NULL */
-   -1,  /* (185) term ::= FLOAT */
-   -1,  /* (186) term ::= BLOB */
-   -1,  /* (187) term ::= STRING */
-   -1,  /* (188) term ::= INTEGER */
-   -1,  /* (189) expr ::= VARIABLE */
-   -3,  /* (190) expr ::= expr COLLATE ID|STRING */
-   -6,  /* (191) expr ::= CAST LP expr AS typetoken RP */
-   -5,  /* (192) expr ::= ID|INDEXED|JOIN_KW LP distinct exprlist RP */
-   -8,  /* (193) expr ::= ID|INDEXED|JOIN_KW LP distinct exprlist ORDER BY sortlist RP */
-   -4,  /* (194) expr ::= ID|INDEXED|JOIN_KW LP STAR RP */
-   -6,  /* (195) expr ::= ID|INDEXED|JOIN_KW LP distinct exprlist RP filter_over */
-   -9,  /* (196) expr ::= ID|INDEXED|JOIN_KW LP distinct exprlist ORDER BY sortlist RP filter_over */
-   -5,  /* (197) expr ::= ID|INDEXED|JOIN_KW LP STAR RP filter_over */
-   -1,  /* (198) term ::= CTIME_KW */
-   -5,  /* (199) expr ::= LP nexprlist COMMA expr RP */
-   -3,  /* (200) expr ::= expr AND expr */
-   -3,  /* (201) expr ::= expr OR expr */
-   -3,  /* (202) expr ::= expr LT|GT|GE|LE expr */
-   -3,  /* (203) expr ::= expr EQ|NE expr */
-   -3,  /* (204) expr ::= expr BITAND|BITOR|LSHIFT|RSHIFT expr */
-   -3,  /* (205) expr ::= expr PLUS|MINUS expr */
-   -3,  /* (206) expr ::= expr STAR|SLASH|REM expr */
-   -3,  /* (207) expr ::= expr CONCAT expr */
-   -2,  /* (208) likeop ::= NOT LIKE_KW|MATCH */
-   -3,  /* (209) expr ::= expr likeop expr */
-   -5,  /* (210) expr ::= expr likeop expr ESCAPE expr */
-   -2,  /* (211) expr ::= expr ISNULL */
-   -2,  /* (212) expr ::= expr NOTNULL */
-   -3,  /* (213) expr ::= expr NOT NULL */
-   -3,  /* (214) expr ::= expr IS expr */
-   -4,  /* (215) expr ::= expr IS NOT expr */
-   -6,  /* (216) expr ::= expr IS NOT DISTINCT FROM expr */
-   -5,  /* (217) expr ::= expr IS DISTINCT FROM expr */
-   -2,  /* (218) expr ::= NOT expr */
-   -2,  /* (219) expr ::= BITNOT expr */
-   -2,  /* (220) expr ::= PLUS|MINUS expr */
-   -3,  /* (221) expr ::= expr PTR expr */
-   -1,  /* (222) between_op ::= BETWEEN */
-   -2,  /* (223) between_op ::= NOT BETWEEN */
-   -5,  /* (224) expr ::= expr between_op expr AND expr */
-   -1,  /* (225) in_op ::= IN */
-   -2,  /* (226) in_op ::= NOT IN */
-   -5,  /* (227) expr ::= expr in_op LP exprlist RP */
-   -3,  /* (228) expr ::= LP select RP */
-   -5,  /* (229) expr ::= expr in_op LP select RP */
-   -5,  /* (230) expr ::= expr in_op nm dbnm paren_exprlist */
-   -4,  /* (231) expr ::= EXISTS LP select RP */
-   -5,  /* (232) expr ::= CASE case_operand case_exprlist case_else END */
-   -5,  /* (233) case_exprlist ::= case_exprlist WHEN expr THEN expr */
-   -4,  /* (234) case_exprlist ::= WHEN expr THEN expr */
-   -2,  /* (235) case_else ::= ELSE expr */
-    0,  /* (236) case_else ::= */
-    0,  /* (237) case_operand ::= */
-    0,  /* (238) exprlist ::= */
-   -3,  /* (239) nexprlist ::= nexprlist COMMA expr */
-   -1,  /* (240) nexprlist ::= expr */
-    0,  /* (241) paren_exprlist ::= */
-   -3,  /* (242) paren_exprlist ::= LP exprlist RP */
-  -12,  /* (243) cmd ::= createkw uniqueflag INDEX ifnotexists nm dbnm ON nm LP sortlist RP where_opt */
-   -1,  /* (244) uniqueflag ::= UNIQUE */
-    0,  /* (245) uniqueflag ::= */
-    0,  /* (246) eidlist_opt ::= */
-   -3,  /* (247) eidlist_opt ::= LP eidlist RP */
-   -5,  /* (248) eidlist ::= eidlist COMMA nm collate sortorder */
-   -3,  /* (249) eidlist ::= nm collate sortorder */
-    0,  /* (250) collate ::= */
-   -2,  /* (251) collate ::= COLLATE ID|STRING */
-   -4,  /* (252) cmd ::= DROP INDEX ifexists fullname */
-   -2,  /* (253) cmd ::= VACUUM vinto */
-   -3,  /* (254) cmd ::= VACUUM nm vinto */
-   -2,  /* (255) vinto ::= INTO expr */
-    0,  /* (256) vinto ::= */
-   -3,  /* (257) cmd ::= PRAGMA nm dbnm */
-   -5,  /* (258) cmd ::= PRAGMA nm dbnm EQ nmnum */
-   -6,  /* (259) cmd ::= PRAGMA nm dbnm LP nmnum RP */
-   -5,  /* (260) cmd ::= PRAGMA nm dbnm EQ minus_num */
-   -6,  /* (261) cmd ::= PRAGMA nm dbnm LP minus_num RP */
-   -2,  /* (262) plus_num ::= PLUS INTEGER|FLOAT */
-   -2,  /* (263) minus_num ::= MINUS INTEGER|FLOAT */
-   -5,  /* (264) cmd ::= createkw trigger_decl BEGIN trigger_cmd_list END */
-  -11,  /* (265) trigger_decl ::= temp TRIGGER ifnotexists nm dbnm trigger_time trigger_event ON fullname foreach_clause when_clause */
-   -1,  /* (266) trigger_time ::= BEFORE */
-   -1,  /* (267) trigger_time ::= AFTER */
-   -2,  /* (268) trigger_time ::= INSTEAD OF */
-    0,  /* (269) trigger_time ::= */
-   -1,  /* (270) trigger_event ::= DELETE */
-   -1,  /* (271) trigger_event ::= INSERT */
-   -1,  /* (272) trigger_event ::= UPDATE */
-   -3,  /* (273) trigger_event ::= UPDATE OF idlist */
-    0,  /* (274) when_clause ::= */
-   -2,  /* (275) when_clause ::= WHEN expr */
-   -3,  /* (276) trigger_cmd_list ::= trigger_cmd_list trigger_cmd SEMI */
-   -2,  /* (277) trigger_cmd_list ::= trigger_cmd SEMI */
-   -3,  /* (278) tridxby ::= INDEXED BY nm */
-   -2,  /* (279) tridxby ::= NOT INDEXED */
-   -9,  /* (280) trigger_cmd ::= UPDATE orconf xfullname tridxby SET setlist from where_opt scanpt */
-   -8,  /* (281) trigger_cmd ::= scanpt insert_cmd INTO xfullname idlist_opt select upsert scanpt */
-   -6,  /* (282) trigger_cmd ::= DELETE FROM xfullname tridxby where_opt scanpt */
-   -3,  /* (283) trigger_cmd ::= scanpt select scanpt */
-   -4,  /* (284) expr ::= RAISE LP IGNORE RP */
-   -6,  /* (285) expr ::= RAISE LP raisetype COMMA expr RP */
-   -1,  /* (286) raisetype ::= ROLLBACK */
-   -1,  /* (287) raisetype ::= ABORT */
-   -1,  /* (288) raisetype ::= FAIL */
-   -4,  /* (289) cmd ::= DROP TRIGGER ifexists fullname */
-   -6,  /* (290) cmd ::= ATTACH database_kw_opt expr AS expr key_opt */
-   -3,  /* (291) cmd ::= DETACH database_kw_opt expr */
-    0,  /* (292) key_opt ::= */
-   -2,  /* (293) key_opt ::= KEY expr */
-   -1,  /* (294) cmd ::= REINDEX */
-   -3,  /* (295) cmd ::= REINDEX nm dbnm */
-   -1,  /* (296) cmd ::= ANALYZE */
-   -3,  /* (297) cmd ::= ANALYZE nm dbnm */
-   -6,  /* (298) cmd ::= ALTER TABLE fullname RENAME TO nm */
-   -7,  /* (299) cmd ::= ALTER TABLE fullname ADD kwcolumn_opt columnname carglist */
-   -6,  /* (300) cmd ::= ALTER TABLE fullname DROP kwcolumn_opt nm */
-   -8,  /* (301) cmd ::= ALTER TABLE fullname RENAME kwcolumn_opt nm TO nm */
-   -1,  /* (302) cmd ::= create_vtab */
-   -4,  /* (303) cmd ::= create_vtab LP vtabarglist RP */
-   -8,  /* (304) create_vtab ::= createkw VIRTUAL TABLE ifnotexists nm dbnm USING nm */
-   -2,  /* (305) with ::= WITH wqlist */
-   -3,  /* (306) with ::= WITH RECURSIVE wqlist */
-   -1,  /* (307) wqas ::= AS */
-   -2,  /* (308) wqas ::= AS MATERIALIZED */
-   -3,  /* (309) wqas ::= AS NOT MATERIALIZED */
-   -6,  /* (310) wqitem ::= withnm eidlist_opt wqas LP select RP */
-   -1,  /* (311) wqlist ::= wqitem */
-   -3,  /* (312) wqlist ::= wqlist COMMA wqitem */
-   -1,  /* (313) windowdefn_list ::= windowdefn */
-   -3,  /* (314) windowdefn_list ::= windowdefn_list COMMA windowdefn */
-   -5,  /* (315) windowdefn ::= nm AS LP window RP */
-   -5,  /* (316) window ::= PARTITION BY nexprlist orderby_opt frame_opt */
-   -6,  /* (317) window ::= nm PARTITION BY nexprlist orderby_opt frame_opt */
-   -4,  /* (318) window ::= ORDER BY sortlist frame_opt */
-   -5,  /* (319) window ::= nm ORDER BY sortlist frame_opt */
-   -1,  /* (320) window ::= frame_opt */
-   -2,  /* (321) window ::= nm frame_opt */
-    0,  /* (322) frame_opt ::= */
-   -3,  /* (323) frame_opt ::= range_or_rows frame_bound_s frame_exclude_opt */
-   -6,  /* (324) frame_opt ::= range_or_rows BETWEEN frame_bound_s AND frame_bound_e frame_exclude_opt */
-   -1,  /* (325) range_or_rows ::= RANGE */
-   -1,  /* (326) range_or_rows ::= ROWS */
-   -1,  /* (327) range_or_rows ::= GROUPS */
-   -1,  /* (328) frame_bound_s ::= frame_bound */
-   -2,  /* (329) frame_bound_s ::= UNBOUNDED PRECEDING */
-   -1,  /* (330) frame_bound_e ::= frame_bound */
-   -2,  /* (331) frame_bound_e ::= UNBOUNDED FOLLOWING */
-   -2,  /* (332) frame_bound ::= expr PRECEDING */
-   -2,  /* (333) frame_bound ::= expr FOLLOWING */
-   -2,  /* (334) frame_bound ::= CURRENT ROW */
-    0,  /* (335) frame_exclude_opt ::= */
-   -2,  /* (336) frame_exclude_opt ::= EXCLUDE frame_exclude */
-   -2,  /* (337) frame_exclude ::= NO OTHERS */
-   -2,  /* (338) frame_exclude ::= CURRENT ROW */
-   -1,  /* (339) frame_exclude ::= GROUP */
-   -1,  /* (340) frame_exclude ::= TIES */
-   -2,  /* (341) window_clause ::= WINDOW windowdefn_list */
-   -2,  /* (342) filter_over ::= filter_clause over_clause */
-   -1,  /* (343) filter_over ::= over_clause */
-   -1,  /* (344) filter_over ::= filter_clause */
-   -4,  /* (345) over_clause ::= OVER LP window RP */
-   -2,  /* (346) over_clause ::= OVER nm */
-   -5,  /* (347) filter_clause ::= FILTER LP WHERE expr RP */
-   -1,  /* (348) term ::= QNUMBER */
-   -1,  /* (349) input ::= cmdlist */
-   -2,  /* (350) cmdlist ::= cmdlist ecmd */
-   -1,  /* (351) cmdlist ::= ecmd */
-   -1,  /* (352) ecmd ::= SEMI */
-   -3,  /* (353) ecmd ::= explain cmdx SEMI */
-    0,  /* (354) trans_opt ::= */
-   -1,  /* (355) trans_opt ::= TRANSACTION */
-   -2,  /* (356) trans_opt ::= TRANSACTION nm */
-   -1,  /* (357) savepoint_opt ::= SAVEPOINT */
-    0,  /* (358) savepoint_opt ::= */
-   -2,  /* (359) cmd ::= create_table create_table_args */
-   -1,  /* (360) createkw ::= CREATE */
-   -1,  /* (361) table_option_set ::= table_option */
-   -4,  /* (362) columnlist ::= columnlist COMMA columnname carglist */
-   -2,  /* (363) columnlist ::= columnname carglist */
-   -1,  /* (364) nm ::= ID|INDEXED|JOIN_KW */
-   -1,  /* (365) nm ::= STRING */
-   -1,  /* (366) typetoken ::= typename */
-   -1,  /* (367) typename ::= ID|STRING */
-   -1,  /* (368) signed ::= plus_num */
-   -1,  /* (369) signed ::= minus_num */
-   -2,  /* (370) carglist ::= carglist ccons */
-    0,  /* (371) carglist ::= */
-   -4,  /* (372) ccons ::= GENERATED ALWAYS AS generated */
-   -2,  /* (373) ccons ::= AS generated */
-   -2,  /* (374) conslist_opt ::= COMMA conslist */
-   -3,  /* (375) conslist ::= conslist tconscomma tcons */
-   -1,  /* (376) conslist ::= tcons */
-    0,  /* (377) tconscomma ::= */
-   -1,  /* (378) defer_subclause_opt ::= defer_subclause */
-   -1,  /* (379) resolvetype ::= raisetype */
-   -1,  /* (380) select ::= selectnowith */
-   -1,  /* (381) selectnowith ::= oneselect */
-   -1,  /* (382) oneselect ::= values */
-   -1,  /* (383) oneselect ::= mvalues */
-   -2,  /* (384) sclp ::= selcollist COMMA */
-   -1,  /* (385) as ::= ID|STRING */
-   -1,  /* (386) indexed_opt ::= indexed_by */
-   -1,  /* (387) expr ::= term */
-   -1,  /* (388) likeop ::= LIKE_KW|MATCH */
-   -1,  /* (389) case_operand ::= expr */
-   -1,  /* (390) exprlist ::= nexprlist */
-   -1,  /* (391) nmnum ::= plus_num */
-   -1,  /* (392) nmnum ::= nm */
-   -1,  /* (393) nmnum ::= ON */
-   -1,  /* (394) nmnum ::= DELETE */
-   -1,  /* (395) nmnum ::= DEFAULT */
-   -1,  /* (396) plus_num ::= INTEGER|FLOAT */
-    0,  /* (397) foreach_clause ::= */
-   -3,  /* (398) foreach_clause ::= FOR EACH ROW */
-    0,  /* (399) tridxby ::= */
-   -1,  /* (400) database_kw_opt ::= DATABASE */
-    0,  /* (401) database_kw_opt ::= */
-    0,  /* (402) kwcolumn_opt ::= */
-   -1,  /* (403) kwcolumn_opt ::= COLUMNKW */
-   -1,  /* (404) vtabarglist ::= vtabarg */
-   -3,  /* (405) vtabarglist ::= vtabarglist COMMA vtabarg */
-    0,  /* (406) vtabarg ::= */
-   -2,  /* (407) vtabarg ::= vtabarg vtabargtoken */
-   -1,  /* (408) vtabargtoken ::= ANY */
-   -3,  /* (409) vtabargtoken ::= lp anylist RP */
-   -1,  /* (410) lp ::= LP */
-    0,  /* (411) anylist ::= */
-   -4,  /* (412) anylist ::= anylist LP anylist RP */
-   -2,  /* (413) anylist ::= anylist ANY */
-    0,  /* (414) with ::= */
-   -1,  /* (415) withnm ::= nm */
+   -3,  /* (88) selectnowith ::= selectnowith union_except_op selectintersect */
+   -3,  /* (89) selectintersect ::= selectintersect intersect_op oneselect */
+   -1,  /* (90) union_except_op ::= UNION */
+   -2,  /* (91) union_except_op ::= UNION DISTINCT */
+   -2,  /* (92) union_except_op ::= UNION ALL */
+   -1,  /* (93) union_except_op ::= EXCEPT */
+   -2,  /* (94) union_except_op ::= EXCEPT DISTINCT */
+   -2,  /* (95) union_except_op ::= EXCEPT SETS_ALL */
+   -2,  /* (96) union_except_op ::= UNION BY_NAME */
+   -3,  /* (97) union_except_op ::= UNION ALL BY_NAME */
+   -1,  /* (98) intersect_op ::= INTERSECT */
+   -2,  /* (99) intersect_op ::= INTERSECT DISTINCT */
+   -2,  /* (100) intersect_op ::= INTERSECT SETS_ALL */
+  -10,  /* (101) oneselect ::= SELECT seldistinct selcollist from where_opt groupby_opt having_opt qualify_opt orderby_opt limit_opt */
+  -11,  /* (102) oneselect ::= SELECT seldistinct selcollist from where_opt groupby_opt having_opt window_clause qualify_opt orderby_opt limit_opt */
+   -1,  /* (103) seldistinct ::= distinct */
+   -5,  /* (104) seldistinct ::= DISTINCT DISTINCT_ON LP nexprlist RP */
+   -5,  /* (105) oneselect ::= ARM_LP select RP orderby_opt limit_opt */
+   -4,  /* (106) values ::= VALUES LP nexprlist RP */
+   -5,  /* (107) mvalues ::= values COMMA LP nexprlist RP */
+   -5,  /* (108) mvalues ::= mvalues COMMA LP nexprlist RP */
+   -1,  /* (109) distinct ::= DISTINCT */
+   -1,  /* (110) distinct ::= ALL */
+    0,  /* (111) distinct ::= */
+    0,  /* (112) sclp ::= */
+   -5,  /* (113) selcollist ::= sclp scanpt expr scanpt as */
+   -3,  /* (114) selcollist ::= sclp scanpt STAR */
+   -5,  /* (115) selcollist ::= sclp scanpt nm DOT STAR */
+   -4,  /* (116) selcollist ::= sclp scanpt STAR exclude */
+   -6,  /* (117) selcollist ::= sclp scanpt nm DOT STAR exclude */
+   -2,  /* (118) exclude ::= STAR_EXCLUDE nm */
+   -4,  /* (119) exclude ::= STAR_EXCLUDE LP excluded RP */
+   -5,  /* (120) exclude ::= STAR_EXCLUDE LP excluded LAST_COMMA RP */
+   -4,  /* (121) exclude ::= STAR_CHANGE LP selcollist RP */
+   -5,  /* (122) exclude ::= exclude STAR_CHANGE LP selcollist RP */
+   -1,  /* (123) excluded ::= excludedname */
+   -3,  /* (124) excluded ::= excluded COMMA excludedname */
+   -1,  /* (125) excludedname ::= nm */
+   -3,  /* (126) excludedname ::= nm DOT nm */
+   -2,  /* (127) as ::= AS nm */
+    0,  /* (128) as ::= */
+    0,  /* (129) from ::= */
+   -2,  /* (130) from ::= FROM seltablist */
+   -2,  /* (131) stl_prefix ::= seltablist joinop */
+    0,  /* (132) stl_prefix ::= */
+   -5,  /* (133) seltablist ::= stl_prefix nm dbnm as on_using */
+   -6,  /* (134) seltablist ::= stl_prefix nm dbnm as indexed_by on_using */
+   -8,  /* (135) seltablist ::= stl_prefix nm dbnm LP exprlist RP as on_using */
+    0,  /* (136) subq_as ::= */
+   -2,  /* (137) subq_as ::= AS nm */
+   -5,  /* (138) subq_as ::= AS nm LP idlist RP */
+   -1,  /* (139) subq_as ::= ID|STRING */
+   -4,  /* (140) subq_as ::= ID|STRING LP idlist RP */
+   -6,  /* (141) seltablist ::= stl_prefix LP select RP subq_as on_using */
+   -6,  /* (142) seltablist ::= stl_prefix LP seltablist RP as on_using */
+   -7,  /* (143) seltablist ::= stl_prefix LATERAL LP select RP subq_as on_using */
+    0,  /* (144) dbnm ::= */
+   -2,  /* (145) dbnm ::= DOT nm */
+   -1,  /* (146) fullname ::= nm */
+   -3,  /* (147) fullname ::= nm DOT nm */
+   -1,  /* (148) xfullname ::= nm */
+   -3,  /* (149) xfullname ::= nm DOT nm */
+   -3,  /* (150) xfullname ::= nm AS nm */
+   -5,  /* (151) xfullname ::= nm DOT nm AS nm */
+   -1,  /* (152) joinop ::= COMMA|JOIN */
+   -2,  /* (153) joinop ::= JOIN_KW JOIN */
+   -3,  /* (154) joinop ::= JOIN_KW nm JOIN */
+   -4,  /* (155) joinop ::= JOIN_KW nm nm JOIN */
+   -2,  /* (156) on_using ::= ON expr */
+   -4,  /* (157) on_using ::= USING LP idlist RP */
+    0,  /* (158) on_using ::= */
+    0,  /* (159) indexed_opt ::= */
+   -3,  /* (160) indexed_by ::= INDEXED BY nm */
+   -2,  /* (161) indexed_by ::= NOT INDEXED */
+    0,  /* (162) orderby_opt ::= */
+   -3,  /* (163) orderby_opt ::= ORDER BY sortlist */
+   -5,  /* (164) sortlist ::= sortlist COMMA expr sortorder nulls */
+   -3,  /* (165) sortlist ::= expr sortorder nulls */
+   -1,  /* (166) sortorder ::= ASC */
+   -1,  /* (167) sortorder ::= DESC */
+    0,  /* (168) sortorder ::= */
+   -2,  /* (169) nulls ::= NULLS FIRST */
+   -2,  /* (170) nulls ::= NULLS LAST */
+    0,  /* (171) nulls ::= */
+    0,  /* (172) groupby_opt ::= */
+   -3,  /* (173) groupby_opt ::= GROUP BY nexprlist */
+   -4,  /* (174) groupby_opt ::= GROUP BY nexprlist group_comma */
+   -3,  /* (175) groupby_opt ::= GROUP BY ALL */
+    0,  /* (176) having_opt ::= */
+   -2,  /* (177) having_opt ::= HAVING expr */
+    0,  /* (178) qualify_opt ::= */
+   -2,  /* (179) qualify_opt ::= QUALIFY expr */
+    0,  /* (180) limit_opt ::= */
+   -2,  /* (181) limit_opt ::= LIMIT expr */
+   -4,  /* (182) limit_opt ::= LIMIT expr OFFSET expr */
+   -4,  /* (183) limit_opt ::= LIMIT expr COMMA expr */
+   -4,  /* (184) limit_opt ::= LIMIT expr OFFSET_CLAUSE expr */
+   -2,  /* (185) limit_opt ::= OFFSET_CLAUSE expr */
+   -4,  /* (186) limit_opt ::= OFFSET_CLAUSE expr LIMIT expr */
+   -6,  /* (187) cmd ::= with DELETE FROM xfullname indexed_opt where_opt_ret */
+    0,  /* (188) where_opt ::= */
+   -2,  /* (189) where_opt ::= WHERE expr */
+    0,  /* (190) where_opt_ret ::= */
+   -2,  /* (191) where_opt_ret ::= WHERE expr */
+   -2,  /* (192) where_opt_ret ::= RETURNING selcollist */
+   -4,  /* (193) where_opt_ret ::= WHERE expr RETURNING selcollist */
+   -9,  /* (194) cmd ::= with UPDATE orconf xfullname indexed_opt SET setlist from where_opt_ret */
+   -5,  /* (195) setlist ::= setlist COMMA nm EQ expr */
+   -7,  /* (196) setlist ::= setlist COMMA LP idlist RP EQ expr */
+   -3,  /* (197) setlist ::= nm EQ expr */
+   -5,  /* (198) setlist ::= LP idlist RP EQ expr */
+   -7,  /* (199) cmd ::= with insert_cmd INTO xfullname idlist_opt select upsert */
+   -8,  /* (200) cmd ::= with insert_cmd INTO xfullname idlist_opt DEFAULT VALUES returning */
+    0,  /* (201) upsert ::= */
+   -2,  /* (202) upsert ::= RETURNING selcollist */
+  -12,  /* (203) upsert ::= ON CONFLICT LP sortlist RP where_opt DO UPDATE SET setlist where_opt upsert */
+   -9,  /* (204) upsert ::= ON CONFLICT LP sortlist RP where_opt DO NOTHING upsert */
+   -5,  /* (205) upsert ::= ON CONFLICT DO NOTHING returning */
+   -8,  /* (206) upsert ::= ON CONFLICT DO UPDATE SET setlist where_opt returning */
+   -2,  /* (207) returning ::= RETURNING selcollist */
+    0,  /* (208) returning ::= */
+   -2,  /* (209) insert_cmd ::= INSERT orconf */
+   -1,  /* (210) insert_cmd ::= REPLACE */
+    0,  /* (211) idlist_opt ::= */
+   -3,  /* (212) idlist_opt ::= LP idlist RP */
+   -3,  /* (213) idlist ::= idlist COMMA nm */
+   -1,  /* (214) idlist ::= nm */
+   -3,  /* (215) expr ::= LP expr RP */
+   -1,  /* (216) expr ::= ID|INDEXED|JOIN_KW */
+   -3,  /* (217) expr ::= nm DOT nm */
+   -5,  /* (218) expr ::= nm DOT nm DOT nm */
+   -1,  /* (219) term ::= NULL */
+   -1,  /* (220) term ::= FLOAT */
+   -1,  /* (221) term ::= BLOB */
+   -1,  /* (222) term ::= STRING */
+   -1,  /* (223) term ::= INTEGER */
+   -1,  /* (224) expr ::= VARIABLE */
+   -3,  /* (225) expr ::= expr COLLATE ID|STRING */
+   -6,  /* (226) expr ::= CAST LP expr AS typetoken RP */
+   -5,  /* (227) expr ::= ID|INDEXED|JOIN_KW LP distinct arglist RP */
+   -8,  /* (228) expr ::= ID|INDEXED|JOIN_KW LP distinct exprlist ORDER BY sortlist RP */
+   -4,  /* (229) expr ::= ID|INDEXED|JOIN_KW LP STAR RP */
+   -5,  /* (230) expr ::= ID|INDEXED|JOIN_KW LP STAR exclude RP */
+   -6,  /* (231) expr ::= ID|INDEXED|JOIN_KW LP distinct arglist RP filter_over */
+   -9,  /* (232) expr ::= ID|INDEXED|JOIN_KW LP distinct exprlist ORDER BY sortlist RP filter_over */
+   -5,  /* (233) expr ::= ID|INDEXED|JOIN_KW LP STAR RP filter_over */
+   -1,  /* (234) term ::= CTIME_KW */
+   -5,  /* (235) expr ::= LP nexprlist COMMA expr RP */
+   -4,  /* (236) expr ::= LP nexprlist LAST_COMMA RP */
+   -4,  /* (237) expr ::= GROUPING_SETS LP sets RP */
+   -5,  /* (238) expr ::= GROUPING_SETS LP sets LAST_COMMA RP */
+   -1,  /* (239) sets ::= set */
+   -3,  /* (240) sets ::= sets COMMA set */
+   -2,  /* (241) set ::= LP RP */
+   -3,  /* (242) expr ::= expr AND expr */
+   -3,  /* (243) expr ::= expr OR expr */
+   -3,  /* (244) expr ::= expr LT|GT|GE|LE expr */
+   -3,  /* (245) expr ::= expr EQ|NE expr */
+   -3,  /* (246) expr ::= expr BITAND|BITOR|LSHIFT|RSHIFT expr */
+   -3,  /* (247) expr ::= expr PLUS|MINUS expr */
+   -3,  /* (248) expr ::= expr STAR|SLASH|REM expr */
+   -3,  /* (249) expr ::= expr INTDIV expr */
+   -3,  /* (250) expr ::= expr CONCAT expr */
+   -2,  /* (251) likeop ::= NOT LIKE_KW|MATCH */
+   -3,  /* (252) expr ::= expr likeop expr */
+   -5,  /* (253) expr ::= expr likeop expr ESCAPE expr */
+   -2,  /* (254) expr ::= expr ISNULL */
+   -2,  /* (255) expr ::= expr NOTNULL */
+   -3,  /* (256) expr ::= expr NOT NULL */
+   -3,  /* (257) expr ::= expr IS expr */
+   -4,  /* (258) expr ::= expr IS NOT expr */
+   -6,  /* (259) expr ::= expr IS NOT DISTINCT FROM expr */
+   -5,  /* (260) expr ::= expr IS DISTINCT FROM expr */
+   -2,  /* (261) expr ::= NOT expr */
+   -2,  /* (262) expr ::= BITNOT expr */
+   -2,  /* (263) expr ::= PLUS|MINUS expr */
+   -3,  /* (264) expr ::= expr PTR expr */
+   -1,  /* (265) between_op ::= BETWEEN */
+   -2,  /* (266) between_op ::= NOT BETWEEN */
+   -5,  /* (267) expr ::= expr between_op expr AND expr */
+   -1,  /* (268) in_op ::= IN */
+   -2,  /* (269) in_op ::= NOT IN */
+   -5,  /* (270) expr ::= expr in_op LP arglist RP */
+   -3,  /* (271) expr ::= LP select RP */
+   -5,  /* (272) expr ::= expr in_op LP select RP */
+   -5,  /* (273) expr ::= expr in_op nm dbnm paren_exprlist */
+   -4,  /* (274) expr ::= EXISTS LP select RP */
+   -5,  /* (275) expr ::= CASE case_operand case_exprlist case_else END */
+   -5,  /* (276) case_exprlist ::= case_exprlist WHEN expr THEN expr */
+   -4,  /* (277) case_exprlist ::= WHEN expr THEN expr */
+   -2,  /* (278) case_else ::= ELSE expr */
+    0,  /* (279) case_else ::= */
+    0,  /* (280) case_operand ::= */
+    0,  /* (281) exprlist ::= */
+   -3,  /* (282) nexprlist ::= nexprlist COMMA expr */
+   -1,  /* (283) nexprlist ::= expr */
+    0,  /* (284) paren_exprlist ::= */
+   -3,  /* (285) paren_exprlist ::= LP exprlist RP */
+  -12,  /* (286) cmd ::= createkw uniqueflag INDEX ifnotexists nm dbnm ON nm LP sortlist RP where_opt */
+   -1,  /* (287) uniqueflag ::= UNIQUE */
+    0,  /* (288) uniqueflag ::= */
+    0,  /* (289) eidlist_opt ::= */
+   -3,  /* (290) eidlist_opt ::= LP eidlist RP */
+   -5,  /* (291) eidlist ::= eidlist COMMA nm collate sortorder */
+   -3,  /* (292) eidlist ::= nm collate sortorder */
+    0,  /* (293) collate ::= */
+   -2,  /* (294) collate ::= COLLATE ID|STRING */
+   -4,  /* (295) cmd ::= DROP INDEX ifexists fullname */
+   -2,  /* (296) cmd ::= VACUUM vinto */
+   -3,  /* (297) cmd ::= VACUUM nm vinto */
+   -2,  /* (298) vinto ::= INTO expr */
+    0,  /* (299) vinto ::= */
+   -3,  /* (300) cmd ::= PRAGMA nm dbnm */
+   -5,  /* (301) cmd ::= PRAGMA nm dbnm EQ nmnum */
+   -6,  /* (302) cmd ::= PRAGMA nm dbnm LP nmnum RP */
+   -5,  /* (303) cmd ::= PRAGMA nm dbnm EQ minus_num */
+   -6,  /* (304) cmd ::= PRAGMA nm dbnm LP minus_num RP */
+   -2,  /* (305) plus_num ::= PLUS INTEGER|FLOAT */
+   -2,  /* (306) minus_num ::= MINUS INTEGER|FLOAT */
+   -5,  /* (307) cmd ::= createkw trigger_decl BEGIN trigger_cmd_list END */
+  -11,  /* (308) trigger_decl ::= temp TRIGGER ifnotexists nm dbnm trigger_time trigger_event ON fullname foreach_clause when_clause */
+   -1,  /* (309) trigger_time ::= BEFORE */
+   -1,  /* (310) trigger_time ::= AFTER */
+   -2,  /* (311) trigger_time ::= INSTEAD OF */
+    0,  /* (312) trigger_time ::= */
+   -1,  /* (313) trigger_event ::= DELETE */
+   -1,  /* (314) trigger_event ::= INSERT */
+   -1,  /* (315) trigger_event ::= UPDATE */
+   -3,  /* (316) trigger_event ::= UPDATE OF idlist */
+    0,  /* (317) when_clause ::= */
+   -2,  /* (318) when_clause ::= WHEN expr */
+   -3,  /* (319) trigger_cmd_list ::= trigger_cmd_list trigger_cmd SEMI */
+   -2,  /* (320) trigger_cmd_list ::= trigger_cmd SEMI */
+   -3,  /* (321) tridxby ::= INDEXED BY nm */
+   -2,  /* (322) tridxby ::= NOT INDEXED */
+   -9,  /* (323) trigger_cmd ::= UPDATE orconf xfullname tridxby SET setlist from where_opt scanpt */
+   -8,  /* (324) trigger_cmd ::= scanpt insert_cmd INTO xfullname idlist_opt select upsert scanpt */
+   -6,  /* (325) trigger_cmd ::= DELETE FROM xfullname tridxby where_opt scanpt */
+   -3,  /* (326) trigger_cmd ::= scanpt select scanpt */
+   -4,  /* (327) expr ::= RAISE LP IGNORE RP */
+   -6,  /* (328) expr ::= RAISE LP raisetype COMMA expr RP */
+   -1,  /* (329) raisetype ::= ROLLBACK */
+   -1,  /* (330) raisetype ::= ABORT */
+   -1,  /* (331) raisetype ::= FAIL */
+   -4,  /* (332) cmd ::= DROP TRIGGER ifexists fullname */
+   -6,  /* (333) cmd ::= ATTACH database_kw_opt expr AS expr key_opt */
+   -3,  /* (334) cmd ::= DETACH database_kw_opt expr */
+    0,  /* (335) key_opt ::= */
+   -2,  /* (336) key_opt ::= KEY expr */
+   -1,  /* (337) cmd ::= REINDEX */
+   -3,  /* (338) cmd ::= REINDEX nm dbnm */
+   -1,  /* (339) cmd ::= ANALYZE */
+   -3,  /* (340) cmd ::= ANALYZE nm dbnm */
+   -6,  /* (341) cmd ::= ALTER TABLE fullname RENAME TO nm */
+   -7,  /* (342) cmd ::= ALTER TABLE fullname ADD kwcolumn_opt columnname carglist */
+   -6,  /* (343) cmd ::= ALTER TABLE fullname DROP kwcolumn_opt nm */
+   -8,  /* (344) cmd ::= ALTER TABLE fullname RENAME kwcolumn_opt nm TO nm */
+   -1,  /* (345) cmd ::= create_vtab */
+   -4,  /* (346) cmd ::= create_vtab LP vtabarglist RP */
+   -8,  /* (347) create_vtab ::= createkw VIRTUAL TABLE ifnotexists nm dbnm USING nm */
+   -2,  /* (348) with ::= WITH wqlist */
+   -3,  /* (349) with ::= WITH RECURSIVE wqlist */
+   -1,  /* (350) wqas ::= AS */
+   -2,  /* (351) wqas ::= AS MATERIALIZED */
+   -3,  /* (352) wqas ::= AS NOT MATERIALIZED */
+   -6,  /* (353) wqitem ::= withnm eidlist_opt wqas LP select RP */
+   -1,  /* (354) wqlist ::= wqitem */
+   -3,  /* (355) wqlist ::= wqlist COMMA wqitem */
+   -1,  /* (356) windowdefn_list ::= windowdefn */
+   -3,  /* (357) windowdefn_list ::= windowdefn_list COMMA windowdefn */
+   -5,  /* (358) windowdefn ::= nm AS LP window RP */
+   -5,  /* (359) window ::= PARTITION BY nexprlist orderby_opt frame_opt */
+   -6,  /* (360) window ::= nm PARTITION BY nexprlist orderby_opt frame_opt */
+   -4,  /* (361) window ::= ORDER BY sortlist frame_opt */
+   -5,  /* (362) window ::= nm ORDER BY sortlist frame_opt */
+   -1,  /* (363) window ::= frame_opt */
+   -2,  /* (364) window ::= nm frame_opt */
+    0,  /* (365) frame_opt ::= */
+   -3,  /* (366) frame_opt ::= range_or_rows frame_bound_s frame_exclude_opt */
+   -6,  /* (367) frame_opt ::= range_or_rows BETWEEN frame_bound_s AND frame_bound_e frame_exclude_opt */
+   -1,  /* (368) range_or_rows ::= RANGE */
+   -1,  /* (369) range_or_rows ::= ROWS */
+   -1,  /* (370) range_or_rows ::= GROUPS */
+   -1,  /* (371) frame_bound_s ::= frame_bound */
+   -2,  /* (372) frame_bound_s ::= UNBOUNDED PRECEDING */
+   -1,  /* (373) frame_bound_e ::= frame_bound */
+   -2,  /* (374) frame_bound_e ::= UNBOUNDED FOLLOWING */
+   -2,  /* (375) frame_bound ::= expr PRECEDING */
+   -2,  /* (376) frame_bound ::= expr FOLLOWING */
+   -2,  /* (377) frame_bound ::= CURRENT ROW */
+    0,  /* (378) frame_exclude_opt ::= */
+   -2,  /* (379) frame_exclude_opt ::= EXCLUDE frame_exclude */
+   -2,  /* (380) frame_exclude ::= NO OTHERS */
+   -2,  /* (381) frame_exclude ::= CURRENT ROW */
+   -1,  /* (382) frame_exclude ::= GROUP */
+   -1,  /* (383) frame_exclude ::= TIES */
+   -2,  /* (384) window_clause ::= WINDOW windowdefn_list */
+   -2,  /* (385) filter_over ::= filter_clause over_clause */
+   -1,  /* (386) filter_over ::= over_clause */
+   -1,  /* (387) filter_over ::= filter_clause */
+   -4,  /* (388) over_clause ::= OVER LP window RP */
+   -2,  /* (389) over_clause ::= OVER nm */
+   -5,  /* (390) filter_clause ::= FILTER LP WHERE expr RP */
+   -6,  /* (391) expr ::= TRY_CAST LP expr AS typetoken RP */
+   -6,  /* (392) expr ::= POSITION LP expr POSITION_IN expr RP */
+   -6,  /* (393) expr ::= EXTRACT LP nm FROM expr RP */
+   -6,  /* (394) expr ::= SUBSTRING LP expr FROM expr RP */
+   -8,  /* (395) expr ::= SUBSTRING LP expr FROM expr FOR expr RP */
+   -6,  /* (396) expr ::= SUBSTRING LP expr FOR expr RP */
+   -4,  /* (397) expr ::= SUBSTRING LP arglist RP */
+   -1,  /* (398) term ::= QNUMBER */
+   -2,  /* (399) term ::= TYPED_LIT STRING */
+    0,  /* (400) interval_prec ::= */
+   -3,  /* (401) interval_prec ::= LP INTEGER RP */
+   -2,  /* (402) term ::= INTERVAL STRING */
+   -4,  /* (403) term ::= INTERVAL STRING INTERVAL_UNIT interval_prec */
+   -4,  /* (404) term ::= INTERVAL INTEGER INTERVAL_UNIT interval_prec */
+   -4,  /* (405) term ::= INTERVAL FLOAT INTERVAL_UNIT interval_prec */
+   -4,  /* (406) term ::= INTERVAL QNUMBER INTERVAL_UNIT interval_prec */
+   -6,  /* (407) term ::= INTERVAL LP expr RP INTERVAL_UNIT interval_prec */
+   -2,  /* (408) cast_type ::= ID|STRING PRECISION */
+   -4,  /* (409) cast_type ::= ID|STRING LP signed RP */
+   -6,  /* (410) cast_type ::= ID|STRING LP signed COMMA signed RP */
+   -3,  /* (411) expr ::= expr CAST_OP cast_type */
+   -1,  /* (412) input ::= cmdlist */
+   -2,  /* (413) cmdlist ::= cmdlist ecmd */
+   -1,  /* (414) cmdlist ::= ecmd */
+   -1,  /* (415) ecmd ::= SEMI */
+   -3,  /* (416) ecmd ::= explain cmdx SEMI */
+    0,  /* (417) trans_opt ::= */
+   -1,  /* (418) trans_opt ::= TRANSACTION */
+   -2,  /* (419) trans_opt ::= TRANSACTION nm */
+   -1,  /* (420) savepoint_opt ::= SAVEPOINT */
+    0,  /* (421) savepoint_opt ::= */
+   -2,  /* (422) cmd ::= create_table create_table_args */
+   -1,  /* (423) createkw ::= CREATE */
+   -1,  /* (424) table_option_set ::= table_option */
+   -4,  /* (425) columnlist ::= columnlist COMMA columnname carglist */
+   -2,  /* (426) columnlist ::= columnname carglist */
+   -1,  /* (427) nm ::= ID|INDEXED|JOIN_KW */
+   -1,  /* (428) nm ::= STRING */
+   -1,  /* (429) typetoken ::= typename */
+   -1,  /* (430) typename ::= ID|STRING */
+   -1,  /* (431) signed ::= plus_num */
+   -1,  /* (432) signed ::= minus_num */
+   -2,  /* (433) carglist ::= carglist ccons */
+    0,  /* (434) carglist ::= */
+   -4,  /* (435) ccons ::= GENERATED ALWAYS AS generated */
+   -2,  /* (436) ccons ::= AS generated */
+   -2,  /* (437) conslist_opt ::= COMMA conslist */
+   -3,  /* (438) conslist ::= conslist tconscomma tcons */
+   -1,  /* (439) conslist ::= tcons */
+    0,  /* (440) tconscomma ::= */
+   -1,  /* (441) defer_subclause_opt ::= defer_subclause */
+   -1,  /* (442) resolvetype ::= raisetype */
+   -1,  /* (443) select ::= selectnowith */
+   -1,  /* (444) selectnowith ::= selectintersect */
+   -1,  /* (445) selectintersect ::= oneselect */
+   -1,  /* (446) oneselect ::= values */
+   -1,  /* (447) oneselect ::= mvalues */
+   -2,  /* (448) sclp ::= selcollist COMMA */
+   -1,  /* (449) as ::= ID|STRING */
+   -1,  /* (450) indexed_opt ::= indexed_by */
+   -1,  /* (451) group_comma ::= COMMA */
+   -1,  /* (452) group_comma ::= LAST_COMMA */
+   -1,  /* (453) expr ::= term */
+   -1,  /* (454) set ::= expr */
+   -1,  /* (455) likeop ::= LIKE_KW|MATCH */
+   -1,  /* (456) case_operand ::= expr */
+   -1,  /* (457) exprlist ::= nexprlist */
+   -1,  /* (458) arglist ::= exprlist */
+   -2,  /* (459) arglist ::= nexprlist LAST_COMMA */
+   -1,  /* (460) nmnum ::= plus_num */
+   -1,  /* (461) nmnum ::= nm */
+   -1,  /* (462) nmnum ::= ON */
+   -1,  /* (463) nmnum ::= DELETE */
+   -1,  /* (464) nmnum ::= DEFAULT */
+   -1,  /* (465) plus_num ::= INTEGER|FLOAT */
+    0,  /* (466) foreach_clause ::= */
+   -3,  /* (467) foreach_clause ::= FOR EACH ROW */
+    0,  /* (468) tridxby ::= */
+   -1,  /* (469) database_kw_opt ::= DATABASE */
+    0,  /* (470) database_kw_opt ::= */
+    0,  /* (471) kwcolumn_opt ::= */
+   -1,  /* (472) kwcolumn_opt ::= COLUMNKW */
+   -1,  /* (473) vtabarglist ::= vtabarg */
+   -3,  /* (474) vtabarglist ::= vtabarglist COMMA vtabarg */
+    0,  /* (475) vtabarg ::= */
+   -2,  /* (476) vtabarg ::= vtabarg vtabargtoken */
+   -1,  /* (477) vtabargtoken ::= ANY */
+   -3,  /* (478) vtabargtoken ::= lp anylist RP */
+   -1,  /* (479) lp ::= LP */
+    0,  /* (480) anylist ::= */
+   -4,  /* (481) anylist ::= anylist LP anylist RP */
+   -2,  /* (482) anylist ::= anylist ANY */
+    0,  /* (483) with ::= */
+   -1,  /* (484) withnm ::= nm */
+   -1,  /* (485) cast_type ::= ID|STRING */
 };
 
 static void yy_accept(yyParser*);  /* Forward Declaration */
@@ -3461,97 +4013,97 @@ static YYACTIONTYPE yy_reduce(
 /********** Begin reduce actions **********************************************/
         YYMINORTYPE yylhsminor;
       case 0: /* ecmd ::= cmdx SEMI */
-#line 109 "lp_parse.y"
+#line 113 "lp_parse.y"
 {
   if (ctx->result) {
     lp_list_append(ctx, &ctx->stmts, ctx->result);
     ctx->result = NULL;
   }
 }
-#line 3472 "lp_parse.c"
+#line 4024 "lp_parse.c"
         break;
       case 1: /* explain ::= EXPLAIN */
-#line 116 "lp_parse.y"
+#line 120 "lp_parse.y"
 { ctx->explain = 1; }
-#line 3477 "lp_parse.c"
+#line 4029 "lp_parse.c"
         break;
       case 2: /* explain ::= EXPLAIN QUERY PLAN */
-#line 117 "lp_parse.y"
+#line 121 "lp_parse.y"
 { ctx->explain = 2; }
-#line 3482 "lp_parse.c"
+#line 4034 "lp_parse.c"
         break;
       case 3: /* cmdx ::= cmd */
-#line 118 "lp_parse.y"
+#line 122 "lp_parse.y"
 {
   if( ctx->explain && ctx->result ){
     ctx->result = lp_make_explain(ctx, ctx->explain==2, ctx->result);
     ctx->explain = 0;
   }
 }
-#line 3492 "lp_parse.c"
+#line 4044 "lp_parse.c"
         break;
       case 4: /* cmd ::= BEGIN transtype trans_opt */
-#line 127 "lp_parse.y"
-{ ctx->result = lp_make_begin(ctx, yymsp[-1].minor.yy144); }
-#line 3497 "lp_parse.c"
+#line 131 "lp_parse.y"
+{ ctx->result = lp_make_begin(ctx, yymsp[-1].minor.yy172); }
+#line 4049 "lp_parse.c"
         break;
       case 5: /* transtype ::= */
-#line 132 "lp_parse.y"
-{yymsp[1].minor.yy144 = LP_TRANS_DEFERRED;}
-#line 3502 "lp_parse.c"
+#line 136 "lp_parse.y"
+{yymsp[1].minor.yy172 = LP_TRANS_DEFERRED;}
+#line 4054 "lp_parse.c"
         break;
       case 6: /* transtype ::= DEFERRED */
-#line 133 "lp_parse.y"
-{yymsp[0].minor.yy144 = LP_TRANS_DEFERRED;}
-#line 3507 "lp_parse.c"
+#line 137 "lp_parse.y"
+{yymsp[0].minor.yy172 = LP_TRANS_DEFERRED;}
+#line 4059 "lp_parse.c"
         break;
       case 7: /* transtype ::= IMMEDIATE */
-#line 134 "lp_parse.y"
-{yymsp[0].minor.yy144 = LP_TRANS_IMMEDIATE;}
-#line 3512 "lp_parse.c"
+#line 138 "lp_parse.y"
+{yymsp[0].minor.yy172 = LP_TRANS_IMMEDIATE;}
+#line 4064 "lp_parse.c"
         break;
       case 8: /* transtype ::= EXCLUSIVE */
-#line 135 "lp_parse.y"
-{yymsp[0].minor.yy144 = LP_TRANS_EXCLUSIVE;}
-#line 3517 "lp_parse.c"
+#line 139 "lp_parse.y"
+{yymsp[0].minor.yy172 = LP_TRANS_EXCLUSIVE;}
+#line 4069 "lp_parse.c"
         break;
       case 9: /* cmd ::= COMMIT|END trans_opt */
-#line 136 "lp_parse.y"
+#line 140 "lp_parse.y"
 { ctx->result = lp_make_commit(ctx); }
-#line 3522 "lp_parse.c"
+#line 4074 "lp_parse.c"
         break;
       case 10: /* cmd ::= ROLLBACK trans_opt */
-#line 137 "lp_parse.y"
+#line 141 "lp_parse.y"
 { ctx->result = lp_make_rollback(ctx); }
-#line 3527 "lp_parse.c"
+#line 4079 "lp_parse.c"
         break;
       case 11: /* cmd ::= SAVEPOINT nm */
-#line 141 "lp_parse.y"
+#line 145 "lp_parse.y"
 {
   ctx->result = lp_make_savepoint(ctx, &yymsp[0].minor.yy0);
 }
-#line 3534 "lp_parse.c"
+#line 4086 "lp_parse.c"
         break;
       case 12: /* cmd ::= RELEASE savepoint_opt nm */
-#line 144 "lp_parse.y"
+#line 148 "lp_parse.y"
 {
   ctx->result = lp_make_release(ctx, &yymsp[0].minor.yy0);
 }
-#line 3541 "lp_parse.c"
+#line 4093 "lp_parse.c"
         break;
       case 13: /* cmd ::= ROLLBACK trans_opt TO savepoint_opt nm */
-#line 147 "lp_parse.y"
+#line 151 "lp_parse.y"
 {
   ctx->result = lp_make_rollback_to(ctx, &yymsp[0].minor.yy0);
 }
-#line 3548 "lp_parse.c"
+#line 4100 "lp_parse.c"
         break;
       case 14: /* create_table ::= createkw temp TABLE ifnotexists nm dbnm */
-#line 154 "lp_parse.y"
+#line 158 "lp_parse.y"
 {
-  lp_begin_create_table(ctx, &yymsp[-1].minor.yy0, &yymsp[0].minor.yy0, yymsp[-4].minor.yy144, yymsp[-2].minor.yy144);
+  lp_begin_create_table(ctx, &yymsp[-1].minor.yy0, &yymsp[0].minor.yy0, yymsp[-4].minor.yy172, yymsp[-2].minor.yy172);
 }
-#line 3555 "lp_parse.c"
+#line 4107 "lp_parse.c"
         break;
       case 15: /* ifnotexists ::= */
       case 18: /* temp ::= */ yytestcase(yyruleno==18);
@@ -3560,2003 +4112,2423 @@ static YYACTIONTYPE yy_reduce(
       case 63: /* init_deferred_pred_opt ::= */ yytestcase(yyruleno==63);
       case 73: /* defer_subclause_opt ::= */ yytestcase(yyruleno==73);
       case 82: /* ifexists ::= */ yytestcase(yyruleno==82);
-      case 100: /* distinct ::= */ yytestcase(yyruleno==100);
-      case 245: /* uniqueflag ::= */ yytestcase(yyruleno==245);
-      case 250: /* collate ::= */ yytestcase(yyruleno==250);
-#line 160 "lp_parse.y"
-{yymsp[1].minor.yy144 = 0;}
-#line 3569 "lp_parse.c"
+      case 111: /* distinct ::= */ yytestcase(yyruleno==111);
+      case 288: /* uniqueflag ::= */ yytestcase(yyruleno==288);
+      case 293: /* collate ::= */ yytestcase(yyruleno==293);
+#line 164 "lp_parse.y"
+{yymsp[1].minor.yy172 = 0;}
+#line 4121 "lp_parse.c"
         break;
       case 16: /* ifnotexists ::= IF NOT EXISTS */
-#line 161 "lp_parse.y"
-{yymsp[-2].minor.yy144 = 1;}
-#line 3574 "lp_parse.c"
+#line 165 "lp_parse.y"
+{yymsp[-2].minor.yy172 = 1;}
+#line 4126 "lp_parse.c"
         break;
       case 17: /* temp ::= TEMP */
       case 49: /* autoinc ::= AUTOINCR */ yytestcase(yyruleno==49);
-      case 98: /* distinct ::= DISTINCT */ yytestcase(yyruleno==98);
-      case 244: /* uniqueflag ::= UNIQUE */ yytestcase(yyruleno==244);
-#line 163 "lp_parse.y"
-{yymsp[0].minor.yy144 = 1;}
-#line 3582 "lp_parse.c"
+      case 109: /* distinct ::= DISTINCT */ yytestcase(yyruleno==109);
+      case 287: /* uniqueflag ::= UNIQUE */ yytestcase(yyruleno==287);
+#line 167 "lp_parse.y"
+{yymsp[0].minor.yy172 = 1;}
+#line 4134 "lp_parse.c"
         break;
       case 19: /* create_table_args ::= LP columnlist conslist_opt RP table_option_set */
-#line 165 "lp_parse.y"
+#line 169 "lp_parse.y"
 {
-  lp_end_create_table(ctx, yymsp[0].minor.yy144);
+  lp_end_create_table(ctx, yymsp[0].minor.yy172);
 }
-#line 3589 "lp_parse.c"
+#line 4141 "lp_parse.c"
         break;
       case 20: /* create_table_args ::= AS select */
-#line 168 "lp_parse.y"
+#line 172 "lp_parse.y"
 {
-  lp_create_table_as(ctx, yymsp[0].minor.yy213);
+  lp_create_table_as(ctx, yymsp[0].minor.yy661);
   lp_end_create_table(ctx, 0);
 }
-#line 3597 "lp_parse.c"
+#line 4149 "lp_parse.c"
         break;
       case 22: /* table_option_set ::= table_option_set COMMA table_option */
-#line 176 "lp_parse.y"
-{yylhsminor.yy144 = yymsp[-2].minor.yy144|yymsp[0].minor.yy144;}
-#line 3602 "lp_parse.c"
-  yymsp[-2].minor.yy144 = yylhsminor.yy144;
+#line 180 "lp_parse.y"
+{yylhsminor.yy172 = yymsp[-2].minor.yy172|yymsp[0].minor.yy172;}
+#line 4154 "lp_parse.c"
+  yymsp[-2].minor.yy172 = yylhsminor.yy172;
         break;
       case 23: /* table_option ::= WITHOUT nm */
-#line 177 "lp_parse.y"
+#line 181 "lp_parse.y"
 {
   if( yymsp[0].minor.yy0.n==5 && strncasecmp(yymsp[0].minor.yy0.z,"rowid",5)==0 ){
-    yymsp[-1].minor.yy144 = LP_TBL_WITHOUT_ROWID;
+    yymsp[-1].minor.yy172 = LP_TBL_WITHOUT_ROWID;
   }else{
-    yymsp[-1].minor.yy144 = 0;
+    yymsp[-1].minor.yy172 = 0;
     lp_error(ctx, LP_ERR_SYNTAX, lp_token_end(&yymsp[0].minor.yy0), "%u:%u: unknown table option: %.*s", yymsp[0].minor.yy0.pos.line, yymsp[0].minor.yy0.pos.col, yymsp[0].minor.yy0.n, yymsp[0].minor.yy0.z);
   }
 }
-#line 3615 "lp_parse.c"
+#line 4167 "lp_parse.c"
         break;
       case 24: /* table_option ::= nm */
-#line 185 "lp_parse.y"
+#line 189 "lp_parse.y"
 {
   if( yymsp[0].minor.yy0.n==6 && strncasecmp(yymsp[0].minor.yy0.z,"strict",6)==0 ){
-    yylhsminor.yy144 = LP_TBL_STRICT;
+    yylhsminor.yy172 = LP_TBL_STRICT;
   }else{
-    yylhsminor.yy144 = 0;
+    yylhsminor.yy172 = 0;
     lp_error(ctx, LP_ERR_SYNTAX, lp_token_end(&yymsp[0].minor.yy0), "%u:%u: unknown table option: %.*s", yymsp[0].minor.yy0.pos.line, yymsp[0].minor.yy0.pos.col, yymsp[0].minor.yy0.n, yymsp[0].minor.yy0.z);
   }
 }
-#line 3627 "lp_parse.c"
-  yymsp[0].minor.yy144 = yylhsminor.yy144;
+#line 4179 "lp_parse.c"
+  yymsp[0].minor.yy172 = yylhsminor.yy172;
         break;
       case 25: /* columnname ::= nm typetoken */
-#line 195 "lp_parse.y"
+#line 199 "lp_parse.y"
 { lp_add_column(ctx, &yymsp[-1].minor.yy0, &yymsp[0].minor.yy0); }
-#line 3633 "lp_parse.c"
+#line 4185 "lp_parse.c"
         break;
       case 26: /* typetoken ::= */
       case 66: /* conslist_opt ::= */ yytestcase(yyruleno==66);
-      case 106: /* as ::= */ yytestcase(yyruleno==106);
-#line 248 "lp_parse.y"
+      case 128: /* as ::= */ yytestcase(yyruleno==128);
+#line 257 "lp_parse.y"
 {yymsp[1].minor.yy0.n = 0; yymsp[1].minor.yy0.z = 0;}
-#line 3640 "lp_parse.c"
+#line 4192 "lp_parse.c"
         break;
       case 27: /* typetoken ::= typename LP signed RP */
-#line 250 "lp_parse.y"
+      case 409: /* cast_type ::= ID|STRING LP signed RP */ yytestcase(yyruleno==409);
+#line 259 "lp_parse.y"
 {
   yymsp[-3].minor.yy0.n = (int)(&yymsp[0].minor.yy0.z[yymsp[0].minor.yy0.n] - yymsp[-3].minor.yy0.z);
 }
-#line 3647 "lp_parse.c"
+#line 4200 "lp_parse.c"
         break;
       case 28: /* typetoken ::= typename LP signed COMMA signed RP */
-#line 253 "lp_parse.y"
+      case 410: /* cast_type ::= ID|STRING LP signed COMMA signed RP */ yytestcase(yyruleno==410);
+#line 262 "lp_parse.y"
 {
   yymsp[-5].minor.yy0.n = (int)(&yymsp[0].minor.yy0.z[yymsp[0].minor.yy0.n] - yymsp[-5].minor.yy0.z);
 }
-#line 3654 "lp_parse.c"
+#line 4208 "lp_parse.c"
         break;
       case 29: /* typename ::= typename ID|STRING */
-#line 258 "lp_parse.y"
+#line 267 "lp_parse.y"
 {yymsp[-1].minor.yy0.n=yymsp[0].minor.yy0.n+(int)(yymsp[0].minor.yy0.z-yymsp[-1].minor.yy0.z);}
-#line 3659 "lp_parse.c"
+#line 4213 "lp_parse.c"
         break;
       case 30: /* scanpt ::= */
-#line 264 "lp_parse.y"
+#line 273 "lp_parse.y"
 {
   assert( yyLookahead!=YYNOCODE );
-  yymsp[1].minor.yy168 = yyLookaheadToken.z;
+  yymsp[1].minor.yy556 = yyLookaheadToken.z;
 }
-#line 3667 "lp_parse.c"
+#line 4221 "lp_parse.c"
         break;
       case 31: /* scantok ::= */
-#line 268 "lp_parse.y"
+#line 277 "lp_parse.y"
 {
   assert( yyLookahead!=YYNOCODE );
   yymsp[1].minor.yy0 = yyLookaheadToken;
 }
-#line 3675 "lp_parse.c"
+#line 4229 "lp_parse.c"
         break;
       case 32: /* ccons ::= CONSTRAINT nm */
       case 68: /* tcons ::= CONSTRAINT nm */ yytestcase(yyruleno==68);
-#line 276 "lp_parse.y"
+#line 285 "lp_parse.y"
 { lp_set_constraint_name(ctx, &yymsp[0].minor.yy0); }
-#line 3681 "lp_parse.c"
+#line 4235 "lp_parse.c"
         break;
       case 33: /* ccons ::= DEFAULT scantok term */
       case 35: /* ccons ::= DEFAULT PLUS scantok term */ yytestcase(yyruleno==35);
-#line 278 "lp_parse.y"
-{ lp_add_column_constraint_default(ctx, yymsp[0].minor.yy213); }
-#line 3687 "lp_parse.c"
+#line 287 "lp_parse.y"
+{ lp_add_column_constraint_default(ctx, yymsp[0].minor.yy661); }
+#line 4241 "lp_parse.c"
         break;
       case 34: /* ccons ::= DEFAULT LP expr RP */
-#line 280 "lp_parse.y"
-{ lp_add_column_constraint_default(ctx, yymsp[-1].minor.yy213); }
-#line 3692 "lp_parse.c"
+#line 289 "lp_parse.y"
+{ lp_add_column_constraint_default(ctx, yymsp[-1].minor.yy661); }
+#line 4246 "lp_parse.c"
         break;
       case 36: /* ccons ::= DEFAULT MINUS scantok term */
-#line 283 "lp_parse.y"
+#line 292 "lp_parse.y"
 {
-  LpNode *p = lp_make_unary(ctx, LP_UOP_MINUS, yymsp[0].minor.yy213);
+  LpNode *p = lp_make_unary(ctx, LP_UOP_MINUS, yymsp[0].minor.yy661);
   lp_add_column_constraint_default(ctx, p);
 }
-#line 3700 "lp_parse.c"
+#line 4254 "lp_parse.c"
         break;
       case 37: /* ccons ::= DEFAULT scantok ID|INDEXED */
-#line 287 "lp_parse.y"
+#line 296 "lp_parse.y"
 {
   lp_add_column_constraint_default_id(ctx, &yymsp[0].minor.yy0);
 }
-#line 3707 "lp_parse.c"
+#line 4261 "lp_parse.c"
         break;
       case 38: /* ccons ::= NULL onconf */
-#line 290 "lp_parse.y"
+#line 299 "lp_parse.y"
 { lp_add_column_constraint_null(ctx); }
-#line 3712 "lp_parse.c"
+#line 4266 "lp_parse.c"
         break;
       case 39: /* ccons ::= NOT NULL onconf */
-#line 291 "lp_parse.y"
-{ lp_add_column_constraint_notnull(ctx, yymsp[0].minor.yy144); }
-#line 3717 "lp_parse.c"
+#line 300 "lp_parse.y"
+{ lp_add_column_constraint_notnull(ctx, yymsp[0].minor.yy172); }
+#line 4271 "lp_parse.c"
         break;
       case 40: /* ccons ::= PRIMARY KEY sortorder onconf autoinc */
-#line 293 "lp_parse.y"
-{ lp_add_column_constraint_pk(ctx, yymsp[-2].minor.yy144, yymsp[-1].minor.yy144, yymsp[0].minor.yy144); }
-#line 3722 "lp_parse.c"
+#line 302 "lp_parse.y"
+{ lp_add_column_constraint_pk(ctx, yymsp[-2].minor.yy172, yymsp[-1].minor.yy172, yymsp[0].minor.yy172); }
+#line 4276 "lp_parse.c"
         break;
       case 41: /* ccons ::= UNIQUE onconf */
-#line 294 "lp_parse.y"
-{ lp_add_column_constraint_unique(ctx, yymsp[0].minor.yy144); }
-#line 3727 "lp_parse.c"
+#line 303 "lp_parse.y"
+{ lp_add_column_constraint_unique(ctx, yymsp[0].minor.yy172); }
+#line 4281 "lp_parse.c"
         break;
       case 42: /* ccons ::= CHECK LP expr RP */
-#line 295 "lp_parse.y"
-{ lp_add_column_constraint_check(ctx, yymsp[-1].minor.yy213); }
-#line 3732 "lp_parse.c"
+#line 304 "lp_parse.y"
+{ lp_add_column_constraint_check(ctx, yymsp[-1].minor.yy661); }
+#line 4286 "lp_parse.c"
         break;
       case 43: /* ccons ::= REFERENCES nm eidlist_opt refargs */
-#line 296 "lp_parse.y"
-{
-  LpNode *fk = lp_make_foreign_key(ctx, &yymsp[-2].minor.yy0, yymsp[-1].minor.yy485, yymsp[0].minor.yy144);
-  lp_add_column_constraint_references(ctx, fk);
-}
-#line 3740 "lp_parse.c"
-        break;
-      case 44: /* ccons ::= defer_subclause */
-#line 300 "lp_parse.y"
-{ (void)yymsp[0].minor.yy144; /* deferred FK not tracked per-column */ }
-#line 3745 "lp_parse.c"
-        break;
-      case 45: /* ccons ::= COLLATE ID|STRING */
-#line 301 "lp_parse.y"
-{ lp_add_column_constraint_collate(ctx, &yymsp[0].minor.yy0); }
-#line 3750 "lp_parse.c"
-        break;
-      case 46: /* generated ::= LP expr RP */
-#line 304 "lp_parse.y"
-{ lp_add_column_constraint_generated(ctx, yymsp[-1].minor.yy213, 0); }
-#line 3755 "lp_parse.c"
-        break;
-      case 47: /* generated ::= LP expr RP ID */
 #line 305 "lp_parse.y"
 {
-  int stored = (yymsp[0].minor.yy0.n==6 && strncasecmp(yymsp[0].minor.yy0.z,"stored",6)==0) ? 1 : 0;
-  lp_add_column_constraint_generated(ctx, yymsp[-2].minor.yy213, stored);
+  LpNode *fk = lp_make_foreign_key(ctx, &yymsp[-2].minor.yy0, yymsp[-1].minor.yy241, yymsp[0].minor.yy172);
+  lp_add_column_constraint_references(ctx, fk);
 }
-#line 3763 "lp_parse.c"
+#line 4294 "lp_parse.c"
+        break;
+      case 44: /* ccons ::= defer_subclause */
+#line 309 "lp_parse.y"
+{ (void)yymsp[0].minor.yy172; /* deferred FK not tracked per-column */ }
+#line 4299 "lp_parse.c"
+        break;
+      case 45: /* ccons ::= COLLATE ID|STRING */
+#line 310 "lp_parse.y"
+{ lp_add_column_constraint_collate(ctx, &yymsp[0].minor.yy0); }
+#line 4304 "lp_parse.c"
+        break;
+      case 46: /* generated ::= LP expr RP */
+#line 313 "lp_parse.y"
+{ lp_add_column_constraint_generated(ctx, yymsp[-1].minor.yy661, 0); }
+#line 4309 "lp_parse.c"
+        break;
+      case 47: /* generated ::= LP expr RP ID */
+#line 314 "lp_parse.y"
+{
+  int stored = (yymsp[0].minor.yy0.n==6 && strncasecmp(yymsp[0].minor.yy0.z,"stored",6)==0) ? 1 : 0;
+  lp_add_column_constraint_generated(ctx, yymsp[-2].minor.yy661, stored);
+}
+#line 4317 "lp_parse.c"
         break;
       case 50: /* refargs ::= */
-#line 316 "lp_parse.y"
-{ yymsp[1].minor.yy144 = 0x0101 * LP_FK_NO_ACTION; }
-#line 3768 "lp_parse.c"
+#line 325 "lp_parse.y"
+{ yymsp[1].minor.yy172 = 0x0101 * LP_FK_NO_ACTION; }
+#line 4322 "lp_parse.c"
         break;
       case 51: /* refargs ::= refargs refarg */
-#line 317 "lp_parse.y"
-{ yymsp[-1].minor.yy144 = (yymsp[-1].minor.yy144 & ~yymsp[0].minor.yy383.mask) | yymsp[0].minor.yy383.value; }
-#line 3773 "lp_parse.c"
+#line 326 "lp_parse.y"
+{ yymsp[-1].minor.yy172 = (yymsp[-1].minor.yy172 & ~yymsp[0].minor.yy539.mask) | yymsp[0].minor.yy539.value; }
+#line 4327 "lp_parse.c"
         break;
       case 52: /* refarg ::= MATCH nm */
-#line 319 "lp_parse.y"
-{ yymsp[-1].minor.yy383.value = 0;     yymsp[-1].minor.yy383.mask = 0x000000; }
-#line 3778 "lp_parse.c"
+#line 328 "lp_parse.y"
+{ yymsp[-1].minor.yy539.value = 0;     yymsp[-1].minor.yy539.mask = 0x000000; }
+#line 4332 "lp_parse.c"
         break;
       case 53: /* refarg ::= ON INSERT refact */
-#line 320 "lp_parse.y"
-{ yymsp[-2].minor.yy383.value = 0;     yymsp[-2].minor.yy383.mask = 0x000000; }
-#line 3783 "lp_parse.c"
+#line 329 "lp_parse.y"
+{ yymsp[-2].minor.yy539.value = 0;     yymsp[-2].minor.yy539.mask = 0x000000; }
+#line 4337 "lp_parse.c"
         break;
       case 54: /* refarg ::= ON DELETE refact */
-#line 321 "lp_parse.y"
-{ yymsp[-2].minor.yy383.value = yymsp[0].minor.yy144;     yymsp[-2].minor.yy383.mask = 0x0000ff; }
-#line 3788 "lp_parse.c"
+#line 330 "lp_parse.y"
+{ yymsp[-2].minor.yy539.value = yymsp[0].minor.yy172;     yymsp[-2].minor.yy539.mask = 0x0000ff; }
+#line 4342 "lp_parse.c"
         break;
       case 55: /* refarg ::= ON UPDATE refact */
-#line 322 "lp_parse.y"
-{ yymsp[-2].minor.yy383.value = yymsp[0].minor.yy144<<8;  yymsp[-2].minor.yy383.mask = 0x00ff00; }
-#line 3793 "lp_parse.c"
+#line 331 "lp_parse.y"
+{ yymsp[-2].minor.yy539.value = yymsp[0].minor.yy172<<8;  yymsp[-2].minor.yy539.mask = 0x00ff00; }
+#line 4347 "lp_parse.c"
         break;
       case 56: /* refact ::= SET NULL */
-#line 324 "lp_parse.y"
-{ yymsp[-1].minor.yy144 = LP_FK_SET_NULL; }
-#line 3798 "lp_parse.c"
+#line 333 "lp_parse.y"
+{ yymsp[-1].minor.yy172 = LP_FK_SET_NULL; }
+#line 4352 "lp_parse.c"
         break;
       case 57: /* refact ::= SET DEFAULT */
-#line 325 "lp_parse.y"
-{ yymsp[-1].minor.yy144 = LP_FK_SET_DEFAULT; }
-#line 3803 "lp_parse.c"
+#line 334 "lp_parse.y"
+{ yymsp[-1].minor.yy172 = LP_FK_SET_DEFAULT; }
+#line 4357 "lp_parse.c"
         break;
       case 58: /* refact ::= CASCADE */
-#line 326 "lp_parse.y"
-{ yymsp[0].minor.yy144 = LP_FK_CASCADE; }
-#line 3808 "lp_parse.c"
+#line 335 "lp_parse.y"
+{ yymsp[0].minor.yy172 = LP_FK_CASCADE; }
+#line 4362 "lp_parse.c"
         break;
       case 59: /* refact ::= RESTRICT */
-#line 327 "lp_parse.y"
-{ yymsp[0].minor.yy144 = LP_FK_RESTRICT; }
-#line 3813 "lp_parse.c"
+#line 336 "lp_parse.y"
+{ yymsp[0].minor.yy172 = LP_FK_RESTRICT; }
+#line 4367 "lp_parse.c"
         break;
       case 60: /* refact ::= NO ACTION */
-#line 328 "lp_parse.y"
-{ yymsp[-1].minor.yy144 = LP_FK_NO_ACTION; }
-#line 3818 "lp_parse.c"
+#line 337 "lp_parse.y"
+{ yymsp[-1].minor.yy172 = LP_FK_NO_ACTION; }
+#line 4372 "lp_parse.c"
         break;
       case 61: /* defer_subclause ::= NOT DEFERRABLE init_deferred_pred_opt */
-#line 330 "lp_parse.y"
-{yymsp[-2].minor.yy144 = 0;}
-#line 3823 "lp_parse.c"
+#line 339 "lp_parse.y"
+{yymsp[-2].minor.yy172 = 0;}
+#line 4377 "lp_parse.c"
         break;
       case 62: /* defer_subclause ::= DEFERRABLE init_deferred_pred_opt */
       case 77: /* orconf ::= OR resolvetype */ yytestcase(yyruleno==77);
-      case 174: /* insert_cmd ::= INSERT orconf */ yytestcase(yyruleno==174);
-      case 336: /* frame_exclude_opt ::= EXCLUDE frame_exclude */ yytestcase(yyruleno==336);
-#line 331 "lp_parse.y"
-{yymsp[-1].minor.yy144 = yymsp[0].minor.yy144;}
-#line 3831 "lp_parse.c"
+      case 209: /* insert_cmd ::= INSERT orconf */ yytestcase(yyruleno==209);
+      case 379: /* frame_exclude_opt ::= EXCLUDE frame_exclude */ yytestcase(yyruleno==379);
+#line 340 "lp_parse.y"
+{yymsp[-1].minor.yy172 = yymsp[0].minor.yy172;}
+#line 4385 "lp_parse.c"
         break;
       case 64: /* init_deferred_pred_opt ::= INITIALLY DEFERRED */
       case 81: /* ifexists ::= IF EXISTS */ yytestcase(yyruleno==81);
-      case 223: /* between_op ::= NOT BETWEEN */ yytestcase(yyruleno==223);
-      case 226: /* in_op ::= NOT IN */ yytestcase(yyruleno==226);
-      case 251: /* collate ::= COLLATE ID|STRING */ yytestcase(yyruleno==251);
-#line 334 "lp_parse.y"
-{yymsp[-1].minor.yy144 = 1;}
-#line 3840 "lp_parse.c"
+      case 266: /* between_op ::= NOT BETWEEN */ yytestcase(yyruleno==266);
+      case 269: /* in_op ::= NOT IN */ yytestcase(yyruleno==269);
+      case 294: /* collate ::= COLLATE ID|STRING */ yytestcase(yyruleno==294);
+#line 343 "lp_parse.y"
+{yymsp[-1].minor.yy172 = 1;}
+#line 4394 "lp_parse.c"
         break;
       case 65: /* init_deferred_pred_opt ::= INITIALLY IMMEDIATE */
-#line 335 "lp_parse.y"
-{yymsp[-1].minor.yy144 = 0;}
-#line 3845 "lp_parse.c"
+#line 344 "lp_parse.y"
+{yymsp[-1].minor.yy172 = 0;}
+#line 4399 "lp_parse.c"
         break;
       case 67: /* tconscomma ::= COMMA */
-#line 341 "lp_parse.y"
+#line 350 "lp_parse.y"
 { ctx->cur_constraint_name = 0; }
-#line 3850 "lp_parse.c"
+#line 4404 "lp_parse.c"
         break;
       case 69: /* tcons ::= PRIMARY KEY LP sortlist autoinc RP onconf */
-#line 344 "lp_parse.y"
+#line 353 "lp_parse.y"
 {
-  lp_add_table_constraint_pk(ctx, yymsp[-3].minor.yy485, yymsp[0].minor.yy144, yymsp[-2].minor.yy144);
+  lp_add_table_constraint_pk(ctx, yymsp[-3].minor.yy241, yymsp[0].minor.yy172, yymsp[-2].minor.yy172);
 }
-#line 3857 "lp_parse.c"
+#line 4411 "lp_parse.c"
         break;
       case 70: /* tcons ::= UNIQUE LP sortlist RP onconf */
-#line 347 "lp_parse.y"
+#line 356 "lp_parse.y"
 {
-  lp_add_table_constraint_unique(ctx, yymsp[-2].minor.yy485, yymsp[0].minor.yy144);
+  lp_add_table_constraint_unique(ctx, yymsp[-2].minor.yy241, yymsp[0].minor.yy172);
 }
-#line 3864 "lp_parse.c"
+#line 4418 "lp_parse.c"
         break;
       case 71: /* tcons ::= CHECK LP expr RP onconf */
-#line 350 "lp_parse.y"
+#line 359 "lp_parse.y"
 {
-  lp_add_table_constraint_check(ctx, yymsp[-2].minor.yy213, yymsp[0].minor.yy144);
+  lp_add_table_constraint_check(ctx, yymsp[-2].minor.yy661, yymsp[0].minor.yy172);
 }
-#line 3871 "lp_parse.c"
+#line 4425 "lp_parse.c"
         break;
       case 72: /* tcons ::= FOREIGN KEY LP eidlist RP REFERENCES nm eidlist_opt refargs defer_subclause_opt */
-#line 354 "lp_parse.y"
+#line 363 "lp_parse.y"
 {
-  LpNode *fk = lp_make_foreign_key(ctx, &yymsp[-3].minor.yy0, yymsp[-2].minor.yy485, yymsp[-1].minor.yy144);
-  lp_add_table_constraint_fk(ctx, yymsp[-6].minor.yy485, fk, yymsp[0].minor.yy144);
+  LpNode *fk = lp_make_foreign_key(ctx, &yymsp[-3].minor.yy0, yymsp[-2].minor.yy241, yymsp[-1].minor.yy172);
+  lp_add_table_constraint_fk(ctx, yymsp[-6].minor.yy241, fk, yymsp[0].minor.yy172);
 }
-#line 3879 "lp_parse.c"
+#line 4433 "lp_parse.c"
         break;
       case 74: /* onconf ::= */
       case 76: /* orconf ::= */ yytestcase(yyruleno==76);
-#line 366 "lp_parse.y"
-{yymsp[1].minor.yy144 = LP_CONFLICT_NONE;}
-#line 3885 "lp_parse.c"
+#line 375 "lp_parse.y"
+{yymsp[1].minor.yy172 = LP_CONFLICT_NONE;}
+#line 4439 "lp_parse.c"
         break;
       case 75: /* onconf ::= ON CONFLICT resolvetype */
-#line 367 "lp_parse.y"
-{yymsp[-2].minor.yy144 = yymsp[0].minor.yy144;}
-#line 3890 "lp_parse.c"
+#line 376 "lp_parse.y"
+{yymsp[-2].minor.yy172 = yymsp[0].minor.yy172;}
+#line 4444 "lp_parse.c"
         break;
       case 78: /* resolvetype ::= IGNORE */
-#line 371 "lp_parse.y"
-{yymsp[0].minor.yy144 = LP_CONFLICT_IGNORE;}
-#line 3895 "lp_parse.c"
+#line 380 "lp_parse.y"
+{yymsp[0].minor.yy172 = LP_CONFLICT_IGNORE;}
+#line 4449 "lp_parse.c"
         break;
       case 79: /* resolvetype ::= REPLACE */
-      case 175: /* insert_cmd ::= REPLACE */ yytestcase(yyruleno==175);
-#line 372 "lp_parse.y"
-{yymsp[0].minor.yy144 = LP_CONFLICT_REPLACE;}
-#line 3901 "lp_parse.c"
+      case 210: /* insert_cmd ::= REPLACE */ yytestcase(yyruleno==210);
+#line 381 "lp_parse.y"
+{yymsp[0].minor.yy172 = LP_CONFLICT_REPLACE;}
+#line 4455 "lp_parse.c"
         break;
       case 80: /* cmd ::= DROP TABLE ifexists fullname */
-#line 376 "lp_parse.y"
+#line 385 "lp_parse.y"
 {
-  ctx->result = lp_make_drop(ctx, LP_DROP_TABLE, &yymsp[0].minor.yy556.name, &yymsp[0].minor.yy556.schema, yymsp[-1].minor.yy144);
+  ctx->result = lp_make_drop(ctx, LP_DROP_TABLE, &yymsp[0].minor.yy16.name, &yymsp[0].minor.yy16.schema, yymsp[-1].minor.yy172);
 }
-#line 3908 "lp_parse.c"
+#line 4462 "lp_parse.c"
         break;
       case 83: /* cmd ::= createkw temp VIEW ifnotexists nm dbnm eidlist_opt AS select */
-#line 386 "lp_parse.y"
+#line 395 "lp_parse.y"
 {
-  ctx->result = lp_make_create_view(ctx, &yymsp[-4].minor.yy0, &yymsp[-3].minor.yy0, yymsp[-2].minor.yy485, yymsp[0].minor.yy213, yymsp[-7].minor.yy144, yymsp[-5].minor.yy144);
+  ctx->result = lp_make_create_view(ctx, &yymsp[-4].minor.yy0, &yymsp[-3].minor.yy0, yymsp[-2].minor.yy241, yymsp[0].minor.yy661, yymsp[-7].minor.yy172, yymsp[-5].minor.yy172);
 }
-#line 3915 "lp_parse.c"
+#line 4469 "lp_parse.c"
         break;
       case 84: /* cmd ::= DROP VIEW ifexists fullname */
-#line 389 "lp_parse.y"
+#line 398 "lp_parse.y"
 {
-  ctx->result = lp_make_drop(ctx, LP_DROP_VIEW, &yymsp[0].minor.yy556.name, &yymsp[0].minor.yy556.schema, yymsp[-1].minor.yy144);
+  ctx->result = lp_make_drop(ctx, LP_DROP_VIEW, &yymsp[0].minor.yy16.name, &yymsp[0].minor.yy16.schema, yymsp[-1].minor.yy172);
 }
-#line 3922 "lp_parse.c"
+#line 4476 "lp_parse.c"
         break;
       case 85: /* cmd ::= select */
-#line 395 "lp_parse.y"
-{ ctx->result = yymsp[0].minor.yy213; }
-#line 3927 "lp_parse.c"
+#line 404 "lp_parse.y"
+{ ctx->result = yymsp[0].minor.yy661; }
+#line 4481 "lp_parse.c"
         break;
       case 86: /* select ::= WITH wqlist selectnowith */
-#line 407 "lp_parse.y"
+#line 416 "lp_parse.y"
 {
-  LpNode *w = lp_make_with(ctx, 0, yymsp[-1].minor.yy485);
-  yymsp[-2].minor.yy213 = lp_attach_with(ctx, yymsp[0].minor.yy213, w);
+  LpNode *w = lp_make_with(ctx, 0, yymsp[-1].minor.yy241);
+  yymsp[-2].minor.yy661 = lp_attach_with(ctx, yymsp[0].minor.yy661, w);
 }
-#line 3935 "lp_parse.c"
+#line 4489 "lp_parse.c"
         break;
       case 87: /* select ::= WITH RECURSIVE wqlist selectnowith */
-#line 411 "lp_parse.y"
+#line 420 "lp_parse.y"
 {
-  LpNode *w = lp_make_with(ctx, 1, yymsp[-1].minor.yy485);
-  yymsp[-3].minor.yy213 = lp_attach_with(ctx, yymsp[0].minor.yy213, w);
+  LpNode *w = lp_make_with(ctx, 1, yymsp[-1].minor.yy241);
+  yymsp[-3].minor.yy661 = lp_attach_with(ctx, yymsp[0].minor.yy661, w);
 }
-#line 3943 "lp_parse.c"
+#line 4497 "lp_parse.c"
         break;
-      case 88: /* selectnowith ::= selectnowith multiselect_op oneselect */
-#line 418 "lp_parse.y"
+      case 88: /* selectnowith ::= selectnowith union_except_op selectintersect */
+      case 89: /* selectintersect ::= selectintersect intersect_op oneselect */ yytestcase(yyruleno==89);
+#line 427 "lp_parse.y"
 {
-  yymsp[-2].minor.yy213 = lp_make_compound(ctx, yymsp[-1].minor.yy144, yymsp[-2].minor.yy213, yymsp[0].minor.yy213);
+  yymsp[-2].minor.yy661 = lp_make_compound(ctx, yymsp[-1].minor.yy172, yymsp[-2].minor.yy661, yymsp[0].minor.yy661);
 }
-#line 3950 "lp_parse.c"
+#line 4505 "lp_parse.c"
         break;
-      case 89: /* multiselect_op ::= UNION */
-#line 422 "lp_parse.y"
-{yymsp[0].minor.yy144 = LP_COMPOUND_UNION;}
-#line 3955 "lp_parse.c"
+      case 90: /* union_except_op ::= UNION */
+#line 436 "lp_parse.y"
+{yymsp[0].minor.yy172 = LP_COMPOUND_UNION;}
+#line 4510 "lp_parse.c"
         break;
-      case 90: /* multiselect_op ::= UNION ALL */
-#line 423 "lp_parse.y"
-{yymsp[-1].minor.yy144 = LP_COMPOUND_UNION_ALL;}
-#line 3960 "lp_parse.c"
+      case 91: /* union_except_op ::= UNION DISTINCT */
+#line 437 "lp_parse.y"
+{yymsp[-1].minor.yy172 = LP_COMPOUND_UNION;}
+#line 4515 "lp_parse.c"
         break;
-      case 91: /* multiselect_op ::= EXCEPT */
-#line 424 "lp_parse.y"
-{yymsp[0].minor.yy144 = LP_COMPOUND_EXCEPT;}
-#line 3965 "lp_parse.c"
+      case 92: /* union_except_op ::= UNION ALL */
+#line 438 "lp_parse.y"
+{yymsp[-1].minor.yy172 = LP_COMPOUND_UNION_ALL;}
+#line 4520 "lp_parse.c"
         break;
-      case 92: /* multiselect_op ::= INTERSECT */
-#line 425 "lp_parse.y"
-{yymsp[0].minor.yy144 = LP_COMPOUND_INTERSECT;}
-#line 3970 "lp_parse.c"
+      case 93: /* union_except_op ::= EXCEPT */
+#line 439 "lp_parse.y"
+{yymsp[0].minor.yy172 = LP_COMPOUND_EXCEPT;}
+#line 4525 "lp_parse.c"
         break;
-      case 93: /* oneselect ::= SELECT distinct selcollist from where_opt groupby_opt having_opt orderby_opt limit_opt */
-#line 429 "lp_parse.y"
-{
-  yymsp[-8].minor.yy213 = lp_make_select(ctx, yymsp[-7].minor.yy144, yymsp[-6].minor.yy485, yymsp[-5].minor.yy213, yymsp[-4].minor.yy213, yymsp[-3].minor.yy485, yymsp[-2].minor.yy213, yymsp[-1].minor.yy485, yymsp[0].minor.yy213);
-}
-#line 3977 "lp_parse.c"
+      case 94: /* union_except_op ::= EXCEPT DISTINCT */
+#line 440 "lp_parse.y"
+{yymsp[-1].minor.yy172 = LP_COMPOUND_EXCEPT;}
+#line 4530 "lp_parse.c"
         break;
-      case 94: /* oneselect ::= SELECT distinct selcollist from where_opt groupby_opt having_opt window_clause orderby_opt limit_opt */
-#line 434 "lp_parse.y"
-{
-  yymsp[-9].minor.yy213 = lp_make_select_with_window(ctx, yymsp[-8].minor.yy144, yymsp[-7].minor.yy485, yymsp[-6].minor.yy213, yymsp[-5].minor.yy213, yymsp[-4].minor.yy485, yymsp[-3].minor.yy213, yymsp[-2].minor.yy485, yymsp[-1].minor.yy485, yymsp[0].minor.yy213);
-}
-#line 3984 "lp_parse.c"
+      case 95: /* union_except_op ::= EXCEPT SETS_ALL */
+#line 442 "lp_parse.y"
+{yymsp[-1].minor.yy172 = LP_COMPOUND_EXCEPT_ALL;}
+#line 4535 "lp_parse.c"
         break;
-      case 95: /* values ::= VALUES LP nexprlist RP */
-#line 441 "lp_parse.y"
-{
-  yymsp[-3].minor.yy213 = lp_make_values(ctx, yymsp[-1].minor.yy485);
-}
-#line 3991 "lp_parse.c"
+      case 96: /* union_except_op ::= UNION BY_NAME */
+#line 443 "lp_parse.y"
+{yymsp[-1].minor.yy172 = LP_COMPOUND_UNION_BY_NAME;}
+#line 4540 "lp_parse.c"
         break;
-      case 96: /* mvalues ::= values COMMA LP nexprlist RP */
+      case 97: /* union_except_op ::= UNION ALL BY_NAME */
+#line 444 "lp_parse.y"
+{yymsp[-2].minor.yy172 = LP_COMPOUND_UNION_ALL_BY_NAME;}
+#line 4545 "lp_parse.c"
+        break;
+      case 98: /* intersect_op ::= INTERSECT */
+#line 446 "lp_parse.y"
+{yymsp[0].minor.yy172 = LP_COMPOUND_INTERSECT;}
+#line 4550 "lp_parse.c"
+        break;
+      case 99: /* intersect_op ::= INTERSECT DISTINCT */
+#line 447 "lp_parse.y"
+{yymsp[-1].minor.yy172 = LP_COMPOUND_INTERSECT;}
+#line 4555 "lp_parse.c"
+        break;
+      case 100: /* intersect_op ::= INTERSECT SETS_ALL */
 #line 448 "lp_parse.y"
+{yymsp[-1].minor.yy172 = LP_COMPOUND_INTERSECT_ALL;}
+#line 4560 "lp_parse.c"
+        break;
+      case 101: /* oneselect ::= SELECT seldistinct selcollist from where_opt groupby_opt having_opt qualify_opt orderby_opt limit_opt */
+#line 452 "lp_parse.y"
 {
-  /* Build compound: yymsp[-4].minor.yy213 UNION ALL (VALUES yymsp[-1].minor.yy485) */
-  LpNode *row = lp_make_values(ctx, yymsp[-1].minor.yy485);
-  yymsp[-4].minor.yy213 = lp_make_compound(ctx, LP_COMPOUND_UNION_ALL, yymsp[-4].minor.yy213, row);
+  yymsp[-9].minor.yy661 = lp_make_select(ctx, yymsp[-8].minor.yy232.is, yymsp[-7].minor.yy241, yymsp[-6].minor.yy661, yymsp[-5].minor.yy661, yymsp[-4].minor.yy12.list, yymsp[-3].minor.yy661, yymsp[-1].minor.yy241, yymsp[0].minor.yy661);
+  if(yymsp[-9].minor.yy661) { yymsp[-9].minor.yy661->u.select.group_by_all = yymsp[-4].minor.yy12.all; yymsp[-9].minor.yy661->u.select.qualify = yymsp[-2].minor.yy661; }
+  if(yymsp[-9].minor.yy661 && yymsp[-8].minor.yy232.on) yymsp[-9].minor.yy661->u.select.distinct_on = *yymsp[-8].minor.yy232.on;
 }
-#line 4000 "lp_parse.c"
+#line 4569 "lp_parse.c"
         break;
-      case 97: /* mvalues ::= mvalues COMMA LP nexprlist RP */
-#line 453 "lp_parse.y"
+      case 102: /* oneselect ::= SELECT seldistinct selcollist from where_opt groupby_opt having_opt window_clause qualify_opt orderby_opt limit_opt */
+#line 459 "lp_parse.y"
 {
-  LpNode *row = lp_make_values(ctx, yymsp[-1].minor.yy485);
-  yymsp[-4].minor.yy213 = lp_make_compound(ctx, LP_COMPOUND_UNION_ALL, yymsp[-4].minor.yy213, row);
+  yymsp[-10].minor.yy661 = lp_make_select_with_window(ctx, yymsp[-9].minor.yy232.is, yymsp[-8].minor.yy241, yymsp[-7].minor.yy661, yymsp[-6].minor.yy661, yymsp[-5].minor.yy12.list, yymsp[-4].minor.yy661, yymsp[-3].minor.yy241, yymsp[-1].minor.yy241, yymsp[0].minor.yy661);
+  if(yymsp[-10].minor.yy661) { yymsp[-10].minor.yy661->u.select.group_by_all = yymsp[-5].minor.yy12.all; yymsp[-10].minor.yy661->u.select.qualify = yymsp[-2].minor.yy661; }
+  if(yymsp[-10].minor.yy661 && yymsp[-9].minor.yy232.on) yymsp[-10].minor.yy661->u.select.distinct_on = *yymsp[-9].minor.yy232.on;
 }
-#line 4008 "lp_parse.c"
+#line 4578 "lp_parse.c"
         break;
-      case 99: /* distinct ::= ALL */
-      case 222: /* between_op ::= BETWEEN */ yytestcase(yyruleno==222);
-      case 225: /* in_op ::= IN */ yytestcase(yyruleno==225);
-#line 460 "lp_parse.y"
-{yymsp[0].minor.yy144 = 0;}
-#line 4015 "lp_parse.c"
+      case 103: /* seldistinct ::= distinct */
+#line 466 "lp_parse.y"
+{yylhsminor.yy232.is = yymsp[0].minor.yy172; yylhsminor.yy232.on = 0;}
+#line 4583 "lp_parse.c"
+  yymsp[0].minor.yy232 = yylhsminor.yy232;
         break;
-      case 101: /* sclp ::= */
+      case 104: /* seldistinct ::= DISTINCT DISTINCT_ON LP nexprlist RP */
 #line 467 "lp_parse.y"
-{
-  yymsp[1].minor.yy485 = (LpNodeList*)arena_zeroalloc(ctx->arena, sizeof(LpNodeList));
-}
-#line 4022 "lp_parse.c"
+{yymsp[-4].minor.yy232.is = 1; yymsp[-4].minor.yy232.on = yymsp[-1].minor.yy241;}
+#line 4589 "lp_parse.c"
         break;
-      case 102: /* selcollist ::= sclp scanpt expr scanpt as */
+      case 105: /* oneselect ::= ARM_LP select RP orderby_opt limit_opt */
 #line 470 "lp_parse.y"
 {
-  LpNode *rc = lp_make_result_column(ctx, yymsp[-2].minor.yy213, yymsp[0].minor.yy0.n>0 ? &yymsp[0].minor.yy0 : 0);
-  lp_list_append(ctx, yymsp[-4].minor.yy485, rc);
+  yymsp[-4].minor.yy661 = lp_make_arm(ctx, yymsp[-3].minor.yy661, yymsp[-1].minor.yy241, yymsp[0].minor.yy661);
 }
-#line 4030 "lp_parse.c"
+#line 4596 "lp_parse.c"
         break;
-      case 103: /* selcollist ::= sclp scanpt STAR */
-#line 474 "lp_parse.y"
+      case 106: /* values ::= VALUES LP nexprlist RP */
+#line 477 "lp_parse.y"
+{
+  yymsp[-3].minor.yy661 = lp_make_values(ctx, yymsp[-1].minor.yy241);
+}
+#line 4603 "lp_parse.c"
+        break;
+      case 107: /* mvalues ::= values COMMA LP nexprlist RP */
+#line 484 "lp_parse.y"
+{
+  /* Build compound: yymsp[-4].minor.yy661 UNION ALL (VALUES yymsp[-1].minor.yy241) */
+  LpNode *row = lp_make_values(ctx, yymsp[-1].minor.yy241);
+  yymsp[-4].minor.yy661 = lp_make_compound(ctx, LP_COMPOUND_UNION_ALL, yymsp[-4].minor.yy661, row);
+}
+#line 4612 "lp_parse.c"
+        break;
+      case 108: /* mvalues ::= mvalues COMMA LP nexprlist RP */
+#line 489 "lp_parse.y"
+{
+  LpNode *row = lp_make_values(ctx, yymsp[-1].minor.yy241);
+  yymsp[-4].minor.yy661 = lp_make_compound(ctx, LP_COMPOUND_UNION_ALL, yymsp[-4].minor.yy661, row);
+}
+#line 4620 "lp_parse.c"
+        break;
+      case 110: /* distinct ::= ALL */
+      case 265: /* between_op ::= BETWEEN */ yytestcase(yyruleno==265);
+      case 268: /* in_op ::= IN */ yytestcase(yyruleno==268);
+#line 496 "lp_parse.y"
+{yymsp[0].minor.yy172 = 0;}
+#line 4627 "lp_parse.c"
+        break;
+      case 112: /* sclp ::= */
+#line 503 "lp_parse.y"
+{
+  yymsp[1].minor.yy241 = (LpNodeList*)arena_zeroalloc(ctx->arena, sizeof(LpNodeList));
+}
+#line 4634 "lp_parse.c"
+        break;
+      case 113: /* selcollist ::= sclp scanpt expr scanpt as */
+#line 506 "lp_parse.y"
+{
+  LpNode *rc = lp_make_result_column(ctx, yymsp[-2].minor.yy661, yymsp[0].minor.yy0.n>0 ? &yymsp[0].minor.yy0 : 0);
+  lp_list_append(ctx, yymsp[-4].minor.yy241, rc);
+}
+#line 4642 "lp_parse.c"
+        break;
+      case 114: /* selcollist ::= sclp scanpt STAR */
+#line 510 "lp_parse.y"
 {
   LpNode *rc = lp_make_result_star(ctx);
-  lp_list_append(ctx, yymsp[-2].minor.yy485, rc);
+  lp_list_append(ctx, yymsp[-2].minor.yy241, rc);
 }
-#line 4038 "lp_parse.c"
+#line 4650 "lp_parse.c"
         break;
-      case 104: /* selcollist ::= sclp scanpt nm DOT STAR */
-#line 478 "lp_parse.y"
+      case 115: /* selcollist ::= sclp scanpt nm DOT STAR */
+#line 514 "lp_parse.y"
 {
   LpNode *rc = lp_make_result_table_star(ctx, &yymsp[-2].minor.yy0);
-  lp_list_append(ctx, yymsp[-4].minor.yy485, rc);
+  lp_list_append(ctx, yymsp[-4].minor.yy241, rc);
 }
-#line 4046 "lp_parse.c"
+#line 4658 "lp_parse.c"
         break;
-      case 105: /* as ::= AS nm */
-      case 117: /* dbnm ::= DOT nm */ yytestcase(yyruleno==117);
-      case 262: /* plus_num ::= PLUS INTEGER|FLOAT */ yytestcase(yyruleno==262);
-      case 263: /* minus_num ::= MINUS INTEGER|FLOAT */ yytestcase(yyruleno==263);
-#line 485 "lp_parse.y"
-{yymsp[-1].minor.yy0 = yymsp[0].minor.yy0;}
-#line 4054 "lp_parse.c"
-        break;
-      case 107: /* from ::= */
-      case 110: /* stl_prefix ::= */ yytestcase(yyruleno==110);
-      case 146: /* having_opt ::= */ yytestcase(yyruleno==146);
-      case 148: /* limit_opt ::= */ yytestcase(yyruleno==148);
-      case 153: /* where_opt ::= */ yytestcase(yyruleno==153);
-      case 236: /* case_else ::= */ yytestcase(yyruleno==236);
-      case 237: /* case_operand ::= */ yytestcase(yyruleno==237);
-      case 256: /* vinto ::= */ yytestcase(yyruleno==256);
-#line 494 "lp_parse.y"
-{yymsp[1].minor.yy213 = 0;}
-#line 4066 "lp_parse.c"
-        break;
-      case 108: /* from ::= FROM seltablist */
-      case 275: /* when_clause ::= WHEN expr */ yytestcase(yyruleno==275);
-      case 293: /* key_opt ::= KEY expr */ yytestcase(yyruleno==293);
-#line 495 "lp_parse.y"
-{ yymsp[-1].minor.yy213 = yymsp[0].minor.yy213; }
-#line 4073 "lp_parse.c"
-        break;
-      case 109: /* stl_prefix ::= seltablist joinop */
-#line 497 "lp_parse.y"
+      case 116: /* selcollist ::= sclp scanpt STAR exclude */
+#line 518 "lp_parse.y"
 {
-  /* yymsp[0].minor.yy144 is the join type for the NEXT table */
-  /* Store it temporarily - will be used when the next table is appended */
-  /* We store yymsp[0].minor.yy144 in a hack: create a join node with just the type, to be filled in */
-  LpNode *j = lp_node_new(ctx, LP_JOIN_CLAUSE);
-  j->u.join.left = yymsp[-1].minor.yy213;
-  j->u.join.join_type = yymsp[0].minor.yy144;
-  yymsp[-1].minor.yy213 = j;
+  LpNode *star = lp_make_result_star(ctx);
+  lp_star_except(star, yymsp[0].minor.yy378.names, yymsp[0].minor.yy378.changes);
+  lp_list_append(ctx, yymsp[-3].minor.yy241, star);
 }
-#line 4086 "lp_parse.c"
+#line 4667 "lp_parse.c"
         break;
-      case 111: /* seltablist ::= stl_prefix nm dbnm as on_using */
-#line 508 "lp_parse.y"
+      case 117: /* selcollist ::= sclp scanpt nm DOT STAR exclude */
+#line 523 "lp_parse.y"
+{
+  LpNode *rc = lp_make_result_table_star(ctx, &yymsp[-3].minor.yy0);
+  if(rc) lp_star_except(rc->u.result_column.expr, yymsp[0].minor.yy378.names, yymsp[0].minor.yy378.changes);
+  lp_list_append(ctx, yymsp[-5].minor.yy241, rc);
+}
+#line 4676 "lp_parse.c"
+        break;
+      case 118: /* exclude ::= STAR_EXCLUDE nm */
+#line 531 "lp_parse.y"
+{
+  yylhsminor.yy378.at = yymsp[-1].minor.yy0;
+  yylhsminor.yy378.names = (LpNodeList*)arena_zeroalloc(ctx->arena, sizeof(LpNodeList));
+  lp_list_append(ctx, yylhsminor.yy378.names, lp_make_name(ctx, 0, &yymsp[0].minor.yy0));
+  yylhsminor.yy378.changes = 0;
+}
+#line 4686 "lp_parse.c"
+  yymsp[-1].minor.yy378 = yylhsminor.yy378;
+        break;
+      case 119: /* exclude ::= STAR_EXCLUDE LP excluded RP */
+#line 537 "lp_parse.y"
+{yylhsminor.yy378.at = yymsp[-3].minor.yy0; yylhsminor.yy378.names = yymsp[-1].minor.yy241; yylhsminor.yy378.changes = 0;}
+#line 4692 "lp_parse.c"
+  yymsp[-3].minor.yy378 = yylhsminor.yy378;
+        break;
+      case 120: /* exclude ::= STAR_EXCLUDE LP excluded LAST_COMMA RP */
+#line 538 "lp_parse.y"
+{yylhsminor.yy378.at = yymsp[-4].minor.yy0; yylhsminor.yy378.names = yymsp[-2].minor.yy241; yylhsminor.yy378.changes = 0;}
+#line 4698 "lp_parse.c"
+  yymsp[-4].minor.yy378 = yylhsminor.yy378;
+        break;
+      case 121: /* exclude ::= STAR_CHANGE LP selcollist RP */
+#line 539 "lp_parse.y"
+{
+  yylhsminor.yy378.at = yymsp[-3].minor.yy0;
+  yylhsminor.yy378.names = 0;
+  yylhsminor.yy378.changes = (LpNodeList*)arena_zeroalloc(ctx->arena, sizeof(LpNodeList));
+  lp_list_append(ctx, yylhsminor.yy378.changes, lp_make_function(ctx, &yymsp[-3].minor.yy0, yymsp[-1].minor.yy241, 0));
+}
+#line 4709 "lp_parse.c"
+  yymsp[-3].minor.yy378 = yylhsminor.yy378;
+        break;
+      case 122: /* exclude ::= exclude STAR_CHANGE LP selcollist RP */
+#line 545 "lp_parse.y"
+{
+  if(!yymsp[-4].minor.yy378.changes) yymsp[-4].minor.yy378.changes = (LpNodeList*)arena_zeroalloc(ctx->arena, sizeof(LpNodeList));
+  lp_list_append(ctx, yymsp[-4].minor.yy378.changes, lp_make_function(ctx, &yymsp[-3].minor.yy0, yymsp[-1].minor.yy241, 0));
+}
+#line 4718 "lp_parse.c"
+        break;
+      case 123: /* excluded ::= excludedname */
+      case 239: /* sets ::= set */ yytestcase(yyruleno==239);
+      case 283: /* nexprlist ::= expr */ yytestcase(yyruleno==283);
+      case 354: /* wqlist ::= wqitem */ yytestcase(yyruleno==354);
+      case 356: /* windowdefn_list ::= windowdefn */ yytestcase(yyruleno==356);
+#line 550 "lp_parse.y"
+{
+  yylhsminor.yy241 = (LpNodeList*)arena_zeroalloc(ctx->arena, sizeof(LpNodeList));
+  lp_list_append(ctx, yylhsminor.yy241, yymsp[0].minor.yy661);
+}
+#line 4730 "lp_parse.c"
+  yymsp[0].minor.yy241 = yylhsminor.yy241;
+        break;
+      case 124: /* excluded ::= excluded COMMA excludedname */
+      case 240: /* sets ::= sets COMMA set */ yytestcase(yyruleno==240);
+#line 554 "lp_parse.y"
+{ lp_list_append(ctx, yymsp[-2].minor.yy241, yymsp[0].minor.yy661); }
+#line 4737 "lp_parse.c"
+        break;
+      case 125: /* excludedname ::= nm */
+#line 556 "lp_parse.y"
+{yylhsminor.yy661 = lp_make_name(ctx, 0, &yymsp[0].minor.yy0);}
+#line 4742 "lp_parse.c"
+  yymsp[0].minor.yy661 = yylhsminor.yy661;
+        break;
+      case 126: /* excludedname ::= nm DOT nm */
+#line 557 "lp_parse.y"
+{yylhsminor.yy661 = lp_make_name(ctx, &yymsp[-2].minor.yy0, &yymsp[0].minor.yy0);}
+#line 4748 "lp_parse.c"
+  yymsp[-2].minor.yy661 = yylhsminor.yy661;
+        break;
+      case 127: /* as ::= AS nm */
+      case 145: /* dbnm ::= DOT nm */ yytestcase(yyruleno==145);
+      case 305: /* plus_num ::= PLUS INTEGER|FLOAT */ yytestcase(yyruleno==305);
+      case 306: /* minus_num ::= MINUS INTEGER|FLOAT */ yytestcase(yyruleno==306);
+#line 561 "lp_parse.y"
+{yymsp[-1].minor.yy0 = yymsp[0].minor.yy0;}
+#line 4757 "lp_parse.c"
+        break;
+      case 129: /* from ::= */
+      case 132: /* stl_prefix ::= */ yytestcase(yyruleno==132);
+      case 176: /* having_opt ::= */ yytestcase(yyruleno==176);
+      case 178: /* qualify_opt ::= */ yytestcase(yyruleno==178);
+      case 180: /* limit_opt ::= */ yytestcase(yyruleno==180);
+      case 188: /* where_opt ::= */ yytestcase(yyruleno==188);
+      case 279: /* case_else ::= */ yytestcase(yyruleno==279);
+      case 280: /* case_operand ::= */ yytestcase(yyruleno==280);
+      case 299: /* vinto ::= */ yytestcase(yyruleno==299);
+#line 578 "lp_parse.y"
+{yymsp[1].minor.yy661 = 0;}
+#line 4770 "lp_parse.c"
+        break;
+      case 130: /* from ::= FROM seltablist */
+      case 318: /* when_clause ::= WHEN expr */ yytestcase(yyruleno==318);
+      case 336: /* key_opt ::= KEY expr */ yytestcase(yyruleno==336);
+#line 579 "lp_parse.y"
+{ yymsp[-1].minor.yy661 = yymsp[0].minor.yy661; }
+#line 4777 "lp_parse.c"
+        break;
+      case 131: /* stl_prefix ::= seltablist joinop */
+#line 581 "lp_parse.y"
+{
+  /* yymsp[0].minor.yy172 is the join type for the NEXT table */
+  /* Store it temporarily - will be used when the next table is appended */
+  /* We store yymsp[0].minor.yy172 in a hack: create a join node with just the type, to be filled in */
+  LpNode *j = lp_node_new(ctx, LP_JOIN_CLAUSE);
+  j->u.join.left = yymsp[-1].minor.yy661;
+  j->u.join.join_type = yymsp[0].minor.yy172;
+  yymsp[-1].minor.yy661 = j;
+}
+#line 4790 "lp_parse.c"
+        break;
+      case 133: /* seltablist ::= stl_prefix nm dbnm as on_using */
+#line 592 "lp_parse.y"
 {
   LpNode *t = lp_make_from_table(ctx, &yymsp[-3].minor.yy0, yymsp[-2].minor.yy0.n>0?&yymsp[-2].minor.yy0:0, yymsp[-1].minor.yy0.n>0?&yymsp[-1].minor.yy0:0);
-  if( yymsp[-4].minor.yy213 && yymsp[-4].minor.yy213->kind==LP_JOIN_CLAUSE ){
-    yymsp[-4].minor.yy213->u.join.right = t;
-    yymsp[-4].minor.yy213->u.join.on_expr = yymsp[0].minor.yy211.pOn;
-    if( yymsp[0].minor.yy211.pUsing ) yymsp[-4].minor.yy213->u.join.using_columns = *yymsp[0].minor.yy211.pUsing;
-  }else if( yymsp[-4].minor.yy213 ){
+  if( yymsp[-4].minor.yy661 && yymsp[-4].minor.yy661->kind==LP_JOIN_CLAUSE ){
+    yymsp[-4].minor.yy661->u.join.right = t;
+    yymsp[-4].minor.yy661->u.join.on_expr = yymsp[0].minor.yy175.pOn;
+    if( yymsp[0].minor.yy175.pUsing ) yymsp[-4].minor.yy661->u.join.using_columns = *yymsp[0].minor.yy175.pUsing;
+  }else if( yymsp[-4].minor.yy661 ){
     LpNode *j = lp_node_new(ctx, LP_JOIN_CLAUSE);
-    j->u.join.left = yymsp[-4].minor.yy213;
+    j->u.join.left = yymsp[-4].minor.yy661;
     j->u.join.right = t;
     j->u.join.join_type = LP_JOIN_INNER;
-    j->u.join.on_expr = yymsp[0].minor.yy211.pOn;
-    if( yymsp[0].minor.yy211.pUsing ) j->u.join.using_columns = *yymsp[0].minor.yy211.pUsing;
-    yymsp[-4].minor.yy213 = j;
+    j->u.join.on_expr = yymsp[0].minor.yy175.pOn;
+    if( yymsp[0].minor.yy175.pUsing ) j->u.join.using_columns = *yymsp[0].minor.yy175.pUsing;
+    yymsp[-4].minor.yy661 = j;
   }else{
-    yymsp[-4].minor.yy213 = t;
+    if( yymsp[0].minor.yy175.pOn || yymsp[0].minor.yy175.pUsing ) lp_error_no_join(ctx);
+    yymsp[-4].minor.yy661 = t;
   }
 }
-#line 4108 "lp_parse.c"
+#line 4813 "lp_parse.c"
         break;
-      case 112: /* seltablist ::= stl_prefix nm dbnm as indexed_by on_using */
-#line 526 "lp_parse.y"
+      case 134: /* seltablist ::= stl_prefix nm dbnm as indexed_by on_using */
+#line 611 "lp_parse.y"
 {
   LpNode *t = lp_make_from_table(ctx, &yymsp[-4].minor.yy0, yymsp[-3].minor.yy0.n>0?&yymsp[-3].minor.yy0:0, yymsp[-2].minor.yy0.n>0?&yymsp[-2].minor.yy0:0);
   if( yymsp[-1].minor.yy0.n==1 && yymsp[-1].minor.yy0.z==0 ) lp_from_table_set_not_indexed(ctx, t);
   else if( yymsp[-1].minor.yy0.n>0 ) lp_from_table_set_indexed(ctx, t, &yymsp[-1].minor.yy0);
-  if( yymsp[-5].minor.yy213 && yymsp[-5].minor.yy213->kind==LP_JOIN_CLAUSE ){
-    yymsp[-5].minor.yy213->u.join.right = t;
-    yymsp[-5].minor.yy213->u.join.on_expr = yymsp[0].minor.yy211.pOn;
-    if( yymsp[0].minor.yy211.pUsing ) yymsp[-5].minor.yy213->u.join.using_columns = *yymsp[0].minor.yy211.pUsing;
-  }else if( yymsp[-5].minor.yy213 ){
+  if( yymsp[-5].minor.yy661 && yymsp[-5].minor.yy661->kind==LP_JOIN_CLAUSE ){
+    yymsp[-5].minor.yy661->u.join.right = t;
+    yymsp[-5].minor.yy661->u.join.on_expr = yymsp[0].minor.yy175.pOn;
+    if( yymsp[0].minor.yy175.pUsing ) yymsp[-5].minor.yy661->u.join.using_columns = *yymsp[0].minor.yy175.pUsing;
+  }else if( yymsp[-5].minor.yy661 ){
     LpNode *j = lp_node_new(ctx, LP_JOIN_CLAUSE);
-    j->u.join.left = yymsp[-5].minor.yy213;
+    j->u.join.left = yymsp[-5].minor.yy661;
     j->u.join.right = t;
     j->u.join.join_type = LP_JOIN_INNER;
-    j->u.join.on_expr = yymsp[0].minor.yy211.pOn;
-    if( yymsp[0].minor.yy211.pUsing ) j->u.join.using_columns = *yymsp[0].minor.yy211.pUsing;
-    yymsp[-5].minor.yy213 = j;
+    j->u.join.on_expr = yymsp[0].minor.yy175.pOn;
+    if( yymsp[0].minor.yy175.pUsing ) j->u.join.using_columns = *yymsp[0].minor.yy175.pUsing;
+    yymsp[-5].minor.yy661 = j;
   }else{
-    yymsp[-5].minor.yy213 = t;
+    if( yymsp[0].minor.yy175.pOn || yymsp[0].minor.yy175.pUsing ) lp_error_no_join(ctx);
+    yymsp[-5].minor.yy661 = t;
   }
 }
-#line 4132 "lp_parse.c"
+#line 4838 "lp_parse.c"
         break;
-      case 113: /* seltablist ::= stl_prefix nm dbnm LP exprlist RP as on_using */
-#line 546 "lp_parse.y"
+      case 135: /* seltablist ::= stl_prefix nm dbnm LP exprlist RP as on_using */
+#line 632 "lp_parse.y"
 {
   LpNode *t = lp_make_from_table(ctx, &yymsp[-6].minor.yy0, yymsp[-5].minor.yy0.n>0?&yymsp[-5].minor.yy0:0, yymsp[-1].minor.yy0.n>0?&yymsp[-1].minor.yy0:0);
-  if( yymsp[-3].minor.yy485 ) lp_from_table_set_args(ctx, t, yymsp[-3].minor.yy485);
-  if( yymsp[-7].minor.yy213 && yymsp[-7].minor.yy213->kind==LP_JOIN_CLAUSE ){
-    yymsp[-7].minor.yy213->u.join.right = t;
-    yymsp[-7].minor.yy213->u.join.on_expr = yymsp[0].minor.yy211.pOn;
-    if( yymsp[0].minor.yy211.pUsing ) yymsp[-7].minor.yy213->u.join.using_columns = *yymsp[0].minor.yy211.pUsing;
-  }else if( yymsp[-7].minor.yy213 ){
+  if( yymsp[-3].minor.yy241 ) lp_from_table_set_args(ctx, t, yymsp[-3].minor.yy241);
+  if( yymsp[-7].minor.yy661 && yymsp[-7].minor.yy661->kind==LP_JOIN_CLAUSE ){
+    yymsp[-7].minor.yy661->u.join.right = t;
+    yymsp[-7].minor.yy661->u.join.on_expr = yymsp[0].minor.yy175.pOn;
+    if( yymsp[0].minor.yy175.pUsing ) yymsp[-7].minor.yy661->u.join.using_columns = *yymsp[0].minor.yy175.pUsing;
+  }else if( yymsp[-7].minor.yy661 ){
     LpNode *j = lp_node_new(ctx, LP_JOIN_CLAUSE);
-    j->u.join.left = yymsp[-7].minor.yy213;
+    j->u.join.left = yymsp[-7].minor.yy661;
     j->u.join.right = t;
     j->u.join.join_type = LP_JOIN_INNER;
-    j->u.join.on_expr = yymsp[0].minor.yy211.pOn;
-    if( yymsp[0].minor.yy211.pUsing ) j->u.join.using_columns = *yymsp[0].minor.yy211.pUsing;
-    yymsp[-7].minor.yy213 = j;
+    j->u.join.on_expr = yymsp[0].minor.yy175.pOn;
+    if( yymsp[0].minor.yy175.pUsing ) j->u.join.using_columns = *yymsp[0].minor.yy175.pUsing;
+    yymsp[-7].minor.yy661 = j;
   }else{
-    yymsp[-7].minor.yy213 = t;
+    if( yymsp[0].minor.yy175.pOn || yymsp[0].minor.yy175.pUsing ) lp_error_no_join(ctx);
+    yymsp[-7].minor.yy661 = t;
   }
 }
-#line 4155 "lp_parse.c"
+#line 4862 "lp_parse.c"
         break;
-      case 114: /* seltablist ::= stl_prefix LP select RP as on_using */
-#line 565 "lp_parse.y"
+      case 136: /* subq_as ::= */
+#line 653 "lp_parse.y"
+{yymsp[1].minor.yy48.alias.z = 0; yymsp[1].minor.yy48.alias.n = 0; yymsp[1].minor.yy48.cols = 0;}
+#line 4867 "lp_parse.c"
+        break;
+      case 137: /* subq_as ::= AS nm */
+#line 654 "lp_parse.y"
+{yymsp[-1].minor.yy48.alias = yymsp[0].minor.yy0; yymsp[-1].minor.yy48.cols = 0;}
+#line 4872 "lp_parse.c"
+        break;
+      case 138: /* subq_as ::= AS nm LP idlist RP */
+#line 655 "lp_parse.y"
+{yymsp[-4].minor.yy48.alias = yymsp[-3].minor.yy0; yymsp[-4].minor.yy48.cols = yymsp[-1].minor.yy241;}
+#line 4877 "lp_parse.c"
+        break;
+      case 139: /* subq_as ::= ID|STRING */
+#line 656 "lp_parse.y"
+{yylhsminor.yy48.alias = yymsp[0].minor.yy0; yylhsminor.yy48.cols = 0;}
+#line 4882 "lp_parse.c"
+  yymsp[0].minor.yy48 = yylhsminor.yy48;
+        break;
+      case 140: /* subq_as ::= ID|STRING LP idlist RP */
+#line 657 "lp_parse.y"
+{yylhsminor.yy48.alias = yymsp[-3].minor.yy0; yylhsminor.yy48.cols = yymsp[-1].minor.yy241;}
+#line 4888 "lp_parse.c"
+  yymsp[-3].minor.yy48 = yylhsminor.yy48;
+        break;
+      case 141: /* seltablist ::= stl_prefix LP select RP subq_as on_using */
+#line 659 "lp_parse.y"
 {
-  LpNode *t = lp_make_from_subquery(ctx, yymsp[-3].minor.yy213, yymsp[-1].minor.yy0.n>0?&yymsp[-1].minor.yy0:0);
-  if( yymsp[-5].minor.yy213 && yymsp[-5].minor.yy213->kind==LP_JOIN_CLAUSE ){
-    yymsp[-5].minor.yy213->u.join.right = t;
-    yymsp[-5].minor.yy213->u.join.on_expr = yymsp[0].minor.yy211.pOn;
-    if( yymsp[0].minor.yy211.pUsing ) yymsp[-5].minor.yy213->u.join.using_columns = *yymsp[0].minor.yy211.pUsing;
-  }else if( yymsp[-5].minor.yy213 ){
+  LpNode *t = lp_make_from_subquery(ctx, yymsp[-3].minor.yy661, yymsp[-1].minor.yy48.alias.n>0?&yymsp[-1].minor.yy48.alias:0);
+  if( yymsp[-1].minor.yy48.cols ) lp_from_subquery_set_columns(ctx, t, yymsp[-1].minor.yy48.cols);
+  if( yymsp[-5].minor.yy661 && yymsp[-5].minor.yy661->kind==LP_JOIN_CLAUSE ){
+    yymsp[-5].minor.yy661->u.join.right = t;
+    yymsp[-5].minor.yy661->u.join.on_expr = yymsp[0].minor.yy175.pOn;
+    if( yymsp[0].minor.yy175.pUsing ) yymsp[-5].minor.yy661->u.join.using_columns = *yymsp[0].minor.yy175.pUsing;
+  }else if( yymsp[-5].minor.yy661 ){
     LpNode *j = lp_node_new(ctx, LP_JOIN_CLAUSE);
-    j->u.join.left = yymsp[-5].minor.yy213;
+    j->u.join.left = yymsp[-5].minor.yy661;
     j->u.join.right = t;
     j->u.join.join_type = LP_JOIN_INNER;
-    j->u.join.on_expr = yymsp[0].minor.yy211.pOn;
-    if( yymsp[0].minor.yy211.pUsing ) j->u.join.using_columns = *yymsp[0].minor.yy211.pUsing;
-    yymsp[-5].minor.yy213 = j;
+    j->u.join.on_expr = yymsp[0].minor.yy175.pOn;
+    if( yymsp[0].minor.yy175.pUsing ) j->u.join.using_columns = *yymsp[0].minor.yy175.pUsing;
+    yymsp[-5].minor.yy661 = j;
   }else{
-    yymsp[-5].minor.yy213 = t;
+    if( yymsp[0].minor.yy175.pOn || yymsp[0].minor.yy175.pUsing ) lp_error_no_join(ctx);
+    yymsp[-5].minor.yy661 = t;
   }
 }
-#line 4177 "lp_parse.c"
+#line 4913 "lp_parse.c"
         break;
-      case 115: /* seltablist ::= stl_prefix LP seltablist RP as on_using */
-#line 583 "lp_parse.y"
+      case 142: /* seltablist ::= stl_prefix LP seltablist RP as on_using */
+#line 679 "lp_parse.y"
 {
   /* Parenthesized FROM list - treat as subquery or pass through */
   LpNode *t;
-  if( yymsp[-1].minor.yy0.n>0 || yymsp[0].minor.yy211.pOn || yymsp[0].minor.yy211.pUsing ){
-    t = lp_make_from_subquery(ctx, yymsp[-3].minor.yy213, yymsp[-1].minor.yy0.n>0?&yymsp[-1].minor.yy0:0);
+  if( yymsp[-1].minor.yy0.n>0 || yymsp[0].minor.yy175.pOn || yymsp[0].minor.yy175.pUsing ){
+    t = lp_make_from_subquery(ctx, yymsp[-3].minor.yy661, yymsp[-1].minor.yy0.n>0?&yymsp[-1].minor.yy0:0);
   }else{
-    t = yymsp[-3].minor.yy213;
+    t = yymsp[-3].minor.yy661;
   }
-  if( yymsp[-5].minor.yy213 && yymsp[-5].minor.yy213->kind==LP_JOIN_CLAUSE ){
-    yymsp[-5].minor.yy213->u.join.right = t;
-    yymsp[-5].minor.yy213->u.join.on_expr = yymsp[0].minor.yy211.pOn;
-    if( yymsp[0].minor.yy211.pUsing ) yymsp[-5].minor.yy213->u.join.using_columns = *yymsp[0].minor.yy211.pUsing;
-  }else if( yymsp[-5].minor.yy213 ){
+  if( yymsp[-5].minor.yy661 && yymsp[-5].minor.yy661->kind==LP_JOIN_CLAUSE ){
+    yymsp[-5].minor.yy661->u.join.right = t;
+    yymsp[-5].minor.yy661->u.join.on_expr = yymsp[0].minor.yy175.pOn;
+    if( yymsp[0].minor.yy175.pUsing ) yymsp[-5].minor.yy661->u.join.using_columns = *yymsp[0].minor.yy175.pUsing;
+  }else if( yymsp[-5].minor.yy661 ){
     LpNode *j = lp_node_new(ctx, LP_JOIN_CLAUSE);
-    j->u.join.left = yymsp[-5].minor.yy213;
+    j->u.join.left = yymsp[-5].minor.yy661;
     j->u.join.right = t;
     j->u.join.join_type = LP_JOIN_INNER;
-    j->u.join.on_expr = yymsp[0].minor.yy211.pOn;
-    if( yymsp[0].minor.yy211.pUsing ) j->u.join.using_columns = *yymsp[0].minor.yy211.pUsing;
-    yymsp[-5].minor.yy213 = j;
+    j->u.join.on_expr = yymsp[0].minor.yy175.pOn;
+    if( yymsp[0].minor.yy175.pUsing ) j->u.join.using_columns = *yymsp[0].minor.yy175.pUsing;
+    yymsp[-5].minor.yy661 = j;
   }else{
-    yymsp[-5].minor.yy213 = t;
+    if( yymsp[0].minor.yy175.pOn || yymsp[0].minor.yy175.pUsing ) lp_error_no_join(ctx);
+    yymsp[-5].minor.yy661 = t;
   }
 }
-#line 4205 "lp_parse.c"
+#line 4942 "lp_parse.c"
         break;
-      case 116: /* dbnm ::= */
-      case 131: /* indexed_opt ::= */ yytestcase(yyruleno==131);
-#line 609 "lp_parse.y"
+      case 143: /* seltablist ::= stl_prefix LATERAL LP select RP subq_as on_using */
+#line 705 "lp_parse.y"
+{
+  LpNode *t = lp_make_from_subquery(ctx, yymsp[-3].minor.yy661, yymsp[-1].minor.yy48.alias.n>0?&yymsp[-1].minor.yy48.alias:0);
+  if( t ) t->u.from_subquery.lateral = 1;
+  if( yymsp[-1].minor.yy48.cols ) lp_from_subquery_set_columns(ctx, t, yymsp[-1].minor.yy48.cols);
+  if( yymsp[-6].minor.yy661 && yymsp[-6].minor.yy661->kind==LP_JOIN_CLAUSE ){
+    yymsp[-6].minor.yy661->u.join.right = t;
+    yymsp[-6].minor.yy661->u.join.on_expr = yymsp[0].minor.yy175.pOn;
+    if( yymsp[0].minor.yy175.pUsing ) yymsp[-6].minor.yy661->u.join.using_columns = *yymsp[0].minor.yy175.pUsing;
+  }else{
+    if( yymsp[0].minor.yy175.pOn || yymsp[0].minor.yy175.pUsing ) lp_error_no_join(ctx);
+    yymsp[-6].minor.yy661 = t;
+  }
+}
+#line 4959 "lp_parse.c"
+        break;
+      case 144: /* dbnm ::= */
+      case 159: /* indexed_opt ::= */ yytestcase(yyruleno==159);
+#line 720 "lp_parse.y"
 {yymsp[1].minor.yy0.z=0; yymsp[1].minor.yy0.n=0;}
-#line 4211 "lp_parse.c"
+#line 4965 "lp_parse.c"
         break;
-      case 118: /* fullname ::= nm */
-#line 614 "lp_parse.y"
+      case 146: /* fullname ::= nm */
+#line 725 "lp_parse.y"
 {
-  yylhsminor.yy556.name = yymsp[0].minor.yy0; yylhsminor.yy556.schema.z = 0; yylhsminor.yy556.schema.n = 0;
+  yylhsminor.yy16.name = yymsp[0].minor.yy0; yylhsminor.yy16.schema.z = 0; yylhsminor.yy16.schema.n = 0;
 }
-#line 4218 "lp_parse.c"
-  yymsp[0].minor.yy556 = yylhsminor.yy556;
+#line 4972 "lp_parse.c"
+  yymsp[0].minor.yy16 = yylhsminor.yy16;
         break;
-      case 119: /* fullname ::= nm DOT nm */
-#line 617 "lp_parse.y"
-{
-  yylhsminor.yy556.schema = yymsp[-2].minor.yy0; yylhsminor.yy556.name = yymsp[0].minor.yy0;
-}
-#line 4226 "lp_parse.c"
-  yymsp[-2].minor.yy556 = yylhsminor.yy556;
-        break;
-      case 120: /* xfullname ::= nm */
-#line 622 "lp_parse.y"
-{
-  yylhsminor.yy498.name = yymsp[0].minor.yy0; yylhsminor.yy498.schema.z=0; yylhsminor.yy498.schema.n=0; yylhsminor.yy498.alias.z=0; yylhsminor.yy498.alias.n=0;
-}
-#line 4234 "lp_parse.c"
-  yymsp[0].minor.yy498 = yylhsminor.yy498;
-        break;
-      case 121: /* xfullname ::= nm DOT nm */
-#line 625 "lp_parse.y"
-{
-  yylhsminor.yy498.schema = yymsp[-2].minor.yy0; yylhsminor.yy498.name = yymsp[0].minor.yy0; yylhsminor.yy498.alias.z=0; yylhsminor.yy498.alias.n=0;
-}
-#line 4242 "lp_parse.c"
-  yymsp[-2].minor.yy498 = yylhsminor.yy498;
-        break;
-      case 122: /* xfullname ::= nm AS nm */
-#line 628 "lp_parse.y"
-{
-  yylhsminor.yy498.name = yymsp[-2].minor.yy0; yylhsminor.yy498.schema.z=0; yylhsminor.yy498.schema.n=0; yylhsminor.yy498.alias = yymsp[0].minor.yy0;
-}
-#line 4250 "lp_parse.c"
-  yymsp[-2].minor.yy498 = yylhsminor.yy498;
-        break;
-      case 123: /* xfullname ::= nm DOT nm AS nm */
-#line 631 "lp_parse.y"
-{
-  yylhsminor.yy498.schema = yymsp[-4].minor.yy0; yylhsminor.yy498.name = yymsp[-2].minor.yy0; yylhsminor.yy498.alias = yymsp[0].minor.yy0;
-}
-#line 4258 "lp_parse.c"
-  yymsp[-4].minor.yy498 = yylhsminor.yy498;
-        break;
-      case 124: /* joinop ::= COMMA|JOIN */
-#line 637 "lp_parse.y"
-{ yymsp[0].minor.yy144 = LP_JOIN_INNER; }
-#line 4264 "lp_parse.c"
-        break;
-      case 125: /* joinop ::= JOIN_KW JOIN */
-#line 639 "lp_parse.y"
-{yylhsminor.yy144 = lp_parse_join_type(ctx,&yymsp[-1].minor.yy0,0,0);}
-#line 4269 "lp_parse.c"
-  yymsp[-1].minor.yy144 = yylhsminor.yy144;
-        break;
-      case 126: /* joinop ::= JOIN_KW nm JOIN */
-#line 641 "lp_parse.y"
-{yylhsminor.yy144 = lp_parse_join_type(ctx,&yymsp[-2].minor.yy0,&yymsp[-1].minor.yy0,0);}
-#line 4275 "lp_parse.c"
-  yymsp[-2].minor.yy144 = yylhsminor.yy144;
-        break;
-      case 127: /* joinop ::= JOIN_KW nm nm JOIN */
-#line 643 "lp_parse.y"
-{yylhsminor.yy144 = lp_parse_join_type(ctx,&yymsp[-3].minor.yy0,&yymsp[-2].minor.yy0,&yymsp[-1].minor.yy0);}
-#line 4281 "lp_parse.c"
-  yymsp[-3].minor.yy144 = yylhsminor.yy144;
-        break;
-      case 128: /* on_using ::= ON expr */
-#line 647 "lp_parse.y"
-{yymsp[-1].minor.yy211.pOn = yymsp[0].minor.yy213; yymsp[-1].minor.yy211.pUsing = 0;}
-#line 4287 "lp_parse.c"
-        break;
-      case 129: /* on_using ::= USING LP idlist RP */
-#line 648 "lp_parse.y"
-{yymsp[-3].minor.yy211.pOn = 0; yymsp[-3].minor.yy211.pUsing = yymsp[-1].minor.yy485;}
-#line 4292 "lp_parse.c"
-        break;
-      case 130: /* on_using ::= */
-#line 649 "lp_parse.y"
-{yymsp[1].minor.yy211.pOn = 0; yymsp[1].minor.yy211.pUsing = 0;}
-#line 4297 "lp_parse.c"
-        break;
-      case 132: /* indexed_by ::= INDEXED BY nm */
-#line 656 "lp_parse.y"
-{yymsp[-2].minor.yy0 = yymsp[0].minor.yy0;}
-#line 4302 "lp_parse.c"
-        break;
-      case 133: /* indexed_by ::= NOT INDEXED */
-#line 657 "lp_parse.y"
-{yymsp[-1].minor.yy0.z=0; yymsp[-1].minor.yy0.n=1;}
-#line 4307 "lp_parse.c"
-        break;
-      case 134: /* orderby_opt ::= */
-      case 144: /* groupby_opt ::= */ yytestcase(yyruleno==144);
-      case 176: /* idlist_opt ::= */ yytestcase(yyruleno==176);
-      case 238: /* exprlist ::= */ yytestcase(yyruleno==238);
-      case 241: /* paren_exprlist ::= */ yytestcase(yyruleno==241);
-      case 246: /* eidlist_opt ::= */ yytestcase(yyruleno==246);
-#line 663 "lp_parse.y"
-{yymsp[1].minor.yy485 = 0;}
-#line 4317 "lp_parse.c"
-        break;
-      case 135: /* orderby_opt ::= ORDER BY sortlist */
-      case 145: /* groupby_opt ::= GROUP BY nexprlist */ yytestcase(yyruleno==145);
-#line 664 "lp_parse.y"
-{yymsp[-2].minor.yy485 = yymsp[0].minor.yy485;}
-#line 4323 "lp_parse.c"
-        break;
-      case 136: /* sortlist ::= sortlist COMMA expr sortorder nulls */
-#line 665 "lp_parse.y"
-{
-  LpNode *t = lp_make_order_term(ctx, yymsp[-2].minor.yy213, yymsp[-1].minor.yy144, yymsp[0].minor.yy144);
-  lp_list_append(ctx, yymsp[-4].minor.yy485, t);
-}
-#line 4331 "lp_parse.c"
-        break;
-      case 137: /* sortlist ::= expr sortorder nulls */
-#line 669 "lp_parse.y"
-{
-  yylhsminor.yy485 = (LpNodeList*)arena_zeroalloc(ctx->arena, sizeof(LpNodeList));
-  LpNode *t = lp_make_order_term(ctx, yymsp[-2].minor.yy213, yymsp[-1].minor.yy144, yymsp[0].minor.yy144);
-  lp_list_append(ctx, yylhsminor.yy485, t);
-}
-#line 4340 "lp_parse.c"
-  yymsp[-2].minor.yy485 = yylhsminor.yy485;
-        break;
-      case 138: /* sortorder ::= ASC */
-#line 676 "lp_parse.y"
-{yymsp[0].minor.yy144 = LP_SORT_ASC;}
-#line 4346 "lp_parse.c"
-        break;
-      case 139: /* sortorder ::= DESC */
-#line 677 "lp_parse.y"
-{yymsp[0].minor.yy144 = LP_SORT_DESC;}
-#line 4351 "lp_parse.c"
-        break;
-      case 140: /* sortorder ::= */
-      case 143: /* nulls ::= */ yytestcase(yyruleno==143);
-#line 678 "lp_parse.y"
-{yymsp[1].minor.yy144 = LP_SORT_UNDEFINED;}
-#line 4357 "lp_parse.c"
-        break;
-      case 141: /* nulls ::= NULLS FIRST */
-#line 681 "lp_parse.y"
-{yymsp[-1].minor.yy144 = LP_SORT_ASC;}
-#line 4362 "lp_parse.c"
-        break;
-      case 142: /* nulls ::= NULLS LAST */
-#line 682 "lp_parse.y"
-{yymsp[-1].minor.yy144 = LP_SORT_DESC;}
-#line 4367 "lp_parse.c"
-        break;
-      case 147: /* having_opt ::= HAVING expr */
-      case 154: /* where_opt ::= WHERE expr */ yytestcase(yyruleno==154);
-      case 235: /* case_else ::= ELSE expr */ yytestcase(yyruleno==235);
-      case 255: /* vinto ::= INTO expr */ yytestcase(yyruleno==255);
-#line 692 "lp_parse.y"
-{yymsp[-1].minor.yy213 = yymsp[0].minor.yy213;}
-#line 4375 "lp_parse.c"
-        break;
-      case 149: /* limit_opt ::= LIMIT expr */
-#line 698 "lp_parse.y"
-{yymsp[-1].minor.yy213 = lp_make_limit(ctx, yymsp[0].minor.yy213, 0);}
-#line 4380 "lp_parse.c"
-        break;
-      case 150: /* limit_opt ::= LIMIT expr OFFSET expr */
-#line 700 "lp_parse.y"
-{yymsp[-3].minor.yy213 = lp_make_limit(ctx, yymsp[-2].minor.yy213, yymsp[0].minor.yy213);}
-#line 4385 "lp_parse.c"
-        break;
-      case 151: /* limit_opt ::= LIMIT expr COMMA expr */
-#line 702 "lp_parse.y"
-{yymsp[-3].minor.yy213 = lp_make_limit(ctx, yymsp[0].minor.yy213, yymsp[-2].minor.yy213);}
-#line 4390 "lp_parse.c"
-        break;
-      case 152: /* cmd ::= with DELETE FROM xfullname indexed_opt where_opt_ret */
-#line 706 "lp_parse.y"
-{
-  LpToken *s = yymsp[-2].minor.yy498.schema.n>0 ? &yymsp[-2].minor.yy498.schema : 0;
-  LpToken *a = yymsp[-2].minor.yy498.alias.n>0 ? &yymsp[-2].minor.yy498.alias : 0;
-  ctx->result = lp_make_delete(ctx, &yymsp[-2].minor.yy498.name, s, a, yymsp[0].minor.yy606.where, 0, 0, yymsp[0].minor.yy606.ret);
-  (void)yymsp[-1].minor.yy0;
-}
-#line 4400 "lp_parse.c"
-        break;
-      case 155: /* where_opt_ret ::= */
-#line 718 "lp_parse.y"
-{yymsp[1].minor.yy606.where = 0; yymsp[1].minor.yy606.ret = 0;}
-#line 4405 "lp_parse.c"
-        break;
-      case 156: /* where_opt_ret ::= WHERE expr */
-#line 719 "lp_parse.y"
-{yymsp[-1].minor.yy606.where = yymsp[0].minor.yy213; yymsp[-1].minor.yy606.ret = 0;}
-#line 4410 "lp_parse.c"
-        break;
-      case 157: /* where_opt_ret ::= RETURNING selcollist */
-#line 721 "lp_parse.y"
-{yymsp[-1].minor.yy606.where = 0; yymsp[-1].minor.yy606.ret = yymsp[0].minor.yy485;}
-#line 4415 "lp_parse.c"
-        break;
-      case 158: /* where_opt_ret ::= WHERE expr RETURNING selcollist */
-#line 723 "lp_parse.y"
-{yymsp[-3].minor.yy606.where = yymsp[-2].minor.yy213; yymsp[-3].minor.yy606.ret = yymsp[0].minor.yy485;}
-#line 4420 "lp_parse.c"
-        break;
-      case 159: /* cmd ::= with UPDATE orconf xfullname indexed_opt SET setlist from where_opt_ret */
+      case 147: /* fullname ::= nm DOT nm */
 #line 728 "lp_parse.y"
 {
-  LpToken *s = yymsp[-5].minor.yy498.schema.n>0 ? &yymsp[-5].minor.yy498.schema : 0;
-  LpToken *a = yymsp[-5].minor.yy498.alias.n>0 ? &yymsp[-5].minor.yy498.alias : 0;
-  ctx->result = lp_make_update(ctx, yymsp[-6].minor.yy144, &yymsp[-5].minor.yy498.name, s, a, yymsp[-2].minor.yy485, yymsp[-1].minor.yy213, yymsp[0].minor.yy606.where, 0, 0, yymsp[0].minor.yy606.ret);
-  (void)yymsp[-4].minor.yy0;
+  yylhsminor.yy16.schema = yymsp[-2].minor.yy0; yylhsminor.yy16.name = yymsp[0].minor.yy0;
 }
-#line 4430 "lp_parse.c"
+#line 4980 "lp_parse.c"
+  yymsp[-2].minor.yy16 = yylhsminor.yy16;
         break;
-      case 160: /* setlist ::= setlist COMMA nm EQ expr */
+      case 148: /* xfullname ::= nm */
+#line 733 "lp_parse.y"
+{
+  yylhsminor.yy426.name = yymsp[0].minor.yy0; yylhsminor.yy426.schema.z=0; yylhsminor.yy426.schema.n=0; yylhsminor.yy426.alias.z=0; yylhsminor.yy426.alias.n=0;
+}
+#line 4988 "lp_parse.c"
+  yymsp[0].minor.yy426 = yylhsminor.yy426;
+        break;
+      case 149: /* xfullname ::= nm DOT nm */
 #line 736 "lp_parse.y"
 {
-  LpNode *sc = lp_make_set_clause(ctx, &yymsp[-2].minor.yy0, yymsp[0].minor.yy213);
-  lp_list_append(ctx, yymsp[-4].minor.yy485, sc);
+  yylhsminor.yy426.schema = yymsp[-2].minor.yy0; yylhsminor.yy426.name = yymsp[0].minor.yy0; yylhsminor.yy426.alias.z=0; yylhsminor.yy426.alias.n=0;
 }
-#line 4438 "lp_parse.c"
+#line 4996 "lp_parse.c"
+  yymsp[-2].minor.yy426 = yylhsminor.yy426;
         break;
-      case 161: /* setlist ::= setlist COMMA LP idlist RP EQ expr */
-#line 740 "lp_parse.y"
+      case 150: /* xfullname ::= nm AS nm */
+#line 739 "lp_parse.y"
 {
-  LpNode *sc = lp_make_set_clause_multi(ctx, yymsp[-3].minor.yy485, yymsp[0].minor.yy213);
-  lp_list_append(ctx, yymsp[-6].minor.yy485, sc);
+  yylhsminor.yy426.name = yymsp[-2].minor.yy0; yylhsminor.yy426.schema.z=0; yylhsminor.yy426.schema.n=0; yylhsminor.yy426.alias = yymsp[0].minor.yy0;
 }
-#line 4446 "lp_parse.c"
+#line 5004 "lp_parse.c"
+  yymsp[-2].minor.yy426 = yylhsminor.yy426;
         break;
-      case 162: /* setlist ::= nm EQ expr */
-#line 744 "lp_parse.y"
+      case 151: /* xfullname ::= nm DOT nm AS nm */
+#line 742 "lp_parse.y"
 {
-  yylhsminor.yy485 = (LpNodeList*)arena_zeroalloc(ctx->arena, sizeof(LpNodeList));
-  LpNode *sc = lp_make_set_clause(ctx, &yymsp[-2].minor.yy0, yymsp[0].minor.yy213);
-  lp_list_append(ctx, yylhsminor.yy485, sc);
+  yylhsminor.yy426.schema = yymsp[-4].minor.yy0; yylhsminor.yy426.name = yymsp[-2].minor.yy0; yylhsminor.yy426.alias = yymsp[0].minor.yy0;
 }
-#line 4455 "lp_parse.c"
-  yymsp[-2].minor.yy485 = yylhsminor.yy485;
+#line 5012 "lp_parse.c"
+  yymsp[-4].minor.yy426 = yylhsminor.yy426;
         break;
-      case 163: /* setlist ::= LP idlist RP EQ expr */
-#line 749 "lp_parse.y"
-{
-  yymsp[-4].minor.yy485 = (LpNodeList*)arena_zeroalloc(ctx->arena, sizeof(LpNodeList));
-  LpNode *sc = lp_make_set_clause_multi(ctx, yymsp[-3].minor.yy485, yymsp[0].minor.yy213);
-  lp_list_append(ctx, yymsp[-4].minor.yy485, sc);
-}
-#line 4465 "lp_parse.c"
+      case 152: /* joinop ::= COMMA|JOIN */
+#line 748 "lp_parse.y"
+{ yymsp[0].minor.yy172 = LP_JOIN_INNER; }
+#line 5018 "lp_parse.c"
         break;
-      case 164: /* cmd ::= with insert_cmd INTO xfullname idlist_opt select upsert */
+      case 153: /* joinop ::= JOIN_KW JOIN */
+#line 750 "lp_parse.y"
+{yylhsminor.yy172 = lp_parse_join_type(ctx,&yymsp[-1].minor.yy0,0,0);}
+#line 5023 "lp_parse.c"
+  yymsp[-1].minor.yy172 = yylhsminor.yy172;
+        break;
+      case 154: /* joinop ::= JOIN_KW nm JOIN */
+#line 752 "lp_parse.y"
+{yylhsminor.yy172 = lp_parse_join_type(ctx,&yymsp[-2].minor.yy0,&yymsp[-1].minor.yy0,0);}
+#line 5029 "lp_parse.c"
+  yymsp[-2].minor.yy172 = yylhsminor.yy172;
+        break;
+      case 155: /* joinop ::= JOIN_KW nm nm JOIN */
+#line 754 "lp_parse.y"
+{yylhsminor.yy172 = lp_parse_join_type(ctx,&yymsp[-3].minor.yy0,&yymsp[-2].minor.yy0,&yymsp[-1].minor.yy0);}
+#line 5035 "lp_parse.c"
+  yymsp[-3].minor.yy172 = yylhsminor.yy172;
+        break;
+      case 156: /* on_using ::= ON expr */
 #line 758 "lp_parse.y"
+{yymsp[-1].minor.yy175.pOn = yymsp[0].minor.yy661; yymsp[-1].minor.yy175.pUsing = 0;}
+#line 5041 "lp_parse.c"
+        break;
+      case 157: /* on_using ::= USING LP idlist RP */
+#line 759 "lp_parse.y"
+{yymsp[-3].minor.yy175.pOn = 0; yymsp[-3].minor.yy175.pUsing = yymsp[-1].minor.yy241;}
+#line 5046 "lp_parse.c"
+        break;
+      case 158: /* on_using ::= */
+#line 760 "lp_parse.y"
+{yymsp[1].minor.yy175.pOn = 0; yymsp[1].minor.yy175.pUsing = 0;}
+#line 5051 "lp_parse.c"
+        break;
+      case 160: /* indexed_by ::= INDEXED BY nm */
+#line 767 "lp_parse.y"
+{yymsp[-2].minor.yy0 = yymsp[0].minor.yy0;}
+#line 5056 "lp_parse.c"
+        break;
+      case 161: /* indexed_by ::= NOT INDEXED */
+#line 768 "lp_parse.y"
+{yymsp[-1].minor.yy0.z=0; yymsp[-1].minor.yy0.n=1;}
+#line 5061 "lp_parse.c"
+        break;
+      case 162: /* orderby_opt ::= */
+      case 211: /* idlist_opt ::= */ yytestcase(yyruleno==211);
+      case 281: /* exprlist ::= */ yytestcase(yyruleno==281);
+      case 284: /* paren_exprlist ::= */ yytestcase(yyruleno==284);
+      case 289: /* eidlist_opt ::= */ yytestcase(yyruleno==289);
+#line 774 "lp_parse.y"
+{yymsp[1].minor.yy241 = 0;}
+#line 5070 "lp_parse.c"
+        break;
+      case 163: /* orderby_opt ::= ORDER BY sortlist */
+#line 775 "lp_parse.y"
+{yymsp[-2].minor.yy241 = yymsp[0].minor.yy241;}
+#line 5075 "lp_parse.c"
+        break;
+      case 164: /* sortlist ::= sortlist COMMA expr sortorder nulls */
+#line 776 "lp_parse.y"
 {
-  LpToken *s = yymsp[-3].minor.yy498.schema.n>0 ? &yymsp[-3].minor.yy498.schema : 0;
-  LpToken *a = yymsp[-3].minor.yy498.alias.n>0 ? &yymsp[-3].minor.yy498.alias : 0;
-  LpNodeList *ret = yymsp[0].minor.yy213 && yymsp[0].minor.yy213->kind==LP_RETURNING ? &yymsp[0].minor.yy213->u.returning.columns : 0;
-  LpNode *ups = (yymsp[0].minor.yy213 && yymsp[0].minor.yy213->kind==LP_UPSERT) ? yymsp[0].minor.yy213 : 0;
-  ctx->result = lp_make_insert(ctx, yymsp[-5].minor.yy144, &yymsp[-3].minor.yy498.name, s, a, yymsp[-2].minor.yy485, yymsp[-1].minor.yy213, ups, ret);
+  LpNode *t = lp_make_order_term(ctx, yymsp[-2].minor.yy661, yymsp[-1].minor.yy172, yymsp[0].minor.yy172);
+  lp_list_append(ctx, yymsp[-4].minor.yy241, t);
 }
-#line 4476 "lp_parse.c"
+#line 5083 "lp_parse.c"
         break;
-      case 165: /* cmd ::= with insert_cmd INTO xfullname idlist_opt DEFAULT VALUES returning */
-#line 765 "lp_parse.y"
-{
-  LpToken *s = yymsp[-4].minor.yy498.schema.n>0 ? &yymsp[-4].minor.yy498.schema : 0;
-  LpToken *a = yymsp[-4].minor.yy498.alias.n>0 ? &yymsp[-4].minor.yy498.alias : 0;
-  ctx->result = lp_make_insert(ctx, yymsp[-6].minor.yy144, &yymsp[-4].minor.yy498.name, s, a, yymsp[-3].minor.yy485, 0, 0, yymsp[0].minor.yy485);
-}
-#line 4485 "lp_parse.c"
-        break;
-      case 166: /* upsert ::= */
-      case 274: /* when_clause ::= */ yytestcase(yyruleno==274);
-      case 292: /* key_opt ::= */ yytestcase(yyruleno==292);
-#line 772 "lp_parse.y"
-{ yymsp[1].minor.yy213 = 0; }
-#line 4492 "lp_parse.c"
-        break;
-      case 167: /* upsert ::= RETURNING selcollist */
-#line 773 "lp_parse.y"
-{
-  yymsp[-1].minor.yy213 = lp_make_returning(ctx, yymsp[0].minor.yy485);
-}
-#line 4499 "lp_parse.c"
-        break;
-      case 168: /* upsert ::= ON CONFLICT LP sortlist RP where_opt DO UPDATE SET setlist where_opt upsert */
-#line 777 "lp_parse.y"
-{
-  yymsp[-11].minor.yy213 = lp_make_upsert(ctx, yymsp[-8].minor.yy485, yymsp[-6].minor.yy213, yymsp[-2].minor.yy485, yymsp[-1].minor.yy213, yymsp[0].minor.yy213);
-}
-#line 4506 "lp_parse.c"
-        break;
-      case 169: /* upsert ::= ON CONFLICT LP sortlist RP where_opt DO NOTHING upsert */
+      case 165: /* sortlist ::= expr sortorder nulls */
 #line 780 "lp_parse.y"
 {
-  yymsp[-8].minor.yy213 = lp_make_upsert(ctx, yymsp[-5].minor.yy485, yymsp[-3].minor.yy213, 0, 0, yymsp[0].minor.yy213);
+  yylhsminor.yy241 = (LpNodeList*)arena_zeroalloc(ctx->arena, sizeof(LpNodeList));
+  LpNode *t = lp_make_order_term(ctx, yymsp[-2].minor.yy661, yymsp[-1].minor.yy172, yymsp[0].minor.yy172);
+  lp_list_append(ctx, yylhsminor.yy241, t);
 }
-#line 4513 "lp_parse.c"
+#line 5092 "lp_parse.c"
+  yymsp[-2].minor.yy241 = yylhsminor.yy241;
         break;
-      case 170: /* upsert ::= ON CONFLICT DO NOTHING returning */
-#line 783 "lp_parse.y"
-{
-  yymsp[-4].minor.yy213 = lp_make_upsert(ctx, 0, 0, 0, 0, 0);
-  (void)yymsp[0].minor.yy485;
-}
-#line 4521 "lp_parse.c"
-        break;
-      case 171: /* upsert ::= ON CONFLICT DO UPDATE SET setlist where_opt returning */
+      case 166: /* sortorder ::= ASC */
 #line 787 "lp_parse.y"
-{
-  yymsp[-7].minor.yy213 = lp_make_upsert(ctx, 0, 0, yymsp[-2].minor.yy485, yymsp[-1].minor.yy213, 0);
-  (void)yymsp[0].minor.yy485;
-}
-#line 4529 "lp_parse.c"
+{yymsp[0].minor.yy172 = LP_SORT_ASC;}
+#line 5098 "lp_parse.c"
         break;
-      case 172: /* returning ::= RETURNING selcollist */
-      case 341: /* window_clause ::= WINDOW windowdefn_list */ yytestcase(yyruleno==341);
+      case 167: /* sortorder ::= DESC */
+#line 788 "lp_parse.y"
+{yymsp[0].minor.yy172 = LP_SORT_DESC;}
+#line 5103 "lp_parse.c"
+        break;
+      case 168: /* sortorder ::= */
+      case 171: /* nulls ::= */ yytestcase(yyruleno==171);
+#line 789 "lp_parse.y"
+{yymsp[1].minor.yy172 = LP_SORT_UNDEFINED;}
+#line 5109 "lp_parse.c"
+        break;
+      case 169: /* nulls ::= NULLS FIRST */
+#line 792 "lp_parse.y"
+{yymsp[-1].minor.yy172 = LP_SORT_ASC;}
+#line 5114 "lp_parse.c"
+        break;
+      case 170: /* nulls ::= NULLS LAST */
 #line 793 "lp_parse.y"
-{ yymsp[-1].minor.yy485 = yymsp[0].minor.yy485; }
-#line 4535 "lp_parse.c"
+{yymsp[-1].minor.yy172 = LP_SORT_DESC;}
+#line 5119 "lp_parse.c"
         break;
-      case 173: /* returning ::= */
-#line 794 "lp_parse.y"
-{ yymsp[1].minor.yy485 = 0; }
-#line 4540 "lp_parse.c"
+      case 172: /* groupby_opt ::= */
+#line 798 "lp_parse.y"
+{yymsp[1].minor.yy12.list = 0; yymsp[1].minor.yy12.all = 0;}
+#line 5124 "lp_parse.c"
         break;
-      case 177: /* idlist_opt ::= LP idlist RP */
-      case 242: /* paren_exprlist ::= LP exprlist RP */ yytestcase(yyruleno==242);
-      case 247: /* eidlist_opt ::= LP eidlist RP */ yytestcase(yyruleno==247);
-#line 805 "lp_parse.y"
-{yymsp[-2].minor.yy485 = yymsp[-1].minor.yy485;}
-#line 4547 "lp_parse.c"
+      case 173: /* groupby_opt ::= GROUP BY nexprlist */
+#line 799 "lp_parse.y"
+{yymsp[-2].minor.yy12.list = yymsp[0].minor.yy241; yymsp[-2].minor.yy12.all = 0;}
+#line 5129 "lp_parse.c"
         break;
-      case 178: /* idlist ::= idlist COMMA nm */
-#line 806 "lp_parse.y"
+      case 174: /* groupby_opt ::= GROUP BY nexprlist group_comma */
+#line 803 "lp_parse.y"
 {
-  LpNode *n = lp_make_id_node(ctx, &yymsp[0].minor.yy0);
-  lp_list_append(ctx, yymsp[-2].minor.yy485, n);
+  yymsp[-3].minor.yy12.list = yymsp[-1].minor.yy241; yymsp[-3].minor.yy12.all = 0;
+  int sets = 0;
+  for(int i=0; (ctx->forms & LP_ALL_FORMS) && yymsp[-1].minor.yy241 && i<yymsp[-1].minor.yy241->count; ++i){
+    LpNode *key = yymsp[-1].minor.yy241->items[i];
+    if( !key || key->kind!=LP_EXPR_FUNCTION ) continue;
+    const char *name = key->u.function.name;
+    sets = name && (!strcasecmp(name,"ROLLUP") || !strcasecmp(name,"CUBE") ||
+                    !strcasecmp(name,"GROUPING SETS"));
+    if( sets ) break;
+  }
+  if( !sets ) lp_unexpected(ctx, yyLookaheadToken);
 }
-#line 4555 "lp_parse.c"
+#line 5146 "lp_parse.c"
         break;
-      case 179: /* idlist ::= nm */
-#line 810 "lp_parse.y"
-{
-  yylhsminor.yy485 = (LpNodeList*)arena_zeroalloc(ctx->arena, sizeof(LpNodeList));
-  LpNode *n = lp_make_id_node(ctx, &yymsp[0].minor.yy0);
-  lp_list_append(ctx, yylhsminor.yy485, n);
-}
-#line 4564 "lp_parse.c"
-  yymsp[0].minor.yy485 = yylhsminor.yy485;
+      case 175: /* groupby_opt ::= GROUP BY ALL */
+#line 816 "lp_parse.y"
+{yymsp[-2].minor.yy12.list = 0; yymsp[-2].minor.yy12.all = 1;}
+#line 5151 "lp_parse.c"
         break;
-      case 180: /* expr ::= LP expr RP */
-#line 822 "lp_parse.y"
-{yymsp[-2].minor.yy213 = yymsp[-1].minor.yy213;}
-#line 4570 "lp_parse.c"
+      case 177: /* having_opt ::= HAVING expr */
+      case 179: /* qualify_opt ::= QUALIFY expr */ yytestcase(yyruleno==179);
+      case 189: /* where_opt ::= WHERE expr */ yytestcase(yyruleno==189);
+      case 278: /* case_else ::= ELSE expr */ yytestcase(yyruleno==278);
+      case 298: /* vinto ::= INTO expr */ yytestcase(yyruleno==298);
+#line 820 "lp_parse.y"
+{yymsp[-1].minor.yy661 = yymsp[0].minor.yy661;}
+#line 5160 "lp_parse.c"
         break;
-      case 181: /* expr ::= ID|INDEXED|JOIN_KW */
-#line 823 "lp_parse.y"
-{yylhsminor.yy213 = lp_make_column_ref(ctx, &yymsp[0].minor.yy0);}
-#line 4575 "lp_parse.c"
-  yymsp[0].minor.yy213 = yylhsminor.yy213;
-        break;
-      case 182: /* expr ::= nm DOT nm */
-#line 824 "lp_parse.y"
-{
-  yylhsminor.yy213 = lp_make_column_ref2(ctx, &yymsp[-2].minor.yy0, &yymsp[0].minor.yy0);
-}
-#line 4583 "lp_parse.c"
-  yymsp[-2].minor.yy213 = yylhsminor.yy213;
-        break;
-      case 183: /* expr ::= nm DOT nm DOT nm */
-#line 827 "lp_parse.y"
-{
-  yylhsminor.yy213 = lp_make_column_ref3(ctx, &yymsp[-4].minor.yy0, &yymsp[-2].minor.yy0, &yymsp[0].minor.yy0);
-}
-#line 4591 "lp_parse.c"
-  yymsp[-4].minor.yy213 = yylhsminor.yy213;
-        break;
-      case 184: /* term ::= NULL */
-#line 830 "lp_parse.y"
-{yylhsminor.yy213 = lp_make_literal_null(ctx); (void)yymsp[0].minor.yy0;}
-#line 4597 "lp_parse.c"
-  yymsp[0].minor.yy213 = yylhsminor.yy213;
-        break;
-      case 185: /* term ::= FLOAT */
+      case 181: /* limit_opt ::= LIMIT expr */
 #line 831 "lp_parse.y"
-{yylhsminor.yy213 = lp_make_literal_float(ctx, &yymsp[0].minor.yy0);}
-#line 4603 "lp_parse.c"
-  yymsp[0].minor.yy213 = yylhsminor.yy213;
+{yymsp[-1].minor.yy661 = lp_make_limit(ctx, yymsp[0].minor.yy661, 0);}
+#line 5165 "lp_parse.c"
         break;
-      case 186: /* term ::= BLOB */
-#line 832 "lp_parse.y"
-{yylhsminor.yy213 = lp_make_literal_blob(ctx, &yymsp[0].minor.yy0);}
-#line 4609 "lp_parse.c"
-  yymsp[0].minor.yy213 = yylhsminor.yy213;
-        break;
-      case 187: /* term ::= STRING */
+      case 182: /* limit_opt ::= LIMIT expr OFFSET expr */
+      case 184: /* limit_opt ::= LIMIT expr OFFSET_CLAUSE expr */ yytestcase(yyruleno==184);
 #line 833 "lp_parse.y"
-{yylhsminor.yy213 = lp_make_literal_string(ctx, &yymsp[0].minor.yy0);}
-#line 4615 "lp_parse.c"
-  yymsp[0].minor.yy213 = yylhsminor.yy213;
+{yymsp[-3].minor.yy661 = lp_make_limit(ctx, yymsp[-2].minor.yy661, yymsp[0].minor.yy661);}
+#line 5171 "lp_parse.c"
         break;
-      case 188: /* term ::= INTEGER */
-#line 834 "lp_parse.y"
-{yylhsminor.yy213 = lp_make_literal_int(ctx, &yymsp[0].minor.yy0);}
-#line 4621 "lp_parse.c"
-  yymsp[0].minor.yy213 = yylhsminor.yy213;
-        break;
-      case 189: /* expr ::= VARIABLE */
+      case 183: /* limit_opt ::= LIMIT expr COMMA expr */
+      case 186: /* limit_opt ::= OFFSET_CLAUSE expr LIMIT expr */ yytestcase(yyruleno==186);
 #line 835 "lp_parse.y"
-{ yylhsminor.yy213 = lp_make_variable(ctx, &yymsp[0].minor.yy0); }
-#line 4627 "lp_parse.c"
-  yymsp[0].minor.yy213 = yylhsminor.yy213;
+{yymsp[-3].minor.yy661 = lp_make_limit(ctx, yymsp[0].minor.yy661, yymsp[-2].minor.yy661);}
+#line 5177 "lp_parse.c"
         break;
-      case 190: /* expr ::= expr COLLATE ID|STRING */
-#line 836 "lp_parse.y"
-{
-  yymsp[-2].minor.yy213 = lp_make_collate(ctx, yymsp[-2].minor.yy213, &yymsp[0].minor.yy0);
-}
-#line 4635 "lp_parse.c"
-        break;
-      case 191: /* expr ::= CAST LP expr AS typetoken RP */
+      case 185: /* limit_opt ::= OFFSET_CLAUSE expr */
 #line 839 "lp_parse.y"
-{
-  yymsp[-5].minor.yy213 = lp_make_cast(ctx, yymsp[-3].minor.yy213, &yymsp[-1].minor.yy0);
-}
-#line 4642 "lp_parse.c"
+{yymsp[-1].minor.yy661 = lp_make_limit(ctx, 0, yymsp[0].minor.yy661);}
+#line 5182 "lp_parse.c"
         break;
-      case 192: /* expr ::= ID|INDEXED|JOIN_KW LP distinct exprlist RP */
-#line 844 "lp_parse.y"
+      case 187: /* cmd ::= with DELETE FROM xfullname indexed_opt where_opt_ret */
+#line 845 "lp_parse.y"
 {
-  yylhsminor.yy213 = lp_make_function(ctx, &yymsp[-4].minor.yy0, yymsp[-1].minor.yy485, yymsp[-2].minor.yy144);
+  LpToken *s = yymsp[-2].minor.yy426.schema.n>0 ? &yymsp[-2].minor.yy426.schema : 0;
+  LpToken *a = yymsp[-2].minor.yy426.alias.n>0 ? &yymsp[-2].minor.yy426.alias : 0;
+  ctx->result = lp_make_delete(ctx, &yymsp[-2].minor.yy426.name, s, a, yymsp[0].minor.yy30.where, 0, 0, yymsp[0].minor.yy30.ret);
+  (void)yymsp[-1].minor.yy0;
 }
-#line 4649 "lp_parse.c"
-  yymsp[-4].minor.yy213 = yylhsminor.yy213;
+#line 5192 "lp_parse.c"
         break;
-      case 193: /* expr ::= ID|INDEXED|JOIN_KW LP distinct exprlist ORDER BY sortlist RP */
-#line 847 "lp_parse.y"
-{
-  yylhsminor.yy213 = lp_make_function(ctx, &yymsp[-7].minor.yy0, yymsp[-4].minor.yy485, yymsp[-5].minor.yy144);
-  if(yylhsminor.yy213) yylhsminor.yy213->u.function.order_by = *yymsp[-1].minor.yy485;
-}
-#line 4658 "lp_parse.c"
-  yymsp[-7].minor.yy213 = yylhsminor.yy213;
+      case 190: /* where_opt_ret ::= */
+#line 857 "lp_parse.y"
+{yymsp[1].minor.yy30.where = 0; yymsp[1].minor.yy30.ret = 0;}
+#line 5197 "lp_parse.c"
         break;
-      case 194: /* expr ::= ID|INDEXED|JOIN_KW LP STAR RP */
-#line 851 "lp_parse.y"
-{
-  yylhsminor.yy213 = lp_make_function_star(ctx, &yymsp[-3].minor.yy0);
-}
-#line 4666 "lp_parse.c"
-  yymsp[-3].minor.yy213 = yylhsminor.yy213;
+      case 191: /* where_opt_ret ::= WHERE expr */
+#line 858 "lp_parse.y"
+{yymsp[-1].minor.yy30.where = yymsp[0].minor.yy661; yymsp[-1].minor.yy30.ret = 0;}
+#line 5202 "lp_parse.c"
         break;
-      case 195: /* expr ::= ID|INDEXED|JOIN_KW LP distinct exprlist RP filter_over */
-#line 856 "lp_parse.y"
-{
-  yylhsminor.yy213 = lp_make_function(ctx, &yymsp[-5].minor.yy0, yymsp[-2].minor.yy485, yymsp[-3].minor.yy144);
-  if(ctx->pending_filter) { lp_attach_filter(ctx, yylhsminor.yy213, ctx->pending_filter); ctx->pending_filter = 0; }
-  if(yymsp[0].minor.yy213) lp_attach_window(ctx, yylhsminor.yy213, yymsp[0].minor.yy213);
-}
-#line 4676 "lp_parse.c"
-  yymsp[-5].minor.yy213 = yylhsminor.yy213;
+      case 192: /* where_opt_ret ::= RETURNING selcollist */
+#line 860 "lp_parse.y"
+{yymsp[-1].minor.yy30.where = 0; yymsp[-1].minor.yy30.ret = yymsp[0].minor.yy241;}
+#line 5207 "lp_parse.c"
         break;
-      case 196: /* expr ::= ID|INDEXED|JOIN_KW LP distinct exprlist ORDER BY sortlist RP filter_over */
-#line 861 "lp_parse.y"
-{
-  yylhsminor.yy213 = lp_make_function(ctx, &yymsp[-8].minor.yy0, yymsp[-5].minor.yy485, yymsp[-6].minor.yy144);
-  if(yylhsminor.yy213) yylhsminor.yy213->u.function.order_by = *yymsp[-2].minor.yy485;
-  if(ctx->pending_filter) { lp_attach_filter(ctx, yylhsminor.yy213, ctx->pending_filter); ctx->pending_filter = 0; }
-  if(yymsp[0].minor.yy213) lp_attach_window(ctx, yylhsminor.yy213, yymsp[0].minor.yy213);
-}
-#line 4687 "lp_parse.c"
-  yymsp[-8].minor.yy213 = yylhsminor.yy213;
+      case 193: /* where_opt_ret ::= WHERE expr RETURNING selcollist */
+#line 862 "lp_parse.y"
+{yymsp[-3].minor.yy30.where = yymsp[-2].minor.yy661; yymsp[-3].minor.yy30.ret = yymsp[0].minor.yy241;}
+#line 5212 "lp_parse.c"
         break;
-      case 197: /* expr ::= ID|INDEXED|JOIN_KW LP STAR RP filter_over */
+      case 194: /* cmd ::= with UPDATE orconf xfullname indexed_opt SET setlist from where_opt_ret */
 #line 867 "lp_parse.y"
 {
-  yylhsminor.yy213 = lp_make_function_star(ctx, &yymsp[-4].minor.yy0);
-  if(ctx->pending_filter) { lp_attach_filter(ctx, yylhsminor.yy213, ctx->pending_filter); ctx->pending_filter = 0; }
-  if(yymsp[0].minor.yy213) lp_attach_window(ctx, yylhsminor.yy213, yymsp[0].minor.yy213);
+  LpToken *s = yymsp[-5].minor.yy426.schema.n>0 ? &yymsp[-5].minor.yy426.schema : 0;
+  LpToken *a = yymsp[-5].minor.yy426.alias.n>0 ? &yymsp[-5].minor.yy426.alias : 0;
+  ctx->result = lp_make_update(ctx, yymsp[-6].minor.yy172, &yymsp[-5].minor.yy426.name, s, a, yymsp[-2].minor.yy241, yymsp[-1].minor.yy661, yymsp[0].minor.yy30.where, 0, 0, yymsp[0].minor.yy30.ret);
+  (void)yymsp[-4].minor.yy0;
 }
-#line 4697 "lp_parse.c"
-  yymsp[-4].minor.yy213 = yylhsminor.yy213;
+#line 5222 "lp_parse.c"
         break;
-      case 198: /* term ::= CTIME_KW */
-#line 873 "lp_parse.y"
+      case 195: /* setlist ::= setlist COMMA nm EQ expr */
+#line 875 "lp_parse.y"
 {
-  yylhsminor.yy213 = lp_make_function(ctx, &yymsp[0].minor.yy0, 0, 0);
-  if(yylhsminor.yy213) yylhsminor.yy213->u.function.is_ctime_kw = 1;
+  LpNode *sc = lp_make_set_clause(ctx, &yymsp[-2].minor.yy0, yymsp[0].minor.yy661);
+  lp_list_append(ctx, yymsp[-4].minor.yy241, sc);
 }
-#line 4705 "lp_parse.c"
-  yymsp[0].minor.yy213 = yylhsminor.yy213;
+#line 5230 "lp_parse.c"
         break;
-      case 199: /* expr ::= LP nexprlist COMMA expr RP */
-#line 877 "lp_parse.y"
+      case 196: /* setlist ::= setlist COMMA LP idlist RP EQ expr */
+#line 879 "lp_parse.y"
 {
-  LpNodeList *list = yymsp[-3].minor.yy485;
-  lp_list_append(ctx, list, yymsp[-1].minor.yy213);
-  yymsp[-4].minor.yy213 = lp_make_vector(ctx, list);
+  LpNode *sc = lp_make_set_clause_multi(ctx, yymsp[-3].minor.yy241, yymsp[0].minor.yy661);
+  lp_list_append(ctx, yymsp[-6].minor.yy241, sc);
 }
-#line 4715 "lp_parse.c"
+#line 5238 "lp_parse.c"
         break;
-      case 200: /* expr ::= expr AND expr */
-#line 884 "lp_parse.y"
-{yymsp[-2].minor.yy213 = lp_make_binary(ctx, LP_OP_AND, yymsp[-2].minor.yy213, yymsp[0].minor.yy213);}
-#line 4720 "lp_parse.c"
+      case 197: /* setlist ::= nm EQ expr */
+#line 883 "lp_parse.y"
+{
+  yylhsminor.yy241 = (LpNodeList*)arena_zeroalloc(ctx->arena, sizeof(LpNodeList));
+  LpNode *sc = lp_make_set_clause(ctx, &yymsp[-2].minor.yy0, yymsp[0].minor.yy661);
+  lp_list_append(ctx, yylhsminor.yy241, sc);
+}
+#line 5247 "lp_parse.c"
+  yymsp[-2].minor.yy241 = yylhsminor.yy241;
         break;
-      case 201: /* expr ::= expr OR expr */
-#line 885 "lp_parse.y"
-{yymsp[-2].minor.yy213 = lp_make_binary(ctx, LP_OP_OR, yymsp[-2].minor.yy213, yymsp[0].minor.yy213);}
-#line 4725 "lp_parse.c"
+      case 198: /* setlist ::= LP idlist RP EQ expr */
+#line 888 "lp_parse.y"
+{
+  yymsp[-4].minor.yy241 = (LpNodeList*)arena_zeroalloc(ctx->arena, sizeof(LpNodeList));
+  LpNode *sc = lp_make_set_clause_multi(ctx, yymsp[-3].minor.yy241, yymsp[0].minor.yy661);
+  lp_list_append(ctx, yymsp[-4].minor.yy241, sc);
+}
+#line 5257 "lp_parse.c"
         break;
-      case 202: /* expr ::= expr LT|GT|GE|LE expr */
-      case 203: /* expr ::= expr EQ|NE expr */ yytestcase(yyruleno==203);
-      case 204: /* expr ::= expr BITAND|BITOR|LSHIFT|RSHIFT expr */ yytestcase(yyruleno==204);
-      case 205: /* expr ::= expr PLUS|MINUS expr */ yytestcase(yyruleno==205);
-      case 206: /* expr ::= expr STAR|SLASH|REM expr */ yytestcase(yyruleno==206);
-#line 887 "lp_parse.y"
-{yymsp[-2].minor.yy213 = lp_make_binary(ctx, token_to_binop(yymsp[-1].major), yymsp[-2].minor.yy213, yymsp[0].minor.yy213);}
-#line 4734 "lp_parse.c"
+      case 199: /* cmd ::= with insert_cmd INTO xfullname idlist_opt select upsert */
+#line 897 "lp_parse.y"
+{
+  LpToken *s = yymsp[-3].minor.yy426.schema.n>0 ? &yymsp[-3].minor.yy426.schema : 0;
+  LpToken *a = yymsp[-3].minor.yy426.alias.n>0 ? &yymsp[-3].minor.yy426.alias : 0;
+  LpNodeList *ret = yymsp[0].minor.yy661 && yymsp[0].minor.yy661->kind==LP_RETURNING ? &yymsp[0].minor.yy661->u.returning.columns : 0;
+  LpNode *ups = (yymsp[0].minor.yy661 && yymsp[0].minor.yy661->kind==LP_UPSERT) ? yymsp[0].minor.yy661 : 0;
+  ctx->result = lp_make_insert(ctx, yymsp[-5].minor.yy172, &yymsp[-3].minor.yy426.name, s, a, yymsp[-2].minor.yy241, yymsp[-1].minor.yy661, ups, ret);
+}
+#line 5268 "lp_parse.c"
         break;
-      case 207: /* expr ::= expr CONCAT expr */
-#line 895 "lp_parse.y"
-{yymsp[-2].minor.yy213 = lp_make_binary(ctx, LP_OP_CONCAT, yymsp[-2].minor.yy213, yymsp[0].minor.yy213);}
-#line 4739 "lp_parse.c"
+      case 200: /* cmd ::= with insert_cmd INTO xfullname idlist_opt DEFAULT VALUES returning */
+#line 904 "lp_parse.y"
+{
+  LpToken *s = yymsp[-4].minor.yy426.schema.n>0 ? &yymsp[-4].minor.yy426.schema : 0;
+  LpToken *a = yymsp[-4].minor.yy426.alias.n>0 ? &yymsp[-4].minor.yy426.alias : 0;
+  ctx->result = lp_make_insert(ctx, yymsp[-6].minor.yy172, &yymsp[-4].minor.yy426.name, s, a, yymsp[-3].minor.yy241, 0, 0, yymsp[0].minor.yy241);
+}
+#line 5277 "lp_parse.c"
         break;
-      case 208: /* likeop ::= NOT LIKE_KW|MATCH */
-#line 900 "lp_parse.y"
+      case 201: /* upsert ::= */
+      case 317: /* when_clause ::= */ yytestcase(yyruleno==317);
+      case 335: /* key_opt ::= */ yytestcase(yyruleno==335);
+#line 911 "lp_parse.y"
+{ yymsp[1].minor.yy661 = 0; }
+#line 5284 "lp_parse.c"
+        break;
+      case 202: /* upsert ::= RETURNING selcollist */
+#line 912 "lp_parse.y"
+{
+  yymsp[-1].minor.yy661 = lp_make_returning(ctx, yymsp[0].minor.yy241);
+}
+#line 5291 "lp_parse.c"
+        break;
+      case 203: /* upsert ::= ON CONFLICT LP sortlist RP where_opt DO UPDATE SET setlist where_opt upsert */
+#line 916 "lp_parse.y"
+{
+  yymsp[-11].minor.yy661 = lp_make_upsert(ctx, yymsp[-8].minor.yy241, yymsp[-6].minor.yy661, yymsp[-2].minor.yy241, yymsp[-1].minor.yy661, yymsp[0].minor.yy661);
+}
+#line 5298 "lp_parse.c"
+        break;
+      case 204: /* upsert ::= ON CONFLICT LP sortlist RP where_opt DO NOTHING upsert */
+#line 919 "lp_parse.y"
+{
+  yymsp[-8].minor.yy661 = lp_make_upsert(ctx, yymsp[-5].minor.yy241, yymsp[-3].minor.yy661, 0, 0, yymsp[0].minor.yy661);
+}
+#line 5305 "lp_parse.c"
+        break;
+      case 205: /* upsert ::= ON CONFLICT DO NOTHING returning */
+#line 922 "lp_parse.y"
+{
+  yymsp[-4].minor.yy661 = lp_make_upsert(ctx, 0, 0, 0, 0, 0);
+  (void)yymsp[0].minor.yy241;
+}
+#line 5313 "lp_parse.c"
+        break;
+      case 206: /* upsert ::= ON CONFLICT DO UPDATE SET setlist where_opt returning */
+#line 926 "lp_parse.y"
+{
+  yymsp[-7].minor.yy661 = lp_make_upsert(ctx, 0, 0, yymsp[-2].minor.yy241, yymsp[-1].minor.yy661, 0);
+  (void)yymsp[0].minor.yy241;
+}
+#line 5321 "lp_parse.c"
+        break;
+      case 207: /* returning ::= RETURNING selcollist */
+      case 384: /* window_clause ::= WINDOW windowdefn_list */ yytestcase(yyruleno==384);
+#line 932 "lp_parse.y"
+{ yymsp[-1].minor.yy241 = yymsp[0].minor.yy241; }
+#line 5327 "lp_parse.c"
+        break;
+      case 208: /* returning ::= */
+#line 933 "lp_parse.y"
+{ yymsp[1].minor.yy241 = 0; }
+#line 5332 "lp_parse.c"
+        break;
+      case 212: /* idlist_opt ::= LP idlist RP */
+      case 285: /* paren_exprlist ::= LP exprlist RP */ yytestcase(yyruleno==285);
+      case 290: /* eidlist_opt ::= LP eidlist RP */ yytestcase(yyruleno==290);
+#line 944 "lp_parse.y"
+{yymsp[-2].minor.yy241 = yymsp[-1].minor.yy241;}
+#line 5339 "lp_parse.c"
+        break;
+      case 213: /* idlist ::= idlist COMMA nm */
+#line 945 "lp_parse.y"
+{
+  LpNode *n = lp_make_id_node(ctx, &yymsp[0].minor.yy0);
+  lp_list_append(ctx, yymsp[-2].minor.yy241, n);
+}
+#line 5347 "lp_parse.c"
+        break;
+      case 214: /* idlist ::= nm */
+#line 949 "lp_parse.y"
+{
+  yylhsminor.yy241 = (LpNodeList*)arena_zeroalloc(ctx->arena, sizeof(LpNodeList));
+  LpNode *n = lp_make_id_node(ctx, &yymsp[0].minor.yy0);
+  lp_list_append(ctx, yylhsminor.yy241, n);
+}
+#line 5356 "lp_parse.c"
+  yymsp[0].minor.yy241 = yylhsminor.yy241;
+        break;
+      case 215: /* expr ::= LP expr RP */
+#line 961 "lp_parse.y"
+{yymsp[-2].minor.yy661 = yymsp[-1].minor.yy661;}
+#line 5362 "lp_parse.c"
+        break;
+      case 216: /* expr ::= ID|INDEXED|JOIN_KW */
+#line 962 "lp_parse.y"
+{yylhsminor.yy661 = lp_make_column_ref(ctx, &yymsp[0].minor.yy0);}
+#line 5367 "lp_parse.c"
+  yymsp[0].minor.yy661 = yylhsminor.yy661;
+        break;
+      case 217: /* expr ::= nm DOT nm */
+#line 963 "lp_parse.y"
+{
+  yylhsminor.yy661 = lp_make_column_ref2(ctx, &yymsp[-2].minor.yy0, &yymsp[0].minor.yy0);
+}
+#line 5375 "lp_parse.c"
+  yymsp[-2].minor.yy661 = yylhsminor.yy661;
+        break;
+      case 218: /* expr ::= nm DOT nm DOT nm */
+#line 966 "lp_parse.y"
+{
+  yylhsminor.yy661 = lp_make_column_ref3(ctx, &yymsp[-4].minor.yy0, &yymsp[-2].minor.yy0, &yymsp[0].minor.yy0);
+}
+#line 5383 "lp_parse.c"
+  yymsp[-4].minor.yy661 = yylhsminor.yy661;
+        break;
+      case 219: /* term ::= NULL */
+#line 969 "lp_parse.y"
+{yylhsminor.yy661 = lp_make_literal_null(ctx); (void)yymsp[0].minor.yy0;}
+#line 5389 "lp_parse.c"
+  yymsp[0].minor.yy661 = yylhsminor.yy661;
+        break;
+      case 220: /* term ::= FLOAT */
+#line 970 "lp_parse.y"
+{yylhsminor.yy661 = lp_make_literal_float(ctx, &yymsp[0].minor.yy0);}
+#line 5395 "lp_parse.c"
+  yymsp[0].minor.yy661 = yylhsminor.yy661;
+        break;
+      case 221: /* term ::= BLOB */
+#line 971 "lp_parse.y"
+{yylhsminor.yy661 = lp_make_literal_blob(ctx, &yymsp[0].minor.yy0);}
+#line 5401 "lp_parse.c"
+  yymsp[0].minor.yy661 = yylhsminor.yy661;
+        break;
+      case 222: /* term ::= STRING */
+#line 972 "lp_parse.y"
+{yylhsminor.yy661 = lp_make_literal_string(ctx, &yymsp[0].minor.yy0);}
+#line 5407 "lp_parse.c"
+  yymsp[0].minor.yy661 = yylhsminor.yy661;
+        break;
+      case 223: /* term ::= INTEGER */
+#line 973 "lp_parse.y"
+{yylhsminor.yy661 = lp_make_literal_int(ctx, &yymsp[0].minor.yy0);}
+#line 5413 "lp_parse.c"
+  yymsp[0].minor.yy661 = yylhsminor.yy661;
+        break;
+      case 224: /* expr ::= VARIABLE */
+#line 974 "lp_parse.y"
+{ yylhsminor.yy661 = lp_make_variable(ctx, &yymsp[0].minor.yy0); }
+#line 5419 "lp_parse.c"
+  yymsp[0].minor.yy661 = yylhsminor.yy661;
+        break;
+      case 225: /* expr ::= expr COLLATE ID|STRING */
+#line 975 "lp_parse.y"
+{
+  yymsp[-2].minor.yy661 = lp_make_collate(ctx, yymsp[-2].minor.yy661, &yymsp[0].minor.yy0);
+}
+#line 5427 "lp_parse.c"
+        break;
+      case 226: /* expr ::= CAST LP expr AS typetoken RP */
+#line 978 "lp_parse.y"
+{
+  yymsp[-5].minor.yy661 = lp_make_cast(ctx, yymsp[-3].minor.yy661, &yymsp[-1].minor.yy0);
+}
+#line 5434 "lp_parse.c"
+        break;
+      case 227: /* expr ::= ID|INDEXED|JOIN_KW LP distinct arglist RP */
+#line 983 "lp_parse.y"
+{
+  yylhsminor.yy661 = lp_make_function(ctx, &yymsp[-4].minor.yy0, yymsp[-1].minor.yy241, yymsp[-2].minor.yy172);
+}
+#line 5441 "lp_parse.c"
+  yymsp[-4].minor.yy661 = yylhsminor.yy661;
+        break;
+      case 228: /* expr ::= ID|INDEXED|JOIN_KW LP distinct exprlist ORDER BY sortlist RP */
+#line 986 "lp_parse.y"
+{
+  yylhsminor.yy661 = lp_make_function(ctx, &yymsp[-7].minor.yy0, yymsp[-4].minor.yy241, yymsp[-5].minor.yy172);
+  if(yylhsminor.yy661) yylhsminor.yy661->u.function.order_by = *yymsp[-1].minor.yy241;
+}
+#line 5450 "lp_parse.c"
+  yymsp[-7].minor.yy661 = yylhsminor.yy661;
+        break;
+      case 229: /* expr ::= ID|INDEXED|JOIN_KW LP STAR RP */
+#line 990 "lp_parse.y"
+{
+  yylhsminor.yy661 = lp_make_function_star(ctx, &yymsp[-3].minor.yy0);
+}
+#line 5458 "lp_parse.c"
+  yymsp[-3].minor.yy661 = yylhsminor.yy661;
+        break;
+      case 230: /* expr ::= ID|INDEXED|JOIN_KW LP STAR exclude RP */
+#line 993 "lp_parse.y"
+{
+  /* Only COLUMNS(...) takes columns. Any other call counts rows, whichever columns they have. */
+  yylhsminor.yy661 = lp_make_function_star(ctx, &yymsp[-4].minor.yy0);
+  if( yymsp[-4].minor.yy0.n!=7 || strncasecmp(yymsp[-4].minor.yy0.z,"columns",7)!=0 ){
+    lp_error(ctx, LP_ERR_SYNTAX, lp_token_end(&yymsp[-1].minor.yy378.at), "%u:%u: near \"%.*s\": syntax error",
+             yymsp[-1].minor.yy378.at.pos.line, yymsp[-1].minor.yy378.at.pos.col, yymsp[-1].minor.yy378.at.n, yymsp[-1].minor.yy378.at.z);
+  }else if( yylhsminor.yy661 && yylhsminor.yy661->u.function.args.count==1 ){
+    lp_star_except(yylhsminor.yy661->u.function.args.items[0], yymsp[-1].minor.yy378.names, yymsp[-1].minor.yy378.changes);
+  }
+}
+#line 5473 "lp_parse.c"
+  yymsp[-4].minor.yy661 = yylhsminor.yy661;
+        break;
+      case 231: /* expr ::= ID|INDEXED|JOIN_KW LP distinct arglist RP filter_over */
+#line 1005 "lp_parse.y"
+{
+  yylhsminor.yy661 = lp_make_function(ctx, &yymsp[-5].minor.yy0, yymsp[-2].minor.yy241, yymsp[-3].minor.yy172);
+  if(ctx->pending_filter) { lp_attach_filter(ctx, yylhsminor.yy661, ctx->pending_filter); ctx->pending_filter = 0; }
+  if(yymsp[0].minor.yy661) lp_attach_window(ctx, yylhsminor.yy661, yymsp[0].minor.yy661);
+}
+#line 5483 "lp_parse.c"
+  yymsp[-5].minor.yy661 = yylhsminor.yy661;
+        break;
+      case 232: /* expr ::= ID|INDEXED|JOIN_KW LP distinct exprlist ORDER BY sortlist RP filter_over */
+#line 1010 "lp_parse.y"
+{
+  yylhsminor.yy661 = lp_make_function(ctx, &yymsp[-8].minor.yy0, yymsp[-5].minor.yy241, yymsp[-6].minor.yy172);
+  if(yylhsminor.yy661) yylhsminor.yy661->u.function.order_by = *yymsp[-2].minor.yy241;
+  if(ctx->pending_filter) { lp_attach_filter(ctx, yylhsminor.yy661, ctx->pending_filter); ctx->pending_filter = 0; }
+  if(yymsp[0].minor.yy661) lp_attach_window(ctx, yylhsminor.yy661, yymsp[0].minor.yy661);
+}
+#line 5494 "lp_parse.c"
+  yymsp[-8].minor.yy661 = yylhsminor.yy661;
+        break;
+      case 233: /* expr ::= ID|INDEXED|JOIN_KW LP STAR RP filter_over */
+#line 1016 "lp_parse.y"
+{
+  yylhsminor.yy661 = lp_make_function_star(ctx, &yymsp[-4].minor.yy0);
+  if(ctx->pending_filter) { lp_attach_filter(ctx, yylhsminor.yy661, ctx->pending_filter); ctx->pending_filter = 0; }
+  if(yymsp[0].minor.yy661) lp_attach_window(ctx, yylhsminor.yy661, yymsp[0].minor.yy661);
+}
+#line 5504 "lp_parse.c"
+  yymsp[-4].minor.yy661 = yylhsminor.yy661;
+        break;
+      case 234: /* term ::= CTIME_KW */
+#line 1022 "lp_parse.y"
+{
+  yylhsminor.yy661 = lp_make_function(ctx, &yymsp[0].minor.yy0, 0, 0);
+  if(yylhsminor.yy661) yylhsminor.yy661->u.function.is_ctime_kw = 1;
+}
+#line 5513 "lp_parse.c"
+  yymsp[0].minor.yy661 = yylhsminor.yy661;
+        break;
+      case 235: /* expr ::= LP nexprlist COMMA expr RP */
+#line 1027 "lp_parse.y"
+{
+  LpNodeList *list = yymsp[-3].minor.yy241;
+  lp_list_append(ctx, list, yymsp[-1].minor.yy661);
+  yymsp[-4].minor.yy661 = lp_make_vector(ctx, list);
+}
+#line 5523 "lp_parse.c"
+        break;
+      case 236: /* expr ::= LP nexprlist LAST_COMMA RP */
+#line 1032 "lp_parse.y"
+{
+  yymsp[-3].minor.yy661 = lp_make_vector(ctx, yymsp[-2].minor.yy241);
+}
+#line 5530 "lp_parse.c"
+        break;
+      case 237: /* expr ::= GROUPING_SETS LP sets RP */
+#line 1037 "lp_parse.y"
+{yylhsminor.yy661 = lp_make_grouping_sets(ctx, &yymsp[-3].minor.yy0, yymsp[-1].minor.yy241);}
+#line 5535 "lp_parse.c"
+  yymsp[-3].minor.yy661 = yylhsminor.yy661;
+        break;
+      case 238: /* expr ::= GROUPING_SETS LP sets LAST_COMMA RP */
+#line 1038 "lp_parse.y"
+{yylhsminor.yy661 = lp_make_grouping_sets(ctx, &yymsp[-4].minor.yy0, yymsp[-2].minor.yy241);}
+#line 5541 "lp_parse.c"
+  yymsp[-4].minor.yy661 = yylhsminor.yy661;
+        break;
+      case 241: /* set ::= LP RP */
+#line 1047 "lp_parse.y"
+{yymsp[-1].minor.yy661 = lp_make_vector(ctx, 0);}
+#line 5547 "lp_parse.c"
+        break;
+      case 242: /* expr ::= expr AND expr */
+#line 1050 "lp_parse.y"
+{yymsp[-2].minor.yy661 = lp_make_binary(ctx, LP_OP_AND, yymsp[-2].minor.yy661, yymsp[0].minor.yy661);}
+#line 5552 "lp_parse.c"
+        break;
+      case 243: /* expr ::= expr OR expr */
+#line 1051 "lp_parse.y"
+{yymsp[-2].minor.yy661 = lp_make_binary(ctx, LP_OP_OR, yymsp[-2].minor.yy661, yymsp[0].minor.yy661);}
+#line 5557 "lp_parse.c"
+        break;
+      case 244: /* expr ::= expr LT|GT|GE|LE expr */
+      case 245: /* expr ::= expr EQ|NE expr */ yytestcase(yyruleno==245);
+      case 246: /* expr ::= expr BITAND|BITOR|LSHIFT|RSHIFT expr */ yytestcase(yyruleno==246);
+      case 247: /* expr ::= expr PLUS|MINUS expr */ yytestcase(yyruleno==247);
+      case 248: /* expr ::= expr STAR|SLASH|REM expr */ yytestcase(yyruleno==248);
+#line 1053 "lp_parse.y"
+{yymsp[-2].minor.yy661 = lp_make_binary(ctx, token_to_binop(yymsp[-1].major), yymsp[-2].minor.yy661, yymsp[0].minor.yy661);}
+#line 5566 "lp_parse.c"
+        break;
+      case 249: /* expr ::= expr INTDIV expr */
+#line 1062 "lp_parse.y"
+{yymsp[-2].minor.yy661 = lp_make_intdiv(ctx, &yymsp[-1].minor.yy0, yymsp[-2].minor.yy661, yymsp[0].minor.yy661);}
+#line 5571 "lp_parse.c"
+        break;
+      case 250: /* expr ::= expr CONCAT expr */
+#line 1063 "lp_parse.y"
+{yymsp[-2].minor.yy661 = lp_make_binary(ctx, LP_OP_CONCAT, yymsp[-2].minor.yy661, yymsp[0].minor.yy661);}
+#line 5576 "lp_parse.c"
+        break;
+      case 251: /* likeop ::= NOT LIKE_KW|MATCH */
+#line 1068 "lp_parse.y"
 {yymsp[-1].minor.yy0=yymsp[0].minor.yy0; yymsp[-1].minor.yy0.n|=0x80000000;}
-#line 4744 "lp_parse.c"
+#line 5581 "lp_parse.c"
         break;
-      case 209: /* expr ::= expr likeop expr */
-#line 901 "lp_parse.y"
+      case 252: /* expr ::= expr likeop expr */
+#line 1069 "lp_parse.y"
 {
   int bNot = yymsp[-1].minor.yy0.n & 0x80000000;
   yymsp[-1].minor.yy0.n &= 0x7fffffff;
-  yymsp[-2].minor.yy213 = lp_make_like(ctx, yymsp[-2].minor.yy213, yymsp[0].minor.yy213, 0, &yymsp[-1].minor.yy0, bNot);
+  yymsp[-2].minor.yy661 = lp_make_like(ctx, yymsp[-2].minor.yy661, yymsp[0].minor.yy661, 0, &yymsp[-1].minor.yy0, bNot);
 }
-#line 4753 "lp_parse.c"
+#line 5590 "lp_parse.c"
         break;
-      case 210: /* expr ::= expr likeop expr ESCAPE expr */
-#line 906 "lp_parse.y"
+      case 253: /* expr ::= expr likeop expr ESCAPE expr */
+#line 1074 "lp_parse.y"
 {
   int bNot = yymsp[-3].minor.yy0.n & 0x80000000;
   yymsp[-3].minor.yy0.n &= 0x7fffffff;
-  yymsp[-4].minor.yy213 = lp_make_like(ctx, yymsp[-4].minor.yy213, yymsp[-2].minor.yy213, yymsp[0].minor.yy213, &yymsp[-3].minor.yy0, bNot);
+  yymsp[-4].minor.yy661 = lp_make_like(ctx, yymsp[-4].minor.yy661, yymsp[-2].minor.yy661, yymsp[0].minor.yy661, &yymsp[-3].minor.yy0, bNot);
 }
-#line 4762 "lp_parse.c"
+#line 5599 "lp_parse.c"
         break;
-      case 211: /* expr ::= expr ISNULL */
-#line 913 "lp_parse.y"
-{ yymsp[-1].minor.yy213 = lp_make_isnull(ctx, yymsp[-1].minor.yy213, 0); }
-#line 4767 "lp_parse.c"
+      case 254: /* expr ::= expr ISNULL */
+#line 1081 "lp_parse.y"
+{ yymsp[-1].minor.yy661 = lp_make_isnull(ctx, yymsp[-1].minor.yy661, 0); }
+#line 5604 "lp_parse.c"
         break;
-      case 212: /* expr ::= expr NOTNULL */
-#line 914 "lp_parse.y"
-{ yymsp[-1].minor.yy213 = lp_make_isnull(ctx, yymsp[-1].minor.yy213, 1); }
-#line 4772 "lp_parse.c"
+      case 255: /* expr ::= expr NOTNULL */
+#line 1082 "lp_parse.y"
+{ yymsp[-1].minor.yy661 = lp_make_isnull(ctx, yymsp[-1].minor.yy661, 1); }
+#line 5609 "lp_parse.c"
         break;
-      case 213: /* expr ::= expr NOT NULL */
-#line 915 "lp_parse.y"
-{ yymsp[-2].minor.yy213 = lp_make_isnull(ctx, yymsp[-2].minor.yy213, 1); }
-#line 4777 "lp_parse.c"
+      case 256: /* expr ::= expr NOT NULL */
+#line 1083 "lp_parse.y"
+{ yymsp[-2].minor.yy661 = lp_make_isnull(ctx, yymsp[-2].minor.yy661, 1); }
+#line 5614 "lp_parse.c"
         break;
-      case 214: /* expr ::= expr IS expr */
-#line 918 "lp_parse.y"
+      case 257: /* expr ::= expr IS expr */
+#line 1086 "lp_parse.y"
 {
-  yymsp[-2].minor.yy213 = lp_make_is(ctx, yymsp[-2].minor.yy213, yymsp[0].minor.yy213, 0);
+  yymsp[-2].minor.yy661 = lp_make_is(ctx, yymsp[-2].minor.yy661, yymsp[0].minor.yy661, 0);
 }
-#line 4784 "lp_parse.c"
+#line 5621 "lp_parse.c"
         break;
-      case 215: /* expr ::= expr IS NOT expr */
-#line 921 "lp_parse.y"
+      case 258: /* expr ::= expr IS NOT expr */
+#line 1089 "lp_parse.y"
 {
-  yymsp[-3].minor.yy213 = lp_make_is(ctx, yymsp[-3].minor.yy213, yymsp[0].minor.yy213, 1);
+  yymsp[-3].minor.yy661 = lp_make_is(ctx, yymsp[-3].minor.yy661, yymsp[0].minor.yy661, 1);
 }
-#line 4791 "lp_parse.c"
+#line 5628 "lp_parse.c"
         break;
-      case 216: /* expr ::= expr IS NOT DISTINCT FROM expr */
-#line 924 "lp_parse.y"
+      case 259: /* expr ::= expr IS NOT DISTINCT FROM expr */
+#line 1092 "lp_parse.y"
 {
-  yymsp[-5].minor.yy213 = lp_make_is(ctx, yymsp[-5].minor.yy213, yymsp[0].minor.yy213, 0);
+  yymsp[-5].minor.yy661 = lp_make_is(ctx, yymsp[-5].minor.yy661, yymsp[0].minor.yy661, 0);
 }
-#line 4798 "lp_parse.c"
+#line 5635 "lp_parse.c"
         break;
-      case 217: /* expr ::= expr IS DISTINCT FROM expr */
-#line 927 "lp_parse.y"
+      case 260: /* expr ::= expr IS DISTINCT FROM expr */
+#line 1095 "lp_parse.y"
 {
-  yymsp[-4].minor.yy213 = lp_make_is(ctx, yymsp[-4].minor.yy213, yymsp[0].minor.yy213, 1);
+  yymsp[-4].minor.yy661 = lp_make_is(ctx, yymsp[-4].minor.yy661, yymsp[0].minor.yy661, 1);
 }
-#line 4805 "lp_parse.c"
+#line 5642 "lp_parse.c"
         break;
-      case 218: /* expr ::= NOT expr */
-#line 932 "lp_parse.y"
-{ yymsp[-1].minor.yy213 = lp_make_unary(ctx, LP_UOP_NOT, yymsp[0].minor.yy213); }
-#line 4810 "lp_parse.c"
+      case 261: /* expr ::= NOT expr */
+#line 1100 "lp_parse.y"
+{ yymsp[-1].minor.yy661 = lp_make_unary(ctx, LP_UOP_NOT, yymsp[0].minor.yy661); }
+#line 5647 "lp_parse.c"
         break;
-      case 219: /* expr ::= BITNOT expr */
-#line 933 "lp_parse.y"
-{ yymsp[-1].minor.yy213 = lp_make_unary(ctx, LP_UOP_BITNOT, yymsp[0].minor.yy213); }
-#line 4815 "lp_parse.c"
+      case 262: /* expr ::= BITNOT expr */
+#line 1101 "lp_parse.y"
+{ yymsp[-1].minor.yy661 = lp_make_unary(ctx, LP_UOP_BITNOT, yymsp[0].minor.yy661); }
+#line 5652 "lp_parse.c"
         break;
-      case 220: /* expr ::= PLUS|MINUS expr */
-#line 934 "lp_parse.y"
+      case 263: /* expr ::= PLUS|MINUS expr */
+#line 1102 "lp_parse.y"
 {
   if( yymsp[-1].major==TK_MINUS ){
-    yylhsminor.yy213 = lp_make_unary(ctx, LP_UOP_MINUS, yymsp[0].minor.yy213);
+    yylhsminor.yy661 = lp_make_unary(ctx, LP_UOP_MINUS, yymsp[0].minor.yy661);
   }else{
-    yylhsminor.yy213 = lp_make_unary(ctx, LP_UOP_PLUS, yymsp[0].minor.yy213);
+    yylhsminor.yy661 = lp_make_unary(ctx, LP_UOP_PLUS, yymsp[0].minor.yy661);
   }
 }
-#line 4826 "lp_parse.c"
-  yymsp[-1].minor.yy213 = yylhsminor.yy213;
+#line 5663 "lp_parse.c"
+  yymsp[-1].minor.yy661 = yylhsminor.yy661;
         break;
-      case 221: /* expr ::= expr PTR expr */
-#line 943 "lp_parse.y"
+      case 264: /* expr ::= expr PTR expr */
+#line 1111 "lp_parse.y"
 {
   int op = (yymsp[-1].minor.yy0.n==3) ? LP_OP_PTR2 : LP_OP_PTR;
-  yylhsminor.yy213 = lp_make_binary(ctx, op, yymsp[-2].minor.yy213, yymsp[0].minor.yy213);
+  yylhsminor.yy661 = lp_make_binary(ctx, op, yymsp[-2].minor.yy661, yymsp[0].minor.yy661);
 }
-#line 4835 "lp_parse.c"
-  yymsp[-2].minor.yy213 = yylhsminor.yy213;
+#line 5672 "lp_parse.c"
+  yymsp[-2].minor.yy661 = yylhsminor.yy661;
         break;
-      case 224: /* expr ::= expr between_op expr AND expr */
-#line 952 "lp_parse.y"
+      case 267: /* expr ::= expr between_op expr AND expr */
+#line 1120 "lp_parse.y"
 {
-  yymsp[-4].minor.yy213 = lp_make_between(ctx, yymsp[-4].minor.yy213, yymsp[-2].minor.yy213, yymsp[0].minor.yy213, yymsp[-3].minor.yy144);
+  yymsp[-4].minor.yy661 = lp_make_between(ctx, yymsp[-4].minor.yy661, yymsp[-2].minor.yy661, yymsp[0].minor.yy661, yymsp[-3].minor.yy172);
 }
-#line 4843 "lp_parse.c"
+#line 5680 "lp_parse.c"
         break;
-      case 227: /* expr ::= expr in_op LP exprlist RP */
-#line 960 "lp_parse.y"
+      case 270: /* expr ::= expr in_op LP arglist RP */
+#line 1128 "lp_parse.y"
 {
-  yymsp[-4].minor.yy213 = lp_make_in_list(ctx, yymsp[-4].minor.yy213, yymsp[-1].minor.yy485, yymsp[-3].minor.yy144);
+  yymsp[-4].minor.yy661 = lp_make_in_list(ctx, yymsp[-4].minor.yy661, yymsp[-1].minor.yy241, yymsp[-3].minor.yy172);
 }
-#line 4850 "lp_parse.c"
+#line 5687 "lp_parse.c"
         break;
-      case 228: /* expr ::= LP select RP */
-#line 963 "lp_parse.y"
+      case 271: /* expr ::= LP select RP */
+#line 1131 "lp_parse.y"
 {
-  yymsp[-2].minor.yy213 = lp_make_subquery(ctx, yymsp[-1].minor.yy213);
+  yymsp[-2].minor.yy661 = lp_make_subquery(ctx, yymsp[-1].minor.yy661);
 }
-#line 4857 "lp_parse.c"
+#line 5694 "lp_parse.c"
         break;
-      case 229: /* expr ::= expr in_op LP select RP */
-#line 966 "lp_parse.y"
+      case 272: /* expr ::= expr in_op LP select RP */
+#line 1134 "lp_parse.y"
 {
-  yymsp[-4].minor.yy213 = lp_make_in_select(ctx, yymsp[-4].minor.yy213, yymsp[-1].minor.yy213, yymsp[-3].minor.yy144);
+  yymsp[-4].minor.yy661 = lp_make_in_select(ctx, yymsp[-4].minor.yy661, yymsp[-1].minor.yy661, yymsp[-3].minor.yy172);
 }
-#line 4864 "lp_parse.c"
+#line 5701 "lp_parse.c"
         break;
-      case 230: /* expr ::= expr in_op nm dbnm paren_exprlist */
-#line 969 "lp_parse.y"
+      case 273: /* expr ::= expr in_op nm dbnm paren_exprlist */
+#line 1137 "lp_parse.y"
 {
   /* IN table_name - treat as IN (SELECT * FROM table) */
   LpNode *t = lp_make_from_table(ctx, &yymsp[-2].minor.yy0, yymsp[-1].minor.yy0.n>0?&yymsp[-1].minor.yy0:0, 0);
-  if(yymsp[0].minor.yy485) lp_from_table_set_args(ctx, t, yymsp[0].minor.yy485);
+  if(yymsp[0].minor.yy241) lp_from_table_set_args(ctx, t, yymsp[0].minor.yy241);
   LpNodeList *cols = (LpNodeList*)arena_zeroalloc(ctx->arena, sizeof(LpNodeList));
   LpNode *star = lp_make_result_star(ctx);
   lp_list_append(ctx, cols, star);
   LpNode *sel = lp_make_select(ctx, 0, cols, t, 0, 0, 0, 0, 0);
-  yymsp[-4].minor.yy213 = lp_make_in_select(ctx, yymsp[-4].minor.yy213, sel, yymsp[-3].minor.yy144);
+  yymsp[-4].minor.yy661 = lp_make_in_select(ctx, yymsp[-4].minor.yy661, sel, yymsp[-3].minor.yy172);
 }
-#line 4878 "lp_parse.c"
+#line 5715 "lp_parse.c"
         break;
-      case 231: /* expr ::= EXISTS LP select RP */
-#line 979 "lp_parse.y"
+      case 274: /* expr ::= EXISTS LP select RP */
+#line 1147 "lp_parse.y"
 {
-  yymsp[-3].minor.yy213 = lp_make_exists(ctx, yymsp[-1].minor.yy213);
+  yymsp[-3].minor.yy661 = lp_make_exists(ctx, yymsp[-1].minor.yy661);
 }
-#line 4885 "lp_parse.c"
+#line 5722 "lp_parse.c"
         break;
-      case 232: /* expr ::= CASE case_operand case_exprlist case_else END */
-#line 984 "lp_parse.y"
+      case 275: /* expr ::= CASE case_operand case_exprlist case_else END */
+#line 1152 "lp_parse.y"
 {
-  yymsp[-4].minor.yy213 = lp_make_case(ctx, yymsp[-3].minor.yy213, yymsp[-2].minor.yy485, yymsp[-1].minor.yy213);
+  yymsp[-4].minor.yy661 = lp_make_case(ctx, yymsp[-3].minor.yy661, yymsp[-2].minor.yy241, yymsp[-1].minor.yy661);
 }
-#line 4892 "lp_parse.c"
+#line 5729 "lp_parse.c"
         break;
-      case 233: /* case_exprlist ::= case_exprlist WHEN expr THEN expr */
-#line 988 "lp_parse.y"
+      case 276: /* case_exprlist ::= case_exprlist WHEN expr THEN expr */
+#line 1156 "lp_parse.y"
 {
-  lp_list_append(ctx, yymsp[-4].minor.yy485, yymsp[-2].minor.yy213);
-  lp_list_append(ctx, yymsp[-4].minor.yy485, yymsp[0].minor.yy213);
+  lp_list_append(ctx, yymsp[-4].minor.yy241, yymsp[-2].minor.yy661);
+  lp_list_append(ctx, yymsp[-4].minor.yy241, yymsp[0].minor.yy661);
 }
-#line 4900 "lp_parse.c"
+#line 5737 "lp_parse.c"
         break;
-      case 234: /* case_exprlist ::= WHEN expr THEN expr */
-#line 992 "lp_parse.y"
+      case 277: /* case_exprlist ::= WHEN expr THEN expr */
+#line 1160 "lp_parse.y"
 {
-  yymsp[-3].minor.yy485 = (LpNodeList*)arena_zeroalloc(ctx->arena, sizeof(LpNodeList));
-  lp_list_append(ctx, yymsp[-3].minor.yy485, yymsp[-2].minor.yy213);
-  lp_list_append(ctx, yymsp[-3].minor.yy485, yymsp[0].minor.yy213);
+  yymsp[-3].minor.yy241 = (LpNodeList*)arena_zeroalloc(ctx->arena, sizeof(LpNodeList));
+  lp_list_append(ctx, yymsp[-3].minor.yy241, yymsp[-2].minor.yy661);
+  lp_list_append(ctx, yymsp[-3].minor.yy241, yymsp[0].minor.yy661);
 }
-#line 4909 "lp_parse.c"
+#line 5746 "lp_parse.c"
         break;
-      case 239: /* nexprlist ::= nexprlist COMMA expr */
-      case 312: /* wqlist ::= wqlist COMMA wqitem */ yytestcase(yyruleno==312);
-      case 314: /* windowdefn_list ::= windowdefn_list COMMA windowdefn */ yytestcase(yyruleno==314);
-#line 1010 "lp_parse.y"
+      case 282: /* nexprlist ::= nexprlist COMMA expr */
+      case 355: /* wqlist ::= wqlist COMMA wqitem */ yytestcase(yyruleno==355);
+      case 357: /* windowdefn_list ::= windowdefn_list COMMA windowdefn */ yytestcase(yyruleno==357);
+#line 1178 "lp_parse.y"
 {
-  lp_list_append(ctx, yymsp[-2].minor.yy485, yymsp[0].minor.yy213);
+  lp_list_append(ctx, yymsp[-2].minor.yy241, yymsp[0].minor.yy661);
 }
-#line 4918 "lp_parse.c"
+#line 5755 "lp_parse.c"
         break;
-      case 240: /* nexprlist ::= expr */
-      case 311: /* wqlist ::= wqitem */ yytestcase(yyruleno==311);
-      case 313: /* windowdefn_list ::= windowdefn */ yytestcase(yyruleno==313);
-#line 1013 "lp_parse.y"
+      case 286: /* cmd ::= createkw uniqueflag INDEX ifnotexists nm dbnm ON nm LP sortlist RP where_opt */
+#line 1199 "lp_parse.y"
 {
-  yylhsminor.yy485 = (LpNodeList*)arena_zeroalloc(ctx->arena, sizeof(LpNodeList));
-  lp_list_append(ctx, yylhsminor.yy485, yymsp[0].minor.yy213);
+  ctx->result = lp_make_create_index(ctx, &yymsp[-7].minor.yy0, yymsp[-6].minor.yy0.n>0?&yymsp[-6].minor.yy0:0, &yymsp[-4].minor.yy0, yymsp[-2].minor.yy241, yymsp[-10].minor.yy172, yymsp[-8].minor.yy172, yymsp[0].minor.yy661);
 }
-#line 4928 "lp_parse.c"
-  yymsp[0].minor.yy485 = yylhsminor.yy485;
+#line 5762 "lp_parse.c"
         break;
-      case 243: /* cmd ::= createkw uniqueflag INDEX ifnotexists nm dbnm ON nm LP sortlist RP where_opt */
-#line 1026 "lp_parse.y"
-{
-  ctx->result = lp_make_create_index(ctx, &yymsp[-7].minor.yy0, yymsp[-6].minor.yy0.n>0?&yymsp[-6].minor.yy0:0, &yymsp[-4].minor.yy0, yymsp[-2].minor.yy485, yymsp[-10].minor.yy144, yymsp[-8].minor.yy144, yymsp[0].minor.yy213);
-}
-#line 4936 "lp_parse.c"
-        break;
-      case 248: /* eidlist ::= eidlist COMMA nm collate sortorder */
-#line 1040 "lp_parse.y"
+      case 291: /* eidlist ::= eidlist COMMA nm collate sortorder */
+#line 1213 "lp_parse.y"
 {
   LpNode *n = lp_make_id_node(ctx, &yymsp[-2].minor.yy0);
-  (void)yymsp[-1].minor.yy144; (void)yymsp[0].minor.yy144;
-  lp_list_append(ctx, yymsp[-4].minor.yy485, n);
+  (void)yymsp[-1].minor.yy172; (void)yymsp[0].minor.yy172;
+  lp_list_append(ctx, yymsp[-4].minor.yy241, n);
 }
-#line 4945 "lp_parse.c"
+#line 5771 "lp_parse.c"
         break;
-      case 249: /* eidlist ::= nm collate sortorder */
-#line 1045 "lp_parse.y"
+      case 292: /* eidlist ::= nm collate sortorder */
+#line 1218 "lp_parse.y"
 {
-  yylhsminor.yy485 = (LpNodeList*)arena_zeroalloc(ctx->arena, sizeof(LpNodeList));
+  yylhsminor.yy241 = (LpNodeList*)arena_zeroalloc(ctx->arena, sizeof(LpNodeList));
   LpNode *n = lp_make_id_node(ctx, &yymsp[-2].minor.yy0);
-  (void)yymsp[-1].minor.yy144; (void)yymsp[0].minor.yy144;
-  lp_list_append(ctx, yylhsminor.yy485, n);
+  (void)yymsp[-1].minor.yy172; (void)yymsp[0].minor.yy172;
+  lp_list_append(ctx, yylhsminor.yy241, n);
 }
-#line 4955 "lp_parse.c"
-  yymsp[-2].minor.yy485 = yylhsminor.yy485;
+#line 5781 "lp_parse.c"
+  yymsp[-2].minor.yy241 = yylhsminor.yy241;
         break;
-      case 252: /* cmd ::= DROP INDEX ifexists fullname */
-#line 1058 "lp_parse.y"
+      case 295: /* cmd ::= DROP INDEX ifexists fullname */
+#line 1231 "lp_parse.y"
 {
-  ctx->result = lp_make_drop(ctx, LP_DROP_INDEX, &yymsp[0].minor.yy556.name, &yymsp[0].minor.yy556.schema, yymsp[-1].minor.yy144);
+  ctx->result = lp_make_drop(ctx, LP_DROP_INDEX, &yymsp[0].minor.yy16.name, &yymsp[0].minor.yy16.schema, yymsp[-1].minor.yy172);
 }
-#line 4963 "lp_parse.c"
+#line 5789 "lp_parse.c"
         break;
-      case 253: /* cmd ::= VACUUM vinto */
-#line 1065 "lp_parse.y"
-{ ctx->result = lp_make_vacuum(ctx, 0, yymsp[0].minor.yy213); }
-#line 4968 "lp_parse.c"
+      case 296: /* cmd ::= VACUUM vinto */
+#line 1238 "lp_parse.y"
+{ ctx->result = lp_make_vacuum(ctx, 0, yymsp[0].minor.yy661); }
+#line 5794 "lp_parse.c"
         break;
-      case 254: /* cmd ::= VACUUM nm vinto */
-#line 1066 "lp_parse.y"
-{ ctx->result = lp_make_vacuum(ctx, &yymsp[-1].minor.yy0, yymsp[0].minor.yy213); }
-#line 4973 "lp_parse.c"
+      case 297: /* cmd ::= VACUUM nm vinto */
+#line 1239 "lp_parse.y"
+{ ctx->result = lp_make_vacuum(ctx, &yymsp[-1].minor.yy0, yymsp[0].minor.yy661); }
+#line 5799 "lp_parse.c"
         break;
-      case 257: /* cmd ::= PRAGMA nm dbnm */
-#line 1072 "lp_parse.y"
+      case 300: /* cmd ::= PRAGMA nm dbnm */
+#line 1245 "lp_parse.y"
 { ctx->result = lp_make_pragma(ctx, &yymsp[-1].minor.yy0, yymsp[0].minor.yy0.n>0?&yymsp[0].minor.yy0:0, 0, 0); }
-#line 4978 "lp_parse.c"
+#line 5804 "lp_parse.c"
         break;
-      case 258: /* cmd ::= PRAGMA nm dbnm EQ nmnum */
-#line 1073 "lp_parse.y"
+      case 301: /* cmd ::= PRAGMA nm dbnm EQ nmnum */
+#line 1246 "lp_parse.y"
 { ctx->result = lp_make_pragma(ctx, &yymsp[-3].minor.yy0, yymsp[-2].minor.yy0.n>0?&yymsp[-2].minor.yy0:0, &yymsp[0].minor.yy0, 0); }
-#line 4983 "lp_parse.c"
+#line 5809 "lp_parse.c"
         break;
-      case 259: /* cmd ::= PRAGMA nm dbnm LP nmnum RP */
-#line 1074 "lp_parse.y"
+      case 302: /* cmd ::= PRAGMA nm dbnm LP nmnum RP */
+#line 1247 "lp_parse.y"
 { ctx->result = lp_make_pragma(ctx, &yymsp[-4].minor.yy0, yymsp[-3].minor.yy0.n>0?&yymsp[-3].minor.yy0:0, &yymsp[-1].minor.yy0, 0); }
-#line 4988 "lp_parse.c"
+#line 5814 "lp_parse.c"
         break;
-      case 260: /* cmd ::= PRAGMA nm dbnm EQ minus_num */
-#line 1076 "lp_parse.y"
+      case 303: /* cmd ::= PRAGMA nm dbnm EQ minus_num */
+#line 1249 "lp_parse.y"
 { ctx->result = lp_make_pragma(ctx, &yymsp[-3].minor.yy0, yymsp[-2].minor.yy0.n>0?&yymsp[-2].minor.yy0:0, &yymsp[0].minor.yy0, 1); }
-#line 4993 "lp_parse.c"
+#line 5819 "lp_parse.c"
         break;
-      case 261: /* cmd ::= PRAGMA nm dbnm LP minus_num RP */
-#line 1078 "lp_parse.y"
+      case 304: /* cmd ::= PRAGMA nm dbnm LP minus_num RP */
+#line 1251 "lp_parse.y"
 { ctx->result = lp_make_pragma(ctx, &yymsp[-4].minor.yy0, yymsp[-3].minor.yy0.n>0?&yymsp[-3].minor.yy0:0, &yymsp[-1].minor.yy0, 1); }
-#line 4998 "lp_parse.c"
+#line 5824 "lp_parse.c"
         break;
-      case 264: /* cmd ::= createkw trigger_decl BEGIN trigger_cmd_list END */
-#line 1092 "lp_parse.y"
+      case 307: /* cmd ::= createkw trigger_decl BEGIN trigger_cmd_list END */
+#line 1265 "lp_parse.y"
 {
-  ctx->result = yymsp[-3].minor.yy213;
-  if(yymsp[-3].minor.yy213) yymsp[-3].minor.yy213->u.create_trigger.body = *yymsp[-1].minor.yy485;
+  ctx->result = yymsp[-3].minor.yy661;
+  if(yymsp[-3].minor.yy661) yymsp[-3].minor.yy661->u.create_trigger.body = *yymsp[-1].minor.yy241;
 }
-#line 5006 "lp_parse.c"
+#line 5832 "lp_parse.c"
         break;
-      case 265: /* trigger_decl ::= temp TRIGGER ifnotexists nm dbnm trigger_time trigger_event ON fullname foreach_clause when_clause */
-#line 1100 "lp_parse.y"
+      case 308: /* trigger_decl ::= temp TRIGGER ifnotexists nm dbnm trigger_time trigger_event ON fullname foreach_clause when_clause */
+#line 1273 "lp_parse.y"
 {
   LpNodeList *ucols = (LpNodeList*)arena_zeroalloc(ctx->arena, sizeof(LpNodeList));
-  if(yymsp[-4].minor.yy598.cols) *ucols = *yymsp[-4].minor.yy598.cols;
-  yylhsminor.yy213 = lp_make_create_trigger(ctx, &yymsp[-7].minor.yy0, yymsp[-6].minor.yy0.n>0?&yymsp[-6].minor.yy0:0, yymsp[-10].minor.yy144, yymsp[-8].minor.yy144, yymsp[-5].minor.yy144, yymsp[-4].minor.yy598.event,
-                              &yymsp[-2].minor.yy556.name, ucols, yymsp[0].minor.yy213, 0);
+  if(yymsp[-4].minor.yy46.cols) *ucols = *yymsp[-4].minor.yy46.cols;
+  yylhsminor.yy661 = lp_make_create_trigger(ctx, &yymsp[-7].minor.yy0, yymsp[-6].minor.yy0.n>0?&yymsp[-6].minor.yy0:0, yymsp[-10].minor.yy172, yymsp[-8].minor.yy172, yymsp[-5].minor.yy172, yymsp[-4].minor.yy46.event,
+                              &yymsp[-2].minor.yy16.name, ucols, yymsp[0].minor.yy661, 0);
 }
-#line 5016 "lp_parse.c"
-  yymsp[-10].minor.yy213 = yylhsminor.yy213;
+#line 5842 "lp_parse.c"
+  yymsp[-10].minor.yy661 = yylhsminor.yy661;
         break;
-      case 266: /* trigger_time ::= BEFORE */
-#line 1108 "lp_parse.y"
-{ yymsp[0].minor.yy144 = LP_TRIGGER_BEFORE; }
-#line 5022 "lp_parse.c"
+      case 309: /* trigger_time ::= BEFORE */
+#line 1281 "lp_parse.y"
+{ yymsp[0].minor.yy172 = LP_TRIGGER_BEFORE; }
+#line 5848 "lp_parse.c"
         break;
-      case 267: /* trigger_time ::= AFTER */
-#line 1109 "lp_parse.y"
-{ yymsp[0].minor.yy144 = LP_TRIGGER_AFTER; }
-#line 5027 "lp_parse.c"
+      case 310: /* trigger_time ::= AFTER */
+#line 1282 "lp_parse.y"
+{ yymsp[0].minor.yy172 = LP_TRIGGER_AFTER; }
+#line 5853 "lp_parse.c"
         break;
-      case 268: /* trigger_time ::= INSTEAD OF */
-#line 1110 "lp_parse.y"
-{ yymsp[-1].minor.yy144 = LP_TRIGGER_INSTEAD_OF; }
-#line 5032 "lp_parse.c"
+      case 311: /* trigger_time ::= INSTEAD OF */
+#line 1283 "lp_parse.y"
+{ yymsp[-1].minor.yy172 = LP_TRIGGER_INSTEAD_OF; }
+#line 5858 "lp_parse.c"
         break;
-      case 269: /* trigger_time ::= */
-#line 1111 "lp_parse.y"
-{ yymsp[1].minor.yy144 = LP_TRIGGER_BEFORE; }
-#line 5037 "lp_parse.c"
+      case 312: /* trigger_time ::= */
+#line 1284 "lp_parse.y"
+{ yymsp[1].minor.yy172 = LP_TRIGGER_BEFORE; }
+#line 5863 "lp_parse.c"
         break;
-      case 270: /* trigger_event ::= DELETE */
-#line 1114 "lp_parse.y"
-{yymsp[0].minor.yy598.event = LP_TRIGGER_DELETE; yymsp[0].minor.yy598.cols = 0;}
-#line 5042 "lp_parse.c"
+      case 313: /* trigger_event ::= DELETE */
+#line 1287 "lp_parse.y"
+{yymsp[0].minor.yy46.event = LP_TRIGGER_DELETE; yymsp[0].minor.yy46.cols = 0;}
+#line 5868 "lp_parse.c"
         break;
-      case 271: /* trigger_event ::= INSERT */
-#line 1115 "lp_parse.y"
-{yymsp[0].minor.yy598.event = LP_TRIGGER_INSERT; yymsp[0].minor.yy598.cols = 0;}
-#line 5047 "lp_parse.c"
+      case 314: /* trigger_event ::= INSERT */
+#line 1288 "lp_parse.y"
+{yymsp[0].minor.yy46.event = LP_TRIGGER_INSERT; yymsp[0].minor.yy46.cols = 0;}
+#line 5873 "lp_parse.c"
         break;
-      case 272: /* trigger_event ::= UPDATE */
-#line 1116 "lp_parse.y"
-{yymsp[0].minor.yy598.event = LP_TRIGGER_UPDATE; yymsp[0].minor.yy598.cols = 0;}
-#line 5052 "lp_parse.c"
+      case 315: /* trigger_event ::= UPDATE */
+#line 1289 "lp_parse.y"
+{yymsp[0].minor.yy46.event = LP_TRIGGER_UPDATE; yymsp[0].minor.yy46.cols = 0;}
+#line 5878 "lp_parse.c"
         break;
-      case 273: /* trigger_event ::= UPDATE OF idlist */
-#line 1117 "lp_parse.y"
-{yymsp[-2].minor.yy598.event = LP_TRIGGER_UPDATE; yymsp[-2].minor.yy598.cols = yymsp[0].minor.yy485;}
-#line 5057 "lp_parse.c"
+      case 316: /* trigger_event ::= UPDATE OF idlist */
+#line 1290 "lp_parse.y"
+{yymsp[-2].minor.yy46.event = LP_TRIGGER_UPDATE; yymsp[-2].minor.yy46.cols = yymsp[0].minor.yy241;}
+#line 5883 "lp_parse.c"
         break;
-      case 276: /* trigger_cmd_list ::= trigger_cmd_list trigger_cmd SEMI */
-#line 1127 "lp_parse.y"
+      case 319: /* trigger_cmd_list ::= trigger_cmd_list trigger_cmd SEMI */
+#line 1300 "lp_parse.y"
 {
-  lp_list_append(ctx, yymsp[-2].minor.yy485, yymsp[-1].minor.yy213);
+  lp_list_append(ctx, yymsp[-2].minor.yy241, yymsp[-1].minor.yy661);
 }
-#line 5064 "lp_parse.c"
+#line 5890 "lp_parse.c"
         break;
-      case 277: /* trigger_cmd_list ::= trigger_cmd SEMI */
-#line 1130 "lp_parse.y"
+      case 320: /* trigger_cmd_list ::= trigger_cmd SEMI */
+#line 1303 "lp_parse.y"
 {
-  yylhsminor.yy485 = (LpNodeList*)arena_zeroalloc(ctx->arena, sizeof(LpNodeList));
-  lp_list_append(ctx, yylhsminor.yy485, yymsp[-1].minor.yy213);
+  yylhsminor.yy241 = (LpNodeList*)arena_zeroalloc(ctx->arena, sizeof(LpNodeList));
+  lp_list_append(ctx, yylhsminor.yy241, yymsp[-1].minor.yy661);
 }
-#line 5072 "lp_parse.c"
-  yymsp[-1].minor.yy485 = yylhsminor.yy485;
+#line 5898 "lp_parse.c"
+  yymsp[-1].minor.yy241 = yylhsminor.yy241;
         break;
-      case 278: /* tridxby ::= INDEXED BY nm */
-#line 1136 "lp_parse.y"
+      case 321: /* tridxby ::= INDEXED BY nm */
+#line 1309 "lp_parse.y"
 {
   lp_error(ctx, LP_ERR_SYNTAX, lp_token_end(&yymsp[0].minor.yy0), "%u:%u: INDEXED BY not allowed in triggers", yymsp[0].minor.yy0.pos.line, yymsp[0].minor.yy0.pos.col);
 }
-#line 5080 "lp_parse.c"
+#line 5906 "lp_parse.c"
         break;
-      case 279: /* tridxby ::= NOT INDEXED */
-#line 1139 "lp_parse.y"
+      case 322: /* tridxby ::= NOT INDEXED */
+#line 1312 "lp_parse.y"
 {
   lp_error(ctx, LP_ERR_SYNTAX, ctx->cur_pos, "NOT INDEXED not allowed in triggers");
   /* no specific token to reference here */
 }
-#line 5088 "lp_parse.c"
+#line 5914 "lp_parse.c"
         break;
-      case 280: /* trigger_cmd ::= UPDATE orconf xfullname tridxby SET setlist from where_opt scanpt */
-#line 1147 "lp_parse.y"
+      case 323: /* trigger_cmd ::= UPDATE orconf xfullname tridxby SET setlist from where_opt scanpt */
+#line 1320 "lp_parse.y"
 {
-  LpToken *s = yymsp[-6].minor.yy498.schema.n>0 ? &yymsp[-6].minor.yy498.schema : 0;
-  LpToken *a = yymsp[-6].minor.yy498.alias.n>0 ? &yymsp[-6].minor.yy498.alias : 0;
-  LpNode *upd = lp_make_update(ctx, yymsp[-7].minor.yy144, &yymsp[-6].minor.yy498.name, s, a, yymsp[-3].minor.yy485, yymsp[-2].minor.yy213, yymsp[-1].minor.yy213, 0, 0, 0);
-  yymsp[-8].minor.yy213 = lp_make_trigger_cmd(ctx, upd);
+  LpToken *s = yymsp[-6].minor.yy426.schema.n>0 ? &yymsp[-6].minor.yy426.schema : 0;
+  LpToken *a = yymsp[-6].minor.yy426.alias.n>0 ? &yymsp[-6].minor.yy426.alias : 0;
+  LpNode *upd = lp_make_update(ctx, yymsp[-7].minor.yy172, &yymsp[-6].minor.yy426.name, s, a, yymsp[-3].minor.yy241, yymsp[-2].minor.yy661, yymsp[-1].minor.yy661, 0, 0, 0);
+  yymsp[-8].minor.yy661 = lp_make_trigger_cmd(ctx, upd);
 }
-#line 5098 "lp_parse.c"
+#line 5924 "lp_parse.c"
         break;
-      case 281: /* trigger_cmd ::= scanpt insert_cmd INTO xfullname idlist_opt select upsert scanpt */
-#line 1155 "lp_parse.y"
+      case 324: /* trigger_cmd ::= scanpt insert_cmd INTO xfullname idlist_opt select upsert scanpt */
+#line 1328 "lp_parse.y"
 {
-  LpToken *s = yymsp[-4].minor.yy498.schema.n>0 ? &yymsp[-4].minor.yy498.schema : 0;
-  LpToken *a = yymsp[-4].minor.yy498.alias.n>0 ? &yymsp[-4].minor.yy498.alias : 0;
-  LpNode *ins = lp_make_insert(ctx, yymsp[-6].minor.yy144, &yymsp[-4].minor.yy498.name, s, a, yymsp[-3].minor.yy485, yymsp[-2].minor.yy213,
-                                (yymsp[-1].minor.yy213 && yymsp[-1].minor.yy213->kind==LP_UPSERT)?yymsp[-1].minor.yy213:0, 0);
-  yymsp[-7].minor.yy213 = lp_make_trigger_cmd(ctx, ins);
+  LpToken *s = yymsp[-4].minor.yy426.schema.n>0 ? &yymsp[-4].minor.yy426.schema : 0;
+  LpToken *a = yymsp[-4].minor.yy426.alias.n>0 ? &yymsp[-4].minor.yy426.alias : 0;
+  LpNode *ins = lp_make_insert(ctx, yymsp[-6].minor.yy172, &yymsp[-4].minor.yy426.name, s, a, yymsp[-3].minor.yy241, yymsp[-2].minor.yy661,
+                                (yymsp[-1].minor.yy661 && yymsp[-1].minor.yy661->kind==LP_UPSERT)?yymsp[-1].minor.yy661:0, 0);
+  yymsp[-7].minor.yy661 = lp_make_trigger_cmd(ctx, ins);
 }
-#line 5109 "lp_parse.c"
+#line 5935 "lp_parse.c"
         break;
-      case 282: /* trigger_cmd ::= DELETE FROM xfullname tridxby where_opt scanpt */
-#line 1163 "lp_parse.y"
+      case 325: /* trigger_cmd ::= DELETE FROM xfullname tridxby where_opt scanpt */
+#line 1336 "lp_parse.y"
 {
-  LpToken *s = yymsp[-3].minor.yy498.schema.n>0 ? &yymsp[-3].minor.yy498.schema : 0;
-  LpToken *a = yymsp[-3].minor.yy498.alias.n>0 ? &yymsp[-3].minor.yy498.alias : 0;
-  LpNode *del = lp_make_delete(ctx, &yymsp[-3].minor.yy498.name, s, a, yymsp[-1].minor.yy213, 0, 0, 0);
-  yymsp[-5].minor.yy213 = lp_make_trigger_cmd(ctx, del);
+  LpToken *s = yymsp[-3].minor.yy426.schema.n>0 ? &yymsp[-3].minor.yy426.schema : 0;
+  LpToken *a = yymsp[-3].minor.yy426.alias.n>0 ? &yymsp[-3].minor.yy426.alias : 0;
+  LpNode *del = lp_make_delete(ctx, &yymsp[-3].minor.yy426.name, s, a, yymsp[-1].minor.yy661, 0, 0, 0);
+  yymsp[-5].minor.yy661 = lp_make_trigger_cmd(ctx, del);
 }
-#line 5119 "lp_parse.c"
+#line 5945 "lp_parse.c"
         break;
-      case 283: /* trigger_cmd ::= scanpt select scanpt */
-#line 1170 "lp_parse.y"
+      case 326: /* trigger_cmd ::= scanpt select scanpt */
+#line 1343 "lp_parse.y"
 {
-  yymsp[-2].minor.yy213 = lp_make_trigger_cmd(ctx, yymsp[-1].minor.yy213);
+  yymsp[-2].minor.yy661 = lp_make_trigger_cmd(ctx, yymsp[-1].minor.yy661);
 }
-#line 5126 "lp_parse.c"
+#line 5952 "lp_parse.c"
         break;
-      case 284: /* expr ::= RAISE LP IGNORE RP */
-#line 1175 "lp_parse.y"
+      case 327: /* expr ::= RAISE LP IGNORE RP */
+#line 1348 "lp_parse.y"
 {
-  yymsp[-3].minor.yy213 = lp_make_raise(ctx, LP_RAISE_IGNORE, 0);
+  yymsp[-3].minor.yy661 = lp_make_raise(ctx, LP_RAISE_IGNORE, 0);
 }
-#line 5133 "lp_parse.c"
+#line 5959 "lp_parse.c"
         break;
-      case 285: /* expr ::= RAISE LP raisetype COMMA expr RP */
-#line 1178 "lp_parse.y"
+      case 328: /* expr ::= RAISE LP raisetype COMMA expr RP */
+#line 1351 "lp_parse.y"
 {
-  yymsp[-5].minor.yy213 = lp_make_raise(ctx, yymsp[-3].minor.yy144, yymsp[-1].minor.yy213);
+  yymsp[-5].minor.yy661 = lp_make_raise(ctx, yymsp[-3].minor.yy172, yymsp[-1].minor.yy661);
 }
-#line 5140 "lp_parse.c"
+#line 5966 "lp_parse.c"
         break;
-      case 286: /* raisetype ::= ROLLBACK */
-#line 1183 "lp_parse.y"
-{yymsp[0].minor.yy144 = LP_RAISE_ROLLBACK;}
-#line 5145 "lp_parse.c"
+      case 329: /* raisetype ::= ROLLBACK */
+#line 1356 "lp_parse.y"
+{yymsp[0].minor.yy172 = LP_RAISE_ROLLBACK;}
+#line 5971 "lp_parse.c"
         break;
-      case 287: /* raisetype ::= ABORT */
-#line 1184 "lp_parse.y"
-{yymsp[0].minor.yy144 = LP_RAISE_ABORT;}
-#line 5150 "lp_parse.c"
+      case 330: /* raisetype ::= ABORT */
+#line 1357 "lp_parse.y"
+{yymsp[0].minor.yy172 = LP_RAISE_ABORT;}
+#line 5976 "lp_parse.c"
         break;
-      case 288: /* raisetype ::= FAIL */
-#line 1185 "lp_parse.y"
-{yymsp[0].minor.yy144 = LP_RAISE_FAIL;}
-#line 5155 "lp_parse.c"
+      case 331: /* raisetype ::= FAIL */
+#line 1358 "lp_parse.y"
+{yymsp[0].minor.yy172 = LP_RAISE_FAIL;}
+#line 5981 "lp_parse.c"
         break;
-      case 289: /* cmd ::= DROP TRIGGER ifexists fullname */
-#line 1189 "lp_parse.y"
+      case 332: /* cmd ::= DROP TRIGGER ifexists fullname */
+#line 1362 "lp_parse.y"
 {
-  ctx->result = lp_make_drop(ctx, LP_DROP_TRIGGER, &yymsp[0].minor.yy556.name, &yymsp[0].minor.yy556.schema, yymsp[-1].minor.yy144);
+  ctx->result = lp_make_drop(ctx, LP_DROP_TRIGGER, &yymsp[0].minor.yy16.name, &yymsp[0].minor.yy16.schema, yymsp[-1].minor.yy172);
 }
-#line 5162 "lp_parse.c"
+#line 5988 "lp_parse.c"
         break;
-      case 290: /* cmd ::= ATTACH database_kw_opt expr AS expr key_opt */
-#line 1195 "lp_parse.y"
+      case 333: /* cmd ::= ATTACH database_kw_opt expr AS expr key_opt */
+#line 1368 "lp_parse.y"
 {
-  ctx->result = lp_make_attach(ctx, yymsp[-3].minor.yy213, yymsp[-1].minor.yy213, yymsp[0].minor.yy213);
+  ctx->result = lp_make_attach(ctx, yymsp[-3].minor.yy661, yymsp[-1].minor.yy661, yymsp[0].minor.yy661);
 }
-#line 5169 "lp_parse.c"
+#line 5995 "lp_parse.c"
         break;
-      case 291: /* cmd ::= DETACH database_kw_opt expr */
-#line 1198 "lp_parse.y"
+      case 334: /* cmd ::= DETACH database_kw_opt expr */
+#line 1371 "lp_parse.y"
 {
-  ctx->result = lp_make_detach(ctx, yymsp[0].minor.yy213);
+  ctx->result = lp_make_detach(ctx, yymsp[0].minor.yy661);
 }
-#line 5176 "lp_parse.c"
+#line 6002 "lp_parse.c"
         break;
-      case 294: /* cmd ::= REINDEX */
-#line 1211 "lp_parse.y"
+      case 337: /* cmd ::= REINDEX */
+#line 1384 "lp_parse.y"
 { ctx->result = lp_make_reindex(ctx, 0, 0); }
-#line 5181 "lp_parse.c"
+#line 6007 "lp_parse.c"
         break;
-      case 295: /* cmd ::= REINDEX nm dbnm */
-#line 1212 "lp_parse.y"
+      case 338: /* cmd ::= REINDEX nm dbnm */
+#line 1385 "lp_parse.y"
 { ctx->result = lp_make_reindex(ctx, &yymsp[-1].minor.yy0, yymsp[0].minor.yy0.n>0?&yymsp[0].minor.yy0:0); }
-#line 5186 "lp_parse.c"
+#line 6012 "lp_parse.c"
         break;
-      case 296: /* cmd ::= ANALYZE */
-#line 1216 "lp_parse.y"
+      case 339: /* cmd ::= ANALYZE */
+#line 1389 "lp_parse.y"
 { ctx->result = lp_make_analyze(ctx, 0, 0); }
-#line 5191 "lp_parse.c"
+#line 6017 "lp_parse.c"
         break;
-      case 297: /* cmd ::= ANALYZE nm dbnm */
-#line 1217 "lp_parse.y"
+      case 340: /* cmd ::= ANALYZE nm dbnm */
+#line 1390 "lp_parse.y"
 { ctx->result = lp_make_analyze(ctx, &yymsp[-1].minor.yy0, yymsp[0].minor.yy0.n>0?&yymsp[0].minor.yy0:0); }
-#line 5196 "lp_parse.c"
+#line 6022 "lp_parse.c"
         break;
-      case 298: /* cmd ::= ALTER TABLE fullname RENAME TO nm */
-#line 1221 "lp_parse.y"
+      case 341: /* cmd ::= ALTER TABLE fullname RENAME TO nm */
+#line 1394 "lp_parse.y"
 {
-  ctx->result = lp_make_alter_rename(ctx, &yymsp[-3].minor.yy556.name, yymsp[-3].minor.yy556.schema.n>0?&yymsp[-3].minor.yy556.schema:0, &yymsp[0].minor.yy0);
+  ctx->result = lp_make_alter_rename(ctx, &yymsp[-3].minor.yy16.name, yymsp[-3].minor.yy16.schema.n>0?&yymsp[-3].minor.yy16.schema:0, &yymsp[0].minor.yy0);
 }
-#line 5203 "lp_parse.c"
+#line 6029 "lp_parse.c"
         break;
-      case 299: /* cmd ::= ALTER TABLE fullname ADD kwcolumn_opt columnname carglist */
-#line 1224 "lp_parse.y"
+      case 342: /* cmd ::= ALTER TABLE fullname ADD kwcolumn_opt columnname carglist */
+#line 1397 "lp_parse.y"
 {
   /* The column was added to cur_table via lp_add_column in columnname rule.
   ** We need to package it as an ALTER ADD COLUMN. */
-  ctx->result = lp_make_alter_add_column(ctx, &yymsp[-4].minor.yy556.name, yymsp[-4].minor.yy556.schema.n>0?&yymsp[-4].minor.yy556.schema:0);
+  ctx->result = lp_make_alter_add_column(ctx, &yymsp[-4].minor.yy16.name, yymsp[-4].minor.yy16.schema.n>0?&yymsp[-4].minor.yy16.schema:0);
 }
-#line 5212 "lp_parse.c"
+#line 6038 "lp_parse.c"
         break;
-      case 300: /* cmd ::= ALTER TABLE fullname DROP kwcolumn_opt nm */
-#line 1229 "lp_parse.y"
+      case 343: /* cmd ::= ALTER TABLE fullname DROP kwcolumn_opt nm */
+#line 1402 "lp_parse.y"
 {
-  ctx->result = lp_make_alter_drop_column(ctx, &yymsp[-3].minor.yy556.name, yymsp[-3].minor.yy556.schema.n>0?&yymsp[-3].minor.yy556.schema:0, &yymsp[0].minor.yy0);
+  ctx->result = lp_make_alter_drop_column(ctx, &yymsp[-3].minor.yy16.name, yymsp[-3].minor.yy16.schema.n>0?&yymsp[-3].minor.yy16.schema:0, &yymsp[0].minor.yy0);
 }
-#line 5219 "lp_parse.c"
+#line 6045 "lp_parse.c"
         break;
-      case 301: /* cmd ::= ALTER TABLE fullname RENAME kwcolumn_opt nm TO nm */
-#line 1232 "lp_parse.y"
+      case 344: /* cmd ::= ALTER TABLE fullname RENAME kwcolumn_opt nm TO nm */
+#line 1405 "lp_parse.y"
 {
-  ctx->result = lp_make_alter_rename_column(ctx, &yymsp[-5].minor.yy556.name, yymsp[-5].minor.yy556.schema.n>0?&yymsp[-5].minor.yy556.schema:0, &yymsp[-2].minor.yy0, &yymsp[0].minor.yy0);
+  ctx->result = lp_make_alter_rename_column(ctx, &yymsp[-5].minor.yy16.name, yymsp[-5].minor.yy16.schema.n>0?&yymsp[-5].minor.yy16.schema:0, &yymsp[-2].minor.yy0, &yymsp[0].minor.yy0);
 }
-#line 5226 "lp_parse.c"
+#line 6052 "lp_parse.c"
         break;
-      case 302: /* cmd ::= create_vtab */
-      case 303: /* cmd ::= create_vtab LP vtabarglist RP */ yytestcase(yyruleno==303);
-#line 1241 "lp_parse.y"
+      case 345: /* cmd ::= create_vtab */
+      case 346: /* cmd ::= create_vtab LP vtabarglist RP */ yytestcase(yyruleno==346);
+#line 1414 "lp_parse.y"
 { lp_end_create_table(ctx, 0); }
-#line 5232 "lp_parse.c"
+#line 6058 "lp_parse.c"
         break;
-      case 304: /* create_vtab ::= createkw VIRTUAL TABLE ifnotexists nm dbnm USING nm */
-#line 1244 "lp_parse.y"
+      case 347: /* create_vtab ::= createkw VIRTUAL TABLE ifnotexists nm dbnm USING nm */
+#line 1417 "lp_parse.y"
 {
-  ctx->cur_table = lp_make_create_vtable(ctx, &yymsp[-3].minor.yy0, yymsp[-2].minor.yy0.n>0?&yymsp[-2].minor.yy0:0, &yymsp[0].minor.yy0, yymsp[-4].minor.yy144);
+  ctx->cur_table = lp_make_create_vtable(ctx, &yymsp[-3].minor.yy0, yymsp[-2].minor.yy0.n>0?&yymsp[-2].minor.yy0:0, &yymsp[0].minor.yy0, yymsp[-4].minor.yy172);
 }
-#line 5239 "lp_parse.c"
+#line 6065 "lp_parse.c"
         break;
-      case 305: /* with ::= WITH wqlist */
-#line 1264 "lp_parse.y"
+      case 348: /* with ::= WITH wqlist */
+#line 1437 "lp_parse.y"
 {
-  LpNode *w = lp_make_with(ctx, 0, yymsp[0].minor.yy485);
+  LpNode *w = lp_make_with(ctx, 0, yymsp[0].minor.yy241);
   (void)w; /* WITH is consumed when attached to select */
 }
-#line 5247 "lp_parse.c"
+#line 6073 "lp_parse.c"
         break;
-      case 306: /* with ::= WITH RECURSIVE wqlist */
-#line 1268 "lp_parse.y"
+      case 349: /* with ::= WITH RECURSIVE wqlist */
+#line 1441 "lp_parse.y"
 {
-  LpNode *w = lp_make_with(ctx, 1, yymsp[0].minor.yy485);
+  LpNode *w = lp_make_with(ctx, 1, yymsp[0].minor.yy241);
   (void)w;
 }
-#line 5255 "lp_parse.c"
+#line 6081 "lp_parse.c"
         break;
-      case 307: /* wqas ::= AS */
-#line 1274 "lp_parse.y"
-{yymsp[0].minor.yy144 = LP_MATERIALIZE_ANY;}
-#line 5260 "lp_parse.c"
+      case 350: /* wqas ::= AS */
+#line 1447 "lp_parse.y"
+{yymsp[0].minor.yy172 = LP_MATERIALIZE_ANY;}
+#line 6086 "lp_parse.c"
         break;
-      case 308: /* wqas ::= AS MATERIALIZED */
-#line 1275 "lp_parse.y"
-{yymsp[-1].minor.yy144 = LP_MATERIALIZE_YES;}
-#line 5265 "lp_parse.c"
+      case 351: /* wqas ::= AS MATERIALIZED */
+#line 1448 "lp_parse.y"
+{yymsp[-1].minor.yy172 = LP_MATERIALIZE_YES;}
+#line 6091 "lp_parse.c"
         break;
-      case 309: /* wqas ::= AS NOT MATERIALIZED */
-#line 1276 "lp_parse.y"
-{yymsp[-2].minor.yy144 = LP_MATERIALIZE_NO;}
-#line 5270 "lp_parse.c"
+      case 352: /* wqas ::= AS NOT MATERIALIZED */
+#line 1449 "lp_parse.y"
+{yymsp[-2].minor.yy172 = LP_MATERIALIZE_NO;}
+#line 6096 "lp_parse.c"
         break;
-      case 310: /* wqitem ::= withnm eidlist_opt wqas LP select RP */
-#line 1277 "lp_parse.y"
+      case 353: /* wqitem ::= withnm eidlist_opt wqas LP select RP */
+#line 1450 "lp_parse.y"
 {
-  yylhsminor.yy213 = lp_make_cte(ctx, &yymsp[-5].minor.yy0, yymsp[-4].minor.yy485, yymsp[-1].minor.yy213, yymsp[-3].minor.yy144);
+  yylhsminor.yy661 = lp_make_cte(ctx, &yymsp[-5].minor.yy0, yymsp[-4].minor.yy241, yymsp[-1].minor.yy661, yymsp[-3].minor.yy172);
 }
-#line 5277 "lp_parse.c"
-  yymsp[-5].minor.yy213 = yylhsminor.yy213;
+#line 6103 "lp_parse.c"
+  yymsp[-5].minor.yy661 = yylhsminor.yy661;
         break;
-      case 315: /* windowdefn ::= nm AS LP window RP */
-#line 1301 "lp_parse.y"
+      case 358: /* windowdefn ::= nm AS LP window RP */
+#line 1474 "lp_parse.y"
 {
-  if(yymsp[-1].minor.yy213) {
+  if(yymsp[-1].minor.yy661) {
     char *name = lp_token_str(ctx, &yymsp[-4].minor.yy0);
-    yymsp[-1].minor.yy213->u.window_def.name = name;
+    yymsp[-1].minor.yy661->u.window_def.name = name;
   }
-  yylhsminor.yy213 = yymsp[-1].minor.yy213;
+  yylhsminor.yy661 = yymsp[-1].minor.yy661;
 }
-#line 5289 "lp_parse.c"
-  yymsp[-4].minor.yy213 = yylhsminor.yy213;
+#line 6115 "lp_parse.c"
+  yymsp[-4].minor.yy661 = yylhsminor.yy661;
         break;
-      case 316: /* window ::= PARTITION BY nexprlist orderby_opt frame_opt */
-#line 1324 "lp_parse.y"
+      case 359: /* window ::= PARTITION BY nexprlist orderby_opt frame_opt */
+#line 1497 "lp_parse.y"
 {
-  yymsp[-4].minor.yy213 = lp_make_window_def(ctx, 0, yymsp[-2].minor.yy485, yymsp[-1].minor.yy485, yymsp[0].minor.yy213, 0);
+  yymsp[-4].minor.yy661 = lp_make_window_def(ctx, 0, yymsp[-2].minor.yy241, yymsp[-1].minor.yy241, yymsp[0].minor.yy661, 0);
 }
-#line 5297 "lp_parse.c"
+#line 6123 "lp_parse.c"
         break;
-      case 317: /* window ::= nm PARTITION BY nexprlist orderby_opt frame_opt */
-#line 1327 "lp_parse.y"
+      case 360: /* window ::= nm PARTITION BY nexprlist orderby_opt frame_opt */
+#line 1500 "lp_parse.y"
 {
-  yylhsminor.yy213 = lp_make_window_def(ctx, 0, yymsp[-2].minor.yy485, yymsp[-1].minor.yy485, yymsp[0].minor.yy213, &yymsp[-5].minor.yy0);
+  yylhsminor.yy661 = lp_make_window_def(ctx, 0, yymsp[-2].minor.yy241, yymsp[-1].minor.yy241, yymsp[0].minor.yy661, &yymsp[-5].minor.yy0);
 }
-#line 5304 "lp_parse.c"
-  yymsp[-5].minor.yy213 = yylhsminor.yy213;
+#line 6130 "lp_parse.c"
+  yymsp[-5].minor.yy661 = yylhsminor.yy661;
         break;
-      case 318: /* window ::= ORDER BY sortlist frame_opt */
-#line 1330 "lp_parse.y"
+      case 361: /* window ::= ORDER BY sortlist frame_opt */
+#line 1503 "lp_parse.y"
 {
-  yymsp[-3].minor.yy213 = lp_make_window_def(ctx, 0, 0, yymsp[-1].minor.yy485, yymsp[0].minor.yy213, 0);
+  yymsp[-3].minor.yy661 = lp_make_window_def(ctx, 0, 0, yymsp[-1].minor.yy241, yymsp[0].minor.yy661, 0);
 }
-#line 5312 "lp_parse.c"
+#line 6138 "lp_parse.c"
         break;
-      case 319: /* window ::= nm ORDER BY sortlist frame_opt */
-#line 1333 "lp_parse.y"
+      case 362: /* window ::= nm ORDER BY sortlist frame_opt */
+#line 1506 "lp_parse.y"
 {
-  yylhsminor.yy213 = lp_make_window_def(ctx, 0, 0, yymsp[-1].minor.yy485, yymsp[0].minor.yy213, &yymsp[-4].minor.yy0);
+  yylhsminor.yy661 = lp_make_window_def(ctx, 0, 0, yymsp[-1].minor.yy241, yymsp[0].minor.yy661, &yymsp[-4].minor.yy0);
 }
-#line 5319 "lp_parse.c"
-  yymsp[-4].minor.yy213 = yylhsminor.yy213;
+#line 6145 "lp_parse.c"
+  yymsp[-4].minor.yy661 = yylhsminor.yy661;
         break;
-      case 320: /* window ::= frame_opt */
-#line 1336 "lp_parse.y"
+      case 363: /* window ::= frame_opt */
+#line 1509 "lp_parse.y"
 {
-  yylhsminor.yy213 = lp_make_window_def(ctx, 0, 0, 0, yymsp[0].minor.yy213, 0);
+  yylhsminor.yy661 = lp_make_window_def(ctx, 0, 0, 0, yymsp[0].minor.yy661, 0);
 }
-#line 5327 "lp_parse.c"
-  yymsp[0].minor.yy213 = yylhsminor.yy213;
+#line 6153 "lp_parse.c"
+  yymsp[0].minor.yy661 = yylhsminor.yy661;
         break;
-      case 321: /* window ::= nm frame_opt */
-#line 1339 "lp_parse.y"
+      case 364: /* window ::= nm frame_opt */
+#line 1512 "lp_parse.y"
 {
-  yylhsminor.yy213 = lp_make_window_def(ctx, 0, 0, 0, yymsp[0].minor.yy213, &yymsp[-1].minor.yy0);
+  yylhsminor.yy661 = lp_make_window_def(ctx, 0, 0, 0, yymsp[0].minor.yy661, &yymsp[-1].minor.yy0);
 }
-#line 5335 "lp_parse.c"
-  yymsp[-1].minor.yy213 = yylhsminor.yy213;
+#line 6161 "lp_parse.c"
+  yymsp[-1].minor.yy661 = yylhsminor.yy661;
         break;
-      case 322: /* frame_opt ::= */
-#line 1343 "lp_parse.y"
+      case 365: /* frame_opt ::= */
+#line 1516 "lp_parse.y"
 {
   LpNode *s = lp_make_frame_bound(ctx, LP_BOUND_UNBOUNDED_PRECEDING, 0);
   LpNode *e = lp_make_frame_bound(ctx, LP_BOUND_CURRENT_ROW, 0);
-  yymsp[1].minor.yy213 = lp_make_window_frame(ctx, LP_FRAME_RANGE, s, e, LP_EXCLUDE_NONE);
+  yymsp[1].minor.yy661 = lp_make_window_frame(ctx, LP_FRAME_RANGE, s, e, LP_EXCLUDE_NONE);
 }
-#line 5345 "lp_parse.c"
+#line 6171 "lp_parse.c"
         break;
-      case 323: /* frame_opt ::= range_or_rows frame_bound_s frame_exclude_opt */
-#line 1348 "lp_parse.y"
+      case 366: /* frame_opt ::= range_or_rows frame_bound_s frame_exclude_opt */
+#line 1521 "lp_parse.y"
 {
-  LpNode *s = lp_make_frame_bound(ctx, yymsp[-1].minor.yy376.type, yymsp[-1].minor.yy376.expr);
+  LpNode *s = lp_make_frame_bound(ctx, yymsp[-1].minor.yy424.type, yymsp[-1].minor.yy424.expr);
   LpNode *e = lp_make_frame_bound(ctx, LP_BOUND_CURRENT_ROW, 0);
-  yylhsminor.yy213 = lp_make_window_frame(ctx, yymsp[-2].minor.yy144, s, e, yymsp[0].minor.yy144);
+  yylhsminor.yy661 = lp_make_window_frame(ctx, yymsp[-2].minor.yy172, s, e, yymsp[0].minor.yy172);
 }
-#line 5354 "lp_parse.c"
-  yymsp[-2].minor.yy213 = yylhsminor.yy213;
+#line 6180 "lp_parse.c"
+  yymsp[-2].minor.yy661 = yylhsminor.yy661;
         break;
-      case 324: /* frame_opt ::= range_or_rows BETWEEN frame_bound_s AND frame_bound_e frame_exclude_opt */
-#line 1354 "lp_parse.y"
+      case 367: /* frame_opt ::= range_or_rows BETWEEN frame_bound_s AND frame_bound_e frame_exclude_opt */
+#line 1527 "lp_parse.y"
 {
-  LpNode *s = lp_make_frame_bound(ctx, yymsp[-3].minor.yy376.type, yymsp[-3].minor.yy376.expr);
-  LpNode *e = lp_make_frame_bound(ctx, yymsp[-1].minor.yy376.type, yymsp[-1].minor.yy376.expr);
-  yylhsminor.yy213 = lp_make_window_frame(ctx, yymsp[-5].minor.yy144, s, e, yymsp[0].minor.yy144);
+  LpNode *s = lp_make_frame_bound(ctx, yymsp[-3].minor.yy424.type, yymsp[-3].minor.yy424.expr);
+  LpNode *e = lp_make_frame_bound(ctx, yymsp[-1].minor.yy424.type, yymsp[-1].minor.yy424.expr);
+  yylhsminor.yy661 = lp_make_window_frame(ctx, yymsp[-5].minor.yy172, s, e, yymsp[0].minor.yy172);
 }
-#line 5364 "lp_parse.c"
-  yymsp[-5].minor.yy213 = yylhsminor.yy213;
+#line 6190 "lp_parse.c"
+  yymsp[-5].minor.yy661 = yylhsminor.yy661;
         break;
-      case 325: /* range_or_rows ::= RANGE */
-#line 1360 "lp_parse.y"
-{yymsp[0].minor.yy144 = LP_FRAME_RANGE;}
-#line 5370 "lp_parse.c"
+      case 368: /* range_or_rows ::= RANGE */
+#line 1533 "lp_parse.y"
+{yymsp[0].minor.yy172 = LP_FRAME_RANGE;}
+#line 6196 "lp_parse.c"
         break;
-      case 326: /* range_or_rows ::= ROWS */
-#line 1361 "lp_parse.y"
-{yymsp[0].minor.yy144 = LP_FRAME_ROWS;}
-#line 5375 "lp_parse.c"
+      case 369: /* range_or_rows ::= ROWS */
+#line 1534 "lp_parse.y"
+{yymsp[0].minor.yy172 = LP_FRAME_ROWS;}
+#line 6201 "lp_parse.c"
         break;
-      case 327: /* range_or_rows ::= GROUPS */
-#line 1362 "lp_parse.y"
-{yymsp[0].minor.yy144 = LP_FRAME_GROUPS;}
-#line 5380 "lp_parse.c"
+      case 370: /* range_or_rows ::= GROUPS */
+#line 1535 "lp_parse.y"
+{yymsp[0].minor.yy172 = LP_FRAME_GROUPS;}
+#line 6206 "lp_parse.c"
         break;
-      case 328: /* frame_bound_s ::= frame_bound */
-      case 330: /* frame_bound_e ::= frame_bound */ yytestcase(yyruleno==330);
-#line 1364 "lp_parse.y"
-{yylhsminor.yy376 = yymsp[0].minor.yy376;}
-#line 5386 "lp_parse.c"
-  yymsp[0].minor.yy376 = yylhsminor.yy376;
+      case 371: /* frame_bound_s ::= frame_bound */
+      case 373: /* frame_bound_e ::= frame_bound */ yytestcase(yyruleno==373);
+#line 1537 "lp_parse.y"
+{yylhsminor.yy424 = yymsp[0].minor.yy424;}
+#line 6212 "lp_parse.c"
+  yymsp[0].minor.yy424 = yylhsminor.yy424;
         break;
-      case 329: /* frame_bound_s ::= UNBOUNDED PRECEDING */
-#line 1365 "lp_parse.y"
-{yymsp[-1].minor.yy376.type = LP_BOUND_UNBOUNDED_PRECEDING; yymsp[-1].minor.yy376.expr = 0;}
-#line 5392 "lp_parse.c"
+      case 372: /* frame_bound_s ::= UNBOUNDED PRECEDING */
+#line 1538 "lp_parse.y"
+{yymsp[-1].minor.yy424.type = LP_BOUND_UNBOUNDED_PRECEDING; yymsp[-1].minor.yy424.expr = 0;}
+#line 6218 "lp_parse.c"
         break;
-      case 331: /* frame_bound_e ::= UNBOUNDED FOLLOWING */
-#line 1367 "lp_parse.y"
-{yymsp[-1].minor.yy376.type = LP_BOUND_UNBOUNDED_FOLLOWING; yymsp[-1].minor.yy376.expr = 0;}
-#line 5397 "lp_parse.c"
+      case 374: /* frame_bound_e ::= UNBOUNDED FOLLOWING */
+#line 1540 "lp_parse.y"
+{yymsp[-1].minor.yy424.type = LP_BOUND_UNBOUNDED_FOLLOWING; yymsp[-1].minor.yy424.expr = 0;}
+#line 6223 "lp_parse.c"
         break;
-      case 332: /* frame_bound ::= expr PRECEDING */
-#line 1369 "lp_parse.y"
-{yylhsminor.yy376.type = LP_BOUND_PRECEDING; yylhsminor.yy376.expr = yymsp[-1].minor.yy213;}
-#line 5402 "lp_parse.c"
-  yymsp[-1].minor.yy376 = yylhsminor.yy376;
+      case 375: /* frame_bound ::= expr PRECEDING */
+#line 1542 "lp_parse.y"
+{yylhsminor.yy424.type = LP_BOUND_PRECEDING; yylhsminor.yy424.expr = yymsp[-1].minor.yy661;}
+#line 6228 "lp_parse.c"
+  yymsp[-1].minor.yy424 = yylhsminor.yy424;
         break;
-      case 333: /* frame_bound ::= expr FOLLOWING */
-#line 1370 "lp_parse.y"
-{yylhsminor.yy376.type = LP_BOUND_FOLLOWING; yylhsminor.yy376.expr = yymsp[-1].minor.yy213;}
-#line 5408 "lp_parse.c"
-  yymsp[-1].minor.yy376 = yylhsminor.yy376;
+      case 376: /* frame_bound ::= expr FOLLOWING */
+#line 1543 "lp_parse.y"
+{yylhsminor.yy424.type = LP_BOUND_FOLLOWING; yylhsminor.yy424.expr = yymsp[-1].minor.yy661;}
+#line 6234 "lp_parse.c"
+  yymsp[-1].minor.yy424 = yylhsminor.yy424;
         break;
-      case 334: /* frame_bound ::= CURRENT ROW */
-#line 1371 "lp_parse.y"
-{yymsp[-1].minor.yy376.type = LP_BOUND_CURRENT_ROW; yymsp[-1].minor.yy376.expr = 0;}
-#line 5414 "lp_parse.c"
+      case 377: /* frame_bound ::= CURRENT ROW */
+#line 1544 "lp_parse.y"
+{yymsp[-1].minor.yy424.type = LP_BOUND_CURRENT_ROW; yymsp[-1].minor.yy424.expr = 0;}
+#line 6240 "lp_parse.c"
         break;
-      case 335: /* frame_exclude_opt ::= */
-#line 1374 "lp_parse.y"
-{yymsp[1].minor.yy144 = LP_EXCLUDE_NONE;}
-#line 5419 "lp_parse.c"
+      case 378: /* frame_exclude_opt ::= */
+#line 1547 "lp_parse.y"
+{yymsp[1].minor.yy172 = LP_EXCLUDE_NONE;}
+#line 6245 "lp_parse.c"
         break;
-      case 337: /* frame_exclude ::= NO OTHERS */
-#line 1378 "lp_parse.y"
-{yymsp[-1].minor.yy144 = LP_EXCLUDE_NO_OTHERS;}
-#line 5424 "lp_parse.c"
+      case 380: /* frame_exclude ::= NO OTHERS */
+#line 1551 "lp_parse.y"
+{yymsp[-1].minor.yy172 = LP_EXCLUDE_NO_OTHERS;}
+#line 6250 "lp_parse.c"
         break;
-      case 338: /* frame_exclude ::= CURRENT ROW */
-#line 1379 "lp_parse.y"
-{yymsp[-1].minor.yy144 = LP_EXCLUDE_CURRENT_ROW;}
-#line 5429 "lp_parse.c"
+      case 381: /* frame_exclude ::= CURRENT ROW */
+#line 1552 "lp_parse.y"
+{yymsp[-1].minor.yy172 = LP_EXCLUDE_CURRENT_ROW;}
+#line 6255 "lp_parse.c"
         break;
-      case 339: /* frame_exclude ::= GROUP */
-#line 1380 "lp_parse.y"
-{yymsp[0].minor.yy144 = LP_EXCLUDE_GROUP;}
-#line 5434 "lp_parse.c"
+      case 382: /* frame_exclude ::= GROUP */
+#line 1553 "lp_parse.y"
+{yymsp[0].minor.yy172 = LP_EXCLUDE_GROUP;}
+#line 6260 "lp_parse.c"
         break;
-      case 340: /* frame_exclude ::= TIES */
-#line 1381 "lp_parse.y"
-{yymsp[0].minor.yy144 = LP_EXCLUDE_TIES;}
-#line 5439 "lp_parse.c"
+      case 383: /* frame_exclude ::= TIES */
+#line 1554 "lp_parse.y"
+{yymsp[0].minor.yy172 = LP_EXCLUDE_TIES;}
+#line 6265 "lp_parse.c"
         break;
-      case 342: /* filter_over ::= filter_clause over_clause */
-#line 1386 "lp_parse.y"
+      case 385: /* filter_over ::= filter_clause over_clause */
+#line 1559 "lp_parse.y"
 {
-  yylhsminor.yy213 = yymsp[0].minor.yy213;
-  ctx->pending_filter = yymsp[-1].minor.yy213;
+  yylhsminor.yy661 = yymsp[0].minor.yy661;
+  ctx->pending_filter = yymsp[-1].minor.yy661;
 }
-#line 5447 "lp_parse.c"
-  yymsp[-1].minor.yy213 = yylhsminor.yy213;
+#line 6273 "lp_parse.c"
+  yymsp[-1].minor.yy661 = yylhsminor.yy661;
         break;
-      case 343: /* filter_over ::= over_clause */
-#line 1390 "lp_parse.y"
+      case 386: /* filter_over ::= over_clause */
+#line 1563 "lp_parse.y"
 {
   ctx->pending_filter = 0;
 }
-#line 5455 "lp_parse.c"
+#line 6281 "lp_parse.c"
         break;
-      case 344: /* filter_over ::= filter_clause */
-#line 1393 "lp_parse.y"
+      case 387: /* filter_over ::= filter_clause */
+#line 1566 "lp_parse.y"
 {
-  yylhsminor.yy213 = 0;
-  ctx->pending_filter = yymsp[0].minor.yy213;
+  yylhsminor.yy661 = 0;
+  ctx->pending_filter = yymsp[0].minor.yy661;
 }
-#line 5463 "lp_parse.c"
-  yymsp[0].minor.yy213 = yylhsminor.yy213;
+#line 6289 "lp_parse.c"
+  yymsp[0].minor.yy661 = yylhsminor.yy661;
         break;
-      case 345: /* over_clause ::= OVER LP window RP */
-#line 1398 "lp_parse.y"
-{ yymsp[-3].minor.yy213 = yymsp[-1].minor.yy213; }
-#line 5469 "lp_parse.c"
+      case 388: /* over_clause ::= OVER LP window RP */
+#line 1571 "lp_parse.y"
+{ yymsp[-3].minor.yy661 = yymsp[-1].minor.yy661; }
+#line 6295 "lp_parse.c"
         break;
-      case 346: /* over_clause ::= OVER nm */
-#line 1399 "lp_parse.y"
+      case 389: /* over_clause ::= OVER nm */
+#line 1572 "lp_parse.y"
 {
-  yymsp[-1].minor.yy213 = lp_make_window_ref(ctx, &yymsp[0].minor.yy0);
+  yymsp[-1].minor.yy661 = lp_make_window_ref(ctx, &yymsp[0].minor.yy0);
 }
-#line 5476 "lp_parse.c"
+#line 6302 "lp_parse.c"
         break;
-      case 347: /* filter_clause ::= FILTER LP WHERE expr RP */
-#line 1403 "lp_parse.y"
-{ yymsp[-4].minor.yy213 = yymsp[-1].minor.yy213; }
-#line 5481 "lp_parse.c"
+      case 390: /* filter_clause ::= FILTER LP WHERE expr RP */
+#line 1576 "lp_parse.y"
+{ yymsp[-4].minor.yy661 = yymsp[-1].minor.yy661; }
+#line 6307 "lp_parse.c"
         break;
-      case 348: /* term ::= QNUMBER */
-#line 1425 "lp_parse.y"
+      case 391: /* expr ::= TRY_CAST LP expr AS typetoken RP */
+#line 1602 "lp_parse.y"
 {
-  /* Quoted number - treat as regular number */
-  yylhsminor.yy213 = lp_make_literal_int(ctx, &yymsp[0].minor.yy0);
+  yymsp[-5].minor.yy661 = lp_make_try_cast(ctx, yymsp[-3].minor.yy661, &yymsp[-1].minor.yy0);
 }
-#line 5489 "lp_parse.c"
-  yymsp[0].minor.yy213 = yylhsminor.yy213;
+#line 6314 "lp_parse.c"
+        break;
+      case 392: /* expr ::= POSITION LP expr POSITION_IN expr RP */
+#line 1606 "lp_parse.y"
+{
+  yylhsminor.yy661 = lp_make_named_call(ctx, &yymsp[-5].minor.yy0, "strpos", yymsp[-1].minor.yy661, yymsp[-3].minor.yy661, NULL);
+}
+#line 6321 "lp_parse.c"
+  yymsp[-5].minor.yy661 = yylhsminor.yy661;
+        break;
+      case 393: /* expr ::= EXTRACT LP nm FROM expr RP */
+#line 1610 "lp_parse.y"
+{
+  yylhsminor.yy661 = lp_make_named_call(ctx, &yymsp[-5].minor.yy0, "date_part", lp_make_literal_string(ctx, &yymsp[-3].minor.yy0), yymsp[-1].minor.yy661, NULL);
+}
+#line 6329 "lp_parse.c"
+  yymsp[-5].minor.yy661 = yylhsminor.yy661;
+        break;
+      case 394: /* expr ::= SUBSTRING LP expr FROM expr RP */
+#line 1614 "lp_parse.y"
+{
+  yylhsminor.yy661 = lp_make_named_call(ctx, &yymsp[-5].minor.yy0, NULL, yymsp[-3].minor.yy661, yymsp[-1].minor.yy661, NULL);
+}
+#line 6337 "lp_parse.c"
+  yymsp[-5].minor.yy661 = yylhsminor.yy661;
+        break;
+      case 395: /* expr ::= SUBSTRING LP expr FROM expr FOR expr RP */
+#line 1617 "lp_parse.y"
+{
+  yylhsminor.yy661 = lp_make_named_call(ctx, &yymsp[-7].minor.yy0, NULL, yymsp[-5].minor.yy661, yymsp[-3].minor.yy661, yymsp[-1].minor.yy661);
+}
+#line 6345 "lp_parse.c"
+  yymsp[-7].minor.yy661 = yylhsminor.yy661;
+        break;
+      case 396: /* expr ::= SUBSTRING LP expr FOR expr RP */
+#line 1620 "lp_parse.y"
+{
+  LpToken one = yymsp[-5].minor.yy0;
+  one.z = "1";
+  one.n = 1;
+  yylhsminor.yy661 = lp_make_named_call(ctx, &yymsp[-5].minor.yy0, NULL, yymsp[-3].minor.yy661, lp_make_literal_int(ctx, &one), yymsp[-1].minor.yy661);
+}
+#line 6356 "lp_parse.c"
+  yymsp[-5].minor.yy661 = yylhsminor.yy661;
+        break;
+      case 397: /* expr ::= SUBSTRING LP arglist RP */
+#line 1627 "lp_parse.y"
+{
+  yylhsminor.yy661 = lp_make_function(ctx, &yymsp[-3].minor.yy0, yymsp[-1].minor.yy241, 0);
+}
+#line 6364 "lp_parse.c"
+  yymsp[-3].minor.yy661 = yylhsminor.yy661;
+        break;
+      case 398: /* term ::= QNUMBER */
+#line 1631 "lp_parse.y"
+{
+  /* yylhsminor.yy661 number with digit separators (`1_000`, `1_000.5`, `1e1_0`) is the number without them. */
+  yylhsminor.yy661 = lp_make_qnumber(ctx, &yymsp[0].minor.yy0);
+}
+#line 6373 "lp_parse.c"
+  yymsp[0].minor.yy661 = yylhsminor.yy661;
+        break;
+      case 399: /* term ::= TYPED_LIT STRING */
+#line 1638 "lp_parse.y"
+{
+  yylhsminor.yy661 = lp_make_typed_literal(ctx, &yymsp[-1].minor.yy0, &yymsp[0].minor.yy0);
+}
+#line 6381 "lp_parse.c"
+  yymsp[-1].minor.yy661 = yylhsminor.yy661;
+        break;
+      case 400: /* interval_prec ::= */
+#line 1643 "lp_parse.y"
+{ yymsp[1].minor.yy172 = 0; }
+#line 6387 "lp_parse.c"
+        break;
+      case 401: /* interval_prec ::= LP INTEGER RP */
+#line 1644 "lp_parse.y"
+{ yymsp[-2].minor.yy172 = 1; }
+#line 6392 "lp_parse.c"
+        break;
+      case 402: /* term ::= INTERVAL STRING */
+#line 1646 "lp_parse.y"
+{
+  yylhsminor.yy661 = lp_make_interval(ctx, &yymsp[-1].minor.yy0, lp_make_literal_string(ctx, &yymsp[0].minor.yy0), 0);
+}
+#line 6399 "lp_parse.c"
+  yymsp[-1].minor.yy661 = yylhsminor.yy661;
+        break;
+      case 403: /* term ::= INTERVAL STRING INTERVAL_UNIT interval_prec */
+#line 1649 "lp_parse.y"
+{
+  yylhsminor.yy661 = lp_make_interval(ctx, &yymsp[-3].minor.yy0, lp_make_literal_string(ctx, &yymsp[-2].minor.yy0), &yymsp[-1].minor.yy0);
+}
+#line 6407 "lp_parse.c"
+  yymsp[-3].minor.yy661 = yylhsminor.yy661;
+        break;
+      case 404: /* term ::= INTERVAL INTEGER INTERVAL_UNIT interval_prec */
+#line 1652 "lp_parse.y"
+{
+  yylhsminor.yy661 = lp_make_interval(ctx, &yymsp[-3].minor.yy0, lp_make_literal_int(ctx, &yymsp[-2].minor.yy0), &yymsp[-1].minor.yy0);
+}
+#line 6415 "lp_parse.c"
+  yymsp[-3].minor.yy661 = yylhsminor.yy661;
+        break;
+      case 405: /* term ::= INTERVAL FLOAT INTERVAL_UNIT interval_prec */
+#line 1655 "lp_parse.y"
+{
+  yylhsminor.yy661 = lp_make_interval(ctx, &yymsp[-3].minor.yy0, lp_make_literal_float(ctx, &yymsp[-2].minor.yy0), &yymsp[-1].minor.yy0);
+}
+#line 6423 "lp_parse.c"
+  yymsp[-3].minor.yy661 = yylhsminor.yy661;
+        break;
+      case 406: /* term ::= INTERVAL QNUMBER INTERVAL_UNIT interval_prec */
+#line 1658 "lp_parse.y"
+{
+  yylhsminor.yy661 = lp_make_interval(ctx, &yymsp[-3].minor.yy0, lp_make_qnumber(ctx, &yymsp[-2].minor.yy0), &yymsp[-1].minor.yy0);
+}
+#line 6431 "lp_parse.c"
+  yymsp[-3].minor.yy661 = yylhsminor.yy661;
+        break;
+      case 407: /* term ::= INTERVAL LP expr RP INTERVAL_UNIT interval_prec */
+#line 1661 "lp_parse.y"
+{
+  yylhsminor.yy661 = lp_make_interval(ctx, &yymsp[-5].minor.yy0, yymsp[-3].minor.yy661, &yymsp[-1].minor.yy0);
+}
+#line 6439 "lp_parse.c"
+  yymsp[-5].minor.yy661 = yylhsminor.yy661;
+        break;
+      case 408: /* cast_type ::= ID|STRING PRECISION */
+#line 1669 "lp_parse.y"
+{
+  yymsp[-1].minor.yy0.z = "DOUBLE PRECISION";
+  yymsp[-1].minor.yy0.n = 16;
+}
+#line 6448 "lp_parse.c"
+        break;
+      case 411: /* expr ::= expr CAST_OP cast_type */
+#line 1679 "lp_parse.y"
+{
+  yylhsminor.yy661 = lp_make_cast(ctx, yymsp[-2].minor.yy661, &yymsp[0].minor.yy0);
+}
+#line 6455 "lp_parse.c"
+  yymsp[-2].minor.yy661 = yylhsminor.yy661;
         break;
       default:
-      /* (349) input ::= cmdlist */ yytestcase(yyruleno==349);
-      /* (350) cmdlist ::= cmdlist ecmd */ yytestcase(yyruleno==350);
-      /* (351) cmdlist ::= ecmd (OPTIMIZED OUT) */ assert(yyruleno!=351);
-      /* (352) ecmd ::= SEMI */ yytestcase(yyruleno==352);
-      /* (353) ecmd ::= explain cmdx SEMI (NEVER REDUCES) */ assert(yyruleno!=353);
-      /* (354) trans_opt ::= */ yytestcase(yyruleno==354);
-      /* (355) trans_opt ::= TRANSACTION */ yytestcase(yyruleno==355);
-      /* (356) trans_opt ::= TRANSACTION nm */ yytestcase(yyruleno==356);
-      /* (357) savepoint_opt ::= SAVEPOINT */ yytestcase(yyruleno==357);
-      /* (358) savepoint_opt ::= */ yytestcase(yyruleno==358);
-      /* (359) cmd ::= create_table create_table_args */ yytestcase(yyruleno==359);
-      /* (360) createkw ::= CREATE */ yytestcase(yyruleno==360);
-      /* (361) table_option_set ::= table_option (OPTIMIZED OUT) */ assert(yyruleno!=361);
-      /* (362) columnlist ::= columnlist COMMA columnname carglist */ yytestcase(yyruleno==362);
-      /* (363) columnlist ::= columnname carglist */ yytestcase(yyruleno==363);
-      /* (364) nm ::= ID|INDEXED|JOIN_KW */ yytestcase(yyruleno==364);
-      /* (365) nm ::= STRING */ yytestcase(yyruleno==365);
-      /* (366) typetoken ::= typename */ yytestcase(yyruleno==366);
-      /* (367) typename ::= ID|STRING */ yytestcase(yyruleno==367);
-      /* (368) signed ::= plus_num (OPTIMIZED OUT) */ assert(yyruleno!=368);
-      /* (369) signed ::= minus_num (OPTIMIZED OUT) */ assert(yyruleno!=369);
-      /* (370) carglist ::= carglist ccons */ yytestcase(yyruleno==370);
-      /* (371) carglist ::= */ yytestcase(yyruleno==371);
-      /* (372) ccons ::= GENERATED ALWAYS AS generated */ yytestcase(yyruleno==372);
-      /* (373) ccons ::= AS generated */ yytestcase(yyruleno==373);
-      /* (374) conslist_opt ::= COMMA conslist */ yytestcase(yyruleno==374);
-      /* (375) conslist ::= conslist tconscomma tcons */ yytestcase(yyruleno==375);
-      /* (376) conslist ::= tcons (OPTIMIZED OUT) */ assert(yyruleno!=376);
-      /* (377) tconscomma ::= */ yytestcase(yyruleno==377);
-      /* (378) defer_subclause_opt ::= defer_subclause (OPTIMIZED OUT) */ assert(yyruleno!=378);
-      /* (379) resolvetype ::= raisetype (OPTIMIZED OUT) */ assert(yyruleno!=379);
-      /* (380) select ::= selectnowith */ yytestcase(yyruleno==380);
-      /* (381) selectnowith ::= oneselect (OPTIMIZED OUT) */ assert(yyruleno!=381);
-      /* (382) oneselect ::= values */ yytestcase(yyruleno==382);
-      /* (383) oneselect ::= mvalues */ yytestcase(yyruleno==383);
-      /* (384) sclp ::= selcollist COMMA */ yytestcase(yyruleno==384);
-      /* (385) as ::= ID|STRING */ yytestcase(yyruleno==385);
-      /* (386) indexed_opt ::= indexed_by (OPTIMIZED OUT) */ assert(yyruleno!=386);
-      /* (387) expr ::= term (OPTIMIZED OUT) */ assert(yyruleno!=387);
-      /* (388) likeop ::= LIKE_KW|MATCH */ yytestcase(yyruleno==388);
-      /* (389) case_operand ::= expr */ yytestcase(yyruleno==389);
-      /* (390) exprlist ::= nexprlist */ yytestcase(yyruleno==390);
-      /* (391) nmnum ::= plus_num (OPTIMIZED OUT) */ assert(yyruleno!=391);
-      /* (392) nmnum ::= nm (OPTIMIZED OUT) */ assert(yyruleno!=392);
-      /* (393) nmnum ::= ON */ yytestcase(yyruleno==393);
-      /* (394) nmnum ::= DELETE */ yytestcase(yyruleno==394);
-      /* (395) nmnum ::= DEFAULT */ yytestcase(yyruleno==395);
-      /* (396) plus_num ::= INTEGER|FLOAT */ yytestcase(yyruleno==396);
-      /* (397) foreach_clause ::= */ yytestcase(yyruleno==397);
-      /* (398) foreach_clause ::= FOR EACH ROW */ yytestcase(yyruleno==398);
-      /* (399) tridxby ::= */ yytestcase(yyruleno==399);
-      /* (400) database_kw_opt ::= DATABASE */ yytestcase(yyruleno==400);
-      /* (401) database_kw_opt ::= */ yytestcase(yyruleno==401);
-      /* (402) kwcolumn_opt ::= */ yytestcase(yyruleno==402);
-      /* (403) kwcolumn_opt ::= COLUMNKW */ yytestcase(yyruleno==403);
-      /* (404) vtabarglist ::= vtabarg */ yytestcase(yyruleno==404);
-      /* (405) vtabarglist ::= vtabarglist COMMA vtabarg */ yytestcase(yyruleno==405);
-      /* (406) vtabarg ::= */ yytestcase(yyruleno==406);
-      /* (407) vtabarg ::= vtabarg vtabargtoken */ yytestcase(yyruleno==407);
-      /* (408) vtabargtoken ::= ANY */ yytestcase(yyruleno==408);
-      /* (409) vtabargtoken ::= lp anylist RP */ yytestcase(yyruleno==409);
-      /* (410) lp ::= LP */ yytestcase(yyruleno==410);
-      /* (411) anylist ::= */ yytestcase(yyruleno==411);
-      /* (412) anylist ::= anylist LP anylist RP */ yytestcase(yyruleno==412);
-      /* (413) anylist ::= anylist ANY */ yytestcase(yyruleno==413);
-      /* (414) with ::= */ yytestcase(yyruleno==414);
-      /* (415) withnm ::= nm (OPTIMIZED OUT) */ assert(yyruleno!=415);
+      /* (412) input ::= cmdlist */ yytestcase(yyruleno==412);
+      /* (413) cmdlist ::= cmdlist ecmd */ yytestcase(yyruleno==413);
+      /* (414) cmdlist ::= ecmd (OPTIMIZED OUT) */ assert(yyruleno!=414);
+      /* (415) ecmd ::= SEMI */ yytestcase(yyruleno==415);
+      /* (416) ecmd ::= explain cmdx SEMI (NEVER REDUCES) */ assert(yyruleno!=416);
+      /* (417) trans_opt ::= */ yytestcase(yyruleno==417);
+      /* (418) trans_opt ::= TRANSACTION */ yytestcase(yyruleno==418);
+      /* (419) trans_opt ::= TRANSACTION nm */ yytestcase(yyruleno==419);
+      /* (420) savepoint_opt ::= SAVEPOINT */ yytestcase(yyruleno==420);
+      /* (421) savepoint_opt ::= */ yytestcase(yyruleno==421);
+      /* (422) cmd ::= create_table create_table_args */ yytestcase(yyruleno==422);
+      /* (423) createkw ::= CREATE */ yytestcase(yyruleno==423);
+      /* (424) table_option_set ::= table_option (OPTIMIZED OUT) */ assert(yyruleno!=424);
+      /* (425) columnlist ::= columnlist COMMA columnname carglist */ yytestcase(yyruleno==425);
+      /* (426) columnlist ::= columnname carglist */ yytestcase(yyruleno==426);
+      /* (427) nm ::= ID|INDEXED|JOIN_KW */ yytestcase(yyruleno==427);
+      /* (428) nm ::= STRING */ yytestcase(yyruleno==428);
+      /* (429) typetoken ::= typename */ yytestcase(yyruleno==429);
+      /* (430) typename ::= ID|STRING */ yytestcase(yyruleno==430);
+      /* (431) signed ::= plus_num (OPTIMIZED OUT) */ assert(yyruleno!=431);
+      /* (432) signed ::= minus_num (OPTIMIZED OUT) */ assert(yyruleno!=432);
+      /* (433) carglist ::= carglist ccons */ yytestcase(yyruleno==433);
+      /* (434) carglist ::= */ yytestcase(yyruleno==434);
+      /* (435) ccons ::= GENERATED ALWAYS AS generated */ yytestcase(yyruleno==435);
+      /* (436) ccons ::= AS generated */ yytestcase(yyruleno==436);
+      /* (437) conslist_opt ::= COMMA conslist */ yytestcase(yyruleno==437);
+      /* (438) conslist ::= conslist tconscomma tcons */ yytestcase(yyruleno==438);
+      /* (439) conslist ::= tcons (OPTIMIZED OUT) */ assert(yyruleno!=439);
+      /* (440) tconscomma ::= */ yytestcase(yyruleno==440);
+      /* (441) defer_subclause_opt ::= defer_subclause (OPTIMIZED OUT) */ assert(yyruleno!=441);
+      /* (442) resolvetype ::= raisetype (OPTIMIZED OUT) */ assert(yyruleno!=442);
+      /* (443) select ::= selectnowith */ yytestcase(yyruleno==443);
+      /* (444) selectnowith ::= selectintersect */ yytestcase(yyruleno==444);
+      /* (445) selectintersect ::= oneselect (OPTIMIZED OUT) */ assert(yyruleno!=445);
+      /* (446) oneselect ::= values */ yytestcase(yyruleno==446);
+      /* (447) oneselect ::= mvalues */ yytestcase(yyruleno==447);
+      /* (448) sclp ::= selcollist COMMA */ yytestcase(yyruleno==448);
+      /* (449) as ::= ID|STRING */ yytestcase(yyruleno==449);
+      /* (450) indexed_opt ::= indexed_by (OPTIMIZED OUT) */ assert(yyruleno!=450);
+      /* (451) group_comma ::= COMMA */ yytestcase(yyruleno==451);
+      /* (452) group_comma ::= LAST_COMMA */ yytestcase(yyruleno==452);
+      /* (453) expr ::= term (OPTIMIZED OUT) */ assert(yyruleno!=453);
+      /* (454) set ::= expr */ yytestcase(yyruleno==454);
+      /* (455) likeop ::= LIKE_KW|MATCH */ yytestcase(yyruleno==455);
+      /* (456) case_operand ::= expr */ yytestcase(yyruleno==456);
+      /* (457) exprlist ::= nexprlist */ yytestcase(yyruleno==457);
+      /* (458) arglist ::= exprlist */ yytestcase(yyruleno==458);
+      /* (459) arglist ::= nexprlist LAST_COMMA */ yytestcase(yyruleno==459);
+      /* (460) nmnum ::= plus_num (OPTIMIZED OUT) */ assert(yyruleno!=460);
+      /* (461) nmnum ::= nm (OPTIMIZED OUT) */ assert(yyruleno!=461);
+      /* (462) nmnum ::= ON */ yytestcase(yyruleno==462);
+      /* (463) nmnum ::= DELETE */ yytestcase(yyruleno==463);
+      /* (464) nmnum ::= DEFAULT */ yytestcase(yyruleno==464);
+      /* (465) plus_num ::= INTEGER|FLOAT */ yytestcase(yyruleno==465);
+      /* (466) foreach_clause ::= */ yytestcase(yyruleno==466);
+      /* (467) foreach_clause ::= FOR EACH ROW */ yytestcase(yyruleno==467);
+      /* (468) tridxby ::= */ yytestcase(yyruleno==468);
+      /* (469) database_kw_opt ::= DATABASE */ yytestcase(yyruleno==469);
+      /* (470) database_kw_opt ::= */ yytestcase(yyruleno==470);
+      /* (471) kwcolumn_opt ::= */ yytestcase(yyruleno==471);
+      /* (472) kwcolumn_opt ::= COLUMNKW */ yytestcase(yyruleno==472);
+      /* (473) vtabarglist ::= vtabarg */ yytestcase(yyruleno==473);
+      /* (474) vtabarglist ::= vtabarglist COMMA vtabarg */ yytestcase(yyruleno==474);
+      /* (475) vtabarg ::= */ yytestcase(yyruleno==475);
+      /* (476) vtabarg ::= vtabarg vtabargtoken */ yytestcase(yyruleno==476);
+      /* (477) vtabargtoken ::= ANY */ yytestcase(yyruleno==477);
+      /* (478) vtabargtoken ::= lp anylist RP */ yytestcase(yyruleno==478);
+      /* (479) lp ::= LP */ yytestcase(yyruleno==479);
+      /* (480) anylist ::= */ yytestcase(yyruleno==480);
+      /* (481) anylist ::= anylist LP anylist RP */ yytestcase(yyruleno==481);
+      /* (482) anylist ::= anylist ANY */ yytestcase(yyruleno==482);
+      /* (483) with ::= */ yytestcase(yyruleno==483);
+      /* (484) withnm ::= nm (OPTIMIZED OUT) */ assert(yyruleno!=484);
+      /* (485) cast_type ::= ID|STRING */ yytestcase(yyruleno==485);
         break;
 /********** End reduce actions ************************************************/
   };
@@ -5619,17 +6591,8 @@ static void yy_syntax_error(
 #line 27 "lp_parse.y"
 
   UNUSED_PARAMETER(yymajor);
-  if( TOKEN.z[0] ){
-    LpSrcPos end = TOKEN.pos;
-    end.col += TOKEN.n;
-    end.offset += TOKEN.n;
-    lp_error(ctx, LP_ERR_SYNTAX, end, "%u:%u: near \"%.*s\": syntax error",
-             TOKEN.pos.line, TOKEN.pos.col, TOKEN.n, TOKEN.z);
-  }else{
-    lp_error(ctx, LP_ERR_INCOMPLETE, ctx->cur_pos, "%u:%u: incomplete input",
-             ctx->cur_pos.line, ctx->cur_pos.col);
-  }
-#line 5632 "lp_parse.c"
+  lp_unexpected(ctx, TOKEN);
+#line 6596 "lp_parse.c"
 /************ End %syntax_error code ******************************************/
   lp_ParserARG_STORE /* Suppress warning about unused %extra_argument variable */
   lp_ParserCTX_STORE

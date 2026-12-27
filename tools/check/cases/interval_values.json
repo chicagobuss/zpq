@@ -1,0 +1,244 @@
+{
+  "fixtures": [
+    {
+      "name": "iv_tbl",
+      "copy": "COPY (SELECT * FROM (VALUES (1, INTERVAL 256 DAY, INTERVAL 20 DAY, 'a'), (2, INTERVAL 20 DAY, INTERVAL 1 MONTH, 'a'), (3, INTERVAL 1 MONTH, INTERVAL 30 DAY, 'b'), (4, INTERVAL 30 DAY, NULL, 'b'), (5, NULL, INTERVAL 5 HOUR, 'c'), (6, INTERVAL '1 year 2 months 3 days 4 hours', INTERVAL 1 DAY, 'c')) AS t(id, iv, iv2, g)) TO '{path}' (FORMAT PARQUET)"
+    },
+    {
+      "name": "iv_r_uniq",
+      "copy": "COPY (SELECT * FROM (VALUES (1, INTERVAL 10 DAY, 'r1'), (2, INTERVAL 256 DAY, 'r2'), (3, INTERVAL 20 DAY, 'r3'), (4, NULL, 'r4'), (5, INTERVAL 1 MONTH, 'r5'), (6, INTERVAL 30 DAY, 'r6')) AS t(id, riv, tag)) TO '{path}' (FORMAT PARQUET)"
+    },
+    {
+      "name": "iv_r_dup",
+      "copy": "COPY (SELECT * FROM (VALUES (1, INTERVAL 10 DAY, 'd1a'), (1, INTERVAL 20 DAY, 'd1b'), (2, INTERVAL 256 DAY, 'd2'), (3, NULL, 'd3')) AS t(id, riv, tag)) TO '{path}' (FORMAT PARQUET)"
+    }
+  ],
+  "cases": [
+    {
+      "id": "interval:select-star",
+      "fixture": "iv_tbl",
+      "axes": [{"jobs": 1}, {"jobs": 16}],
+      "cli": ["query", "--query", "SELECT * FROM '{path}'", "-o", "{out}"],
+      "oracle": {"compare": "answer", "sql": "SELECT * FROM '{path}'"}
+    },
+    {
+      "id": "interval:select-limit",
+      "fixture": "iv_tbl",
+      "axes": [{"jobs": 1}, {"jobs": 16}],
+      "cli": ["query", "--query", "SELECT id, iv FROM '{path}' ORDER BY id LIMIT 4", "-o", "{out}"],
+      "oracle": {"compare": "answer", "sql": "SELECT id, iv FROM '{path}' ORDER BY id LIMIT 4", "order": [{"column": "id", "desc": false}]}
+    },
+    {
+      "id": "interval:select-bare-limit",
+      "fixture": "iv_tbl",
+      "axes": [{"jobs": 1}, {"jobs": 16}],
+      "cli": ["query", "--query", "SELECT iv FROM '{path}' LIMIT 3", "-o", "{out}"],
+      "oracle": {"compare": "answer", "sql": "SELECT iv FROM '{path}' LIMIT 3"}
+    },
+    {
+      "id": "interval:count-and-nulls",
+      "fixture": "iv_tbl",
+      "axes": [{"jobs": 1}, {"jobs": 16}],
+      "cli": ["query", "--query", "SELECT count(*) AS total, count(iv) AS non_null, count(iv2) AS non_null2 FROM '{path}'", "-o", "{out}"],
+      "oracle": {"compare": "answer", "sql": "SELECT count(*) AS total, count(iv) AS non_null, count(iv2) AS non_null2 FROM '{path}'"}
+    },
+    {
+      "id": "interval:where-is-null",
+      "fixture": "iv_tbl",
+      "axes": [{"jobs": 1}, {"jobs": 16}],
+      "cli": ["query", "--query", "SELECT id, iv FROM '{path}' WHERE iv IS NULL ORDER BY id", "-o", "{out}"],
+      "oracle": {"compare": "answer", "sql": "SELECT id, iv FROM '{path}' WHERE iv IS NULL ORDER BY id"}
+    },
+    {
+      "id": "interval:where-is-not-null",
+      "fixture": "iv_tbl",
+      "axes": [{"jobs": 1}, {"jobs": 16}],
+      "cli": ["query", "--query", "SELECT id, iv FROM '{path}' WHERE iv IS NOT NULL ORDER BY id", "-o", "{out}"],
+      "oracle": {"compare": "answer", "sql": "SELECT id, iv FROM '{path}' WHERE iv IS NOT NULL ORDER BY id"}
+    },
+    {
+      "id": "interval:grouped-count",
+      "fixture": "iv_tbl",
+      "axes": [{"jobs": 1}, {"jobs": 16}],
+      "cli": ["query", "--query", "SELECT g, count(iv) AS n FROM '{path}' GROUP BY g ORDER BY g", "-o", "{out}"],
+      "oracle": {"compare": "answer", "sql": "SELECT g, count(iv) AS n FROM '{path}' GROUP BY g ORDER BY g"}
+    },
+    {
+      "id": "interval:join-n1-carry",
+      "fixture": "iv_tbl",
+      "axes": [{"jobs": 1}, {"jobs": 16}],
+      "cli": ["query", "--query", "SELECT L.id, L.iv, R.riv, R.tag FROM '{path}' L JOIN '{fixture:iv_r_uniq}' R ON L.id = R.id ORDER BY L.id", "-o", "{out}"],
+      "oracle": {"compare": "answer", "sql": "SELECT L.id, L.iv, R.riv, R.tag FROM '{path}' L JOIN '{fixture:iv_r_uniq}' R ON L.id = R.id ORDER BY L.id"}
+    },
+    {
+      "id": "interval:join-hash-carry",
+      "fixture": "iv_tbl",
+      "axes": [{"jobs": 1}, {"jobs": 16}],
+      "cli": ["query", "--query", "SELECT L.id, L.iv, R.riv, R.tag FROM '{path}' L JOIN '{fixture:iv_r_dup}' R ON L.id = R.id ORDER BY L.id, R.tag", "-o", "{out}"],
+      "oracle": {"compare": "answer", "sql": "SELECT L.id, L.iv, R.riv, R.tag FROM '{path}' L JOIN '{fixture:iv_r_dup}' R ON L.id = R.id ORDER BY L.id, R.tag"}
+    },
+    {
+      "id": "interval:refuse:order-by",
+      "fixture": "iv_tbl",
+      "cli": ["query", "--query", "SELECT id, iv FROM '{path}' ORDER BY iv", "--summary=json"],
+      "refuse": {"error": "TypeMismatch", "diag": "ORDER BY INTERVAL", "exit": 2}
+    },
+    {
+      "id": "interval:refuse:order-by-pos",
+      "fixture": "iv_tbl",
+      "cli": ["query", "--query", "SELECT iv FROM '{path}' ORDER BY 1", "--summary=json"],
+      "refuse": {"error": "TypeMismatch", "diag": "ORDER BY INTERVAL", "exit": 2}
+    },
+    {
+      "id": "interval:refuse:join-n1-order-by-j22b",
+      "fixture": "iv_tbl",
+      "cli": ["query", "--query", "SELECT L.id FROM '{path}' L JOIN '{fixture:iv_r_uniq}' R ON L.id = R.id ORDER BY L.iv", "--summary=json"],
+      "refuse": {"error": "TypeMismatch", "diag": "INTERVAL", "exit": 2}
+    },
+    {"id": "interval:refuse:join-n1-order-by-build", "fixture": "iv_tbl", "cli": ["query", "--query", "SELECT L.id FROM '{path}' L JOIN '{fixture:iv_r_uniq}' R ON L.id = R.id ORDER BY R.riv", "--summary=json"], "refuse": {"error": "TypeMismatch", "diag": "INTERVAL values can only be selected, counted, or checked for NULL", "exit": 2}},
+    {"id": "interval:refuse:join-hash-order-by-j22", "fixture": "iv_tbl", "cli": ["query", "--query", "SELECT L.id, L.iv FROM '{path}' L JOIN '{fixture:iv_r_dup}' R ON L.id = R.id ORDER BY L.iv", "--summary=json"], "refuse": {"error": "TypeMismatch", "diag": "INTERVAL values can only be selected, counted, or checked for NULL", "exit": 2}},
+    {"id": "interval:refuse:join-key", "fixture": "iv_tbl", "cli": ["query", "--query", "SELECT L.id FROM '{path}' L JOIN '{fixture:iv_r_uniq}' R ON L.iv = R.riv"], "refuse": {"error": "exit 2", "diag": "the join's key", "exit": 2}},
+    {
+      "id": "interval:refuse:group-by",
+      "fixture": "iv_tbl",
+      "cli": ["query", "--query", "SELECT iv, count(*) AS n FROM '{path}' GROUP BY iv", "--summary=json"],
+      "refuse": {"error": "TypeMismatch", "diag": "INTERVAL", "exit": 2}
+    },
+    {
+      "id": "interval:refuse:distinct",
+      "fixture": "iv_tbl",
+      "cli": ["query", "--query", "SELECT DISTINCT iv FROM '{path}'", "--summary=json"],
+      "refuse": {"error": "TypeMismatch", "diag": "INTERVAL", "exit": 2}
+    },
+    {
+      "id": "interval:refuse:where-col-cmp",
+      "fixture": "iv_tbl",
+      "cli": ["query", "--query", "SELECT id FROM '{path}' WHERE iv < iv2", "--summary=json"],
+      "refuse": {"error": "TypeMismatch", "diag": "INTERVAL < INTERVAL", "exit": 2}
+    },
+    {
+      "id": "interval:refuse:where-lit-eq",
+      "fixture": "iv_tbl",
+      "cli": ["query", "--query", "SELECT id FROM '{path}' WHERE iv = '20 days'", "--summary=json"],
+      "refuse": {"error": "TypeMismatch", "diag": "INTERVAL", "exit": 2}
+    },
+    {
+      "id": "interval:refuse:where-in",
+      "fixture": "iv_tbl",
+      "cli": ["query", "--query", "SELECT id FROM '{path}' WHERE iv IN ('20 days', '30 days')", "--summary=json"],
+      "refuse": {"error": "TypeMismatch", "diag": "INTERVAL", "exit": 2}
+    },
+    {
+      "id": "interval:refuse:where-between",
+      "fixture": "iv_tbl",
+      "cli": ["query", "--query", "SELECT id FROM '{path}' WHERE iv BETWEEN '1 day' AND '30 days'", "--summary=json"],
+      "refuse": {"error": "TypeMismatch", "diag": "INTERVAL", "exit": 2}
+    },
+    {
+      "id": "interval:refuse:where-like",
+      "fixture": "iv_tbl",
+      "cli": ["query", "--query", "SELECT id FROM '{path}' WHERE iv LIKE '2%'", "--summary=json"],
+      "refuse": {"error": "UnsupportedType", "diag": "INTERVAL", "exit": 2}
+    },
+    {
+      "id": "interval:refuse:min",
+      "fixture": "iv_tbl",
+      "cli": ["query", "--query", "SELECT min(iv) AS lo FROM '{path}'", "--summary=json"],
+      "refuse": {"error": "TypeMismatch", "diag": "min(INTERVAL)", "exit": 2}
+    },
+    {
+      "id": "interval:refuse:max",
+      "fixture": "iv_tbl",
+      "cli": ["query", "--query", "SELECT max(iv) AS hi FROM '{path}'", "--summary=json"],
+      "refuse": {"error": "TypeMismatch", "diag": "max(INTERVAL)", "exit": 2}
+    },
+    {
+      "id": "interval:refuse:count-distinct",
+      "fixture": "iv_tbl",
+      "cli": ["query", "--query", "SELECT count(DISTINCT iv) AS cd FROM '{path}'", "--summary=json"],
+      "refuse": {"error": "TypeMismatch", "diag": "count_distinct(INTERVAL)", "exit": 2}
+    },
+    {
+      "id": "interval:refuse:approx-count-distinct",
+      "fixture": "iv_tbl",
+      "cli": ["query", "--query", "SELECT approx_count_distinct(iv) AS d FROM '{path}'", "--summary=json"],
+      "refuse": {"error": "TypeMismatch", "diag": "approx_count_distinct(INTERVAL)", "exit": 2}
+    },
+    {
+      "id": "interval:refuse:arg-max-order",
+      "fixture": "iv_tbl",
+      "cli": ["query", "--query", "SELECT arg_max(id, iv) AS v FROM '{path}'", "--summary=json"],
+      "refuse": {"error": "TypeMismatch", "diag": "INTERVAL", "exit": 2}
+    },
+    {
+      "id": "interval:refuse:string-agg",
+      "fixture": "iv_tbl",
+      "cli": ["query", "--query", "SELECT string_agg(iv, ',') AS v FROM '{path}'", "--summary=json"],
+      "refuse": {"error": "TypeMismatch", "diag": "string_agg(INTERVAL", "exit": 2}
+    },
+    {
+      "id": "interval:refuse:coalesce",
+      "fixture": "iv_tbl",
+      "cli": ["query", "--query", "SELECT coalesce(iv, iv2) AS v FROM '{path}'", "--summary=json"],
+      "refuse": {"error": "TypeMismatch", "diag": "coalesce(INTERVAL, INTERVAL)", "exit": 2}
+    },
+    {
+      "id": "interval:refuse:coalesce-null",
+      "fixture": "iv_tbl",
+      "cli": ["query", "--query", "SELECT coalesce(iv, NULL) AS v FROM '{path}'", "--summary=json"],
+      "refuse": {"error": "TypeMismatch", "diag": "coalesce(INTERVAL", "exit": 2}
+    },
+    {
+      "id": "interval:refuse:case",
+      "fixture": "iv_tbl",
+      "cli": ["query", "--query", "SELECT CASE WHEN id > 1 THEN iv ELSE iv2 END AS v FROM '{path}'", "--summary=json"],
+      "refuse": {"error": "TypeMismatch", "diag": "CASE with INTERVAL", "exit": 2}
+    },
+    {
+      "id": "interval:refuse:least",
+      "fixture": "iv_tbl",
+      "cli": ["query", "--query", "SELECT least(iv, iv2) AS v FROM '{path}'", "--summary=json"],
+      "refuse": {"error": "TypeMismatch", "diag": "least(INTERVAL, INTERVAL)", "exit": 2}
+    },
+    {
+      "id": "interval:refuse:nullif",
+      "fixture": "iv_tbl",
+      "cli": ["query", "--query", "SELECT nullif(iv, iv2) AS v FROM '{path}'", "--summary=json"],
+      "refuse": {"error": "TypeMismatch", "diag": "INTERVAL", "exit": 2}
+    },
+    {
+      "id": "interval:refuse:cast-varchar",
+      "fixture": "iv_tbl",
+      "cli": ["query", "--query", "SELECT CAST(iv AS VARCHAR) AS v FROM '{path}'", "--summary=json"],
+      "refuse": {"error": "TypeMismatch", "diag": "CAST(INTERVAL AS VARCHAR)", "exit": 2}
+    },
+    {
+      "id": "interval:refuse:upper",
+      "fixture": "iv_tbl",
+      "cli": ["query", "--query", "SELECT upper(iv) AS v FROM '{path}'", "--summary=json"],
+      "refuse": {"error": "TypeMismatch", "diag": "upper(INTERVAL)", "exit": 2}
+    },
+    {
+      "id": "interval:refuse:concat",
+      "fixture": "iv_tbl",
+      "cli": ["query", "--query", "SELECT iv || 'x' AS v FROM '{path}'", "--summary=json"],
+      "refuse": {"error": "TypeMismatch", "diag": "INTERVAL || 'x'", "exit": 2}
+    },
+    {
+      "id": "interval:refuse:window",
+      "fixture": "iv_tbl",
+      "cli": ["query", "--query", "SELECT id, lag(iv) OVER (ORDER BY id) AS v FROM '{path}'", "--summary=json"],
+      "refuse": {"error": "TypeMismatch", "diag": "INTERVAL values can only be selected, counted, or checked for NULL", "exit": 2}
+    },
+    {
+      "id": "interval:refuse:cte-window",
+      "fixture": "iv_tbl",
+      "cli": ["query", "--query", "WITH w AS (SELECT id, iv FROM '{path}') SELECT id, lag(iv) OVER (ORDER BY id) AS v FROM w", "--summary=json"],
+      "refuse": {"error": "TypeMismatch", "diag": "INTERVAL values can only be selected, counted, or checked for NULL", "exit": 2}
+    },
+    {"id": "interval:refuse:window-order", "fixture": "iv_tbl", "cli": ["query", "--query", "SELECT id, rank() OVER (ORDER BY iv) AS r FROM '{path}'", "--summary=json"], "refuse": {"error": "TypeMismatch", "diag": "ORDER BY INTERVAL", "exit": 2}},
+    {"id": "interval:refuse:window-partition", "fixture": "iv_tbl", "cli": ["query", "--query", "SELECT id FROM '{path}' QUALIFY row_number() OVER (PARTITION BY g, iv ORDER BY id) = 1", "--summary=json"], "refuse": {"error": "TypeMismatch", "diag": "PARTITION BY INTERVAL", "exit": 2}},
+    {"id": "interval:refuse:window-shared-order", "fixture": "iv_tbl", "cli": ["query", "--query", "SELECT rank() OVER (ORDER BY id) AS r, count(*) OVER (ORDER BY iv ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS n FROM '{path}'", "--summary=json"], "refuse": {"error": "TypeMismatch", "diag": "ORDER BY INTERVAL", "exit": 2}},
+    {"id": "interval:window-count", "fixture": "iv_tbl", "sql": "SELECT id, count(iv) OVER (PARTITION BY g ORDER BY id) AS n FROM '{path}' ORDER BY id", "axes": [{"jobs": 1}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT id, count(iv) OVER (PARTITION BY g ORDER BY id) AS n FROM '{path}' ORDER BY id"}}
+  ]
+}

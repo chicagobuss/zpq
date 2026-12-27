@@ -1,5 +1,5 @@
 {
-  "fixtures": [{"name": "unsigned", "path": "ci/fixtures/parquet/unsigned_order.parquet"}, {"name": "deprecated", "path": "ci/fixtures/parquet/deprecated_stats.parquet"}, {"name": "column_order", "path": "ci/fixtures/parquet/column_order.parquet"}, {"name": "nan", "path": "ci/fixtures/parquet/nan_stats.parquet"}],
+  "fixtures": [{"name": "unsigned", "path": "ci/fixtures/parquet/unsigned_order.parquet"}, {"name": "deprecated", "path": "ci/fixtures/parquet/deprecated_stats.parquet"}, {"name": "column_order", "path": "ci/fixtures/parquet/column_order.parquet"}, {"name": "reencoded", "zpq": ["query", "{fixture:column_order}", "--filter", "i > -1", "-o", "{path}"]}, {"name": "nan", "path": "ci/fixtures/parquet/nan_stats.parquet"}],
   "cases": [
     {"id": "stats:u_all:jsonl", "fixture": "unsigned", "emit": "rows", "oracle": {"compare": "stats_rows"}},
     {"id": "stats:u_all:parquet", "fixture": "unsigned", "emit": "copy", "oracle": {"compare": "stats_rows"}},
@@ -70,8 +70,8 @@
     {"id": "stats:output_orders:reencode", "fixture": "unsigned", "query": {"filter": "u32 >= 2147483648"}, "emit": "copy", "oracle": {"orders": "reencode", "compare": "orders"}},
     {"id": "stats:output_orders:bytecopy", "fixture": "unsigned", "emit": "copy", "oracle": {"orders": "bytecopy", "compare": "orders"}},
     {"id": "stats:output_orders:project", "fixture": "unsigned", "query": {"columns": ["u32", "u64"]}, "emit": "copy", "oracle": {"orders": "project", "compare": "orders"}},
-    {"id": "stats:output_orders:string", "fixture": "deprecated", "query": {"filter": "i > 0"}, "emit": "copy", "oracle": {"orders": "string", "compare": "orders"}},
-    {"id": "stats:output_orders:mixed", "fixture": "column_order", "emit": "mixed_orders", "oracle": {"orders": "mixed", "compare": "orders"}},
+    {"id": "stats:output_orders:string", "fixture": "deprecated", "query": {"filter": "i != 2"}, "emit": "copy", "oracle": {"orders": "string", "compare": "orders"}},
+    {"id": "stats:output_orders:mixed", "fixture": "column_order", "cli": ["query", "{path}", "{fixture:reencoded}", "-o", "{out}"], "oracle": {"orders": "mixed", "compare": "orders"}},
     {"id": "stats:select_u64_arith", "fixture": "unsigned", "query": {"select": "u64 + 1 AS x"}, "emit": "rows", "refuse": {"error": "Unsigned64Operand", "diag": "UINT64"}}
   ]
 }

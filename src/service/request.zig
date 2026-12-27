@@ -4,12 +4,13 @@
 //! such as `mode`. They are skipped by the scanner, never built, so a large one costs no memory.
 
 const std = @import("std");
-const RowGroupRange = @import("zpq").engine.RowGroupRange;
+pub const RowGroupRange = @import("zpq").engine.Piece.Span;
 
+/// The version of all that a coordinator of 0.6 sends: a plan as the nested JSON of `syntax.Query`, a preparation, a
+/// partial aggregate.
 pub const plan_version = 1;
-/// `partial_aggregate`: the worker prepares the aggregate itself and answers its partial with what the coordinator
-/// merges by and checks (`handler.zig`); its inputs and query ride in the `partial` object.
-pub const partial_version = 1;
+/// The version of a join's share that a coordinator of 0.6 sends.
+pub const partial_version = 2;
 pub const Operation = enum {
     query,
     capabilities,
@@ -17,10 +18,163 @@ pub const Operation = enum {
     partial_aggregate,
     partial_join_aggregate,
     partial_aligned_join_aggregate,
+    /// One worker's groups of a query that many of them answer together, as our own coordinator asks for them (`Part`).
+    partial,
+    /// What there is to split of such a query.
+    prepare_partial,
+
+    pub fn isPart(self: Operation) bool {
+        return self == .partial or self == .prepare_partial;
+    }
+    /// One worker's share as a coordinator of 0.6 asks for it.
     pub fn isPartial(self: Operation) bool {
         return self == .partial_aggregate or self == .partial_join_aggregate or self == .partial_aligned_join_aggregate;
     }
 };
+
+/// The version of `Part` and of what is answered to it.
+pub const part_version = 1;
+
+/// The query of a `partial` or `prepare_partial`, and which part of it the worker has.
+pub const Part = struct {
+    round: [16]u8,
+    options: @import("zpq").engine.partial.ReadOptions,
+    /// `program` of whoever asks, who only understands the groups of the same one.
+    program: []const u8,
+    /// One of the two is there.
+    sql: ?[]const u8 = null,
+    flags: ?Flags = null,
+    /// A limit given beside the text.
+    limit: ?usize = null,
+    /// The table to split, as the text calls it, and what it is made of. `prepare_partial` can find it by itself.
+    name: ?[]const u8 = null,
+    files: []const File = &.{},
+    index: u32 = 0,
+    of: u32 = 1,
+    /// What all files of the table settled at, as `prepare_partial` answered it.
+    settled: ?[]const u8 = null,
+
+    /// Which keys of the join it has. Null if it reads the joined table whole.
+    range: ?Range = null,
+
+    const Range = @import("zpq").engine.key_ranges.Range;
+    pub const Flags = struct {
+        aggregate: ?[]const u8 = null,
+        filter: ?[]const u8 = null,
+        group_by: ?[]const u8 = null,
+        join: ?std.json.Value = null,
+    };
+    /// From `start` up to `end` of `of` parts of a file, in the version that somebody saw before.
+    pub const File = struct { path: []const u8, start: u32 = 0, end: u32 = 1, of: u32 = 1, version: ?[]const u8 = null };
+
+    /// As they come. All that is optional may be null.
+    const Split = struct {
+        name: []const u8,
+        files: []const []const u8,
+        row_groups: ?[]const ?[3]u32 = null,
+        schema: ?[]const u8 = null,
+        share: ?[2]u32 = null,
+        by_key: ?@import("zpq").engine.partial.ByKey = null,
+        range: ?Range = null,
+    };
+
+    /// The fields of a request that go with these operations. Any other is refused, since it would be of no effect.
+    fn allows(comptime name: []const u8) bool {
+        @setEvalBranchQuota(20_000);
+        for ([_][]const u8{
+            "operation",   "partial_version", "program",          "sql",        "flags",       "limit",
+            "split",       "versions",        "parallelism",      "max_memory", "cache",       "scan_all",
+            "trust_stats", "budget_wait_ms",  "max_result_bytes", "round",      "profile_url",
+        }) |one| if (std.mem.eql(u8, one, name)) return true;
+        return false;
+    }
+
+    fn parse(arena: std.mem.Allocator, f: Fields, operation: Operation) Error!Part {
+        inline for (@typeInfo(Wire).@"struct".field_names) |name| if (comptime !allows(name)) {
+            if (@field(f.wire, name)) |v| if (v != .null) {
+                f.bad_field.* = name;
+                return error.ConflictingPlanFields;
+            };
+        };
+        const version = f.wire.partial_version orelse return error.UnsupportedPlanVersion;
+        if (version != .integer or version.integer != part_version) return error.UnsupportedPlanVersion;
+        const token = try f.string("round") orelse return f.bad("round");
+        if (token.len != 32) return f.bad("round");
+        var id: [16]u8 = undefined;
+        _ = std.fmt.hexToBytes(&id, token) catch return f.bad("round");
+        var part: Part = .{
+            .round = id,
+            .options = .{
+                .cache = try f.as(arena, "cache", bool),
+                .scan_all = try f.as(arena, "scan_all", bool),
+                .trust_stats = try f.as(arena, "trust_stats", bool),
+            },
+            .program = try f.string("program") orelse return error.MissingField,
+            .sql = try f.string("sql"),
+            .flags = try f.as(arena, "flags", Flags),
+            .limit = try f.as(arena, "limit", usize),
+        };
+        // No join is one that isn't there, for whoever reads this.
+        if (part.flags) |*flags| if (flags.join) |value| if (value == .null) {
+            flags.join = null;
+        };
+        if (part.sql == null and part.flags == null) return error.MissingField;
+        if (part.sql != null and part.flags != null) return error.ConflictingSqlFields;
+        if (part.sql) |text| if (std.mem.indexOfScalar(u8, text, 0) != null) return f.bad("sql");
+        const versions = try f.as(arena, "versions", []const ?[]const u8) orelse &.{};
+        const split = try f.as(arena, "split", Split) orelse {
+            if (operation != .prepare_partial or part.sql == null) return error.MissingField;
+            return if (versions.len == 0) part else f.bad("versions");
+        };
+        if (operation == .prepare_partial and
+            (split.share != null or split.row_groups != null or split.schema != null or split.range != null or
+                versions.len != 0)) return f.bad("split");
+        const joins = if (part.flags) |flags| flags.join != null else false;
+        if (split.by_key != null and (operation != .prepare_partial or !joins)) return f.bad("split");
+        if (split.range) |range| {
+            const start, const end, const of = range.groups;
+            if (!joins or start > end or end > of or of == 0) return f.bad("split");
+        }
+        part.options.by_key = split.by_key;
+        part.range = split.range;
+        part.name = split.name;
+        part.settled = if (split.schema) |text| try decode(arena, f, "split", text) else null;
+        if (split.share) |share| {
+            part.index, part.of = share;
+            if (part.index >= part.of) return f.bad("split");
+        }
+        const files = try arena.alloc(File, split.files.len);
+        if (files.len == 0) return f.bad("split");
+        if (split.row_groups) |all| if (all.len != files.len) return f.bad("split");
+        if (versions.len != 0 and versions.len != files.len) return f.bad("versions");
+        for (files, split.files, 0..) |*file, path, i| {
+            if (std.mem.indexOfScalar(u8, path, 0) != null) return f.bad("split");
+            file.* = .{ .path = path };
+            if (split.row_groups) |all| if (all[i]) |some| {
+                file.start, file.end, file.of = some;
+                if (file.start > file.end or file.end > file.of or file.of == 0) return f.bad("split");
+            };
+            if (versions.len != 0) if (versions[i]) |text| {
+                file.version = try decode(arena, f, "versions", text);
+            };
+        }
+        part.files = files;
+        return part;
+    }
+
+    fn decode(arena: std.mem.Allocator, f: Fields, name: []const u8, text: []const u8) Error![]const u8 {
+        const decoder = std.base64.standard.Decoder;
+        const bytes = try arena.alloc(u8, decoder.calcSizeForSlice(text) catch return f.bad(name));
+        decoder.decode(bytes, text) catch return f.bad(name);
+        return bytes;
+    }
+};
+
+/// The piece of a file that an entry of `row_groups` names.
+pub fn pieceOf(path: []const u8, range: ?RowGroupRange) @import("zpq").engine.Piece {
+    const it = range orelse return .{ .path = path };
+    return .{ .path = path, .span = .{ .start = it.start, .end = it.end, .of = it.of } };
+}
 
 pub const Error = error{
     /// A known field holds the wrong JSON type; `Request.parse` names it.
@@ -72,6 +226,13 @@ const Wire = struct {
     alignment: ?std.json.Value = null,
     source_snapshots: ?std.json.Value = null,
     workers: ?std.json.Value = null,
+    partial_version: ?std.json.Value = null,
+    program: ?std.json.Value = null,
+    round: ?std.json.Value = null,
+    flags: ?std.json.Value = null,
+    limit: ?std.json.Value = null,
+    split: ?std.json.Value = null,
+    versions: ?std.json.Value = null,
 };
 
 /// The fields `partial_aggregate` takes inside its `partial` object, and only there. A worker that predates the
@@ -88,6 +249,8 @@ pub const Request = struct {
     parsed: std.json.Parsed(Wire),
     sql: ?[]const u8 = null,
     parallelism: usize = 0,
+    /// Of a `partial` or `prepare_partial`: all of its query. The fields for a query of one worker are empty then.
+    part: ?Part = null,
     /// `inputs`, or the single `s3_url`.
     inputs: []const []const u8,
     /// `columns`, names trimmed and empty ones dropped; null when absent or empty.
@@ -107,9 +270,9 @@ pub const Request = struct {
     column_order: ?[]const u8 = null,
     scan_all: bool = false,
     trust_stats: bool = false,
-    /// `"cache": true`. Read through the page cache, never `O_DIRECT`.
+    /// `"cache"`: accepted for old requests, and changes nothing. Local reads always use the page cache.
     cache: bool = false,
-    /// `"ordered": false`; ordered when absent or null.
+    /// `"ordered": false`: accepted for old requests, and changes nothing.
     unordered: bool = false,
     /// `max_memory`: a byte count, or a size string the caller parses (`"512MB"`).
     max_memory: ?MaxMemory = null,
@@ -146,6 +309,7 @@ pub const Request = struct {
         var req: Request = .{ .parsed = parsed, .inputs = &.{} };
         if (try f.string("operation")) |op|
             req.operation = std.meta.stringToEnum(Operation, op) orelse return f.bad("operation");
+        if (req.operation.isPart()) req.part = try .parse(arena, f, req.operation);
         const has_plan = if (parsed.value.plan) |v| v != .null else false;
         const version = if (parsed.value.plan_version) |v| (if (v == .null) null else v) else null;
         if (version) |v| {
@@ -188,7 +352,7 @@ pub const Request = struct {
             break :blk &parsed.value;
         };
         const q: Fields = .{ .wire = src, .bad_field = bad_field };
-        req.sql = try f.string("sql");
+        if (req.part == null) req.sql = try f.string("sql");
         if (req.sql != null) {
             inline for (.{
                 "inputs",
@@ -226,7 +390,10 @@ pub const Request = struct {
             const one = try arena.alloc([]const u8, 1);
             one[0] = url;
             req.inputs = one;
-        } else if (req.sql == null and req.operation != .capabilities) return error.MissingField;
+        } else if (req.sql == null and req.part == null and req.operation != .capabilities) {
+            bad_field.* = "inputs";
+            return error.MissingField;
+        }
         if (try f.strings(arena, "columns", true)) |cols| {
             if (cols.len > 0) req.columns = cols;
         }
@@ -325,7 +492,7 @@ pub const Request = struct {
                             .integer => |n| std.math.cast(u32, n) orelse return f.bad("row_groups"),
                             else => return f.bad("row_groups"),
                         };
-                        if (r.resolve(0) == null and r.of != null) return f.bad("row_groups");
+                        if (r.among(0) == null and r.of != null) return f.bad("row_groups");
                         if (r.of == null and r.start > r.end) return f.bad("row_groups");
                         break :range r;
                     },
@@ -377,6 +544,13 @@ const Fields = struct {
             .null => null,
             else => self.bad(name),
         };
+    }
+
+    /// Whatever `T` is made of.
+    fn as(self: Fields, arena: std.mem.Allocator, comptime name: []const u8, comptime T: type) Error!?T {
+        const v = @field(self.wire, name) orelse return null;
+        if (v == .null) return null;
+        return std.json.parseFromValueLeaky(T, arena, v, .{}) catch |err| if (err == error.OutOfMemory) error.OutOfMemory else self.bad(name);
     }
 
     fn boolean(self: Fields, comptime name: []const u8) Error!bool {
@@ -497,7 +671,7 @@ test "malformed requests are errors, wrong-typed fields named" {
         .{ .body = "{\"inputs\":[\"a\"],\"filter\":\"a\",\"filter\":\"b\"}", .err = error.DuplicateField },
         .{ .body = "[\"a\"]", .err = error.UnexpectedToken },
         .{ .body = "{\"inputs\":[\"a\"],\"ordered\":0}", .err = error.BadFieldType, .field = "ordered" },
-        .{ .body = "{\"filter\":\"a\"}", .err = error.MissingField },
+        .{ .body = "{\"filter\":\"a\"}", .err = error.MissingField, .field = "inputs" },
         .{ .body = "{\"inputs\":\"a\"}", .err = error.BadFieldType, .field = "inputs" },
         .{ .body = "{\"inputs\":[\"a\",1]}", .err = error.BadFieldType, .field = "inputs" },
         .{ .body = "{\"inputs\":[\"a\"],\"filter\":5}", .err = error.BadFieldType, .field = "filter" },
@@ -722,8 +896,29 @@ test "syntax: worker negotiation and plan version fail closed" {
     defer capabilities.deinit();
     try std.testing.expectEqual(Operation.capabilities, capabilities.operation);
     try std.testing.expectEqual(@as(usize, 0), capabilities.inputs.len);
-    try std.testing.expectError(error.UnsupportedPlanVersion, Request.parse(a, "{\"inputs\":[\"x\"],\"plan_version\":2,\"plan\":{}}", &field));
+    try std.testing.expectError(error.UnsupportedPlanVersion, Request.parse(a, "{\"inputs\":[\"x\"],\"plan_version\":3,\"plan\":{}}", &field));
     try std.testing.expectError(error.UnsupportedPlanVersion, Request.parse(a, "{\"inputs\":[\"x\"],\"plan\":{}}", &field));
+    for ([_][]const u8{
+        "{\"inputs\":[\"x\"],\"plan_version\":1,\"plan\":{}}",
+        "{\"operation\":\"prepare_aggregate\",\"plan_version\":1,\"inputs\":[\"x\"],\"aggregate\":\"count(*)\"}",
+        "{\"inputs\":[\"x\"],\"plan_version\":1,\"aggregate\":\"count(*)\"}",
+        "{\"operation\":\"prepare_aggregate\",\"plan_version\":1,\"inputs\":[\"x\"],\"aggregate\":\"count(*)\",\"join\":{},\"workers\":2}",
+    }) |body| {
+        var r = try Request.parse(a, body, &field);
+        r.deinit();
+    }
+    for ([_][]const u8{
+        "{\"inputs\":[\"x\"],\"plan_version\":2,\"aggregate\":\"count(*)\"}",
+        "{\"inputs\":[\"x\"],\"plan_version\":2}",
+        "{\"operation\":\"prepare_aggregate\",\"plan_version\":2,\"inputs\":[\"x\"],\"aggregate\":\"count(*)\",\"join\":{},\"workers\":2}",
+        "{\"inputs\":[\"x\"],\"plan_version\":0,\"plan\":{}}",
+        "{\"inputs\":[\"x\"],\"plan_version\":-1,\"plan\":{}}",
+        "{\"inputs\":[\"x\"],\"plan_version\":2.0,\"plan\":{}}",
+        "{\"inputs\":[\"x\"],\"plan_version\":\"2\",\"plan\":{}}",
+        "{\"inputs\":[\"x\"],\"plan_version\":true,\"plan\":{}}",
+        "{\"inputs\":[\"x\"],\"plan_version\":[2],\"plan\":{}}",
+        "{\"inputs\":[\"x\"],\"plan_version\":12345678901234567890,\"plan\":{}}",
+    }) |body| try std.testing.expectError(error.UnsupportedPlanVersion, Request.parse(a, body, &field));
     try std.testing.expectError(error.ConflictingPlanFields, Request.parse(a, "{\"inputs\":[\"x\"],\"plan_version\":1,\"plan\":{},\"aggregate\":\"count(*)\"}", &field));
     try std.testing.expectError(error.ConflictingPlanFields, Request.parse(a, "{\"operation\":\"capabilities\",\"inputs\":[\"x\"]}", &field));
 }
@@ -765,12 +960,12 @@ test "RowGroupRange fractions of one footer share boundaries and cover it" {
     var prev: usize = 0;
     for (0..3) |k| {
         const ku: u32 = @intCast(k);
-        const got = (RowGroupRange{ .start = ku, .end = ku + 1, .of = 3 }).resolve(n).?;
+        const got = (RowGroupRange{ .start = ku, .end = ku + 1, .of = 3 }).among(n).?;
         try std.testing.expectEqual(prev, got[0]);
         prev = got[1];
     }
     try std.testing.expectEqual(n, prev);
     // A zero-count input assigned whole ([0, 1, 1]) still opens: the range is empty, not refused.
-    try std.testing.expectEqual([2]usize{ 0, 0 }, (RowGroupRange{ .start = 0, .end = 1, .of = 1 }).resolve(0).?);
-    try std.testing.expectEqual([2]usize{ 0, 5 }, (RowGroupRange{ .start = 0, .end = 1, .of = 1 }).resolve(5).?);
+    try std.testing.expectEqual([2]usize{ 0, 0 }, (RowGroupRange{ .start = 0, .end = 1, .of = 1 }).among(0).?);
+    try std.testing.expectEqual([2]usize{ 0, 5 }, (RowGroupRange{ .start = 0, .end = 1, .of = 1 }).among(5).?);
 }

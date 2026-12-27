@@ -52,7 +52,7 @@ class Quick(unittest.TestCase):
         counter = self.root / (name + ".count")
         path.write_text(
             "#!" + sys.executable + "\nimport sys,time,pathlib\n"
-            "if '--version' in sys.argv:\n print('zpq " + sha[:12] + "');sys.exit(0)\n"
+            "if '--version' in sys.argv:\n print('zpq " + sha[:12] + "\\noptimize=fast cpu=baseline strip=true');sys.exit(0)\n"
             "p=pathlib.Path(" + repr(str(counter)) + ")\n"
             "n=int(p.read_text()) if p.exists() else 0\np.write_text(str(n+1))\n"
             "time.sleep(" + repr(delay) + " if n==0 else " + repr(hot_delay) + ")\n"
@@ -234,6 +234,17 @@ class Quick(unittest.TestCase):
         self.assertEqual(code, 3)
         self.assertEqual(report["attempts"], 0)
         self.assertIn("binary checksum", report["reason"])
+
+    def test_observed_cpu_mismatch_precedes_native_query(self):
+        pin = self.cfg["hosts"]["local"]["base"]
+        path = Path(pin["path"])
+        path.write_text(path.read_text().replace("cpu=baseline", "cpu=x86_64_v3"))
+        pin["sha256"] = quick.digest(path)
+        code, report = self.run_worker()
+        self.assertEqual(code, 3)
+        self.assertIn("build fingerprints differ", report["reason"])
+        self.assertEqual(report["attempts"], 0)
+        self.assertFalse(any(self.root.glob("*.count")))
 
     def test_wrong_build_revision_cannot_establish_reference(self):
         self.cfg["hosts"]["local"]["candidate"]["sha"] = "c" * 40

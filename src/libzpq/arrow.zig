@@ -1,7 +1,8 @@
 //! Arrow C Data/Stream ABI. Only independent C-heap storage crosses this boundary.
 const std = @import("std");
 const zpq = @import("zpq");
-const Col = zpq.core.expr.agg.OutputCol;
+const Batch = zpq.engine.arrow.Batch;
+const budgets = @import("budget.zig");
 const gpa = std.heap.c_allocator;
 const c = std.c;
 
@@ -76,69 +77,7 @@ fn releaseArray(a: *Array) callconv(.c) void {
     own.destroy();
 }
 
-fn logical(col: Col) ?zpq.core.schema.LogicalType {
-    const elem: zpq.core.schema.SchemaElement = .{
-        .name = col.name,
-        .type = col.parquet_type,
-        .type_length = col.type_length,
-        .repetition_type = null,
-        .num_children = null,
-        .scale = if (col.dec) |d| d.scale else null,
-        .precision = if (col.dec) |d| d.precision else null,
-        .field_id = null,
-        .logical_type = col.logical_type,
-        .converted_type = col.converted_type,
-    };
-    return elem.effectiveLogicalType();
-}
-
-fn format(alloc: std.mem.Allocator, col: Col) ![:0]const u8 {
-    switch (col.col) {
-        inline else => |v| if (v.max_rep > 0) return error.ArrowNestedNotSupported,
-    }
-    if (col.parquet_type == .INT96) return dupeZ(alloc, "tsn:UTC");
-    if (col.dec) |d| {
-        if (d.precision > 38) return error.ArrowDecimalPrecisionNotSupported;
-        return std.fmt.allocPrintSentinel(alloc, "d:{d},{d}", .{ d.precision, d.scale }, 0);
-    }
-    if (logical(col)) |lt| switch (lt) {
-        .INTEGER => |v| return dupeZ(alloc, switch (v.bitWidth) {
-            8 => if (v.isSigned) "c" else "C",
-            16 => if (v.isSigned) "s" else "S",
-            32 => if (v.isSigned) "i" else "I",
-            64 => if (v.isSigned) "l" else "L",
-            else => return error.ArrowIntegerWidthNotSupported,
-        }),
-        .DATE => return dupeZ(alloc, "tdD"),
-        .TIMESTAMP => |v| return std.fmt.allocPrintSentinel(alloc, "ts{s}:{s}", .{
-            switch (v.unit) {
-                .MILLIS => "m",
-                .MICROS => "u",
-                .NANOS => "n",
-            },
-            if (v.isAdjustedToUTC) "UTC" else "",
-        }, 0),
-        .TIME => |v| return dupeZ(alloc, switch (v.unit) {
-            .MILLIS => "ttm",
-            .MICROS => "ttu",
-            .NANOS => "ttn",
-        }),
-        .STRING, .ENUM, .JSON => return dupeZ(alloc, "u"),
-        .BSON, .UUID => return dupeZ(alloc, "z"),
-        else => return error.ArrowLogicalTypeNotSupported,
-    };
-    return dupeZ(alloc, switch (col.parquet_type) {
-        .INT32 => "i",
-        .INT64 => "l",
-        .FLOAT => "f",
-        .DOUBLE => "g",
-        .BOOLEAN => "b",
-        .BYTE_ARRAY, .FIXED_LEN_BYTE_ARRAY => "z",
-        .INT96 => unreachable,
-    });
-}
-
-pub fn makeSchema(cols: []const Col) !Schema {
+pub fn makeSchema(cols: zpq.engine.contract.Schema) !Schema {
     const own = try Storage.create();
     var out: Schema = .{ .format = "+s", .release = releaseSchema, .private_data = own };
     errdefer releaseSchema(&out);
@@ -151,7 +90,7 @@ pub fn makeSchema(cols: []const Col) !Schema {
         child.* = .{ .release = releaseSchema, .private_data = co, .flags = if (col.nullable) 2 else 0 };
         children[@intCast(out.n_children)] = child;
         out.n_children += 1;
-        child.format = (try format(co.arena.allocator(), col)).ptr;
+        child.format = (try zpq.engine.arrow.format(co.arena.allocator(), col.meaning)).ptr;
         child.name = (try dupeZ(co.arena.allocator(), col.name)).ptr;
     }
     return out;
@@ -175,183 +114,80 @@ fn cloneSchema(src: Schema) !Schema {
     return out;
 }
 
-const Charge = struct {
+pub const Charge = struct {
     bytes: usize = 0,
-    cap: usize,
+    /// Set by the service once it has read the request.
+    cap: usize = 0,
     fn add(self: *Charge, n: usize) !void {
         if (n > self.cap -| self.bytes) return error.ResultTooLarge;
         self.bytes += n;
     }
 };
 
-fn value(v: anytype, row: usize) @TypeOf(v.values[0]) {
-    return if (v.codes) |codes| v.dict[codes[row]] else v.values[row];
-}
-fn integer(col: Col, row: usize) !i128 {
-    const unsigned = if (logical(col)) |lt| lt == .INTEGER and !lt.INTEGER.isSigned else false;
-    return switch (col.col) {
-        .i32 => |v| if (unsigned) @as(u32, @bitCast(value(v, row))) else value(v, row),
-        .i64 => |v| if (unsigned) @as(u64, @bitCast(value(v, row))) else value(v, row),
-        .i128 => |v| value(v, row),
-        .boolean => |v| @intFromBool(value(v, row)),
-        else => error.ArrowTypeMismatch,
-    };
-}
-
-fn fixed(comptime T: type, a: std.mem.Allocator, col: Col, lo: usize, hi: usize, charge: *Charge) !?*const anyopaque {
-    try charge.add((hi - lo) * @sizeOf(T));
-    const vals = try a.alloc(T, hi - lo);
-    for (vals, lo..) |*dst, row| {
-        dst.* = 0;
-        if (zpq.core.expr.agg.isRowNull(col.col, row)) continue;
-        if (@typeInfo(T) == .float) {
-            dst.* = switch (col.col) {
-                .f32 => |v| @floatCast(value(v, row)),
-                .f64 => |v| @floatCast(value(v, row)),
-                else => return error.ArrowTypeMismatch,
-            };
-        } else dst.* = std.math.cast(T, try integer(col, row)) orelse return error.ArrowIntegerOverflow;
-    }
-    return vals.ptr;
-}
-
-/// Rows `lo..hi` of `col` as an Arrow validity bitmap (LSB-first, a bit set for a present row), built 64 rows a word
-/// in one pass over the levels, and the nulls among them by popcount. No words, and nothing charged, when no row is
-/// null. The bitmap is charged before it is allocated, so a result over its limit is ResultTooLarge, never a failed
-/// allocation; the words before the first null are all present.
-fn validity(
-    a: std.mem.Allocator,
-    col: @FieldType(Col, "col"),
-    lo: usize,
-    hi: usize,
-    charge: *Charge,
-) !struct { words: ?[]u64, nulls: usize } {
-    const levels: []const u32, const max_def: u32 = switch (col) {
-        inline else => |v| .{ v.def_levels orelse return .{ .words = null, .nulls = 0 }, v.max_def },
-    };
-    const rows = levels[lo..hi];
-    const n_words = rows.len / 64 + @intFromBool(rows.len % 64 != 0);
-    var first: usize = 0;
-    while (first < n_words and @popCount(presentBits(rows, first, max_def)) == wordRows(rows, first)) first += 1;
-    if (first == n_words) return .{ .words = null, .nulls = 0 };
-    // Charged as the (n + 7) / 8 bytes Arrow reads, however the bits were built.
-    try charge.add((rows.len + 7) / 8);
-    const words = try a.alloc(u64, n_words);
-    @memset(words[0..first], ~@as(u64, 0));
-    var present = first * 64;
-    for (words[first..], first..) |*w, k| {
-        w.* = presentBits(rows, k, max_def);
-        present += @popCount(w.*);
-    }
-    return .{ .words = words, .nulls = rows.len - present };
-}
-
-fn wordRows(rows: []const u32, k: usize) usize {
-    return @min(64, rows.len - k * 64);
-}
-
-/// Word `k` of the validity bitmap of `rows`. A level below max_def is a null, as `isRowNull` reads it.
-fn presentBits(rows: []const u32, k: usize, max_def: u32) u64 {
-    const L = 16;
-    const top: @Vector(L, u32) = @splat(max_def);
-    const span = rows[k * 64 ..][0..wordRows(rows, k)];
-    var bits: u64 = 0;
-    var j: usize = 0;
-    while (j + L <= span.len) : (j += L) {
-        const m: u16 = @bitCast(@as(@Vector(L, u32), span[j..][0..L].*) >= top);
-        bits |= @as(u64, m) << @intCast(j);
-    }
-    while (j < span.len) : (j += 1) bits |= @as(u64, @intFromBool(span[j] >= max_def)) << @intCast(j);
-    return bits;
-}
-
-pub fn makeArray(cols: []const Col, lo: usize, hi: usize, charge: *Charge) !Array {
+/// An array of `rows` rows with room for `cols` columns, and none of them there yet.
+fn structOf(rows: usize, cols: usize) !Array {
     const own = try Storage.create();
-    var out: Array = .{ .length = @intCast(hi - lo), .n_buffers = 1, .release = releaseArray, .private_data = own };
-    errdefer releaseArray(&out);
+    errdefer own.destroy();
     const a = own.arena.allocator();
-    const root_buffers = try a.alloc(?*const anyopaque, 1);
-    root_buffers[0] = null;
-    out.buffers = root_buffers.ptr;
-    const children = try a.alloc(*Array, cols.len);
-    out.children = children.ptr;
-    const n = hi - lo;
-    for (cols) |col| {
-        const child = try a.create(Array);
-        const co = try Storage.create();
-        child.* = .{ .length = @intCast(n), .release = releaseArray, .private_data = co };
-        children[@intCast(out.n_children)] = child;
-        out.n_children += 1;
-        const ca = co.arena.allocator();
-        const f = try format(ca, col);
-        const strings = f[0] == 'z' or f[0] == 'u';
-        const buffers = try ca.alloc(?*const anyopaque, if (strings) 3 else 2);
-        @memset(buffers, null);
-        child.n_buffers = @intCast(buffers.len);
-        child.buffers = buffers.ptr;
-        const valid = try validity(ca, col.col, lo, hi, charge);
-        child.null_count = @intCast(valid.nulls);
-        if (valid.words) |w| buffers[0] = w.ptr;
-        if (strings) {
-            const v = switch (col.col) {
-                .string => |v| v,
-                else => return error.ArrowTypeMismatch,
-            };
-            var len: usize = 0;
-            for (lo..hi) |row| if (!zpq.core.expr.agg.isRowNull(col.col, row)) {
-                const str = value(v, row);
-                if (f[0] == 'u' and !std.unicode.utf8ValidateSlice(str)) return error.InvalidUtf8;
-                len = std.math.add(usize, len, str.len) catch return error.ResultTooLarge;
-            };
-            if (len > std.math.maxInt(i32)) return error.ArrowBinaryBatchTooLarge;
-            try charge.add((n + 1) * 4);
-            try charge.add(len);
-            const offsets = try ca.alloc(i32, n + 1);
-            const data = try ca.alloc(u8, len);
-            var at: usize = 0;
-            offsets[0] = 0;
-            for (lo..hi, 0..) |row, i| {
-                if (!zpq.core.expr.agg.isRowNull(col.col, row)) {
-                    const str = value(v, row);
-                    @memcpy(data[at..][0..str.len], str);
-                    at += str.len;
-                }
-                offsets[i + 1] = @intCast(at);
+    const buffers = try a.alloc(?*const anyopaque, 1);
+    buffers[0] = null;
+    return .{
+        .length = @intCast(rows),
+        .n_buffers = 1,
+        .buffers = buffers.ptr,
+        .children = (try a.alloc(*Array, cols)).ptr,
+        .release = releaseArray,
+        .private_data = own,
+    };
+}
+
+/// The next column, which owns what comes from the allocator.
+fn addColumn(out: *Array) !struct { *Array, std.mem.Allocator } {
+    const own: *Storage = @ptrCast(@alignCast(out.private_data.?));
+    const child = try own.arena.allocator().create(Array);
+    const co = try Storage.create();
+    child.* = .{ .length = out.length, .release = releaseArray, .private_data = co };
+    out.children.?[@intCast(out.n_children)] = child;
+    out.n_children += 1;
+    return .{ child, co.arena.allocator() };
+}
+
+/// A batch with storage of its own: the one that comes is only lent.
+pub fn copyOf(batch: Batch, charge: *Charge) !Array {
+    var out = try structOf(batch.rows, batch.columns.len);
+    errdefer releaseArray(&out);
+    for (batch.columns) |part| {
+        const child, const a = try addColumn(&out);
+        const buffers = try a.alloc(?*const anyopaque, part.count);
+        for (buffers, part.buffers[0..part.count], 0..) |*to, from, i| {
+            // Without its first buffer a column has a value in every row. The others are there even if they are empty.
+            if (i == 0 and from.len == 0) {
+                to.* = null;
+                continue;
             }
-            buffers[1] = offsets.ptr;
-            buffers[2] = data.ptr;
-        } else if (f[0] == 'b') {
-            try charge.add((n + 7) / 8);
-            const bits = try ca.alloc(u8, (n + 7) / 8);
-            @memset(bits, 0);
-            for (lo..hi, 0..) |row, i| if (!zpq.core.expr.agg.isRowNull(col.col, row) and try integer(col, row) != 0) {
-                bits[i / 8] |= @as(u8, 1) << @intCast(i % 8);
-            };
-            buffers[1] = bits.ptr;
-        } else buffers[1] = switch (f[0]) {
-            'c' => try fixed(i8, ca, col, lo, hi, charge),
-            'C' => try fixed(u8, ca, col, lo, hi, charge),
-            's' => try fixed(i16, ca, col, lo, hi, charge),
-            'S' => try fixed(u16, ca, col, lo, hi, charge),
-            'i' => try fixed(i32, ca, col, lo, hi, charge),
-            'I' => try fixed(u32, ca, col, lo, hi, charge),
-            'l' => try fixed(i64, ca, col, lo, hi, charge),
-            'L' => try fixed(u64, ca, col, lo, hi, charge),
-            'f' => try fixed(f32, ca, col, lo, hi, charge),
-            'g' => try fixed(f64, ca, col, lo, hi, charge),
-            'd' => try fixed(i128, ca, col, lo, hi, charge),
-            't' => if (std.mem.eql(u8, f, "tdD") or std.mem.eql(u8, f, "ttm")) try fixed(i32, ca, col, lo, hi, charge) else try fixed(i64, ca, col, lo, hi, charge),
-            else => return error.ArrowTypeNotSupported,
-        };
+            try charge.add(from.len);
+            const bytes = try a.alignedAlloc(u8, .fromByteUnits(Batch.alignment), from.len);
+            @memcpy(bytes, from);
+            to.* = bytes.ptr;
+        }
+        child.null_count = @intCast(part.nulls);
+        child.n_buffers = @intCast(part.count);
+        child.buffers = buffers.ptr;
     }
     return out;
 }
 
 /// One bounded producer slot. Exported batches own their storage, so retaining one never stalls the next pull.
+///
+/// The host may hold a stream for longer than its context. So `context` and `budget` are there only until `done`, and
+/// the context waits for the producer until then.
 pub const State = struct {
     context: *anyopaque,
+    budget: *budgets.Budget,
+    claim: budgets.Claim = .{ .stream = true },
+    /// Its place among the context's streams.
+    node: std.DoublyLinkedList.Node = .{},
     body: []u8,
-    producer: *const fn (*State) void,
     thread: ?std.Thread = null,
     lock: c.pthread_mutex_t = .{},
     cond: c.pthread_cond_t = .{},
@@ -359,19 +195,26 @@ pub const State = struct {
     pending: ?Array = null,
     done: bool = false,
     cancelled: bool = false,
+    /// The context was closed before the stream was done: it ends with an error, whatever became of the query.
+    closed: bool = false,
     failure: ?[:0]u8 = null,
     code: c_int = 0,
-    charge: Charge,
+    charge: Charge = .{},
 
-    pub fn sink(self: *State) zpq.engine.ColumnarSink {
-        return .{ .ctx = self, .schema_fn = schemaFn, .batch_fn = batchFn };
+    pub const closed_text = "{\"error\":\"closed\",\"reason\":\"Closed\"," ++
+        "\"message\":\"the context was closed before the stream's end\"}";
+
+    pub fn batches(self: *State) zpq.engine.arrow.Out {
+        return .{ .ctx = self, .schema = fieldsFn, .batch = lentFn };
     }
     pub fn stream(self: *State) Stream {
         return .{ .get_schema = getSchema, .get_next = getNext, .get_last_error = lastError, .release = release, .private_data = self };
     }
-    fn schemaFn(ptr: *anyopaque, cols: []const Col) !void {
-        const self: *State = @ptrCast(@alignCast(ptr));
-        var schema = try makeSchema(cols);
+    fn fieldsFn(ptr: *anyopaque, fields: zpq.engine.contract.Schema) !void {
+        return announce(@ptrCast(@alignCast(ptr)), try makeSchema(fields));
+    }
+    fn announce(self: *State, made: Schema) !void {
+        var schema = made;
         _ = c.pthread_mutex_lock(&self.lock);
         defer _ = c.pthread_mutex_unlock(&self.lock);
         if (self.cancelled) {
@@ -381,36 +224,54 @@ pub const State = struct {
         self.schema = schema;
         _ = c.pthread_cond_broadcast(&self.cond);
     }
-    fn batchFn(ptr: *anyopaque, cols: []const Col, lo: usize, hi: usize) !void {
+    fn lentFn(ptr: *anyopaque, batch: Batch) !void {
         const self: *State = @ptrCast(@alignCast(ptr));
-        var at = lo;
-        while (at < hi) {
-            const end = @min(hi, at + (1 << 16));
-            _ = c.pthread_mutex_lock(&self.lock);
-            while (self.pending != null and !self.cancelled) _ = c.pthread_cond_wait(&self.cond, &self.lock);
-            const cancelled = self.cancelled;
-            _ = c.pthread_mutex_unlock(&self.lock);
-            if (cancelled) return error.Cancelled;
-            var array = try makeArray(cols, at, end, &self.charge);
-            _ = c.pthread_mutex_lock(&self.lock);
-            defer _ = c.pthread_mutex_unlock(&self.lock);
-            if (self.cancelled) {
-                releaseArray(&array);
-                return error.Cancelled;
-            }
-            self.pending = array;
-            _ = c.pthread_cond_broadcast(&self.cond);
-            at = end;
-        }
+        try self.awaitRoom();
+        try self.offer(try copyOf(batch, &self.charge));
     }
+    /// Until the reader has taken the batch before: only then is the next one made.
+    fn awaitRoom(self: *State) !void {
+        _ = c.pthread_mutex_lock(&self.lock);
+        defer _ = c.pthread_mutex_unlock(&self.lock);
+        if (self.pending != null and !self.cancelled) {
+            self.budget.park(&self.claim, true);
+            defer self.budget.park(&self.claim, false);
+            while (self.pending != null and !self.cancelled) _ = c.pthread_cond_wait(&self.cond, &self.lock);
+        }
+        if (self.cancelled) return error.Cancelled;
+    }
+    fn offer(self: *State, made: Array) !void {
+        var array = made;
+        _ = c.pthread_mutex_lock(&self.lock);
+        defer _ = c.pthread_mutex_unlock(&self.lock);
+        if (self.cancelled) {
+            releaseArray(&array);
+            return error.Cancelled;
+        }
+        self.pending = array;
+        _ = c.pthread_cond_broadcast(&self.cond);
+    }
+    /// The producer's last word. It doesn't touch the context's budget after this.
     pub fn finish(self: *State, message: ?[]const u8, oom: bool) void {
         _ = c.pthread_mutex_lock(&self.lock);
         defer _ = c.pthread_mutex_unlock(&self.lock);
-        if (message) |m| {
+        if (if (self.closed) closed_text else message) |m| {
             self.failure = dupeZ(gpa, m) catch null;
             self.code = if (oom) @backingInt(c.E.NOMEM) else @backingInt(c.E.IO);
         }
         self.done = true;
+        _ = c.pthread_cond_broadcast(&self.cond);
+    }
+    /// Ends the stream because its context goes. What has not been handed out is dropped, and reading on is an error, so
+    /// that nobody takes a part of an answer for all of it. The reader keeps the stream, and releases it when it likes.
+    pub fn close(self: *State) void {
+        _ = c.pthread_mutex_lock(&self.lock);
+        defer _ = c.pthread_mutex_unlock(&self.lock);
+        if (self.done) return;
+        self.closed = true;
+        self.cancelled = true;
+        if (self.pending) |*array| releaseArray(array);
+        self.pending = null;
         _ = c.pthread_cond_broadcast(&self.cond);
     }
     fn get(s: *Stream) *State {
@@ -443,15 +304,26 @@ pub const State = struct {
         return self.code;
     }
     fn lastError(s: *Stream) callconv(.c) ?[*:0]const u8 {
-        return if (get(s).failure) |v| v.ptr else null;
+        const self = get(s);
+        _ = c.pthread_mutex_lock(&self.lock);
+        defer _ = c.pthread_mutex_unlock(&self.lock);
+        return if (self.failure) |v| v.ptr else null;
     }
     fn release(s: *Stream) callconv(.c) void {
         const self = get(s);
         _ = c.pthread_mutex_lock(&self.lock);
         self.cancelled = true;
+        // It may still wait for its memory.
+        if (!self.done) self.budget.cancel(&self.claim);
         _ = c.pthread_cond_broadcast(&self.cond);
         _ = c.pthread_mutex_unlock(&self.lock);
         if (self.thread) |t| t.join();
+        self.destroy();
+        s.release = null;
+        s.private_data = null;
+    }
+    /// Once there's no producer, or not yet.
+    pub fn destroy(self: *State) void {
         if (self.schema) |*schema| releaseSchema(schema);
         if (self.pending) |*array| releaseArray(array);
         if (self.failure) |v| gpa.free(v);
@@ -459,70 +331,40 @@ pub const State = struct {
         _ = c.pthread_cond_destroy(&self.cond);
         _ = c.pthread_mutex_destroy(&self.lock);
         gpa.destroy(self);
-        s.release = null;
-        s.private_data = null;
     }
 };
 
-test "Arrow validity bits are the rows isRowNull reads present, at any row window" {
-    var prng = std.Random.DefaultPrng.init(0xa770);
-    const rnd = prng.random();
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    for (0..400) |iter| {
-        _ = arena_state.reset(.retain_capacity);
-        const a = arena_state.allocator();
-        const n = rnd.uintLessThan(usize, 700);
-        const max_def: u32 = 1 + rnd.uintLessThan(u32, 3);
-        const levels = try a.alloc(u32, n);
-        // Every row present a quarter of the time: then no words are allocated.
-        for (levels) |*l| l.* = if (iter % 4 == 0) max_def else rnd.uintAtMost(u32, max_def);
-        const values = try a.alloc(i64, n);
-        @memset(values, 0);
-        const col: @FieldType(Col, "col") = .{ .i64 = .{ .values = values, .def_levels = levels, .max_def = max_def } };
-        const lo = rnd.uintAtMost(usize, n);
-        const hi = lo + rnd.uintAtMost(usize, n - lo);
-        var charge: Charge = .{ .cap = std.math.maxInt(usize) };
-        const got = try validity(a, col, lo, hi, &charge);
-        var nulls: usize = 0;
-        for (lo..hi) |row| nulls += @intFromBool(zpq.core.expr.agg.isRowNull(col, row));
-        try std.testing.expectEqual(nulls, got.nulls);
-        // Every row present: no words, and nothing charged.
-        if (nulls == 0) {
-            try std.testing.expect(got.words == null and charge.bytes == 0);
-            continue;
-        }
-        try std.testing.expectEqual((hi - lo + 7) / 8, charge.bytes);
-        for (lo..hi, 0..) |row, i| {
-            const is_null = zpq.core.expr.agg.isRowNull(col, row);
-            try std.testing.expectEqual(!is_null, (got.words.?[i / 64] >> @intCast(i % 64)) & 1 != 0);
-        }
-    }
-    var charge: Charge = .{ .cap = 0 };
-    const none: @FieldType(Col, "col") = .{ .i64 = .{ .values = &.{ 1, 2, 3 }, .max_def = 1 } };
-    const got = try validity(std.testing.allocator, none, 0, 3, &charge);
-    try std.testing.expect(got.words == null and got.nulls == 0);
-}
+test "copyOf charges the validity bitmap against the result cap" {
+    const values = std.mem.asBytes(&[_]i64{ 1, 2, 3, 4, 5, 6, 7, 8 });
+    const validity = [_]u8{0b1111_1110};
+    const non_null: Batch = .{
+        .rows = 8,
+        .columns = &.{.{ .nulls = 0, .buffers = .{ &.{}, values, &.{} }, .count = 2 }},
+    };
+    const nullable: Batch = .{
+        .rows = 8,
+        .columns = &.{.{ .nulls = 1, .buffers = .{ &validity, values, &.{} }, .count = 2 }},
+    };
 
-test "regression: a refused Arrow validity charge reports ResultTooLarge, not a failed allocation" {
-    const n = 65536;
-    const levels = try std.testing.allocator.alloc(u32, n);
-    defer std.testing.allocator.free(levels);
-    const values = try std.testing.allocator.alloc(i64, n);
-    defer std.testing.allocator.free(values);
-    @memset(values, 1);
-    const col: @FieldType(Col, "col") = .{ .i64 = .{ .values = values, .def_levels = levels, .max_def = 1 } };
-    // A null in the first, a middle and the last word.
-    for ([_]usize{ 0, n / 2 + 5, n - 1 }) |at| {
-        @memset(levels, 1);
-        levels[at] = 0;
-        // Nothing of the result allowance left, and every allocation fails.
-        var charge: Charge = .{ .cap = 0 };
-        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
-        try std.testing.expectError(error.ResultTooLarge, validity(failing.allocator(), col, 0, n, &charge));
-        // A column without nulls neither allocates nor charges.
-        @memset(levels, 1);
-        const got = try validity(failing.allocator(), col, 0, n, &charge);
-        try std.testing.expect(got.words == null and got.nulls == 0);
-    }
+    // A cap equal to the values fits a non-null column, but refuses a nullable one once the validity bitmap is charged.
+    var fits: Charge = .{ .cap = values.len };
+    var ok = try copyOf(non_null, &fits);
+    defer ok.release.?(&ok);
+    try std.testing.expectEqual(values.len, fits.bytes);
+    try std.testing.expect(ok.children.?[0].buffers.?[0] == null);
+
+    var too_small: Charge = .{ .cap = values.len };
+    try std.testing.expectError(error.ResultTooLarge, copyOf(nullable, &too_small));
+
+    // Refusing the validity bitmap itself (first buffer) also returns ResultTooLarge cleanly.
+    var no_room: Charge = .{ .cap = 0 };
+    try std.testing.expectError(error.ResultTooLarge, copyOf(nullable, &no_room));
+
+    // Raising the cap by the validity bitmap length admits the nullable array.
+    var exact: Charge = .{ .cap = values.len + validity.len };
+    var copied = try copyOf(nullable, &exact);
+    defer copied.release.?(&copied);
+    try std.testing.expectEqual(values.len + validity.len, exact.bytes);
+    try std.testing.expectEqual(@as(i64, 1), copied.children.?[0].null_count);
+    try std.testing.expect(copied.children.?[0].buffers.?[0] != null);
 }

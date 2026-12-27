@@ -76,8 +76,6 @@ jobs:
             artifact: zpq-macos-x86_64
           - target: aarch64-macos
             artifact: zpq-macos-arm64
-          - target: x86_64-windows-gnu
-            artifact: zpq-windows-x86_64
     steps:
       - uses: actions/checkout@v4
         with:
@@ -119,6 +117,15 @@ jobs:
           PACKAGES: ${{ endsWith(matrix.target, '-linux-musl') && '--packages' || '' }}
         run: python3 tools/package_release.py --targets ${{ matrix.target }} --out dist --tag "$TAG" $PACKAGES
 
+      - name: Check thread-local alignment in both linked Mac binaries
+        if: endsWith(matrix.target, '-macos')
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          zig build libzpq-shared -Dtarget="$(python3 tools/package_release.py --zig-target "$TARGET")" \
+            -Dcpu=baseline -Doptimize=ReleaseFast -Dstrip=true -j1
+          python3 tools/check/macho_tls.py "dist/$TARGET/bin/zpq" zig-out/lib/libzpq.dylib
+
       # x86_64 Linux ships two archives: x86-64-v3 (the default, checked at startup) and -compat (baseline CPU).
       - name: Run the compat archive's binary
         if: matrix.target == 'x86_64-linux-musl'
@@ -133,7 +140,6 @@ jobs:
           name: ${{ matrix.artifact }}
           path: |
             dist/*.tar.gz*
-            dist/*.zip*
             dist/*.deb*
             dist/*.rpm*
             dist/release.json
@@ -145,14 +151,11 @@ jobs:
           name: ${{ matrix.artifact }}
           path: |
             dist/*.tar.gz*
-            dist/*.zip*
             dist/*.deb*
             dist/*.rpm*
             dist/release.json
 
-      # Windows native verification currently runs on raphael; this workflow has no Windows runner.
       - name: Prepare shipped native smoke bundle
-        if: matrix.target != 'x86_64-windows-gnu'
         env:
           TARGET: ${{ matrix.target }}
         run: |
@@ -168,7 +171,7 @@ jobs:
           (cd $dest/bin && sha256sum $names > SHA256SUMS)
 
       - name: Upload native smoke bundle
-        if: github.server_url == 'https://github.com' && matrix.target != 'x86_64-windows-gnu'
+        if: github.server_url == 'https://github.com'
         uses: actions/upload-artifact@v4
         with:
           name: smoke-${{ matrix.target }}
@@ -179,7 +182,7 @@ jobs:
             dist/${{ matrix.target }}/bin/SHA256SUMS
 
       - name: Upload native smoke bundle (Forgejo)
-        if: github.server_url != 'https://github.com' && matrix.target != 'x86_64-windows-gnu'
+        if: github.server_url != 'https://github.com'
         uses: christopherhx/gitea-upload-artifact@81f940d004763f986ba3582c007fd842dd5cb0d7 # v4
         with:
           name: smoke-${{ matrix.target }}
@@ -303,10 +306,49 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
         run: |
-          zig build check-runner -Doptimize=ReleaseSafe -j8
+          jobs=$([ "$(uname -s)" = Linux ] && echo 8 || echo 1)
+          zig build check-runner -Doptimize=ReleaseSafe -Dstrip=true -j"$jobs"
           python3 tools/check/test_runner_paths.py zig-out/bin/zpq-check
           zig-out/bin/zpq-check --cases tools/check/cases/release.json --zpq release/$TARGET/bin/zpq --no-cache
           if [[ $TARGET == *-linux-musl ]]; then release/$TARGET/bin/zpq-integration; fi
+
+  # The pre-flight's own (Forgejo): the candidate's core suite on Linux ARM and Apple silicon, before main moves.
+  # Hosted runners see a commit only once it is public, so this is where a release captain first sees the candidate on
+  # those two; 0.6.3's footer parse first ran there on public main, and went red. Both run their units
+  # ReleaseSafe, as the platform gate does. A pre-flight host is somebody's machine: the job takes the host's build
+  # lock and stays nice. GitHub skips it, and the release doesn't wait on it.
+  core:
+    name: Core suite (${{ matrix.runner }})
+    if: github.server_url != 'https://github.com'
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04-arm, macos-14]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || inputs.tag || github.ref }}
+
+      - name: Install Zig 0.17.1
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Core suite
+        run: |
+          lock=$HOME/.cache/zpq-build.lock
+          mkdir -p "$HOME/.cache"
+          if [ "$(uname -s)" = Darwin ]; then
+            # Concurrent clients and the in-process test store share the same descriptor table.
+            if [ "$(ulimit -Sn)" != unlimited ] && [ "$(ulimit -Sn)" -lt 4096 ]; then ulimit -Sn 4096; fi
+            nice -n 10 lockf -k "$lock" zig build check -Dtier=full -Dshard=units-core -Dunits-optimize=ReleaseSafe -j4
+          elif systemd-run --user --scope -q true 2>/dev/null; then
+            systemd-run --user --scope -q -p MemoryMax=16G flock "$lock" \
+              nice -n 10 zig build check -Dtier=full -Dshard=units-core -Dunits-optimize=ReleaseSafe -j4 --maxrss 17179869184
+          else
+            flock "$lock" nice -n 10 zig build check -Dtier=full -Dshard=units-core -Dunits-optimize=ReleaseSafe -j4
+          fi
 
   release:
     name: Create Release
@@ -336,7 +378,7 @@ jobs:
           TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           mkdir -p release
-          find artifacts -type f \( -name "*.tar.gz" -o -name "*.zip" -o -name "*.deb" -o -name "*.rpm" -o -name "*.sha256" \) \
+          find artifacts -type f \( -name "*.tar.gz" -o -name "*.deb" -o -name "*.rpm" -o -name "*.sha256" \) \
             -exec cp {} release/ \;
           python3 - <<'PY_MERGE'
           import json

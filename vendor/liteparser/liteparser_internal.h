@@ -11,6 +11,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <stdarg.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -23,18 +24,26 @@ typedef struct {
     char   *data;
     size_t  len;
     size_t  cap;
+    int failed;
+    int one_case;    /* print what SQL reads in any letter case in small letters */
 } LpBuf;
 
 static inline void lp_buf_init(LpBuf *b) {
-    b->data = NULL; b->len = 0; b->cap = 0;
+    b->data = NULL; b->len = 0; b->cap = 0; b->failed = 0; b->one_case = 0;
 }
 
 static inline void lp_buf_ensure(LpBuf *b, size_t extra) {
-    if (b->len + extra + 1 > b->cap) {
+    if (b->failed) return;
+    if (extra >= SIZE_MAX - b->len) { b->failed = 1; return; }
+    size_t needed = b->len + extra + 1;
+    if (needed > b->cap) {
         size_t nc = b->cap < 256 ? 256 : b->cap;
-        while (nc < b->len + extra + 1) nc *= 2;
+        while (nc < needed) {
+            if (nc > SIZE_MAX / 2) { nc = needed; break; }
+            nc *= 2;
+        }
         char *p = (char *)realloc(b->data, nc);
-        if (!p) return;  /* OOM: leave buffer unchanged */
+        if (!p) { b->failed = 1; return; }
         b->data = p;
         b->cap = nc;
     }
@@ -42,6 +51,7 @@ static inline void lp_buf_ensure(LpBuf *b, size_t extra) {
 
 static inline void lp_buf_putc(LpBuf *b, char c) {
     lp_buf_ensure(b, 1);
+    if (b->failed) return;
     b->data[b->len++] = c;
     b->data[b->len] = '\0';
 }
@@ -50,6 +60,7 @@ static inline void lp_buf_puts(LpBuf *b, const char *s) {
     if (!s) return;
     size_t n = strlen(s);
     lp_buf_ensure(b, n);
+    if (b->failed) return;
     memcpy(b->data + b->len, s, n);
     b->len += n;
     b->data[b->len] = '\0';
@@ -59,6 +70,7 @@ void lp_buf_printf(LpBuf *b, const char *fmt, ...);
 
 /* Copy buffer contents to arena and free the buffer */
 static inline char *lp_buf_finish(LpBuf *b, arena_t *arena) {
+    if (b->failed) { free(b->data); b->data = NULL; return NULL; }
     if (!b->data) {
         char *empty = (char *)arena_alloc(arena, 1);
         if (empty) empty[0] = '\0';
@@ -80,6 +92,7 @@ static inline char *lp_buf_finish(LpBuf *b, arena_t *arena) {
 typedef struct LpParseContext {
     arena_t    *arena;
     char       *error_msg;
+    int         error_code;    /* LpErrorCode of the first error; -1 while there is none */
     int         n_errors;
     LpNode     *result;        /* most recently completed statement */
     LpNodeList  stmts;         /* all completed statements (multi-statement support) */
@@ -99,6 +112,7 @@ typedef struct LpParseContext {
 
     /* Tolerant mode (error recovery) */
     int         tolerant;      /* if non-zero, continue past errors */
+    int         forms;         /* extra syntax accepted by this caller */
     LpErrorList all_errors;    /* accumulated errors in tolerant mode */
 } LpParseContext;
 
@@ -163,16 +177,19 @@ LpNode *lp_make_select_with_window(LpParseContext *ctx, int distinct,
 LpNode *lp_make_compound(LpParseContext *ctx, LpCompoundOp op,
                           LpNode *left, LpNode *right);
 LpNode *lp_attach_with(LpParseContext *ctx, LpNode *select, LpNode *with);
+LpNode *lp_make_arm(LpParseContext *ctx, LpNode *select, LpNodeList *order_by, LpNode *limit);
 
 /* --- Result columns --- */
 LpNode *lp_make_result_column(LpParseContext *ctx, LpNode *expr, LpToken *alias);
 LpNode *lp_make_result_star(LpParseContext *ctx);
+void lp_star_except(LpNode *star, LpNodeList *names, LpNodeList *changes);
 LpNode *lp_make_result_table_star(LpParseContext *ctx, LpToken *table);
 
 /* --- FROM / JOIN --- */
 LpNode *lp_make_from_table(LpParseContext *ctx, LpToken *name, LpToken *schema,
                             LpToken *alias);
 LpNode *lp_make_from_subquery(LpParseContext *ctx, LpNode *select, LpToken *alias);
+void lp_from_subquery_set_columns(LpParseContext *ctx, LpNode *node, LpNodeList *cols);
 LpNode *lp_make_join(LpParseContext *ctx, LpNode *left, LpNode *right,
                       int join_type, LpNode *on_expr, LpNodeList *using_cols);
 
@@ -197,6 +214,18 @@ LpNode *lp_make_function(LpParseContext *ctx, LpToken *name,
                           LpNodeList *args, int distinct);
 LpNode *lp_make_function_star(LpParseContext *ctx, LpToken *name);
 LpNode *lp_make_cast(LpParseContext *ctx, LpNode *expr, LpToken *type_name);
+/* `TRY_CAST(expr AS type)`: a cast with `is_try` set. */
+LpNode *lp_make_try_cast(LpParseContext *ctx, LpNode *expr, LpToken *type_name);
+/* `DATE '..'`, `TIME '..'`, `TIMESTAMP '..'`, `TIMESTAMPTZ '..'`: `CAST('..' AS <UPPER>)`. */
+LpNode *lp_make_typed_literal(LpParseContext *ctx, LpToken *type_kw, LpToken *str_tok);
+/* `INTERVAL <amount> [<unit>]`: native interval literal node. */
+LpNode *lp_make_interval(LpParseContext *ctx, LpToken *kw, LpNode *amount, LpToken *unit);
+/* A call named `name` (or, for NULL, written as `at`) of two or three arguments (the last may be NULL). */
+LpNode *lp_make_named_call(LpParseContext *ctx, LpToken *at, const char *name, LpNode *a, LpNode *b, LpNode *c);
+/* `left // right`: the call `"//"(left, right)`. */
+LpNode *lp_make_intdiv(LpParseContext *ctx, LpToken *op, LpNode *left, LpNode *right);
+/* A number written with digit separators: the number without them, an integer or a float as written. */
+LpNode *lp_make_qnumber(LpParseContext *ctx, LpToken *tok);
 LpNode *lp_make_collate(LpParseContext *ctx, LpNode *expr, LpToken *collation);
 LpNode *lp_make_between(LpParseContext *ctx, LpNode *expr,
                          LpNode *low, LpNode *high, int is_not);
@@ -217,6 +246,8 @@ LpNode *lp_make_like(LpParseContext *ctx, LpNode *expr, LpNode *pattern,
 LpNode *lp_make_isnull(LpParseContext *ctx, LpNode *expr, int is_notnull);
 LpNode *lp_make_is(LpParseContext *ctx, LpNode *left, LpNode *right, int is_not);
 LpNode *lp_make_vector(LpParseContext *ctx, LpNodeList *values);
+LpNode *lp_make_name(LpParseContext *ctx, LpToken *table, LpToken *column);
+LpNode *lp_make_grouping_sets(LpParseContext *ctx, LpToken *words, LpNodeList *sets);
 
 /* --- INSERT --- */
 LpNode *lp_make_insert(LpParseContext *ctx, int or_conflict,

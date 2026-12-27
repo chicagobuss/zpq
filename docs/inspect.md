@@ -1,10 +1,11 @@
 # Footer inspection
 
 `zpq inspect FILE... [--format json] [--detail]` reports each input without decoding its data values.
-Local paths and S3 URLs use the same footer parser as queries. Inspect accepts explicit lists and quoted,
+Local paths, S3 URLs and Azure Blob URLs use the same footer parser as queries. Inspect accepts explicit lists and quoted,
 basename-only single-`*` globs, sorted lexically; directory wildcards and recursive patterns are unsupported.
 `schema` takes one path/URL. Empty matches are errors. A file that cannot be opened/parsed is reported in place,
-the other explicit files are still inspected, and the command exits 1. Invalid options exit 2.
+the other explicit files are still inspected, and the command exits 1. Invalid options exit 2 (`--format json`
+requires two tokens; `--format=json` is refused).
 
 JSON is one object with `schema_version: 1` and a `files` array in input order. A successful file has:
 
@@ -18,7 +19,7 @@ Each column retains its complete nested path, types, value count, codec, footer 
 uncompressed bytes/ratio, data/dictionary offsets, dictionary presence and fallback evidence, null count, NaN count
 (`nan_count`, null when the writer did not record it),
 column-order interpretation, min/max, index/Bloom offset-length presence, detail results and evidence-based hints.
-An error entry has `path`, `status: "error"`, and a named `cause`; it is not an empty successful footer.
+An error entry has `path`, `status: "error"`, a named `cause`, and a `message`; it is not an empty successful footer.
 
 ## Statistics and evidence
 
@@ -26,7 +27,7 @@ Bounds carry `state`, `kind`, `value`, `raw_hex`, `exactness` and `source`. Valu
 cannot round a 64-bit integer or a scaled 128-bit decimal. Decimal `value` is an unscaled integer with a decimal
 exponent (for example `123e-2`), accompanied by its schema's precision/scale. Dates/times/timestamps retain their
 integer physical value **and their logical unit/UTC annotation**; no guessed calendar or time-zone conversion.
-Binary values are hex; validated UTF-8 STRING values are text. INT96 interpretation is unsupported and retains hex.
+Binary values are hex; validated UTF-8 STRING values are text. `FLOAT16` bounds are decoded to numbers. INT96 interpretation is unsupported and retains hex.
 Exactness is `exact`, `inexact` or `unknown`, based only on explicit footer flags, never assumed from a bound.
 Deprecated min/max are labelled separately. `bounds_usable` states whether the engine can read the declared order;
 raw metadata may exist even when a higher-level reader hides statistics from a known problematic writer.
@@ -53,8 +54,15 @@ Bloom validation covers a supported header and declared extent, not a proof abou
 Unknown header algorithms are unsupported; malformed framing/ranges are reported separately. Dictionary fallback
 can be independently examined in the observed page encodings when detail coverage is complete.
 
-S3 uses bounded Range GETs and checks their status, lengths and Content-Range. Configure region/credentials as for
-query (`AWS_*` or `S3_*`; anonymous reads use `S3_NO_SIGN_REQUEST=1`). `io.range_requests` counts logical GET calls;
+S3 and Azure Blob Storage use bounded Range GETs and check their status, lengths and Content-Range (remote files of
+8 MiB or less issue a full-object GET even without `--detail`). Configure region/credentials as for
+query (`AWS_*`, `S3_*` or `AZURE_*`; anonymous S3 reads use `S3_NO_SIGN_REQUEST=1`). `io.range_requests` counts logical GET calls;
 transport retries can add wire requests, so their count is explicitly unknown. A real S3 server must honor ranges.
 The network layer's existing response-body ceiling still applies if an endpoint ignores a range request.
 No query scan, dictionary refinement, listing-derived schema inference or data-cache warming is performed by inspect.
+
+## Conformance check
+
+`zpq conform <file.parquet>` reads the footer of one local file and decodes each column of its first row group. It prints
+one JSON object, in which `decode` has a `status` for every column. The exit code is 1 if the file or its footer can't be
+read and 2 for bad arguments. A column that can't be decoded doesn't change it, so look at `status`.

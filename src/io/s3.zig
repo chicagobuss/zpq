@@ -34,10 +34,10 @@ const WindowsEnvironment = struct {
 const builtin = @import("builtin");
 const Io = std.Io;
 const tls = @import("tls.zig");
-const work_cursor = @import("work_cursor.zig");
-const AtomicWorkCursor = work_cursor.AtomicWorkCursor;
 const http = @import("http.zig");
 const sigv4 = @import("sigv4.zig");
+const azure_auth = @import("azure_auth.zig");
+const remote_url = @import("../core/remote_url.zig");
 const pool_mod = @import("pool.zig");
 const retry = @import("retry.zig");
 const clock = @import("../clock.zig");
@@ -47,16 +47,12 @@ const diag_mod = @import("../core/diag.zig");
 pub const Pool = pool_mod.Pool;
 pub const PoolCriteria = pool_mod.Criteria;
 pub const AnyPool = pool_mod.AnyPool;
-
+pub const Provider = remote_url.Provider;
+pub const isRemoteUrl = remote_url.isRemoteUrl;
 /// Maximum concurrent in-flight requests against S3 (multipart parts
 /// or split sub-range fetches). Larger pools increase memory and TLS
 /// pressure before they improve throughput for the target workloads.
 pub const MAX_PARTS: usize = 8;
-/// Above this size, fetchManyRanges splits a single range into
-/// sub-ranges so we can fan out across the pool. Below it the
-/// per-request TLS handshake amortizes badly across tiny fetches.
-pub const SPLIT_THRESHOLD: usize = 24 * 1024 * 1024;
-
 /// Most data ranges in flight on Lambda, where more made its network policer slower: 16 on x86_64, 8 on aarch64.
 /// Every connection's TLS stream costs CPU, and on a 3008 MB (2-vCPU) Graviton sandbox 16 at once took several times
 /// the user CPU of 8 for the same bytes and finished cold scans later; x86_64 finished them sooner at 16. Only that
@@ -76,50 +72,11 @@ pub fn inFlight(env: ?std.process.Environ) usize {
     } else |_| {};
     return if (winEnvValue(e, "AWS_LAMBDA_FUNCTION_NAME") != null) S3_IN_FLIGHT else S3_IN_FLIGHT_MAX;
 }
-/// Data-range requests in flight until this query's first data-range response header, unless `ZPQ_S3_FIRST_WAVE`
-/// says otherwise. Footer, metadata and Bloom requests are not part of that wave and do not raise the cap. After
-/// the header, the cap is `inFlight`. Setting the first cap to that is no slow start.
-pub const S3_FIRST_WAVE: usize = 8;
-
-/// The first-wave cap for this process: `ZPQ_S3_FIRST_WAVE` when it is a positive integer, otherwise
-/// `S3_FIRST_WAVE`. A value above `S3_IN_FLIGHT` is clamped to it, so 16 starts every data request at the full cap.
-/// On aarch64 the first wave is already the full cap.
-pub fn firstWaveCap(env: ?std.process.Environ) usize {
-    const text = if (env) |e| winEnvValue(e, "ZPQ_S3_FIRST_WAVE") else null;
-    return parseFirstWave(text);
-}
-
-fn parseFirstWave(text: ?[]const u8) usize {
-    const raw = text orelse return S3_FIRST_WAVE;
-    const n = std.fmt.parseInt(usize, raw, 10) catch return S3_FIRST_WAVE;
-    if (n == 0) return S3_FIRST_WAVE;
-    return @min(n, S3_IN_FLIGHT);
-}
-/// A data GET longer than this is split.
-pub const S3_RANGE_SPLIT: u64 = 8 << 20;
-/// Assumed bytes per second of the whole link to S3 (Lambda in-region, which `docs/lambda_capabilities.md` measures at
-/// about 90 MB/s sustained), until a connection's own rate has been measured.
-pub const S3_LINK_BYTES_PER_S: u64 = 80_000_000;
-
-/// The rate a coalesce gap is priced at: bridging is worth it while one round trip at this rate moves more than the gap.
-/// Off Lambda, one of `inFlight(env)` connections gets its share of `S3_LINK_BYTES_PER_S` (64 of them share the link).
-/// On Lambda (or with no environment) it stays the whole 80 MB/s, as before: with 8 or 16 in flight, the narrower gap
-/// issued more requests (arm64 Q1L fan:8 went from 288 to 508 GETs, Duration +40% cold and +54% warm, bench 060-s3-gap),
-/// and each extra wave pays a full time-to-first-byte that the network RTT the gap is built on does not include.
-pub fn connectionBytesPerS(env: ?std.process.Environ) u64 {
-    const e = env orelse return S3_LINK_BYTES_PER_S;
-    if (winEnvValue(e, "AWS_LAMBDA_FUNCTION_NAME") != null) return S3_LINK_BYTES_PER_S;
-    return S3_LINK_BYTES_PER_S / inFlight(env);
-}
-/// Target sub-range size when splitting. Kept separate from multipart
-/// write part size; reads and writes have different round-trip and
-/// buffering tradeoffs.
-pub const TARGET_SUB_SIZE: usize = 19 * 1024 * 1024;
-
 pub const Error = error{
     NoCredentials,
     NoRegion,
     BadS3Url,
+    DamagedAzureSas,
     DnsFailed,
     /// The endpoint host is an IPv4 address in a spelling other than a canonical dotted quad (`127.1`, `0x7f.0.0.1`,
     /// `010.0.0.1`), which the resolver and the certificate check would read differently.
@@ -192,6 +149,34 @@ pub const Credentials = struct {
     path_style: bool = false,
     /// Set only on credentials returned by CreateSession.
     express_session: bool = false,
+    /// When set, requests speak the native Azure Blob Storage REST API instead of S3/SigV4.
+    azure: ?azure_auth.Config = null,
+
+    pub fn isAzure(self: Credentials) bool {
+        return self.azure != null;
+    }
+
+    pub fn provider(self: Credentials) Provider {
+        return if (self.azure != null) .azure else .s3;
+    }
+
+    pub fn fromEnvForUrl(arena: std.mem.Allocator, env: std.process.Environ, url: Url) Error!Credentials {
+        if (url.provider == .s3) return fromEnv(env);
+        var az = azure_auth.Config.fromEnvForUrl(arena, env, url.account, url.host, url.sas) catch |err| switch (err) {
+            error.BadAzureUrl => return error.BadS3Url,
+            error.NoCredentials => return error.NoCredentials,
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+        if (url.query.len > 0) az.blob_query = try arena.dupe(u8, url.query);
+        return .{
+            .access_key = "",
+            .secret_key = "",
+            .region = "azure",
+            .endpoint = az.host,
+            .timeouts = az.timeouts,
+            .azure = az,
+        };
+    }
 
     pub fn signer(self: Credentials) sigv4.SigV4 {
         return .{
@@ -304,6 +289,7 @@ fn defaultPort(use_tls: bool) u16 {
 /// bucket without dots: AWS's certificate covers `*.s3.<region>.amazonaws.com`, one label, so `my.bucket.s3...` fails
 /// hostname verification and dotted buckets go path-style, as the AWS SDKs send them.
 pub fn virtualHosted(creds: Credentials, bucket: []const u8) bool {
+    if (creds.azure != null) return false;
     if (creds.endpoint == null and directoryBucketZone(bucket) != null) return true;
     if (creds.path_style) return false;
     return creds.endpoint == null and std.mem.indexOfScalar(u8, bucket, '.') == null;
@@ -314,6 +300,7 @@ pub fn virtualHosted(creds: Credentials, bucket: []const u8) bool {
 /// `s3.<region>.amazonaws.com` for a dotted bucket (path-style).
 /// Custom endpoint: the endpoint host (path-style; bucket is in the path).
 pub fn hostFor(arena: std.mem.Allocator, creds: Credentials, bucket: []const u8) ![]u8 {
+    if (creds.azure) |az| return arena.dupe(u8, az.host);
     if (creds.endpointAuthority()) |h| {
         return arena.dupe(u8, h);
     }
@@ -321,6 +308,7 @@ pub fn hostFor(arena: std.mem.Allocator, creds: Credentials, bucket: []const u8)
 }
 
 pub fn connectHostFor(arena: std.mem.Allocator, creds: Credentials, bucket: []const u8) ![]u8 {
+    if (creds.azure) |az| return arena.dupe(u8, az.connect_host);
     if (creds.endpointHost()) |h| {
         return arena.dupe(u8, h);
     }
@@ -362,10 +350,12 @@ test "directory bucket zonal host and virtual path" {
 }
 
 pub fn portFor(creds: Credentials) u16 {
+    if (creds.azure) |az| return az.port;
     return creds.endpointPort();
 }
 
 pub fn useTls(creds: Credentials) bool {
+    if (creds.azure) |az| return az.use_tls;
     return creds.endpointUseTls();
 }
 
@@ -412,17 +402,73 @@ pub fn pathFor(
     key: []const u8,
 ) ![]u8 {
     const encoded_key = try buildEncodedPath(arena, key);
+    if (creds.azure) |az| {
+        if (az.path_prefix.len > 0) return std.fmt.allocPrint(arena, "{s}/{s}{s}", .{ az.path_prefix, bucket, encoded_key });
+        return std.fmt.allocPrint(arena, "/{s}{s}", .{ bucket, encoded_key });
+    }
     if (virtualHosted(creds, bucket)) return encoded_key;
     // Path-style: prefix with /<bucket>. encoded_key already starts with `/`.
     return std.fmt.allocPrint(arena, "/{s}{s}", .{ bucket, encoded_key });
 }
 
+/// Like `pathFor`, decoding `url.key` once first when `url.percent_encoded` is set (an Azure `https://` URL whose
+/// blob path was already percent-encoded) so it is never double-encoded on the wire.
+pub fn pathForUrl(
+    arena: std.mem.Allocator,
+    creds: Credentials,
+    url: Url,
+) ![]u8 {
+    return pathFor(arena, creds, url.bucket, try url.decodedKey(arena));
+}
+
 pub const Url = struct {
+    provider: Provider = .s3,
     bucket: []const u8,
     key: []const u8,
+    /// Azure storage account name (empty for S3 or `az://<container>/<blob>` without host).
+    account: []const u8 = "",
+    /// Azure host when carried in the URL (e.g. `acct.blob.core.windows.net`).
+    host: []const u8 = "",
+    /// Inline SAS query string (without leading `?`), if present on an Azure HTTPS or `az://` URL.
+    sas: []const u8 = "",
+    /// Non-SAS address query parameters (e.g. `snapshot=...`, `versionid=...`) on an Azure HTTPS URL.
+    query: []const u8 = "",
+    /// True when `key` came from an Azure `https://` URL and is already percent-encoded.
+    percent_encoded: bool = false,
 
-    /// Parse an `s3://bucket/key` URL.
+    /// Return the raw (unencoded) object key, decoding percent escapes once if `percent_encoded` is set.
+    pub fn decodedKey(self: Url, arena: std.mem.Allocator) std.mem.Allocator.Error![]const u8 {
+        if (!self.percent_encoded) return self.key;
+        return azure_auth.urlDecode(arena, self.key);
+    }
+
+    /// Return a copy of `self` with `key` decoded into raw object bytes and `percent_encoded` cleared.
+    pub fn decode(self: Url, arena: std.mem.Allocator) std.mem.Allocator.Error!Url {
+        if (!self.percent_encoded) return self;
+        var out = self;
+        out.key = try azure_auth.urlDecode(arena, self.key);
+        out.percent_encoded = false;
+        return out;
+    }
+
+    /// Parse an `s3://bucket/key` or Azure Blob URL (`az://`, `azure://`, `abfs://`, `abfss://`, `https://*.blob.core.*`).
     pub fn parse(s: []const u8) Error!Url {
+        if (remote_url.isAzureUrl(s)) {
+            const az = azure_auth.parseUrl(s) catch |err| return switch (err) {
+                error.DamagedAzureSas => error.DamagedAzureSas,
+                error.BadAzureUrl => error.BadS3Url,
+            };
+            return .{
+                .provider = .azure,
+                .bucket = az.container,
+                .key = az.blob,
+                .account = az.account,
+                .host = az.host,
+                .sas = az.sas,
+                .query = az.query,
+                .percent_encoded = az.percent_encoded,
+            };
+        }
         const prefix = "s3://";
         if (!std.mem.startsWith(u8, s, prefix)) return error.BadS3Url;
         const rest = s[prefix.len..];
@@ -439,6 +485,43 @@ pub const Url = struct {
         }
         for (key) |ch| if (ch < 0x20 or ch == 0x7f) return error.BadS3Url;
         return .{ .bucket = bucket, .key = key };
+    }
+
+    fn queryParamValue(qs: []const u8, name: []const u8) ?[]const u8 {
+        if (qs.len == 0) return null;
+        var it = std.mem.splitScalar(u8, qs, '&');
+        while (it.next()) |part| {
+            const eq = std.mem.indexOfScalar(u8, part, '=') orelse continue;
+            if (std.ascii.eqlIgnoreCase(part[0..eq], name)) return part[eq + 1 ..];
+        }
+        return null;
+    }
+
+    /// Unique bucket/container identifier for `MetaCache` so two Azure accounts or blob snapshots/versions never
+    /// collide. Leaves SAS credentials out of the key so refreshed SAS links to the same blob share one entry,
+    /// and hashes only the `snapshot` and `versionid` values (whether standalone or inside a SAS) so long values
+    /// never overflow `buf`.
+    pub fn cacheBucket(self: Url, buf: []u8) []const u8 {
+        if (self.provider == .s3) return self.bucket;
+        const scope = if (self.host.len > 0) self.host else self.account;
+        const snapshot = queryParamValue(self.query, "snapshot") orelse queryParamValue(self.sas, "snapshot");
+        const versionid = queryParamValue(self.query, "versionid") orelse queryParamValue(self.sas, "versionid");
+        if (snapshot != null or versionid != null) {
+            var h = std.crypto.hash.sha2.Sha256.init(.{});
+            h.update("snapshot=");
+            if (snapshot) |v| h.update(v);
+            h.update(&.{0});
+            h.update("versionid=");
+            if (versionid) |v| h.update(v);
+            var digest: [32]u8 = undefined;
+            h.final(&digest);
+            if (scope.len == 0) {
+                return std.fmt.bufPrint(buf, "az:{s}?{x}", .{ self.bucket, digest[0..16] }) catch self.bucket;
+            }
+            return std.fmt.bufPrint(buf, "az:{s}/{s}?{x}", .{ scope, self.bucket, digest[0..16] }) catch self.bucket;
+        }
+        if (scope.len == 0) return std.fmt.bufPrint(buf, "az:{s}", .{self.bucket}) catch self.bucket;
+        return std.fmt.bufPrint(buf, "az:{s}/{s}", .{ scope, self.bucket }) catch self.bucket;
     }
 };
 
@@ -491,7 +574,7 @@ pub fn sessionCredentialsWithIo(io: Io, arena: std.mem.Allocator, base: Credenti
 }
 
 fn sessionCredentialsWait(io: ?Io, arena: std.mem.Allocator, base: Credentials, bucket: []const u8, mode: SessionMode) (Error || Io.Cancelable)!Credentials {
-    if (directoryBucketZone(bucket) == null or base.express_session) return base;
+    if (base.azure != null or directoryBucketZone(bucket) == null or base.express_session) return base;
     if (base.access_key.len == 0) return error.NoCredentials;
     session_mutex.lockUncancelable(session_io);
     defer session_mutex.unlock(session_io);
@@ -584,7 +667,7 @@ fn createSession(arena: std.mem.Allocator, base: Credentials, bucket: []const u8
     var signer = base.signer();
     signer.service = "s3express";
     const mode_header = if (mode == .read_only) "ReadOnly" else "ReadWrite";
-    const signed = signer.sign(arena, "GET", host, path, "session=", &.{.{ .name = "x-amz-create-session-mode", .value = mode_header }}, "", .{}) catch return error.SignFailed;
+    const signed = signer.sign(arena, "GET", host, path, "session=", &.{.{ .name = "x-amz-create-session-mode", .value = mode_header }}, "", .{}) catch |err| return signFailure(err);
     var headers: std.ArrayList(http.Header) = .empty;
     for (signed) |h| try headers.append(arena, .{ .name = h.name, .value = h.value });
     const target = try std.fmt.allocPrint(arena, "{s}?session", .{path});
@@ -675,8 +758,6 @@ pub const Client = struct {
     host: []u8, // owned, in client_arena
     addrs: []const tls.Ipv4, // owned, in client_arena
     conn: ?tls.Connection,
-    /// Receives a failed LIST's S3 answer; null when the caller has no diagnostic.
-    diag: ?*diag_mod.Diag = null,
 
     pub fn init(
         client_arena: std.mem.Allocator,
@@ -742,6 +823,7 @@ pub const Client = struct {
         }
         const response = try buildAndSend(
             req_arena,
+            null,
             &self.conn.?,
             creds,
             self.host,
@@ -752,28 +834,6 @@ pub const Client = struct {
         if (response.body_failure != null) self.deinit();
         return response;
     }
-
-    /// One ListObjectsV2 page. Reuses the cached TLS connection.
-    /// Caller drives pagination — pass the previous response's
-    /// `next_token` back in to fetch the next page; null = first page.
-    /// `prefix` is sent verbatim (URL-encoded by us); empty string lists
-    /// the whole bucket (bounded by max_keys).
-    pub fn list(
-        self: *Client,
-        req_arena: std.mem.Allocator,
-        prefix: []const u8,
-        max_keys: u32,
-        continuation_token: ?[]const u8,
-    ) Error!ListPage {
-        if (directoryBucketZone(self.bucket) != null and prefix.len != 0 and !std.mem.endsWith(u8, prefix, "/")) {
-            diag_mod.setS3Failure(self.diag, transportFailure(.ListObjectsV2, self.bucket, prefix, error.DirectoryBucketInvalidPrefix));
-            return error.DirectoryBucketInvalidPrefix;
-        }
-        if (self.conn == null) {
-            self.conn = try connect(self.client_arena, self.creds, self.addrs, self.host);
-        }
-        return try sendListV2(req_arena, self, prefix, max_keys, continuation_token);
-    }
 };
 
 pub const ListEntry = struct {
@@ -783,35 +843,28 @@ pub const ListEntry = struct {
 
 pub const ListPage = struct {
     entries: []const ListEntry,
-    /// Set when the response had `<IsTruncated>true</IsTruncated>` —
-    /// pass back to `Client.list` for the next page.
+    /// Non-empty continuation token or marker for the next page, or null when the list ends.
     next_token: ?[]const u8,
 };
 
-/// List every key under `prefix`. Drives pagination internally; for
-/// prefixes with > 1000 keys this issues multiple round-trips.
-pub fn listAll(
-    req_arena: std.mem.Allocator,
-    client: *Client,
-    prefix: []const u8,
-) Error![]const ListEntry {
-    var all: std.ArrayList(ListEntry) = .empty;
-    var token: ?[]const u8 = null;
-    while (true) {
-        const page = try client.list(req_arena, prefix, 1000, token);
-        for (page.entries) |e| try all.append(req_arena, e);
-        token = page.next_token;
-        if (token == null) break;
+/// Pagination state shared by S3 (`NextContinuationToken`) and Azure (`NextMarker`):
+/// stops when a complete page gives no next token, and refuses any token already seen.
+pub const ListCursor = struct {
+    token: ?[]const u8 = null,
+    seen: std.StringHashMapUnmanaged(void) = .empty,
+
+    pub fn advance(self: *ListCursor, arena: std.mem.Allocator, next_token: ?[]const u8) Error!bool {
+        const next = next_token orelse {
+            self.token = null;
+            return false;
+        };
+        if (next.len == 0) return error.BadResponse;
+        const gop = try self.seen.getOrPut(arena, next);
+        if (gop.found_existing) return error.BadResponse;
+        self.token = next;
+        return true;
     }
-    if (directoryBucketZone(client.bucket) != null) {
-        std.sort.pdq(ListEntry, all.items, {}, struct {
-            fn less(_: void, a: ListEntry, b: ListEntry) bool {
-                return std.mem.lessThan(u8, a.key, b.key);
-            }
-        }.less);
-    }
-    return all.items;
-}
+};
 
 /// Single-shot S3 GET. Convenience wrapper for one-off fetches.
 /// For multiple GETs against the same bucket, use Client which keeps
@@ -824,43 +877,7 @@ pub fn get(
 ) Error!http.Response {
     var client = try Client.init(arena, creds, url.bucket);
     defer client.deinit();
-    return try client.get(arena, url.key, range);
-}
-
-/// Single-shot S3 PUT. Body must fit in one HTTP request — S3's per-PUT
-/// limit is 5 GB. Larger bodies go through `multipart_sink.MultipartSink`.
-///
-/// Fresh TLS handshake per call. For warm Lambda invocations where a
-/// pool already exists for the same host, prefer `putViaPool` —
-/// reusing a pooled connection saves ~50 ms of handshake.
-pub fn put(
-    arena: std.mem.Allocator,
-    creds: Credentials,
-    url: Url,
-    body: []const u8,
-) Error!http.Response {
-    const request_creds = try sessionCredentials(arena, creds, url.bucket, .read_write);
-    const host = try hostFor(arena, creds, url.bucket);
-    const connect_host = try connectHostFor(arena, creds, url.bucket);
-    const addrs = try resolveIpv4(arena, connect_host);
-    var conn = try connect(arena, creds, addrs, host);
-    defer conn.deinit();
-    return try sendPut(arena, &conn, request_creds, host, url.bucket, url.key, body);
-}
-
-/// Same as `get`, but acquires a connection from the supplied pool
-/// instead of opening a fresh one. Caller is responsible for the
-/// pool's host matching `url.bucket`. A pooled connection found dead
-/// is retried at once on a new one; server errors back off (`retry`).
-pub fn getViaPool(
-    io: Io,
-    p: anytype,
-    arena: std.mem.Allocator,
-    creds: Credentials,
-    url: Url,
-    range: ?Range,
-) !http.Response {
-    return getViaPoolWithOpts(io, p, arena, creds, url, .{ .range = range });
+    return try client.get(arena, try url.decodedKey(arena), range);
 }
 
 /// Extra request options for ranged/conditional GET. Each field is
@@ -875,45 +892,12 @@ pub const GetOpts = struct {
     if_none_match: ?[]const u8 = null,
     if_match: ?[]const u8 = null,
     detect_if_match_rejection: bool = false,
+    /// Where the body goes, in place of a buffer of its own.
+    into: ?[]u8 = null,
+    /// Multiple target buffers filled in order when non-empty.
+    into_many: []const []u8 = &.{},
     /// Records the request as an `http_get` span when set.
     prof: ?*profile.Thread = null,
-};
-
-/// Only CLI joins supply this state. It lives through rebinds and is shared by an object's parallel GETs.
-pub const ReadPolicy = struct {
-    path: []const u8,
-    omit_if_match: std.atomic.Value(bool) = .init(false),
-};
-
-pub const ReadPin = struct {
-    etag: []const u8,
-    path: ?[]const u8 = null,
-    send_if_match: bool = true,
-    policy: ?*ReadPolicy = null,
-    reused_footer: bool = false,
-
-    pub fn header(self: ReadPin) !?[]const u8 {
-        if (!self.send_if_match) return null;
-        if (self.policy) |p| if (p.omit_if_match.load(.acquire)) {
-            if (self.reused_footer) return error.S3IfMatchRejected;
-            return null;
-        };
-        return self.etag;
-    }
-
-    pub fn verify(self: ReadPin, response: http.Response) !void {
-        if (self.send_if_match) return checkIfMatch(response, self.etag);
-        return checkResponseEtag(response, self.etag);
-    }
-
-    /// Report a rejected precondition once. A fresh footer can still pin unconditional range responses.
-    pub fn rejected(self: ReadPin, sent: ?[]const u8, response: http.Response) !bool {
-        const p = self.policy orelse return false;
-        if (sent == null or response.body_failure != null or !ifMatchRejected(response.status)) return false;
-        p.omit_if_match.store(true, .release);
-        if (self.reused_footer) return error.S3IfMatchRejected;
-        return true;
-    }
 };
 
 fn ifMatchRejected(status: u16) bool {
@@ -947,29 +931,20 @@ fn opaqueEtag(tag: []const u8) []const u8 {
     return etagValue(if (std.mem.startsWith(u8, tag, "W/\"")) tag[2..] else tag);
 }
 
-/// Keep the CLI join's rebind signal for a failed precondition or unverifiable response.
-pub fn checkIfMatch(response: http.Response, if_match: ?[]const u8) error{AlignedJoinSnapshotChanged}!void {
-    if (if_match != null and response.status == 412) return error.AlignedJoinSnapshotChanged;
-    checkResponseEtag(response, if_match) catch return error.AlignedJoinSnapshotChanged;
-}
-
 test "If-Match verifies response ETags and preserves multipart suffixes" {
     var response: http.Response = .{
         .status = 206,
         .headers = &.{.{ .name = "etag", .value = "abcdef-3" }},
         .body = &.{},
     };
-    try checkIfMatch(response, "\"abcdef-3\"");
-    try std.testing.expectError(error.AlignedJoinSnapshotChanged, checkIfMatch(response, "\"abcdef-2\""));
-    try std.testing.expectError(error.AlignedJoinSnapshotChanged, checkIfMatch(response, "\"abcdef\""));
+    try checkResponseEtag(response, "\"abcdef-3\"");
+    try std.testing.expectError(error.InputChanged, checkResponseEtag(response, "\"abcdef-2\""));
+    try std.testing.expectError(error.InputChanged, checkResponseEtag(response, "\"abcdef\""));
     response.headers = &.{.{ .name = "ETag", .value = "W/\"abcdef-3\"" }};
-    try checkIfMatch(response, "\"abcdef-3\"");
-    try std.testing.expectError(error.AlignedJoinSnapshotChanged, checkIfMatch(response, "\"abcdef-2\""));
     try checkResponseEtag(response, "abcdef-3");
+    try std.testing.expectError(error.InputChanged, checkResponseEtag(response, "abcdef-2"));
     try std.testing.expectError(error.InputChanged, checkResponseEtag(response, "abcdef"));
     response.headers = &.{};
-    try std.testing.expectError(error.AlignedJoinSnapshotChanged, checkIfMatch(response, "\"abcdef-3\""));
-    try checkIfMatch(response, null);
     try std.testing.expectError(error.InputChanged, checkResponseEtag(response, "abcdef-3"));
     try checkResponseEtag(response, null);
     try checkResponseEtag(response, "\"\"");
@@ -993,7 +968,7 @@ pub fn getViaPoolWithOpts(
         opts: GetOpts,
         fn send(self: @This(), a: std.mem.Allocator, conn: *tls.Connection) !http.Response {
             const request_creds = try sessionCredentialsWithIo(self.io, a, self.creds, self.url.bucket, .read_only);
-            return buildAndSend(a, conn, request_creds, self.host, self.url.bucket, self.url.key, self.opts);
+            return buildAndSend(a, self.io, conn, request_creds, self.host, self.url.bucket, try self.url.decodedKey(a), self.opts);
         }
     };
     // A suffix range has no start until the object's size is known: its span shows [0, n).
@@ -1003,7 +978,7 @@ pub fn getViaPoolWithOpts(
     const tag: [2]u64 = if (r) |rr| (if (is_suffix) .{ 0, rr.end } else .{ rr.start, rr.end + 1 }) else .{ 0, 0 };
     return requestViaPool(io, p, arena, criteria, .{
         .idempotent = true,
-        .method = .GET,
+        .method = opts.method,
         .prof = opts.prof,
         .tag = tag,
         .bytes = bytes,
@@ -1081,6 +1056,7 @@ pub fn requestViaPool(
 ) !http.Response {
     var throttled: ?http.Response = null;
     var attempts: retry.Attempts = .{};
+    var avoid_addr: ?tls.Ipv4 = null;
     var trace: RequestTrace = .begin(opts);
     defer trace.end();
     while (true) {
@@ -1090,13 +1066,17 @@ pub fn requestViaPool(
         const failure: retry.Failure = blk: {
             const t_acquire = clock.monoNs();
             trace.attempts +|= 1;
-            const handle = p.acquire(io, criteria, .{ .fresh = attempts.fresh }) catch |err| {
+            const handle = p.acquire(io, criteria, .{
+                .fresh = attempts.fresh,
+                .avoid_addr = if (attempts.fresh) avoid_addr else null,
+            }) catch |err| {
                 last_err = err;
                 break :blk retry.classifyConnect(err);
             };
             const t_send = clock.monoNs();
             trace.reused = handle.reused;
             if (send(context, arena, handle.conn)) |resp| {
+                avoid_addr = null;
                 if (resp.body_failure != null) p.discard(io, handle) else p.release(io, handle);
                 var out = resp;
                 if (out.first_byte_ns != 0) {
@@ -1106,14 +1086,14 @@ pub fn requestViaPool(
                 p.noteS3(io, .{
                     .get = opts.method == .GET,
                     .head = opts.method == .HEAD,
-                    .bytes = if (opts.method == .HEAD) 0 else out.body.len,
+                    .bytes = if (opts.method == .HEAD) 0 else out.bodyLen(),
                     .ttfb_ns = @intCast(@max(0, out.ttfb_ns)),
                 });
                 if (opts.prof != null) {
                     const t_done = clock.monoNs();
                     const first = if (out.first_byte_ns != 0) out.first_byte_ns else t_done;
                     trace.status = out.status;
-                    trace.body_len = out.body.len;
+                    trace.body_len = out.bodyLen();
                     trace.acquire_ns = t_send - t_acquire;
                     trace.ttfb_ns = first - t_send;
                     trace.body_ns = t_done - first;
@@ -1122,15 +1102,19 @@ pub fn requestViaPool(
                     (opts.detect_if_match_rejection and ifMatchRejected(out.status)))
                     return out;
                 retry_status = out.status;
-                const code = out.header("x-amz-error-code") orelse extractTag(out.body, "<Code>", "</Code>") orelse "";
-                slow_down = std.mem.eql(u8, std.mem.trim(u8, code, " \t\r\n"), "SlowDown");
+                const code = out.header("x-amz-error-code") orelse out.header("x-ms-error-code") orelse extractTag(out.body, "<Code>", "</Code>") orelse "";
+                const trimmed = std.mem.trim(u8, code, " \t\r\n");
+                slow_down = std.mem.eql(u8, trimmed, "SlowDown") or std.mem.eql(u8, trimmed, "ServerBusy");
                 throttled = out;
                 break :blk .transient;
             } else |err| {
+                const conn_addr = handle.conn.remote_addr;
                 p.noteS3(io, .{ .get = opts.method == .GET, .head = opts.method == .HEAD });
                 p.discard(io, handle);
                 last_err = err;
-                break :blk retry.classify(err, .{ .idempotent = opts.idempotent, .reused = handle.reused });
+                const classified = retry.classify(err, .{ .idempotent = opts.idempotent, .reused = handle.reused });
+                avoid_addr = if (classified == .stalled) conn_addr else null;
+                break :blk classified;
             }
         };
         if (failure == .fatal) return last_err;
@@ -1144,8 +1128,89 @@ pub fn requestViaPool(
     }
 }
 
-/// Same as `put`, but acquires a connection from the supplied pool
-/// instead of opening a fresh one, retrying as `getViaPool` does.
+/// Every key under `prefix`, over connections from the supplied pool and under the retry
+/// policy of `requestViaPool`. A directory bucket gives its keys in no particular order. `failure` says why there is no
+/// list, if a request was refused or got no answer.
+pub fn listViaPool(
+    io: Io,
+    p: anytype,
+    arena: std.mem.Allocator,
+    creds: Credentials,
+    bucket: []const u8,
+    prefix: []const u8,
+    failure: *?S3Failure,
+) ![]const ListEntry {
+    if (directoryBucketZone(bucket) != null and prefix.len != 0 and !std.mem.endsWith(u8, prefix, "/"))
+        return error.DirectoryBucketInvalidPrefix;
+    const List = struct {
+        io: Io,
+        creds: Credentials,
+        host: []const u8,
+        bucket: []const u8,
+        prefix: []const u8,
+        token: ?[]const u8,
+        fn send(self: @This(), a: std.mem.Allocator, conn: *tls.Connection) !http.Response {
+            const session = try sessionCredentialsWithIo(self.io, a, self.creds, self.bucket, .read_only);
+            const hosted = virtualHosted(session, self.bucket);
+            const path = if (hosted) "/" else try std.fmt.allocPrint(a, "/{s}", .{self.bucket});
+            // Signed as sent: parameters in the order of their names.
+            const next = if (self.token) |t|
+                try std.fmt.allocPrint(a, "continuation-token={s}&", .{try urlEncodeForQuery(a, t)})
+            else
+                "";
+            const under = try urlEncodeForQuery(a, self.prefix);
+            const query = try std.fmt.allocPrint(a, "{s}list-type=2&max-keys=1000&prefix={s}", .{ next, under });
+            const signed = session.signer().sign(a, "GET", self.host, path, query, &.{}, "", .{
+                .use_unsigned_payload = true,
+            }) catch |err| return signFailure(err);
+            const headers = try a.alloc(http.Header, signed.len);
+            for (headers, signed) |*to, from| to.* = .{ .name = from.name, .value = from.value };
+            return http.sendRequest(a, conn, .{
+                .method = .GET,
+                .host = self.host,
+                .path = try std.fmt.allocPrint(a, "{s}?{s}", .{ path, query }),
+                .headers = headers,
+            });
+        }
+    };
+    var request: List = .{
+        .io = io,
+        .creds = creds,
+        .host = try hostFor(arena, creds, bucket),
+        .bucket = bucket,
+        .prefix = prefix,
+        .token = null,
+    };
+    const criteria = try poolCriteria(arena, creds, bucket);
+    var all: std.ArrayList(ListEntry) = .empty;
+    var cursor: ListCursor = .{};
+    while (true) {
+        const opts: RequestOpts = .{ .idempotent = true, .method = .GET };
+        const resp = requestViaPool(io, p, arena, criteria, opts, request, List.send) catch |err| {
+            failure.* = transportFailure(.ListObjectsV2, bucket, prefix, err);
+            return err;
+        };
+        if (resp.status != 200) {
+            const why = refusal(.ListObjectsV2, bucket, prefix, resp, creds);
+            failure.* = why.failure;
+            return why.err;
+        }
+        const page = parseListV2Body(arena, resp.body) catch |err| {
+            if (err != error.OutOfMemory) failure.* = transportFailure(.ListObjectsV2, bucket, prefix, err);
+            return err;
+        };
+        try all.appendSlice(arena, page.entries);
+        const more = cursor.advance(arena, page.next_token) catch |err| {
+            if (err != error.OutOfMemory) failure.* = transportFailure(.ListObjectsV2, bucket, prefix, err);
+            return err;
+        };
+        if (!more) return all.items;
+        request.token = cursor.token;
+    }
+}
+
+/// An S3 PUT in one request, over a connection of the pool, retried as `getViaPool` does. S3 takes at most 5 GB in
+/// one; larger bodies go through `multipart_sink.MultipartSink`.
 pub fn putViaPool(
     io: Io,
     p: anytype,
@@ -1154,6 +1219,7 @@ pub fn putViaPool(
     url: Url,
     body: []const u8,
 ) !http.Response {
+    if (url.query.len > 0) return error.BadS3Url;
     const host = try hostFor(arena, creds, url.bucket);
     const criteria = try poolCriteria(arena, creds, url.bucket);
     const Put = struct {
@@ -1164,14 +1230,15 @@ pub fn putViaPool(
         body: []const u8,
         fn send(self: @This(), a: std.mem.Allocator, conn: *tls.Connection) !http.Response {
             const request_creds = try sessionCredentialsWithIo(self.io, a, self.creds, self.url.bucket, .read_write);
-            return sendPut(a, conn, request_creds, self.host, self.url.bucket, self.url.key, self.body);
+            return sendPutWithIo(a, self.io, conn, request_creds, self.host, self.url.bucket, try self.url.decodedKey(a), self.body);
         }
     };
     return requestViaPool(io, p, arena, criteria, .{ .idempotent = true }, Put{ .io = io, .creds = creds, .host = host, .url = url, .body = body }, Put.send);
 }
 
-fn sendPut(
+fn sendPutWithIo(
     arena: std.mem.Allocator,
+    io: ?Io,
     conn: *tls.Connection,
     creds: Credentials,
     host: []const u8,
@@ -1180,6 +1247,19 @@ fn sendPut(
     body: []const u8,
 ) Error!http.Response {
     const path = try pathFor(arena, creds, bucket, key);
+    if (creds.azure) |az| {
+        const extra = [_]http.Header{.{ .name = "x-ms-blob-type", .value = "BlockBlob" }};
+        const auth = azure_auth.authorizeRequest(arena, io, az, "PUT", path, null, &extra, body.len, .{}) catch |err|
+            return mapAzureAuthError(err);
+        return withAzureSecret(try http.sendRequest(arena, conn, .{
+            .method = .PUT,
+            .host = host,
+            .path = auth.target,
+            .headers = auth.headers,
+            .body = body,
+            .check_send_rate = true,
+        }), auth.secret);
+    }
 
     const signer = creds.signer();
 
@@ -1192,7 +1272,7 @@ fn sendPut(
         &.{},
         body,
         .{ .use_unsigned_payload = true },
-    ) catch return error.SignFailed;
+    ) catch |err| return signFailure(err);
 
     var req_headers: std.ArrayList(http.Header) = .empty;
     defer req_headers.deinit(arena);
@@ -1206,366 +1286,8 @@ fn sendPut(
         .path = path,
         .headers = req_headers.items,
         .body = body,
+        .check_send_rate = true,
     }), creds);
-}
-
-/// One unit of work for `fetchJobs` — fetch the bytes of `range` from
-/// (bucket, key) and write them into `target`. `target.len` must equal
-/// `range.end - range.start`. Multiple jobs from different files can
-/// be submitted to one `fetchJobs` call so the pool's parallelism is
-/// shared across all of them.
-pub const FetchJob = struct {
-    bucket: []const u8,
-    key: []const u8,
-    range: Range, // exclusive end (coalescer semantics)
-    target: []u8,
-    /// Told, on the fetching thread, each time one of this job's requests has landed its bytes in `target` (a job
-    /// split into several requests reports each), so a reader can start on them before the whole batch is in.
-    landed: ?Landed = null,
-    /// This request overlaps a filter column, so a dispatch sends it before the others.
-    urgent: bool = false,
-    /// A footer-derived selection must read only the generation the planner proved.
-    pin: ?ReadPin = null,
-};
-
-pub const Landed = struct {
-    ctx: *anyopaque,
-    f: *const fn (ctx: *anyopaque, bytes: usize) void,
-};
-
-/// The query's first data wave. At most `firstWaveCap` data-range requests are in flight until the first
-/// data-range response header of this query arrives, then at most `DataWave.full` (`inFlight`). The default cap is
-/// `S3_FIRST_WAVE`; `ZPQ_S3_FIRST_WAVE=16` starts at the full cap. Footer, metadata and Bloom requests do not use
-/// a `DataWave`, so they neither take a slot nor open the gate. One query shares one value across its data fetches;
-/// a later batch in that query already sees the raised cap.
-pub const DataWave = struct {
-    cap: std.atomic.Value(usize) = .init(S3_FIRST_WAVE),
-    in_flight: std.atomic.Value(usize) = .init(0),
-    /// The cap once the first header is in (`inFlight`).
-    full: usize = S3_IN_FLIGHT,
-    /// Bumped whenever a slot may have opened (a `release`, the first `noteHeader`). A worker without a slot sleeps
-    /// on it instead of polling: until the first header, the workers past the first wave would otherwise wake every
-    /// 50 µs, and on a 2-vCPU Lambda that CPU was taken from the TLS handshakes whose header they were waiting for.
-    seq: std.atomic.Value(u32) = .init(0),
-
-    /// Wait until fewer than `cap` data-range requests are in flight, then count this one.
-    pub fn acquire(self: *DataWave, io: Io) Io.Cancelable!void {
-        while (true) {
-            // Read `seq` before the slots: a release between the two moves it, and the wait returns at once.
-            const seen = self.seq.load(.acquire);
-            const cap = self.cap.load(.acquire);
-            var cur = self.in_flight.load(.acquire);
-            while (cur < cap) {
-                if (self.in_flight.cmpxchgWeak(cur, cur + 1, .acq_rel, .acquire)) |observed| {
-                    cur = observed;
-                    continue;
-                }
-                return;
-            }
-            try io.futexWait(u32, &self.seq.raw, seen);
-        }
-    }
-
-    pub fn release(self: *DataWave, io: Io) void {
-        _ = self.in_flight.fetchSub(1, .release);
-        _ = self.seq.fetchAdd(1, .release);
-        io.futexWake(u32, &self.seq.raw, 1);
-    }
-
-    /// A data-range response header has arrived. Later acquires may use the full cap. Idempotent: only the first wakes
-    /// the waiting workers.
-    pub fn noteHeader(self: *DataWave, io: Io) void {
-        if (self.cap.swap(self.full, .acq_rel) == self.full) return;
-        _ = self.seq.fetchAdd(1, .release);
-        io.futexWake(u32, &self.seq.raw, std.math.maxInt(u32));
-    }
-};
-
-/// Parallel multi-file range fetch using a shared `Pool`. Splits any
-/// input range larger than SPLIT_THRESHOLD into sub-ranges, then runs them through `workers` worker loops. Returns
-/// total bytes fetched.
-///
-/// Dispatches ranges from different `(bucket, key)` inputs
-/// interchangeably through the same bounded pool, so multi-file scans
-/// share one global connection budget.
-///
-/// `workers` is clamped to pool capacity and to the job count. Workers start through `startWorkers`, so an `Io`
-/// whose concurrency limit is reached delays the batch instead of failing it.
-pub fn fetchJobs(
-    io: Io,
-    p: anytype, // *Pool(N) for some comptime N
-    gpa: std.mem.Allocator,
-    arena: std.mem.Allocator,
-    creds: Credentials,
-    jobs: []const FetchJob,
-    workers: usize,
-    /// Records each request as a span on the fetching thread when set.
-    profiler: ?*profile.Profiler,
-    /// The query's data wave, or null for a fetch that is not a data range (Bloom, tests, `fetchManyRanges`).
-    wave: ?*DataWave,
-    /// Receives the first failed request's named error and S3 answer.
-    diag: ?*diag_mod.Diag,
-) !u64 {
-    // 1. Pre-process: split big ranges into sub-jobs.
-    var split: std.ArrayList(FetchJob) = .empty;
-    defer split.deinit(arena);
-    for (jobs) |j| {
-        std.debug.assert(j.target.len == j.range.end - j.range.start);
-        const len = j.range.end - j.range.start;
-        if (len > SPLIT_THRESHOLD) {
-            const k = @max(@as(u64, 2), len / TARGET_SUB_SIZE);
-            const sub = (len + k - 1) / k; // ceil
-            var i: u64 = 0;
-            while (i < k) : (i += 1) {
-                const sub_off_start: usize = @intCast(i * sub);
-                const sub_off_end: usize = @intCast(@min((i + 1) * sub, len));
-                if (sub_off_start >= sub_off_end) break;
-                try split.append(arena, .{
-                    .bucket = j.bucket,
-                    .key = j.key,
-                    .range = .{
-                        .start = j.range.start + @as(u64, sub_off_start),
-                        .end = j.range.start + @as(u64, sub_off_end),
-                    },
-                    .target = j.target[sub_off_start..sub_off_end],
-                    .landed = j.landed,
-                    .urgent = j.urgent,
-                    .pin = j.pin,
-                });
-            }
-        } else {
-            try split.append(arena, j);
-        }
-    }
-    if (split.items.len == 0) return 0;
-
-    // 2. Resolve host+addr once per bucket. `Pool(N)` gates in-flight
-    // requests globally, but idle TLS sessions are keyed by this criteria.
-    const HostInfo = struct { host: []const u8, addrs: []const tls.Ipv4, port: u16, use_tls: bool };
-    var hosts: std.StringHashMapUnmanaged(HostInfo) = .empty;
-    defer hosts.deinit(arena);
-    for (split.items) |j| {
-        if (hosts.get(j.bucket) != null) continue;
-        const h = try hostFor(arena, creds, j.bucket);
-        const connect_host = try connectHostFor(arena, creds, j.bucket);
-        const a = try resolveIpv4(arena, connect_host);
-        try hosts.put(arena, j.bucket, .{
-            .host = h,
-            .addrs = a,
-            .port = portFor(creds),
-            .use_tls = useTls(creds),
-        });
-    }
-
-    // 3. Per-sub-job context.
-    var ctxs = try arena.alloc(FetchCtx, split.items.len);
-    for (split.items, 0..) |j, i| {
-        const hi = hosts.get(j.bucket).?;
-        ctxs[i] = .{
-            .pool = AnyPool.of(p),
-            .gpa = gpa,
-            .creds = creds,
-            .bucket = j.bucket,
-            .key = j.key,
-            .host = hi.host,
-            .addrs = hi.addrs,
-            .port = hi.port,
-            .use_tls = hi.use_tls,
-            .range = j.range,
-            .pin = j.pin,
-            .target = j.target,
-            .ok = false,
-            .profiler = profiler,
-            .landed = j.landed,
-            .wave = wave,
-            .io = io,
-        };
-    }
-
-    // 4. Pool permits gate *sockets*, not threads: `Io.Group.concurrent` spawns an OS thread whenever all workers are
-    //    busy, and a worker parked on a blocking socket read is busy, so submitting every sub-job at once created far
-    //    more threads than permits. Completion order is arbitrary either way — nothing may depend on it.
-    var shared: AtomicWorkCursor(FetchCtx) = .{ .items = ctxs };
-    var group: Io.Group = .init;
-    defer group.cancel(io);
-    // Floor of 1: zero workers with jobs pending would leave every `ctx.ok` false and surface as `RangeFetchFailed`
-    // rather than as the bad argument it is.
-    const n_workers = @max(1, @min(@min(workers, @TypeOf(p.*).capacity), ctxs.len));
-    // Every worker starts now. A data wave holds each one at `DataWave` until a slot is free, so the first
-    // response header, not a claim count, is what lets the rest go out.
-    try work_cursor.startWorkers(FetchCtx, &group, io, &shared, n_workers, io, fetchOneTask);
-    try group.await(io);
-
-    // 5. Tally + check for failures. A later named refusal is more useful than an earlier short body.
-    var fetched: u64 = 0;
-    var failed: ?anyerror = null;
-    var failed_failure: ?S3Failure = null;
-    for (ctxs) |ctx| {
-        if (ctx.ok) {
-            fetched += ctx.target.len;
-            continue;
-        }
-        if (ctx.err) |err| if (err == error.AlignedJoinSnapshotChanged or err == error.InputChanged) {
-            if (ctx.pin) |pin| if (pin.path) |path| diag_mod.Diag.setInput(diag, path, err);
-            return err;
-        };
-        if (failed == null or (failed_failure == null and ctx.failure != null)) {
-            failed = ctx.err orelse error.RangeFetchFailed;
-            failed_failure = ctx.failure;
-        }
-    }
-    if (failed) |err| {
-        if (failed_failure) |f| diag_mod.setS3Failure(diag, f);
-        return err;
-    }
-    return fetched;
-}
-
-/// Backward-compat wrapper: single-file ranges into a sparse `into`
-/// buffer (each range is written at its absolute file offset). Built
-/// on top of fetchJobs.
-pub fn fetchManyRanges(
-    io: Io,
-    p: anytype,
-    gpa: std.mem.Allocator,
-    arena: std.mem.Allocator,
-    creds: Credentials,
-    bucket: []const u8,
-    key: []const u8,
-    ranges: []const Range,
-    into: []u8,
-) !u64 {
-    var jobs: std.ArrayList(FetchJob) = .empty;
-    defer jobs.deinit(arena);
-    try jobs.ensureTotalCapacity(arena, ranges.len);
-    for (ranges) |r| {
-        try jobs.append(arena, .{
-            .bucket = bucket,
-            .key = key,
-            .range = r,
-            .target = into[@intCast(r.start)..@intCast(r.end)],
-        });
-    }
-    return fetchJobs(io, p, gpa, arena, creds, jobs.items, @TypeOf(p.*).capacity, null, null, null);
-}
-
-const FetchCtx = struct {
-    pool: AnyPool,
-    gpa: std.mem.Allocator,
-    creds: Credentials,
-    bucket: []const u8,
-    key: []const u8,
-    host: []const u8,
-    addrs: []const tls.Ipv4,
-    port: u16,
-    use_tls: bool,
-    range: Range,
-    pin: ?ReadPin = null,
-    if_match: ?[]const u8 = null,
-    /// Pre-sized target buffer; `target.len == range.end - range.start`.
-    target: []u8,
-    ok: bool,
-    /// The named error and S3 answer when this request failed; read after the workers join.
-    err: ?anyerror = null,
-    failure: ?diag_mod.S3Failure = null,
-    profiler: ?*profile.Profiler = null,
-    landed: ?Landed = null,
-    /// Set for a query's data-range fetches. Null for Bloom and other callers.
-    wave: ?*DataWave = null,
-    /// The fetch's executor, for the wave's wakeups from the header callback.
-    io: Io,
-};
-
-/// Fetch `ctx.range` into `ctx.target`, setting `ctx.ok` on success, retrying as `requestViaPool` does.
-fn fetchOneTask(io: Io, ctx: *FetchCtx) Io.Cancelable!void {
-    if (ctx.wave) |w| try w.acquire(io);
-    defer if (ctx.wave) |w| w.release(io);
-    var arena_state = std.heap.ArenaAllocator.init(ctx.gpa);
-    defer arena_state.deinit();
-    const criteria: PoolCriteria = .{
-        .host = ctx.host,
-        .addrs = ctx.addrs,
-        .port = ctx.port,
-        .use_tls = ctx.use_tls,
-        .timeouts = ctx.creds.timeouts,
-    };
-    var opts: RequestOpts = .{
-        .idempotent = true,
-        .method = .GET,
-        .prof = profile.threadOf(ctx.profiler, .fetch),
-        .tag = .{ ctx.range.start, ctx.range.end },
-        .bytes = ctx.target.len,
-    };
-    const arena = arena_state.allocator();
-    const resp = while (true) {
-        if (ctx.pin) |pin| ctx.if_match = pin.header() catch |err| {
-            ctx.err = err;
-            return;
-        };
-        opts.detect_if_match_rejection = ctx.if_match != null and ctx.pin.?.policy != null;
-        const response = requestViaPool(io, ctx.pool, arena, criteria, opts, ctx, doFetch) catch |err| switch (err) {
-            error.Canceled => return error.Canceled,
-            else => {
-                ctx.err = err;
-                ctx.failure = transportFailure(.GetObject, ctx.bucket, ctx.key, err);
-                return;
-            },
-        };
-        if (ctx.pin) |pin| {
-            const retry_unconditional = pin.rejected(ctx.if_match, response) catch |err| {
-                ctx.err = err;
-                return;
-            };
-            if (retry_unconditional) continue;
-        }
-        break response;
-    };
-    if (ctx.pin) |pin| pin.verify(resp) catch |err| {
-        ctx.err = err;
-        return;
-    };
-    // Any status but a full 200/206 (including a throttle that outlasted the budget) fails this fetch.
-    if (resp.status == 206 or resp.status == 200) {
-        ctx.ok = resp.body.len == ctx.target.len;
-    } else {
-        const r = refusal(.GetObject, ctx.bucket, ctx.key, resp, ctx.creds);
-        ctx.failure = r.failure;
-        ctx.err = r.err;
-    }
-    if (ctx.ok) if (ctx.landed) |l| l.f(l.ctx, ctx.target.len);
-}
-
-/// Issue one ranged GET on `conn`, streaming the body into `ctx.target`.
-fn doFetch(ctx: *FetchCtx, arena: std.mem.Allocator, conn: *tls.Connection) !http.Response {
-    const creds = try sessionCredentialsWithIo(ctx.io, arena, ctx.creds, ctx.bucket, .read_only);
-    const path = try pathFor(arena, creds, ctx.bucket, ctx.key);
-
-    var range_buf: [64]u8 = undefined;
-    const inclusive: Range = .{ .start = ctx.range.start, .end = ctx.range.end - 1 };
-    const range_header = try inclusive.writeHeader(&range_buf);
-
-    const signer = creds.signer();
-
-    var hdr_in: std.ArrayList(sigv4.SigV4.Header) = .empty;
-    try hdr_in.append(arena, .{ .name = "Range", .value = range_header });
-    if (ctx.if_match) |etag| try hdr_in.append(arena, .{ .name = "If-Match", .value = etag });
-
-    const signed = try signer.sign(arena, "GET", ctx.host, path, null, hdr_in.items, "", .{ .use_unsigned_payload = true });
-
-    var headers: std.ArrayList(http.Header) = .empty;
-    for (signed) |h| try headers.append(arena, .{ .name = h.name, .value = h.value });
-
-    return withRequestSecrets(try http.sendRequestInto(arena, conn, .{
-        .method = .GET,
-        .host = ctx.host,
-        .path = path,
-        .headers = headers.items,
-    }, ctx.target, if (ctx.wave != null) .{ .ctx = ctx, .f = noteDataHeader } else null), creds);
-}
-
-fn noteDataHeader(ctx: *anyopaque) void {
-    const f: *FetchCtx = @ptrCast(@alignCast(ctx));
-    if (f.wave) |w| w.noteHeader(f.io);
 }
 
 pub fn extractXml(arena: std.mem.Allocator, xml: []const u8, tag: []const u8) ![]const u8 {
@@ -1596,6 +1318,24 @@ pub fn withRequestSecrets(response: http.Response, creds: Credentials) http.Resp
     return result;
 }
 
+pub fn withAzureSecret(response: http.Response, secret: ?[]const u8) http.Response {
+    var result = response;
+    if (secret) |s| result.request_secrets = .{
+        .access_key = "",
+        .secret_key = "",
+        .session_token = s,
+    };
+    return result;
+}
+
+pub fn mapAzureAuthError(err: anyerror) Error {
+    return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.NoCredentials => error.NoCredentials,
+        else => error.SignFailed,
+    };
+}
+
 fn secretAt(text: []const u8, secret: []const u8) ?usize {
     if (secret.len == 0 or !std.mem.startsWith(u8, text, secret)) return null;
     return secret.len;
@@ -1614,7 +1354,8 @@ fn redactFieldAt(text: []const u8) ?RedactField {
     const markers = [_][]const u8{
         "x-amz-credential=",     "credential=",            "x-amz-signature=", "signature=",
         "x-amz-security-token=", "x-amz-s3session-token=", "security-token=",  "awsaccesskeyid=",
-        "canonicalrequest=",     "authorization:",
+        "canonicalrequest=",     "authorization:",         "sig=",             "bearer ",
+        "sharedkey ",
     };
     for (markers) |marker| {
         if (!std.ascii.startsWithIgnoreCase(text, marker)) continue;
@@ -1658,6 +1399,16 @@ fn redactInto(dst: *diag_mod.Text, text: []const u8, creds: Credentials, secrets
         } else if (if (creds.session_token) |token| secretAt(text[i..], token) else null) |len| {
             copyRedacted(&out, &at, "[redacted]");
             i += len;
+        } else if (if (creds.azure) |az|
+            secretAt(text[i..], az.bearer_token) orelse
+                secretAt(text[i..], az.shared_key) orelse
+                secretAt(text[i..], az.sas_token) orelse
+                secretAt(text[i..], az.client_secret)
+        else
+            null) |len|
+        {
+            copyRedacted(&out, &at, "[redacted]");
+            i += len;
         } else if (if (secrets) |s| secretAt(text[i..], s.access_key) orelse secretAt(text[i..], s.secret_key) orelse (if (s.session_token) |token| secretAt(text[i..], token) else null) else null) |len| {
             copyRedacted(&out, &at, "[redacted]");
             i += len;
@@ -1685,17 +1436,19 @@ pub fn refusal(op: diag_mod.S3Failure.Op, bucket: []const u8, key: []const u8, r
     var failure: S3Failure = .{
         .op = op,
         .phase = .response,
+        .provider = creds.provider(),
         .status = resp.status,
         .bucket = .of(bucket),
-        .key = .of(key),
+        .key = .of(remote_url.stripQuery(key)),
     };
     const code_raw = std.mem.trim(u8, extractTag(resp.body, "<Code>", "</Code>") orelse
+        resp.header("x-ms-error-code") orelse
         (if (resp.body_failure != null) resp.header("x-amz-error-code") else null) orelse "", " \t\r\n");
     const message_raw = if (extractTag(resp.body, "<Message>", "</Message>")) |message| std.mem.trim(u8, message, " \t\r\n") else "";
     if (resp.header("x-amz-bucket-region")) |region| failure.region.set(std.mem.trim(u8, region, " \t\r\n"));
 
     const redirect = resp.status == 301 or resp.status == 307 or resp.status == 308;
-    const unsupported = directoryBucketZone(bucket) != null and
+    const unsupported = creds.azure == null and directoryBucketZone(bucket) != null and
         (std.mem.eql(u8, code_raw, "NotImplemented") or std.mem.eql(u8, code_raw, "UnsupportedOperation") or
             (std.mem.eql(u8, code_raw, "InvalidRequest") and
                 (std.mem.indexOf(u8, message_raw, "not supported") != null or std.mem.indexOf(u8, message_raw, "Not supported") != null)));
@@ -1704,13 +1457,19 @@ pub fn refusal(op: diag_mod.S3Failure.Op, bucket: []const u8, key: []const u8, r
     else if (redirect or std.mem.eql(u8, code_raw, "AuthorizationHeaderMalformed") or
         std.mem.eql(u8, code_raw, "PermanentRedirect") or std.mem.eql(u8, code_raw, "TemporaryRedirect"))
         error.WrongRegion
-    else if (std.mem.eql(u8, code_raw, "NoSuchKey"))
+    else if (std.mem.eql(u8, code_raw, "NoSuchKey") or std.mem.eql(u8, code_raw, "BlobNotFound"))
         error.NoSuchKey
-    else if (std.mem.eql(u8, code_raw, "NoSuchBucket"))
+    else if (std.mem.eql(u8, code_raw, "NoSuchBucket") or std.mem.eql(u8, code_raw, "ContainerNotFound"))
         error.NoSuchBucket
-    else if (std.mem.eql(u8, code_raw, "NoSuchUpload"))
+    else if (std.mem.eql(u8, code_raw, "NoSuchUpload") or std.mem.eql(u8, code_raw, "InvalidBlockId") or std.mem.eql(u8, code_raw, "InvalidBlockList"))
         error.NoSuchUpload
-    else if (std.mem.eql(u8, code_raw, "AccessDenied"))
+    else if (std.mem.eql(u8, code_raw, "AccessDenied") or
+        std.mem.eql(u8, code_raw, "AuthorizationFailure") or
+        std.mem.eql(u8, code_raw, "AuthenticationFailed") or
+        std.mem.eql(u8, code_raw, "AuthorizationPermissionMismatch") or
+        std.mem.eql(u8, code_raw, "AuthorizationResourceTypeMismatch") or
+        std.mem.eql(u8, code_raw, "PublicAccessNotPermitted") or
+        std.mem.eql(u8, code_raw, "AccountIsDisabled"))
         error.AccessDenied
     else if (std.mem.eql(u8, code_raw, "InvalidAccessKeyId"))
         error.InvalidAccessKeyId
@@ -1720,7 +1479,7 @@ pub fn refusal(op: diag_mod.S3Failure.Op, bucket: []const u8, key: []const u8, r
         error.InvalidAccessKeyId
     else if (std.mem.eql(u8, code_raw, "InvalidRequest") and std.mem.indexOf(u8, message_raw, "region") != null)
         error.WrongRegion
-    else if (std.mem.eql(u8, code_raw, "SlowDown") or resp.status == 429)
+    else if (std.mem.eql(u8, code_raw, "SlowDown") or std.mem.eql(u8, code_raw, "ServerBusy") or std.mem.eql(u8, code_raw, "OperationTimedOut") or resp.status == 429)
         error.SlowDown
     else if (resp.status == 404)
         switch (op) {
@@ -1728,7 +1487,7 @@ pub fn refusal(op: diag_mod.S3Failure.Op, bucket: []const u8, key: []const u8, r
             .UploadPart, .CompleteMultipartUpload, .AbortMultipartUpload => error.NoSuchUpload,
             else => error.NoSuchBucket,
         }
-    else if (resp.status == 403)
+    else if (resp.status == 403 or resp.status == 401)
         error.AccessDenied
     else if (resp.status >= 500)
         error.S3ServerError
@@ -1750,21 +1509,32 @@ pub fn refusal(op: diag_mod.S3Failure.Op, bucket: []const u8, key: []const u8, r
 
 /// A request that never got an answer: its operation, bucket and key, and what failed.
 pub fn transportFailure(op: diag_mod.S3Failure.Op, bucket: []const u8, key: []const u8, err: anyerror) S3Failure {
+    return transportFailureFor(op, .s3, bucket, key, err);
+}
+
+pub fn transportFailureFor(op: diag_mod.S3Failure.Op, provider: Provider, bucket: []const u8, key: []const u8, err: anyerror) S3Failure {
     const before_send = switch (err) {
-        error.DnsFailed, error.ConnectFailed, error.ConnectTimeout, error.HandshakeFailed, error.HandshakeTimeout, error.CertificateRejected, error.SocketFailed, error.NonCanonicalIpEndpoint, error.Ipv6EndpointUnsupported => true,
+        error.NoCredentials, error.DnsFailed, error.ConnectFailed, error.ConnectTimeout, error.HandshakeFailed, error.HandshakeTimeout, error.CertificateRejected, error.SocketFailed, error.NonCanonicalIpEndpoint, error.Ipv6EndpointUnsupported => true,
         else => false,
     };
     return .{
         .op = op,
         .phase = if (before_send) .connect else .request,
+        .provider = provider,
         .bucket = .of(bucket),
-        .key = .of(key),
+        .key = .of(remote_url.stripQuery(key)),
         .err = err,
     };
 }
 
+/// Running out of memory while signing is no fault of the key.
+fn signFailure(err: anyerror) Error {
+    return if (err == error.OutOfMemory) error.OutOfMemory else error.SignFailed;
+}
+
 fn buildAndSend(
     req_arena: std.mem.Allocator,
+    io: ?Io,
     conn: *tls.Connection,
     creds: Credentials,
     host: []const u8,
@@ -1779,6 +1549,23 @@ fn buildAndSend(
         r.writeHeader(&range_buf) catch return error.BadResponse
     else
         null;
+
+    if (creds.azure) |az| {
+        var extra: std.ArrayList(http.Header) = .empty;
+        defer extra.deinit(req_arena);
+        if (range_header_value) |rv| try extra.append(req_arena, .{ .name = "Range", .value = rv });
+        if (opts.if_none_match) |etag| try extra.append(req_arena, .{ .name = "If-None-Match", .value = etag });
+        if (opts.if_match) |etag| try extra.append(req_arena, .{ .name = "If-Match", .value = etag });
+        const auth = azure_auth.authorizeRequest(req_arena, io, az, @tagName(opts.method), path, null, extra.items, 0, .{}) catch |err|
+            return mapAzureAuthError(err);
+        return withAzureSecret(try http.sendRequest(req_arena, conn, .{
+            .method = opts.method,
+            .host = host,
+            .path = auth.target,
+            .headers = auth.headers,
+            .keep_error_status = opts.range != null,
+        }), auth.secret);
+    }
 
     const signer = creds.signer();
 
@@ -1805,7 +1592,7 @@ fn buildAndSend(
         hdr_in.items,
         "",
         .{ .use_unsigned_payload = true },
-    ) catch return error.SignFailed;
+    ) catch |err| return signFailure(err);
 
     var req_headers: std.ArrayList(http.Header) = .empty;
     defer req_headers.deinit(req_arena);
@@ -1813,76 +1600,25 @@ fn buildAndSend(
         try req_headers.append(req_arena, .{ .name = h.name, .value = h.value });
     }
 
-    return withRequestSecrets(try http.sendRequest(req_arena, conn, .{
+    const request: http.Request = .{
         .method = opts.method,
         .host = host,
         .path = path,
         .headers = req_headers.items,
         .keep_error_status = opts.range != null,
-    }), creds);
+    };
+    const response = if (opts.into_many.len > 0)
+        http.sendRequestIntoMany(req_arena, conn, request, opts.into_many, null)
+    else if (opts.into) |target|
+        http.sendRequestInto(req_arena, conn, request, target, null)
+    else
+        http.sendRequest(req_arena, conn, request);
+    return withRequestSecrets(try response, creds);
 }
 
-/// Issue a ListObjectsV2 request and parse one page of `<Contents>`
-/// entries plus an optional `<NextContinuationToken>`. Pagination
-/// driver lives in `listAll`; this is the single-RT primitive.
-fn sendListV2(
-    req_arena: std.mem.Allocator,
-    client: *Client,
-    prefix: []const u8,
-    max_keys: u32,
-    continuation_token: ?[]const u8,
-) Error!ListPage {
-    const creds = try sessionCredentials(req_arena, client.creds, client.bucket, .read_only);
-    const host = client.host;
-    const bucket = client.bucket;
-    // Path: virtual-hosted is "/"; path-style (R2 / endpoint override /
-    // dotted bucket) is "/<bucket>". Same logic as `pathFor` for an empty key.
-    const list_path: []const u8 = if (virtualHosted(creds, bucket))
-        "/"
-    else
-        try std.fmt.allocPrint(req_arena, "/{s}", .{bucket});
-
-    // SigV4 canonical query string: params URL-encoded, sorted by key.
-    // Three params (continuation-token, list-type, max-keys, prefix —
-    // sorted: c, l, m, p). Prefix encoded; the rest are tokens.
-    const encoded_prefix = try urlEncodeForQuery(req_arena, prefix);
-    const max_keys_str = try std.fmt.allocPrint(req_arena, "{d}", .{max_keys});
-    const query = if (continuation_token) |tok| blk: {
-        const enc = try urlEncodeForQuery(req_arena, tok);
-        break :blk try std.fmt.allocPrint(req_arena, "continuation-token={s}&list-type=2&max-keys={s}&prefix={s}", .{ enc, max_keys_str, encoded_prefix });
-    } else try std.fmt.allocPrint(req_arena, "list-type=2&max-keys={s}&prefix={s}", .{ max_keys_str, encoded_prefix });
-
-    const signer = creds.signer();
-    const signed = signer.sign(
-        req_arena,
-        "GET",
-        host,
-        list_path,
-        query,
-        &.{},
-        "",
-        .{ .use_unsigned_payload = true },
-    ) catch return error.SignFailed;
-
-    var req_headers: std.ArrayList(http.Header) = .empty;
-    defer req_headers.deinit(req_arena);
-    for (signed) |h| try req_headers.append(req_arena, .{ .name = h.name, .value = h.value });
-
-    const path_with_query = try std.fmt.allocPrint(req_arena, "{s}?{s}", .{ list_path, query });
-
-    const resp = try http.sendRequest(req_arena, &client.conn.?, .{
-        .method = .GET,
-        .host = host,
-        .path = path_with_query,
-        .headers = req_headers.items,
-    });
-    if (resp.status != 200) {
-        const r = refusal(.ListObjectsV2, bucket, prefix, resp, creds);
-        diag_mod.setS3Failure(client.diag, r.failure);
-        return r.err;
-    }
-
-    return parseListV2Body(req_arena, resp.body);
+/// Parse one Azure Blob `List Blobs` XML page under the shared list-completeness rule.
+pub fn parseAzureListBody(arena: std.mem.Allocator, body: []const u8) Error!ListPage {
+    return parseListBody(arena, body, azure_list_shape);
 }
 
 /// SigV4 canonical-query URL encoding: RFC 3986 unreserved chars
@@ -1940,33 +1676,166 @@ fn xmlReference(name: []const u8) ?u21 {
     return if (std.unicode.utf8ValidCodepoint(cp)) cp else null;
 }
 
-/// Tiny XML scraper for the ListObjectsV2 response. Pulls every
-/// `<Key>` + `<Size>` from `<Contents>` blocks plus the optional
-/// `<NextContinuationToken>`. Doesn't do a real XML parse: the
-/// response shape is fixed. The text it keeps is unescaped (`xmlUnescape`).
-fn parseListV2Body(arena: std.mem.Allocator, body: []const u8) Error!ListPage {
+/// Parse one S3 ListObjectsV2 XML page under the shared list-completeness rule.
+pub fn parseListV2Body(arena: std.mem.Allocator, body: []const u8) Error!ListPage {
+    return parseListBody(arena, body, s3_list_shape);
+}
+
+const ListShape = struct {
+    root_close: []const u8,
+    item_prefix: []const u8,
+    item_close: []const u8,
+    name_prefix: []const u8,
+    name_close: []const u8,
+    size_open: []const u8,
+    size_close: []const u8,
+    token_prefix: []const u8,
+    token_close: []const u8,
+    check_truncated: bool,
+    allow_encoded: bool,
+};
+
+const s3_list_shape: ListShape = .{
+    .root_close = "</ListBucketResult>",
+    .item_prefix = "<Contents",
+    .item_close = "</Contents>",
+    .name_prefix = "<Key",
+    .name_close = "</Key>",
+    .size_open = "<Size>",
+    .size_close = "</Size>",
+    .token_prefix = "<NextContinuationToken",
+    .token_close = "</NextContinuationToken>",
+    .check_truncated = true,
+    .allow_encoded = false,
+};
+
+const azure_list_shape: ListShape = .{
+    .root_close = "</EnumerationResults>",
+    .item_prefix = "<Blob",
+    .item_close = "</Blob>",
+    .name_prefix = "<Name",
+    .name_close = "</Name>",
+    .size_open = "<Content-Length>",
+    .size_close = "</Content-Length>",
+    .token_prefix = "<NextMarker",
+    .token_close = "</NextMarker>",
+    .check_truncated = false,
+    .allow_encoded = true,
+};
+
+/// Find `prefix` (e.g. `"<Blob"`) where the next byte is not a tag-name character
+/// (so `"<Blob"` skips `"<Blobs>"`, `"<BlobType>"` and `"<BlobPrefix>"`).
+fn findTag(haystack: []const u8, start_pos: usize, prefix: []const u8) Error!?usize {
+    var pos = start_pos;
+    while (std.mem.indexOfPos(u8, haystack, pos, prefix)) |idx| {
+        const after = idx + prefix.len;
+        if (after >= haystack.len) return error.BadResponse;
+        const ch = haystack[after];
+        if (std.ascii.isAlphanumeric(ch) or ch == '_' or ch == '-' or ch == '.' or ch == ':') {
+            pos = after;
+            continue;
+        }
+        return after;
+    }
+    return null;
+}
+
+/// Read one optional element (`<IsTruncated`, `<NextContinuationToken`, `<NextMarker`).
+/// `>` reads through `close_tag` (missing `close_tag` or raw `<` inside is `BadResponse`);
+/// `/>` and ` />` count as empty; any other form or a duplicate tag is `BadResponse`.
+fn readTag(haystack: []const u8, prefix: []const u8, close_tag: []const u8) Error!?[]const u8 {
+    const after = (try findTag(haystack, 0, prefix)) orelse return null;
+    const rest = haystack[after..];
+    var tail_pos: usize = undefined;
+    var value: []const u8 = "";
+    if (rest[0] == '>') {
+        const val_start = after + 1;
+        const val_end = std.mem.indexOfPos(u8, haystack, val_start, close_tag) orelse return error.BadResponse;
+        value = haystack[val_start..val_end];
+        if (std.mem.indexOfScalar(u8, value, '<') != null) return error.BadResponse;
+        tail_pos = val_end + close_tag.len;
+    } else if (std.mem.startsWith(u8, rest, "/>") or std.mem.startsWith(u8, rest, " />")) {
+        tail_pos = after + if (rest[0] == '/') @as(usize, 2) else @as(usize, 3);
+    } else {
+        return error.BadResponse;
+    }
+    if ((try findTag(haystack, tail_pos, prefix)) != null) return error.BadResponse;
+    return value;
+}
+
+/// Shared list-page completion rule for S3 (`IsTruncated` + `NextContinuationToken`) and Azure
+/// (`NextMarker`, no `IsTruncated`):
+/// - A non-empty token always continues to the next page, whatever `<IsTruncated>` says.
+/// - An absent or empty token ends the list unless `<IsTruncated>` is `true`, in which case it is `BadResponse`.
+/// - Any `<IsTruncated>` value other than `true` or `false` is `BadResponse`.
+fn nextListToken(arena: std.mem.Allocator, truncated_raw: ?[]const u8, token_raw: ?[]const u8) Error!?[]const u8 {
+    const is_truncated: ?bool = if (truncated_raw) |raw| blk: {
+        const t = std.mem.trim(u8, raw, " \t\r\n");
+        if (std.ascii.eqlIgnoreCase(t, "true")) break :blk true;
+        if (std.ascii.eqlIgnoreCase(t, "false")) break :blk false;
+        return error.BadResponse;
+    } else null;
+
+    const token: ?[]const u8 = if (token_raw) |raw| blk: {
+        const t = std.mem.trim(u8, raw, " \t\r\n");
+        break :blk if (t.len > 0) try arena.dupe(u8, t) else null;
+    } else null;
+
+    if (token) |tok| return tok;
+    if (is_truncated == true) return error.BadResponse;
+    return null;
+}
+
+/// Read one S3 `ListBucketResult` or Azure `EnumerationResults` page on top of `extractTag`.
+/// Any truncated reply, unrecognized `<Contents`/`<Blob`/`<Key`/`<Name` form, missing or empty name,
+/// raw `<` inside a name, or unreadable Azure `<Name Encoded="true">` returns `error.BadResponse`.
+fn parseListBody(arena: std.mem.Allocator, body: []const u8, shape: ListShape) Error!ListPage {
+    const trimmed = std.mem.trim(u8, body, " \t\r\n");
+    if (!std.mem.endsWith(u8, trimmed, shape.root_close)) return error.BadResponse;
+
     var entries: std.ArrayList(ListEntry) = .empty;
     var pos: usize = 0;
-    while (std.mem.indexOfPos(u8, body, pos, "<Contents>")) |start| {
-        const block_end = std.mem.indexOfPos(u8, body, start, "</Contents>") orelse break;
-        const key = extractTag(body[start..block_end], "<Key>", "</Key>") orelse {
-            pos = block_end + "</Contents>".len;
-            continue;
-        };
-        const size_s = extractTag(body[start..block_end], "<Size>", "</Size>") orelse "0";
-        const size = std.fmt.parseInt(u64, size_s, 10) catch 0;
-        try entries.append(arena, .{
-            .key = try arena.dupe(u8, try xmlUnescape(arena, key)),
-            .size = size,
-        });
-        pos = block_end + "</Contents>".len;
+    while (try findTag(body, pos, shape.item_prefix)) |after| {
+        if (body[after] != '>') return error.BadResponse;
+        const block_start = after + 1;
+        const block_end = std.mem.indexOfPos(u8, body, block_start, shape.item_close) orelse return error.BadResponse;
+        const block = body[block_start..block_end];
+        if ((try findTag(block, 0, shape.item_prefix)) != null) return error.BadResponse;
+
+        const after_name = (try findTag(block, 0, shape.name_prefix)) orelse return error.BadResponse;
+        var encoded = false;
+        const val_start: usize = if (block[after_name] == '>')
+            after_name + 1
+        else if (shape.allow_encoded and std.mem.startsWith(u8, block[after_name..], " Encoded=\"true\">")) blk: {
+            encoded = true;
+            break :blk after_name + " Encoded=\"true\">".len;
+        } else if (shape.allow_encoded and std.mem.startsWith(u8, block[after_name..], " Encoded=\"false\">"))
+            after_name + " Encoded=\"false\">".len
+        else
+            return error.BadResponse;
+
+        const val_end = std.mem.indexOfPos(u8, block, val_start, shape.name_close) orelse return error.BadResponse;
+        const raw_name = block[val_start..val_end];
+        if (raw_name.len == 0 or std.mem.indexOfScalar(u8, raw_name, '<') != null) return error.BadResponse;
+        const unescaped = try xmlUnescape(arena, raw_name);
+        const key = if (encoded)
+            azure_auth.decodeBlobPath(arena, unescaped) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.BadResponse
+        else
+            try arena.dupe(u8, unescaped);
+        if (key.len == 0) return error.BadResponse;
+
+        const size_s = extractTag(block, shape.size_open, shape.size_close) orelse "0";
+        const size = std.fmt.parseInt(u64, std.mem.trim(u8, size_s, " \t\r\n"), 10) catch 0;
+        try entries.append(arena, .{ .key = key, .size = size });
+        pos = block_end + shape.item_close.len;
     }
 
-    var next_token: ?[]const u8 = null;
-    if (extractTag(body, "<NextContinuationToken>", "</NextContinuationToken>")) |tok| {
-        next_token = try arena.dupe(u8, try xmlUnescape(arena, tok));
-    }
-    return .{ .entries = entries.items, .next_token = next_token };
+    const truncated_raw = if (shape.check_truncated) try readTag(body, "<IsTruncated", "</IsTruncated>") else null;
+    const token_raw = if (try readTag(body, shape.token_prefix, shape.token_close)) |raw| try xmlUnescape(arena, raw) else null;
+    return .{
+        .entries = entries.items,
+        .next_token = try nextListToken(arena, truncated_raw, token_raw),
+    };
 }
 
 fn extractTag(haystack: []const u8, open_tag: []const u8, close_tag: []const u8) ?[]const u8 {
@@ -2136,6 +2005,22 @@ test "a dotted AWS bucket is addressed path-style, so its host stays inside AWS'
 
     try testing.expectEqualStrings("logs.s3.us-west-2.amazonaws.com", try hostFor(a, aws, "logs"));
     try testing.expectEqualStrings("/k.parquet", try pathFor(a, aws, "logs", "k.parquet"));
+
+    const az_creds: Credentials = .{
+        .access_key = "",
+        .secret_key = "",
+        .region = "azure",
+        .azure = .{
+            .account = "exampleaccount",
+            .host = "exampleaccount.blob.core.windows.net",
+            .connect_host = "exampleaccount.blob.core.windows.net",
+            .auth = .anonymous,
+        },
+    };
+    const enc_url = try Url.parse("https://exampleaccount.blob.core.windows.net/ctr/my%20dir/a%20b%2B1%25%3Fv.parquet?sv=2023-11-03&sig=abc%3D");
+    try testing.expectEqualStrings("/ctr/my%20dir/a%20b%2B1%25%3Fv.parquet", try pathForUrl(a, az_creds, enc_url));
+    const q_url = try Url.parse("az://ctr/report?v2.parquet");
+    try testing.expectEqualStrings("/ctr/report%3Fv2.parquet", try pathForUrl(a, az_creds, q_url));
 
     var path_style = aws;
     path_style.path_style = true;
@@ -2316,41 +2201,6 @@ test "Range.suffix formats negative-N suffix" {
     try testing.expectEqualStrings("bytes=-65536", got);
 }
 
-test "fetchManyRanges instantiates and short-circuits on an empty range list" {
-    // Signature-break guard, not a behaviour test: `fetchManyRanges` has no in-repo caller, so Zig's lazy analysis
-    // never type-checks its body unless something instantiates it — a `fetchJobs` arity change once slipped past the
-    // whole build. Zero ranges opens no socket.
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    var p: pool_mod.Pool(4) = undefined;
-    try p.init(testing.allocator);
-    defer p.deinit();
-
-    const creds: Credentials = .{
-        .access_key = "ak",
-        .secret_key = "sk",
-        .region = "us-east-1",
-    };
-
-    var io_threaded: std.Io.Threaded = .init(testing.allocator, .{});
-    defer io_threaded.deinit();
-
-    const n = try fetchManyRanges(
-        io_threaded.io(),
-        &p,
-        testing.allocator,
-        arena,
-        creds,
-        "bucket",
-        "key",
-        &.{},
-        &.{},
-    );
-    try testing.expectEqual(@as(u64, 0), n);
-}
-
 /// A stand-in for `Pool(N)` that scripts what each `acquire` yields, for driving the retry loops without a network.
 /// A live connection is a socketpair whose peer has the response already queued; a dead one's peer has shut down
 /// writing, so the request goes out and EOF comes back before any response byte.
@@ -2435,7 +2285,7 @@ test "s3 telemetry counts GET attempts, SlowDown, HEAD bodies and completed-resp
         .{ .live = .{ .reused = true, .response = "HTTP/1.1 200 OK\r\nContent-Length: 999\r\n\r\n" } },
     } };
     defer p.deinit();
-    _ = try getViaPool(testing.io, &p, a, test_creds, .{ .bucket = "b", .key = "k" }, Range.span(0, 1));
+    _ = try getViaPoolWithOpts(testing.io, &p, a, test_creds, .{ .bucket = "b", .key = "k" }, .{ .range = Range.span(0, 1) });
     const Head = struct {
         fn send(_: void, alloc: std.mem.Allocator, conn: *tls.Connection) !http.Response {
             return http.sendRequest(alloc, conn, .{ .method = .HEAD, .host = "b", .path = "/k", .headers = &.{} });
@@ -2462,7 +2312,7 @@ test "getViaPool retries a connection that fails its handshake, including the fr
         .{ .live = .{ .reused = false, .response = ok_206 } },
     } };
     defer p.deinit();
-    const resp = try getViaPool(testing.io, &p, arena_state.allocator(), test_creds, url, Range.span(0, 1));
+    const resp = try getViaPoolWithOpts(testing.io, &p, arena_state.allocator(), test_creds, url, .{ .range = Range.span(0, 1) });
     try testing.expectEqual(@as(u16, 206), resp.status);
     try testing.expectEqualStrings("ok", resp.body);
     try testing.expectEqual(@as(usize, 1), p.stale_retries);
@@ -2563,7 +2413,12 @@ test "S3 Express session shared by concurrent callers and survives cancellation"
     const head = try client.head(a, "dir/file");
     try testing.expectEqual(@as(u16, 200), head.status);
     try testing.expectEqualStrings("8", head.header("Content-Length").?);
-    const entries = try listAll(a, &client, "dir/");
+    var pool: Pool(4) = undefined;
+    try pool.init(testing.allocator);
+    defer pool.deinit();
+    var failure: ?S3Failure = null;
+    const entries = try listViaPool(testing.io, &pool, a, creds, bucket, "dir/", &failure);
+    try testing.expect(failure == null);
     try testing.expectEqual(@as(usize, 1), entries.len);
     try testing.expectEqualStrings("dir/file", entries[0].key);
     session_mutex.lockUncancelable(session_io);
@@ -2576,7 +2431,7 @@ test "S3 Express session shared by concurrent callers and survives cancellation"
     while (current.refreshing) current.done.waitUncancelable(session_io, &session_mutex);
     session_mutex.unlock(session_io);
     _ = try sessionCredentials(a, creds, bucket, .read_write);
-    const response = try put(a, creds, .{ .bucket = bucket, .key = "dir/new" }, "data");
+    const response = try putViaPool(testing.io, &pool, a, creds, .{ .bucket = bucket, .key = "dir/new" }, "data");
     try testing.expectEqual(@as(u16, 200), response.status);
     fake.lock();
     defer fake.unlock();
@@ -2584,7 +2439,7 @@ test "S3 Express session shared by concurrent callers and survives cancellation"
     try testing.expect(!fake.session_bad_signature);
 }
 
-test "S3 Express listing sorts keys and rejects a non-directory prefix" {
+test "S3 Express listViaPool rejects a non-directory prefix" {
     var fake: fake_s3.FakeS3 = undefined;
     try fake.start(testing.allocator);
     defer fake.deinit();
@@ -2595,12 +2450,16 @@ test "S3 Express listing sorts keys and rejects a non-directory prefix" {
     const creds: Credentials = .{ .access_key = "ak", .secret_key = "sk", .region = "us-west-2", .endpoint = try std.fmt.bufPrint(&endpoint_buf, "http://127.0.0.1:{d}", .{fake.port}) };
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    var client = try Client.init(arena.allocator(), creds, "test--usw2-az1--x-s3");
-    defer client.deinit();
-    try testing.expectError(error.DirectoryBucketInvalidPrefix, client.list(arena.allocator(), "dir/prefix", 100, null));
-    const entries = try listAll(arena.allocator(), &client, "dir/");
-    try testing.expectEqualStrings("dir/a", entries[0].key);
-    try testing.expectEqualStrings("dir/z", entries[1].key);
+    var pool: Pool(4) = undefined;
+    try pool.init(testing.allocator);
+    defer pool.deinit();
+    var failure: ?S3Failure = null;
+    try testing.expectError(error.DirectoryBucketInvalidPrefix, listViaPool(testing.io, &pool, arena.allocator(), creds, "test--usw2-az1--x-s3", "dir/prefix", &failure));
+    const entries = try listViaPool(testing.io, &pool, arena.allocator(), creds, "test--usw2-az1--x-s3", "dir/", &failure);
+    try testing.expect(failure == null);
+    try testing.expectEqual(@as(usize, 2), entries.len);
+    try testing.expectEqualStrings("dir/z", entries[0].key);
+    try testing.expectEqualStrings("dir/a", entries[1].key);
 }
 
 test "S3 Express errors redact the session used by the request" {
@@ -2684,7 +2543,7 @@ fn fakeGet(fake: *fake_s3.FakeS3, arena: std.mem.Allocator, stats: *Pool(4).Stat
     defer p.deinit();
     defer stats.* = p.snapshotStats();
     const url: Url = .{ .bucket = "bkt", .key = "obj" };
-    const resp = try getViaPool(testing.io, &p, arena, creds, url, Range.span(1000, 1000 + 64 * 1024 - 1));
+    const resp = try getViaPoolWithOpts(testing.io, &p, arena, creds, url, .{ .range = Range.span(1000, 1000 + 64 * 1024 - 1) });
     if (resp.status != 206) return error.TestUnexpectedResult;
     return try arena.dupe(u8, resp.body);
 }
@@ -2707,7 +2566,7 @@ test "fake S3 serves a Parquet fixture to the Windows CLI" {
     try pool.init(a);
     defer pool.deinit();
     const creds: Credentials = .{ .access_key = "ak", .secret_key = "sk", .region = "us-east-1", .endpoint = endpoint };
-    const response = try getViaPool(testing.io, &pool, arena_state.allocator(), creds, .{ .bucket = "bkt", .key = "obj" }, Range.span(0, data.len - 1));
+    const response = try getViaPoolWithOpts(testing.io, &pool, arena_state.allocator(), creds, .{ .bucket = "bkt", .key = "obj" }, .{ .range = Range.span(0, data.len - 1) });
     try testing.expectEqual(@as(u16, 206), response.status);
     try testing.expectEqualSlices(u8, data, response.body);
 
@@ -2810,28 +2669,24 @@ test "fake S3 reports oversized ranged GET errors with their object, code and me
         try pool.init(testing.allocator);
         defer pool.deinit();
         const url: Url = .{ .bucket = "bkt", .key = "dir/obj" };
-        const buffered = getViaPool(testing.io, &pool, arena, creds, url, Range.span(0, 3));
-        if (case.status == 206) {
-            try testing.expectError(case.err, buffered);
-        } else {
-            const r = refusal(.GetObject, url.bucket, url.key, try buffered, creds);
-            try testing.expectEqual(case.err, r.err);
-            try testing.expectEqualStrings(case.code, r.failure.code.get());
-            try testing.expectEqualStrings(message, r.failure.message.get());
-        }
-
+        // Both buffered and caller-buffer (`into`) ranged GETs read oversized error bodies without touching `target`.
         var target: [4]u8 = @splat(0);
-        const job: FetchJob = .{ .bucket = url.bucket, .key = url.key, .range = .{ .start = 0, .end = 4 }, .target = &target };
-        var diag: diag_mod.Diag = .{};
-        try testing.expectError(case.err, fetchJobs(testing.io, &pool, testing.allocator, arena, creds, &.{job}, 1, null, null, &diag));
-        try testing.expect(diag.detail == .s3_request);
-        const failure = diag.detail.s3_request;
-        try testing.expectEqualStrings(url.bucket, failure.bucket.get());
-        try testing.expectEqualStrings(url.key, failure.key.get());
-        if (case.status != 206) {
-            try testing.expectEqual(case.status, failure.status);
-            try testing.expectEqualStrings(case.code, failure.code.get());
-            try testing.expectEqualStrings(message, failure.message.get());
+        for ([_]?[]u8{ null, &target }) |into| {
+            const resp = getViaPoolWithOpts(testing.io, &pool, arena, creds, url, .{
+                .range = Range.span(0, 3),
+                .into = into,
+            });
+            if (case.status == 206) {
+                try testing.expectError(case.err, resp);
+            } else {
+                const r = refusal(.GetObject, url.bucket, url.key, try resp, creds);
+                try testing.expectEqual(case.err, r.err);
+                try testing.expectEqual(case.status, r.failure.status);
+                try testing.expectEqualStrings(url.bucket, r.failure.bucket.get());
+                try testing.expectEqualStrings(url.key, r.failure.key.get());
+                try testing.expectEqualStrings(case.code, r.failure.code.get());
+                try testing.expectEqualStrings(message, r.failure.message.get());
+            }
         }
         try testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0 }, &target);
         try testing.expectEqual(@as(u32, 2), fake.requests_seen.load(.monotonic));
@@ -2858,9 +2713,12 @@ test "fake S3 retries SlowDown larger than the requested range and fetches the t
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     var target: [4]u8 = undefined;
-    const job: FetchJob = .{ .bucket = "bkt", .key = "obj", .range = .{ .start = 2, .end = 6 }, .target = &target };
-    const fetched = try fetchJobs(testing.io, &pool, testing.allocator, arena.allocator(), creds, &.{job}, 1, null, null, null);
-    try testing.expectEqual(@as(u64, target.len), fetched);
+    const resp = try getViaPoolWithOpts(testing.io, &pool, arena.allocator(), creds, .{ .bucket = "bkt", .key = "obj" }, .{
+        .range = Range.span(2, 5),
+        .into = &target,
+    });
+    try testing.expectEqual(@as(u16, 206), resp.status);
+    try testing.expectEqualStrings("cdef", resp.body);
     try testing.expectEqualStrings("cdef", &target);
     try testing.expectEqual(@as(u32, 3), fake.requests_seen.load(.monotonic));
     const stats = pool.snapshotStats();
@@ -2914,35 +2772,24 @@ test "fake S3 caps unterminated ranged GET errors and discards without retry" {
                 "error response body exceeded the size limit"
             else
                 "error response body was incomplete";
-            {
+            var target: [4]u8 = @splat(0);
+            for ([_]?[]u8{ null, &target }) |into| {
                 var arena = std.heap.ArenaAllocator.init(gpa);
                 defer arena.deinit();
-                const response = try getViaPool(testing.io, &pool, arena.allocator(), creds, url, Range.span(0, 3));
+                const response = try getViaPoolWithOpts(testing.io, &pool, arena.allocator(), creds, url, .{
+                    .range = Range.span(0, 3),
+                    .into = into,
+                });
                 try testing.expectEqual(framing.failure, response.body_failure.?);
                 try testing.expectEqual(@as(usize, 0), response.body.len);
                 const r = refusal(.GetObject, url.bucket, url.key, response, creds);
                 try testing.expectEqual(case.err, r.err);
+                try testing.expectEqual(case.status, r.failure.status);
+                try testing.expectEqualStrings(url.bucket, r.failure.bucket.get());
+                try testing.expectEqualStrings(url.key, r.failure.key.get());
+                try testing.expectEqualStrings(@errorName(case.err), r.failure.code.get());
                 try testing.expectEqualStrings(message, r.failure.message.get());
             }
-
-            var arena = std.heap.ArenaAllocator.init(gpa);
-            defer arena.deinit();
-            var target: [4]u8 = @splat(0);
-            const job: FetchJob = .{
-                .bucket = url.bucket,
-                .key = url.key,
-                .range = .{ .start = 0, .end = 4 },
-                .target = &target,
-            };
-            var diag: diag_mod.Diag = .{};
-            try testing.expectError(case.err, fetchJobs(testing.io, &pool, gpa, arena.allocator(), creds, &.{job}, 1, null, null, &diag));
-            try testing.expect(diag.detail == .s3_request);
-            const failure = diag.detail.s3_request;
-            try testing.expectEqual(case.status, failure.status);
-            try testing.expectEqualStrings(url.bucket, failure.bucket.get());
-            try testing.expectEqualStrings(url.key, failure.key.get());
-            try testing.expectEqualStrings(@errorName(case.err), failure.code.get());
-            try testing.expectEqualStrings(message, failure.message.get());
             try testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0 }, &target);
             if (framing.failure == error.BodyTooLarge) try testing.expect(budget.peak.load(.monotonic) >= 2 << 20);
             try testing.expect(!charge.refused.load(.monotonic));
@@ -2952,78 +2799,6 @@ test "fake S3 caps unterminated ranged GET errors and discards without retry" {
             try testing.expectEqual(@as(u32, 2), fake.requests_seen.load(.monotonic));
         }
     }
-}
-
-test "a later named refusal is not hidden by an earlier short body" {
-    var fake: fake_s3.FakeS3 = undefined;
-    try fake.start(testing.allocator);
-    defer fake.deinit();
-    try fake.serveBytes("small", &.{});
-    fake.fail = "GET /bkt/bad";
-    fake.fails_left = std.math.maxInt(u32);
-    fake.fail_status = 403;
-    fake.fail_code = "AccessDenied";
-
-    var endpoint_buf: [64]u8 = undefined;
-    const creds: Credentials = .{
-        .access_key = "ak",
-        .secret_key = "sk",
-        .region = "us-east-1",
-        .endpoint = try std.fmt.bufPrint(&endpoint_buf, "http://127.0.0.1:{d}", .{fake.port}),
-        .timeouts = test_timeouts,
-    };
-    var p: Pool(4) = undefined;
-    try p.init(testing.allocator);
-    defer p.deinit();
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    var short: [16]u8 = undefined;
-    var refused: [512]u8 = undefined;
-    const jobs = [_]FetchJob{
-        .{ .bucket = "bkt", .key = "small", .range = .{ .start = 0, .end = 16 }, .target = &short },
-        .{ .bucket = "bkt", .key = "bad", .range = .{ .start = 0, .end = 512 }, .target = &refused },
-    };
-    var diag: diag_mod.Diag = .{};
-    try testing.expectError(error.AccessDenied, fetchJobs(testing.io, &p, testing.allocator, arena_state.allocator(), creds, &jobs, 2, null, null, &diag));
-    try testing.expect(diag.detail == .s3_request);
-    try testing.expectEqualStrings("AccessDenied", diag.detail.s3_request.code.get());
-}
-
-test "a data GET that never gets a status names its bucket and key" {
-    var fake: fake_s3.FakeS3 = undefined;
-    try fake.start(testing.allocator);
-    defer fake.deinit();
-    fake.stall = "GET /bkt/obj";
-    fake.stall_at = .before_headers;
-    fake.stalls_left = std.math.maxInt(u32);
-
-    var endpoint_buf: [64]u8 = undefined;
-    const creds: Credentials = .{
-        .access_key = "ak",
-        .secret_key = "sk",
-        .region = "us-east-1",
-        .endpoint = try std.fmt.bufPrint(&endpoint_buf, "http://127.0.0.1:{d}", .{fake.port}),
-        .timeouts = .{ .connect_ms = 300, .handshake_ms = 300, .first_byte_ms = 50, .idle_ms = 50, .request_ms = 300 },
-    };
-    var p: Pool(4) = undefined;
-    try p.init(testing.allocator);
-    defer p.deinit();
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    var target: [16]u8 = undefined;
-    const jobs = [_]FetchJob{.{
-        .bucket = "bkt",
-        .key = "obj",
-        .range = .{ .start = 0, .end = 16 },
-        .target = &target,
-    }};
-    var diag: diag_mod.Diag = .{};
-    try testing.expectError(error.FirstByteTimeout, fetchJobs(testing.io, &p, testing.allocator, arena_state.allocator(), creds, &jobs, 1, null, null, &diag));
-    try testing.expect(diag.detail == .s3_request);
-    try testing.expectEqual(diag_mod.S3Failure.Op.GetObject, diag.detail.s3_request.op);
-    try testing.expectEqualStrings("bkt", diag.detail.s3_request.bucket.get());
-    try testing.expectEqualStrings("obj", diag.detail.s3_request.key.get());
-    try testing.expectEqual(@as(?anyerror, error.FirstByteTimeout), diag.detail.s3_request.err);
 }
 
 test "regression: a response that trickles in past its attempt's deadline is cut off and fetched again" {
@@ -3053,234 +2828,10 @@ test "regression: a response that trickles in past its attempt's deadline is cut
     defer p.deinit();
     const url: Url = .{ .bucket = "bkt", .key = "obj" };
     const range = Range.span(1000, 1000 + 64 * 1024 - 1);
-    const resp = try getViaPool(testing.io, &p, arena_state.allocator(), creds, url, range);
+    const resp = try getViaPoolWithOpts(testing.io, &p, arena_state.allocator(), creds, url, .{ .range = range });
     try testing.expectEqual(@as(u16, 206), resp.status);
     try testing.expectEqualSlices(u8, stall_payload[1000..][0 .. 64 * 1024], resp.body);
     try testing.expectEqual(@as(u64, 1), p.snapshotStats().timeout_retries);
-}
-
-fn sleepMs(ms: u64) void {
-    clock.sleepNs(ms * std.time.ns_per_ms);
-}
-
-test "ZPQ_S3_FIRST_WAVE selects the cap before the first data header, and 16 is no slow start" {
-    try testing.expectEqual(S3_FIRST_WAVE, parseFirstWave(null));
-    try testing.expectEqual(@as(usize, 8), parseFirstWave("8"));
-    try testing.expectEqual(@as(usize, 4), parseFirstWave("4"));
-    try testing.expectEqual(S3_IN_FLIGHT, parseFirstWave("16"));
-    try testing.expectEqual(S3_IN_FLIGHT, parseFirstWave("32"));
-    try testing.expectEqual(S3_FIRST_WAVE, parseFirstWave("0"));
-    try testing.expectEqual(S3_FIRST_WAVE, parseFirstWave("nope"));
-
-    var open: DataWave = .{ .cap = .init(parseFirstWave("16")) };
-    try testing.expectEqual(S3_IN_FLIGHT, open.cap.load(.acquire));
-    open.noteHeader(testing.io);
-    try testing.expectEqual(S3_IN_FLIGHT, open.cap.load(.acquire));
-
-    var slow: DataWave = .{ .cap = .init(parseFirstWave(null)) };
-    try testing.expectEqual(S3_FIRST_WAVE, slow.cap.load(.acquire));
-    slow.noteHeader(testing.io);
-    try testing.expectEqual(S3_IN_FLIGHT, slow.cap.load(.acquire));
-}
-
-test "a worker without a data-wave slot sleeps until a release or the first header frees one" {
-    const io = testing.io;
-    var wave: DataWave = .{ .cap = .init(1), .full = 3 };
-    try wave.acquire(io); // the first wave's one slot
-    const Waiter = struct {
-        fn run(w: *DataWave, got: *std.atomic.Value(u32)) void {
-            w.acquire(testing.io) catch return;
-            _ = got.fetchAdd(1, .acq_rel);
-        }
-        fn waitFor(got: *std.atomic.Value(u32), n: u32) !void {
-            var spins: usize = 0;
-            while (got.load(.acquire) < n) : (spins += 1) {
-                if (spins > 5_000) return error.TestTimedOut;
-                try testing.io.sleep(.fromMilliseconds(1), .awake);
-            }
-        }
-    };
-    var got: std.atomic.Value(u32) = .init(0);
-    var threads: [3]std.Thread = undefined;
-    for (&threads) |*t| t.* = try std.Thread.spawn(.{}, Waiter.run, .{ &wave, &got });
-    defer for (threads) |t| t.join();
-
-    try io.sleep(.fromMilliseconds(20), .awake);
-    try testing.expectEqual(@as(u32, 0), got.load(.acquire));
-    // Waiting does not move the count a release or a header moves: the waiters are asleep, not polling.
-    try testing.expectEqual(@as(u32, 0), wave.seq.load(.acquire));
-
-    wave.noteHeader(io); // full cap 3, one held: two of the three get in
-    try Waiter.waitFor(&got, 2);
-    try io.sleep(.fromMilliseconds(20), .awake);
-    try testing.expectEqual(@as(u32, 2), got.load(.acquire));
-    wave.noteHeader(io); // a later header changes nothing and wakes no one
-    try testing.expectEqual(@as(u32, 1), wave.seq.load(.acquire));
-
-    wave.release(io); // the first slot comes back: the last waiter takes it
-    try Waiter.waitFor(&got, 3);
-    try testing.expectEqual(@as(u32, 2), wave.seq.load(.acquire));
-    try testing.expectEqual(@as(usize, 3), wave.in_flight.load(.acquire));
-}
-
-test "the first data header wakes every worker waiting for a data-wave slot" {
-    const io = testing.io;
-    var wave: DataWave = .{ .cap = .init(1), .full = 7 };
-    try wave.acquire(io);
-    const Waiter = struct {
-        fn run(w: *DataWave, got: *std.atomic.Value(u32)) void {
-            w.acquire(testing.io) catch return;
-            _ = got.fetchAdd(1, .acq_rel);
-        }
-    };
-    var got: std.atomic.Value(u32) = .init(0);
-    var threads: [6]std.Thread = undefined;
-    for (&threads) |*t| t.* = try std.Thread.spawn(.{}, Waiter.run, .{ &wave, &got });
-    defer for (threads) |t| t.join();
-    try io.sleep(.fromMilliseconds(20), .awake);
-    try testing.expectEqual(@as(u32, 0), got.load(.acquire));
-    wave.noteHeader(io);
-    var spins: usize = 0;
-    while (got.load(.acquire) < threads.len) : (spins += 1) {
-        if (spins > 5_000) return error.TestTimedOut;
-        try io.sleep(.fromMilliseconds(1), .awake);
-    }
-    try testing.expectEqual(@as(usize, 7), wave.in_flight.load(.acquire));
-}
-
-test "data-wave slots lose no wakeup when releases race acquires" {
-    const io = testing.io;
-    const cap = 2;
-    var wave: DataWave = .{ .cap = .init(cap), .full = cap };
-    const Worker = struct {
-        fn run(w: *DataWave, held: *std.atomic.Value(usize), peak: *std.atomic.Value(usize), done: *std.atomic.Value(u32)) void {
-            for (0..2_000) |_| {
-                w.acquire(testing.io) catch return;
-                const now = held.fetchAdd(1, .acq_rel) + 1;
-                _ = peak.fetchMax(now, .acq_rel);
-                _ = held.fetchSub(1, .acq_rel);
-                w.release(testing.io);
-            }
-            _ = done.fetchAdd(1, .acq_rel);
-        }
-    };
-    var held: std.atomic.Value(usize) = .init(0);
-    var peak: std.atomic.Value(usize) = .init(0);
-    var done: std.atomic.Value(u32) = .init(0);
-    var threads: [8]std.Thread = undefined;
-    for (&threads) |*t| t.* = try std.Thread.spawn(.{}, Worker.run, .{ &wave, &held, &peak, &done });
-    // A lost wakeup leaves a worker asleep with a slot free: the workers would never all finish.
-    var spins: usize = 0;
-    const finished = while (done.load(.acquire) < threads.len) : (spins += 1) {
-        if (spins > 30_000) break false;
-        try io.sleep(.fromMilliseconds(1), .awake);
-    } else true;
-    if (!finished) {
-        // Let any stranded worker out before failing, so the threads can be joined.
-        wave.full = 1 << 20;
-        wave.noteHeader(io);
-    }
-    for (threads) |t| t.join();
-    try testing.expect(finished);
-    try testing.expect(peak.load(.acquire) <= cap);
-    try testing.expectEqual(@as(usize, 0), wave.in_flight.load(.acquire));
-}
-
-test "the first data wave keeps at most 8 data-range requests in flight until the first data-range response header" {
-    // Footer, metadata and Bloom fetches pass a null DataWave. They do not take a slot and do not open this gate.
-    var fake: fake_s3.FakeS3 = undefined;
-    try fake.start(testing.allocator);
-    defer fake.deinit();
-    const blob = "0123456789abcdefghij";
-    try fake.serveBytes("obj", blob);
-    fake.hold_gets = true;
-
-    var endpoint_buf: [64]u8 = undefined;
-    const creds: Credentials = .{
-        .access_key = "ak",
-        .secret_key = "sk",
-        .region = "us-east-1",
-        .endpoint = try std.fmt.bufPrint(&endpoint_buf, "http://127.0.0.1:{d}", .{fake.port}),
-        .timeouts = .{ .connect_ms = 2_000, .handshake_ms = 2_000, .first_byte_ms = 5_000, .idle_ms = 5_000 },
-    };
-    var pool: Pool(16) = undefined;
-    try pool.init(testing.allocator);
-    defer pool.deinit();
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    var targets: [20][1]u8 = undefined;
-    var jobs: [20]FetchJob = undefined;
-    for (&jobs, 0..) |*j, i| {
-        const n: u64 = @intCast(i);
-        j.* = .{
-            .bucket = "bkt",
-            .key = "obj",
-            .range = .{ .start = n, .end = n + 1 },
-            .target = &targets[i],
-        };
-    }
-    // A full cap past the first wave, whatever this target's default, so the gate can be seen to open.
-    var wave: DataWave = .{ .full = 16 };
-    var threaded = std.Io.Threaded.init(testing.allocator, .{ .concurrent_limit = .limited(16) });
-    defer threaded.deinit();
-
-    const Box = struct {
-        io: Io,
-        pool: *Pool(16),
-        arena: std.mem.Allocator,
-        creds: Credentials,
-        jobs: []FetchJob,
-        wave: *DataWave,
-        err: ?anyerror = null,
-
-        fn run(self: *@This()) void {
-            _ = fetchJobs(self.io, self.pool, testing.allocator, self.arena, self.creds, self.jobs, 16, null, self.wave, null) catch |e| {
-                self.err = e;
-            };
-        }
-    };
-    var box: Box = .{
-        .io = threaded.io(),
-        .pool = &pool,
-        .arena = arena_state.allocator(),
-        .creds = creds,
-        .jobs = &jobs,
-        .wave = &wave,
-    };
-    const worker = try std.Thread.spawn(.{}, Box.run, .{&box});
-
-    var spins: usize = 0;
-    while (fake.gets_waiting.load(.acquire) < 8) {
-        sleepMs(5);
-        spins += 1;
-        if (spins > 400) return error.TestUnexpectedResult;
-    }
-    sleepMs(50);
-    const before = fake.gets_waiting.load(.acquire);
-    const before_max = fake.max_waiting.load(.acquire);
-    try testing.expectEqual(@as(u32, 8), before);
-    try testing.expectEqual(@as(u32, 8), before_max);
-
-    // Forget the pre-header peak so the post-header peak is only what the open gate allowed.
-    fake.max_waiting.store(0, .release);
-    fake.release_one_get.store(true, .release);
-    spins = 0;
-    while (fake.max_waiting.load(.acquire) <= 8) {
-        sleepMs(5);
-        spins += 1;
-        if (spins > 400) return error.TestUnexpectedResult;
-    }
-    sleepMs(50);
-    const after = fake.gets_waiting.load(.acquire);
-    const after_max = fake.max_waiting.load(.acquire);
-    try testing.expect(after > 8);
-    try testing.expect(after <= 16);
-    try testing.expect(after_max <= 16);
-    try testing.expect(after_max > 8);
-
-    fake.release_gets.store(true, .release);
-    worker.join();
-    if (box.err) |e| return e;
 }
 
 test "a server that always stalls fails the request with the timeout once the retry budget is spent" {
@@ -3301,7 +2852,6 @@ test "a server that always stalls fails the request with the timeout once the re
 
 test "S3_IN_FLIGHT is 8 on aarch64 and 16 on x86_64" {
     try testing.expectEqual(@as(usize, if (builtin.target.cpu.arch == .aarch64) 8 else 16), S3_IN_FLIGHT);
-    try testing.expect(S3_FIRST_WAVE <= S3_IN_FLIGHT);
 }
 
 test "inFlight: S3_IN_FLIGHT on Lambda, the pool's size elsewhere, ZPQ_S3_IN_FLIGHT within it" {
@@ -3312,37 +2862,6 @@ test "inFlight: S3_IN_FLIGHT on Lambda, the pool's size elsewhere, ZPQ_S3_IN_FLI
     try testing.expectEqual(S3_IN_FLIGHT_MAX, inFlight(testEnviron(&.{"ZPQ_S3_IN_FLIGHT=1000"})));
     try testing.expectEqual(S3_IN_FLIGHT_MAX, inFlight(testEnviron(&.{"ZPQ_S3_IN_FLIGHT=0"})));
     try testing.expectEqual(S3_IN_FLIGHT, inFlight(null));
-}
-
-test "coalesce gap: base rule (RTT x 80 MB/s) on Lambda, RTT x link / inFlight elsewhere" {
-    if (comptime @import("../test_skip.zig").lacks(.posix)) return @import("../test_skip.zig").skipNeeding(.posix, "POSIX environment fixture");
-    const gap = @import("coalescer.zig").s3CoalesceGap;
-    const ms = std.time.ns_per_ms;
-    const lambda = testEnviron(&.{"AWS_LAMBDA_FUNCTION_NAME=f"});
-    // Lambda (and no environment): the base per-connection rate, whatever the arch's in-flight cap (16 x86_64, 8
-    // aarch64) or a ZPQ_S3_IN_FLIGHT override.
-    try testing.expectEqual(@as(u64, 80_000_000), connectionBytesPerS(lambda));
-    try testing.expectEqual(@as(u64, 80_000_000), connectionBytesPerS(testEnviron(&.{ "AWS_LAMBDA_FUNCTION_NAME=f", "ZPQ_S3_IN_FLIGHT=8" })));
-    try testing.expectEqual(@as(u64, 80_000_000), connectionBytesPerS(testEnviron(&.{ "AWS_LAMBDA_FUNCTION_NAME=f", "ZPQ_S3_IN_FLIGHT=16" })));
-    try testing.expectEqual(@as(u64, 80_000_000), connectionBytesPerS(null));
-    // The gap is then exactly the base formula, min(2 MiB, RTT x 80 MB/s), for each RTT.
-    for ([_]u64{ 1 * ms, 5 * ms, 12 * ms, 25 * ms, 26 * ms, 70 * ms, 3600 * std.time.ns_per_s }) |rtt| {
-        const base = @min(@import("coalescer.zig").s3_gap_max, @as(u64, 80_000_000) *| rtt / std.time.ns_per_s);
-        try testing.expectEqual(base, gap(rtt, connectionBytesPerS(lambda)));
-    }
-    try testing.expectEqual(@as(u64, 2_000_000), gap(25 * ms, connectionBytesPerS(lambda)));
-    // Off Lambda it is fd1dfd10's rule: 80 MB/s / 64 = 1.25 MB/s a connection.
-    const far = testEnviron(&.{"AWS_REGION=us-east-1"});
-    try testing.expectEqual(@as(u64, 1_250_000), connectionBytesPerS(far));
-    try testing.expectEqual(@as(u64, 87_500), gap(70 * ms, connectionBytesPerS(far)));
-    try testing.expectEqual(@as(u64, 15_000), gap(12 * ms, connectionBytesPerS(far)));
-    try testing.expectEqual(@as(u64, 1_250), gap(1 * ms, connectionBytesPerS(far)));
-    try testing.expectEqual(@as(u64, 0), gap(1, connectionBytesPerS(far)));
-    // ZPQ_S3_IN_FLIGHT changes the share off Lambda: 80 MB/s / 8 = 10 MB/s.
-    try testing.expectEqual(@as(u64, 10_000_000), connectionBytesPerS(testEnviron(&.{"ZPQ_S3_IN_FLIGHT=8"})));
-    // A huge RTT clamps to 2 MiB either way; RTT 0 is still the unmeasured 1 MiB default.
-    try testing.expectEqual(@import("coalescer.zig").s3_gap_max, gap(std.math.maxInt(u32), connectionBytesPerS(far)));
-    try testing.expectEqual(@import("coalescer.zig").s3_gap_default, gap(0, connectionBytesPerS(far)));
 }
 
 test "xmlUnescape: the five entities and numeric references are decoded once, anything else stays" {
@@ -3380,4 +2899,272 @@ test "a ListObjectsV2 page's keys and continuation token are unescaped" {
     try testing.expectEqualStrings("d/<x>\t.parquet", page.entries[1].key);
     try testing.expectEqual(@as(u64, 8), page.entries[1].size);
     try testing.expectEqualStrings("t&k", page.next_token.?);
+}
+
+test "list XML reader: refuses cut-off pages, IsTruncated without token, and unrecognized entries; accepts standard replies" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    // S3 cut-off, missing/empty token when IsTruncated=true, bad IsTruncated, HTTP 200 Error,
+    // trailing bytes, missing/empty/CDATA key, unrecognized <Contents>/<Key> forms.
+    const bad_s3 = [_][]const u8{
+        "",
+        "<?xml version=\"1.0\"?><ListBucketResult><IsTruncated>true</IsTruncated><Contents><Key>dir/01.parquet</Key><Size>10</Size></Contents><Contents><Key>dir/02.par",
+        "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>a.parquet</Key><Size>1</Size></Contents>",
+        "<ListBucketResult><IsTruncated>true</IsTruncated><Contents><Key>a.parquet</Key><Size>1</Size></Contents></ListBucketResult>",
+        "<ListBucketResult><IsTruncated>true</IsTruncated><Contents><Key>a.parquet</Key></Contents><NextContinuationToken></NextContinuationToken></ListBucketResult>",
+        "<ListBucketResult><IsTruncated>true</IsTruncated><Contents><Key>a.parquet</Key></Contents><NextContinuationToken/></ListBucketResult>",
+        "<ListBucketResult><IsTruncated>true</IsTruncated><Contents><Key>a.parquet</Key></Contents><NextContinuationToken> \t\r\n </NextContinuationToken></ListBucketResult>",
+        "<ListBucketResult><IsTruncated>maybe</IsTruncated></ListBucketResult>",
+        "<Error><Code>InternalError</Code></Error>",
+        "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult><Extra/>",
+        "<ListBucketResult><Contents/></ListBucketResult>",
+        "<ListBucketResult><Contents type=\"x\"><Key>a.parquet</Key></Contents></ListBucketResult>",
+        "<ListBucketResult><Contents><Size>1</Size></Contents></ListBucketResult>",
+        "<ListBucketResult><Contents><Key></Key><Size>1</Size></Contents></ListBucketResult>",
+        "<ListBucketResult><Contents><Key/><Size>1</Size></Contents></ListBucketResult>",
+        "<ListBucketResult><Contents><Key><![CDATA[a.parquet]]></Key></Contents></ListBucketResult>",
+        "<ListBucketResult><Contents><Key>a.parquet</Key><Contents><Key>b.parquet</Key></Contents></ListBucketResult>",
+        "<ListBucketResult><Contents><Key>a.parquet</Key></Contents><NextContinuationToken a=\"b\">t1</NextContinuationToken></ListBucketResult>",
+        "<ListBucketResult><Contents><Key>a.parquet</Key></Contents><NextContinuationToken >t1</NextContinuationToken></ListBucketResult>",
+        "<ListBucketResult><Contents><Key>a.parquet</Key></Contents><NextContinuationToken>t1</NextContinuationToken ></ListBucketResult>",
+        "<ListBucketResult><Contents><Key>a.parquet</Key></Contents><NextContinuationToken>t1</ListBucketResult>",
+        "<ListBucketResult><IsTruncated >true</IsTruncated><Contents><Key>a.parquet</Key></Contents></ListBucketResult>",
+        "<ListBucketResult><IsTruncated a=\"b\">true</IsTruncated><Contents><Key>a.parquet</Key></Contents></ListBucketResult>",
+        "<ListBucketResult><IsTruncated/><Contents><Key>a.parquet</Key></Contents></ListBucketResult>",
+    };
+    for (bad_s3) |body| try testing.expectError(error.BadResponse, parseListV2Body(a, body));
+
+    // Azure cut-off, wrong root, trailing bytes, missing/empty/CDATA name, unrecognized <Blob>/<Name>/<NextMarker>, unreadable Encoded="true".
+    const bad_az = [_][]const u8{
+        "",
+        "<?xml version=\"1.0\"?><EnumerationResults><Blobs><Blob><Name>dir/01.parquet</Name><Properties><Content-Length>10</Content-Length></Properties></Blob><Blob><Name>dir/02.par",
+        "<EnumerationResults><Blobs><Blob><Name>a.parquet</Name></Blob></Blobs>",
+        "<Error><Code>ServerBusy</Code></Error>",
+        "<EnumerationResults><Blobs/></EnumerationResults><Extra/>",
+        "<EnumerationResults><Blobs><Blob/></Blobs></EnumerationResults>",
+        "<EnumerationResults><Blobs><Blob type=\"x\"><Name>a.parquet</Name></Blob></Blobs></EnumerationResults>",
+        "<EnumerationResults><Blobs><Blob><Properties><Content-Length>1</Content-Length></Properties></Blob></Blobs></EnumerationResults>",
+        "<EnumerationResults><Blobs><Blob><Name></Name></Blob></Blobs></EnumerationResults>",
+        "<EnumerationResults><Blobs><Blob><Name/></Blob></Blobs></EnumerationResults>",
+        "<EnumerationResults><Blobs><Blob><Name><![CDATA[a.parquet]]></Name></Blob></Blobs></EnumerationResults>",
+        "<EnumerationResults><Blobs><Blob><Name Encoded=\"true\">d/c%252B%01.parquet</Name></Blob></Blobs></EnumerationResults>",
+        "<EnumerationResults><Blobs><Blob><Name Encoded=\"true\">d/bad%ZZ.parquet</Name></Blob></Blobs></EnumerationResults>",
+        "<EnumerationResults><Blobs><Blob><Name Encoded=\"yes\">d/a.parquet</Name></Blob></Blobs></EnumerationResults>",
+        "<EnumerationResults><Blobs><Blob><Name>a.parquet</Name></Blob></Blobs><NextMarker a=\"b\">m1</NextMarker></EnumerationResults>",
+        "<EnumerationResults><Blobs><Blob><Name>a.parquet</Name></Blob></Blobs><NextMarker >m1</NextMarker></EnumerationResults>",
+        "<EnumerationResults><Blobs><Blob><Name>a.parquet</Name></Blob></Blobs><NextMarker>m1</NextMarker ></EnumerationResults>",
+        "<EnumerationResults><Blobs><Blob><Name>a.parquet</Name></Blob></Blobs><NextMarker>m1</EnumerationResults>",
+    };
+    for (bad_az) |body| try testing.expectError(error.BadResponse, parseAzureListBody(a, body));
+
+    // Valid S3 replies: non-empty token with IsTruncated=false, empty token with/without IsTruncated,
+    // no IsTruncated, whitespace around values and after root, empty bucket.
+    const ok_s3 = [_]struct { body: []const u8, count: usize, next: ?[]const u8 }{
+        .{
+            .body = "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>a.parquet</Key><Size>5</Size></Contents><NextContinuationToken>p2</NextContinuationToken></ListBucketResult>",
+            .count = 1,
+            .next = "p2",
+        },
+        .{
+            .body = "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>a.parquet</Key><Size>5</Size></Contents><NextContinuationToken></NextContinuationToken></ListBucketResult>",
+            .count = 1,
+            .next = null,
+        },
+        .{
+            .body = "<ListBucketResult><IsTruncated>false</IsTruncated><NextContinuationToken/></ListBucketResult>",
+            .count = 0,
+            .next = null,
+        },
+        .{
+            .body = "<ListBucketResult><Contents><Key>a.parquet</Key><Size>5</Size></Contents><NextContinuationToken></NextContinuationToken></ListBucketResult>",
+            .count = 1,
+            .next = null,
+        },
+        .{
+            .body = "<ListBucketResult><Contents><Key>a.parquet</Key><Size>5</Size></Contents><NextContinuationToken>t2</NextContinuationToken></ListBucketResult>",
+            .count = 1,
+            .next = "t2",
+        },
+        .{
+            .body = "<ListBucketResult><Contents><Key>a.parquet</Key><Size>5</Size></Contents></ListBucketResult>\n",
+            .count = 1,
+            .next = null,
+        },
+        .{
+            .body = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><IsTruncated> true </IsTruncated><Contents><Key>d/a.parquet</Key><Size> 42 </Size></Contents><NextContinuationToken>\n tok1 \n</NextContinuationToken></ListBucketResult>\n",
+            .count = 1,
+            .next = "tok1",
+        },
+        .{ .body = "<ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><KeyCount>0</KeyCount><IsTruncated>false</IsTruncated></ListBucketResult>", .count = 0, .next = null },
+    };
+    for (ok_s3) |case| {
+        const page = try parseListV2Body(a, case.body);
+        try testing.expectEqual(case.count, page.entries.len);
+        if (case.next) |want| {
+            try testing.expectEqualStrings(want, page.next_token.?);
+        } else {
+            try testing.expect(page.next_token == null);
+        }
+    }
+
+    // Valid Azure replies: <Blobs>, <BlobType>, <BlobPrefix> are not confused with <Blob>; empty container and markers.
+    const ok_az = [_]struct { body: []const u8, count: usize, next: ?[]const u8 }{
+        .{
+            .body = "<?xml version=\"1.0\" encoding=\"utf-8\"?><EnumerationResults><Blobs>" ++
+                "<Blob><Name>d/a&amp;b.parquet</Name><Properties><Content-Length>9</Content-Length><BlobType>BlockBlob</BlobType></Properties></Blob>" ++
+                "<BlobPrefix><Name>d/sub/</Name></BlobPrefix></Blobs><NextMarker>\n m1 \n</NextMarker></EnumerationResults>\r\n",
+            .count = 1,
+            .next = "m1",
+        },
+        .{ .body = "<EnumerationResults><Blobs /><NextMarker /></EnumerationResults>", .count = 0, .next = null },
+        .{ .body = "<EnumerationResults><Blobs></Blobs><NextMarker>  </NextMarker></EnumerationResults>", .count = 0, .next = null },
+    };
+    for (ok_az) |case| {
+        const page = try parseAzureListBody(a, case.body);
+        try testing.expectEqual(case.count, page.entries.len);
+        if (case.next) |want| {
+            try testing.expectEqualStrings(want, page.next_token.?);
+        } else {
+            try testing.expect(page.next_token == null);
+        }
+    }
+
+    // Azure Encoded="true" decodes valid percent-encoded names; Encoded="false" keeps literal text.
+    {
+        const page = try parseAzureListBody(a, "<EnumerationResults><Blobs>" ++
+            "<Blob><Name Encoded=\"true\">d/b%EF%BF%BE.parquet</Name><Properties><Content-Length>3</Content-Length></Properties></Blob>" ++
+            "<Blob><Name Encoded=\"true\">d%2Fa%20b.parquet</Name></Blob>" ++
+            "<Blob><Name Encoded=\"false\">d/a%20b.parquet</Name></Blob>" ++
+            "</Blobs><NextMarker /></EnumerationResults>");
+        try testing.expectEqual(@as(usize, 3), page.entries.len);
+        try testing.expectEqualStrings("d/b\xef\xbf\xbe.parquet", page.entries[0].key);
+        try testing.expectEqualStrings("d/a b.parquet", page.entries[1].key);
+        try testing.expectEqualStrings("d/a%20b.parquet", page.entries[2].key);
+        try testing.expect(page.next_token == null);
+    }
+
+    // Shared ListCursor: distinct tokens advance, null stops, immediate repeats and cycles are refused.
+    var cursor: ListCursor = .{};
+    try testing.expect(try cursor.advance(a, "t1"));
+    try testing.expectEqualStrings("t1", cursor.token.?);
+    try testing.expectError(error.BadResponse, cursor.advance(a, "t1"));
+    try testing.expect(try cursor.advance(a, "t2"));
+    try testing.expectError(error.BadResponse, cursor.advance(a, "t1"));
+    try testing.expect(!try cursor.advance(a, null));
+    try testing.expect(cursor.token == null);
+}
+
+test "S3 list pagination: multi-page succeeds once per key; cut-off, missing token, empty token and repeated token are handled" {
+    const gpa = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    // 1. Multi-page ordinary list (5 keys, 2 per page -> 3 requests, every file once) via listViaPool.
+    {
+        var fake: fake_s3.FakeS3 = undefined;
+        try fake.start(gpa);
+        defer fake.deinit();
+        fake.list_page_size = 2;
+        const keys = [_][]const u8{ "dir/01.parquet", "dir/02.parquet", "dir/03.parquet", "dir/04.parquet", "dir/05.parquet" };
+        for (keys) |k| try fake.serveBytes(k, "pq");
+
+        var ep: [64]u8 = undefined;
+        var creds = test_creds;
+        creds.endpoint = try std.fmt.bufPrint(&ep, "http://127.0.0.1:{d}", .{fake.port});
+
+        var pool: Pool(4) = undefined;
+        try pool.init(gpa);
+        defer pool.deinit();
+        var failure: ?S3Failure = null;
+        const pooled = try listViaPool(testing.io, &pool, a, creds, "bkt", "dir/", &failure);
+        try testing.expect(failure == null);
+        try testing.expectEqual(@as(u32, 3), fake.lists);
+        try testing.expectEqual(keys.len, pooled.len);
+        for (keys, pooled) |want, got| try testing.expectEqualStrings(want, got.key);
+
+        // Empty match returns 0 entries cleanly in 1 request.
+        fake.lists = 0;
+        const none = try listViaPool(testing.io, &pool, a, creds, "bkt", "none/", &failure);
+        try testing.expectEqual(@as(usize, 0), none.len);
+        try testing.expectEqual(@as(u32, 1), fake.lists);
+
+        // IsTruncated=false with a non-empty NextContinuationToken still follows all pages.
+        fake.list_false_with_token = true;
+        fake.lists = 0;
+        const pooled_false = try listViaPool(testing.io, &pool, a, creds, "bkt", "dir/", &failure);
+        try testing.expectEqual(@as(u32, 3), fake.lists);
+        try testing.expectEqual(keys.len, pooled_false.len);
+        for (keys, pooled_false) |want, got| try testing.expectEqualStrings(want, got.key);
+    }
+
+    // 2. Fault cases over loopback HTTP: unframed truncation, IsTruncated without token, repeated token, and empty token.
+    const FaultCase = struct {
+        body: []const u8,
+        unframed: bool = false,
+        expect_err: ?Error = null,
+        want_calls: u32,
+        want_entries: usize = 0,
+    };
+    const cases = [_]FaultCase{
+        // Unframed cut-off reply -> error, never partial list.
+        .{
+            .body = "<?xml version=\"1.0\"?><ListBucketResult><IsTruncated>true</IsTruncated><Contents><Key>dir/01.parquet</Key><Size>10</Size></Contents><Contents><Key>dir/02.par",
+            .unframed = true,
+            .expect_err = error.BadResponse,
+            .want_calls = 1,
+        },
+        // IsTruncated=true without NextContinuationToken -> error.
+        .{
+            .body = "<ListBucketResult><IsTruncated>true</IsTruncated><Contents><Key>dir/01.parquet</Key><Size>10</Size></Contents></ListBucketResult>",
+            .expect_err = error.BadResponse,
+            .want_calls = 1,
+        },
+        // Empty NextContinuationToken with IsTruncated=false -> ends cleanly in 1 call (no loop).
+        .{
+            .body = "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>dir/01.parquet</Key><Size>10</Size></Contents><NextContinuationToken></NextContinuationToken></ListBucketResult>",
+            .want_calls = 1,
+            .want_entries = 1,
+        },
+        // Empty NextContinuationToken without IsTruncated -> ends cleanly in 1 call (no loop).
+        .{
+            .body = "<ListBucketResult><Contents><Key>dir/01.parquet</Key><Size>10</Size></Contents><NextContinuationToken></NextContinuationToken></ListBucketResult>",
+            .want_calls = 1,
+            .want_entries = 1,
+        },
+        // Repeated NextContinuationToken -> error after exactly 2 calls (no loop).
+        .{
+            .body = "<ListBucketResult><IsTruncated>true</IsTruncated><Contents><Key>dir/01.parquet</Key><Size>10</Size></Contents><NextContinuationToken>t1</NextContinuationToken></ListBucketResult>",
+            .expect_err = error.BadResponse,
+            .want_calls = 2,
+        },
+    };
+    for (cases) |case| {
+        var fake: fake_s3.FakeS3 = undefined;
+        try fake.start(gpa);
+        defer fake.deinit();
+        fake.list_body = case.body;
+        fake.list_unframed = case.unframed;
+
+        var ep: [64]u8 = undefined;
+        var creds = test_creds;
+        creds.endpoint = try std.fmt.bufPrint(&ep, "http://127.0.0.1:{d}", .{fake.port});
+
+        var pool: Pool(4) = undefined;
+        try pool.init(gpa);
+        defer pool.deinit();
+        var failure: ?S3Failure = null;
+        if (case.expect_err) |want_err| {
+            try testing.expectError(want_err, listViaPool(testing.io, &pool, a, creds, "bkt", "dir/", &failure));
+            try testing.expect(failure != null);
+            try testing.expectEqual(want_err, failure.?.err.?);
+            try testing.expectEqual(case.want_calls, fake.lists);
+        } else {
+            const got = try listViaPool(testing.io, &pool, a, creds, "bkt", "dir/", &failure);
+            try testing.expectEqual(case.want_entries, got.len);
+            try testing.expectEqual(case.want_calls, fake.lists);
+        }
+    }
 }

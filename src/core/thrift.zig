@@ -1,4 +1,5 @@
 const std = @import("std");
+const limits = @import("limits.zig");
 const readUleb128 = @import("bytes.zig").readUleb128;
 
 pub const Type = enum(u8) {
@@ -145,17 +146,26 @@ pub const Reader = struct {
     /// Cap on nested-container recursion. Parquet footers nest only a
     /// handful deep; this bounds a hostile, deeply-nested stream from
     /// blowing the stack.
-    const max_skip_depth: u16 = 100;
+    const max_skip_depth: u16 = limits.default.thrift_skip_depth;
 
+    /// Compact Protocol encodes booleans differently by position: a struct field
+    /// carries its value in the field-header nibble (0 payload bytes), whereas a
+    /// list, set, or map element takes 1 byte.
+    const ValueEncoding = enum { struct_field, container_elem };
+
+    /// Skip the encoded payload of a struct field whose header type is `t`.
     pub fn skip(self: *Reader, t: Type) !void {
-        return self.skipDepth(t, 0);
+        return self.skipEncoded(t, .struct_field, 0);
     }
 
-    fn skipDepth(self: *Reader, t: Type, depth: u16) !void {
+    fn skipEncoded(self: *Reader, t: Type, encoding: ValueEncoding, depth: u16) !void {
         if (depth > max_skip_depth) return error.NestingTooDeep;
         switch (t) {
             .Stop => return,
-            .True, .False => return,
+            .True, .False => switch (encoding) {
+                .struct_field => return,
+                .container_elem => _ = try self.readByte(),
+            },
             .Byte => _ = try self.readByte(),
             .I16, .I32, .I64 => _ = try self.readZigZag(i64),
             .Double => try self.advance(8),
@@ -176,7 +186,7 @@ pub const Reader = struct {
                 if (size > self.remaining()) return error.InvalidLength;
                 var i: usize = 0;
                 while (i < size) : (i += 1) {
-                    try self.skipDepth(elem_type, depth + 1);
+                    try self.skipEncoded(elem_type, .container_elem, depth + 1);
                 }
             },
             .Map => {
@@ -188,8 +198,8 @@ pub const Reader = struct {
                 if (count > self.remaining()) return error.InvalidLength;
                 var i: usize = 0;
                 while (i < count) : (i += 1) {
-                    try self.skipDepth(key_type, depth + 1);
-                    try self.skipDepth(val_type, depth + 1);
+                    try self.skipEncoded(key_type, .container_elem, depth + 1);
+                    try self.skipEncoded(val_type, .container_elem, depth + 1);
                 }
             },
             .Struct => {
@@ -198,7 +208,7 @@ pub const Reader = struct {
                 while (true) {
                     const field = try self.readFieldBegin();
                     if (field.type == .Stop) break;
-                    try self.skipDepth(field.type, depth + 1);
+                    try self.skipEncoded(field.type, .struct_field, depth + 1);
                 }
                 self.last_field_id = saved_id;
             },
@@ -232,18 +242,8 @@ pub const Writer = struct {
         self.buffer.deinit(self.allocator);
     }
 
-    pub fn toOwnedSlice(self: *Writer) ![]u8 {
-        return self.buffer.toOwnedSlice(self.allocator);
-    }
-
     pub fn bytes(self: *const Writer) []const u8 {
         return self.buffer.items;
-    }
-
-    pub fn reset(self: *Writer) void {
-        self.buffer.clearRetainingCapacity();
-        self.last_field_id = 0;
-        self.saved_stack_pos = 0;
     }
 
     pub fn writeByte(self: *Writer, b: u8) !void {
@@ -408,24 +408,12 @@ test "thrift writer varint encoding" {
 }
 
 test "thrift writer zigzag encoding" {
-    var writer = Writer.init(std.testing.allocator);
-    defer writer.deinit();
-
-    // ZigZag: 0 -> 0, -1 -> 1, 1 -> 2, -2 -> 3
-    try writer.writeZigZag(@as(i32, 0));
-    try std.testing.expectEqualSlices(u8, &[_]u8{0}, writer.bytes());
-
-    writer.reset();
-    try writer.writeZigZag(@as(i32, -1));
-    try std.testing.expectEqualSlices(u8, &[_]u8{1}, writer.bytes());
-
-    writer.reset();
-    try writer.writeZigZag(@as(i32, 1));
-    try std.testing.expectEqualSlices(u8, &[_]u8{2}, writer.bytes());
-
-    writer.reset();
-    try writer.writeZigZag(@as(i32, -2));
-    try std.testing.expectEqualSlices(u8, &[_]u8{3}, writer.bytes());
+    for ([_][2]i32{ .{ 0, 0 }, .{ -1, 1 }, .{ 1, 2 }, .{ -2, 3 } }) |case| {
+        var writer = Writer.init(std.testing.allocator);
+        defer writer.deinit();
+        try writer.writeZigZag(case[0]);
+        try std.testing.expectEqualSlices(u8, &.{@intCast(case[1])}, writer.bytes());
+    }
 }
 
 test "thrift writer roundtrip" {
@@ -463,4 +451,175 @@ test "thrift writer roundtrip" {
 
     const f4 = try reader.readFieldBegin();
     try std.testing.expectEqual(Type.Stop, f4.type);
+}
+
+test "thrift skip: bool takes 0 bytes in struct fields and 1 byte in list, set, and map containers" {
+    const a = std.testing.allocator;
+    const Helper = struct {
+        fn expectSkipMatchesSentinel(bytes: []const u8) !void {
+            var r = Reader.init(bytes);
+            r.readStructBegin();
+            var saw_sentinel = false;
+            while (true) {
+                const f = try r.readFieldBegin();
+                if (f.type == .Stop) break;
+                if (f.id == 50) {
+                    try std.testing.expectEqual(Type.I32, f.type);
+                    try std.testing.expectEqual(@as(i32, 999), try r.readZigZag(i32));
+                    saw_sentinel = true;
+                } else {
+                    try r.skip(f.type);
+                }
+            }
+            try std.testing.expect(saw_sentinel);
+            try std.testing.expectEqual(bytes.len, r.pos);
+        }
+    };
+
+    // 1. Struct bool fields (0 bytes), short list<bool> (both False=2 and True=1 element tags,
+    //    starting with 0x00 which looks like STOP if left unread), long list<bool> (>=15 elems),
+    //    set<bool>, map<bool,i32>, map<i32,bool>, map<bool,bool>, and empty map.
+    {
+        var w = Writer.init(a);
+        defer w.deinit();
+        w.writeStructBegin();
+        try w.writeFieldBool(1, true);
+        try w.writeFieldBool(2, false);
+        // field 3: list<bool> (elem=False/2), [false, true, false]
+        try w.writeFieldListBegin(3, .False, 3);
+        try w.writeBytes(&.{ 0, 1, 0 });
+        // field 4: list<bool> (elem=True/1), [false, true]
+        try w.writeFieldListBegin(4, .True, 2);
+        try w.writeBytes(&.{ 0, 1 });
+        // field 5: long list<bool> (16 elems, header 0xF2 + varint 16)
+        try w.writeFieldListBegin(5, .False, 16);
+        try w.writeBytes(&[_]u8{ 0, 1, 0, 1, 0, 0, 1, 1, 0, 1, 0, 1, 0, 0, 1, 0 });
+        // field 6: set<bool> (elem=False/2), [false, true]
+        try w.writeFieldBegin(.Set, 6);
+        try w.writeListBegin(.False, 2);
+        try w.writeBytes(&.{ 0, 1 });
+        // field 7: map<bool, i32> = {false: 10, true: -20}
+        try w.writeFieldBegin(.Map, 7);
+        try w.writeVarInt(@as(u32, 2));
+        try w.writeByte((@as(u8, @backingInt(Type.False)) << 4) | @backingInt(Type.I32));
+        try w.writeByte(0);
+        try w.writeZigZag(@as(i32, 10));
+        try w.writeByte(1);
+        try w.writeZigZag(@as(i32, -20));
+        // field 8: map<i32, bool> = {1: false, 2: true}
+        try w.writeFieldBegin(.Map, 8);
+        try w.writeVarInt(@as(u32, 2));
+        try w.writeByte((@as(u8, @backingInt(Type.I32)) << 4) | @backingInt(Type.False));
+        try w.writeZigZag(@as(i32, 1));
+        try w.writeByte(0);
+        try w.writeZigZag(@as(i32, 2));
+        try w.writeByte(1);
+        // field 9: map<bool, bool> = {false: false, true: true}
+        try w.writeFieldBegin(.Map, 9);
+        try w.writeVarInt(@as(u32, 2));
+        try w.writeByte((@as(u8, @backingInt(Type.False)) << 4) | @backingInt(Type.True));
+        try w.writeBytes(&.{ 0, 0, 1, 1 });
+        // field 10: empty map (count=0, no key/val type byte)
+        try w.writeFieldBegin(.Map, 10);
+        try w.writeVarInt(@as(u32, 0));
+        // sentinel
+        try w.writeFieldI32(50, 999);
+        try w.writeStructEnd();
+        try Helper.expectSkipMatchesSentinel(w.bytes());
+    }
+
+    // 2. Nested containers and structs:
+    //    - list<list<bool>>
+    //    - set<list<bool>>
+    //    - map<bool, list<bool>>
+    //    - list<map<bool, bool>>
+    //    - struct { bool(true), bool(false), list<bool>, map<bool, bool> }
+    //    - list<struct { bool(false), list<bool>, i32 }>
+    //    - map<bool, struct { bool(true), set<bool> }>
+    {
+        var w = Writer.init(a);
+        defer w.deinit();
+        w.writeStructBegin();
+
+        // field 1: list<list<bool>> = [[false, true], [false]]
+        try w.writeFieldListBegin(1, .List, 2);
+        try w.writeListBegin(.False, 2);
+        try w.writeBytes(&.{ 0, 1 });
+        try w.writeListBegin(.False, 1);
+        try w.writeByte(0);
+
+        // field 2: set<list<bool>> = {[false, false]}
+        try w.writeFieldBegin(.Set, 2);
+        try w.writeListBegin(.List, 1);
+        try w.writeListBegin(.False, 2);
+        try w.writeBytes(&.{ 0, 0 });
+
+        // field 3: map<bool, list<bool>> = {false: [false, true]}
+        try w.writeFieldBegin(.Map, 3);
+        try w.writeVarInt(@as(u32, 1));
+        try w.writeByte((@as(u8, @backingInt(Type.False)) << 4) | @backingInt(Type.List));
+        try w.writeByte(0);
+        try w.writeListBegin(.False, 2);
+        try w.writeBytes(&.{ 0, 1 });
+
+        // field 4: list<map<bool, bool>> = [{false: true}]
+        try w.writeFieldListBegin(4, .Map, 1);
+        try w.writeVarInt(@as(u32, 1));
+        try w.writeByte((@as(u8, @backingInt(Type.False)) << 4) | @backingInt(Type.False));
+        try w.writeBytes(&.{ 0, 1 });
+
+        // field 5: nested struct mixing 0-byte struct bool fields and 1-byte container bools
+        try w.writeFieldBegin(.Struct, 5);
+        w.writeStructBegin();
+        try w.writeFieldBool(1, true);
+        try w.writeFieldBool(2, false);
+        try w.writeFieldListBegin(3, .False, 2);
+        try w.writeBytes(&.{ 0, 1 });
+        try w.writeFieldBegin(.Map, 4);
+        try w.writeVarInt(@as(u32, 1));
+        try w.writeByte((@as(u8, @backingInt(Type.False)) << 4) | @backingInt(Type.False));
+        try w.writeBytes(&.{ 0, 0 });
+        try w.writeStructEnd();
+
+        // field 6: list<struct { bool(false), list<bool>, i32 }> (container -> struct -> container)
+        try w.writeFieldListBegin(6, .Struct, 2);
+        for ([_]i32{ 11, 22 }) |n| {
+            w.writeStructBegin();
+            try w.writeFieldBool(1, false);
+            try w.writeFieldListBegin(2, .False, 2);
+            try w.writeBytes(&.{ 0, 1 });
+            try w.writeFieldI32(3, n);
+            try w.writeStructEnd();
+        }
+
+        // field 7: map<bool, struct { bool(true), set<bool> }>
+        try w.writeFieldBegin(.Map, 7);
+        try w.writeVarInt(@as(u32, 1));
+        try w.writeByte((@as(u8, @backingInt(Type.False)) << 4) | @backingInt(Type.Struct));
+        try w.writeByte(0);
+        w.writeStructBegin();
+        try w.writeFieldBool(1, true);
+        try w.writeFieldBegin(.Set, 2);
+        try w.writeListBegin(.False, 2);
+        try w.writeBytes(&.{ 0, 1 });
+        try w.writeStructEnd();
+
+        // sentinel
+        try w.writeFieldI32(50, 999);
+        try w.writeStructEnd();
+        try Helper.expectSkipMatchesSentinel(w.bytes());
+    }
+
+    // 3. Truncated bool list fails cleanly instead of succeeding at 0 bytes/elem.
+    {
+        var w = Writer.init(a);
+        defer w.deinit();
+        w.writeStructBegin();
+        try w.writeFieldListBegin(1, .False, 3);
+        try w.writeBytes(&.{ 0, 1 }); // only 2 of 3 elements present
+        var r = Reader.init(w.bytes());
+        r.readStructBegin();
+        const f = try r.readFieldBegin();
+        try std.testing.expectError(error.InvalidLength, r.skip(f.type));
+    }
 }

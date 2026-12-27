@@ -1,0 +1,9 @@
+{
+  "fixtures": [
+    {"name": "fact", "copy": "COPY (SELECT (i % 1000)::BIGINT AS k, i::BIGINT AS v FROM range(70000) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 8192)"},
+    {"name": "dim", "copy": "COPY (SELECT i::BIGINT AS k, (i % 7)::BIGINT AS g FROM range(1000) t(i)) TO '{path}' (FORMAT PARQUET)"}
+  ],
+  "cases": [
+    {"id": "join-keys:path-parity", "fixture": "fact", "sql": "SELECT d.g, count(*) AS n, sum(f.v) AS s FROM '{fixture:fact}' f JOIN '{fixture:dim}' d ON f.k = d.k GROUP BY d.g ORDER BY d.g", "oracle": {"compare": "ordered", "sql": "SELECT d.g, count(*) AS n, sum(f.v) AS s FROM '{fixture:fact}' f JOIN '{fixture:dim}' d ON f.k = d.k GROUP BY d.g ORDER BY d.g"}}
+  ]
+}

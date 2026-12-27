@@ -1,0 +1,828 @@
+{
+  "fixtures": [
+    {
+      "name": "ec",
+      "copy": "COPY (SELECT i::BIGINT AS id, (i+1)::BIGINT AS a, (CASE WHEN i % 3 = 0 THEN NULL ELSE i+2 END)::BIGINT AS b, (CASE WHEN i % 2 = 0 THEN 0 ELSE 2 END)::BIGINT AS d FROM range(8) t(i)) TO '{path}' (FORMAT PARQUET)"
+    },
+    {
+      "name": "fault2",
+      "copy": "COPY (SELECT i::BIGINT AS id, i::BIGINT AS a, (CASE WHEN i = 1900 THEN 0 ELSE 1 + (i % 9973) END)::BIGINT AS d, (CASE WHEN i = 2 THEN 9223372036854775807 ELSE (i * 7) % 4999 END)::BIGINT AS b FROM range(2048) t(i)) TO '{path}' (FORMAT PARQUET)"
+    },
+    {
+      "name": "bench100",
+      "path": "data/benchmark_100mb.parquet"
+    },
+    {
+      "name": "multi",
+      "copy": "COPY (SELECT i::BIGINT AS id, (CASE WHEN i % 3 = 0 THEN NULL ELSE i END)::BIGINT AS n, (3037000500 + (i * 7919) % 100003)::BIGINT AS a, (1 + (i * 7919) % 100003)::BIGINT AS b FROM range(8192) t(i)) TO '{path}' (FORMAT PARQUET)"
+    },
+    {
+      "name": "rich",
+      "copy": "COPY (SELECT i::BIGINT AS id, (i % 11)::INTEGER AS k, ((i * 7919) % 100003 - 50000)::BIGINT AS a, (CASE WHEN i % 7 = 0 THEN NULL ELSE ((i * 104729) % 9973) - 4000 END)::BIGINT AS b, ((i * 31) % 20011 - 10000)::INTEGER AS c, (((i * 7919) % 100003) / 8.0 - 6000.0)::DOUBLE AS x, (((i * 31) % 20011) / 4.0 - 2000.0)::FLOAT AS y, NULL::BIGINT AS n, (i % 5 = 0) AS f, ('s' || (i % 13)::VARCHAR) AS s, ((i % 9000) / 100.0)::DECIMAL(18,2) AS p FROM range(20000) t(i)) TO '{path}' (FORMAT PARQUET)"
+    },
+    {
+      "name": "sparse",
+      "copy": "COPY (SELECT i::BIGINT AS id, (i % 11)::INTEGER AS k, 1::BIGINT AS a, (CASE WHEN i = 6406 THEN 9223372036854775807 ELSE (i * 7) % 5003 END)::BIGINT AS b, (CASE WHEN i = 646 THEN 0 ELSE 1 + (i % 5) END)::BIGINT AS d FROM range(8192) t(i)) TO '{path}' (FORMAT PARQUET)"
+    },
+    {
+      "script": "tools/check/prepare_expr_ec0.py",
+      "files": [
+        "coded",
+        "flat"
+      ]
+    }
+  ],
+  "cases": [
+    {"id": "siblings:guarded-group", "fixture": "rich", "cli": ["query", "--query", "SELECT k, sum(CASE WHEN k < 0 THEN a // 0 ELSE a END) AS guarded, sum(a * 2) AS twice, sum(x*(1-x)+x*2.50) AS z, avg(x*(1-x)+x*2.50) AS m FROM '{path}' GROUP BY k ORDER BY k", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT k, sum(CASE WHEN k < 0 THEN a // 0 ELSE a END) AS guarded, sum(a * 2) AS twice, sum(x*(1-x)+x*2.50) AS z, avg(x*(1-x)+x*2.50) AS m FROM '{path}' GROUP BY k ORDER BY k"}},
+    {"id": "siblings:guarded", "fixture": "rich", "cli": ["query", "--query", "SELECT sum(CASE WHEN k < 0 THEN a // 0 ELSE a END) AS guarded, sum(a * 2) AS twice, sum(x*(1-x)+x*2.50) AS z, avg(x*(1-x)+x*2.50) AS m FROM '{path}'", "--summary=json"], "axes": [{"jobs": 1}], "oracle": {"compare": "ordered", "sql": "SELECT sum(CASE WHEN k < 0 THEN a // 0 ELSE a END) AS guarded, sum(a * 2) AS twice, sum(x*(1-x)+x*2.50) AS z, avg(x*(1-x)+x*2.50) AS m FROM '{path}'"}},
+    {"id": "siblings:filter-group", "fixture": "rich", "cli": ["query", "--query", "SELECT k, sum(p) FILTER (WHERE k<4) AS money, sum(x*(1-x)+x*2.50) AS z, avg(x*(1-x)+x*2.50) AS m FROM '{path}' GROUP BY k ORDER BY k", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT k, sum(p) FILTER (WHERE k<4) AS money, sum(x*(1-x)+x*2.50) AS z, avg(x*(1-x)+x*2.50) AS m FROM '{path}' GROUP BY k ORDER BY k"}},
+    {"id": "siblings:filter", "fixture": "rich", "cli": ["query", "--query", "SELECT sum(p) FILTER (WHERE k<4) AS money, sum(x*(1-x)+x*2.50) AS z, avg(x*(1-x)+x*2.50) AS m FROM '{path}'", "--summary=json"], "axes": [{"jobs": 1}], "oracle": {"compare": "ordered", "sql": "SELECT sum(p) FILTER (WHERE k<4) AS money, sum(x*(1-x)+x*2.50) AS z, avg(x*(1-x)+x*2.50) AS m FROM '{path}'"}},
+    {"id": "siblings:strings-group", "fixture": "rich", "cli": ["query", "--query", "SELECT k, min(s) AS first_s, max(s) AS last_s, sum(x*(1-x)+x*2.50) AS z, avg(x*(1-x)+x*2.50) AS m FROM '{path}' GROUP BY k ORDER BY k", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT k, min(s) AS first_s, max(s) AS last_s, sum(x*(1-x)+x*2.50) AS z, avg(x*(1-x)+x*2.50) AS m FROM '{path}' GROUP BY k ORDER BY k"}},
+    {"id": "siblings:strings", "fixture": "rich", "cli": ["query", "--query", "SELECT min(s) AS first_s, max(s) AS last_s, sum(x*(1-x)+x*2.50) AS z, avg(x*(1-x)+x*2.50) AS m FROM '{path}'", "--summary=json"], "axes": [{"jobs": 1}], "oracle": {"compare": "ordered", "sql": "SELECT min(s) AS first_s, max(s) AS last_s, sum(x*(1-x)+x*2.50) AS z, avg(x*(1-x)+x*2.50) AS m FROM '{path}'"}},
+    {"id": "siblings:decimal-literal-group", "fixture": "rich", "cli": ["query", "--query", "SELECT k, sum(1.50) AS money, sum(x*(1-x)+x*2.50) AS z, avg(x*(1-x)+x*2.50) AS m FROM '{path}' GROUP BY k ORDER BY k", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT k, sum(1.50) AS money, sum(x*(1-x)+x*2.50) AS z, avg(x*(1-x)+x*2.50) AS m FROM '{path}' GROUP BY k ORDER BY k"}},
+    {"id": "siblings:decimal-literal", "fixture": "rich", "cli": ["query", "--query", "SELECT sum(1.50) AS money, sum(x*(1-x)+x*2.50) AS z, avg(x*(1-x)+x*2.50) AS m FROM '{path}'", "--summary=json"], "axes": [{"jobs": 1}], "oracle": {"compare": "ordered", "sql": "SELECT sum(1.50) AS money, sum(x*(1-x)+x*2.50) AS z, avg(x*(1-x)+x*2.50) AS m FROM '{path}'"}},
+    {"id": "siblings:decimal-tree-group", "fixture": "rich", "cli": ["query", "--query", "SELECT k, sum(p*2) AS money, sum(a*2) AS twice, sum(x*(1-x)+x*2.50) AS z, avg(x*(1-x)+x*2.50) AS m FROM '{path}' GROUP BY k ORDER BY k", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT k, sum(p*2) AS money, sum(a*2) AS twice, sum(x*(1-x)+x*2.50) AS z, avg(x*(1-x)+x*2.50) AS m FROM '{path}' GROUP BY k ORDER BY k"}},
+    {"id": "siblings:decimal-tree", "fixture": "rich", "cli": ["query", "--query", "SELECT sum(p*2) AS money, sum(a*2) AS twice, sum(x*(1-x)+x*2.50) AS z, avg(x*(1-x)+x*2.50) AS m FROM '{path}'", "--summary=json"], "axes": [{"jobs": 1}], "oracle": {"compare": "ordered", "sql": "SELECT sum(p*2) AS money, sum(a*2) AS twice, sum(x*(1-x)+x*2.50) AS z, avg(x*(1-x)+x*2.50) AS m FROM '{path}'"}},
+    {"id": "siblings:decimal-group", "fixture": "rich", "cli": ["query", "--query", "SELECT k, sum(p) AS money, sum(x*(1-x)+x*2.50) AS z, avg(x*(1-x)+x*2.50) AS m FROM '{path}' GROUP BY k ORDER BY k", "--summary=json"], "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT k, sum(p) AS money, sum(x*(1-x)+x*2.50) AS z, avg(x*(1-x)+x*2.50) AS m FROM '{path}' GROUP BY k ORDER BY k"}},
+    {"id": "siblings:decimal", "fixture": "rich", "cli": ["query", "--query", "SELECT sum(p) AS money, sum(x*(1-x)+x*2.50) AS z, avg(x*(1-x)+x*2.50) AS m FROM '{path}'", "--summary=json"], "axes": [{"jobs": 1}], "oracle": {"compare": "ordered", "sql": "SELECT sum(p) AS money, sum(x*(1-x)+x*2.50) AS z, avg(x*(1-x)+x*2.50) AS m FROM '{path}'"}},
+    {
+      "id": "ec3:int-nullable",
+      "fixture": "ec",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT sum(a * b + d) AS v FROM '{path}'",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 1
+        },
+        {
+          "jobs": 4
+        }
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT sum(a * b + d) AS v FROM '{path}'"
+      }
+    },
+    {
+      "id": "ec3:int-filter",
+      "fixture": "ec",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT sum(a * b + d) FILTER (WHERE id > 2) AS v FROM '{path}'",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 1
+        },
+        {
+          "jobs": 4
+        }
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT sum(a * b + d) FILTER (WHERE id > 2) AS v FROM '{path}'"
+      }
+    },
+    {
+      "id": "ec3:int-where-dense",
+      "fixture": "rich",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT sum(a * b + 2) AS v FROM '{path}' WHERE id % 2 = 0",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 1
+        },
+        {
+          "jobs": 4
+        }
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT sum(a * b + 2) AS v FROM '{path}' WHERE id % 2 = 0"
+      }
+    },
+    {
+      "id": "ec3:int-where-sparse",
+      "fixture": "rich",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT sum(a * b + c) AS v, count(*) AS n FROM '{path}' WHERE id % 64 = 3",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 1
+        },
+        {
+          "jobs": 4
+        }
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT sum(a * b + c) AS v, count(*) AS n FROM '{path}' WHERE id % 64 = 3"
+      }
+    },
+    {
+      "id": "ec3:int-all-null",
+      "fixture": "rich",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT sum(n * a) AS v FROM '{path}'",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 1
+        },
+        {
+          "jobs": 4
+        }
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT sum(n * a) AS v FROM '{path}'"
+      }
+    },
+    {
+      "id": "ec3:int-i32",
+      "fixture": "rich",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT sum(c * c + a) AS v FROM '{path}'",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 1
+        },
+        {
+          "jobs": 4
+        }
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT sum(c * c + a) AS v FROM '{path}'"
+      }
+    },
+    {
+      "id": "ec3:int-minmax",
+      "fixture": "rich",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT min(a * b - c) AS lo, max(a * b - c) AS hi FROM '{path}'",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 1
+        },
+        {
+          "jobs": 4
+        }
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT min(a * b - c) AS lo, max(a * b - c) AS hi FROM '{path}'"
+      }
+    },
+    {
+      "id": "ec3:int-mod-intdiv",
+      "fixture": "rich",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT sum(a % 7 + c // 3) AS v FROM '{path}' WHERE c <> 0",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 1
+        },
+        {
+          "jobs": 4
+        }
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT sum(a % 7 + c // 3) AS v FROM '{path}' WHERE c <> 0"
+      }
+    },
+    {
+      "id": "ec3:int-chain-31",
+      "fixture": "ec",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT sum(a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a) AS v FROM '{path}'",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 1
+        },
+        {
+          "jobs": 4
+        }
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT sum(a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a) AS v FROM '{path}'"
+      }
+    },
+    {
+      "id": "ec3:int-avg",
+      "fixture": "rich",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT avg(a * 2 + b) AS v FROM '{path}'",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 1
+        },
+        {
+          "jobs": 4
+        }
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT avg(a * 2 + b) AS v FROM '{path}'"
+      }
+    },
+    {
+      "id": "ec3:double-minmax",
+      "fixture": "rich",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT max(x * 0.5 + a) AS hi, min(x * y - c) AS lo FROM '{path}'",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 1
+        },
+        {
+          "jobs": 4
+        }
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT max(x * 0.5 + a) AS hi, min(x * y - c) AS lo FROM '{path}'"
+      }
+    },
+    {
+      "id": "ec3:double-div",
+      "fixture": "rich",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT max(x / (x * x + 1.0)) AS hi FROM '{path}'",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 1
+        },
+        {
+          "jobs": 4
+        }
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT max(x / (x * x + 1.0)) AS hi FROM '{path}'"
+      }
+    },
+    {
+      "id": "ec3:double-sparse",
+      "fixture": "rich",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT max(x * x + a) AS hi FROM '{path}' WHERE id % 100 = 7",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 1
+        },
+        {
+          "jobs": 4
+        }
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT max(x * x + a) AS hi FROM '{path}' WHERE id % 100 = 7"
+      }
+    },
+    {
+      "id": "ec3:group-hash",
+      "fixture": "rich",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT k, sum(a * b + c) AS v FROM '{path}' GROUP BY k ORDER BY k",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 1
+        },
+        {
+          "jobs": 4
+        }
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT k, sum(a * b + c) AS v FROM '{path}' GROUP BY k ORDER BY k"
+      }
+    },
+    {
+      "id": "ec3:group-coded",
+      "fixture": "rich",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT s, sum(a * c) AS v, count(*) AS n FROM '{path}' GROUP BY s ORDER BY s",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 1
+        },
+        {
+          "jobs": 4
+        }
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT s, sum(a * c) AS v, count(*) AS n FROM '{path}' GROUP BY s ORDER BY s"
+      }
+    },
+    {
+      "id": "ec3:group-coded-sparse",
+      "fixture": "rich",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT s, sum(a * c) AS v FROM '{path}' WHERE id % 64 = 3 GROUP BY s ORDER BY s",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 1
+        },
+        {
+          "jobs": 4
+        }
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT s, sum(a * c) AS v FROM '{path}' WHERE id % 64 = 3 GROUP BY s ORDER BY s"
+      }
+    },
+    {
+      "id": "ec3:group-expr-key",
+      "fixture": "rich",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT a % 97 AS g, sum(b * c) AS v FROM '{path}' GROUP BY g ORDER BY g",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 1
+        },
+        {
+          "jobs": 4
+        }
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT a % 97 AS g, sum(b * c) AS v FROM '{path}' GROUP BY g ORDER BY g"
+      }
+    },
+    {
+      "id": "ec3:group-hash-filter",
+      "fixture": "rich",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT id % 101 AS g, sum(a * b) FILTER (WHERE c > 0) AS v FROM '{path}' GROUP BY g ORDER BY g",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 1
+        },
+        {
+          "jobs": 4
+        }
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT id % 101 AS g, sum(a * b) FILTER (WHERE c > 0) AS v FROM '{path}' GROUP BY g ORDER BY g"
+      }
+    },
+    {
+      "id": "ec3:group-filter",
+      "fixture": "rich",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT k, max(a * b) AS v FROM '{path}' WHERE id % 3 = 0 GROUP BY k ORDER BY k",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 1
+        },
+        {
+          "jobs": 4
+        }
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT k, max(a * b) AS v FROM '{path}' WHERE id % 3 = 0 GROUP BY k ORDER BY k"
+      }
+    },
+    {
+      "id": "ec3:multi-root:review-twin",
+      "fixture": "bench100",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT arg_max(int64_nullable, int64_mod * int64_mod) AS x, sum((int64_mod // (int64_mod + 1)) + (int64_mod * int64_mod)) AS y FROM '{path}' WHERE int64_nullable IS NULL",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 1
+        }
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT arg_max(int64_nullable, int64_mod * int64_mod) AS x, sum((int64_mod // (int64_mod + 1)) + (int64_mod * int64_mod)) AS y FROM '{path}' WHERE int64_nullable IS NULL"
+      }
+    },
+    {
+      "id": "ec3:multi-root:small-twin",
+      "fixture": "multi",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT arg_max(n, b * b) AS x, sum((b // (b + 1)) + (b * b)) AS y FROM '{path}' WHERE n IS NULL",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 1
+        },
+        {
+          "jobs": 4
+        }
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT arg_max(n, b * b) AS x, sum((b // (b + 1)) + (b * b)) AS y FROM '{path}' WHERE n IS NULL"
+      }
+    },
+    {
+      "id": "ec3:multi-root:shared",
+      "fixture": "rich",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT sum(a * b + c) AS s, max((a * b) - c) AS m, min(c * (a * b) + (a * b)) AS l, sum((a * b) + (c * c)) AS t FROM '{path}'",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 1
+        },
+        {
+          "jobs": 4
+        }
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT sum(a * b + c) AS s, max((a * b) - c) AS m, min(c * (a * b) + (a * b)) AS l, sum((a * b) + (c * c)) AS t FROM '{path}'"
+      }
+    },
+    {
+      "id": "ec3:fault-twin",
+      "fixture": "fault2",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT sum((a // d) + (b * b)) AS v FROM '{path}' WHERE id <> 1900 AND id <> 2",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 1
+        },
+        {
+          "jobs": 4
+        }
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT sum((a // d) + (b * b)) AS v FROM '{path}' WHERE id <> 1900 AND id <> 2"
+      }
+    },
+    {
+      "id": "ec3:filter-guarded",
+      "fixture": "ec",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT sum((a // d) + b) FILTER (WHERE d <> 0) AS v FROM '{path}'",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 1
+        },
+        {
+          "jobs": 4
+        }
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT sum((a // d) + b) AS v FROM '{path}' WHERE d <> 0"
+      }
+    },
+    {
+      "id": "ec3:ec0-all-null",
+      "fixture": "ec",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT sum(b + a) AS v FROM '{path}' WHERE id = 0",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 1
+        },
+        {
+          "jobs": 4
+        }
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT sum(b + a) AS v FROM '{path}' WHERE id = 0"
+      }
+    },
+    {
+      "id": "ec3:ec0-unselected-fault",
+      "fixture": "ec",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT sum((a // d) + b) AS v FROM '{path}' WHERE id % 2 = 1",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 1
+        },
+        {
+          "jobs": 4
+        }
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT sum((a // d) + b) AS v FROM '{path}' WHERE id % 2 = 1"
+      }
+    },
+    {"id": "ec3:fault-competing", "fixture": "fault2", "cli": ["query", "--query", "SELECT sum((a // d) + (b * b)) AS v FROM '{path}'", "--summary=json"], "axes": [{"jobs": 1}], "refuse": {"error": "IntegerOverflowMul", "diag": "integer overflow in *", "exit": 1}},
+    {
+      "id": "ec3:fault-competing-swapped",
+      "fixture": "fault2",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT sum((b * b) + (a // d)) AS v FROM '{path}'",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 1
+        }
+      ],
+      "refuse": {
+        "error": "IntegerOverflowMul",
+        "diag": "integer overflow",
+        "exit": 1
+      }
+    },
+    {"id": "ec3:fault-compacted", "fixture": "sparse", "cli": ["query", "--query", "SELECT k, sum((b * b) + (a // d)) AS v FROM '{path}' WHERE id % 64 = 6 GROUP BY k ORDER BY k", "--summary=json"], "axes": [{"jobs": 1}], "refuse": {"error": "DivisionByZero", "diag": "division by zero", "exit": 1}},
+    {
+      "id": "ec3:filter-unguarded",
+      "fixture": "ec",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT sum((a // d) + b) AS v FROM '{path}'",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 1
+        }
+      ],
+      "refuse": {
+        "error": "DivisionByZero",
+        "diag": "division by zero",
+        "exit": 1
+      }
+    },
+    {
+      "id": "ec3:multi-root:review",
+      "fixture": "bench100",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT arg_max(int64_nullable, int64 * int64) AS x, sum((int64 // (int64 - int64)) + (int64 * int64)) AS y FROM '{path}' WHERE int64_nullable IS NULL",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 1
+        }
+      ],
+      "refuse": {
+        "error": "DivisionByZero",
+        "diag": "division by zero",
+        "exit": 1
+      }
+    },
+    {
+      "id": "ec3:multi-root:small",
+      "fixture": "multi",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT arg_max(n, a * a) AS x, sum((a // (a - a)) + (a * a)) AS y FROM '{path}' WHERE n IS NULL",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 1
+        }
+      ],
+      "refuse": {
+        "error": "DivisionByZero",
+        "diag": "division by zero",
+        "exit": 1
+      }
+    },
+    {
+      "id": "ec3:fault-downstream-null",
+      "fixture": "ec",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT sum((a // d) + b) AS v FROM '{path}' WHERE id IN (0, 6)",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 1
+        }
+      ],
+      "refuse": {
+        "error": "DivisionByZero",
+        "diag": "division by zero",
+        "exit": 1
+      }
+    },
+    {
+      "id": "ec3:fallback-call",
+      "fixture": "rich",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT sum(abs(a) * 2 + b) AS v FROM '{path}'",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 1
+        },
+        {
+          "jobs": 4
+        }
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT sum(abs(a) * 2 + b) AS v FROM '{path}'"
+      }
+    },
+    {
+      "id": "ec3:fallback-decimal",
+      "fixture": "rich",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT sum(p * 2 + a) AS v FROM '{path}'",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 1
+        },
+        {
+          "jobs": 4
+        }
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT sum(p * 2 + a) AS v FROM '{path}'"
+      }
+    },
+    {
+      "id": "ec3:fallback-decimal-double",
+      "fixture": "rich",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT max(p * x) AS v FROM '{path}'",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 1
+        },
+        {
+          "jobs": 4
+        }
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT max(p * x) AS v FROM '{path}'"
+      }
+    },
+    {
+      "id": "ec3:fallback-coded",
+      "fixture": "coded",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT sum(v + 1) AS v FROM '{fixture:coded}'",
+        "--summary=json"
+      ],
+      "same_as": [
+        "query",
+        "--query",
+        "SELECT sum(v + 1) AS v FROM '{fixture:flat}'",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 1
+        },
+        {
+          "jobs": 4
+        }
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT sum(v + 1) AS v FROM '{fixture:coded}'"
+      }
+    },
+    {
+      "id": "ec3:parity:int",
+      "fixture": "rich",
+      "sql": "SELECT k, sum(a * b + c) AS v FROM '{path}' GROUP BY k ORDER BY k",
+      "axes": [
+        {
+          "jobs": 1
+        }
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT k, sum(a * b + c) AS v FROM '{path}' GROUP BY k ORDER BY k"
+      }
+    }
+  ]
+}

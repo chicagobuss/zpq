@@ -1,0 +1,395 @@
+{
+  "pdsh/publisher-sf1/1": {
+    "input": {"path": "pdsh-publisher/source/data/tables/scale-1/lineitem.parquet", "bytes": 172850021, "sha256": "fa81a32b83bca3172f3d217fd6fb4f90313b65dcf536cc1de19b321637e38385",
+              "footer_sha256": "1489d59d9b0c507e3ee27d3404e1cf17f363666db48189acf6f4c00fa0a30244",
+              "columns": {"l_quantity": "BIGINT", "l_extendedprice": "DOUBLE", "l_discount": "DOUBLE", "l_tax": "DOUBLE", "l_shipdate": "DATE"}},
+    "query_sha256": "b1fd42c13137e0db4a329a2bd96f4f713cbecf6f53fbd67d0e3b578836bc3769",
+    "types": {"l_returnflag": "VARCHAR", "l_linestatus": "VARCHAR", "sum_qty": "BIGINT", "sum_base_price": "DOUBLE", "sum_disc_price": "DOUBLE", "sum_charge": "DOUBLE", "avg_qty": "DOUBLE", "avg_price": "DOUBLE", "avg_disc": "DOUBLE", "count_order": "BIGINT"},
+    "rows": [
+      {"l_returnflag": "A", "l_linestatus": "F", "sum_qty": 37734107, "sum_base_price": 56586554400.73, "sum_disc_price": 53758257134.87, "sum_charge": 55909065222.82769, "avg_qty": 25.522005853257337, "avg_price": 38273.129734621674, "avg_disc": 0.049985295838397614, "count_order": 1478493},
+      {"l_returnflag": "N", "l_linestatus": "F", "sum_qty": 991417, "sum_base_price": 1487504710.38, "sum_disc_price": 1413082168.0541, "sum_charge": 1469649223.194375, "avg_qty": 25.516471920522985, "avg_price": 38284.4677608483, "avg_disc": 0.0500934266742163, "count_order": 38854},
+      {"l_returnflag": "N", "l_linestatus": "O", "sum_qty": 74476040, "sum_base_price": 111701729697.74, "sum_disc_price": 106118230307.60559, "sum_charge": 110367043872.49701, "avg_qty": 25.50222676958499, "avg_price": 38249.11798890827, "avg_disc": 0.04999658605370408, "count_order": 2920374},
+      {"l_returnflag": "R", "l_linestatus": "F", "sum_qty": 37719753, "sum_base_price": 56568041380.9, "sum_disc_price": 53741292684.604, "sum_charge": 55889619119.83193, "avg_qty": 25.50579361269077, "avg_price": 38250.85462609966, "avg_disc": 0.05000940583012706, "count_order": 1478870}],
+    "float_agg": {
+      "max_ulps": 4,
+      "columns": ["sum_base_price", "sum_disc_price", "sum_charge", "avg_qty", "avg_price", "avg_disc"],
+      "exact_rows": [
+        {"sum_base_price": "497740596315054547982189/8796093022208", "sum_disc_price": "472862630470093430312381/8796093022208", "sum_charge": "491781338484686631747959/8796093022208", "avg_qty": "37734107/1478493", "avg_price": "497740596315054547982189/13004961960683372544", "avg_disc": "42602127096012199613659/852293187055345503043584"},
+        {"sum_base_price": "102220545339648827781/68719476736", "sum_disc_price": "12429602198227221241991/8796093022208", "sum_charge": "6463585638616724893565/4398046511104", "avg_qty": "991417/38854", "avg_price": "102220545339648827781/2670026549100544", "avg_disc": "560991428015361130369/11198903034998608101376"},
+        {"sum_base_price": "30704337661339216964861/274877906944", "sum_disc_price": "933425825137791109679253/8796093022208", "sum_charge": "970798784488595171237867/8796093022208", "avg_qty": "37238020/1460187", "avg_price": "30704337661339216964861/802746292613677056", "avg_disc": "42084151169333719945561/841740496523679032672256"},
+        {"sum_base_price": "497577754070507886700381/8796093022208", "sum_disc_price": "472713409587483073088843/8796093022208", "sum_charge": "245805144376908244587801/4398046511104", "avg_qty": "37719753/1478870", "avg_price": "497577754070507886700381/13008278087752744960", "avg_disc": "42633544207012736193787/852510512758963893698560"}]
+    },
+    "why": "0.7.0 compensated summation; pins re-derived. Q1 over DOUBLE l_extendedprice, l_discount and l_tax and BIGINT l_quantity across 49 row groups (6001215 rows). Streamed the pinned Parquet data and accumulated stored binary64 values exactly (exact binary64 exponent/limb accumulation with Fraction rounding). Where the SQL has per-row arithmetic, sum_disc_price adds p * (1 - d) and sum_charge adds (p * (1 - d)) * (1 + t), rounding each per-row operation to binary64 before exact summation; sum_qty and count_order are exact integers. Rounded each sum and each average after division by the exact non-null count once to nearest binary64. Derived independently from the Parquet file with PyArrow, NumPy, and Python Fraction, without zpq."
+  },
+  "pdsh/publisher-sf1/6": {
+    "input": {"path": "pdsh-publisher/source/data/tables/scale-1/lineitem.parquet", "bytes": 172850021, "sha256": "fa81a32b83bca3172f3d217fd6fb4f90313b65dcf536cc1de19b321637e38385",
+              "footer_sha256": "1489d59d9b0c507e3ee27d3404e1cf17f363666db48189acf6f4c00fa0a30244",
+              "columns": {"l_quantity": "BIGINT", "l_extendedprice": "DOUBLE", "l_discount": "DOUBLE", "l_tax": "DOUBLE", "l_shipdate": "DATE"}},
+    "query_sha256": "17a84e36f16c9b3adf7e77f7527a8f416cd58e824a4f5abb541b4e0fa41c1306",
+    "types": {"revenue": "DOUBLE"},
+    "rows": [
+      {"revenue": 123141078.2283}],
+    "float_agg": {
+      "max_ulps": 4,
+      "columns": ["revenue"],
+      "exact_rows": [
+        {"revenue": "17330566063217906242955/140737488355328"}]
+    },
+    "why": "0.7.0 compensated summation; pins re-derived. revenue is sum(l_extendedprice * l_discount) over DOUBLE inputs for the 114160 rows with l_shipdate in 1994, l_discount from 0.05 to 0.07 and l_quantity below 24 across 49 row groups (6001215 rows). Streamed the pinned Parquet data, rounded each per-row product to binary64, accumulated the resulting binary64 values exactly (exact binary64 exponent/limb accumulation with Fraction rounding), and rounded the exact sum once to nearest binary64. Derived independently from the Parquet file with PyArrow, NumPy, and Python Fraction, without zpq."
+  },
+  "pdsh/publisher-sf10/1": {
+    "input": {"path": "pdsh-publisher/source/data/tables/scale-10/lineitem.parquet", "bytes": 1801546483, "sha256": "acb75a3735fedb8ea7730a70098182191e2f3351cf3ec964072141679ad04fd0",
+              "footer_sha256": "3b8e4b0b429b7d77df8a79c7929ea89d15915208d9db8d387010d8de5b74cb25",
+              "columns": {"l_quantity": "BIGINT", "l_extendedprice": "DOUBLE", "l_discount": "DOUBLE", "l_tax": "DOUBLE", "l_shipdate": "DATE"}},
+    "query_sha256": "b1fd42c13137e0db4a329a2bd96f4f713cbecf6f53fbd67d0e3b578836bc3769",
+    "types": {"l_returnflag": "VARCHAR", "l_linestatus": "VARCHAR", "sum_qty": "BIGINT", "sum_base_price": "DOUBLE", "sum_disc_price": "DOUBLE", "sum_charge": "DOUBLE", "avg_qty": "DOUBLE", "avg_price": "DOUBLE", "avg_disc": "DOUBLE", "count_order": "BIGINT"},
+    "rows": [
+      {"l_returnflag": "A", "l_linestatus": "F", "sum_qty": 377518399, "sum_base_price": 566065727797.25, "sum_disc_price": 537759104278.0656, "sum_charge": 559276670892.1168, "avg_qty": 25.500975103007097, "avg_price": 38237.15100895854, "avg_disc": 0.0500065745402432, "count_order": 14804077},
+      {"l_returnflag": "N", "l_linestatus": "F", "sum_qty": 9851614, "sum_base_price": 14767438399.17, "sum_disc_price": 14028805792.2114, "sum_charge": 14590490998.366737, "avg_qty": 25.522448302840946, "avg_price": 38257.81066008114, "avg_disc": 0.04997336773765667, "count_order": 385998},
+      {"l_returnflag": "N", "l_linestatus": "O", "sum_qty": 743124873, "sum_base_price": 1114302286901.88, "sum_disc_price": 1058580922144.9637, "sum_charge": 1100937000170.5918, "avg_qty": 25.498075870689316, "avg_price": 38233.90292348181, "avg_disc": 0.05000081182113131, "count_order": 29144351},
+      {"l_returnflag": "R", "l_linestatus": "F", "sum_qty": 377732830, "sum_base_price": 566431054976.0, "sum_disc_price": 538110922664.7677, "sum_charge": 559634780885.0863, "avg_qty": 25.50838478968014, "avg_price": 38251.219273559764, "avg_disc": 0.04999679231408742, "count_order": 14808183}],
+    "float_agg": {
+      "max_ulps": 4,
+      "columns": ["sum_base_price", "sum_disc_price", "sum_charge", "avg_qty", "avg_price", "avg_disc"],
+      "exact_rows": [
+        {"sum_base_price": "4979166798388483827232809/8796093022208", "sum_disc_price": "2365089552384558497746809/4398046511104", "sum_charge": "1229862405579467227364743/2199023255552", "avg_qty": "377518399/14804077", "avg_price": "4979166798388483827232809/130218038399929942016", "avg_disc": "106688643788478033772601/2133492341144452169990144"},
+        {"sum_base_price": "129895761858825714775411/8796093022208", "sum_disc_price": "61699340369390933640737/4398046511104", "sum_charge": "8021207253832643333437/549755813888", "avg_qty": "4925807/192999", "avg_price": "129895761858825714775411/3395274314386243584", "avg_disc": "11119708856847164013833/222512697467616859521024"},
+        {"sum_base_price": "9801506570448043542348199/8796093022208", "sum_disc_price": "9311376262721826047897915/8796093022208", "sum_charge": "4841972132545575450365633/4398046511104", "avg_qty": "743124873/29144351", "avg_price": "9801506570448043542348199/256356422467880747008", "avg_disc": "840042364204151148284141/16800574502855032635916288"},
+        {"sum_base_price": "4982380250236309637015819/8796093022208", "sum_disc_price": "2366636866012735906660805/4398046511104", "sum_charge": "2461299795564105169560511/4398046511104", "avg_qty": "13025270/510627", "avg_price": "383260019248946895155063/10019550396759932928", "avg_disc": "71131572289267320518029/1422722718737794422800384"}]
+    },
+    "why": "0.7.0 compensated summation; pins re-derived. Q1 over DOUBLE l_extendedprice, l_discount and l_tax and BIGINT l_quantity across 489 row groups (59986052 rows). Streamed the pinned Parquet data and accumulated stored binary64 values exactly (exact binary64 exponent/limb accumulation with Fraction rounding). Where the SQL has per-row arithmetic, sum_disc_price adds p * (1 - d) and sum_charge adds (p * (1 - d)) * (1 + t), rounding each per-row operation to binary64 before exact summation; sum_qty and count_order are exact integers. Rounded each sum and each average after division by the exact non-null count once to nearest binary64. Derived independently from the Parquet file with PyArrow, NumPy, and Python Fraction, without zpq."
+  },
+  "pdsh/publisher-sf10/6": {
+    "input": {"path": "pdsh-publisher/source/data/tables/scale-10/lineitem.parquet", "bytes": 1801546483, "sha256": "acb75a3735fedb8ea7730a70098182191e2f3351cf3ec964072141679ad04fd0",
+              "footer_sha256": "3b8e4b0b429b7d77df8a79c7929ea89d15915208d9db8d387010d8de5b74cb25",
+              "columns": {"l_quantity": "BIGINT", "l_extendedprice": "DOUBLE", "l_discount": "DOUBLE", "l_tax": "DOUBLE", "l_shipdate": "DATE"}},
+    "query_sha256": "17a84e36f16c9b3adf7e77f7527a8f416cd58e824a4f5abb541b4e0fa41c1306",
+    "types": {"revenue": "DOUBLE"},
+    "rows": [
+      {"revenue": 1230113636.0101001}],
+    "float_agg": {
+      "max_ulps": 4,
+      "columns": ["revenue"],
+      "exact_rows": [
+        {"revenue": "173123103523701641498565/140737488355328"}]
+    },
+    "why": "0.7.0 compensated summation; pins re-derived. revenue is sum(l_extendedprice * l_discount) over DOUBLE inputs for the 1139264 rows with l_shipdate in 1994, l_discount from 0.05 to 0.07 and l_quantity below 24 across 489 row groups (59986052 rows). Streamed the pinned Parquet data, rounded each per-row product to binary64, accumulated the resulting binary64 values exactly (exact binary64 exponent/limb accumulation with Fraction rounding), and rounded the exact sum once to nearest binary64. Derived independently from the Parquet file with PyArrow, NumPy, and Python Fraction, without zpq."
+  },
+  "pdsh/ours-snappy-sf10/1": {
+    "input": {"path": "pdsh/lineitem_sf10_snappy.parquet", "bytes": 2223320375, "sha256": "d87b361b9388c0d5b8b01e02509dba42d6bc291c4e926293ef30bb36d57e8349",
+              "footer_sha256": "313b59b1ba1c468aab923ebc9ca2a4100be5ef4011fe01ecdf5082f1a38d7722",
+              "columns": {"l_quantity": "DECIMAL(15,2)", "l_extendedprice": "DECIMAL(15,2)", "l_discount": "DECIMAL(15,2)", "l_tax": "DECIMAL(15,2)", "l_shipdate": "DATE"}},
+    "query_sha256": "b1fd42c13137e0db4a329a2bd96f4f713cbecf6f53fbd67d0e3b578836bc3769",
+    "types": {"l_returnflag": "VARCHAR", "l_linestatus": "VARCHAR", "sum_qty": "DECIMAL(38,2)", "sum_base_price": "DECIMAL(38,2)", "sum_disc_price": "DECIMAL(38,4)", "sum_charge": "DECIMAL(38,6)", "avg_qty": "DECIMAL(19,6)", "avg_price": "DECIMAL(19,6)", "avg_disc": "DECIMAL(19,6)", "count_order": "BIGINT"},
+    "rows": [
+      {"l_returnflag": "A", "l_linestatus": "F", "sum_qty": 377518399.00, "sum_base_price": 566065727797.25, "sum_disc_price": 537759104278.0656, "sum_charge": 559276670892.116819, "avg_qty": 25.500975, "avg_price": 38237.151009, "avg_disc": 0.050007, "count_order": 14804077},
+      {"l_returnflag": "N", "l_linestatus": "F", "sum_qty": 9851614.00, "sum_base_price": 14767438399.17, "sum_disc_price": 14028805792.2114, "sum_charge": 14590490998.366737, "avg_qty": 25.522448, "avg_price": 38257.810660, "avg_disc": 0.049973, "count_order": 385998},
+      {"l_returnflag": "N", "l_linestatus": "O", "sum_qty": 743124873.00, "sum_base_price": 1114302286901.88, "sum_disc_price": 1058580922144.9638, "sum_charge": 1100937000170.591854, "avg_qty": 25.498076, "avg_price": 38233.902923, "avg_disc": 0.050001, "count_order": 29144351},
+      {"l_returnflag": "R", "l_linestatus": "F", "sum_qty": 377732830.00, "sum_base_price": 566431054976.00, "sum_disc_price": 538110922664.7677, "sum_charge": 559634780885.086257, "avg_qty": 25.508385, "avg_price": 38251.219274, "avg_disc": 0.049997, "count_order": 14808183}],
+    "why": "Over DECIMAL(15,2) inputs every column of Q1 is exact, in integer arithmetic on the unscaled values. sum_qty and sum_base_price are DECIMAL(38,2); sum_disc_price adds p * (1 - d) as a DECIMAL(38,4) and sum_charge p * (1 - d) * (1 + t) as a DECIMAL(38,6); count_order is exact. avg(DECIMAL(15,2)) is DECIMAL(19,6) (DECIMAL(q, s + q - p) with q = min(38, p + 4)): the exact scaled sum over count_order, rounded once half away from zero at scale 6. The twelve means lie at least 0.018 of a millionth from a rounding tie, so the rounding rule cannot change a digit. DuckDB's AVG is the DOUBLE quotient, another type; its four DECIMAL sums equal these. Derived from the Parquet file with PyArrow and Python integers, without zpq, and reproduced by DuckDB 2.0.1's exact DECIMAL arithmetic with the rounding done in integer SQL."
+  },
+  "pdsh/ours-snappy-sf30/1": {
+    "input": {"path": "pdsh/lineitem_sf30_snappy.parquet", "bytes": 6851324296, "sha256": "e123071aff2b3308435e90bc95c3cd4daf16477a967e91b73bc0e3a4a086a7c7",
+              "footer_sha256": "47b2c3bfd8f4e54b38d76b8fb9051b029b7461ed5401cacaeb7f22acea99c763",
+              "columns": {"l_quantity": "BIGINT", "l_extendedprice": "DOUBLE", "l_discount": "DOUBLE", "l_tax": "DOUBLE", "l_shipdate": "DATE"}},
+    "query_sha256": "b1fd42c13137e0db4a329a2bd96f4f713cbecf6f53fbd67d0e3b578836bc3769",
+    "types": {"l_returnflag": "VARCHAR", "l_linestatus": "VARCHAR", "sum_qty": "BIGINT", "sum_base_price": "DOUBLE", "sum_disc_price": "DOUBLE", "sum_charge": "DOUBLE", "avg_qty": "DOUBLE", "avg_price": "DOUBLE", "avg_disc": "DOUBLE", "count_order": "BIGINT"},
+    "rows": [
+      {"l_returnflag": "A", "l_linestatus": "F", "sum_qty": 1132676958, "sum_base_price": 1698421699729.99, "sum_disc_price": 1613502554023.1243, "sum_charge": 1678049479313.017, "avg_qty": 25.49982791149482, "avg_price": 38236.375127411455, "avg_disc": 0.0500010247865981, "count_order": 44419004},
+      {"l_returnflag": "N", "l_linestatus": "F", "sum_qty": 29581022, "sum_base_price": 44353456023.61, "sum_disc_price": 42135855268.9589, "sum_charge": 43821835543.370384, "avg_qty": 25.524050711551087, "avg_price": 38270.47830798993, "avg_disc": 0.049988092639266506, "count_order": 1158947},
+      {"l_returnflag": "N", "l_linestatus": "O", "sum_qty": 2230403478, "sum_base_price": 3344516955134.66, "sum_disc_price": 3177286529933.934, "sum_charge": 3304387310370.343, "avg_qty": 25.498785231260154, "avg_price": 38235.736440726105, "avg_disc": 0.04999731476625902, "count_order": 87470970},
+      {"l_returnflag": "R", "l_linestatus": "F", "sum_qty": 1132872903, "sum_base_price": 1698719719123.67, "sum_disc_price": 1613789096673.0513, "sum_charge": 1678345906004.1494, "avg_qty": 25.50446427727188, "avg_price": 38243.42190439607, "avg_disc": 0.04999814131967924, "count_order": 44418612}],
+    "float_agg": {
+      "max_ulps": 4,
+      "columns": ["sum_base_price", "sum_disc_price", "sum_charge", "avg_qty", "avg_price", "avg_disc"],
+      "exact_rows": [
+        {"sum_base_price": "14939475261761616036811201/8796093022208", "sum_disc_price": "14192518556757589124030007/8796093022208", "sum_charge": "14760279315904997680670311/8796093022208", "avg_qty": "80905497/3172786", "avg_price": "14939475261761616036811201/390713691137829240832", "avg_disc": "320079215903470933709309/6401453115602194281791488"},
+        {"sum_base_price": "97534281260021326775529/2199023255552", "sum_disc_price": "370630902516055565896589/8796093022208", "sum_charge": "48182617730423344192723/1099511627776", "avg_qty": "29581022/1158947", "avg_price": "97534281260021326775529/2548551404952223744", "avg_disc": "4174552227076000063319/83510932437474467643392"},
+        {"sum_base_price": "919333820366135294465313/274877906944", "sum_disc_price": "27947707875507347923324921/8796093022208", "sum_charge": "29065698163421234772377539/8796093022208", "avg_qty": "371733913/14578495", "avg_price": "306444606788711764821771/8014612383987138560", "avg_disc": "840347886481336121724313/16807860390303395605381120"},
+        {"sum_base_price": "7471048334035423671764827/4398046511104", "sum_disc_price": "1774379876570147124773903/1099511627776", "sum_charge": "14762886712654462815941491/8796093022208", "avg_qty": "377624301/14806204", "avg_price": "7471048334035423671764827/195355121534682267648", "avg_disc": "1739445287893999409317/34790199035046024708096"}]
+    },
+    "why": "0.7.0 compensated summation; pins re-derived. Q1 over DOUBLE l_extendedprice, l_discount and l_tax and BIGINT l_quantity across 1465 row groups (179998372 rows). Streamed the pinned Parquet data and accumulated stored binary64 values exactly (exact binary64 exponent/limb accumulation with Fraction rounding). Where the SQL has per-row arithmetic, sum_disc_price adds p * (1 - d) and sum_charge adds (p * (1 - d)) * (1 + t), rounding each per-row operation to binary64 before exact summation; sum_qty and count_order are exact integers. Rounded each sum and each average after division by the exact non-null count once to nearest binary64. Derived independently from the Parquet file with PyArrow, NumPy, and Python Fraction, without zpq."
+  },
+  "pdsh/ours-snappy-sf30/6": {
+    "input": {"path": "pdsh/lineitem_sf30_snappy.parquet", "bytes": 6851324296, "sha256": "e123071aff2b3308435e90bc95c3cd4daf16477a967e91b73bc0e3a4a086a7c7",
+              "footer_sha256": "47b2c3bfd8f4e54b38d76b8fb9051b029b7461ed5401cacaeb7f22acea99c763",
+              "columns": {"l_quantity": "BIGINT", "l_extendedprice": "DOUBLE", "l_discount": "DOUBLE", "l_tax": "DOUBLE", "l_shipdate": "DATE"}},
+    "query_sha256": "17a84e36f16c9b3adf7e77f7527a8f416cd58e824a4f5abb541b4e0fa41c1306",
+    "types": {"revenue": "DOUBLE"},
+    "rows": [
+      {"revenue": 3695273210.3964}],
+    "float_agg": {
+      "max_ulps": 4,
+      "columns": ["revenue"],
+      "exact_rows": [
+        {"revenue": "260031735208959440040313/70368744177664"}]
+    },
+    "why": "0.7.0 compensated summation; pins re-derived. revenue is sum(l_extendedprice * l_discount) over DOUBLE inputs for the 3423171 rows with l_shipdate in 1994, l_discount from 0.05 to 0.07 and l_quantity below 24 across 1465 row groups (179998372 rows). Streamed the pinned Parquet data, rounded each per-row product to binary64, accumulated the resulting binary64 values exactly (exact binary64 exponent/limb accumulation with Fraction rounding), and rounded the exact sum once to nearest binary64. Derived independently from the Parquet file with PyArrow, NumPy, and Python Fraction, without zpq."
+  },
+  "reads-sf1/li_snappy/LS2_q6": {
+    "input": {"path": "reads-sf1/lineitem_snappy.parquet", "bytes": 207130015, "sha256": "a01e2679cf82c1f6ff5f44040f0403a769e08b6036f3a525558b9c42ce1353a6",
+              "footer_sha256": "75df85cd73778160091b7b912c9dc407eeed71fa0c1badad1fa98fc191a10b86",
+              "columns": {"l_quantity": "DECIMAL(15,2)", "l_extendedprice": "DECIMAL(15,2)", "l_discount": "DECIMAL(15,2)", "l_tax": "DECIMAL(15,2)", "l_shipdate": "DATE"}},
+    "query_sha256": "c896edff6647c68049b48c18f887cc0a3baa3aa06115d8e39edd6a21581f41c4",
+    "types": {"a0": "BIGINT", "a1": "DECIMAL(38,4)"},
+    "rows": [
+      {"a0": 114160, "a1": 123141078.2283}],
+    "why": "Over DECIMAL(15,2) l_extendedprice and l_discount, sum(l_extendedprice * l_discount) is exact: each product is a DECIMAL(30,4) and the sum a DECIMAL(38,4), the integer sum of the unscaled products, with no rounding and no order. a0 counts the 114160 rows with l_shipdate in 1994, l_discount from 0.05 to 0.07 and l_quantity below 24. The judge's DuckDB query casts both factors to DOUBLE and adds binary64 products, an order-dependent value of another type, so it is not the reference for this cell. Derived from the Parquet file with PyArrow and Python integers, without zpq, and reproduced by DuckDB 2.0.1's exact DECIMAL sum."
+  },
+  "reads-sf1/li_zstd/LZ2_q6": {
+    "input": {"path": "reads-sf1/lineitem_zstd.parquet", "bytes": 149342304, "sha256": "175165954cc45fc1fedd56ee1da5856c20098a9ada7da4f86d9f881809e3a6fc",
+              "footer_sha256": "5ebe8ee5b8c2ba651753ec766339e061e12cdf3983373f1c1a6a5a2021d4f3d2",
+              "columns": {"l_quantity": "DECIMAL(15,2)", "l_extendedprice": "DECIMAL(15,2)", "l_discount": "DECIMAL(15,2)", "l_tax": "DECIMAL(15,2)", "l_shipdate": "DATE"}},
+    "query_sha256": "c896edff6647c68049b48c18f887cc0a3baa3aa06115d8e39edd6a21581f41c4",
+    "types": {"a0": "BIGINT", "a1": "DECIMAL(38,4)"},
+    "rows": [
+      {"a0": 114160, "a1": 123141078.2283}],
+    "why": "Over DECIMAL(15,2) l_extendedprice and l_discount, sum(l_extendedprice * l_discount) is exact: each product is a DECIMAL(30,4) and the sum a DECIMAL(38,4), the integer sum of the unscaled products, with no rounding and no order. a0 counts the 114160 rows with l_shipdate in 1994, l_discount from 0.05 to 0.07 and l_quantity below 24. The judge's DuckDB query casts both factors to DOUBLE and adds binary64 products, an order-dependent value of another type, so it is not the reference for this cell. Derived from the Parquet file with PyArrow and Python integers, without zpq, and reproduced by DuckDB 2.0.1's exact DECIMAL sum."
+  }
+,
+  "reads-sf1/bench100/B1_fullscan": {
+    "input": {"path": "reads-sf1/bench100.parquet", "bytes": 174756546, "sha256": "5c93b1f2ae425e1d332a8ea20236a4676e3089fcbc5e8aff9c0b3bfc28b4c2fe",
+              "footer_sha256": "cdca1929e36c1b81059d627cf39d9d32d38d8b317b2a9e01e0ea1ab98904c549",
+              "columns": {"bool": "BOOLEAN", "int8": "TINYINT", "uint8": "UTINYINT", "int16": "SMALLINT", "int32": "INTEGER", "int64_sorted": "BIGINT", "int64_random": "BIGINT", "float32": "FLOAT", "float64": "DOUBLE", "float64_nullable": "DOUBLE", "string_dict_low": "VARCHAR", "string_dict_high": "VARCHAR", "string_random": "VARCHAR", "timestamp_sorted": "TIMESTAMP"}},
+    "query_sha256": "558ed7841ab68e4cd421ed95cee80a4b5ab071736ac74bcdbf64b1c06c354bc2",
+    "types": {"a0": "BIGINT", "a1": "BIGINT", "a2": "BIGINT", "a3": "BIGINT", "a4": "BIGINT", "a5": "BIGINT", "a6": "BIGINT", "a7": "BIGINT", "a8": "DOUBLE", "a9": "DOUBLE", "a10": "DOUBLE", "a11": "VARCHAR", "a12": "VARCHAR", "a13": "VARCHAR", "a14": "TIMESTAMP"},
+    "rows": [
+      {"a0": 2097152, "a1": 1048121, "a2": -1031322, "a3": 267391063, "a4": -20845324, "a5": 541954362231, "a6": 109970093891514, "a7": -1308093483661081, "a8": 1048536.100671351, "a9": 1609.2449926200354, "a10": 1323992.4679686972, "a11": "category_0000", "a12": "value_019999", "a13": "0000cff3g9bar54l", "a14": 1769321930362132}],
+    "float_agg": {
+      "max_ulps": 4,
+      "columns": ["a8", "a9", "a10"],
+      "exact_rows": [
+        {"a8": "17591516644761/16777216", "a9": "30397778463498659763269685/18889465931478580854784", "a10": "48846700424275297707949929/36893488147419103232"}]
+    },
+    "why": "0.7.0 compensated summation; pins re-derived. Full-scan aggregate over bench100 (16 row groups, 2097152 rows): exact integer counts/sums (a0..a7), exact string min/max (a11..a13), exact microsecond timestamp max (a14), and exact binary64-accumulated sums for float32 widened to DOUBLE (a8), float64 (a9), and float64_nullable (a10). Derived independently from the Parquet file with PyArrow, NumPy, and Python Fraction, without zpq."
+  },
+  "reads-sf1/bench100/B2_proj3": {
+    "input": {"path": "reads-sf1/bench100.parquet", "bytes": 174756546, "sha256": "5c93b1f2ae425e1d332a8ea20236a4676e3089fcbc5e8aff9c0b3bfc28b4c2fe",
+              "footer_sha256": "cdca1929e36c1b81059d627cf39d9d32d38d8b317b2a9e01e0ea1ab98904c549",
+              "columns": {"bool": "BOOLEAN", "int8": "TINYINT", "uint8": "UTINYINT", "int16": "SMALLINT", "int32": "INTEGER", "int64_sorted": "BIGINT", "int64_random": "BIGINT", "float32": "FLOAT", "float64": "DOUBLE", "float64_nullable": "DOUBLE", "string_dict_low": "VARCHAR", "string_dict_high": "VARCHAR", "string_random": "VARCHAR", "timestamp_sorted": "TIMESTAMP"}},
+    "query_sha256": "05072daf15f390da3f9d08ce86b195a78ac21207ca6e35e1d2a5c88b81e0e801",
+    "types": {"a0": "BIGINT", "a1": "BIGINT", "a2": "BIGINT", "a3": "DOUBLE"},
+    "rows": [
+      {"a0": 2097152, "a1": -1031322, "a2": 109970093891514, "a3": 1609.2449926200354}],
+    "float_agg": {
+      "max_ulps": 4,
+      "columns": ["a3"],
+      "exact_rows": [
+        {"a3": "30397778463498659763269685/18889465931478580854784"}]
+    },
+    "why": "0.7.0 compensated summation; pins re-derived. Projected aggregate over bench100 (16 row groups, 2097152 rows): exact count (a0), exact integer sums (a1, a2), and exact binary64-accumulated DOUBLE sum(float64) (a3). Derived independently from the Parquet file with PyArrow, NumPy, and Python Fraction, without zpq."
+  },
+  "reads-sf1/bench100/B3_filter_broad": {
+    "input": {"path": "reads-sf1/bench100.parquet", "bytes": 174756546, "sha256": "5c93b1f2ae425e1d332a8ea20236a4676e3089fcbc5e8aff9c0b3bfc28b4c2fe",
+              "footer_sha256": "cdca1929e36c1b81059d627cf39d9d32d38d8b317b2a9e01e0ea1ab98904c549",
+              "columns": {"bool": "BOOLEAN", "int8": "TINYINT", "uint8": "UTINYINT", "int16": "SMALLINT", "int32": "INTEGER", "int64_sorted": "BIGINT", "int64_random": "BIGINT", "float32": "FLOAT", "float64": "DOUBLE", "float64_nullable": "DOUBLE", "string_dict_low": "VARCHAR", "string_dict_high": "VARCHAR", "string_random": "VARCHAR", "timestamp_sorted": "TIMESTAMP"}},
+    "query_sha256": "2c217ca8ac0c2791d2673dbcdc01f38c884be606736fcf405f5c2e8ef5844add",
+    "types": {"a0": "BIGINT", "a1": "BIGINT", "a2": "BIGINT", "a3": "DOUBLE"},
+    "rows": [
+      {"a0": 1868581, "a1": 25138102, "a2": 98009111654340, "a3": 1669.1810664859809}],
+    "float_agg": {
+      "max_ulps": 4,
+      "columns": ["a3"],
+      "exact_rows": [
+        {"a3": "3941242361107002402363077/2361183241434822606848"}]
+    },
+    "why": "0.7.0 compensated summation; pins re-derived. Filtered aggregate (int8 >= -100, 1868581 rows) over bench100: exact count (a0), exact integer sums (a1, a2), and exact binary64-accumulated DOUBLE sum(float64) (a3). Derived independently from the Parquet file with PyArrow, NumPy, and Python Fraction, without zpq."
+  },
+  "reads-sf1/bench100/B4_filter_selective": {
+    "input": {"path": "reads-sf1/bench100.parquet", "bytes": 174756546, "sha256": "5c93b1f2ae425e1d332a8ea20236a4676e3089fcbc5e8aff9c0b3bfc28b4c2fe",
+              "footer_sha256": "cdca1929e36c1b81059d627cf39d9d32d38d8b317b2a9e01e0ea1ab98904c549",
+              "columns": {"bool": "BOOLEAN", "int8": "TINYINT", "uint8": "UTINYINT", "int16": "SMALLINT", "int32": "INTEGER", "int64_sorted": "BIGINT", "int64_random": "BIGINT", "float32": "FLOAT", "float64": "DOUBLE", "float64_nullable": "DOUBLE", "string_dict_low": "VARCHAR", "string_dict_high": "VARCHAR", "string_random": "VARCHAR", "timestamp_sorted": "TIMESTAMP"}},
+    "query_sha256": "0471dcd8b8ffe666bda709aa76668696bfe80982cb6f97ee7c0c2c49e6af4bf4",
+    "types": {"a0": "BIGINT", "a1": "BIGINT", "a2": "BIGINT", "a3": "DOUBLE"},
+    "rows": [
+      {"a0": 228505, "a1": 25938334, "a2": 11999259053071, "a3": 4.639685808658067}],
+    "float_agg": {
+      "max_ulps": 4,
+      "columns": ["a3"],
+      "exact_rows": [
+        {"a3": "5477574188463200039937/1180591620717411303424"}]
+    },
+    "why": "0.7.0 compensated summation; pins re-derived. Selective filtered aggregate (int8 >= 100, 228505 rows) over bench100: exact count (a0), exact integer sums (a1, a2), and exact binary64-accumulated DOUBLE sum(float64) (a3). Derived independently from the Parquet file with PyArrow, NumPy, and Python Fraction, without zpq."
+  },
+  "reads-sf1/bench100/B5_simple_agg": {
+    "input": {"path": "reads-sf1/bench100.parquet", "bytes": 174756546, "sha256": "5c93b1f2ae425e1d332a8ea20236a4676e3089fcbc5e8aff9c0b3bfc28b4c2fe",
+              "footer_sha256": "cdca1929e36c1b81059d627cf39d9d32d38d8b317b2a9e01e0ea1ab98904c549",
+              "columns": {"bool": "BOOLEAN", "int8": "TINYINT", "uint8": "UTINYINT", "int16": "SMALLINT", "int32": "INTEGER", "int64_sorted": "BIGINT", "int64_random": "BIGINT", "float32": "FLOAT", "float64": "DOUBLE", "float64_nullable": "DOUBLE", "string_dict_low": "VARCHAR", "string_dict_high": "VARCHAR", "string_random": "VARCHAR", "timestamp_sorted": "TIMESTAMP"}},
+    "query_sha256": "93a8908bf370c6467b937436c7b609e526b62fa92d42c0403cce9cd25e5ff3c7",
+    "types": {"a0": "BIGINT", "a1": "BIGINT", "a2": "TINYINT", "a3": "TINYINT", "a4": "DOUBLE"},
+    "rows": [
+      {"a0": 2097152, "a1": 109970093891514, "a2": -128, "a3": 127, "a4": 0.0007673478091335466}],
+    "float_agg": {
+      "max_ulps": 4,
+      "columns": ["a4"],
+      "exact_rows": [
+        {"a4": "30397778463498659763269685/39614081257132168796771975168"}]
+    },
+    "why": "0.7.0 compensated summation; pins re-derived. Simple aggregate over bench100 (2097152 rows): exact BIGINT count (a0) and sum(int64_sorted) (a1), exact TINYINT min(int8)/max(int8) (a2..a3, input column int8 declared TINYINT), and exact binary64-accumulated DOUBLE avg(float64) divided by exact non-null count and rounded once (a4). Derived independently from the Parquet file with PyArrow, NumPy, and Python Fraction, without zpq."
+  },
+  "neighbours/parts/sibling_type": {
+    "input": {"path": "neighbours/keys.parquet", "bytes": 739206794, "sha256": "d0071df8f37ec09f2ffa1c526cea72ef89d5b6c5da6cdf0f50d2d673e5040895",
+              "footer_sha256": "64525343d2aced1346c35bcf93bc957ec6147844ca8bf8ecb017f75df3ffb0ca",
+              "columns": {"k": "BIGINT", "s": "VARCHAR", "v": "BIGINT", "d": "DOUBLE", "f": "INTEGER"}},
+    "query_sha256": "47aa1aa6ac3147e2f7aa909993c75ae18cae060d01c7a5a6f0dbb12a5419bf15",
+    "types": {"k": "BIGINT", "c": "DOUBLE"},
+    "rows": [
+      {"k": 448919, "c": 208420.2857142857},
+      {"k": 1069082, "c": 208420.2857142857},
+      {"k": 1689245, "c": 208420.2857142857},
+      {"k": 3898516, "c": 208420.2857142857},
+      {"k": 4518679, "c": 208420.2857142857},
+      {"k": 5138842, "c": 208420.2857142857},
+      {"k": 5759005, "c": 208420.2857142857},
+      {"k": 6379168, "c": 208420.2857142857},
+      {"k": 9208602, "c": 208420.2857142857},
+      {"k": 9828765, "c": 208420.2857142857},
+      {"k": 277675, "c": 208419.85714285716},
+      {"k": 3107109, "c": 208419.85714285716},
+      {"k": 3727272, "c": 208419.85714285716},
+      {"k": 4347435, "c": 208419.85714285716},
+      {"k": 4967598, "c": 208419.85714285716},
+      {"k": 5587761, "c": 208419.85714285716},
+      {"k": 7797032, "c": 208419.85714285716},
+      {"k": 8417195, "c": 208419.85714285716},
+      {"k": 9037358, "c": 208419.85714285716},
+      {"k": 9657521, "c": 208419.85714285716}],
+    "float_agg": {
+      "max_ulps": 4,
+      "columns": ["c"],
+      "exact_rows": [
+        {"c": "7161266487726665/34359738368"},
+        {"c": "7161266487726665/34359738368"},
+        {"c": "7161266487726665/34359738368"},
+        {"c": "7161266487726665/34359738368"},
+        {"c": "7161266487726665/34359738368"},
+        {"c": "7161266487726665/34359738368"},
+        {"c": "7161266487726665/34359738368"},
+        {"c": "7161266487726665/34359738368"},
+        {"c": "7161266487726665/34359738368"},
+        {"c": "7161266487726665/34359738368"},
+        {"c": "14322503524249015/68719476736"},
+        {"c": "14322503524249015/68719476736"},
+        {"c": "14322503524249015/68719476736"},
+        {"c": "14322503524249015/68719476736"},
+        {"c": "14322503524249015/68719476736"},
+        {"c": "14322503524249015/68719476736"},
+        {"c": "14322503524249015/68719476736"},
+        {"c": "14322503524249015/68719476736"},
+        {"c": "14322503524249015/68719476736"},
+        {"c": "14322503524249015/68719476736"}],
+      "top_n": {"key_column": "k", "value_column": "c", "descending": true, "secondary_key_asc": true, "peers": []}
+    },
+    "why": "0.7.0 compensated summation; pins re-derived. Top-20 grouped DOUBLE sum(d) ordered by c DESC, k over neighbours/keys.parquet (29 row groups, 30000000 rows, 10000009 groups). Exact binary64 accumulation over all groups; the 10 cutoff-rank peers lie inside top-20 and the next outside group is >1.4e10 ULP below the cutoff, so peers is empty and exact secondary key order holds. Derived independently with PyArrow and Python Fraction, without zpq."
+  },
+  "neighbours/parts/function": {
+    "input": {"path": "neighbours/keys.parquet", "bytes": 739206794, "sha256": "d0071df8f37ec09f2ffa1c526cea72ef89d5b6c5da6cdf0f50d2d673e5040895",
+              "footer_sha256": "64525343d2aced1346c35bcf93bc957ec6147844ca8bf8ecb017f75df3ffb0ca",
+              "columns": {"k": "BIGINT", "s": "VARCHAR", "v": "BIGINT", "d": "DOUBLE", "f": "INTEGER"}},
+    "query_sha256": "54362a640d602e1f8a4e9a0abe1bb71fc71d4aee495cfe50d53367e26a8bd765",
+    "types": {"s": "VARCHAR", "c": "DOUBLE"},
+    "rows": [
+      {"s": "0000000000000000448919", "c": 69473.42857142857},
+      {"s": "0000000000000001069082", "c": 69473.42857142857},
+      {"s": "0000000000000001689245", "c": 69473.42857142857},
+      {"s": "0000000000000003898516", "c": 69473.42857142857},
+      {"s": "0000000000000004518679", "c": 69473.42857142857},
+      {"s": "0000000000000005138842", "c": 69473.42857142857},
+      {"s": "0000000000000005759005", "c": 69473.42857142857},
+      {"s": "0000000000000006379168", "c": 69473.42857142857},
+      {"s": "0000000000000009208602", "c": 69473.42857142857},
+      {"s": "0000000000000009828765", "c": 69473.42857142857},
+      {"s": "0000000000000000277675", "c": 69473.28571428571},
+      {"s": "0000000000000003107109", "c": 69473.28571428571},
+      {"s": "0000000000000003727272", "c": 69473.28571428571},
+      {"s": "0000000000000004347435", "c": 69473.28571428571},
+      {"s": "0000000000000004967598", "c": 69473.28571428571},
+      {"s": "0000000000000005587761", "c": 69473.28571428571},
+      {"s": "0000000000000007797032", "c": 69473.28571428571},
+      {"s": "0000000000000008417195", "c": 69473.28571428571},
+      {"s": "0000000000000009037358", "c": 69473.28571428571},
+      {"s": "0000000000000009657521", "c": 69473.28571428571}],
+    "float_agg": {
+      "max_ulps": 4,
+      "columns": ["c"],
+      "exact_rows": [
+        {"c": "7161266487726665/103079215104"},
+        {"c": "7161266487726665/103079215104"},
+        {"c": "7161266487726665/103079215104"},
+        {"c": "7161266487726665/103079215104"},
+        {"c": "7161266487726665/103079215104"},
+        {"c": "7161266487726665/103079215104"},
+        {"c": "7161266487726665/103079215104"},
+        {"c": "7161266487726665/103079215104"},
+        {"c": "7161266487726665/103079215104"},
+        {"c": "7161266487726665/103079215104"},
+        {"c": "14322503524249015/206158430208"},
+        {"c": "14322503524249015/206158430208"},
+        {"c": "14322503524249015/206158430208"},
+        {"c": "14322503524249015/206158430208"},
+        {"c": "14322503524249015/206158430208"},
+        {"c": "14322503524249015/206158430208"},
+        {"c": "14322503524249015/206158430208"},
+        {"c": "14322503524249015/206158430208"},
+        {"c": "14322503524249015/206158430208"},
+        {"c": "14322503524249015/206158430208"}],
+      "top_n": {"key_column": "s", "value_column": "c", "descending": true, "secondary_key_asc": true, "peers": []}
+    },
+    "why": "0.7.0 compensated summation; pins re-derived. Top-20 grouped DOUBLE avg(d) ordered by c DESC, s over neighbours/keys.parquet (29 row groups, 30000000 rows, 10000009 groups). Exact binary64 sum divided by exact non-null count per group; the 10 cutoff-rank peers lie inside top-20 and the next outside group is >9.8e9 ULP below the cutoff, so peers is empty and exact secondary key order holds. Derived independently with PyArrow and Python Fraction, without zpq."
+  },
+  "neighbours/owner/sibling_type": {
+    "input": {"path": "neighbours/keys.parquet", "bytes": 739206794, "sha256": "d0071df8f37ec09f2ffa1c526cea72ef89d5b6c5da6cdf0f50d2d673e5040895",
+              "footer_sha256": "64525343d2aced1346c35bcf93bc957ec6147844ca8bf8ecb017f75df3ffb0ca",
+              "columns": {"k": "BIGINT", "s": "VARCHAR", "v": "BIGINT", "d": "DOUBLE", "f": "INTEGER"}},
+    "query_sha256": "014f1af36421cf2ffb0eb871e436075f422aae1c8c2552bf10f8a853c22f846e",
+    "types": {"k": "BIGINT", "s": "DOUBLE"},
+    "rows": [
+      {"k": 448919, "s": 208420.2857142857},
+      {"k": 1069082, "s": 208420.2857142857},
+      {"k": 1689245, "s": 208420.2857142857},
+      {"k": 3898516, "s": 208420.2857142857},
+      {"k": 4518679, "s": 208420.2857142857},
+      {"k": 5138842, "s": 208420.2857142857},
+      {"k": 5759005, "s": 208420.2857142857},
+      {"k": 6379168, "s": 208420.2857142857},
+      {"k": 9208602, "s": 208420.2857142857},
+      {"k": 9828765, "s": 208420.2857142857},
+      {"k": 277675, "s": 208419.85714285716},
+      {"k": 3107109, "s": 208419.85714285716},
+      {"k": 3727272, "s": 208419.85714285716},
+      {"k": 4347435, "s": 208419.85714285716},
+      {"k": 4967598, "s": 208419.85714285716},
+      {"k": 5587761, "s": 208419.85714285716},
+      {"k": 7797032, "s": 208419.85714285716},
+      {"k": 8417195, "s": 208419.85714285716},
+      {"k": 9037358, "s": 208419.85714285716},
+      {"k": 9657521, "s": 208419.85714285716}],
+    "float_agg": {
+      "max_ulps": 4,
+      "columns": ["s"],
+      "exact_rows": [
+        {"s": "7161266487726665/34359738368"},
+        {"s": "7161266487726665/34359738368"},
+        {"s": "7161266487726665/34359738368"},
+        {"s": "7161266487726665/34359738368"},
+        {"s": "7161266487726665/34359738368"},
+        {"s": "7161266487726665/34359738368"},
+        {"s": "7161266487726665/34359738368"},
+        {"s": "7161266487726665/34359738368"},
+        {"s": "7161266487726665/34359738368"},
+        {"s": "7161266487726665/34359738368"},
+        {"s": "14322503524249015/68719476736"},
+        {"s": "14322503524249015/68719476736"},
+        {"s": "14322503524249015/68719476736"},
+        {"s": "14322503524249015/68719476736"},
+        {"s": "14322503524249015/68719476736"},
+        {"s": "14322503524249015/68719476736"},
+        {"s": "14322503524249015/68719476736"},
+        {"s": "14322503524249015/68719476736"},
+        {"s": "14322503524249015/68719476736"},
+        {"s": "14322503524249015/68719476736"}],
+      "top_n": {"key_column": "k", "value_column": "s", "descending": true, "secondary_key_asc": false, "peers": []}
+    },
+    "why": "0.7.0 compensated summation; pins re-derived. Top-20 grouped DOUBLE sum(d) ordered by s DESC (no secondary tie-breaker key) over neighbours/keys.parquet (29 row groups, 30000000 rows, 10000009 groups). Exact binary64 accumulation over all groups; the 10 cutoff-rank peers lie inside top-20 and the next outside group is >1.4e10 ULP below the cutoff, so peers is empty. Derived independently with PyArrow and Python Fraction, without zpq."
+  }
+}

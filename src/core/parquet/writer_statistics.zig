@@ -55,13 +55,13 @@ pub const Policy = enum {
     }
 };
 
-pub fn policy(created_by: ?[]const u8, physical: schema.Type, elem: ?schema.SchemaElement) Policy {
+pub fn policy(created_by: ?[]const u8, physical: schema.Type, elem: ?schema.StoredElement) Policy {
     const writer = parse(created_by) orelse return .trust;
     if (writer.app == .zpq) {
         if (physical == .BYTE_ARRAY and writer.version.numericOrder(.{ 0, 6, 0 }) == .lt) {
             // The schema-less metadata probe must request a leaf walk before recompression sees the chunks.
             if (elem == null) return .absent;
-            if (elem) |e| if (decimal.kindFromSchema(&e) != null) return .absent;
+            if (elem) |e| if (decimal.kindFromSchema(&e.element) != null) return .absent;
         }
         return .trust;
     }
@@ -79,15 +79,16 @@ pub fn policy(created_by: ?[]const u8, physical: schema.Type, elem: ?schema.Sche
 pub fn usable(
     created_by: ?[]const u8,
     physical: schema.Type,
-    elem: ?schema.SchemaElement,
+    elem: ?schema.StoredElement,
     min: ?[]const u8,
     max: ?[]const u8,
 ) bool {
     return policy(created_by, physical, elem).accepts(min, max);
 }
 
-fn signedOrder(physical: schema.Type, elem: ?schema.SchemaElement) bool {
-    if (elem) |e| {
+fn signedOrder(physical: schema.Type, elem: ?schema.StoredElement) bool {
+    if (elem) |stored| {
+        const e = stored.element;
         if (e.logical_type) |lt| return switch (lt) {
             .INTEGER => |it| it.isSigned,
             .DECIMAL, .DATE, .TIME, .TIMESTAMP, .FLOAT16 => true,
@@ -230,10 +231,10 @@ test "writer statistics: numeric boundaries equal extrema and conservative CDH r
 
 test "review: released zpq byte-array DECIMAL bounds cannot prune values" {
     const elem: schema.SchemaElement = .{ .name = "d", .type = .BYTE_ARRAY, .type_length = null, .repetition_type = .REQUIRED, .num_children = null, .converted_type = .DECIMAL, .scale = 0, .precision = 9, .field_id = null };
-    try std.testing.expectEqual(Policy.absent, policy("zpq version 0.5.2", .BYTE_ARRAY, elem));
-    try std.testing.expectEqual(Policy.absent, policy("zpq version broken", .BYTE_ARRAY, elem));
-    try std.testing.expectEqual(Policy.trust, policy("zpq version 0.6.0", .BYTE_ARRAY, elem));
-    try std.testing.expectEqual(Policy.trust, policy("zpq version 0.5.2", .FIXED_LEN_BYTE_ARRAY, elem));
+    try std.testing.expectEqual(Policy.absent, policy("zpq version 0.5.2", .BYTE_ARRAY, .{ .element = elem }));
+    try std.testing.expectEqual(Policy.absent, policy("zpq version broken", .BYTE_ARRAY, .{ .element = elem }));
+    try std.testing.expectEqual(Policy.trust, policy("zpq version 0.6.0", .BYTE_ARRAY, .{ .element = elem }));
+    try std.testing.expectEqual(Policy.trust, policy("zpq version 0.5.2", .FIXED_LEN_BYTE_ARRAY, .{ .element = elem }));
 }
 
 test "review: old zpq BYTE_ARRAY probe requires a leaf provenance walk" {
@@ -249,7 +250,7 @@ test "review: old zpq BYTE_ARRAY probe requires a leaf provenance walk" {
     };
     for ([_][]const u8{ "zpq version 0.5.2", "zpq version broken" }) |writer| {
         try testing.expectEqual(Policy.absent, policy(writer, .BYTE_ARRAY, null));
-        try testing.expectEqual(Policy.trust, policy(writer, .BYTE_ARRAY, binary));
+        try testing.expectEqual(Policy.trust, policy(writer, .BYTE_ARRAY, .{ .element = binary }));
     }
     try testing.expectEqual(Policy.trust, policy("zpq version 0.6.0", .BYTE_ARRAY, null));
 }
@@ -309,17 +310,17 @@ test "writer statistics: signed logical order is distinct from the physical byte
     var e = @import("test_fixtures.zig").statsLeaf(.INT32);
     e.logical_type = .{ .INTEGER = .{ .bitWidth = 32, .isSigned = false } };
     const old = "parquet-cpp version 1.2.0";
-    try testing.expect(!usable(old, .INT32, e, "a", "b"));
-    try testing.expect(usable(old, .INT32, e, "a", "a"));
+    try testing.expect(!usable(old, .INT32, .{ .element = e }, "a", "b"));
+    try testing.expect(usable(old, .INT32, .{ .element = e }, "a", "a"));
     e.logical_type = null;
     e.converted_type = .UINT_32;
-    try testing.expect(!usable(old, .INT32, e, "a", "b"));
+    try testing.expect(!usable(old, .INT32, .{ .element = e }, "a", "b"));
     e.converted_type = .DATE;
-    try testing.expect(usable(old, .INT32, e, "a", "b"));
+    try testing.expect(usable(old, .INT32, .{ .element = e }, "a", "b"));
     e.type = .FIXED_LEN_BYTE_ARRAY;
     e.converted_type = .DECIMAL;
-    try testing.expect(usable(old, .FIXED_LEN_BYTE_ARRAY, e, "a", "b"));
-    try testing.expect(!usable("parquet-mr version 1.7.0", .FIXED_LEN_BYTE_ARRAY, e, "a", "a"));
+    try testing.expect(usable(old, .FIXED_LEN_BYTE_ARRAY, .{ .element = e }, "a", "b"));
+    try testing.expect(!usable("parquet-mr version 1.7.0", .FIXED_LEN_BYTE_ARRAY, .{ .element = e }, "a", "a"));
     e.logical_type = .{ .DECIMAL = .{ .precision = 9, .scale = 2 } };
-    try testing.expect(usable("parquet-mr version 1.8.0", .FIXED_LEN_BYTE_ARRAY, e, "a", "b"));
+    try testing.expect(usable("parquet-mr version 1.8.0", .FIXED_LEN_BYTE_ARRAY, .{ .element = e }, "a", "b"));
 }

@@ -12,18 +12,6 @@ pub fn write(out: anytype, header: []const u8, compressed_size: ?i32, policy: Po
     try writeStruct(out, header, .page, compressed_size, policy);
 }
 
-pub fn size(header: []const u8, compressed_size: ?i32, policy: Policy) !usize {
-    const Counter = struct {
-        bytes: usize = 0,
-        pub fn write(c: *@This(), bytes: []const u8) !void {
-            c.bytes = try std.math.add(usize, c.bytes, bytes.len);
-        }
-    };
-    var counter: Counter = .{};
-    try write(&counter, header, compressed_size, policy);
-    return counter.bytes;
-}
-
 /// Recompression already owns a gathered header. Copy paths stream it with `write` instead.
 pub fn rewrite(a: std.mem.Allocator, header: []const u8, compressed_size: ?i32, policy: Policy) ![]const u8 {
     const Buffer = struct {
@@ -120,7 +108,6 @@ test "writer page headers: both versions remove affected statistics and preserve
             for ([_]?i32{ null, 7 }) |compressed| {
                 const rewritten = try rewrite(a, w.bytes(), compressed, policy);
                 defer a.free(rewritten);
-                try std.testing.expectEqual(rewritten.len, try size(w.bytes(), compressed, policy));
                 var r = thrift.Reader.init(rewritten);
                 r.readStructBegin();
                 var found_crc = false;
@@ -174,12 +161,14 @@ test "writer page headers: equal extrema survive ordering policy and allocation 
     const kept = try rewrite(a, w.bytes(), null, .equal_only);
     defer a.free(kept);
     try std.testing.expectEqualSlices(u8, w.bytes(), kept);
-    try std.testing.expect((try size(w.bytes(), null, .absent)) < 32);
+    const stripped = try rewrite(a, w.bytes(), null, .absent);
+    defer a.free(stripped);
+    try std.testing.expect(stripped.len < 32);
     const Check = struct {
         fn run(alloc: std.mem.Allocator, bytes: []const u8) !void {
             const result = try rewrite(alloc, bytes, 8, .equal_only);
             defer alloc.free(result);
         }
     };
-    try std.testing.checkAllAllocationFailures(@import("../memory.zig").testing_fixed_growth.allocator, Check.run, .{w.bytes()});
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{w.bytes()});
 }

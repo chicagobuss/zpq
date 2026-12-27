@@ -19,10 +19,10 @@ priority: optional
 rpm:
   buildhost: reproducible
 description: |-
-  Fast Unix-native Parquet inspection, filtering and projection
-  An agentically-engineered Apache Parquet engine in Zig, optimized for
-  serverless compute against object storage. This package installs the
-  zpq workstation CLI, a static binary with no runtime dependencies.
+  Query, join and rewrite Parquet files
+  zpq is a small Unix tool for Parquet files on disk, on S3 or on Azure Blob
+  Storage. It takes SQL or flags, reads CSV files too, and prints NDJSON, JSON,
+  CSV or Arrow, or writes Parquet. One static binary, no runtime dependencies.
 
 contents:
   - src: bin/zpq
@@ -108,6 +108,50 @@ contents:
     file_info:
       mode: 0644
     packager: rpm
+  - src: share/doc/zpq/capabilities.md
+    dst: /usr/share/doc/zpq/capabilities.md
+    file_info:
+      mode: 0644
+    packager: deb
+  - src: share/doc/zpq/capabilities.md
+    dst: /usr/share/doc/zpq/capabilities.md
+    type: doc
+    file_info:
+      mode: 0644
+    packager: rpm
+  - src: share/doc/zpq/cli-output-contract.md
+    dst: /usr/share/doc/zpq/cli-output-contract.md
+    file_info:
+      mode: 0644
+    packager: deb
+  - src: share/doc/zpq/cli-output-contract.md
+    dst: /usr/share/doc/zpq/cli-output-contract.md
+    type: doc
+    file_info:
+      mode: 0644
+    packager: rpm
+  - src: share/doc/zpq/statistics-trust.md
+    dst: /usr/share/doc/zpq/statistics-trust.md
+    file_info:
+      mode: 0644
+    packager: deb
+  - src: share/doc/zpq/statistics-trust.md
+    dst: /usr/share/doc/zpq/statistics-trust.md
+    type: doc
+    file_info:
+      mode: 0644
+    packager: rpm
+  - src: share/doc/zpq/local_io.md
+    dst: /usr/share/doc/zpq/local_io.md
+    file_info:
+      mode: 0644
+    packager: deb
+  - src: share/doc/zpq/local_io.md
+    dst: /usr/share/doc/zpq/local_io.md
+    type: doc
+    file_info:
+      mode: 0644
+    packager: rpm
   - src: share/doc/zpq/output-format.md
     dst: /usr/share/doc/zpq/output-format.md
     file_info:
@@ -115,6 +159,17 @@ contents:
     packager: deb
   - src: share/doc/zpq/output-format.md
     dst: /usr/share/doc/zpq/output-format.md
+    type: doc
+    file_info:
+      mode: 0644
+    packager: rpm
+  - src: share/doc/zpq/csv.md
+    dst: /usr/share/doc/zpq/csv.md
+    file_info:
+      mode: 0644
+    packager: deb
+  - src: share/doc/zpq/csv.md
+    dst: /usr/share/doc/zpq/csv.md
     type: doc
     file_info:
       mode: 0644
@@ -170,17 +225,6 @@ contents:
     packager: deb
   - src: share/doc/zpq/execution_knobs.md
     dst: /usr/share/doc/zpq/execution_knobs.md
-    type: doc
-    file_info:
-      mode: 0644
-    packager: rpm
-  - src: share/doc/zpq/byte_topk.md
-    dst: /usr/share/doc/zpq/byte_topk.md
-    file_info:
-      mode: 0644
-    packager: deb
-  - src: share/doc/zpq/byte_topk.md
-    dst: /usr/share/doc/zpq/byte_topk.md
     type: doc
     file_info:
       mode: 0644

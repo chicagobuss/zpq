@@ -137,9 +137,9 @@ static const unsigned char aiClass[] = {
 /* 2x */    7, 15,  8,  5,  4, 22, 24,  8, 17, 18, 21, 20, 23, 11, 26, 16,
 /* 3x */    3,  3,  3,  3,  3,  3,  3,  3,  3,  3,  5, 19, 12, 14, 13,  6,
 /* 4x */    5,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,
-/* 5x */    1,  1,  1,  1,  1,  1,  1,  1,  0,  2,  2,  9, 28, 28, 28,  2,
+/* 5x */    1,  1,  1,  1,  1,  1,  1,  1,  0,  1,  2,  9, 28, 28, 28,  2,
 /* 6x */    8,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,
-/* 7x */    1,  1,  1,  1,  1,  1,  1,  1,  0,  2,  2, 28, 10, 28, 25, 28,
+/* 7x */    1,  1,  1,  1,  1,  1,  1,  1,  0,  1,  2, 28, 10, 28, 25, 28,
 /* 8x */   27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27,
 /* 9x */   27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27,
 /* Ax */   27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27,
@@ -187,6 +187,8 @@ static const LpKeyword lp_keywords[] = {
     { "CASCADE",           7,  TK_CASCADE },
     { "CASE",              4,  TK_CASE },
     { "CAST",              4,  TK_CAST },
+    { "CENTURIES",         9,  TK_INTERVAL_UNIT },
+    { "CENTURY",           7,  TK_INTERVAL_UNIT },
     { "CHECK",             5,  TK_CHECK },
     { "COLLATE",           7,  TK_COLLATE },
     { "COLUMN",            6,  TK_COLUMNKW },
@@ -200,6 +202,11 @@ static const LpKeyword lp_keywords[] = {
     { "CURRENT_TIME",     12,  TK_CTIME_KW },
     { "CURRENT_TIMESTAMP",17,  TK_CTIME_KW },
     { "DATABASE",          8,  TK_DATABASE },
+    { "DATE",              4,  TK_TYPED_LIT },
+    { "DAY",               3,  TK_INTERVAL_UNIT },
+    { "DAYS",              4,  TK_INTERVAL_UNIT },
+    { "DECADE",            6,  TK_INTERVAL_UNIT },
+    { "DECADES",           7,  TK_INTERVAL_UNIT },
     { "DEFAULT",           7,  TK_DEFAULT },
     { "DEFERRABLE",       10,  TK_DEFERRABLE },
     { "DEFERRED",          8,  TK_DEFERRED },
@@ -218,6 +225,7 @@ static const LpKeyword lp_keywords[] = {
     { "EXCLUSIVE",         9,  TK_EXCLUSIVE },
     { "EXISTS",            6,  TK_EXISTS },
     { "EXPLAIN",           7,  TK_EXPLAIN },
+    { "EXTRACT",           7,  TK_EXTRACT },
     { "FAIL",              4,  TK_FAIL },
     { "FILTER",            6,  TK_FILTER },
     { "FIRST",             5,  TK_FIRST },
@@ -231,8 +239,11 @@ static const LpKeyword lp_keywords[] = {
     { "GROUP",             5,  TK_GROUP },
     { "GROUPS",            6,  TK_GROUPS },
     { "HAVING",            6,  TK_HAVING },
+    { "HOUR",              4,  TK_INTERVAL_UNIT },
+    { "HOURS",             5,  TK_INTERVAL_UNIT },
     { "IF",                2,  TK_IF },
     { "IGNORE",            6,  TK_IGNORE },
+    { "ILIKE",             5,  TK_LIKE_KW },
     { "IMMEDIATE",         9,  TK_IMMEDIATE },
     { "IN",                2,  TK_IN },
     { "INDEX",             5,  TK_INDEX },
@@ -242,6 +253,7 @@ static const LpKeyword lp_keywords[] = {
     { "INSERT",            6,  TK_INSERT },
     { "INSTEAD",           7,  TK_INSTEAD },
     { "INTERSECT",         9,  TK_INTERSECT },
+    { "INTERVAL",          8,  TK_INTERVAL },
     { "INTO",              4,  TK_INTO },
     { "IS",                2,  TK_IS },
     { "ISNULL",            6,  TK_ISNULL },
@@ -253,6 +265,16 @@ static const LpKeyword lp_keywords[] = {
     { "LIMIT",             5,  TK_LIMIT },
     { "MATCH",             5,  TK_MATCH },
     { "MATERIALIZED",     12,  TK_MATERIALIZED },
+    { "MICROSECOND",      11,  TK_INTERVAL_UNIT },
+    { "MICROSECONDS",     12,  TK_INTERVAL_UNIT },
+    { "MILLENNIA",         9,  TK_INTERVAL_UNIT },
+    { "MILLENNIUM",       10,  TK_INTERVAL_UNIT },
+    { "MILLISECOND",      11,  TK_INTERVAL_UNIT },
+    { "MILLISECONDS",     12,  TK_INTERVAL_UNIT },
+    { "MINUTE",            6,  TK_INTERVAL_UNIT },
+    { "MINUTES",           7,  TK_INTERVAL_UNIT },
+    { "MONTH",             5,  TK_INTERVAL_UNIT },
+    { "MONTHS",            6,  TK_INTERVAL_UNIT },
     { "NATURAL",           7,  TK_JOIN_KW },
     { "NO",                2,  TK_NO },
     { "NOT",               3,  TK_NOT },
@@ -270,9 +292,14 @@ static const LpKeyword lp_keywords[] = {
     { "OVER",              4,  TK_OVER },
     { "PARTITION",         9,  TK_PARTITION },
     { "PLAN",              4,  TK_PLAN },
+    { "POSITION",          8,  TK_POSITION },
     { "PRAGMA",            6,  TK_PRAGMA },
     { "PRECEDING",         9,  TK_PRECEDING },
+    { "PRECISION",         9,  TK_PRECISION },
     { "PRIMARY",           7,  TK_PRIMARY },
+    { "QUALIFY",           7,  TK_QUALIFY },
+    { "QUARTER",           7,  TK_INTERVAL_UNIT },
+    { "QUARTERS",          8,  TK_INTERVAL_UNIT },
     { "QUERY",             5,  TK_QUERY },
     { "RAISE",             5,  TK_RAISE },
     { "RANGE",             5,  TK_RANGE },
@@ -290,16 +317,23 @@ static const LpKeyword lp_keywords[] = {
     { "ROW",               3,  TK_ROW },
     { "ROWS",              4,  TK_ROWS },
     { "SAVEPOINT",         9,  TK_SAVEPOINT },
+    { "SECOND",            6,  TK_INTERVAL_UNIT },
+    { "SECONDS",           7,  TK_INTERVAL_UNIT },
     { "SELECT",            6,  TK_SELECT },
     { "SET",               3,  TK_SET },
+    { "SUBSTRING",         9,  TK_SUBSTRING },
     { "TABLE",             5,  TK_TABLE },
     { "TEMP",              4,  TK_TEMP },
     { "TEMPORARY",         9,  TK_TEMP },
     { "THEN",              4,  TK_THEN },
     { "TIES",              4,  TK_TIES },
+    { "TIME",              4,  TK_TYPED_LIT },
+    { "TIMESTAMP",         9,  TK_TYPED_LIT },
+    { "TIMESTAMPTZ",      11,  TK_TYPED_LIT },
     { "TO",                2,  TK_TO },
     { "TRANSACTION",      11,  TK_TRANSACTION },
     { "TRIGGER",           7,  TK_TRIGGER },
+    { "TRY_CAST",          8,  TK_TRY_CAST },
     { "UNBOUNDED",         9,  TK_UNBOUNDED },
     { "UNION",             5,  TK_UNION },
     { "UNIQUE",            6,  TK_UNIQUE },
@@ -309,12 +343,16 @@ static const LpKeyword lp_keywords[] = {
     { "VALUES",            6,  TK_VALUES },
     { "VIEW",              4,  TK_VIEW },
     { "VIRTUAL",           7,  TK_VIRTUAL },
+    { "WEEK",              4,  TK_INTERVAL_UNIT },
+    { "WEEKS",             5,  TK_INTERVAL_UNIT },
     { "WHEN",              4,  TK_WHEN },
     { "WHERE",             5,  TK_WHERE },
     { "WINDOW",            6,  TK_WINDOW },
     { "WITH",              4,  TK_WITH },
     { "WITHIN",            6,  TK_WITHIN },
     { "WITHOUT",           7,  TK_WITHOUT },
+    { "YEAR",              4,  TK_INTERVAL_UNIT },
+    { "YEARS",             5,  TK_INTERVAL_UNIT },
 };
 
 #define LP_NUM_KEYWORDS \
@@ -407,13 +445,27 @@ int lp_get_token(const unsigned char *z, int *tokenType) {
         return 1;
     }
     case CC_SLASH: {
-        if (z[1] != '*' || z[2] == 0) {
+        if (z[1] == '/') {
+            *tokenType = TK_INTDIV;
+            return 2;
+        }
+        if (z[1] != '*') {
             *tokenType = TK_SLASH;
             return 1;
         }
-        for (i = 3, c = z[2]; (c != '*' || z[i] != '/') && (c = z[i]) != 0; i++) {}
-        if (c) i++;
-        *tokenType = TK_COMMENT;
+        /* A comment may hold others, and one that never ends is an error, as in
+        ** PostgreSQL. SQLite ends at the first close, or at the end of the text. */
+        int open = 1;
+        for (i = 2; open > 0 && z[i] != 0; i++) {
+            if (z[i] == '/' && z[i + 1] == '*') {
+                open++;
+                i++;
+            } else if (z[i] == '*' && z[i + 1] == '/') {
+                open--;
+                i++;
+            }
+        }
+        *tokenType = open > 0 ? TK_ILLEGAL : TK_COMMENT;
         return i;
     }
     case CC_PERCENT: {
@@ -585,6 +637,10 @@ int lp_get_token(const unsigned char *z, int *tokenType) {
     case CC_DOLLAR:
     case CC_VARALPHA: {
         int n = 0;
+        if (z[0] == ':' && z[1] == ':') {
+            *tokenType = TK_CAST_OP;
+            return 2;
+        }
         testcase( z[0]=='$' );  testcase( z[0]=='@' );
         testcase( z[0]==':' );  testcase( z[0]=='#' );
         *tokenType = TK_VARIABLE;
@@ -602,8 +658,6 @@ int lp_get_token(const unsigned char *z, int *tokenType) {
                     *tokenType = TK_ILLEGAL;
                 }
                 break;
-            } else if (c == ':' && z[i + 1] == ':') {
-                i++;
             } else {
                 break;
             }
@@ -685,6 +739,7 @@ static int lp_getToken(const unsigned char **pz) {
      || t == TK_JOIN_KW
      || t == TK_WINDOW
      || t == TK_OVER
+     || t == TK_QUALIFY
      || lp_ParserFallback(t) == TK_ID
     ) {
         t = TK_ID;
@@ -729,6 +784,277 @@ static int analyzeFilterKeyword(const unsigned char *z, int lastToken) {
     return TK_ID;
 }
 
+/*
+** TRY_CAST, POSITION, EXTRACT and SUBSTRING are keywords only before a `(`:
+** anywhere else they are names (a column called `position`).
+*/
+static int analyzeCallKeyword(const unsigned char *z, int keyword) {
+    return lp_getToken(&z) == TK_LP ? keyword : TK_ID;
+}
+
+/*
+** Raw lookahead: skips spaces and comments without collapsing TK_STRING into TK_ID.
+*/
+static int lp_peekRawToken(const unsigned char **pz) {
+    const unsigned char *z = *pz;
+    int t = 0;
+    while (*z != 0) {
+        int step = lp_get_token(z, &t);
+        if (step <= 0) return TK_ILLEGAL;
+        z += step;
+        if (t != TK_SPACE && t != TK_COMMENT) {
+            *pz = z;
+            return t;
+        }
+    }
+    *pz = z;
+    return 0;
+}
+
+/* True for a token that can be a name or a value of its own. -1, for no token yet, is neither. */
+static int isNameOrValue(int t) {
+    switch (t) {
+        case TK_ID: case TK_STRING: case TK_INDEXED: case TK_OVER: case TK_FILTER: case TK_QUALIFY:
+        case TK_INTEGER: case TK_FLOAT: case TK_QNUMBER: case TK_BLOB: case TK_VARIABLE: case TK_NULL:
+            return 1;
+        default:
+            return t > 0 && lp_ParserFallback(t) == TK_ID;
+    }
+}
+
+/* True where a table, a condition or a list may be complete. The words that a name follows are none of its ends. */
+static int mayEndHere(int t) {
+    switch (t) {
+        case TK_BY: case TK_LIKE_KW: case TK_MATCH: case TK_WITH: case TK_RECURSIVE: case TK_FOR: case TK_QUALIFY:
+            return 0;
+        case TK_RP: case TK_END: case TK_ISNULL: case TK_NOTNULL: case TK_ALL: case TK_JOIN_KW:
+            return 1;
+        default:
+            return isNameOrValue(t);
+    }
+}
+
+/* True where an expression can begin. */
+static int mayBeginHere(int t) {
+    switch (t) {
+        case TK_LP: case TK_NOT: case TK_CASE: case TK_EXISTS: case TK_PLUS: case TK_MINUS: case TK_BITNOT:
+            return 1;
+        default:
+            return isNameOrValue(t);
+    }
+}
+
+/* True where an expression begins, and none goes on. After a name, each of these begins something new. */
+static int beginsAnew(int t) {
+    switch (t) {
+        case TK_ID: case TK_INTEGER: case TK_FLOAT: case TK_QNUMBER: case TK_STRING: case TK_BLOB: case TK_VARIABLE:
+        case TK_NULL: case TK_CASE: case TK_EXISTS: case TK_BITNOT: case TK_LP:
+            return 1;
+        default:
+            return 0;
+    }
+}
+
+/* True if the word `t` can be a name and is `word`, which has `n` letters. */
+static int isWord(int t, const char *z, int n, const char *word) {
+    return (t == TK_ID || lp_ParserFallback(t) == TK_ID) && n == (int)strlen(word) && strncasecmp(z, word, n) == 0;
+}
+
+/* True if the next token is `word`. Then `*pz` moves behind it. */
+static int nextIsWord(const unsigned char **pz, const char *word) {
+    const unsigned char *z = *pz;
+    int t, n;
+    do {
+        n = lp_get_token(z, &t);
+        z += n;
+    } while (t == TK_SPACE || t == TK_COMMENT);
+    if (!isWord(t, (const char *)z - n, n, word)) return 0;
+    *pz = z;
+    return 1;
+}
+
+/* True where a `*` stands for columns, and not for a product. */
+static int isStarAfter(int t) {
+    return t == TK_SELECT || t == TK_DISTINCT || t == TK_ALL || t == TK_COMMA || t == TK_DOT || t == TK_LP;
+}
+
+/* True if the parenthesis open before `z` holds a SELECT, and a UNION, EXCEPT or INTERSECT follows it. */
+static int isArmOfSets(const unsigned char *z) {
+    int depth = 1, t;
+    do {
+        t = lp_peekRawToken(&z);
+        if (t == TK_LP) depth++;
+    } while (t == TK_LP);
+    if (t != TK_SELECT && t != TK_WITH && t != TK_VALUES) return 0;
+    while (depth > 0) {
+        t = lp_peekRawToken(&z);
+        if (t == 0 || t == TK_ILLEGAL) return 0;
+        if (t == TK_LP) depth++;
+        else if (t == TK_RP) depth--;
+    }
+    t = lp_peekRawToken(&z);
+    return t == TK_UNION || t == TK_EXCEPT || t == TK_INTERSECT;
+}
+
+/*
+** The tokens that only a caller with LP_ALL_FORMS gets. `z` and `*n` are the token's text, which may grow by the words
+** that belong to it, `last` is the token before it and `beforeLast` the one before that.
+**
+** QUALIFY and OFFSET are clauses where something may be complete before them and an expression can begin after them.
+** Everywhere else they are names: a file's column may be called so, and so may an alias, even one without AS.
+**
+** The grammar can't decide this with %fallback. Behind a table, "no alias" is the parser's default there, and a
+** fallback is tried before a default. So the clause would always be read as the table's alias.
+*/
+static int formToken(int t, const char *z, int *n, int last, int beforeLast) {
+    const unsigned char *rest = (const unsigned char *)z + *n;
+    int next, words;
+    switch (t) {
+        case TK_QUALIFY:
+        case TK_OFFSET:
+            if (!mayEndHere(last) || (last == TK_ALL && beforeLast != TK_BY)) return TK_ID;
+            next = lp_peekRawToken(&rest);
+            /* Twice in a row, as in `FROM t offset OFFSET 1`: one of the two is a name, and the other the clause. */
+            if (next == t ? beginsAnew(lp_peekRawToken(&rest)) : !mayBeginHere(next)) return TK_ID;
+            return t == TK_OFFSET ? TK_OFFSET_CLAUSE : TK_QUALIFY;
+        case TK_COMMA:
+            return lp_peekRawToken(&rest) == TK_RP ? TK_LAST_COMMA : TK_COMMA;
+        case TK_EXCLUDE:
+            return last == TK_STAR && isStarAfter(beforeLast) ? TK_STAR_EXCLUDE : t;
+        case TK_REPLACE:
+        case TK_RENAME:
+            if (last == TK_STAR ? !isStarAfter(beforeLast) : !mayEndHere(last)) return t;
+            return lp_peekRawToken(&rest) == TK_LP ? TK_STAR_CHANGE : t;
+        case TK_LP:
+            /* The parenthesis around one SELECT of a UNION, and not around a table, a subquery or an expression. */
+            switch (last) {
+                case -1: case TK_SEMI: case TK_UNION: case TK_EXCEPT: case TK_INTERSECT: case TK_ARM_LP: case TK_RP:
+                case TK_SETS_ALL: case TK_BY_NAME:
+                    return TK_ARM_LP;
+                case TK_ALL:
+                    return beforeLast == TK_UNION ? TK_ARM_LP : TK_LP;
+                case TK_DISTINCT:
+                    return (beforeLast == TK_UNION || beforeLast == TK_EXCEPT || beforeLast == TK_INTERSECT) ? TK_ARM_LP : TK_LP;
+                case TK_LP:
+                    return isArmOfSets(rest) ? TK_ARM_LP : TK_LP;
+                default:
+                    return t;
+            }
+        case TK_ALL:
+            return last == TK_EXCEPT || last == TK_INTERSECT ? TK_SETS_ALL : t;
+        case TK_ON:
+            return last == TK_DISTINCT && beforeLast == TK_SELECT ? TK_DISTINCT_ON : t;
+        case TK_BY:
+            if (last != TK_UNION && (last != TK_ALL || beforeLast != TK_UNION)) return t;
+            if (!nextIsWord(&rest, "name")) return t;
+            *n = (int)(rest - (const unsigned char *)z);
+            return TK_BY_NAME;
+        case TK_ID:
+            if (isWord(t, z, *n, "lateral") && (last == TK_FROM || last == TK_COMMA || last == TK_JOIN))
+                return lp_peekRawToken(&rest) == TK_LP ? TK_LATERAL : t;
+            if (last == TK_DOT || !isWord(t, z, *n, "grouping") || !nextIsWord(&rest, "sets")) return t;
+            words = (int)(rest - (const unsigned char *)z);
+            if (lp_peekRawToken(&rest) != TK_LP) return t;
+            *n = words;
+            return TK_GROUPING_SETS;
+        default:
+            return t;
+    }
+}
+
+/* True when a single-quoted string token's trimmed body is non-empty and
+** has no internal space/tab, so INTERVAL '<body'> still requires a unit word. */
+static int stringHasNoSpace(const char *z, int n) {
+    if (n < 2 || z[0] != '\'' || z[n - 1] != '\'') return 0;
+    int start = 1;
+    int end = n - 1;
+    while (start < end && (z[start] == ' ' || z[start] == '\t')) start++;
+    while (end > start && (z[end - 1] == ' ' || z[end - 1] == '\t')) end--;
+    if (start == end) return 0;
+    for (int i = start; i < end; i++) {
+        if (z[i] == ' ' || z[i] == '\t') return 0;
+    }
+    return 1;
+}
+
+/*
+** DATE, TIME, TIMESTAMP and TIMESTAMPTZ are typed literals only when not
+** preceded by `.` or `::` and followed (across spaces/comments) by a single-quoted
+** string literal. Everywhere else they stay ordinary identifiers.
+*/
+static int analyzeTypedLitKeyword(const unsigned char *z, int lastToken) {
+    if (lastToken == TK_DOT || lastToken == TK_CAST_OP) return TK_ID;
+    return lp_peekRawToken(&z) == TK_STRING ? TK_TYPED_LIT : TK_ID;
+}
+
+/*
+** INTERVAL starts an interval expression only when not preceded by `.` or `::` and
+** followed by a string literal, or by a numeric literal or parenthesized
+** expression followed by an interval unit keyword.
+*/
+static int analyzeIntervalKeyword(const unsigned char *z, int lastToken) {
+    if (lastToken == TK_DOT || lastToken == TK_CAST_OP) return TK_ID;
+    int t = lp_peekRawToken(&z);
+    if (t == TK_STRING) return TK_INTERVAL;
+    if (t == TK_INTEGER || t == TK_FLOAT || t == TK_QNUMBER) {
+        return lp_peekRawToken(&z) == TK_INTERVAL_UNIT ? TK_INTERVAL : TK_ID;
+    }
+    if (t == TK_LP) {
+        int depth = 1;
+        while (depth > 0) {
+            t = lp_peekRawToken(&z);
+            if (t == 0 || t == TK_ILLEGAL) return TK_ID;
+            if (t == TK_LP) depth++;
+            else if (t == TK_RP) depth--;
+        }
+        return lp_peekRawToken(&z) == TK_INTERVAL_UNIT ? TK_INTERVAL : TK_ID;
+    }
+    return TK_ID;
+}
+
+/*
+** The IN of `position(needle IN text)` is not the IN operator: the first IN at
+** the level of a POSITION call's own parenthesis is the token TK_POSITION_IN.
+** Calls nest, so the levels that are such calls wait on a stack; one deeper than
+** the stack holds is left to the grammar, which refuses it. An IN inside a CASE of the
+** needle (`CASE WHEN a IN (1, 2) ...`) is the operator: only an IN at the CASE depth the call opened at counts.
+*/
+#define LP_POSITION_NEST 1024
+typedef struct {
+    int depth;                       /* parentheses open now */
+    int cases;                       /* CASE expressions open now */
+    int count;                       /* POSITION calls open */
+    int level[LP_POSITION_NEST];     /* each one's depth */
+    unsigned char waiting[LP_POSITION_NEST];  /* ... and whether its IN is still to come */
+    int base[LP_POSITION_NEST];      /* ... and the CASE depth it opened at */
+} LpPositionState;
+
+static int positionToken(LpPositionState *p, int tokenType, int lastToken) {
+    if (tokenType == TK_LP || tokenType == TK_ARM_LP) {
+        p->depth++;
+        if (lastToken == TK_POSITION && p->count < LP_POSITION_NEST) {
+            p->level[p->count] = p->depth;
+            p->waiting[p->count] = 1;
+            p->base[p->count] = p->cases;
+            p->count++;
+        }
+    } else if (tokenType == TK_RP) {
+        if (p->count > 0 && p->level[p->count - 1] == p->depth) p->count--;
+        if (p->depth > 0) p->depth--;
+    } else if (tokenType == TK_CASE) {
+        p->cases++;
+    } else if (tokenType == TK_END) {
+        if (p->cases > 0) p->cases--;
+    } else if (tokenType == TK_IN) {
+        if (p->count > 0 && p->level[p->count - 1] == p->depth && p->waiting[p->count - 1] &&
+            p->base[p->count - 1] == p->cases) {
+            p->waiting[p->count - 1] = 0;
+            return TK_POSITION_IN;
+        }
+    }
+    return tokenType;
+}
+
 /* ------------------------------------------------------------------ */
 /*  lp_parse — main entry point                                        */
 /* ------------------------------------------------------------------ */
@@ -753,10 +1079,12 @@ extern void  lp_Parser(void *, int, LpToken);
 
 /* Shared parse implementation — returns all statements via ctx.stmts */
 static int lp_parse_internal(const char *sql, arena_t *arena,
-                              LpParseContext *ctx, int tolerant) {
+                              LpParseContext *ctx, int tolerant, int forms) {
     memset(ctx, 0, sizeof(*ctx));
+    ctx->error_code = -1;
     ctx->arena = arena;
     ctx->tolerant = tolerant;
+    ctx->forms = forms;
     ctx->sql_start = sql;
     ctx->cur_pos.offset = 0;
     ctx->cur_pos.line = 1;
@@ -766,7 +1094,11 @@ static int lp_parse_internal(const char *sql, arena_t *arena,
     if (!parser) return -1;
 
     int lastTokenParsed = -1;
+    int beforeLastToken = -1;
+    int doubleCastReady = 0;     /* 1 immediately after `:: DOUBLE` */
+    int expectIntervalUnit = 0;  /* 1 immediately after `INTERVAL '<word>'` */
     const char *z = sql;
+    LpPositionState position = { 0 };
 
     while (1) {
         int tokenType;
@@ -797,6 +1129,15 @@ static int lp_parse_internal(const char *sql, arena_t *arena,
                 tokenType = analyzeOverKeyword((const unsigned char *)&z[4], lastTokenParsed);
             } else if (tokenType == TK_FILTER) {
                 tokenType = analyzeFilterKeyword((const unsigned char *)&z[6], lastTokenParsed);
+            } else if (tokenType == TK_TRY_CAST || tokenType == TK_POSITION || tokenType == TK_EXTRACT ||
+                       tokenType == TK_SUBSTRING) {
+                tokenType = analyzeCallKeyword((const unsigned char *)&z[n], tokenType);
+            } else if (tokenType == TK_TYPED_LIT) {
+                tokenType = analyzeTypedLitKeyword((const unsigned char *)&z[n], lastTokenParsed);
+            } else if (tokenType == TK_INTERVAL) {
+                tokenType = analyzeIntervalKeyword((const unsigned char *)&z[n], lastTokenParsed);
+            } else if (tokenType == TK_PRECISION) {
+                tokenType = doubleCastReady ? TK_PRECISION : TK_ID;
             } else if (tokenType == TK_COMMENT) {
                 advance_pos(&ctx->cur_pos, z, n);
                 z += n;
@@ -819,15 +1160,42 @@ static int lp_parse_internal(const char *sql, arena_t *arena,
             }
         }
 
+        if (forms & LP_ALL_FORMS) {
+            if (n > 0) tokenType = formToken(tokenType, z, &n, lastTokenParsed, beforeLastToken);
+        } else if (tokenType == TK_QUALIFY) {
+            tokenType = TK_ID;
+        }
+
+        if (expectIntervalUnit) {
+            expectIntervalUnit = 0;
+            if (tokenType == TK_ID && n > 0 && z[0] != '"' && z[0] != '`' && z[0] != '[') {
+                tokenType = TK_INTERVAL_UNIT;
+            }
+        }
+        if (lastTokenParsed == TK_INTERVAL && tokenType == TK_STRING && stringHasNoSpace(z, n)) {
+            expectIntervalUnit = 1;
+        }
+        doubleCastReady = (lastTokenParsed == TK_CAST_OP && tokenType == TK_ID &&
+                           n == 6 && strncasecmp(z, "double", 6) == 0);
+
         LpToken token;
         token.z = z;
         token.n = (unsigned int)n;
         token.pos = ctx->cur_pos;
 
+        tokenType = positionToken(&position, tokenType, lastTokenParsed);
         lp_Parser(parser, tokenType, token);
+        beforeLastToken = lastTokenParsed;
         lastTokenParsed = tokenType;
         advance_pos(&ctx->cur_pos, z, n);
         z += n;
+
+        /* The caller's memory limit (arena_set_limit) is checked once per token, so a parse holds at most what the
+        ** limit allows plus one token's nodes. */
+        if (arena_exceeded(arena)) {
+            lp_error(ctx, LP_ERR_MEMORY_LIMIT, ctx->cur_pos, "the query needs more memory to parse than its limit allows");
+            break;
+        }
 
         if (ctx->n_errors > 0) {
             if (!ctx->tolerant) break;
@@ -864,6 +1232,9 @@ recover:
             parser = lp_ParserAlloc(malloc, ctx);
             if (!parser) return -1;
             lastTokenParsed = TK_SEMI;
+            beforeLastToken = -1;
+            doubleCastReady = 0;
+            expectIntervalUnit = 0;
             ctx->n_errors = 0;
             ctx->result = NULL;
             ctx->explain = 0;
@@ -887,7 +1258,7 @@ recover:
 
 LpNode *lp_parse(const char *sql, arena_t *arena, const char **error_msg) {
     LpParseContext ctx;
-    if (lp_parse_internal(sql, arena, &ctx, 0) != 0) {
+    if (lp_parse_internal(sql, arena, &ctx, 0, 0) != 0) {
         if (error_msg) *error_msg = ctx.error_msg;
         return NULL;
     }
@@ -902,9 +1273,19 @@ LpNode *lp_parse(const char *sql, arena_t *arena, const char **error_msg) {
 }
 
 LpNodeList *lp_parse_all(const char *sql, arena_t *arena, const char **error_msg) {
+    return lp_parse_all_code(sql, arena, error_msg, NULL);
+}
+
+LpNodeList *lp_parse_all_code(const char *sql, arena_t *arena, const char **error_msg, int *error_code) {
+    return lp_parse_all_forms(sql, arena, 0, error_msg, error_code);
+}
+
+LpNodeList *lp_parse_all_forms(const char *sql, arena_t *arena, int forms, const char **error_msg, int *error_code) {
     LpParseContext ctx;
-    if (lp_parse_internal(sql, arena, &ctx, 0) != 0) {
+    if (error_code) *error_code = -1;
+    if (lp_parse_internal(sql, arena, &ctx, 0, forms) != 0) {
         if (error_msg) *error_msg = ctx.error_msg;
+        if (error_code) *error_code = ctx.error_code;
         return NULL;
     }
     if (error_msg) *error_msg = NULL;
@@ -923,7 +1304,7 @@ LpNodeList *lp_parse_all(const char *sql, arena_t *arena, const char **error_msg
 
 LpParseResult *lp_parse_tolerant(const char *sql, arena_t *arena) {
     LpParseContext ctx;
-    lp_parse_internal(sql, arena, &ctx, 1);
+    lp_parse_internal(sql, arena, &ctx, 1, 0);
 
     LpParseResult *r = (LpParseResult *)arena_zeroalloc(arena, sizeof(LpParseResult));
     if (!r) return NULL;

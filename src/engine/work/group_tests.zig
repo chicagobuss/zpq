@@ -1566,11 +1566,12 @@ test "MIN, MAX on all five lanes (bool, int, wide, double NaN/-0.0, bytes) and A
     // 3. Bytes MIN/MAX: empty string, shrinking/growing capacity reuse, merge, and OOM at every allocation.
     {
         const RunBytes = struct {
-            fn run(alloc: std.mem.Allocator) !void {
+            fn run(memory: std.mem.Allocator) !void {
+                var arena: std.heap.ArenaAllocator = .init(memory);
+                defer arena.deinit();
+                const alloc = arena.allocator();
                 var lo: totals.ExtremeBytes(false) = .{};
-                defer lo.deinit(alloc);
                 var hi: totals.ExtremeBytes(true) = .{};
-                defer hi.deinit(alloc);
 
                 try lo.addAll(alloc, &.{ "zebra", "middle", "alpha_long_string" });
                 try lo.add(alloc, "ab");
@@ -1581,7 +1582,6 @@ test "MIN, MAX on all five lanes (bool, int, wide, double NaN/-0.0, bytes) and A
                 try hi.add(alloc, "a");
                 try hi.add(alloc, "zzzz_much_longer_text_value");
                 var hi2: totals.ExtremeBytes(true) = .{};
-                defer hi2.deinit(alloc);
                 try hi2.add(alloc, "zzzz_z");
                 try hi.merge(alloc, &hi2);
                 try t.expectEqualStrings("zzzz_z", (try hi.value()).?.bytes);

@@ -161,7 +161,7 @@ pub const Merged = struct {
                     var words: [Total.sent_words]u64 = undefined;
                     for (&words, columns) |*word, column| word.* = column[i];
                     const more = try Total.received(words, in);
-                    try part.total(keep, which, group).merge(m.a, &more);
+                    try part.mergeTotal(keep, which, group, &more);
                 }
             },
         };
@@ -237,4 +237,40 @@ test "so many groups that they are numbered in pieces have the order of their ro
     }
     // The order, the grid, and what is sorted in each part and each piece.
     try t.expect(fails >= 4);
+}
+
+test "the least and the largest text of a group come from several programs, however long, and all memory goes back" {
+    const t = std.testing;
+    const calls: []const c.Total = &.{ .{ .keep = .min_bytes, .arg = .of(1) }, .{ .keep = .max_bytes, .arg = .of(1) } };
+    const answers: []const c.Answer = &.{ .{ .of = 0, .as = .itself }, .{ .of = 1, .as = .itself } };
+    const schema: c.Schema = &.{
+        .{ .name = "k", .meaning = .int64 },
+        .{ .name = "least", .meaning = .text, .nullable = true },
+        .{ .name = "largest", .meaning = .text, .nullable = true },
+    };
+    // None has room in the record. The second is the least and the third the largest, and both need more room.
+    const texts = [_]c.Text{ &@as([30]u8, @splat('m')), &@as([70]u8, @splat('a')), &@as([150]u8, @splat('z')) };
+    var all: Merged = undefined;
+    try all.init(t.allocator, schema, 1, calls, answers);
+    defer all.deinit();
+    for (&texts, 0..) |*text, share| {
+        var one: Merged = undefined;
+        try one.init(t.allocator, schema, 1, calls, answers);
+        defer one.deinit();
+        const part = &one.part[0];
+        const columns: [2]c.Column = .{ .{ .data = .{ .int = &.{7} } }, .{ .data = .{ .bytes = text[0..1] } } };
+        const lane: rows.Lanes = .of(&.{0});
+        var hash: [1]u64 = undefined;
+        rows.hash(.{ .columns = columns[0..1] }, lane.indices(), .equal, &hash, null);
+        const group = try part.findOne(columns[0..1], 0, hash[0], .{ .segment = 0, .row = 0 });
+        for (0..calls.len) |which| try part.fold(which, &.{group}, lane, columns[1], null, .{ .segment = 0, .row = 0 });
+        _ = try one.finish();
+        var out: Out = .{ .a = t.allocator };
+        defer out.bytes.deinit(t.allocator);
+        try write(&out, &one.parts, 0, 1);
+        try all.add(@intCast(share), out.bytes.items);
+    }
+    try t.expectEqual(1, (try all.finish()).view.len);
+    try t.expectEqualStrings(texts[1], all.part[0].value(1, 0).?.bytes);
+    try t.expectEqualStrings(texts[2], all.part[0].value(2, 0).?.bytes);
 }

@@ -437,9 +437,10 @@ pub fn ExtremeDouble(comptime is_max: bool) type {
 }
 
 /// Bytewise MIN/MAX. Most texts are short, and a block of memory for each would take longer than all else that is done
-/// for a group, so one of up to `most_here` bytes stands in the record itself. A longer one has its own growable buffer
-/// (never appended to `Part.text`, so an adversarial input order reuses capacity instead of leaking every replaced
-/// extreme).
+/// for a group, so one of up to `most_here` bytes stands in the record itself. A longer one gets room from an allocator
+/// that takes all of it back at once, as to give back millions of texts one by one takes long too. The next text goes to
+/// the same room if it fits. If not, it gets at least twice as much, so all that was left behind is less than what is in
+/// use: a text that keeps growing takes less than twice the memory.
 pub fn ExtremeBytes(comptime is_max: bool) type {
     return extern struct {
         kept: extern union {
@@ -456,7 +457,7 @@ pub fn ExtremeBytes(comptime is_max: bool) type {
         inline fn has(t: *const Self) bool {
             return t.kept.here.state != 0;
         }
-        /// How many bytes its own buffer has. One without a buffer may also have borrowed its text.
+        /// How many bytes it has room for. One without any may also have borrowed its text.
         inline fn room(t: *const Self) usize {
             if (t.kept.here.state != is_apart) return 0;
             return @intCast(std.mem.readInt(u56, &t.kept.apart.room, .little));
@@ -468,16 +469,6 @@ pub fn ExtremeBytes(comptime is_max: bool) type {
         }
         inline fn beats(candidate: c.Text, current: c.Text) bool {
             return if (is_max) c.textBefore({}, current, candidate) else c.textBefore({}, candidate, current);
-        }
-
-        pub fn deinit(t: *Self, a: Allocator) void {
-            const own = t.room();
-            if (own > 0) a.free(t.kept.apart.ptr[0..own]);
-            t.* = .{};
-        }
-
-        pub fn apart(t: *const Self) usize {
-            return t.room();
         }
 
         fn set(t: *Self, a: Allocator, x: c.Text) !void {
@@ -494,7 +485,6 @@ pub fn ExtremeBytes(comptime is_max: bool) type {
             }
             const buffer = try a.alloc(u8, @max(x.len, own *| 2));
             @memcpy(buffer[0..x.len], x);
-            if (own > 0) a.free(t.kept.apart.ptr[0..own]);
             t.kept = .{ .apart = .{ .ptr = buffer.ptr, .len = x.len, .room = @splat(0) } };
             std.mem.writeInt(u56, &t.kept.apart.room, @intCast(buffer.len), .little);
         }
@@ -1138,11 +1128,11 @@ test "totals: a block of decimals adds up to the same as one after the other, ho
 }
 
 fn expectSame(comptime Total: type, values: []const Total.Arg) !void {
-    const a = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
     var each: Total = .{};
-    defer if (@hasDecl(Total, "deinit")) each.deinit(a);
     var all: Total = .{};
-    defer if (@hasDecl(Total, "deinit")) all.deinit(a);
     // In several pieces, one of them empty, so what is there already counts too.
     for ([_][2]usize{ .{ 0, 1 }, .{ 1, 1 }, .{ 1, 9 }, .{ 9, values.len } }) |piece| {
         const some = values[piece[0]..piece[1]];
@@ -1193,6 +1183,8 @@ test "totals: what was taken back was never there" {
 
 test "totals: the text of an extreme is whole wherever it stands, and a short one takes no memory" {
     const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
     inline for (.{ false, true }) |is_max| {
         const Total = ExtremeBytes(is_max);
         const most = Total.most_here;
@@ -1200,32 +1192,30 @@ test "totals: the text of an extreme is whole wherever it stands, and a short on
         for (&room, 0..) |*byte, i| byte.* = @intCast(i);
         // It moves from one of these to the other each time, as it does with the record of its group.
         var kept: [2]Total = @splat(.{});
-        defer for (&kept) |*one| one.deinit(t.allocator);
         var longest: usize = 0;
         for ([_]usize{ 1, most, 5, most, most + 1, 2, most, most + 1, room.len, most }, 0..) |len, i| {
             errdefer std.debug.print("{d} bytes, max: {}\n", .{ len, is_max });
             const text = room[0..len];
             text[0] = @intCast(if (is_max) 100 + i else 100 - i); // further out than all before it
             longest = @max(longest, len);
-            const a = if (longest <= most) t.failing_allocator else t.allocator;
+            const a = if (longest <= most) t.failing_allocator else arena.allocator();
             try kept[i % 2].add(a, text);
             const total = &kept[1 - i % 2];
             total.* = kept[i % 2];
             kept[i % 2] = .{};
             try t.expectEqualStrings(text, (try total.value()).?.bytes);
-            try t.expect(if (longest <= most) total.apart() == 0 else total.apart() >= longest);
-            try expectSent(Total, total);
+            try expectSent(Total, total, arena.allocator());
         }
         var empty: Total = .{};
         try t.expectEqual(null, try empty.value());
         try empty.add(t.failing_allocator, "");
         try t.expectEqualStrings("", (try empty.value()).?.bytes);
-        try expectSent(Total, &empty);
+        try expectSent(Total, &empty, arena.allocator());
     }
 }
 
 /// Sent to another program a text is the same, and who takes it from there has one of its own.
-fn expectSent(comptime Total: type, total: *const Total) !void {
+fn expectSent(comptime Total: type, total: *const Total, a: Allocator) !void {
     const t = std.testing;
     var out: wire.Out = .{ .a = t.allocator };
     defer out.bytes.deinit(t.allocator);
@@ -1233,16 +1223,16 @@ fn expectSent(comptime Total: type, total: *const Total) !void {
     var in: wire.In = .{ .left = out.bytes.items, .brief = t.failing_allocator, .share = 0 };
     const lent: Total = try .received(total.sent(), &in);
     try t.expectEqual(0, in.left.len);
-    try t.expectEqual(0, lent.apart());
     var own: Total = .{};
-    defer own.deinit(t.allocator);
-    try own.merge(t.allocator, &lent);
+    try own.merge(a, &lent);
     @memset(out.bytes.items, 0xaa);
     try t.expectEqualStrings((try total.value()).?.bytes, (try own.value()).?.bytes);
 }
 
 test "totals: of two values, the same one is further out as in an extreme" {
     const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
     var random: std.Random.DefaultPrng = .init(4);
     const r = random.random();
     inline for (comptime std.enums.values(Keep)) |keep| if (comptime @backingInt(keep) >= @backingInt(Keep.min_bool) and @backingInt(keep) <= @backingInt(Keep.max_bytes)) {
@@ -1252,10 +1242,9 @@ test "totals: of two values, the same one is further out as in an extreme" {
             var values: [3]T = undefined;
             for (&values) |*x| x.* = oneOf(T, r);
             var want: Of(keep) = .{};
-            defer if (T == c.Text) want.deinit(t.allocator);
             var got = values[0];
             for (values) |x| {
-                try want.add(t.allocator, x);
+                try want.add(arena.allocator(), x);
                 if (further(is_max, T, x, got)) got = x;
             }
             const lane = comptime for (std.enums.values(c.Lane)) |lane| {

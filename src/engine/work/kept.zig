@@ -669,10 +669,15 @@ pub const Texts = struct {
             own.open = own.used - 1;
             own.left = block;
         }
-        const to = own.left[0..text.len];
+        const to = own.take(text.len);
         @memcpy(to, text);
-        own.left = own.left[text.len..];
         return to;
+    }
+
+    /// So many bytes of what `makeRoom` has made room for.
+    pub fn take(own: *Texts, len: usize) []u8 {
+        defer own.left = own.left[len..];
+        return own.left[0..len];
     }
 
     /// The chunk is full. What the open block has left goes back if no text has to move for that.

@@ -760,7 +760,7 @@ pub const Part = struct {
     records: [record_count]std.ArrayList(u64) = @splat(.empty),
     /// By group: a bit for each key that is NULL. Empty as long as none is, and then nobody needs to look.
     nulls: std.ArrayList(u64) = .empty,
-    /// The text keys, unless it `borrows` them from someone who keeps them for as long.
+    /// The text keys, unless it `borrows` them from someone who keeps them for as long, and the long texts of extremes.
     texts: Texts = .{},
     borrows: bool = false,
     /// Of each group's first row, if the layout says so.
@@ -1599,7 +1599,8 @@ pub const Part = struct {
         try part.findSome(other, which, groups);
         // Those of DISTINCT calls are all empty until every pair is there once.
         for (part.layout.totals, 0..) |own, of| switch (own.keep) {
-            inline else => |keep| for (groups, 0..) |group, i| try part.mergeTotal(keep, of, group, other, which.at(i)),
+            inline else => |keep| for (groups, 0..) |group, i|
+                try part.mergeTotal(keep, of, group, other.total(keep, of, which.at(i))),
         };
     }
 
@@ -1870,6 +1871,25 @@ pub const Part = struct {
         return @ptrCast(part.field(part.layout.totals[which].in).in(group));
     }
 
+    /// Where a total has what isn't in its record. That of an extreme is a text, and goes back with all others.
+    inline fn roomFor(part: *Part, comptime keep: totals_of.Keep) Allocator {
+        return switch (keep) {
+            .min_bytes, .max_bytes => .{ .ptr = part, .vtable = &.{
+                .alloc = makeText,
+                .resize = Allocator.noResize,
+                .remap = Allocator.noRemap,
+                .free = Allocator.noFree,
+            } },
+            else => part.a,
+        };
+    }
+
+    fn makeText(ctx: *anyopaque, bytes: usize, _: std.mem.Alignment, _: usize) ?[*]u8 {
+        const part: *Part = @ptrCast(@alignCast(ctx));
+        part.texts.makeRoom(part.a, bytes, part.layout.least) catch return null;
+        return part.texts.take(bytes).ptr;
+    }
+
     /// Each lane of `arg` (and `arg2` for `arg_min`/`arg_max`) goes to one total of its group. Without an argument every row counts.
     pub fn fold(part: *Part, which: usize, groups: []const u32, lanes: rows.Lanes, arg: ?c.Column, arg2: ?c.Column, base: c.Position) !void {
         switch (part.layout.totals[which].keep) {
@@ -1888,7 +1908,7 @@ pub const Part = struct {
         const kept = part.field(part.layout.totals[which].in);
         for (groups, 0..) |group, i| if (from.at(i)) |x| {
             const into: *totals_of.Of(keep) = @ptrCast(kept.in(group));
-            try into.add(part.a, x);
+            try into.add(part.roomFor(keep), x);
         };
     }
 
@@ -1908,7 +1928,7 @@ pub const Part = struct {
                 while (from < lanes.each.len) : (from += step) {
                     const some: rows.Lanes = .{ .each = lanes.each[from..@min(from + step, lanes.each.len)], .run = lanes.run };
                     switch (Block(Arg).of(arg orelse .{ .data = .omitted }, some)) {
-                        inline else => |values| try kept.addAll(part.a, values.present(&buffer)),
+                        inline else => |values| try kept.addAll(part.roomFor(keep), values.present(&buffer)),
                     }
                 }
             },
@@ -1930,7 +1950,7 @@ pub const Part = struct {
                 for (values, column.times) |x, times| if (@hasDecl(Total, "addTimes"))
                     try kept.addTimes(part.a, x, times)
                 else if (times > 0)
-                    try kept.add(part.a, x);
+                    try kept.add(part.roomFor(keep), x);
             },
             else => return error.UnexpectedCounts,
         }
@@ -1940,23 +1960,22 @@ pub const Part = struct {
     pub fn merge(part: *Part, which: usize, groups: ?[]const u32, lanes: rows.Lanes, other: *const Part, first: usize) !void {
         switch (part.layout.totals[which].keep) {
             inline else => |keep| for (lanes.each, 0..) |lane, i| {
-                try part.mergeTotal(keep, which, if (groups) |of| of[i] else 0, other, first + lane);
+                try part.mergeTotal(keep, which, if (groups) |of| of[i] else 0, other.total(keep, which, first + lane));
             },
         }
     }
 
-    /// Add what a group of another part has come to, in one total.
-    inline fn mergeTotal(
+    /// Add what some rows of a group have come to somewhere else, in one total. Whoever has that, only the part knows where
+    /// its own total has what isn't in the record.
+    pub inline fn mergeTotal(
         part: *Part,
         comptime keep: totals_of.Keep,
         which: usize,
         group: usize,
-        other: *const Part,
-        theirs: usize,
+        more: *const totals_of.Of(keep),
     ) !void {
         const into = part.total(keep, which, group);
-        const more = other.total(keep, which, theirs);
-        if (!@hasDecl(totals_of.Of(keep), "extraBytes")) return into.merge(part.a, more);
+        if (!@hasDecl(totals_of.Of(keep), "extraBytes")) return into.merge(part.roomFor(keep), more);
         const before = into.extraBytes();
         try into.merge(part.a, more);
         adjustExtraBytes(&part.extra_bytes, before, into.extraBytes());
@@ -2148,7 +2167,7 @@ pub const Part = struct {
                     // They stand far apart, as in `takeAll`.
                     if (i + 8 < groups.len) part.fetch(groups[i + 8]);
                     const x = if (Arg != void) distinct.valueOf(lane, .{ .hash = hash, .rest = rest }, part.hashOf(group));
-                    try part.total(keep, which, group).add(part.a, x);
+                    try part.total(keep, which, group).add(part.roomFor(keep), x);
                 }
             },
         };

@@ -76,7 +76,8 @@ python3 tools/joins_suite/differential.py --zpq zig-out/bin/zpq --seeds 1-12 --q
 | globfk | multi-file probe grouped by its FK or the build key, including HAVING, ordering and pagination |
 | late | ORDER BY with LIMIT over a joined table of more than 16,384 rows whose texts can wait for the last rows; a few keys are there twice, and a third table keeps one row of such a pair |
 | types | files of one table that store a column as INTEGER, BIGINT and UBIGINT, where some values are past the BIGINT maximum |
+| fails | a join whose right-hand key fails for some rows, beside joins, EXISTS and IN that leave few rows or none |
 
-`late` and `types` run at 1, 2, 4 and 16 workers. If the answer or the error changes with that, the outcome is `wrong`.
+`late`, `types` and `fails` run at 1, 2, 4 and 16 workers, and `fails` with `--scan-all` too. If the answer or the error changes with that, the outcome is `wrong`.
 
 Tables go under `--dir`, or `$ZPQ_TEST_PARQUET_DIR/joins-differential` when that isn't given. They are removed afterwards unless you pass `--keep`. The last line is the score, and above it is a table of classes by shape.

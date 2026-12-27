@@ -254,7 +254,7 @@ fn planFrom(
         const other, const belief = unlike;
         const columns: []const c.ColumnId = switch (belief.by) {
             .keys => |its| try arena.dupe(c.ColumnId, &.{its.column}),
-            .keys_held => |its| its,
+            .keys_held => |its| its.columns,
             else => &.{},
         };
         if (columns.len > 0 and !p.isApart(belief.source, columns)) {
@@ -2979,6 +2979,11 @@ const Planner = struct {
         for (one.steps.items) |before| {
             const op = p.stepAt(before).op;
             if (p.canFail(op) or p.strict and isOfJoin(op)) return true;
+            // A key of the table that it looks in may have failed already. It says so once a row gets there.
+            if (op == .probe) switch (p.stepAt(op.probe.held()).op) {
+                inline .build, .keys => |table| for (table.keys) |key| if (p.programs.canFail(key)) return true,
+                else => {},
+            };
         }
         return false;
     }

@@ -9,6 +9,8 @@
 - Where some files of a table store a column as UBIGINT and others as BIGINT, a value past the BIGINT maximum is an error.
   In a query with a join, `IN (SELECT ...)` or `EXISTS`, the number of workers could decide whether zpq reported it. Now
   it always does.
+- `a JOIN b ON a.k = 1 // b.k` is an error where `b.k` is 0. If the query also had another join, `IN (SELECT ...)` or
+  `EXISTS` that no row of `a` passed, zpq gave an empty result. Now it reports the error.
 
 ## 0.7.0 — 2026-12-27
 

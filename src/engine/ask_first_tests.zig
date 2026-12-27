@@ -161,6 +161,8 @@ test "ask first: whether a query fails doesn't go by who is asked first" {
     const o = " FROM $l JOIN $o ON l.k = o.v ";
     const c_ = "JOIN $c ON c.k = o.k ";
     const some = "WHERE c.v = 1";
+    const failed = "$c ON l.k = 1 // (c.v - 2) ";
+    const late = "(SELECT * FROM $o WHERE v > 4) o ";
     for ([_]struct { []const u8, ?usize }{
         // On the way from there to here.
         .{ "SELECT x.v FROM (SELECT l.v, o.k" ++ o ++ "LEFT JOIN (SELECT * FROM $l) e ON e.k = o.v AND 1 // (o.v - 6) < e.v) x " ++
@@ -168,6 +170,14 @@ test "ask first: whether a query fails doesn't go by who is asked first" {
         .{ "SELECT x.w FROM (SELECT 1 // (o.v - 6) AS w, o.k" ++ o ++ ") x JOIN $c ON c.k = x.k " ++ some, null },
         // In the key itself. Then there is another form of the query too, and none asks.
         .{ "SELECT l.v FROM $l JOIN $o ON l.k = o.v + 1 // (o.v - 6) JOIN $c ON c.k = o.k " ++ some, null },
+        // The other side of a join has failed, and whoever gets there hears of it. What comes later may leave nobody out
+        // before that, though `o` has a partner for none of them.
+        .{ "SELECT l.v FROM $l JOIN " ++ failed ++ "JOIN " ++ late ++ "ON o.k = l.k AND o.v = l.v", null },
+        .{ "SELECT l.v FROM $l LEFT JOIN " ++ failed ++ "JOIN " ++ late ++ "ON o.k = l.k AND o.v = l.v", null },
+        .{ "SELECT l.v FROM $l JOIN " ++ failed ++ "JOIN $o ON o.k = l.k WHERE o.v > 4", null },
+        .{ "SELECT l.v FROM $l JOIN " ++ failed ++
+            "WHERE EXISTS (SELECT 1 FROM $o WHERE o.k = l.k AND o.v = l.v)", null },
+        .{ "SELECT l.v FROM $l LEFT JOIN " ++ failed ++ "WHERE l.k IN (SELECT k FROM $o WHERE v > 4)", null },
         // Before the row is held it has failed all the same.
         .{ "SELECT l.v FROM $l JOIN (SELECT * FROM $o WHERE 1 // (v - 6) < 9) o ON l.k = o.v " ++ c_ ++ some, null },
         // After `c` nobody comes to that row. A condition of an inner join that can fail comes after all of them.

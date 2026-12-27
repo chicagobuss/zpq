@@ -18,9 +18,11 @@ Shapes (pick with --shapes; default all):
   late         ORDER BY ... LIMIT over a joined table of more than 16,384 rows, whose texts can wait for the last rows,
                with a few keys that are there twice and a third table that keeps one row of such a pair
   types        files of one table with INTEGER, BIGINT and UBIGINT, where some values have no place in a BIGINT
+  fails        a join whose right-hand key fails for some rows (a division, a cast), beside other joins, EXISTS and IN
+               that leave few rows or none, and a condition that can fail on a table with keys of two columns
 
-`late` and `types` run at 1, 2, 4 and 16 workers. All have to say the same, be it an answer or an error, also where
-DuckDB refuses the query.
+`late`, `types` and `fails` run at 1, 2, 4 and 16 workers, and `fails` with --scan-all too. All have to say the same, be
+it an answer or an error, also where DuckDB refuses the query.
 
 Usage:
   python3 tools/joins_suite/differential.py --zpq zig-out/bin/zpq [--duckdb PATH] [--seeds 1-12] [--queries 40]
@@ -38,8 +40,9 @@ import common  # noqa: E402
 STRS = ['', 'a', 'A', 'ab', 'abc', 'abd', 'a ', ' a', 'key', 'key0', 'key00', 'key000', 'key1', 'kéy', 'kéy0',
         'ключ', 'ключи', '日本', '日本語', 'ß', 'ss', 'é', 'é', 'emoji😀', 'emoji😀😀']  # é and é: NFC vs NFD
 SHAPES = ['inner', 'star', 'snow', 'left', 'semi', 'semidup', 'anti', 'derived', 'nullpay', 'strkey', 'composite',
-          'self', 'rows', 'exists', 'globfk', 'late', 'types']
-JOBS = {'late': [1, 2, 4, 16], 'types': [1, 2, 4, 16]}
+          'self', 'rows', 'exists', 'globfk', 'late', 'types',
+          'fails']
+JOBS = {'late': [1, 2, 4, 16], 'types': [1, 2, 4, 16], 'fails': [1, 2, 4, 16]}
 
 
 def lit(s):
@@ -321,6 +324,28 @@ def queries(seed, p, T, count, shapes):
                 f"{O} o WHERE {r.choice(['', 'NOT '])}EXISTS (SELECT 1 FROM {C} c WHERE c.k = o.k AND {g})",
                 f"'{T}/big.parquet' l LEFT JOIN {O} o ON l.tk = o.v AND o.k IN (SELECT k FROM {C} c WHERE {g})",
             ])
+        elif shape == 'fails':
+            # The keys of the last table that is asked have a partner for few rows or none.
+            few = r.choice(['g3 = 1', 'g3 < 3', 'pk3 < 0', f"pk3 > {p['lo'] + p['nd'] // 2}"])
+            last = r.choice([
+                f'JOIN (SELECT * FROM {S} WHERE {few}) s ON f.fk2 = s.pk3 AND f.q = s.g3',
+                f'JOIN (SELECT * FROM {S} WHERE {few}) s ON f.q = s.pk3 AND f.dup = s.g3',   # hardly ever has a partner
+                f'JOIN (SELECT * FROM {S} WHERE {few}) s ON f.q = s.pk3',
+                f'WHERE EXISTS (SELECT 1 FROM {S} s WHERE f.q = s.pk3 AND f.dup = s.g3)',
+                f'WHERE f.q IN (SELECT pk3 FROM {S})',
+                f'JOIN (SELECT * FROM {S} WHERE {few}) s ON f.fk2 = s.pk3',
+                f'WHERE EXISTS (SELECT 1 FROM {S} s WHERE f.fk2 = s.pk3 AND f.q = s.g3 AND {few})',
+                f'WHERE f.fk2 IN (SELECT pk3 FROM {S} WHERE {few})',
+            ])
+            zero = r.choice([0, 6, 99])   # some row has 0, most tables have 6, none has 99
+            key = r.choice([f'd.pk + 0 // (d.w - {zero})', f"CAST(CASE WHEN d.w = {zero} THEN 'none' ELSE d.pk::VARCHAR END AS BIGINT)"])
+            join = r.choice(['JOIN', 'LEFT JOIN'])
+            sql = f'SELECT count(*) AS n, sum(f.v) AS sv FROM {F} f ' + r.choice([
+                f'{join} {D} d ON f.fk = {key} {last}',
+                f'{join} {D} d ON f.fk = {key} {last}',
+                f'JOIN (SELECT * FROM {D} WHERE grp > {r.randint(0, 3)}) e ON f.fk = e.pk AND f.q = e.grp '
+                f'JOIN {D} d ON e.pk = {key} WHERE 1 // (e.w - {r.choice([6, 99])}) < 9',
+            ])
         else:  # exists
             form = r.choice(['exists', 'not-exists', 'not-in', 'in', 'exists-cond', 'not-exists-str', 'both', 'bare', 'in-join',
                              'named', 'implicit'])
@@ -403,11 +428,14 @@ def main():
             if q['shape'] in JOBS:   # an answer must not go by the number of workers, nor may whether there is one
                 said = {j: (z['rc'], z['out'], common.first_line(z['err'])) for j in JOBS[q['shape']]
                         for z in [common.run_zpq(args.zpq, q['sql'], threads=j, timeout=args.timeout)]}
+                if q['shape'] == 'fails':
+                    z = common.run_zpq(args.zpq, q['sql'], timeout=args.timeout, extra=['--scan-all'])
+                    said['--scan-all'] = (z['rc'], z['out'], common.first_line(z['err']))
                 if len(set(said.values())) > 1:
                     total['wrong'] += 1
                     by_shape[q['shape']]['wrong'] += 1
-                    fails.append(dict(q, seed=seed, cls='wrong', detail='goes by the number of workers'))
-                    print(f"WRONG  {q['id']} goes by the number of workers\n  {q['sql']}", flush=True)
+                    fails.append(dict(q, seed=seed, cls='wrong', detail='goes by the workers or by --scan-all'))
+                    print(f"WRONG  {q['id']} goes by the workers or by --scan-all\n  {q['sql']}", flush=True)
                     continue
             if d['rc'] != 0:
                 duck_err += 1

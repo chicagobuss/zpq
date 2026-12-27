@@ -22,7 +22,7 @@ pub const Belief = struct {
         filter: struct { implied: bool, pruning: c.ReadPlan.Pruning },
         /// The keys that a join holds, asked for by the read. A row that has none never comes to a join before that one,
         /// so nothing fails on it there.
-        keys_held: []const c.ColumnId,
+        keys_held: struct { columns: []const c.ColumnId, of: []const Made },
         best_first: c.BestFirst,
         first_rows: c.ReadPlan.FirstRows,
     };
@@ -77,7 +77,9 @@ fn of(arena: std.mem.Allocator, programs: *const Programs, attempt: c.Attempt) !
             if (by) |one| try all.append(arena, .{ .source = read.source, .by = one }) else found = true;
         }
         for (read.tests) |its| {
-            if (!its.seen) try all.append(arena, .{ .source = read.source, .by = .{ .keys_held = its.columns } }) else found = true;
+            if (!its.seen) try all.append(arena, .{ .source = read.source, .by = .{
+                .keys_held = .{ .columns = its.columns, .of = try tables.made(its.held) },
+            } }) else found = true;
         }
         if (read.filter) |its| if (!found or its.implied) {
             try all.append(arena, .{ .source = read.source, .by = .{ .filter = .{

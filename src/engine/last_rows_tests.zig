@@ -191,9 +191,8 @@ fn run(a: std.mem.Allocator, sql: []const u8, how: How) !Ran {
 }
 
 /// All by which the reads of an attempt leave rows out, or don't look at them again, because of what a footer says, and
-/// which tables with rows are asked before others are held. Two forms of a query with the same have the same rows, whatever
-/// the footers say. The keys that have been found before
-/// aren't asked of the footers.
+/// which tables are asked by a read or before others are held. Two forms of a query with the same have the same rows and
+/// errors, whatever the footers say. The keys that have been found before aren't asked of the footers.
 pub fn trusted(a: std.mem.Allocator, attempt: c.Attempt) ![]const u8 {
     var lines: std.ArrayList([]const u8) = .empty;
     for (attempt.steps) |step| if (step.op == .read) {
@@ -209,6 +208,17 @@ pub fn trusted(a: std.mem.Allocator, attempt: c.Attempt) ![]const u8 {
             .positions => {},
             .any => |sides| try lines.append(a, try std.fmt.allocPrint(a, "{d} in one of {any}\n", .{ from, sides })),
             .scalar_cmp => |one| try lines.append(a, try std.fmt.allocPrint(a, "{d}.{d} {t} a value\n", .{ from, one.column.index(), one.op })),
+        };
+        for (plan.tests) |one| if (!one.seen) {
+            var conditions: usize = 0;
+            for (attempt.phases) |phase| if (phase.into == one.held) for (phase.arms) |arm| for (arm.steps) |id| {
+                const op = attempt.steps[id.index()].op;
+                conditions += @intFromBool(op == .rows and op.rows.filter != null);
+            };
+            try lines.append(
+                a,
+                try std.fmt.allocPrint(a, "{d} asks with {any} for what {d} conditions left\n", .{ from, one.columns, conditions }),
+            );
         };
         if (plan.filter) |filter| if (filter.implied) try lines.append(a, try std.fmt.allocPrint(a, "{d} is cut as its filter asks\n", .{from}));
         if (plan.best_first) |best| {

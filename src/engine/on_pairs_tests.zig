@@ -715,6 +715,30 @@ test "on pairs: of the many others that a row is compared with, those before a b
 
 const hard = "a.id = b.id AND a.x = CAST(b.s AS INT) AND a.id // b.n > 0";
 
+test "on pairs: a read asks for the same keys in both forms, or in none" {
+    var tables: Tables = try .init();
+    defer tables.deinit();
+    const a = tables.arena.allocator();
+    // On pairs the last condition is asked before `a` is held, so that has other rows than in the usual form.
+    const first = "SELECT a.id, b.g FROM $b JOIN (SELECT * FROM $a WHERE g > 9) a ON a.id = b.id AND a.g = b.g ";
+    for ([_]struct { []const u8, usize }{
+        .{ first ++ "JOIN $d ON a.id = 1 // d.id WHERE 1 // a.n > 0", 0 },
+        .{ first ++ "JOIN $d ON a.id = 1 // d.id", 1 },
+    }) |case| {
+        const text, const asked = case;
+        errdefer std.debug.print("{s}\n", .{text});
+        var q: query.Query = undefined;
+        try q.init(t.allocator, try tables.sql(text, .CAST), .{ .workers = 1 }, null, null);
+        defer q.deinit();
+        const at = for (q.plan.attempts, 0..) |one, i| {
+            if (one.on_pairs) break i;
+        } else return error.NoForm;
+        const usual = try last_rows_tests.trusted(a, q.plan.attempts[at - 1]);
+        try t.expectEqualStrings(usual, try last_rows_tests.trusted(a, q.plan.attempts[at]));
+        try t.expectEqual(asked, std.mem.count(u8, usual, "asks with"));
+    }
+}
+
 test "on pairs: made-up joins end the same way for every output, also if a footer isn't true" {
     var with_form: usize = 0;
     var answered: usize = 0;

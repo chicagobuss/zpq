@@ -189,6 +189,10 @@ versions. Its steady runs took about 2.2 s with a build a few hours older, again
   a DOUBLE in both versions, and the number isn't rounded there.
   Large integers and DECIMALs compared with a FLOAT now round to FLOAT once, as in DuckDB; 0.6.4 rounded through DOUBLE
   first, which could pick the neighbouring FLOAT near a midpoint.
+  FLOAT arithmetic as a join key is refused with `FloatArithmeticComparison` and exit 2, as it already was in WHERE:
+  `a.x + 1 = b.x`, or a key that a subquery computes, such as `CAST(price * 100 AS BIGINT)` or
+  `count(DISTINCT x + 1)`. SQL rounds each step to FLOAT. 0.6.4 joined some such keys in DOUBLE, which could match
+  other rows. To compute in DOUBLE, write `CAST(price AS DOUBLE) * 100`.
 - **Column types in Parquet results.** The keys of `ROLLUP`, `CUBE` and `GROUPING SETS` keep their column's type. 0.6.4
   wrote INT8, INT16 and INT32 keys as INT64. Arithmetic on a CSV file's decimal numbers gives a smaller precision: for a
   column with 1.2 and 1.3, `x * 2` is DECIMAL(12,1), where 0.6.4 wrote DECIMAL(28,1).

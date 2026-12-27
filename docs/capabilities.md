@@ -33,8 +33,11 @@ exponent (`1e2`, `1e-2`), and digit-separator (`1_000`, `1_000.5`) numeric liter
 (including integer comparisons, `IN`, and `BETWEEN`), window `ORDER BY`, and `--select`/`--aggregate` fragments. A number with an exponent, or
 with a point and more than 38 digits, is a DOUBLE, as in DuckDB; any other is an integer or a DECIMAL. A FLOAT column
 compares with a DOUBLE as it is (`f = 1e-1` finds no FLOAT 0.1) and with any other number in FLOAT (`f = 0.1` finds it);
-one DOUBLE in an `IN` list or a `BETWEEN` makes the whole of it DOUBLE. A FLOAT16 column compares as a FLOAT does,
-unless a set operation combines it with integers or DOUBLEs, which makes it a DOUBLE.
+one DOUBLE in an `IN` list or a `BETWEEN` makes the whole of it DOUBLE. A FLOAT16 column compares as a FLOAT only when
+the column itself (or `min`/`max` of it) stands beside a constant (`=`, `IN`, `BETWEEN`), unless a set operation
+combines it with integers or DOUBLEs; as a join key, beside a subquery, or in any expression (`abs(h)`,
+`min(h) + 16777216`, `h = col`) it is a DOUBLE, where DuckDB reads a FLOAT, so a value that equals it only after
+rounding to FLOAT (such as `1.5` beside `1.50000001`) does not match.
 `--filter` rounds every number to FLOAT beside a FLOAT, and none beside a FLOAT16.
 A typed literal compares with a column of its own kind: DATE and TIMESTAMP with DATE and TIMESTAMP columns (a TIMESTAMP against a DATE keeps its time of
 day, as DuckDB compares them as TIMESTAMPs), DECIMAL with a numeric column. Against any other column it is refused
@@ -57,8 +60,9 @@ In SQL a WHERE comparison may also set two expressions against each other (`l_co
 `l_extendedprice * (1 - l_discount) > 50000`, `abs(a - 25) < z`). Numbers of any lane compare exactly unless one side is
 DOUBLE, strings byte by byte, and dates and times only with those of the same type and unit, never with a number
 (`TypeMismatch`; `epoch_us(ts)` is a TIMESTAMP's number). A FLOAT column, or abs, coalesce, least,
-greatest, floor, ceil or CASE of FLOATs alone, compares as FLOAT; FLOAT arithmetic (`f + i`, `round(f)`) is refused,
-since SQL rounds each of its steps to FLOAT and zpq computes in DOUBLE. A row where either side is NULL passes neither
+greatest, floor, ceil or CASE of FLOATs alone, compares as FLOAT; FLOAT arithmetic (`f + i`, `round(f)`), or an
+aggregate or window value over it, is refused in comparisons, join keys, and subqueries (`FloatArithmeticComparison`,
+exit 2), since SQL rounds each of its steps to FLOAT and zpq computes in DOUBLE (cast the FLOAT column to DOUBLE first). A row where either side is NULL passes neither
 the comparison nor its NOT. A side is evaluated only over the rows earlier conjuncts kept, so `z > 0 AND b / z > 3`
 divides no zero. Row-group and page statistics prune `AND` conjuncts and `OR` disjunctions (`a < 10 OR a > 999`, `a NOT BETWEEN 10 AND 999`, `(a = 1 AND b = 11) OR (a = 1002 AND b = 52)`, `a < 2 OR a IS NULL`) whenever every branch constrains readable columns and no earlier expression step can fail on a row (`--scan-all` disables pruning and gives identical results and errors). Statistics still do not prune general two-expression comparisons such as `a - b < 10`. IN and BETWEEN also take a computed left side, as in
 `substring(phone, 1, 2) IN ('13', '31')`, and in SQL, `IN` list members, `BETWEEN` bounds, searched `CASE` conditions and aggregate `FILTER` clauses can compare columns and expressions. `LIKE` / `ILIKE` patterns, simple `CASE c WHEN v` values and `--filter` flags still require literals.
@@ -71,7 +75,9 @@ than once on both sides, joins may close a cycle, and `ON` takes any condition: 
 
 An equality between the two sides is looked up in a hash table. Its two sides may be integers, DECIMALs, FLOAT or DOUBLE in any
 combination but FLOAT with DECIMAL (write `CAST(f AS DOUBLE)`), two texts or BLOBs (compared by their bytes), or two
-values of one other type: BOOLEAN, DATE, TIME, TIMESTAMP or UUID.
+values of one other type: BOOLEAN, DATE, TIME, TIMESTAMP or UUID. A key computed by FLOAT arithmetic (or an aggregate or
+window value over it, such as `a.x + 1 = b.x`) is refused (`FloatArithmeticComparison`, exit 2): write
+`CAST(a.x AS DOUBLE) + 1` to join in DOUBLE.
 Other pairs are refused as `JoinKeyTypeMismatch` (exit 2), such as a number with a text or a DATE with a TIMESTAMP: cast one side.
 Some pairs can be compared but not looked up: TIMESTAMP with TIMESTAMP WITH TIME ZONE or INT96, TIMEs in two units, BOOLEAN with a
 number, FLOAT with DECIMAL, and UUID with a BLOB of its 16 bytes. Beside another equality, zpq compares them for each pair of rows that agrees in that one. Alone they

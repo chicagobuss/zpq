@@ -246,22 +246,24 @@ fn planFrom(
     try quick.appendSlice(arena, later.items);
     try spare.append(arena, usual);
     var planned = try p.planned(settings, quick.items, spare.items);
-    var same_trust = try planned.sameTrust(&p);
-    if (!same_trust) {
-        p.strict = true;
-        const from = @intFromBool(quick.items[0].root != bound.root);
-        planned = try p.planned(settings, quick.items[from..], spare.items[from..]);
-        same_trust = try planned.sameTrust(&p);
-        if (std.debug.runtime_safety) std.debug.assert(same_trust);
-    }
-    // What a table holds decides which row groups the footers rule out for its keys. So the quicker form may lose no
-    // other rows before they are held than the usual one does.
-    if (!try planned.asksAlike(arena, programs)) {
-        p.asks_first = false;
-        planned = try p.planned(settings, quick.items, spare.items);
-        same_trust = try planned.sameTrust(&p);
-        if (std.debug.runtime_safety) std.debug.assert(same_trust);
-    }
+    // All forms of the query leave out the same, so that one can go on where another has handed out rows. What they don't
+    // have in common, none of them does. If that is more than a cut by the keys of a table, it is the form that goes.
+    var without: usize = 0;
+    var same_trust = false;
+    while (try planned.unlike(&p)) |unlike| {
+        const other, const belief = unlike;
+        if (belief.by == .keys and !p.cutsApart(belief.source, belief.by.keys.column)) {
+            try p.apart.append(arena, .{ .source = belief.source, .column = belief.by.keys.column });
+        } else if (other.root == quick.items[0].root) {
+            without = 1;
+        } else if (!p.strict) {
+            p.strict = true;
+        } else {
+            if (std.debug.runtime_safety) unreachable;
+            break;
+        }
+        planned = try p.planned(settings, quick.items[without..], spare.items[without..]);
+    } else same_trust = true;
     const ways = planned.ways.items;
     const usually = planned.usually;
     const usual_at = for (ways, 0..) |way, i| {
@@ -324,26 +326,23 @@ const Planned = struct {
     attempts: std.ArrayList(c.Attempt) = .empty,
     usually: usize = 0,
 
-    /// Whether each form of the query asks the same tables first, about the same ones. An attempt goes by its form alone
-    /// there (`leavesOut`), so one of each says it for all.
-    fn asksAlike(all: *const Planned, arena: std.mem.Allocator, programs: *const Programs) !bool {
-        for (all.ways.items[1..], all.attempts.items[1..]) |way, one| {
-            if (way.root == all.ways.items[0].root) continue;
-            return trust.asksAlike(arena, programs, all.attempts.items[0], one);
+    /// What the reads of one form leave something out by and those of the usual one don't, or the other way round. One
+    /// attempt of each with free sizes stands for all of it: neither workers nor sizes have a say in that.
+    fn unlike(all: *const Planned, p: *const Planner) !?struct { Way, trust.Belief } {
+        var usual: ?c.Attempt = null;
+        for (all.ways.items, all.attempts.items) |way, one| {
+            if (way.root == p.bound.root and speaksForForm(way, one)) usual = one;
         }
-        return true;
+        for (all.ways.items, all.attempts.items) |way, one| if (way.root != p.bound.root and speaksForForm(way, one)) {
+            if (try trust.unlike(p.arena, p.programs, one, usual.?)) |belief| return .{ way, belief };
+        };
+        return null;
     }
 
-    /// Whether the reads of both forms leave out the same. One attempt of each with free sizes stands for all of it:
-    /// neither workers nor sizes have a say in that.
-    fn sameTrust(all: *const Planned, p: *const Planner) !bool {
-        if (all.usually == all.attempts.items.len) return true;
-        const on_pairs = all.attempts.items[all.usually];
-        return for (all.ways.items[0..all.usually], all.attempts.items[0..all.usually]) |way, one| {
-            // Those that look for some groups first read more, and what they hand out goes by the same.
-            // And those that read again tell the reads no more than the one that keeps the same.
-            if (way.top == null and !one.budget.fixed and !one.reads_again and !try trust.same(p.arena, p.programs, one, on_pairs)) break false;
-        } else true;
+    /// Those that look for some groups first read more, and what they hand out goes by the same. And those that read again
+    /// tell the reads no more than the one that keeps the same.
+    fn speaksForForm(way: Way, one: c.Attempt) bool {
+        return way.top == null and !one.budget.fixed and !one.reads_again;
     }
 };
 
@@ -532,8 +531,9 @@ const Planner = struct {
     /// A join leaves nothing of what comes after it to the footers, nor do its keys. So two forms of a query that don't
     /// do the same in the same join still leave out the same.
     strict: bool = false,
-    /// See `askFirst`.
-    asks_first: bool = true,
+    /// The columns that no cut goes by because of the keys of a table, unless they were found there: not all forms of the
+    /// query would hold the same keys.
+    apart: std.ArrayList(struct { source: c.SourceId, column: c.ColumnId }) = .empty,
     /// By relation, if it is a join: the step that holds its right side.
     held: []?c.StepId = &.{},
     /// By relation, if it is a join: whether others were asked first which rows of its right side they need.
@@ -600,7 +600,7 @@ const Planner = struct {
                 const usual = way.top == null and way.root == spare[spare.len - 1].root;
                 const both = sizes == .free and usual and settings.memory != null and p.readAgain();
                 // Two forms are compared by what they do without reading again. So then there has to be one like that.
-                const at_once = both and p.bound.on_pairs == null and p.isTooLarge();
+                const at_once = both and p.bound.on_pairs == null and p.bound.quicker == null and p.isTooLarge();
                 var crowded: ?usize = null;
                 if (both and !at_once) {
                     const again = try p.arena.dupe(bool, p.again);
@@ -1660,6 +1660,7 @@ const Planner = struct {
         for (from) |one| {
             const target = p.readOf(one) orelse continue;
             if (target.relation != place.relation) continue;
+            if (!seen and place.slot == .column and p.cutsApart(target.op.read.source, place.slot.column.id)) continue;
             const cut: c.Cut = .{ .keys_of = .{ .producer = held, .seen = seen, .at = switch (place.slot) {
                 .column => |own| .{ .column = own.id },
                 .position => .position,
@@ -1667,6 +1668,13 @@ const Planner = struct {
             target.inputs = try std.mem.concat(p.arena, c.StepId, &.{ target.inputs, &.{held} });
             target.op.read.cuts = try std.mem.concat(p.arena, c.Cut, &.{ target.op.read.cuts, &.{cut} });
         }
+    }
+
+    /// See `apart`.
+    fn cutsApart(p: *const Planner, source: c.SourceId, column: c.ColumnId) bool {
+        return for (p.apart.items) |its| {
+            if (its.source == source and its.column == column) break true;
+        } else false;
     }
 
     /// Tell the read of `from` that it can ask for `keys`, columns of relation `id`, in place of the step `probe`.
@@ -1706,7 +1714,7 @@ const Planner = struct {
         const relation = p.relationAt(id);
         const join = relation.does.join;
         // The form for keys that can fail asks in other places, and the two have to leave out the same.
-        if (p.scan_all or p.bound.on_pairs != null or !p.asks_first) return;
+        if (p.scan_all or p.bound.on_pairs != null) return;
         if (!join.rightMayLoseRows() or p.joinCanFail(join)) return;
         const own = relation.inputs[1];
         // What is read once more for the last rows has to show all rows that it has for them (`last_rows.zig`).

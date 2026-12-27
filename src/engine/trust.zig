@@ -8,7 +8,7 @@ const c = @import("contract.zig");
 const Programs = @import("meaning/programs.zig").Programs;
 
 /// One thing that the read of a source leaves something out by.
-const Belief = struct {
+pub const Belief = struct {
     source: c.SourceId,
     by: By,
 
@@ -43,50 +43,18 @@ const Made = union(enum) {
     const Leaves = enum { matches, all, there, not_there, not_in };
 };
 
-/// Whether both attempts leave out the same.
-pub fn same(arena: std.mem.Allocator, programs: *const Programs, one: c.Attempt, other: c.Attempt) !bool {
+/// What only one of the two attempts leaves something out by. Null if they leave out the same.
+pub fn unlike(arena: std.mem.Allocator, programs: *const Programs, one: c.Attempt, other: c.Attempt) !?Belief {
     const wanted = try of(arena, programs, one);
     var left: std.ArrayList(Belief) = .fromOwnedSlice(try of(arena, programs, other));
-    if (wanted.len != left.items.len) return false;
     // The steps of the two can come in another order.
     for (wanted) |belief| {
         const at = for (left.items, 0..) |its, i| {
             if (alike(belief, its)) break i;
-        } else return false;
+        } else return belief;
         _ = left.orderedRemove(at);
     }
-    return true;
-}
-
-/// Whether the tables that have asked others before they hold a row come about alike in both attempts.
-pub fn asksAlike(arena: std.mem.Allocator, programs: *const Programs, one: c.Attempt, other: c.Attempt) !bool {
-    const wanted = try askers(arena, programs, one);
-    var left: std.ArrayList([]const Made) = .fromOwnedSlice(try askers(arena, programs, other));
-    if (wanted.len != left.items.len) return false;
-    for (wanted) |table| {
-        const at = for (left.items, 0..) |its, i| {
-            if (alike(table, its)) break i;
-        } else return false;
-        _ = left.orderedRemove(at);
-    }
-    return true;
-}
-
-fn askers(arena: std.mem.Allocator, programs: *const Programs, attempt: c.Attempt) ![][]const Made {
-    const tables: Tables = try .init(arena, programs, attempt);
-    var all: std.ArrayList([]const Made) = .empty;
-    for (attempt.phases) |phase| if (attempt.steps[phase.into.index()].op == .build) {
-        const asks = for (phase.arms) |arm| {
-            for (arm.steps) |id| switch (attempt.steps[id.index()].op) {
-                // Only for this is a table with rows asked for nothing but its keys.
-                .probe => |probe| if (probe.does == .keep and attempt.steps[probe.held().index()].op == .build) break,
-                else => {},
-            } else continue;
-            break true;
-        } else false;
-        if (asks) try all.append(arena, try tables.made(phase.into));
-    };
-    return all.items;
+    return if (left.items.len > 0) left.items[0] else null;
 }
 
 fn of(arena: std.mem.Allocator, programs: *const Programs, attempt: c.Attempt) ![]Belief {
@@ -158,7 +126,7 @@ const Tables = struct {
                     .rows => |rows| if (rows.filter) |filter| {
                         try out.append(t.arena, if (t.programs.of(filter).passes_failed) .asked_before else .filter);
                     },
-                    .probe => |probe| try out.append(t.arena, .{ .join = .{
+                    .probe => |probe| if (!t.readAgain(probe.held())) try out.append(t.arena, .{ .join = .{
                         .table = try t.name(&named, probe.held()),
                         .leaves = switch (probe.does) {
                             .pair => |does| if (does.unmatched == .drop) .matches else .all,
@@ -173,6 +141,16 @@ const Tables = struct {
             try out.append(t.arena, .{ .into = its.op });
         }
         return out.items;
+    }
+
+    /// Whether a table is read once more for the last rows of a sort. Each of those finds its own row there, so nothing
+    /// becomes of them that they weren't before.
+    fn readAgain(t: *const Tables, step: c.StepId) bool {
+        for (t.attempt.phases[t.phase_of[step.index()] orelse return false].arms) |arm| {
+            const first = t.attempt.steps[arm.read.index()].op;
+            if (first == .read) for (first.read.cuts) |cut| if (cut == .keys_of and cut.keys_of.seen) return true;
+        }
+        return false;
     }
 
     fn name(t: *const Tables, named: *std.AutoArrayHashMapUnmanaged(c.StepId, void), step: c.StepId) !usize {

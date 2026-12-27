@@ -73,6 +73,7 @@ const tables = [_]files.Table{
         .v = &.{ 1, 2, 3, 3, 4, 5, 6, 1, 1 },
     },
     .{ .name = "c", .k = &.{ 8, 5 * far, 0, 7, 5 * far, 3 * far }, .v = &.{ 2, 1, 1, 1, 1, 2 } },
+    .{ .name = "z", .k = &.{ 0, 0, 0, 0, 0, 0, 0 }, .v = &.{ 1, 2, 3, 4, 5, 6, 7 } },
 };
 
 test "ask first: whoever is about to drop a held row is asked before it is held" {
@@ -178,6 +179,9 @@ test "ask first: whether a query fails doesn't go by who is asked first" {
         .{ "SELECT l.v FROM $l JOIN " ++ failed ++
             "WHERE EXISTS (SELECT 1 FROM $o WHERE o.k = l.k AND o.v = l.v)", null },
         .{ "SELECT l.v FROM $l LEFT JOIN " ++ failed ++ "WHERE l.k IN (SELECT k FROM $o WHERE v > 4)", null },
+        // Rows without a key hear of it as well, also where there are no others.
+        .{ "SELECT z.v FROM $z JOIN $c ON z.k = 1 // (c.v - 2)", null },
+        .{ "SELECT z.v FROM $z WHERE EXISTS (SELECT 1 FROM $c WHERE z.k = 1 // (c.v - 2))", null },
         // Before the row is held it has failed all the same.
         .{ "SELECT l.v FROM $l JOIN (SELECT * FROM $o WHERE 1 // (v - 6) < 9) o ON l.k = o.v " ++ c_ ++ some, null },
         // After `c` nobody comes to that row. A condition of an inner join that can fail comes after all of them.

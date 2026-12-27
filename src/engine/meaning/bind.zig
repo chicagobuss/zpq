@@ -2584,7 +2584,8 @@ const Binder = struct {
     /// `relation` where `node` holds. Infallible conditions push as far down as their columns allow
     /// (past joins, projections, GROUP BY/DISTINCT keys, window PARTITION BY keys, UNION ALL branches,
     /// unbounded ORDER BY, and intermediate filters; stopping at LEFT JOIN null-padded sides, LIMIT/OFFSET,
-    /// floating-point group/partition keys, zero-key aggregates, and shared CTEs). Conditions that can fail
+    /// floating-point group/partition keys, zero-key aggregates, and shared CTEs). Of an OR about both sides of a
+    /// join, what it says of each one is asked there, and all of it above. Conditions that can fail
     /// stay above (see `alsoBelow`), and conditions that land on the same relation merge in written order.
     fn filter(b: *Binder, relation: c.RelationId, node: *Node) !c.RelationId {
         const cond = try b.condition(relation, node);
@@ -2728,7 +2729,19 @@ const Binder = struct {
                     inputs[1] = try b.pushBelow(inputs[1], shifted_node, crossed_fallible, below_scope, depth + 1) orelse try b.attachFilter(inputs[1], shifted_node, null, below_scope);
                     return try b.add(inputs, r.schema, r.does);
                 }
-                return null;
+                // What an OR says of both sides stays here, and what it says of one is asked there too, as any condition
+                // about one side is. If a key of this join can fail, all of it stays above.
+                if (crossed_fallible or j.unique or side != .both or b.programs.joinCanFail(j)) return null;
+                var any = false;
+                for (inputs, [_]Side{ .left, .right }) |*input, one| {
+                    if (one == .right and !j.rightMayLoseRows()) continue;
+                    const part = try b.partOf(node, width, one) orelse continue;
+                    const own = if (one == .left) part else try b.shifted(part, width);
+                    input.* = try b.pushBelow(input.*, own, false, below_scope, depth + 1) orelse try b.attachFilter(input.*, own, null, below_scope);
+                    any = true;
+                }
+                if (!any) return null;
+                return try b.attachFilter(try b.add(inputs, r.schema, r.does), node, null, below_scope);
             },
             .rows => |rp| {
                 if (rp.project) |project| {
@@ -4764,7 +4777,26 @@ const Binder = struct {
         return collect.slots.items;
     }
 
-    fn sideOf(b: *Binder, node: *Node, width: usize) !enum { left, right, both } {
+    /// `a.x OR a.y` of `(a.x AND b.x) OR (a.y AND b.y)`, if `side` is the one of `a`: that is true wherever all of it is.
+    /// Null if one of the branches says nothing of that side alone.
+    fn partOf(b: *Binder, node: *Node, width: usize, side: Side) !?*Node {
+        const branches = try tree.operands(b.arena, lp.LP_OP_OR, node);
+        if (branches.len == 1) return null;
+        const memory = b.programs.parse;
+        var out: ?*Node = null;
+        for (branches) |branch| {
+            var part: ?*Node = null;
+            for (try tree.operands(b.arena, lp.LP_OP_AND, branch)) |one| {
+                if (try b.sideOf(one, width) == side) part = try tree.both(memory, part, try tree.clone(memory, one));
+            }
+            out = try tree.either(memory, out, part orelse return null);
+        }
+        return out;
+    }
+
+    const Side = enum { left, right, both };
+
+    fn sideOf(b: *Binder, node: *Node, width: usize) !Side {
         const read = try b.slots(node);
         if (read.len == 0) return .both;
         if (read[read.len - 1] < width) return .left;

@@ -5999,23 +5999,27 @@ test "plan: a comparison of two columns of one table comes before the joins, and
 }
 
 test "plan: a condition in every branch of an OR stands before it, as a key or for the read" {
-    // The key of a join, as in query 19 of TPC-H. What is left of the branches stays together.
+    // The key of a join, as in query 19 of TPC-H. What the branches say of each table is asked there, and all of it above.
     try expect("SELECT a, name FROM far, dim WHERE (a = k AND b = 'x' AND rate > 1.0) OR (b = 'y' AND a = k AND rate > 2.0)", .{},
         \\0: far (a, b)
         \\1: dim (k, name, rate)
-        \\2: 0, 1 -> inner join on a = k
-        \\3: 2 -> where b = 'x' AND rate > 1.0 OR b = 'y' AND rate > 2.0
-        \\4: 3 -> select a, name
+        \\2: 0 -> where b = 'x' OR b = 'y'
+        \\3: 1 -> where rate > 1.0 OR rate > 2.0
+        \\4: 2, 3 -> inner join on a = k
+        \\5: 4 -> where b = 'x' AND rate > 1.0 OR b = 'y' AND rate > 2.0
+        \\6: 5 -> select a, name
         \\attempt 0: 1 worker, no memory limit
         \\  phase 0
-        \\    from [0] dim (k, name, rate)
-        \\    =>    [1] table of k with name, rate
+        \\    from [0] dim (k, name, rate), any of 2 branches; the filter asks no more than this
+        \\    [1] where rate > 1.0 OR rate > 2.0
+        \\    =>    [2] table of k with name, rate
         \\  phase 1
-        \\    from [2] far (a, b), a only as found in [1], any of 2 branches
-        \\    [3] inner join with [1] on a
-        \\    [4] where b = 'x' AND rate > 1.0 OR b = 'y' AND rate > 2.0
-        \\    [5] select a, name
-        \\    =>    [6] in input order
+        \\    from [3] far (a, b), b one of 2 values, a only as found in [2], any of 2 branches; the filter asks no more than this; asks for the keys of [5] itself
+        \\    [4] where b = 'x' OR b = 'y'
+        \\    [5] inner join with [2] on a
+        \\    [6] where b = 'x' AND rate > 1.0 OR b = 'y' AND rate > 2.0
+        \\    [7] select a, name
+        \\    =>    [8] in input order
         \\
     );
     // Without a join it cuts what is read. Alternatives inside a branch are looked through as well.

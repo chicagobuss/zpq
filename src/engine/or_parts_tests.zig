@@ -1,0 +1,86 @@
+//! An OR about the rows of two tables says something of each one alone, if every branch does. That is asked before the
+//! join, and all of it afterwards. The answer is that of the same condition in a CASE, which nobody takes apart.
+
+const std = @import("std");
+const files = @import("join_order_tests.zig");
+const query = @import("query.zig");
+const t = std.testing;
+
+const Ran = struct { rows: []const u8, asked: usize };
+
+/// The rows, and how many tables of the query are asked a condition before anything else becomes of their rows.
+fn run(a: std.mem.Allocator, sql: []const u8, workers: usize, scan_all: bool) !Ran {
+    var q: query.Query = undefined;
+    try q.init(t.allocator, sql, .{ .workers = workers, .all_workers = true, .scan_all = scan_all }, null, null);
+    defer q.deinit();
+    var asked: usize = 0;
+    for (q.bound.relations) |relation| {
+        if (relation.does != .rows or relation.does.rows.filter == null) continue;
+        asked += @intFromBool(q.bound.relations[relation.inputs[0].index()].does == .source);
+    }
+    var out: std.Io.Writer.Allocating = .init(a);
+    var sink = query.jsonl.Sink.init(q.schema(), &out.writer, null);
+    _ = try q.run(t.allocator, sink.sink());
+    return .{ .rows = out.written(), .asked = asked };
+}
+
+test "or: what it says of one table is asked before the join, and the rows are the same" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // 0 is NULL. Every key is there more than once.
+    const tables = [_]files.Table{
+        .{ .name = "l", .k = &.{ 1, 2, 3, 4, 0, 1, 2, 3, 0, 4 }, .v = &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 } },
+        .{ .name = "o", .k = &.{ 4, 3, 2, 1, 0, 1, 2 }, .v = &.{ 1, 2, 3, 4, 1, 2, 3 } },
+        .{ .name = "p", .k = &.{ 1, 2, 0, 3, 3 }, .v = &.{ 1, 2, 3, 4, 3 } },
+    };
+    const lo = "SELECT l.v, o.v AS w FROM $l JOIN $o ON l.k = o.k WHERE ";
+    const left = "SELECT l.v, o.v AS w FROM $l LEFT JOIN $o ON l.k = o.k WHERE ";
+    const lop = "SELECT l.v, o.v AS w, p.v AS x FROM $l JOIN $o ON l.k = o.k JOIN $p ON p.v = o.v WHERE ";
+    for ([_]struct { []const u8, []const u8, usize }{
+        .{ lo, "l.v < 4 AND o.v = 4 OR l.v > 7 AND o.v = 2", 2 },
+        .{ lo, "(l.v < 4 AND o.v = 4) OR (l.v > 7 AND (o.v = 2 OR o.v = 3) AND l.v > o.v)", 2 },
+        // The sum could be too large for its type, so all of it waits for the rows of the join.
+        .{ lo, "(l.v < 4 AND o.v = 4) OR (l.v > 7 AND (o.v = 2 OR o.v = 3) AND l.v < o.v + 6)", 0 },
+        // A branch without a word about `o`, or one that is about both alone.
+        .{ lo, "l.v < 4 AND o.v = 4 OR l.v > 7", 1 },
+        .{ lo, "l.v < 4 AND o.v = 4 OR l.v = o.v", 0 },
+        .{ lo, "l.v < 4 OR o.v = 4", 0 },
+        // NULL is neither true nor false.
+        .{ lo, "l.k > 1 AND o.v = 2 OR l.k IS NULL AND o.v = 1", 2 },
+        // A NOT stays in one piece, and this one is about both.
+        .{ lo, "NOT (l.v > 3 OR o.v <> 4) OR l.v = 8 AND o.v = 2", 0 },
+        // Of three tables, each branch with two of them or with all.
+        .{ lop, "l.v < 4 AND p.v = 4 OR l.v > 5 AND p.v = 2", 2 },
+        .{ lop, "l.v < 4 AND p.v = 4 AND o.k = 1 OR l.v > 5 AND p.v = 2 AND o.k = 3", 3 },
+        .{ lop, "l.v < 4 AND p.v = 4 AND o.k = 1 OR l.v > 5 AND p.v = 2", 2 },
+        // A row of `l` without a partner has NULL for `o`. Those of `o` all have to be there to see which ones have none.
+        .{ left, "l.v < 4 AND o.v = 4 OR l.v > 4 AND o.v IS NULL", 1 },
+        .{ left, "l.v < 4 AND o.v IS NULL OR l.v > 4 AND o.v IS NULL", 1 },
+    }) |case| {
+        const from, const condition, const asked = case;
+        const whole = try std.fmt.allocPrint(a, "{s}CASE WHEN {s} THEN 1 ELSE 0 END = 1", .{ from, condition });
+        const sql = try std.fmt.allocPrint(a, "{s}{s}", .{ from, condition });
+        errdefer std.debug.print("{s}\n", .{sql});
+        var other: files.Files = try .init(&tables, whole);
+        defer other.deinit();
+        var dir: files.Files = try .init(&tables, sql);
+        defer dir.deinit();
+        const want = try run(a, other.sql, 1, true);
+        try t.expectEqual(0, want.asked);
+        try t.expect(want.rows.len > 0);
+        for ([_]usize{ 1, 3 }) |workers| for ([_]bool{ false, true }) |scan_all| {
+            const got = try run(a, dir.sql, workers, scan_all);
+            try t.expectEqualStrings(want.rows, got.rows);
+            try t.expectEqual(asked, got.asked);
+        };
+    }
+}
+
+test "or: a key that fails still sees every row" {
+    const l: files.Table = .{ .name = "l", .k = &.{ 1, 2, 3 }, .v = &.{ 1, 2, 3 } };
+    const o: files.Table = .{ .name = "o", .k = &.{ 1, 2, 3 }, .v = &.{ 1, 2, 3 } };
+    // The key fails for the third row of `l`, which no branch lets through.
+    const sql = "SELECT l.v FROM $l JOIN $o ON 6 // (l.v - 3) = -o.k WHERE l.v = 1 AND o.v = 3 OR l.v = 2 AND o.v = 1";
+    try files.expectFailure(&.{ l, o }, sql, error.DivisionByZero);
+}

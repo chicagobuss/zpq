@@ -20,9 +20,10 @@ Shapes (pick with --shapes; default all):
   types        files of one table with INTEGER, BIGINT and UBIGINT, where some values have no place in a BIGINT
   fails        a join whose right-hand key fails for some rows (a division, a cast), beside other joins, EXISTS and IN
                that leave few rows or none, and a condition that can fail on a table with keys of two columns
+  ors          an OR above inner and LEFT joins, whose branches speak of one table, of two or of all three
 
-`late`, `types` and `fails` run at 1, 2, 4 and 16 workers, and `fails` with --scan-all too. All have to say the same, be
-it an answer or an error, also where DuckDB refuses the query.
+`late`, `types` and `fails` run at 1, 2, 4 and 16 workers and `ors` at 1 and 4, the last two with --scan-all too. All have
+to say the same, be it an answer or an error, also where DuckDB refuses the query.
 
 Usage:
   python3 tools/joins_suite/differential.py --zpq zig-out/bin/zpq [--duckdb PATH] [--seeds 1-12] [--queries 40]
@@ -41,8 +42,8 @@ STRS = ['', 'a', 'A', 'ab', 'abc', 'abd', 'a ', ' a', 'key', 'key0', 'key00', 'k
         'ключ', 'ключи', '日本', '日本語', 'ß', 'ss', 'é', 'é', 'emoji😀', 'emoji😀😀']  # é and é: NFC vs NFD
 SHAPES = ['inner', 'star', 'snow', 'left', 'semi', 'semidup', 'anti', 'derived', 'nullpay', 'strkey', 'composite',
           'self', 'rows', 'exists', 'globfk', 'late', 'types',
-          'fails']
-JOBS = {'late': [1, 2, 4, 16], 'types': [1, 2, 4, 16], 'fails': [1, 2, 4, 16]}
+          'fails', 'ors']
+JOBS = {'late': [1, 2, 4, 16], 'types': [1, 2, 4, 16], 'fails': [1, 2, 4, 16], 'ors': [1, 4]}
 
 
 def lit(s):
@@ -346,6 +347,20 @@ def queries(seed, p, T, count, shapes):
                 f'JOIN (SELECT * FROM {D} WHERE grp > {r.randint(0, 3)}) e ON f.fk = e.pk AND f.q = e.grp '
                 f'JOIN {D} d ON e.pk = {key} WHERE 1 // (e.w - {r.choice([6, 99])}) < 9',
             ])
+        elif shape == 'ors':
+            about = {'f': ['f.q < 4', 'f.q = 7', 'f.x IS NULL', 'f.v > 500', 'f.id % 3 = 1'],
+                     'd': ['d.grp = 1', 'd.grp IN (0, 3)', 'd.pn IS NULL', 'd.w > 12', "d.ps <> 's1'"],
+                     's': ['s.g3 = 2', 's.pn3 IS NULL', 's.g3 < 2', "s.nm3 LIKE 'z1%'"],
+                     'all': ['f.x < d.w', 'd.grp <> s.g3', 'f.q = s.g3', '1 // (d.w + 1) < f.q']}
+            branch = lambda: ' AND '.join(r.choice(about[t]) for t in r.choice(
+                [['f', 'd'], ['d', 's'], ['f', 'd', 's'], ['f', 'd', 's'], ['f', 'f', 's'], ['d'], ['f', 'd', 'all'], ['all']]))
+            ors = ' OR '.join(f'({branch()})' for _ in range(r.randint(2, 4)))
+            kind = lambda: r.choice(['JOIN', 'JOIN', 'LEFT JOIN'])
+            what, tail = r.choice([('count(*) AS n, sum(f.v) AS sv', ''), ('f.id, d.pk, s.pk3', f' ORDER BY f.id, d.pk, s.pk3 LIMIT {lim()}'),
+                                   ('d.grp, count(*) AS n', ' GROUP BY d.grp ORDER BY d.grp')])
+            key = r.choice(['d.pk', 'd.pk', 'd.pk + 0 // (d.w - 6)'])
+            sql = (f"SELECT {what} FROM {F} f {kind()} {D} d ON f.fk = {key} {kind()} {S} s ON {r.choice(['f.fk2', 'd.nk'])} = s.pk3 "
+                   f"WHERE {r.choice(['', 'f.q <> 5 AND '])}({ors}){tail}")
         else:  # exists
             form = r.choice(['exists', 'not-exists', 'not-in', 'in', 'exists-cond', 'not-exists-str', 'both', 'bare', 'in-join',
                              'named', 'implicit'])
@@ -428,7 +443,7 @@ def main():
             if q['shape'] in JOBS:   # an answer must not go by the number of workers, nor may whether there is one
                 said = {j: (z['rc'], z['out'], common.first_line(z['err'])) for j in JOBS[q['shape']]
                         for z in [common.run_zpq(args.zpq, q['sql'], threads=j, timeout=args.timeout)]}
-                if q['shape'] == 'fails':
+                if q['shape'] in ('fails', 'ors'):
                     z = common.run_zpq(args.zpq, q['sql'], timeout=args.timeout, extra=['--scan-all'])
                     said['--scan-all'] = (z['rc'], z['out'], common.first_line(z['err']))
                 if len(set(said.values())) > 1:

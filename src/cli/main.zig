@@ -73,7 +73,40 @@ fn emitError(err: anyerror) !void {
     try w.flush();
 }
 
+const WinConsole = struct {
+    var saved_cp: std.atomic.Value(u32) = .init(0);
+
+    const api = struct {
+        const w = std.os.windows;
+        extern "kernel32" fn GetConsoleMode(w.HANDLE, *u32) callconv(.winapi) w.BOOL;
+        extern "kernel32" fn GetConsoleOutputCP() callconv(.winapi) u32;
+        extern "kernel32" fn SetConsoleOutputCP(u32) callconv(.winapi) w.BOOL;
+    };
+
+    fn isConsole(handle: local_fs.fd_t) bool {
+        var mode: u32 = 0;
+        return api.GetConsoleMode(handle, &mode).toBool();
+    }
+
+    fn init() void {
+        if (comptime @import("builtin").os.tag != .windows) return;
+        if (!isConsole(std.Io.File.stdout().handle) and !isConsole(std.Io.File.stderr().handle)) return;
+        const prev = api.GetConsoleOutputCP();
+        if (prev != 0 and prev != 65001 and api.SetConsoleOutputCP(65001).toBool()) {
+            saved_cp.store(prev, .monotonic);
+        }
+    }
+
+    fn restore() void {
+        if (comptime @import("builtin").os.tag != .windows) return;
+        const prev = saved_cp.swap(0, .monotonic);
+        if (prev != 0) _ = api.SetConsoleOutputCP(prev);
+    }
+};
+
 pub fn main(init: std.process.Init) void {
+    if (comptime @import("builtin").os.tag == .windows) WinConsole.init();
+    defer if (comptime @import("builtin").os.tag == .windows) WinConsole.restore();
     runMain(init) catch |err| {
         if (err == error.BrokenPipe) exitWith(141);
         zpq.core.remote_url.stderrPrint("zpq: {s}\n", .{zpq.frontend.failureMessage(err)});
@@ -82,6 +115,7 @@ pub fn main(init: std.process.Init) void {
 }
 
 fn exitWith(code: u8) noreturn {
+    if (comptime @import("builtin").os.tag == .windows) WinConsole.restore();
     std.process.exit(code);
 }
 

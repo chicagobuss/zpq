@@ -15,6 +15,12 @@ Shapes (pick with --shapes; default all):
   rows         row output with duplicate rows under ORDER BY, LIMIT and OFFSET, and DISTINCT
   exists       [NOT] EXISTS with NULLs on both sides, beside the matching [NOT] IN
   globfk       multi-file probe grouped by the FK, with varied row groups and result ordering
+  late         ORDER BY ... LIMIT over a joined table of more than 16,384 rows, whose texts can wait for the last rows,
+               with a few keys that are there twice and a third table that keeps one row of such a pair
+  types        files of one table with INTEGER, BIGINT and UBIGINT, where some values have no place in a BIGINT
+
+`late` and `types` run at 1, 2, 4 and 16 workers. All have to say the same, be it an answer or an error, also where
+DuckDB refuses the query.
 
 Usage:
   python3 tools/joins_suite/differential.py --zpq zig-out/bin/zpq [--duckdb PATH] [--seeds 1-12] [--queries 40]
@@ -32,7 +38,8 @@ import common  # noqa: E402
 STRS = ['', 'a', 'A', 'ab', 'abc', 'abd', 'a ', ' a', 'key', 'key0', 'key00', 'key000', 'key1', 'kéy', 'kéy0',
         'ключ', 'ключи', '日本', '日本語', 'ß', 'ss', 'é', 'é', 'emoji😀', 'emoji😀😀']  # é and é: NFC vs NFD
 SHAPES = ['inner', 'star', 'snow', 'left', 'semi', 'semidup', 'anti', 'derived', 'nullpay', 'strkey', 'composite',
-          'self', 'rows', 'exists', 'globfk']
+          'self', 'rows', 'exists', 'globfk', 'late', 'types']
+JOBS = {'late': [1, 2, 4, 16], 'types': [1, 2, 4, 16]}
 
 
 def lit(s):
@@ -48,6 +55,8 @@ def params(seed):
          'drg': r.choice([17, 64, 128, 500]), 'pfk': r.choice([0, 0.05, 0.3, 0.9]), 'hole': r.choice([2, 3, 7, 1000]),
          'ppay': r.choice([0, 0.05, 0.3, 0.6, 0.9]), 'ppart': r.choice([0, 0.1, 0.4]),
          'strs': r.sample(STRS, r.randint(6, len(STRS)))}
+    # Drawn after all others, for the same reason.
+    p |= {'many': r.randint(16500, 24000), 'twice': r.randint(1, 6), 'fits': r.random() < 0.3}
     # INTEGER only when every generated key fits: an FK spans lo - 3 .. lo + nd + 3, every other key lies inside that.
     fits = -2147483648 <= lo - 3 and lo + p['nd'] + 3 <= 2147483647
     p['kt'] = 'INTEGER' if int32 and fits else 'BIGINT'
@@ -56,7 +65,7 @@ def params(seed):
 
 def gen_sql(seed, p, T):
     lo, kt, n, nd, rg, drg = p['lo'], p['kt'], p['n'], p['nd'], p['rg'], p['drg']
-    pfk, ppay, ppart, hole = p['pfk'], p['ppay'], p['ppart'], p['hole']
+    pfk, ppay, ppart, hole, many = p['pfk'], p['ppay'], p['ppart'], p['hole'], p['many']
     dom = p['strs']
     present = dom[: max(1, len(dom) * 2 // 3)]   # string-dim keys; the rest are probe-only misses
     allstr = 'list_value(' + ', '.join(lit(s) for s in dom) + ')'
@@ -98,6 +107,19 @@ COPY (SELECT c1, c2, c3, (row_number() OVER ())::BIGINT AS ca, {nul(ppay, '(c1 *
  ) TO '{T}/dc.parquet' {pq};
 COPY (SELECT ({lo} + k)::{kt} AS eid, {nul(0.15, f'({lo} + (k * 3 % {nd + 3}))')}::{kt} AS boss, 'e' || (k % 17) AS ename,
   (k % 4)::BIGINT AS egrp, {nul(ppay, '(k * 37 % 100)::INTEGER')} AS esal FROM range(0, {nd}) t(k)) TO '{T}/e.parquet' {pq};
+COPY (SELECT i AS id, (CASE WHEN i % 2 = 0 THEN random() * 40 ELSE random() * {many} END)::BIGINT AS pk,
+  (random() * 100)::BIGINT AS v, 1 + (i * 7) % 180000 AS tk FROM range(0, 200000) t(i)) TO '{T}/big.parquet' (FORMAT PARQUET, ROW_GROUP_SIZE 50000);
+COPY (SELECT k, 'n' || k || '-' || copy AS name, (k + copy) % 9 AS place, (k * 11) % 1000 AS owes FROM (
+  SELECT k, 0 AS copy FROM range(0, {many}) t(k) UNION ALL SELECT k * 3, 1 FROM range(0, {p['twice']}) t(k)))
+  TO '{T}/many.parquet' (FORMAT PARQUET, ROW_GROUP_SIZE 6000);
+COPY (SELECT k, 'w' || k % 2 AS name, k % 3 AS g FROM range(0, 9) t(k)) TO '{T}/places.parquet' (FORMAT PARQUET);
+COPY (SELECT (1 + i)::INTEGER AS v, (1 + i % 5)::INTEGER AS k, (i % 100)::INTEGER AS n FROM range(0, 100000) t(i))
+  TO '{T}/t_a.parquet' (FORMAT PARQUET);
+COPY (SELECT 100001 + i AS v, 1 + i % 5 AS k, i % 100 AS n FROM range(0, 60000) t(i)) TO '{T}/t_b.parquet' (FORMAT PARQUET);
+COPY (SELECT 160001 + i AS v, CASE WHEN i % 7 = 0 THEN 1 ELSE 500 END AS k,
+  (CASE WHEN i % 7 = 0 OR {p['fits']} THEN i::HUGEINT ELSE 18446744073709551615 END)::UBIGINT AS n FROM range(0, 20000) t(i))
+  TO '{T}/t_c.parquet' (FORMAT PARQUET);
+COPY (SELECT unnest([1, 2, 3, 4, 5, 500, NULL])::BIGINT AS k, unnest([1, 1, 1, 1, 1, 2, 1]) AS g) TO '{T}/few.parquet' (FORMAT PARQUET);
 """
 
 
@@ -277,6 +299,28 @@ def queries(seed, p, T, count, shapes):
                 sql = f'SELECT f.dup, d.name FROM {frm}{wh()} ORDER BY f.dup, d.name LIMIT {L} OFFSET {O}'
             else:
                 sql = f'SELECT d.grp, f.dup, count(*) AS n FROM {frm}{wh()} GROUP BY d.grp, f.dup ORDER BY n, d.grp, f.dup LIMIT {L} OFFSET {O}'
+        elif shape == 'late':
+            frm = f"'{T}/big.parquet' b JOIN '{T}/many.parquet' m ON b.pk = m.k JOIN '{T}/places.parquet' w ON m.place = w.k"
+            only = r.choice(['', " WHERE w.name = 'w0'", ' WHERE w.g = 1', ' WHERE w.g < 2 AND b.v > 20', ' WHERE m.owes < 900 AND w.g <> 0'])
+            more = r.choice(['', ', m.owes', ', w.name AS place_name'])
+            tail = f'LIMIT {r.choice([1, 5, 10, 40])} OFFSET {r.choice([0, 0, 3])}'
+            if r.random() < 0.6:
+                sql = (f"SELECT m.k, m.place, m.name{more}, sum(b.v) AS total FROM {frm}{only} "
+                       f"GROUP BY m.k, m.place, m.name{more.replace(' AS place_name', '')} "
+                       f"ORDER BY {r.choice(['total DESC, m.k', 'm.k', 'm.k DESC'])}, m.place {tail}")
+            else:
+                sql = (f"SELECT b.id, m.k, m.name{more} FROM {frm}{only} "
+                       f"ORDER BY {r.choice(['m.k, b.id', 'b.v DESC, b.id', 'b.id'])}, m.place {tail}")
+        elif shape == 'types':
+            O, C = f"'{T}/t_*.parquet'", f"'{T}/few.parquet'"
+            g = r.choice(['c.g = 1', 'c.g = 2', 'c.g < 3', 'c.k < 4'])
+            sql = 'SELECT count(*) AS n, sum(o.n) AS s FROM ' + r.choice([
+                f"'{T}/big.parquet' l JOIN {O} o ON l.tk = o.v JOIN {C} c ON c.k = o.k WHERE {g}",
+                f'{O} o JOIN {C} c ON c.k = o.k WHERE {g}',
+                f'{O} o WHERE o.k IN (SELECT k FROM {C} c WHERE {g})',
+                f"{O} o WHERE {r.choice(['', 'NOT '])}EXISTS (SELECT 1 FROM {C} c WHERE c.k = o.k AND {g})",
+                f"'{T}/big.parquet' l LEFT JOIN {O} o ON l.tk = o.v AND o.k IN (SELECT k FROM {C} c WHERE {g})",
+            ])
         else:  # exists
             form = r.choice(['exists', 'not-exists', 'not-in', 'in', 'exists-cond', 'not-exists-str', 'both', 'bare', 'in-join',
                              'named', 'implicit'])
@@ -356,6 +400,15 @@ def main():
             raise SystemExit(f'seed {seed}: DuckDB could not build the tables: {common.first_line(g["err"])}')
         for q in queries(seed, p, T, args.queries, shapes):
             d = common.run_duckdb(args.duckdb, q['sql'], timeout=args.timeout)
+            if q['shape'] in JOBS:   # an answer must not go by the number of workers, nor may whether there is one
+                said = {j: (z['rc'], z['out'], common.first_line(z['err'])) for j in JOBS[q['shape']]
+                        for z in [common.run_zpq(args.zpq, q['sql'], threads=j, timeout=args.timeout)]}
+                if len(set(said.values())) > 1:
+                    total['wrong'] += 1
+                    by_shape[q['shape']]['wrong'] += 1
+                    fails.append(dict(q, seed=seed, cls='wrong', detail='goes by the number of workers'))
+                    print(f"WRONG  {q['id']} goes by the number of workers\n  {q['sql']}", flush=True)
+                    continue
             if d['rc'] != 0:
                 duck_err += 1
                 if args.verbose:

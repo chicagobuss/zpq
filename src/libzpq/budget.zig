@@ -271,7 +271,10 @@ const Order = struct {
 };
 
 fn sleepMs(ms: u64) void {
-    const ts: c.timespec = .{ .sec = 0, .nsec = @intCast(ms * std.time.ns_per_ms) };
+    const ts: c.timespec = .{
+        .sec = @intCast(ms / std.time.ms_per_s),
+        .nsec = @intCast((ms % std.time.ms_per_s) * std.time.ns_per_ms),
+    };
     _ = c.nanosleep(&ts, null);
 }
 
@@ -426,19 +429,45 @@ test "a query waits for a stream as long as somebody reads it, and not forever" 
     try testing.expectError(error.StreamsHoldMemory, other.got);
     try testing.expectEqual(Held{ .bytes = 80, .count = 1 }, other.held);
 
-    // Each batch that is read starts its patience anew.
+    // Each batch that is read starts its patience anew. Unpark the stream while waiting past `patience_ms`, so
+    // an arbitrary scheduling delay cannot expire the waiter mid-sleep; then park again to renew `moved_ms` and
+    // wake `other` twice via a counting reclaimer so at least one full post-park deadline check runs (without
+    // renewal, `began + patience_ms` has already passed and `other` leaves with `StreamsHoldMemory`).
+    const Probe = struct {
+        checks: std.atomic.Value(usize) = .init(0),
+        fn reclaim(ctx: *anyopaque, _: usize) usize {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            _ = self.checks.fetchAdd(1, .release);
+            return 0;
+        }
+    };
+    var probe: Probe = .{};
+    b.reclaimer = .{ .ctx = &probe, .reclaimFn = Probe.reclaim };
+    b.patience_ms = 500;
+    b.park(&stream.claim, false);
     other = .{ .budget = &b, .asked = 50 };
     b.enqueue(&other.claim);
     const waiting = try std.Thread.spawn(.{}, Streaming.run, .{&other});
-    for (0..10) |_| {
-        sleepMs(20);
-        b.park(&stream.claim, false);
-        b.park(&stream.claim, true);
+    while (probe.checks.load(.acquire) == 0) std.Thread.yield() catch {};
+    const entered = monoMs();
+    while (monoMs() - entered < b.patience_ms + 20) sleepMs(10);
+    b.park(&stream.claim, true);
+    const after_park = probe.checks.load(.acquire);
+    while (true) {
+        _ = c.pthread_mutex_lock(&b.lock);
+        const done = !other.claim.in_line or probe.checks.load(.acquire) >= after_park + 2;
+        if (!done) _ = c.pthread_cond_broadcast(&b.cond);
+        _ = c.pthread_mutex_unlock(&b.lock);
+        if (done) break;
+        std.Thread.yield() catch {};
     }
     b.park(&stream.claim, false);
     b.leave(&stream.claim);
     waiting.join();
     try testing.expectEqual(50, try other.got);
+    b.reclaimer = null;
+
+    b.patience_ms = 60;
     b.park(&other.claim, true);
     const began = monoMs();
     try testing.expectError(error.StreamsHoldMemory, take(&b, 60, null));

@@ -40,6 +40,7 @@ const builtin = @import("builtin");
 /// - 80% of MemAvailable (from /proc/meminfo) or freeram on Linux, but at least `least_default` there, and no more than
 ///   75% of a cgroup v2 memory limit.
 /// - 50% of total physical memory (via sysctl) on macOS.
+/// - 80% of available physical memory (via GlobalMemoryStatusEx) on Windows, but at least `least_default` there.
 /// - 512 MB fallback on other platforms or on failure.
 pub fn discoverAvailableMemory(env: ?std.process.Environ) usize {
     // 1. AWS Lambda Environment
@@ -52,6 +53,8 @@ pub fn discoverAvailableMemory(env: ?std.process.Environ) usize {
         return linuxDiscover();
     } else if (builtin.target.os.tag == .macos) {
         return macosDiscover();
+    } else if (builtin.target.os.tag == .windows) {
+        return windowsDiscover();
     }
 
     // Default fallback
@@ -345,6 +348,39 @@ fn macosDiscover() usize {
         return @intCast(memsize * 5 / 10); // 50% of total physical memory
     }
     return 512 * 1024 * 1024;
+}
+
+fn windowsDiscover() usize {
+    return defaultLimit(queryWindowsAvailableMemory(), null);
+}
+
+fn queryWindowsAvailableMemory() ?usize {
+    const win = struct {
+        const MemoryStatusEx = extern struct {
+            dwLength: u32 = @sizeOf(@This()),
+            dwMemoryLoad: u32 = 0,
+            ullTotalPhys: u64 = 0,
+            ullAvailPhys: u64 = 0,
+            ullTotalPageFile: u64 = 0,
+            ullAvailPageFile: u64 = 0,
+            ullTotalVirtual: u64 = 0,
+            ullAvailVirtual: u64 = 0,
+            ullAvailExtendedVirtual: u64 = 0,
+        };
+        extern "kernel32" fn GlobalMemoryStatusEx(*MemoryStatusEx) callconv(.winapi) std.os.windows.BOOL;
+    };
+    var st: win.MemoryStatusEx = .{};
+    if (!win.GlobalMemoryStatusEx(&st).toBool()) return null;
+    return std.math.cast(usize, st.ullAvailPhys) orelse std.math.maxInt(usize);
+}
+
+test "Windows memory discovery uses GlobalMemoryStatusEx with the default 80% rule" {
+    if (comptime builtin.target.os.tag != .windows) return;
+    const avail = queryWindowsAvailableMemory() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(avail > 0);
+    const limit = discoverAvailableMemory(null);
+    try std.testing.expect(limit >= least_default);
+    try std.testing.expect(limit <= avail);
 }
 
 pub fn parseSizeString(s: []const u8) !usize {

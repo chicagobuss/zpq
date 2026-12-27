@@ -163,15 +163,16 @@ fn decimalToDoubleWith(sum: i192, scale: u8, comptime round_to_odd: bool) f64 {
 /// `round(x, digits)` of a double as DuckDB computes it: round the exact value half away from zero, so a double just
 /// under a halfway (0.015, 2.675) rounds down. The scaled product `x * 10^digits` is itself rounded, and only at an
 /// exact halfway can that hide the side the true product is on; there the fused product's error says which side
-/// (`10^digits` is exact up to 22). A non-finite input stays as it is, and so does a finite one whose scaling
-/// overflows to a non-finite value for positive digits; for negative digits that overflow is 0.
+/// (`10^digits` is exact up to 22). A non-finite input stays as it is, and so does a finite one whose rounded result
+/// overflows; for negative digits whose scale `10^-digits` itself overflows, the result is 0.
 pub fn roundDouble(x: f64, digits: i32) f64 {
     if (!std.math.isFinite(x)) return x;
     if (digits < 0) {
         // Negated as a double: `-digits` in i32 overflows at the minimum, which the parser admits.
         const m = std.math.pow(f64, 10, -@as(f64, @floatFromInt(digits)));
+        if (!std.math.isFinite(m)) return 0;
         const r = @round(x / m) * m;
-        return if (std.math.isFinite(r)) r else 0;
+        return if (std.math.isFinite(r)) r else x;
     }
     const m = std.math.pow(f64, 10, @floatFromInt(digits));
     const t = x * m;
@@ -907,16 +908,20 @@ test "a DECIMAL becomes the FLOAT nearest it in one rounding, including ties and
     }
 }
 
-test "ROUND keeps a non-finite input whatever the digits, and zeroes only a finite input that overflows" {
+test "ROUND keeps a non-finite input whatever the digits, keeps x on rounded overflow, and zeroes scales past 10^308" {
     const inf = std.math.inf(f64);
     for ([_]i32{ -400, -308, -1, 0, 1, 2, 308, 400 }) |digits| {
         try std.testing.expectEqual(inf, roundDouble(inf, digits));
         try std.testing.expectEqual(-inf, roundDouble(-inf, digits));
         try std.testing.expect(std.math.isNan(roundDouble(std.math.nan(f64), digits)));
     }
-    // A finite input: ties away from zero; a scaling that overflows is 0 (negative digits) or the input (positive).
+    // A finite input: ties away from zero; a rounded product that overflows keeps x, while a scale past 10^308 gives 0.
     try std.testing.expectEqual(@as(f64, 130), roundDouble(125, -1));
     try std.testing.expectEqual(@as(f64, -130), roundDouble(-125, -1));
+    try std.testing.expectEqual(@as(f64, 1.7e308), roundDouble(1.7e308, -308));
+    try std.testing.expectEqual(@as(f64, -1.7e308), roundDouble(-1.7e308, -308));
+    try std.testing.expectEqual(@as(f64, 0), roundDouble(1.7e308, -309));
+    try std.testing.expectEqual(@as(f64, 0), roundDouble(-1.7e308, -309));
     try std.testing.expectEqual(@as(f64, 0), roundDouble(123.456, -400));
     try std.testing.expectEqual(@as(f64, 123.456), roundDouble(123.456, 400));
     try std.testing.expectEqual(@as(f64, 1.7e308), roundDouble(1.7e308, -1));

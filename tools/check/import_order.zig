@@ -100,7 +100,14 @@ const rules = [_]Rule{
     },
     .{
         &.{"engine/choose.zig"},
-        &.{ contract, "engine/meaning/programs.zig", "engine/meaning/enough.zig", "engine/plan_check.zig", "engine/trust.zig" },
+        &.{
+            contract,
+            "engine/meaning/programs.zig",
+            "engine/meaning/enough.zig",
+            "engine/meaning/unseen.zig",
+            "engine/plan_check.zig",
+            "engine/trust.zig",
+        },
     },
     .{ &.{"engine/trust.zig"}, &.{ contract, "engine/meaning/programs.zig" } },
     .{ &.{ "engine/explain.zig", "engine/plan_check.zig" }, &.{ contract, "engine/meaning/programs.zig" } },

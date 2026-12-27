@@ -156,6 +156,48 @@ test "turned joins: what is held can itself be joined, and its reads can ask for
     }) |case| try check(a, &all, case);
 }
 
+test "turned joins: what can fail isn't held, since the usual way may never read it" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const all = try tables(a, 1100);
+    const there = "EXISTS (SELECT 1 FROM $m WHERE m.k = h.k AND m.v <> h.k";
+    const one_more = " AND EXISTS (SELECT 1 FROM (SELECT * FROM $m) b WHERE b.k = h.k AND b.v <> 3 AND b.v < h.k";
+    for ([_]Case{
+        // It fails on the last row, and an earlier one is the answer.
+        .{ .sql = "SELECT h.v FROM $h WHERE 9 // (h.v - @last@) < 10 AND NOT " ++ there ++ ") LIMIT 1", .turned = 0 },
+        .{ .sql = "SELECT h.v, count(m.v) AS n FROM $h LEFT JOIN $m ON m.k = h.v WHERE 9 // (h.v - 70000) < 10 GROUP BY h.v", .turned = 0 },
+        .{ .sql = "SELECT h.v FROM $h WHERE " ++ there ++ " AND 9 // (m.v - 10) < 10)" },
+        .{ .sql = "SELECT h.v FROM $h WHERE " ++ there ++ " AND 9 // (m.v - 10) < 10)" ++ one_more ++ ")", .turned = 2 },
+        .{ .sql = "SELECT h.v FROM $h WHERE " ++ there ++ " AND 9 // (m.v - 10) < 10)" ++ one_more ++ " AND 9 // (b.v - 11) < 10)", .turned = 2 },
+    }) |case| {
+        const last = try std.fmt.allocPrint(a, "{d}", .{all[0].v[all[0].v.len - 1]});
+        try check(a, &all, .{ .sql = try std.mem.replaceOwned(u8, a, case.sql, "@last@", last), .turned = case.turned });
+    }
+}
+
+test "turned joins: there is a plan where memory is too short to keep a table that is read twice" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const all = try tables(a, 1100);
+    const large = try a.alloc(i64, 150_000);
+    for (large, 0..) |*one, i| one.* = @intCast(i * 7919 % 65537 + 1);
+    const of = [_]files.Table{ all[0], .{ .name = "m", .k = large, .v = large } };
+    var dir: files.Files = try .init(&of, "WITH x AS (SELECT k, v FROM $m) SELECT h.v FROM $h " ++
+        "WHERE EXISTS (SELECT 1 FROM x WHERE x.k = h.k AND x.v <> h.v) AND NOT EXISTS (SELECT 1 FROM x y WHERE y.k = h.k AND y.v < h.v)");
+    defer dir.deinit();
+    const want = try run(a, dir.sql, .{ .scan_all = true });
+    for ([_]usize{ 2 << 20, 4 << 20, 64 << 20 }) |memory| {
+        const got = run(a, dir.sql, .{ .memory = memory }) catch |err| {
+            try t.expectEqual(error.ExceededMemoryBudget, err);
+            continue;
+        };
+        try t.expectEqualStrings(want.rows, got.rows);
+        try t.expectEqual(@as(usize, if (memory > 4 << 20) 2 else 0), got.turned);
+    }
+}
+
 test "turned joins: with one row too many on the left the right side is held after all" {
     // Without a filter that would be known beforehand.
     var arena: std.heap.ArenaAllocator = .init(t.allocator);

@@ -19,14 +19,16 @@ Shapes (pick with --shapes; default all):
                with a few keys that are there twice and a third table that keeps one row of such a pair
   types        files of one table with INTEGER, BIGINT and UBIGINT, where some values have no place in a BIGINT
   fails        a join whose right-hand key fails for some rows (a division, a cast), beside other joins, EXISTS and IN
-               that leave few rows or none, and a condition that can fail on a table with keys of two columns
+               that leave few rows or none, and a condition that can fail on a table with keys of two columns. Also the
+               queries of `held` with a filter or a key that fails on either side, with and without LIMIT
   ors          an OR above inner and LEFT joins, whose branches speak of one table, of two or of all three
   held         [NOT] EXISTS with more conditions than the key, one or two of them, and counts over a LEFT JOIN, with far
                more rows on the right. The left ones are none to somewhat too many to be held in place of the right ones.
 
-`late`, `types`, `fails` and `held` run at 1, 2, 4 and 16 workers and `ors` at 1 and 4, the last three with --scan-all too.
-All have to say the same, in the same order, be it an answer or an error, also where DuckDB refuses the query. And `held` has to have
-such a plan.
+`late`, `types`, `fails` and `held` run at 1, 2, 4 and 16 workers and `ors` at 1 and 4, the last three with --scan-all
+too. All have to say the same, in the same order, be it an answer or an error, also where DuckDB refuses the query. And
+`held` has to have such a plan. Every third query of any shape also runs with 16 and 32 MB, with --explain too.
+It may be refused there, and nothing else.
 
 Usage:
   python3 tools/joins_suite/differential.py --zpq zig-out/bin/zpq [--duckdb PATH] [--seeds 1-12] [--queries 40]
@@ -138,7 +140,7 @@ COPY (SELECT i AS id, CASE WHEN i % 97 < {p['nulls']} THEN NULL ELSE (random() *
   TO '{T}/held.parquet' (FORMAT PARQUET, ROW_GROUP_SIZE 2048);
 COPY (SELECT {nul(0.05, f"CASE WHEN random() < {p['met']} THEN (random() * 3000)::BIGINT ELSE 90000 + i END")} AS k,
   {nul(0.05, "'t' || (random() * 600 / {})::BIGINT".format(p['met']))} AS t, {nul(0.2, '(random() * 3)::INTEGER')} AS s,
-  {nul(0.3, "'v' || i")} AS v, i AS n FROM range(0, {MET}) t(i)) TO '{T}/met.parquet' (FORMAT PARQUET, ROW_GROUP_SIZE 10000);
+  {nul(0.3, "'v' || i")} AS v, repeat('p', 260) || i AS pad, i AS n FROM range(0, {MET}) t(i)) TO '{T}/met.parquet' (FORMAT PARQUET, ROW_GROUP_SIZE 10000);
 """
 
 
@@ -340,6 +342,24 @@ def queries(seed, p, T, count, shapes):
                 f"{O} o WHERE {r.choice(['', 'NOT '])}EXISTS (SELECT 1 FROM {C} c WHERE c.k = o.k AND {g})",
                 f"'{T}/big.parquet' l LEFT JOIN {O} o ON l.tk = o.v AND o.k IN (SELECT k FROM {C} c WHERE {g})",
             ])
+        elif shape == 'fails' and r.random() < 0.5:
+            # What is held in place of the right side is read to its end, and a LIMIT may never come to the row that fails.
+            H, M = f"'{T}/held.parquet'", f"'{T}/met.parquet'"
+            def bad(c, rows):
+                at = r.choice([0, rows // 2, rows - 1, 10 ** 6])   # the last one is no row
+                return r.choice([f'1 // ({c} - {at}) < 9', f"CAST(CASE WHEN {c} = {at} THEN 'none' ELSE '1' END AS BIGINT) > 0"])
+            where = r.choice(['left', 'left', 'right', 'rights', 'both', 'key'])
+            lefts = [bad('h.id', max(p['held'], 1)) if where in ('left', 'both') else r.choice(['h.id >= 0', 'h.g < 3'])]
+            ons = [bad('m.n', MET) if where in ('rights', 'both') or where == 'right' and n == 0 else 'm.n % 3 < 2' for n in range(2)]
+            key = r.choice(['m.k + 0 // (m.n - 7) = h.{0}', 'm.k = h.{0} + 0 // (h.id - 7)']) if where == 'key' else 'm.k = h.{0}'
+            if r.random() < 0.6:
+                lefts += [f"{r.choice(['', 'NOT '])}EXISTS (SELECT 1 FROM {M} m WHERE {key.format('k')} AND m.s <> h.s AND {on})"
+                          for on in ons[:1 if where == 'right' else r.choice([1, 2])]]
+                sql = f"SELECT h.id, h.k FROM {H} h WHERE {' AND '.join(lefts)}{r.choice(['', ' ORDER BY h.id DESC'])}"
+            else:
+                sql = (f"SELECT h.u, count(m.v) AS n FROM {H} h LEFT JOIN {M} m ON {key.format('u')} AND {ons[0]} "
+                       f"WHERE {lefts[0]} GROUP BY h.u ORDER BY h.u")
+            sql += r.choice(['', ' LIMIT 1', ' LIMIT 20'])
         elif shape == 'fails':
             # The keys of the last table that is asked have a partner for few rows or none.
             few = r.choice(['g3 = 1', 'g3 < 3', 'pk3 < 0', f"pk3 > {p['lo'] + p['nd'] // 2}"])
@@ -380,7 +400,7 @@ def queries(seed, p, T, count, shapes):
             H, M = f"'{T}/held.parquet'", f"'{T}/met.parquet'"
             on = r.choice(['m.k = h.k', 'm.k = h.k', 'm.t = h.t', 'm.t = h.t AND m.k = h.k'])
             rest = lambda: r.choice(['m.s <> h.s', 'm.s < h.s', 'm.s <> h.s AND m.n % 3 = 0', 'm.v <> h.t', '(m.s = h.s OR h.g = 1)'])
-            form = r.choice(['rows', 'rows', 'two', 'two', 'groups', 'joined', 'count', 'count', 'counts', 'of-counts', 'twice'])
+            form = r.choice(['rows', 'rows', 'two', 'two', 'groups', 'joined', 'count', 'count', 'counts', 'of-counts', 'twice', 'shared'])
             one = lambda: f"{r.choice(['', 'NOT '])}EXISTS (SELECT 1 FROM {M} m WHERE {on} AND {rest()})"
             w = [c for c in [r.choice(['h.id >= 0', 'h.id >= 0', 'h.g < 3', 'h.g = h.s AND h.g <> h.s', 'h.s IS NULL'])] if c]
             u = r.choice(['h.u', 'h.ut'])
@@ -390,6 +410,9 @@ def queries(seed, p, T, count, shapes):
                 frm = f"{H} h" + (f" LEFT JOIN '{T}/places.parquet' p ON p.k = h.g" if form == 'joined' else '')
                 sql = (f"SELECT h.g, count(*) AS n, min(h.id) AS lo FROM {frm}{wh()} GROUP BY h.g ORDER BY h.g" if form == 'groups' else
                        f"SELECT h.id, h.k, h.t{', p.name' if form == 'joined' else ''} FROM {frm}{wh()}{r.choice(['', ' ORDER BY h.id DESC', ' ORDER BY h.g, h.id'])}")
+            elif form == 'shared':   # read once or twice, by the memory there is
+                w += [f"{r.choice(['', 'NOT '])}EXISTS (SELECT 1 FROM x {a} WHERE {a}.k = h.k AND {a}.pad {op} h.t)" for a, op in (('m', '<>'), ('y', '<'))]
+                sql = f"WITH x AS (SELECT k, pad FROM {M}) SELECT h.id, h.t FROM {H} h{wh()}"
             elif form == 'count':
                 sql = f"SELECT {u}, count(m.v) AS n FROM {left}{wh()} GROUP BY {u}"
             elif form == 'counts':
@@ -436,6 +459,21 @@ def queries(seed, p, T, count, shapes):
     return out
 
 
+def tight(zpq, q, timeout):
+    """What is amiss with a query where memory is short, or None. It may be refused there, but not answered differently."""
+    want = common.run_zpq(zpq, q['sql'], threads=q['j'], timeout=timeout)
+    for limit in ('16MB', '32MB'):
+        x = ['--max-memory', limit]
+        plan = common.run_cmd([zpq, 'query', '--explain', '-j', str(q['j']), '--query', q['sql']] + x, timeout=timeout)
+        got = common.run_zpq(zpq, q['sql'], threads=q['j'], timeout=timeout, extra=x)
+        for z, what in ((plan, '--explain '), (got, '')):
+            if z['rc'] not in (0, 1, 2) or common.CRASH.search(z['err']):
+                return 'crash', f"{what}at {limit}: rc {z['rc']} {common.first_line(z['err'])[:200]}"
+        if got['rc'] == 0 and (want['rc'], want['out']) != (0, got['out']):
+            return 'wrong', f'has another answer at {limit}'
+    return None
+
+
 def parse_seeds(s):
     out = []
     for part in s.split(','):
@@ -475,7 +513,15 @@ def main():
         g = common.run_cmd([args.duckdb, '-no-agent', '-c', gen_sql(seed, p, T)], timeout=600)
         if g['rc'] != 0:
             raise SystemExit(f'seed {seed}: DuckDB could not build the tables: {common.first_line(g["err"])}')
-        for q in queries(seed, p, T, args.queries, shapes):
+        for n, q in enumerate(queries(seed, p, T, args.queries, shapes)):
+            if n % 3 == 0:
+                why = tight(args.zpq, q, args.timeout)
+                if why:
+                    total[why[0]] += 1
+                    by_shape[q['shape']][why[0]] += 1
+                    fails.append(dict(q, seed=seed, cls=why[0], detail=why[1]))
+                    print(f"{why[0].upper():6} {q['id']} {why[1]}\n  {q['sql']}", flush=True)
+                    continue
             d = common.run_duckdb(args.duckdb, q['sql'], timeout=args.timeout)
             if q['shape'] in JOBS:   # an answer must not go by the number of workers, nor may whether there is one
                 said = {j: (z['rc'], z['out'], common.first_line(z['err'])) for j in JOBS[q['shape']]

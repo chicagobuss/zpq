@@ -43,8 +43,7 @@ pub fn failing(arena: std.mem.Allocator, programs: *const Programs, bound: *cons
             .rows => |rows| (rows.filter != null and programs.canFail(rows.filter.?)) or
                 (rows.project != null and anyCanFail(programs, rows.project.?)),
             .group => |group| programs.groupCanFail(group),
-            .join => |join| anyCanFail(programs, join.left_keys) or anyCanFail(programs, join.right_keys) or
-                (join.residual != null and programs.canFail(join.residual.?)),
+            .join => |join| programs.joinCanFail(join),
             .sort => |sort| for (sort.keys) |key| {
                 if (programs.canFail(key.expr)) break true;
             } else false,

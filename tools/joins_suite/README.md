@@ -76,12 +76,13 @@ python3 tools/joins_suite/differential.py --zpq zig-out/bin/zpq --seeds 1-12 --q
 | globfk | multi-file probe grouped by its FK or the build key, including HAVING, ordering and pagination |
 | late | ORDER BY with LIMIT over a joined table of more than 16,384 rows whose texts can wait for the last rows; a few keys are there twice, and a third table keeps one row of such a pair |
 | types | files of one table that store a column as INTEGER, BIGINT and UBIGINT, where some values are past the BIGINT maximum |
-| fails | a join whose right-hand key fails for some rows, beside joins, EXISTS and IN that leave few rows or none |
+| fails | a join whose right-hand key fails for some rows, beside joins, EXISTS and IN that leave few rows or none; queries like `held` with a filter or a key that fails on either side, with and without LIMIT |
 | ors | an OR above inner and LEFT joins whose branches speak of one table, of two or of all three |
 | held | [NOT] EXISTS with conditions beside the key, one or two of them, and counts over a LEFT JOIN, with a left table of none up to as many rows as the right one; NULL and duplicate keys on both sides |
 
-`late`, `types`, `fails` and `held` run at 1, 2, 4 and 16 workers and `ors` at 1 and 4, the last three with `--scan-all` too.
-If the answer, its order or the error changes with that, the outcome is `wrong`. So it is if the plan of a `held` query holds the right
-side alone.
+`late`, `types`, `fails` and `held` run at 1, 2, 4 and 16 workers and `ors` at 1 and 4, the last three with `--scan-all`
+too. If the answer, its order or the error changes with that, the outcome is `wrong`. So it is if the plan of a `held`
+query holds the right side alone. Every third query of any shape also runs with `--max-memory` 16MB and 32MB, and
+with `--explain` there. It may be refused, but not answered differently.
 
 Tables go under `--dir`, or `$ZPQ_TEST_PARQUET_DIR/joins-differential` when that isn't given. They are removed afterwards unless you pass `--keep`. The last line is the score, and above it is a table of classes by shape.

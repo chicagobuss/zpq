@@ -10,6 +10,7 @@ const std = @import("std");
 const c = @import("contract.zig");
 const enough = @import("meaning/enough.zig");
 const trust = @import("trust.zig");
+const unseen = @import("meaning/unseen.zig");
 const plan_check = @import("plan_check.zig");
 const Programs = @import("meaning/programs.zig").Programs;
 
@@ -288,9 +289,10 @@ fn planFrom(
             const room = aside orelse break true;
             aside = null;
             if (try p.turnedRound(settings, room)) |first| {
-                const like = for (first) |one| {
-                    if (try trust.unlikeInFooters(room.allocator(), programs, one, planned.usual(&p).?) != null) break false;
-                } else true;
+                // Where memory is so short that all attempts read something again, there is none to compare them with.
+                const like = if (planned.usual(&p)) |usually| for (first) |one| {
+                    if (try trust.unlikeInFooters(room.allocator(), programs, one, usually) != null) break false;
+                } else true else false;
                 if (like) {
                     const its: [attempts_aside]Way = .{
                         .{ .root = bound.root, .turns = .if_many },
@@ -598,6 +600,8 @@ const Planner = struct {
     /// aren't there in time to cut the left one by, so nobody does.
     turns: @FieldType(Way, "turns") = .no,
     turned: []bool,
+    /// By relation: whether some row can make it fail. Only there while joins are turned round.
+    failing: []const bool = &.{},
     /// Whether an attempt that counts the rows of each key first gives way to the usual one if a few of the groups that are
     /// left have most of the rows.
     yields: bool = false,
@@ -654,6 +658,7 @@ const Planner = struct {
 
     fn attemptsAside(p: *Planner) !?[attempts_aside]c.Attempt {
         p.turns = .yes;
+        p.failing = try unseen.failing(p.arena, p.programs, p.bound);
         const turned = try p.attempt();
         if (std.mem.indexOfScalar(bool, p.turned, true) == null) return null;
         // Like the usual one, but for what it does if there are many rows.
@@ -1083,16 +1088,16 @@ const Planner = struct {
             },
             .finish_held => |turn| {
                 try p.holdLeft(turn, vals.pop().?);
-                var n = turn.joins.len;
-                while (n > 0) {
-                    n -= 1;
+                // The one furthest out comes first, as in the usual way. If two right sides fail, the first one is in the
+                // message.
+                for (0..turn.joins.len) |n| {
                     try frames.append(p.arena, .{ .finish_marks = .{ .turn = turn, .join = n } });
                     try frames.append(p.arena, .{ .visit = p.relationAt(turn.joins[n].id).inputs[1] });
                 }
             },
             .finish_marks => |f| {
                 const done = try p.markBy(f.turn, f.join, vals.pop().?);
-                if (f.join + 1 < f.turn.joins.len) continue;
+                if (f.join > 0) continue;
                 p.sealed[f.turn.id.index()] = done;
                 try vals.append(p.arena, try p.arm(done));
             },
@@ -1389,6 +1394,9 @@ const Planner = struct {
             at = one.inputs[0];
             if (!marks) break;
         }
+        // What is held is read to its end, and that before the right side. The usual way may never come to a row that
+        // fails, or only after one of the right side has.
+        if (p.failing[at.index()]) return null;
         const most = rows / Turn.least_times;
         if (ids.items.len == 0 or most == 0 or !p.leavesOut(at) and p.mostRowsOf(at) orelse 0 > most) return null;
         std.mem.reverse(c.RelationId, ids.items);
@@ -1508,7 +1516,8 @@ const Planner = struct {
         if (!asked and join.right_keys.len == 1) for (from) |draft| try p.looksUp(draft, right, join.right_keys[0]);
 
         const inputs = if (turn.after) |after| try p.arena.dupe(c.StepId, &.{ turn.held, after.step }) else &.{turn.held};
-        const done = try p.phase(from, if (turn.counts == null) one.id else turn.id, inputs, .{ .marks = .{
+        const last = turn.joins[turn.joins.len - 1];
+        const done = try p.phase(from, turn.id, inputs, .{ .marks = .{
             .held = .{ .step = turn.held },
             .keys = join.right_keys,
             .also = join.residual,
@@ -1516,7 +1525,7 @@ const Planner = struct {
             .left = one.left,
             .does = if (turn.counts) |its| .{ .count = its } else .{ .keep = .{
                 .there = join.kind == .semi,
-                .out = try heldOf(p.arena, one.left, join.out.?),
+                .out = try heldOf(p.arena, last.left, p.relationAt(last.id).does.join.out.?),
                 .after = turn.after,
             } },
         } });

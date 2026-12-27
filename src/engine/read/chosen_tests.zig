@@ -229,10 +229,11 @@ test "engine read: an index that contradicts the pages loses no row, however ful
         try serve(&f, path);
         defer f.deinit();
         try f.server.serveBytes("obj", try changed(a, f.bytes, at, How));
+        const saved_env = f.transport.env;
         // With 8 KiB what was chosen of several row groups fits, but not one that is whole. With 32 KiB two do.
         for ([_]?[*:0]const u8{ null, "ZPQ_S3_WINDOW_KIB=8", "ZPQ_S3_WINDOW_KIB=32" }) |window| {
             var env: [5:null]?[*:0]const u8 = .{ f.env[0], f.env[1], f.env[2], f.env[3], window };
-            f.transport.env = .{ .block = .{ .slice = if (window == null) &f.env else &env } };
+            f.transport.env = if (window == null) saved_env else try @import("../../core/system.zig").testEnv(&env);
             inline for (.{ one, three }) |settings| {
                 errdefer std.debug.print("{s}, column {d}, {s}\n", .{ @typeName(How), at, window orelse "any" });
                 _ = counts.take(.index_contradicted);
@@ -241,7 +242,7 @@ test "engine read: an index that contradicts the pages loses no row, however ful
                 try t.expectEqual(believed, counts.take(.index_contradicted) > 0);
             }
         }
-        f.transport.env = .{ .block = .{ .slice = &f.env } };
+        f.transport.env = saved_env;
     };
 }
 
@@ -937,9 +938,10 @@ test "engine read: after a look for a NaN only the pages come that the index lea
         try t.expectEqual(at_once.bytes + if (look.first) column else 0, got.bytes);
         try t.expectEqual(at_once.gets + @intFromBool(look.first), got.gets);
         // Too little room for all of it at once: page by page then.
+        const saved_env = f.transport.env;
         var env: [5:null]?[*:0]const u8 = .{ f.env[0], f.env[1], f.env[2], f.env[3], "ZPQ_S3_WINDOW_KIB=1" };
-        f.transport.env = .{ .block = .{ .slice = &env } };
-        defer f.transport.env = .{ .block = .{ .slice = &f.env } };
+        f.transport.env = try @import("../../core/system.zig").testEnv(&env);
+        defer f.transport.env = saved_env;
         inline for (.{ one, three }) |settings|
             try t.expectEqualStrings(want, (try ask(a, &f, sql, 1, settings)).text);
     };

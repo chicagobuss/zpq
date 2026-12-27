@@ -47,7 +47,7 @@ pub const Fixture = struct {
             "AZURE_STORAGE_KEY=dGVzdC1zZWNyZXQta2V5LTAxMjM0NTY3ODlhYmNkZWY=",
             try std.fmt.bufPrintSentinel(&f.endpoint, "AZURE_STORAGE_ENDPOINT=http://127.0.0.1:{d}", .{f.server.port}, 0),
         };
-        f.transport = .{ .gpa = t.allocator, .io = t.io, .env = .{ .block = .{ .slice = &f.env } } };
+        f.transport = .{ .gpa = t.allocator, .io = t.io, .env = try @import("../../core/system.zig").testEnv(&f.env) };
         f.budget = .{ .limit = std.math.maxInt(usize) };
         f.endings = .init(t.allocator, &f.budget, read.Endings.usual);
         f.transport.tail = 8; // most tests count what comes after the footers, matching remote_tests.zig

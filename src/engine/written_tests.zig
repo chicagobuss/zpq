@@ -964,7 +964,7 @@ test "written files: filtered whole row groups with two workers keep descriptors
     {
         var hands: Hands = undefined;
         try hands.init(a);
-        const fake_fd: std.posix.fd_t = @import("std").mem.zeroes(std.posix.fd_t);
+        const fake_fd: std.posix.fd_t = if (@import("builtin").os.tag == .windows) @ptrFromInt(8) else 0;
         const stamp: frame.RawRowGroup.Stamp = .{
             .dev = 1,
             .ino = 2,

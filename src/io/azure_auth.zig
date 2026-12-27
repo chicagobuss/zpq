@@ -1291,7 +1291,7 @@ test "parseUrl handles all supported Azure Blob URL forms" {
             "AZURE_STORAGE_ACCOUNT=exampleaccount",
             "AZURE_STORAGE_KEY=dGVzdGtleQ==",
         };
-        const env: std.process.Environ = .{ .block = .{ .slice = &env_lines } };
+        const env = try @import("../core/system.zig").testEnv(&env_lines);
         var cfg = try Config.fromEnvForUrl(cfg_arena.allocator(), env, p_snap.account, p_snap.host, p_snap.sas);
         cfg.blob_query = p_snap.query;
         try testing.expectEqual(AuthKind.shared_key, cfg.auth);

@@ -289,6 +289,7 @@ test "the high-water mark reads a walk's depth as the stack it used" {
 }
 
 test "an unlimited or oversized stack rlimit bounds the main thread's stack at a fixed size, never the address space" {
+    if (comptime @import("../test_skip.zig").lacks(.posix)) return @import("../test_skip.zig").skipNeeding(.posix, "POSIX rlimit");
     const mib: usize = 1 << 20;
     const top: usize = 0x7fff_0000_0000;
     // Unlimited, with the mapping below terabytes away (where Linux puts it then): 64 MiB.

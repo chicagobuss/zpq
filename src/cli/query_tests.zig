@@ -1747,9 +1747,9 @@ test "engine cli: copied chunks produce identical bytes across -j1/-j2/-j8, shar
     const ep = try std.fmt.allocPrintSentinel(a, "AZURE_STORAGE_ENDPOINT=http://127.0.0.1:{d}", .{fake.port}, 0);
     defer a.free(ep);
     const remote_env_lines = [_:null]?[*:0]const u8{ ep, "AZURE_STORAGE_ACCOUNT=exampleaccount" };
-    const remote_env: std.process.Environ = .{ .block = .{ .slice = &remote_env_lines } };
+    const remote_env = try zpq.core.system.testEnv(&remote_env_lines);
     const noshare_env_lines = [_:null]?[*:0]const u8{"ZPQ_SHARE_BLOCKS=0"};
-    const noshare_env: std.process.Environ = .{ .block = .{ .slice = &noshare_env_lines } };
+    const noshare_env = try zpq.core.system.testEnv(&noshare_env_lines);
 
     for (fixtures) |fx| {
         const src_bytes = std.Io.Dir.cwd().readFileAlloc(io, fx.path, a, .limited(16 << 20)) catch |err| {
@@ -5521,7 +5521,7 @@ test "engine cli: -o to S3 and Azure writes atomically, matches local bytes acro
             "AWS_REGION=us-east-1",
             "ZPQ_S3_PATH_STYLE=1",
         };
-        const env: std.process.Environ = .{ .block = .{ .slice = &env_lines } };
+        const env = try zpq.core.system.testEnv(&env_lines);
         var tr: engine.Transport = .{ .gpa = a, .io = io, .env = env };
         defer tr.deinit();
         var dg: zpq.core.diag.Diag = .{};
@@ -5717,8 +5717,8 @@ test "engine cli: -o to S3 and Azure writes atomically, matches local bytes acro
             ep,
             "AZURE_STORAGE_ACCOUNT=testacct",
         };
-        const az_key_env: std.process.Environ = .{ .block = .{ .slice = &az_key_env_lines } };
-        const az_sas_env: std.process.Environ = .{ .block = .{ .slice = &az_sas_env_lines } };
+        const az_key_env = try zpq.core.system.testEnv(&az_key_env_lines);
+        const az_sas_env = try zpq.core.system.testEnv(&az_sas_env_lines);
 
         // 2a. Single-blob PutBlob via SharedKey -> exact byte equality with local reference.
         {
@@ -6066,7 +6066,7 @@ test "engine cli: remote S3 write at 40 MB with 8 workers handles slow out-of-or
         "AWS_ACCESS_KEY_ID=fake-access",
         "AWS_SECRET_ACCESS_KEY=sk",
     };
-    const env: std.process.Environ = .{ .block = .{ .slice = &env_lines } };
+    const env = try zpq.core.system.testEnv(&env_lines);
 
     // 1. 40 MB budget, 8 workers, 2 MiB parts (2 in flight): odd parts take 2 s, even parts 50 ms ->
     //    parts complete out of order under backpressure without deadlocking or starving partWorker.
@@ -6343,7 +6343,7 @@ test "engine cli: zero-copy coalescing produces identical bytes across -j1/-j8, 
             "AWS_ACCESS_KEY_ID=fake-access",
             "AWS_SECRET_ACCESS_KEY=sk",
         };
-        const env: std.process.Environ = .{ .block = .{ .slice = &env_lines } };
+        const env = try zpq.core.system.testEnv(&env_lines);
         var s3_tr: engine.Transport = .{ .gpa = a, .io = io, .env = env };
         defer s3_tr.deinit();
         const inputs_s3 = [_][]const u8{"s3://bkt/in16.parquet"};

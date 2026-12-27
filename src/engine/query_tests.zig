@@ -320,7 +320,7 @@ test "engine query: nor into another version of an object" {
         "AWS_REGION=us-east-1",
         try std.fmt.bufPrintSentinel(&endpoint, "S3_ENDPOINT_URL=http://127.0.0.1:{d}", .{server.port}, 0),
     };
-    var transport: query.Transport = .{ .gpa = t.allocator, .io = t.io, .env = .{ .block = .{ .slice = &env } } };
+    var transport: query.Transport = .{ .gpa = t.allocator, .io = t.io, .env = try @import("../core/system.zig").testEnv(&env) };
     defer transport.deinit();
     transport.tail = 8; // or all of the object comes with its footer, and nothing is asked for again
     var want: [4000]i64 = undefined;
@@ -355,7 +355,7 @@ test "engine query: nor again at all if a store can't tell two versions of an ob
         "AWS_REGION=us-east-1",
         try std.fmt.bufPrintSentinel(&endpoint, "S3_ENDPOINT_URL=http://127.0.0.1:{d}", .{server.port}, 0),
     };
-    var transport: query.Transport = .{ .gpa = t.allocator, .io = t.io, .env = .{ .block = .{ .slice = &env } } };
+    var transport: query.Transport = .{ .gpa = t.allocator, .io = t.io, .env = try @import("../core/system.zig").testEnv(&env) };
     defer transport.deinit();
     var want: [4000]i64 = undefined;
     for (&want, 0..) |*row, n| row.* = @intCast(16 * (n % 500) + 2 * (n / 500));

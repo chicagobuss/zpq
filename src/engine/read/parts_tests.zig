@@ -533,7 +533,7 @@ test "engine read: the environment says how much is asked for at once, or is ref
         @memcpy(env[0..4], f.env[0..4]);
         var text: [64]u8 = undefined;
         env[4] = try std.fmt.bufPrintSentinel(&text, "{s}", .{case[0]}, 0);
-        var transport: read.Transport = .{ .gpa = t.allocator, .io = t.io, .env = .{ .block = .{ .slice = &env } } };
+        var transport: read.Transport = .{ .gpa = t.allocator, .io = t.io, .env = try @import("../../core/system.zig").testEnv(&env) };
         defer transport.deinit();
         const before = f.server.gets;
         var diag: Diag = .{};

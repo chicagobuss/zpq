@@ -1,4 +1,14 @@
 const std = @import("std");
+const test_skip = @import("../test_skip.zig");
+
+/// Synthetic `std.process.Environ` from POSIX `KEY=VALUE` lines for unit tests.
+/// On Windows, `std.process.Environ.Block` has no slice field, so tests calling this record a
+/// named `.posix` skip instead of failing to compile or running against an empty environment.
+pub fn testEnv(slice: [:null]const ?[*:0]const u8) error{SkipZigTest}!std.process.Environ {
+    if (comptime test_skip.lacks(.posix))
+        return test_skip.skipNeeding(.posix, "POSIX environment fixture");
+    return .{ .block = .{ .slice = slice } };
+}
 
 // Windows exposes a mutable UTF-16 process block. The CLI snapshots it before
 // workers start so all callers can borrow UTF-8 values for the query lifetime.

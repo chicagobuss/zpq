@@ -1356,13 +1356,9 @@ test "summary: one worker counts serial recompression as encoding" {
     defer file.deinit();
     file.options.codec = .GZIP;
     file.timed = true;
-    var began_ts: std.posix.timespec = .{ .sec = 0, .nsec = 0 };
-    _ = std.posix.system.clock_gettime(std.Io.Threaded.clockToPosix(.awake), &began_ts);
-    const began = @as(i64, @intCast(began_ts.sec)) * std.time.ns_per_s + @as(i64, @intCast(began_ts.nsec));
+    const began = clock.monoNs();
     _ = try q.runInto(a, file.sink(), true);
-    var ended_ts: std.posix.timespec = .{ .sec = 0, .nsec = 0 };
-    _ = std.posix.system.clock_gettime(std.Io.Threaded.clockToPosix(.awake), &ended_ts);
-    const ended = @as(i64, @intCast(ended_ts.sec)) * std.time.ns_per_s + @as(i64, @intCast(ended_ts.nsec));
+    const ended = clock.monoNs();
     const elapsed: u64 = @intCast(ended - began);
     try t.expect(file.chunks_recompressed > 0);
     try t.expect(file.encode_ns > 0);

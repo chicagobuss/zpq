@@ -13,8 +13,8 @@ const whole: c.Meaning = .{ .int = .{} };
 const people = 20_000;
 
 /// `sold` finds many people more than once, most never, and has rows without any. Each person is there once in `people`.
-/// In `same` one of them is there twice, in different row groups, and in `other` too, but with another name. Every ninth
-/// has neither name nor place, one place has no name, and one is missing.
+/// In `same` one of them is there twice, in different row groups, and in `other` too, but with another name and place.
+/// Every ninth has neither name nor place, one place has no name, and one is missing.
 const Files = struct {
     arena: std.heap.ArenaAllocator,
     tmp: Tmp,
@@ -54,7 +54,7 @@ const Files = struct {
                 key.* = if (i == people) null else @intCast(k);
                 const other = i > people and std.mem.eql(u8, file, "other");
                 text.* = if (k % 9 == 0) null else try std.fmt.allocPrint(a, "{s} number {d}", .{ if (other) "nobody" else "somebody", k });
-                place.* = if (k % 9 == 0) null else @intCast(k % 7);
+                place.* = if (other) 0 else if (k % 9 == 0) null else @intCast(k % 7);
                 owes.* = @intCast(k * 11 % 1000);
             }
             try f.write(file, &.{ "k", "name", "place", "owes" }, &.{ whole, .text, whole, whole }, .{ keys, texts, places, owed }, 6000);
@@ -317,8 +317,10 @@ const cases = [_]Case{
     // The other columns come with the name. The one that leads to the next table needn't be in the answer.
     .{ .sql = "SELECT p.k, p.name, p.owes, sum(s.v) AS total, p.place FROM {sold} s JOIN {people} p ON s.id = p.k GROUP BY p.k, p.name, p.owes, p.place ORDER BY total DESC LIMIT 10", .twice = 1 },
     .{ .sql = "SELECT p.k, p.name, w.name AS place, sum(s.v) AS total FROM {sold} s JOIN {people} p ON s.id = p.k JOIN {places} w ON p.place = w.k GROUP BY p.k, p.name, w.name ORDER BY total DESC LIMIT 10", .twice = 2, .limits = true },
-    // The places say which people are held at all, in both forms.
+    // The places say which people are held at all, in both forms. Of one who is there twice only the second read sees both.
     .{ .sql = "SELECT p.k, p.name, sum(s.v) AS total FROM {sold} s JOIN {people} p ON s.id = p.k JOIN {places} w ON p.place = w.k WHERE w.name = 'here' GROUP BY p.k, p.name ORDER BY total DESC LIMIT 10", .twice = 1, .limits = true },
+    .{ .sql = "SELECT p.k, p.name, sum(s.v) AS total FROM {sold} s JOIN {other} p ON s.id = p.k JOIN {places} w ON p.place = w.k WHERE w.name = 'here' GROUP BY p.k, p.name ORDER BY p.k LIMIT 10", .twice = 1, .falls = true, .limits = true },
+    .{ .sql = "SELECT s.n, p.k, p.name FROM {sold} s JOIN {other} p ON s.id = p.k JOIN {places} w ON p.place = w.k WHERE w.name = 'here' ORDER BY p.k, s.n LIMIT 40", .twice = 1, .falls = true },
     // Rows that find nobody are a group of their own, with NULL for all of the person's columns.
     .{ .sql = "SELECT p.k, p.name, p.owes, count(*) AS n FROM {sold} s LEFT JOIN {people} p ON s.id = p.k GROUP BY p.k, p.name, p.owes ORDER BY n DESC LIMIT 10", .twice = 1 },
     .{ .sql = "SELECT s.id, p.name, count(*) AS n FROM {sold} s LEFT JOIN {people} p ON s.id = p.k GROUP BY s.id, p.name ORDER BY n DESC, s.id LIMIT 40", .twice = 1 },

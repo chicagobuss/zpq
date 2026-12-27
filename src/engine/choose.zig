@@ -1702,8 +1702,11 @@ const Planner = struct {
         const join = relation.does.join;
         // The form for keys that can fail asks in other places, and the two have to leave out the same.
         if (p.scan_all or p.bound.on_pairs != null or !p.asks_first) return;
-        if (!join.rightMayLoseRows() or join.complete or p.joinCanFail(join)) return;
+        if (!join.rightMayLoseRows() or p.joinCanFail(join)) return;
         const own = relation.inputs[1];
+        // What is read once more for the last rows has to show all rows that it has for them (`last_rows.zig`).
+        const read_again = p.relationAt(own).does;
+        if (read_again == .join and read_again.join.again) return;
         const width = p.relationAt(relation.inputs[0]).schema.len;
         // For each column of the relation at hand the one of `own` that it is.
         var columns = try p.arena.alloc(?usize, relation.schema.len);

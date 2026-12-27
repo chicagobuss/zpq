@@ -7,7 +7,8 @@
 //!
 //! That is the same answer only if the table has each key once. No file says so, but the step that holds it sees it,
 //! before a row of the other side is read. So this is a second form of the query beside the first, and each join that
-//! it rests on says so (`Join.once`). If one of them is no such join, the first form is run.
+//! it rests on says so (`Join.once`). If one of them is no such join, the first form is run. The table may have been held
+//! without the rows that another join was about to drop. So the second read, which has all of them, sees to it too.
 //!
 //! The columns of a file that is sorted itself, or of the rows that a condition leaves of it, are left for later in the
 //! same way. There the first read hands on which row of the file each one is (`ReadSlot.position`), and the second one
@@ -623,6 +624,7 @@ const Later = struct {
                     .kind = kind,
                     .left_keys = keys,
                     .right_keys = right_keys,
+                    .once = one.from == .join,
                     .complete = one.from == .source,
                 } },
             );

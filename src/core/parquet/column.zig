@@ -1269,6 +1269,20 @@ pub fn ColumnChunkReader(comptime T: type) type {
             return self.current_page_num_values - self.current_def_pos;
         }
 
+        /// The next `n` values where the page has them, until the next page is read. Null, and nothing is read, unless
+        /// they are plain numbers of the page at hand and none of them can be NULL.
+        pub fn lend(self: *Self, n: usize) Error!?[]const T {
+            switch (T) {
+                i32, i64, f32, f64 => {},
+                else => return null,
+            }
+            if (self.active != .plain or n > self.pageValuesLeft() or !self.pageAllPresent()) return null;
+            const own = self.active.plain.lend(n) orelse return null;
+            if (T == i32) try self.checkIntRange(own);
+            self.current_def_pos += n;
+            return own;
+        }
+
         /// Leave the current page and install the next data page: false at the chunk's end. With `pageValuesLeft`,
         /// lets a caller decode a page at a time and free what the drained page allocated before reading the next.
         pub fn nextPage(self: *Self) Error!bool {

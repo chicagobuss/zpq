@@ -21,6 +21,7 @@
 
 const std = @import("std");
 const readLe = @import("../../bytes.zig").readLe;
+const native_endian = @import("builtin").cpu.arch.endian();
 
 pub const Error = error{
     UnexpectedEndOfPage,
@@ -62,7 +63,6 @@ pub fn Decoder(comptime T: type) type {
             // (2026-05-07) showed numeric PLAIN was 8 ns/value for
             // f64/i64 — well below the ~30 GB/s the host's memcpy
             // routine can hit. Direct memcpy closes the gap.
-            const native_endian = comptime @import("builtin").cpu.arch.endian();
             if (native_endian == .little) {
                 const byte_count = n * elem_size;
                 const dst: []u8 = @as([*]u8, @ptrCast(dest.ptr))[0..byte_count];
@@ -94,6 +94,16 @@ pub fn Decoder(comptime T: type) type {
             }
             self.pos += n * elem_size;
             return n;
+        }
+
+        /// The next `n` values where they lie, or null if fewer are left.
+        pub fn lend(self: *Self, n: usize) ?[]const T {
+            const left = self.bytes[self.pos..];
+            if (native_endian != .little or n > left.len / elem_size) return null;
+            // After the levels of its page a value may lie at any address, and a slice of numbers only at an aligned one.
+            if (!std.mem.isAligned(@intFromPtr(left.ptr), @alignOf(T))) return null;
+            self.pos += n * elem_size;
+            return @as([*]const T, @ptrCast(@alignCast(left.ptr)))[0..n];
         }
 
         /// Go on past `n` values, or as many as are left. Returns how many that were.

@@ -52,9 +52,9 @@ pub const SliceReader = struct {
     levels_only: bool = false,
     /// The chunk it reads, re-marked as each slice starts (`enterChunk`).
     site: DecodeSite,
-    /// When set, the values of a slice's last page borrow that page's buffer, and values from the dictionary borrow
+    /// When set, the texts of a slice's last page borrow that page's buffer, and texts from the dictionary borrow
     /// the dictionary, which lives as long as the reader. Only plain ones of the pages before the last, which are gone by
-    /// then, are copied (`copyBytes`).
+    /// then, are copied (`copyBytes`). Numbers are borrowed where one page has the whole slice (`lent`).
     borrow_page: bool = false,
 
     const Raw = union(enum) {
@@ -310,6 +310,7 @@ pub const SliceReader = struct {
         enterChunk(self.site.rg, self.site.column);
         const n = @min(n_want, self.left);
         self.left -= n;
+        if (self.dec == null) if (try self.lent(n)) |column| return column;
         if (n != 0 and !self.levels_only and self.dec == null and !self.float16 and !self.int96) {
             switch (self.raw.*) {
                 inline .i32, .i64, .bytes => |*r| if (r.options.any_dictionary and r.options.encoded)
@@ -503,6 +504,22 @@ pub const SliceReader = struct {
             got += k;
         }
         return got;
+    }
+
+    /// The `n` values of a slice where their page has them, if it's a page of plain numbers without NULL that has all of
+    /// them. They stay until the next slice.
+    fn lent(self: *SliceReader, n: usize) !?column_view.Column {
+        if (!self.borrow_page or self.levels_only or n == 0) return null;
+        switch (self.raw.*) {
+            inline .i32, .i64, .f32, .f64 => |*r, lane| {
+                if (r.pageValuesLeft() == 0 and !try r.nextPage()) return null;
+                return @unionInit(column_view.Column, @tagName(lane), .{
+                    .values = try r.lend(n) orelse return null,
+                    .max_def = @intCast(self.levels.max_def),
+                });
+            },
+            else => return null,
+        }
     }
 
     /// Byte arrays a page at a time: each page's values are copied onto `a` before the next page is read, and a
@@ -810,7 +827,7 @@ fn laterNullsFixture(a: std.mem.Allocator) !struct { bytes: []u8, meta: schema.F
         .type = null,
         .type_length = null,
         .repetition_type = null,
-        .num_children = 3,
+        .num_children = 4,
         .scale = null,
         .precision = null,
         .field_id = null,
@@ -818,19 +835,20 @@ fn laterNullsFixture(a: std.mem.Allocator) !struct { bytes: []u8, meta: schema.F
     try meta.schema.append(a, root);
     var rg: schema.RowGroup = .{ .columns = .empty, .total_byte_size = 0, .num_rows = n };
     var bytes: std.ArrayList(u8) = .empty;
-    for ([_][]const u8{ "k", "s", "v" }, 0..) |name, ci| {
+    for ([_][]const u8{ "k", "s", "v", "required" }, 0..) |name, ci| {
         var se = root;
         se.name = name;
         se.num_children = null;
         se.type = if (ci == 1) .BYTE_ARRAY else .INT64;
-        se.repetition_type = .OPTIONAL;
+        se.repetition_type = if (ci == 3) .REQUIRED else .OPTIONAL;
         try meta.schema.append(a, se);
         const defs = try a.alloc(u32, n);
         const ints = try a.alloc(i64, n);
         const strings = try a.alloc([]const u8, n);
         for (defs, ints, strings, 0..) |*d, *v, *s, i| {
             d.* = @intFromBool((i + ci) % 17 != 0 or i / 400 % 2 == 0);
-            v.* = @intCast(if (ci == 0) i % 37 else i);
+            // The last column's are in no order, and so are plain.
+            v.* = if (ci == 3) @bitCast(std.hash.int(@as(u64, i))) else @intCast(if (ci == 0) i % 37 else i);
             s.* = try std.fmt.allocPrint(a, "dictionary-string-{d}", .{i % 23});
         }
         const plan = try encoder.plan(a, .{
@@ -838,8 +856,11 @@ fn laterNullsFixture(a: std.mem.Allocator) !struct { bytes: []u8, meta: schema.F
             .path_in_schema = &.{name},
             .page_rows = @as(usize, 53) + ci * 44,
             .dictionary_bloom = false,
+            .codec = if (ci == 3) .SNAPPY else .UNCOMPRESSED,
             .values = if (ci == 1)
                 .{ .string = .{ .values = strings, .def_levels = defs, .max_def = 1, .has_nulls = true } }
+            else if (ci == 3)
+                .{ .i64 = .{ .values = ints } }
             else
                 .{ .i64 = .{ .values = ints, .def_levels = defs, .max_def = 1, .has_nulls = true } },
         });
@@ -859,7 +880,7 @@ fn laterNullsFixture(a: std.mem.Allocator) !struct { bytes: []u8, meta: schema.F
     return .{ .bytes = bytes.items, .meta = meta };
 }
 
-test "a slice has levels from its first page on that has a null, whether its pages are codes or values" {
+test "a slice has levels from its first page on that has a null, whether its pages are codes, values or lent" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
@@ -876,7 +897,7 @@ test "a slice has levels from its first page on that has a null, whether its pag
     }
 }
 
-const SeenLevels = std.EnumArray(enum { codes, codes_and_nulls, values, values_and_nulls }, usize);
+const SeenLevels = std.EnumArray(enum { codes, codes_and_nulls, values, values_and_nulls, lent }, usize);
 
 fn expectLevels(a: std.mem.Allocator, bytes: []const u8, meta: *const schema.FileMetaData, seen: *SeenLevels) !void {
     const t = std.testing;
@@ -886,10 +907,11 @@ fn expectLevels(a: std.mem.Allocator, bytes: []const u8, meta: *const schema.Fil
         var whole = (try SliceReader.init(a, t.allocator, rg, meta, src, ci, .{})).?;
         defer whole.deinit();
         const all = try whole.next(a, n);
-        for ([_]usize{ 7, 100, 333, 1000, n }) |len| {
+        for ([_]bool{ false, true }) |borrow| for ([_]usize{ 7, 100, 333, 1000, n }) |len| {
             const options: DecodeOptions = .{ .encoded = true, .any_dictionary = true, .fast_levels = true };
             var some = (try SliceReader.init(a, t.allocator, rg, meta, src, ci, options)).?;
             defer some.deinit();
+            some.borrow_page = borrow;
             var from: usize = 0;
             while (from < n) : (from += len) {
                 const slice = try some.next(a, @min(len, n - from));
@@ -900,6 +922,10 @@ fn expectLevels(a: std.mem.Allocator, bytes: []const u8, meta: *const schema.Fil
                         seen.getPtr(if (got.codes != null)
                             if (nulls) .codes_and_nulls else .codes
                         else if (nulls) .values_and_nulls else .values).* += 1;
+                        if (tag != .string and got.values.len > 0) for ([_][]const u8{ bytes, some.scratch.page }) |page| {
+                            const at = @intFromPtr(got.values.ptr) -% @intFromPtr(page.ptr);
+                            seen.getPtr(.lent).* += @intFromBool(at < page.len);
+                        };
                         for (0..@min(len, n - from)) |i| {
                             const is_null = if (want.def_levels) |d| d[from + i] < want.max_def else false;
                             try t.expectEqual(is_null, if (got.def_levels) |d| d[i] < got.max_def else false);
@@ -917,7 +943,7 @@ fn expectLevels(a: std.mem.Allocator, bytes: []const u8, meta: *const schema.Fil
                     },
                 }
             }
-        }
+        };
     };
 }
 

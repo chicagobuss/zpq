@@ -76,7 +76,9 @@ pub fn valuesOf(a: std.mem.Allocator, from: c.Plain, codes: []const u32, some: [
                 const end = @min(codes.len, k * 64 + 64);
                 const out = to[k * 64 .. end];
                 const own = codes[k * 64 .. end];
-                if (word == ~@as(u64, 0)) {
+                if (word == 0) {
+                    @memset(out, nothing);
+                } else if (word == ~@as(u64, 0)) {
                     for (out, own) |*value, code| value.* = values[code];
                 } else for (out, own, 0..) |*value, code, i| {
                     value.* = if (word >> @intCast(i) & 1 != 0) values[code] else nothing;

@@ -187,6 +187,8 @@ versions. Its steady runs took about 2.2 s with a build a few hours older, again
   DuckDB. 0.6.4 compared FLOAT16 as DOUBLE in subqueries, CTEs, `UNION ALL`, HAVING and QUALIFY, and found nothing. In
   HAVING it did the same with a FLOAT. A FLOAT16 that a UNION, EXCEPT or INTERSECT combines with integers or DOUBLEs is
   a DOUBLE in both versions, and the number isn't rounded there.
+  Large integers and DECIMALs compared with a FLOAT now round to FLOAT once, as in DuckDB; 0.6.4 rounded through DOUBLE
+  first, which could pick the neighbouring FLOAT near a midpoint.
 - **Column types in Parquet results.** The keys of `ROLLUP`, `CUBE` and `GROUPING SETS` keep their column's type. 0.6.4
   wrote INT8, INT16 and INT32 keys as INT64. Arithmetic on a CSV file's decimal numbers gives a smaller precision: for a
   column with 1.2 and 1.3, `x * 2` is DECIMAL(12,1), where 0.6.4 wrote DECIMAL(28,1).

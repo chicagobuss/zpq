@@ -51,8 +51,8 @@ ordered by its key, each worker can get a range of keys instead of a run of row 
 `CannotSplit` and, in most cases, the reason. `zpq query` can run them on one machine.
 
 - **A `DISTINCT` aggregate beside another aggregate,** such as `count(*), count(DISTINCT x)`, with or without a GROUP BY.
-  The same goes for a `DISTINCT` aggregate with a `FILTER`. `count(DISTINCT x)` works on its own, and beside `min(x)`,
-  `max(x)` and other `DISTINCT` aggregates of the same `x`.
+  The same goes for a `DISTINCT` aggregate with a `FILTER`. `count(DISTINCT x)` works on its own, beside other `DISTINCT`
+  aggregates of the same `x`, and beside `min(x)` or `max(x)` except on a FLOAT or DOUBLE.
 - `median`, `quantile` and `string_agg`.
 - `UNION`, `INTERSECT` or `EXCEPT` with the split table on one of its sides.
 - `GROUPING SETS` where no set has all the keys of the others, such as `((g), (c))`. Others work, and so do `ROLLUP` and

@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.7.0 — 2026-12-29
+## 0.7.0 — 2026-12-27
 
 zpq 0.7.0 has one planner and one query engine, with joins built in. A query that filters orders,
 joins them to customers and ranks regions can use the customer keys to skip pages of orders. If you
@@ -49,8 +49,9 @@ in total instead of 73.8 s (medians of three runs each, or five for 19 cases of 
 of 0.7.0 the disk had slowed down to about 60 MB/s in some runs. We left those out and ran 11 of
 the cases again. The geometric mean was 0.93 overall and 0.82 on ClickBench. 59 cases were slower
 by more than 10% and more than 5 ms, the worst by 1.6× (Study `rg64k_10m/q09_grp_cd`, from 191 to
-301 ms). ClickBench 22 isn't counted, because our check for disturbed runs rejected it for both
-versions. Its steady runs took about 2.2 s with a build a few hours older, against 1.8 s in 0.6.4.
+301 ms). ClickBench 22 isn't counted, because the saved 0.6.4 runs failed our check for
+disturbances. In an earlier comparison, its steady runs took about 2.2 s with an earlier build of
+0.7.0, against 1.8 s in 0.6.4.
 
 ### What's new
 
@@ -244,10 +245,10 @@ versions. Its steady runs took about 2.2 s with a build a few hours older, again
   `candidates`, `ndv`, `facts` and the other fields about 0.6's strategies are gone.
 - **Lambda and libzpq.** A request with `aggregate` or `group_by` can now write its result to S3 or Azure with
   `output_url`, not only to a local path. The response to any such request is now that of a write: it has `"output"` and
-  the counts, but no longer the result in `"agg"`. A request with a `plan` refuses `output_url`. With a local path,
-  0.6.4 answered it and also wrote the result there as Parquet. A request that returns an Arrow stream, or asks for
-  neither rows nor groups, refuses `profile_url`. Oversized profiles are omitted with `"profile_omitted": true` instead
-  of exceeding the response limit. `max_result_bytes` also limits the response to a request with `output_url`: if it
+  the counts, but no longer the result in `"agg"`. A request with a `plan` refuses `output_url`, and one with `sql`
+  still refuses it as in 0.6.4. With a `plan` and a local path, 0.6.4 answered it and also wrote the result there as
+  Parquet. A request that returns an Arrow stream, or asks for neither rows nor groups, refuses `profile_url`.
+  Oversized profiles are omitted with `"profile_omitted": true` instead of exceeding the response limit. `max_result_bytes` also limits the response to a request with `output_url`: if it
   would be longer, the request fails with `ResultTooLarge` and an earlier file of that name stays. 0.6.4 ignored the
   limit there. In a Lambda request, a `*` in `inputs` or `s3_url` is a pattern, as on the command line. 0.6.4 looked for
   a file with that name.

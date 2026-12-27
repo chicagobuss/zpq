@@ -1260,9 +1260,10 @@ pub const ReadPlan = struct {
         /// yields at least one single-column part; empty otherwise.
         parts: []const FilterPart = &.{},
     } = null,
-    /// Probes of this arm that ask a join's other side only for keys, and those are columns of this read, in the order
-    /// they come in. READ may ask in their place, after its filter and with the lookup that it is lent for each, and
-    /// leave the other columns undecoded where no row stays. It marks a tile with those that it has asked for.
+    /// Probes of this arm that drop a row whose key a join's other side hasn't, where the key is made of columns of this
+    /// read. READ may ask before them, after its filter and with the lookup that it is lent for each, and leave the other
+    /// columns undecoded where no row stays. It marks a tile with those that it has asked for. They stand in the order of
+    /// their steps, and whoever opens the read puts those first that leave the fewest rows.
     tests: []const KeyTest = &.{},
     /// The keys that probes of this arm look up. READ had better leave them in codes, if the file has some: what an entry
     /// of a dictionary finds is looked up once, however many rows have it.
@@ -1344,6 +1345,8 @@ pub const KeyTest = struct {
     held: StepId,
     /// One for each key. The read has a slot for each that wants its value.
     columns: []const ColumnId,
+    /// How many rows the other side would have if nothing had left any out, by the footers. Null if they don't say.
+    all: ?u64 = null,
     /// As in a column cut: an earlier read has found these keys in the same columns.
     seen: bool = false,
 };
@@ -1857,6 +1860,8 @@ pub const Lookup = struct {
 /// Which keys a join's other side has.
 pub const Keys = struct {
     index: *const anyopaque, // private to the steps that make and ask it
+    /// How many rows were held, whether they have a key or not.
+    rows: usize = 0,
     /// What a read can leave out where a row without a partner is of no use: none if there is no key, all if nothing is
     /// known. It says too little for NOT IN, which has to know of NULLs and whether there were rows.
     key_set: KeySet = .all,

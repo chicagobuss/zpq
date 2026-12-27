@@ -235,7 +235,7 @@ test "ask first: the rows are asked while they are read, and no footer is" {
         const got = try run(a, dir.sql, .{ .workers = workers });
         try t.expectEqualStrings(want.written(), got.rows);
         try t.expectEqual(1, got.asks);
-        try t.expectEqual(3, counts.take(.keys_asked)); // one tile in each row group of `o`
+        try t.expectEqual(3 + 6, counts.take(.keys_asked)); // one tile in each row group of `o`, and then of `l`
         // `c` would be nowhere near the keys of `o`, if anyone asked its footer for them.
         const nowhere: [3][2]i64 = @splat(.{ 100_000, 200_000 });
         const unbelieved = try run(a, dir.sql, .{ .workers = workers, .lies = .{ .file = 'o', .column = 0, .claims = &nowhere } });

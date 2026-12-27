@@ -359,6 +359,8 @@ const cases = [_]Case{
     .{ .sql = "SELECT p.k, p.name, sum(s.v) AS total FROM {sold} s JOIN {people} p ON s.id = p.k WHERE s.v < (SELECT max(v) FROM {sold}) GROUP BY p.k, p.name ORDER BY total DESC LIMIT 10", .twice = 1 },
     // Two columns are the key, and one of them is a text. That one has to be there early.
     .{ .sql = "SELECT w.a, w.b, w.name, count(*) AS n FROM {sold} s JOIN {wide} w ON s.id = w.a AND w.b = CASE WHEN s.v > 1 THEN 'odd' ELSE 'even' END GROUP BY w.a, w.b, w.name ORDER BY n DESC LIMIT 10", .twice = 1 },
+    // Another read goes by what these last rows hold, in both forms alike, also when two keys look them up again.
+    .{ .sql = "SELECT y.n, x.name FROM {sold} y JOIN (SELECT w.a, w.b, w.name, count(*) AS n FROM {sold} s JOIN {wide} w ON s.id = w.a AND w.b = CASE WHEN s.v > 1 THEN 'odd' ELSE 'even' END GROUP BY w.a, w.b, w.name ORDER BY n DESC LIMIT 10) x ON x.a = y.id", .twice = 1 },
     // One person is there twice, so the sums are twice as much, or there are two groups.
     .{ .sql = "SELECT p.k, p.name, sum(s.v) AS total FROM {sold} s JOIN {same} p ON s.id = p.k GROUP BY p.k, p.name ORDER BY total DESC LIMIT 10", .twice = 1, .falls = true, .limits = true },
     .{ .sql = "SELECT p.k, p.name, sum(s.v) AS total FROM {sold} s JOIN {other} p ON s.id = p.k GROUP BY p.k, p.name ORDER BY p.k LIMIT 10", .twice = 1, .falls = true },

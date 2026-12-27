@@ -39,6 +39,15 @@ pub fn keysOf(product: c.Product, lease: c.Lease) !Keys {
     }
 }
 
+/// The keys that a table can be asked for.
+pub fn askable(product: c.Product) !c.Keys {
+    return switch (product) {
+        .keys => |keys| keys,
+        .matches => |table| table.keys,
+        else => error.InvalidPlan,
+    };
+}
+
 /// The order that `KeySet.keys` has to be in. A group's key is never the other zero.
 fn before(comptime T: type) fn (void, T, T) bool {
     return switch (T) {

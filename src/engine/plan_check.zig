@@ -190,9 +190,13 @@ const Check = struct {
         v.producer = ask.held.index();
         if (std.mem.indexOfScalar(c.StepId, arm.steps, ask.step) == null) return error.InvalidLookup;
         const op = v.attempt.steps[ask.step.index()].op;
-        if (op != .probe or op.probe.does != .keep) return error.InvalidLookup;
-        const keep = op.probe.does.keep;
-        if (keep.step != ask.step or keep.table.step != ask.held) return error.InvalidLookup;
+        if (op != .probe or op.probe.held() != ask.held) return error.InvalidLookup;
+        const drops = switch (op.probe.does) {
+            .keep => |keep| keep.step == ask.step,
+            .keep_if => |keep| keep.when == .there,
+            .pair => |pair| pair.unmatched == .drop,
+        };
+        if (!drops) return error.InvalidLookup;
         if (ask.columns.len != op.probe.keys.len) return error.InvalidLookup;
         const plan = v.attempt.steps[arm.read.index()].op.read;
         for (ask.columns) |column| {

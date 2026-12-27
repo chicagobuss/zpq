@@ -3,6 +3,7 @@
 const std = @import("std");
 const t = std.testing;
 const query = @import("query.zig");
+const choose = @import("choose.zig");
 const shapes = @import("shapes.zig");
 const counts = @import("read/counts.zig");
 const value = @import("work/rows.zig").value;
@@ -56,8 +57,12 @@ const Of = struct {
 };
 
 fn run(a: std.mem.Allocator, sql: []const u8, workers: usize, memory: ?usize) ![]const u8 {
+    return runWith(a, sql, .{ .workers = workers, .memory = memory, .all_workers = true });
+}
+
+fn runWith(a: std.mem.Allocator, sql: []const u8, settings: choose.Settings) ![]const u8 {
     var q: query.Query = undefined;
-    try q.init(t.allocator, sql, .{ .workers = workers, .memory = memory, .all_workers = true }, null, null);
+    try q.init(t.allocator, sql, settings, null, null);
     defer q.deinit();
     var out: std.Io.Writer.Allocating = .init(a);
     var sink = query.jsonl.Sink.init(q.schema(), &out.writer, null);
@@ -234,6 +239,71 @@ test "engine read: a probe that isn't asked again still passes on only the colum
             _ = counts.take(.keys_asked);
             try t.expectEqualStrings(want.written(), try run(a, shown.sql, workers, memory));
             try t.expect(counts.take(.keys_asked) > 0);
+        };
+    }
+}
+
+test "engine read: of several joins the one that leaves the fewest rows is asked first, wherever it stands" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const half = " JOIN (SELECT id AS i FROM '" ++ file ++ "' WHERE id % 2 = 1) b ON a.id = b.i";
+    const few = " JOIN (SELECT id AS i FROM '" ++ file ++ "' WHERE id % 50 = 2) c ON a.k = c.i";
+    var want: std.Io.Writer.Allocating = .init(a);
+    var both: usize = 0;
+    var one: usize = 0;
+    for (0..rows) |id| {
+        const k = kOf(id) orelse continue;
+        if (k % 50 != 2) continue;
+        one += 1;
+        if (id % 2 != 1) continue;
+        both += 1;
+        try want.writer.print("{{\"id\":{d},\"k\":{d}}}\n", .{ id, k });
+    }
+    for ([_][]const u8{ half ++ few, few ++ half }) |joins| for ([_]usize{ 1, 4 }) |workers| {
+        const sql = try std.fmt.allocPrint(a, "SELECT a.id, a.k FROM '{s}' a{s} ORDER BY a.id", .{ file, joins });
+        errdefer std.debug.print("{s}\n", .{sql});
+        _ = shapes.rowsBy(.join_passes_on);
+        try t.expectEqualStrings(want.written(), try run(a, sql, workers, null));
+        // Those that are left come to both joins, and each looks them up again, unless it knows them by their code.
+        try t.expect(shapes.rowsBy(.join_passes_on) <= rows + one + 2 * both);
+    };
+}
+
+test "engine read: a join that pairs rows is asked only for what it surely drops" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const of = "FROM '" ++ file ++ "' ";
+    const from = "SELECT a.id, a.k, b.id AS other " ++ of ++ "a ";
+    const some = "(SELECT id, k, id % 50 AS low " ++ of ++ "WHERE id > 2900 AND id < 3100) b ";
+    for ([_]struct { []const u8, bool }{
+        .{ from ++ "JOIN " ++ some ++ "ON a.id = b.id", true },
+        // Many have the same key, and some have none, on both sides.
+        .{ from ++ "JOIN " ++ some ++ "ON a.k = b.k", true },
+        .{ from ++ "JOIN " ++ some ++ "ON a.k = b.k AND b.id < a.id", true },
+        .{ from ++ "JOIN " ++ some ++ "ON a.id = b.id AND a.k = b.k", true },
+        .{ "SELECT a.id, a.k " ++ of ++ "a WHERE EXISTS (SELECT 1 FROM " ++ some ++ "WHERE a.k = b.k AND b.id < a.id)", true },
+        // Nothing is held, so nothing is read.
+        .{ from ++ "JOIN " ++ some ++ "ON a.id = b.id AND b.id < 0", false },
+        // What finds nothing goes on.
+        .{ from ++ "LEFT JOIN " ++ some ++ "ON a.id = b.id", false },
+        .{ "SELECT a.id, a.k " ++ of ++ "a WHERE NOT EXISTS (SELECT 1 FROM " ++ some ++ "WHERE a.k = b.k AND b.id < a.id)", false },
+        // A key that is worked out isn't there yet.
+        .{ from ++ "JOIN " ++ some ++ "ON a.id % 50 = b.low", false },
+        // All rows are there, so there is nothing to spare.
+        .{ from ++ "JOIN '" ++ file ++ "' b ON a.id = b.id", false },
+        // Row 3000 has no key, for which the join fails if a row comes to it.
+        .{ from ++ "JOIN (SELECT id, k " ++ of ++ "WHERE id > 2900) b ON a.id = 1 // (b.id - 3000)", false },
+    }) |case| {
+        const sql, const asks = case;
+        errdefer std.debug.print("{s}\n", .{sql});
+        const want = runWith(a, sql, .{ .workers = 1, .scan_all = true });
+        for ([_]usize{ 1, 4 }) |workers| for ([_]?usize{ null, 64 << 20 }) |memory| {
+            _ = counts.take(.keys_asked);
+            const got = run(a, sql, workers, memory);
+            if (want) |all| try t.expectEqualStrings(all, try got) else |err| try t.expectError(err, got);
+            try t.expectEqual(asks, counts.take(.keys_asked) > 0);
         };
     }
 }

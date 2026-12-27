@@ -111,11 +111,8 @@ pub const Asking = struct {
     pub fn ask(a: *Asking, keys: []const C.Column, len: usize, segment: u64, keep: []u64) !void {
         std.debug.assert(keep.len == (len + 63) / 64);
         if (a.fault) |err| return if (std.mem.allEqual(u64, keep, 0)) {} else err;
-        if (a.index.rows == 0) {
-            // Nothing is in an empty list, not even a NULL.
-            if (a.when == .there) @memset(keep, 0);
-            return;
-        }
+        if (a.when == .there) return a.finder.keepThere(keys, len, segment, keep, &a.room, &a.hits);
+        if (a.index.rows == 0) return; // Nothing is in an empty list, not even a NULL.
         if (a.when == .not_in) {
             // Nobody can say what isn't in a list that has a NULL.
             if (a.index.hasNull()) return @memset(keep, 0);
@@ -129,12 +126,7 @@ pub const Asking = struct {
         while (R.nextBlock(asked, &from, &a.room)) |lanes| {
             mark(.join_passes_on, lanes.each.len);
             a.finder.find(.keys, lanes, &a.hits);
-            const hits = a.hits.lanes[0..a.hits.len];
-            // `nextBlock` never comes back to a lane that it has been to.
-            if (a.when == .there) for (lanes.each) |lane| {
-                keep[lane >> 6] &= ~(@as(u64, 1) << @truncate(lane));
-            };
-            for (hits) |lane| keep[lane >> 6] ^= @as(u64, 1) << @truncate(lane);
+            for (a.hits.lanes[0..a.hits.len]) |lane| keep[lane >> 6] &= ~(@as(u64, 1) << @truncate(lane));
         }
     }
 };

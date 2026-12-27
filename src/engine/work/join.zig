@@ -695,6 +695,19 @@ const ProbeStore = struct {
             w.out_memory.deinit();
         }
 
+        /// It asks with the worker's own `finder`, which then knows what the codes of the tile's keys have found.
+        pub fn lookup(w: *Worker) C.Lookup {
+            const Of = struct {
+                fn ask(ctx: *anyopaque, keys: []const C.Column, len: usize, segment: u64, keep_: []u64) anyerror!void {
+                    const own: *Worker = @ptrCast(@alignCast(ctx));
+                    const from = own.store;
+                    if (from.fault) |err| return if (std.mem.allEqual(u64, keep_, 0)) {} else err;
+                    return own.finder.keepThere(keys, len, segment, keep_, &own.lane_room, &own.hits);
+                }
+            };
+            return .{ .ctx = w, .ask = Of.ask };
+        }
+
         pub fn tile(w: *Worker, input: C.Tile) !Reply {
             if (w.flow() == .more) return error.TileStillInProgress;
             const store = w.store;

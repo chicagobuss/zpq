@@ -4,6 +4,8 @@
 
 - Joins of three or more tables can take less time and much less memory: zpq no longer holds the rows of one table that
   another table in the join is about to rule out.
+- An inner join of several tables decodes less: zpq asks for the join keys while it reads, beginning with the table that
+  leaves the fewest rows. Where no row is left, the other columns aren't decoded.
 - Where some files of a table store a column as UBIGINT and others as BIGINT, a value past the BIGINT maximum is an error.
   In a query with a join, `IN (SELECT ...)` or `EXISTS`, the number of workers could decide whether zpq reported it. Now
   it always does.

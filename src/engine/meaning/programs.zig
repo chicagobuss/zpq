@@ -1093,6 +1093,12 @@ pub const Programs = struct {
         };
     }
 
+    /// The same for a join's keys and what it asks of a pair of rows.
+    pub fn joinCanFail(p: *const Programs, join: c.Join) bool {
+        for (join.left_keys, join.right_keys) |left, right| if (p.canFail(left) or p.canFail(right)) return true;
+        return if (join.residual) |residual| p.canFail(residual) else false;
+    }
+
     /// Whether a grouping can fail on some rows, so that it matters which ones it gets.
     pub fn groupCanFail(p: *const Programs, group: c.Grouping) bool {
         for (group.keys) |key| if (p.canFail(key)) return true;

@@ -247,13 +247,18 @@ fn planFrom(
     try spare.append(arena, usual);
     var planned = try p.planned(settings, quick.items, spare.items);
     // All forms of the query leave out the same, so that one can go on where another has handed out rows. What they don't
-    // have in common, none of them does. If that is more than a cut by the keys of a table, it is the form that goes.
+    // have in common, none of them does. If that isn't about the keys of a table, it is the form that goes.
     var without: usize = 0;
     var same_trust = false;
     while (try planned.unlike(&p)) |unlike| {
         const other, const belief = unlike;
-        if (belief.by == .keys and !p.cutsApart(belief.source, belief.by.keys.column)) {
-            try p.apart.append(arena, .{ .source = belief.source, .column = belief.by.keys.column });
+        const columns: []const c.ColumnId = switch (belief.by) {
+            .keys => |its| try arena.dupe(c.ColumnId, &.{its.column}),
+            .keys_held => |its| its,
+            else => &.{},
+        };
+        if (columns.len > 0 and !p.isApart(belief.source, columns)) {
+            try p.apart.append(arena, .{ .source = belief.source, .columns = columns });
         } else if (other.root == quick.items[0].root) {
             without = 1;
         } else if (!p.strict) {
@@ -531,9 +536,9 @@ const Planner = struct {
     /// A join leaves nothing of what comes after it to the footers, nor do its keys. So two forms of a query that don't
     /// do the same in the same join still leave out the same.
     strict: bool = false,
-    /// The columns that no cut goes by because of the keys of a table, unless they were found there: not all forms of the
-    /// query would hold the same keys.
-    apart: std.ArrayList(struct { source: c.SourceId, column: c.ColumnId }) = .empty,
+    /// The columns that no read compares with the keys of a table, unless those were found there. Not all forms of the
+    /// query would do so, or not all would hold the same keys.
+    apart: std.ArrayList(struct { source: c.SourceId, columns: []const c.ColumnId }) = .empty,
     /// By relation, if it is a join: the step that holds its right side.
     held: []?c.StepId = &.{},
     /// By relation, if it is a join: whether others were asked first which rows of its right side they need.
@@ -940,8 +945,11 @@ const Planner = struct {
                     const says_failed = p.bound.on_pairs != null and for (f.join.right_keys) |key| {
                         if (p.programs.canFail(key)) break true;
                     } else false;
-                    if (early and !says_failed and f.probe.does == .keep)
-                        try p.askEarly(one.*, relation.inputs[0], f.join.left_keys, asks, f.join.again);
+                    const spares = f.probe.does == .keep or drops and p.sparesRows(f.id);
+                    if (early and !says_failed and spares) {
+                        const all = if (drops) p.allOf(relation.inputs[1]) else null;
+                        try p.askEarly(one.*, relation.inputs[0], f.join.left_keys, asks, all, f.join.again);
+                    }
                     if (f.join.left_keys.len == 1) try p.looksUp(one.*, relation.inputs[0], f.join.left_keys[0]);
                     try one.steps.append(p.arena, asks);
                 }
@@ -1660,7 +1668,7 @@ const Planner = struct {
         for (from) |one| {
             const target = p.readOf(one) orelse continue;
             if (target.relation != place.relation) continue;
-            if (!seen and place.slot == .column and p.cutsApart(target.op.read.source, place.slot.column.id)) continue;
+            if (!seen and place.slot == .column and p.isApart(target.op.read.source, &.{place.slot.column.id})) continue;
             const cut: c.Cut = .{ .keys_of = .{ .producer = held, .seen = seen, .at = switch (place.slot) {
                 .column => |own| .{ .column = own.id },
                 .position => .position,
@@ -1671,14 +1679,23 @@ const Planner = struct {
     }
 
     /// See `apart`.
-    fn cutsApart(p: *const Planner, source: c.SourceId, column: c.ColumnId) bool {
+    fn isApart(p: *const Planner, source: c.SourceId, columns: []const c.ColumnId) bool {
         return for (p.apart.items) |its| {
-            if (its.source == source and its.column == column) break true;
+            if (its.source == source and std.mem.eql(c.ColumnId, its.columns, columns)) break true;
         } else false;
     }
 
     /// Tell the read of `from` that it can ask for `keys`, columns of relation `id`, in place of the step `probe`.
-    fn askEarly(p: *Planner, from: Draft, id: c.RelationId, keys: []const c.ProgramId, probe: c.StepId, seen: bool) !void {
+    /// The other side would have `all` rows if none were left out.
+    fn askEarly(
+        p: *Planner,
+        from: Draft,
+        id: c.RelationId,
+        keys: []const c.ProgramId,
+        probe: c.StepId,
+        all: ?u64,
+        seen: bool,
+    ) !void {
         const target = p.readOf(from) orelse return;
         const plan = &target.op.read;
         const columns = try p.arena.alloc(c.ColumnId, keys.len);
@@ -1693,15 +1710,38 @@ const Planner = struct {
                 if (slot.isValueOf(own.id)) break own.id;
             } else return;
         }
+        if (!seen and p.isApart(plan.source, columns)) return;
         // The rows that a test drops have no other column read. But whether it is made goes by how many it has dropped, so
         // whether the query fails would too.
         for (plan.columns) |slot| if (slot.physical()) |own| {
             if (p.sourceAt(plan.source).canFail(own)) return;
         };
-        const keep = &p.stepAt(probe).op.probe.does.keep;
-        keep.step = probe;
-        const one_more: c.KeyTest = .{ .step = probe, .held = keep.table.step, .columns = columns, .seen = seen };
+        const asks = &p.stepAt(probe).op.probe;
+        if (asks.does == .keep) asks.does.keep.step = probe;
+        const one_more: c.KeyTest = .{ .step = probe, .held = asks.held(), .columns = columns, .all = all, .seen = seen };
         plan.tests = try std.mem.concat(p.arena, c.KeyTest, &.{ plan.tests, &.{one_more} });
+    }
+
+    /// Whether it is worth asking for the keys of join `id` before the columns of its rows are read, and whether that
+    /// can be: an inner or a SEMI JOIN whose other side has left something out. A key that fails there is the join's.
+    fn sparesRows(p: *const Planner, id: c.RelationId) bool {
+        const relation = p.relationAt(id);
+        for (relation.does.join.right_keys) |key| if (p.programs.canFail(key)) return false;
+        return p.asked[id.index()] or p.leavesOut(relation.inputs[1]);
+    }
+
+    /// How many rows a relation would have if no condition and no join left any out, by the footers. Null if they don't
+    /// say, or if its rows are worked out from others.
+    fn allOf(p: *const Planner, root: c.RelationId) ?u64 {
+        var id = root;
+        while (true) {
+            const relation = p.relationAt(id);
+            switch (relation.does) {
+                .source => |source| return (p.sourceAt(source.id).facts orelse return null).rows,
+                .rows, .sort, .join, .window => id = relation.inputs[0],
+                .union_all, .group, .regroup => return null,
+            }
+        }
     }
 
     /// The rows `from` come from the other side of join `id`, which is about to hold them. A join further out may drop
@@ -1715,7 +1755,7 @@ const Planner = struct {
         const join = relation.does.join;
         // The form for keys that can fail asks in other places, and the two have to leave out the same.
         if (p.scan_all or p.bound.on_pairs != null) return;
-        if (!join.rightMayLoseRows() or p.joinCanFail(join)) return;
+        if (!join.rightMayLoseRows() or p.programs.joinCanFail(join)) return;
         const own = relation.inputs[1];
         // What is read once more for the last rows has to show all rows that it has for them (`last_rows.zig`).
         const read_again = p.relationAt(own).does;
@@ -1743,13 +1783,13 @@ const Planner = struct {
                     at = next.id;
                 },
                 .finish_join_left => |next| {
-                    if (p.joinCanFail(next.join)) return;
+                    if (p.programs.joinCanFail(next.join)) return;
                     const held = next.probe.held();
                     const table = p.relationAt(next.id).inputs[1];
                     // Where a SEMI JOIN needs no more than keys, `semi_joins.askedFirst` has seen to it.
                     const drops = (next.join.kind == .inner or next.join.kind == .semi) and p.stepAt(held).op == .build;
                     if (drops and (p.asked[next.id.index()] or p.leavesOut(table)) and
-                        try p.askWith(from, own, next.join.left_keys, columns, held)) p.asked[id.index()] = true;
+                        try p.askWith(from, own, next.join.left_keys, columns, held, table)) p.asked[id.index()] = true;
                     const passed = try p.arena.alloc(?usize, next.join.out.?.len);
                     for (passed, next.join.out.?) |*column, slot| column.* = if (slot < columns.len) columns[slot] else null;
                     columns = passed;
@@ -1760,9 +1800,17 @@ const Planner = struct {
         }
     }
 
-    /// Of the rows `from` of relation `id` only those go on whose key `held` has too. False if part of the key isn't one
-    /// of theirs, and then all go on. `columns` says which one of theirs a column is that `keys` read.
-    fn askWith(p: *Planner, from: []Draft, id: c.RelationId, keys: []const c.ProgramId, columns: []const ?usize, held: c.StepId) !bool {
+    /// Of the rows `from` of relation `id` only those go on whose key `held` has too, which is `table`. False if part of
+    /// the key isn't one of theirs, and then all go on. `columns` says which one of theirs a column is that `keys` read.
+    fn askWith(
+        p: *Planner,
+        from: []Draft,
+        id: c.RelationId,
+        keys: []const c.ProgramId,
+        columns: []const ?usize,
+        held: c.StepId,
+        table: c.RelationId,
+    ) !bool {
         const schema = p.relationAt(id).schema;
         const own = try p.arena.alloc(c.ProgramId, keys.len);
         for (own, keys) |*one, key| {
@@ -1778,7 +1826,7 @@ const Planner = struct {
                 .does = .{ .keep = .{ .table = .{ .step = held }, .when = .there } },
                 .out = out,
             } });
-            if (!p.canHaveFailed(one.*)) try p.askEarly(one.*, id, own, asks, false);
+            if (!p.canHaveFailed(one.*)) try p.askEarly(one.*, id, own, asks, p.allOf(table), false);
             if (own.len == 1) try p.looksUp(one.*, id, own[0]);
             try one.steps.append(p.arena, asks);
         }
@@ -1806,11 +1854,6 @@ const Planner = struct {
             }
             id = relation.inputs[0];
         }
-    }
-
-    fn joinCanFail(p: *const Planner, join: c.Join) bool {
-        for (join.left_keys, join.right_keys) |left, right| if (p.programs.canFail(left) or p.programs.canFail(right)) return true;
-        return if (join.residual) |residual| p.programs.canFail(residual) else false;
     }
 
     /// Tell the read `from` that a join looks up `key` of relation `id`, if that is one of its columns.

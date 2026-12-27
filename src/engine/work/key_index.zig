@@ -176,7 +176,7 @@ pub const KeyIndex = struct {
     }
 
     pub fn sealed(k: *const KeyIndex) C.Keys {
-        return .{ .index = k, .key_set = k.key_set };
+        return .{ .index = k, .rows = k.rows, .key_set = k.key_set };
     }
 
     pub fn of(keys: C.Keys) *const KeyIndex {

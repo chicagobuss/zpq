@@ -559,10 +559,11 @@ const RunningAttempt = struct {
     /// An arm reads a source, or what an earlier phase sealed.
     fn open(a: *RunningAttempt, spec: c.Arm, workers: []const Worker, before: u64, places: []?c.Place, seen: []c.Seen) !c.Reader {
         const id = spec.read;
-        const plan = switch (a.spec.steps[id.index()].op) {
+        var plan = switch (a.spec.steps[id.index()].op) {
             .read => |plan| plan,
             else => return stored.open(a.products[id.index()].?, a.lease(id), a.workers),
         };
+        plan.tests = try a.fewestFirst(plan.tests);
         const cuts = try a.arena.dupe(c.Cut, plan.cuts);
         for (cuts, plan.cuts) |*cut, planned| switch (planned) {
             .keys_of => |wanted| {
@@ -774,6 +775,32 @@ const RunningAttempt = struct {
         return a.query.plan.bound.relations[input.index()].does != .group;
     }
 
+    /// The tests in the order of how many rows each will leave: as large a part as the other side has left of its own,
+    /// since every row had a partner in all of it, mostly. All tables have been sealed by now, so that is counted.
+    fn fewestFirst(a: *RunningAttempt, tests: []const c.KeyTest) ![]const c.KeyTest {
+        if (tests.len < 2) return tests;
+        const One = struct {
+            its: c.KeyTest,
+            part: f64,
+
+            fn before(_: void, one: @This(), other: @This()) bool {
+                return one.part < other.part;
+            }
+        };
+        const ordered = try a.arena.alloc(One, tests.len);
+        for (ordered, tests) |*one, its| {
+            const keys = try stored.askable(a.products[its.held.index()].?);
+            // Which row comes to a key that has failed goes by who was asked before.
+            if (keys.fault != null) return tests;
+            const all: f64 = @floatFromInt(its.all orelse 0);
+            one.* = .{ .its = its, .part = if (all > 0) @as(f64, @floatFromInt(keys.rows)) / all else 1 };
+        }
+        std.sort.insertion(One, ordered, {}, One.before);
+        const out = try a.arena.alloc(c.KeyTest, tests.len);
+        for (out, ordered) |*to, one| to.* = one.its;
+        return out;
+    }
+
     /// For each worker what its own steps ask with, for the tests that the read can make in their place.
     fn lent(a: *RunningAttempt, spec: c.Arm, plan: c.ReadPlan, workers: []const Worker, before: u64) !c.Lent {
         if (plan.tests.len == 0) return .{};
@@ -782,8 +809,9 @@ const RunningAttempt = struct {
             const lookups = try a.arena.alloc(c.Lookup, plan.tests.len);
             for (lookups, plan.tests) |*lookup, key_test| {
                 const at = std.mem.indexOfScalar(c.StepId, spec.steps, key_test.step) orelse return error.InvalidPlan;
-                const keep = a.spec.steps[key_test.step.index()].op.probe.does.keep;
-                if (keep.step != key_test.step) return error.InvalidPlan; // its mark would mean nothing to the step
+                const does = a.spec.steps[key_test.step.index()].op.probe.does;
+                // Its mark would mean nothing to the step. A join that pairs rows looks them up again in any case.
+                if (does == .keep and does.keep.step != key_test.step) return error.InvalidPlan;
                 lookup.* = w.states[at].lookup orelse return error.InvalidPlan;
             }
             one.* = lookups;

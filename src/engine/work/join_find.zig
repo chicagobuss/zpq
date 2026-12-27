@@ -128,6 +128,43 @@ pub const Finder = struct {
         }
     }
 
+    /// Of the rows in `keep` only those stay whose key is there.
+    pub fn keepThere(
+        f: *Finder,
+        keys: []const c.Column,
+        len: usize,
+        segment: u64,
+        keep: []u64,
+        room: *[rows.block]u32,
+        hits: *Hits,
+    ) !void {
+        if (f.index.rows == 0) return @memset(keep, 0);
+        try f.start(keys, len, segment);
+        const asked: c.Tile = .{ .columns = keys, .len = len, .keep = keep };
+        var from: usize = 0;
+        while (rows.nextBlock(asked, &from, room)) |lanes| {
+            mark(.join_passes_on, lanes.each.len);
+            f.find(.keys, lanes, hits);
+            // `nextBlock` leaves out none that is kept, and never comes back to one.
+            clear(keep, lanes.each[0], lanes.each[lanes.each.len - 1]);
+            for (hits.lanes[0..hits.len]) |lane| keep[lane >> 6] |= @as(u64, 1) << @truncate(lane);
+        }
+    }
+
+    /// Take out everything from `first` to `last`.
+    fn clear(keep: []u64, first: usize, last: usize) void {
+        const before = ~(~@as(u64, 0) << @truncate(first));
+        const after = ~(~@as(u64, 0) >> @truncate(63 - last % 64));
+        const from, const to = .{ first / 64, last / 64 };
+        if (from == to) {
+            keep[from] &= before | after;
+            return;
+        }
+        keep[from] &= before;
+        @memset(keep[from + 1 .. to], 0);
+        keep[to] &= after;
+    }
+
     /// The same for rows of another column than this tile's key, which is in its place and has values.
     pub fn findValues(f: *Finder, keys: []const c.Column, lanes: rows.Lanes, hits: *Hits) void {
         const tile_keys, const codes = .{ f.keys, f.codes };

@@ -148,7 +148,9 @@ const Tables = struct {
     fn readAgain(t: *const Tables, step: c.StepId) bool {
         for (t.attempt.phases[t.phase_of[step.index()] orelse return false].arms) |arm| {
             const first = t.attempt.steps[arm.read.index()].op;
-            if (first == .read) for (first.read.cuts) |cut| if (cut == .keys_of and cut.keys_of.seen) return true;
+            if (first != .read) continue;
+            for (first.read.cuts) |cut| if (cut == .keys_of and cut.keys_of.seen) return true;
+            for (first.read.tests) |its| if (its.seen) return true; // several keys are no cut
         }
         return false;
     }

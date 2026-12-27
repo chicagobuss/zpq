@@ -156,7 +156,7 @@ const Moves = struct {
                 return m.heldWith(relation.inputs[0], below);
             },
             .join => |join| {
-                if (m.joinCanFail(join)) return null;
+                if (m.programs.joinCanFail(join)) return null;
                 const width = m.relationAt(relation.inputs[0]).schema.len;
                 var held: usize = 0;
                 for (below) |*slot| if (slot.* >= width) {
@@ -170,13 +170,6 @@ const Moves = struct {
             },
             .source, .group, .regroup, .window, .sort, .union_all => return null,
         }
-    }
-
-    fn joinCanFail(m: *const Moves, join: c.Join) bool {
-        for (join.left_keys, join.right_keys) |left, right| {
-            if (m.programs.canFail(left) or m.programs.canFail(right)) return true;
-        }
-        return if (join.residual) |residual| m.programs.canFail(residual) else false;
     }
 
     /// Where rows can be left out by this column of a grouping's rows: as far down as nothing that they come to on the
@@ -204,7 +197,7 @@ const Moves = struct {
                 return m.belowGroups(.{ .id = relation.inputs[0], .at = at }, true) orelse here;
             },
             .join => |join| {
-                if (m.joinCanFail(join)) return here;
+                if (m.programs.joinCanFail(join)) return here;
                 const width = m.relationAt(relation.inputs[0]).schema.len;
                 if (slot.at < width) return m.belowGroups(.{ .id = relation.inputs[0], .at = slot.at }, grouped) orelse here;
                 if (!join.rightMayLoseRows()) return here;

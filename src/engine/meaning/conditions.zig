@@ -124,7 +124,7 @@ fn cost(f: BoundFilter) filter_ast.Cost {
         .expr, .expr_like, .expr_in, .expr_null_check => .like_search,
         .like => |x| if (x.fold) .like_search else switch (x.kind) {
             .exact, .prefix, .suffix => .like_anchored,
-            .contains, .general => .like_search,
+            .contains, .parts, .general => .like_search,
         },
         .and_filter, .or_filter => |x| if (x.in_set != null) .string else dearest: {
             var most: filter_ast.Cost = .fixed;

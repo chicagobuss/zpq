@@ -155,10 +155,10 @@ pub const NullCheck = struct {
 /// once at parse time so most patterns avoid the general matcher — the
 /// trick DuckDB's optimizer uses. `operand` is the literal substring for
 /// the fast kinds (prefix/suffix/contains/exact) or the raw pattern for
-/// `.general`. No ESCAPE clause: `%`/`_` are always wildcards.
-pub const LikeKind = enum { exact, prefix, suffix, contains, general };
-/// Classify a LIKE pattern into a fast kind + its literal operand, or
-/// `.general` (raw pattern) when `_` or interior `%` are present.
+/// `.parts` and `.general`. No ESCAPE clause: `%`/`_` are always wildcards.
+pub const LikeKind = enum { exact, prefix, suffix, contains, parts, general };
+/// Classify a LIKE pattern into a fast kind + its literal operand, `.parts`
+/// for literals with `%` between them, or `.general` when `_` is present.
 pub fn classifyLike(pat: []const u8) struct { kind: LikeKind, operand: []const u8 } {
     const has_pct = std.mem.indexOfScalar(u8, pat, '%') != null;
     const has_us = std.mem.indexOfScalar(u8, pat, '_') != null;
@@ -176,6 +176,11 @@ pub fn classifyLike(pat: []const u8) struct { kind: LikeKind, operand: []const u
         if (pat.len >= 2 and pat[0] == '%' and pat[pat.len - 1] == '%' and
             std.mem.indexOfScalar(u8, pat[1 .. pat.len - 1], '%') == null)
             return .{ .kind = .contains, .operand = pat[1 .. pat.len - 1] };
+        // `%` stands for whole characters, which only shows where a literal begins inside of one.
+        var literals = std.mem.splitScalar(u8, pat, '%');
+        while (literals.next()) |one| {
+            if (one.len > 0 and one[0] & 0xc0 == 0x80) break;
+        } else return .{ .kind = .parts, .operand = pat };
     }
     return .{ .kind = .general, .operand = pat };
 }
@@ -294,25 +299,30 @@ fn charLen(str: []const u8, i: usize) usize {
 /// same way. Only a range under 8 positions is left to the byte loop. On URL-sized values the byte loop was half the
 /// time.
 pub fn containsBytes(hay: []const u8, needle: []const u8) bool {
-    const n = needle.len;
-    if (n == 0) return true;
-    if (hay.len < n) return false;
-    if (n == 1) return std.mem.indexOfScalar(u8, hay, needle[0]) != null;
-    // Starting positions run over [0, end).
-    const end = hay.len - n + 1;
-    if (end >= 32) return containsBlocks(32, hay, needle, end);
-    if (end >= 16) return containsBlocks(16, hay, needle, end);
-    if (end >= 8) return containsBlocks(8, hay, needle, end);
-    for (0..end) |i| {
-        if (hay[i] == needle[0] and hay[i + n - 1] == needle[n - 1] and keyEql(hay[i + 1 ..][0 .. n - 2], needle[1 .. n - 1]))
-            return true;
-    }
-    return false;
+    return findBytes(hay, needle) != null;
 }
 
-/// `containsBytes` over starting positions [0, end), `end >= lanes`, in blocks of `lanes`. A block at `i` reads the
+/// Where `needle` first occurs in `hay`.
+fn findBytes(hay: []const u8, needle: []const u8) ?usize {
+    const n = needle.len;
+    if (n == 0) return 0;
+    if (hay.len < n) return null;
+    if (n == 1) return std.mem.indexOfScalar(u8, hay, needle[0]);
+    // Starting positions run over [0, end).
+    const end = hay.len - n + 1;
+    if (end >= 32) return findInBlocks(32, hay, needle, end);
+    if (end >= 16) return findInBlocks(16, hay, needle, end);
+    if (end >= 8) return findInBlocks(8, hay, needle, end);
+    for (0..end) |i| {
+        if (hay[i] == needle[0] and hay[i + n - 1] == needle[n - 1] and keyEql(hay[i + 1 ..][0 .. n - 2], needle[1 .. n - 1]))
+            return i;
+    }
+    return null;
+}
+
+/// `findBytes` over starting positions [0, end), `end >= lanes`, in blocks of `lanes`. A block at `i` reads the
 /// last byte of position `i + lanes - 1` at `i + n - 1 + lanes - 1`, which `i + lanes <= end` keeps inside `hay`.
-fn containsBlocks(comptime lanes: usize, hay: []const u8, needle: []const u8, end: usize) bool {
+fn findInBlocks(comptime lanes: usize, hay: []const u8, needle: []const u8, end: usize) ?usize {
     const V = @Vector(lanes, u8);
     const M = @Int(.unsigned, lanes);
     const n = needle.len;
@@ -325,15 +335,15 @@ fn containsBlocks(comptime lanes: usize, hay: []const u8, needle: []const u8, en
         const b: V = hay[i + n - 1 ..][0..lanes].*;
         var hits = @as(M, @bitCast(a == first)) & @as(M, @bitCast(b == last));
         while (hits != 0) : (hits &= hits - 1) {
-            if (keyEql(hay[i + @ctz(hits) + 1 ..][0..middle.len], middle)) return true;
+            if (keyEql(hay[i + @ctz(hits) + 1 ..][0..middle.len], middle)) return i + @ctz(hits);
         }
-        if (i + lanes >= end) return false;
+        if (i + lanes >= end) return null;
         // The last block ends on the range's last position, overlapping the one before it.
         i = @min(i + lanes, end - lanes);
     }
 }
 
-test "containsBytes finds exactly what a byte-by-byte search finds" {
+test "findBytes finds exactly what a byte-by-byte search finds" {
     var prng = std.Random.DefaultPrng.init(0x11ce);
     const rand = prng.random();
     var hay: [300]u8 = undefined;
@@ -346,8 +356,8 @@ test "containsBytes finds exactly what a byte-by-byte search finds" {
         for (needle[0..nn]) |*c| c.* = "abc"[rand.uintLessThan(usize, 3)];
         // Sometimes plant the needle, at any offset including the very end.
         if (nn > 0 and nn <= hn and rand.boolean()) @memcpy(hay[rand.uintAtMost(usize, hn - nn)..][0..nn], needle[0..nn]);
-        const want = std.mem.indexOf(u8, hay[0..hn], needle[0..nn]) != null;
-        try std.testing.expectEqual(want, containsBytes(hay[0..hn], needle[0..nn]));
+        const want = std.mem.indexOf(u8, hay[0..hn], needle[0..nn]);
+        try std.testing.expectEqual(want, findBytes(hay[0..hn], needle[0..nn]));
     }
 }
 
@@ -383,8 +393,51 @@ pub fn likeMatches(kind: LikeKind, operand: []const u8, value: []const u8) bool 
         .prefix => std.mem.startsWith(u8, value, operand),
         .suffix => std.mem.endsWith(u8, value, operand),
         .contains => containsBytes(value, operand),
+        .parts => likeParts(operand, value),
         .general => likeGlob(operand, value),
     };
+}
+
+/// Literals with `%` between them: the first and the last at the ends of the value, each of the others at the first
+/// place after the one before.
+fn likeParts(pattern: []const u8, value: []const u8) bool {
+    var literals = std.mem.splitScalar(u8, pattern, '%');
+    const first = literals.first();
+    if (!std.mem.startsWith(u8, value, first)) return false;
+    var rest = value[first.len..];
+    while (literals.next()) |one| {
+        if (literals.peek() == null) return std.mem.endsWith(u8, rest, one);
+        rest = rest[(findBytes(rest, one) orelse return false) + one.len ..];
+    }
+    return rest.len == 0;
+}
+
+test "LIKE with several literals matches as the general matcher does" {
+    const t = std.testing;
+    var random: std.Random.DefaultPrng = .init(t.random_seed);
+    const r = random.random();
+    // é, è and a stray byte of them: a literal that begins with one goes to the general matcher.
+    const letters = [_][]const u8{ "a", "b", "ab", "\xc3\xa9", "\xc3\xa8", "\xa9", "%", "%" };
+    var matched: usize = 0;
+    var by_parts: usize = 0;
+    for (0..50_000) |_| {
+        var both: [2][120]u8 = undefined;
+        var lens: [2]usize = .{ 0, 0 };
+        for (&both, &lens, [_]usize{ 7, 40 }, [_]usize{ letters.len, 5 }) |*text, *len, most, choice| {
+            for (0..r.uintAtMost(usize, most)) |_| {
+                const one = letters[if (r.uintLessThan(u8, 40) == 0) 5 else r.uintLessThan(usize, choice)];
+                @memcpy(text[len.*..][0..one.len], one);
+                len.* += one.len;
+            }
+        }
+        const pattern, const value = .{ both[0][0..lens[0]], both[1][0..lens[1]] };
+        if (classifyLike(pattern).kind != .parts) continue;
+        const want = likeGlob(pattern, value);
+        try t.expectEqual(want, likeMatches(.parts, pattern, value));
+        by_parts += 1;
+        matched += @intFromBool(want);
+    }
+    try t.expect(by_parts > 5_000 and matched > 500 and matched < by_parts);
 }
 
 pub const Filter = union(enum) {

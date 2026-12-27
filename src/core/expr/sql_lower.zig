@@ -1037,34 +1037,28 @@ pub const Lower = struct {
                 const list = node.u.in;
                 const x = list.expr orelse return error.BadOperator;
                 const not = list.is_not != 0;
-                const column = try self.leafOperand(x) orelse {
-                    const n: usize = @intCast(list.values.count);
-                    var all_const = n >= 2;
-                    if (all_const) {
-                        for (0..n) |i| {
-                            const member = list.values.items[i] orelse return error.BadValue;
-                            if (try readsColumn(member)) {
-                                all_const = false;
-                                break;
-                            }
-                        }
+                const n: usize = @intCast(list.values.count);
+                if (try self.leafOperand(x)) |column| {
+                    const values = try self.arena.alloc(syntax.Literal, n);
+                    var all_lit = true;
+                    for (values, 0..) |*out, i| {
+                        const member = list.values.items[i] orelse return error.BadValue;
+                        out.* = (if (try readsColumn(member)) null else try self.literalOrNull(member)) orelse {
+                            all_lit = false;
+                            break;
+                        };
                     }
-                    if (!all_const) break :blk try self.comparisons(x, list.values, not, depth);
-                    const sides = try self.arena.alloc(syntax.Expr, 1 + n);
-                    sides[0] = try self.side(x, depth + 1);
-                    for (sides[1..], 0..) |*member, i|
-                        member.* = try self.side(list.values.items[i] orelse return error.BadValue, depth + 1);
-                    try self.sidesInOneType(list.values.items[0..n], sides[1..]);
-                    break :blk .{ .expr_in = .{ .expr = &sides[0], .values = sides[1..], .negate = not } };
-                };
-                const values = try self.arena.alloc(syntax.Literal, @intCast(list.values.count));
-                for (values, 0..) |*out, i| {
-                    const member = list.values.items[i] orelse return error.BadValue;
-                    out.* = (if (try readsColumn(member)) null else try self.literalOrNull(member)) orelse
-                        break :blk try self.comparisons(x, list.values, not, depth);
+                    if (all_lit) {
+                        try self.inOneType(values);
+                        break :blk .{ .in_list = .{ .operand = column, .values = values, .negate = not } };
+                    }
                 }
-                try self.inOneType(values);
-                break :blk .{ .in_list = .{ .operand = column, .values = values, .negate = not } };
+                const sides = try self.arena.alloc(syntax.Expr, 1 + n);
+                sides[0] = try self.side(x, depth + 1);
+                for (sides[1..], 0..) |*member, i|
+                    member.* = try self.side(list.values.items[i] orelse return error.BadValue, depth + 1);
+                if (n > 0) try self.sidesInOneType(list.values.items[0..n], sides[1..]);
+                break :blk .{ .expr_in = .{ .expr = &sides[0], .values = sides[1..], .negate = not } };
             },
             c.LP_EXPR_BETWEEN => blk: {
                 const b = node.u.between;
@@ -1076,17 +1070,17 @@ pub const Lower = struct {
                 const low = if (column != null and !(try readsColumn(low_node))) try self.literalOrNull(low_node) else null;
                 const high = if (column != null and !(try readsColumn(high_node))) try self.literalOrNull(high_node) else null;
                 if (low == null or high == null) {
-                    // `x >= low AND x <= high`, or for NOT the other way round.
                     const sides = try self.arena.alloc(syntax.Expr, 3);
                     sides[0] = try self.side(x, depth + 1);
                     sides[1] = try self.side(low_node, depth + 1);
                     sides[2] = try self.side(high_node, depth + 1);
                     try self.sidesInOneType(&.{ low_node, high_node }, sides[1..]);
-                    const not = b.is_not != 0;
-                    const terms = try self.arena.alloc(syntax.Predicate, 2);
-                    terms[0] = .{ .expr_compare = .{ .left = &sides[0], .op = if (not) .Lt else .GtEq, .right = &sides[1] } };
-                    terms[1] = .{ .expr_compare = .{ .left = &sides[0], .op = if (not) .Gt else .LtEq, .right = &sides[2] } };
-                    break :blk if (not) .{ .or_ = terms } else .{ .and_ = terms };
+                    break :blk .{ .expr_between = .{
+                        .expr = &sides[0],
+                        .low = &sides[1],
+                        .high = &sides[2],
+                        .negate = b.is_not != 0,
+                    } };
                 }
                 var bounds = [_]syntax.Literal{ low.?, high.? };
                 try self.inOneType(&bounds);
@@ -1138,22 +1132,6 @@ pub const Lower = struct {
     /// The number `text` as the DOUBLE constant of its value.
     fn doubled(self: *Lower, text: []const u8) error{OutOfMemory}![]const u8 {
         return if (constants.isDoubleNumber(text)) text else std.fmt.allocPrint(self.arena, "{s}e0", .{text});
-    }
-
-    /// `x IN (m, ...)` as comparisons where a set lookup cannot apply: an OR of `x = m`,
-    /// or for NOT IN an AND of `x <> m`, which is NULL where DuckDB's list is.
-    fn comparisons(self: *Lower, x: *const c.LpNode, members: anytype, not: bool, depth: u32) Error!syntax.Predicate {
-        const n: usize = @intCast(members.count);
-        const sides = try self.arena.alloc(syntax.Expr, 1 + n);
-        sides[0] = try self.side(x, depth + 1);
-        const terms = try self.arena.alloc(syntax.Predicate, n);
-        for (sides[1..], 0..) |*member, i|
-            member.* = try self.side(members.items[i] orelse return error.BadValue, depth + 1);
-        if (n > 0) try self.sidesInOneType(members.items[0..n], sides[1..]);
-        for (terms, 0..) |*term, i| {
-            term.* = .{ .expr_compare = .{ .left = &sides[0], .op = if (not) .NotEq else .Eq, .right = &sides[1 + i] } };
-        }
-        return if (not) .{ .and_ = terms } else .{ .or_ = terms };
     }
 
     fn chain(self: *Lower, root: *const c.LpNode, op: c.LpBinOp, depth: u32) Error!syntax.Predicate {

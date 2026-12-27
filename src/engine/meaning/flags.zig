@@ -808,6 +808,16 @@ fn fromPredicate(arena: std.mem.Allocator, mem: Memory, pred: syntax.Predicate) 
             } };
             return node;
         },
+        .expr_between => |eb| {
+            const node = try allocNode(mem, lp.LP_EXPR_BETWEEN);
+            node.u = .{ .between = .{
+                .expr = try fromExpr(arena, mem, eb.expr.*),
+                .low = try fromExpr(arena, mem, eb.low.*),
+                .high = try fromExpr(arena, mem, eb.high.*),
+                .is_not = @intFromBool(eb.negate),
+            } };
+            return node;
+        },
         .expr_null_check => |en| {
             const node = try allocNode(mem, lp.LP_EXPR_BINARY_OP);
             node.u = .{ .binary = .{

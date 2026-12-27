@@ -35,7 +35,11 @@ pub fn show(w: *std.Io.Writer, f: BoundFilter) std.Io.Writer.Error!void {
             try showExpr(w, x.left.*);
             try w.print(" {s} ", .{x.op.text()});
             try showExpr(w, x.right.*);
-            if (x.float32) try w.writeAll(" as FLOAT");
+            switch (x.float_cmp) {
+                .f32 => try w.writeAll(" as FLOAT"),
+                .f64 => if (x.left.meaning() != .float and x.right.meaning() != .float) try w.writeAll(" as DOUBLE"),
+                .none => {},
+            }
         },
         .expr_null_check => |x| {
             try showExpr(w, x.expr.*);
@@ -1016,4 +1020,70 @@ test "conditions: FLOAT compares with integers and DECIMALs using one rounding" 
     try expect(a, sql, tile, "coalesce(slot0, slot0) = slot4", &.{11});
     try expect(a, sql, tile, "CASE WHEN slot0 = slot1 THEN 1 ELSE 0 END = 1", &.{ 0, 2 });
     try expect(a, sql, tile, "CASE WHEN slot0 = slot4 THEN 1 ELSE 0 END = 1", &.{11});
+}
+
+test "conditions: IN and BETWEEN choose one floating-point type from all operands" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const dec18: c.Meaning = .{ .decimal = .{ .precision = 38, .scale = 18 } };
+    // slot0=f32, slot1=f64, slot2=i64, slot3=i32, slot4=i8, slot5=dec(38,18), slot6=i64_b
+    const sql: Sql = try .init(a, &.{ .float32, .float64, .int64, .int32, .int8, dec18, .int64 });
+    defer sql.deinit();
+    var f_vals = [_]f64{ @as(f32, 0.1), 16777216.0, 2.5, @as(f32, 0.3) };
+    var d_vals = [_]f64{ 0.1, 16777217.0, 2.5, 9.0 };
+    var i_vals = [_]i64{ 5, 16777217, 9007199254740992, 9007199254740993 };
+    var j_vals = [_]i64{ 7, 16777217, 2, 3 };
+    var i8_vals = [_]i64{ 1, 2, 1, 3 };
+    var dec_vals = [_]i128{
+        1_000_000_059_604_644_775, // 1.000000059604644775 -> rounds to 1.0 in f32, != 1 in decimal
+        9_000_000_000_000_000_000,
+        1_000_000_059_604_644_775,
+        3_000_000_000_000_000_000,
+    };
+    var ib_vals = [_]i64{ 5, 16777217, 9007199254740993, 9007199254740992 };
+    const tile: c.Tile = .{ .len = 4, .columns = &.{
+        .{ .data = .{ .double = &f_vals } },
+        .{ .data = .{ .double = &d_vals } },
+        .{ .data = .{ .int = &i_vals } },
+        .{ .data = .{ .int = &j_vals } },
+        .{ .data = .{ .int = &i8_vals } },
+        .{ .data = .{ .wide = &dec_vals } },
+        .{ .data = .{ .int = &ib_vals } },
+    } };
+    const expect = struct {
+        fn rows(alloc: std.mem.Allocator, q: Sql, ti: c.Tile, expr: []const u8, want: []const usize) !void {
+            errdefer std.debug.print("failed case: {s}\n", .{expr});
+            const f = try q.condition(expr);
+            const got = try passes(alloc, f, q, ti);
+            for (got, 0..) |yes, idx| {
+                const expected = std.mem.indexOfScalar(usize, want, idx) != null;
+                try t.expectEqual(expected, yes);
+            }
+        }
+    }.rows;
+    // DOUBLE in list promotes FLOAT and integer comparisons to DOUBLE.
+    try expect(a, sql, tile, "slot0 IN (slot1, 0.1)", &.{2});
+    try expect(a, sql, tile, "slot0 IN (0.1, slot1)", &.{2});
+    try expect(a, sql, tile, "slot0 NOT IN (slot1, 0.1)", &.{ 0, 1, 3 });
+    try expect(a, sql, tile, "slot0 IN (slot1 + 0, 0.1)", &.{2});
+    try expect(a, sql, tile, "slot0 IN (slot1, slot3)", &.{2});
+    try expect(a, sql, tile, "slot0 IN (slot1, 16777217)", &.{2});
+    try expect(a, sql, tile, "slot2 IN (slot1, 9007199254740993)", &.{ 1, 2, 3 });
+    try expect(a, sql, tile, "slot2 IN (slot6, slot1)", &.{ 0, 1, 2, 3 });
+    try expect(a, sql, tile, "slot2 BETWEEN slot1 AND 9007199254740992", &.{ 0, 1, 2, 3 });
+    try expect(a, sql, tile, "slot2 NOT BETWEEN slot1 AND 9007199254740992", &.{});
+    try expect(a, sql, tile, "slot3 IN (slot0, slot1 + 1)", &.{});
+    try expect(a, sql, tile, "slot3 IN (slot1 + 1, slot0)", &.{});
+    try expect(a, sql, tile, "coalesce(slot0, slot0) IN (slot1, 0.1)", &.{2});
+    // FLOAT without DOUBLE promotes exact members to FLOAT (no DOUBLE present).
+    try expect(a, sql, tile, "slot4 IN (slot0, slot5)", &.{ 0, 2, 3 });
+    try expect(a, sql, tile, "slot4 IN (slot5, slot0)", &.{ 0, 2, 3 });
+    try expect(a, sql, tile, "slot4 BETWEEN slot5 AND slot0", &.{2});
+    try expect(a, sql, tile, "slot4 NOT BETWEEN slot5 AND slot0", &.{ 0, 1, 3 });
+    // Unchanged cases that must keep agreeing with DuckDB.
+    try expect(a, sql, tile, "slot0 IN (slot3, 0.1)", &.{ 0, 1 });
+    try expect(a, sql, tile, "slot0 IN (0.1, 0.3)", &.{ 0, 3 });
+    try expect(a, sql, tile, "slot0 IN (1e0, 0.1)", &.{});
+    try expect(a, sql, tile, "slot0 BETWEEN 0.1 AND 5e0", &.{ 0, 2, 3 });
 }

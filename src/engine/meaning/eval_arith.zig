@@ -2087,7 +2087,7 @@ pub fn evalExprCompare(
         return evalFarTimes(err, a, x, reads, read_meanings, tile, mask);
     const rv = evalBoundVal(a, x.right.*, reads, read_meanings, tile, mask) catch |err|
         return evalFarTimes(err, a, x, reads, read_meanings, tile, mask);
-    if (!keepBothValid(lv, rv, mask)) return;
+    if (!keepBothValid(lv, rv, mask) or !eval_table.hasAnyKept(mask, tile.len)) return;
 
     const lm = x.left.meaning();
     const rm = x.right.meaning();
@@ -2099,13 +2099,16 @@ pub fn evalExprCompare(
         cmpBoolVals(x.op, lv, rv, tile.len, mask);
         return;
     }
-    if (lm == .float or rm == .float) {
-        if (x.float32) {
+    switch (x.float_cmp) {
+        .f32 => {
             try cmpFloat32Vals(x.op, lv, lm, rv, rm, tile.len, mask);
-        } else {
+            return;
+        },
+        .f64 => {
             try cmpDoubleVals(a, x.op, lv, lm, rv, rm, tile.len, mask);
-        }
-        return;
+            return;
+        },
+        .none => {},
     }
     if (lm == .decimal or rm == .decimal) {
         const l_scale: u8 = if (lm == .decimal) @intCast(lm.decimal.scale) else 0;
@@ -2723,18 +2726,18 @@ test "eval_arith: BoundFilter evaluates operands before returning UNKNOWN on NUL
 
     // Both operand orders (and negated op) must evaluate the arithmetic side and raise overflow.
     for ([_]bound_expr.BoundFilter{
-        .{ .expr = .{ .op = .Eq, .left = &add_expr, .right = &null_expr, .float32 = false } },
-        .{ .expr = .{ .op = .Eq, .left = &null_expr, .right = &add_expr, .float32 = false } },
-        .{ .expr = .{ .op = .NotEq, .left = &add_expr, .right = &null_expr, .float32 = false } },
+        .{ .expr = .{ .op = .Eq, .left = &add_expr, .right = &null_expr } },
+        .{ .expr = .{ .op = .Eq, .left = &null_expr, .right = &add_expr } },
+        .{ .expr = .{ .op = .NotEq, .left = &add_expr, .right = &null_expr } },
     }) |flt| {
         try testing.expectError(error.IntegerOverflowAdd, eval_tile.evaluateFilter(a, flt, &reads, &meanings, tile));
     }
 
     // Non-overflowing operand still yields all false in both orders and negated form.
     for ([_]bound_expr.BoundFilter{
-        .{ .expr = .{ .op = .Eq, .left = &sub_expr, .right = &null_expr, .float32 = false } },
-        .{ .expr = .{ .op = .Eq, .left = &null_expr, .right = &sub_expr, .float32 = false } },
-        .{ .expr = .{ .op = .NotEq, .left = &sub_expr, .right = &null_expr, .float32 = false } },
+        .{ .expr = .{ .op = .Eq, .left = &sub_expr, .right = &null_expr } },
+        .{ .expr = .{ .op = .Eq, .left = &null_expr, .right = &sub_expr } },
+        .{ .expr = .{ .op = .NotEq, .left = &sub_expr, .right = &null_expr } },
     }) |flt| {
         const out = try eval_tile.evaluateFilter(a, flt, &reads, &meanings, tile);
         try testing.expect(!out.data.boolean[0] and !out.data.boolean[1]);

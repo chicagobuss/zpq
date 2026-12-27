@@ -85,6 +85,10 @@ pub fn bind(ctx: BindCtx, pred: syntax.Predicate, depth: u32) anyerror!BoundFilt
             if (!surface.expr_in) return error.BadValue;
             return inExpressions(ctx, list, depth);
         },
+        .expr_between => |b| {
+            if (!surface.expr_in) return error.BadValue;
+            return betweenExpressions(ctx, b, depth);
+        },
     }
 }
 
@@ -523,7 +527,7 @@ fn compareAsInteger(
         } }),
         .text => |text| try side(ctx, try bigint(ctx.arena, .{ .string = text }), depth),
     };
-    return .{ .expr = .{ .op = op, .left = left, .right = right, .float32 = false } };
+    return .{ .expr = .{ .op = op, .left = left, .right = right } };
 }
 
 fn bigint(arena: std.mem.Allocator, x: syntax.Expr) !syntax.Expr {
@@ -701,6 +705,16 @@ fn compare(ctx: BindCtx, left: syntax.Expr, op: Operator, right: syntax.Expr, de
 }
 
 fn compareValues(ctx: BindCtx, left: *const BoundExpr, op: Operator, right: *const BoundExpr) anyerror!BoundFilter {
+    return compareValuesIn(ctx, left, op, right, null);
+}
+
+fn compareValuesIn(
+    ctx: BindCtx,
+    left: *const BoundExpr,
+    op: Operator,
+    right: *const BoundExpr,
+    mode: ?BoundFilter.FloatCmp,
+) anyerror!BoundFilter {
     if (readsQuoted(left.meaning())) if (quotedText(right)) |text| return compareQuoted(ctx, left, op, text);
     if (readsQuoted(right.meaning())) if (quotedText(left)) |text| return compareQuoted(ctx, right, op.mirror(), text);
     // Said before the types of times are compared: a text beside a FLOAT is refused as such.
@@ -715,7 +729,7 @@ fn compareValues(ctx: BindCtx, left: *const BoundExpr, op: Operator, right: *con
     // What is always NULL compares with everything.
     if (l.meaning() != .null_only and r.meaning() != .null_only and !areUuidBytes(op, l.meaning(), r.meaning()) and
         !Comparand.ofMeaning(l.meaning()).comparable(.ofMeaning(r.meaning()))) return incomparable(ctx.diag, l, op, r);
-    return .{ .expr = .{ .op = op, .left = l, .right = r, .float32 = inFloat(&.{ l, r }) } };
+    return .{ .expr = .{ .op = op, .left = l, .right = r, .float_cmp = mode orelse floatCmpOf(&.{ l, r }) } };
 }
 
 /// Whether these are a UUID and a BLOB that are only asked to be equal. Some writers store the same 16 bytes without the
@@ -725,15 +739,15 @@ fn areUuidBytes(op: Operator, left: c.Meaning, right: c.Meaning) bool {
     return (left == .uuid and right == .binary) or (left == .binary and right == .uuid);
 }
 
-/// Whether numbers meet in FLOAT, as DuckDB compares one with whole numbers and DECIMALs. Beside a DOUBLE it's a
-/// DOUBLE.
-fn inFloat(values: []const *const BoundExpr) bool {
-    var float = false;
+/// The floating-point precision in which `values` compare: DOUBLE if any is DOUBLE, else FLOAT if any is FLOAT or
+/// FLOAT16, else exact (`.none`). One rule for binary comparisons, IN lists, probes and BETWEEN.
+fn floatCmpOf(values: []const *const BoundExpr) BoundFilter.FloatCmp {
+    var mode: BoundFilter.FloatCmp = .none;
     for (values) |x| if (x.meaning() == .float) {
-        if (x.meaning().float == .f64) return false;
-        float = true;
+        if (x.meaning().float == .f64) return .f64;
+        mode = .f32;
     };
-    return float;
+    return mode;
 }
 
 /// `x` as it stands beside a value of type `other`, if a time has to change its type for that, else as it is.
@@ -797,7 +811,7 @@ fn compareQuoted(ctx: BindCtx, left: *const BoundExpr, op: Operator, text: []con
         const bytes = constants.parseUuid(text) orelse return error.BadValue;
         const own = try ctx.arena.dupe(u8, &bytes);
         const uuid = try kept(ctx.arena, .{ .literal = .{ .meaning = .uuid, .val = .{ .bytes_const = own } } });
-        return .{ .expr = .{ .op = op, .left = left, .right = uuid, .float32 = false } };
+        return .{ .expr = .{ .op = op, .left = left, .right = uuid } };
     }
     const at = try constants.parseTimeOfDayNs(text);
     const ns: i64 = @intCast(at.ns);
@@ -805,13 +819,13 @@ fn compareQuoted(ctx: BindCtx, left: *const BoundExpr, op: Operator, text: []con
     const per_tick: i64 = @intCast(nsPerTick(left.meaning()));
     if (!at.sub_ns and @mod(ns, per_tick) == 0) {
         const time = try timeOf(ctx.arena, @divExact(ns, per_tick), clock);
-        return .{ .expr = .{ .op = op, .left = left, .right = time, .float32 = false } };
+        return .{ .expr = .{ .op = op, .left = left, .right = time } };
     }
     // Finer than the column: both in nanoseconds.
     const nanos: c.Meaning = .{ .time = .{ .unit = .nanos, .utc = clock.utc } };
     const fine = try inTypeOf(ctx, left, nanos);
     const beside = try timeOf(ctx.arena, ns, nanos.time);
-    if (!at.sub_ns) return .{ .expr = .{ .op = op, .left = fine, .right = beside, .float32 = false } };
+    if (!at.sub_ns) return .{ .expr = .{ .op = op, .left = fine, .right = beside } };
     // Between `ns` and the next: no time equals it, and what is after `ns` is after it.
     const o: Operator, const r = switch (op) {
         .Eq => .{ .Lt, fine },
@@ -819,7 +833,7 @@ fn compareQuoted(ctx: BindCtx, left: *const BoundExpr, op: Operator, text: []con
         .Lt, .LtEq => .{ .LtEq, beside },
         .Gt, .GtEq => .{ .Gt, beside },
     };
-    return .{ .expr = .{ .op = o, .left = fine, .right = r, .float32 = false } };
+    return .{ .expr = .{ .op = o, .left = fine, .right = r } };
 }
 
 fn timeOf(arena: std.mem.Allocator, ticks: i64, clock: @FieldType(c.Meaning, "time")) !*const BoundExpr {
@@ -827,25 +841,43 @@ fn timeOf(arena: std.mem.Allocator, ticks: i64, clock: @FieldType(c.Meaning, "ti
 }
 
 fn inExpressions(ctx: BindCtx, list: @FieldType(syntax.Predicate, "expr_in"), depth: u32) anyerror!BoundFilter {
-    if (list.values.len == 0) return error.BadValue;
+    if (list.values.len == 0) return error.BadOperator;
     const x = try side(ctx, list.expr.*, depth);
     const op: Operator = if (list.negate) .NotEq else .Eq;
     if (x.computesFloat()) return error.FloatArithmeticComparison;
+    const all = try ctx.arena.alloc(*const BoundExpr, 1 + list.values.len);
+    all[0] = x;
+    for (list.values, all[1..]) |value, *dst| dst.* = try side(ctx, value, depth);
+    const mode = floatCmpOf(all);
     var members: std.ArrayList(BoundFilter) = .empty;
     var null_member = false;
-    for (list.values) |value| {
-        const member = try side(ctx, value, depth);
+    for (list.values, all[1..]) |value, member| {
         if (value == .null_) null_member = true;
         const never = value == .null_ or list.expr.* == .null_;
-        try members.append(ctx.arena, if (never) unknown else try compareValues(ctx, x, op, member));
+        try members.append(ctx.arena, if (never) unknown else try compareValuesIn(ctx, x, op, member, mode));
     }
     if (list.expr.* == .null_) return unknown;
-    if (try probeOf(ctx.arena, x, members.items, &null_member)) |probe| {
+    const all_const = members.items.len > 1 and for (list.values) |value| {
+        if (readsColumn(value)) break false;
+    } else true;
+    if (all_const) if (try probeOf(ctx.arena, x, members.items, mode, &null_member)) |probe| {
         const in = try ctx.arena.create(BoundFilter.ExprIn);
         in.* = .{ .expr = x, .negated = list.negate, .null_member = null_member, .probe = probe };
         return .{ .expr_in = in };
-    }
+    };
     return join(ctx.arena, list.negate, members.items);
+}
+
+fn betweenExpressions(ctx: BindCtx, b: @FieldType(syntax.Predicate, "expr_between"), depth: u32) anyerror!BoundFilter {
+    const x = try side(ctx, b.expr.*, depth);
+    const low = try side(ctx, b.low.*, depth);
+    const high = try side(ctx, b.high.*, depth);
+    if (x.computesFloat()) return error.FloatArithmeticComparison;
+    if (b.expr.* == .null_) return unknown;
+    const mode = floatCmpOf(&.{ x, low, high });
+    const lo = if (b.low.* == .null_) unknown else try compareValuesIn(ctx, x, if (b.negate) .Lt else .GtEq, low, mode);
+    const hi = if (b.high.* == .null_) unknown else try compareValuesIn(ctx, x, if (b.negate) .Gt else .LtEq, high, mode);
+    return join(ctx.arena, !b.negate, &.{ lo, hi });
 }
 
 /// The values of `x IN (...)`, to look a row's up in one step, from its comparisons with `x`. Null if they aren't
@@ -855,6 +887,7 @@ fn probeOf(
     arena: std.mem.Allocator,
     x: *const BoundExpr,
     members: []const BoundFilter,
+    mode: BoundFilter.FloatCmp,
     null_member: *bool,
 ) error{OutOfMemory}!?filter_ast.Probe {
     if (readsQuoted(x.meaning()) or x.meaning() == .int96) return null;
@@ -878,25 +911,22 @@ fn probeOf(
         for (found.items, texts) |member, *text| text.* = member.value.bytes;
         return .{ .string = try .init(arena, texts) };
     }
-    const compared = try arena.alloc(*const BoundExpr, found.items.len + 1);
-    compared[0] = x;
-    for (found.items, compared[1..]) |member, *dst| dst.* = member.of;
-    const floats = for (compared) |one| {
-        if (one.meaning() == .float) break true;
-    } else false;
-    if (floats) {
-        if (inFloat(compared)) {
+    switch (mode) {
+        .f32 => {
             const singles = try arena.alloc(f32, found.items.len);
             for (found.items, singles) |member, *single| {
                 single.* = eval_arith.scalarAsFloat(member.value, member.of.meaning() == .decimal, scaleOf(member.of)) catch return null;
             }
             return .{ .f32 = try .init(arena, singles) };
-        }
-        const doubles = try arena.alloc(f64, found.items.len);
-        for (found.items, doubles) |member, *double| {
-            double.* = eval_arith.scalarAsDouble(member.value, member.of.meaning() == .decimal, scaleOf(member.of)) catch return null;
-        }
-        return .{ .f64 = try .init(arena, doubles) };
+        },
+        .f64 => {
+            const doubles = try arena.alloc(f64, found.items.len);
+            for (found.items, doubles) |member, *double| {
+                double.* = eval_arith.scalarAsDouble(member.value, member.of.meaning() == .decimal, scaleOf(member.of)) catch return null;
+            }
+            return .{ .f64 = try .init(arena, doubles) };
+        },
+        .none => {},
     }
     // Exactly, in the units of `x`. What isn't whole in those equals none of its values.
     var wide: std.ArrayList(i128) = .empty;

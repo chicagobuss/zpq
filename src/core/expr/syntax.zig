@@ -124,8 +124,10 @@ pub const Predicate = union(enum) {
     expr_compare: struct { left: *const Expr, op: filter.Operator, right: *const Expr },
     /// `expr LIKE pattern` / `expr ILIKE pattern` where the left side is an expression, not a bare column.
     expr_like: struct { expr: *const Expr, pattern: Literal, negate: bool, fold: bool = false },
-    /// `expr IN (v1, v2, ...)` / `expr NOT IN (...)` where the left side is an expression and members read no column.
+    /// `expr IN (v1, v2, ...)` / `expr NOT IN (...)` where operand or members need expression evaluation.
     expr_in: struct { expr: *const Expr, values: []const Expr, negate: bool },
+    /// `expr BETWEEN low AND high` / `expr NOT BETWEEN ...` where operand or bounds need expression evaluation.
+    expr_between: struct { expr: *const Expr, low: *const Expr, high: *const Expr, negate: bool },
     /// `expr IS [NOT] NULL` where the operand is an expression, not a bare column.
     expr_null_check: struct { expr: *const Expr, is_not: bool },
 };

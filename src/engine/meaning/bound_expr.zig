@@ -63,11 +63,13 @@ pub const BoundFilter = union(enum) {
         }
     };
 
+    pub const FloatCmp = enum { none, f32, f64 };
+
     pub const ExprCompare = struct {
         op: filter_ast.Operator,
         left: *const BoundExpr,
         right: *const BoundExpr,
-        float32: bool,
+        float_cmp: FloatCmp = .none,
     };
 
     pub const ExprLike = struct {

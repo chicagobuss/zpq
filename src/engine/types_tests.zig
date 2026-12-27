@@ -6254,6 +6254,100 @@ test "engine types: scalar subquery filter specialization hits SIMD and dictiona
     }
 }
 
+test "engine types: scalar subquery IN and BETWEEN honor promoted float type with and without scan_all" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const fields: C.Schema = &.{
+        .{ .name = "id", .meaning = C.Meaning.int32, .nullable = false },
+        .{ .name = "xi64", .meaning = C.Meaning.int64, .nullable = false },
+        .{ .name = "ai64", .meaning = C.Meaning.int64, .nullable = false },
+        .{ .name = "bd", .meaning = C.Meaning.float64, .nullable = false },
+        .{ .name = "xi32", .meaning = C.Meaning.int32, .nullable = false },
+        .{ .name = "ai32", .meaning = C.Meaning.int32, .nullable = false },
+        .{ .name = "bf", .meaning = C.Meaning.float32, .nullable = false },
+    };
+    const two53: i64 = 1 << 53;
+    const two24: i64 = 1 << 24;
+    try writeParquetFile(a, tmp.dir, "sc_float.parquet", fields, .{
+        .len = 2,
+        .columns = &.{
+            .{ .data = .{ .int = &.{ 160, 150 } } },
+            .{ .data = .{ .int = &.{ two53, 0 } } },
+            .{ .data = .{ .int = &.{ two53 + 1, 0 } } },
+            .{ .data = .{ .double = &.{ 0.0, 0.0 } } },
+            .{ .data = .{ .int = &.{ two24, two24 } } },
+            .{ .data = .{ .int = &.{ two24 + 1, two24 + 1 } } },
+            .{ .data = .{ .double = &.{ @as(f32, @floatFromInt(two24 + 1)), @as(f32, @floatFromInt(two24 + 1)) } } },
+        },
+    });
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, "sc_float.parquet", a);
+    defer a.free(path);
+
+    const Run = struct {
+        fn mem(alloc: std.mem.Allocator, sql: []const u8, scan_all: bool) ![]u8 {
+            var q: Query = undefined;
+            try q.init(alloc, sql, .{ .workers = 1, .all_workers = true, .scan_all = scan_all }, null, null);
+            defer q.deinit();
+            var aw: std.Io.Writer.Allocating = .init(alloc);
+            errdefer aw.deinit();
+            var sink = jsonl.Sink.init(q.schema(), &aw.writer, null);
+            _ = try q.run(alloc, sink.sink());
+            return try aw.toOwnedSlice();
+        }
+    };
+
+    const cases = [_]struct { sql: []u8, want: []const u8 }{
+        .{ .sql = try std.fmt.allocPrint(a, "SELECT id FROM '{s}' WHERE id=160 AND xi64 IN ((SELECT max(ai64) FROM '{s}' WHERE id=160), bd)", .{ path, path }), .want = "{\"id\":160}\n" },
+        .{ .sql = try std.fmt.allocPrint(a, "SELECT id FROM '{s}' WHERE id=160 AND xi64 NOT IN ((SELECT max(ai64) FROM '{s}' WHERE id=160), bd)", .{ path, path }), .want = "" },
+        .{ .sql = try std.fmt.allocPrint(a, "SELECT id FROM '{s}' WHERE id=160 AND (SELECT max(ai64) FROM '{s}' WHERE id=160) IN (xi64, bd)", .{ path, path }), .want = "{\"id\":160}\n" },
+        .{ .sql = try std.fmt.allocPrint(a, "SELECT id FROM '{s}' WHERE id=150 AND xi32 BETWEEN (SELECT max(ai32) FROM '{s}' WHERE id=150) AND bf", .{ path, path }), .want = "{\"id\":150}\n" },
+        .{ .sql = try std.fmt.allocPrint(a, "SELECT id FROM '{s}' WHERE id=150 AND xi32 NOT BETWEEN (SELECT max(ai32) FROM '{s}' WHERE id=150) AND bf", .{ path, path }), .want = "" },
+        // Without id=150, row-group min/max stats on xi32 (max = 2^24) would wrongly prune against scalar 2^24+1 if scalar demands ignored float_cmp.
+        .{ .sql = try std.fmt.allocPrint(a, "SELECT id FROM '{s}' WHERE xi32 BETWEEN (SELECT max(ai32) FROM '{s}' WHERE id=150) AND bf ORDER BY id", .{ path, path }), .want = "{\"id\":150}\n{\"id\":160}\n" },
+    };
+    defer for (cases) |tc| a.free(tc.sql);
+    for (cases) |tc| {
+        for ([_]bool{ false, true }) |scan_all| {
+            errdefer std.debug.print("scan_all={} sql={s}\n", .{ scan_all, tc.sql });
+            const got = try Run.mem(a, tc.sql, scan_all);
+            defer a.free(got);
+            try t.expectEqualStrings(tc.want, got);
+        }
+    }
+
+    // Verify scalar pruning demand is suppressed when float_cmp promotes an integer column, and kept otherwise.
+    var arena: std.heap.ArenaAllocator = .init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const parse = lp.arena_create(65536) orelse return error.OutOfMemory;
+    defer lp.arena_destroy(parse);
+    const cat = struct {
+        fn describe(_: ?*anyopaque, _: std.mem.Allocator, name: []const u8) !C.Source {
+            return .{ .name = name, .versions = &.{"1"}, .replayable = true, .schema = &.{
+                .{ .name = "xi32", .meaning = C.Meaning.int32, .nullable = false },
+                .{ .name = "bf", .meaning = C.Meaning.float32, .nullable = false },
+            } };
+        }
+    };
+    for ([_]struct { []const u8, usize }{
+        .{ "SELECT xi32 FROM t WHERE xi32 BETWEEN (SELECT max(xi32) FROM u) AND bf", 0 },
+        .{ "SELECT xi32 FROM t WHERE xi32 >= (SELECT max(xi32) FROM u)", 1 },
+    }) |check| {
+        var progs: Programs = .{ .arena = aa, .parse = parse };
+        const bound = try bind.bind(aa, &progs, .{ .describe = cat.describe }, check[0], .{});
+        var cond_id: ?C.ProgramId = null;
+        for (bound.relations) |rel| if (rel.does == .rows) if (rel.does.rows.filter) |fid| {
+            cond_id = fid;
+            break;
+        };
+        const d = try progs.demands(aa, cond_id.?);
+        try t.expectEqual(check[1], d.scalars.items.len);
+    }
+}
+
 test "engine types: UNION ALL bare NULL adopts sibling type and strict type pairs refuse with SetOperationTypes" {
     const t = std.testing;
     const a = t.allocator;

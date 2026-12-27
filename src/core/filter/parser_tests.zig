@@ -39,7 +39,7 @@ fn shown(w: *std.Io.Writer, p: syntax.Predicate) std.Io.Writer.Error!void {
         },
         .boolean => |name| try w.print("<{s}>", .{name}),
         // A text condition has columns and constants only.
-        .expr_compare, .expr_like, .expr_in, .expr_null_check => unreachable,
+        .expr_compare, .expr_like, .expr_in, .expr_between, .expr_null_check => unreachable,
     }
 }
 

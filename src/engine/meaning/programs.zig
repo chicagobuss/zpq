@@ -1200,7 +1200,7 @@ pub const Programs = struct {
                             .{ .real = ri, .sc = li - n, .op = ec.op.mirror() }
                         else
                             null;
-                    if (pair) |pr| if (meanings[pr.real].eql(scalar_meanings[pr.sc])) {
+                    if (pair) |pr| if (comparesAsOwnType(ec, meanings[pr.real]) and meanings[pr.real].eql(scalar_meanings[pr.sc])) {
                         try all.scalars.append(a, .{
                             .slot = reads[pr.real],
                             .scalar = scalars[pr.sc],
@@ -2034,8 +2034,10 @@ fn specializeFilter(
                     const sid = scalar_ids[pr.sc];
                     if (sid.index() >= scalars.len) return error.ScalarNotReady;
                     const val = scalars[sid.index()] orelse return error.ScalarNotReady;
-                    if (scalarCompareLeaf(pr.real, pr.op, real_meanings[pr.real], val, scalar_meanings[pr.sc])) |leaf| {
-                        return .{ .filter = leaf, .changed = true, .needs_scalars = false };
+                    if (comparesAsOwnType(ec, real_meanings[pr.real])) {
+                        if (scalarCompareLeaf(pr.real, pr.op, real_meanings[pr.real], val, scalar_meanings[pr.sc])) |leaf| {
+                            return .{ .filter = leaf, .changed = true, .needs_scalars = false };
+                        }
                     }
                     return .{ .filter = filter, .changed = false, .needs_scalars = true };
                 }
@@ -2080,6 +2082,12 @@ fn specializeFilter(
             .needs_scalars = leaf.col_idx >= real_n,
         },
     }
+}
+
+/// Whether `ec` compares a real column and a scalar subquery in the column's own type rather than promoting it to
+/// FLOAT or DOUBLE. Shared by scalar pruning demands and `scalarCompareLeaf` specialization.
+fn comparesAsOwnType(ec: bound_expr.BoundFilter.ExprCompare, real_m: c.Meaning) bool {
+    return ec.float_cmp == .none or real_m == .float;
 }
 
 fn scalarCompareLeaf(

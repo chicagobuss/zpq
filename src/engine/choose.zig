@@ -137,11 +137,11 @@ fn planFrom(
         .far = settings.far,
         .readers = try arena.alloc(usize, bound.relations.len),
         .again = try arena.alloc(bool, bound.relations.len),
-        .turned = try arena.alloc(bool, bound.relations.len),
+        .turned = try arena.alloc(?*Turn, bound.relations.len),
         .guesses = try Guess.all(arena, bound, programs),
     };
     @memset(p.again, false);
-    @memset(p.turned, false);
+    @memset(p.turned, null);
     p.count();
     if (borrowed != null) {
         const only = try arena.alloc(c.Attempt, 1);
@@ -259,10 +259,7 @@ fn planFrom(
     try quick.append(arena, usual);
     try quick.appendSlice(arena, later.items);
     try spare.append(arena, usual);
-    // This one says which joins those are. It is made once more when the others are.
-    if (aside) |room| if (try p.turnedRound(settings, room) == null) {
-        aside = null;
-    };
+    if (aside != null and !try p.findTurns()) aside = null;
     var planned = try p.planned(settings, quick.items, spare.items);
     // All forms of the query leave out the same, so that one can go on where another has handed out rows. What they don't
     // have in common, none of them does. If that isn't about the keys of a table, it is the form that goes.
@@ -305,7 +302,7 @@ fn planFrom(
                 }
                 _ = room.reset(.free_all);
             }
-            @memset(p.turned, false);
+            @memset(p.turned, null);
         }
         planned = try p.planned(settings, quick.items[without..], spare.items[without..]);
     };
@@ -596,12 +593,10 @@ const Planner = struct {
     /// `Way.tries`, and whether there is such an attempt, since there are such values.
     tries: bool = false,
     tried: bool = false,
-    /// `Way.turns`. By relation: whether it is a join that such an attempt turns round. The keys of its right side
-    /// aren't there in time to cut the left one by, so nobody does.
+    /// `Way.turns`. By relation: how such an attempt turns round this join, or the ones that it is made by. The keys of
+    /// their right sides aren't there in time to cut the left one by, so nobody does.
     turns: @FieldType(Way, "turns") = .no,
-    turned: []bool,
-    /// By relation: whether some row can make it fail. Only there while joins are turned round.
-    failing: []const bool = &.{},
+    turned: []?*Turn,
     /// Whether an attempt that counts the rows of each key first gives way to the usual one if a few of the groups that are
     /// left have most of the rows.
     yields: bool = false,
@@ -631,10 +626,8 @@ const Planner = struct {
     /// The reads of the attempt at hand that belong to a relation in `again`.
     read_again: std.ArrayList(c.StepId) = .empty,
 
-    /// The attempts for joins that may be turned round, in `room` alone, or null if there are no such joins, or no
-    /// memory for it. What was there before is gone.
+    /// The attempts for joins that may be turned round, in `room` alone, or null if there is no memory for it.
     fn turnedRound(p: *Planner, settings: Settings, room: *std.heap.ArenaAllocator) !?[attempts_aside]c.Attempt {
-        _ = room.reset(.free_all);
         const own = p.arena;
         defer p.arena = own;
         p.arena = room.allocator();
@@ -650,17 +643,12 @@ const Planner = struct {
         return p.attemptsAside() catch |err| {
             _ = room.reset(.free_all);
             return if (err == error.OutOfMemory) null else err;
-        } orelse {
-            _ = room.reset(.free_all);
-            return null;
         };
     }
 
-    fn attemptsAside(p: *Planner) !?[attempts_aside]c.Attempt {
+    fn attemptsAside(p: *Planner) ![attempts_aside]c.Attempt {
         p.turns = .yes;
-        p.failing = try unseen.failing(p.arena, p.programs, p.bound);
         const turned = try p.attempt();
-        if (std.mem.indexOfScalar(bool, p.turned, true) == null) return null;
         // Like the usual one, but for what it does if there are many rows.
         p.turns = .if_many;
         p.splits = true;
@@ -944,7 +932,7 @@ const Planner = struct {
                     try vals.append(p.arena, try p.arm(done));
                     continue;
                 }
-                if (p.turns == .yes) if (try p.turnOf(id)) |turn| {
+                if (p.turns == .yes) if (p.turned[id.index()]) |turn| {
                     try frames.append(p.arena, .{ .finish_held = turn });
                     try frames.append(p.arena, .{ .visit = turn.base });
                     continue;
@@ -1051,9 +1039,9 @@ const Planner = struct {
                 const does = try p.buildOtherSide(f.join, relation.inputs[1], right_from, &.{ f.out, f.reads });
                 const probe: c.ProbePlan = .{ .keys = f.join.left_keys, .does = does, .out = f.out, .reads = f.reads };
                 p.held[f.id.index()] = probe.held();
-                if (p.turns == .if_many and p.turned[f.id.index()]) {
+                if (p.turns == .if_many and p.turned[f.id.index()] != null) {
                     const op = &p.steps.items[probe.held().index()].op;
-                    const all = p.mostRowsOf(relation.inputs[1]).?;
+                    const all = p.rowsOf(relation.inputs[1], .most).?;
                     op.build.most = .{ .share = .{ .shown = Turn.shown(all), .part = 1, .of = Turn.few_of } };
                 }
                 try frames.append(p.arena, .{ .finish_join_left = .{ .id = f.id, .join = f.join, .probe = probe } });
@@ -1067,7 +1055,7 @@ const Planner = struct {
                     const asks = try p.step(f.id, &.{held}, .{ .probe = f.probe });
                     const early = !p.scan_all and !p.canHaveFailed(one.*);
                     const drops = f.join.kind == .inner or f.join.kind == .semi;
-                    const narrows = drops and !p.turned[f.id.index()] and f.join.left_keys.len == 1 and !f.join.had_more_keys and !p.strict;
+                    const narrows = drops and p.turned[f.id.index()] == null and f.join.left_keys.len == 1 and !f.join.had_more_keys and !p.strict;
                     if (early and narrows) {
                         const key = p.programs.of(f.join.left_keys[0]);
                         if (key.does == .column) try p.narrowToKeys(one[0..1], relation.inputs[0], key.does.column, held, f.join.again);
@@ -1368,9 +1356,25 @@ const Planner = struct {
         };
     }
 
+    /// Find the joins that can be turned round, the outermost ones first. False if there are none.
+    fn findTurns(p: *Planner) !bool {
+        const failing = try unseen.failing(p.arena, p.programs, p.bound);
+        var found = false;
+        var at = p.turned.len;
+        while (at > 0) {
+            at -= 1;
+            if (p.readers[at] == 0 or p.turned[at] != null) continue;
+            const turn = try p.turnOf(.of(at), failing) orelse continue;
+            p.turned[at] = turn;
+            for (turn.joins) |one| p.turned[one.id.index()] = turn;
+            found = true;
+        }
+        return found;
+    }
+
     /// How joins are turned round so that relation `id` comes out. Null if it isn't made by one that can be. EXISTS
     /// that asks for no more than a key holds hardly anything as it is.
-    fn turnOf(p: *Planner, id: c.RelationId) !?*Turn {
+    fn turnOf(p: *Planner, id: c.RelationId, failing: []const bool) !?*Turn {
         const relation = p.relationAt(id);
         const last = switch (relation.does) {
             .join => id,
@@ -1389,16 +1393,17 @@ const Planner = struct {
             const fits = if (marks) (join.kind == .semi or join.kind == .anti) and join.residual != null else join.kind == .left;
             if (!fits or p.programs.joinCanFail(join)) break;
             if (ids.items.len > 0 and (p.readers[at.index()] != 1 or !p.sameKeys(ids.getLast(), at))) break;
-            rows +|= p.mostRowsOf(one.inputs[1]) orelse break;
+            rows +|= p.rowsOf(one.inputs[1], .most) orelse break;
             try ids.append(p.arena, at);
             at = one.inputs[0];
             if (!marks) break;
         }
         // What is held is read to its end, and that before the right side. The usual way may never come to a row that
         // fails, or only after one of the right side has.
-        if (p.failing[at.index()]) return null;
+        if (failing[at.index()]) return null;
         const most = rows / Turn.least_times;
-        if (ids.items.len == 0 or most == 0 or !p.leavesOut(at) and p.mostRowsOf(at) orelse 0 > most) return null;
+        if (ids.items.len == 0 or most == 0) return null;
+        if (p.rowsOf(at, .most)) |held| if (held > most and !p.leavesOut(at)) return null;
         std.mem.reverse(c.RelationId, ids.items);
 
         const needed = try p.arena.alloc(bool, p.relationAt(at).schema.len);
@@ -1438,17 +1443,6 @@ const Planner = struct {
         } else true;
     }
 
-    /// No more rows than this can come, by the files.
-    fn mostRowsOf(p: *const Planner, id: c.RelationId) ?u64 {
-        const relation = p.relationAt(id);
-        return switch (relation.does) {
-            .source => |source| (p.sourceAt(source.id).facts orelse return null).rows,
-            .rows => p.mostRowsOf(relation.inputs[0]),
-            .join => |join| if (join.kind == .inner or join.kind == .left) null else p.mostRowsOf(relation.inputs[0]),
-            else => null,
-        };
-    }
-
     /// How to count for each row of the left side of `join` what `grouping` asks. Null if one group can have several of
     /// them although no two have the same keys, or if it asks for anything else. A DOUBLE has two zeros that are one
     /// key.
@@ -1479,7 +1473,6 @@ const Planner = struct {
 
     /// The phase that seals the left rows of these joins, unless there are too many.
     fn holdLeft(p: *Planner, turn: *Turn, from: []const Draft) !void {
-        for (turn.joins) |one| p.turned[one.id.index()] = true;
         const keys = p.relationAt(turn.joins[0].id).does.join.left_keys;
         var holds: std.ArrayList(usize) = .empty;
         for (turn.needed, 0..) |one, slot| if (one) try holds.append(p.arena, slot);
@@ -2744,7 +2737,7 @@ const Planner = struct {
             if (most <= wanted *| 4) continue;
             const values = if (call.distinct) try p.different(from, call.arg.?) orelse std.math.maxInt(u64) else null;
             // Where groups have more rows on average than there are values, how many rows one has says nothing.
-            if (values) |all| if ((p.rowsBelow(found.id) orelse 0) / @max(1, most) > all) continue;
+            if (values) |all| if ((p.rowsInto(found.id) orelse 0) / @max(1, most) > all) continue;
             return .{ .group = found.id, .loop = .{ .cells = .{
                 .keys = group.keys,
                 .wanted = wanted,
@@ -2765,7 +2758,7 @@ const Planner = struct {
         const value = cells.values.?.of;
         if (cells.keys.len != 1 or p.programs.of(value).field.lane() != .bytes) return false;
         const under = p.relationAt(top.group).inputs[0];
-        const rows = p.allRowsOf(under) orelse return false;
+        const rows = p.rowsOf(under, .all) orelse return false;
         const facts, const key = p.storedAs(under, cells.keys[0]) orelse return false;
         const source, const column = p.storedAs(under, value) orelse return false;
         if (key >= facts.unpacked.len or column >= source.unpacked.len) return false;
@@ -2798,24 +2791,17 @@ const Planner = struct {
         // Each with its hash, its keys and the value.
         var words: u64 = 1 + wordsOf(p, value);
         for (cells.keys) |key| words += wordsOf(p, key);
-        return (p.rowsBelow(top.group) orelse return true) *| words *| @sizeOf(u64) <= memory / 2;
+        return (p.rowsInto(top.group) orelse return true) *| words *| @sizeOf(u64) <= memory / 2;
     }
 
     fn wordsOf(p: *const Planner, value: c.ProgramId) u64 {
         return if (p.programs.of(value).field.lane() == .wide) 2 else 1;
     }
 
-    /// No more rows than this come to a group over one source, if its files say how many they have. Both how many cells
-    /// there are and whether there is an attempt with fewer go by it, so these can't disagree.
-    fn rowsBelow(p: *const Planner, group: c.RelationId) ?u64 {
-        const source = p.sourceOf(p.sourceBelow(p.relationAt(group).inputs[0]).?);
-        return (source.facts orelse return null).rows;
-    }
-
     /// Whether so many bytes have room for all the cells that the rows of a group can need.
     fn cellsAreFew(p: *const Planner, top: Top, bytes: usize) bool {
         // Those that count further take four times as much for each row.
-        return (p.rowsBelow(top.group) orelse return false) *| @as(u64, if (top.loop.cells.values == null) 8 else 32) <= bytes;
+        return (p.rowsInto(top.group) orelse return false) *| @as(u64, if (top.loop.cells.values == null) 8 else 32) <= bytes;
     }
 
     /// Whether it costs little to read the rows of a group twice. From elsewhere they'd have to come twice, and a file
@@ -2887,14 +2873,22 @@ const Planner = struct {
         return if (p.relationAt(relation.inputs[0]).does == .source) relation.inputs[0] else null;
     }
 
-    /// How many rows relation `id` has. Null if nobody knows, or if something can take rows out after the source.
-    fn allRowsOf(p: *const Planner, id: c.RelationId) ?u64 {
+    /// How many rows relation `id` has by its files: no more than this, or exactly as many. Null if they don't say, if one
+    /// row can become several, or for `.all` if something can take rows out after the source.
+    fn rowsOf(p: *const Planner, id: c.RelationId, how: enum { most, all }) ?u64 {
         const relation = p.relationAt(id);
-        return switch (relation.does) {
-            .source => |source| (p.sourceAt(source.id).facts orelse return null).rows,
-            .rows => |rows| if (rows.filter == null) p.allRowsOf(relation.inputs[0]) else null,
-            else => null,
+        const fewer = switch (relation.does) {
+            .source => |source| return (p.sourceAt(source.id).facts orelse return null).rows,
+            .rows => |rows| rows.filter != null,
+            .join => |join| if (join.kind == .inner or join.kind == .left) return null else true,
+            else => return null,
         };
+        return if (fewer and how == .all) null else p.rowsOf(relation.inputs[0], how);
+    }
+
+    /// No more than this come to a group. How many cells there are and whether there is an attempt with fewer both go by it.
+    fn rowsInto(p: *const Planner, group: c.RelationId) ?u64 {
+        return p.rowsOf(p.relationAt(group).inputs[0], .most);
     }
 
     /// Whether there can be room for what is written down of the rows that come to the groups. Only where that is
@@ -2902,7 +2896,7 @@ const Planner = struct {
     /// codes is written down once for all the rows that have it while a dictionary lasts, and no footer says how many
     /// those are. And with so few rows that it takes no time to find out, the memory doesn't change the plan.
     fn canWriteAll(p: *const Planner, group: c.RelationId) !bool {
-        const rows = p.allRowsOf(p.relationAt(group).inputs[0]) orelse return true;
+        const rows = p.rowsOf(p.relationAt(group).inputs[0], .all) orelse return true;
         if (rows <= rows_at_once or rows <= @as(u64, p.peak) / @sizeOf(u64)) return true;
         const keys = p.relationAt(group).does.group.keys;
         var only: usize = 0;
@@ -2916,7 +2910,7 @@ const Planner = struct {
     /// Whether what all workers write down of the rows surely has room, with as much again for what else they need. Where
     /// it is in doubt they'd often write until the memory is full, and to count by cells takes hardly longer.
     fn writesInRoom(p: *const Planner, group: c.RelationId) bool {
-        const rows = p.rowsBelow(group) orelse return false;
+        const rows = p.rowsInto(group) orelse return false;
         const room = p.peak / 2;
         if (rows <= rows_at_once or rows *| @sizeOf(u64) <= room) return true;
         const keys = p.relationAt(group).does.group.keys;
@@ -3209,7 +3203,7 @@ const Planner = struct {
         // A row waits though its value is NULL, and a set never hears of it. But a filter or a join can leave just the rows
         // that have one, and with a value in more than one of ten rows it can be less work to let them wait.
         if (p.scan_all) return false; // see `bitsPay`
-        const all = p.allRowsOf(under) orelse return false;
+        const all = p.rowsOf(under, .all) orelse return false;
         const about = try facts.column(.of(column));
         const present = all -| (about.nulls orelse return false);
         if (present > all / 10) return false;
@@ -3442,7 +3436,7 @@ const Planner = struct {
                 return p.phase(from, top.group, &.{}, .{ .cells = .{
                     .keys = its,
                     .can_fail = can_fail.items,
-                    .rows = p.rowsBelow(top.group),
+                    .rows = p.rowsInto(top.group),
                     .how = asked.how,
                     .wanted = asked.wanted,
                     .values = if (asked.values) |some| some.most else null,

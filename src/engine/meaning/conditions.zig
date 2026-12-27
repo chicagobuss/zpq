@@ -188,6 +188,7 @@ const Column = struct {
     meaning: c.Meaning,
     /// `make_date(c)` of whole numbers: the DATE that each counts the days of, so its comparisons are theirs.
     make_date: bool,
+    computed_float: bool = false,
 
     fn of(ctx: BindCtx, operand: syntax.Operand) !Column {
         const found = try ctx.sr.resolver().resolveName(operand.column, ctx.diag);
@@ -208,6 +209,7 @@ const Column = struct {
             .written = operand.column,
             .meaning = field.meaning,
             .make_date = operand.make_date,
+            .computed_float = field.computed_float == .scalar,
         };
     }
 
@@ -258,9 +260,15 @@ fn compareConstant(
         .NotEq => .ne,
         .Lt, .LtEq, .Gt, .GtEq => .ord,
     };
-    switch (ctx.rules.compare(kind, kindOf(constant), column.class())) {
+    const action = ctx.rules.compare(kind, kindOf(constant), column.class());
+    switch (action) {
         .always_unknown => return unknown,
         .refuse => |reason| return refuse(ctx.diag, column, reason),
+        else => {},
+    }
+    try checkFloatArithmetic(column.computed_float, false);
+    switch (action) {
+        .always_unknown, .refuse => unreachable,
         .cast_varchar_to_i64 => {
             const number = std.fmt.parseInt(i64, constant.text(), 10) catch return error.BadValue;
             return compareAsInteger(ctx, column, op, .{ .number = number }, depth);
@@ -721,7 +729,7 @@ fn compareValuesIn(
     if (isText(left) != isText(right) and left.meaning() != .null_only and right.meaning() != .null_only)
         return incomparable(ctx.diag, left, op, right);
     // DuckDB rounds FLOAT arithmetic to FLOAT at every step. In DOUBLE, other values would be compared.
-    if (left.computesFloat() or right.computesFloat()) return error.FloatArithmeticComparison;
+    try checkFloatArithmetic(left.computesFloat(false), right.computesFloat(false));
     var sides = [2]*const BoundExpr{ left, right };
     // Both ways, once: a DATE is midnight beside a TIMESTAMP, and every time is nanoseconds beside an INT96.
     for (0..2) |i| sides[i] = try inTypeOf(ctx, sides[i], sides[1 - i].meaning());
@@ -730,6 +738,12 @@ fn compareValuesIn(
     if (l.meaning() != .null_only and r.meaning() != .null_only and !areUuidBytes(op, l.meaning(), r.meaning()) and
         !Comparand.ofMeaning(l.meaning()).comparable(.ofMeaning(r.meaning()))) return incomparable(ctx.diag, l, op, r);
     return .{ .expr = .{ .op = op, .left = l, .right = r, .float_cmp = mode orelse floatCmpOf(&.{ l, r }) } };
+}
+
+/// Refuse a comparison, scalar comparison, or join/semi-join key when either side computed FLOAT arithmetic in DOUBLE
+/// (where SQL rounds each step to FLOAT). One rule for conditions and join keys.
+pub fn checkFloatArithmetic(left: bool, right: bool) error{FloatArithmeticComparison}!void {
+    if (left or right) return error.FloatArithmeticComparison;
 }
 
 /// Whether these are a UUID and a BLOB that are only asked to be equal. Some writers store the same 16 bytes without the
@@ -844,7 +858,7 @@ fn inExpressions(ctx: BindCtx, list: @FieldType(syntax.Predicate, "expr_in"), de
     if (list.values.len == 0) return error.BadOperator;
     const x = try side(ctx, list.expr.*, depth);
     const op: Operator = if (list.negate) .NotEq else .Eq;
-    if (x.computesFloat()) return error.FloatArithmeticComparison;
+    try checkFloatArithmetic(x.computesFloat(false), false);
     const all = try ctx.arena.alloc(*const BoundExpr, 1 + list.values.len);
     all[0] = x;
     for (list.values, all[1..]) |value, *dst| dst.* = try side(ctx, value, depth);
@@ -872,7 +886,7 @@ fn betweenExpressions(ctx: BindCtx, b: @FieldType(syntax.Predicate, "expr_betwee
     const x = try side(ctx, b.expr.*, depth);
     const low = try side(ctx, b.low.*, depth);
     const high = try side(ctx, b.high.*, depth);
-    if (x.computesFloat()) return error.FloatArithmeticComparison;
+    try checkFloatArithmetic(x.computesFloat(false), false);
     if (b.expr.* == .null_) return unknown;
     const mode = floatCmpOf(&.{ x, low, high });
     const lo = if (b.low.* == .null_) unknown else try compareValuesIn(ctx, x, if (b.negate) .Lt else .GtEq, low, mode);

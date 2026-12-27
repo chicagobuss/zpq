@@ -160,6 +160,19 @@ pub const Field = struct {
     /// A FLOAT16 in the file. It's a DOUBLE to the query, but a condition rounds a decimal number beside it to a FLOAT:
     /// DuckDB reads it as one.
     half: bool = false,
+    /// Computed from FLOAT arithmetic in DOUBLE where SQL rounds each step to FLOAT.
+    /// `.table` refuses as a join or semi-join key; `.scalar` (a scalar subquery) also refuses in conditions.
+    computed_float: ComputedFloat = .none,
+
+    pub const ComputedFloat = enum {
+        none,
+        table,
+        scalar,
+
+        pub fn combine(a: ComputedFloat, b: ComputedFloat) ComputedFloat {
+            return @enumFromInt(@max(@intFromEnum(a), @intFromEnum(b)));
+        }
+    };
 
     pub fn lane(f: Field) Lane {
         return f.meaning.lane();

@@ -767,7 +767,7 @@ pub const Programs = struct {
         }
         return p.add(.{
             .does = .{ .coerce = .{ .input = input, .from = src.field.meaning, .to = to, .beyond = beyond } },
-            .field = .{ .name = src.field.name, .meaning = to, .nullable = src.field.nullable },
+            .field = .{ .name = src.field.name, .meaning = to, .nullable = src.field.nullable, .computed_float = src.field.computed_float },
             .reads = src.reads,
             .never_null = src.never_null,
             .read_meanings = src.read_meanings,
@@ -850,7 +850,12 @@ pub const Programs = struct {
         for (never_null, read_nullable[0..reads.len]) |*never, nullable| never.* = !nullable;
         return p.add(.{
             .does = .{ .value = bound },
-            .field = .{ .name = try p.nameOf(rw.node, rw.fields), .meaning = meaning, .nullable = bound.mayBeNull(read_nullable) },
+            .field = .{
+                .name = try p.nameOf(rw.node, rw.fields),
+                .meaning = meaning,
+                .nullable = bound.mayBeNull(read_nullable),
+                .computed_float = if (bound.computesFloat(true)) .table else .none,
+            },
             .reads = reads,
             .read_meanings = read_meanings[0..reads.len],
             .never_null = never_null,

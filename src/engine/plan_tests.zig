@@ -5159,6 +5159,91 @@ test "plan: admit.parseOne reports redacted syntax errors, IN subquery coerces k
     try t.expectError(error.JoinKeyTypeMismatch, bind.bind(a, &p_dt, .{ .describe = Sub.desc }, "SELECT dt FROM dates WHERE dt IN (SELECT ts FROM stamps)", .{}));
 }
 
+test "plan: FLOAT arithmetic in join keys, semi-joins, and scalar subqueries refuses with FloatArithmeticComparison" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const parse = lp.arena_create(256 * 1024) orelse return error.OutOfMemory;
+    defer lp.arena_destroy(parse);
+
+    const S = struct {
+        const cols: c.Schema = &.{
+            .{ .name = "id", .meaning = c.Meaning.int32 },
+            .{ .name = "x", .meaning = c.Meaning.float32 },
+            .{ .name = "k", .meaning = c.Meaning.int32 },
+            .{ .name = "g", .meaning = .text },
+            .{ .name = "d", .meaning = c.Meaning.float64 },
+            .{ .name = "dc", .meaning = .{ .decimal = .{ .precision = 10, .scale = 2 } } },
+        };
+        fn desc(_: ?*anyopaque, _: std.mem.Allocator, name: []const u8) !c.Source {
+            return .{ .name = name, .schema = cols, .versions = &.{"1"}, .replayable = true };
+        }
+    };
+
+    const refused = [_][]const u8{
+        "SELECT a.id FROM t a JOIN t b ON a.x + 1 = b.x",
+        "SELECT a.id FROM t a JOIN t b ON round(a.x, 1) = b.x",
+        "SELECT a.id FROM t a LEFT JOIN t b ON a.x + 1 = b.x",
+        "SELECT a.id FROM t a JOIN (SELECT id, x + 1 AS v FROM t) b ON b.v = a.x",
+        "SELECT a.id FROM t a JOIN (SELECT id, x + 1 AS v FROM t) b ON b.v + 0 = a.x",
+        "SELECT a.id FROM t a WHERE EXISTS (SELECT 1 FROM t b WHERE a.x + 1 = b.x)",
+        "SELECT a.id FROM t a WHERE NOT EXISTS (SELECT 1 FROM t b WHERE a.x + 1 = b.x)",
+        "SELECT id FROM t WHERE x IN (SELECT x + 1 FROM t)",
+        "SELECT id FROM t WHERE x NOT IN (SELECT x + 1 FROM t)",
+        "SELECT id FROM t WHERE x + 1 IN (SELECT x FROM t)",
+        "SELECT id FROM t WHERE x = (SELECT min(x) + 1 FROM t)",
+        "SELECT id FROM t WHERE (SELECT min(x) + 1 FROM t) = 1.1",
+        "SELECT id FROM t WHERE x IN ((SELECT min(x) + 1 FROM t), 0.1)",
+        "SELECT id FROM t WHERE x BETWEEN (SELECT min(x) + 1 FROM t) AND 10",
+        "SELECT id FROM t WHERE x = (SELECT min(x + 1) FROM t)",
+        "SELECT a.id FROM t a WHERE a.x = (SELECT min(b.x) + 1 FROM t b WHERE b.k = a.k)",
+        "SELECT a.id FROM t a WHERE a.x = (SELECT min(b.x + 1) FROM t b WHERE b.k = a.k)",
+        "SELECT a.id FROM t a WHERE (SELECT min(b.x + 1) FROM t b WHERE b.k = a.k) = 1.1",
+        "SELECT id, CASE WHEN x = (SELECT min(x) + 1 FROM t) THEN 1 ELSE 0 END AS c FROM t",
+        "SELECT g FROM t GROUP BY g HAVING max(x) = (SELECT min(x) + 1 FROM t)",
+        "SELECT a.id FROM t a JOIN t b ON a.k = b.k AND a.x = (SELECT min(x) + 1 FROM t)",
+    };
+    for (refused) |sql| {
+        errdefer std.debug.print("expected refusal: {s}\n", .{sql});
+        var progs: Programs = .{ .arena = a, .parse = parse };
+        try t.expectError(error.FloatArithmeticComparison, bind.bind(a, &progs, .{ .describe = S.desc }, sql, .{}));
+    }
+
+    // Incompatible type error still takes precedence over FloatArithmeticComparison on join keys.
+    {
+        var progs: Programs = .{ .arena = a, .parse = parse };
+        try t.expectError(error.JoinKeyTypeMismatch, bind.bind(a, &progs, .{ .describe = S.desc }, "SELECT a.id FROM t a JOIN t b ON a.x + 1 = b.g", .{}));
+    }
+
+    // Allowed forms must keep binding cleanly (no regressions vs 0.6.4 or 979f332af).
+    const allowed = [_][]const u8{
+        "SELECT a.id FROM t a JOIN t b ON a.x = b.x",
+        "SELECT a.id FROM t a JOIN t b ON abs(a.x) = b.x",
+        "SELECT a.id FROM t a JOIN t b ON CAST(a.x AS DOUBLE) + 1 = b.d",
+        "SELECT a.id FROM t a JOIN t b ON a.k + 1 = b.k",
+        "SELECT a.id FROM t a JOIN t b ON a.d + 1 = b.d",
+        "SELECT a.id FROM t a JOIN t b ON a.dc + 1 = b.dc",
+        "SELECT id FROM t WHERE x > (SELECT avg(x) FROM t)",
+        "SELECT id FROM t WHERE x = (SELECT min(x) FROM t)",
+        "SELECT id FROM t WHERE (SELECT min(x) + 1 FROM t) IS NOT NULL",
+        "SELECT id, (SELECT min(x + 1) FROM t) AS s FROM t",
+        "SELECT a.id FROM t a WHERE (SELECT min(b.x + 1) FROM t b WHERE b.k = a.k) IS NOT NULL",
+        "SELECT id FROM (SELECT id, x + 1 AS v FROM t) WHERE v > 5",
+        "SELECT id FROM (SELECT id, x + 1 AS v FROM t) WHERE v = 1.1",
+        "SELECT id FROM (SELECT id, x + 1 AS v FROM t) WHERE v + 0 = 1.1",
+        "SELECT id, CASE WHEN v = 1.1 THEN 1 ELSE 0 END AS c FROM (SELECT id, x + 1 AS v FROM t)",
+        "SELECT id, nullif(v, 1.1) AS n FROM (SELECT id, x + 1 AS v FROM t)",
+        "SELECT id FROM (SELECT id, coalesce(x, 0) AS v FROM t) WHERE v = 0.1",
+        "SELECT g FROM (SELECT g, coalesce(min(x), 0) AS v FROM t GROUP BY g) q WHERE v = 0.1",
+        "SELECT x + 1 AS v, count(*) AS n FROM t GROUP BY x + 1",
+    };
+    for (allowed) |sql| {
+        errdefer std.debug.print("unexpected failure: {s}\n", .{sql});
+        var progs: Programs = .{ .arena = a, .parse = parse };
+        _ = try bind.bind(a, &progs, .{ .describe = S.desc }, sql, .{});
+    }
+}
+
 test "plan: typed literals and INTERVAL parse with DuckDB rules and keep keywords usable as names" {
     const admit = @import("meaning/admit.zig");
     const tree = @import("meaning/tree.zig");

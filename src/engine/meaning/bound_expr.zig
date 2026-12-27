@@ -117,6 +117,8 @@ pub const BoundExpr = union(enum) {
         meaning: c.Meaning,
         /// True when this slot reads an aggregate output directly above GROUP BY (or HAVING/QUALIFY over it).
         from_agg: bool = false,
+        /// Non-`.none` when this slot carries FLOAT arithmetic computed in DOUBLE.
+        computed_float: c.Field.ComputedFloat = .none,
     };
 
     pub const Call = struct {
@@ -310,12 +312,19 @@ pub const BoundExpr = union(enum) {
 
     /// Whether it computes with FLOATs alone, or with them and whole numbers. DuckDB rounds that to FLOAT at every step,
     /// zpq computes it in DOUBLE. What only picks one of its FLOATs, as COALESCE does, computes nothing.
-    pub fn computesFloat(self: BoundExpr) bool {
+    /// When `include_table` is false (conditions), only scalar-subquery `.scalar` columns count as computed FLOAT;
+    /// derived-table `.table` columns stay plain DOUBLE in WHERE/CASE as in 0.6.4, while still refusing as keys.
+    pub fn computesFloat(self: BoundExpr, include_table: bool) bool {
         var mix: FloatMix = .{};
         switch (self) {
-            .literal, .col, .eval_and_null => return false,
+            .literal, .eval_and_null => return false,
+            .col => |col| return switch (col.computed_float) {
+                .none => false,
+                .table => include_table,
+                .scalar => true,
+            },
             .call => |cl| {
-                for (cl.args) |arg| if (mix.add(arg)) return true;
+                for (cl.args) |arg| if (mix.add(arg, include_table)) return true;
                 return mix.float and !mix.double and switch (eval_table.opOf(cl.bound)) {
                     .bin, .dec_float_bin => true,
                     .unary => |op| op == .neg,
@@ -324,13 +333,13 @@ pub const BoundExpr = union(enum) {
                 };
             },
             .case_ => |cs| {
-                for (cs.whens) |when| if (when.then) |then| if (mix.add(then)) return true;
-                if (cs.else_) |last| if (mix.add(last)) return true;
+                for (cs.whens) |when| if (when.then) |then| if (mix.add(then, include_table)) return true;
+                if (cs.else_) |last| if (mix.add(last, include_table)) return true;
             },
             .concat_ws => |cw| return for (cw.args) |arg| {
-                if (arg.computesFloat()) break true;
+                if (arg.computesFloat(include_table)) break true;
             } else false,
-            inline .coalesce, .least_greatest => |pick| for (pick.args) |arg| if (mix.add(arg)) return true,
+            inline .coalesce, .least_greatest => |pick| for (pick.args) |arg| if (mix.add(arg, include_table)) return true,
         }
         return mix.float and mix.exact and !mix.double;
     }
@@ -341,10 +350,10 @@ pub const BoundExpr = union(enum) {
         /// Whole numbers and DECIMALs.
         exact: bool = false,
 
-        fn add(mix: *FloatMix, x: *const BoundExpr) bool {
+        fn add(mix: *FloatMix, x: *const BoundExpr, include_table: bool) bool {
             const m = x.meaning();
             if (m != .float) mix.exact = true else if (m.float == .f32) mix.float = true else mix.double = true;
-            return x.computesFloat();
+            return x.computesFloat(include_table);
         }
     };
 };
@@ -540,6 +549,7 @@ fn bindOne(ctx: BindCtx, syn: syntax.Expr, depth: u32) anyerror!BoundExpr {
                 .local = rc.slot,
                 .meaning = ctx.read_meanings[rc.slot],
                 .from_agg = rc.slot < ctx.post_agg.len and ctx.post_agg[rc.slot],
+                .computed_float = rc.field.?.computed_float,
             } };
         },
         .plus => |inner| {

@@ -425,7 +425,7 @@ pub fn queryError(to: Report, err: anyerror, diag: *const Diag) void {
         error.IntegerOverflowAbs => to.print("zpq query: integer overflow in abs\n", .{}),
         error.ConversionOutOfRange => to.print("zpq query: a CAST value does not fit the type it casts to\n", .{}),
         error.FloatArithmeticComparison => to.print(
-            "zpq query: a WHERE comparison of FLOAT arithmetic is not supported in this release: SQL rounds each\n" ++
+            "zpq query: comparing or joining on FLOAT arithmetic is not supported in this release: SQL rounds each\n" ++
                 "step to FLOAT, and zpq computes in DOUBLE; CAST the FLOAT column to DOUBLE to compare in DOUBLE\n",
             .{},
         ),

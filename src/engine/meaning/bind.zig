@@ -10,6 +10,7 @@ const c = @import("../contract.zig");
 const lp = @import("liteparser_c");
 const sql_names = @import("../../core/expr/sql_names.zig");
 const programs_mod = @import("programs.zig");
+const conditions_mod = @import("conditions.zig");
 const Programs = programs_mod.Programs;
 const Place = programs_mod.Place;
 const scalar_slot = programs_mod.scalar_slot;
@@ -907,6 +908,7 @@ const Binder = struct {
                 const adopted = setOpNormalizeInt(rf.meaning);
                 field.meaning = adopted;
                 field.half = rf.half;
+                field.computed_float = rf.computed_float;
                 field.nullable = true;
                 out_name.bare_null = false;
                 if (!lf.meaning.eql(adopted)) coerce_l = true;
@@ -923,6 +925,7 @@ const Binder = struct {
                 field.meaning = common;
                 // Only two FLOAT16 sides stay half; beside an integer or DOUBLE the union carries exact DOUBLE values.
                 field.half = lf.half and rf.half;
+                field.computed_float = lf.computed_float.combine(rf.computed_float);
                 field.nullable = lf.nullable or rf.nullable;
                 out_name.bare_null = false;
                 if (Programs.needsCoerce(lf.meaning, common)) coerce_l = true;
@@ -2007,10 +2010,14 @@ const Binder = struct {
             return error.JoinKeyType;
         }
         // Text and BLOB are compared by the bytes that are stored, and those are the key already.
-        if (l.meaning.eql(r.meaning) or (isBytes(l.meaning) and isBytes(r.meaning))) return .{ left, right };
+        if (l.meaning.eql(r.meaning) or (isBytes(l.meaning) and isBytes(r.meaning))) {
+            try conditions_mod.checkFloatArithmetic(l.computed_float != .none, r.computed_float != .none);
+            return .{ left, right };
+        }
         const common = commonMeaning(l.meaning, r.meaning) orelse {
             if (!isExact(l.meaning) or !isExact(r.meaning)) {
                 try b.comparable(l, r);
+                try conditions_mod.checkFloatArithmetic(l.computed_float != .none, r.computed_float != .none);
                 return null;
             }
             // No 38 digits hold all values of both. The side with more decimals keeps its own, which are DECIMALs of
@@ -2024,6 +2031,7 @@ const Binder = struct {
                 try b.programs.coerceWith(right, all, .equals_none),
             };
         };
+        try conditions_mod.checkFloatArithmetic(l.computed_float != .none, r.computed_float != .none);
         return .{ try b.programs.coerce(left, common), try b.programs.coerce(right, common) };
     }
 
@@ -2215,7 +2223,10 @@ const Binder = struct {
 
         const groups = b.schemaOf(grouped);
         const beside = try b.arena.dupe(c.Field, groups);
-        for (beside) |*field| field.nullable = true;
+        for (beside) |*field| {
+            field.nullable = true;
+            if (field.computed_float != .none) field.computed_float = .scalar;
+        }
         for (right_keys, 0..) |*key, slot| key.* = try b.programs.column(groups, slot);
         try b.besideRows(given, width, groups);
         node.* = given.*;
@@ -3298,10 +3309,19 @@ const Binder = struct {
         return .{
             .call = .{ .kind = of.kind, .arg = arg, .arg2 = arg2, .filter = only, .distinct = of.distinct, .param = of.param, .sep = of.sep },
             // A number of rows or values is there even if there are none.
-            .field = .{ .name = called, .meaning = meaning, .nullable = of.kind != .count and of.kind != .approx_count_distinct, .half = switch (of.kind) {
-                .min, .max, .arg_min, .arg_max => b.programs.of(arg.?).field.half,
-                else => false,
-            } },
+            .field = .{
+                .name = called,
+                .meaning = meaning,
+                .nullable = of.kind != .count and of.kind != .approx_count_distinct,
+                .half = switch (of.kind) {
+                    .min, .max, .arg_min, .arg_max => b.programs.of(arg.?).field.half,
+                    else => false,
+                },
+                .computed_float = switch (of.kind) {
+                    .min, .max, .arg_min, .arg_max => b.programs.of(arg.?).field.computed_float,
+                    else => .none,
+                },
+            },
         };
     }
 
@@ -3566,7 +3586,7 @@ const Binder = struct {
                     } },
                     .nth => |place| .{ .nth = .{ .arg = arg, .n = place.n, .from_end = place.from_end } },
                     else => unreachable,
-                }, .{ .name = try std.ascii.allocLowerString(b.arena, name), .meaning = meaning, .nullable = true, .half = its.half } };
+                }, .{ .name = try std.ascii.allocLowerString(b.arena, name), .meaning = meaning, .nullable = true, .half = its.half, .computed_float = its.computed_float } };
             },
         };
         try fields.append(b.arena, field);
@@ -4658,7 +4678,13 @@ const Binder = struct {
         }
         try b.use(sub.columns[0], .value);
         const sub_field = b.schemaOf(sub.relation)[0];
-        const field: c.Field = .{ .name = sub_field.name, .meaning = sub_field.meaning, .nullable = true, .half = sub_field.half };
+        const field: c.Field = .{
+            .name = sub_field.name,
+            .meaning = sub_field.meaning,
+            .nullable = true,
+            .half = sub_field.half,
+            .computed_float = if (sub_field.computed_float != .none) .scalar else .none,
+        };
         try b.scalars.append(b.arena, .{ .relation = sub.relation, .field = field });
         return b.becomes(node, scalar_slot + b.scalars.items.len - 1);
     }

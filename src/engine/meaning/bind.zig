@@ -3006,6 +3006,7 @@ const Binder = struct {
                     .name = "__sum",
                     .meaning = sum_meaning,
                     .nullable = true,
+                    .computed_float = b.aggComputedFloat(sum_kind, mc.distinct, mc.arg, null),
                 });
                 try calls.append(b.arena, .{
                     .kind = sum_kind,
@@ -3023,6 +3024,7 @@ const Binder = struct {
                     .name = "__count",
                     .meaning = c.Meaning.int64,
                     .nullable = false,
+                    .computed_float = b.aggComputedFloat(.avg_state_count, mc.distinct, mc.arg, null),
                 });
                 try calls.append(b.arena, .{
                     .kind = .avg_state_count,
@@ -3317,12 +3319,25 @@ const Binder = struct {
                     .min, .max, .arg_min, .arg_max => b.programs.of(arg.?).field.half,
                     else => false,
                 },
-                .computed_float = switch (of.kind) {
-                    .min, .max, .arg_min, .arg_max => b.programs.of(arg.?).field.computed_float,
-                    else => .none,
-                },
+                .computed_float = b.aggComputedFloat(of.kind, of.distinct, arg, arg2),
             },
         };
+    }
+
+    /// Whether an aggregate carries the computed-FLOAT mark of its value arguments. Every aggregate does by default
+    /// (including `DISTINCT`, variance, stddev, `sum`, `avg`, `arg_min`/`arg_max`, `avg_state`'s `__sum`, and window
+    /// totals); only non-`DISTINCT` presence counts (`count`, `avg_state_count`) do not.
+    fn aggComputedFloat(
+        b: *const Binder,
+        kind: @FieldType(c.Call, "kind"),
+        is_distinct: bool,
+        arg: ?c.ProgramId,
+        arg2: ?c.ProgramId,
+    ) c.Field.ComputedFloat {
+        if (!is_distinct and (kind == .count or kind == .avg_state_count)) return .none;
+        const first: c.Field.ComputedFloat = if (arg) |id| b.programs.of(id).field.computed_float else .none;
+        const second: c.Field.ComputedFloat = if (arg2) |id| b.programs.of(id).field.computed_float else .none;
+        return first.combine(second);
     }
 
     /// Deduplicate output rows by grouping on all selected items with zero calls. ORDER BY expressions may only

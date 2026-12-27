@@ -13,6 +13,7 @@
   it always does.
 - `a JOIN b ON a.k = 1 // b.k` is an error where `b.k` is 0. If the query also had another join, `IN (SELECT ...)` or
   `EXISTS` that no row of `a` passed, zpq gave an empty result. Now it reports the error.
+- `regexp_replace`, `regexp_extract` and `regexp_matches` with a pattern like `^https?://([^/]+)/.*$` take less time.
 
 ## 0.7.0 — 2026-12-27
 

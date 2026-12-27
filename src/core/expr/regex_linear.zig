@@ -7,12 +7,16 @@ const Step = union(enum) {
     /// `stop`: the one byte the class excludes, when it excludes exactly one (`[^/]`), searched for by vector.
     run: struct { member: *const [256]bool, min: u32, stop: ?u8 },
     /// `.*` up to `$`.
-    rest,
+    rest: struct { dot_nl: bool },
     end,
 };
 
+/// Each optional literal can be there or not, so a text is walked through at most 16 times. More of them are left to
+/// the general engine.
+const max_optional = 4;
+
 /// Anchored literals and greedy optional literals, one byte-compatible class run, and a final `.*$`.
-/// A greedy optional that later fails falls back, retaining the VM's backtracking and capture semantics.
+/// It finds what the general engine finds, with the same groups.
 pub const Plan = struct {
     steps: []const Step,
 
@@ -25,6 +29,7 @@ pub const Plan = struct {
         var saw_end = false;
         var saw_rest = false;
         var saw_run = false;
+        var optional: usize = 0;
         while (pc < insts.len) {
             const inst = insts[pc];
             if (saw_end and inst != .save and inst != .match) return null;
@@ -63,7 +68,8 @@ pub const Plan = struct {
                 },
                 .split => |to| {
                     // A greedy `?` of literal characters: split(body, join), body all chars up to join.
-                    if (to[0] != pc + 1 or to[1] <= pc + 1) return null;
+                    if (to[0] != pc + 1 or to[1] <= pc + 1 or optional == max_optional) return null;
+                    optional += 1;
                     var body: std.ArrayList(u8) = .empty;
                     for (insts[pc + 1 .. to[1]]) |b| switch (b) {
                         .char => |cp| {
@@ -106,7 +112,7 @@ pub const Plan = struct {
                 .rest => |r| {
                     if (saw_rest) return null;
                     saw_rest = true;
-                    try steps.append(arena, .rest);
+                    try steps.append(arena, .{ .rest = .{ .dot_nl = r.dot_nl } });
                     pc = r.exit;
                 },
                 .jmp => return null,
@@ -149,50 +155,139 @@ pub const Plan = struct {
         return t;
     }
 
-    /// The text has no `\n` and is valid UTF-8: the bytes then match as the code points would.
-    inline fn takes(text: []const u8) bool {
-        const width = std.simd.suggestVectorLength(u8) orelse 1;
-        const V = @Vector(width, u8);
-        var high = false;
-        var i: usize = 0;
-        while (i + width <= text.len) : (i += width) {
-            const v: V = text[i..][0..width].*;
-            if (@reduce(.Or, v == @as(V, @splat('\n')))) return false;
-            high = high or @reduce(.Or, v) >= 0x80;
-        }
-        for (text[i..]) |byte| {
-            if (byte == '\n') return false;
-            high = high or byte >= 0x80;
-        }
-        return !high or std.unicode.utf8ValidateSlice(text);
-    }
-
-    /// null delegates to the general engine. On success the match is the entire text, even for global replace.
-    pub fn find(plan: *const Plan, text: []const u8, caps: []?usize) ?bool {
-        if (!takes(text)) return null;
+    /// Whether the pattern matches. Then the match is the entire text, also for a global replace. A step looks at no
+    /// more than its own part of the text, so most texts that don't match are refused by the first literal.
+    pub fn find(plan: *const Plan, text: []const u8, caps: []?usize) bool {
         @memset(caps, null);
+        // The optional literals that were there. If a later step fails, the last of them is left out instead.
+        var taken: [max_optional]struct { step: usize, pos: usize } = undefined;
+        var n: usize = 0;
         var pos: usize = 0;
-        var optional_taken = false;
-        for (plan.steps) |step| switch (step) {
-            .lit => |lit| {
-                if (!std.mem.startsWith(u8, text[pos..], lit)) return if (optional_taken) null else false;
-                pos += lit.len;
-            },
-            .opt => |lit| if (std.mem.startsWith(u8, text[pos..], lit)) {
-                pos += lit.len;
-                optional_taken = true;
-            },
-            .save => |slot| caps[slot] = pos,
-            .run => |r| {
-                const start = pos;
-                if (r.stop) |byte| {
-                    pos = std.mem.indexOfScalarPos(u8, text, pos, byte) orelse text.len;
-                } else while (pos < text.len and r.member[text[pos]]) pos += 1;
-                if (pos - start < r.min) return if (optional_taken) null else false;
-            },
-            .rest => pos = text.len,
-            .end => if (pos != text.len) return if (optional_taken) null else false,
-        };
+        var i: usize = 0;
+        while (i < plan.steps.len) : (i += 1) {
+            const passed = switch (plan.steps[i]) {
+                .lit => |lit| lit: {
+                    if (!std.mem.startsWith(u8, text[pos..], lit)) break :lit false;
+                    pos += lit.len;
+                    break :lit true;
+                },
+                .opt => |lit| opt: {
+                    if (std.mem.startsWith(u8, text[pos..], lit)) {
+                        taken[n] = .{ .step = i, .pos = pos };
+                        n += 1;
+                        pos += lit.len;
+                    }
+                    break :opt true;
+                },
+                .save => |slot| save: {
+                    caps[slot] = pos;
+                    break :save true;
+                },
+                .run => |r| run: {
+                    const start = pos;
+                    if (r.stop) |byte| {
+                        pos = std.mem.indexOfScalarPos(u8, text, pos, byte) orelse text.len;
+                    } else while (pos < text.len and r.member[text[pos]]) pos += 1;
+                    // No class has a byte that isn't UTF-8. The run would end before it, and nothing that can follow a
+                    // run takes it either.
+                    break :run pos - start >= r.min and (!r.member[0x80] or isUtf8(text[start..pos], true));
+                },
+                .rest => |r| rest: {
+                    const start = pos;
+                    pos = text.len;
+                    break :rest isUtf8(text[start..], r.dot_nl);
+                },
+                .end => pos == text.len,
+            };
+            if (passed) continue;
+            if (n == 0) return false;
+            n -= 1;
+            i = taken[n].step;
+            pos = taken[n].pos;
+        }
         return true;
     }
 };
+
+/// Whether all of `text` is valid UTF-8, and without a `\n` unless `newlines` allows them. Every byte of a block is
+/// looked at at once: a first byte says how many of the next ones have to continue it, and no others may.
+fn isUtf8(text: []const u8, newlines: bool) bool {
+    const width = @bitSizeOf(u32);
+    const V = @Vector(width, u8);
+    const Bits = u32;
+    const in = struct {
+        fn all(b: u8) V {
+            return @splat(b);
+        }
+        fn bits(b: @Vector(width, bool)) u64 {
+            return @as(Bits, @bitCast(b));
+        }
+    };
+    // Of the bytes from this block on: those that have to continue a character, and those among them that may only be
+    // in one half, since a longer form of a short character, a surrogate or one past U+10FFFF would begin like that.
+    var more: u64 = 0;
+    var from_a0: u64 = 0;
+    var below_a0: u64 = 0;
+    var from_90: u64 = 0;
+    var below_90: u64 = 0;
+    var at: usize = 0;
+    while (at < text.len) : (at += width) {
+        const v: V = if (text.len - at >= width) text[at..][0..width].* else last: {
+            var some: [width]u8 = @splat(0);
+            @memcpy(some[0 .. text.len - at], text[at..]);
+            break :last some;
+        };
+        if (!newlines and @reduce(.Or, v == in.all('\n'))) return false;
+        if (@reduce(.Or, v) < 0x80) {
+            if (more != 0) return false;
+            continue;
+        }
+        const first = in.bits(v >= in.all(0xC0));
+        const three = in.bits(v >= in.all(0xE0));
+        const four = in.bits(v >= in.all(0xF0));
+        more |= first << 1 | three << 2 | four << 3;
+        if (@as(Bits, @truncate(more)) != in.bits(v >= in.all(0x80)) & ~first) return false;
+        if (@reduce(.Or, v == in.all(0xC0)) or @reduce(.Or, v == in.all(0xC1)) or @reduce(.Or, v > in.all(0xF4)))
+            return false;
+        if (three | from_a0 | below_a0 | from_90 | below_90 != 0) {
+            from_a0 |= in.bits(v == in.all(0xE0)) << 1;
+            below_a0 |= in.bits(v == in.all(0xED)) << 1;
+            from_90 |= in.bits(v == in.all(0xF0)) << 1;
+            below_90 |= in.bits(v == in.all(0xF4)) << 1;
+            const high = in.bits(v >= in.all(0xA0));
+            const middle = in.bits(v >= in.all(0x90));
+            const outside = (from_a0 & ~high) | (below_a0 & high) | (from_90 & ~middle) | (below_90 & middle);
+            if (@as(Bits, @truncate(outside)) != 0) return false;
+            from_a0 >>= width;
+            below_a0 >>= width;
+            from_90 >>= width;
+            below_90 >>= width;
+        }
+        more >>= width;
+    }
+    return more == 0;
+}
+
+test "regexp: what a run and `.*` take is UTF-8, as the standard library has it" {
+    const parts = [_][]const u8{
+        "a",                "\x7f",             "\x80",             "\xbf",             "\xc0\x80",
+        "\xc1\xbf",         "\xc2\x80",         "\xdf\xbf",         "\xe0\x9f\xbf",     "\xe0\xa0\x80",
+        "\xed\x9f\xbf",     "\xed\xa0\x80",     "\xef\xbf\xbf",     "\xf0\x8f\xbf\xbf", "\xf0\x90\x80\x80",
+        "\xf4\x8f\xbf\xbf", "\xf4\x90\x80\x80", "\xf5\x80\x80\x80", "\xff",             "\xd0",
+        "\xe2\x82",         "\xf0\x9f\x98",
+    };
+    // Each wherever it can lie across the end of a block, and at the end of the text, between two that are fine.
+    for (parts) |part| for (parts) |other| for (0..70) |before| for ([_]usize{ 0, 1, 40 }) |after| {
+        var buffer: [128]u8 = undefined;
+        var text: std.ArrayList(u8) = .initBuffer(&buffer);
+        text.appendNTimesAssumeCapacity('x', before);
+        text.appendSliceAssumeCapacity(part);
+        text.appendSliceAssumeCapacity(other);
+        text.appendNTimesAssumeCapacity('x', after);
+        errdefer std.debug.print("{x}\n", .{text.items});
+        try std.testing.expectEqual(std.unicode.utf8ValidateSlice(text.items), isUtf8(text.items, false));
+        text.items[before / 2] = '\n';
+        try std.testing.expect(!isUtf8(text.items, false));
+        try std.testing.expectEqual(std.unicode.utf8ValidateSlice(text.items), isUtf8(text.items, true));
+    };
+}

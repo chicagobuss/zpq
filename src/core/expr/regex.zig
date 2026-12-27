@@ -116,7 +116,7 @@ pub const Regex = struct {
         // A search from 0 starts a new text; later ones (a global replace's) continue the same one.
         if (from == 0) s.tail = null;
         if (re.anchored and from != 0) return false;
-        if (from == 0) if (re.linear) |plan| if (plan.find(text, caps)) |matched| return matched;
+        if (from == 0) if (re.linear) |plan| return plan.find(text, caps);
         if ((text.len + 1) * re.insts.len <= bitstate_max_bits) return re.bitState(s, text, from, caps);
         return re.pike(s, text, from, caps);
     }
@@ -1566,12 +1566,12 @@ test "linear regexp: random compiled patterns and strings have VM-identical capt
     }
 }
 
-test "linear regexp: outside programs are rejected and optional backtracking uses the VM" {
+test "linear regexp: outside programs are rejected, and an optional literal is left out where that matches" {
     const outside = [_][]const u8{
         "a([^/]*)/.*$",          "^a([^/]*?)/.*$", "^a([^/]*)x.*$",     "^(a|b)([^/]*)/.*$",
         "^a([é]*)/.*$",
         "^a([^/]*):([^/]*)/.*$", "^a([^/]*)/.*",   "^a([^/]*)/$",       "^a(.)/.*$",
-        "^(?i:a)([^/]*)/.*$",    "^a(?:b)*/.*$",   "(?m)^a([^/]*)/.*$",
+        "^(?i:a)([^/]*)/.*$",    "^a(?:b)*/.*$",   "(?m)^a([^/]*)/.*$", "^a?a?a?a?a?([^/]*)/.*$",
     };
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -1582,15 +1582,25 @@ test "linear regexp: outside programs are rejected and optional backtracking use
         for ([_][]const u8{ "ab/雪", "aé/x", "a/a/", "a/\n", "" }) |text|
             try expectLinearParity(rep, text);
     }
-    for ([_][]const u8{ q28, "^a?ab([^:]*)\\:.*$", "^()([^/]*)/(.*)$", "^([^\\x00-\\x7f]*)/(.*)$" }) |pattern| {
+    for ([_][]const u8{
+        q28,                                  "^a?ab([^:]*)\\:.*$", "^()([^/]*)/(.*)$",
+        "^([^\\x00-\\x7f]*)/(.*)$",
+        "(?s)^é?([^/]*)/.*$",
+        "^(?:a)?(?:ab)?(?:b)?([^/:]*)/(.*)$",
+    }) |pattern| {
         const rep = try Replace.compile(a, pattern, "\\1[\\0]", "g");
         try testing.expect(rep.re.linear != null);
         for ([_][]const u8{
-            "http://www./x", "http://www.a/b", "http://a/b\n",
+            "http://www./x",     "http://www.a/b", "http://a/b\n",
             "https://é/雪",
-            "ab:tail",       "aab:tail",       "/",
+            "ab:tail",           "aab:tail",       "/",
             "a/雪",
-            "http://a/\xff", "",
+            "http://a/\xff",     "",               "https:/x",
+            "http://www.",       "http://a\xff/x", "http://a\n/x",
+            "http://www.\xd0/x",
+            "é\xc3/x",
+            "é/\n",
+            "aabb/x",            "aabb\n",
         }) |text| try expectLinearParity(rep, text);
     }
 }

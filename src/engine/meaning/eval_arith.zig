@@ -604,14 +604,17 @@ fn convertColumnTo(
             const flt_ctx: FltCtx = .{ .is_dec = is_dec, .scale = scale, .to_f32 = to_f32 };
             const fltOne = struct {
                 inline fn go(ctx: FltCtx, v: anytype) anyerror!f64 {
-                    const f: f64 = switch (@TypeOf(v)) {
-                        f64 => v,
-                        bool => if (v) 1.0 else 0.0,
-                        i64 => if (ctx.is_dec) ast.decimalToDouble(v, ctx.scale) else @floatFromInt(v),
-                        i128 => if (ctx.is_dec) ast.decimalToDouble(v, ctx.scale) else @floatFromInt(v),
+                    const sv: ScalarRow = switch (@TypeOf(v)) {
+                        f64 => .{ .double = v },
+                        bool => .{ .boolean = v },
+                        i64 => .{ .int = v },
+                        i128 => .{ .wide = v },
                         else => return error.TypeMismatch,
                     };
-                    return if (ctx.to_f32) @as(f32, @floatCast(f)) else f;
+                    return if (ctx.to_f32)
+                        try scalarAsFloat(sv, ctx.is_dec, ctx.scale)
+                    else
+                        try scalarAsDouble(sv, ctx.is_dec, ctx.scale);
                 }
             }.go;
             switch (col.data) {
@@ -632,26 +635,26 @@ fn convertColumnTo(
                         return try convertPlainActive(f64, a, vs, col.valid, act_valid, len, flt_ctx, fltOne);
                     }
                     const out = try a.alloc(f64, len);
+                    if (to_f32) {
+                        var i: usize = 0;
+                        while (i + 8 <= len) : (i += 8) {
+                            const v: @Vector(8, i64) = vs[i..][0..8].*;
+                            const v32: @Vector(8, f32) = @floatFromInt(v);
+                            out[i..][0..8].* = @as(@Vector(8, f64), @floatCast(v32));
+                        }
+                        while (i < len) : (i += 1) out[i] = @as(f32, @floatFromInt(vs[i]));
+                        return .{ .plain = .{ .vals = out, .valid = col.valid } };
+                    }
                     const div_v: @Vector(8, f64) = @splat(ast.double_powers_of_ten[scale]);
                     var i: usize = 0;
                     while (i + 8 <= len) : (i += 8) {
                         const v: @Vector(8, i64) = vs[i..][0..8].*;
                         const vf: @Vector(8, f64) = @floatFromInt(v);
-                        out[i..][0..8].* = if (fast_dec)
-                            vf / div_v
-                        else if (to_f32)
-                            @as(@Vector(8, f64), @floatCast(@as(@Vector(8, f32), @floatCast(vf))))
-                        else
-                            vf;
+                        out[i..][0..8].* = if (fast_dec) vf / div_v else vf;
                     }
                     while (i < len) : (i += 1) {
                         const f: f64 = @floatFromInt(vs[i]);
-                        out[i] = if (fast_dec)
-                            f / ast.double_powers_of_ten[scale]
-                        else if (to_f32)
-                            @as(f32, @floatCast(f))
-                        else
-                            f;
+                        out[i] = if (fast_dec) f / ast.double_powers_of_ten[scale] else f;
                     }
                     return .{ .plain = .{ .vals = out, .valid = col.valid } };
                 },
@@ -1366,14 +1369,12 @@ fn convertScalar(src: ScalarRow, src_m: c.Meaning, dst_m: c.Meaning) anyerror!Sc
         else => error.TypeMismatch,
     };
     if (dst_m == .float) {
-        const f: f64 = switch (src) {
-            .double => |v| v,
-            .boolean => |b| if (b) 1.0 else 0.0,
-            .int => |v| if (src_m == .decimal) ast.decimalToDouble(v, @intCast(src_m.decimal.scale)) else @floatFromInt(v),
-            .wide => |v| if (src_m == .decimal) ast.decimalToDouble(v, @intCast(src_m.decimal.scale)) else @floatFromInt(v),
-            else => return error.TypeMismatch,
-        };
-        return if (dst_m.float == .f32) .{ .double = @as(f32, @floatCast(f)) } else .{ .double = f };
+        const is_dec = src_m == .decimal;
+        const scale: u8 = if (is_dec) @intCast(src_m.decimal.scale) else 0;
+        return .{ .double = if (dst_m.float == .f32)
+            try scalarAsFloat(src, is_dec, scale)
+        else
+            try scalarAsDouble(src, is_dec, scale) };
     }
     if (dst_m == .decimal) {
         const dd = dst_m.decimal;
@@ -2238,7 +2239,7 @@ pub fn evalExprIn(
                     .boolean => |bv| set.contains(@intFromBool(bv)),
                     else => return error.TypeMismatch,
                 },
-                .f32 => |*set| set.contains(@floatCast(try scalarAsDouble(sv, is_dec, expr_dec_scale))),
+                .f32 => |*set| set.contains(try scalarAsFloat(sv, is_dec, expr_dec_scale)),
                 .f64 => |*set| set.contains(try scalarAsDouble(sv, is_dec, expr_dec_scale)),
                 .dec => |*set| set.contains(switch (sv) {
                     .wide => |wv| wv,
@@ -2267,6 +2268,17 @@ pub fn scalarAsDouble(sv: ScalarRow, is_dec: bool, scale: u8) anyerror!f64 {
     };
 }
 
+/// Convert `sv` to FLOAT with a single rounding (never via DOUBLE).
+pub fn scalarAsFloat(sv: ScalarRow, is_dec: bool, scale: u8) anyerror!f32 {
+    return switch (sv) {
+        .double => |v| @floatCast(v),
+        .boolean => |b| if (b) 1.0 else 0.0,
+        .int => |v| if (is_dec) ast.decimalToFloat(v, scale) else @floatFromInt(v),
+        .wide => |v| if (is_dec) ast.decimalToFloat(v, scale) else @floatFromInt(v),
+        else => error.TypeMismatch,
+    };
+}
+
 fn cmpFloat32Vals(op: filter_ast.Operator, lv: Val, lm: c.Meaning, rv: Val, rm: c.Meaning, len: usize, mask: []u64) anyerror!void {
     const l_dec = lm == .decimal;
     const l_sc: u8 = if (l_dec) @intCast(lm.decimal.scale) else 0;
@@ -2282,8 +2294,8 @@ fn cmpFloat32Vals(op: filter_ast.Operator, lv: Val, lm: c.Meaning, rv: Val, rm: 
                 while (bits != 0) : (bits &= bits - 1) {
                     const bi: u6 = @intCast(@ctz(bits));
                     const row = base + bi;
-                    const a32: f32 = @floatCast(try scalarAsDouble(readValScalar(lv, row), l_dec, l_sc));
-                    const b32: f32 = @floatCast(try scalarAsDouble(readValScalar(rv, row), r_dec, r_sc));
+                    const a32 = try scalarAsFloat(readValScalar(lv, row), l_dec, l_sc);
+                    const b32 = try scalarAsFloat(readValScalar(rv, row), r_dec, r_sc);
                     out |= @as(u64, @intFromBool(cmp.evalOp(comptime cop.toCmp(), f32, a32, b32))) << bi;
                 }
                 mask[w] = out;

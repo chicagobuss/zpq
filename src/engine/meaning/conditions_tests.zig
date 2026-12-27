@@ -622,7 +622,7 @@ fn passing(a: std.mem.Allocator, sql: Sql, tile: c.Tile, text: []const u8) !?[]c
 }
 
 fn passes(a: std.mem.Allocator, f: BoundFilter, sql: Sql, tile: c.Tile) ![]const bool {
-    const reads = [_]usize{ 0, 1, 2 };
+    const reads = [_]usize{ 0, 1, 2, 3, 4, 5, 6, 7 };
     const out = try eval_tile.evaluateFilter(a, f, reads[0..sql.slots.len], sql.slots, tile);
     const rows = try a.dupe(bool, out.data.boolean[0..tile.len]);
     if (out.valid.len > 0) for (rows, 0..) |*row, i| {
@@ -920,4 +920,100 @@ test "conditions: nothing is read for one that no row can pass" {
         const nothing = asked.list.items.len == 1 and asked.list.items[0].set == .none and !asked.list.items[0].keep_null;
         try t.expectEqual(never, nothing);
     }
+}
+
+test "conditions: FLOAT compares with integers and DECIMALs using one rounding" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const dec25: c.Meaning = .{ .decimal = .{ .precision = 38, .scale = 25 } };
+    const sql: Sql = try .init(a, &.{ .float32, .int64, .uint64, .int128, dec25 });
+    defer sql.deinit();
+    // Each witness sits just below a FLOAT midpoint where rounding through DOUBLE rounds up twice.
+    const i64_w: i64 = (1 << 62) + (1 << 39) + (1 << 38) - 1; // 4611686843061108735
+    const u64_w: i128 = (1 << 63) + (1 << 40) + (1 << 39) - 1; // 9223373686122217471
+    const i128_w: i128 = (@as(i128, 1) << 100) + (@as(i128, 1) << 77) + (@as(i128, 1) << 76) - 1;
+    const dec_up: i128 = 10_000_000_596_046_447_753_906_251; // 1 + 2^-24 + 1e-25 -> rounds up to 1 + 2^-23
+    const f_i64_lo: f64 = @as(f32, @floatFromInt(i64_w));
+    const f_i64_hi: f64 = @as(f32, @floatFromInt(i64_w + 1));
+    const f_u64_lo: f64 = @as(f32, @floatFromInt(@as(u64, @intCast(u64_w))));
+    const f_u64_hi: f64 = @as(f32, @floatFromInt(@as(u64, @intCast(u64_w + 1))));
+    const f_128_lo: f64 = @as(f32, @floatFromInt(i128_w));
+    const f_128_hi: f64 = @as(f32, @floatFromInt(i128_w + 1));
+    // Rows: 0=i64 single, 1=i64 double, 2=-i64 single, 3=-i64 double,
+    //       4=u64 single, 5=u64 double, 6=i128 single, 7=i128 double,
+    //       8=-i128 single, 9=-i128 double, 10=dec 1.0, 11=dec 1+2^-23, 12=dec -1.0, 13=NULL f32
+    var f_vals = [_]f64{
+        f_i64_lo,  f_i64_hi, -f_i64_lo, -f_i64_hi,
+        f_u64_lo,  f_u64_hi, f_128_lo,  f_128_hi,
+        -f_128_lo, -f_128_hi, 1.0,      @as(f32, 1.0) + @as(f32, 0x1p-23),
+        -1.0,      0.0,
+    };
+    var i_vals = [_]i64{
+        i64_w,  i64_w,  -i64_w, -i64_w,
+        0,      0,      0,      0,
+        0,      0,      0,      0,
+        0,      i64_w,
+    };
+    var u_vals = [_]i128{
+        0,     0,     0,     0,
+        u64_w, u64_w, 0,     0,
+        0,     0,     0,     0,
+        0,     u64_w,
+    };
+    var h_vals = [_]i128{
+        0,       0,       0,       0,
+        0,       0,       i128_w,  i128_w,
+        -i128_w, -i128_w, 0,       0,
+        0,       i128_w,
+    };
+    var d_vals = [_]i128{
+        0,       0,       0,       0,
+        0,       0,       0,       0,
+        0,       0,       dec_up,  dec_up,
+        -dec_up, dec_up,
+    };
+    const f_valid = [_]u64{(@as(u64, 1) << 13) - 1}; // row 13 is NULL
+    const tile: c.Tile = .{ .len = f_vals.len, .columns = &.{
+        .{ .data = .{ .double = &f_vals }, .valid = &f_valid },
+        .{ .data = .{ .int = &i_vals } },
+        .{ .data = .{ .wide = &u_vals } },
+        .{ .data = .{ .wide = &h_vals } },
+        .{ .data = .{ .wide = &d_vals } },
+    } };
+    const expect = struct {
+        fn rows(alloc: std.mem.Allocator, q: Sql, ti: c.Tile, expr: []const u8, want: []const usize) !void {
+            errdefer std.debug.print("failed case: {s}\n", .{expr});
+            const f = try q.condition(expr);
+            const got = try passes(alloc, f, q, ti);
+            for (got, 0..) |yes, idx| {
+                const expected = std.mem.indexOfScalar(usize, want, idx) != null;
+                try t.expectEqual(expected, yes);
+            }
+        }
+    }.rows;
+    // Column vs column (both signs, both operand orders, nullif).
+    try expect(a, sql, tile, "slot0 = slot1", &.{ 0, 2 });
+    try expect(a, sql, tile, "slot1 = slot0", &.{ 0, 2 });
+    try expect(a, sql, tile, "nullif(slot0, slot1) IS NULL", &.{ 0, 2, 13 });
+    try expect(a, sql, tile, "slot0 = slot2", &.{4});
+    try expect(a, sql, tile, "slot2 = slot0", &.{4});
+    try expect(a, sql, tile, "slot0 = slot3", &.{ 6, 8 });
+    try expect(a, sql, tile, "slot3 = slot0", &.{ 6, 8 });
+    try expect(a, sql, tile, "slot0 = slot4", &.{11});
+    try expect(a, sql, tile, "slot4 = slot0", &.{11});
+    try expect(a, sql, tile, "nullif(slot0, slot4) IS NULL", &.{ 11, 13 });
+    // Expression vs literal (IN probe, BETWEEN, nullif, coalesce converting column & literal to FLOAT).
+    try expect(a, sql, tile, "abs(slot0) IN (4611686843061108735, -1)", &.{ 0, 2 });
+    try expect(a, sql, tile, "coalesce(slot0, slot0) BETWEEN 0.1 AND 4611686843061108735", &.{ 0, 10, 11 });
+    try expect(a, sql, tile, "nullif(slot0, 4611686843061108735) IS NULL", &.{ 0, 13 });
+    try expect(a, sql, tile, "nullif(slot0, -4611686843061108735) IS NULL", &.{ 2, 13 });
+    try expect(a, sql, tile, "nullif(slot0, 1.0000000596046447753906251) IS NULL", &.{ 11, 13 });
+    try expect(a, sql, tile, "coalesce(slot0, slot0) IN (0.1, 1.0000000596046447753906251)", &.{11});
+    try expect(a, sql, tile, "abs(slot0) = 4611686843061108735", &.{ 0, 2 });
+    try expect(a, sql, tile, "coalesce(slot0, slot0) = 4611686843061108735", &.{0});
+    try expect(a, sql, tile, "coalesce(slot0, slot0) = slot1", &.{ 0, 2 });
+    try expect(a, sql, tile, "coalesce(slot0, slot0) = slot4", &.{11});
+    try expect(a, sql, tile, "CASE WHEN slot0 = slot1 THEN 1 ELSE 0 END = 1", &.{ 0, 2 });
+    try expect(a, sql, tile, "CASE WHEN slot0 = slot4 THEN 1 ELSE 0 END = 1", &.{11});
 }

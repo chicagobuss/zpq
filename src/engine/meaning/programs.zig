@@ -2283,18 +2283,21 @@ fn coercePlain(
                 @memset(out, 0);
                 return .{ .double = out };
             }
+            const is_dec = from == .decimal;
+            const scale: u8 = if (is_dec) @intCast(from.decimal.scale) else 0;
             for (out, 0..) |*dst, i| {
                 dst.* = 0;
                 if (!c.isSet(keep, i) or !c.isSet(valid, i)) continue;
-                dst.* = switch (src) {
-                    .double => |v| v[i],
-                    inline .int, .wide => |v| switch (from) {
-                        .decimal => |d| ast.decimalToDouble(v[i], @intCast(d.scale)),
-                        // Rounded once: by way of a DOUBLE an integer could end up beside the nearest FLOAT.
-                        else => if (width == .f64) @floatFromInt(v[i]) else @as(f32, @floatFromInt(v[i])),
-                    },
+                const sv: eval_table.ScalarRow = switch (src) {
+                    .double => |v| .{ .double = v[i] },
+                    .int => |v| .{ .int = v[i] },
+                    .wide => |v| .{ .wide = v[i] },
                     else => return error.UnsupportedType,
                 };
+                dst.* = if (width == .f64)
+                    eval_arith.scalarAsDouble(sv, is_dec, scale) catch return error.UnsupportedType
+                else
+                    eval_arith.scalarAsFloat(sv, is_dec, scale) catch return error.UnsupportedType;
             }
             return .{ .double = out };
         },

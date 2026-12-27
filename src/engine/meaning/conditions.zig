@@ -885,15 +885,18 @@ fn probeOf(
         if (one.meaning() == .float) break true;
     } else false;
     if (floats) {
+        if (inFloat(compared)) {
+            const singles = try arena.alloc(f32, found.items.len);
+            for (found.items, singles) |member, *single| {
+                single.* = eval_arith.scalarAsFloat(member.value, member.of.meaning() == .decimal, scaleOf(member.of)) catch return null;
+            }
+            return .{ .f32 = try .init(arena, singles) };
+        }
         const doubles = try arena.alloc(f64, found.items.len);
         for (found.items, doubles) |member, *double| {
-            const decimal = member.of.meaning() == .decimal;
-            double.* = eval_arith.scalarAsDouble(member.value, decimal, scaleOf(member.of)) catch return null;
+            double.* = eval_arith.scalarAsDouble(member.value, member.of.meaning() == .decimal, scaleOf(member.of)) catch return null;
         }
-        if (!inFloat(compared)) return .{ .f64 = try .init(arena, doubles) };
-        const singles = try arena.alloc(f32, doubles.len);
-        for (doubles, singles) |double, *single| single.* = @floatCast(double);
-        return .{ .f32 = try .init(arena, singles) };
+        return .{ .f64 = try .init(arena, doubles) };
     }
     // Exactly, in the units of `x`. What isn't whole in those equals none of its values.
     var wide: std.ArrayList(i128) = .empty;

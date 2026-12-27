@@ -115,10 +115,29 @@ pub const double_powers_of_ten = [_]f64{
 /// bit (0 of 240000 probed casts differ). A quotient of at least 55 bits is cut at 53, the rest deciding the rounding
 /// with the remainder as a sticky bit; a 113-bit quotient would lose a tie plus a digit 19 places below the point.
 pub fn decimalToDouble(sum: i192, scale: u8) f64 {
+    return decimalToDoubleWith(sum, scale, false);
+}
+
+/// The FLOAT nearest `sum / 10^scale`, ties to even, rounded once: DuckDB's cast of a DECIMAL to FLOAT. Rounds to an
+/// odd DOUBLE first (53 >= 24 + 2 bits), so a single cast to FLOAT gives exact rounding, subnormals and overflow too.
+pub fn decimalToFloat(sum: i192, scale: u8) f32 {
+    return @floatCast(decimalToDoubleWith(sum, scale, true));
+}
+
+fn decimalToDoubleWith(sum: i192, scale: u8, comptime round_to_odd: bool) f64 {
     if (sum == 0) return 0;
     // Two doubles held exactly (a value to 2^53, a power of ten to 10^22) divide with one rounding, to the nearest.
     if (scale <= 22 and sum >= -(1 << 53) and sum <= (1 << 53)) {
-        return @as(f64, @floatFromInt(@as(i64, @intCast(sum)))) / double_powers_of_ten[scale];
+        const s: f64 = @floatFromInt(@as(i64, @intCast(sum)));
+        const p = double_powers_of_ten[scale];
+        const d = s / p;
+        if (!round_to_odd) return d;
+        var bits: u64 = @bitCast(d);
+        if (bits & 1 == 0) {
+            const r = @mulAdd(f64, d, p, -s);
+            if (r != 0) bits = if ((r < 0) == (d > 0)) bits + 1 else bits - 1;
+        }
+        return @bitCast(bits);
     }
     const n: u256 = @abs(sum);
     const d: u256 = @intCast(pow10(scale));
@@ -132,7 +151,11 @@ pub fn decimalToDouble(sum: i192, scale: u8) f64 {
     const dropped = q & ((@as(u256, 1) << drop) - 1);
     const half = @as(u256, 1) << (drop - 1);
     var m: u256 = q >> drop;
-    if (dropped > half or (dropped == half and (sticky or m & 1 == 1))) m += 1;
+    if (round_to_odd) {
+        if (dropped != 0 or sticky) m |= 1;
+    } else {
+        if (dropped > half or (dropped == half and (sticky or m & 1 == 1))) m += 1;
+    }
     const magnitude = std.math.ldexp(@as(f64, @floatFromInt(@as(u64, @intCast(m)))), @as(i32, drop) - @as(i32, shift));
     return if (sum < 0) -magnitude else magnitude;
 }
@@ -845,6 +868,43 @@ test "a DECIMAL becomes the double nearest it, ties to even, however far below a
     }
     // Sums past 128 bits still convert.
     try std.testing.expectEqual(@as(f64, 0x1p150), decimalToDouble(@as(i192, 1) << 150, 0));
+}
+
+test "a DECIMAL becomes the FLOAT nearest it in one rounding, including ties and subnormals" {
+    try std.testing.expectEqual(@as(f32, 1), decimalToFloat(1, 0));
+    try std.testing.expectEqual(@as(f32, -0.3), decimalToFloat(-3, 1));
+    // 2^24 + 1 is a tie between 2^24 and 2^24 + 2 (even wins); 2^24 + 3 rounds up to 2^24 + 4.
+    const two24: i192 = 1 << 24;
+    try std.testing.expectEqual(@as(f32, 0x1p24), decimalToFloat(two24 + 1, 0));
+    try std.testing.expectEqual(@as(f32, 0x1p24 + 4), decimalToFloat(two24 + 3, 0));
+    // Fast-path double-rounding witness (scale <= 22, |sum| <= 2^53): 0.5 + 2^-25 + 1.23e-17 rounds down to the
+    // midpoint in plain DOUBLE, then down to 0.5 in FLOAT; round-to-odd steps above the midpoint so FLOAT rounds up.
+    const fast_up: f32 = 0.5 + 0x1p-24;
+    try std.testing.expectEqual(fast_up, decimalToFloat(5_000_000_298_023_224, 16));
+    try std.testing.expectEqual(-fast_up, decimalToFloat(-5_000_000_298_023_224, 16));
+    try std.testing.expectEqual(@as(f32, 0.5), decimalToFloat(5_000_000_298_023_223, 16));
+    // 1 + 2^-24 is an exact FLOAT tie; one unit at 10^-25 above it rounds up, though DOUBLE drops that digit.
+    const tie25: i192 = 10_000_000_596_046_447_753_906_250;
+    const up: f32 = 1.0 + 0x1p-23;
+    try std.testing.expectEqual(@as(f32, 1.0), decimalToFloat(tie25, 25));
+    try std.testing.expectEqual(up, decimalToFloat(tie25 + 1, 25));
+    try std.testing.expectEqual(@as(f32, 1.0), decimalToFloat(tie25 - 1, 25));
+    try std.testing.expectEqual(-up, decimalToFloat(-(tie25 + 1), 25));
+    try std.testing.expectEqual(@as(f32, -1.0), decimalToFloat(-(tie25 - 1), 25));
+    // 2^62 + 2^39 + 2^38 - 1 sits just under a FLOAT midpoint; DOUBLE rounds it up to the midpoint.
+    const i64_w: i192 = (1 << 62) + (1 << 39) + (1 << 38) - 1;
+    try std.testing.expectEqual(@as(f32, @floatFromInt(@as(i64, @intCast(i64_w)))), decimalToFloat(i64_w, 0));
+    try std.testing.expectEqual(-@as(f32, @floatFromInt(@as(i64, @intCast(i64_w)))), decimalToFloat(-i64_w, 0));
+    // Subnormal (1e-38 < 2^-126) and smallest normal boundary (2e-38 > 2^-126), plus overflow past FLOAT max.
+    try std.testing.expectEqual(try std.fmt.parseFloat(f32, "1e-38"), decimalToFloat(1, 38));
+    try std.testing.expectEqual(try std.fmt.parseFloat(f32, "-1e-38"), decimalToFloat(-1, 38));
+    try std.testing.expectEqual(try std.fmt.parseFloat(f32, "2e-38"), decimalToFloat(2, 38));
+    try std.testing.expectEqual(std.math.inf(f32), decimalToFloat(@as(i192, 1) << 150, 0));
+    inline for (.{ 9, 10, 11, 18, 25 }) |scale| {
+        const small = try std.fmt.parseFloat(f32, std.fmt.comptimePrint("5e-{d}", .{scale}));
+        try std.testing.expectEqual(small, decimalToFloat(5, scale));
+        try std.testing.expectEqual(-small, decimalToFloat(-5, scale));
+    }
 }
 
 test "ROUND keeps a non-finite input whatever the digits, and zeroes only a finite input that overflows" {

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.7.1 — unreleased
+
+- Joins of three or more tables can take less time and much less memory: zpq no longer holds the rows of one table that
+  another table in the join is about to rule out.
+
 ## 0.7.0 — 2026-12-27
 
 zpq 0.7.0 has one planner and one query engine, with joins built in. A query that filters orders,

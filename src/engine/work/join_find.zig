@@ -40,8 +40,6 @@ pub const Hits = struct {
 pub const Finder = struct {
     a: Allocator,
     index: *const KeyIndex,
-    /// The rows of each number, for a table that compares with a held key. Empty if a key's number is its row.
-    held: *const K.Rows,
     /// The most codes of a dictionary that are remembered.
     most: usize,
     /// The keys of this tile.
@@ -57,8 +55,8 @@ pub const Finder = struct {
     const unasked = K.none - 1;
 
     /// What all workers remember takes no more than an eighth of the memory.
-    pub fn init(a: Allocator, index: *const KeyIndex, held: *const K.Rows, workers: usize, memory: usize) Finder {
-        return .{ .a = a, .index = index, .held = held, .most = memory / 8 / workers / @sizeOf(u32) };
+    pub fn init(a: Allocator, index: *const KeyIndex, workers: usize, memory: usize) Finder {
+        return .{ .a = a, .index = index, .most = memory / 8 / workers / @sizeOf(u32) };
     }
 
     pub fn deinit(f: *Finder) void {
@@ -123,7 +121,7 @@ pub const Finder = struct {
                     inline else => |some| f.byCode(table, some, numbers),
                 } else {
                     mark(.join_by_hash, numbers.len);
-                    table.find(f.held, f.keys, lanes, numbers);
+                    table.find(f.index.of_number, f.keys, lanes, numbers);
                 }
                 hits.onlyFound(lanes.each);
             },
@@ -221,7 +219,7 @@ pub const Finder = struct {
             inline else => |of, lane| @unionInit(@FieldType(c.Column, "data"), @tagName(lane), of),
         } }};
         var its: [rows.block]u32 = undefined;
-        table.find(f.held, &values, .{ .each = new[0..n], .run = false }, its[0..n]);
+        table.find(f.index.of_number, &values, .{ .each = new[0..n], .run = false }, its[0..n]);
         for (new[0..n], its[0..n]) |code, number| f.by_code[code] = number;
         for (numbers, 0..) |*number, i| if (number.* == unasked) {
             number.* = f.by_code[codes.at(i).?];

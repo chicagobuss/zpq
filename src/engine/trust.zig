@@ -58,11 +58,39 @@ pub fn same(arena: std.mem.Allocator, programs: *const Programs, one: c.Attempt,
     return true;
 }
 
+/// Whether the tables that have asked others before they hold a row come about alike in both attempts.
+pub fn asksAlike(arena: std.mem.Allocator, programs: *const Programs, one: c.Attempt, other: c.Attempt) !bool {
+    const wanted = try askers(arena, programs, one);
+    var left: std.ArrayList([]const Made) = .fromOwnedSlice(try askers(arena, programs, other));
+    if (wanted.len != left.items.len) return false;
+    for (wanted) |table| {
+        const at = for (left.items, 0..) |its, i| {
+            if (alike(table, its)) break i;
+        } else return false;
+        _ = left.orderedRemove(at);
+    }
+    return true;
+}
+
+fn askers(arena: std.mem.Allocator, programs: *const Programs, attempt: c.Attempt) ![][]const Made {
+    const tables: Tables = try .init(arena, programs, attempt);
+    var all: std.ArrayList([]const Made) = .empty;
+    for (attempt.phases) |phase| if (attempt.steps[phase.into.index()].op == .build) {
+        const asks = for (phase.arms) |arm| {
+            for (arm.steps) |id| switch (attempt.steps[id.index()].op) {
+                // Only for this is a table with rows asked for nothing but its keys.
+                .probe => |probe| if (probe.does == .keep and attempt.steps[probe.held().index()].op == .build) break,
+                else => {},
+            } else continue;
+            break true;
+        } else false;
+        if (asks) try all.append(arena, try tables.made(phase.into));
+    };
+    return all.items;
+}
+
 fn of(arena: std.mem.Allocator, programs: *const Programs, attempt: c.Attempt) ![]Belief {
-    const phase_of = try arena.alloc(?usize, attempt.steps.len);
-    @memset(phase_of, null);
-    for (attempt.phases, 0..) |phase, i| phase_of[phase.into.index()] = i;
-    const tables: Tables = .{ .arena = arena, .attempt = attempt, .phase_of = phase_of, .programs = programs };
+    const tables: Tables = try .init(arena, programs, attempt);
     var all: std.ArrayList(Belief) = .empty;
     for (attempt.steps) |step| if (step.op == .read) {
         const read = step.op.read;
@@ -101,6 +129,13 @@ const Tables = struct {
     /// By step: the phase that ends in it.
     phase_of: []const ?usize,
     programs: *const Programs,
+
+    fn init(arena: std.mem.Allocator, programs: *const Programs, attempt: c.Attempt) !Tables {
+        const phase_of = try arena.alloc(?usize, attempt.steps.len);
+        @memset(phase_of, null);
+        for (attempt.phases, 0..) |phase, i| phase_of[phase.into.index()] = i;
+        return .{ .arena = arena, .attempt = attempt, .phase_of = phase_of, .programs = programs };
+    }
 
     /// Everything that the rows of this step come from, also through other tables. Each of those is told once.
     fn made(t: *const Tables, step: c.StepId) ![]const Made {

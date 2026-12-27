@@ -104,7 +104,7 @@ pub const JoinIndex = struct {
         return .{
             .rows = .{ .tiles = if (self.row_count > 0) self.tile_storage[0..1] else &.{} },
             .index = self,
-            .key_set = self.keys.key_set,
+            .keys = self.keys.sealed(),
             .once = self.alone(),
         };
     }

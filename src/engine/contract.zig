@@ -1041,6 +1041,8 @@ pub fn Sealed(comptime What: type) type {
         /// `products` are those of `step.inputs`.
         pub fn from(sealed: @This(), step: Step, products: []const Product) !What {
             for (step.inputs, products) |input, product| if (input == sealed.step) return switch (product) {
+                // Whoever holds rows can say which keys they have too.
+                .matches => |it| if (What == Matches) it else if (What == Keys) it.keys else error.UnexpectedProduct,
                 inline else => |it| if (@TypeOf(it) == What) it else error.UnexpectedProduct,
             };
             return error.ProductMissing;
@@ -1858,19 +1860,18 @@ pub const Keys = struct {
     /// What a read can leave out where a row without a partner is of no use: none if there is no key, all if nothing is
     /// known. It says too little for NOT IN, which has to know of NULLs and whether there were rows.
     key_set: KeySet = .all,
-    /// See `Matches.fault`.
+    /// How the first row failed that has no key for that reason. Nothing else here is of any use then. It is an error
+    /// for the first row that asks, and none if nobody does: without a pair of rows there is nothing to compare.
     fault: ?anyerror = null,
 };
 /// Which rows of a join's other side have which key, and the rows.
 pub const Matches = struct {
     rows: StoredRows,
     index: *const anyopaque, // private to build and probe
-    key_set: KeySet = .all,
+    /// Which keys the rows have, for whoever asks no more than that.
+    keys: Keys,
     /// Whether no row can find more than one, since each complete key is there once, from all workers together.
     once: bool = false,
-    /// How the first row failed that has no key for that reason. Nothing else here is of any use then. It is an error
-    /// for the first row that asks, and none if nobody does: without a pair of rows there is nothing to compare.
-    fault: ?anyerror = null,
 };
 /// Which keys may have at least so many rows, by the hash of the key. There are a power of two of cells, and
 /// `cells.cellOf` says which one a hash has. Exactly one step reads it, over the rows that were counted.
@@ -2133,7 +2134,7 @@ test "a step takes from an earlier one what that has sealed, and nothing else" {
     const step: Step = .{ .relation = .of(0), .inputs = &.{ .of(4), .of(5) }, .schema = &.{}, .op = .{ .limit = .{} } };
     const products: []const Product = &.{
         .{ .keys = .{ .index = "keys" } },
-        .{ .matches = .{ .rows = .{ .tiles = &.{} }, .index = "matches" } },
+        .{ .matches = .{ .rows = .{ .tiles = &.{} }, .index = "matches", .keys = .{ .index = "its keys" } } },
     };
     const keys: Sealed(Keys) = .{ .step = .of(4) };
     const matches: Sealed(Matches) = .{ .step = .of(5) };

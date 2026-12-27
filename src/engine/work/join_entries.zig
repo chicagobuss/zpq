@@ -111,7 +111,7 @@ pub const Entries = struct {
             finder.findValues(&keys, some, hits);
             for (hits.lanes[0..hits.len], hits.numbers[0..hits.len]) |entry, number| {
                 of_entry[n] = entry;
-                rows_of[n] = finder.held.firstOf(number);
+                rows_of[n] = finder.index.of_number.firstOf(number);
                 n += 1;
             }
         }

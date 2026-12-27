@@ -467,7 +467,8 @@ const RunningAttempt = struct {
     /// See `Arm.drops`.
     fn dropsAll(a: *const RunningAttempt, spec: c.Arm) bool {
         return for (spec.drops) |id| switch (a.products[a.spec.steps[id.index()].op.probe.held().index()].?) {
-            inline .keys, .matches => |table| if (table.key_set == .none) break true,
+            .keys => |keys| if (keys.key_set == .none) break true,
+            .matches => |table| if (table.keys.key_set == .none) break true,
             else => {},
         } else false;
     }

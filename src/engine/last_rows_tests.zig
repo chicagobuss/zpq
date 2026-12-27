@@ -190,8 +190,9 @@ fn run(a: std.mem.Allocator, sql: []const u8, how: How) !Ran {
     };
 }
 
-/// All by which the reads of an attempt leave rows out, or don't look at them again, because of what a footer says. Two
-/// forms of a query with the same have the same rows, whatever the footers say. The keys that have been found before
+/// All by which the reads of an attempt leave rows out, or don't look at them again, because of what a footer says, and
+/// which tables with rows are asked before others are held. Two forms of a query with the same have the same rows, whatever
+/// the footers say. The keys that have been found before
 /// aren't asked of the footers.
 pub fn trusted(a: std.mem.Allocator, attempt: c.Attempt) ![]const u8 {
     var lines: std.ArrayList([]const u8) = .empty;
@@ -217,6 +218,15 @@ pub fn trusted(a: std.mem.Allocator, attempt: c.Attempt) ![]const u8 {
             a,
             try std.fmt.allocPrint(a, "{d} ends after {t} {d} rows\n", .{ from, rows_, rows_.rows() }),
         );
+    };
+    for (attempt.phases) |phase| if (attempt.steps[phase.into.index()].op == .build) for (phase.arms) |arm| {
+        const read = attempt.steps[arm.read.index()].op;
+        for (arm.steps) |id| {
+            const op = attempt.steps[id.index()].op;
+            if (read != .read or op != .probe or op.probe.does != .keep) continue;
+            if (attempt.steps[op.probe.held().index()].op != .build) continue; // the keys of the last rows, say
+            try lines.append(a, try std.fmt.allocPrint(a, "{d} is held after a table was asked\n", .{read.read.source.index()}));
+        }
     };
     std.mem.sort([]const u8, lines.items, {}, struct {
         fn before(_: void, x: []const u8, y: []const u8) bool {
@@ -307,6 +317,8 @@ const cases = [_]Case{
     // The other columns come with the name. The one that leads to the next table needn't be in the answer.
     .{ .sql = "SELECT p.k, p.name, p.owes, sum(s.v) AS total, p.place FROM {sold} s JOIN {people} p ON s.id = p.k GROUP BY p.k, p.name, p.owes, p.place ORDER BY total DESC LIMIT 10", .twice = 1 },
     .{ .sql = "SELECT p.k, p.name, w.name AS place, sum(s.v) AS total FROM {sold} s JOIN {people} p ON s.id = p.k JOIN {places} w ON p.place = w.k GROUP BY p.k, p.name, w.name ORDER BY total DESC LIMIT 10", .twice = 2, .limits = true },
+    // The places say which people are held at all, in both forms.
+    .{ .sql = "SELECT p.k, p.name, sum(s.v) AS total FROM {sold} s JOIN {people} p ON s.id = p.k JOIN {places} w ON p.place = w.k WHERE w.name = 'here' GROUP BY p.k, p.name ORDER BY total DESC LIMIT 10", .twice = 1, .limits = true },
     // Rows that find nobody are a group of their own, with NULL for all of the person's columns.
     .{ .sql = "SELECT p.k, p.name, p.owes, count(*) AS n FROM {sold} s LEFT JOIN {people} p ON s.id = p.k GROUP BY p.k, p.name, p.owes ORDER BY n DESC LIMIT 10", .twice = 1 },
     .{ .sql = "SELECT s.id, p.name, count(*) AS n FROM {sold} s LEFT JOIN {people} p ON s.id = p.k GROUP BY s.id, p.name ORDER BY n DESC, s.id LIMIT 40", .twice = 1 },

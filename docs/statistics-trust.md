@@ -22,9 +22,12 @@ and text bounds may be cut short. One by one:
 - **`count(*)`** is answered from the row group's `num_rows` (structural, not a statistic).
 - **A join's row-group skips** use corroborated footer statistics, on by default, on the same trust boundary as the
   row-group pruning below. An inner or semi join on one comparable key skips the probe row groups wholly outside the
-  keys the filtered dimension kept. The top-K cut (`ORDER BY col LIMIT n`, single-table or joined, on any sortable type)
+  keys the filtered dimension kept. Rows of the dimension that a further inner join is about to drop aren't among those:
+  zpq tests the rows themselves for that, and believes no footer. But the fewer keys are left, the more row groups are
+  skipped, so a false footer can cost rows that it wouldn't have cost beside other keys. Which keys are left doesn't
+  depend on `-j` or `--max-memory`. The top-K cut (`ORDER BY col LIMIT n`, single-table or joined, on any sortable type)
   reads only the row groups whose bounds can still reach the n-th key. Internally consistent but false bounds can change
-  the result, as for row-group pruning. `--scan-all` turns both off.
+  the result, as for row-group pruning. `--scan-all` turns all of this off.
 - **`IN` and `EXISTS`** on one integer, DATE, TIME or TIMESTAMP key keep a bit for each value between the footer's bounds, if those are
   close enough together. A key outside them ends the query with an error that says so; `--scan-all` runs it without them.
 - **Row-group pruning** uses footer/page statistics that pass type/order and consistency checks. It goes both ways: a

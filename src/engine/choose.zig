@@ -254,6 +254,14 @@ fn planFrom(
         same_trust = try planned.sameTrust(&p);
         if (std.debug.runtime_safety) std.debug.assert(same_trust);
     }
+    // What a table holds decides which row groups the footers rule out for its keys. So the quicker form may lose no
+    // other rows before they are held than the usual one does.
+    if (!try planned.asksAlike(arena, programs)) {
+        p.asks_first = false;
+        planned = try p.planned(settings, quick.items, spare.items);
+        same_trust = try planned.sameTrust(&p);
+        if (std.debug.runtime_safety) std.debug.assert(same_trust);
+    }
     const ways = planned.ways.items;
     const usually = planned.usually;
     const usual_at = for (ways, 0..) |way, i| {
@@ -315,6 +323,16 @@ const Planned = struct {
     ways: std.ArrayList(Way) = .empty,
     attempts: std.ArrayList(c.Attempt) = .empty,
     usually: usize = 0,
+
+    /// Whether each form of the query asks the same tables first, about the same ones. An attempt goes by its form alone
+    /// there (`leavesOut`), so one of each says it for all.
+    fn asksAlike(all: *const Planned, arena: std.mem.Allocator, programs: *const Programs) !bool {
+        for (all.ways.items[1..], all.attempts.items[1..]) |way, one| {
+            if (way.root == all.ways.items[0].root) continue;
+            return trust.asksAlike(arena, programs, all.attempts.items[0], one);
+        }
+        return true;
+    }
 
     /// Whether the reads of both forms leave out the same. One attempt of each with free sizes stands for all of it:
     /// neither workers nor sizes have a say in that.
@@ -514,8 +532,12 @@ const Planner = struct {
     /// A join leaves nothing of what comes after it to the footers, nor do its keys. So two forms of a query that don't
     /// do the same in the same join still leave out the same.
     strict: bool = false,
+    /// See `askFirst`.
+    asks_first: bool = true,
     /// By relation, if it is a join: the step that holds its right side.
     held: []?c.StepId = &.{},
+    /// By relation, if it is a join: whether others were asked first which rows of its right side they need.
+    asked: []bool = &.{},
     scalar_steps: []?c.StepId = &.{},
     steps: std.ArrayList(c.Step) = .empty,
     phases: std.ArrayList(c.Phase) = .empty,
@@ -666,6 +688,8 @@ const Planner = struct {
         @memset(p.sealed, null);
         p.held = try p.arena.alloc(?c.StepId, p.bound.relations.len);
         @memset(p.held, null);
+        p.asked = try p.arena.alloc(bool, p.bound.relations.len);
+        @memset(p.asked, false);
         p.scalar_steps = try p.arena.alloc(?c.StepId, p.scalars.len);
         @memset(p.scalar_steps, null);
         if (p.borrowed) |id| {
@@ -767,20 +791,22 @@ const Planner = struct {
         return p.arm(done);
     }
 
+    /// What `arms` has begun. All that is further out is still there when an inner relation is finished.
+    const Frame = union(enum) {
+        visit: c.RelationId,
+        finish_rows: struct { id: c.RelationId, rows: c.RowsPlan },
+        finish_join_right: struct { id: c.RelationId, join: c.Join, out: []const c.ProbePlan.From, reads: []const c.ProbePlan.From },
+        finish_join_left: struct { id: c.RelationId, join: c.Join, probe: c.ProbePlan },
+        finish_union: struct { id: c.RelationId, count: usize },
+        finish_group: struct { id: c.RelationId, over: c.RelationId, grouping: c.Grouping, top: ?Top, again: bool = false },
+        finish_regroup: struct { id: c.RelationId, regrouping: c.Regrouping },
+        finish_window: struct { id: c.RelationId, window: c.Windowing },
+        finish_sort: struct { id: c.RelationId, sort: c.SortPlan },
+    };
+
     /// Lower relation `root_id` and its dependencies to arms iteratively so deep operator chains
     /// (such as thousands of UNION / INTERSECT / EXCEPT arms) use O(1) call stack.
     fn arms(p: *Planner, root_id: c.RelationId) anyerror![]Draft {
-        const Frame = union(enum) {
-            visit: c.RelationId,
-            finish_rows: struct { id: c.RelationId, rows: c.RowsPlan },
-            finish_join_right: struct { id: c.RelationId, join: c.Join, out: []const c.ProbePlan.From, reads: []const c.ProbePlan.From },
-            finish_join_left: struct { id: c.RelationId, join: c.Join, probe: c.ProbePlan },
-            finish_union: struct { id: c.RelationId, count: usize },
-            finish_group: struct { id: c.RelationId, over: c.RelationId, grouping: c.Grouping, top: ?Top, again: bool = false },
-            finish_regroup: struct { id: c.RelationId, regrouping: c.Regrouping },
-            finish_window: struct { id: c.RelationId, window: c.Windowing },
-            finish_sort: struct { id: c.RelationId, sort: c.SortPlan },
-        };
         var frames: std.ArrayList(Frame) = .empty;
         var vals: std.ArrayList([]Draft) = .empty;
         try frames.append(p.arena, .{ .visit = root_id });
@@ -890,6 +916,7 @@ const Planner = struct {
             .finish_join_right => |f| {
                 const relation = p.relationAt(f.id);
                 const right_from = vals.pop().?;
+                try p.askFirst(f.id, right_from, frames.items);
                 const does = try p.buildOtherSide(f.join, relation.inputs[1], right_from, &.{ f.out, f.reads });
                 const probe: c.ProbePlan = .{ .keys = f.join.left_keys, .does = does, .out = f.out, .reads = f.reads };
                 p.held[f.id.index()] = probe.held();
@@ -1662,6 +1689,112 @@ const Planner = struct {
         keep.step = probe;
         const one_more: c.KeyTest = .{ .step = probe, .held = keep.table.step, .columns = columns, .seen = seen };
         plan.tests = try std.mem.concat(p.arena, c.KeyTest, &.{ plan.tests, &.{one_more} });
+    }
+
+    /// The rows `from` come from the other side of join `id`, which is about to hold them. A join further out may drop
+    /// all that they are joined into. If its own other side is held by now, it is asked before instead of after.
+    ///
+    /// All joins stay where they are. So this has no say in how often a row goes out or in which order, and in what a
+    /// footer is believed neither: the rows are asked. Only errors have to be watched. A row that isn't held can't fail
+    /// further out, so nothing may be able to between here and there.
+    fn askFirst(p: *Planner, id: c.RelationId, from: []Draft, outer: []const Frame) !void {
+        const relation = p.relationAt(id);
+        const join = relation.does.join;
+        // The form for keys that can fail asks in other places, and the two have to leave out the same.
+        if (p.scan_all or p.bound.on_pairs != null or !p.asks_first) return;
+        if (!join.rightMayLoseRows() or join.complete or p.joinCanFail(join)) return;
+        const own = relation.inputs[1];
+        const width = p.relationAt(relation.inputs[0]).schema.len;
+        // For each column of the relation at hand the one of `own` that it is.
+        var columns = try p.arena.alloc(?usize, relation.schema.len);
+        for (columns, join.out.?) |*column, slot| column.* = if (slot >= width) slot - width else null;
+        var at = id;
+        var left = outer.len;
+        while (left > 0 and p.readers[at.index()] == 1) {
+            left -= 1;
+            switch (outer[left]) {
+                .finish_rows => |next| {
+                    if (next.rows.filter) |filter| if (p.programs.canFail(filter)) return;
+                    if (next.rows.project) |project| {
+                        const passed = try p.arena.alloc(?usize, project.len);
+                        for (passed, project) |*column, id_| {
+                            if (p.programs.canFail(id_)) return;
+                            const program = p.programs.of(id_);
+                            column.* = if (program.does == .column) columns[program.does.column] else null;
+                        }
+                        columns = passed;
+                    }
+                    at = next.id;
+                },
+                .finish_join_left => |next| {
+                    if (p.joinCanFail(next.join)) return;
+                    const held = next.probe.held();
+                    const table = p.relationAt(next.id).inputs[1];
+                    // Where a SEMI JOIN needs no more than keys, `semi_joins.askedFirst` has seen to it.
+                    const drops = (next.join.kind == .inner or next.join.kind == .semi) and p.stepAt(held).op == .build;
+                    if (drops and (p.asked[next.id.index()] or p.leavesOut(table)) and
+                        try p.askWith(from, own, next.join.left_keys, columns, held)) p.asked[id.index()] = true;
+                    const passed = try p.arena.alloc(?usize, next.join.out.?.len);
+                    for (passed, next.join.out.?) |*column, slot| column.* = if (slot < columns.len) columns[slot] else null;
+                    columns = passed;
+                    at = next.id;
+                },
+                else => return,
+            }
+        }
+    }
+
+    /// Of the rows `from` of relation `id` only those go on whose key `held` has too. False if part of the key isn't one
+    /// of theirs, and then all go on. `columns` says which one of theirs a column is that `keys` read.
+    fn askWith(p: *Planner, from: []Draft, id: c.RelationId, keys: []const c.ProgramId, columns: []const ?usize, held: c.StepId) !bool {
+        const schema = p.relationAt(id).schema;
+        const own = try p.arena.alloc(c.ProgramId, keys.len);
+        for (own, keys) |*one, key| {
+            const program = p.programs.of(key);
+            if (program.does != .column) return false;
+            one.* = try p.programs.column(schema, columns[program.does.column] orelse return false);
+        }
+        const out = try p.arena.alloc(c.ProbePlan.From, schema.len);
+        for (out, 0..) |*column, slot| column.* = .{ .this = slot };
+        for (from) |*one| {
+            const asks = try p.step(id, &.{held}, .{ .probe = .{
+                .keys = own,
+                .does = .{ .keep = .{ .table = .{ .step = held }, .when = .there } },
+                .out = out,
+            } });
+            if (!p.canHaveFailed(one.*)) try p.askEarly(one.*, id, own, asks, false);
+            if (own.len == 1) try p.looksUp(one.*, id, own[0]);
+            try one.steps.append(p.arena, asks);
+        }
+        return true;
+    }
+
+    /// Whether something leaves out rows of a relation. A table with all rows of its file mostly has every key that is
+    /// looked for, and then it isn't worth asking. This goes by the query alone, and not by sizes, by how it is planned
+    /// or by how many rows there turned out to be: all attempts have to hold the same.
+    fn leavesOut(p: *const Planner, root: c.RelationId) bool {
+        var id = root;
+        while (true) {
+            const relation = p.relationAt(id);
+            switch (relation.does) {
+                .source => return false,
+                .rows => |rows| if (rows.filter != null) return true,
+                .sort => |sort| if (sort.limit != null) return true,
+                .join => |join| switch (join.kind) {
+                    .inner => if (p.asked[id.index()] or p.leavesOut(relation.inputs[1])) return true,
+                    .left => {},
+                    .semi, .anti, .not_in => return true,
+                },
+                .union_all => if (p.leavesOut(relation.inputs[1])) return true,
+                .group, .regroup, .window => {},
+            }
+            id = relation.inputs[0];
+        }
+    }
+
+    fn joinCanFail(p: *const Planner, join: c.Join) bool {
+        for (join.left_keys, join.right_keys) |left, right| if (p.programs.canFail(left) or p.programs.canFail(right)) return true;
+        return if (join.residual) |residual| p.programs.canFail(residual) else false;
     }
 
     /// Tell the read `from` that a join looks up `key` of relation `id`, if that is one of its columns.

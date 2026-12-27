@@ -79,7 +79,7 @@ pub const Bits = struct {
 /// One worker's.
 pub const Asking = struct {
     index: *const KeyIndex,
-    /// See `Matches.fault`.
+    /// See `Keys.fault`.
     fault: ?anyerror,
     when: C.ProbePlan.When,
     finder: Finder,
@@ -89,7 +89,7 @@ pub const Asking = struct {
     /// `workers` share `memory`.
     pub fn init(a: Allocator, keys: C.Keys, when: C.ProbePlan.When, workers: usize, memory: usize) Asking {
         const index: *const KeyIndex = .of(keys);
-        return .{ .index = index, .fault = keys.fault, .when = when, .finder = .init(a, index, &.{}, workers, memory) };
+        return .{ .index = index, .fault = keys.fault, .when = when, .finder = .init(a, index, workers, memory) };
     }
 
     pub fn deinit(a: *Asking) void {

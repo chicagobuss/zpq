@@ -4,7 +4,7 @@ const files = @import("join_order_tests.zig");
 const query = @import("query.zig");
 const t = std.testing;
 
-/// How many SEMI JOINs that only ask for keys are made with a table that a join then holds.
+/// How many times a table that a join then holds is asked whether a key is there.
 fn beforeHolding(tables: []const files.Table, sql: []const u8) !usize {
     var dir: files.Files = try .init(tables, sql);
     defer dir.deinit();
@@ -33,11 +33,11 @@ test "semi join: the table that is held is asked before that, and the rows are t
     for ([_]struct { sql: []const u8, want: []const u8, first: usize }{
         .{ .sql = joined ++ " WHERE o.k IN " ++ some, .want = ones, .first = 1 },
         .{ .sql = joined ++ " WHERE EXISTS (SELECT 1 FROM $p WHERE p.k = o.k AND p.v = o.v)", .want = ones, .first = 1 },
-        // Several, and one behind another join.
+        // Several, and one behind another join. `p` then leaves out rows itself, so it is asked as well.
         .{
             .sql = joined ++ " JOIN $p ON p.v = o.v WHERE o.k IN " ++ some ++ " AND p.k IN (SELECT k FROM $l) AND l.v < 7",
             .want = "{\"v\":1,\"w\":10}\n{\"v\":3,\"w\":30}\n{\"v\":5,\"w\":10}\n",
-            .first = 2,
+            .first = 3,
         },
         // A table that a subquery of the FROM holds.
         .{

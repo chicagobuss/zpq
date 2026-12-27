@@ -15,7 +15,8 @@ pub const Keys = struct { set: c.KeySet, with_null: bool, seen: bool };
 /// candidates. Lives as long as `lease` and `product`.
 pub fn keysOf(product: c.Product, lease: c.Lease) !Keys {
     switch (product) {
-        inline .keys, .matches => |table| return .{ .set = table.key_set, .with_null = false, .seen = false },
+        .keys => |keys| return .{ .set = keys.key_set, .with_null = false, .seen = false },
+        .matches => |table| return .{ .set = table.keys.key_set, .with_null = false, .seen = false },
         .groups => |groups| {
             const keys = (try gather(groups, 0, groups.len, lease)).columns[0];
             switch (keys.data) {

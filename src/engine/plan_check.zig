@@ -238,7 +238,10 @@ const Check = struct {
                 else => return error.WrongProduct,
             }
         } else if (T == c.Sealed(c.Keys)) {
-            if (try v.producerOp(value.step) != .keys) return error.WrongProduct;
+            switch (try v.producerOp(value.step)) {
+                .keys, .build => {},
+                else => return error.WrongProduct,
+            }
         } else if (T == c.Sealed(c.Matches)) {
             if (try v.producerOp(value.step) != .build) return error.WrongProduct;
         } else if (T == c.Sealed(c.MergeableGroups)) {

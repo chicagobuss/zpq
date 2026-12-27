@@ -14,6 +14,8 @@ pub const KeyIndex = struct {
     keys: []const C.Column = &.{},
     /// All rows, also those with a NULL in their key.
     rows: usize = 0,
+    /// The rows of each number, for a table that compares with a held key. Empty if a key's number is its row.
+    of_number: *const K.Rows = &.{},
     with_key: usize = 0,
     /// How many keys there are. Not known of a `set`.
     different: usize = 0,
@@ -138,8 +140,10 @@ pub const KeyIndex = struct {
         return true;
     }
 
-    /// Once, after the last round. `rows` are those of each number, or empty if its number is its row.
+    /// Once, after the last round. `rows` are those of each number, or empty if its number is its row. They stay where
+    /// they are as long as somebody asks.
     pub fn finish(k: *KeyIndex, rows: *const K.Rows) !void {
+        k.of_number = rows;
         k.with_key = k.bounds.rows;
         switch (k.finder) {
             .nothing => {},

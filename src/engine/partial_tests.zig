@@ -382,6 +382,8 @@ test "partial: groups from several programs are those of one, in the same order,
         "SELECT k, arg_min(x.w, day) AS a, arg_max(y.w, day) AS b, count(*) AS n FROM # x JOIN $ ON x.id = u % 500 JOIN # y ON y.w = u GROUP BY k",
         // Every row of the split table has several matches in both of the others.
         "SELECT k, arg_min(x.w, day) AS a, arg_max(y.name, day) AS b, count(*) AS n FROM $ JOIN # x ON x.id = u % 500 JOIN # y ON y.id = u % 500 GROUP BY k",
+        // Before `x` is held, `y` is asked which of its rows are of use.
+        "SELECT k, arg_min(x.name, day) AS a, count(*) AS n FROM $ JOIN # x ON x.id = u % 500 JOIN # y ON y.w = x.w WHERE y.id % 7 = 3 GROUP BY k",
         // Only unmatched rows have a second key that cannot be cast.
         "SELECT k, count(*) AS n FROM $ JOIN # ON u = w AND CAST(CASE WHEN u % 8 < 3 THEN '1' ELSE 'bad' END AS INT) = w % 8 GROUP BY k",
         // A later join has nothing to look in, so the one before it doesn't fail on a pair.

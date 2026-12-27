@@ -50,7 +50,7 @@ pub fn orderedWith(arena: std.mem.Allocator, programs: *Programs, bound: c.Bound
 }
 
 /// Whether something of a join can fail on a row that another plan wouldn't ask for it. For a single key, and with no
-/// other join and no condition to ask before, none would, and `Matches.fault` is all that this takes.
+/// other join and no condition to ask before, none would, and `Keys.fault` is all that this takes.
 fn needsPairs(programs: *const Programs, bound: c.Bound) bool {
     var n: usize = 0;
     var key_fails = false;

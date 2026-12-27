@@ -111,7 +111,7 @@ const BuildStore = struct {
     tile_arena: std.heap.ArenaAllocator,
     /// The columns of `holds`, and after them the keys of `computed`.
     held: HeldRows,
-    /// See `Matches.fault`.
+    /// See `Keys.fault`.
     fault: ?anyerror = null,
     payload_tile: C.Tile = .{ .columns = &.{}, .len = 0 },
     key_columns: []const C.Column = &.{},
@@ -350,8 +350,8 @@ const BuildStore = struct {
                 if (first) try index.finish();
                 var sealed = index.sealed();
                 if (s.fault) |err| {
-                    sealed.key_set = .all;
-                    sealed.fault = err;
+                    sealed.keys.key_set = .all;
+                    sealed.keys.fault = err;
                     return .{ .sealed = .{ .matches = sealed } };
                 }
                 if (first) if (s.expects) |expected| {
@@ -558,7 +558,7 @@ const ProbeStore = struct {
     keeps: ?C.ProbePlan.When,
     nulls: bool,
     index: *const JoinIndex,
-    /// See `Matches.fault`.
+    /// See `Keys.fault`.
     fault: ?anyerror,
     out: []const C.ProbePlan.From,
     out_schema: C.Schema,
@@ -676,7 +676,7 @@ const ProbeStore = struct {
                 .key_memory = .of(alloc, store.lease_bytes, workers),
                 .eval_memory = .of(alloc, store.lease_bytes, workers),
                 .out_memory = .of(alloc, store.lease_bytes, workers),
-                .finder = .init(alloc, &store.index.keys, &store.index.rows, workers, store.lease_bytes),
+                .finder = .init(alloc, &store.index.keys, workers, store.lease_bytes),
                 .entries = .init(alloc, workers, store.lease_bytes),
             };
         }
@@ -1290,7 +1290,7 @@ pub fn startProbeWith(
         .keeps = if (plan.does == .keep_if) plan.does.keep_if.when else null,
         .nulls = plan.does == .pair and plan.does.pair.unmatched == .nulls,
         .index = index,
-        .fault = matches.fault,
+        .fault = matches.keys.fault,
         .out = plan.out,
         .out_schema = step.schema,
         .tests = undefined,
@@ -1648,12 +1648,12 @@ test "join: key set variants, 1/3/8-thread out-of-order parity, and tight budget
         const jt = (try store.seal(store.ctx)).sealed.matches;
         const tag = mc.tag orelse {
             try t.expect(JoinIndex.of(jt).keys.hasNull());
-            try t.expectEqual(.none, std.meta.activeTag(jt.key_set));
+            try t.expectEqual(.none, std.meta.activeTag(jt.keys.key_set));
             continue;
         };
-        try t.expectEqual(tag, std.meta.activeTag(jt.key_set.membership));
-        try t.expect(jt.key_set.membership.mayContain(mc.keys[0], mc.keys[0]));
-        try t.expect(!jt.key_set.membership.mayContain(999999, 999999));
+        try t.expectEqual(tag, std.meta.activeTag(jt.keys.key_set.membership));
+        try t.expect(jt.keys.key_set.membership.mayContain(mc.keys[0], mc.keys[0]));
+        try t.expect(!jt.keys.key_set.membership.mayContain(999999, 999999));
     }
 
     {
@@ -1666,7 +1666,7 @@ test "join: key set variants, 1/3/8-thread out-of-order parity, and tight budget
         const jt = (try bs.seal(bs.ctx)).sealed.matches;
         try t.expectEqual(0, JoinIndex.of(jt).row_count);
         try t.expect(!JoinIndex.of(jt).keys.hasNull());
-        try t.expectEqual(.none, std.meta.activeTag(jt.key_set));
+        try t.expectEqual(.none, std.meta.activeTag(jt.keys.key_set));
     }
 
     const out_schema: C.Schema = &.{
@@ -2127,7 +2127,7 @@ test "join: a shared UNION ALL build probed concurrently by two independent prob
     t2.join();
 
     try t.expect(c1.ok and c2.ok);
-    const names = jt.key_set.keys.bytes;
+    const names = jt.keys.key_set.keys.bytes;
     try t.expectEqual(3, names.len);
     for (names[1..], names[0 .. names.len - 1]) |name, before| try t.expect(std.mem.lessThan(u8, before, name));
     try t.expectEqual(@as(usize, 6), out1.len);

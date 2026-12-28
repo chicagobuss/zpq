@@ -12,9 +12,25 @@ pub fn check(attempts: []const c.Attempt, programs: *const Programs) void {
             .{ i, v.reader.index(), attempt.steps[v.reader.index()].op, v.producer, err },
         );
         if (leavesGroupsOut(attempt)) for (attempt.edges) |edge| {
-            if (edge.reason == .proof and !leavesGroupsOut(&attempts[edge.target])) break;
-        } else std.debug.panic("if a group comes back that attempt {d} left out, no other one keeps them all", .{i});
+            if (edge.reason != .proof) continue; // the first one counts
+            for (attempts[edge.target..]) |*later| if (leavesGroupsOut(later))
+                std.debug.panic("if a group comes back that attempt {d} left out, a later one can do so too", .{i});
+            break;
+        } else std.debug.panic("if a group comes back that attempt {d} left out, there is no other one", .{i});
     }
+}
+
+/// Whether the first one is the other, but for the groups that it leaves out early.
+pub fn sameButHaving(one: *const c.Attempt, other: *const c.Attempt) bool {
+    var like = one.*;
+    like.steps = other.steps;
+    like.edges = other.edges;
+    if (!std.meta.eql(like, other.*) or one.steps.len != other.steps.len) return false;
+    return for (one.steps, other.steps) |its, theirs| {
+        var step = its;
+        if (step.op == .group) step.op.group.having = null;
+        if (!std.meta.eql(step, theirs)) break false;
+    } else true;
 }
 
 fn leavesGroupsOut(attempt: *const c.Attempt) bool {

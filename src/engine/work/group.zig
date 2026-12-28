@@ -995,7 +995,7 @@ const Group = struct {
         fn endRun(w: *Worker, runs: *Runs) !void {
             const s = w.shared;
             const stretches = &s.stretches.?;
-            const found = runs.way == .find;
+            const found = runs.way == .find and runs.now != null;
             try runs.end(stretches, &w.own);
             const having = s.plan.having orelse return;
             const part = &runs.part;

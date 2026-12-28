@@ -311,6 +311,7 @@ fn planFrom(
         }
         planned = try p.planned(settings, quick.items[without..], spare.items[without..]);
     };
+    try p.leaveGroupsOut(&planned, usual, rereads);
     const ways = planned.ways.items;
     const usually = planned.usually;
     const usual_at = for (ways, 0..) |way, i| {
@@ -364,12 +365,14 @@ fn planFrom(
         for (edges.items) |edge| std.debug.assert(!ways[edge.target].unused);
         one.edges = edges.items;
     }
-    // Where the usual way would have no room either, it isn't worth a try.
-    for (planned.attempts.items, ways, 0..) |*one, way, i| if (way.only_leaves_out) {
-        var edges: std.ArrayList(c.Edge) = .empty;
-        for (one.edges) |edge| if (edge.reason == .proof) try edges.append(arena, edge);
-        for (planned.attempts.items[i + 1].edges) |edge| if (edge.reason != .proof) try edges.append(arena, edge);
-        one.edges = edges.items;
+    // Where this one has no room, the usual one after it has none either: it is the same but for what it leaves out.
+    for (planned.attempts.items, ways, 0..) |*one, way, i| if (way.leaves_out) {
+        const after = &planned.attempts.items[i + 1];
+        std.debug.assert(plan_check.sameButHaving(one, after));
+        const edges = try arena.alloc(c.Edge, after.edges.len + 1);
+        edges[0] = .{ .reason = .proof, .target = i + 1, .same_rows = true };
+        @memcpy(edges[1..], after.edges);
+        one.edges = edges;
     };
     if (std.debug.runtime_safety) plan_check.check(planned.attempts.items, programs);
     return .{ .bound = bound, .attempts = planned.attempts.items };
@@ -410,11 +413,10 @@ const Planned = struct {
 const Way = struct {
     root: c.RelationId,
     top: ?Top = null,
-    /// Whether DISTINCT values wait even if that may be too much for one worker, and groups that nobody wants are left out
-    /// before all rows are there (`GroupPlan.having`). In the usual way after it they don't and aren't.
+    /// Whether DISTINCT values wait even if that may be too much for one worker. In the usual way after it they don't.
     tries: bool = false,
-    /// Whether that is only about groups that nobody wants. Then the usual way after it takes no less memory.
-    only_leaves_out: bool = false,
+    /// Whether it is the usual way after it, but for groups that it leaves out early (`Planner.leaveGroupsOut`).
+    leaves_out: bool = false,
     /// Whether joins are turned round (`Turn`), or would be if many right rows are left. `Planner.turnedRound` makes
     /// both.
     turns: enum { no, if_many, yes } = .no,
@@ -610,10 +612,9 @@ const Planner = struct {
     crowded: bool = false,
     far: Settings.Far = .{},
     top: ?Top = null,
-    /// `Way.tries`, and whether there is such an attempt, since there are such values or such groups.
+    /// `Way.tries`, and whether there is such an attempt, since there are such values.
     tries: bool = false,
     tried: bool = false,
-    leaves_out: bool = false,
     /// `Way.turns`. By relation: how such an attempt turns round this join, or the ones that it is made by. The keys of
     /// their right sides aren't there in time to cut the left one by, so nobody does.
     turns: @FieldType(Way, "turns") = .no,
@@ -726,7 +727,6 @@ const Planner = struct {
         p.workers = @max(1, settings.workers);
         p.fixed = false;
         p.tried = false;
-        p.leaves_out = false;
         @memset(p.again, false);
         const once = p.workers == 1 and settings.memory == null;
         for ([_]enum { free, fixed, again }{ .free, .fixed, .again }) |sizes| {
@@ -744,10 +744,8 @@ const Planner = struct {
                 p.count();
                 if (way.tries) {
                     const one = try p.attempt();
-                    if (!p.tried and !p.leaves_out) continue;
-                    var its = way;
-                    its.only_leaves_out = !p.tried;
-                    try ways.append(p.arena, its);
+                    if (!p.tried) continue;
+                    try ways.append(p.arena, way);
                     try attempts.append(p.arena, one);
                     continue;
                 }
@@ -1229,8 +1227,6 @@ const Planner = struct {
                 };
                 if (plan.enough) |found| for (found.once) |table| try inputs.append(p.arena, table.step);
                 try p.askForCounts(from, &plan, inputs.items);
-                // Who only counts a row group doesn't say which keys it has.
-                if (plan.apart != null and plan.counts.len == 0) plan.having = p.askedOf(f.id, &plan);
                 var done = try p.phase(from, f.id, inputs.items, .{ .group = plan });
                 if (f.again) {
                     const fields = try p.finerSchema(f.id, f.grouping);
@@ -1665,12 +1661,52 @@ const Planner = struct {
         return if (bytes <= @max(1 << 20, rows)) span else null;
     }
 
-    /// See `GroupPlan.having`.
-    fn askedOf(p: *Planner, id: c.RelationId, plan: *const c.GroupPlan) ?c.ProgramId {
-        // Only where a failed proof leads to an attempt that keeps all groups, so no query begins again twice for this. The
-        // ones that turn joins round lead to others that may leave some out.
-        const quicker = if (p.bound.quicker) |root| p.root == root else false;
-        if (!p.tries and !quicker or p.readers[id.index()] != 1) return null;
+    /// Where groups that HAVING doesn't want can go before all rows are there (`GroupPlan.having`), the first attempt
+    /// does so, but for the ones that turn joins. If such a group comes back, that proof has failed, and all rows are
+    /// read again, so no other attempt may come between. The quicker form leads to the usual one then. In front of the
+    /// usual one goes a copy of it that differs in nothing else.
+    fn leaveGroupsOut(p: *Planner, all: *Planned, usual: Way, rereads: bool) !void {
+        const attempts = &all.attempts;
+        for (all.ways.items, 0..) |way, i| {
+            if (way.turns != .no) continue;
+            const quicker = if (p.bound.quicker) |root| way.root == root else false;
+            if (attempts.items[i].budget.fixed or !quicker and !(rereads and std.meta.eql(way, usual))) return;
+            p.root = way.root;
+            p.scalars = p.bound.scalars;
+            p.count();
+            var one = attempts.items[i];
+            for (one.steps) |its| {
+                if (its.op == .group and p.askedOf(its.relation, &its.op.group) != null) break;
+            } else return;
+            // As much at every limit, though not every limit begins with the same one (`appendFree`).
+            var most: usize = 0;
+            for (attempts.items) |other| most = @max(most, other.steps.len);
+            const steps = (try p.arena.alloc(c.Step, most))[0..one.steps.len];
+            for (steps, one.steps) |*its, before| {
+                its.* = before;
+                if (its.op == .group) its.op.group.having = p.askedOf(before.relation, &before.op.group);
+            }
+            one.steps = steps;
+            if (quicker) {
+                attempts.items[i] = one;
+            } else {
+                var its = way;
+                its.leaves_out = true;
+                try all.ways.insert(p.arena, i, its);
+                try attempts.insert(p.arena, i, one);
+                all.usually += 1;
+            }
+            return;
+        }
+    }
+
+    /// What the only reader of a group step asks, if the step can leave out groups by it: only if its rows may find
+    /// their groups by the row before (`runs.zig`), and nothing can fail.
+    fn askedOf(p: *const Planner, id: c.RelationId, plan: *const c.GroupPlan) ?c.ProgramId {
+        if (plan.apart == null or plan.keys.len != 1 or plan.purpose != .answers or plan.order == .kept) return null;
+        // Who only counts a row group doesn't say which keys it has.
+        if (plan.counts.len > 0 or plan.few != null or plan.only != null or p.readers[id.index()] != 1) return null;
+        for (plan.totals) |total| if (total.distinct != null) return null;
         for (plan.answers) |answer| {
             const plain = switch (plan.totals[answer.of].keep) {
                 .count, .int, .double, .min_int, .max_int, .min_double, .max_double => true,
@@ -1678,13 +1714,12 @@ const Planner = struct {
             };
             if (!plain or answer.as != .itself and answer.as != .mean) return null;
         }
-        const filter = for (p.bound.relations) |reader| {
-            if (reader.does == .rows and reader.inputs[0] == id) break reader.does.rows.filter orelse return null;
+        const filter = for (p.bound.relations, p.readers) |reader, n| {
+            if (n == 0 or reader.does != .rows or reader.inputs[0] != id) continue;
+            break reader.does.rows.filter orelse return null;
         } else return null;
         // What a subquery comes to may not be there yet.
-        if (p.programs.canFail(filter) or p.programs.of(filter).scalars.len > 0) return null;
-        p.leaves_out = true;
-        return filter;
+        return if (p.programs.canFail(filter) or p.programs.of(filter).scalars.len > 0) null else filter;
     }
 
     /// See `GroupPlan.apart`.

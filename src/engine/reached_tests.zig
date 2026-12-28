@@ -4,7 +4,9 @@
 const std = @import("std");
 const t = std.testing;
 const query = @import("query.zig");
+const files = @import("join_order_tests.zig");
 const shapes = @import("shapes.zig");
+const sameButHaving = @import("plan_check.zig").sameButHaving;
 const hw = @import("../core/hw.zig");
 const Settings = @import("choose.zig").Settings;
 
@@ -794,5 +796,49 @@ test "the only key is counted by its codes, whatever it is, and both reads ask f
         shapes.forget();
         try t.expectEqualStrings(case.answer, try lines(a, sql, settings));
         try t.expectEqual(case.rows, shapes.rowsBy(.cells_by_code));
+    }
+}
+
+test "an attempt that leaves out groups by HAVING is otherwise the one after it" {
+    var k: [100_000]i64 = undefined;
+    var v: [k.len]i64 = undefined;
+    for (&k, &v, 0..) |*key, *value, i| {
+        key.* = @intCast(i / 2 + 1);
+        value.* = @intCast(@as(u64, i) *% 0x9E3779B97F4A7C15 >> 2);
+    }
+    const wanted = " GROUP BY k HAVING sum(v) > 5";
+    for ([_]struct { sql: []const u8, none: bool = false }{
+        .{ .sql = "SELECT k, sum(v) AS s FROM $x" ++ wanted },
+        // With little memory both read the table twice.
+        .{ .sql = "WITH c AS (SELECT k, v FROM $x) " ++
+            "SELECT k, sum(v) AS s FROM c" ++ wanted ++ " UNION ALL SELECT max(v), 0 FROM c" },
+        // For DISTINCT values the query can begin again already.
+        .{ .sql = "SELECT count(*) AS n FROM (SELECT count(DISTINCT v) AS d FROM $x" ++ wanted ++ ") x", .none = true },
+        .{ .sql = "SELECT count(*) AS n FROM (SELECT k FROM $x" ++ wanted ++ ") a " ++
+            "JOIN (SELECT k, count(DISTINCT v) AS d FROM $x GROUP BY k) b ON a.k = b.k", .none = true },
+        // By two keys no row finds its group by the row before.
+        .{ .sql = "SELECT k FROM $x GROUP BY k, v HAVING sum(v) > 5", .none = true },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case.sql});
+        var dir: files.Files = try .init(&.{.{ .name = "x", .k = &k, .v = &v }}, case.sql);
+        defer dir.deinit();
+        for ([_]?usize{ null, 2 << 20, 1 << 30 }) |memory| {
+            var q: query.Query = undefined;
+            try q.init(t.allocator, dir.sql, .{ .workers = 4, .memory = memory }, null, null);
+            defer q.deinit();
+            var found = false;
+            for (q.plan.attempts, 0..) |*one, i| {
+                for (one.steps) |step| {
+                    if (step.op == .group and step.op.group.having != null) break;
+                } else continue;
+                try t.expect(!found);
+                found = true;
+                try t.expectEqual(i + 1, one.edges[0].target);
+                try t.expectEqual(.proof, one.edges[0].reason);
+                try t.expectEqual(one.reads_again, q.plan.attempts[i + 1].reads_again);
+                try t.expect(sameButHaving(one, &q.plan.attempts[i + 1]));
+            }
+            try t.expectEqual(case.none, !found);
+        }
     }
 }

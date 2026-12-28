@@ -371,7 +371,9 @@ fn queryWindowsAvailableMemory() ?usize {
     };
     var st: win.MemoryStatusEx = .{};
     if (!win.GlobalMemoryStatusEx(&st).toBool()) return null;
-    return std.math.cast(usize, st.ullAvailPhys) orelse std.math.maxInt(usize);
+    // Cap by available commit charge (ullAvailPageFile) as well as free physical RAM:
+    // with a small/disabled page file or a job limit, commit can be tighter than ullAvailPhys.
+    return std.math.cast(usize, @min(st.ullAvailPhys, st.ullAvailPageFile)) orelse std.math.maxInt(usize);
 }
 
 test "Windows memory discovery uses GlobalMemoryStatusEx with the default 80% rule" {

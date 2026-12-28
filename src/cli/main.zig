@@ -105,8 +105,8 @@ const WinConsole = struct {
 };
 
 pub fn main(init: std.process.Init) void {
-    if (comptime @import("builtin").os.tag == .windows) WinConsole.init();
-    defer if (comptime @import("builtin").os.tag == .windows) WinConsole.restore();
+    WinConsole.init();
+    defer WinConsole.restore();
     runMain(init) catch |err| {
         if (err == error.BrokenPipe) exitWith(141);
         zpq.core.remote_url.stderrPrint("zpq: {s}\n", .{zpq.frontend.failureMessage(err)});
@@ -115,7 +115,7 @@ pub fn main(init: std.process.Init) void {
 }
 
 fn exitWith(code: u8) noreturn {
-    if (comptime @import("builtin").os.tag == .windows) WinConsole.restore();
+    WinConsole.restore();
     std.process.exit(code);
 }
 

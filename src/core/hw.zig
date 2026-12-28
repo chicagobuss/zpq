@@ -45,8 +45,9 @@ pub fn l2BytesPerWorkerOrDefault() usize {
     return if (bytes == 0) default_l2_bytes_per_worker else bytes;
 }
 
-/// The least any CPU has that the process may run on, found once. So it's the same on every core of a hybrid CPU, and
-/// idle SMT siblings count. Zero when unknown, also of one allowed CPU only.
+/// The least any CPU has that the process may run on, found once. On Linux and macOS that is the same on every core of
+/// a hybrid CPU, and idle SMT siblings count; on Windows it is whichever core runs discovery first (via CPUID), which
+/// affects performance sizing only and never changes answers. Zero when unknown, also of one allowed CPU only.
 fn l2BytesPerWorker() usize {
     if (builtin.is_test) if (test_l2) |bytes| return bytes;
     while (true) switch (state.load(.acquire)) {

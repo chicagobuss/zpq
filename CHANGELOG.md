@@ -29,6 +29,8 @@
   it opens a new connection where the old one's buffer is too large. With 64 replies of 6 MB each, such a query took 21
   to 30 s in 0.7.0 and takes 5 s now.
 - `zpq fanout` can have 256 calls open at once with `--concurrency 256`, and 128 without it. Until now it was 64 at most.
+- `zpq fanout` reads up to 16 replies at a time instead of four if the memory limit has room for them. That can take less
+  time where the coordinator is far from its workers.
 
 ## 0.7.0 — 2026-12-27
 

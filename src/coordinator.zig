@@ -232,8 +232,7 @@ const Scatter = struct {
     reasons: [][]const u8,
     started: i64,
     cursor: std.atomic.Value(usize) = .init(0),
-    // At most four body arenas, even if every worker answers at once. The merger never waits for a slot.
-    slots: std.Io.Semaphore = .{ .permits = 4 },
+    bodies: invoke.Bodies,
     mutex: std.Io.Mutex = .init,
     gather: ?*engine.Gather = null,
     merger: partial.Merger = undefined,
@@ -323,7 +322,7 @@ const Scatter = struct {
         msg.split.?.range = share.range;
         msg.versions = pins;
         const payload = try msg.bytes(a);
-        var reply = invoke.Reply.init(io, &s.slots, s.charged.allocator());
+        var reply = invoke.Reply.init(io, &s.bodies, s.charged.allocator());
         defer reply.release();
         const issue = clock.monoNs();
         const body = try s.client.receive(&reply, index, payload);
@@ -638,6 +637,7 @@ fn round(
         .round_id = id,
         .client = client,
         .charged = charged,
+        .bodies = .{ .budget = charged.budget },
         .arena = tmp,
         .msg = msg,
         .question = question,

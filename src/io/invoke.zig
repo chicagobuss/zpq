@@ -1,5 +1,6 @@
 //! Lambda Invoke over zpq's pooled HTTP/TLS and SigV4, or unsigned local Invoke endpoints.
 const std = @import("std");
+const ledger = @import("../core/ledger.zig");
 const pool_mod = @import("pool.zig");
 const http = @import("http.zig");
 const s3 = @import("s3.zig");
@@ -11,6 +12,8 @@ const invoke_ms = 15 * 60_000;
 const retry = @import("retry.zig");
 /// Calls that a query may have open at once.
 pub const max_calls = 256;
+/// The largest answer that Lambda gives to a call.
+const max_reply = 6 << 20;
 const max_attempts = 3; // AWS standard retry mode: the initial call plus two retries.
 const RetryKind = enum { connect, handshake, transport, throttle, server };
 pub const retry_names = [_][]const u8{ "connect_retries", "handshake_retries", "transport_retries", "throttle_retries", "server_retries" };
@@ -263,27 +266,75 @@ pub const Endpoint = struct {
     }
 };
 
-/// An Invoke owns one buffer slot from its response headers through consumption. The receiver never
-/// needs a second slot to decode or merge. Return failed attempts' storage before any retry waits.
+/// The reply bodies that a coordinator holds at once. Four always may. Up to 16 let one that is far from its workers wait
+/// for several round trips at a time. Past four, all of them at their largest and everything else charged have to fit in
+/// half of the limit: the other half lets the merged groups double.
+pub const Bodies = struct {
+    budget: *const ledger.SharedBudget,
+    mutex: std.Io.Mutex = .init,
+    given: std.Io.Condition = .init,
+    held: usize = 0,
+
+    fn room(b: *const Bodies) bool {
+        if (b.held < 4) return true;
+        return b.held < 16 and b.budget.used.load(.monotonic) +| (b.held + 1) * max_reply < b.budget.limit / 2;
+    }
+
+    fn take(b: *Bodies, io: std.Io) void {
+        b.mutex.lockUncancelable(io);
+        defer b.mutex.unlock(io);
+        while (!b.room()) b.given.waitUncancelable(io, &b.mutex);
+        b.held += 1;
+        // A body given back can make room for more than one.
+        if (b.room()) b.given.signal(io);
+    }
+
+    fn give(b: *Bodies, io: std.Io) void {
+        b.mutex.lockUncancelable(io);
+        defer b.mutex.unlock(io);
+        b.held -= 1;
+        b.given.signal(io);
+    }
+};
+
+test "more than four reply bodies need half of the memory limit to spare" {
+    var budget: ledger.SharedBudget = .{ .limit = 384 << 20 };
+    var bodies: Bodies = .{ .budget = &budget };
+    for (0..16) |_| bodies.take(std.testing.io);
+    try std.testing.expect(!bodies.room());
+    for (0..12) |_| bodies.give(std.testing.io);
+    // Four are held. A fifth fits beside less than 162 MiB, and never in a limit of 60 MiB.
+    budget.used.store((162 << 20) - 1, .monotonic);
+    try std.testing.expect(bodies.room());
+    budget.used.store(162 << 20, .monotonic);
+    try std.testing.expect(!bodies.room());
+    budget = .{ .limit = 60 << 20 };
+    try std.testing.expect(!bodies.room());
+    bodies.give(std.testing.io);
+    try std.testing.expect(bodies.room());
+}
+
+/// An Invoke owns one place among the bodies from its response headers through consumption. The receiver never
+/// needs a second one to decode or merge. Return failed attempts' storage before any retry waits.
 pub const Reply = struct {
     io: std.Io,
-    slots: *std.Io.Semaphore,
+    bodies: *Bodies,
     arena: std.heap.ArenaAllocator,
     held: bool = false,
 
-    pub fn init(io: std.Io, slots: *std.Io.Semaphore, backing: A) Reply {
-        return .{ .io = io, .slots = slots, .arena = .init(backing) };
+    pub fn init(io: std.Io, bodies: *Bodies, backing: A) Reply {
+        return .{ .io = io, .bodies = bodies, .arena = .init(backing) };
     }
 
     fn acquire(ctx: *anyopaque) void {
         const r: *Reply = @ptrCast(@alignCast(ctx));
-        r.slots.waitUncancelable(r.io);
+        r.bodies.take(r.io);
         r.held = true;
     }
 
     pub fn release(r: *Reply) void {
         _ = r.arena.reset(.free_all);
-        if (r.held) r.slots.post(r.io);
+        if (r.held) r.bodies.give(r.io);
         r.held = false;
     }
 };
@@ -383,7 +434,7 @@ pub const Client = struct {
             .body = body,
             .total_ms = left,
             .reject_response_header = "X-Amz-Function-Error",
-            .response_limit = 6 << 20,
+            .response_limit = max_reply,
             .on_body = if (reply) |r| .{ .ctx = r, .f = Reply.acquire } else null,
         }) catch |err| {
             if (err == error.BodyTooLarge) return error.InvokeResponseTooLarge;
@@ -408,7 +459,7 @@ pub const Client = struct {
                 null;
             return error.InvokeHttpFailed;
         }
-        if (response.body.len > 6 << 20) return error.InvokeResponseTooLarge;
+        if (response.body.len > max_reply) return error.InvokeResponseTooLarge;
         return response.body;
     }
     fn headers(self: *Client, a: A, endpoint: Endpoint, body: []const u8) ![]const http.Header {

@@ -38,7 +38,7 @@ pub const SharedBudget = struct {
         if (drawn < page_store.least) return;
         var root = self;
         while (root.parent) |parent| root = parent;
-        page_store.makeRoom(root.used.load(.monotonic), root.peak.load(.monotonic), root.limit);
+        page_store.makeRoom(root.used.load(.acquire), root.peak.load(.monotonic), root.limit);
     }
 
     /// `drawExact`, and `makeRoom` has to follow.
@@ -65,7 +65,7 @@ pub const SharedBudget = struct {
         }
         var cur = self.used.load(.monotonic);
         while (cur + need <= self.limit) {
-            cur = self.used.cmpxchgWeak(cur, cur + need, .monotonic, .monotonic) orelse {
+            cur = self.used.cmpxchgWeak(cur, cur + need, .acquire, .monotonic) orelse {
                 self.notePeak(cur + need);
                 if (need < page_store.least) page_store.makeRoom(cur + need, self.peak.load(.monotonic), self.limit);
                 return need;
@@ -76,7 +76,7 @@ pub const SharedBudget = struct {
 
     /// Hold `n` whatever the limit: for what is already resident, or must go ahead alone for the query to progress.
     pub fn force(self: *SharedBudget, n: usize) void {
-        const now = self.used.fetchAdd(n, .monotonic) + n;
+        const now = self.used.fetchAdd(n, .acquire) + n;
         self.notePeak(now);
         page_store.makeRoom(now, self.peak.load(.monotonic), self.limit);
     }
@@ -96,7 +96,7 @@ pub const SharedBudget = struct {
             self.used.store(cur - bytes, .monotonic);
             return;
         }
-        _ = self.used.fetchSub(bytes, .monotonic);
+        _ = self.used.fetchSub(bytes, .release); // Whoever sees that they're gone sees where they went: `pages.zig`.
     }
 };
 

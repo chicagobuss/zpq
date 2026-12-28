@@ -97,8 +97,9 @@ pub const Endings = struct {
     }
 
     fn remove(s: *Endings, e: *Ending) void {
-        s.charged.budget.release(e.bytes.len);
-        s.charged.child.free(s.unlink(e));
+        const bytes = s.unlink(e);
+        s.charged.child.free(bytes);
+        s.charged.budget.release(bytes.len);
     }
 
     /// Its bytes, which nobody has any more now.

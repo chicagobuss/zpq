@@ -3,7 +3,20 @@
 //!
 //! What is kept is nobody's: a budget makes room for its draws here (`makeRoom`), so together with the pages that a
 //! query holds it is never more than the query held already at its most, or than may stay between queries (`idle`).
-//! Freeing a block changes nothing about that sum.
+//!
+//! For that, every page is counted at any moment: as drawn from a budget, as `padding` (what a block's last page has
+//! beyond the bytes that were drawn), or as `kept`. Whoever moves one adds to the new count before taking from the old,
+//! so for a moment it counts twice, which only keeps less. Kept pages are in a list, but for those on their way from it
+//! to a block or to the system: they count until they are there.
+//!
+//! - A block is drawn and its padding added, then the pages are looked for, and what was found stops being kept.
+//! - A freed block's pages are listed and kept, then its padding goes, then what was drawn. The sum stays the same.
+//! - What a block has beyond what is taken from it stays in the list, or goes to the system if it's too little.
+//!
+//! Whoever makes room reads what is drawn, the padding and what is kept, in this order: pages that are freed meanwhile
+//! are seen twice, not missed. Pages that are taken meanwhile can be missed, but then their taker has drawn later, and
+//! makes room itself. Small draws do that before they have their block, so up to a page of padding for each thread that
+//! is just drawing one may come on top until the next draw.
 //!
 //! A block is as long as was asked for, in whole pages, and a kept one that is longer is cut. So what is kept is known
 //! to the page. Kept blocks aren't cleared.
@@ -122,8 +135,9 @@ const Shard = struct {
         return null;
     }
 
-    /// One of at least `pages` from the bins before `to`, taken out. With the lock.
-    fn find(s: *Shard, pages: usize, alignment: usize, to: usize) ?*Block {
+    /// At least `pages` from a block in the bins before `to`, taken out. With the lock. What the block has beyond that
+    /// stays here, or comes along if it's too little to keep: whoever makes room meanwhile has to find it.
+    fn find(s: *Shard, pages: usize, alignment: usize, to: usize) ?[]align(std.heap.page_size_min) u8 {
         var from = binOf(pages);
         while (s.binFrom(from, to)) |bin| : (from = bin + 1) {
             // The last ones freed are the likeliest to be in a cache. Few are asked, so that nobody waits long.
@@ -132,7 +146,11 @@ const Shard = struct {
                 const b = next orelse break;
                 if (b.pages >= pages and std.mem.isAligned(@intFromPtr(b), alignment)) {
                     s.remove(b);
-                    return b;
+                    const all = b.bytes();
+                    if (b.pages - pages < least_kept) return all;
+                    const len = pages * std.heap.pageSize();
+                    s.put(@alignCast(all[len..]));
+                    return all[0..len];
                 }
                 next = b.in_bin.before;
             }
@@ -184,7 +202,7 @@ fn take(len: usize, alignment: usize) ?[*]u8 {
         if (i == 0) s.lock.lockUncancelable(blocking.io) else if (!s.lock.tryLock()) continue;
         const found = s.find(pages, alignment, near);
         s.lock.unlock(blocking.io);
-        if (found) |b| return cut(b, pages);
+        if (found) |some| return leave(some, pages);
     }
     var tries: usize = 0;
     while (tries < 4) : (tries += 1) {
@@ -199,31 +217,30 @@ fn take(len: usize, alignment: usize) ?[*]u8 {
         if (!s.lock.tryLock()) continue;
         const found = s.find(pages, alignment, @min(bins, best + 1));
         s.lock.unlock(blocking.io);
-        if (found) |b| return cut(b, pages);
+        if (found) |some| return leave(some, pages);
     }
     return null;
 }
 
-/// The first `pages` of a block that is in no list any more. The others are kept as a block of their own.
-fn cut(b: *Block, pages: usize) [*]u8 {
-    const all = b.bytes();
+/// What was found isn't kept any more. Until now it counted as both kept and drawn, so nobody could count too little.
+fn leave(found: []align(std.heap.page_size_min) u8, pages: usize) [*]u8 {
     const len = pages * std.heap.pageSize();
-    _ = kept.fetchSub(all.len, .monotonic);
-    if (all.len > len) release(@alignCast(all[len..]));
-    return all.ptr;
+    if (found.len > len) system.unmap(@alignCast(found[len..]));
+    _ = kept.fetchSub(found.len, .monotonic);
+    return found.ptr;
 }
 
 /// Nobody uses these pages any more.
 fn release(bytes: []align(std.heap.page_size_min) u8) void {
     const n = bytes.len;
     if (n < least_kept * std.heap.pageSize()) return system.unmap(bytes);
-    _ = kept.fetchAdd(n, .seq_cst);
     const s = &shards[ownShard(shardCount())];
     s.lock.lockUncancelable(blocking.io);
     s.put(bytes);
+    _ = kept.fetchAdd(n, .seq_cst);
     s.lock.unlock(blocking.io);
     // Between queries no budget makes room. If the last one is just ending, `end` sees this block, or this sees that.
-    if (running.load(.seq_cst) == 0) shrinkTo(idle.load(.monotonic));
+    if (running.load(.seq_cst) == 0) shrinkTo(idle.load(.seq_cst));
 }
 
 /// Give back up to `most` bytes, the oldest of a shard first. How much, or 0 if there is nothing.
@@ -264,12 +281,14 @@ noinline fn shrinkTo(most: usize) void {
 // ---- For budgets and queries ----
 
 /// A budget now has `used` bytes drawn, had `peak` at its most and may have `limit`: keep no more than fits beside it
-/// and the padding.
+/// and the padding. `used` has to be read before this, with `.acquire`.
 pub inline fn makeRoom(used: usize, peak: usize, limit: usize) void {
     if (!works) return;
+    // Where these see pages of a freed block gone, `kept` has them.
+    const pad = padding.load(.acquire);
     const now = kept.load(.monotonic);
     if (now == 0) return;
-    const most = @min(limit, @max(peak, idle.load(.monotonic))) -| (used + padding.load(.monotonic));
+    const most = @min(limit, @max(peak, idle.load(.monotonic))) -| (used + pad);
     if (now > most) shrinkTo(most);
 }
 
@@ -281,7 +300,7 @@ pub fn begin() void {
 
 pub fn end() void {
     if (!works) return;
-    if (running.fetchSub(1, .seq_cst) == 1) trim(idle.load(.monotonic));
+    if (running.fetchSub(1, .seq_cst) == 1) trim(idle.load(.seq_cst));
 }
 
 /// So much more may stay between queries, until `keepLess` takes it back. An error if all together is no number.
@@ -296,8 +315,8 @@ pub fn keepMore(bytes: usize) error{KeepMemoryTooLarge}!void {
 
 pub fn keepLess(bytes: usize) void {
     if (!works) return;
-    const left = idle.fetchSub(bytes, .monotonic) - bytes;
-    if (running.load(.monotonic) == 0) trim(left);
+    const left = idle.fetchSub(bytes, .seq_cst) - bytes;
+    if (running.load(.seq_cst) == 0) trim(left);
 }
 
 /// What is kept now. For tests.
@@ -337,22 +356,27 @@ fn trim(most: usize) void {
 // ---- The allocator ----
 
 fn alloc(_: *anyopaque, len: usize, alignment: std.mem.Alignment, _: usize) ?[*]u8 {
-    const p = take(len, alignment.toByteUnits()) orelse system.map(len, alignment) orelse return null;
-    countPadding(0, len);
-    return p;
+    addPadding(len);
+    return take(len, alignment.toByteUnits()) orelse system.map(len, alignment) orelse {
+        dropPadding(len);
+        return null;
+    };
 }
 
 fn free(_: *anyopaque, memory: []u8, _: std.mem.Alignment, _: usize) void {
     release(whole(memory));
-    countPadding(memory.len, 0);
+    dropPadding(memory.len);
 }
 
-/// A block is now `after` bytes long instead of `before`.
-fn countPadding(before: usize, after: usize) void {
-    const page = std.heap.pageSize();
-    const more = (0 -% after) % page;
-    const less = (0 -% before) % page;
-    if (more != less) _ = padding.fetchAdd(more -% less, .monotonic);
+/// Of a block that is `len` bytes long. Most have none, and then nobody has to wait for the count.
+fn addPadding(len: usize) void {
+    const n = (0 -% len) % std.heap.pageSize();
+    if (n > 0) _ = padding.fetchAdd(n, .monotonic);
+}
+
+fn dropPadding(len: usize) void {
+    const n = (0 -% len) % std.heap.pageSize();
+    if (n > 0) _ = padding.fetchSub(n, .release);
 }
 
 fn whole(memory: []u8) []align(std.heap.page_size_min) u8 {
@@ -364,16 +388,18 @@ fn resize(_: *anyopaque, memory: []u8, _: std.mem.Alignment, len: usize, _: usiz
     const all = whole(memory);
     const now = std.mem.alignForward(usize, len, std.heap.pageSize());
     if (now > all.len) return false;
+    addPadding(len);
     if (now < all.len) release(@alignCast(all[now..]));
-    countPadding(memory.len, len);
+    dropPadding(memory.len);
     return true;
 }
 
 fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, len: usize, ret: usize) ?[*]u8 {
     if (resize(ctx, memory, alignment, len, ret)) return memory.ptr;
     // Its pages move. A copy into a kept block would save the page faults of what is new, but it costs more than those.
-    const p = system.realloc(memory, alignment, len, true) orelse return null;
-    countPadding(memory.len, len);
+    addPadding(len);
+    const p = system.realloc(memory, alignment, len, true);
+    dropPadding(if (p == null) len else memory.len);
     return p;
 }
 
@@ -449,6 +475,51 @@ test "an aligned block is aligned, also a kept one" {
         try testing.expect(std.mem.isAligned(@intFromPtr(a.ptr), large));
         allocator.free(a);
     }
+}
+
+test "while a block is cut, its rest still counts as kept" {
+    if (!works) return;
+    const len = 4 * std.heap.pageSize();
+    const n = 4000;
+    tested(0);
+    defer testOver();
+    const before = kept.load(.monotonic);
+    allocator.free(try allocator.alloc(u8, (n + 100) * len));
+    const all = kept.load(.monotonic);
+    try testing.expectEqual(before + (n + 100) * len, all);
+    const Cutter = struct {
+        len: usize,
+        begun: Count = .init(0),
+        failed: std.atomic.Value(bool) = .init(false),
+        parts: [n][]u8 = undefined,
+
+        fn run(c: *@This()) void {
+            for (&c.parts, 1..) |*part, i| {
+                c.begun.store(i, .seq_cst);
+                part.* = allocator.alloc(u8, c.len) catch {
+                    part.* = &.{};
+                    c.failed.store(true, .monotonic);
+                    continue;
+                };
+            }
+        }
+    };
+    const c = try testing.allocator.create(Cutter);
+    defer testing.allocator.destroy(c);
+    c.* = .{ .len = len };
+    const thread = try std.Thread.spawn(.{}, Cutter.run, .{c});
+    var least_seen: usize = std.math.maxInt(usize);
+    while (true) {
+        // In this order: what is begun later may only add to the sum.
+        const now = kept.load(.seq_cst);
+        const begun = c.begun.load(.seq_cst);
+        least_seen = @min(least_seen, now + begun * len);
+        if (begun == n) break;
+    }
+    thread.join();
+    for (c.parts) |part| if (part.len > 0) allocator.free(part);
+    try testing.expect(!c.failed.load(.monotonic));
+    try testing.expect(least_seen >= all);
 }
 
 test "all threads look into the same shards" {

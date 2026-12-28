@@ -637,6 +637,11 @@ const Planner = struct {
     /// By relation, if it is a join: how far it is to a right side that leaves out rows by itself. 0 if it is its own, 1 if
     /// it could ask such a one, 2 if it could ask one that could ask that, and so on.
     far_from_less: []usize = &.{},
+    /// By join: whether its right side holds less than its files have though nobody is brought forward, since it has a
+    /// condition of its own or asks others further out.
+    has_less: []bool = &.{},
+    /// For `canComeFirst`.
+    looked_at: []bool = &.{},
     /// By relation, if it is a join: those that hold each key that it holds, since they were asked for it.
     also_in: [][]const c.RelationId = &.{},
     /// By relation, if it is a join: whether others were asked first which rows of its right side they need.
@@ -1064,10 +1069,15 @@ const Planner = struct {
                 p.probes[id.index()] = null;
                 try frames.append(p.arena, .{ .finish_hold = id });
                 try frames.append(p.arena, .{ .visit = p.relationAt(id).inputs[1] });
-                for (p.asks[id.index()]) |ask| {
-                    const nearer = p.far_from_less[ask.join.index()] < p.far_from_less[id.index()];
-                    if (nearer and p.canComeFirst(ask.join)) try frames.append(p.arena, .{ .hold = ask.join });
-                }
+                // The last one is held first: those further out, which this one asks wherever it stands.
+                for ([_]bool{ false, true }) |further_out| for (p.asks[id.index()]) |ask| {
+                    if (ask.further_out != further_out or p.begun[ask.join.index()]) continue;
+                    const helps = if (further_out)
+                        p.has_less[ask.join.index()]
+                    else
+                        p.far_from_less[ask.join.index()] < p.far_from_less[id.index()];
+                    if (helps and try p.canComeFirst(ask.join)) try frames.append(p.arena, .{ .hold = ask.join });
+                };
             },
             .finish_hold => |id| {
                 const relation = p.relationAt(id);
@@ -2140,9 +2150,10 @@ const Planner = struct {
     }
 
     /// A join, and for each of its left keys the column of a right side that is the same wherever rows meet.
-    const Ask = struct { join: c.RelationId, slots: []const usize };
+    /// One that is further out comes before in any case, unless the one that asks is brought forward.
+    const Ask = struct { join: c.RelationId, slots: []const usize, further_out: bool };
 
-    /// See `asks` and `far_from_less`. This goes by the query alone, as `leavesOut` does.
+    /// See `asks`, `far_from_less` and `has_less`. This goes by the query alone, as `leavesOut` does.
     fn findAsks(p: *Planner) !void {
         const asks = try p.arena.alloc([]const Ask, p.bound.relations.len);
         @memset(asks, &.{});
@@ -2152,6 +2163,10 @@ const Planner = struct {
         p.far_from_less = try p.arena.alloc(usize, p.bound.relations.len);
         const never = std.math.maxInt(usize);
         @memset(p.far_from_less, never);
+        p.has_less = try p.arena.alloc(bool, p.bound.relations.len);
+        @memset(p.has_less, false);
+        p.looked_at = try p.arena.alloc(bool, p.bound.relations.len);
+        @memset(p.looked_at, false);
         // The form for keys that can fail asks in other places, and the two have to leave out the same.
         if (p.scan_all or p.bound.on_pairs != null) return;
         // Whoever starts at groups that others have made joins nothing.
@@ -2160,6 +2175,14 @@ const Planner = struct {
             if (relation.does != .join or readers == 0) continue;
             its.* = try p.asksOf(.of(i));
             if (p.leavesOut(relation.inputs[1])) far.* = 0;
+        }
+        // Whoever reads a relation comes after it.
+        var at = asks.len;
+        while (at > 0) {
+            at -= 1;
+            p.has_less[at] = p.far_from_less[at] == 0 or for (asks[at]) |ask| {
+                if (ask.further_out and p.has_less[ask.join.index()]) break true;
+            } else false;
         }
         var near: usize = 0;
         var more = true;
@@ -2225,7 +2248,7 @@ const Planner = struct {
                 .join => |join| {
                     if (relation.inputs[0] != at or p.programs.joinCanFail(join)) return;
                     if (p.turns == .yes and p.turned[next.index()] != null) return;
-                    try p.addAsk(next, columns, asks);
+                    try p.addAsk(next, columns, true, asks);
                     for (passed, join.out.?) |*column, slot| column.* = if (slot < columns.len) columns[slot] else null;
                 },
                 else => return,
@@ -2259,7 +2282,7 @@ const Planner = struct {
                             if (pair[1] == slot - passed.len) passed[pair[0]] = own;
                         };
                     }
-                    if (!p.programs.joinCanFail(join)) try p.addAsk(at, passed, asks);
+                    if (!p.programs.joinCanFail(join)) try p.addAsk(at, passed, false, asks);
                 },
                 else => unreachable,
             }
@@ -2270,11 +2293,11 @@ const Planner = struct {
 
     /// `columns`: for each column of the join's left side the one that it is of the right side that asks. Where a SEMI JOIN
     /// needs no more than keys, `semi_joins.askedFirst` has seen to it.
-    fn addAsk(p: *Planner, id: c.RelationId, columns: []const ?usize, asks: *std.ArrayList(Ask)) !void {
+    fn addAsk(p: *Planner, id: c.RelationId, columns: []const ?usize, further_out: bool, asks: *std.ArrayList(Ask)) !void {
         const join = p.relationAt(id).does.join;
         if (join.kind != .inner and join.kind != .semi or join.asksOnlyForKeys()) return;
         const slots = try p.columnsIn(join.left_keys, columns) orelse return;
-        try asks.append(p.arena, .{ .join = id, .slots = slots });
+        try asks.append(p.arena, .{ .join = id, .slots = slots, .further_out = further_out });
     }
 
     /// Which columns `keys` are, or what those stand for in `columns`. Null if one is none.
@@ -2302,12 +2325,30 @@ const Planner = struct {
     }
 
     /// Whether the right side of join `id` can be held before those that would come before it. If two of them fail, the
-    /// first one is in the message.
-    fn canComeFirst(p: *const Planner, id: c.RelationId) bool {
-        const relation = p.relationAt(id);
-        const join = relation.does.join;
-        return !p.begun[id.index()] and p.turned[id.index()] == null and !p.failing[relation.inputs[1].index()] and
-            !join.unique and !join.again and !join.complete;
+    /// first one is in the message. And it must not have more rows for that: the ones further out that leave some of them
+    /// out have to come first too.
+    fn canComeFirst(p: *Planner, id: c.RelationId) !bool {
+        var these: std.ArrayList(c.RelationId) = .empty;
+        try these.append(p.arena, id);
+        defer for (these.items) |one| {
+            p.looked_at[one.index()] = false;
+        };
+        var n: usize = 0;
+        while (n < these.items.len) : (n += 1) {
+            const one = these.items[n];
+            const relation = p.relationAt(one);
+            const join = relation.does.join;
+            // If it has begun it asks this one, directly or not, and can't wait for it.
+            if (p.begun[one.index()] or p.turned[one.index()] != null or p.failing[relation.inputs[1].index()] or
+                join.unique or join.again or join.complete) return false;
+            for (p.asks[one.index()]) |ask| {
+                const at = ask.join.index();
+                if (!ask.further_out or !p.has_less[at] or p.probes[at] != null or p.looked_at[at]) continue;
+                p.looked_at[at] = true;
+                try these.append(p.arena, ask.join);
+            }
+        }
+        return true;
     }
 
     /// The rows `from` come from the right side of join `id`, which is about to hold them. Those that it can ask, and

@@ -1,5 +1,6 @@
 //! A join holds the rows of its other side. If a join further out is about to drop some of them, its table is asked
-//! first, and those are never held. The same goes for one further in that goes by the same key. The answer is the one that `--scan-all` gives, which asks nobody first.
+//! first, and those are never held. The same goes for one further in that goes by the same key. The answer is the one
+//! that `--scan-all` gives, which asks nobody first.
 
 const std = @import("std");
 const c = @import("contract.zig");
@@ -98,6 +99,14 @@ test "ask first: whoever is about to drop a held row is asked before it is held"
         .{ "SELECT l.v, o.k" ++ o ++ "JOIN $c ON c.k = o.k AND c.v = l.v WHERE c.v = 1", 0 },
         // Each asks the one that it is joined with.
         .{ "SELECT l.v, o.k, e.v AS w" ++ oc ++ "JOIN (SELECT * FROM $l) e ON e.k = c.v WHERE e.v < 3", 2 },
+        // `e` goes by the same key as `o` and could ask it, if `o` came first. But then `c` would have to be before both,
+        // since `o` asks that, and it can't be if its condition can fail. `m` has the key of `o` too.
+        .{ "SELECT l.v, o.k, e.v AS w" ++ oc ++ "JOIN (SELECT * FROM $l) e ON e.k = l.k WHERE c.v = 1", 2 },
+        .{ "SELECT l.v, o.k, e.v AS w" ++ oc ++ "JOIN (SELECT * FROM $l) e ON e.k = l.k WHERE c.v = 1 AND o.v > 0", 2 },
+        .{ "SELECT l.v, o.k, e.v AS w" ++ o ++ "JOIN (SELECT * FROM $c WHERE v % 2 = 1) b ON b.k = o.k " ++
+            "JOIN (SELECT * FROM $l) e ON e.k = l.k", 1 },
+        .{ "SELECT l.v, o.k, e.v AS w" ++ o ++ "JOIN (SELECT * FROM $c WHERE v % 2 = 1) b ON b.k = o.k " ++
+            "JOIN $m ON m.v = o.v JOIN (SELECT * FROM $l) e ON e.k = l.k WHERE m.k = 20 AND o.v > 0", 2 },
         // A table with all rows of its file isn't asked, nor is one asked that is read.
         .{ "SELECT l.v, o.k" ++ oc, 0 },
         .{ "SELECT l.v" ++ o ++ "JOIN $c ON c.v = l.v WHERE c.v = 1", 0 },
@@ -152,7 +161,6 @@ test "ask first: whoever is about to drop a held row is asked before it is held"
         .{ "SELECT l.v, o.k, c.k AS w" ++ o ++ "JOIN $c ON c.v = o.v WHERE c.k > 8", 1 },
         // Each asks the one before it, which has asked itself. And others in between.
         .{ "SELECT l.v, o.k, e.v AS w" ++ mo ++ "ON o.v = l.k JOIN (SELECT * FROM $l) e ON e.k = l.k WHERE m.v < 5", 2 },
-        .{ "SELECT l.v, o.k, e.v AS w" ++ oc ++ "JOIN (SELECT * FROM $l) e ON e.k = l.k WHERE c.v = 1", 2 },
         .{ "SELECT l.v, o.k, e.v AS w FROM $l JOIN $m ON m.v = l.k LEFT JOIN (SELECT * FROM $l) e ON e.v = l.v " ++
             "JOIN $o ON o.v = l.k WHERE m.v < 5", 1 },
         .{ "SELECT l.v, o.k" ++ mo ++ "ON o.v = l.k WHERE m.v < 5 AND NOT EXISTS (SELECT 1 FROM $z WHERE z.v = l.v)", 1 },

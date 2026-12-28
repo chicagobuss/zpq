@@ -31,9 +31,11 @@ Shapes (pick with --shapes; default all):
                rows of another one are needed at all, whichever comes first
 
 `late`, `types`, `fails` and `held` run at 1, 2, 4 and 16 workers and `ors` and `asks` at 1 and 4, the last four with
---scan-all too, unless rows of `asks` come in no order. All have to say the same, in the same order, be it an answer or an error, also where DuckDB refuses the query. And
-`held` has to have such a plan, unless it has an EXISTS or a left table of more than 9000 rows. Every third query of any
-shape also runs with 16 and 32 MB, with --explain too. It may be refused there, and nothing else.
+--scan-all too, unless rows of `asks` come in no order. All have to say the same, in the same order, be it an answer or
+an error, also where DuckDB refuses the query. And `held` has to have such a plan, unless it has an EXISTS or a left
+table of more than 9000 rows. Every third query of any shape also runs with 16 and 32 MB, with --explain too. It may be
+refused there, and nothing else. Those of `asks` with wide texts always run so and may not be refused: there is no room
+for their rows unless the table with the filter is asked first.
 
 Usage:
   python3 tools/joins_suite/differential.py --zpq zig-out/bin/zpq [--duckdb PATH] [--seeds 1-12] [--queries 40]
@@ -417,6 +419,17 @@ def queries(seed, p, T, count, shapes):
             key = r.choice(['d.pk', 'd.pk', 'd.pk + 0 // (d.w - 6)'])
             sql = (f"SELECT {what} FROM {F} f {kind()} {D} d ON f.fk = {key} {kind()} {S} s ON {r.choice(['f.fk2', 'd.nk'])} = s.pk3 "
                    f"WHERE {r.choice(['', 'f.q <> 5 AND '])}({ors}){tail}")
+        elif shape == 'asks' and r.random() < 0.3:
+            # The texts of `m` have no room in 16 MB unless `c` is asked first, and `o` goes by the same key as `m`.
+            M, C, O = (f"'{T}/{t}.parquet'" for t in ('met', 'customers', 'big'))
+            only = r.choice(['c.id % 100 = 3', "CAST(c.id AS VARCHAR) LIKE '1_'", 'c.id < 9', 'c.kind = 3 AND c.id < 99'])
+            o = f"(SELECT * FROM {O} o WHERE {r.choice(['o.id % 10 < 9', 'o.id > 5'])})" if r.random() < 0.5 else O
+            tables = [f'JOIN {M} m ON m.n = b.id', f'JOIN (SELECT * FROM {C} c WHERE {only}) c ON c.id = m.k', f'JOIN {o} o ON o.id = b.id']
+            if r.random() < 0.3: w.append('m.s < 3')
+            w = [c for c in w if not c.startswith('f.')]
+            if r.random() < 0.5: tables = [tables[0], tables[2], tables[1]]
+            sql = (f"SELECT count(*) AS n, sum(c.id) AS s, max(length(m.pad)) AS p, sum(o.id) AS o "
+                   f"FROM '{T}/big.parquet' b {' '.join(tables)}{wh()}")
         elif shape == 'asks':
             about = {'d': (D, 'pk', ['d.grp = 1', 'd.w < 9', 'd.pn > 5']), 's': (S, 'pk3', ['s.g3 < 2', "s.nm3 LIKE 'z1%'"]),
                      'u': (DU, 'dpk', ['u.dg = 1']), 'e': (E, 'eid', ['e.egrp <> 2', 'e.esal > 60'])}
@@ -518,7 +531,8 @@ def queries(seed, p, T, count, shapes):
 
 
 def tight(zpq, q, timeout):
-    """What is amiss with a query where memory is short, or None. It may be refused there, but not answered differently."""
+    """What is amiss with a query where memory is short, or None. It may be refused there, but not answered differently.
+    And those that have the texts of `m` may not be refused."""
     want = common.run_zpq(zpq, q['sql'], threads=q['j'], timeout=timeout)
     for limit in ('16MB', '32MB'):
         x = ['--max-memory', limit]
@@ -529,6 +543,8 @@ def tight(zpq, q, timeout):
                 return 'crash', f"{what}at {limit}: rc {z['rc']} {common.first_line(z['err'])[:200]}"
         if got['rc'] == 0 and (want['rc'], want['out']) != (0, got['out']):
             return 'wrong', f'has another answer at {limit}'
+        if got['rc'] != 0 and want['rc'] == 0 and 'm.pad' in q['sql'] and q['shape'] == 'asks':
+            return 'wrong', f"is refused at {limit}: {common.first_line(got['err'])[:200]}"
     return None
 
 
@@ -578,7 +594,7 @@ def main():
                 raise SystemExit(f'seed {seed}: zpq could not write the tables: {common.first_line(g["err"])}')
             os.replace(new, own)
         for n, q in enumerate(queries(seed, p, T, args.queries, shapes)):
-            if n % 3 == 0:
+            if n % 3 == 0 or q['shape'] == 'asks' and 'm.pad' in q['sql']:
                 why = tight(args.zpq, q, args.timeout)
                 if why:
                     total[why[0]] += 1

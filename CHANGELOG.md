@@ -23,12 +23,13 @@
   if one key, for example NULL, makes up a large part of the rows.
 - Reading over HTTPS with many connections on few CPUs can take less time. Threads that wanted memory for TLS at the same
   moment waited for each other and kept the CPU busy meanwhile. On a Lambda, the first `zpq fanout` with 64 workers took
-  4.5 s in 0.7.0 and takes 1.8 s now, with a reply of 1 MiB from each worker.
+  2.6 s in 0.7.0 and takes 2.0 s now. Measured with stand-ins for the workers that each send 1 MiB after 1.25 s.
 - `zpq fanout` right after another one whose workers sent large replies takes less time on a Lambda. It used the same
   connections again, whose buffers had grown until all of them together needed more memory than Linux gives to TCP. Now
-  it opens a new connection where the old one's buffer is too large. With 64 replies of 6 MB each, such a query took 21
-  to 30 s in 0.7.0 and takes 5 s now.
+  it opens a new connection where the old one's buffer is too large. With 64 replies of 6 MB each, such a query took 8
+  to 38 s in 0.7.0 and takes 4.8 s now.
 - `zpq fanout` can have 256 calls open at once with `--concurrency 256`, and 128 without it. Until now it was 64 at most.
+  With 256 workers that each send 1 MiB, a query on a Lambda took 5.5 to 7.2 s in 0.7.0 and takes 3.1 to 3.3 s now.
 - `zpq fanout` reads up to 16 replies at a time instead of four if the memory limit has room for them. That can take less
   time where the coordinator is far from its workers.
 

@@ -489,3 +489,136 @@ test "engine: row counts can rule out keys for distinct texts only if enough tex
         }
     }
 }
+
+test "engine: sorted dictionary keys with a limit go by runs, even if a footer lies about how few" {
+    const metadata = @import("../core/parquet/metadata.zig");
+    const tools = @import("read/footer_tools.zig");
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = @import("../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    const schema: c.Schema = &.{
+        .{ .name = "k", .meaning = .{ .int = .{} } },
+        .{ .name = "v", .meaning = .{ .int = .{} } },
+    };
+    const per = 4000;
+    const ks = try a.alloc(i64, per);
+    const vs = try a.alloc(i64, per);
+
+    // Honest sorted dictionary file: 4 disjoint row groups, 300 distinct keys per row group (dictionary-encoded).
+    {
+        const out = try parquet.ParquetSink.init(a, schema, null);
+        defer out.deinit();
+        out.options.cuts.rows = per;
+        const sink = out.sink();
+        for (0..4) |g| {
+            for (ks, vs, 0..) |*k, *v, i| {
+                k.* = @intCast(g * 1000 + i * 300 / per);
+                v.* = @intCast(g * per + i);
+            }
+            try sink.write(sink.ctx, .{ .tile = .{ .len = per, .columns = &.{
+                .{ .data = .{ .int = ks } },
+                .{ .data = .{ .int = vs } },
+            } } });
+        }
+        try sink.commit(sink.ctx);
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "sorted_dict.parquet", .data = out.committed });
+    }
+    const dict_path = try std.fs.path.join(a, &.{ tmp.path, "sorted_dict.parquet" });
+    const dict_sql = try std.fmt.allocPrint(
+        a,
+        "SELECT k, count(*) AS n FROM '{s}' WHERE v % 4 < 3 GROUP BY k ORDER BY n DESC LIMIT 5",
+        .{dict_path},
+    );
+    const dict_want = try limits.answer(a, dict_sql, .{ .workers = 1, .scan_all = true });
+    for ([_]usize{ 1, 4 }) |workers| {
+        shapes.forget();
+        const got = try limits.answer(a, dict_sql, .{ .workers = workers, .memory = 1 << 30, .all_workers = true });
+        try t.expectEqualStrings(dict_want, got);
+        try t.expect(shapes.rowsBy(.group_by_run) > 0);
+    }
+    // With payload aggregates beside top-k count, runs stay off so two-pass cells can skip unused payload columns.
+    const pay_sql = try std.fmt.allocPrint(
+        a,
+        "SELECT k, count(*) AS n, sum(v) AS s FROM '{s}' GROUP BY k ORDER BY n DESC LIMIT 5",
+        .{dict_path},
+    );
+    const pay_want = try limits.answer(a, pay_sql, .{ .workers = 1, .scan_all = true });
+    shapes.forget();
+    try t.expectEqualStrings(pay_want, try limits.answer(a, pay_sql, .{ .workers = 4, .memory = 1 << 30, .all_workers = true }));
+    try t.expectEqual(@as(usize, 0), shapes.rowsBy(.group_by_run));
+
+    // False footers claiming 8 disjoint row groups with 10 keys each (80 total), while actually holding 16,000 distinct
+    // keys: either sorted in the first half and unsorted in the second, or all sorted.
+    const rgs = 8;
+    const false_per = 4000;
+    const fks = try a.alloc(i64, false_per);
+    const fvs = try a.alloc(i64, false_per);
+    const bounds = try a.alloc([2]i64, rgs);
+    for (bounds, 0..) |*b, g| b.* = .{ @intCast(g * 10), @intCast(g * 10 + 9) };
+    for ([_]struct { name: []const u8, unsorted_tail: bool }{
+        .{ .name = "lie_tail.parquet", .unsorted_tail = true },
+        .{ .name = "lie_sorted.parquet", .unsorted_tail = false },
+    }) |shape| {
+        var prng: std.Random.DefaultPrng = .init(19);
+        const out = try parquet.ParquetSink.init(a, schema, null);
+        defer out.deinit();
+        out.options.cuts.rows = false_per;
+        const sink = out.sink();
+        for (0..rgs) |g| {
+            for (fks, fvs, 0..) |*k, *v, i| {
+                k.* = @intCast(g * 2000 + i / 2);
+                v.* = @intCast(g * false_per + i);
+            }
+            if (shape.unsorted_tail and g >= rgs / 2) prng.random().shuffle(i64, fks);
+            try sink.write(sink.ctx, .{ .tile = .{ .len = false_per, .columns = &.{
+                .{ .data = .{ .int = fks } },
+                .{ .data = .{ .int = fvs } },
+            } } });
+        }
+        try sink.commit(sink.ctx);
+        var meta = try metadata.open(a, out.committed);
+        for (meta.row_groups.items, 0..) |*rg, g| {
+            var st = &rg.columns.items[0].meta_data.?.statistics.?;
+            st.min_value = std.mem.asBytes(&bounds[g][0]);
+            st.max_value = std.mem.asBytes(&bounds[g][1]);
+            st.min = null;
+            st.max = null;
+        }
+        const lied = try tools.refooted(a, out.committed, &.{}, &meta);
+        try tmp.dir.writeFile(t.io, .{ .sub_path = shape.name, .data = lied });
+
+        const path = try std.fs.path.join(a, &.{ tmp.path, shape.name });
+        for ([_][]const u8{ "", "WHERE v % 4 < 3" }) |filter| {
+            const sql = try std.fmt.allocPrint(
+                a,
+                "SELECT k, count(*) AS n FROM '{s}' {s} GROUP BY k ORDER BY n DESC LIMIT 5",
+                .{ path, filter },
+            );
+            errdefer std.debug.print("in {s}\n", .{sql});
+            const want = try limits.answer(a, sql, .{ .workers = 1, .scan_all = true });
+            const cells: [2]usize = .{ 64 << 10, 16 << 10 };
+            for ([_]usize{ 1, 4 }) |workers| {
+                var enough = false;
+                var refused: usize = 0;
+                var memory: usize = 128 << 10;
+                while (memory <= 8 << 20) : (memory += memory / 3) {
+                    errdefer std.debug.print("{s}, {d} workers, {d} bytes\n", .{ shape.name, workers, memory });
+                    const said = limits.answer(a, sql, .{
+                        .workers = workers,
+                        .memory = memory,
+                        .all_workers = true,
+                        .cells = cells,
+                    });
+                    if (said) |text| try t.expectEqualStrings(want, text) else |err| try t.expectEqual(error.ExceededMemoryBudget, err);
+                    const answered = if (said) |_| true else |_| false;
+                    try t.expect(answered or !enough);
+                    enough = answered;
+                    refused += @intFromBool(!answered);
+                }
+                try t.expect(enough and refused > 0);
+            }
+        }
+    }
+}

@@ -61,6 +61,10 @@ pub const Runs = struct {
     first: usize = 0,
     /// How many rows have found their group here.
     found: u64 = 0,
+    rg_found: u64 = 0,
+    /// How many scanned rows belong to the groups still held here.
+    read: u64 = 0,
+    rg_read: u64 = 0,
     /// The keys of the row group at hand so far. Null if it has had none but NULL.
     now: ?Stretch = null,
     segment: ?u64 = null,
@@ -110,6 +114,7 @@ pub const Runs = struct {
         const low = if (r.now) |now| now.low else keys[0];
         r.now = .{ .low = low, .high = last };
         r.found += keys.len;
+        r.rg_found += keys.len;
         return new[0..n];
     }
 
@@ -130,6 +135,10 @@ pub const Runs = struct {
     pub fn fail(r: *Runs, own: *Part) !void {
         r.failed = true;
         r.way = .note;
+        r.found -= r.rg_found;
+        r.read -= r.rg_read;
+        r.rg_found = 0;
+        r.rg_read = 0;
         if (r.now == null) return;
         try own.takeRange(&r.part, r.first, r.part.len());
         r.part.dropFrom(r.first);
@@ -137,7 +146,13 @@ pub const Runs = struct {
 
     /// No more rows come of the row group at hand. The first and the last group of a stretch go to `own`.
     pub fn end(r: *Runs, stretches: *Stretches, own: *Part) !void {
-        const now = r.now orelse return;
+        const rg_read = r.rg_read;
+        r.rg_found = 0;
+        r.rg_read = 0;
+        const now = r.now orelse {
+            r.read -= rg_read;
+            return;
+        };
         r.now = null;
         if (r.way == .find) {
             const last = r.part.len() - 1;
@@ -147,6 +162,7 @@ pub const Runs = struct {
             }
             try own.takeRange(&r.part, r.first, r.first + 1);
             r.part.drop(r.first);
+            if (r.part.len() == r.first) r.read -= rg_read;
         }
         try stretches.add(r.part.a, now);
     }

@@ -973,9 +973,6 @@ const Group = struct {
         fn takeRuns(w: *Worker, keys: []const c.Column, brought: Brought, input: c.Tile) !usize {
             const s = w.shared;
             const stretches = &s.stretches.?;
-            // To count at the place of a code takes less. But it doesn't say which keys came, so then none can be left out.
-            if (s.plan.having == null) if (w.codes) |*codes| if (codes.only_counts and keys[0].data == .dictionary)
-                stretches.over.store(true, .monotonic);
             if (stretches.over.load(.monotonic)) return 0;
             if (w.runs == null) w.runs = .{ .part = .init(s.lease.allocator, &s.layout) };
             const runs = &w.runs.?;
@@ -995,7 +992,11 @@ const Group = struct {
             var buffer: [rows.block]u32 = undefined;
             while (true) {
                 const first = from;
-                const lanes = rows.nextBlock(input, &from, &buffer) orelse return input.len;
+                const lanes = rows.nextBlock(input, &from, &buffer) orelse {
+                    runs.read += input.len;
+                    runs.rg_read += input.len;
+                    return input.len;
+                };
                 var room: [rows.block]u32 = undefined;
                 var new_room: [rows.block]u32 = undefined;
                 const groups = room[0..lanes.each.len];
@@ -1129,8 +1130,10 @@ const Group = struct {
             const s = w.shared;
             const few = s.plan.few orelse return false;
             if (w.judged) |last| if (last == .first or judged == .all) return false;
+            const by_runs = if (w.runs) |*r| r.read else 0;
             const groups: u64 = w.own.len();
-            if (groups >= 2 * w.doubled[1].made) w.doubled = .{ w.doubled[1], .{ .read = read, .made = groups } };
+            const own_read = if (by_runs == 0) read else @max(groups, read -| by_runs);
+            if (groups >= 2 * w.doubled[1].made) w.doubled = .{ w.doubled[1], .{ .read = own_read, .made = groups } };
             if (w.own.size() + w.own.texts.bytes <= most) return false;
             w.judged = judged;
             const all = if (s.plan.size) |size| size.rows else std.math.maxInt(u64);
@@ -1138,19 +1141,22 @@ const Group = struct {
             const made = groups *| s.layout.mostBytes() +| w.own.texts.bytes;
             const before = w.doubled[0];
             const own = all / s.workers.len;
+            const left = own -| read;
             // Those that it has made already have cost what they did.
             const coming: u64 = switch (judged) {
-                .first => std.math.lossyCast(u64, @as(u128, groups) * (own -| read) / @max(1, read)),
-                .all => groupsIn(own, read, groups, before.read, before.made) -| groups,
+                .first => std.math.lossyCast(u64, @as(u128, groups) * left / @max(1, own_read)),
+                .all => groupsIn(own_read +| left, own_read, groups, before.read, before.made) -| groups,
             };
             if (w.codes) |*codes| codes.settle(&w.own); // rows that are only counted
-            const saved = @as(u128, made) * (groups - w.stay(few, read, all)) / @max(1, groups);
+            const saved = @as(u128, made) * (groups - w.stay(few, own_read, all)) / @max(1, groups);
             if (saved *| coming / @max(1, groups) > @as(u128, own) * read_again) return true;
-            const in_all = groupsIn(all, read, groups, before.read, before.made);
+            const held_runs: u64 = if (w.runs) |*r| r.part.len() *| s.workers.len else 0;
+            const by_all_runs = by_runs *| s.workers.len;
+            const in_all = held_runs +| groupsIn(all -| by_all_runs, own_read, groups, before.read, before.made);
             if (@as(u128, made) * in_all / @max(1, groups) <= s.lease.bytes / 2) return false;
             // If footers leave far fewer rows, all their groups may take next to nothing. An eighth isn't worth another
             // read, and with more than that it can still turn out that few of them were needed.
-            const to_come = groupsIn(@min(all, s.coming), read, groups, before.read, before.made);
+            const to_come = held_runs +| groupsIn(@min(all, s.coming) -| by_all_runs, own_read, groups, before.read, before.made);
             return @as(u128, made) * to_come / @max(1, groups) > s.lease.bytes / 8;
         }
 
@@ -2133,11 +2139,15 @@ const Group = struct {
     /// What else can spare the workers' tables something, where no key has a bit.
     fn goByRunsOrCodes(s: *Group) !void {
         const plan, const lease, const workers = .{ s.plan, s.lease, s.workers.len };
-        // With fixed sizes a query needs the same at every limit, so nothing goes by how the rows lie. And if all rows may
-        // be read twice, that is decided by the groups in a worker's table.
+        const only_counts = for (plan.totals) |total| {
+            if (total.keep != .count or total.arg != null or total.filter != null) break false;
+        } else true;
+        // With fixed sizes a query needs the same at every limit, so nothing goes by how the rows lie. Beside
+        // `GroupPlan.few`, only pure row counts go by runs: payload totals are cheaper to skip in a two-pass read than
+        // to materialize for every group.
         if (plan.apart) |most| if (s.sizes.lists != null and s.layout.distinct.len == 0 and s.layout.hashed and
-            s.layout.keys[0].lane == .int and s.cells == null and plan.few == null and plan.purpose == .answers and
-            plan.order != .kept and !lease.least and s.runsFit(most))
+            s.layout.keys[0].lane == .int and s.cells == null and (plan.few == null or only_counts) and
+            plan.purpose == .answers and plan.order != .kept and !lease.least and s.runsFit(most))
         {
             s.stretches = .{};
             for (s.workers) |*w| w.stage = .end_runs;
@@ -2151,9 +2161,7 @@ const Group = struct {
                 .rows = std.math.lossyCast(usize, size.rows / workers),
                 .alike = std.math.lossyCast(usize, size.rows / @max(1, size.segments)),
             };
-            w.codes.?.only_counts = for (plan.totals) |total| {
-                if (total.keep != .count or total.arg != null or total.filter != null) break false;
-            } else true;
+            w.codes.?.only_counts = only_counts;
         };
     }
 

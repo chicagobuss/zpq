@@ -61,6 +61,7 @@ pub const About = struct {
         var arena: std.heap.ArenaAllocator = .init(s.brief);
         defer arena.deinit();
         var sum: Sum = .{};
+        defer sum.own.deinit(s.brief);
         var told: Told = .{};
         for (s.files) |f| {
             const footer = switch (f.format) {
@@ -73,7 +74,7 @@ pub const About = struct {
                 // To keep its blocks it would make one of them, and nobody would hear that the limit had no room for that.
                 _ = arena.reset(.free_all);
                 const rg = try footer.kept.groupIn(table, arena.allocator(), footer.meta, n, &.{id});
-                try sum.add(footer.meta, &rg, id, s.source.schema[id]);
+                try sum.add(s.brief, footer.meta, &rg, id, s.source.schema[id]);
                 if (s.source.trusted) try told.add(footer.meta, &rg, id, s.source.schema[id]);
             }
         }
@@ -196,14 +197,23 @@ const Told = struct {
     }
 };
 
-/// What all row groups together say about one column. None of them has to stay for the next one.
+/// What all row groups together say about one column. None of them has to stay for the next one, but for its bounds.
 pub const Sum = struct {
     nulls: ?u64 = 0,
     texts: ?u64 = 0,
     room: ?u64 = 0,
     bounds: Bounds = .none,
+    /// The bounds of each row group, if it is a column of whole numbers.
+    own: std.ArrayList([2]i64) = .empty,
 
-    pub fn add(s: *Sum, m: *const schema.FileMetaData, rg: *const schema.RowGroup, id: usize, field: C.Field) !void {
+    pub fn add(
+        s: *Sum,
+        a: A,
+        m: *const schema.FileMetaData,
+        rg: *const schema.RowGroup,
+        id: usize,
+        field: C.Field,
+    ) !void {
         const one = chunk(m, rg, id, field) orelse return error.BadMetadata;
         if (rg.num_rows == 0) return;
         const missing = one.nulls;
@@ -212,11 +222,13 @@ pub const Sum = struct {
         if (missing == @as(u64, @intCast(rg.num_rows))) return;
         s.texts = both(s.texts, one.texts);
         s.room = both(s.room, roomIn(m, &rg.columns.items[id].meta_data.?));
-        s.bounds.widen(if (one.bounds) |bounds| switch (bounds) {
+        const own: ?[2]i128 = if (one.bounds) |bounds| switch (bounds) {
             .int => |b| .{ b.lower.?, b.upper.? },
             .wide => |b| .{ b.lower.?, b.upper.? },
             .double, .bytes => null,
-        } else null);
+        } else null;
+        s.bounds.widen(own);
+        if (own != null and field.lane() == .int) try s.own.append(a, .{ @intCast(own.?[0]), @intCast(own.?[1]) });
     }
 
     pub fn finish(s: *const Sum, lane: C.Lane, rows: u64) C.ColumnFacts {
@@ -230,7 +242,20 @@ pub const Sum = struct {
                 .lo = @intCast(bounds.?[0]),
                 .hi = @intCast(bounds.?[1]),
             },
+            .apart = lane == .int and bounds != null and areApart(s.own.items),
         };
+    }
+
+    /// Whether no two have more in common than an end. Sorts them.
+    fn areApart(all: [][2]i64) bool {
+        std.mem.sort([2]i64, all, {}, struct {
+            fn before(_: void, x: [2]i64, y: [2]i64) bool {
+                return if (x[0] == y[0]) x[1] < y[1] else x[0] < y[0];
+            }
+        }.before);
+        return for (all[0..all.len -| 1], all[@min(1, all.len)..]) |x, y| {
+            if (y[0] < x[1]) break false;
+        } else true;
     }
 };
 
@@ -422,4 +447,23 @@ fn distinct(lane: C.Lane, bounds: ?[2]i128, present: u64) u64 {
     const b = bounds orelse return present;
     const span: u128 = @bitCast(b[1] -% b[0]);
     return @min(std.math.lossyCast(u64, span) +| 1, present);
+}
+
+test "facts: row groups are apart if no two have more in common than an end, whatever lies between them" {
+    const t = std.testing;
+    const Case = struct { bool, []const [2]i64 };
+    for ([_]Case{
+        .{ true, &.{} },
+        .{ true, &.{.{ 1, 9 }} },
+        .{ true, &.{ .{ 5, 9 }, .{ 1, 5 }, .{ 5, 5 }, .{ 5, 5 } } },
+        .{ true, &.{ .{ std.math.minInt(i64), -1 }, .{ 0, std.math.maxInt(i64) } } },
+        // The gap is wider than what they have in common.
+        .{ false, &.{ .{ 1, 10 }, .{ 9, 20 }, .{ 1000, 1001 } } },
+        .{ false, &.{ .{ 1, 10 }, .{ 1, 10 }, .{ 1000, 1001 } } },
+        .{ false, &.{ .{ 1, 10 }, .{ 3, 3 } } },
+    }) |case| {
+        var room: [4][2]i64 = undefined;
+        @memcpy(room[0..case[1].len], case[1]);
+        try t.expectEqual(case[0], Sum.areApart(room[0..case[1].len]));
+    }
 }

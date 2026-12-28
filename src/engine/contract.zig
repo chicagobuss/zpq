@@ -237,6 +237,8 @@ pub const ColumnFacts = struct {
     texts: ?u64 = null,
     /// Of a column of whole numbers. The values may lie closer together.
     bounds: ?KeysPlan.Span = null,
+    /// The same, and by them each row group has numbers of its own. It may share its lowest and highest with others.
+    apart: bool = false,
     /// Null unless the source is trusted.
     told: ?Told = null,
 
@@ -871,6 +873,9 @@ pub const GroupPlan = struct {
     /// If the read before it has `ReadPlan.counts`: the slot of that read which each total is about, or null for one that
     /// counts all rows. Otherwise empty, and the step takes no `Counted`.
     counts: []const ?usize = &.{},
+    /// Set if each row group has keys of its own, as far as the footers know: how many there are at most. Then it's worth
+    /// a look whether its rows are sorted by them.
+    apart: ?u64 = null,
     /// Whether the values of DISTINCT calls had better wait with their rows until all of a group are there. Otherwise
     /// each goes to a set at once. That is quicker only for few groups, if most rows have a value that was there shortly
     /// before.

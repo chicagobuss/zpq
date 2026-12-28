@@ -1139,6 +1139,7 @@ const Planner = struct {
                     if (program) |one| p.askForCodes(from, under, one);
                 };
                 plan.size = p.sizeOf(from);
+                plan.apart = try p.keysApart(under, by);
                 if (!p.fixed) plan.values_wait = try p.valuesWait(under, f.grouping, cells != null);
                 if (!p.fixed or p.fixed_bits) for (plan.totals, 0..) |total, n| {
                     if (total.distinct != .int) continue;
@@ -1594,6 +1595,14 @@ const Planner = struct {
         if (span.lo > span.hi) return null;
         const bytes = @as(u64, @bitCast(span.hi -% span.lo)) / 8;
         return if (bytes <= @max(1 << 20, rows)) span else null;
+    }
+
+    /// See `GroupPlan.apart`.
+    fn keysApart(p: *const Planner, under: c.RelationId, keys: []const c.ProgramId) !?u64 {
+        if (p.scan_all or p.fixed or keys.len != 1) return null;
+        const facts, const column = p.storedAs(under, keys[0]) orelse return null;
+        const its = try facts.column(.of(column));
+        return if (its.apart) its.distinct_upper else null;
     }
 
     fn arm(p: *Planner, from: c.StepId) ![]Draft {

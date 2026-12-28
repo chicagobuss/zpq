@@ -347,7 +347,8 @@ test "engine read: facts cover all files, and what one row group leaves open sta
     const from = struct {
         fn from(metas: []const schema.FileMetaData, n: u64) !C.ColumnFacts {
             var sum: @import("facts.zig").Sum = .{};
-            for (metas) |*meta| for (meta.row_groups.items) |*rg| try sum.add(meta, rg, 0, doubles[0]);
+            for (metas) |*meta| for (meta.row_groups.items) |*rg|
+                try sum.add(t.failing_allocator, meta, rg, 0, doubles[0]);
             return sum.finish(.double, n);
         }
     }.from;

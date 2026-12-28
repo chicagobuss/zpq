@@ -132,6 +132,15 @@ pub fn reached(path: shapes.Path) Reached {
             ,
             .rows = 1500,
         } },
+        .group_left_out => .{ .by = .{
+            .sql = "SELECT o_orderkey, sum(o_custkey) AS s FROM " ++ T ++
+                "orders.parquet' GROUP BY o_orderkey HAVING sum(o_custkey) > 159 ORDER BY o_orderkey LIMIT 2",
+            .answer =
+            \\{"o_orderkey":147,"s":160}
+            \\{"o_orderkey":307,"s":160}
+            ,
+            .rows = 1000,
+        } },
         .group_counted => .{
             .by = .{
                 // Without a WHERE on another column the dictionary alone would say it.

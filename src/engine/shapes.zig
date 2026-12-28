@@ -384,6 +384,7 @@ pub const Path = enum {
     group_by_pair,
     group_by_enough,
     group_by_run,
+    group_left_out,
     group_counted,
     group_count_bits,
     group_counted_in_grid,

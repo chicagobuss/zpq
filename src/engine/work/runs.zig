@@ -29,6 +29,10 @@ pub const Stretches = struct {
     /// Whether no row comes this way any more, because two have more in common than an end, or because some rows went
     /// by without saying what keys they have. The groups that are there aren't whole then.
     over: std.atomic.Value(bool) = .init(false),
+    /// Whether a group was left out before all rows were there (`GroupPlan.having`). Another row can only belong to it if
+    /// it's over. Both together, and the proof has failed.
+    left_out: std.atomic.Value(bool) = .init(false),
+
     pub fn deinit(s: *Stretches, a: std.mem.Allocator) void {
         s.all.deinit(a);
     }

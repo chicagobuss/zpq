@@ -949,14 +949,14 @@ const Group = struct {
         fn takeRuns(w: *Worker, keys: []const c.Column, brought: Brought, input: c.Tile) !usize {
             const s = w.shared;
             const stretches = &s.stretches.?;
-            // To count at the place of a code takes less.
-            if (w.codes) |*codes| if (codes.only_counts and keys[0].data == .dictionary)
+            // To count at the place of a code takes less. But it doesn't say which keys came, so then none can be left out.
+            if (s.plan.having == null) if (w.codes) |*codes| if (codes.only_counts and keys[0].data == .dictionary)
                 stretches.over.store(true, .monotonic);
             if (stretches.over.load(.monotonic)) return 0;
             if (w.runs == null) w.runs = .{ .part = .init(s.lease.allocator, &s.layout) };
             const runs = &w.runs.?;
             if (runs.segment != input.segment) {
-                try runs.end(stretches, &w.own);
+                try w.endRun(runs);
                 runs.segment = input.segment;
                 runs.way = if (runs.failed) .note else .find;
             }
@@ -988,6 +988,46 @@ const Group = struct {
                 try s.foldBlock(&runs.part, groups, lanes, brought);
                 mark(.group_by_run, lanes.each.len);
             }
+        }
+
+        /// No more rows come of the row group at hand. So all of its groups but the first and the last are complete, and
+        /// those that nobody wants go at once.
+        fn endRun(w: *Worker, runs: *Runs) !void {
+            const s = w.shared;
+            const stretches = &s.stretches.?;
+            const found = runs.way == .find;
+            try runs.end(stretches, &w.own);
+            const having = s.plan.having orelse return;
+            const part = &runs.part;
+            if (!found or part.len() <= runs.first or stretches.over.load(.monotonic)) return;
+            var arena: std.heap.ArenaAllocator = .init(s.lease.allocator);
+            defer arena.deinit();
+            const before = part.len();
+            var left = before;
+            // From the end, as the last group takes the place of one that goes. If there is no room to ask, they stay.
+            while (left > runs.first) {
+                _ = arena.reset(.retain_capacity);
+                const a = arena.allocator();
+                const n = @min(left - runs.first, c.Lease.least_rows);
+                left -= n;
+                const input = part.tile(a, s.parts.schema, left, n) catch |err|
+                    if (err == error.OutOfMemory) break else return err;
+                const wanted = s.evaluator.eval(having, input, .{ .allocator = a, .bytes = s.lease.bytes }) catch |err|
+                    if (err == error.OutOfMemory) break else return err;
+                var keep: [(c.Lease.least_rows + 63) / 64]u64 = undefined;
+                const any = try passing(keep[0 .. (n + 63) / 64], wanted, input);
+                const there = part.len();
+                var i = n;
+                while (i > 0) {
+                    i -= 1;
+                    if (!any or !c.isSet(&keep, i)) part.drop(left + i);
+                }
+                // The reader asks once more about all that stay. Measured, that is only worth it if three quarters go.
+                if (there - part.len() < n - n / 4) break;
+            }
+            if (part.len() == before) return;
+            stretches.left_out.store(true, .monotonic);
+            mark(.group_left_out, before - part.len());
         }
 
         /// The rows from `first` on find their groups among this worker's own, as long as there is room for those.
@@ -1934,10 +1974,13 @@ const Group = struct {
                     w.stage = .sort;
                 },
                 .end_runs => {
-                    if (w.runs) |*runs| try runs.end(&s.stretches.?, &w.own);
+                    if (w.runs) |*runs| try w.endRun(runs);
                     w.stage = .quit_runs;
                 },
                 .quit_runs => {
+                    const stretches = &s.stretches.?;
+                    if (stretches.over.load(.monotonic) and stretches.left_out.load(.monotonic))
+                        return .{ .not_proven = .proof };
                     if (!s.runsAreWhole()) try w.quitRuns();
                     w.stage = .sort;
                 },

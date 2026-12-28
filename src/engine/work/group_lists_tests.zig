@@ -562,6 +562,105 @@ test "where there is room for all rows by the hashes of their keys, there is roo
     };
 }
 
+/// Every eighth key passes. Of another eighth nobody knows, so those don't.
+const some_keys: c.Evaluator = .{ .ctx = "", .evaluate = struct {
+    fn evaluate(ctx: *const anyopaque, id: c.ProgramId, input: c.Tile, lease: c.Lease) !c.Column {
+        if (id != asks) return evaluator.evaluate(ctx, id, input, lease);
+        const yes = try lease.allocator.alloc(bool, input.len);
+        const valid = try lease.allocator.alloc(u64, (input.len + 63) / 64);
+        @memset(valid, 0);
+        for (yes, 0..) |*y, i| {
+            const key = rows.value(input.columns[0], i).?.int;
+            y.* = @mod(key, 4) == 0;
+            if (@mod(key, 8) != 4) valid[i / 64] |= @as(u64, 1) << @intCast(i % 64);
+        }
+        return .{ .valid = valid, .data = .{ .boolean = yes } };
+    }
+}.evaluate };
+const asks: c.ProgramId = .of(99);
+
+test "groups that nobody wants go at the end of a run, unless a later row group can have more of their rows" {
+    const len = 1 << 16;
+    const segments = 16;
+    const each = len / segments;
+    const at_once = 1024;
+    // The last row group has its own keys, or those of the first one, whatever the footers say. If they aren't sorted, its
+    // rows go by their hashes, and still have to prove that they belong to no group that has gone.
+    for ([_]enum { own, again, again_unsorted }{ .own, .again, .again_unsorted }) |last| {
+        for ([_]usize{ 1, 3 }) |workers| {
+            errdefer std.debug.print("{t}, {d} workers\n", .{ last, workers });
+            const step: c.Step = .{ .relation = .of(0), .inputs = &.{}, .schema = &.{ fields[0], answers[0] }, .op = .{ .group = .{
+                .keys = &.{.of(0)},
+                .totals = &.{.{ .keep = .count }},
+                .order = .any,
+                .apart = len / 3 + 1,
+                .having = asks,
+                .size = .{ .rows = len, .segments = segments },
+            } } };
+            const lease: c.Lease = .{ .allocator = t.allocator, .bytes = 1 << 20 };
+            shapes.forget();
+            const running = try group.startWith(step, &.{}, lease, workers, some_keys, .{
+                .own = 16 << 10,
+                .lists = waitingLists(32, 1 << 30),
+                .all = .{ .waiting = 0, .as_groups = 1 << 30 },
+                .cache = 1 << 20,
+                .look = 512,
+            });
+            defer running.deinit(running.ctx);
+            for (0..segments) |segment| for (0..each / at_once) |n| {
+                var ints: [at_once]i64 = undefined;
+                const is_last = segment == segments - 1;
+                const from = if (last != .own and is_last) 0 else segment;
+                for (&ints, from * each + n * at_once..) |*x, i| x.* = @intCast(i / 3);
+                if (last == .again_unsorted and is_last) std.mem.reverse(i64, &ints);
+                const worker = running.worker(running.ctx, segment % workers);
+                _ = try worker.tile(worker.ctx, .{
+                    .columns = &.{.{ .data = .{ .int = &ints } }},
+                    .len = at_once,
+                    .segment = segment,
+                    .first = n * at_once,
+                });
+            };
+            var not_proven = false;
+            var more = true;
+            while (more) {
+                more = false;
+                for (0..workers) |n| {
+                    const worker = running.worker(running.ctx, n);
+                    switch (try worker.drain(worker.ctx)) {
+                        .again => more = true,
+                        .not_proven => not_proven = true,
+                        .done => {},
+                    }
+                }
+                if (not_proven) break;
+            }
+            try t.expect(shapes.rowsBy(.group_left_out) > 0);
+            try t.expectEqual(last == .again_unsorted, shapes.rowsBy(.group_by_run) < len);
+            try t.expectEqual(last != .own, not_proven);
+            if (last != .own) continue;
+            const outcome = try running.seal(running.ctx);
+            const reader = try stored.open(outcome.sealed, lease, 1);
+            defer reader.deinit();
+            var wanted: usize = 0;
+            var found: usize = 0;
+            var n: usize = 0;
+            while (try reader.segment(0, n)) : (n += 1) while (try reader.nextTile(0, .{})) |one| {
+                const columns = one.offer.tile.columns;
+                for (0..one.offer.tile.len) |i| {
+                    const key = rows.value(columns[0], i).?.int;
+                    found += 1;
+                    wanted += @intFromBool(@mod(key, 8) == 0);
+                    try t.expectEqual(@min(3, len - 3 * key), rows.value(columns[1], i).?.int);
+                }
+            };
+            const all = (len + 2) / 3;
+            try t.expectEqual((all + 7) / 8, wanted);
+            try t.expect(found < all);
+        }
+    }
+}
+
 /// The same input, and calls that take each value of a group once. As many as `totals`, so that `Model` has room.
 const distinct_totals: *const [totals.len]c.Total = &.{
     .{ .keep = .count, .arg = v, .distinct = .int },

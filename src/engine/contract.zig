@@ -876,6 +876,10 @@ pub const GroupPlan = struct {
     /// Set if each row group has keys of its own, as far as the footers know: how many there are at most. Then it's worth
     /// a look whether its rows are sorted by them.
     apart: ?u64 = null,
+    /// What the only reader asks of a group, over the step's own columns. Groups that don't pass may be left out, but
+    /// needn't be: the reader asks all the same. Neither this nor any answer can fail. Only if a failed proof leads
+    /// elsewhere, since a footer that lies can bring back the key of a group that was left out.
+    having: ?ProgramId = null,
     /// Whether the values of DISTINCT calls had better wait with their rows until all of a group are there. Otherwise
     /// each goes to a set at once. That is quicker only for few groups, if most rows have a value that was there shortly
     /// before.

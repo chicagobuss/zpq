@@ -24,7 +24,8 @@
   `EXISTS` that no row of `a` passed, zpq gave an empty result. Now it reports the error. It also does if `a.k` is NULL
   in every row, which gave an empty result even without another join.
 - `regexp_replace`, `regexp_extract` and `regexp_matches` with a pattern like `^https?://([^/]+)/.*$` take less time.
-- `GROUP BY` takes much less time where a file is sorted by the key, as TPC-H's `lineitem` is by `l_orderkey`.
+- `GROUP BY` takes much less time where a file is sorted by the key, as TPC-H's `lineitem` is by `l_orderkey`. If `HAVING`
+  leaves few of these groups, it also takes much less memory.
 - `MIN` and `MAX` of longer texts take less time if there are many groups.
 - `count(DISTINCT x)` within many groups takes less time if the rows are numbers or short texts, and less time and memory
   if one key, for example NULL, makes up a large part of the rows.

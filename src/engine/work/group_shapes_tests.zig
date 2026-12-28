@@ -265,6 +265,7 @@ test "engine group: the groups are the same in whatever way tiles say the rows, 
             // What becomes of rows that wait doesn't go by the tile they came in. `group_lists_tests.zig` has more.
             .group_begins_lists,
             .group_by_run,
+            .group_left_out,
             .group_gives_rows,
             .group_all_wait,
             .group_sets_aside,

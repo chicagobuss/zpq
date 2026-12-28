@@ -11,6 +11,11 @@ pub fn check(attempts: []const c.Attempt, programs: *const Programs) void {
             "invalid plan in attempt {d}, step {d} ({t}), producer {?d}: {t}",
             .{ i, v.reader.index(), attempt.steps[v.reader.index()].op, v.producer, err },
         );
+        for (attempt.steps) |step| if (step.op == .group and step.op.group.having != null) {
+            for (attempt.edges) |edge| {
+                if (edge.reason == .proof) break;
+            } else std.debug.panic("attempt {d} leaves groups out and has nowhere to go if one comes back", .{i});
+        };
     }
 }
 

@@ -1461,7 +1461,11 @@ pub fn start(
         made += 1;
     }
     s.workers = list;
-    return stage.running(SortStore, s);
+    var running = stage.running(SortStore, s);
+    // With keys each worker has the best rows of all it has seen, and no segment waits for those before it. Only where the
+    // read goes best first does one, and then the driver doesn't go by this.
+    running.can_run_ahead = plan.keys.len > 0;
+    return running;
 }
 
 // ---------------------------------------------------------------------------
@@ -1663,6 +1667,13 @@ test "sort: bounded top-N keeps memory tiny over 100k rows with ties across segm
     };
     const st = try start(step, &.{}, .{ .allocator = tracked.allocator(), .bytes = 1 << 20 }, 2, col_eval);
     defer st.deinit(st.ctx);
+    // So it takes no more however far some segment is behind, which the driver has to know. Without keys, rows wait.
+    try std.testing.expect(st.can_run_ahead);
+    var plain = step;
+    plain.op.sort.keys = &.{};
+    const in_turn = try start(plain, &.{}, .{ .allocator = tracked.allocator(), .bytes = 1 << 20 }, 2, col_eval);
+    defer in_turn.deinit(in_turn.ctx);
+    try std.testing.expect(!in_turn.can_run_ahead);
 
     // 100,000 rows (400 tiles x 250) with 64-byte text payloads (~8 MB raw if kept whole).
     // Equal top keys (k = 99999) appear in segments 10, 50, 200 (fed out of order).

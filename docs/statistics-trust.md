@@ -56,7 +56,10 @@ and text bounds may be cut short. One by one:
   of its column with other rows. This is on by default and off with `--scan-all`, or with `scan_all` in a request to
   Lambda or libzpq, where it also holds for the workers of a fan-out.
 - **Dictionaries.** If every page of a column uses the dictionary, zpq skips the row group when no value in it can match.
-  `--scan-all` tests the rows instead.
+  `SELECT DISTINCT`, `count(DISTINCT column)` and `GROUP BY` without aggregates also skip it if they have all of its
+  values already. That every page uses the dictionary is what the footer's `encoding_stats` say, or its list of
+  encodings if there are none. If that is false, matching rows or distinct values can be missing, and which ones can
+  depend on `-j`. `--scan-all` reads the rows instead.
 - **`UPDATE`** uses footer statistics, Bloom filters and dictionaries to find its rows, but never the page index. False
   statistics can make it miss a matching row or change one that doesn't match. With `--scan-all` it uses none of them.
 

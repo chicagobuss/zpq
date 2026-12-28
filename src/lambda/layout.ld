@@ -268,7 +268,7 @@ SECTIONS {
     *libssl.a:*tls_record.o(.text)
     *(".text.compiler_rt.memmove.memmoveFast" ".text..Lcompiler_rt.memmove.memmoveFast")
     *(".text._ZNSt3__110unique_ptrI10buf_mem_stN4bssl8internal7DeleterEE5resetB8ne210100EPS1_" ".text..L_ZNSt3__110unique_ptrI10buf_mem_stN4bssl8internal7DeleterEE5resetB8ne210100EPS1_")
-    *libssl.a:*ssl_buffer.o(.text)
+    *ssl_buffer.o(.text .text.*)
     *(".text.tls_client.TlsClient.processOutgoing" ".text..Ltls_client.TlsClient.processOutgoing")
     *(".text.io.tls.writeAllBy" ".text..Lio.tls.writeAllBy")
     *(".text.setsockopt" ".text..Lsetsockopt")

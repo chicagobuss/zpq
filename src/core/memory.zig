@@ -337,10 +337,11 @@ fn miFree(_: *anyopaque, memory: []u8, _: std.mem.Alignment, _: usize) void {
 /// BoringSSL's allocations in a musl release build, through the hooks its `crypto/mem.cc` declares weak. Without them
 /// they reach static musl's `malloc`, which is Zig's `SmpAllocator`: its lock spins without yielding, so with more
 /// threads opening connections than CPUs, one descheduled while it held the lock left the others burning their time
-/// slices, and a fan-out coordinator sent nothing for up to a second. BoringSSL's record buffers and `std.Thread`'s
-/// spawn call libc's `malloc` directly and still go there; alone, they seldom meet. mimalloc keeps pages per thread,
-/// which costs about 0.11 MB for each open connection (measured to 192). The hooks replace BoringSSL's own wiping of
-/// freed blocks, so `free` wipes keys and plaintext.
+/// slices, and a fan-out coordinator sent nothing for up to a second. BoringSSL's record buffers call `malloc` directly,
+/// so vendor/boring_tls/build.zig points them at mimalloc (`mimalloc-records`): with 256 connections on a Lambda's two
+/// CPUs, a coordinator's first call spent 99% of its CPU time, 8 to 12 s, waiting for that lock. `std.Thread`'s spawn
+/// still goes there. mimalloc keeps pages per thread, which costs about 0.11 MB for each open connection (measured to
+/// 192). The hooks replace BoringSSL's own wiping of freed blocks, so `free` wipes keys and plaintext.
 const tls_heap = struct {
     fn alloc(size: usize) callconv(.c) ?*anyopaque {
         return mi_malloc(size);
@@ -385,6 +386,19 @@ test "BoringSSL allocates from mimalloc in a musl release build, and a freed blo
         if (block.* == @as(?*anyopaque, first)) break;
     } else return error.BlockNotReused;
     try std.testing.expect(std.mem.allEqual(u8, first[2 * @sizeOf(usize) .. size], 0));
+}
+
+test "TLS record buffers come from mimalloc in a musl release build" {
+    if (comptime !use_mimalloc) return;
+    // `bssl::SSLBuffer` of BoringSSL's ssl/internal.h: its first field points to the memory.
+    const buffer = struct {
+        extern fn _ZN4bssl9SSLBuffer9EnsureCapEmm(self: *[4]usize, header_len: usize, cap: usize) bool;
+        extern fn _ZN4bssl9SSLBuffer5ClearEv(self: *[4]usize) void;
+    };
+    var record: [4]usize = @splat(0);
+    try std.testing.expect(buffer._ZN4bssl9SSLBuffer9EnsureCapEmm(&record, 5, 16_709));
+    defer buffer._ZN4bssl9SSLBuffer5ClearEv(&record);
+    try std.testing.expect(mi_is_in_heap_region(@ptrFromInt(record[0])));
 }
 
 fn ownHeap(mode: @TypeOf(builtin.mode), abi: std.Target.Abi, link_libc: bool, single_threaded: bool) bool {

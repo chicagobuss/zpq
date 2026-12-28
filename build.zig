@@ -1302,6 +1302,7 @@ const CoreDeps = struct {
                 .optimize = optimize,
                 .@"fetch-prebuilt" = fetch_prebuilt,
                 .@"source-build" = boringssl_from_source,
+                .@"mimalloc-records" = !shared and usesMimalloc(target, optimize),
             }).module("boring_tls"),
             .snappy = if (target.result.os.tag == .wasi) wasmSnappy(b, target, optimize) else b.dependency("snappy", .{
                 .target = target,

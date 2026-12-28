@@ -32,6 +32,13 @@ pub fn build(b: *std.Build) !void {
         "Compile BoringSSL from source, position-independent (for shared libraries), instead of linking prebuilts",
     ) orelse false;
 
+    // BoringSSL allocates the buffer of each TLS record with plain `malloc`, past its own hooks (`OPENSSL_memory_alloc`).
+    const mimalloc_records = b.option(
+        bool,
+        "mimalloc-records",
+        "Take TLS record buffers from mimalloc, which the program has to link, instead of malloc",
+    ) orelse false;
+
     // BoringSSL source dep — the public C headers, and the sources when `source_build`.
     const boringssl_dep = b.dependency("boringssl", .{});
 
@@ -148,6 +155,17 @@ pub fn build(b: *std.Build) !void {
                 "-fvisibility-global-new-delete=force-hidden",
             } });
         }
+        // The one file that allocates and frees those buffers. It defines all that libssl.a's ssl_buffer.o does, so the
+        // linker leaves that one out.
+        if (mimalloc_records) boring_tls_mod.addCSourceFile(.{ .file = boringssl_dep.path("ssl/ssl_buffer.cc"), .flags = &.{
+            "-std=c++17",
+            "-fno-exceptions",
+            "-fno-rtti",
+            "-DBORINGSSL_IMPLEMENTATION",
+            "-Dmalloc=mi_malloc",
+            "-Dfree=mi_free",
+            try filePrefixMap(b, boringssl_dep),
+        } });
         for (lib_paths) |path| boring_tls_mod.addObjectFile(path);
     }
     boring_tls_mod.linkSystemLibrary("c++", .{});
@@ -157,6 +175,12 @@ pub fn build(b: *std.Build) !void {
 /// C++ flags (no exceptions or RTTI). `.prebuilt`, for the macOS archives prebuilt.sha256 pins: the flags they were
 /// first built with (exceptions and RTTI on), plus hidden visibility, so an executable linking them exports nothing.
 const Recipe = enum { shared, prebuilt };
+
+/// What is published carries no path of the machine that built it: BoringSSL's error records name source files from the
+/// package root (__FILE__).
+fn filePrefixMap(b: *std.Build, dep: *std.Build.Dependency) ![]const u8 {
+    return b.fmt("-ffile-prefix-map={s}=boringssl", .{try dep.builder.root.toString(b.allocator)});
+}
 
 /// libcrypto and libssl compiled from `dep`'s sources as BoringSSL's own CMake build lists them (gen/sources.json),
 /// with hidden visibility. Every generated assembly file is compiled: each guards itself by architecture and object
@@ -182,9 +206,8 @@ fn sourceLibraries(
     };
     // _XOPEN_SOURCE alone hides the BSD types (u_int) Darwin's own headers use; _DARWIN_C_SOURCE brings them back.
     const os_flags: []const []const u8 = if (target.result.os.tag.isDarwin()) &.{"-D_DARWIN_C_SOURCE"} else &.{};
-    // The prebuilts are published, so they carry no path of the machine that built them: error records name source
-    // files from the package root (__FILE__), and they have no debug info, which a stripped release drops anyway.
-    const file_prefix_map = b.fmt("-ffile-prefix-map={s}=boringssl", .{try dep.builder.root.toString(b.allocator)});
+    // The prebuilts have no debug info, which a stripped release drops anyway.
+    const file_prefix_map = try filePrefixMap(b, dep);
     // Both recipes hide BoringSSL's symbols, as each goes into a binary that should export its own API alone:
     // OPENSSL_EXPORT is empty without BORINGSSL_SHARED_LIBRARY, so this hides all of them.
     const flags_c: []const []const u8 = switch (recipe) {

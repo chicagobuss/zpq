@@ -2352,6 +2352,81 @@ test "engine read: best-first and approximate first_rows reads hold at most wind
     }
 }
 
+test "engine read: S3 lets go of the row groups behind the last that matters, whole or page by page" {
+    const Remote = @import("remote.zig").Remote;
+    const io = @import("../../core/blocking.zig").io;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var f: Fixture = undefined;
+    // 16 row groups of 26 KB in small pages.
+    try f.serve("ci/fixtures/parquet/filtered_records_seams.parquet");
+    defer f.deinit();
+    const src = try read.describe(&f.transport, a, t.allocator, &f.endings, url);
+    const lease: C.Lease = .{ .allocator = t.allocator, .bytes = 64 << 20 };
+    var p: C.ReadPlan = .{
+        .source = .of(0),
+        .columns = &.{ .of(0), .of(1), .of(2) },
+        .best_first = .{ .column = .of(2), .direction = .asc, .nulls = .last },
+        .window = .{ .bytes = 16 << 20, .segments = 5, .jobs = 200, .part = 1000 },
+    };
+    for ([_]bool{ false, true }) |by_page| {
+        if (by_page) {
+            const r = try read.open(&f.transport, lease, src, p, 1, &.{}, none, .{});
+            defer r.deinit();
+            const its: *Remote = @ptrCast(@alignCast(r.ctx));
+            p.window.bytes = 4 * its.pieces[0].least;
+        }
+        const r = try read.open(&f.transport, lease, src, p, 3, &.{}, none, .{});
+        defer r.deinit();
+        const its: *Remote = @ptrCast(@alignCast(r.ctx));
+        try t.expectEqual(by_page, its.pieces[0].share != null);
+        const pump = try std.Thread.spawn(.{}, C.Reader.pump, .{r});
+        var joined = false;
+        defer if (!joined) {
+            r.close();
+            pump.join();
+        };
+        for (0..3) |n| try t.expect(try r.segment(n, n));
+        // Until some is there that no worker has come to.
+        for (0..2500) |_| {
+            its.lock.lockUncancelable(io);
+            const there = its.pieces[3].paid > 0;
+            its.lock.unlock(io);
+            if (there) break;
+            std.Io.sleep(t.io, .fromMilliseconds(2), .awake) catch {};
+        } else return error.NothingAhead;
+
+        r.vtable.until(r.ctx, 1);
+        r.vtable.until(r.ctx, 6); // too late to count
+        try t.expectEqual(null, try r.nextTile(2, .{}));
+        for (0..2) |n| {
+            var rows: usize = 0;
+            while (try r.nextTile(n, .{})) |one| rows += one.offer.tile.len;
+            try t.expectEqual(its.pieces[n].rows, rows);
+        }
+        std.Io.sleep(t.io, .fromMilliseconds(20), .awake) catch {};
+        r.close();
+        pump.join();
+        joined = true;
+        for (its.pieces) |*piece| try t.expectEqual(.gone, piece.state);
+        try t.expectEqual(0, its.held + its.paid + its.fed + its.unbegun + its.tiles);
+    }
+
+    // A worker that comes to one behind it doesn't have the others fetched, as it would where a LIMIT needs more.
+    p.window.bytes = 16 << 20;
+    p.best_first.?.wanted = 1;
+    const r = try read.open(&f.transport, lease, src, p, 2, &.{}, none, .{});
+    defer r.deinit();
+    defer r.close();
+    try t.expectEqual(C.Reader.Promising{ .segments = 1 }, r.promising);
+    const its: *Remote = @ptrCast(@alignCast(r.ctx));
+    r.vtable.until(r.ctx, 0);
+    try t.expect(try r.segment(1, 1));
+    try t.expectEqual(1, its.ahead);
+    try t.expectEqual(null, try r.nextTile(1, .{}));
+}
+
 test "engine read: filtered LIMIT holds at most window.segments after openAhead while still joining within it" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();

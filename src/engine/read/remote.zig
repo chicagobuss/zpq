@@ -184,6 +184,8 @@ pub const Remote = struct {
     /// The first piece that can't be had, and why. Workers take the pieces in order, so whoever gets as far as a later
     /// one has this one before it, and the query doesn't need the later one any more.
     failed: struct { n: usize = std.math.maxInt(usize), why: anyerror = error.Unexpected } = .{},
+    /// Nothing after this one is asked for any more. See `C.Reader.VTable.until`.
+    last: usize = std.math.maxInt(usize),
     /// Requests under way, pieces that hold part of the window, and how much of it they hold.
     requests: usize = 0,
     held: usize = 0,
@@ -231,6 +233,24 @@ pub const Remote = struct {
         r.closed = true;
         r.change.broadcast(io);
         r.work.broadcast(io);
+    }
+    fn until(ctx: *anyopaque, n: usize) void {
+        const r = get(ctx);
+        r.lock.lockUncancelable(io);
+        defer r.lock.unlock(io);
+        if (n >= r.last) return;
+        r.last = n;
+        // No worker comes to these any more. Whoever is in one lets go of it by itself.
+        for (r.pieces[@min(n + 1, r.pieces.len)..]) |*p| switch (p.state) {
+            .waiting, .coming, .here => if (!p.begun) r.drop(p),
+            .lent, .leaving, .gone, .failed => {},
+        };
+        r.change.broadcast(io);
+        r.work.broadcast(io);
+    }
+    /// Whether piece `n` may still be asked for.
+    fn isDue(r: *const Remote, n: usize) bool {
+        return n <= @min(r.failed.n, r.last);
     }
     fn changed(r: *Remote) void {
         r.change.broadcast(io);
@@ -642,13 +662,13 @@ pub const Remote = struct {
         var node = if (mine == null) r.loads.first else null;
         while (node) |one| : (node = one.next) {
             const load: *Load = @fieldParentPtr("node", one);
-            if (load.piece <= r.failed.n) return r.nextPart(load);
+            if (r.isDue(load.piece)) return r.nextPart(load);
         }
         while (r.front < r.pieces.len) : (r.front += 1) {
             const p = &r.pieces[r.front];
             if (p.state != .waiting and p.state != .coming) continue;
             if (p.state == .coming and (p.err != null or p.asked == p.bytes.len)) continue;
-            if (r.front > r.failed.n) return null;
+            if (!r.isDue(r.front)) return null;
             if (mine) |n| {
                 if (r.front != n) return null;
             } else if (r.front >= r.ahead) return null;
@@ -672,7 +692,7 @@ pub const Remote = struct {
                 {
                     r.front += 1;
                     while (r.front < r.pieces.len and r.pieces[r.front].state == .gone) r.front += 1;
-                    if (r.front >= r.pieces.len or r.front >= r.ahead or r.front > r.failed.n) break;
+                    if (r.front >= r.pieces.len or r.front >= r.ahead or !r.isDue(r.front)) break;
                     const other = &r.pieces[r.front];
                     if (other.file != p.file or other.state != .waiting or other.share != null) break;
                     if (other.spans.len == 0 or other.spans[0].len == 0 or other.spans[0].start != end) break;
@@ -868,7 +888,7 @@ pub const Remote = struct {
         }
         w.n = n;
         w.from = 0;
-        if (n >= r.ahead) r.openAhead(r.ahead);
+        if (n >= r.ahead and n <= r.last) r.openAhead(r.ahead);
         const p = &r.pieces[n];
         segments.count(p.footer_says, p.by_bloom, r.from_steps, id);
         if (id < r.from_steps.seen.len) {
@@ -912,8 +932,12 @@ pub const Remote = struct {
         defer r.lock.unlock(io);
         const p = &r.pieces[n];
         r.takeBack(w);
-        if (fb.stop or w.from == p.rows) r.leave(w, p) else r.begin(p);
-        while (!r.closed) switch (p.state) {
+        if (fb.stop or w.from == p.rows or n > r.last) r.leave(w, p) else r.begin(p);
+        // It may have become one that nobody needs while this worker waited.
+        while (!r.closed) if (n > r.last) {
+            r.leave(w, p);
+            break;
+        } else switch (p.state) {
             .gone, .leaving => break,
             .here => if (p.unsure != null) {
                 try r.decide(w, p);
@@ -954,7 +978,9 @@ pub const Remote = struct {
             if (r.claim(null)) |q| {
                 r.work.signal(io);
                 r.send(q);
-            } else if (r.fed == 0 and (r.unsure == 0 and r.front == r.pieces.len or r.front > r.failed.n)) {
+            } else if (r.fed == 0 and (r.front > r.failed.n or
+                r.unsure == 0 and (r.front == r.pieces.len or r.front > r.last)))
+            {
                 r.work.signal(io); // the next has nothing to do either
                 return;
             } else r.work.waitUncancelable(io, &r.lock);
@@ -964,6 +990,7 @@ pub const Remote = struct {
         .segment = segment,
         .nextTile = next,
         .pump = pump,
+        .until = until,
         .close = close,
         .deinit = deinit,
     };

@@ -77,7 +77,7 @@ pub fn look(c: *Coming) ?Look {
         c.next = begun;
         c.from = 0;
     }
-    const stop = @min(c.early.len, begun + @min(begun, reach * c.workers), c.last.load(.monotonic) +| 1);
+    const stop = @min(c.early.len, begun + @min(begun, reach * c.workers));
     return .{ .coming = c, .stop = if (begun <= c.promising) @min(stop, c.promising) else stop };
 }
 
@@ -86,7 +86,8 @@ pub const Look = struct {
     stop: usize,
 
     pub fn segment(l: Look) ?usize {
-        return if (l.coming.next < l.stop) l.coming.next else null;
+        const next = l.coming.next;
+        return if (next < l.stop and next <= l.coming.last.load(.monotonic)) next else null;
     }
 
     pub fn pass(l: Look) void {

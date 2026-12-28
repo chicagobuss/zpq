@@ -739,6 +739,7 @@ const Local = struct {
             .csv => return &.{},
         };
         const some: usize = @min(r.plan.sampled, begins.items.len / 2);
+        if (some == 0) return &.{};
         const pieces = try a.alloc(Piece, r.pieces.len);
         const places = try a.alloc(usize, r.pieces.len);
         const taken = try a.alloc(bool, r.pieces.len);

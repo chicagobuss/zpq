@@ -1561,6 +1561,8 @@ const Planner = struct {
         const some = p.rowsOf(base, .most) orelse return null;
         if (some / @max(1, p.segmentsOf(base)) > most) return null;
         if (join.kind == .inner and join.left_keys.len == 1 and !try p.liesIn(join, relation.inputs)) return null;
+        // `askHeld` can only ask by columns. Without that all right rows would be decoded.
+        if (try p.columnsIn(join.right_keys, null) == null) return null;
         return p.turnAll(id, base, &.{id}, most, false, .joined);
     }
 
@@ -1700,7 +1702,7 @@ const Planner = struct {
             for (its.op.read.cuts) |cut| if (cut == .column) try cuts.append(p.arena, cut);
             if (try facts.left(cuts.items)) |left| come = left.most;
             // Wherever as many rows lie next to each other as may be held, one of these is among them.
-            if (come > turn.most) its.op.read.sampled = @intCast(@max(16, come / turn.most + 1));
+            if (come > turn.most) its.op.read.sampled = @intCast(@max(16, come / turn.most +| 1));
         };
         turn.held = try p.phase(from, turn.base, &.{}, .{ .build = .{
             .keys = keys,

@@ -5,7 +5,9 @@ const std = @import("std");
 const c = @import("contract.zig");
 const claim = @import("read/best_tests.zig").claim;
 const files = @import("join_order_tests.zig");
+const metadata = @import("../core/parquet/metadata.zig");
 const query = @import("query.zig");
+const thrift = @import("../core/thrift.zig");
 const t = std.testing;
 
 const How = struct {
@@ -316,6 +318,49 @@ test "turned joins: what belongs to the held rows is held as well, and goes on w
         .{ .sql = "SELECT f.v, d.v AS b" ++ joined ++ "f.v <= 1000 LIMIT 3", .turned = 0 },
         .{ .sql = "SELECT f.v, e.v AS b FROM $f LEFT JOIN $e ON f.k = e.k WHERE f.v <= 100", .turned = 0 },
     }) |case| try check(a, &all, case);
+}
+
+test "turned joins: footers that claim far too many rows end in an error" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const all = try fortyGroups(a);
+    for ([_][]const u8{
+        "SELECT f.v, d.v AS b FROM $f, $d WHERE f.k = d.k AND f.v <= 1000",
+        "SELECT f.v, d.v AS b FROM $f LEFT JOIN $d ON f.k = d.k WHERE f.v <= 1000",
+        "SELECT f.k, f.v FROM $f WHERE EXISTS (SELECT 1 FROM $d WHERE d.k = f.k AND d.v <> f.v) AND f.v <= 1000",
+    }) |sql| for ([_][]const []const u8{ &.{"f"}, &.{"d"}, &.{ "f", "d" } }) |false_ones| {
+        errdefer std.debug.print("{s}, {d}\n", .{ sql, false_ones.len });
+        var dir: files.Files = try .init(all[0..2], sql);
+        defer dir.deinit();
+        for (false_ones) |name| dir.sql = try claimRows(a, &dir, name);
+        for ([_]usize{ 1, 16 }) |workers| for ([_]bool{ false, true }) |scan_all| {
+            if (run(a, dir.sql, .{ .workers = workers, .scan_all = scan_all })) |_| return error.TestUnexpectedResult else |_| {}
+        };
+    };
+}
+
+/// Three files in place of a table's one, and the query with their names. Each claims as many rows as a footer may. With
+/// one more it would be refused before there is a plan.
+fn claimRows(a: std.mem.Allocator, dir: *files.Files, name: []const u8) ![]const u8 {
+    const raw = try dir.tmp.dir.readFileAlloc(t.io, try std.fmt.allocPrint(a, "{s}.parquet", .{name}), a, .unlimited);
+    var meta = try metadata.open(a, raw);
+    const groups = meta.row_groups.items;
+    const each = @divTrunc(metadata.max_row_count, @as(i64, @intCast(groups.len)));
+    meta.num_rows = each * @as(i64, @intCast(groups.len));
+    for (groups) |*group| {
+        group.num_rows = each;
+        for (group.columns.items) |*chunk| chunk.meta_data.?.num_values = each;
+    }
+    var out: thrift.Writer = .init(a);
+    try meta.write(&out);
+    const kept = raw[0 .. raw.len - 8 - std.mem.readInt(u32, raw[raw.len - 8 ..][0..4], .little)];
+    var len: [4]u8 = undefined;
+    std.mem.writeInt(u32, &len, @intCast(out.bytes().len), .little);
+    const data = try std.mem.concat(a, u8, &.{ kept, out.bytes(), &len, "PAR1" });
+    for (0..3) |n| try dir.tmp.dir.writeFile(t.io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}-{d}.parquet", .{ name, n }), .data = data });
+    const one = try std.fmt.allocPrint(a, "/{s}.parquet", .{name});
+    return std.mem.replaceOwned(u8, a, dir.sql, one, try std.fmt.allocPrint(a, "/{s}-*.parquet", .{name}));
 }
 
 test "turned joins: with one row too many on the left the right side is held after all" {

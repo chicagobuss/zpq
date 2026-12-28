@@ -312,6 +312,32 @@ pub const Charged = struct {
     }
 };
 
+test "blocks in use and kept ones never take more pages than those in use did already" {
+    if (!page_store.works) return;
+    page_store.begin();
+    defer page_store.end();
+    const page = std.heap.pageSize();
+    const n = 256;
+    var budget: SharedBudget = .{ .limit = n * 8 * page };
+    var c: Charged = .{ .child = page_store.allocator, .budget = &budget };
+    var blocks: [n][]u8 = undefined;
+    var most: usize = 0;
+    // None of the first ones is long enough for the second ones, each of which leaves most of its last page empty.
+    for ([_][2]usize{ .{ n, 8 * page }, .{ n / 8 * 7, 8 * page + 1 }, .{ n, 8 * page } }) |phase| {
+        const count, const len = phase;
+        var pages: usize = 0;
+        for (blocks[0..count]) |*b| {
+            b.* = try c.allocator().alloc(u8, len);
+            pages += std.mem.alignForward(usize, len, page);
+            most = @max(most, pages);
+            try std.testing.expect(pages + page_store.keptBytes() <= most);
+        }
+        for (blocks[0..count]) |b| c.allocator().free(b);
+        try std.testing.expect(page_store.keptBytes() <= most);
+        try std.testing.expect(page_store.keptBytes() > 0);
+    }
+}
+
 test "Charged keeps what it holds itself only where that is asked for" {
     for ([_]bool{ false, true }) |knows| {
         var budget: SharedBudget = .{ .limit = 8 << 20 };

@@ -1,8 +1,9 @@
 //! Blocks of whole pages, and those that were freed, kept for whoever asks next. The system clears each page that it
 //! hands out, one page fault at a time, and takes them back while other threads wait. A kept one costs neither.
 //!
-//! What is kept is nobody's: a budget makes room for its draws here first (`makeRoom`), so together with what a query
-//! holds it is never more than the query held already at its most, or than may stay between queries (`idle`).
+//! What is kept is nobody's: a budget makes room for its draws here (`makeRoom`), so together with the pages that a
+//! query holds it is never more than the query held already at its most, or than may stay between queries (`idle`).
+//! Freeing a block changes nothing about that sum.
 //!
 //! A block is as long as was asked for, in whole pages, and a kept one that is longer is cut. So what is kept is known
 //! to the page. Kept blocks aren't cleared.
@@ -24,6 +25,8 @@ const Count = std.atomic.Value(usize);
 
 /// In bytes. Read with every draw of every budget, so it has a cache line of its own.
 var kept: Count align(std.atomic.cache_line) = .init(0);
+/// What the blocks in use take beyond what was asked for, up to whole pages. No budget knows of it.
+var padding: Count = .init(0);
 /// Queries that are running. While there is none, no more than `idle` is kept.
 var running: Count align(std.atomic.cache_line) = .init(0);
 /// So much may stay between queries: what all who called `keepMore` said.
@@ -148,9 +151,13 @@ threadlocal var own: ?usize = null;
 fn shardCount() usize {
     const n = shard_count.load(.monotonic);
     if (n > 0) return n;
-    const cpus = std.math.clamp(std.Thread.getCpuCount() catch 1, 1, most_shards);
-    shard_count.store(cpus, .monotonic);
-    return cpus;
+    return agreeOn(std.math.clamp(std.Thread.getCpuCount() catch 1, 1, most_shards));
+}
+
+/// Threads that may run on different processors count differently. The first count holds: with a smaller one later,
+/// nobody would look into the last shards any more.
+fn agreeOn(n: usize) usize {
+    return shard_count.cmpxchgStrong(0, n, .monotonic, .monotonic) orelse n;
 }
 
 fn ownShard(n: usize) usize {
@@ -256,12 +263,13 @@ noinline fn shrinkTo(most: usize) void {
 
 // ---- For budgets and queries ----
 
-/// A budget now has `used` bytes drawn, had `peak` at its most and may have `limit`: keep no more than fits beside it.
+/// A budget now has `used` bytes drawn, had `peak` at its most and may have `limit`: keep no more than fits beside it
+/// and the padding.
 pub inline fn makeRoom(used: usize, peak: usize, limit: usize) void {
     if (!works) return;
     const now = kept.load(.monotonic);
     if (now == 0) return;
-    const most = @min(limit, @max(peak, idle.load(.monotonic))) -| used;
+    const most = @min(limit, @max(peak, idle.load(.monotonic))) -| (used + padding.load(.monotonic));
     if (now > most) shrinkTo(most);
 }
 
@@ -276,9 +284,14 @@ pub fn end() void {
     if (running.fetchSub(1, .seq_cst) == 1) trim(idle.load(.monotonic));
 }
 
-/// So much more may stay between queries, until `keepLess` takes it back.
-pub fn keepMore(bytes: usize) void {
-    if (works) _ = idle.fetchAdd(bytes, .monotonic);
+/// So much more may stay between queries, until `keepLess` takes it back. An error if all together is no number.
+pub fn keepMore(bytes: usize) error{KeepMemoryTooLarge}!void {
+    if (!works) return;
+    var now = idle.load(.monotonic);
+    while (true) {
+        const all = std.math.add(usize, now, bytes) catch return error.KeepMemoryTooLarge;
+        now = idle.cmpxchgWeak(now, all, .monotonic, .monotonic) orelse return;
+    }
 }
 
 pub fn keepLess(bytes: usize) void {
@@ -324,11 +337,22 @@ fn trim(most: usize) void {
 // ---- The allocator ----
 
 fn alloc(_: *anyopaque, len: usize, alignment: std.mem.Alignment, _: usize) ?[*]u8 {
-    return take(len, alignment.toByteUnits()) orelse system.map(len, alignment);
+    const p = take(len, alignment.toByteUnits()) orelse system.map(len, alignment) orelse return null;
+    countPadding(0, len);
+    return p;
 }
 
 fn free(_: *anyopaque, memory: []u8, _: std.mem.Alignment, _: usize) void {
     release(whole(memory));
+    countPadding(memory.len, 0);
+}
+
+/// A block is now `after` bytes long instead of `before`.
+fn countPadding(before: usize, after: usize) void {
+    const page = std.heap.pageSize();
+    const more = (0 -% after) % page;
+    const less = (0 -% before) % page;
+    if (more != less) _ = padding.fetchAdd(more -% less, .monotonic);
 }
 
 fn whole(memory: []u8) []align(std.heap.page_size_min) u8 {
@@ -341,13 +365,16 @@ fn resize(_: *anyopaque, memory: []u8, _: std.mem.Alignment, len: usize, _: usiz
     const now = std.mem.alignForward(usize, len, std.heap.pageSize());
     if (now > all.len) return false;
     if (now < all.len) release(@alignCast(all[now..]));
+    countPadding(memory.len, len);
     return true;
 }
 
 fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, len: usize, ret: usize) ?[*]u8 {
     if (resize(ctx, memory, alignment, len, ret)) return memory.ptr;
     // Its pages move. A copy into a kept block would save the page faults of what is new, but it costs more than those.
-    return system.realloc(memory, alignment, len, true);
+    const p = system.realloc(memory, alignment, len, true) orelse return null;
+    countPadding(memory.len, len);
+    return p;
 }
 
 // ---- Tests ----
@@ -356,12 +383,13 @@ const testing = std.testing;
 
 /// As if a query ran in a process that keeps `most`, and at the end nothing is left.
 fn tested(most: usize) void {
-    keepMore(most);
+    keepMore(most) catch unreachable;
     begin();
 }
 fn testOver() void {
     keepLess(idle.load(.monotonic));
     end();
+    testing.expectEqual(0, padding.load(.monotonic)) catch @panic("the padding of freed blocks still counts");
 }
 
 test "sizes are in order, and each has its list" {
@@ -421,6 +449,26 @@ test "an aligned block is aligned, also a kept one" {
         try testing.expect(std.mem.isAligned(@intFromPtr(a.ptr), large));
         allocator.free(a);
     }
+}
+
+test "all threads look into the same shards" {
+    if (!works) return;
+    const before = shard_count.swap(0, .monotonic);
+    defer shard_count.store(before, .monotonic);
+    try testing.expectEqual(3, agreeOn(3));
+    for ([_]usize{ 1, 2, 64 }) |other| try testing.expectEqual(3, agreeOn(other));
+    try testing.expectEqual(3, shardCount());
+}
+
+test "what may stay is a number, and what doesn't fit into one changes nothing" {
+    if (!works) return;
+    const large = std.math.maxInt(usize) / 2;
+    try keepMore(large);
+    try keepMore(large);
+    try testing.expectError(error.KeepMemoryTooLarge, keepMore(large));
+    keepLess(large);
+    keepLess(large);
+    try testing.expectEqual(0, idle.load(.monotonic));
 }
 
 test "many threads take, grow and free at once, and nobody has another's block" {

@@ -238,13 +238,18 @@ export fn zpq_open(options_json: ?[*:0]const u8, out_ctx: ?*?*Ctx, out_error: ?*
     };
     const env = processEnviron();
     const ceiling = opts.ceiling orelse zpq.core.system.discoverAvailableMemory(env);
-    const ctx = gpa.create(Ctx) catch return fail(out_error, .enomem, "OutOfMemory");
+    const keep_memory = @min(opts.keep_memory orelse @min(default_keep_memory, ceiling / 4), ceiling);
+    zpq.core.memory.keepMore(keep_memory) catch |err| return fail(out_error, .einval, @errorName(err));
+    const ctx = gpa.create(Ctx) catch {
+        zpq.core.memory.keepLess(keep_memory);
+        return fail(out_error, .enomem, "OutOfMemory");
+    };
     ctx.* = .{
         .threaded = signals.init(),
         .pool = .sized(ceiling),
         .budget = .init(ceiling),
         .budget_wait_ms = opts.budget_wait_ms,
-        .keep_memory = @min(opts.keep_memory orelse @min(default_keep_memory, ceiling / 4), ceiling),
+        .keep_memory = keep_memory,
     };
     ctx.pool.worker_io = ctx.threaded.io();
     ctx.pool.per_call_stats = false;
@@ -255,6 +260,7 @@ export fn zpq_open(options_json: ?[*:0]const u8, out_ctx: ?*?*Ctx, out_error: ?*
     ctx.pool.max_expression_depth = opts.max_expression_depth orelse zpq.core.limits.default.max_expression_depth;
     // Ready before any call: every query, the first ones included, gets the footer cache.
     ctx.pool.warm(gpa) catch |err| {
+        zpq.core.memory.keepLess(keep_memory);
         ctx.threaded.deinit();
         signals.release();
         gpa.destroy(ctx);
@@ -265,7 +271,6 @@ export fn zpq_open(options_json: ?[*:0]const u8, out_ctx: ?*?*Ctx, out_error: ?*
     if (opts.preconnect) service.preconnectS3(ctx.threaded.io(), gpa, env, &ctx.pool);
     // Scan threads and worker regions persist across this context's queries; the last close releases them.
     zpq.core.spawn.retainPool();
-    zpq.core.memory.keepMore(ctx.keep_memory);
     out.* = ctx;
     return @backingInt(Status.ok);
 }

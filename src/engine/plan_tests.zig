@@ -3892,6 +3892,71 @@ test "plan: values get a bit each only if the footers say that few groups have n
     }
 }
 
+test "plan: a key that was joined to the rows has as many groups as all row groups of its table" {
+    const Of = struct {
+        last: i64,
+        /// How many bytes the ids of all rows take. If it is half as many as in a plain page, sets can be worth it.
+        ids: u64,
+
+        fn describe(ctx: ?*anyopaque, a: std.mem.Allocator, name: []const u8) !c.Source {
+            const of: *const @This() = @ptrCast(@alignCast(ctx.?));
+            const sold = std.mem.eql(u8, name, "sold");
+            const facts = try a.dupe(c.ColumnFacts, &.{ .{ .bounds = .{ .lo = 0, .hi = if (sold) of.last else 999 } }, .{} });
+            return .{
+                .name = name,
+                .versions = &.{"1"},
+                .replayable = true,
+                .schema = &.{
+                    .{ .name = "id", .meaning = .int64 },
+                    .{ .name = "place", .meaning = .text },
+                },
+                .facts = .{
+                    .rows = if (sold) 1_000_000 else 1000,
+                    .segments = 10,
+                    .unpacked = if (sold) try a.dupe(?u64, &.{ of.ids, 1_000_000 }) else &.{ 8000, 4000 },
+                    // Ten places in each row group, as far as anybody can tell.
+                    .dictionaries = &.{ null, 400 },
+                    .about = known(facts),
+                },
+            };
+        }
+    };
+    const joined = "SELECT shops.place, count(DISTINCT sold.id) AS n FROM sold JOIN shops ON sold.id = shops.id GROUP BY shops.place";
+    const left = "SELECT shops.place, count(DISTINCT sold.id) AS n FROM sold LEFT JOIN shops ON sold.id = shops.id GROUP BY shops.place";
+    const own = "SELECT sold.place, count(DISTINCT sold.id) AS n FROM sold JOIN shops ON sold.id = shops.id GROUP BY sold.place";
+    // A byte for each of a million rows is enough for the bits of all groups, or some of the values wait.
+    for ([_]struct { []const u8, i64, u64, bool, bool }{
+        .{ joined, 79_999, 8_000_000, false, true },
+        .{ joined, 80_000, 8_000_000, true, true },
+        .{ left, 79_999, 8_000_000, false, true },
+        .{ left, 80_000, 8_000_000, true, true },
+        // If the rows that are read have the key, only those of a row group count.
+        .{ own, 799_999, 8_000_000, false, true },
+        // Without bits, values that repeat go to sets if those rows have the key. With one that was joined they wait.
+        .{ own, 800_000, 4_000_000, false, false },
+        .{ joined, 80_000, 4_000_000, true, true },
+        .{ left, 80_000, 4_000_000, true, true },
+    }) |case| {
+        const sql, const last, const ids, const wait, const bits = case;
+        errdefer std.debug.print("{s}, to {d}, {d} bytes\n", .{ sql, last, ids });
+        var arena: std.heap.ArenaAllocator = .init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+        defer lp.arena_destroy(parse);
+        var programs: Programs = .{ .arena = a, .parse = parse };
+        var of: Of = .{ .last = last, .ids = ids };
+        const bound = try joins.ordered(a, &programs, try bind.bind(a, &programs, .{ .ctx = &of, .describe = Of.describe }, sql, .{}));
+        const plan = try choose.choose(a, &bound, &programs, .{ .workers = 2 });
+        const grouping = for (plan.attempts[usualIn(plan.attempts)].steps) |step| {
+            if (step.op == .group) break step.op.group;
+        } else return error.NoGroup;
+        try t.expectEqual(if (wait) Wait.always else .no, grouping.values_wait);
+        const within = if (grouping.values_within.len > 0) grouping.values_within[0] else null;
+        try t.expectEqual(if (bits) c.KeysPlan.Span{ .lo = 0, .hi = last } else null, within);
+    }
+}
+
 test "plan: rows that are kept for several others are looked at as they are, and a file by its codes" {
     // What several read is kept, unless there is so little memory that each of them reads the file once more.
     const x = "WITH x AS (SELECT b FROM t WHERE a > 1) ";

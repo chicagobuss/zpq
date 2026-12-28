@@ -2052,13 +2052,21 @@ const Planner = struct {
     // ---- reading less ----
 
     /// Column `slot` of relation `id`, if it is a source's column passed on, and rows come from that one place.
-    fn origin(p: *const Planner, id_: c.RelationId, slot_: usize) ?Origin {
+    fn origin(p: *const Planner, id: c.RelationId, slot: usize) ?Origin {
+        const place, const joined = p.passedOn(id, slot) orelse return null;
+        return if (joined) null else place;
+    }
+
+    /// Column `slot` of relation `id`, if it is a source's column passed on, and whether that is one that was joined to
+    /// the rows. Then a row of it can come any number of times, or not at all.
+    fn passedOn(p: *const Planner, id_: c.RelationId, slot_: usize) ?struct { Origin, bool } {
         var id = id_;
         var slot = slot_;
+        var joined = false;
         while (true) {
             const relation = p.relationAt(id);
             switch (relation.does) {
-                .source => |source| return .{ .relation = id, .slot = source.columns[slot] },
+                .source => |source| return .{ .{ .relation = id, .slot = source.columns[slot] }, joined },
                 .rows => |rows| {
                     if (rows.project) |proj| {
                         const program = p.programs.of(proj[slot]);
@@ -2068,11 +2076,12 @@ const Planner = struct {
                     id = relation.inputs[0];
                 },
                 .join => {
-                    const left = relation.inputs[0];
+                    const width = p.relationAt(relation.inputs[0]).schema.len;
                     const at = relation.does.join.out.?[slot];
-                    if (at >= p.relationAt(left).schema.len) return null;
-                    id = left;
-                    slot = at;
+                    const right = at >= width;
+                    joined = joined or right;
+                    id = relation.inputs[@intFromBool(right)];
+                    slot = if (right) at - width else at;
                 },
                 else => return null,
             }
@@ -3544,11 +3553,11 @@ const Planner = struct {
     fn setsPay(p: *const Planner, under: c.RelationId, keys: []const c.ProgramId, value: c.ProgramId) !bool {
         var groups: u64 = 1;
         for (keys) |key| {
-            const facts, const column = p.storedAs(under, key) orelse return false;
-            if (column >= facts.dictionaries.len) return false;
-            const bytes = facts.dictionaries[column] orelse return false;
+            // One value goes with any of the keys of a joined table, and then most rows bring a new pair however few there
+            // are. For those the values wait, unless they have bits.
+            if (p.storedAs(under, key) == null) return false;
             // Hardly any value takes less than four bytes in a dictionary.
-            groups *|= @max(1, bytes / 4 / @max(1, facts.segments orelse return false));
+            groups *|= p.keysAtOnce(under, key, 4) orelse return false;
         }
         if (groups > most_with_sets) return false;
         const facts, const column = p.storedAs(under, value) orelse return false;
@@ -3575,10 +3584,8 @@ const Planner = struct {
         if (p.scan_all) return null; // then nothing the footers say of the values is used, not even to choose
         var groups: u64 = if (keys == null) 64 else 1;
         for (keys orelse &.{}) |key| {
-            const facts, const column = p.storedAs(under, key) orelse return null;
-            const bytes = (if (column < facts.dictionaries.len) facts.dictionaries[column] else null) orelse return null;
             const each = bytesEach(p.programs.of(key).field.meaning) orelse 4;
-            groups *|= @max(1, bytes / each / @max(1, facts.segments orelse return null));
+            groups *|= p.keysAtOnce(under, key, each) orelse return null;
         }
         if (groups > most_with_sets) return null;
         const facts, const column = p.storedAs(under, value) orelse return null;
@@ -3586,6 +3593,20 @@ const Planner = struct {
         if (span.hi < span.lo) return null;
         const last = @as(u64, @bitCast(span.hi)) -% @as(u64, @bitCast(span.lo));
         return if (groups *| (last / 8 + 1) <= facts.rows orelse return null) span else null;
+    }
+
+    /// About how many values of `key` the rows of relation `under` have at a time, if each takes so many bytes in a
+    /// dictionary. Rows that are read have those of a row group. But a table that was joined to them gives its rows in
+    /// any order, even if it is sorted, so there it is what all of its row groups have.
+    fn keysAtOnce(p: *const Planner, under: c.RelationId, key: c.ProgramId, each: u64) ?u64 {
+        const program = p.programs.of(key);
+        if (program.does != .column) return null;
+        const place, const joined = p.passedOn(under, program.does.column) orelse return null;
+        const facts, const column = p.stored(place) orelse return null;
+        if (column >= facts.dictionaries.len) return null;
+        const bytes = facts.dictionaries[column] orelse return null;
+        const segments = facts.segments orelse return null;
+        return @max(1, bytes / each / if (joined) 1 else @max(1, segments));
     }
 
     /// How many bytes a value takes in a plain page. Null if they aren't all as long.
@@ -3605,7 +3626,10 @@ const Planner = struct {
     fn storedAs(p: *const Planner, id: c.RelationId, key: c.ProgramId) ?struct { c.Facts, usize } {
         const program = p.programs.of(key);
         if (program.does != .column) return null;
-        const place = p.origin(id, program.does.column) orelse return null;
+        return p.stored(p.origin(id, program.does.column) orelse return null);
+    }
+
+    fn stored(p: *const Planner, place: Origin) ?struct { c.Facts, usize } {
         return .{ p.sourceOf(place.relation).facts orelse return null, (place.slot.physical() orelse return null).id.index() };
     }
 

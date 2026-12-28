@@ -35,6 +35,9 @@
 - `MIN` and `MAX` of longer texts take less time if there are many groups.
 - `count(DISTINCT x)` within many groups takes less time if the rows are numbers or short texts, and less time and memory
   if one key, for example NULL, makes up a large part of the rows.
+- `count(DISTINCT x)` grouped by a column of a joined table takes less time and memory if the column has few values, as
+  in customers by state. zpq now sees from the files that there are few groups, as it did for a column of the table that
+  it reads last.
 - Reading over HTTPS with many connections on few CPUs can take less time. Threads that wanted memory for TLS at the same
   moment waited for each other and kept the CPU busy meanwhile. On a Lambda, the first `zpq fanout` with 64 workers took
   2.6 s in 0.7.0 and takes 2.0 s now. Measured with stand-ins for the workers that each send 1 MiB after 1.25 s.

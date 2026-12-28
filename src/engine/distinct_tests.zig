@@ -60,6 +60,19 @@ fn writeFile(a: std.mem.Allocator, all: []const Row) ![]const u8 {
     return a.dupe(u8, out.committed);
 }
 
+/// The same file, but its footer says that the values lie between these.
+fn saying(a: std.mem.Allocator, good: []const u8, lo: i64, hi: i64) ![]const u8 {
+    const footer = good.len - 8 - std.mem.readInt(u32, good[good.len - 8 ..][0..4], .little);
+    const bytes = try a.dupe(u8, good);
+    // Whether it's the least or the largest one says only its place, so both are found before either is changed.
+    for (footer..good.len - 8) |at| {
+        const x = std.mem.readInt(i64, good[at..][0..8], .little);
+        if (x == least) std.mem.writeInt(i64, bytes[at..][0..8], lo, .little);
+        if (x == largest) std.mem.writeInt(i64, bytes[at..][0..8], hi, .little);
+    }
+    return bytes;
+}
+
 /// What there is to say, by counting one row after the other.
 fn expected(a: std.mem.Allocator, all: []const Row, comptime key: []const u8, limit: usize) ![]const u8 {
     const Of = struct { k: i64, first: usize, values: std.AutoHashMapUnmanaged(i64, void) = .empty, sum: i128 = 0, n: usize = 0 };
@@ -90,7 +103,6 @@ test "distinct: what a footer says of the values changes no answer, whether or n
     defer tmp.cleanup();
     const all = try someRows(a);
     const good = try writeFile(a, all);
-    const footer = good.len - 8 - std.mem.readInt(u32, good[good.len - 8 ..][0..4], .little);
     const Said = struct { lo: i64, hi: i64, bits: bool = false };
     for ([_]Said{
         .{ .lo = least, .hi = largest, .bits = true },
@@ -100,13 +112,7 @@ test "distinct: what a footer says of the values changes no answer, whether or n
         .{ .lo = std.math.minInt(i64), .hi = std.math.maxInt(i64) },
         .{ .lo = largest, .hi = least },
     }, 0..) |said, n| {
-        const bytes = try a.dupe(u8, good);
-        // Whether it's the least or the largest one says only its place, so both are found before either is changed.
-        for (footer..good.len - 8) |at| {
-            const x = std.mem.readInt(i64, good[at..][0..8], .little);
-            if (x == least) std.mem.writeInt(i64, bytes[at..][0..8], said.lo, .little);
-            if (x == largest) std.mem.writeInt(i64, bytes[at..][0..8], said.hi, .little);
-        }
+        const bytes = try saying(a, good, said.lo, said.hi);
         try t.expectEqual(n == 0, std.mem.eql(u8, good, bytes));
         const name = try std.fmt.allocPrint(a, "{d}.parquet", .{n});
         try tmp.dir.writeFile(t.io, .{ .sub_path = name, .data = bytes });
@@ -136,6 +142,94 @@ test "distinct: what a footer says of the values changes no answer, whether or n
                 }
             };
             try t.expect(refused < 3 * 2 * 7);
+        }
+    }
+}
+
+/// Which place each of the 900 keys is at, sorted by place. A third of the keys are at none.
+fn writePlaces(a: std.mem.Allocator, places: usize) ![]const u8 {
+    const out = try parquet.ParquetSink.init(a, &.{
+        .{ .name = "id", .meaning = .{ .int = .{} } },
+        .{ .name = "place", .meaning = .{ .int = .{} } },
+    }, null);
+    defer out.deinit();
+    out.options.cuts.rows = 100;
+    const sink = out.sink();
+    var ids: [600]i64 = undefined;
+    var at: [600]i64 = undefined;
+    var n: usize = 0;
+    for (0..places) |place| for (0..900) |id| if (placeOf(id, places) == place) {
+        ids[n], at[n] = .{ @intCast(id), @intCast(place) };
+        n += 1;
+    };
+    try t.expectEqual(ids.len, n);
+    try sink.write(sink.ctx, .{ .tile = .{ .len = n, .columns = &.{ .{ .data = .{ .int = &ids } }, .{ .data = .{ .int = &at } } } } });
+    try sink.commit(sink.ctx);
+    return a.dupe(u8, out.committed);
+}
+
+fn placeOf(id: usize, places: usize) ?usize {
+    return if (id % 3 == 0) null else id * 7 % places;
+}
+
+test "distinct: a key from a joined table changes no answer, whatever the footers say of either" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = @import("../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    const all = try someRows(a);
+    const good = try writeFile(a, all);
+    // How many places there are, and between which values the footer says that all lie.
+    for ([_]struct { usize, i64, i64 }{
+        .{ 8, least, largest },
+        .{ 8, least + 1000, least + 1010 },
+        .{ 400, least + 1000, least + 1010 },
+        .{ 400, least, largest },
+        .{ 8, std.math.minInt(i64), std.math.maxInt(i64) },
+    }, 0..) |case, n| {
+        const places, const lo, const hi = case;
+        const rows = try std.fmt.allocPrint(a, "rows-{d}.parquet", .{n});
+        const held = try std.fmt.allocPrint(a, "places-{d}.parquet", .{n});
+        try tmp.dir.writeFile(t.io, .{ .sub_path = rows, .data = try saying(a, good, lo, hi) });
+        try tmp.dir.writeFile(t.io, .{ .sub_path = held, .data = try writePlaces(a, places) });
+        for ([_]struct { []const u8, []const u8, bool, usize }{
+            .{ "JOIN", "", false, 0 },
+            .{ "LEFT JOIN", "", true, 0 },
+            .{ "JOIN", "WHERE p.place >= 5 ", false, 5 },
+        }) |query| {
+            const kind, const where, const without, const from = query;
+            const had = try a.alloc(std.AutoHashMapUnmanaged(i64, void), places + 1);
+            @memset(had, .empty);
+            for (all) |row| {
+                const place = placeOf(@intCast(row.many), places) orelse if (without) places else continue;
+                if (place >= from) try had[place].put(a, row.v, {});
+            }
+            var want: std.Io.Writer.Allocating = .init(a);
+            for (had[0..places], 0..) |own, k| if (own.count() > 0) try want.writer.print("{{\"k\":{d},\"d\":{d}}}\n", .{ k, own.count() });
+            if (without) try want.writer.print("{{\"k\":null,\"d\":{d}}}\n", .{had[places].count()});
+            const sql = try std.fmt.allocPrint(a, "SELECT p.place AS k, count(DISTINCT x.v) AS d FROM '{s}/{s}' x {s} '{s}/{s}' p " ++
+                "ON x.many = p.id {s}GROUP BY p.place ORDER BY k NULLS LAST", .{ tmp.path, rows, kind, tmp.path, held, where });
+            errdefer std.debug.print("{d} to {d}, {s}\n", .{ lo, hi, sql });
+            for ([_]usize{ 1, 3, 8 }) |workers| for ([_]bool{ false, true }) |scan_all| {
+                errdefer std.debug.print("{d} workers, scan_all {}\n", .{ workers, scan_all });
+                shapes.forget();
+                try t.expectEqualStrings(want.written(), try limits.answer(a, sql, .{ .workers = workers, .all_workers = true, .scan_all = scan_all }));
+                // So few places that each has a bit for every value, and no row waits.
+                if (n == 0 and !scan_all) {
+                    try t.expect(shapes.rowsBy(.distinct_bits) + shapes.rowsBy(.distinct_bits_shared) > 0);
+                    try t.expectEqual(0, shapes.rowsBy(.distinct_waited));
+                }
+                var memory: usize = 256 << 10;
+                while (memory < 32 << 20) : (memory *= 2) {
+                    errdefer std.debug.print("{d} bytes\n", .{memory});
+                    const ran = try limits.ranBy(a, sql, .{ .workers = workers, .memory = memory, .all_workers = true, .scan_all = scan_all });
+                    try t.expect(ran.peak <= memory);
+                    if (ran.text) |text| try t.expectEqualStrings(want.written(), text) else |err| {
+                        try t.expectEqual(error.ExceededMemoryBudget, err);
+                    }
+                }
+            };
         }
     }
 }

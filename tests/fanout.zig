@@ -419,7 +419,7 @@ test "fanout Invoke retries transient failures exactly once per split and report
 
 test "fanout Invoke waits for its own calls when Lambda has fewer slots than workers, and gives up when it has none" {
     // Send one batch. With no slots, each queued first attempt can keep the other calls waiting through
-    // another backoff. The 200-share test covers queueing beyond the concurrency limit.
+    // another backoff. The 200-share test covers queueing beyond the coordinator's 64 open calls.
     const workers = 64;
     var fixture: Fixture = undefined;
     try fixture.start();
@@ -1988,12 +1988,7 @@ const Replay = struct {
             const scratch = arena.allocator();
             var req = r.server.acceptRequest(scratch) catch return;
             // Count outstanding Invoke calls, including calls queued at the stand-in's socket.
-            if (r.concurrency > 1 and r.seen == 0) {
-                for (0..200) |_| {
-                    if (pool.slots.running.load(.acquire) >= r.concurrency) break;
-                    zpq.clock.sleepNs(10 * std.time.ns_per_ms);
-                }
-            }
+            if (r.concurrency > 1 and r.seen == 0) zpq.clock.sleepNs(100 * std.time.ns_per_ms);
             r.peak = @max(r.peak, pool.slots.running.load(.acquire));
             const i = r.seen;
             r.seen += 1;
@@ -2223,11 +2218,11 @@ test "fanout replay: highly compressible groups are limited by decoded memory" {
     try std.testing.expectError(error.ExceededMemoryBudget, coordinate(s, &client, req, .{ .workers = 2 }));
 }
 
-test "fanout queues 200 shares behind 100 open calls" {
+test "fanout queues 200 shares behind at most 64 open calls" {
     var fixture: Fixture = undefined;
     try fixture.start();
     defer fixture.stop();
-    var proxy: Replay = .{ .backend = fixture.client(), .concurrency = 100 };
+    var proxy: Replay = .{ .backend = fixture.client(), .concurrency = 256 };
     defer proxy.deinit();
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
@@ -2235,7 +2230,7 @@ test "fanout queues 200 shares behind 100 open calls" {
     const req = try request(scratch, .{ .inputs = &.{full}, .aggregate = "count(*) AS n" });
     const calls: [200]Replay.Action = @splat(.pass);
     const result = try proxy.run(scratch, req, calls.len, &calls);
-    try std.testing.expect(proxy.peak > 64 and proxy.peak <= 100);
+    try std.testing.expect(proxy.peak > 1 and proxy.peak <= 64);
     try std.testing.expectEqual(200, (try get(result, "worker_stats")).array.items.len);
     try std.testing.expectEqual(1600, try numeric(try get(try get(result, "agg"), "n")));
 }

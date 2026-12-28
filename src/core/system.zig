@@ -238,26 +238,6 @@ test "the default limit has a lower bound where the host has nothing free, and n
     try std.testing.expectEqual(@as(usize, 512 * mb), defaultLimit(null, null));
 }
 
-/// Bytes all TCP sockets can hold together before Linux starts reclaiming their memory.
-pub fn tcpMemory() ?usize {
-    if (builtin.target.os.tag != .linux) return null;
-    var buf: [96]u8 = undefined;
-    return tcpPressure(readSmallFile("/proc/sys/net/ipv4/tcp_mem", &buf) orelse return null);
-}
-
-/// The second of three numbers, which count pages.
-fn tcpPressure(text: []const u8) ?usize {
-    var numbers = std.mem.tokenizeAny(u8, text, " \t\n");
-    _ = numbers.next();
-    const pages = std.fmt.parseInt(usize, numbers.next() orelse return null, 10) catch return null;
-    return pages *| std.heap.pageSize();
-}
-
-test "the kernel's TCP limit is the second number, in pages" {
-    try std.testing.expectEqual(26240 * std.heap.pageSize(), tcpPressure("19680\t26240\t39360\n"));
-    try std.testing.expectEqual(null, tcpPressure("19680"));
-}
-
 /// The tightest cgroup v2 `memory.max` over this process's cgroup and its ancestors, or null when none is set.
 fn cgroupMemoryLimit() ?usize {
     if (builtin.target.os.tag != .linux) return null;

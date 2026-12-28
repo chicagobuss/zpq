@@ -63,8 +63,6 @@ pub const Criteria = struct {
     timeouts: tls.Timeouts = .{},
     /// Optional absolute deadline over the complete connect/handshake, including address fallback.
     deadline_ms: ?u64 = null,
-    /// `tls.Peer.receive_buffer` of a new connection.
-    receive_buffer: u32 = 0,
 };
 
 pub fn Pool(comptime N: usize) type {
@@ -319,7 +317,6 @@ pub fn Pool(comptime N: usize) type {
                 .port = criteria.port,
                 .timeouts = criteria.timeouts,
                 .deadline_ms = criteria.deadline_ms,
-                .receive_buffer = criteria.receive_buffer,
                 .handshake_timing = &handshake,
             };
             const conn = if (criteria.use_tls)

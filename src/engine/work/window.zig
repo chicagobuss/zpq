@@ -250,9 +250,8 @@ const Sends = struct {
 
 /// Rows that are solved together, by one worker.
 pub const Share = struct {
-    /// By worker, what it has brought. Whatever comes of one segment lies in one of them, since one worker brings it.
-    /// Otherwise a run would have rows on both sides of some that are elsewhere, and equal rows change places.
-    parts: []?kept.Rows = &.{},
+    /// As many as there are workers. So whoever brings rows finds one where nobody else is.
+    parts: []Part = &.{},
     /// All of them, once no more come.
     rows: ?kept.Rows = null,
     /// Beside each row what it is answered.
@@ -278,7 +277,7 @@ pub const Share = struct {
     moved: []?[]u32 = &.{},
 
     fn deinit(share: *Share, a: Allocator) void {
-        for (share.parts) |*part| if (part.*) |*some| some.deinit();
+        for (share.parts) |*part| if (part.rows) |*some| some.deinit();
         a.free(share.parts);
         if (share.answers) |*some| some.deinit();
         share.first.deinit(a);
@@ -302,12 +301,18 @@ pub const Share = struct {
         names: []u32,
     ) !void {
         const s = w.step;
-        const part = &share.parts[w.n];
-        if (part.* == null) {
-            part.* = try .init(s.a, s.sends.lanes, s.sizes.sent_shift);
-            part.*.?.names = &s.names;
+        const at = share.claim();
+        const part = &share.parts[at];
+        defer part.busy.store(false, .release);
+        if (part.rows == null) {
+            part.rows = try .init(s.a, s.sends.lanes, s.sizes.sent_shift);
+            part.rows.?.names = &s.names;
         }
-        try part.*.?.append(input, columns, lanes, names);
+        // Nobody else brings rows of this segment. So if the last ones went here too, none from between are elsewhere.
+        const last = &share.parts[w.n].last;
+        if (last.* != at) part.rows.?.startRun();
+        last.* = at;
+        try part.rows.?.append(input, columns, lanes, names);
     }
 
     /// One less reads its rows. The last one gives them back.
@@ -318,7 +323,16 @@ pub const Share = struct {
         share.first.letGo(all.a);
         share.last.letGo(all.a);
     }
+
+    fn claim(share: *Share) usize {
+        while (true) for (share.parts, 0..) |*part, at| {
+            if (part.busy.cmpxchgStrong(false, true, .acquire, .monotonic) == null) return at;
+        };
+    }
 };
+
+/// Some rows of a share. `last` is about the worker with the same number: which part has the rows that it brought last.
+const Part = struct { busy: std.atomic.Value(bool) = .init(false), rows: ?kept.Rows = null, last: ?usize = null };
 
 /// A run of a share that is cut, found by the chunk it lies in. `rank` is its number in the order of the input.
 const Placed = struct {
@@ -422,8 +436,8 @@ pub const WindowStore = struct {
     /// Let as many workers bring rows as there will be.
     fn open(s: *WindowStore, all: []Share, workers: usize) !void {
         for (all) |*share| {
-            share.parts = try s.a.alloc(?kept.Rows, workers);
-            @memset(share.parts, null);
+            share.parts = try s.a.alloc(Part, workers);
+            @memset(share.parts, .{});
         }
     }
 
@@ -671,7 +685,7 @@ pub const WindowStore = struct {
             const a = w.scratch.allocator();
             var n: usize = 0;
             const parts = try a.alloc(kept.Rows, share.parts.len);
-            for (share.parts) |part| if (part) |some| {
+            for (share.parts) |*part| if (part.rows) |some| {
                 parts[n] = some;
                 n += 1;
             };
@@ -680,7 +694,7 @@ pub const WindowStore = struct {
             // They are empty now, and only their own lists are left to free.
             for (parts[0..n]) |*part| part.deinit();
             share.rows.?.lendTexts(s.sends.lent);
-            @memset(share.parts, null);
+            for (share.parts) |*part| part.rows = null;
             s.a.free(share.parts);
             share.parts = &.{};
             if (share.rows.?.len > s.sizes.most_rows) return w.cut(share);

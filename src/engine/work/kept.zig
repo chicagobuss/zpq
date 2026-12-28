@@ -50,7 +50,7 @@ pub const Rows = struct {
     /// As the rows came, until `together` sorts them.
     runs: std.ArrayList(Run) = .empty,
     len: usize = 0,
-    /// Where the row that was added last stands in the input.
+    /// Where the row that was added last stands in the input. Null if the next one begins a run in any case.
     latest: ?C.Position = null,
     /// Where chunks get their names from, if several sets have names in common. Then a name says which row it is among
     /// the rows of all of them. Otherwise a row's name is its number.
@@ -120,6 +120,11 @@ pub const Rows = struct {
             k.len += count;
             left = left[count..];
         }
+    }
+
+    /// The next row begins a run, even if it comes after the last one here: rows from between them may be in another set.
+    pub fn startRun(k: *Rows) void {
+        k.latest = null;
     }
 
     /// The chunk that the next row goes to.

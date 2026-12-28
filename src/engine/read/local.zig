@@ -255,7 +255,8 @@ const Worker = struct {
         // In a large row group one tile says little about the others.
         if (before == 0 and rows > few_tiles * C.Lease.most_rows) return;
         if (2 * left >= seen) {
-            w.home.coming.stays.store(true, .monotonic);
+            // One tile is too little to go by for the row groups that follow.
+            if (before > 0) w.home.coming.stays.store(true, .monotonic);
         } else {
             var bytes: usize = 0;
             for (w.group.spans) |span| bytes +|= if (span.decides) 0 else span.len;
@@ -505,8 +506,8 @@ const Local = struct {
             .csv => false,
         };
         w.len = step.rows;
-        if (step.next != .passed) _ = w.tallyOf().left.fetchAdd(step.rows, .monotonic);
         _ = w.tallyOf().seen.fetchAdd(step.rows, .monotonic);
+        if (step.next != .passed) _ = w.tallyOf().left.fetchAdd(step.rows, .monotonic);
         if (step.ruled_out) r.coming.leaves.store(false, .monotonic);
         if (!again) step.count(r.lent, id);
         return step.next;

@@ -12,8 +12,12 @@ const fs = @import("host.zig").Fs;
 const test_skip = @import("../../test_skip.zig");
 
 fn answer(a: std.mem.Allocator, sql: []const u8, workers: usize) ![]const u8 {
+    return answerWith(a, sql, .{ .workers = workers });
+}
+
+fn answerWith(a: std.mem.Allocator, sql: []const u8, settings: @import("../choose.zig").Settings) ![]const u8 {
     var q: query.Query = undefined;
-    try q.init(t.allocator, sql, .{ .workers = workers }, null, null);
+    try q.init(t.allocator, sql, settings, null, null);
     defer q.deinit();
     var out: std.Io.Writer.Allocating = .init(a);
     var sink: query.jsonl.Sink = .init(q.schema(), &out.writer, null);
@@ -323,13 +327,14 @@ test "engine read: the disk is asked for all page headers before the first of th
     defer split.tested = usual;
     split.tested = 1 << 10;
     const sql = try std.fmt.allocPrint(a, "SELECT sum(k) AS a, sum(v % 1000) AS b FROM '{s}'", .{path});
-    const want = try answer(a, sql, 3);
+    const set: @import("../choose.zig").Settings = .{ .workers = 4, .all_workers = true };
+    const want = try answerWith(a, sql, set);
     _ = counts.take(.header_told);
     // In memory nobody is asked.
-    try t.expectEqualStrings(want, try answer(a, sql, 3));
+    try t.expectEqualStrings(want, try answerWith(a, sql, set));
     try t.expectEqual(0, counts.take(.header_told));
     try t.expect(try leaveMemory(path));
-    try t.expectEqualStrings(want, try answer(a, sql, 3));
+    try t.expectEqualStrings(want, try answerWith(a, sql, set));
     // For each row group the dictionary of `k`, the first page behind it, and the first page of `v`.
     try t.expectEqual(5 * 3, counts.take(.header_told));
 }

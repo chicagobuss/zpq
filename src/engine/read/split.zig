@@ -3,7 +3,8 @@
 //! Pages end at other rows in each column, and many writers put a small column into one page, however many rows it has.
 //! So a part often begins inside a page. Whoever reads it unpacks that page and passes over the rows before its own,
 //! and unpacks the dictionary too, just as the readers of the other parts do. A division is only made where that is
-//! little next to the part's own bytes. It goes by the file and the plan, and never by how many workers there are.
+//! little next to the part's own bytes. How many row groups are already enough, and about how many parts to make of
+//! them, goes by how many workers there are; the answers stay the same for any number of workers.
 //!
 //! Only page headers are looked at. Where a chunk isn't in memory each of them would wait for the disk, before anybody
 //! has begun to read. So there it is the first page's alone, and the others are taken to be like it. Even those would
@@ -27,11 +28,14 @@ pub inline fn allowed() bool {
     return !testing or tested != null;
 }
 
-/// With so many row groups there is something to do for everybody, and all that is done twice would be wasted.
-pub const enough = 32;
+/// How much more than a fair share the slowest worker may get from whole row groups before dividing pays: 3/10 over.
+/// 29 or 25 equal row groups on 16 workers sit at 1.10x and 1.28x (stay whole); 24 on 16, 9 on 4, 17 on 8, and any
+/// single row group much larger than a worker's share sit at 1.33x or more (divided).
+const extra_num = 13;
+const extra_den = 10;
 /// The least work in a part. On 8 idle cores less than this was the fastest, though all together do more than one would.
 const fewest = C.worth_a_worker;
-/// About so many parts are made of all that a read has.
+/// About so many parts are made of all that a read has, and at least four per worker on larger machines.
 const wanted = 64;
 /// Every part begins where a tile does in the row group.
 const grid = C.Lease.most_rows;
@@ -39,6 +43,39 @@ const grid = C.Lease.most_rows;
 const share = 4;
 /// To read and use a value is about as much work as to unpack so many bytes.
 const each_value = 4;
+
+/// Whether whole row groups with `weights` (in read order) already spread cleanly across `workers`: true if greedy
+/// work-stealing keeps every worker within 3/10 of a fair share.
+pub fn enough(workers: usize, weights: []const u64, brief: A) error{OutOfMemory}!bool {
+    if (workers <= 1) return true;
+    var total: u64 = 0;
+    var largest: u64 = 0;
+    for (weights) |n| {
+        total +|= n;
+        largest = @max(largest, n);
+    }
+    if (total == 0) return true;
+    const limit = @as(u128, total) * extra_num;
+    // One row group alone exceeds the allowed share.
+    if (@as(u128, largest) * workers * extra_den > limit) return false;
+    // Even in the worst order a greedy worker starts the last row group when every worker is busy, so its share is at
+    // most `(total - largest) / workers + largest`.
+    if ((@as(u128, total) + @as(u128, workers - 1) * largest) * extra_den <= limit) return true;
+    var stack: [64]u64 = undefined;
+    const load = if (workers <= stack.len) stack[0..workers] else try brief.alloc(u64, workers);
+    defer if (workers > stack.len) brief.free(load);
+    @memset(load, 0);
+    for (weights) |n| {
+        if (n == 0) continue;
+        var least_i: usize = 0;
+        for (load[1..], 1..) |v, i| if (v < load[least_i]) {
+            least_i = i;
+        };
+        load[least_i] +|= n;
+        if (@as(u128, load[least_i]) * workers * extra_den > limit) return false;
+    }
+    return true;
+}
 
 /// About how much there is to do for the columns that are read of `g`, in bytes to unpack. It doesn't go by what they
 /// take once decoded: texts that come as codes are never written out, however long they are.
@@ -63,14 +100,14 @@ pub fn isLarge(rows: usize) bool {
     return rows >= 2 * grid;
 }
 
-/// The least work in a part, if the row groups of the read have `all`.
-pub fn least(all: u64) u64 {
-    return @max(if (testing) tested.? else fewest, all / wanted);
+/// The least work in a part, if the row groups of the read have `all` and `workers` share them.
+pub fn least(all: u64, workers: usize) u64 {
+    return @max(if (testing) tested.? else fewest, all / @max(wanted, 4 *| workers));
 }
 
 /// Whether so much work is enough for two parts, whatever else there is to read.
 pub fn isWork(n: u64) bool {
-    return n >= 2 * least(0);
+    return n >= 2 * least(0, 1);
 }
 
 /// Ask the disk for the page headers of `g` that `starts` and `Some` look at, where a chunk isn't in memory: that of
@@ -311,4 +348,29 @@ test "engine read: how many parts there can be" {
     try t.expectEqual(1, most(0));
     try t.expectEqual(1, most(grid));
     try t.expectEqual(2, most(grid + 1));
+    const eq = struct {
+        fn ok(workers: usize, groups: usize) !bool {
+            const w = try t.allocator.alloc(u64, groups);
+            defer t.allocator.free(w);
+            @memset(w, 1_000_000);
+            return enough(workers, w, t.allocator);
+        }
+    }.ok;
+    try t.expect(try eq(1, 1));
+    try t.expect(!try eq(4, 9));
+    try t.expect(try eq(4, 10));
+    try t.expect(!try eq(8, 17));
+    try t.expect(try eq(8, 25));
+    try t.expect(try eq(16, 16));
+    try t.expect(!try eq(16, 17));
+    try t.expect(!try eq(16, 24));
+    try t.expect(try eq(16, 25));
+    try t.expect(try eq(16, 29));
+    try t.expect(!try eq(32, 33));
+    // Many tiny row groups beside one large one must still divide.
+    var uneven: [201]u64 = @splat(1000);
+    uneven[200] = 12_000_000;
+    try t.expect(!try enough(16, &uneven, t.allocator));
+    try t.expect(!try enough(16, uneven[176..], t.allocator));
+    try t.expect(!try enough(16, uneven[169..], t.allocator));
 }

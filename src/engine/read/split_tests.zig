@@ -225,21 +225,28 @@ test "engine read: parts of row groups keep count of the row groups, and of thei
     const usual = split.tested;
     split.tested = small;
     defer split.tested = usual;
+    // One worker doesn't divide a row group.
+    {
+        const r = try read.open(null, lease, src, plan, 1, &.{cut}, none, .{});
+        defer r.deinit();
+        defer r.close();
+        try t.expectEqual(0, r.groups_before.len);
+    }
     // Two workers take turns, so each comes to parts that the other one began, and one worker goes through all.
     defer split.absent = false;
     var parts: ?usize = null;
-    for ([_]usize{ 1, 2, 2 }, 0..) |workers, round| {
+    for ([_]usize{ 1, 2, 2 }, 0..) |readers, round| {
         // The pages of a column are alike here, but for its last one, so the first one says it all.
         split.absent = round == 2;
-        const r = try read.open(null, lease, src, plan, workers, &.{cut}, none, .{});
+        const r = try read.open(null, lease, src, plan, 3, &.{cut}, none, .{});
         defer r.deinit();
         defer r.close();
         var seen: [sizes.len]usize = @splat(0);
         var n: usize = 0;
-        while (try r.segment(n % workers, n)) : (n += 1) {
+        while (try r.segment(n % readers, n)) : (n += 1) {
             const group: usize = @intCast(r.groups_before[n]);
             var own: usize = 0;
-            while (try r.nextTile(n % workers, .{})) |came| {
+            while (try r.nextTile(n % readers, .{})) |came| {
                 const tile = came.offer.tile;
                 try t.expectEqual(n, tile.segment);
                 try t.expectEqual(own, tile.first);
@@ -316,7 +323,7 @@ test "engine read: a join on texts whose row groups are divided, with the same d
         const got = try answer(a, sql, .{ .workers = workers, .all_workers = true }, least);
         try t.expectEqual(null, got.failed);
         try t.expectEqualStrings(want, got.text);
-        try t.expectEqual(least != null, got.divided > 0);
+        try t.expectEqual(least != null and workers > 1, got.divided > 0);
         // Whoever goes on with the next part still has the dictionary.
         const matched = counts.take(.dictionary_matched);
         if (least == null or workers == 1) try t.expectEqual(2, matched) else try t.expect(matched >= 2);
@@ -356,8 +363,12 @@ test "engine read: a late column of a divided row group is read from the row tha
             try t.expectEqual(null, got.failed);
             // The first read, and the late one if its rows are worth it.
             try t.expect(got.late);
-            try t.expect(got.divided == 1 or got.divided == 2);
-            both += @intFromBool(got.divided == 2);
+            if (workers == 1)
+                try t.expectEqual(0, got.divided)
+            else {
+                try t.expect(got.divided == 1 or got.divided == 2);
+                both += @intFromBool(got.divided == 2);
+            }
             try t.expectEqualStrings(want.text, got.text);
             try t.expectEqual(want.said, got.said);
         }
@@ -406,7 +417,8 @@ test "engine read: a divided row group gives the same answers" {
         // Rows with few bytes in all aren't worth it, and nor are the best few that a sort looks for.
     }
     const some = try folder.with("SELECT max(s) AS s, max(d) AS d, sum(id) AS i FROM $", "x.parquet");
-    try t.expect((try answer(a, some, .{ .workers = 1 }, small)).divided > 0);
+    try t.expectEqual(0, (try answer(a, some, .{ .workers = 1 }, small)).divided);
+    try t.expect((try answer(a, some, .{ .workers = 3, .all_workers = true }, small)).divided > 0);
 }
 
 test "engine read: damage in a divided row group is found at the same row, in the same place" {
@@ -472,17 +484,151 @@ test "engine read: damage in a divided row group is found at the same row, in th
     }
 }
 
-test "engine read: with many row groups left none is divided" {
+/// Writes a small multi-page file with `k`, `id` and `x` (`f64`) whose row groups have `sizes` rows each.
+fn writeFloats(a: A, dir: std.Io.Dir, name: []const u8, sizes: []const usize) !void {
+    const col_names = [_][]const u8{ "k", "id", "x" };
+    const col_types = [_]schema.Type{ .INT64, .INT64, .DOUBLE };
+    const root: schema.SchemaElement = .{
+        .name = "schema",
+        .type = null,
+        .type_length = null,
+        .repetition_type = null,
+        .num_children = col_names.len,
+        .scale = null,
+        .precision = null,
+        .field_id = null,
+    };
+    var bytes: std.ArrayList(u8) = .empty;
+    var meta: schema.FileMetaData = .{
+        .version = 1,
+        .schema = .empty,
+        .num_rows = 0,
+        .created_by = "zpq",
+        .row_groups = .empty,
+    };
+    try meta.schema.append(a, root);
+    for (col_names, col_types) |col_name, col_type| {
+        var leaf = root;
+        leaf.name = col_name;
+        leaf.num_children = null;
+        leaf.type = col_type;
+        leaf.repetition_type = .REQUIRED;
+        try meta.schema.append(a, leaf);
+    }
+    try bytes.appendSlice(a, "PAR1");
+    var row: usize = 0;
+    for (sizes) |n| {
+        const ks = try a.alloc(i64, n);
+        const ids = try a.alloc(i64, n);
+        const xs = try a.alloc(f64, n);
+        for (0..n) |i| {
+            const idx = row + i;
+            ks[i] = @intCast(idx % 13);
+            ids[i] = @intCast(idx);
+            // Magnitudes that would lose low digits if summed out of order, and enough distinct values to stay PLAIN.
+            xs[i] = switch (idx % 3) {
+                0 => 1e15,
+                1 => -1e15,
+                else => @as(f64, @floatFromInt(idx)) * 1e-6 + 1e-9,
+            };
+        }
+        var rg: schema.RowGroup = .{ .columns = .empty, .total_byte_size = 0, .num_rows = @intCast(n) };
+        for (col_names, 0..) |col_name, i| {
+            const path = try a.dupe([]const u8, &.{col_name});
+            const encoded = try encoder.encodeColumn(a, .{
+                .schema_elem = &meta.schema.items[1 + i],
+                .path_in_schema = path,
+                .page_rows = 8192,
+                .page_bytes = 1 << 30,
+                .dictionary_bloom = false,
+                .codec = .SNAPPY,
+                .values = switch (i) {
+                    0 => .{ .i64 = .{ .values = ks, .def_levels = null, .max_def = 0, .has_nulls = false } },
+                    1 => .{ .i64 = .{ .values = ids, .def_levels = null, .max_def = 0, .has_nulls = false } },
+                    else => .{ .f64 = .{ .values = xs, .def_levels = null, .max_def = 0, .has_nulls = false } },
+                },
+            });
+            var cm = encoded.meta;
+            const at: i64 = @intCast(bytes.items.len);
+            cm.data_page_offset += at;
+            if (cm.dictionary_page_offset) |*offset| offset.* += at;
+            cm.leaf = .of(i);
+            try rg.columns.append(a, .{ .file_path = null, .file_offset = 0, .meta_data = cm });
+            rg.total_byte_size += cm.total_uncompressed_size;
+            try bytes.appendSlice(a, encoded.bytes);
+        }
+        meta.num_rows += @intCast(n);
+        try meta.row_groups.append(a, rg);
+        row += n;
+    }
+    var footer: thrift.Writer = .init(a);
+    try meta.write(&footer);
+    var ending: [8]u8 = "0000PAR1".*;
+    std.mem.writeInt(u32, ending[0..4], @intCast(footer.bytes().len), .little);
+    const all = try std.mem.concat(a, u8, &.{ bytes.items, footer.bytes(), &ending });
+    try dir.writeFile(io, .{ .sub_path = name, .data = all });
+}
+
+test "engine read: balanced row groups stay whole, and unbalanced or dominant ones are divided" {
     var folder: Folder = undefined;
     try folder.init();
     defer folder.deinit();
     const a = folder.arena.allocator();
-    var sizes: [split.enough + 1]usize = @splat(20);
-    sizes[3] = 150_000;
-    try (try File.init(a, 0, &sizes)).write(a, folder.tmp.dir, "x.parquet");
-    const all = try folder.with("SELECT max(s) AS s, sum(id) AS i FROM $", "x.parquet");
-    try t.expectEqual(0, (try answer(a, all, .{}, small)).divided);
-    // Two of them are left out by the footer.
-    const fewer = try folder.with("SELECT max(s) AS s, sum(id) AS i FROM $ WHERE id >= 40", "x.parquet");
-    try t.expectEqual(1, (try answer(a, fewer, .{}, small)).divided);
+    // 25 equal large row groups: whole for 1, 8 and 16 workers; pruning one leaves 24 (divided for 16).
+    // 10 equal large row groups: whole for 4 workers; pruning one leaves 9 (divided for 4).
+    const rg_rows: usize = 34_000;
+    const eq25 = try a.alloc(usize, 25);
+    @memset(eq25, rg_rows);
+    try writeFloats(a, folder.tmp.dir, "eq25.parquet", eq25);
+    const eq10 = eq25[0..10];
+    try writeFloats(a, folder.tmp.dir, "eq10.parquet", eq10);
+    const eq25_all = try folder.with("SELECT sum(id) AS s, sum(x) AS f FROM $", "eq25.parquet");
+    const eq25_24 = try folder.with("SELECT sum(id) AS s, sum(x) AS f FROM $ WHERE id >= 34000", "eq25.parquet");
+    const eq10_all = try folder.with("SELECT sum(id) AS s, sum(x) AS f FROM $", "eq10.parquet");
+    const eq10_9 = try folder.with("SELECT sum(id) AS s, sum(x) AS f FROM $ WHERE id >= 34000", "eq10.parquet");
+    try t.expectEqual(0, (try answer(a, eq25_all, .{ .workers = 1, .all_workers = true }, 1 << 10)).divided);
+    try t.expectEqual(0, (try answer(a, eq25_all, .{ .workers = 8, .all_workers = true }, 1 << 10)).divided);
+    try t.expectEqual(0, (try answer(a, eq25_all, .{ .workers = 16, .all_workers = true }, 1 << 10)).divided);
+    try t.expectEqual(1, (try answer(a, eq25_24, .{ .workers = 16, .all_workers = true }, 1 << 10)).divided);
+    try t.expectEqual(0, (try answer(a, eq10_all, .{ .workers = 4, .all_workers = true }, 1 << 10)).divided);
+    try t.expectEqual(1, (try answer(a, eq10_9, .{ .workers = 4, .all_workers = true }, 1 << 10)).divided);
+    // 17 equal row groups on 8 workers (3 waves vs 2.125 ideal = 1.41x): divided.
+    try writeFloats(a, folder.tmp.dir, "eq17.parquet", eq25[0..17]);
+    const eq17_all = try folder.with("SELECT sum(id) AS s, sum(x) AS f FROM $", "eq17.parquet");
+    try t.expectEqual(1, (try answer(a, eq17_all, .{ .workers = 8, .all_workers = true }, 1 << 10)).divided);
+    // 35 tiny row groups beside one large one: divided for every multi-worker count, whole for 1 worker.
+    var uneven: [36]usize = @splat(20);
+    uneven[35] = 150_000;
+    try (try File.init(a, 0, &uneven)).write(a, folder.tmp.dir, "uneven.parquet");
+    const uneven_q = try folder.with("SELECT max(s) AS s, sum(id) AS i FROM $", "uneven.parquet");
+    try t.expectEqual(0, (try answer(a, uneven_q, .{ .workers = 1, .all_workers = true }, small)).divided);
+    for ([_]usize{ 4, 8, 16 }) |workers| {
+        try t.expectEqual(1, (try answer(a, uneven_q, .{ .workers = workers, .all_workers = true }, small)).divided);
+    }
+}
+
+test "engine read: worker count changes division, never output bytes" {
+    var folder: Folder = undefined;
+    try folder.init();
+    defer folder.deinit();
+    const a = folder.arena.allocator();
+    // 21 equal row groups: undivided for 1 and 7 workers (exact 21 and 3 waves), divided for 16 (2 vs 1.3125 = 1.52x).
+    var sizes: [21]usize = @splat(34_000);
+    try writeFloats(a, folder.tmp.dir, "floats.parquet", &sizes);
+    for ([_][]const u8{
+        "SELECT sum(x) AS s FROM $",
+        "SELECT k, sum(x) AS s, count(*) AS c FROM $ GROUP BY k ORDER BY c DESC LIMIT 5",
+        "SELECT k, id, x FROM $ WHERE id % 50 = 1 ORDER BY k",
+    }) |words| {
+        const sql = try folder.with(words, "floats.parquet");
+        const want = try answer(a, sql, .{ .workers = 1 }, null);
+        try t.expectEqual(null, want.failed);
+        for ([_]usize{ 1, 7, 16 }) |workers| {
+            errdefer std.debug.print("{s}, {d} workers\n", .{ words, workers });
+            const got = try answer(a, sql, .{ .workers = workers, .all_workers = true }, 1 << 10);
+            try t.expectEqual(null, got.failed);
+            try t.expectEqual(workers == 16, got.divided > 0);
+            try t.expectEqualStrings(want.text, got.text);
+        }
+    }
 }

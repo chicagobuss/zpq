@@ -617,13 +617,34 @@ const Local = struct {
         }
         return .none;
     }
-    /// Make several pieces of large row groups, if only a few are left to read. What is wrong with one is left to whoever
-    /// reads it.
+    /// Make several pieces of large row groups, if whole row groups wouldn't spread cleanly across `workers`. What is
+    /// wrong with one is left to whoever reads it.
     fn divide(r: *Local, brief: std.mem.Allocator, workers: usize) error{OutOfMemory}!void {
+        if (workers <= 1) return;
         // Rows that have been found already: then the work is in their pages alone.
         const wanted: ?[]const i64 = for (r.cuts) |cut| {
             if (cut == .positions) break cut.positions;
         } else null;
+        {
+            var weights: std.ArrayList(u64) = .empty;
+            defer weights.deinit(brief);
+            var any_large = false;
+            for (r.pieces) |*p| {
+                const g = switch (p.format) {
+                    .parquet => |g| g,
+                    .csv => return,
+                };
+                if (p.nothing) continue;
+                const rows = g.rows() catch return;
+                if (split.isLarge(rows)) any_large = true;
+                const weight: u64 = if (wanted) |want|
+                    if (g.first) |first| segments.theirs(want, first, rows).len else rows
+                else
+                    rows;
+                try weights.append(brief, weight);
+            }
+            if (!any_large or try split.enough(workers, weights.items, brief)) return;
+        }
         const a = r.arena.allocator();
         var group_arena: Arena = .init(brief);
         defer group_arena.deinit();
@@ -631,15 +652,6 @@ const Local = struct {
         defer kept.deinit();
         const some = try kept.allocator().alloc(?split.Some, if (wanted == null) 0 else r.pieces.len);
         @memset(some, null);
-        var groups: usize = 0;
-        for (r.pieces) |*p| {
-            switch (p.format) {
-                .parquet => {},
-                .csv => return,
-            }
-            groups += @intFromBool(!p.nothing);
-            if (groups == split.enough) return;
-        }
         // To go by the dictionaries of a whole row group takes far less than its rows do, however many share those. But
         // only as long as every worker has one.
         const whole = wanted == null and (r.plan.counts != .none or r.plan.which != .none) and workers <= r.pieces.len;
@@ -668,7 +680,7 @@ const Local = struct {
             }
         }
         if (all == 0) return;
-        const each = split.least(all);
+        const each = split.least(all, workers);
         var pieces: std.ArrayList(Piece) = .empty;
         var before: std.ArrayList(u64) = .empty;
         for (r.pieces, 0..) |*p, nth| {

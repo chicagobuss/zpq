@@ -578,6 +578,8 @@ const Group = struct {
         /// last two of those.
         doubled: [2]struct { read: u64 = 0, made: u64 = 0 } = @splat(.{}),
         all_wait: ?bool = null,
+        /// For all to see: how many rows it has had, and how many bytes wait for their share.
+        so_far: struct { had: std.atomic.Value(usize) = .init(0), waiting: std.atomic.Value(usize) = .init(0) } = .{},
         /// With `GroupPlan.Wait.unless_uneven` or if the group `spreads`, by list: how many rows have come to it, as of when it last counted them for
         /// all to see. It does that once it has had `weighs_at` of them, and before it gives any away. Otherwise empty.
         weights: []std.atomic.Value(usize) = &.{},
@@ -1241,6 +1243,8 @@ const Group = struct {
             const s = w.shared;
             const own = &w.waiting.?;
             const bytes = w.aside.bytes + own.size();
+            w.so_far.had.store(std.math.lossyCast(usize, w.had), .monotonic);
+            w.so_far.waiting.store(bytes, .monotonic);
             var as_groups = w.aside.as_groups +| own.asGroups(&s.layout);
             // Unless all rows wait, the values of a DISTINCT go to its sets.
             const in_sets = own.valuesInSets(&s.layout);
@@ -1257,22 +1261,35 @@ const Group = struct {
                 as_groups = w.sample.of(as_groups);
             }
             const all = w.all_wait orelse known: {
-                w.all_wait = w.allFit(bytes, s.sizes.all.waiting) and w.allFit(as_groups, s.sizes.all.as_groups);
-                if (w.all_wait.?) {
+                const fits = w.allFit(bytes, s.sizes.all.waiting) and w.allFit(as_groups, s.sizes.all.as_groups);
+                // The first rows of a file can be unlike the others. So a no isn't final before there are twice as many.
+                const early = s.plan.size != null and bytes <= 2 * own.waiting and as_groups <= 2 *| s.sizes.as_groups;
+                if (!fits and s.values_wait and early) return false;
+                w.all_wait = fits;
+                if (fits) {
                     mark(.group_all_wait, own.rows);
                     own.mayTake(s.sizes.all.waiting);
                 }
-                break :known w.all_wait.?;
+                break :known fits;
             };
             return !all or bytes > s.sizes.all.waiting or as_groups > s.sizes.all.as_groups;
         }
 
-        /// Whether all rows there are will take no more than `most` for each worker, if the others are like those that
-        /// this one has had and these take `now`. Some workers get more than others, so there has to be room to spare.
+        /// Whether all rows there are will take no more than `most` for each worker, if what waits here takes `now` and the
+        /// others are like those that all workers have had. The first one to ask has more waiting than most, so its own rows
+        /// don't tell. Some workers get more than others, so there has to be room to spare.
         fn allFit(w: *const Worker, now: usize, most: usize) bool {
-            const size = w.shared.plan.size orelse return false;
-            const each = @as(u128, now) * size.rows / @max(1, w.had) / w.shared.workers.len;
-            return each <= most / 3 * 2;
+            const s = w.shared;
+            const size = s.plan.size orelse return false;
+            var had: u64 = 0;
+            var waiting: u64 = 0;
+            for (s.workers) |*one| {
+                had +|= one.so_far.had.load(.monotonic);
+                waiting +|= one.so_far.waiting.load(.monotonic);
+            }
+            const all = @as(u128, waiting) * size.rows / @max(1, had);
+            const own = w.aside.bytes + w.waiting.?.size();
+            return all *| now / @max(1, own) / s.workers.len <= most / 3 * 2;
         }
 
         fn tileUngrouped(

@@ -4,7 +4,8 @@
 //!
 //!     by number   one whole number, and there is a bit for each: nothing has to be searched
 //!     by code     one key in codes: each code is looked up when the first row asks for it, once for the dictionary
-//!     by hash     all others
+//!     by hash     all others. If the key is one whole number, a few bits say of most of those that aren't there that
+//!                 they needn't be looked for.
 //!
 //! Whoever asks gets only the rows that found something. Often those are few, and then nothing is done for the others.
 const std = @import("std");
@@ -50,6 +51,10 @@ pub const Finder = struct {
     room: []u32 = &.{},
     /// Whose codes those are. A name holds only within a segment: the next arm of a UNION ALL can use it again.
     dictionary: ?struct { segment: u64, id: u64 } = null,
+    /// For so many blocks to come the bits aren't asked before the table, since they left out too little. A reader and
+    /// the join after it can share a finder, and to the join comes only what the reader has found. The two want different
+    /// things.
+    unhelped: std.EnumArray(KeyIndex.Wants, u8) = .initFill(0),
 
     /// The number of a code that no row has asked for. A table never has so many keys.
     const unasked = K.none - 1;
@@ -116,16 +121,36 @@ pub const Finder = struct {
                 }
             },
             .table => |*table| {
-                const numbers = hits.numbers[0..lanes.each.len];
-                if (f.codes) |codes| switch (codes.block(lanes)) {
-                    inline else => |some| f.byCode(table, some, numbers),
-                } else {
-                    mark(.join_by_hash, numbers.len);
-                    table.find(f.index.of_number, f.keys, lanes, numbers);
+                if (f.codes) |codes| {
+                    switch (codes.block(lanes)) {
+                        inline else => |some| f.byCode(table, some, hits.numbers[0..lanes.each.len]),
+                    }
+                    return hits.onlyFound(lanes.each);
                 }
-                hits.onlyFound(lanes.each);
+                const left = f.leftByBits(wants, lanes, hits) orelse return;
+                mark(.join_by_hash, left.each.len);
+                table.find(f.index.of_number, f.keys, left, hits.numbers[0..left.each.len]);
+                hits.onlyFound(left.each);
             },
         }
+    }
+
+    /// Which of these rows have to be looked for in the table. They may be in `hits`. Null if none has to be, and then
+    /// none is there. The table is a cache miss for each key once it is large, and the bits are a few to a key, near each other
+    /// for keys that are. Where most rows are there anyway it takes both, so then only one block of many asks.
+    fn leftByBits(f: *Finder, wants: KeyIndex.Wants, lanes: rows.Lanes, hits: *Hits) ?rows.Lanes {
+        const set = if (f.index.outline) |*outline| switch (outline.of) {
+            .numbers => |*set| set,
+            .texts => return lanes,
+        } else return lanes;
+        const wait = f.unhelped.getPtr(wants);
+        if (wait.* > 0) {
+            wait.* -= 1;
+            return lanes;
+        }
+        f.keepByBit(set, lanes, hits);
+        if (lanes.each.len >= rows.block / 8 and hits.len * 4 > lanes.each.len * 3) wait.* = 63;
+        return if (hits.len == 0) null else .of(hits.lanes[0..hits.len]);
     }
 
     /// Of the rows in `keep` only those stay whose key is there.
@@ -214,6 +239,10 @@ pub const Finder = struct {
     /// time, and memory needn't be asked for beforehand.
     fn byBit(f: *const Finder, set: *const K.Set, lanes: rows.Lanes, hits: *Hits) void {
         mark(.join_by_number, lanes.each.len);
+        f.keepByBit(set, lanes, hits);
+    }
+
+    fn keepByBit(f: *const Finder, set: *const K.Set, lanes: rows.Lanes, hits: *Hits) void {
         var n: usize = 0;
         switch (block.Block(i64).of(f.keys[0], lanes)) {
             inline else => |some| for (lanes.each, 0..) |lane, i| {
@@ -263,3 +292,56 @@ pub const Finder = struct {
         };
     }
 };
+
+test "join find: the bits before a table leave out no key that is there, whether they help or not" {
+    const t = std.testing;
+    const held = 5000;
+    const step = 1_000_003;
+    var keys: [held]i64 = undefined;
+    for (&keys, 0..) |*key, row| key.* = @as(i64, @intCast(row)) * step;
+    const columns: [1]c.Column = .{.{ .data = .{ .int = &keys } }};
+    var index: KeyIndex = try .init(t.allocator, &columns, held, .of(&keys, &.{}, 0, held), null, .numbers, 1);
+    defer index.deinit();
+    var round: usize = 0;
+    while (index.fill(round, .{ .n = 0, .of = 1 })) round += 1;
+    try index.finish(&.{});
+    try t.expect(index.finder == .table and index.outline.?.of == .numbers);
+
+    // Of every four blocks one has only keys that are there, one has some, and one has none. In the last one they are
+    // next to those that are. A row in 50 has a NULL instead.
+    const len = 200 * rows.block + 5;
+    const asked = try t.allocator.alloc(i64, len);
+    defer t.allocator.free(asked);
+    const valid = try t.allocator.alloc(u64, len / 64 + 1);
+    defer t.allocator.free(valid);
+    @memset(valid, 0);
+    for (asked, 0..) |*key, row| {
+        const there = keys[row * 31 % held];
+        key.* = switch (row / rows.block % 4) {
+            0 => there,
+            1 => if (row % 9 == 0) there else there + step / 2,
+            2 => -1 - @as(i64, @intCast(row)) * step,
+            else => there + 1,
+        };
+        if (row % 50 != 7) valid[row / 64] |= @as(u64, 1) << @truncate(row);
+    }
+    var finder: Finder = .init(t.allocator, &index, 1, 1 << 20);
+    defer finder.deinit();
+    const tile: c.Tile = .{ .columns = &.{.{ .valid = valid, .data = .{ .int = asked } }}, .len = len };
+    try finder.start(tile.columns, len, 0);
+    var from: usize = 0;
+    var room: [rows.block]u32 = undefined;
+    var hits: Hits = .{};
+    while (rows.nextBlock(tile, &from, &room)) |lanes| for ([_]KeyIndex.Wants{ .numbers, .keys }) |wants| {
+        finder.find(wants, lanes, &hits);
+        var n: usize = 0;
+        for (lanes.each) |lane| {
+            const key = asked[lane];
+            if (lane % 50 == 7 or key < 0 or @mod(key, step) != 0) continue;
+            try t.expectEqual(lane, hits.lanes[n]);
+            try t.expectEqual(@divExact(key, step), hits.numbers[n]);
+            n += 1;
+        }
+        try t.expectEqual(n, hits.len);
+    };
+}

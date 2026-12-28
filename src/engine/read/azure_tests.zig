@@ -47,7 +47,7 @@ pub const Fixture = struct {
             "AZURE_STORAGE_KEY=dGVzdC1zZWNyZXQta2V5LTAxMjM0NTY3ODlhYmNkZWY=",
             try std.fmt.bufPrintSentinel(&f.endpoint, "AZURE_STORAGE_ENDPOINT=http://127.0.0.1:{d}", .{f.server.port}, 0),
         };
-        f.transport = .{ .gpa = t.allocator, .io = t.io, .env = try @import("../../core/system.zig").testEnv(&f.env) };
+        f.transport = .{ .gpa = t.allocator, .io = t.io, .env = @import("../../core/system.zig").testEnv(&f.env) };
         f.budget = .{ .limit = std.math.maxInt(usize) };
         f.endings = .init(t.allocator, &f.budget, read.Endings.usual);
         f.transport.tail = 8; // most tests count what comes after the footers, matching remote_tests.zig
@@ -1581,7 +1581,6 @@ test "engine azure: a footer is known only as long as its blob has the same leng
 }
 
 test "engine azure: IMDS Managed Identity token exchange and caching across queries" {
-    if (comptime test_skip.lacks(.posix)) return test_skip.skipNeeding(.posix, "POSIX environment fixture");
     const gpa = t.allocator;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
@@ -1603,7 +1602,7 @@ test "engine azure: IMDS Managed Identity token exchange and caching across quer
         imds,
         "AZURE_STORAGE_ACCOUNT=testacct",
     };
-    const env: std.process.Environ = .{ .block = .{ .slice = &lines } };
+    const env = @import("../../core/system.zig").testEnv(&lines);
 
     for (0..2) |_| {
         var tr: read.Transport = .{ .gpa = gpa, .io = t.io, .env = env };
@@ -1623,7 +1622,6 @@ test "engine azure: IMDS Managed Identity token exchange and caching across quer
 }
 
 test "engine azure: retries 503 ServerBusy, maps BlobNotFound, and redacts Azure secrets" {
-    if (comptime test_skip.lacks(.posix)) return test_skip.skipNeeding(.posix, "POSIX environment fixture");
     const s3 = @import("../../io/s3.zig");
     const gpa = t.allocator;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
@@ -1647,7 +1645,7 @@ test "engine azure: retries 503 ServerBusy, maps BlobNotFound, and redacts Azure
         "AZURE_STORAGE_ACCOUNT=testacct",
         "AZURE_STORAGE_ACCESS_TOKEN=super-secret-azure-token-999",
     };
-    const env: std.process.Environ = .{ .block = .{ .slice = &lines } };
+    const env = @import("../../core/system.zig").testEnv(&lines);
 
     // Transient 503 ServerBusy is retried automatically and succeeds.
     {
@@ -1700,7 +1698,6 @@ fn expectNoSigPiece(output: []const u8, sig: []const u8) !void {
 }
 
 test "engine azure: SAS with literal slash in sig opens across schemes and operations without leaking pieces" {
-    if (comptime test_skip.lacks(.posix)) return test_skip.skipNeeding(.posix, "POSIX environment fixture");
     const s3 = @import("../../io/s3.zig");
     const MetaCache = @import("../../io/meta_cache.zig").MetaCache;
     const update = @import("../update.zig");
@@ -1724,9 +1721,8 @@ test "engine azure: SAS with literal slash in sig opens across schemes and opera
 
     const ep = try std.fmt.allocPrintSentinel(a, "AZURE_STORAGE_ENDPOINT=http://127.0.0.1:{d}", .{fake.port}, 0);
     const lines = [_:null]?[*:0]const u8{ ep, "AZURE_STORAGE_ACCOUNT=testacct" };
-    const env: std.process.Environ = .{ .block = .{ .slice = &lines } };
+    const env = @import("../../core/system.zig").testEnv(&lines);
     const anon_lines = [_:null]?[*:0]const u8{ ep, "AZURE_STORAGE_ACCOUNT=testacct", "AZURE_STORAGE_ANONYMOUS=1" };
-    const anon_env: std.process.Environ = .{ .block = .{ .slice = &anon_lines } };
 
     const sigs = [_][]const u8{
         "Kq7ZtWbX3mPdRv/Ny8LhGcTf5JsQw2BkUeAzVoIxMrE=",
@@ -1856,7 +1852,7 @@ test "engine azure: SAS with literal slash in sig opens across schemes and opera
                 // Without a key (anonymous).
                 fake.auth_mode = .any;
                 {
-                    var tr: read.Transport = .{ .gpa = gpa, .io = t.io, .env = anon_env };
+                    var tr: read.Transport = .{ .gpa = gpa, .io = t.io, .env = @import("../../core/system.zig").testEnv(&anon_lines) };
                     defer tr.deinit();
                     var q: query.Query = undefined;
                     var dg: Diag = .{};
@@ -1875,6 +1871,7 @@ test "engine azure: SAS with literal slash in sig opens across schemes and opera
                 }
                 // With `%2F` and with literal `/` SAS.
                 fake.auth_mode = .sas;
+                _ = @import("../../core/system.zig").testEnv(&lines);
                 for ([_][]const u8{ pct_sas, sas }) |key_qs| {
                     fake.expected_sas = key_qs;
                     var tr: read.Transport = .{ .gpa = gpa, .io = t.io, .env = env };
@@ -1989,7 +1986,6 @@ test "engine azure: SAS with literal slash in sig opens across schemes and opera
 }
 
 test "Azure list pagination: multi-page returns every blob once; cut-off reply and repeated marker fail" {
-    if (comptime @import("../../test_skip.zig").lacks(.posix)) return @import("../../test_skip.zig").skipNeeding(.posix, "POSIX environment fixture");
     var arena_state = std.heap.ArenaAllocator.init(t.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();

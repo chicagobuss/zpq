@@ -39,7 +39,7 @@ pub const Fixture = struct {
             "AWS_REGION=us-east-1",
             try std.fmt.bufPrintSentinel(&f.endpoint, "S3_ENDPOINT_URL=http://127.0.0.1:{d}", .{f.server.port}, 0),
         };
-        f.transport = .{ .gpa = t.allocator, .io = t.io, .env = try @import("../../core/system.zig").testEnv(&f.env) };
+        f.transport = .{ .gpa = t.allocator, .io = t.io, .env = @import("../../core/system.zig").testEnv(&f.env) };
         f.budget = .{ .limit = std.math.maxInt(usize) };
         f.endings = .init(t.allocator, &f.budget, read.Endings.usual);
         f.transport.tail = 8; // most tests count what comes after the footers
@@ -2332,7 +2332,7 @@ test "engine read: best-first and approximate first_rows reads hold at most wind
         var transport: read.Transport = .{
             .gpa = t.allocator,
             .io = t.io,
-            .env = try @import("../../core/system.zig").testEnv(&env_in_flight),
+            .env = @import("../../core/system.zig").testEnv(&env_in_flight),
         };
         defer transport.deinit();
         transport.tail = 8;
@@ -2488,7 +2488,7 @@ test "engine read: filtered LIMIT holds at most window.segments after openAhead 
         var transport: read.Transport = .{
             .gpa = t.allocator,
             .io = t.io,
-            .env = try @import("../../core/system.zig").testEnv(&env_in_flight),
+            .env = @import("../../core/system.zig").testEnv(&env_in_flight),
         };
         defer transport.deinit();
         transport.tail = 8;

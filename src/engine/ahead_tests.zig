@@ -338,6 +338,6 @@ test "how much of a file's end comes at first" {
     }) |case| try t.expectEqual(case[2], transport.first(case[0], case[1]));
     try t.expectEqual(1 << 20, transport.first(null, any));
     try t.expectEqual(120 << 10, transport.first(null, 120 << 10));
-    transport.env = try @import("../core/system.zig").testEnv(&env);
+    transport.env = @import("../core/system.zig").testEnv(&env);
     for ([_]?usize{ null, 10 << 20, 2 << 30 }) |len| try t.expectEqual(100_000, transport.first(len, 0));
 }

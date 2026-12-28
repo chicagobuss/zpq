@@ -2111,11 +2111,10 @@ pub fn testEnviron(comptime entries: []const [*:0]const u8) std.process.Environ 
         const final = a;
         break :blk &final;
     };
-    return .{ .block = .{ .slice = slice } };
+    return @import("../core/system.zig").testEnv(slice);
 }
 
 test "ZPQ_S3_PRECONNECT defaults to 4 and 0 disables it" {
-    if (comptime @import("../test_skip.zig").lacks(.posix)) return @import("../test_skip.zig").skipNeeding(.posix, "POSIX environment fixture");
     try testing.expectEqual(@as(usize, 4), preconnectCount(testEnviron(&.{})));
     try testing.expectEqual(@as(usize, 0), preconnectCount(testEnviron(&.{"ZPQ_S3_PRECONNECT=0"})));
     try testing.expectEqual(@as(usize, 2), preconnectCount(testEnviron(&.{"ZPQ_S3_PRECONNECT=2"})));
@@ -2123,7 +2122,6 @@ test "ZPQ_S3_PRECONNECT defaults to 4 and 0 disables it" {
 }
 
 test "S3_NO_SIGN_REQUEST yields anonymous credentials instead of NoCredentials" {
-    if (comptime @import("../test_skip.zig").lacks(.posix)) return @import("../test_skip.zig").skipNeeding(.posix, "POSIX environment fixture");
     const anon = try Credentials.fromEnv(testEnviron(&.{ "AWS_REGION=us-east-1", "S3_NO_SIGN_REQUEST=1" }));
     try testing.expectEqualStrings("", anon.access_key);
     try testing.expectEqualStrings("", anon.secret_key);
@@ -2871,7 +2869,6 @@ test "S3_IN_FLIGHT is 8 on aarch64 and 16 on x86_64" {
 }
 
 test "inFlight: S3_IN_FLIGHT on Lambda, the pool's size elsewhere, ZPQ_S3_IN_FLIGHT within it" {
-    if (comptime @import("../test_skip.zig").lacks(.posix)) return @import("../test_skip.zig").skipNeeding(.posix, "POSIX environment fixture");
     try testing.expectEqual(S3_IN_FLIGHT, inFlight(testEnviron(&.{"AWS_LAMBDA_FUNCTION_NAME=f"})));
     try testing.expectEqual(S3_IN_FLIGHT_MAX, inFlight(testEnviron(&.{"AWS_REGION=us-east-1"})));
     try testing.expectEqual(@as(usize, 32), inFlight(testEnviron(&.{ "AWS_LAMBDA_FUNCTION_NAME=f", "ZPQ_S3_IN_FLIGHT=32" })));

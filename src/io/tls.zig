@@ -1455,14 +1455,13 @@ test "a handshake that fails before any certificate is a retryable failure, not 
 }
 
 test "Timeouts.fromEnv takes positive overrides and keeps the defaults otherwise" {
-    if (comptime @import("../test_skip.zig").lacks(.posix)) return @import("../test_skip.zig").skipNeeding(.posix, "POSIX environment fixture");
     const block = [_:null]?[*:0]const u8{
         "ZPQ_S3_CONNECT_TIMEOUT_MS=250",
         "ZPQ_S3_HANDSHAKE_TIMEOUT_MS=0",
         "ZPQ_S3_FIRST_BYTE_TIMEOUT_MS=abc",
         "ZPQ_S3_IDLE_TIMEOUT_MS= 30000",
     };
-    const t = Timeouts.fromEnv(.{ .block = .{ .slice = &block } });
+    const t = Timeouts.fromEnv(@import("../core/system.zig").testEnv(&block));
     try testing.expectEqual(@as(u32, 250), t.connect_ms);
     try testing.expectEqual(@as(u32, 5_000), t.handshake_ms);
     try testing.expectEqual(@as(u32, 10_000), t.first_byte_ms);

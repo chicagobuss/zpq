@@ -2326,7 +2326,6 @@ test "CLI inspect, schema, summary, and profile accept slash in Azure SAS sig wi
 }
 
 test "zpq inspect remote globs use pooled engine path and report zpq inspect errors without zpq query" {
-    if (comptime zpq.test_skip.lacks(.posix)) return zpq.test_skip.skipNeeding(.posix, "POSIX environment fixture");
     const t = std.testing;
     var arena_state = std.heap.ArenaAllocator.init(t.allocator);
     defer arena_state.deinit();
@@ -2341,12 +2340,10 @@ test "zpq inspect remote globs use pooled engine path and report zpq inspect err
     const s3_lines = [_:null]?[*:0]const u8{ s3_ep, "AWS_REGION=us-east-1", "AWS_ACCESS_KEY_ID=ak", "AWS_SECRET_ACCESS_KEY=sk" };
     // Without a key it would ask the machine's own cloud for a token.
     const az_acct = [_:null]?[*:0]const u8{ "AZURE_STORAGE_ACCOUNT=acct", "AZURE_IMDS_ENDPOINT=http://127.0.0.1:1/imds" };
-    var s3_tr: zpq.engine.Transport = .{ .gpa = t.allocator, .io = t.io, .env = .{ .block = .{ .slice = &s3_lines } } };
+    var s3_tr: zpq.engine.Transport = .{ .gpa = t.allocator, .io = t.io, .env = zpq.core.system.testEnv(&s3_lines) };
     defer s3_tr.deinit();
     var empty_tr: zpq.engine.Transport = .{ .gpa = t.allocator, .io = t.io, .env = .empty };
     defer empty_tr.deinit();
-    var az_tr: zpq.engine.Transport = .{ .gpa = t.allocator, .io = t.io, .env = .{ .block = .{ .slice = &az_acct } } };
-    defer az_tr.deinit();
 
     const got = try expandInspectArg(&s3_tr, a, "s3://bkt/dir/*.parquet", .{});
     try t.expectEqual(@as(usize, 2), got.len);
@@ -2362,6 +2359,15 @@ test "zpq inspect remote globs use pooled engine path and report zpq inspect err
         .{ .tr = &empty_tr, .arg = "s3://bkt/dir/*.parquet", .err = error.InspectionFailed, .want = "zpq inspect: s3://bkt/dir/*.parquet:" },
         .{ .tr = &empty_tr, .arg = "az://ctr/dir/p**.parquet", .err = error.BadArgs, .want = "zpq inspect: unsupported glob pattern az://ctr/dir/p**.parquet" },
         .{ .tr = &empty_tr, .arg = "d/p**.parquet", .err = error.BadArgs, .want = "zpq inspect: unsupported glob pattern d/p**.parquet" },
+    }) |c| {
+        var captured: zpq.frontend.Said = .{};
+        try t.expectError(c.err, expandInspectArg(c.tr, a, c.arg, captured.report()));
+        try t.expect(std.mem.indexOf(u8, captured.text(), c.want) != null);
+        try t.expect(std.mem.indexOf(u8, captured.text(), "zpq query:") == null);
+    }
+    var az_tr: zpq.engine.Transport = .{ .gpa = t.allocator, .io = t.io, .env = zpq.core.system.testEnv(&az_acct) };
+    defer az_tr.deinit();
+    for ([_]Case{
         .{ .tr = &az_tr, .arg = "az://ctr/dir/*.parquet", .err = error.InspectionFailed, .want = "AZURE_STORAGE_KEY" },
         .{ .tr = &az_tr, .arg = "https://acct.blob.core.windows.net/ctr/dir/*.parquet?sv=2023-11-03&sig=a b", .err = error.InspectionFailed, .want = "SAS in the URL is damaged" },
     }) |c| {
@@ -2382,7 +2388,7 @@ test "zpq inspect remote globs use pooled engine path and report zpq inspect err
         try fake_exp.serveBytes(k, "x");
     const exp_ep = try std.fmt.allocPrintSentinel(a, "S3_ENDPOINT_URL=http://127.0.0.1:{d}", .{fake_exp.port}, 0);
     const exp_lines = [_:null]?[*:0]const u8{ exp_ep, "AWS_REGION=us-west-2", "AWS_ACCESS_KEY_ID=ak", "AWS_SECRET_ACCESS_KEY=sk" };
-    var exp_tr: zpq.engine.Transport = .{ .gpa = t.allocator, .io = t.io, .env = .{ .block = .{ .slice = &exp_lines } } };
+    var exp_tr: zpq.engine.Transport = .{ .gpa = t.allocator, .io = t.io, .env = zpq.core.system.testEnv(&exp_lines) };
     defer exp_tr.deinit();
 
     const exp_dir = try expandInspectArg(&exp_tr, a, "s3://test--usw2-az1--x-s3/dir/p*.parquet", .{});

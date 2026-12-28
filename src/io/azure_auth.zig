@@ -1291,7 +1291,7 @@ test "parseUrl handles all supported Azure Blob URL forms" {
             "AZURE_STORAGE_ACCOUNT=exampleaccount",
             "AZURE_STORAGE_KEY=dGVzdGtleQ==",
         };
-        const env = try @import("../core/system.zig").testEnv(&env_lines);
+        const env = @import("../core/system.zig").testEnv(&env_lines);
         var cfg = try Config.fromEnvForUrl(cfg_arena.allocator(), env, p_snap.account, p_snap.host, p_snap.sas);
         cfg.blob_query = p_snap.query;
         try testing.expectEqual(AuthKind.shared_key, cfg.auth);
@@ -1413,7 +1413,6 @@ test "parseOAuthTokenJson parses IMDS string and Entra integer expiry" {
 }
 
 test "Azure Config: portal connection string builds account.blob.core.windows.net (P1-3)" {
-    if (comptime @import("../test_skip.zig").lacks(.posix)) return @import("../test_skip.zig").skipNeeding(.posix, "POSIX environment fixture");
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1421,7 +1420,7 @@ test "Azure Config: portal connection string builds account.blob.core.windows.ne
     const portal_lines = [_:null]?[*:0]const u8{
         "AZURE_STORAGE_CONNECTION_STRING=DefaultEndpointsProtocol=https;AccountName=exampleaccount;AccountKey=dGVzdGtleQ==;EndpointSuffix=core.windows.net",
     };
-    const portal_env: std.process.Environ = .{ .block = .{ .slice = &portal_lines } };
+    const portal_env = @import("../core/system.zig").testEnv(&portal_lines);
     const cfg = try Config.fromEnvForUrl(a, portal_env, "", "", "");
     try testing.expectEqualStrings("exampleaccount", cfg.account);
     try testing.expectEqualStrings("exampleaccount.blob.core.windows.net", cfg.host);
@@ -1434,13 +1433,12 @@ test "Azure Config: portal connection string builds account.blob.core.windows.ne
         "AZURE_STORAGE_ACCOUNT=exampleaccount",
         "AZURE_STORAGE_KEY=dGVzdGtleQ==",
     };
-    const plain_env: std.process.Environ = .{ .block = .{ .slice = &plain_lines } };
+    const plain_env = @import("../core/system.zig").testEnv(&plain_lines);
     const plain_cfg = try Config.fromEnvForUrl(a, plain_env, "", "", "");
     try testing.expectEqualStrings("exampleaccount.blob.core.windows.net", plain_cfg.host);
 }
 
 test "Azure Config: refuses endpoint/URL account mismatch (P1-2) and non-loopback HTTP Bearer" {
-    if (comptime @import("../test_skip.zig").lacks(.posix)) return @import("../test_skip.zig").skipNeeding(.posix, "POSIX environment fixture");
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1450,7 +1448,7 @@ test "Azure Config: refuses endpoint/URL account mismatch (P1-2) and non-loopbac
         "AZURE_STORAGE_ENDPOINT=https://devacct.blob.core.windows.net",
         "AZURE_STORAGE_ACCESS_TOKEN=tok",
     };
-    const dev_ep_env: std.process.Environ = .{ .block = .{ .slice = &dev_ep_lines } };
+    const dev_ep_env = @import("../core/system.zig").testEnv(&dev_ep_lines);
     try testing.expectError(
         error.BadAzureUrl,
         Config.fromEnvForUrl(a, dev_ep_env, "prodacct", "prodacct.blob.core.windows.net", ""),
@@ -1463,7 +1461,7 @@ test "Azure Config: refuses endpoint/URL account mismatch (P1-2) and non-loopbac
     };
     try testing.expectError(
         error.BadAzureUrl,
-        Config.fromEnvForUrl(a, .{ .block = .{ .slice = &local_no_acct } }, "prodacct", "prodacct.blob.core.windows.net", ""),
+        Config.fromEnvForUrl(a, @import("../core/system.zig").testEnv(&local_no_acct), "prodacct", "prodacct.blob.core.windows.net", ""),
     );
 
     // A local endpoint with matching AZURE_STORAGE_ACCOUNT is accepted.
@@ -1472,7 +1470,7 @@ test "Azure Config: refuses endpoint/URL account mismatch (P1-2) and non-loopbac
         "AZURE_STORAGE_ACCOUNT=testacct",
         "AZURE_STORAGE_ACCESS_TOKEN=tok",
     };
-    const ok_cfg = try Config.fromEnvForUrl(a, .{ .block = .{ .slice = &local_same_acct } }, "testacct", "testacct.blob.core.windows.net", "");
+    const ok_cfg = try Config.fromEnvForUrl(a, @import("../core/system.zig").testEnv(&local_same_acct), "testacct", "testacct.blob.core.windows.net", "");
     try testing.expectEqualStrings("127.0.0.1:10000", ok_cfg.host);
 
     // Plain HTTP with Bearer/IMDS/SP must be refused for non-loopback hosts, allowed for loopback.
@@ -1483,7 +1481,7 @@ test "Azure Config: refuses endpoint/URL account mismatch (P1-2) and non-loopbac
     };
     try testing.expectError(
         error.BadAzureUrl,
-        Config.fromEnvForUrl(a, .{ .block = .{ .slice = &non_loopback_bearer } }, "", "", ""),
+        Config.fromEnvForUrl(a, @import("../core/system.zig").testEnv(&non_loopback_bearer), "", "", ""),
     );
     const non_loopback_imds = [_:null]?[*:0]const u8{
         "AZURE_STORAGE_ENDPOINT=http://storage.internal:10000",
@@ -1491,13 +1489,13 @@ test "Azure Config: refuses endpoint/URL account mismatch (P1-2) and non-loopbac
     };
     try testing.expectError(
         error.BadAzureUrl,
-        Config.fromEnvForUrl(a, .{ .block = .{ .slice = &non_loopback_imds } }, "", "", ""),
+        Config.fromEnvForUrl(a, @import("../core/system.zig").testEnv(&non_loopback_imds), "", "", ""),
     );
     const loopback_bearer = [_:null]?[*:0]const u8{
         "AZURE_STORAGE_ENDPOINT=http://localhost:10000",
         "AZURE_STORAGE_ACCOUNT=testacct",
         "AZURE_STORAGE_ACCESS_TOKEN=secret-bearer",
     };
-    const lb_cfg = try Config.fromEnvForUrl(a, .{ .block = .{ .slice = &loopback_bearer } }, "", "", "");
+    const lb_cfg = try Config.fromEnvForUrl(a, @import("../core/system.zig").testEnv(&loopback_bearer), "", "", "");
     try testing.expectEqual(AuthKind.bearer, lb_cfg.auth);
 }

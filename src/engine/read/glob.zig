@@ -217,7 +217,7 @@ fn globTestEnv(a: std.mem.Allocator, port: u16) !std.process.Environ {
         "AWS_ACCESS_KEY_ID=ak",
         "AWS_SECRET_ACCESS_KEY=sk",
     };
-    return .{ .block = .{ .slice = try a.dupeSentinel(?[*:0]const u8, &lines, null) } };
+    return @import("../../core/system.zig").testEnv(try a.dupeSentinel(?[*:0]const u8, &lines, null));
 }
 
 fn globBelow(a: std.mem.Allocator, base: []const u8, addrs: []const store.Address) ![]const []const u8 {
@@ -230,7 +230,6 @@ fn globBelow(a: std.mem.Allocator, base: []const u8, addrs: []const store.Addres
 }
 
 test "glob: an S3 pattern names the files the same pattern names locally, and none from a subdirectory" {
-    if (comptime @import("../../test_skip.zig").lacks(.posix)) return @import("../../test_skip.zig").skipNeeding(.posix, "POSIX environment fixture");
     var fake: @import("../../io/fake_s3.zig").FakeS3 = undefined;
     try fake.start(std.testing.allocator);
     defer fake.deinit();
@@ -245,9 +244,11 @@ test "glob: an S3 pattern names the files the same pattern names locally, and no
         "dir/sub/p1.parquet", "dir/sub/deeper/p9.parquet", "dirx/p1.parquet",
     };
     for (tree ++ [_][]const u8{ "dir/", "dir/p3.parquet/", "dir//p4.parquet", "dir/sub/" }) |key| try fake.serveBytes(key, "x");
-    try tmp.dir.createDirPath(std.testing.io, "dir/sub/deeper");
-    try tmp.dir.createDirPath(std.testing.io, "dirx");
-    for (tree) |name| local_fs.close(try local_fs.createFile(try std.fmt.allocPrint(a, "{s}/{s}", .{ tmp.path, name })));
+    if (comptime builtin.os.tag != .windows) {
+        try tmp.dir.createDirPath(std.testing.io, "dir/sub/deeper");
+        try tmp.dir.createDirPath(std.testing.io, "dirx");
+        for (tree) |name| local_fs.close(try local_fs.createFile(try std.fmt.allocPrint(a, "{s}/{s}", .{ tmp.path, name })));
+    }
 
     var transport: store.Transport = .{ .gpa = std.testing.allocator, .io = std.testing.io, .env = try globTestEnv(a, fake.port) };
     defer transport.deinit();
@@ -264,22 +265,25 @@ test "glob: an S3 pattern names the files the same pattern names locally, and no
     const local_base = try std.fmt.allocPrint(a, "{s}/", .{tmp.path});
     for (cases) |c| {
         const remote_names = try globBelow(a, "s3://bkt/", try expand(&transport, a, try std.fmt.allocPrint(a, "s3://bkt/{s}", .{c[0]}), .{}));
-        const local_names = try globBelow(a, local_base, try expand(&transport, a, try std.fmt.allocPrint(a, "{s}{s}", .{ local_base, c[0] }), .{}));
         try std.testing.expectEqual(c[1].len, remote_names.len);
         for (c[1], remote_names) |w, got| try std.testing.expectEqualStrings(w, got);
-        try std.testing.expectEqual(local_names.len, remote_names.len);
-        for (local_names, remote_names) |l, r| try std.testing.expectEqualStrings(l, r);
+        if (comptime builtin.os.tag != .windows) {
+            const local_names = try globBelow(a, local_base, try expand(&transport, a, try std.fmt.allocPrint(a, "{s}{s}", .{ local_base, c[0] }), .{}));
+            try std.testing.expectEqual(local_names.len, remote_names.len);
+            for (local_names, remote_names) |l, r| try std.testing.expectEqualStrings(l, r);
+        }
     }
     const lists_before = fake.lists;
     for ([_][]const u8{ "dir/p**.parquet", "d*/p*.parquet", "dir/*/p*.parquet" }) |pattern| {
         try std.testing.expectError(error.BadArgs, expand(&transport, a, try std.fmt.allocPrint(a, "s3://bkt/{s}", .{pattern}), .{}));
-        try std.testing.expectError(error.BadArgs, expand(&transport, a, try std.fmt.allocPrint(a, "{s}{s}", .{ local_base, pattern }), .{}));
+        if (comptime builtin.os.tag != .windows) {
+            try std.testing.expectError(error.BadArgs, expand(&transport, a, try std.fmt.allocPrint(a, "{s}{s}", .{ local_base, pattern }), .{}));
+        }
     }
     try std.testing.expectEqual(lists_before, fake.lists);
 }
 
 test "glob: keys the listing escapes come back as they were written, and read" {
-    if (comptime @import("../../test_skip.zig").lacks(.posix)) return @import("../../test_skip.zig").skipNeeding(.posix, "POSIX environment fixture");
     const s3 = @import("../../io/s3.zig");
     const metadata = @import("../../core/parquet/metadata.zig");
     var fake: @import("../../io/fake_s3.zig").FakeS3 = undefined;
@@ -299,8 +303,10 @@ test "glob: keys the listing escapes come back as they were written, and read" {
     };
     for (keys) |key| {
         try fake.serveBytes(key, fixture_bytes);
-        try tmp.dir.createDirPath(std.testing.io, key[0..std.mem.lastIndexOfScalar(u8, key, '/').?]);
-        local_fs.close(try local_fs.createFile(try std.fmt.allocPrint(a, "{s}/{s}", .{ tmp.path, key })));
+        if (comptime builtin.os.tag != .windows) {
+            try tmp.dir.createDirPath(std.testing.io, key[0..std.mem.lastIndexOfScalar(u8, key, '/').?]);
+            local_fs.close(try local_fs.createFile(try std.fmt.allocPrint(a, "{s}/{s}", .{ tmp.path, key })));
+        }
     }
     const env = try globTestEnv(a, fake.port);
     var transport: store.Transport = .{ .gpa = std.testing.allocator, .io = std.testing.io, .env = env };
@@ -310,10 +316,12 @@ test "glob: keys the listing escapes come back as they were written, and read" {
         .{ "amp/p*.parquet", 5 }, .{ "amp/t*", 1 }, .{ "amp/*", 7 }, .{ "amp/q*", 1 }, .{ "a&b/p*.parquet", 2 },
     }) |c| {
         const remote_names = try globBelow(a, "s3://bkt/", try expand(&transport, a, try std.fmt.allocPrint(a, "s3://bkt/{s}", .{c[0]}), .{}));
-        const local_names = try globBelow(a, local_base, try expand(&transport, a, try std.fmt.allocPrint(a, "{s}{s}", .{ local_base, c[0] }), .{}));
         try std.testing.expectEqual(c[1], remote_names.len);
-        try std.testing.expectEqual(local_names.len, remote_names.len);
-        for (local_names, remote_names) |l, r| try std.testing.expectEqualStrings(l, r);
+        if (comptime builtin.os.tag != .windows) {
+            const local_names = try globBelow(a, local_base, try expand(&transport, a, try std.fmt.allocPrint(a, "{s}{s}", .{ local_base, c[0] }), .{}));
+            try std.testing.expectEqual(local_names.len, remote_names.len);
+            for (local_names, remote_names) |l, r| try std.testing.expectEqualStrings(l, r);
+        }
     }
     const matched = try expand(&transport, a, "s3://bkt/amp/p*.parquet", .{});
     try std.testing.expectEqual(@as(usize, 5), matched.len);
@@ -328,7 +336,6 @@ test "glob: keys the listing escapes come back as they were written, and read" {
 }
 
 test "glob: paginated Azure listing preserves inline SAS, unescapes XML names, and refuses non-SAS params" {
-    if (comptime @import("../../test_skip.zig").lacks(.posix)) return @import("../../test_skip.zig").skipNeeding(.posix, "POSIX environment fixture");
     const s3 = @import("../../io/s3.zig");
     var fake: @import("../../io/fake_azure.zig").FakeAzure = undefined;
     try fake.start(std.testing.allocator);
@@ -349,7 +356,7 @@ test "glob: paginated Azure listing preserves inline SAS, unescapes XML names, a
 
     const ep = try std.fmt.allocPrintSentinel(a, "AZURE_STORAGE_ENDPOINT=http://127.0.0.1:{d}", .{fake.port}, 0);
     const lines = [_:null]?[*:0]const u8{ ep, "AZURE_STORAGE_ACCOUNT=exampleaccount" };
-    const env: std.process.Environ = .{ .block = .{ .slice = &lines } };
+    const env = @import("../../core/system.zig").testEnv(&lines);
     var transport: store.Transport = .{ .gpa = std.testing.allocator, .io = std.testing.io, .env = env };
     defer transport.deinit();
 
@@ -373,7 +380,6 @@ test "glob: paginated Azure listing preserves inline SAS, unescapes XML names, a
 }
 
 test "glob: S3 Express directory bucket lists by folder prefix, sorts keys, and handles top-level patterns" {
-    if (comptime @import("../../test_skip.zig").lacks(.posix)) return @import("../../test_skip.zig").skipNeeding(.posix, "POSIX environment fixture");
     var fake: @import("../../io/fake_s3.zig").FakeS3 = undefined;
     try fake.start(std.testing.allocator);
     defer fake.deinit();

@@ -1760,9 +1760,7 @@ test "engine cli: copied chunks produce identical bytes across -j1/-j2/-j8, shar
     const ep = try std.fmt.allocPrintSentinel(a, "AZURE_STORAGE_ENDPOINT=http://127.0.0.1:{d}", .{fake.port}, 0);
     defer a.free(ep);
     const remote_env_lines = [_:null]?[*:0]const u8{ ep, "AZURE_STORAGE_ACCOUNT=exampleaccount" };
-    const remote_env = try zpq.core.system.testEnv(&remote_env_lines);
     const noshare_env_lines = [_:null]?[*:0]const u8{"ZPQ_SHARE_BLOCKS=0"};
-    const noshare_env = try zpq.core.system.testEnv(&noshare_env_lines);
 
     for (fixtures) |fx| {
         const src_bytes = std.Io.Dir.cwd().readFileAlloc(io, fx.path, a, .limited(16 << 20)) catch |err| {
@@ -1779,6 +1777,7 @@ test "engine cli: copied chunks produce identical bytes across -j1/-j2/-j8, shar
 
         // Local copies at -j1, -j2, -j8 and with ZPQ_SHARE_BLOCKS=0 must all be byte-for-byte identical.
 
+        const noshare_env = zpq.core.system.testEnv(&noshare_env_lines);
         const runs = [_]struct { workers: usize, env: std.process.Environ }{
             .{ .workers = 1, .env = .empty },
             .{ .workers = 2, .env = .empty },
@@ -1816,7 +1815,7 @@ test "engine cli: copied chunks produce identical bytes across -j1/-j2/-j8, shar
         {
             const url = try std.fmt.allocPrint(a, "az://ctr/{s}?{s}", .{ fx.name, sas });
             defer a.free(url);
-            var transport: engine.Transport = .{ .gpa = a, .io = io, .env = remote_env };
+            var transport: engine.Transport = .{ .gpa = a, .io = io, .env = zpq.core.system.testEnv(&remote_env_lines) };
             defer transport.deinit();
             var diag: zpq.core.diag.Diag = .{};
             const out_name = try std.fmt.allocPrint(a, "out_remote_{s}", .{fx.name});
@@ -5534,7 +5533,7 @@ test "engine cli: -o to S3 and Azure writes atomically, matches local bytes acro
             "AWS_REGION=us-east-1",
             "ZPQ_S3_PATH_STYLE=1",
         };
-        const env = try zpq.core.system.testEnv(&env_lines);
+        const env = zpq.core.system.testEnv(&env_lines);
         var tr: engine.Transport = .{ .gpa = a, .io = io, .env = env };
         defer tr.deinit();
         var dg: zpq.core.diag.Diag = .{};
@@ -5730,12 +5729,10 @@ test "engine cli: -o to S3 and Azure writes atomically, matches local bytes acro
             ep,
             "AZURE_STORAGE_ACCOUNT=testacct",
         };
-        const az_key_env = try zpq.core.system.testEnv(&az_key_env_lines);
-        const az_sas_env = try zpq.core.system.testEnv(&az_sas_env_lines);
 
         // 2a. Single-blob PutBlob via SharedKey -> exact byte equality with local reference.
         {
-            var tr: engine.Transport = .{ .gpa = a, .io = io, .env = az_key_env };
+            var tr: engine.Transport = .{ .gpa = a, .io = io, .env = zpq.core.system.testEnv(&az_key_env_lines) };
             defer tr.deinit();
             var dg: zpq.core.diag.Diag = .{};
             try run(a, io, .{
@@ -5757,7 +5754,7 @@ test "engine cli: -o to S3 and Azure writes atomically, matches local bytes acro
         // 2b. Multi-block PutBlock + PutBlockList via SAS at -j1 and -j4 -> byte-for-byte identical
         // to each other and to local reference, plus readable back through engine.
         {
-            var tr: engine.Transport = .{ .gpa = a, .io = io, .env = az_sas_env };
+            var tr: engine.Transport = .{ .gpa = a, .io = io, .env = zpq.core.system.testEnv(&az_sas_env_lines) };
             defer tr.deinit();
             var dg: zpq.core.diag.Diag = .{};
             for ([_]struct { name: []const u8, w: usize }{
@@ -5807,7 +5804,7 @@ test "engine cli: -o to S3 and Azure writes atomically, matches local bytes acro
 
         // 2c. Failure during upload leaves NO visible blob in FakeAzure.
         {
-            var tr: engine.Transport = .{ .gpa = a, .io = io, .env = az_key_env };
+            var tr: engine.Transport = .{ .gpa = a, .io = io, .env = zpq.core.system.testEnv(&az_key_env_lines) };
             defer tr.deinit();
             var dg: zpq.core.diag.Diag = .{};
             const blobs_before = fake.blobs.items.len;
@@ -6079,7 +6076,7 @@ test "engine cli: remote S3 write at 40 MB with 8 workers handles slow out-of-or
         "AWS_ACCESS_KEY_ID=fake-access",
         "AWS_SECRET_ACCESS_KEY=sk",
     };
-    const env = try zpq.core.system.testEnv(&env_lines);
+    const env = zpq.core.system.testEnv(&env_lines);
 
     // 1. 40 MB budget, 8 workers, 2 MiB parts (2 in flight): odd parts take 2 s, even parts 50 ms ->
     //    parts complete out of order under backpressure without deadlocking or starving partWorker.
@@ -6356,7 +6353,7 @@ test "engine cli: zero-copy coalescing produces identical bytes across -j1/-j8, 
             "AWS_ACCESS_KEY_ID=fake-access",
             "AWS_SECRET_ACCESS_KEY=sk",
         };
-        const env = try zpq.core.system.testEnv(&env_lines);
+        const env = zpq.core.system.testEnv(&env_lines);
         var s3_tr: engine.Transport = .{ .gpa = a, .io = io, .env = env };
         defer s3_tr.deinit();
         const inputs_s3 = [_][]const u8{"s3://bkt/in16.parquet"};

@@ -89,7 +89,7 @@ test "two Azure addresses of one blob are the same unless both accounts are know
     }) |case| {
         var lines: [2:null]?[*:0]const u8 = @splat(null);
         for (case.env, lines[0..case.env.len]) |line, *to| to.* = line.ptr;
-        const env = try system.testEnv(lines[0..case.env.len :null]);
+        const env = system.testEnv(lines[0..case.env.len :null]);
         errdefer std.debug.print("{s}\n", .{case.other});
         for ([_][2][]const u8{ .{ web, case.other }, .{ case.other, web } }) |pair| {
             const got = checkNotInput(t.allocator, env, pair[0], &.{pair[1]});

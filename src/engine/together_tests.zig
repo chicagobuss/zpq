@@ -268,7 +268,7 @@ test "queries over a store say the same beside others, whether they share their 
                     transports[k] = .{
                         .gpa = transport_safes[k].allocator(),
                         .io = t.io,
-                        .env = try @import("../core/system.zig").testEnv(&env),
+                        .env = @import("../core/system.zig").testEnv(&env),
                     };
                 }
                 defer for (0..pools) |k| transports[k].deinit();

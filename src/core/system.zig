@@ -1,12 +1,47 @@
 const std = @import("std");
-const test_skip = @import("../test_skip.zig");
+const builtin = @import("builtin");
 
-/// Synthetic `std.process.Environ` from POSIX `KEY=VALUE` lines for unit tests.
-/// On Windows, `std.process.Environ.Block` has no slice field, so tests calling this record a
-/// named `.posix` skip instead of failing to compile or running against an empty environment.
-pub fn testEnv(slice: [:null]const ?[*:0]const u8) error{SkipZigTest}!std.process.Environ {
-    if (comptime test_skip.lacks(.posix))
-        return test_skip.skipNeeding(.posix, "POSIX environment fixture");
+const win_test_env = if (builtin.is_test and builtin.os.tag == .windows) struct {
+    var buf: [16 << 10]u8 = undefined;
+    var entries: [64][]const u8 = undefined;
+    var len: std.atomic.Value(usize) = .init(0);
+    var active: std.atomic.Value(bool) = .init(false);
+
+    fn set(slice: [:null]const ?[*:0]const u8) std.process.Environ {
+        var used: usize = 0;
+        var count: usize = 0;
+        for (slice) |entry| {
+            const s = std.mem.span(entry.?);
+            if (count >= entries.len or used + s.len > buf.len)
+                @panic("system.testEnv: Windows test environment buffer full");
+            @memcpy(buf[used..][0..s.len], s);
+            entries[count] = buf[used..][0..s.len];
+            used += s.len;
+            count += 1;
+        }
+        len.store(count, .release);
+        active.store(true, .release);
+        return if (count == 0) .empty else .{ .block = .global };
+    }
+
+    fn get(name: []const u8) ?[]const u8 {
+        const n = len.load(.acquire);
+        for (entries[0..n]) |entry| {
+            const eq = std.mem.indexOfScalar(u8, entry, '=') orelse continue;
+            if (std.ascii.eqlIgnoreCase(entry[0..eq], name)) return entry[eq + 1 ..];
+        }
+        return null;
+    }
+} else struct {};
+
+/// Synthetic `std.process.Environ` from `KEY=VALUE` lines for unit tests.
+/// On POSIX this wraps `slice` directly; on Windows (where `std.process.Environ.Block` only carries
+/// `use_global`), test builds snapshot `slice` into `win_test_env` read by `winEnvValue`.
+pub fn testEnv(slice: [:null]const ?[*:0]const u8) std.process.Environ {
+    if (comptime builtin.os.tag == .windows) {
+        comptime if (!builtin.is_test) @compileError("testEnv is test-only");
+        return win_test_env.set(slice);
+    }
     return .{ .block = .{ .slice = slice } };
 }
 
@@ -15,25 +50,27 @@ pub fn testEnv(slice: [:null]const ?[*:0]const u8) error{SkipZigTest}!std.proces
 var windows_env: ?std.process.Environ.Map = null;
 
 pub fn initWindowsEnv(env: std.process.Environ, allocator: std.mem.Allocator) !void {
-    if (@import("builtin").os.tag == .windows) windows_env = try env.createMap(allocator);
+    if (builtin.os.tag == .windows) windows_env = try env.createMap(allocator);
 }
 
 pub fn deinitWindowsEnv() void {
-    if (@import("builtin").os.tag == .windows) {
+    if (builtin.os.tag == .windows) {
         if (windows_env) |*map| map.deinit();
         windows_env = null;
     }
 }
 
 pub inline fn winEnvValue(env: std.process.Environ, name: []const u8) ?[]const u8 {
-    if (@import("builtin").os.tag == .windows) {
+    if (builtin.os.tag == .windows) {
         if (env.block.isEmpty()) return null;
+        if (comptime builtin.is_test) {
+            if (win_test_env.active.load(.acquire)) return win_test_env.get(name);
+        }
         const map = windows_env orelse return null;
         return map.get(name);
     }
     return env.getPosix(name);
 }
-const builtin = @import("builtin");
 
 /// Discover available system memory in bytes, returning:
 /// - 75% of AWS Lambda memory if running in a Lambda container.
@@ -219,11 +256,10 @@ test "a size of 2^64 bytes or more is invalid, not a conversion overflow" {
 }
 
 test "a Lambda memory size no machine has is ignored, not an overflow" {
-    if (comptime @import("../test_skip.zig").lacks(.posix)) return @import("../test_skip.zig").skipNeeding(.posix, "POSIX environment fixture");
     var big_env = [_:null]?[*:0]const u8{"AWS_LAMBDA_FUNCTION_MEMORY_SIZE=17592186044416"};
-    try std.testing.expectEqual(@as(?usize, null), getLambdaMemory(.{ .block = .{ .slice = &big_env } }));
+    try std.testing.expectEqual(@as(?usize, null), getLambdaMemory(testEnv(&big_env)));
     var ok_env = [_:null]?[*:0]const u8{"AWS_LAMBDA_FUNCTION_MEMORY_SIZE=1024"};
-    try std.testing.expectEqual(@as(?usize, 768 << 20), getLambdaMemory(.{ .block = .{ .slice = &ok_env } }));
+    try std.testing.expectEqual(@as(?usize, 768 << 20), getLambdaMemory(testEnv(&ok_env)));
 }
 
 /// The smallest limit with which every query is meant to run. A host that is short of memory for a moment has next to

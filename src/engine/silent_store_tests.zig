@@ -46,7 +46,7 @@ const Case = struct {
             if (case.at == .before_headers) "ZPQ_S3_FIRST_BYTE_TIMEOUT_MS=50" else "ZPQ_S3_IDLE_TIMEOUT_MS=50",
             try std.fmt.bufPrintSentinel(&endpoint, "S3_ENDPOINT_URL=http://127.0.0.1:{d}", .{server.port}, 0),
         };
-        const environ: std.process.Environ = .{ .block = .{ .slice = &env } };
+        const environ = @import("../core/system.zig").testEnv(&env);
         const start = clock.monoNs();
         defer {
             case.ms = @divTrunc(clock.monoNs() - start, std.time.ns_per_ms);
@@ -68,7 +68,6 @@ const Case = struct {
 };
 
 test "a query over a store that goes silent ends with timeout and no attempt too many" {
-    if (comptime @import("../test_skip.zig").lacks(.posix)) return @import("../test_skip.zig").skipNeeding(.posix, "POSIX environment fixture");
     // 24 row groups, so that there is one more to ask for when the first requests fail.
     const bytes = try @import("../local_fs.zig").readFile(t.allocator, "ci/fixtures/parquet/skew_filter.parquet");
     defer t.allocator.free(bytes);
@@ -79,7 +78,10 @@ test "a query over a store that goes silent ends with timeout and no attempt too
         .at = places[i / 2],
         .bytes = bytes,
     };
-    {
+    if (comptime @import("builtin").os.tag == .windows) {
+        // Windows synthetic testEnv shares one process-wide buffer, so run distinct FakeS3 ports sequentially.
+        for (&cases) |*case| case.run();
+    } else {
         // All at once: most of the time goes into waiting before the next attempt.
         var threads: [cases.len]std.Thread = undefined;
         var started: usize = 0;

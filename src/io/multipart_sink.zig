@@ -2135,7 +2135,6 @@ test "partWorker recycles scratch arenas across 503 retries and bounds worker_gp
 }
 
 test "Azure Blob: concurrent writers to one blob never mix blocks (P0-2)" {
-    if (comptime @import("../test_skip.zig").lacks(.posix)) return @import("../test_skip.zig").skipNeeding(.posix, "POSIX environment fixture");
     const gpa = testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
@@ -2153,7 +2152,7 @@ test "Azure Blob: concurrent writers to one blob never mix blocks (P0-2)" {
         "AZURE_STORAGE_ACCOUNT=testacct",
         "AZURE_STORAGE_ACCESS_TOKEN=tok",
     };
-    const env: std.process.Environ = .{ .block = .{ .slice = &lines } };
+    const env = @import("../core/system.zig").testEnv(&lines);
     const url = try s3.Url.parse("az://ctr/out/raced.bin");
     const creds = try s3.Credentials.fromEnvForUrl(a, env, url);
     const criteria = try s3.poolCriteria(a, creds, url.bucket);

@@ -322,11 +322,10 @@ test "engine read: a row group with a NaN comes whole however full the window is
     const sql = "SELECT count(*) AS n, sum(v) AS s FROM 's3://bkt/obj' WHERE d > 5500";
     const want = (try ask(a, &f, sql, off, 1, 64 << 20)).text;
     _ = counts.take(.column_undecided);
-    const saved_env = f.transport.env;
     for ([_][*:0]const u8{ "ZPQ_S3_WINDOW_KIB=8", "ZPQ_S3_WINDOW_KIB=24", "ZPQ_S3_WINDOW_KIB=40" }) |kib| {
         var env: [5:null]?[*:0]const u8 = .{ f.env[0], f.env[1], f.env[2], f.env[3], kib };
-        f.transport.env = try @import("../../core/system.zig").testEnv(&env);
-        defer f.transport.env = saved_env;
+        f.transport.env = @import("../../core/system.zig").testEnv(&env);
+        defer f.transport.env = @import("../../core/system.zig").testEnv(&f.env);
         for ([_]usize{ 1, 3 }) |workers| {
             errdefer std.debug.print("{s}, {d} workers\n", .{ kib, workers });
             try t.expectEqualStrings(want, (try ask(a, &f, sql, 1, workers, 64 << 20)).text);

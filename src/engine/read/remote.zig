@@ -208,7 +208,9 @@ pub const Remote = struct {
     requests: usize = 0,
     held: usize = 0,
     paid: usize = 0,
-    /// Of those, the ones that no worker has come to yet, and how much whole pieces hold that one has.
+    /// What the requests under way hold for gaps. It isn't part of the window, only of what `cap` allows.
+    aside: usize = 0,
+    /// Of the pieces, the ones that no worker has come to yet, and how much whole pieces hold that one has.
     unbegun: usize = 0,
     begun: usize = 0,
     /// The most bytes in one request. Nothing is divided if it is 0.
@@ -299,7 +301,7 @@ pub const Remote = struct {
         if (!alone and (r.held >= most_held or n > window.bytes -| r.paid)) return false;
         // A tile has to fit beside all that is held. Otherwise what comes ahead of time takes the room of the one that
         // is due, and all of it was fetched for nothing.
-        if (r.held > 0 and r.paid +| n +| @max(r.largest, r.tiles) > r.cap()) return false;
+        if (r.held > 0 and r.paid +| r.aside +| n +| @max(r.largest, r.tiles) > r.cap()) return false;
         // The window has room for what the workers are in. Ahead of them no more is asked for than can be under way.
         const under_way = if (window.part == 0) window.bytes else window.jobs *| window.part;
         if (!wanted and r.unbegun > 0 and r.paid - r.begun +| n > under_way) return false;
@@ -355,8 +357,8 @@ pub const Remote = struct {
         g.segment.first = p.first;
         return g;
     }
-    /// What the window holds and the tiles that are lent may take together. The rest is for the steps that use them.
-    /// It decides when a row group is fetched and when a tile is lent, never how large it is.
+    /// What the window holds, the gaps and the tiles that are lent may take together. The rest is for the steps that
+    /// use them. It decides when a row group is fetched and when a tile is lent, never how large it is.
     fn cap(r: *const Remote) usize {
         return r.free - r.free / 4;
     }
@@ -448,6 +450,7 @@ pub const Remote = struct {
     /// One of its requests has ended.
     fn arrive(r: *Remote, q: Request, result: anyerror!void) void {
         r.requests -= 1;
+        r.aside -= q.aside.len;
         r.memory().free(q.aside);
         for (q.slices()) |part| {
             const p = part.piece;
@@ -680,9 +683,10 @@ pub const Remote = struct {
     /// itself.
     fn makeRoom(r: *Remote, q: *Request, gap: usize) bool {
         if (gap <= q.aside.len) return true;
-        if (r.paid +| gap +| @max(r.largest, r.tiles) > r.cap()) return false;
+        if (r.paid +| r.aside +| gap +| @max(r.largest, r.tiles) > r.cap()) return false;
         const longer = r.memory().alloc(u8, gap) catch return false;
         r.memory().free(q.aside);
+        r.aside = r.aside - q.aside.len + gap;
         q.aside = longer;
         return true;
     }
@@ -785,7 +789,7 @@ pub const Remote = struct {
     /// group. The first always goes out, and who waits here has none that others could be waiting for.
     fn lend(r: *Remote, w: *Worker, p: *Piece) !?tiles.Step {
         if (p.tile == 0) {
-            if (r.tiles > 0 and r.paid +| r.tiles +| p.decoded > r.cap()) {
+            if (r.tiles > 0 and r.paid +| r.aside +| r.tiles +| p.decoded > r.cap()) {
                 r.change.waitUncancelable(io, &r.lock);
                 return null;
             }

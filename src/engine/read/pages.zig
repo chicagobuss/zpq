@@ -65,6 +65,19 @@ pub fn ruledOut(
     return a.dupe(Range, out.items[0..n]);
 }
 
+/// The rows between those that are wanted by their places. `first` is the place of the first of the row group's `rows`.
+pub fn between(a: A, wanted: []const i64, first: i64, rows: usize) ![]const Range {
+    var out: std.ArrayList(Range) = .empty;
+    var from: usize = 0;
+    for (@import("cuts.zig").theirs(wanted, first, rows)) |place| {
+        const at: usize = @intCast(place - first);
+        if (worth(.{ .from = from, .to = at })) try out.append(a, .{ .from = from, .to = at });
+        from = at + 1;
+    }
+    if (worth(.{ .from = from, .to = rows })) try out.append(a, .{ .from = from, .to = rows });
+    return out.items;
+}
+
 fn worth(one: Range) bool {
     return one.to - one.from >= least;
 }

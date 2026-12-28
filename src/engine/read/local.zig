@@ -928,9 +928,7 @@ pub fn open(
                 return err;
             };
             const first = places.take(kept.rows);
-            const none = for (cuts) |cut| {
-                if (cut == .positions and (Segment{ .n = i, .rows = rows, .first = first }).judge(&.{cut}) == .none) break true;
-            } else false;
+            const none = (Segment{ .n = i, .rows = rows, .first = first }).isElsewhere(cuts);
             // If an entry is damaged, that is an error here too.
             const len = f.backing.len();
             const own = group_arena.allocator();

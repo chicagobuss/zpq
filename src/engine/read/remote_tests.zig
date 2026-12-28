@@ -657,6 +657,7 @@ pub const Dump = struct {
         d.tiles += 1;
         try t.expectEqual(from, x.first);
         for (0..x.len) |i| {
+            if (x.keep.len != 0 and x.keep[i / 64] >> @intCast(i % 64) & 1 == 0) continue;
             for (x.columns) |col| {
                 if (col.valid.len != 0 and col.valid[i / 64] >> @intCast(i % 64) & 1 == 0) {
                     try d.text.appendSlice(a, "NULL|");

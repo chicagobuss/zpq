@@ -56,6 +56,8 @@ const Piece = struct {
     path: u32,
     at: usize,
     n: usize,
+    /// See `Segment.first`.
+    first: ?i64,
     rows: usize,
     /// See `RowGroup.spans`. `size` is that of the bytes the plan wants, without what is read along between them.
     spans: []const parquet.Span,
@@ -332,6 +334,7 @@ pub const Remote = struct {
     fn parse(r: *const Remote, a: A, p: *const Piece) !RowGroup {
         var g = try p.file.footer.group(a, p.at, p.n, p.file.object.len, r.plan);
         g.to = p.rows;
+        g.segment.first = p.first;
         return g;
     }
     /// What the window holds and the tiles that are lent may take together. The rest is for the steps that use them.
@@ -485,6 +488,7 @@ pub const Remote = struct {
             .path = p.path,
             .at = p.at,
             .n = p.n,
+            .first = p.first,
             .rows = p.rows,
             .spans = p.spans,
             .size = p.size,
@@ -1044,7 +1048,12 @@ fn join(r: *Remote, prof: ?*profile.Thread) !void {
     const window = r.plan.window;
     var chunks: std.ArrayList(coalescer.Piece) = .empty;
     var wanted: u64 = 0;
-    const usual = coalescer.gapWorthARequest(window.jobs);
+    // To get rows by their places everything is asked for at once. If that is more than can be under way, whoever comes
+    // last waits another round trip, so the smallest gaps are read along until it isn't.
+    const at_once = for (r.cuts) |cut| {
+        if (cut == .positions) break true;
+    } else false;
+    const usual = coalescer.gapWorthARequest(if (at_once) 1 else window.jobs);
     const gap = if (testing) gap_here orelse usual else usual;
     for (r.pieces, 0..) |p, i| {
         if (p.state != .waiting or p.share != null) continue; // each column asks for its own pages
@@ -1060,7 +1069,8 @@ fn join(r: *Remote, prof: ?*profile.Thread) !void {
     const Joined = coalescer.PlannedSpan;
     // Each gap is judged by itself. How many ranges are left has no say: these are all of the query's, and they go out
     // as others come back, not in waves. What is read along takes room in the window, so it is never more than half.
-    const spans = try coalescer.coalesceDispatch(a, chunks.items, 1, wanted *| 2, window.bytes);
+    const enough = if (at_once) window.jobs else 1;
+    const spans = try coalescer.coalesceDispatch(a, chunks.items, enough, wanted *| 2, window.bytes);
     const sorted = try a.dupe(Joined, spans);
     std.mem.sort(Joined, sorted, {}, struct {
         fn before(_: void, x: Joined, y: Joined) bool {
@@ -1152,6 +1162,7 @@ pub fn open(
     // So many pieces, the first ones, may be enough for a LIMIT.
     var sufficient: ?usize = null;
     var looks_at_pages: chosen.Looks = .within(lease.bytes);
+    var places: segments.Places = .{};
     for (files, paths, 0..) |*f, _, i| {
         errdefer if (lent.failed.len > 0 and lent.failed[0] == null) lent.fail(0, .{ .file = i });
         _ = brief_arena.reset(.free_all);
@@ -1184,14 +1195,25 @@ pub fn open(
         for (0..f.footer.kept.groups.len) |at| {
             _ = brief_arena.reset(.free_all);
             const n = pieces.items.len;
-            const by_footer = f.footer.groupLeft(brief, at, n, f.object.len, plan, cuts) catch |err| {
+            const kept = f.footer.kept.groups[at];
+            const rg_rows = kept.count() catch |err| {
                 lent.fail(0, parquet.placeOf(err, i, at));
                 return err;
             };
-            const by_bloom = by_footer != null and ruled_out.has(i, at);
+            const first = places.take(kept.rows);
+            const elsewhere = (segments.Segment{ .n = n, .rows = rg_rows, .first = first }).isElsewhere(cuts);
+            // If an entry is damaged, that is an error here too.
+            const by_footer = if (elsewhere and kept.sound)
+                null
+            else
+                f.footer.groupLeft(brief, at, n, f.object.len, plan, cuts) catch |err| {
+                    lent.fail(0, parquet.placeOf(err, i, at));
+                    return err;
+                };
+            const by_bloom = !elsewhere and by_footer != null and ruled_out.has(i, at);
             if (by_bloom) counts.add(.ruled_out_by_bloom);
-            const left = if (by_bloom) null else by_footer;
-            const rg_rows = try f.footer.kept.groups[at].count();
+            var left = if (elsewhere or by_bloom) null else by_footer;
+            if (left) |*g| g.segment.first = first;
             const take = if (left != null) if (plan.first_rows) |limit| switch (limit) {
                 .exact => |want| @min(rg_rows, want -| before),
                 .about => rg_rows,
@@ -1201,18 +1223,19 @@ pub fn open(
             const nothing = left == null or take == 0 or if (some) |one| one.nothing() else false;
             const all = if (left != null and take > 0) try left.?.beside(a, plan, cuts, f.object.len) else &.{};
             const wanted = if (some) |one| one.spans else all;
-            const first = if (nothing) null else try r.columnFirst(left.?, sizeOf(wanted), f.object.len);
-            const spans = if (first) |one| try a.dupe(parquet.Span, &.{one.span}) else wanted;
+            const before_all = if (nothing) null else try r.columnFirst(left.?, sizeOf(wanted), f.object.len);
+            const spans = if (before_all) |one| try a.dupe(parquet.Span, &.{one.span}) else wanted;
             try pieces.append(a, .{
                 .file = f,
                 .path = std.math.cast(u32, i) orelse return error.TooManyFiles,
                 .at = at,
                 .n = n,
+                .first = first,
                 .rows = take,
                 .spans = spans,
                 .size = sizeOf(spans),
                 .chosen = some,
-                .unsure = if (first) |one| .{ .column = one.column, .all = try touching(a, wanted) } else null,
+                .unsure = if (before_all) |one| .{ .column = one.column, .all = try touching(a, wanted) } else null,
                 .raw = raw,
                 .footer_says = if (left == null) .none else if (left.?.passed != null) .every else .some,
                 .by_bloom = by_bloom,

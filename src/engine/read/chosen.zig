@@ -218,8 +218,14 @@ pub fn choose(
         try tail.add(chunk.column_index_offset, chunk.column_index_length);
         try tail.add(chunk.offset_index_offset, chunk.offset_index_length);
     };
-    if (tail.spans.items.len == 0 or !looks.another()) return null;
-    const out = try page_index.ruledOut(brief, brief, g, tail.parts(), cuts, null);
+    const wanted: ?[]const i64 = for (cuts) |cut| {
+        if (cut == .positions) break cut.positions;
+    } else null;
+    if (wanted == null and tail.spans.items.len == 0 or !looks.another()) return null;
+    const out = if (wanted) |all|
+        try page_index.between(brief, all, g.segment.first orelse return null, g.segment.rows)
+    else
+        try page_index.ruledOut(brief, brief, g, tail.parts(), cuts, null);
     looks.found(out.len > 0);
     if (out.len == 0) return null;
 

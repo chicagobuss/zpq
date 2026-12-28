@@ -12,6 +12,7 @@ const schema = @import("../../core/schema.zig");
 const thrift = @import("../../core/thrift.zig");
 const remote = @import("remote.zig");
 const Fixture = @import("remote_tests.zig").Fixture;
+const Dump = @import("remote_tests.zig").Dump;
 
 const dir = "ci/fixtures/parquet/";
 const url = "s3://bkt/obj";
@@ -431,6 +432,72 @@ fn rows(ctx: ?*anyopaque, a: std.mem.Allocator, src: C.Source, p: C.ReadPlan, cu
         };
     }
     return n;
+}
+
+/// The rows with these places.
+fn placed(ctx: ?*anyopaque, a: std.mem.Allocator, src: C.Source, p: C.ReadPlan, places: []const i64) ![]const u8 {
+    const cuts = [_]C.Cut{.{ .positions = places }};
+    const r = try read.open(ctx, .{ .allocator = t.allocator, .bytes = 64 << 20 }, src, p, 1, &cuts, none, .{});
+    defer r.deinit();
+    defer r.close();
+    var d: Dump = .{};
+    var i: usize = 0;
+    while (try r.segment(0, i)) : (i += 1) {
+        while (try r.nextTile(0, .{})) |next| if (next == .offer) try d.add(a, next.offer.tile, next.offer.tile.first);
+    }
+    try t.expectEqual(places.len, std.mem.countScalar(u8, d.text.items, '\n'));
+    return d.text.items;
+}
+
+test "engine read: S3 finds rows by their places as a local file does, and fetches less for a few" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    defer chosen.least_here = 64 << 10;
+    defer remote.gap_here = null;
+    // The index of the last one doesn't come along with its footer.
+    const names = [_][]const u8{ "filtered_records_indexed", "decimal_int96_page_index", "filtered_records_seams" };
+    for (names, 0..) |name, i| {
+        const path = try std.fmt.allocPrint(a, dir ++ "{s}.parquet", .{name});
+        var f: Fixture = undefined;
+        if (i < 2) try serve(&f, path) else try f.serve(path);
+        defer f.deinit();
+        const near = try read.describe(null, a, t.allocator, null, path);
+        const far = try read.describe(&f.transport, a, t.allocator, &f.endings, url);
+        const columns = try a.alloc(C.ReadSlot, near.schema.len);
+        for (columns, 0..) |*slot, id| slot.* = .of(id);
+        var p: C.ReadPlan = .{ .source = .of(0), .columns = columns };
+
+        const meta = try metadata.open(a, f.bytes);
+        var ends: std.ArrayList(i64) = .empty; // the first and the last of each row group
+        var some: std.ArrayList(i64) = .empty;
+        var at: i64 = 0;
+        for (meta.row_groups.items) |rg| {
+            try ends.appendSlice(a, &.{ at, at + rg.num_rows - 1 });
+            at += rg.num_rows;
+        }
+        const rows_ = at;
+        at = 0;
+        while (at < rows_) : (at += 331) try some.append(a, at);
+        for ([_][]const i64{ &.{0}, &.{rows_ - 1}, &.{ 300, 301, 302 }, ends.items, some.items }) |places| {
+            errdefer std.debug.print("{s}: {any}\n", .{ name, places });
+            p.window = .{};
+            const want = try placed(null, a, near, p, places);
+            // Whole and page by page.
+            for ([_]usize{ 16 << 20, 5000 }) |bytes| for ([_]usize{ off, 1 }) |least| {
+                p.window = .{ .bytes = bytes, .segments = 20, .jobs = 4, .part = 1000 };
+                chosen.least_here = least;
+                remote.gap_here = if (least == 1) 0 else null;
+                const before = f.server.get_bytes;
+                try t.expectEqualStrings(want, try placed(&f.transport, a, far, p, places));
+                const fetched = f.server.get_bytes - before;
+                if (places.len == 1 and bytes > 5000) {
+                    if (i == 0 and least == 1) try t.expect(fetched < f.bytes.len / meta.row_groups.items.len / 2);
+                    try t.expect(fetched <= 2 * f.bytes.len / meta.row_groups.items.len);
+                }
+            };
+        }
+    }
 }
 
 test "engine read: a page that wasn't fetched can be passed over and never be read" {

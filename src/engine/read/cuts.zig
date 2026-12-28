@@ -50,6 +50,13 @@ pub const Segment = struct {
         return s.judgeDepth(cuts, 0);
     }
 
+    /// Whether the rows that are wanted are known by their places, and it has none of them.
+    pub fn isElsewhere(s: Segment, cuts: []const C.Cut) bool {
+        return for (cuts) |cut| {
+            if (cut == .positions and s.judge(&.{cut}) == .none) break true;
+        } else false;
+    }
+
     fn judgeDepth(s: Segment, cuts: []const C.Cut, depth: usize) Verdict {
         var out: Verdict = .every;
         for (cuts) |cut| {

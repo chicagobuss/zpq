@@ -674,6 +674,13 @@ pub inline fn addShared(word: *u64, new: u64) void {
     }
 }
 
+/// Whether bit `at` of these words is there, while others may be adding some.
+pub inline fn hasBit(words: []const u64, at: usize) bool {
+    if (whole_words) return @atomicLoad(u64, &words[at / 64], .monotonic) >> @truncate(at) & 1 != 0;
+    const halves: []const u32 = @ptrCast(words);
+    return @atomicLoad(u32, &halves[at / 32], .monotonic) >> @truncate(at) & 1 != 0;
+}
+
 /// The rows of each key, by its number.
 pub const Rows = struct {
     /// Where a key's rows begin, and where the last one's end. Empty if no key comes twice.

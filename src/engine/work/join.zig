@@ -113,10 +113,11 @@ const BuildStore = struct {
     /// Whether the keys are handed out as a list, and the list that they have to be.
     listed: bool,
     expects: ?[]const i64,
-    /// See `BuildPlan.most`, and how many have come, of how many.
+    /// See `BuildPlan.most`, and how many have come, of how many. Not in 64 bits everywhere: see `K.whole_words`. If more
+    /// come than fit, another way of joining may be chosen, with the same rows.
     most: C.BuildPlan.Most,
-    rows: std.atomic.Value(u64) = .init(0),
-    passed: std.atomic.Value(u64) = .init(0),
+    rows: std.atomic.Value(usize) = .init(0),
+    passed: std.atomic.Value(usize) = .init(0),
     tile_arena: std.heap.ArenaAllocator,
     /// The columns of `holds`, and after them the keys of `computed`.
     held: HeldRows,
@@ -184,7 +185,8 @@ const BuildStore = struct {
             const end = t.first + t.len;
             const from = if (w.at.segment != t.segment) 0 else if (w.at.row < end) w.at.row else t.first;
             w.at = .{ .segment = t.segment, .row = end };
-            const passed = store.passed.fetchAdd(end - from, .monotonic) + end - from;
+            const more: usize = @truncate(end - from);
+            const passed = store.passed.fetchAdd(more, .monotonic) +% more;
             return rows > share.shown and std.math.mulWide(u64, rows, share.of) > std.math.mulWide(u64, passed, share.part);
         }
 

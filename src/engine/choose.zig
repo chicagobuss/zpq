@@ -257,7 +257,7 @@ fn planFrom(
     // This goes by the rows that come, and before any goes out, so it can begin with that and still give way to the
     // others.
     const may_turn = rereads and quick.items.len == 0 and !p.scan_all and !settings.one_form and @sizeOf(usize) >= 8;
-    var aside = if (may_turn) settings.aside else null;
+    var aside: ?*std.heap.ArenaAllocator = if (may_turn) settings.aside else null;
     if (rereads and (quick.items.len == 0 or text_counts)) try quick.append(arena, .{ .root = bound.root, .tries = true });
     try quick.append(arena, usual);
     try quick.appendSlice(arena, later.items);

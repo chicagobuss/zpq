@@ -11,11 +11,12 @@ const block = @import("block.zig");
 const Block = block.Block;
 const PerEntry = @import("../per_entry.zig").PerEntry;
 const Near = @import("distinct.zig").Near;
+const keys = @import("keys.zig");
 const Allocator = std.mem.Allocator;
 
 pub const Numbers = struct {
     near: Near,
-    words: []std.atomic.Value(u64),
+    words: []u64,
 
     /// So many words are a piece of what is handed out: a few tiles, if all their numbers are there.
     pub const at_once = 8 * c.Lease.most_rows / 64;
@@ -23,8 +24,8 @@ pub const Numbers = struct {
     /// Null if that would take more than `most_bytes`.
     pub fn init(a: Allocator, within: c.KeysPlan.Span, most_bytes: usize) !?Numbers {
         const near = Near.of(within, most_bytes) orelse return null;
-        const words = try a.alloc(std.atomic.Value(u64), near.words());
-        @memset(words, .init(0));
+        const words = try a.alloc(u64, near.words());
+        @memset(words, 0);
         return .{ .near = near, .words = words };
     }
 
@@ -74,15 +75,13 @@ pub const Numbers = struct {
     }
 
     inline fn add(numbers: *const Numbers, at: usize, bits: u64) void {
-        const word = &numbers.words[at];
-        // Most are there soon. To write to a word that others read takes it out of their caches.
-        if (word.load(.monotonic) & bits != bits) _ = word.fetchOr(bits, .monotonic);
+        keys.addBits(&numbers.words[at], bits, false);
     }
 
     /// The same without taking it. Null if it has a bit but hasn't come yet.
     inline fn has(numbers: *const Numbers, x: i64) ?bool {
         const at = numbers.near.bitOf(x) orelse return false;
-        return if (numbers.words[@intCast(at / 64)].load(.monotonic) >> @truncate(at) & 1 != 0) true else null;
+        return if (keys.hasBit(numbers.words, @intCast(at))) true else null;
     }
 
     fn each(numbers: *const Numbers, comptime asks: bool, column: c.Column, input: c.Tile, left: []u64) ?bool {
@@ -115,7 +114,7 @@ pub const Numbers = struct {
     /// How many have come. Only once no more do, and so is `list`.
     pub fn count(numbers: *const Numbers) usize {
         var n: usize = 0;
-        for (numbers.words) |*word| n += @popCount(word.raw);
+        for (numbers.words) |word| n += @popCount(word);
         return n;
     }
 
@@ -134,7 +133,7 @@ pub const Numbers = struct {
         var n: usize = 0;
         while (bits.from < bits.end and n < to.len) {
             const at = bits.from / 64;
-            var left = numbers.words[at].raw & ~@as(u64, 0) << @truncate(bits.from);
+            var left = numbers.words[at] & ~@as(u64, 0) << @truncate(bits.from);
             const some = to[n..][0..@min(@popCount(left), to.len - n)];
             for (some) |*x| {
                 x.* = numbers.near.valueAt(at, @intCast(@ctz(left)));

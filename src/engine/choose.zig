@@ -3285,7 +3285,7 @@ const Planner = struct {
             if (groups *| (last / 8 + 1) <= memory / c.GroupPlan.bits_part) return true;
         }
         // They don't wait if there is room for the groups of all values, or for sets of them.
-        if (!try p.haveBits(under, cells.keys, value) and hasRoomApart(p.bytesApart(under, cells.keys, value), memory)) return true;
+        if (!try p.haveBits(under, cells.keys, value) and hasRoomApart(try p.bytesApart(under, cells.keys, value), memory)) return true;
         // Each with its hash, its keys and the value.
         var words: u64 = 1 + wordsOf(p, value);
         for (cells.keys) |key| words += wordsOf(p, key);
@@ -3511,7 +3511,7 @@ const Planner = struct {
         if (!p.fixed and !try p.setsPay(under, all[0..own], all[own])) {
             if (!wait) return null;
             if (!counted and !try p.haveBits(under, all[0..own], all[own]) and
-                p.howApart(under, p.bytesApart(under, all[0..own], all[own])) == .no) return null;
+                p.howApart(under, try p.bytesApart(under, all[0..own], all[own])) == .no) return null;
         }
         const grouping = p.relationAt(id).does.group;
         const n = grouping.keys.len;
@@ -3565,7 +3565,7 @@ const Planner = struct {
             each += if (call.kind == .count) @sizeOf(u64) else 3 * @sizeOf(u64);
         };
         p.split = true;
-        if (!hasRoomApart(p.bytesApart(under, grouping.keys, of) +| p.guesses[under.index()].rows *| each, p.peak)) p.crowded = true;
+        if (!hasRoomApart(try p.bytesApart(under, grouping.keys, of) +| p.guesses[under.index()].rows *| each, p.peak)) p.crowded = true;
         var calls: std.ArrayList(c.Call) = .empty;
         for (grouping.calls) |call| if (!call.distinct) try calls.append(p.arena, call);
         return .{ .keys = try std.mem.concat(p.arena, c.ProgramId, &.{ grouping.keys, &.{of} }), .calls = calls.items };
@@ -3638,7 +3638,7 @@ const Planner = struct {
             if (!call.distinct or try p.setsPay(under, grouping.keys, call.arg.?)) continue;
             if (try p.bitsPay(under, grouping.keys, call.arg.?) != null) continue;
             if (counted and !p.yields) return .always;
-            bytes +|= p.bytesApart(under, grouping.keys, call.arg.?);
+            bytes +|= try p.bytesApart(under, grouping.keys, call.arg.?);
             // A row doesn't wait only if each of its values has a bit.
             all_have_bits = all_have_bits and try p.haveBits(under, grouping.keys, call.arg.?);
         }
@@ -3669,11 +3669,19 @@ const Planner = struct {
     /// `under`, the other workers then have nothing to do, and nobody knows that before the rows are read. If the values
     /// don't wait, all workers tell them apart, however many one group has. That takes more memory: about so many bytes, as
     /// far as anybody knows. What nobody knows counts for nothing, so that it's no reason to wait.
-    fn bytesApart(p: *const Planner, under: c.RelationId, keys: []const c.ProgramId, value: c.ProgramId) u64 {
+    /// A row without a value takes nothing where each worker has room for all groups, and the footers can say how many
+    /// these are.
+    fn bytesApart(p: *const Planner, under: c.RelationId, keys: []const c.ProgramId, value: c.ProgramId) !u64 {
         const from = p.guesses[under.index()];
-        var bytes = from.bytesOf(p.programs, value);
+        var bytes: u64 = from.rows *| (24 + 8 * keys.len);
         for (keys) |key| bytes +|= from.bytesOf(p.programs, key);
-        return bytes +| from.rows *| (24 + 8 * keys.len);
+        if (!p.scan_all and p.areFew(under, keys)) if (p.storedAs(under, value)) |stored_| {
+            const facts, const column = stored_;
+            const nulls = (try facts.column(.of(column))).nulls orelse 0;
+            const all = @max(1, facts.rows orelse 1);
+            bytes = @intCast(@as(u128, bytes) * (all -| nulls) / all);
+        };
+        return bytes +| from.bytesOf(p.programs, value);
     }
 
     /// Whether the values of all groups have bits, or at least those of the largest. These don't wait, and for the others to
@@ -3695,7 +3703,17 @@ const Planner = struct {
     /// a column takes tells enough to choose between two ways to the same answer. For texts it doesn't.
     fn setsPay(p: *const Planner, under: c.RelationId, keys: []const c.ProgramId, value: c.ProgramId) !bool {
         // With fixed sizes nothing goes by the limit.
-        if (!p.fixed and hasRoomApart(p.bytesApart(under, keys, value), p.peak)) return false;
+        if (!p.fixed and hasRoomApart(try p.bytesApart(under, keys, value), p.peak)) return false;
+        if (!p.areFew(under, keys)) return false;
+        const facts, const column = p.storedAs(under, value) orelse return false;
+        if (column >= facts.unpacked.len) return false;
+        const bytes = facts.unpacked[column] orelse return false;
+        const each = bytesEach(p.programs.of(value).field.meaning) orelse return false;
+        return bytes <= (facts.rows orelse return false) *| each / 2;
+    }
+
+    /// Whether the footers say that rows of relation `under` make few groups by these keys.
+    fn areFew(p: *const Planner, under: c.RelationId, keys: []const c.ProgramId) bool {
         var groups: u64 = 1;
         for (keys) |key| {
             // One value goes with any of the keys of a joined table, and then most rows bring a new pair however few there
@@ -3704,12 +3722,7 @@ const Planner = struct {
             // Hardly any value takes less than four bytes in a dictionary.
             groups *|= p.keysAtOnce(under, key, 4) orelse return false;
         }
-        if (groups > most_with_sets) return false;
-        const facts, const column = p.storedAs(under, value) orelse return false;
-        if (column >= facts.unpacked.len) return false;
-        const bytes = facts.unpacked[column] orelse return false;
-        const each = bytesEach(p.programs.of(value).field.meaning) orelse return false;
-        return bytes <= (facts.rows orelse return false) *| each / 2;
+        return groups <= most_with_sets;
     }
 
     /// Between which numbers `value` is, if few groups have so many different ones of them that a bit for each is likely

@@ -59,6 +59,18 @@ const tables = [_]c.Source{
         .unpacked = &.{ 900_000, 200_000, 2_500_000, 3_100_000, 8_600_000, 2_000_001, 3_000_000, 4_000_000 },
         .dictionaries = &.{ 60_000, 4000, 1_200_000, 1_500_000, 2_400_000, 800_000, 1_000_000, null },
     } },
+    // Three of four rows have no `v`. A row group has 1,500 different values of `few`, and 30,000 of `many`.
+    .{ .name = "sparse", .versions = &.{"1"}, .replayable = true, .schema = &.{
+        .{ .name = "few", .meaning = .int64 },
+        .{ .name = "many", .meaning = .int64 },
+        .{ .name = "v", .meaning = .int64, .nullable = true },
+    }, .facts = .{
+        .rows = 1_000_000,
+        .segments = 10,
+        .unpacked = &.{ 900_000, 2_500_000, 8_600_000 },
+        .dictionaries = &.{ 60_000, 1_200_000, 2_400_000 },
+        .about = known(&.{ .{}, .{}, .{ .nulls = 750_000 } }),
+    } },
     // Half a byte of dictionary for each row, and one byte more.
     .{ .name = "coded", .versions = &.{"1"}, .replayable = true, .schema = &.{
         .{ .name = "name", .meaning = .text },
@@ -3749,6 +3761,11 @@ test "plan: values that repeat wait only if there is room for all rows, and othe
         // Nearly every value is a new one.
         .{ "SELECT region, count(DISTINCT visit) AS n FROM visits GROUP BY region", 42_666_667, .unless_uneven },
         .{ "SELECT region, count(DISTINCT visit) AS n FROM visits GROUP BY region", 42_666_666, .always },
+        // Rows without a value need no room, unless there are too many groups for each worker to have them all.
+        .{ "SELECT few, count(DISTINCT v) AS n FROM sparse GROUP BY few", 10_666_667, .unless_uneven },
+        .{ "SELECT few, count(DISTINCT v) AS n FROM sparse GROUP BY few", 10_666_666, .always },
+        .{ "SELECT many, count(DISTINCT v) AS n FROM sparse GROUP BY many", 42_666_667, .unless_uneven },
+        .{ "SELECT many, count(DISTINCT v) AS n FROM sparse GROUP BY many", 42_666_666, .always },
     }) |case| {
         const sql, const memory, const wait = case;
         errdefer std.debug.print("{s}, {?d}\n", .{ sql, memory });

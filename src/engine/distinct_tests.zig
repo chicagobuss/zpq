@@ -288,8 +288,9 @@ test "distinct: texts that few rows have have the same answer with any memory, a
             errdefer std.debug.print("texts of {d} bytes, {d} workers\n", .{ length, workers });
             shapes.forget();
             try t.expectEqualStrings(want.written(), try limits.answer(a, sql, .{ .workers = workers, .all_workers = true }));
-            // Most rows have none, as others of their group before them.
-            try t.expect(shapes.rowsBy(.group_drops_repeats) > row_groups * rows / 2);
+            // Most rows have none, and find their group by the code of its key instead of waiting.
+            try t.expect(shapes.rowsBy(.group_by_code) > row_groups * rows / 2);
+            try t.expect(shapes.rowsBy(.group_waits) < row_groups * rows / 10);
             var memory: usize = 256 << 10;
             while (memory < 32 << 20) : (memory *= 2) {
                 errdefer std.debug.print("{d} bytes\n", .{memory});

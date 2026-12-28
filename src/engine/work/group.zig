@@ -934,11 +934,7 @@ const Group = struct {
             if (w.shouldReadTwice(most, w.read, .first)) return false;
             if (w.own.size() <= most) return true;
             if (s.sizes.lists != null) {
-                if (w.codes) |*codes| {
-                    codes.settle(&w.own);
-                    codes.deinit();
-                }
-                w.codes = null;
+                w.freeCodes();
                 if (w.waiting == null) w.waiting = try s.openLists(keys, brought, input);
                 w.close = true;
                 w.waits = false;
@@ -1127,11 +1123,7 @@ const Group = struct {
                         continue;
                     }
                     mark(.group_begins_lists, w.own.len());
-                    if (w.codes) |*codes| {
-                        codes.settle(&w.own);
-                        codes.deinit();
-                    }
-                    w.codes = null;
+                    w.freeCodes();
                     try w.own.needSlots();
                     if (w.waiting == null) w.waiting = try s.openLists(keys, brought, input);
                     w.waits = true;
@@ -1414,7 +1406,7 @@ const Group = struct {
             keys: []const c.Column,
             by: []const c.Column,
             brought: Brought,
-            input: c.Tile,
+            whole: c.Tile,
             first: usize,
         ) anyerror!Reply { // since `addOwn` calls it too
             const s = w.shared;
@@ -1425,7 +1417,8 @@ const Group = struct {
             // With a filter of its own a call may want the later row and not the earlier one. And of rows that say themselves
             // where they stand, the later one may be the first of its group.
             const drops = s.values_wait and values.keeps.len == 0 and s.layout.distinct.len <= Repeats.most_values and
-                !(s.layout.positions and input.positions.len > 0);
+                !(s.layout.positions and whole.positions.len > 0);
+            const input = if (drops) try w.withoutNulls(keys, by, brought, whole, first) else whole;
             if (drops) w.repeats_seen.next(input.len);
             while (rows.nextBlock(input, &from, &lane_room)) |all| {
                 var hash_room: [rows.block]u64 = undefined;
@@ -1589,10 +1582,75 @@ const Group = struct {
             return left;
         }
 
+        /// No more rows find their groups by codes. Those that were only counted go to their groups.
+        fn freeCodes(w: *Worker) void {
+            if (w.codes) |*codes| {
+                codes.settle(&w.own);
+                codes.deinit();
+            }
+            w.codes = null;
+        }
+
         /// Whether there may be more groups of this worker's own while values wait. The rows that do need most of the memory.
         fn hasRoom(w: *const Worker) bool {
             const s = w.shared;
             return w.own.size() + w.own.texts.bytes < @min(s.sizes.closeBy(), s.lease.bytes / 32 / s.workers.len);
+        }
+
+        /// The rows from `first` on that bring a DISTINCT call a value. The others need not wait: they go to groups of this
+        /// worker's own, as long as there is room.
+        fn withoutNulls(
+            w: *Worker,
+            keys: []const c.Column,
+            by: []const c.Column,
+            brought: Brought,
+            input: c.Tile,
+            first: usize,
+        ) !c.Tile {
+            const s = w.shared;
+            if (!w.hasRoom()) {
+                w.freeCodes();
+                return input;
+            }
+            for (s.layout.distinct) |spec| {
+                const arg = brought.values.args[spec.first_total] orelse return input;
+                if (arg.valid.len == 0) return input;
+            }
+            const words = try w.scratch.allocator().alloc(u64, 2 * ((input.len + 63) / 64));
+            const with = words[0 .. words.len / 2];
+            const without = words[with.len..];
+            var nulls: usize = 0;
+            for (with, without, 0..) |*some, *none, i| {
+                some.* = 0;
+                for (s.layout.distinct) |spec| some.* |= brought.values.args[spec.first_total].?.valid[i];
+                const last = @as(u64, std.math.maxInt(u64)) >> @intCast(64 - @min(64, input.len - 64 * i));
+                const kept = if (input.keep.len > 0) input.keep[i] else last;
+                none.* = kept & ~some.*;
+                some.* &= kept;
+                nulls += @popCount(none.*);
+            }
+            if (nulls == 0) return input;
+            var others = input;
+            others.keep = without;
+            if (w.codes) |*codes| codes.seen +|= nulls;
+            const by_code = if (w.codes) |*codes| try codes.start(&w.own, by, input) else false;
+            var from = first;
+            var lane_room: [rows.block]u32 = undefined;
+            while (rows.nextBlock(others, &from, &lane_room)) |lanes| {
+                var group_room: [rows.block]u32 = undefined;
+                const groups = group_room[0..lanes.each.len];
+                try w.find(by_code, keys, by, input, lanes, groups);
+                try s.foldBlock(&w.own, groups, lanes, brought);
+                if (w.hasRoom()) continue;
+                // The rest wait after all.
+                for (with[from / 64 ..], without[from / 64 ..], 0..) |*some, none, i|
+                    some.* |= if (i == 0) none >> @intCast(from % 64) << @intCast(from % 64) else none;
+                break;
+            }
+            // The other rows look for their groups by the keys, and a new grid takes away what that needs.
+            try w.own.needSlots();
+            others.keep = with;
+            return others;
         }
 
         /// Of the first `n` lanes, which may still be `all`, those stay in front that bring a DISTINCT call something new, as
@@ -2190,6 +2248,7 @@ const Group = struct {
                     w.stage = .sort;
                 },
                 .sort => {
+                    w.freeCodes();
                     // If there were pieces, all of them have been counted.
                     if (w.spread) |*lists| lists.deinit();
                     w.spread = null;
@@ -2211,11 +2270,6 @@ const Group = struct {
                     w.scratch.release();
                     w.programs.deinit(a);
                     w.freeMarks();
-                    if (w.codes) |*codes| {
-                        codes.settle(&w.own);
-                        codes.deinit();
-                    }
-                    w.codes = null;
                     if (w.runs) |*runs| if (s.runsAreWhole()) try runs.part.finish();
                     if (shares.len == 1 and w.waiting == null) {
                         std.mem.swap(Part, &w.own, &shares[0]);
@@ -2330,10 +2384,12 @@ const Group = struct {
             for (s.workers) |*w| w.stage = .end_runs;
         };
         // Some of the keys can be enough for codes, and all of them, which count if a table has a row twice, too many.
-        const by_codes = plan.loop == .coded and !s.values_wait and
+        const by_codes = plan.loop == .coded and
             (if (s.by) |some| some.len else plan.keys.len) <= group_coded.most_keys;
         if (by_codes) for (s.workers) |*w| {
-            w.codes = try .init(lease.allocator, s.parts.schema[0..plan.keys.len], s.by, workers, lease.bytes);
+            // They take up to an eighth of this, see `hasRoom`.
+            const memory = if (s.values_wait) lease.bytes / 4 else lease.bytes;
+            w.codes = try .init(lease.allocator, s.parts.schema[0..plan.keys.len], s.by, workers, memory);
             if (plan.size) |size| w.codes.?.coming = .{
                 .rows = std.math.lossyCast(usize, size.rows / workers),
                 .alike = std.math.lossyCast(usize, size.rows / @max(1, size.segments)),

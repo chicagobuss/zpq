@@ -1723,6 +1723,132 @@ test "of rows that say themselves where they stand, a dropped one may be its gro
     };
 }
 
+test "rows without a value for any DISTINCT call don't wait while there is room, and all are counted once" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    for ([_]bool{ false, true }) |codes| for ([_]u32{ 30, 3000 }) |different| for ([_]bool{ false, true }) |filtered| {
+        _ = arena.reset(.retain_capacity);
+        const a = arena.allocator();
+        const input: Input = .{ .keys = &.{0}, .different = different, .nulls = true, .codes = codes, .filtered = filtered };
+        const whole = try input.tile(a);
+        // Most have neither. One in ten has the first, and one in seven of the others the second.
+        for ([_]usize{ 5, 7 }, [_]usize{ 10, 7 }) |which, every| {
+            const valid: []u64 = @constCast(whole.columns[which].valid);
+            for (valid, 0..) |*word, n| {
+                word.* = 0;
+                for (0..64) |bit| word.* |= @as(u64, @intFromBool((n * 64 + bit) % every == 3)) << @intCast(bit);
+            }
+        }
+        var called = repeating_totals.*;
+        called[2] = .{ .keep = .count, .arg = s, .distinct = .bytes };
+        const m = try distinctModel(a, input, whole, &called);
+        for ([_]usize{ 1, 3 }) |workers| for ([_]c.GroupPlan.Order{ .appearance, .any }) |order| for ([_]usize{ 8 << 10, 1 << 20 }) |own| {
+            errdefer std.debug.print("codes: {}, {d} keys, filtered: {}, {d} workers, {t}, {d} bytes of their own\n", .{
+                codes, different, filtered, workers, order, own,
+            });
+            var step = try distinctStep(a, input, order, true);
+            step.op.group.totals = &called;
+            if (codes) step.op.group.loop = .coded;
+            shapes.forget();
+            const running = try group.startWith(step, &.{}, .{ .allocator = t.allocator, .bytes = 16 << 20 }, workers, evaluator, .{
+                .own = own,
+                .lists = waitingLists(32, 1 << 30),
+                .cache = 1 << 20,
+                .look = 512,
+            });
+            defer running.deinit(running.ctx);
+            const outcome = try feed(running, a, whole, workers, zero);
+            try compare(a, outcome.sealed, input, whole, &m, totals.len, order, zero);
+            const all = countOf(whole);
+            const waited = shapes.rowsBy(.group_waits);
+            // Without room some wait that have none, and with it none of these.
+            if (different == 30 or own == 1 << 20) try t.expect(waited < all / 3) else try t.expect(waited > all / 3);
+            try t.expectEqual(codes, shapes.rowsBy(.group_by_code) > 0);
+        };
+    };
+}
+
+test "a worker's own groups are still found by their keys once rows without a value went to some by codes" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // One of ten rows has the same keys, and every other row no value.
+    const input: Input = .{ .keys = &.{ 0, 1 }, .different = 500, .nulls = true };
+    const whole = try input.tile(a);
+    const columns: []c.Column = @constCast(whole.columns);
+    const ints: []i64 = @constCast(columns[0].data.int);
+    const texts: []c.Text = @constCast(columns[1].data.bytes);
+    var frequent: usize = 0;
+    for (ints, texts, 0..) |*key, *text, i| {
+        key.* = if (i % 10 < 2) 0 else 100 + @as(i64, @intCast(i % 500));
+        text.* = if (@mod(key.*, 3) == 0) "a third" else "another";
+        frequent += @intFromBool(i % 10 == 1);
+    }
+    columns[0] = .{ .data = .{ .dictionary = try Input.coded(a, .{ .int = ints }) } };
+    columns[1] = .{ .data = .{ .dictionary = try Input.coded(a, .{ .bytes = texts }) } };
+    @memset(@constCast(columns[5].valid), 0xaaaa_aaaa_aaaa_aaaa);
+    const m = try distinctModel(a, input, whole, repeating_totals);
+    for ([_]usize{ 1, 3 }) |workers| {
+        errdefer std.debug.print("{d} workers\n", .{workers});
+        var step = try distinctStep(a, input, .any, true);
+        step.op.group.totals = repeating_totals;
+        step.op.group.loop = .coded;
+        const within = try a.alloc(?c.KeysPlan.Span, totals.len);
+        for (within, repeating_totals) |*of, total|
+            of.* = if (total.distinct == .int) .{ .lo = -1000, .hi = 1000 } else null;
+        step.op.group.values_within = within;
+        step.op.group.size = .{ .rows = Input.len, .segments = 1 };
+        shapes.forget();
+        const lease: c.Lease = .{ .allocator = t.allocator, .bytes = 64 << 20 };
+        const running = try group.startWith(step, &.{}, lease, workers, evaluator, .{
+            .own = 1 << 20,
+            .lists = waitingLists(32, 1 << 30),
+            .cache = 1 << 20,
+            .look = 512,
+        });
+        defer running.deinit(running.ctx);
+        const outcome = try feed(running, a, whole, workers, zero);
+        try compare(a, outcome.sealed, input, whole, &m, totals.len, .any, zero);
+        try t.expectEqual(frequent, shapes.rowsBy(.group_found_own));
+    }
+}
+
+test "while values wait, codes take no more room than a worker's own groups may" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    // For each value of the dictionary four bytes, of a 32nd of the memory.
+    for ([_]struct { u32, bool }{ .{ 500, true }, .{ 1 << 30, false } }) |case| {
+        const different, const by_code = case;
+        _ = arena.reset(.retain_capacity);
+        const a = arena.allocator();
+        const input: Input = .{ .keys = &.{0}, .different = different, .nulls = true, .codes = true };
+        const whole = try input.tile(a);
+        const m = try distinctModel(a, input, whole, repeating_totals);
+        var step = try distinctStep(a, input, .any, true);
+        step.op.group.totals = repeating_totals;
+        step.op.group.loop = .coded;
+        shapes.forget();
+        const lease: c.Lease = .{ .allocator = t.allocator, .bytes = 1 << 20 };
+        const running = try group.startWith(step, &.{}, lease, 1, evaluator, .{
+            .own = 1 << 20,
+            .lists = waitingLists(32, 1 << 30),
+            .cache = 1 << 20,
+            .look = 512,
+        });
+        defer running.deinit(running.ctx);
+        const outcome = try feed(running, a, whole, 1, zero);
+        try compare(a, outcome.sealed, input, whole, &m, totals.len, .any, zero);
+        errdefer std.debug.print("{d} keys, {d} rows by code\n", .{ different, shapes.rowsBy(.group_by_code) });
+        try t.expectEqual(by_code, shapes.rowsBy(.group_by_code) > 0);
+    }
+}
+
+fn countOf(tile: c.Tile) usize {
+    var n: usize = 0;
+    for (0..tile.len) |i| n += @intFromBool(c.isSet(tile.keep, i));
+    return n;
+}
+
 test "a chunk that begins coded and falls back to plain is judged again for reading twice" {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();

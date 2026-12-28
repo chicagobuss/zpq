@@ -507,6 +507,12 @@ const Turn = struct {
     fn shown(all: u64) u64 {
         return @max(1 << 12, all / 256);
     }
+
+    /// The same for the left rows, if `come` pass the read. Where only few may be held, that many would be a good part
+    /// of them.
+    fn shownOf(turn: *const Turn, come: u64) u64 {
+        return @min(shown(come), @max(1 << 12, turn.most / 16));
+    }
 };
 
 /// A column as it stands in a source, which `relation` reads.
@@ -1620,6 +1626,8 @@ const Planner = struct {
             var cuts: std.ArrayList(c.Cut) = .empty;
             for (its.op.read.cuts) |cut| if (cut == .column) try cuts.append(p.arena, cut);
             if (try facts.left(cuts.items)) |left| come = left.most;
+            // Wherever as many rows lie next to each other as may be held, one of these is among them.
+            if (come > turn.most) its.op.read.sampled = @intCast(@max(16, come / turn.most + 1));
         };
         turn.held = try p.phase(from, turn.base, &.{}, .{ .build = .{
             .keys = keys,
@@ -1628,7 +1636,7 @@ const Planner = struct {
             .once = turn.counts != null,
             .most = .{
                 .rows = turn.most,
-                .share = if (come > turn.most) .{ .shown = Turn.shown(come), .part = turn.most, .of = come } else null,
+                .share = if (come > turn.most) .{ .shown = turn.shownOf(come), .part = turn.most, .of = come } else null,
             },
         } });
     }

@@ -254,6 +254,41 @@ test "turned joins: none is tried where that could take much longer than the usu
     }) |case| try check(a, &all, case);
 }
 
+/// A large table in 40 row groups, and a smaller one with each of its keys twice.
+fn fortyGroups(a: std.mem.Allocator) ![2]files.Table {
+    const fk = try a.alloc(i64, 40_000);
+    const fv = try a.alloc(i64, 40_000);
+    for (fk, fv, 1..) |*key, *value, i| {
+        key.* = if (i % 41 == 0) 0 else @intCast(i * 7 % 4000 + 1);
+        value.* = @intCast(i);
+    }
+    const dk = try a.alloc(i64, 8000);
+    const dv = try a.alloc(i64, 8000);
+    for (dk, dv, 0..) |*key, *value, i| {
+        key.* = @intCast(i % 4000 + 1);
+        value.* = @intCast(i * 13 % 8000 + 1);
+    }
+    return .{
+        .{ .name = "f", .k = fk, .v = fv },
+        .{ .name = "d", .k = dk, .v = dv },
+    };
+}
+
+test "turned joins: some row groups from all over the left side come first, and the rows keep their order" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const f = (try fortyGroups(a))[0];
+    // No more than 20,000 of its rows may be held.
+    const all = [_]files.Table{ f, .{ .name = "c", .k = f.k[0..29_000], .v = f.v[0..29_000] } };
+    const with = "SELECT c.k, c.v FROM $c WHERE EXISTS (SELECT 1 FROM $f WHERE f.k = c.k AND f.v <> c.v) AND ";
+    for ([_]Case{
+        .{ .sql = with ++ "(c.v <> c.k AND c.k < 60 OR c.v > 28800)" }, // some of every row group
+        .{ .sql = with ++ "c.v <> c.k AND c.k < 2000" }, // half of every one
+        .{ .sql = with ++ "(c.v = c.k OR c.v > 8000)", .proven = false }, // too many, and hardly any in the first ones
+    }) |case| try check(a, &all, case);
+}
+
 test "turned joins: with one row too many on the left the right side is held after all" {
     // Without a filter that would be known beforehand.
     var arena: std.heap.ArenaAllocator = .init(t.allocator);

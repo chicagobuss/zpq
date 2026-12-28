@@ -1366,7 +1366,7 @@ const Worker = struct {
         }
         w.addDecode(opened);
         w.segments += 1;
-        const n = arm.phase.before + segment;
+        const n = arm.phase.before + if (arm.reader.places.len > 0) arm.reader.places[segment] else segment;
         var stop = false;
         var known = false;
         var probed_first = false;

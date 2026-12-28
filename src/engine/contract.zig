@@ -1357,6 +1357,9 @@ pub const ReadPlan = struct {
     /// row: which segments are never read must not decide whether a query
     /// fails. A reader that knows no bounds may ignore it.
     best_first: ?BestFirst = null,
+    /// Begin with so many segments from all over the files, or half of them. The keeper gives up if too many rows come, and
+    /// otherwise sees only at the end those that lie there. A reader may ignore it.
+    sampled: usize = 0,
     /// The keeper after this read takes a `Counted` for a whole row group in place of its rows, and gets the same from it.
     /// READ hands one out where it can count all columns by their dictionaries, and rows everywhere else. With a `filter`
     /// it counts only what that keeps, and the step that has the same one is passed by. `places`: it also says where each
@@ -1839,6 +1842,8 @@ pub const Reader = struct {
     /// Only from a reader that made several segments of a row group: for each
     /// segment, how many row groups of all files come before the one it is of.
     groups_before: []const u64 = &.{},
+    /// If it hands out some segments before their turn (`ReadPlan.sampled`): which one each is in the order of the rows.
+    places: []const usize = &.{},
     /// No more rows than this are to be read. Those of row groups that a footer or a Bloom filter rules out don't
     /// count.
     rows: u64 = std.math.maxInt(u64),

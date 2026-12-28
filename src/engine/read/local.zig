@@ -728,6 +728,38 @@ const Local = struct {
         r.pieces = pieces.items;
         r.groups_before = before.items;
     }
+    /// Bring forward some row groups from all over the files, each with all of its pieces. Which place each
+    /// piece had before.
+    fn sampleFirst(r: *Local) ![]const usize {
+        const a = r.arena.allocator();
+        // Where each row group that something is left of begins.
+        var begins: std.ArrayList(usize) = .empty;
+        for (r.pieces, 0..) |p, n| switch (p.format) {
+            .parquet => |g| if (!p.nothing and (if (g.part) |part| part.nth == 0 else true)) try begins.append(a, n),
+            .csv => return &.{},
+        };
+        const some: usize = @min(r.plan.sampled, begins.items.len / 2);
+        const pieces = try a.alloc(Piece, r.pieces.len);
+        const places = try a.alloc(usize, r.pieces.len);
+        const taken = try a.alloc(bool, r.pieces.len);
+        @memset(taken, false);
+        var len: usize = 0;
+        for (0..some) |i| {
+            var n = begins.items[(2 * i + 1) * begins.items.len / (2 * some)];
+            while (true) {
+                pieces[len], places[len], taken[n] = .{ r.pieces[n], n, true };
+                len += 1;
+                n += 1;
+                if (n == r.pieces.len or !r.pieces[n].format.parquet.goesOn()) break;
+            }
+        }
+        for (r.pieces, taken, 0..) |p, already, n| if (!already) {
+            pieces[len], places[len] = .{ p, n };
+            len += 1;
+        };
+        r.pieces = pieces;
+        return places;
+    }
     /// Open the files that something is left to read of. To open one costs more than all else there is to do for it, so
     /// the others are only looked at: they have to be the same as before too.
     fn openRest(r: *Local, source: C.Source) !void {
@@ -991,6 +1023,7 @@ pub fn open(
         }
     };
     if (plan.divides() and !copies and split.allowed()) try r.divide(lease.allocator, workers);
+    const in_order: []const usize = if (plan.sampled > 0) try r.sampleFirst() else &.{};
     r.coming = try .init(a, r.pieces.len, workers);
     const promising: ?C.Reader.Promising = if (r.visits) |visits|
         if (visits.promising) |m| .{ .segments = m } else null
@@ -1012,5 +1045,5 @@ pub fn open(
     for (r.workers) |*w| w.tiles.passes = .{ .ctx = w, .call = Worker.passes };
     if (lent.lookups.len > 0) for (r.workers, lent.lookups) |*w, own| try w.tiles.lend(own, lent.before);
     const vtable = if (r.visits == null) &Local.vtable else &Local.best_first;
-    return .{ .ctx = r, .vtable = vtable, .promising = promising, .groups_before = r.groups_before, .rows = before };
+    return .{ .ctx = r, .vtable = vtable, .promising = promising, .groups_before = r.groups_before, .places = in_order, .rows = before };
 }

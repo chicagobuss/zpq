@@ -522,6 +522,25 @@ fn fits(brief: A, budget: *@import("../../core/ledger.zig").SharedBudget, src: C
     return true;
 }
 
+test "engine read: a footer's copy has room for all of it, however many columns are kept" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{ "key_kinds", "sql_windows" }) |name| { // 16 and 12 columns, one row group and four
+        const path = try std.fmt.allocPrint(a, "ci/fixtures/parquet/{s}.parquet", .{name});
+        const src = try read.describe(null, a, t.allocator, null, path);
+        const ids = try a.alloc(C.ColumnId, src.schema.len);
+        for (ids, 0..) |*id, i| id.* = .of(i);
+        for (0..ids.len + 1) |n| {
+            const known = try read.learn(null, a, t.allocator, src, ids[0..n], null);
+            const footer = snapshot.file(known, 0).?.format.parquet.footer.?;
+            const copy = try footer.copy(a, footer.meta);
+            try t.expectEqual(n, copy.kept.columns.len);
+            try t.expectEqualDeep(footer.kept, copy.kept);
+        }
+    }
+}
+
 test "engine read: with a memory limit, several threads need what one does over many files" {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();

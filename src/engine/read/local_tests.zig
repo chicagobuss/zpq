@@ -356,6 +356,23 @@ test "engine read: facts cover all files, and what one row group leaves open sta
     try t.expectEqual(20, (try from(&.{try footer(a, &.{ low, .{} })}, 20)).distinct_upper.?);
 }
 
+test "engine read: what row groups without a wanted row would take is counted as it is stored" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const path = "ci/fixtures/parquet/filtered_records_seams.parquet";
+    const facts = (try tools.learned(null, a, try read.describe(null, a, t.allocator, null, path))).facts.?;
+    const groups = (try tools.whole(a, path)).row_groups.items;
+    for (groups[0].columns.items, 0..) |_, id| {
+        var stored: u64 = 0;
+        for (groups) |g| stored += @intCast(g.columns.items[id].meta_data.?.total_compressed_size);
+        for ([_]usize{ 0, 3, groups.len, 1 << 40 }) |wanted| {
+            const spared = try facts.spares(.{ .wanted = wanted, .by = null, .cuts = &.{} }, &.{.of(id)});
+            try t.expectEqual(stored * (groups.len -| wanted) / groups.len, spared);
+        }
+    }
+}
+
 /// One DOUBLE column, ten rows and a hundred bytes in each row group.
 fn footer(a: std.mem.Allocator, groups: []const schema.Statistics) !schema.FileMetaData {
     const leaf: schema.SchemaElement = .{

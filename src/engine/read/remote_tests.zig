@@ -2406,10 +2406,9 @@ test "engine read: S3 lets go of the row groups behind the last that matters, wh
             while (try r.nextTile(n, .{})) |one| rows += one.offer.tile.len;
             try t.expectEqual(its.pieces[n].rows, rows);
         }
-        std.Io.sleep(t.io, .fromMilliseconds(20), .awake) catch {};
-        r.close();
-        pump.join();
+        pump.join(); // it ends by itself, as nothing is due any more
         joined = true;
+        r.close();
         for (its.pieces) |*piece| try t.expectEqual(.gone, piece.state);
         try t.expectEqual(0, its.held + its.paid + its.fed + its.unbegun + its.tiles);
     }

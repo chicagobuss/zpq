@@ -146,7 +146,7 @@ pub const About = struct {
         };
     }
 
-    /// As if all row groups were of one size, and all columns compressed as well as the whole of the files is.
+    /// As if all row groups were of one size.
     fn countSpared(s: *const About, a: A, search: C.Facts.Search, columns: []const C.ColumnId) !u64 {
         const also = if (search.by) |by| by.column else null;
         const ids = try a.alloc(u32, search.cuts.len + @intFromBool(also != null));
@@ -158,17 +158,13 @@ pub const About = struct {
         var groups: u64 = 0;
         var reached: usize = 0;
         var stored: u64 = 0;
-        var unpacked: u64 = 0;
-        var own: u64 = 0;
         for (s.files) |f| {
             const footer = f.format.parquet.footer.?;
-            stored +|= f.len;
-            for (footer.kept.columns, footer.kept.unpacked) |id, bytes| for (columns) |one| {
-                if (one.index() == id) own +|= bytes orelse 0;
+            for (footer.kept.columns, footer.kept.stored) |id, bytes| for (columns) |one| {
+                if (one.index() == id) stored +|= bytes orelse 0;
             };
             const table = try Kept.table(a, footer.meta);
             for (footer.kept.groups, 0..) |kept, at| {
-                unpacked +|= std.math.cast(u64, kept.bytes) orelse return error.BadMetadata;
                 _ = brief.reset(.retain_capacity);
                 const rg = try footer.kept.groupIn(table, brief.allocator(), footer.meta, at, read);
                 const rows = try kept.count();
@@ -183,9 +179,8 @@ pub const About = struct {
         }
         if (sort) |by| reached = try best.reach(a, by, s.source.schema, looks.items);
         const for_nothing = reached -| search.wanted;
-        if (for_nothing == 0 or unpacked == 0) return 0;
-        const its = @as(u128, own) * @min(stored, unpacked) / unpacked;
-        return @intCast(its * for_nothing / groups);
+        if (for_nothing == 0) return 0;
+        return @intCast(@as(u128, stored) * for_nothing / groups);
     }
 };
 

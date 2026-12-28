@@ -4,6 +4,7 @@
 //! Every entry is parsed and checked once all the same, a row group at a time: a file that can't be trusted is refused
 //! as a whole, whatever the query reads of it.
 const std = @import("std");
+const builtin = @import("builtin");
 const C = @import("../contract.zig");
 const P = @import("parquet.zig");
 const schema = @import("../../core/schema.zig");
@@ -118,8 +119,11 @@ pub const Footer = struct {
     /// All of it in one block of `a`, but for what `described` holds. So if there is no room, nothing was taken.
     pub fn copy(f: *const Footer, a: A, described: *const schema.FileMetaData) !Footer {
         const room = try a.alignedAlloc(u8, .of(schema.FileMetaData), @sizeOf(schema.FileMetaData) + f.kept.size());
+        errdefer a.free(room);
         var fixed: std.heap.FixedBufferAllocator = .init(room);
-        return .of(fixed.allocator(), described, try f.kept.copy(fixed.allocator()));
+        // Whoever gets an error reads the footer once more, which is only slower. So tests have to hear of it.
+        errdefer if (builtin.is_test) @panic("a footer takes more than was counted");
+        return try .of(fixed.allocator(), described, try f.kept.copy(fixed.allocator()));
     }
 
     pub fn has(f: *const Footer, columns: []const u32) bool {
@@ -326,6 +330,8 @@ pub const Kept = struct {
     columns: []const u32,
     /// What the chunks of each of them take without compression, all together. Null if an entry doesn't say.
     unpacked: []const ?u64,
+    /// The same as they are stored.
+    stored: []const ?u64,
     /// Whether any chunk of each of them says that it has a Bloom filter.
     bloom: []const bool,
     /// The same for what their dictionaries take as they are stored. Null if a chunk has none.
@@ -353,10 +359,12 @@ pub const Kept = struct {
             .columns = columns,
             .span = span,
             .unpacked = try a.alloc(?u64, columns.len),
+            .stored = try a.alloc(?u64, columns.len),
             .bloom = try a.alloc(bool, columns.len),
             .dictionaries = try a.alloc(?u64, columns.len),
         };
         @memset(pass.unpacked, 0);
+        @memset(pass.stored, 0);
         @memset(pass.bloom, false);
         @memset(pass.dictionaries, 0);
         var reader: thrift.Reader = .init(bytes);
@@ -383,6 +391,7 @@ pub const Kept = struct {
             .groups = pass.groups.items,
             .columns = try a.dupe(u32, columns),
             .unpacked = pass.unpacked,
+            .stored = pass.stored,
             .bloom = pass.bloom,
             .dictionaries = pass.dictionaries,
             .created_by = if (meta.created_by) |by| try a.dupe(u8, by) else null,
@@ -390,31 +399,34 @@ pub const Kept = struct {
         };
     }
 
-    /// What `copy` takes, with room to begin each part where it has to.
+    /// What `copy` takes, with room to begin each part where it has to. Both go through all fields, whatever they are.
     fn size(k: Kept) usize {
         const apart = @alignOf(Group);
-        var n = k.groups.len * (@sizeOf(Group) + 2 * apart) + 8 * apart;
-        for (k.groups) |g| n += g.entries.len + g.ends.len * @sizeOf(u32);
-        n += k.columns.len * (@sizeOf(u32) + 2 * @sizeOf(?u64) + @sizeOf(bool));
-        if (k.created_by) |by| n += by.len;
-        if (k.column_orders) |orders| n += orders.len * @sizeOf(i16);
+        var n: usize = @alignOf(schema.FileMetaData);
+        inline for (@typeInfo(Kept).@"struct".field_names) |name| switch (@TypeOf(@field(k, name))) {
+            bool => {},
+            ?[]const u8, ?[]const i16 => if (@field(k, name)) |list| {
+                n += std.mem.sliceAsBytes(list).len + apart;
+            },
+            else => n += std.mem.sliceAsBytes(@field(k, name)).len + apart,
+        };
+        for (k.groups) |g| n += g.entries.len + g.ends.len * @sizeOf(u32) + 2 * apart;
         return n;
     }
 
     fn copy(k: Kept, a: A) !Kept {
         var own = k;
-        const groups = try a.dupe(Group, k.groups);
-        for (groups) |*g| {
+        inline for (@typeInfo(Kept).@"struct".field_names) |name| switch (@TypeOf(@field(k, name))) {
+            bool => {},
+            ?[]const u8, ?[]const i16 => if (@field(k, name)) |list| {
+                @field(own, name) = try a.dupe(std.meta.Elem(@TypeOf(list)), list);
+            },
+            else => @field(own, name) = try a.dupe(std.meta.Elem(@TypeOf(@field(k, name))), @field(k, name)),
+        };
+        for (@constCast(own.groups)) |*g| {
             g.entries = try a.dupe(u8, g.entries);
             g.ends = try a.dupe(u32, g.ends);
         }
-        own.groups = groups;
-        own.columns = try a.dupe(u32, k.columns);
-        own.unpacked = try a.dupe(?u64, k.unpacked);
-        own.bloom = try a.dupe(bool, k.bloom);
-        own.dictionaries = try a.dupe(?u64, k.dictionaries);
-        if (k.created_by) |by| own.created_by = try a.dupe(u8, by);
-        if (k.column_orders) |orders| own.column_orders = try a.dupe(i16, orders);
         return own;
     }
 
@@ -501,6 +513,7 @@ const Pass = struct {
     columns: []const u32,
     span: Span,
     unpacked: []?u64,
+    stored: []?u64,
     bloom: []bool,
     dictionaries: []?u64,
     leaves: ?metadata.LeafPaths = null,
@@ -529,13 +542,14 @@ const Pass = struct {
     const Entry = struct {
         text: []const u8,
         /// Null if it has no `meta_data`.
-        said: ?struct { unpacked: ?u64, dictionary: ?u64, bloom: bool, inside: bool },
+        said: ?struct { unpacked: ?u64, stored: ?u64, dictionary: ?u64, bloom: bool, inside: bool },
 
         fn of(text: []const u8, chunk: *const schema.ColumnChunk, len: usize) Entry {
             const cm = if (chunk.meta_data) |*cm| cm else return .{ .text = text, .said = null };
             const dictionary: ?i64 = if (cm.dictionary_page_offset) |from| cm.data_page_offset -| from else null;
             return .{ .text = text, .said = .{
                 .unpacked = std.math.cast(u64, cm.total_uncompressed_size),
+                .stored = std.math.cast(u64, cm.total_compressed_size),
                 .dictionary = std.math.cast(u64, dictionary orelse -1),
                 .bloom = cm.bloom_filter_offset != null,
                 .inside = chunkRange(cm, len) != null,
@@ -558,7 +572,7 @@ const Pass = struct {
         var sound = true;
         var kept_unpacked: ?u64 = 0;
         for (entries, parts, ends, 0..) |entry, *part, *at, i| {
-            const unpacked, const dictionaries = .{ &p.unpacked[i], &p.dictionaries[i] };
+            const unpacked, const stored, const dictionaries = .{ &p.unpacked[i], &p.stored[i], &p.dictionaries[i] };
             part.* = entry.text;
             end += entry.text.len;
             at.* = std.math.cast(u32, end) orelse return error.BadMetadata;
@@ -566,11 +580,13 @@ const Pass = struct {
                 sound = false;
                 kept_unpacked = null;
                 unpacked.* = null;
+                stored.* = null;
                 dictionaries.* = null;
                 continue;
             };
             kept_unpacked = both(kept_unpacked, said.unpacked);
             unpacked.* = both(unpacked.*, said.unpacked);
+            stored.* = both(stored.*, said.stored);
             dictionaries.* = both(dictionaries.*, said.dictionary);
             if (!said.inside) sound = false;
             if (said.bloom) p.bloom[i] = true;
@@ -771,6 +787,7 @@ fn expectBothSame(a: A, footer: []const u8) !bool {
         .len = 1 << 40,
         .columns = ids,
         .unpacked = &.{},
+        .stored = &.{},
         .bloom = &.{},
         .dictionaries = &.{},
         .leaves = leaves,

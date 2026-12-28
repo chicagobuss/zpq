@@ -35,7 +35,7 @@ Shapes (pick with --shapes; default all):
 an error, also where DuckDB refuses the query. And `held` has to have such a plan, unless it has an EXISTS or a left
 table of more than 9000 rows. Every third query of any shape also runs with 16 and 32 MB, with --explain too. It may be
 refused there, and nothing else. Those of `asks` with wide texts always run so and may not be refused: there is no room
-for their rows unless the table with the filter is asked first.
+for their rows unless the table with the filter is asked first. No attempt in their plan may hold all of them either.
 
 Usage:
   python3 tools/joins_suite/differential.py --zpq zig-out/bin/zpq [--duckdb PATH] [--seeds 1-12] [--queries 40]
@@ -139,7 +139,8 @@ COPY (SELECT c1, c2, c3, (row_number() OVER ())::BIGINT AS ca, {nul(ppay, '(c1 *
 COPY (SELECT ({lo} + k)::{kt} AS eid, {nul(0.15, f'({lo} + (k * 3 % {nd + 3}))')}::{kt} AS boss, 'e' || (k % 17) AS ename,
   (k % 4)::BIGINT AS egrp, {nul(ppay, '(k * 37 % 100)::INTEGER')} AS esal FROM range(0, {nd}) t(k)) TO '{T}/e.parquet' {pq};
 COPY (SELECT i AS id, (CASE WHEN i % 2 = 0 THEN random() * 40 ELSE random() * {many} END)::BIGINT AS pk,
-  (random() * 100)::BIGINT AS v, 1 + (i * 7) % 180000 AS tk FROM range(0, 200000) t(i)) TO '{T}/big.parquet' (FORMAT PARQUET, ROW_GROUP_SIZE 50000);
+  (random() * 100)::BIGINT AS v, 1 + (i * 7) % 180000 AS tk, 'text ' || (i * 7919) % 60000 AS txt FROM range(0, 200000) t(i))
+  TO '{T}/big.parquet' (FORMAT PARQUET, ROW_GROUP_SIZE 50000);
 COPY (SELECT k, 'n' || k || '-' || copy AS name, (k + copy) % 9 AS place, (k * 11) % 1000 AS owes FROM (
   SELECT k, 0 AS copy FROM range(0, {many}) t(k) UNION ALL SELECT k * 3, 1 FROM range(0, {p['twice']}) t(k)))
   TO '{T}/many.parquet' (FORMAT PARQUET, ROW_GROUP_SIZE 6000);
@@ -428,8 +429,11 @@ def queries(seed, p, T, count, shapes):
             if r.random() < 0.3: w.append('m.s < 3')
             w = [c for c in w if not c.startswith('f.')]
             if r.random() < 0.5: tables = [tables[0], tables[2], tables[1]]
-            sql = (f"SELECT count(*) AS n, sum(c.id) AS s, max(length(m.pad)) AS p, sum(o.id) AS o "
-                   f"FROM '{T}/big.parquet' b {' '.join(tables)}{wh()}")
+            what, tail = 'count(*) AS n, sum(c.id) AS s, max(length(m.pad)) AS p, sum(o.id) AS o', ''
+            if r.random() < 0.4:   # the counts are looked for in a read of its own, that has all joins too
+                what, tail = 'b.txt, count(*) AS n', ' GROUP BY b.txt ORDER BY n DESC, b.txt LIMIT 10'
+                tables = [t.replace('c.id = m.k', "c.id = m.k AND m.pad <> CAST(c.id AS VARCHAR)") for t in tables]
+            sql = f"SELECT {what} FROM '{T}/big.parquet' b {' '.join(tables)}{wh()}{tail}"
         elif shape == 'asks':
             about = {'d': (D, 'pk', ['d.grp = 1', 'd.w < 9', 'd.pn > 5']), 's': (S, 'pk3', ['s.g3 < 2', "s.nm3 LIKE 'z1%'"]),
                      'u': (DU, 'dpk', ['u.dg = 1']), 'e': (E, 'eid', ['e.egrp <> 2', 'e.esal > 60'])}
@@ -532,7 +536,10 @@ def queries(seed, p, T, count, shapes):
 
 def tight(zpq, q, timeout):
     """What is amiss with a query where memory is short, or None. It may be refused there, but not answered differently.
-    And those that have the texts of `m` may not be refused."""
+    And those that have the texts of `m` may not be refused, nor may any attempt hold `m` without asking whom it can. That
+    wouldn't always show, as the next attempt has an answer too.
+    """
+    wide = 'm.pad' in q['sql']
     want = common.run_zpq(zpq, q['sql'], threads=q['j'], timeout=timeout)
     for limit in ('16MB', '32MB'):
         x = ['--max-memory', limit]
@@ -543,7 +550,9 @@ def tight(zpq, q, timeout):
                 return 'crash', f"{what}at {limit}: rc {z['rc']} {common.first_line(z['err'])[:200]}"
         if got['rc'] == 0 and (want['rc'], want['out']) != (0, got['out']):
             return 'wrong', f'has another answer at {limit}'
-        if got['rc'] != 0 and want['rc'] == 0 and 'm.pad' in q['sql'] and q['shape'] == 'asks':
+        if wide and re.search(r'from \[\d+\] [^"]*met\.parquet \((?![^"]*asks for the keys)', plan['out']):
+            return 'wrong', f'holds all of met at {limit}'
+        if wide and got['rc'] != 0 and want['rc'] == 0:
             return 'wrong', f"is refused at {limit}: {common.first_line(got['err'])[:200]}"
     return None
 
@@ -594,7 +603,7 @@ def main():
                 raise SystemExit(f'seed {seed}: zpq could not write the tables: {common.first_line(g["err"])}')
             os.replace(new, own)
         for n, q in enumerate(queries(seed, p, T, args.queries, shapes)):
-            if n % 3 == 0 or q['shape'] == 'asks' and 'm.pad' in q['sql']:
+            if n % 3 == 0 or 'm.pad' in q['sql']:
                 why = tight(args.zpq, q, args.timeout)
                 if why:
                     total[why[0]] += 1

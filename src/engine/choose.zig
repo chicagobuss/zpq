@@ -1066,7 +1066,12 @@ const Planner = struct {
             .hold => |id| {
                 if (p.begun[id.index()]) continue;
                 p.begun[id.index()] = true;
+                // This may not be the first time in this attempt: a first look goes through its joins once more, and so
+                // does whoever reads a table again. It can't be done where `arms` begins, as joins around it are open then.
+                // Nor in `.finish_join`: a SEMI JOIN's `probes` are for the join above it, and `leavesOut` reads `asked`.
                 p.probes[id.index()] = null;
+                p.asked[id.index()] = false;
+                p.also_in[id.index()] = &.{};
                 try frames.append(p.arena, .{ .finish_hold = id });
                 try frames.append(p.arena, .{ .visit = p.relationAt(id).inputs[1] });
                 // The last one is held first: those further out, which this one asks wherever it stands.
@@ -2324,6 +2329,12 @@ const Planner = struct {
         return if (std.meta.eql(x.field.meaning, y.field.meaning)) .{ x.does.column, y.does.column } else null;
     }
 
+    /// Whether the right side of join `id` is held for left rows that are still to come. What `probes` says without
+    /// `begun` is from an earlier time.
+    fn isHeld(p: *const Planner, id: c.RelationId) bool {
+        return p.begun[id.index()] and p.probes[id.index()] != null;
+    }
+
     /// Whether the right side of join `id` can be held before those that would come before it. If two of them fail, the
     /// first one is in the message. And it must not have more rows for that: the ones further out that leave some of them
     /// out have to come first too.
@@ -2343,7 +2354,7 @@ const Planner = struct {
                 join.unique or join.again or join.complete) return false;
             for (p.asks[one.index()]) |ask| {
                 const at = ask.join.index();
-                if (!ask.further_out or !p.has_less[at] or p.probes[at] != null or p.looked_at[at]) continue;
+                if (!ask.further_out or !p.has_less[at] or p.isHeld(ask.join) or p.looked_at[at]) continue;
                 p.looked_at[at] = true;
                 try these.append(p.arena, ask.join);
             }
@@ -2358,8 +2369,7 @@ const Planner = struct {
         const relation = p.relationAt(id);
         var held: std.ArrayList(Ask) = .empty;
         for (p.asks[id.index()]) |ask| {
-            const there = p.begun[ask.join.index()] and p.probes[ask.join.index()] != null;
-            if (there and (p.asked[ask.join.index()] or p.leavesOut(p.relationAt(ask.join).inputs[1]))) try held.append(p.arena, ask);
+            if (p.isHeld(ask.join) and (p.asked[ask.join.index()] or p.leavesOut(p.relationAt(ask.join).inputs[1]))) try held.append(p.arena, ask);
         }
         std.mem.sort(Ask, held.items, p, struct {
             fn heldAfter(planner: *const Planner, one: Ask, other: Ask) bool {

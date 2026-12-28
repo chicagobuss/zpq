@@ -1214,6 +1214,34 @@ test "plan: what a group keeps for a sum goes by what is added, not by the type 
     try t.expect(seen > 0);
 }
 
+test "plan: a first look at the counts goes through the joins too, and `one` has to ask first there as well" {
+    // `small` can't be held before `large`, since its condition can fail. So `one` isn't either, and it asks `small`.
+    const sql = "SELECT many.b, count(*) AS n FROM many JOIN one ON one.k = many.a " ++
+        "JOIN (SELECT * FROM small WHERE lower(name) = 'green') s ON s.name = one.name " ++
+        "JOIN large ON large.k = many.a GROUP BY many.b ORDER BY n DESC LIMIT 5";
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+    defer lp.arena_destroy(parse);
+    var programs: Programs = undefined;
+    const plan = try planOf(arena.allocator(), parse, &programs, sql, 1 << 30);
+    var most: usize = 0;
+    for (plan.attempts) |attempt| {
+        var times: usize = 0;
+        for (attempt.phases) |phase| for (phase.arms) |arm| {
+            const read = attempt.steps[arm.read.index()].op;
+            if (attempt.steps[phase.into.index()].op != .build or read != .read) continue;
+            if (!std.mem.eql(u8, plan.bound.sources[read.read.source.index()].name, "one")) continue;
+            times += 1;
+            var asks: usize = 0;
+            for (arm.steps) |id| asks += @intFromBool(attempt.steps[id.index()].op == .probe);
+            try t.expectEqual(1, asks);
+        };
+        most = @max(most, times);
+    }
+    try t.expectEqual(2, most);
+}
+
 test "plan: few keys, an unpinned source or a HAVING rule the first look out" {
     try expect(
         "SELECT b, count(*) AS n FROM few GROUP BY b ORDER BY n DESC LIMIT 10",

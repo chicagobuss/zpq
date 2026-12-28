@@ -87,6 +87,7 @@ python3 tools/joins_suite/differential.py --zpq zig-out/bin/zpq --seeds 1-12 --q
 outcome is `wrong`. So it is if the plan of a `held` query holds the right side alone, unless it has an EXISTS or a left
 table of more than 9,000 rows. Every third query of any shape also runs with `--max-memory` 16MB and 32MB, and with
 `--explain` there. It may be refused, but not answered differently. The queries of `asks` with wide texts always run so
-and may not be refused: there is no room for their rows unless the table with the filter is asked first.
+and may not be refused: there is no room for their rows unless the table with the filter is asked first. No attempt in
+their plan may hold all of them either.
 
 Tables go under `--dir`, or `$ZPQ_TEST_PARQUET_DIR/joins-differential` when that isn't given. They are removed afterwards unless you pass `--keep`. The last line is the score, and above it is a table of classes by shape.

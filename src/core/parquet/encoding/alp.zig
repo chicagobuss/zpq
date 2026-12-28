@@ -103,7 +103,8 @@ pub fn Decoder(comptime T: type) type {
         fn vector(self: *const Self, i: usize) Error!Vector {
             const start = self.offset(i);
             const end = if (i + 1 < self.vectorCount()) self.offset(i + 1) else self.body.len;
-            if (end > self.body.len or start > end or end - start < Vector.info_bytes) return error.InvalidVector;
+            if (start < 4 * self.vectorCount() or start > end or end > self.body.len) return error.InvalidVector;
+            if (end - start < Vector.info_bytes) return error.InvalidVector;
             const info = self.body[start..][0..Vector.info_bytes];
             const v: Vector = .{
                 .len = @min(self.per_vector, self.len - i * self.per_vector),

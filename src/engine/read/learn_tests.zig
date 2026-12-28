@@ -218,36 +218,7 @@ test "engine read: what a column's values are like is worked out for whoever ask
     }
 }
 
-/// The same file, but its footer says how many bytes the first column's values have in each row group, where that isn't
-/// null. zpq reads that and never writes it.
-pub fn withBytes(a: A, file: []const u8, sizes: []const ?i64) ![]const u8 {
-    const footer = std.mem.readInt(u32, file[file.len - 8 ..][0..4], .little);
-    var meta = try metadata.open(a, file);
-    // Something to find the end of each chunk's entry by. Without a place such a length is nothing.
-    const marks = 0x0abc_de00;
-    for (meta.row_groups.items, sizes, 0..) |*rg, size, i| if (size != null) {
-        rg.columns.items[0].meta_data.?.bloom_filter_length = @intCast(marks + i);
-    };
-    var out: thrift.Writer = .init(a);
-    try meta.write(&out);
-    var text = out.bytes();
-    for (sizes, 0..) |size, i| if (size) |n| {
-        var mark: thrift.Writer = .init(a);
-        try mark.writeZigZag(@as(i32, @intCast(marks + i)));
-        var more: thrift.Writer = .init(a);
-        more.writeStructBegin();
-        try more.writeFieldI64(1, n);
-        try more.writeStructEnd();
-        const field_16 = [_]u8{1 << 4 | @as(u8, @backingInt(thrift.Type.Struct))}; // one more than the length's
-        const end = std.mem.find(u8, text, mark.bytes()).? + mark.bytes().len;
-        text = try std.mem.concat(a, u8, &.{ text[0..end], &field_16, more.bytes(), text[end..] });
-    };
-    var len: [4]u8 = undefined;
-    std.mem.writeInt(u32, &len, @intCast(text.len), .little);
-    return std.mem.concat(a, u8, &.{ file[0 .. file.len - 8 - footer], text, &len, "PAR1" });
-}
-
-test "engine read: how many texts are NULL is known, and how many bytes all have if each footer says it" {
+test "engine read: how many texts are NULL is known, over all row groups" {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -271,22 +242,12 @@ test "engine read: how many texts are NULL is known, and how many bytes all have
         try sink.write(sink.ctx, .{ .tile = .{ .len = 4, .columns = &.{.{ .data = .{ .bytes = &texts }, .valid = &.{valid} }} } });
     }
     try sink.commit(sink.ctx);
-    for ([_]struct { [3]?i64, ?u64 }{
-        .{ .{ 12, 0, 5 }, 17 },
-        // Without any text there is nothing to say.
-        .{ .{ 12, null, 5 }, 17 },
-        .{ .{ 12, 0, null }, null },
-        .{ .{ 12, 0, -5 }, null },
-        .{ .{ null, null, null }, null },
-    }) |case| {
-        const sizes, const want = case;
-        try tmp.dir.writeFile(t.io, .{ .sub_path = "x.parquet", .data = try withBytes(a, out.committed, &sizes) });
-        const src = try read.describe(null, a, t.allocator, null, path);
-        const facts = (try read.learn(null, a, t.allocator, src, &.{.of(0)}, null)).facts.?;
-        try t.expectEqual(3, facts.segments.?);
-        const said = try facts.column(.of(0));
-        try t.expectEqualDeep(C.ColumnFacts{ .distinct_upper = 4, .nulls = 8, .texts = want, .room = said.room }, said);
-    }
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "x.parquet", .data = out.committed });
+    const src = try read.describe(null, a, t.allocator, null, path);
+    const facts = (try read.learn(null, a, t.allocator, src, &.{.of(0)}, null)).facts.?;
+    try t.expectEqual(3, facts.segments.?);
+    const said = try facts.column(.of(0));
+    try t.expectEqualDeep(C.ColumnFacts{ .distinct_upper = 4, .nulls = 8, .room = said.room }, said);
 }
 
 test "engine read: the room that a column takes says whether it can have a value of its own in each row" {

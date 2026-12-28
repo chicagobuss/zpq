@@ -399,6 +399,7 @@ pub const Path = enum {
     group_gives_rows,
     group_all_wait,
     group_spread,
+    group_drops_repeats,
     group_share_read,
     group_in_pieces,
     group_shared_by_key,

@@ -78,7 +78,7 @@ const queries = [_][]const u8{
     "SELECT DISTINCT few FROM '{s}'",
     "SELECT count(DISTINCT name) AS n FROM '{s}'",
     "SELECT few, count(DISTINCT name) AS n, count(DISTINCT id) AS m FROM '{s}' GROUP BY few",
-    "SELECT few, count(DISTINCT id) AS n, sum(DISTINCT id) AS s FROM '{s}' GROUP BY few ORDER BY few LIMIT 3",
+    both,
     // Nobody knows between which numbers these values are.
     "SELECT few, count(DISTINCT id * 1000003) AS n FROM '{s}' GROUP BY few",
     // They are groups first, or with less memory go to sets, for which there is more room than for all that is asked beside.
@@ -106,6 +106,8 @@ const hot = "SELECT name, count(*) AS n FROM '{s}' GROUP BY name ORDER BY n DESC
 /// filter and what else is asked of the groups change nothing.
 const nearly = "SELECT near, count(*) AS n, min(x) AS m FROM '{s}' WHERE id % 7 < 6 " ++
     "GROUP BY near ORDER BY n DESC LIMIT 10 OFFSET 3";
+/// Both calls take the same values, which need less room while they wait with their rows than in a set.
+const both = "SELECT few, count(DISTINCT id) AS n, sum(DISTINCT id) AS s FROM '{s}' GROUP BY few ORDER BY few LIMIT 3";
 /// Each row is a group.
 const own = "SELECT id, name, min(few) AS m, sum(x) AS s FROM '{s}' GROUP BY id, name ORDER BY s, id LIMIT 5";
 
@@ -253,15 +255,19 @@ test "engine limits: a query is planned within the most that planning holds, and
     for (usual ++ .{long.written()}) |sql| {
         errdefer std.debug.print("in {s}\n", .{sql[0..@min(sql.len, 100)]});
         // Footers are held for a moment while they are read, so planning can hold more than the query keeps of it.
-        // What it needs is what it holds without the bytes that it can do without.
-        const keeps, const most = blk: {
+        // What it needs is what it holds without the bytes that it can do without. With as little memory as that the plan
+        // can be another one, so it is planned once more with no more.
+        var keeps: usize = undefined;
+        var most: usize = 1 << 30;
+        for (0..2) |_| {
             var bare: query.Transport = .{ .gpa = t.allocator, .io = t.io, .env = .empty, .room = 0 };
             defer bare.deinit();
             var q: query.Query = undefined;
-            try q.init(t.allocator, sql, .{ .workers = 1, .memory = 1 << 30 }, &bare, null);
+            try q.init(t.allocator, sql, .{ .workers = 1, .memory = most }, &bare, null);
             defer q.deinit();
-            break :blk .{ q.held.used.load(.monotonic), q.held.peak.load(.monotonic) };
-        };
+            keeps = q.held.used.load(.monotonic);
+            most = q.held.peak.load(.monotonic);
+        }
         var limits: [18]usize = undefined;
         limits[0..2].* = .{ most, most - 1 };
         for (limits[2..], 0..) |*limit, part| limit.* = 1 + most * part / 16;
@@ -602,9 +608,11 @@ test "engine limits: a query succeeds from one limit on, the same for any number
             defer scratch.deinit();
             const text = answer(scratch.allocator(), sql, .{ .workers = workers, .memory = limit, .all_workers = true });
             if (limit < need) {
-                // The known exceptions: alone, a worker may answer these with up to 2% less than several need. There it
-                // is an attempt with sizes of its own that needs less than those with fixed ones.
-                if (workers == 1 and limit == need - 1 and (form.ptr == hot.ptr or form.ptr == own.ptr)) {
+                // The known exceptions: an attempt with sizes of its own may need less than those with fixed ones. Alone,
+                // a worker may answer two of these with up to 2% less than several need. With `both`, whose values
+                // wait instead of going to a set, any number of workers may do with less.
+                const nearly_enough = limit == need - 1 and (form.ptr == hot.ptr or form.ptr == own.ptr);
+                if (form.ptr == both.ptr or (workers == 1 and nearly_enough)) {
                     if (text) |got| {
                         try t.expectEqualStrings(want, got);
                         continue;

@@ -3,7 +3,6 @@
 
 const std = @import("std");
 const limits = @import("limit_tests.zig");
-const withBytes = @import("read/learn_tests.zig").withBytes;
 const parquet = @import("output/parquet.zig");
 const shapes = @import("shapes.zig");
 const t = std.testing;
@@ -234,14 +233,14 @@ test "distinct: a key from a joined table changes no answer, whatever the footer
     }
 }
 
-test "distinct: how many bytes a footer says all texts have changes no answer and lets nothing past the limit, whether or not it's true" {
+test "distinct: texts that few rows have have the same answer with any memory, and take no more than that" {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var tmp = @import("../test_scratch.zig").tmpDir(.{});
     defer tmp.cleanup();
-    // One of twenty rows has a text, and there are thirty different ones. Long ones take more than the rows would to wait,
-    // and in sets, where each group has its own, several times as much as here.
+    // One of twenty rows has a text, and there are thirty different ones. Long ones take much more than the rows do, and in
+    // sets, where each group has its own, several times as much as here.
     for ([_]usize{ 10, 2000 }) |length| {
         const rows = 4096;
         const different = try a.alloc([]u8, 30);
@@ -282,40 +281,24 @@ test "distinct: how many bytes a footer says all texts have changes no answer an
         var want: std.Io.Writer.Allocating = .init(a);
         for (had, 0..) |own, k| try want.writer.print("{{\"k\":{d},\"n\":{d}}}\n", .{ k, std.mem.countScalar(bool, &own, true) });
 
-        const about: i64 = @intCast(rows / 20 * length);
-        // Whether so many bytes let the values go to sets.
-        for ([_]struct { [row_groups]?i64, bool }{
-            .{ @splat(about), length == 10 },
-            .{ @splat(null), false },
-            .{ @splat(0), true },
-            .{ @splat(1), true },
-            .{ @splat(-1), false },
-            .{ @splat(std.math.minInt(i64)), false },
-            .{ @splat(std.math.maxInt(i64)), false }, // together more than there is a number for
-            .{ .{ 0, 0, 0, null, 0, 0 }, false },
-            .{ .{ 0, 0, 0, std.math.maxInt(i64), 0, 0 }, false },
-        }, 0..) |case, n| {
-            const sizes, const sets = case;
-            const name = try std.fmt.allocPrint(a, "{d}-{d}.parquet", .{ length, n });
-            try tmp.dir.writeFile(t.io, .{ .sub_path = name, .data = try withBytes(a, out.committed, &sizes) });
-            const sql = try std.fmt.allocPrint(a, "SELECT k, count(DISTINCT v) AS n FROM '{s}/{s}' GROUP BY k ORDER BY k", .{ tmp.path, name });
-            errdefer std.debug.print("texts of {d} bytes, {any}\n", .{ length, sizes });
-            for ([_]usize{ 1, 3, 8 }) |workers| for ([_]bool{ false, true }) |scan_all| {
-                errdefer std.debug.print("{d} workers, scan_all {}\n", .{ workers, scan_all });
-                shapes.forget();
-                try t.expectEqualStrings(want.written(), try limits.answer(a, sql, .{ .workers = workers, .all_workers = true, .scan_all = scan_all }));
-                // Values that go to sets don't wait.
-                try t.expectEqual(!sets or scan_all, shapes.rowsBy(.distinct_waited) > 0);
-                var memory: usize = 256 << 10;
-                while (memory < 32 << 20) : (memory *= 2) {
-                    errdefer std.debug.print("{d} bytes\n", .{memory});
-                    const ran = try limits.ranBy(a, sql, .{ .workers = workers, .memory = memory, .all_workers = true, .scan_all = scan_all });
-                    try t.expect(ran.peak <= memory);
-                    if (ran.text) |text| try t.expectEqualStrings(want.written(), text) else |err| {
-                        try t.expectEqual(error.ExceededMemoryBudget, err);
-                    }
+        const name = try std.fmt.allocPrint(a, "{d}.parquet", .{length});
+        try tmp.dir.writeFile(t.io, .{ .sub_path = name, .data = out.committed });
+        const sql = try std.fmt.allocPrint(a, "SELECT k, count(DISTINCT v) AS n FROM '{s}/{s}' GROUP BY k ORDER BY k", .{ tmp.path, name });
+        for ([_]usize{ 1, 3, 8 }) |workers| {
+            errdefer std.debug.print("texts of {d} bytes, {d} workers\n", .{ length, workers });
+            shapes.forget();
+            try t.expectEqualStrings(want.written(), try limits.answer(a, sql, .{ .workers = workers, .all_workers = true }));
+            // Most rows have none, as others of their group before them.
+            try t.expect(shapes.rowsBy(.group_drops_repeats) > row_groups * rows / 2);
+            var memory: usize = 256 << 10;
+            while (memory < 32 << 20) : (memory *= 2) {
+                errdefer std.debug.print("{d} bytes\n", .{memory});
+                const ran = try limits.ranBy(a, sql, .{ .workers = workers, .memory = memory, .all_workers = true });
+                try t.expect(ran.peak <= memory);
+                if (ran.text) |text| try t.expectEqualStrings(want.written(), text) else |err| {
+                    try t.expectEqual(error.ExceededMemoryBudget, err);
                 }
-            };
+            }
         }
     }
 }

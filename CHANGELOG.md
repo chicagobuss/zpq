@@ -41,6 +41,10 @@
   A number outside what they say counts too, and all rows are read or ruled out by their dictionary, as before.
 - `count(DISTINCT x)` within many groups takes less time if the rows are numbers or short texts, and less time and memory
   if one key, for example NULL, makes up a large part of the rows.
+- `count(DISTINCT x)` within groups takes less time where many rows repeat a value that their group had shortly before. If
+  there is enough memory, zpq now sees that in the rows. Until now it guessed it from the size of the columns. With few
+  repeats and a few thousand groups it can take about a quarter more time than in 0.7.0. So can texts that nearly all are
+  NULL: with 99% of 4 million rows, it took 14 ms with one worker in 0.7.0, and takes 42 ms now.
 - `count(DISTINCT x)` within groups takes less time where one group has a large part of the rows: the workers share out
   its values. In 0.7.0 zpq began again and read the file a second time.
 - `count(DISTINCT x)` grouped by a column of a joined table takes less time and memory if the column has few values, as

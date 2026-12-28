@@ -3687,12 +3687,15 @@ const Planner = struct {
         return bytes *| 4 <= @as(u64, memory) *| 3 or memory == std.math.maxInt(usize);
     }
 
-    /// Whether it is likely to be quicker to put each value of relation `under` into a set at once than to let it wait
-    /// until all rows of its group are there. The rows aren't sorted by share for a set, so each one looks somewhere else
-    /// among all values. That is less work only if there are few groups, and if most rows have a value that was there
-    /// shortly before. The footers say neither, but how much room a column takes tells enough to choose between two ways
-    /// to the same answer. For texts it doesn't, but there it is less work too if nearly all of them are NULL.
+    /// Whether to put each value of relation `under` into a set at once, because there is too little memory for all rows to
+    /// wait until those of their group are there. This is the one case in which it has to be guessed. With room for all
+    /// they wait, and then the rows say how many of them repeat. Without it, those that don't fit go to sets of all
+    /// workers while the input comes in, and that takes up to four times as long as to fill own sets from the start if there
+    /// are few groups and most rows have a value that was there shortly before. The footers say neither, but how much room
+    /// a column takes tells enough to choose between two ways to the same answer. For texts it doesn't.
     fn setsPay(p: *const Planner, under: c.RelationId, keys: []const c.ProgramId, value: c.ProgramId) !bool {
+        // With fixed sizes nothing goes by the limit.
+        if (!p.fixed and hasRoomApart(p.bytesApart(under, keys, value), p.peak)) return false;
         var groups: u64 = 1;
         for (keys) |key| {
             // One value goes with any of the keys of a joined table, and then most rows bring a new pair however few there
@@ -3705,17 +3708,8 @@ const Planner = struct {
         const facts, const column = p.storedAs(under, value) orelse return false;
         if (column >= facts.unpacked.len) return false;
         const bytes = facts.unpacked[column] orelse return false;
-        if (bytesEach(p.programs.of(value).field.meaning)) |each| return bytes <= (facts.rows orelse return false) *| each / 2;
-        // A row waits though its value is NULL, and a set never hears of it. But a filter or a join can leave just the rows
-        // that have one, and with a value in more than one of ten rows it can be less work to let them wait.
-        if (p.scan_all) return false; // see `bitsPay`
-        const all = p.rowsOf(under, .all) orelse return false;
-        const about = try facts.column(.of(column));
-        const present = all -| (about.nulls orelse return false);
-        if (present > all / 10) return false;
-        // A set keeps each text on its own, and rows that wait have each of a dictionary's once. Even if every row brought
-        // a new one, they should take no more than the rows would.
-        return (about.texts orelse return false) <= all *| (24 + 8 * keys.len);
+        const each = bytesEach(p.programs.of(value).field.meaning) orelse return false;
+        return bytes <= (facts.rows orelse return false) *| each / 2;
     }
 
     /// Between which numbers `value` is, if few groups have so many different ones of them that a bit for each is likely

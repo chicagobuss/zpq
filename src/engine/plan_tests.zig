@@ -59,28 +59,6 @@ const tables = [_]c.Source{
         .unpacked = &.{ 900_000, 200_000, 2_500_000, 3_100_000, 8_600_000, 2_000_001, 3_000_000, 4_000_000 },
         .dictionaries = &.{ 60_000, 4000, 1_200_000, 1_500_000, 2_400_000, 800_000, 1_000_000, null },
     } },
-    // A thousand people in each row group, and texts that few rows have.
-    .{ .name = "notes", .versions = &.{"1"}, .replayable = true, .schema = &.{
-        .{ .name = "person", .meaning = .int64 },
-        .{ .name = "tenth", .meaning = .text, .nullable = true },
-        .{ .name = "more", .meaning = .text, .nullable = true },
-        .{ .name = "long", .meaning = .text, .nullable = true },
-        .{ .name = "untold", .meaning = .text, .nullable = true },
-        .{ .name = "no_size", .meaning = .text, .nullable = true },
-    }, .facts = .{
-        .rows = 1_000_000,
-        .segments = 10,
-        .unpacked = &.{ 1_200_000, 320_000, 320_000, 320_000, 320_000, 320_000 },
-        .dictionaries = &.{ 40_000, 20_000, 20_000, 20_000, 20_000, 20_000 },
-        .about = known(&.{
-            .{},
-            .{ .nulls = 900_000, .texts = 32_000_000 },
-            .{ .nulls = 899_999, .texts = 2_000_000 },
-            .{ .nulls = 990_000, .texts = 32_000_001 },
-            .{ .texts = 2_000_000 },
-            .{ .nulls = 990_000 },
-        }),
-    } },
     // Half a byte of dictionary for each row, and one byte more.
     .{ .name = "coded", .versions = &.{"1"}, .replayable = true, .schema = &.{
         .{ .name = "name", .meaning = .text },
@@ -3607,16 +3585,12 @@ const Way = enum { quick, tried, usual, last };
 const Wait = c.GroupPlan.Wait;
 
 fn firstGroupingWith(a: std.mem.Allocator, sql: []const u8, way: Way, memory: ?usize) !c.GroupPlan {
-    return firstGroupingBy(a, sql, way, .{ .workers = 2, .memory = memory });
-}
-
-fn firstGroupingBy(a: std.mem.Allocator, sql: []const u8, way: Way, settings: choose.Settings) !c.GroupPlan {
     const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
     defer lp.arena_destroy(parse);
     var programs: Programs = .{ .arena = a, .parse = parse };
     const written = try bind.bind(a, &programs, .{ .describe = describe }, sql, .{});
     const bound = try joins.ordered(a, &programs, written);
-    const plan = try choose.choose(a, &bound, &programs, settings);
+    const plan = try choose.choose(a, &bound, &programs, .{ .workers = 2, .memory = memory });
     // As many attempts as come before the usual way do so once more with the smallest sizes, and then that itself.
     const n = switch (way) {
         .quick => 0,
@@ -3673,8 +3647,7 @@ test "plan: DISTINCT values that needn't wait do so first where the rows can be 
         .{ far, visits, .{ .workers = 2, .memory = 1 << 30 }, true },
         .{ "SELECT place, count(DISTINCT address) AS n, count(*) AS m FROM visits GROUP BY place", visits, .{ .workers = 2 }, true },
         .{ "SELECT visit + 1 AS k, count(DISTINCT address) AS n FROM visits WHERE region > 3 GROUP BY k", visits, .{ .workers = 2 }, true },
-        // Sets pay, or no group has DISTINCT values.
-        .{ "SELECT region, count(DISTINCT person) AS n FROM visits GROUP BY region", visits, .{ .workers = 2 }, false },
+        // No group has DISTINCT values.
         .{ "SELECT place, count(*) AS n FROM visits GROUP BY place", visits, .{ .workers = 2 }, false },
         // More than a read would have to be done again, or that takes long, or can't be done.
         .{ "SELECT x.place, count(DISTINCT x.address) AS n FROM visits x JOIN visits y ON x.visit = y.visit GROUP BY x.place", visits, .{ .workers = 2 }, false },
@@ -3765,23 +3738,37 @@ test "plan: the different values of each group wait for each other, or go to set
     }
 }
 
-test "plan: the different values of each group are kept in sets first where the footers promise that to be quick" {
+test "plan: values that repeat wait only if there is room for all rows, and otherwise go to sets at once" {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
-    // Or they are groups themselves, which all workers make.
+    // Up to 32 bytes for each of a million rows are three quarters of the memory.
+    for ([_]struct { []const u8, ?usize, Wait }{
+        .{ "SELECT region, count(DISTINCT person) AS n FROM visits GROUP BY region", null, .unless_uneven },
+        .{ "SELECT region, count(DISTINCT person) AS n FROM visits GROUP BY region", 42_666_667, .unless_uneven },
+        .{ "SELECT region, count(DISTINCT person) AS n FROM visits GROUP BY region", 42_666_666, .no },
+        // Nearly every value is a new one.
+        .{ "SELECT region, count(DISTINCT visit) AS n FROM visits GROUP BY region", 42_666_667, .unless_uneven },
+        .{ "SELECT region, count(DISTINCT visit) AS n FROM visits GROUP BY region", 42_666_666, .always },
+    }) |case| {
+        const sql, const memory, const wait = case;
+        errdefer std.debug.print("{s}, {?d}\n", .{ sql, memory });
+        try t.expectEqual(wait, (try firstGroupingWith(arena.allocator(), sql, .quick, memory)).values_wait);
+    }
+}
+
+test "plan: the different values of each group are groups first, or go to sets where they can't be" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    // All workers make the groups, or fill the sets.
     const Values = enum { sets, groups };
     for ([_]struct { []const u8, Values }{
-        .{ "SELECT region, count(DISTINCT person) AS n FROM visits GROUP BY region", .sets },
-        .{ "SELECT device, count(DISTINCT person) AS n FROM visits WHERE device <> '' GROUP BY device", .sets },
-        .{ "SELECT region, count(DISTINCT person) AS n FROM visits GROUP BY region ORDER BY n DESC LIMIT 5", .sets },
-        .{ "SELECT device, avg(DISTINCT region) AS n, max(region) AS m FROM visits GROUP BY device", .sets },
-        // Few of each key, but perhaps many of both. One group may still have most of the rows, however many there are.
+        .{ "SELECT region, count(DISTINCT person) AS n FROM visits GROUP BY region", .groups },
+        .{ "SELECT device, count(DISTINCT person) AS n FROM visits WHERE device <> '' GROUP BY device", .groups },
+        .{ "SELECT device, avg(DISTINCT region) AS n, max(region) AS m FROM visits GROUP BY device", .groups },
         .{ "SELECT device, region, count(DISTINCT person) AS n FROM visits GROUP BY device, region", .groups },
-        // Many groups, and nobody knows how many.
         .{ "SELECT place, count(DISTINCT person) AS n FROM visits GROUP BY place", .groups },
         .{ "SELECT plain, count(DISTINCT person) AS n FROM visits GROUP BY plain", .groups },
         .{ "SELECT region + 1 AS r, count(DISTINCT person) AS n FROM visits GROUP BY r", .groups },
-        // Nearly every value is a new one, or as far as anybody knows.
         .{ "SELECT region, count(DISTINCT visit) AS n FROM visits GROUP BY region", .groups },
         .{ "SELECT region, count(DISTINCT address) AS n FROM visits GROUP BY region", .groups },
         .{ "SELECT region, count(DISTINCT person + 1) AS n FROM visits GROUP BY region", .groups },
@@ -3789,23 +3776,11 @@ test "plan: the different values of each group are kept in sets first where the 
         // Then other calls are put together from what these groups have of them.
         .{ "SELECT region, count(DISTINCT visit) AS n, count(*) AS m FROM visits GROUP BY region", .groups },
         .{ "SELECT region, count(DISTINCT visit) AS n, max(visit) AS l, sum(person) AS m FROM visits GROUP BY region", .groups },
-        // Not if they would take much more room than the values, or if there are different ones. All workers fill sets.
+        // Not if they would take much more room than the values, or if there are different ones.
         .{ "SELECT region, count(DISTINCT visit) AS n, max(page) AS m FROM visits GROUP BY region", .sets },
         .{ "SELECT region, count(DISTINCT visit) FILTER (WHERE person > 3) AS n FROM visits GROUP BY region", .sets },
         .{ "SELECT region, count(DISTINCT visit) AS n, count(DISTINCT address) AS m FROM visits GROUP BY region", .sets },
         .{ "SELECT place, count(DISTINCT visit) AS n, count(*) AS m FROM visits GROUP BY place", .groups },
-        // One of ten rows has a text, and all of these take as much as it would for the rows to wait. Then one more value, a
-        // byte more, or no word of NULLs or of how much the texts take.
-        .{ "SELECT person, count(DISTINCT tenth) AS n FROM notes GROUP BY person", .sets },
-        .{ "SELECT person, count(DISTINCT more) AS n FROM notes GROUP BY person", .groups },
-        .{ "SELECT person, count(DISTINCT long) AS n FROM notes GROUP BY person", .groups },
-        .{ "SELECT person, count(DISTINCT untold) AS n FROM notes GROUP BY person", .groups },
-        .{ "SELECT person, count(DISTINCT no_size) AS n FROM notes GROUP BY person", .groups },
-        // If something can take rows out before, nobody knows whether those that are left have a text.
-        .{ "SELECT person, count(DISTINCT t) AS n FROM (SELECT person, tenth AS t FROM notes) AS x GROUP BY person", .sets },
-        .{ "SELECT person, count(DISTINCT tenth) AS n FROM notes WHERE tenth IS NOT NULL GROUP BY person", .groups },
-        .{ "SELECT person, count(DISTINCT tenth) AS n FROM notes WHERE long = 'x' GROUP BY person", .groups },
-        .{ "SELECT n.person, count(DISTINCT n.tenth) AS m FROM notes n JOIN small ON k = n.person GROUP BY n.person", .groups },
         // Texts never have bits.
         .{ "SELECT place, count(DISTINCT address) AS n FROM visits GROUP BY place", .groups },
         .{ "SELECT plain, count(DISTINCT address) AS n, count(*) AS m FROM visits GROUP BY plain", .groups },
@@ -3820,10 +3795,6 @@ test "plan: the different values of each group are kept in sets first where the 
         const last = try firstGrouping(arena.allocator(), sql, .last);
         try t.expect(last.totals[0].distinct != null and last.values_wait == .no);
     }
-    // Nobody asks the footers how many values are NULL if nothing they say of the values may be used.
-    const mostly_null = "SELECT person, count(DISTINCT tenth) AS n FROM notes GROUP BY person";
-    const doubted = try firstGroupingBy(arena.allocator(), mostly_null, .usual, .{ .workers = 2, .scan_all = true });
-    try t.expectEqual(2, doubted.keys.len); // the value is one of them
     // To make the groups takes up to 32 bytes for each of the million rows, and three quarters of the memory are for that.
     const sql = "SELECT region, count(DISTINCT visit) AS n FROM visits GROUP BY region";
     for ([_]struct { usize, bool }{ .{ 42_666_667, false }, .{ 42_666_666, true } }) |case| {
@@ -3942,8 +3913,6 @@ test "plan: values get a bit each only if the footers say that few groups have n
 test "plan: a key that was joined to the rows has as many groups as all row groups of its table" {
     const Of = struct {
         last: i64,
-        /// How many bytes the ids of all rows take. If it is half as many as in a plain page, sets can be worth it.
-        ids: u64,
 
         fn describe(ctx: ?*anyopaque, a: std.mem.Allocator, name: []const u8) !c.Source {
             const of: *const @This() = @ptrCast(@alignCast(ctx.?));
@@ -3960,7 +3929,7 @@ test "plan: a key that was joined to the rows has as many groups as all row grou
                 .facts = .{
                     .rows = if (sold) 1_000_000 else 1000,
                     .segments = 10,
-                    .unpacked = if (sold) try a.dupe(?u64, &.{ of.ids, 1_000_000 }) else &.{ 8000, 4000 },
+                    .unpacked = if (sold) &.{ 8_000_000, 1_000_000 } else &.{ 8000, 4000 },
                     // Ten places in each row group, as far as anybody can tell.
                     .dictionaries = &.{ null, 400 },
                     .about = known(facts),
@@ -3972,27 +3941,24 @@ test "plan: a key that was joined to the rows has as many groups as all row grou
     const left = "SELECT shops.place, count(DISTINCT sold.id) AS n FROM sold LEFT JOIN shops ON sold.id = shops.id GROUP BY shops.place";
     const own = "SELECT sold.place, count(DISTINCT sold.id) AS n FROM sold JOIN shops ON sold.id = shops.id GROUP BY sold.place";
     // A byte for each of a million rows is enough for the bits of all groups, or some of the values wait.
-    for ([_]struct { []const u8, i64, u64, bool, bool }{
-        .{ joined, 79_999, 8_000_000, false, true },
-        .{ joined, 80_000, 8_000_000, true, true },
-        .{ left, 79_999, 8_000_000, false, true },
-        .{ left, 80_000, 8_000_000, true, true },
+    for ([_]struct { []const u8, i64, bool, bool }{
+        .{ joined, 79_999, false, true },
+        .{ joined, 80_000, true, true },
+        .{ left, 79_999, false, true },
+        .{ left, 80_000, true, true },
         // If the rows that are read have the key, only those of a row group count.
-        .{ own, 799_999, 8_000_000, false, true },
-        // Without bits, values that repeat go to sets if those rows have the key. With one that was joined they wait.
-        .{ own, 800_000, 4_000_000, false, false },
-        .{ joined, 80_000, 4_000_000, true, true },
-        .{ left, 80_000, 4_000_000, true, true },
+        .{ own, 799_999, false, true },
+        .{ own, 800_000, false, false },
     }) |case| {
-        const sql, const last, const ids, const wait, const bits = case;
-        errdefer std.debug.print("{s}, to {d}, {d} bytes\n", .{ sql, last, ids });
+        const sql, const last, const wait, const bits = case;
+        errdefer std.debug.print("{s}, to {d}\n", .{ sql, last });
         var arena: std.heap.ArenaAllocator = .init(t.allocator);
         defer arena.deinit();
         const a = arena.allocator();
         const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
         defer lp.arena_destroy(parse);
         var programs: Programs = .{ .arena = a, .parse = parse };
-        var of: Of = .{ .last = last, .ids = ids };
+        var of: Of = .{ .last = last };
         const bound = try joins.ordered(a, &programs, try bind.bind(a, &programs, .{ .ctx = &of, .describe = Of.describe }, sql, .{}));
         const plan = try choose.choose(a, &bound, &programs, .{ .workers = 2 });
         const grouping = for (plan.attempts[usualIn(plan.attempts)].steps) |step| {

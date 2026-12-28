@@ -247,6 +247,16 @@ pub fn reached(path: shapes.Path) Reached {
             .memory = 32 << 20,
         } },
         .group_spread => .{ .not_yet = "one group needs more rows than a worker's cache has room for, and no fixture has so many" },
+        // What is worked out has no bits, and each key has one value.
+        .group_drops_repeats => .{ .by = .{
+            .sql = "SELECT k, count(DISTINCT i + 0) AS d, count(*) AS n FROM " ++ F ++
+                "group_order.parquet' GROUP BY k ORDER BY d DESC, k LIMIT 2",
+            .answer =
+            \\{"k":"alpha","d":1,"n":2233}
+            \\{"k":"beta","d":1,"n":1067}
+            ,
+            .rows = 10_000,
+        } },
         .group_in_pieces => .{ .by = .{
             .sql = "SELECT k, count(*) AS n FROM " ++ F ++ "ordered_budget.parquet' GROUP BY k",
             .written = "SELECT right(k, 5) AS k, n FROM $ LIMIT 2 OFFSET 30000",

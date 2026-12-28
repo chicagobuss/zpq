@@ -1194,9 +1194,6 @@ pub const ColumnMetaData = struct {
     /// parquet-java leaves the length out. A copy that moves the chunk must move or drop these with it.
     bloom_filter_offset: ?i64 = null,
     bloom_filter_length: ?i32 = null,
-    /// Field 16, of its parts the first: how many bytes all values of a BYTE_ARRAY chunk have, one that is there several
-    /// times counted each time. Read only, and only some writers have it. A copy goes without it.
-    byte_array_bytes: ?u64 = null,
 
     pub fn read(allocator: std.mem.Allocator, reader: *thrift.Reader) !ColumnMetaData {
         var meta: ColumnMetaData = undefined;
@@ -1305,27 +1302,8 @@ pub const ColumnMetaData = struct {
                 15 => if (field.type == .I32) {
                     meta.bloom_filter_length = try reader.readZigZag(i32);
                 } else try reader.skip(field.type),
-                16 => if (field.type == .Struct) {
-                    meta.byte_array_bytes = try readByteArrayBytes(reader);
-                } else try reader.skip(field.type),
                 else => try reader.skip(field.type),
             }
-        }
-    }
-
-    /// Of a `SizeStatistics`. As for a filter's place, what makes no sense isn't there, and is no error.
-    fn readByteArrayBytes(reader: *thrift.Reader) !?u64 {
-        const saved_id = reader.last_field_id;
-        reader.last_field_id = 0;
-        defer reader.last_field_id = saved_id;
-        var bytes: ?u64 = null;
-        reader.readStructBegin();
-        while (true) {
-            const field = try reader.readFieldBegin();
-            if (field.type == .Stop) return bytes;
-            if (field.id == 1 and field.type == .I64) {
-                bytes = std.math.cast(u64, try reader.readZigZag(i64));
-            } else try reader.skip(field.type);
         }
     }
 
@@ -2710,39 +2688,6 @@ test "Statistics write their nan_count, and read it back" {
         const back = try Statistics.read(&reader);
         try std.testing.expectEqual(nan_count, back.nan_count);
         try std.testing.expectEqual(@as(?i64, 1), back.null_count);
-    }
-}
-
-test "how many bytes a chunk's values have is read from its size statistics, and what makes no sense there isn't an error" {
-    const gpa = std.testing.allocator;
-    const Case = struct { bytes: ?i64, narrow: bool = false, wants: ?u64 };
-    for ([_]Case{
-        .{ .bytes = 12345, .wants = 12345 },
-        .{ .bytes = 0, .wants = 0 },
-        .{ .bytes = -1, .wants = null },
-        .{ .bytes = 7, .narrow = true, .wants = null },
-        .{ .bytes = null, .wants = null },
-    }) |case| {
-        var w = thrift.Writer.init(gpa);
-        defer w.deinit();
-        w.writeStructBegin();
-        try w.writeFieldI64(5, 99);
-        try w.writeFieldBegin(.Struct, 16);
-        w.writeStructBegin();
-        if (case.bytes) |n| if (case.narrow) try w.writeFieldI32(1, @intCast(n)) else try w.writeFieldI64(1, n);
-        // How many values have which level, which nobody needs.
-        try w.writeFieldListBegin(3, .I64, 2);
-        for ([_]i64{ 90, 9 }) |n| try w.writeZigZag(n);
-        try w.writeStructEnd();
-        // What comes after it is read as before.
-        try w.writeFieldI64(20, 1);
-        try w.writeStructEnd();
-        var r = thrift.Reader.init(w.bytes());
-        var meta = try ColumnMetaData.read(gpa, &r);
-        defer meta.deinit(gpa);
-        try std.testing.expectEqual(case.wants, meta.byte_array_bytes);
-        try std.testing.expectEqual(99, meta.num_values);
-        try std.testing.expectEqual(0, r.remaining());
     }
 }
 

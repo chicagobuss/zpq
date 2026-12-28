@@ -245,9 +245,6 @@ pub const ColumnFacts = struct {
     room: ?u64 = null,
     /// Rows without a value, as the footers say. To choose a plan by, and no answer: that is `told`.
     nulls: ?u64 = null,
-    /// Of a column of texts: how many bytes all of them have, one that comes several times counted each time. As for
-    /// `nulls`, no answer. Null if a footer doesn't say, and many don't.
-    texts: ?u64 = null,
     /// Of a column of whole numbers. The values may lie closer together.
     bounds: ?KeysPlan.Span = null,
     /// The same, and by them each row group has numbers of its own. It may share its lowest and highest with others.

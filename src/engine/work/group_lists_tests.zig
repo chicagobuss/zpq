@@ -1364,7 +1364,8 @@ test "running out of memory while the values of a large group are shared out los
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const input: Input = .{ .keys = &.{0}, .different = 12, .same = 7, .nulls = true };
+    // Some of the large group's rows have to bring another text, or they don't wait.
+    const input: Input = .{ .keys = &.{0}, .different = 5000, .same = 7, .nulls = true };
     var whole = try input.tile(a);
     whole.len = 400;
     const Once = struct {
@@ -1380,8 +1381,8 @@ test "running out of memory while the values of a large group are shared out los
             const running = try group.startWith(step, &.{}, lease, 2, evaluator, .{
                 .own = 1 << 20,
                 .lists = waitingLists(8, 1 << 30),
-                // A list with more than 64 rows is long.
-                .cache = 2 << 10,
+                // A list with more than 32 rows is long.
+                .cache = 1 << 10,
                 .look = 64,
             });
             defer running.deinit(running.ctx);
@@ -1584,6 +1585,142 @@ test "frequent keys below a quarter keep their own bitmaps while DISTINCT values
             }
         }
     }
+}
+
+/// Each four rows have the same key and values, and no others have that key. No call has a filter, so repeats are dropped.
+const repeating: Input = .{ .keys = &.{0}, .different = 1 << 30 };
+const repeating_totals: *const [totals.len]c.Total = &.{
+    .{ .keep = .count, .arg = v, .distinct = .int },
+    .{ .keep = .int, .arg = v, .distinct = .int },
+    .{ .keep = .count },
+    .{ .keep = .count },
+    .{ .keep = .count },
+    .{ .keep = .count },
+    .{ .keep = .count },
+};
+
+fn repeatingTile(a: A) !c.Tile {
+    const whole = try repeating.tile(a);
+    const keys: []i64 = @constCast(whole.columns[0].data.int);
+    const values: []i64 = @constCast(whole.columns[5].data.int);
+    for (keys, values, 0..) |*key, *value, i| {
+        key.* = @intCast(i / 4);
+        value.* = values[i / 4 * 4];
+    }
+    return whole;
+}
+
+test "rows that repeat others are dropped where a worker's own groups are full and know none of their keys" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const whole = try repeatingTile(a);
+    const m = try distinctModel(a, repeating, whole, repeating_totals);
+    for ([_]usize{ 1, 3 }) |workers| {
+        var step = try distinctStep(a, repeating, .any, true);
+        step.op.group.totals = repeating_totals;
+        shapes.forget();
+        const running = try group.startWith(step, &.{}, .{ .allocator = t.allocator, .bytes = 16 << 20 }, workers, evaluator, .{
+            .own = 1 << 20,
+            .lists = waitingLists(32, 1 << 30),
+            .cache = 4 << 10,
+            .look = 512,
+        });
+        defer running.deinit(running.ctx);
+        const outcome = try feed(running, a, whole, workers, zero);
+        try compare(a, outcome.sealed, repeating, whole, &m, totals.len, .any, zero);
+        try t.expect(shapes.rowsBy(.group_drops_repeats) > 0);
+    }
+}
+
+test "groups of dropped rows take no more than a worker may have for its own, their texts included" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    for ([_]bool{ false, true }) |long| {
+        _ = arena.reset(.retain_capacity);
+        const a = arena.allocator();
+        errdefer std.debug.print("long texts: {}\n", .{long});
+        const input: Input = if (long) .{ .keys = &.{1}, .different = 1 << 30 } else repeating;
+        const whole = try repeatingTile(a);
+        const texts: []c.Text = @constCast(whole.columns[1].data.bytes);
+        for (texts, 0..) |*text, i| text.* = if (i % 4 > 0) texts[i - i % 4] else text: {
+            const one = try a.alloc(u8, 1000);
+            @memset(one, 'x');
+            _ = try std.fmt.bufPrint(one, "{d:0>8}", .{i});
+            break :text one;
+        };
+        var step = try distinctStep(a, input, .any, true);
+        step.op.group.totals = repeating_totals;
+        shapes.forget();
+        const running = try group.startWith(step, &.{}, .{ .allocator = t.allocator, .bytes = 64 << 20 }, 1, evaluator, .{
+            .own = if (long) 64 << 10 else 4 << 10,
+            .lists = waitingLists(32, 1 << 30),
+            .cache = 1 << 20,
+            .look = 512,
+        });
+        defer running.deinit(running.ctx);
+        const outcome = try feed(running, a, whole, 1, zero);
+        try compare(a, outcome.sealed, input, whole, &try distinctModel(a, input, whole, repeating_totals), totals.len, .any, zero);
+        // Three of four rows could be. There is room for 64 texts, or fewer than 64 groups of numbers, and the block that
+        // fills it still gets its groups.
+        const dropped = shapes.rowsBy(.group_drops_repeats);
+        errdefer std.debug.print("{d} rows dropped\n", .{dropped});
+        try t.expect(dropped > 0 and dropped <= 3 * (64 + per_tile / 4));
+    }
+}
+
+test "of rows that say themselves where they stand, a dropped one may be its group's first" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const whole = try repeatingTile(a);
+    // Of four rows the outer two have one key and the inner two the next, so by their last rows the groups change places.
+    for (@constCast(whole.columns[0].data.int), 0..) |*key, i| key.* = @intCast(i / 4 * 2 + @intFromBool(i % 4 == 1 or i % 4 == 2));
+    // Without other calls, a dropped row goes nowhere.
+    for ([_]bool{ false, true }) |others| for ([_]usize{ 1, 3 }) |workers| for ([_]usize{ 4 << 10, 1 << 20 }) |cache| {
+        errdefer std.debug.print("{d} workers, {d} bytes of cache, other calls: {}\n", .{ workers, cache, others });
+        const count: usize = if (others) totals.len else 2;
+        const m = try distinctModel(a, repeating, whole, repeating_totals);
+        var step = try distinctStep(a, repeating, .appearance, true);
+        step.schema = step.schema[0 .. repeating.keys.len + count];
+        step.op.group.totals = repeating_totals[0..count];
+        shapes.forget();
+        const running = try group.startWith(step, &.{}, .{ .allocator = t.allocator, .bytes = 16 << 20 }, workers, evaluator, .{
+            .own = 1 << 20,
+            .lists = waitingLists(32, 1 << 30),
+            .cache = cache,
+            .look = 512,
+        });
+        defer running.deinit(running.ctx);
+        // The rows of each tile come backwards.
+        var from: usize = 0;
+        while (from < whole.len) : (from += per_tile) {
+            const len = @min(per_tile, whole.len - from);
+            const keys = try a.dupe(i64, whole.columns[0].data.int[from..][0..len]);
+            const values = try a.dupe(i64, whole.columns[5].data.int[from..][0..len]);
+            const positions = try a.alloc(c.Position, len);
+            std.mem.reverse(i64, keys);
+            std.mem.reverse(i64, values);
+            for (positions, 0..) |*at, i| {
+                const row = from + len - 1 - i;
+                at.* = .{ .segment = row / per_segment, .row = row % per_segment };
+            }
+            const columns = try a.dupe(c.Column, whole.columns);
+            columns[0] = .{ .data = .{ .int = keys } };
+            columns[5] = .{ .data = .{ .int = values } };
+            const worker = running.worker(running.ctx, from / per_tile % workers);
+            _ = try worker.tile(worker.ctx, .{
+                .columns = columns,
+                .len = len,
+                .segment = from / per_segment,
+                .first = from % per_segment,
+                .positions = positions,
+            });
+        }
+        const outcome = try finish(running, workers);
+        // The model's first rows are those of the positions.
+        try compare(a, outcome.sealed, repeating, whole, &m, count, .appearance, zero);
+    };
 }
 
 test "a chunk that begins coded and falls back to plain is judged again for reading twice" {

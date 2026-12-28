@@ -14,9 +14,9 @@
 //! share does. Rows can't wait for ever, though. When they take too much memory they go to the shares while the input
 //! comes in, each worker adding its own to one where nobody else is. The value of a DISTINCT call waits too, if there is
 //! room and there may be many groups, and then all rows do from the first one on. So all of a group's values come at once,
-//! and which of them are new takes one small table (`distinct.Seen`). A group with so many rows that one worker would be
-//! alone with them for long is shared out by its values, so that each worker counts others. Otherwise they go to sets, and
-//! rows never wait.
+//! and which of them are new takes one small table (`distinct.Seen`). A row whose value its group has had shortly before
+//! needn't wait (`repeats.zig`). A group with so many rows that one worker would be alone with them for long is shared out
+//! by its values, so that each worker counts others. Otherwise they go to sets, and rows never wait.
 //!
 //! Groups by fewer keys can be made of groups that are there: each of those goes the way of a row, but what it brings to
 //! its group are totals and not values.
@@ -39,6 +39,7 @@ const passing = @import("../passing.zig").passing;
 const stage = @import("../stage.zig");
 const Remembering = @import("results_by_entry.zig").Remembering;
 const turns_of = @import("turns.zig");
+const Repeats = @import("repeats.zig").Repeats;
 const Form = @import("lists.zig").Form;
 const Lists = @import("lists.zig").Lists;
 const shares_of = @import("shares.zig");
@@ -350,6 +351,7 @@ fn startFrom(
             if (!s.hasListText()) s.chosen.store(narrow, .monotonic);
         } else s.chosen.store(lists, .monotonic);
     }
+    for (plan.totals, 0..) |_, which| s.has_others = s.has_others or !s.layout.isDistinct(which);
     // Of several DISTINCT calls each would need the rows shared out by its own values. Bits are few enough for one worker.
     if (s.values_wait and workers > 1 and s.layout.distinct.len == 1)
         s.spreads = plan.values_within.len == 0 or plan.values_within[s.layout.distinct[0].first_total] == null;
@@ -501,6 +503,8 @@ const Group = struct {
     chosen: std.atomic.Value(?*const Sizes.Width) = .init(null),
     /// With `shapes.givesUpAfter`: how many blocks of rows have waited.
     blocks_waited: std.atomic.Value(usize) = .init(0),
+    /// Whether there are calls without DISTINCT too.
+    has_others: bool = false,
     /// Whether long lists can be shared out by the values of their rows.
     spreads: bool = false,
     /// What a reader takes that doesn't mind the order.
@@ -561,6 +565,11 @@ const Group = struct {
         lends: bool = false,
         /// Rows of groups that aren't its own, if there are too many of those for one table.
         waiting: ?Lists = null,
+        /// What says which rows bring no DISTINCT call anything new.
+        repeats_seen: Repeats = .{},
+        /// So many of its own groups, the first ones, are of frequent keys, and those have bits. The others are of rows whose
+        /// values wait with another row.
+        frequent: usize = 0,
         /// Its rows of long lists, by their values.
         spread: ?Lists = null,
         /// Whether all these have been counted.
@@ -1413,10 +1422,16 @@ const Group = struct {
             const lists = &w.waiting.?;
             var from = first;
             var lane_room: [rows.block]u32 = undefined;
+            // With a filter of its own a call may want the later row and not the earlier one. And of rows that say themselves
+            // where they stand, the later one may be the first of its group.
+            const drops = s.values_wait and values.keeps.len == 0 and s.layout.distinct.len <= Repeats.most_values and
+                !(s.layout.positions and input.positions.len > 0);
+            if (drops) w.repeats_seen.next(input.len);
             while (rows.nextBlock(input, &from, &lane_room)) |all| {
                 var hash_room: [rows.block]u64 = undefined;
                 rows.hash(.{ .columns = by }, all.indices(), .equal, hash_room[0..all.each.len], null);
-                const n = try w.addKnown(keys, brought, input, all, &lane_room, &hash_room);
+                var n = try w.addKnown(keys, brought, input, all, &lane_room, &hash_room);
+                if (drops) n = try w.dropRepeats(keys, brought, input, all, n, &lane_room, &hash_room);
                 if (n > 0) {
                     mark(.group_waits, n);
                     const texts = lists.waiting / 8;
@@ -1508,13 +1523,15 @@ const Group = struct {
                     _ = try w.own.findOne(keys, all[first].lane, all[first].hash, try input.position(all[first].lane));
                 first = end;
             }
+            w.frequent = w.own.len();
             for (0..w.bits.len) |which| try w.haveBits(which);
-            return w.own.len() > 0;
+            return w.frequent > 0;
         }
 
         /// Of rows that have `found` a group here, only those stay whose DISTINCT values all have a bit there.
         fn keepFitting(w: *const Worker, brought: Brought, all: rows.Lanes, groups: []const u32, found: []bool) void {
             const of = brought.values;
+            for (groups, found) |group, *is| is.* = is.* and group < w.frequent;
             for (w.shared.layout.distinct, w.bits) |spec, *bits| {
                 const arg = of.args[spec.first_total] orelse continue;
                 const keep: []const u64 = if (of.keeps.len > 0) of.keeps[spec.first_total] else &.{};
@@ -1569,6 +1586,53 @@ const Group = struct {
             try w.own.beginBy(input, known_room[0..known], group_room[0..known], w.own.latest);
             try s.foldBlock(&w.own, group_room[0..known], .of(known_room[0..known]), brought);
             if (s.values_wait) try w.note(group_room[0..known], null, .of(known_room[0..known]), brought);
+            return left;
+        }
+
+        /// Whether there may be more groups of this worker's own while values wait. The rows that do need most of the memory.
+        fn hasRoom(w: *const Worker) bool {
+            const s = w.shared;
+            return w.own.size() + w.own.texts.bytes < @min(s.sizes.closeBy(), s.lease.bytes / 32 / s.workers.len);
+        }
+
+        /// Of the first `n` lanes, which may still be `all`, those stay in front that bring a DISTINCT call something new, as
+        /// far as this tile tells. Whatever else the others bring goes to groups of this worker's own. Once these have all
+        /// their room there are no more, and a row without one stays too. Returns how many stay.
+        fn dropRepeats(
+            w: *Worker,
+            keys: []const c.Column,
+            brought: Brought,
+            input: c.Tile,
+            all: rows.Lanes,
+            n: usize,
+            lanes: *[rows.block]u32,
+            hashes: *[rows.block]u64,
+        ) !usize {
+            const s = w.shared;
+            const seen = &w.repeats_seen;
+            const values = brought.values;
+            if (n == 0) return n;
+            // `addKnown` moves nothing if none was known.
+            if (n == all.each.len and all.each.ptr != lanes) @memcpy(lanes[0..n], all.each);
+            var room: [Repeats.most_values]?c.Column = undefined;
+            const args = room[0..s.layout.distinct.len];
+            for (args, s.layout.distinct) |*arg, spec| arg.* = values.args[spec.first_total];
+            var left = try seen.sort(s.lease.allocator, keys, args, lanes[0..n], hashes[0..n]);
+            if (left < n and s.has_others) {
+                var group_room: [rows.block]u32 = undefined;
+                const groups = group_room[0 .. n - left];
+                if (w.hasRoom()) {
+                    try w.own.findAll(keys, input, .of(lanes[left..n]), hashes[left..n], groups);
+                } else {
+                    var found: [rows.block]bool = undefined;
+                    w.own.lookUp(keys, .of(lanes[left..n]), hashes[left..n], groups, found[0..groups.len]);
+                    left = Repeats.keep(lanes[0..n], hashes[0..n], left, groups, found[0..groups.len]);
+                }
+                // An earlier row of its group stays, or is there already. So none of these is the first one.
+                if (left < n) try s.foldBlock(&w.own, groups[0 .. n - left], .of(lanes[left..n]), brought);
+            }
+            seen.learn(n - left);
+            mark(.group_drops_repeats, n - left);
             return left;
         }
 
@@ -1923,7 +1987,7 @@ const Group = struct {
             const s = w.shared;
             const a = s.lease.allocator;
             const bits = &w.bits[which].?;
-            const n = w.own.len();
+            const n = if (s.values_wait) w.frequent else w.own.len();
             // Groups whose rows wait can still be left in other shares than these.
             const may_share = s.locks.len > 0 and !s.values_wait;
             if (!bits.shared and try bits.have(a, n, may_share)) return;
@@ -2020,6 +2084,7 @@ const Group = struct {
             w.asides.clearAndFree(w.shared.lease.allocator);
             if (w.waiting) |*lists| lists.deinit();
             w.waiting = null;
+            w.repeats_seen.deinit(w.shared.lease.allocator);
             if (w.spread) |*lists| lists.deinit();
             w.spread = null;
             if (w.shares) |*shares| shares.deinit(w.shared.lease.allocator);
@@ -2433,7 +2498,11 @@ const Group = struct {
         }
         if (long == 0) return null;
         const form = &s.form.?;
-        const bytes = long *| (form.words.get(.far) * @sizeOf(u64));
+        var more: Form.More = .nothing;
+        for (s.workers) |*w| if (w.waiting) |*its| {
+            if (@backingInt(its.more) > @backingInt(more)) more = its.more;
+        };
+        const bytes = long *| (form.words.get(more) * @sizeOf(u64));
         // Few rows get as many pieces as more would, though these are hardly filled then.
         const each = @max(bytes / s.workers.len, Lists.leastFor(form, least_pieces) orelse return null);
         if (each *| s.workers.len > s.lease.bytes / 3) return null;

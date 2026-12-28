@@ -25,6 +25,8 @@ const profile = @import("../profile.zig");
 
 /// For tests: how many arms made their joins in another order than planned.
 pub var reordered: std.atomic.Value(usize) = .init(0);
+/// The same for a worker that went over to another one while it read.
+pub var changed: std.atomic.Value(usize) = .init(0);
 
 /// What the driver is given: where memory comes from, how to open a source, and how to start a step.
 pub const Host = struct {
@@ -342,7 +344,7 @@ const RunningAttempt = struct {
             const both = [_]c.RunningStep{ encoder orelse keeper, keeper };
             const ends = if (encoder == null) both[1..] else both[0..];
             var phase: RunningPhase = .{ .output = if (last) a else null, .own = own };
-            for (spec.arms) |one| try a.arm(try a.bestOrder(one), spec.into, ends, &phase);
+            for (spec.arms) |one| try a.arm(one, spec.into, ends, &phase);
             // Memory can run out after the last row has come too, when a step puts all of them in order.
             const all = phase.enough.load(.monotonic) == std.math.maxInt(usize);
             if (spec.arms.len == 1 and all) a.through = a.groupsOf(spec.arms[0].read, .all);
@@ -402,26 +404,58 @@ const RunningAttempt = struct {
         return try encode(a.sink.ctx, a.lease(null), a.workers);
     }
 
-    /// The arm with its joins in the order that looks up the least, by what their tables hold. The planned one stays
-    /// unless it looks up 2.5 times as much. How many rows find a partner isn't known here. If a small table has keys
-    /// several times but drops nearly all rows, asking it last takes up to 2.3 times as long, however often it has them.
-    /// If it drops none, asking it first takes up to 2.1 times as long below that bar, and much more above it. Of 240
-    /// cases measured, no other bar has a smaller loss at its worst.
-    fn bestOrder(a: *RunningAttempt, planned: c.Arm) !c.Arm {
-        var best = planned;
-        if (planned.instead.len == 0) return best;
-        const several = try a.severalIn(planned);
-        if (several.len == 0) return best;
-        var least = a.lookupsPerRow(planned) / 2.5;
-        for (planned.instead) |other| {
-            const looks_up = a.lookupsPerRow(other);
-            // Those that find several partners stay as they are among themselves, and so do the rows.
-            if (looks_up > least or !std.mem.eql(c.StepId, several, try a.severalIn(other))) continue;
-            least = looks_up;
-            best = other;
+    /// The orders in which an arm can make its joins, with the one first that is the cheapest by what the tables hold.
+    fn ordersOf(a: *RunningAttempt, planned: c.Arm, ends: []const c.RunningStep) !Orders {
+        var o: Orders = .{ .attempt = a, .ends = ends, .all = try a.arena.dupe(c.Arm, &.{planned}) };
+        const several = if (planned.instead.len > 0) try a.severalIn(planned) else return o;
+        if (several.len == 0) return o;
+        const known = try a.arena.alloc(Orders.Known, planned.steps.len);
+        const flows = try a.arena.alloc(Orders.Flow, known.len);
+        for (known, flows, planned.steps) |*its, *flow, id| {
+            its.* = .{};
+            flow.* = .{ .in = 1, .out = 1 };
+            if (a.spec.steps[id.index()].op != .probe) continue;
+            its.price = 1;
+            // Whether a row asks for a key that failed goes by the order, and so would the error.
+            if (switch (a.products[a.spec.steps[id.index()].op.probe.held().index()].?) {
+                .keys => |keys| keys.fault,
+                .matches => |matches| matches.keys.fault,
+                else => null,
+            } != null) return o;
+            const matches = a.matchesOf(id) orelse continue;
+            const different: f64 = @floatFromInt(@max(1, matches.different));
+            if (different <= Orders.few_keys) its.price = Orders.near;
+            its.each = @max(1, @as(f64, @floatFromInt(matches.with_key)) / different);
+            its.all_go_on = a.spec.steps[id.index()].op.probe.does.pair.unmatched == .nulls;
+            flow.out = its.each;
         }
-        if (builtin.is_test and best.steps.ptr != planned.steps.ptr) _ = reordered.fetchAdd(1, .monotonic);
-        return best;
+        o.known = known;
+        var first = planned;
+        var least = o.price(planned, flows) / Orders.margin;
+        var all: std.ArrayList(c.Arm) = try .initCapacity(a.arena, planned.instead.len + 1);
+        all.appendAssumeCapacity(planned);
+        for (planned.instead) |other| {
+            // Those that find several partners stay as they are among themselves, and so do the rows.
+            if (!std.mem.eql(c.StepId, several, try a.severalIn(other))) continue;
+            all.appendAssumeCapacity(other);
+            const costs = o.price(other, flows);
+            if (costs >= least) continue;
+            least = costs;
+            first = other;
+        }
+        if (builtin.is_test and first.steps.ptr != planned.steps.ptr) _ = reordered.fetchAdd(1, .monotonic);
+        var some: usize = 0;
+        for (all.items) |other| if (other.steps.ptr != first.steps.ptr and o.price(other, flows) <= Orders.most) {
+            all.items[some] = other;
+            some += 1;
+        };
+        all.items.len = some;
+        try all.insert(a.arena, 0, first);
+        o.all = all.items;
+        o.steps = try a.arena.alloc(?[]const c.RunningStep, o.all.len);
+        @memset(o.steps, null);
+        o.flows = flows;
+        return o;
     }
 
     /// The tables of an arm in which a row can find several partners, in the order they are asked in.
@@ -433,21 +467,6 @@ const RunningAttempt = struct {
         return out.items;
     }
 
-    /// How many times an arm looks something up for each row that it reads, if all find what they look for, and in each
-    /// table as many as its keys have on average.
-    fn lookupsPerRow(a: *const RunningAttempt, one: c.Arm) f64 {
-        var all: f64 = 0;
-        var rows: f64 = 1;
-        for (one.steps) |id| {
-            if (a.spec.steps[id.index()].op != .probe) continue;
-            all += rows;
-            const matches = a.matchesOf(id) orelse continue;
-            const with_key: f64 = @floatFromInt(matches.with_key);
-            rows *= @max(1, with_key / @as(f64, @floatFromInt(@max(1, matches.different))));
-        }
-        return all;
-    }
-
     /// What a join has on its other side, if a row goes out with each partner that it finds there.
     fn matchesOf(a: *const RunningAttempt, id: c.StepId) ?c.Matches {
         const op = a.spec.steps[id.index()].op;
@@ -456,17 +475,23 @@ const RunningAttempt = struct {
     }
 
     /// Run one arm: its workers, and the reader's pumps beside them. `ends`: the steps after its own.
-    fn arm(a: *RunningAttempt, spec: c.Arm, into: c.StepId, ends: []const c.RunningStep, phase: *RunningPhase) !void {
+    fn arm(a: *RunningAttempt, planned: c.Arm, into: c.StepId, ends: []const c.RunningStep, phase: *RunningPhase) !void {
         if (phase.before > phase.enough.load(.monotonic)) return; // an earlier arm had all the rows a LIMIT asks for
-        const steps = try a.arena.alloc(c.RunningStep, spec.steps.len + ends.len);
-        for (spec.steps, steps[0..spec.steps.len]) |id, *step| step.* = try a.start(id);
-        @memcpy(steps[spec.steps.len..], ends);
+        var orders = try a.ordersOf(planned, ends);
+        const spec = orders.all[0];
+        const steps = try a.stepsOf(spec, ends);
 
         const workers = try a.arena.alloc(Worker, a.workers);
         for (workers, 0..) |*w, n| {
             const states = try a.arena.alloc(c.StepWorker, steps.len);
             for (states, steps) |*state, step| state.* = step.worker(step.ctx, n);
             w.* = .{ .arm = undefined, .n = n, .states = states };
+            if (orders.all.len == 1) continue;
+            w.flows = try a.arena.dupe(Orders.Flow, orders.flows);
+            const others = try a.arena.alloc([]const c.StepWorker, orders.all.len);
+            @memset(others, &.{});
+            others[0] = states;
+            w.others = others;
         }
         const places = try a.arena.alloc(?c.Place, a.workers);
         @memset(places, null);
@@ -493,7 +518,7 @@ const RunningAttempt = struct {
             .timed = a.query.timed,
             .profiler = a.host.profiler,
             .attempt = a.spec,
-            .arm_steps = spec.steps,
+            .orders = &orders,
             .into = into,
             .encoded_end = ends.len > 1,
             .bounded = !ends[ends.len - 1].can_run_ahead or reader.vtable.rest != null,
@@ -525,7 +550,7 @@ const RunningAttempt = struct {
             // A LIMIT that was met in this segment has used rows of it, and they may be the changed ones.
             if (failed < enough or (failed == enough and err == error.SourceChanged)) {
                 a.misread(spec.read, w.place);
-                if (w.failed_in) |i| a.query.in_join = a.isOfJoin(if (i < spec.steps.len) spec.steps[i] else into);
+                if (w.failed_in) |i| a.query.in_join = a.isOfJoin(if (i < spec.steps.len) orders.all[w.order].steps[i] else into);
                 return err;
             }
         };
@@ -614,6 +639,14 @@ const RunningAttempt = struct {
             .group, .regroup => a.query.summary.addNs(.fold, @intCast(@max(0, clock.monoNs() - began))),
             else => {},
         };
+    }
+
+    /// The steps of an arm and `ends`. Orders share those before the first join that moves.
+    fn stepsOf(a: *RunningAttempt, spec: c.Arm, ends: []const c.RunningStep) ![]const c.RunningStep {
+        const steps = try a.arena.alloc(c.RunningStep, spec.steps.len + ends.len);
+        for (spec.steps, steps[0..spec.steps.len]) |id, *step| step.* = a.running[id.index()] orelse try a.start(id);
+        @memcpy(steps[spec.steps.len..], ends);
+        return steps;
     }
 
     fn start(a: *RunningAttempt, id: c.StepId) !c.RunningStep {
@@ -1034,7 +1067,7 @@ const RunningArm = struct {
     timed: bool = false,
     profiler: ?*profile.Profiler = null,
     attempt: *const c.Attempt,
-    arm_steps: []const c.StepId,
+    orders: *Orders,
     into: c.StepId,
     /// The last phase put an encoder in front of the keeper.
     encoded_end: bool,
@@ -1043,9 +1076,10 @@ const RunningArm = struct {
     /// For `Reader.Promising.first_tile`, set once segment `mark - 1` has finished its first tile (or left).
     probed: bool = false,
 
-    fn clockKind(arm: *const RunningArm, i: usize) ?c.Summary.Clock {
-        if (i < arm.arm_steps.len) return kindOf(arm.attempt.steps[arm.arm_steps[i].index()].op);
-        const end = i - arm.arm_steps.len;
+    fn clockKind(arm: *const RunningArm, order: usize, i: usize) ?c.Summary.Clock {
+        const steps = arm.orders.all[order].steps;
+        if (i < steps.len) return kindOf(arm.attempt.steps[steps[i].index()].op);
+        const end = i - steps.len;
         if (arm.encoded_end and end == 0) return .encode;
         return kindOf(arm.attempt.steps[arm.into.index()].op);
     }
@@ -1139,12 +1173,100 @@ const RunningArm = struct {
     }
 };
 
+/// The orders in which an arm can make its joins. All workers begin with the first, and each goes over to another between
+/// two tiles if that is cheaper by what has come of the last rows. A file can be sorted by the key of a join, so nobody
+/// decides that once and for all.
+const Orders = struct {
+    attempt: *RunningAttempt,
+    ends: []const c.RunningStep,
+    all: []const c.Arm,
+    /// For each step of the planned arm. None of this is there if it has only one order.
+    known: []const Known = &.{},
+    flows: []const Flow = &.{},
+    lock: std.Io.Mutex = .init,
+    /// The steps of each order that a worker has gone over to.
+    steps: []?[]const c.RunningStep = &.{},
+    /// There was no memory for one. Then nobody asks again.
+    refused: bool = false,
+
+    /// What it takes to look a row up in a table with few keys, or right after another copy of the same row, against 1
+    /// for a new one in a large table. It depends on the caches: on the one machine where it was measured it was 0.2 to
+    /// 0.5, less with several workers.
+    const near = 0.25;
+    const few_keys = 4096;
+    /// So much cheaper has another order to be, or workers would go back and forth.
+    const margin = 1.15;
+    /// How many times the loss from an order that was no better has to be earned back before the next try.
+    const earned_back = 4;
+    /// Nobody goes over to an order in which a row costs more than this if it finds a partner everywhere. As long as few
+    /// do it may be the cheapest, but then one tile of others can take longer than all of that has saved.
+    const most = 64;
+    /// How many rows go by before the next look.
+    const rows = 8192;
+
+    const Known = struct {
+        /// None if it looks nothing up.
+        price: f64 = 0,
+        /// How many partners a row has that has any.
+        each: f64 = 1,
+        all_go_on: bool = false,
+    };
+    /// How many rows went into a step and came out, those of late counting more.
+    const Flow = struct { in: f64, out: f64 };
+
+    fn at(one: c.Arm, i: usize) usize {
+        return if (one.was.len > 0) one.was[i] else i;
+    }
+
+    /// What the lookups for a row cost in this order.
+    fn price(o: *const Orders, one: c.Arm, flows: []const Flow) f64 {
+        var all: f64 = 0;
+        var copies: f64 = 1;
+        var different: f64 = 1;
+        for (0..one.steps.len) |i| {
+            const its, const flow = .{ o.known[at(one, i)], flows[at(one, i)] };
+            all += its.price * (different + (copies - different) * near);
+            const each = flow.out / flow.in;
+            if (!its.all_go_on) different *= @min(1, each / its.each);
+            copies = @max(different, copies * each);
+        }
+        return all;
+    }
+
+    /// What a worker has in the steps of an order.
+    fn statesOf(o: *Orders, order: usize, n: usize) ![]const c.StepWorker {
+        o.lock.lockUncancelable(blocking.io);
+        defer o.lock.unlock(blocking.io);
+        const steps = o.steps[order] orelse steps: {
+            if (o.refused) return error.OutOfMemory;
+            errdefer o.refused = true;
+            o.steps[order] = try o.attempt.stepsOf(o.all[order], o.ends);
+            break :steps o.steps[order].?;
+        };
+        const states = try o.attempt.arena.alloc(c.StepWorker, steps.len);
+        for (states, steps) |*state, step| state.* = step.worker(step.ctx, n);
+        return states;
+    }
+};
+
 /// One worker's way through an arm.
 const Worker = struct {
     arm: *RunningArm,
     n: usize,
     /// This worker's state in each step, the keeper's last.
     states: []const c.StepWorker,
+    /// Which of the arm's `orders` it is in, its state in each, and what came of the last rows. Empty if there is one.
+    order: usize = 0,
+    others: [][]const c.StepWorker = &.{},
+    flows: []Orders.Flow = &.{},
+    /// What a row cost in the order before, when it left that. For so many looks (`wait`) none counts as cheaper than
+    /// `dear`, which is what the last one cost that was no better.
+    left: f64 = std.math.inf(f64),
+    dear: f64 = 0,
+    wait: f64 = 0,
+    /// How many rows came since it last looked, and how many of this segment's have gone out of the joins.
+    since: f64 = 0,
+    joined: u64 = 0,
     /// The segment it is in, or the one it failed in.
     at: ?usize = null,
     /// The same segment, for the others to see.
@@ -1171,7 +1293,7 @@ const Worker = struct {
 
     fn addClock(w: *Worker, i: usize, began: i64) void {
         if (!w.arm.timed) return;
-        const kind = w.arm.clockKind(i) orelse return;
+        const kind = w.arm.clockKind(w.order, i) orelse return;
         const ended = clock.monoNs();
         const ns: u64 = @intCast(@max(0, ended - began));
         switch (kind) {
@@ -1240,6 +1362,7 @@ const Worker = struct {
         var stop = false;
         var known = false;
         var probed_first = false;
+        w.joined = 0;
         while (true) {
             const began = if (arm.timed) clock.monoNs() else 0;
             const came = try arm.reader.nextTile(w.n, .{ .stop = stop, .known = known }) orelse {
@@ -1261,6 +1384,7 @@ const Worker = struct {
                 arm.markProbed(segment);
             }
             stop = w.hasEnough() or !arm.needs(segment);
+            if (w.since >= Orders.rows and !stop) try w.reorder();
         }
         if (stop) return false;
         const rest: ?c.Rest = if (arm.reader.vtable.rest) |rest| rest(arm.reader.ctx, segment) else null;
@@ -1297,6 +1421,55 @@ const Worker = struct {
         }
     }
 
+    /// Go on in the cheapest order. If there's no memory for its steps, stay in this one.
+    fn reorder(w: *Worker) !void {
+        const orders = w.arm.orders;
+        w.since = 0;
+        w.wait -= 1;
+        var best = w.order;
+        const here = orders.price(orders.all[best], w.flows);
+        var least = here / Orders.margin;
+        for (orders.all, 0..) |other, i| {
+            const costs = @max(orders.price(other, w.flows), if (w.wait > 0) w.dear else 0);
+            if (costs >= least) continue;
+            least = costs;
+            best = i;
+        }
+        for (w.flows) |*flow| if (flow.in > 1) {
+            flow.* = .{ .in = flow.in / 2, .out = flow.out / 2 };
+        };
+        if (best == w.order) return;
+        if (w.others[best].len == 0) w.others[best] = orders.statesOf(best, w.n) catch |err|
+            return if (err != error.OutOfMemory) err;
+        w.states = w.others[best];
+        w.order = best;
+        // What rows cost is known in the order they take, and a guess in the others: whether they find someone in one table
+        // may go by whether they do in another. So that nobody goes back and forth, the loss is earned back first.
+        if (here > w.left) {
+            w.dear = here;
+            w.wait = Orders.earned_back * (here / w.left - 1);
+        }
+        w.left = here;
+        if (builtin.is_test) _ = changed.fetchAdd(1, .monotonic);
+    }
+
+    /// Count a tile on its way into step `i`. Behind the joins its rows get their numbers here, since each order would
+    /// count them by itself.
+    fn count(w: *Worker, i: usize, tile: c.Tile) c.Tile {
+        const one = w.arm.orders.all[w.order];
+        if (i > one.steps.len) return tile;
+        const rows: f64 = @floatFromInt(kept(.{ .tile = tile }));
+        if (i == 0) w.since += rows else w.flows[Orders.at(one, i - 1)].out += rows;
+        if (i < one.steps.len) {
+            w.flows[Orders.at(one, i)].in += rows;
+            return tile;
+        }
+        var out = tile;
+        out.first = w.joined;
+        w.joined += tile.len;
+        return out;
+    }
+
     /// Give a step one offer, and the next step whatever comes out, until this one has no more to give. A probe with
     /// many matches waits here, on the stack, while the steps after it use what it has found so far.
     fn push(w: *Worker, i: usize, offer: c.Offer) anyerror!void {
@@ -1309,7 +1482,7 @@ const Worker = struct {
         const state = w.states[i];
         const began = if (w.arm.timed) clock.monoNs() else 0;
         const reply = switch (offer) {
-            .tile => |tile| state.tile(state.ctx, tile),
+            .tile => |tile| state.tile(state.ctx, if (w.flows.len > 0) w.count(i, tile) else tile),
             .frame => |frame| state.frame(state.ctx, frame),
         } catch |err| return w.failIn(i, err);
         w.addClock(i, began);
@@ -1324,7 +1497,7 @@ const Worker = struct {
         if (plan.counts == .none or counted.passed_filter != filter) return error.UnexpectedCounts;
         const to: usize = @intFromBool(filter != null);
         if (w.states.len != to + 1) return error.UnexpectedCounts;
-        if (filter != null) switch (w.arm.attempt.steps[w.arm.arm_steps[0].index()].op) {
+        if (filter != null) switch (w.arm.attempt.steps[w.arm.orders.all[0].steps[0].index()].op) {
             .rows => |rows| if (rows.filter != filter or rows.project != null) return error.UnexpectedCounts,
             else => return error.UnexpectedCounts,
         };
@@ -1424,7 +1597,7 @@ fn kept(offer: c.Offer) u64 {
     };
     if (tile.keep.len == 0) return tile.len;
     var n: u64 = 0;
-    for (0..tile.len) |lane| n += @intFromBool(c.isSet(tile.keep, lane));
+    for (tile.keep) |word| n += @popCount(word);
     return n;
 }
 

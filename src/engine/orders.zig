@@ -1,8 +1,8 @@
 //! Other orders for the joins of an arm.
 //!
-//! How many partners a row finds in a table is a guess while a query is planned. It is known once all right sides are
-//! held, and that is before the first left row is read. So an arm has some other orders with it, and the driver takes
-//! the one that looks up the least.
+//! How many partners a row finds in a table is a guess while a query is planned. Something is known once all right sides
+//! are held, and the rest as rows go through. So an arm has some other orders with it, and the driver takes the cheapest
+//! and may change to another between two tiles.
 //!
 //! The rows come in the same order whichever it takes. In a table that has each key once a row finds one partner or
 //! none, so that join can stand anywhere. Two that may find several never change places. It is the driver that sees to
@@ -232,6 +232,8 @@ pub const Orders = struct {
     /// An arm of these steps. Its read is another one too, since the tests of a read say which join they stand for.
     fn armOf(o: Orders, arm: c.Arm, now: []const One) !c.Arm {
         const ids = try o.arena.alloc(c.StepId, now.len);
+        const was = try o.arena.alloc(usize, now.len);
+        for (was, now) |*at, one| at.* = std.mem.indexOfScalar(c.StepId, arm.steps, one.was).?;
         for (ids, now) |*id, one| {
             if (one.same) {
                 id.* = one.was;
@@ -245,7 +247,7 @@ pub const Orders = struct {
             try o.steps.append(o.arena, step);
         }
         var read = o.steps.items[arm.read.index()];
-        if (read.op != .read) return .{ .read = arm.read, .steps = ids };
+        if (read.op != .read) return .{ .read = arm.read, .steps = ids, .was = was };
         const tests = try o.arena.dupe(c.KeyTest, read.op.read.tests);
         for (tests) |*ask| for (ids, now) |id, one| if (one.was == ask.step) {
             ask.step = id;
@@ -253,6 +255,6 @@ pub const Orders = struct {
         };
         read.op.read.tests = tests;
         try o.steps.append(o.arena, read);
-        return .{ .read = .of(o.steps.items.len - 1), .steps = ids };
+        return .{ .read = .of(o.steps.items.len - 1), .steps = ids, .was = was };
     }
 };

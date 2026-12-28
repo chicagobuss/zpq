@@ -594,10 +594,12 @@ pub const Arm = struct {
     /// of them holds no key at all, no step gets a row, so that none fails in the others for nothing. The arm is read
     /// all the same: what can't be read is an error in the usual form too. Only where `Attempt.on_pairs` is set.
     drops: []const StepId = &.{},
-    /// The same joins in other orders. Each reads the source by itself, so only one is run. The rows are the same and in
-    /// the same order if those joins that find several partners for a row stand as they do here. Which ones that are is
-    /// known once their tables are held.
+    /// The same joins in other orders. A tile of the source can take any of them. The rows are the same and in the same
+    /// order if those joins that find several partners for a row stand as they do here. Which ones that are is known once
+    /// their tables are held.
     instead: []const Arm = &.{},
+    /// For one of those: which step of the planned arm each of its own is.
+    was: []const usize = &.{},
 
     pub fn has(arm: Arm, id: StepId) bool {
         if (arm.read == id or std.mem.indexOfScalar(StepId, arm.steps, id) != null) return true;

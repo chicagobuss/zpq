@@ -421,8 +421,10 @@ pub const PageReader = struct {
         /// The size of the chunk.
         len: usize,
         /// The chunk from a page's first byte on: that page whole, or as much of it as there is. It stays until the
-        /// next page is asked for, a dictionary for good.
+        /// next page is asked for, a dictionary for good or until it's `unpacked`.
         get: *const fn (*anyopaque, usize) error{ PageNotFetched, OutOfMemory }![]const u8,
+        /// The reader has its own copy of the dictionary now, and won't ask for that page again.
+        unpacked: ?*const fn (*anyopaque) void = null,
     };
 
     pub fn init(
@@ -549,6 +551,7 @@ pub const PageReader = struct {
             else
                 try self.pageBuffer(usize_);
             try compression.decompressInto(payload, self.codec, out);
+            if (header.type == .DICTIONARY_PAGE) if (self.more) |m| if (m.unpacked) |gone| gone(m.ctx);
             return .{ .header = header, .bytes = out };
         }
         const a = if (header.type == .DICTIONARY_PAGE) self.dictionary_arena orelse self.arena else self.arena;

@@ -225,8 +225,11 @@ pub const Feed = struct {
     full_step: usize = 0,
     /// Data bytes past the dictionary after which a growing feed widens (maxInt disables).
     grow_at: usize = std.math.maxInt(usize),
-    /// The dictionary page if there is one: header and payload.
+    /// The dictionary page if there is one: header and payload. It goes once a reader has `unpacked` it. The next reader
+    /// gets it from the file again.
     dictionary: []u8 = &.{},
+    /// How long it is, whether or not it's here.
+    head: usize = 0,
     /// The chunk's bytes from `first.at` on: whole pages, and the beginning of one more. Before them are `past` bytes
     /// that nobody wants any more.
     held: std.ArrayList(u8) = .empty,
@@ -261,7 +264,13 @@ pub const Feed = struct {
     /// that page begins with. Pages before the last tile's are fetched again only if `row` is one of theirs.
     pub fn open(f: *Feed, row: usize) !usize {
         f.err = null;
-        if (row < f.mark.row) f.mark = .{ .at = f.dictionary.len };
+        if (f.dictionary.len < f.head) {
+            const own = try f.a.alloc(u8, f.head);
+            errdefer f.a.free(own);
+            try f.file.read(f.span.start, own);
+            f.dictionary = own;
+        }
+        if (row < f.mark.row) f.mark = .{ .at = f.head };
         if (f.mark.at < f.first.at) {
             for (f.coming.items) |load| {
                 f.file.far.drop(f.file.far.ctx, load);
@@ -279,18 +288,24 @@ pub const Feed = struct {
     }
 
     pub fn source(f: *Feed) PageReader.More {
-        return .{ .ctx = f, .len = f.dictionary.len + f.span.len - f.from, .get = get };
+        return .{ .ctx = f, .len = f.head + f.span.len - f.from, .get = get, .unpacked = unpacked };
+    }
+
+    fn unpacked(ctx: *anyopaque) void {
+        const f: *Feed = @ptrCast(@alignCast(ctx));
+        f.a.free(f.dictionary);
+        f.dictionary = &.{};
     }
 
     fn get(ctx: *anyopaque, pos: usize) error{ PageNotFetched, OutOfMemory }![]const u8 {
         const f: *Feed = @ptrCast(@alignCast(ctx));
-        if (pos >= f.dictionary.len) _ = f.reach(pos - f.dictionary.len + f.from) catch |err| {
+        if (pos >= f.head) _ = f.reach(pos - f.head + f.from) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             f.err = err;
             return error.PageNotFetched;
         };
         // It may just have turned out to be the dictionary.
-        return if (pos < f.dictionary.len) f.dictionary[pos..] else f.here();
+        return if (pos < f.head) f.dictionary[pos..] else f.here();
     }
 
     fn here(f: *const Feed) []u8 {
@@ -306,7 +321,7 @@ pub const Feed = struct {
             f.past += p.size;
             f.first = .{ .at = f.first.at + p.size, .row = f.first.row + p.rows };
         }
-        if (f.first.row > 0 and f.first.at -| f.dictionary.len >= f.grow_at) {
+        if (f.first.row > 0 and f.first.at -| f.head >= f.grow_at) {
             f.grow_at = std.math.maxInt(usize);
             if (f.file == .far) {
                 if (f.file.far.widen) |cb| cb(f.file.far.ctx, f.file.far.piece) else f.widen(f.file.far.ask);
@@ -429,6 +444,7 @@ pub const Feed = struct {
             f.dictionary = try f.a.dupe(u8, f.held.items[0..size]);
             f.past = size;
         }
+        f.head = size;
         f.first = .{ .at = size };
         f.from = size;
         f.mark = f.first;
@@ -603,6 +619,12 @@ test "engine read: a small dictionary before a large page takes no more than its
             try t.expect(f.dictionary.len > 100 and f.here().len > 1_000_000);
             try t.expectEqualSlices(u8, all[0..f.dictionary.len], f.dictionary);
             try t.expectEqualSlices(u8, all[f.dictionary.len..], f.here());
+            // It isn't held twice, and the next reader gets it again.
+            const more = f.source();
+            more.unpacked.?(more.ctx);
+            try t.expectEqual(0, f.dictionary.len);
+            try t.expectEqual(0, try f.open(0));
+            try t.expectEqualSlices(u8, all[0..f.head], try more.get(more.ctx, 0));
         } else {
             try t.expectError(error.OutOfMemory, f.begin(0));
             try t.expect(f.refused > 1_000_000);

@@ -561,6 +561,32 @@ test "engine read: the environment says how much is asked for at once, or is ref
     }
 }
 
+test "engine read: a dictionary is there for the first page that is read, however many were passed over before it" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var f: Fixture = undefined;
+    try f.serve("ci/fixtures/parquet/dictionary_fallback.parquet"); // 3,000 rows to a row group, at most 500 to a page
+    defer f.deinit();
+    const sql = "SELECT k FROM '" ++ url ++ "' WHERE id % 3000 = 2500";
+    for ([_]usize{ 1 << 20, 1_000 }) |window| {
+        var q: query.Query = undefined;
+        try q.init(t.allocator, sql, .{ .workers = 1, .memory = 64 << 20 }, &f.transport, null);
+        defer q.deinit();
+        var last = q.plan.attempts[q.plan.attempts.len - 1 ..][0..1].*;
+        const steps = try a.dupe(C.Step, last[0].steps);
+        steps[0].op.read.window.bytes = window;
+        last[0].steps = steps;
+        q.plan.attempts = &last;
+        const before = f.server.gets;
+        var out: std.Io.Writer.Allocating = .init(a);
+        var sink: query.jsonl.Sink = .init(q.schema(), &out.writer, null);
+        _ = try q.run(t.allocator, sink.sink());
+        try t.expectEqualStrings("{\"k\":5000}\n{\"k\":0}\n", out.written());
+        try t.expectEqual(window == 1_000, f.server.gets - before > 20); // page by page
+    }
+}
+
 test "engine read: filtered LIMIT marks keeps_all false, fetches little at first, and widens if needed" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();

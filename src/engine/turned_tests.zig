@@ -156,6 +156,22 @@ test "turned joins: what is held can itself be joined, and its reads can ask for
     }) |case| try check(a, &all, case);
 }
 
+test "turned joins: a right side that is a join itself is held, since nobody knows how many rows it has" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const all = try tables(a, 1100);
+    const b = "(SELECT * FROM $m) b ";
+    for ([_][]const u8{
+        "SELECT h.k, h.v FROM $h WHERE EXISTS (SELECT 1 FROM $m JOIN (SELECT v, max(k) AS k FROM $m GROUP BY v) b " ++
+            "ON b.v = m.v WHERE m.k = h.k AND b.k <> h.v)",
+        "SELECT h.k, h.v FROM $h WHERE NOT EXISTS (SELECT 1 FROM $m JOIN (SELECT v, max(k) AS k FROM $m GROUP BY v) b " ++
+            "ON b.v = m.v WHERE m.k = h.k AND m.v <> h.v)",
+        "SELECT h.k, count(*) AS n FROM $h WHERE EXISTS (SELECT 1 FROM " ++ b ++ "LEFT JOIN (SELECT v AS w FROM $h) x " ++
+            "ON x.w = b.k WHERE b.k = h.k AND b.v <> h.v) GROUP BY h.k ORDER BY h.k",
+    }) |sql| try check(a, &all, .{ .sql = sql, .turned = 0 });
+}
+
 test "turned joins: what can fail isn't held, since the usual way may never read it" {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();

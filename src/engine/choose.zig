@@ -140,10 +140,12 @@ fn planFrom(
         .failing = try unseen.failing(arena, programs, bound),
         .again = try arena.alloc(bool, bound.relations.len),
         .turned = try arena.alloc(?*Turn, bound.relations.len),
+        .asked = try arena.alloc(bool, bound.relations.len),
         .guesses = try Guess.all(arena, bound, programs),
     };
     @memset(p.again, false);
     @memset(p.turned, null);
+    @memset(p.asked, false); // `findTurns` reads it before there is an attempt
     p.count();
     if (borrowed != null) {
         const only = try arena.alloc(c.Attempt, 1);
@@ -645,7 +647,7 @@ const Planner = struct {
     /// By relation, if it is a join: those that hold each key that it holds, since they were asked for it.
     also_in: [][]const c.RelationId = &.{},
     /// By relation, if it is a join: whether others were asked first which rows of its right side they need.
-    asked: []bool = &.{},
+    asked: []bool,
     scalar_steps: []?c.StepId = &.{},
     steps: std.ArrayList(c.Step) = .empty,
     phases: std.ArrayList(c.Phase) = .empty,
@@ -830,7 +832,6 @@ const Planner = struct {
         @memset(p.probes, null);
         p.begun = try p.arena.alloc(bool, p.bound.relations.len);
         @memset(p.begun, false);
-        p.asked = try p.arena.alloc(bool, p.bound.relations.len);
         @memset(p.asked, false);
         try p.findAsks();
         p.scalar_steps = try p.arena.alloc(?c.StepId, p.scalars.len);

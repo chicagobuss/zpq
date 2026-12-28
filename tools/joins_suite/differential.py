@@ -13,7 +13,8 @@ Shapes (pick with --shapes; default all):
   composite    2-3 key columns of mixed types (INTEGER, VARCHAR, DATE) with NULL parts on both sides
   self         a table joined to itself: parent lookups, LEFT misses, same-named columns compared
   rows         row output with duplicate rows under ORDER BY, LIMIT and OFFSET, and DISTINCT
-  exists       [NOT] EXISTS with NULLs on both sides, beside the matching [NOT] IN
+  exists       [NOT] EXISTS with NULLs on both sides, beside the matching [NOT] IN, also over a join of two tables and
+               with a condition beside the key
   globfk       multi-file probe grouped by the FK, with varied row groups and result ordering
   late         ORDER BY ... LIMIT over a joined table of more than 16,384 rows, whose texts can wait for the last rows,
                with a few keys that are there twice and a third table that keeps one row of such a pair
@@ -498,7 +499,7 @@ def queries(seed, p, T, count, shapes):
                 sql = f"SELECT h.k, count(*) AS r, count(m.v) AS n FROM {H} h LEFT JOIN {M} m ON m.k = h.k{wh()} GROUP BY h.k"
         else:  # exists
             form = r.choice(['exists', 'not-exists', 'not-in', 'in', 'exists-cond', 'not-exists-str', 'both', 'bare', 'in-join',
-                             'named', 'implicit'])
+                             'named', 'implicit', 'of-join', 'of-join', 'of-join'])
             sql = f'SELECT count(*) AS n, sum(f.v) AS sv FROM {F} f'
             if form == 'named':   # no name a query can spell changes its meaning: the frontend's own, as aliases
                 al = lambda: r.choice(['__zpq_not_exists', '__zpq_using_left', '__zpq_using_right', '__zpq_group_all', '__zpq_order_0'])
@@ -523,6 +524,11 @@ def queries(seed, p, T, count, shapes):
             elif form == 'in-join':   # on the probe and on a build of a join
                 w.append(f"{r.choice(['', 'NOT '])}EXISTS (SELECT 1 FROM {DU} u WHERE u.dpk = {r.choice(['f.fk2', 'd.pk'])})")
                 sql = f'SELECT d.grp, count(*) AS n, sum(f.v) AS sv FROM {F} f JOIN {D} d ON f.fk = d.pk'
+            elif form == 'of-join':   # what is looked through is a join itself, and there is more to ask than the key
+                key, more = r.choice([('d.pk = f.fk', 'd.w <> f.x'), ('d.nk = f.fk2', 'd.grp < f.q'), ('s.pk3 = f.fk2', 's.g3 <> f.q'), ('d.pk = f.fk', 's.pn3 < f.x')])
+                w.append(f"{r.choice(['', 'NOT '])}EXISTS (SELECT 1 FROM {D} d {r.choice(['', '', 'LEFT '])}JOIN {S} s ON d.nk = s.pk3 "
+                         f"WHERE {key} AND {more}{r.choice(['', '', ' AND d.grp > 0', ' AND s.g3 < 4'])})")
+                if r.random() < 0.3: sql = sql.replace('count(*) AS n, sum(f.v) AS sv', 'f.id')
             elif form == 'not-exists': w.append(f'NOT EXISTS (SELECT 1 FROM {D} d WHERE d.nk = f.fk2)')
             elif form == 'not-in': w.append(f'f.fk2 NOT IN (SELECT nk FROM {D})')
             elif form == 'in': w.append(f'f.fk2 IN (SELECT nk FROM {D})')
@@ -539,7 +545,7 @@ def tight(zpq, q, timeout):
     And those that have the texts of `m` may not be refused, nor may any attempt hold `m` without asking whom it can. That
     wouldn't always show, as the next attempt has an answer too.
     """
-    wide = 'm.pad' in q['sql']
+    wide = q['shape'] == 'asks' and 'm.pad' in q['sql']
     want = common.run_zpq(zpq, q['sql'], threads=q['j'], timeout=timeout)
     for limit in ('16MB', '32MB'):
         x = ['--max-memory', limit]
@@ -603,7 +609,7 @@ def main():
                 raise SystemExit(f'seed {seed}: zpq could not write the tables: {common.first_line(g["err"])}')
             os.replace(new, own)
         for n, q in enumerate(queries(seed, p, T, args.queries, shapes)):
-            if n % 3 == 0 or 'm.pad' in q['sql']:
+            if n % 3 == 0 or q['shape'] == 'asks' and 'm.pad' in q['sql']:
                 why = tight(args.zpq, q, args.timeout)
                 if why:
                     total[why[0]] += 1

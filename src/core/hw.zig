@@ -70,6 +70,11 @@ fn discover() usize {
         l2.bytes = forced orelse l2.bytes;
         return l2.bytesPerWorker();
     }
+    if (comptime builtin.target.os.tag == .windows) {
+        var l2: L2 = if (fromCpuid()) |found| found.l2 else .{};
+        l2.bytes = forced orelse l2.bytes;
+        return l2.bytesPerWorker();
+    }
     if (comptime builtin.target.os.tag != .linux) return 0;
     var mask: std.os.linux.cpu_set_t = undefined;
     // Query the main thread's mask, not an initializing worker's possibly narrower mask.
@@ -380,6 +385,11 @@ test "hardware macOS sysctl takes the smallest Apple performance level and falls
     const sparse: SysctlFixture = .{ .ints = &.{.{ "hw.l2cachesize", 4 << 20 }} };
     try std.testing.expectEqual(@as(usize, 4 << 20), fromSysctl(sparse, seed).bytesPerWorker());
     try std.testing.expect(std.meta.eql(seed, fromSysctl(SysctlFixture{ .ints = &.{} }, seed)));
+}
+
+test "hardware discovery sizes Windows caches" {
+    if (comptime builtin.target.os.tag != .windows) return;
+    if (std.c.getenv("ZPQ_HW_L2_BYTES") == null) try std.testing.expect(l2BytesPerWorker() != 0);
 }
 
 test "hardware discovery sizes macOS caches" {

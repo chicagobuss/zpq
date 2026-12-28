@@ -1362,7 +1362,7 @@ pub const Part = struct {
         try part.foldDistinct(.int, spec, groups[0..n], hashes[0..n], rests[0..n]);
     }
 
-    fn dropSeen(part: *Part) void {
+    pub fn dropSeen(part: *Part) void {
         for (part.seen) |*seen| seen.deinit(part.a);
         part.a.free(part.seen);
         part.seen = &.{};

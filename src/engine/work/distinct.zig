@@ -75,6 +75,12 @@ pub inline fn hashed(comptime lane: c.Lane, x: rows.Of(lane), key: u64, text: u6
     return .{ .hash = mix(word ^ key), .rest = {} };
 }
 
+/// A hash of the pair whose first bits say who counts it. `Seen` keeps 64 integers in one place, so these stay together.
+pub inline fn pieceOf(comptime lane: c.Lane, x: rows.Of(lane), key: u64) u64 {
+    if (lane == .int) return mix((@as(u64, @bitCast(x)) ^ key) >> 6);
+    return hashed(lane, x, key, if (lane == .bytes) rows.hashText(x) else 0).hash;
+}
+
 /// The value again. Of zeros and NaNs, which there are several of, it is always the same one.
 pub inline fn valueOf(comptime lane: c.Lane, from: Hashed(lane), key: u64) rows.Of(lane) {
     const word = unmix(from.hash);

@@ -229,15 +229,26 @@ pub const Lists = struct {
     /// Into how many shares to sort rows, if one worker's lists may take `bytes`: as many as have a few chunks each.
     /// Null if that is too little for it to be worth anything, or if a chunk would have too few rows.
     pub fn planned(form: *const Form, bytes: usize, least: usize, most: usize) ?Plan {
-        const chunks = 4;
-        const rows_a_chunk = 8;
-        const row = form.words.get(.far) * @sizeOf(u64);
-        const needs = std.math.ceilPowerOfTwo(usize, rows_a_chunk * row) catch return null;
-        const small = @max(smallest, needs);
-        if (small > largest or bytes / small / chunks < least) return null;
+        const chunks = chunks_a_share;
+        const small = smallestFor(form) orelse return null;
+        if (bytes / small / chunks < least) return null;
         const shares = std.math.clamp(std.math.floorPowerOfTwo(usize, bytes / (chunks * largest / 2)), least, most);
         const chunk = std.math.clamp(std.math.floorPowerOfTwo(usize, bytes / (chunks * shares)), small, largest);
         return .{ .shares = shares, .chunk = chunk, .slab = slabFor(bytes) };
+    }
+
+    const chunks_a_share = 4;
+
+    /// With fewer bytes than this there is no plan with so many shares.
+    pub fn leastFor(form: *const Form, shares: usize) ?usize {
+        return shares * chunks_a_share * (smallestFor(form) orelse return null);
+    }
+
+    fn smallestFor(form: *const Form) ?usize {
+        const rows_a_chunk = 8;
+        const row = form.words.get(.far) * @sizeOf(u64);
+        const small = @max(smallest, std.math.ceilPowerOfTwo(usize, rows_a_chunk * row) catch return null);
+        return if (small > largest) null else small;
     }
 
     /// The largest slab, if the rows may take `bytes`. No more than a quarter may be empty.
@@ -537,6 +548,30 @@ pub const Lists = struct {
             place.* = row;
             l.ends[share] = at + step;
         }
+    }
+
+    /// Copy rows of another one that has the same form, each to the list that its hash in `by` belongs to. Their texts stay
+    /// where they are.
+    pub fn copy(l: *Lists, some: Some, by: []const u64) !void {
+        const more: Form.More = if (some.far) .far else if (some.absent) .absent else .nothing;
+        if (l.more != more) l.say(more);
+        const step = some.words * @sizeOf(u64);
+        const inside = l.chunk - 1;
+        const span = l.chunk - step - @sizeOf(Header);
+        for (by, 0..) |hash, i| {
+            const share: usize = @intCast(hash >> l.shift);
+            var at = l.ends[share];
+            if ((at & inside) -% @sizeOf(Header) > span) at = try l.open(share);
+            const row: [*]u64 = @ptrFromInt(at);
+            @memcpy(row[0..some.words], some.row(i));
+            l.ends[share] = at + step;
+        }
+        l.rows += by.len;
+    }
+
+    /// Forget the rows of one list, but not their texts.
+    pub fn forget(l: *Lists, share: usize) void {
+        l.ends[share] = 0;
     }
 
     /// A new chunk for this share, and where its first row goes.

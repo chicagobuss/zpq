@@ -14,7 +14,9 @@
 //! share does. Rows can't wait for ever, though. When they take too much memory they go to the shares while the input
 //! comes in, each worker adding its own to one where nobody else is. The value of a DISTINCT call waits too, if there is
 //! room and there may be many groups, and then all rows do from the first one on. So all of a group's values come at once,
-//! and which of them are new takes one small table (`distinct.Seen`). Otherwise they go to sets, and rows never wait.
+//! and which of them are new takes one small table (`distinct.Seen`). A group with so many rows that one worker would be
+//! alone with them for long is shared out by its values, so that each worker counts others. Otherwise they go to sets, and
+//! rows never wait.
 //!
 //! Groups by fewer keys can be made of groups that are there: each of those goes the way of a row, but what it brings to
 //! its group are totals and not values.
@@ -348,7 +350,10 @@ fn startFrom(
             if (!s.hasListText()) s.chosen.store(narrow, .monotonic);
         } else s.chosen.store(lists, .monotonic);
     }
-    if (s.values_wait and plan.values_wait == .unless_uneven and workers > 1) {
+    // Of several DISTINCT calls each would need the rows shared out by its own values. Bits are few enough for one worker.
+    if (s.values_wait and workers > 1 and s.layout.distinct.len == 1)
+        s.spreads = plan.values_within.len == 0 or plan.values_within[s.layout.distinct[0].first_total] == null;
+    if (s.values_wait and workers > 1 and (plan.values_wait == .unless_uneven or s.spreads)) {
         const max_shares = (s.sizes.narrow orelse s.sizes.lists.?).plan.shares;
         for (s.workers) |*w| {
             w.weights = try a.alloc(std.atomic.Value(usize), max_shares);
@@ -496,6 +501,8 @@ const Group = struct {
     chosen: std.atomic.Value(?*const Sizes.Width) = .init(null),
     /// With `shapes.givesUpAfter`: how many blocks of rows have waited.
     blocks_waited: std.atomic.Value(usize) = .init(0),
+    /// Whether long lists can be shared out by the values of their rows.
+    spreads: bool = false,
     /// What a reader takes that doesn't mind the order.
     pieces: []shares_of.Source.Piece = &.{},
     /// Of each stage of the drain: how many of its pieces some worker has begun with.
@@ -508,6 +515,11 @@ const Group = struct {
         regroup,
         /// And then the values that its DISTINCT calls have had.
         regroup_values,
+        /// Each worker sorts its rows of long lists by their values.
+        spread,
+        /// Then each makes groups of its own of all workers' rows with some of these values. No other has the same value of
+        /// a group, so the shares only have to add up how many there are.
+        gather,
         /// The last rows that found their groups by the row before have come.
         end_runs,
         /// If their groups aren't whole, they go where the others are.
@@ -549,6 +561,10 @@ const Group = struct {
         lends: bool = false,
         /// Rows of groups that aren't its own, if there are too many of those for one table.
         waiting: ?Lists = null,
+        /// Its rows of long lists, by their values.
+        spread: ?Lists = null,
+        /// Whether all these have been counted.
+        gathered: bool = false,
         /// Whether that is where they go now.
         waits: bool = false,
         /// How many rows it has had, and whether all there are can wait. Null as long as nobody had to know.
@@ -562,7 +578,7 @@ const Group = struct {
         /// last two of those.
         doubled: [2]struct { read: u64 = 0, made: u64 = 0 } = @splat(.{}),
         all_wait: ?bool = null,
-        /// With `GroupPlan.Wait.unless_uneven`, by list: how many rows have come to it, as of when it last counted them for
+        /// With `GroupPlan.Wait.unless_uneven` or if the group `spreads`, by list: how many rows have come to it, as of when it last counted them for
         /// all to see. It does that once it has had `weighs_at` of them, and before it gives any away. Otherwise empty.
         weights: []std.atomic.Value(usize) = &.{},
         weighs_at: u64 = least_weighed,
@@ -1418,12 +1434,21 @@ const Group = struct {
         /// Whether the values had better not wait, by the rows so far.
         fn isUneven(w: *Worker) bool {
             const s = w.shared;
+            if (s.plan.values_wait != .unless_uneven) return false;
             w.weigh();
             if (shapes.givesUpAfter()) |after| return s.blocks_waited.fetchAdd(1, .monotonic) >= after;
+            if (w.canSpread()) return false;
             const size = s.plan.size orelse return false;
             // Once some have been given away, much of the work is done, and to begin again only pays early.
             if (s.begun_shares.load(.monotonic) and w.read *| s.workers.len > size.rows / 2) return false;
-            return s.isUneven(.in_common, size.rows);
+            return s.isUneven(.in_common);
+        }
+
+        /// Whether long lists are likely to be shared out in the drain: if all rows wait until then.
+        fn canSpread(w: *const Worker) bool {
+            const s = w.shared;
+            if (!s.spreads or s.begun_shares.load(.monotonic)) return false;
+            return w.all_wait orelse w.allFit(w.aside.bytes + w.waiting.?.size(), s.sizes.all.waiting);
         }
 
         fn weigh(w: *Worker) void {
@@ -1598,8 +1623,12 @@ const Group = struct {
 
         /// How many rows wait in one list.
         fn rowsFor(w: *Worker, list: usize) usize {
+            return rowsIn(&w.waiting, list);
+        }
+
+        fn rowsIn(its: *?Lists, list: usize) usize {
             var n: usize = 0;
-            var walk = if (w.waiting) |*lists| lists.of(list) else return 0;
+            var walk = if (its.*) |*lists| lists.of(list) else return 0;
             while (walk.next()) |some| n += some.len;
             return n;
         }
@@ -1918,6 +1947,50 @@ const Group = struct {
             };
         }
 
+        /// Rows with the same value of a group come to the same piece, whoever has them.
+        fn spreadRows(w: *Worker, long: Long) !void {
+            const s = w.shared;
+            const lists = if (w.waiting) |*some| some else return;
+            const spec = s.layout.distinct[0];
+            const form = &s.form.?;
+            w.spread = try .init(s.lease.allocator, form, long.plan, 0);
+            for (0..lists.ends.len) |list| {
+                if (!s.isLong(list, long.all)) continue;
+                var walk = lists.of(list);
+                while (walk.next()) |its| {
+                    var from: usize = 0;
+                    while (from < its.len) : (from += rows.block) {
+                        const some = its.part(from, @min(rows.block, its.len - from));
+                        var room: [rows.block]u64 = undefined;
+                        const by = room[0..some.len];
+                        switch (spec.lane) {
+                            inline else => |lane| switch (some.values(rows.Of(lane), form, form.of_total[spec.first_total].?)) {
+                                inline else => |values| for (by, 0..) |*to, i| {
+                                    // A row without a value can go to any piece, so these take turns.
+                                    to.* = if (values.at(i)) |x| distinct.pieceOf(lane, x, some.row(i)[0]) else @as(u64, i) << 58;
+                                },
+                            },
+                        }
+                        try w.spread.?.copy(some, by);
+                        mark(.group_spread, some.len);
+                    }
+                }
+                lists.forget(list);
+            }
+        }
+
+        fn gatherRows(w: *Worker, piece: usize) !void {
+            const s = w.shared;
+            var coming: usize = 0;
+            for (s.workers) |*from| coming += rowsIn(&from.spread, piece);
+            if (coming == 0) return;
+            try w.own.expectValues(coming, s.mostSeen());
+            for (s.workers) |*from| if (from.spread) |*lists| {
+                var walk = lists.of(piece);
+                while (walk.next()) |some| try w.own.takeRows(&s.form.?, some, {});
+            };
+        }
+
         fn freeAsides(w: *Worker) void {
             for (w.asides.items) |*aside| aside.deinit();
             w.asides.clearRetainingCapacity();
@@ -1930,6 +2003,8 @@ const Group = struct {
             w.asides.clearAndFree(w.shared.lease.allocator);
             if (w.waiting) |*lists| lists.deinit();
             w.waiting = null;
+            if (w.spread) |*lists| lists.deinit();
+            w.spread = null;
             if (w.shares) |*shares| shares.deinit(w.shared.lease.allocator);
             w.shares = null;
             w.own.deinit();
@@ -2010,6 +2085,17 @@ const Group = struct {
                     }
                     w.stage = .sort;
                 },
+                .spread => {
+                    try w.spreadRows(s.longLists().?);
+                    w.stage = .gather;
+                },
+                .gather => {
+                    const pieces = s.longLists().?.plan.shares;
+                    while (s.next(.gather, pieces)) |n| try w.gatherRows(n);
+                    w.own.dropSeen();
+                    w.gathered = true;
+                    w.stage = .sort;
+                },
                 .end_runs => {
                     if (w.runs) |*runs| try w.endRun(runs);
                     w.stage = .quit_runs;
@@ -2022,14 +2108,23 @@ const Group = struct {
                     w.stage = .sort;
                 },
                 .sort => {
+                    // If there were pieces, all of them have been counted.
+                    if (w.spread) |*lists| lists.deinit();
+                    w.spread = null;
                     // Once some have been given away, no worker is left alone with the values of the others.
-                    if (w.weights.len > 0 and !s.begun_shares.load(.monotonic)) {
+                    if (w.weights.len > 0 and !w.gathered and !s.begun_shares.load(.monotonic)) {
                         if (!w.weighed_all) {
                             w.weigh();
                             w.weighed_all = true;
                             return .again;
                         }
-                        if (shapes.givesUpAfter() != null or s.isUneven(.all, 0)) return .{ .not_proven = .proof };
+                        const may_give_up = s.plan.values_wait == .unless_uneven;
+                        if (may_give_up and shapes.givesUpAfter() != null) return .{ .not_proven = .proof };
+                        if (s.longLists() != null) {
+                            w.stage = .spread;
+                            return .again;
+                        }
+                        if (may_give_up and s.isUneven(.all)) return .{ .not_proven = .proof };
                     }
                     w.scratch.release();
                     w.programs.deinit(a);
@@ -2265,10 +2360,9 @@ const Group = struct {
         return total;
     }
 
-    /// Whether the waiting rows are too much for the workers of their shares: if one share has much more than each worker
-    /// would get, or if most rows are in ranges with far more than the others, whose values are too many for a worker's own
-    /// cache. `.all` of them, or those so far that workers have `.in_common`, of a file with `rows`.
-    fn isUneven(s: *const Group, which: enum { all, in_common }, rows_in_all: u64) bool {
+    /// Whether one share has much more of the waiting rows than each worker would get. `.all` of them, or those so far that
+    /// workers have `.in_common`.
+    fn isUneven(s: *const Group, which: enum { all, in_common }) bool {
         const lists = (s.chosen.load(.acquire) orelse return false).plan.shares;
         const each = lists / s.parts.list.len;
         var weighed: u64 = 0;
@@ -2284,20 +2378,51 @@ const Group = struct {
         // After a filter there can be so few that one worker is through with them before all have read the file again. If
         // the groups to make are known, the other way would even make all of them.
         const all = @max(weighed, if (s.cells != null) read else read / 3);
-        const cached = s.sizes.cache / 32; // about what `Seen` takes for a value
-        const now = if (which == .all) cached else cached *| read / @max(rows_in_all, read);
-        const most = @max(now, all / lists * 4);
-        var beyond: u64 = 0;
         for (0..s.parts.list.len) |share| {
             var own: u64 = 0;
-            for (share * each..(share + 1) * each) |list| {
-                const n = if (which == .all) s.weightOf(list).all else s.weightOf(list).inCommon(counted);
-                own += n;
-                if (n > most) beyond += n;
-            }
-            if (own *| s.workers.len / 3 > all / 2 or beyond > all / 2) return true;
+            for (share * each..(share + 1) * each) |list|
+                own += if (which == .all) s.weightOf(list).all else s.weightOf(list).inCommon(counted);
+            if (own *| s.workers.len / 3 > all / 2) return true;
         }
         return false;
+    }
+
+    /// Whether a list has more than half of what each worker would get of `all` rows, and more values than its cache holds.
+    fn isLong(s: *const Group, list: usize, all: u64) bool {
+        const n = s.weightOf(list).all;
+        return n > s.valuesInCache() and n *| s.workers.len * 2 > all;
+    }
+
+    /// About how many values `Seen` has room for in a worker's own cache.
+    fn valuesInCache(s: *const Group) usize {
+        return s.sizes.cache / 32;
+    }
+
+    /// So that all workers have some to do until the end. `spreadRows` counts on as many.
+    const least_pieces = 64;
+
+    /// How the rows of long lists are shared out, if there are such lists. It says the same to all workers.
+    const Long = struct { plan: Lists.Plan, all: u64 };
+
+    /// Null if no list is long, or if there is too little room to have those rows twice.
+    fn longLists(s: *const Group) ?Long {
+        if (!s.spreads) return null;
+        const lists = (s.chosen.load(.acquire) orelse return null).plan.shares;
+        var all: u64 = 0;
+        for (0..lists) |list| all += s.weightOf(list).all;
+        var long: u64 = 0;
+        for (0..lists) |list| {
+            if (s.isLong(list, all)) long += s.weightOf(list).all;
+        }
+        if (long == 0) return null;
+        const form = &s.form.?;
+        const bytes = long *| (form.words.get(.far) * @sizeOf(u64));
+        // Few rows get as many pieces as more would, though these are hardly filled then.
+        const each = @max(bytes / s.workers.len, Lists.leastFor(form, least_pieces) orelse return null);
+        if (each *| s.workers.len > s.lease.bytes / 3) return null;
+        const pieces = std.math.ceilPowerOfTwo(u64, long / s.valuesInCache() + 1) catch return null;
+        const most: usize = @intCast(std.math.clamp(pieces, least_pieces, 1024));
+        return .{ .plan = Lists.planned(form, @intCast(each), least_pieces, most) orelse return null, .all = all };
     }
 
     /// The rows that the workers have counted in one list.
@@ -2351,8 +2476,7 @@ const Group = struct {
             if (s.values_wait and @TypeOf(sets) == void) {
                 var coming: usize = 0;
                 for (s.workers) |*from| coming += from.rowsFor(range);
-                // A bit beyond the cache is still better than to begin small. All workers' take a small part of the memory.
-                try part.expectValues(coming, @min(2 * s.sizes.cache, s.lease.bytes / 32 / s.workers.len));
+                try part.expectValues(coming, s.mostSeen());
                 mark(.distinct_waited, coming);
             }
             for (s.workers) |*from| try from.giveTo(part, range, all, sets);
@@ -2364,6 +2488,12 @@ const Group = struct {
             }
         }
         try part.addBits();
+    }
+
+    /// How much `Seen` may take at once. A bit beyond the cache is still better than to begin small, and all workers' take a
+    /// small part of the memory.
+    fn mostSeen(s: *const Group) usize {
+        return @min(2 * s.sizes.cache, s.lease.bytes / 32 / s.workers.len);
     }
 
     /// How many groups all that the workers have for share `n` of `shares` can make.

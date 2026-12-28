@@ -699,7 +699,7 @@ fn distinctStep(a: A, input: Input, order: c.GroupPlan.Order, values_wait: bool)
     return step;
 }
 
-/// What those come to: each value in words is remembered with its key, and counts when it is new.
+/// What those come to: for a DISTINCT call each value in words is remembered with its key, and counts when it is new.
 fn distinctModel(a: A, input: Input, whole: c.Tile, called: *const [totals.len]c.Total) !Model {
     var m: Model = .{};
     var seen: std.StringHashMapUnmanaged(void) = .empty;
@@ -721,7 +721,7 @@ fn distinctModel(a: A, input: Input, whole: c.Tile, called: *const [totals.len]c
             if (total.filter != null and !passes) continue;
             const x = rows.value(whole.columns[arg.index()], i) orelse continue;
             const pair = try std.fmt.allocPrint(a, "{d}{s}{s}", .{ which, name, try nameOf(a, &.{arg.index()}, whole.columns, i) });
-            if ((try seen.getOrPut(a, pair)).found_existing) continue;
+            if (total.distinct != null and (try seen.getOrPut(a, pair)).found_existing) continue;
             if (which == 1) {
                 const sum = if (to.*) |y| y.wide else 0;
                 to.* = .{ .wide = sum + x.int };
@@ -771,6 +771,65 @@ test "the values of a DISTINCT are the same if they wait with their rows, go to 
             };
         };
     }
+}
+
+test "the values of a group with most rows are shared out, whatever they are" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const Case = struct { arg: c.ProgramId, lane: c.Lane };
+    for ([_]Case{
+        .{ .arg = v, .lane = .int },
+        .{ .arg = d, .lane = .double },
+        .{ .arg = s, .lane = .bytes },
+        .{ .arg = .of(3), .lane = .wide },
+        .{ .arg = .of(4), .lane = .boolean },
+    }) |case| for ([_]Input{
+        .{ .keys = &.{0}, .different = 300, .same = 7 },
+        .{ .keys = &.{ 1, 0 }, .different = 300, .same = 6, .nulls = true, .codes = true, .filtered = true },
+        // Nobody has more than others.
+        .{ .keys = &.{0}, .different = 3000 },
+    }) |input| {
+        _ = arena.reset(.retain_capacity);
+        const a = arena.allocator();
+        const whole = try input.tile(a);
+        // What stands beside the DISTINCT call is counted with its row.
+        const called: *const [totals.len]c.Total = &.{
+            .{ .keep = .count, .arg = case.arg, .distinct = case.lane },
+            .{ .keep = .int, .arg = v },
+            .{ .keep = .count, .arg = v },
+            .{ .keep = .count, .arg = s },
+            .{ .keep = .count },
+            .{ .keep = .count, .arg = v, .filter = f },
+            .{ .keep = .count },
+        };
+        const m = try distinctModel(a, input, whole, called);
+        for ([_]usize{ 1, 2, 3, 8 }) |workers| for ([_]c.GroupPlan.Order{ .appearance, .told, .any }) |order| {
+            for ([_]c.GroupPlan.Wait{ .always, .unless_uneven }) |wait| for ([_]usize{ 256 << 10, 16 << 20 }) |memory| {
+                // Without room for the rows twice it would give up, and there is no other way here.
+                if (wait == .unless_uneven and memory < 16 << 20) continue;
+                errdefer std.debug.print("{t}, {d} the same, {d} workers, {t}, {t}, {d} bytes\n", .{
+                    case.lane, input.same, workers, order, wait, memory,
+                });
+                var step = try distinctStep(a, input, order, true);
+                step.op.group.totals = called;
+                step.op.group.values_wait = wait;
+                step.op.group.size = .{ .rows = Input.len, .segments = 8 };
+                shapes.forget();
+                const lease: c.Lease = .{ .allocator = t.allocator, .bytes = memory };
+                const running = try group.startWith(step, &.{}, lease, workers, evaluator, .{
+                    .own = 16 << 10,
+                    .lists = waitingLists(32, 1 << 30),
+                    .cache = 32 << 10,
+                    .look = 512,
+                });
+                defer running.deinit(running.ctx);
+                const outcome = try feed(running, a, whole, workers, zero);
+                try compare(a, outcome.sealed, input, whole, &m, totals.len, order, zero);
+                const spreads = workers > 1 and input.same > 0 and memory == 16 << 20;
+                try t.expectEqual(spreads, shapes.rowsBy(.group_spread) > 0);
+            };
+        };
+    };
 }
 
 test "all rows wait if the input says that they fit, and if that isn't so the answer is the same" {
@@ -1299,6 +1358,41 @@ test "numbers that have a bit and those that the footers don't know of are each 
             try t.expect(shapes.rowsBy(.group_waits) > 0);
         };
     };
+}
+
+test "running out of memory while the values of a large group are shared out loses nothing" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const input: Input = .{ .keys = &.{0}, .different = 12, .same = 7, .nulls = true };
+    var whole = try input.tile(a);
+    whole.len = 400;
+    const Once = struct {
+        fn run(gpa: A, scratch: A, from: c.Tile, arg: c.ProgramId, lane: c.Lane) !void {
+            var step = try distinctStep(scratch, input, .any, true);
+            const called = try scratch.alloc(c.Total, totals.len);
+            @memset(called, .{ .keep = .count });
+            called[0] = .{ .keep = .count, .arg = arg, .distinct = lane };
+            called[1] = .{ .keep = .int, .arg = v };
+            step.op.group.totals = called;
+            step.op.group.size = .{ .rows = Input.len, .segments = 1 };
+            const lease: c.Lease = .{ .allocator = gpa, .bytes = 2 << 20 };
+            const running = try group.startWith(step, &.{}, lease, 2, evaluator, .{
+                .own = 1 << 20,
+                .lists = waitingLists(8, 1 << 30),
+                // A list with more than 64 rows is long.
+                .cache = 2 << 10,
+                .look = 64,
+            });
+            defer running.deinit(running.ctx);
+            _ = try feed(running, scratch, from, 2, zero);
+        }
+    };
+    for ([_]c.ProgramId{ v, s }, [_]c.Lane{ .int, .bytes }) |arg, lane| {
+        shapes.forget();
+        try t.checkAllAllocationFailures(t.allocator, Once.run, .{ a, whole, arg, lane });
+        try t.expect(shapes.rowsBy(.group_spread) > 0);
+    }
 }
 
 test "running out of memory where values have bits loses nothing" {

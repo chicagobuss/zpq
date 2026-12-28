@@ -255,7 +255,7 @@ test "turned joins: none is tried where that could take much longer than the usu
 }
 
 /// A large table in 40 row groups, and a smaller one with each of its keys twice.
-fn fortyGroups(a: std.mem.Allocator) ![2]files.Table {
+fn fortyGroups(a: std.mem.Allocator) ![3]files.Table {
     const fk = try a.alloc(i64, 40_000);
     const fv = try a.alloc(i64, 40_000);
     for (fk, fv, 1..) |*key, *value, i| {
@@ -271,6 +271,7 @@ fn fortyGroups(a: std.mem.Allocator) ![2]files.Table {
     return .{
         .{ .name = "f", .k = fk, .v = fv },
         .{ .name = "d", .k = dk, .v = dv },
+        .{ .name = "e", .k = dk[0..7999], .v = dv[0..7999] },
     };
 }
 
@@ -286,6 +287,34 @@ test "turned joins: some row groups from all over the left side come first, and 
         .{ .sql = with ++ "(c.v <> c.k AND c.k < 60 OR c.v > 28800)" }, // some of every row group
         .{ .sql = with ++ "c.v <> c.k AND c.k < 2000" }, // half of every one
         .{ .sql = with ++ "(c.v = c.k OR c.v > 8000)", .proven = false }, // too many, and hardly any in the first ones
+    }) |case| try check(a, &all, case);
+}
+
+test "turned joins: what belongs to the held rows is held as well, and goes on with them" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const all = try fortyGroups(a);
+    const joined = " FROM $f, $d WHERE f.k = d.k AND ";
+    for ([_]Case{
+        .{ .sql = "SELECT f.v, d.v AS b" ++ joined ++ "f.v <= 1000" },
+        .{ .sql = "SELECT f.v, d.v AS b" ++ joined ++ "f.v <= 1001", .proven = false }, // more than an eighth
+        .{ .sql = "SELECT f.v, d.v AS b" ++ joined ++ "f.v < 9 AND d.v > f.v" },
+        .{ .sql = "SELECT d.v, count(*) AS n, min(f.v) AS low" ++ joined ++ "(f.v < 40 OR f.v > 39960) GROUP BY d.v" },
+        .{ .sql = "SELECT f.v, d.v AS b FROM $f LEFT JOIN $d ON f.k = d.k AND d.v <> f.v WHERE f.v > 39920" },
+        .{ .sql = "SELECT f.v, d.v AS b FROM $f LEFT JOIN $d ON f.k = d.k WHERE f.v = f.k AND f.v <> f.k" }, // no row is held
+        // Some come from every row group. The reader begins with some of those, and the rows have to be in their order.
+        .{ .sql = "SELECT f.v, d.v AS b" ++ joined ++ "(f.v <> f.k AND f.k < 60 OR f.v > 39800)" },
+        .{ .sql = "SELECT f.v, d.v AS b" ++ joined ++ "(f.v = f.k OR f.v > 34000)", .proven = false },
+        // All rows are left on the left side, or not all on the right one. What can fail comes after the join.
+        .{ .sql = "SELECT f.v, d.v AS b" ++ joined ++ "f.v % 97 = 5", .turned = 0 },
+        .{ .sql = "SELECT f.v, d.v AS b FROM $f LEFT JOIN $d ON f.k = d.k", .turned = 0 },
+        .{ .sql = "SELECT f.v, d.v AS b" ++ joined ++ "f.v <= 1000 AND d.v > 3", .turned = 0 },
+        // The usual way would come to a right row that fails and has no held key.
+        .{ .sql = "SELECT f.v, d.v AS b FROM $f LEFT JOIN (SELECT k, 9 // (v - 8001) AS v FROM $d) d ON f.k = d.k WHERE f.v <= 1000", .turned = 0 },
+        // The usual way may end early. And a row group has 1000 rows, one more than could be held of this left side.
+        .{ .sql = "SELECT f.v, d.v AS b" ++ joined ++ "f.v <= 1000 LIMIT 3", .turned = 0 },
+        .{ .sql = "SELECT f.v, e.v AS b FROM $f LEFT JOIN $e ON f.k = e.k WHERE f.v <= 100", .turned = 0 },
     }) |case| try check(a, &all, case);
 }
 

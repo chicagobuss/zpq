@@ -327,7 +327,7 @@ pub const Explain = struct {
                     try e.list(probe.keys);
                     if (probe.also()) |also| try e.out.print(" and {s}", .{e.text(also)});
                 },
-                .marks => |marks| {
+                .marks => |marks| if (marks.keys.len == 0) try e.out.print("the rows of [{d}]", .{marks.held.step.index()}) else {
                     try e.out.print("{s} the rows of [{d}] ", .{ switch (marks.does) {
                         .keep => |keep| if (keep.there) "semi join of" else "anti join of",
                         .count => "left join and count for",

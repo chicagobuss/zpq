@@ -487,6 +487,9 @@ const Turn = struct {
     /// left side the held one.
     joins: []const struct { id: c.RelationId, left: []const usize },
     counts: ?@FieldType(@FieldType(c.MarksPlan, "does"), "count"),
+    /// It is one join whose right columns go on too. Then of the right rows those with a held key are held as well, and
+    /// the left ones look for them as they always do.
+    joined: bool,
     /// Whether a condition leaves out right rows, so that there may be few of them.
     few_right: bool,
     /// The steps that are there by now.
@@ -500,6 +503,10 @@ const Turn = struct {
     /// do without the right keys to leave some of it out. What is saved if few pass goes by the right rows. With so many
     /// bytes for each of those the one takes about as long as the other. It counts all columns, whatever they are read for.
     const most_bytes = 12;
+    /// The same if both sides are held, and how many rows the right one has to have. The tests have small tables.
+    const least_times_joined = 8;
+    const most_bytes_joined = 64;
+    const least_joined = if (@import("builtin").is_test) 1 << 10 else 8_000_000;
     /// If a filter leaves no more than one of so many right rows, they are few enough to be held.
     const few_of = 32;
 
@@ -1008,12 +1015,7 @@ const Planner = struct {
                         try frames.append(p.arena, .{ .finish_rows = .{ .id = id, .rows = rows } });
                         try frames.append(p.arena, .{ .visit = relation.inputs[0] });
                     },
-                    .join => {
-                        try frames.append(p.arena, .{ .finish_join = id });
-                        try frames.append(p.arena, .{ .visit = relation.inputs[0] });
-                        // Its other side comes first, since the reads of this one can already keep to its keys.
-                        try frames.append(p.arena, .{ .hold = id });
-                    },
+                    .join => try p.beginJoin(id, &frames),
                     .union_all => {
                         var sub_stack: std.ArrayList(c.RelationId) = .empty;
                         var leaves: std.ArrayList(c.RelationId) = .empty;
@@ -1119,6 +1121,9 @@ const Planner = struct {
                 const relation = p.relationAt(id);
                 const join = relation.does.join;
                 const from = vals.pop().?;
+                if (p.turns == .yes) if (p.turned[id.index()]) |turn| {
+                    _ = try p.askHeld(turn, relation.inputs[1], join.right_keys, from);
+                };
                 try p.askFirst(id, from);
                 const width = p.relationAt(relation.inputs[0]).schema.len;
                 const out = try p.sidesOf(join.out.?, width);
@@ -1165,6 +1170,16 @@ const Planner = struct {
             },
             .finish_held => |turn| {
                 try p.holdLeft(turn, vals.pop().?);
+                if (turn.joined) {
+                    // Nothing comes by, so none of them has met any, and all of them go on.
+                    p.sealed[turn.base.index()] = try p.phase(&.{}, turn.base, &.{turn.held}, .{ .marks = .{
+                        .held = .{ .step = turn.held },
+                        .keys = &.{},
+                        .does = .{ .keep = .{ .there = false, .out = turn.joins[0].left } },
+                    } });
+                    try p.beginJoin(turn.id, &frames);
+                    continue;
+                }
                 // The one furthest out comes first, as in the usual way. If two right sides fail, the first one is in the
                 // message.
                 for (0..turn.joins.len) |n| {
@@ -1464,7 +1479,24 @@ const Planner = struct {
             for (turn.joins) |one| p.turned[one.id.index()] = turn;
             found = true;
         }
-        return found;
+        if (found) return true;
+        // Of the others just one. If one of several has too many rows, all of them are given up.
+        const joined = try p.arena.alloc(bool, p.turned.len);
+        @memset(joined, false);
+        at = joined.len;
+        while (at > 0) {
+            at -= 1;
+            if (p.readers[at] == 0) continue;
+            const relation = p.relationAt(.of(at));
+            if (relation.does == .join and !joined[at]) if (try p.turnJoined(.of(at), reads)) |turn| {
+                p.turned[at] = turn;
+                return true;
+            };
+            if (relation.does == .join or relation.does == .rows and joined[at]) for (relation.inputs) |input| {
+                joined[input.index()] = true;
+            };
+        }
+        return false;
     }
 
     /// How joins are turned round so that relation `id` comes out. Null if it isn't made by one that can be. EXISTS
@@ -1508,24 +1540,65 @@ const Planner = struct {
         if (p.rowsOf(at, .most)) |held| if (held > most and !p.leavesOut(at)) return null;
         if (reads[at.index()] > rows *| Turn.most_bytes) return null;
         std.mem.reverse(c.RelationId, ids.items);
+        return p.turnAll(id, at, ids.items, most, few_right, if (marks) .marks else .counts);
+    }
 
-        const needed = try p.arena.alloc(bool, p.relationAt(at).schema.len);
+    /// The same for an inner or a LEFT JOIN of a source's rows that go on with what belongs to them. Only if all rows of
+    /// another source are on the right, among whose keys the left ones lie by the footers. So the usual way loses
+    /// nothing if it doesn't cut the left side by them. A join further out could say which right rows it needs, and then
+    /// they aren't all of them.
+    fn turnJoined(p: *Planner, id: c.RelationId, reads: []const u64) !?*Turn {
+        const relation = p.relationAt(id);
+        const join = relation.does.join;
+        const base, const right = relation.inputs[0..2].*;
+        if (join.kind != .inner and join.kind != .left or join.once or join.unique or join.complete or join.again) return null;
+        if (join.had_more_keys or p.readers[base.index()] != 1 or p.failing[base.index()]) return null;
+        const all = p.rowsOf(right, .all) orelse return null;
+        if (all < Turn.least_joined or reads[base.index()] > all *| Turn.most_bytes_joined) return null;
+        if (p.failing[id.index()] or !p.leavesOut(base)) return null;
+        // The first row groups only tell whether too many rows will come if one alone doesn't have more than may be held.
+        const most = all / Turn.least_times_joined;
+        const some = p.rowsOf(base, .most) orelse return null;
+        if (some / @max(1, p.segmentsOf(base)) > most) return null;
+        if (join.kind == .inner and join.left_keys.len == 1 and !try p.liesIn(join, relation.inputs)) return null;
+        return p.turnAll(id, base, &.{id}, most, false, .joined);
+    }
+
+    /// How `ids` are turned round, the innermost one first, if no more than `most` rows of `base` come.
+    fn turnAll(
+        p: *Planner,
+        id: c.RelationId,
+        base: c.RelationId,
+        ids: []const c.RelationId,
+        most: u64,
+        few_right: bool,
+        how: enum { marks, counts, joined },
+    ) !?*Turn {
+        const needed = try p.arena.alloc(bool, p.relationAt(base).schema.len);
         @memset(needed, false);
-        const joins = try p.arena.alloc(std.meta.Child(@FieldType(Turn, "joins")), ids.items.len);
+        const joins = try p.arena.alloc(std.meta.Child(@FieldType(Turn, "joins")), ids.len);
         var left = try p.arena.alloc(usize, needed.len);
         for (left, 0..) |*column, slot| column.* = slot;
-        for (joins, ids.items) |*one, own| {
+        for (joins, ids) |*one, own| {
             one.* = .{ .id = own, .left = left };
             const join = p.relationAt(own).does.join;
             if (join.residual) |residual| for (p.programs.of(residual).reads) |slot| {
                 if (slot < left.len) needed[left[slot]] = true;
             };
-            if (marks) left = try heldOf(p.arena, left, join.out.?);
+            if (how == .marks) left = try heldOf(p.arena, left, join.out.?);
         }
-        const counts = if (marks) null else try p.countOf(relation.does.group, p.relationAt(last).does.join, left.len) orelse return null;
-        for (if (counts) |of| of.keys else left) |slot| needed[slot] = true;
+        const last = p.relationAt(ids[ids.len - 1]).does.join;
+        const counts = if (how == .counts) try p.countOf(p.relationAt(id).does.group, last, left.len) orelse return null else null;
+        if (how == .joined) {
+            for (last.out.?) |slot| if (slot < needed.len) {
+                needed[slot] = true;
+            };
+            for (last.left_keys) |key| for (p.programs.of(key).reads) |slot| {
+                needed[slot] = true;
+            };
+        } else for (if (counts) |of| of.keys else left) |slot| needed[slot] = true;
         const turn = try p.arena.create(Turn);
-        turn.* = .{ .id = id, .base = at, .needed = needed, .most = most, .joins = joins, .counts = counts, .few_right = few_right };
+        turn.* = .{ .id = id, .base = base, .needed = needed, .most = most, .joins = joins, .counts = counts, .joined = how == .joined, .few_right = few_right };
         return turn;
     }
 
@@ -1641,17 +1714,30 @@ const Planner = struct {
         } });
     }
 
+    /// If the held rows are only some of their table's, most of the right ones `from` may belong to none. Then the read had
+    /// better ask before it decodes the rest of them. No footer has a say in that, as none has in the usual way.
+    fn askHeld(p: *Planner, turn: *const Turn, right: c.RelationId, keys: []const c.ProgramId, from: []Draft) !bool {
+        if (!p.leavesOut(turn.base)) return false;
+        const own = try p.columnsIn(keys, null) orelse return false;
+        try p.askWith(from, right, own, turn.held, turn.base);
+        return true;
+    }
+
+    /// Join `id`, whatever its left side is by now.
+    fn beginJoin(p: *Planner, id: c.RelationId, frames: *std.ArrayList(Frame)) !void {
+        try frames.append(p.arena, .{ .finish_join = id });
+        try frames.append(p.arena, .{ .visit = p.relationAt(id).inputs[0] });
+        // Its other side comes first, since the reads of this one can already keep to its keys.
+        try frames.append(p.arena, .{ .hold = id });
+    }
+
     /// The phase in which the right rows `from` of one of these joins come by.
     fn markBy(p: *Planner, turn: *Turn, n: usize, from: []Draft) !c.StepId {
         const one = turn.joins[n];
         const join = p.relationAt(one.id).does.join;
         const right = p.relationAt(one.id).inputs[1];
-        // If the held rows are only some of their table's, most of these may belong to none. Then the read had better
-        // ask before it decodes the rest of them. No footer has a say in that, as none has in the usual way.
-        const slots = if (p.leavesOut(turn.base)) try p.columnsIn(join.right_keys, null) else null;
-        if (slots) |own|
-            try p.askWith(from, right, own, turn.held, turn.base)
-        else if (join.right_keys.len == 1) for (from) |draft| try p.looksUp(draft, right, join.right_keys[0]);
+        if (!try p.askHeld(turn, right, join.right_keys, from) and join.right_keys.len == 1)
+            for (from) |draft| try p.looksUp(draft, right, join.right_keys[0]);
 
         const inputs = if (turn.after) |after| try p.arena.dupe(c.StepId, &.{ turn.held, after.step }) else &.{turn.held};
         const last = turn.joins[turn.joins.len - 1];
@@ -3294,6 +3380,14 @@ const Planner = struct {
             else => return null,
         };
         return if (fewer and how == .all) null else p.rowsOf(relation.inputs[0], how);
+    }
+
+    /// How many row groups the source has whose rows these are, as `rowsOf` counts them. Zero if nobody knows.
+    fn segmentsOf(p: *const Planner, root: c.RelationId) u64 {
+        var id = root;
+        while (p.relationAt(id).does != .source) id = p.relationAt(id).inputs[0];
+        const facts = p.sourceAt(p.relationAt(id).does.source.id).facts orelse return 0;
+        return facts.segments orelse 0;
     }
 
     /// No more than this come to a group. How many cells there are and whether there is an attempt with fewer both go by it.

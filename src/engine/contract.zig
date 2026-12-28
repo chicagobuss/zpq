@@ -1225,8 +1225,8 @@ pub const ReadSlot = union(enum) {
     column: Physical,
     /// Which row of the source it is: a whole number, never NULL. The first row of the first file is 0, and each file
     /// goes on where the one before it ended, by the row counts in their footers, also over what is never read. So it is
-    /// the same in every read of these files. READ alone makes it, for a pinned source without remote files whose rows
-    /// have been counted. No query can name it, and no answer has it.
+    /// the same in every read of these files. READ alone makes it, for a pinned source whose rows have been counted. No
+    /// query can name it, and no answer has it.
     position,
 
     pub const Physical = struct { id: ColumnId, wants: Wants = .value };

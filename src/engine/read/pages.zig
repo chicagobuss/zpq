@@ -65,7 +65,8 @@ pub fn ruledOut(
     return a.dupe(Range, out.items[0..n]);
 }
 
-/// The rows between those that are wanted by their places. `first` is the place of the first of the row group's `rows`.
+/// The rows between those that are wanted by their places, which ascend and are all different. `first` is the place of
+/// the first of the row group's `rows`.
 pub fn between(a: A, wanted: []const i64, first: i64, rows: usize) ![]const Range {
     var out: std.ArrayList(Range) = .empty;
     var from: usize = 0;

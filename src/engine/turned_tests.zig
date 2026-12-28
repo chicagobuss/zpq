@@ -204,7 +204,7 @@ test "turned joins: none is tried where that could take much longer than the usu
     const a = arena.allocator();
     var large: [2][15000]i64 = undefined;
     for (&large[0], &large[1], 1..) |*key, *value, i| {
-        key.* = @intCast(i *% 0x9E3779B97F4A7C15 >> 1); // the writer can't pack these
+        key.* = @intCast(@as(u64, i) *% 0x9E3779B97F4A7C15 >> 1); // the writer can't pack these
         value.* = @intCast(i % 5000 + 1);
     }
     const all = try tables(a, 1100) ++ [_]files.Table{.{ .name = "w", .k = &large[0], .v = &large[1] }};

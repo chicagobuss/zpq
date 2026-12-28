@@ -67,6 +67,7 @@ pub fn running(comptime Shared: type, shared: *Shared) c.RunningStep {
         .deinit = Of.deinit,
         .seen = if (@hasField(Shared, "counted")) shared.counted else &.{},
         .can_run_ahead = @hasDecl(Shared, "can_run_ahead") and Shared.can_run_ahead,
+        .coming = if (@hasField(Shared, "coming")) &shared.coming else null,
     };
 }
 

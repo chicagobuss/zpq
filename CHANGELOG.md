@@ -26,6 +26,9 @@
 - `regexp_replace`, `regexp_extract` and `regexp_matches` with a pattern like `^https?://([^/]+)/.*$` take less time.
 - `GROUP BY` takes much less time where a file is sorted by the key, as TPC-H's `lineitem` is by `l_orderkey`. If `HAVING`
   leaves few of these groups, it also takes much less memory.
+- A query for the largest groups, such as `GROUP BY id ORDER BY count(*) DESC, id LIMIT 10`, can take much less time
+  where the footers rule out most row groups and zpq has little memory. It no longer reads those that are left twice
+  only because the groups of the whole file wouldn't fit into the memory.
 - `MIN` and `MAX` of longer texts take less time if there are many groups.
 - `count(DISTINCT x)` within many groups takes less time if the rows are numbers or short texts, and less time and memory
   if one key, for example NULL, makes up a large part of the rows.

@@ -332,7 +332,8 @@ const RunningAttempt = struct {
             const plain = last and a.handsOnAll(spec.into);
             const own = if (plain) if (a.sink.keep) |keep| try keep(a.sink.ctx, a.lease(null), a.workers) else null else null;
             defer if (own) |it| it.step.deinit(it.step.ctx);
-            const keeper = if (own) |it| it.step else try a.start(spec.into);
+            var keeper = if (own) |it| it.step else try a.start(spec.into);
+            if (spec.arms.len > 1) keeper.coming = null; // no reader knows how many rows there are in all
             const encoder = if (plain and own == null) try a.encoding() else null;
             defer if (encoder) |step| step.deinit(step.ctx);
             const both = [_]c.RunningStep{ encoder orelse keeper, keeper };
@@ -421,6 +422,7 @@ const RunningAttempt = struct {
         };
         defer reader.deinit();
         defer reader.close();
+        if (ends[ends.len - 1].coming) |coming| coming.* = reader.rows;
         var shared: RunningArm = .{
             .reader = reader,
             .read = switch (a.spec.steps[spec.read.index()].op) {

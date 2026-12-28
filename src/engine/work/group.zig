@@ -501,6 +501,8 @@ const Group = struct {
     shares: []Part = &.{},
     /// Where rows find their groups by the row before them, if they may: see `runs.zig`.
     stretches: ?runs_of.Stretches = null,
+    /// `Reader.rows`, which can be far fewer than the plan's `size` says.
+    coming: u64 = std.math.maxInt(u64),
     /// What the bits of the shares' groups may still take.
     bits_room: distinct.Room = .{},
     /// Whether any worker has added to the shares before the drain.
@@ -1121,7 +1123,11 @@ const Group = struct {
             const saved = @as(u128, made) * (groups - w.stay(few, read, all)) / @max(1, groups);
             if (saved *| coming / @max(1, groups) > @as(u128, own) * read_again) return true;
             const in_all = groupsIn(all, read, groups, before.read, before.made);
-            return @as(u128, made) * in_all / @max(1, groups) > s.lease.bytes / 2;
+            if (@as(u128, made) * in_all / @max(1, groups) <= s.lease.bytes / 2) return false;
+            // If footers leave far fewer rows, all their groups may take next to nothing. An eighth isn't worth another
+            // read, and with more than that it can still turn out that few of them were needed.
+            const to_come = groupsIn(@min(all, s.coming), read, groups, before.read, before.made);
+            return @as(u128, made) * to_come / @max(1, groups) > s.lease.bytes / 8;
         }
 
         /// How many of its own groups would be made again if the rows are read twice, as far as `read` of `all` rows can

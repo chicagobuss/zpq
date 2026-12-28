@@ -1801,6 +1801,9 @@ pub const Reader = struct {
     /// Only from a reader that made several segments of a row group: for each
     /// segment, how many row groups of all files come before the one it is of.
     groups_before: []const u64 = &.{},
+    /// No more rows than this are to be read. Those of row groups that a footer or a Bloom filter rules out don't
+    /// count.
+    rows: u64 = std.math.maxInt(u64),
     /// More pumps than this would find nothing to do. Not a promise either: with fewer than a read could use, or with
     /// none, the workers fetch for themselves, and it takes longer.
     pumps: usize = std.math.maxInt(usize),
@@ -2056,6 +2059,8 @@ pub const RunningStep = struct {
     /// As keeper, permits later segments to finish arbitrarily far ahead of the oldest active one.
     /// It needs no storage proportional to that gap. Assignment stays consecutive, increasing per worker.
     can_run_ahead: bool = false,
+    /// Where a keeper wants to have `Reader.rows`, if it does. It is there before the first row comes.
+    coming: ?*u64 = null,
 };
 /// One worker's state in one step.
 pub const StepWorker = struct {

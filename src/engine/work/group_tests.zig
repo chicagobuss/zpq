@@ -1166,6 +1166,7 @@ test "rows aren't read twice if the counts can leave out too few of the groups" 
         wanted: usize = 20,
         alone: bool = false,
         rows: u64 = all,
+        coming: u64 = std.math.maxInt(u64),
         twice: bool,
     }{
         .{ .each = .{ 1, 1 }, .twice = false },
@@ -1178,6 +1179,12 @@ test "rows aren't read twice if the counts can leave out too few of the groups" 
         .{ .each = .{ 3, 2 }, .twice = true },
         // But not if nearly all groups are there once it is asked.
         .{ .each = .{ 3, 2 }, .rows = 1000, .twice = false },
+        // Whether it takes less time goes by all rows of the files, however few of them are to be read.
+        .{ .each = .{ 3, 2 }, .coming = 500, .twice = true },
+        // The groups of so many rows don't fit into the memory. Those of the rows to be read may take little of it.
+        .{ .each = .{ 1, 1 }, .rows = 100 * all, .twice = true },
+        .{ .each = .{ 1, 1 }, .rows = 100 * all, .coming = all, .twice = true },
+        .{ .each = .{ 1, 1 }, .rows = 100 * all, .coming = all / 4, .twice = false },
         // Of those with a single row only the first ones are made.
         .{ .each = .{ 1, 1 }, .alone = true, .twice = true },
         .{ .each = .{ 2, 2 }, .alone = true, .twice = false },
@@ -1194,7 +1201,7 @@ test "rows aren't read twice if the counts can leave out too few of the groups" 
                 .keys = &.{.of(0)},
                 .totals = &.{.{ .keep = .count }},
                 .answers = &.{.{ .of = 0, .as = .itself }},
-                .few = .{ .rows = 0, .total = 0, .wanted = case.wanted, .alone = case.alone },
+                .few = .{ .rows = 999, .total = 0, .wanted = case.wanted, .alone = case.alone },
                 .size = .{ .rows = case.rows, .segments = 1 },
             } },
         }, &.{}, .{ .allocator = t.allocator, .bytes = 1 << 30 }, 1, evaluator, .{
@@ -1203,6 +1210,7 @@ test "rows aren't read twice if the counts can leave out too few of the groups" 
             .cache = 32 << 10,
         });
         defer st.deinit(st.ctx);
+        st.coming.?.* = case.coming;
         const w = st.worker(st.ctx, 0);
         var key: usize = 0;
         var left: usize = if (case.first > 0) case.most else case.each[0];

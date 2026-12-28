@@ -331,6 +331,7 @@ test "engine read: a reader says after how many row groups a LIMIT may be met, t
             defer r.deinit();
             defer r.close();
             try t.expectEqual(if (promising) |m| C.Reader.Promising{ .segments = m } else null, r.promising);
+            try t.expectEqual(@as(u64, if (cuts.len > 0) 3500 else 4000), r.rows);
             // It is a hint: all of them can still be read.
             for (0..8) |n| {
                 try t.expect(try r.segment(0, n));

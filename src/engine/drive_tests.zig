@@ -114,6 +114,8 @@ const Disk = struct {
     promising: ?c.Reader.Promising = null,
     /// How many pumps it says can have something to do, and how many ran.
     pumps: usize = none,
+    /// How many rows it says are to be read.
+    rows: u64 = none,
     pumped: std.atomic.Value(u32) = .init(0),
     /// Supply a `rest` callback on the reader vtable (best-first top-N readers).
     with_rest: bool = false,
@@ -162,7 +164,14 @@ const Disk = struct {
             &with_pump
         else
             &without;
-        return .{ .ctx = input, .vtable = vtable, .promising = disk.promising, .groups_before = disk.groups_before, .pumps = disk.pumps };
+        return .{
+            .ctx = input,
+            .vtable = vtable,
+            .promising = disk.promising,
+            .groups_before = disk.groups_before,
+            .rows = disk.rows,
+            .pumps = disk.pumps,
+        };
     }
 
     const Slow = struct { segment: usize, others: usize, patience: usize = 2000 };
@@ -370,6 +379,8 @@ pub const Bench = struct {
     stopped: ?c.Stopped = null,
     /// What the group step was lent, by attempt.
     lent: [2]c.Lease = undefined,
+    /// What it knew in the end of `RunningStep.coming`.
+    coming: u64 = 0,
     out: Out = .{},
     /// Where the rows go instead of `out`.
     sink: ?c.Sink = null,
@@ -631,6 +642,7 @@ const Sum = struct {
     fails: bool,
     /// Seal the sum as the only key of a table, not as a group.
     table: bool,
+    coming: u64 = none,
     handed_in: std.atomic.Value(u32) = .init(0),
     total: [1]i64 = .{0},
     column: [1]c.Column = undefined,
@@ -675,6 +687,7 @@ const Sum = struct {
         return stage.running(Sum, s);
     }
     pub fn seal(s: *Sum) !c.Outcome {
+        s.bench.coming = s.coming;
         s.column = .{.{ .data = .{ .int = &s.total } }};
         const keys: c.KeySet = .{ .keys = .{ .int = &s.total } };
         if (s.table) return .{ .sealed = .{ .keys = .{ .index = s, .key_set = keys } } };
@@ -1820,6 +1833,16 @@ test "nobody waits for a worker that never started, nor for one that has failed"
         var bench: Bench = .{ .disk = .{ .files = &.{&.{ &.{ rowsOf(&.{1}), .damage }, &.{rowsOf(&.{2})} }} }, .sink = sink.sink() };
         try std.testing.expectError(error.DamagedPage, bench.run(&.{attemptOf(handed_out, 3, &.{})}));
     };
+}
+
+test "a keeper hears how many rows are to be read, if all come from one arm" {
+    const both: Shape = &.{ .{ .arms = both_files[0].arms, .into = .of(6) }, summed[1] };
+    for ([_]struct { Shape, u64 }{ .{ summed, 12 }, .{ both, none } }) |case| {
+        var bench: Bench = .{ .disk = .{ .files = &.{ numbers, numbers }, .rows = 12 } };
+        defer bench.out.rows.deinit(std.testing.allocator);
+        try bench.run(&.{attemptOf(case[0], 2, &.{})});
+        try std.testing.expectEqual(case[1], bench.coming);
+    }
 }
 
 test "a keeper with can_run_ahead lets workers pass a slow head, keeps rest/promising bounded, and earliest error wins" {

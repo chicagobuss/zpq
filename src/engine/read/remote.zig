@@ -1260,5 +1260,5 @@ pub fn open(
     const promising: ?C.Reader.Promising = if (promising_mark) |m| .{ .segments = m } else null;
     if (promising) |p| r.ahead = p.mark();
     const vtable = if (r.visits == null) &Remote.vtable else &Remote.best_first;
-    return .{ .ctx = r, .vtable = vtable, .promising = promising, .pumps = r.pumps() };
+    return .{ .ctx = r, .vtable = vtable, .promising = promising, .rows = before, .pumps = r.pumps() };
 }

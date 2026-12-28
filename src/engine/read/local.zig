@@ -967,5 +967,5 @@ pub fn open(
     for (r.workers) |*w| w.tiles.passes = .{ .ctx = w, .call = Worker.passes };
     if (lent.lookups.len > 0) for (r.workers, lent.lookups) |*w, own| try w.tiles.lend(own, lent.before);
     const vtable = if (r.visits == null) &Local.vtable else &Local.best_first;
-    return .{ .ctx = r, .vtable = vtable, .promising = promising, .groups_before = r.groups_before };
+    return .{ .ctx = r, .vtable = vtable, .promising = promising, .groups_before = r.groups_before, .rows = before };
 }

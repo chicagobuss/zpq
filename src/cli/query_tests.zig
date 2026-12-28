@@ -5828,7 +5828,7 @@ test "engine cli: -o to S3 and Azure writes atomically, matches local bytes acro
 
         // 2d. Refusals: text format to remote URL -> BadArgs; ?snapshot= on -o -> BadOutputUrl; damaged SAS -> DamagedAzureSas.
         {
-            var tr: engine.Transport = .{ .gpa = a, .io = io, .env = az_key_env };
+            var tr: engine.Transport = .{ .gpa = a, .io = io, .env = zpq.core.system.testEnv(&az_key_env_lines) };
             defer tr.deinit();
             var dg: zpq.core.diag.Diag = .{};
             try t.expectError(error.BadArgs, run(a, io, .{
@@ -5885,7 +5885,7 @@ test "engine cli: -o to S3 and Azure writes atomically, matches local bytes acro
                 fake.expected_sas = slash_sas;
                 const dst_url = try std.fmt.allocPrint(a, "{s}?{s}", .{ sc.base, slash_sas });
                 defer a.free(dst_url);
-                var tr_s: engine.Transport = .{ .gpa = a, .io = io, .env = az_sas_env };
+                var tr_s: engine.Transport = .{ .gpa = a, .io = io, .env = zpq.core.system.testEnv(&az_sas_env_lines) };
                 defer tr_s.deinit();
                 var dg_s: zpq.core.diag.Diag = .{};
                 try run(a, io, .{
@@ -5923,15 +5923,17 @@ test "engine cli: -o to S3 and Azure writes atomically, matches local bytes acro
 
             // 2e. InputOutputSame: direct, join, CTE, UNION arm, and cross-scheme Azure URLs are refused,
             // while historical ?snapshot= inputs targeting the live blob are allowed.
-            try t.expectError(error.InputOutputSame, engine.output_remote.checkNotInput(a, az_key_env, "s3://bkt/a.parquet", &.{"s3://bkt/a.parquet"}));
-            try t.expectError(error.InputOutputSame, engine.output_remote.checkNotInput(a, az_key_env, "s3://bkt/dir/b.parquet", &.{ "s3://bkt/dir/a.parquet", "s3://bkt/dir/b.parquet" }));
+            const az_key_env_2e = zpq.core.system.testEnv(&az_key_env_lines);
+            tr.env = az_key_env_2e;
+            try t.expectError(error.InputOutputSame, engine.output_remote.checkNotInput(a, az_key_env_2e, "s3://bkt/a.parquet", &.{"s3://bkt/a.parquet"}));
+            try t.expectError(error.InputOutputSame, engine.output_remote.checkNotInput(a, az_key_env_2e, "s3://bkt/dir/b.parquet", &.{ "s3://bkt/dir/a.parquet", "s3://bkt/dir/b.parquet" }));
             try t.expectError(
                 error.InputOutputSame,
-                engine.output_remote.checkNotInput(a, az_key_env, "az://ctr/single.parquet", &.{"https://testacct.blob.core.windows.net/ctr/single.parquet?" ++ sas}),
+                engine.output_remote.checkNotInput(a, az_key_env_2e, "az://ctr/single.parquet", &.{"https://testacct.blob.core.windows.net/ctr/single.parquet?" ++ sas}),
             );
             try engine.output_remote.checkNotInput(
                 a,
-                az_key_env,
+                az_key_env_2e,
                 "az://ctr/single.parquet",
                 &.{"https://testacct.blob.core.windows.net/ctr/single.parquet?snapshot=2024-01-01T00:00:00.0000000Z"},
             );

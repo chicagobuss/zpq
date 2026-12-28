@@ -978,6 +978,7 @@ test "acquire reuses a connection idle for less than the timeout and closes one 
 }
 
 test "acquire closes an idle connection whose receive buffer is past the limit" {
+    if (@import("builtin").os.tag == .windows) return; // the size is only known elsewhere
     const io = testing.io;
     const a = try TestListener.open();
     defer a.close();

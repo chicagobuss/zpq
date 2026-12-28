@@ -1667,8 +1667,10 @@ const Planner = struct {
 
     /// See `GroupPlan.having`.
     fn askedOf(p: *Planner, id: c.RelationId, plan: *const c.GroupPlan) ?c.ProgramId {
+        // Only where a failed proof leads to an attempt that keeps all groups, so no query begins again twice for this. The
+        // ones that turn joins round lead to others that may leave some out.
         const quicker = if (p.bound.quicker) |root| p.root == root else false;
-        if (!p.tries and p.turns == .no and !quicker or p.readers[id.index()] != 1) return null;
+        if (!p.tries and !quicker or p.readers[id.index()] != 1) return null;
         for (plan.answers) |answer| {
             const plain = switch (plan.totals[answer.of].keep) {
                 .count, .int, .double, .min_int, .max_int, .min_double, .max_double => true,

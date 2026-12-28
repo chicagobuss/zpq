@@ -11,12 +11,16 @@ pub fn check(attempts: []const c.Attempt, programs: *const Programs) void {
             "invalid plan in attempt {d}, step {d} ({t}), producer {?d}: {t}",
             .{ i, v.reader.index(), attempt.steps[v.reader.index()].op, v.producer, err },
         );
-        for (attempt.steps) |step| if (step.op == .group and step.op.group.having != null) {
-            for (attempt.edges) |edge| {
-                if (edge.reason == .proof) break;
-            } else std.debug.panic("attempt {d} leaves groups out and has nowhere to go if one comes back", .{i});
-        };
+        if (leavesGroupsOut(attempt)) for (attempt.edges) |edge| {
+            if (edge.reason == .proof and !leavesGroupsOut(&attempts[edge.target])) break;
+        } else std.debug.panic("if a group comes back that attempt {d} left out, no other one keeps them all", .{i});
     }
+}
+
+fn leavesGroupsOut(attempt: *const c.Attempt) bool {
+    return for (attempt.steps) |step| {
+        if (step.op == .group and step.op.group.having != null) break true;
+    } else false;
 }
 
 /// Whether a read that asks for a `c.Counted` may do so with these steps and this keeper after it. Nothing may depend on

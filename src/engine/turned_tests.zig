@@ -153,6 +153,9 @@ test "turned joins: what is held can itself be joined, and its reads can ask for
         },
         .{ .sql = "SELECT n, count(*) AS r FROM (SELECT h.v, count(m.k) AS n FROM $h LEFT JOIN $m ON m.k = h.v AND m.v <> 3 " ++
             "GROUP BY h.v) x GROUP BY n ORDER BY r DESC, n DESC" },
+        // Groups that HAVING leaves out go early, but not in the attempts that turn joins (`plan_check`).
+        .{ .sql = "SELECT h.v FROM $h WHERE h.k IN (SELECT k FROM $s GROUP BY k HAVING sum(v) > 2) " ++
+            "AND EXISTS (SELECT 1 FROM $m WHERE m.k = h.k AND m.v <> h.k)" },
     }) |case| try check(a, &all, case);
 }
 

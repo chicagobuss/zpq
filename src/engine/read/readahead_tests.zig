@@ -116,7 +116,7 @@ test "engine read: the kernel is told of chunks that aren't in memory, and of no
     if (page != 4 << 10 or !try leaveMemory(path)) return;
     const file = try fs.mapFile(path);
     defer file.unmap();
-    var c: Coming = try .init(a, 4, 1);
+    var c: Coming = try .init(a, 6, 1);
     c.disk.store(1 << 32 | 1, .monotonic); // a page at once, and one that waits
     _ = c.begin(0);
     const look = c.look().?;
@@ -141,8 +141,13 @@ test "engine read: the kernel is told of chunks that aren't in memory, and of no
     // Nor is one that was told of and hasn't come yet when its row group begins. Each is at a place that nobody has read.
     for ([_]bool{ true, false }, [_]usize{ 4 << 20, 8 << 20 }) |again, away| {
         const other = [_]@TypeOf(spans[0]){.{ .start = middle + away, .len = page, .decides = true }};
-        try t.expect(c.now(file, &other, .deciding, again));
+        const n: usize = if (again) 4 else 5;
+        try t.expect(c.now(n, file, &other, .deciding, again));
         try t.expectEqual(@intFromBool(!again), counts.take(.told_ahead));
+        // Once is enough, whoever comes next.
+        _ = counts.take(.bytes_told);
+        try t.expect(c.now(n, file, &other, .deciding, again));
+        try t.expectEqual(0, counts.take(.bytes_told));
     }
 }
 
@@ -154,10 +159,11 @@ test "engine read: a dictionary that rules out a row group is all that is read o
     const io = std.Io.Threaded.global_single_threaded.io();
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    // Six row groups of 40,000 rows. Their footers all allow every value from 0 to 999, and each has a tenth of those.
+    // Six row groups. Their footers all allow every value from 0 to 99,999, and each has a tenth of those. The
+    // dictionaries are about a quarter of their chunks.
     const c = @import("../contract.zig");
     const writes = @import("../query.zig").parquet;
-    const n = 40_000;
+    const n = 120_000;
     const tile = c.Lease.most_rows;
     const keys = try a.alloc(i64, n);
     const others = try a.alloc(i64, n);
@@ -168,7 +174,8 @@ test "engine read: a dictionary that rules out a row group is all that is read o
     var prng: std.Random.DefaultPrng = .init(3);
     for (0..6) |group| {
         for (keys, others, 0..) |*key, *other, i| {
-            key.* = if (i < 2) @intCast(999 * i) else @intCast(prng.random().uintLessThan(usize, 99) * 10 + group + 1);
+            const some = prng.random().uintLessThan(usize, 9_990) * 10 + group + 1;
+            key.* = @intCast(if (i < 2) 99_999 * i else some);
             other.* = prng.random().int(i64);
         }
         var from: usize = 0;
@@ -185,7 +192,7 @@ test "engine read: a dictionary that rules out a row group is all that is read o
     for ([_]usize{ 1, 3 }) |workers| {
         var told: [2]usize = undefined;
         // One row group has some of the first, and all have some of the second. No Bloom filter knows of a range.
-        for (&told, [_][]const u8{ "k BETWEEN 16 AND 19", "k BETWEEN 15 AND 999" }) |*bytes, where| {
+        for (&told, [_][]const u8{ "k BETWEEN 16 AND 19", "k BETWEEN 15 AND 99999" }) |*bytes, where| {
             const sql = try std.fmt.allocPrint(a, "SELECT count(*) AS n, sum(v) AS s FROM '{s}' WHERE {s}", .{ path, where });
             const want = try answer(a, sql, workers);
             try t.expect(try leaveMemory(path));
@@ -195,7 +202,7 @@ test "engine read: a dictionary that rules out a row group is all that is read o
         }
         errdefer std.debug.print("{d} workers, {d} and {d} bytes\n", .{ workers, told[0], told[1] });
         // A sixth of the file, and the dictionaries of the other row groups.
-        try t.expect(told[0] * 5 < told[1]);
+        try t.expect(told[0] * 4 < told[1]);
     }
 }
 
@@ -212,8 +219,8 @@ test "engine read: what the kernel was told of is given back, whoever comes firs
     look.pass();
     try t.expectEqual(null, look.segment());
     look.done();
-    c.early[3].store(100, .monotonic);
-    c.ahead.store(100, .monotonic);
+    c.early[3].store(64 << 10, .monotonic);
+    c.ahead.store(64 << 10, .monotonic);
     try t.expect(c.begin(3));
     try t.expectEqual(0, c.ahead.load(.monotonic));
     // The others are passed over, and four may be ahead.
@@ -327,7 +334,7 @@ test "engine read: the disk is asked for all page headers before the first of th
     try t.expectEqual(5 * 3, counts.take(.header_told));
 }
 
-test "engine read: the first rows that pass tell of the other chunks, but not in a large row group" {
+test "engine read: rows that pass tell of the other chunks, in a large row group from the second tile on" {
     if (comptime test_skip.lacks(.linux)) return test_skip.skipNeeding(.linux, "madvise and mincore residency");
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
@@ -339,8 +346,8 @@ test "engine read: the first rows that pass tell of the other chunks, but not in
     const writes = @import("../query.zig").parquet;
     const tile = c.Lease.most_rows;
     // How many tiles the only row group has, and of how many chunks the kernel is told: that of `k`, and that of `v`.
-    // Five rows pass, all in the first tile.
-    for ([_]usize{ 1, 20 }, [_]usize{ 2, 1 }) |tiles, chunks| {
+    // Five rows pass in the first tile, and in another one.
+    for ([_]usize{ 1, 20, 20 }, [_]usize{ 0, 0, 10 }, [_]usize{ 2, 1, 2 }) |tiles, other_tile, chunks| {
         const n = tiles * tile;
         const ps = try writes.ParquetSink.init(a, &.{ .{ .name = "k", .meaning = .int64 }, .{ .name = "v", .meaning = .int64 } }, null);
         defer ps.deinit();
@@ -351,7 +358,7 @@ test "engine read: the first rows that pass tell of the other chunks, but not in
         const others = try a.alloc(i64, tile);
         for (0..tiles) |nth| {
             for (keys, others, nth * tile..) |*key, *other, i| {
-                key.* = if (i < 5) 1 else @intCast(prng.random().int(u40) | 1 << 30);
+                key.* = if (i < 5 or i -% other_tile * tile < 5) 1 else @intCast(prng.random().int(u40) | 1 << 30);
                 other.* = prng.random().int(i64);
             }
             try out.write(out.ctx, .{ .tile = .{ .len = tile, .columns = &.{ .{ .data = .{ .int = keys } }, .{ .data = .{ .int = others } } } } });

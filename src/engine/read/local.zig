@@ -171,10 +171,29 @@ const Piece = struct {
         from: usize,
         /// Null for the last one.
         to: ?usize,
+        /// How many pieces of it come before this one.
+        nth: usize,
+        all: *All,
+    };
+
+    /// What the pieces of a row group share.
+    const All = struct {
         /// What whoever is in one of them has found of the whole row group.
-        found: *std.atomic.Value(Found),
+        found: std.atomic.Value(Found) = .init(.nothing_yet),
         /// How many of them somebody has still to come to the end of.
-        open: *std.atomic.Value(usize),
+        open: std.atomic.Value(usize),
+        tally: Tally = .{},
+    };
+
+    /// How many rows of a row group have been looked at so far, and how many of them were in tiles with rows that are
+    /// wanted.
+    const Tally = struct {
+        seen: std.atomic.Value(usize) = .init(0),
+        left: std.atomic.Value(usize) = .init(0),
+
+        fn mostStay(t: *const Tally) bool {
+            return 2 * t.left.load(.monotonic) >= t.seen.load(.monotonic);
+        }
     };
 
     /// No row of a row group is wanted, says its dictionary: `ruled_out` before any was looked at, which doesn't count
@@ -184,6 +203,8 @@ const Piece = struct {
 const Worker = struct {
     scratch: Scratch,
     piece: *const Piece = undefined,
+    /// The first piece of its row group, by which `Coming` knows all of it.
+    first: usize = undefined,
     /// What its footer says of the segment, parsed for as long as it is here. Its arena is always emptied: one that is
     /// only reset may ask for more than anybody needs, which a limit then seems to need too.
     group_arena: Arena,
@@ -201,9 +222,9 @@ const Worker = struct {
     idle: bool = true,
     /// Whether what its rows can have has been handed out already, or can't be.
     offered: bool = false,
-    /// Its tiles so far, those with rows left, and whether the kernel knows of all chunks.
-    seen: usize = 0,
-    left: usize = 0,
+    /// Of a row group that is one piece, or a part of a CSV file.
+    tally: Piece.Tally = .{},
+    /// Whether the kernel knows of all chunks.
     told: bool = false,
     /// Whether the kernel knows only of dictionaries yet, and of nothing else before one of them has left the row group.
     asks: bool = false,
@@ -218,23 +239,40 @@ const Worker = struct {
         c.leaves.store(true, .monotonic);
         w.told = c.stays.load(.monotonic);
         const file = w.piece.file.backing.mapped;
-        _ = c.now(file, w.group.spans, .deciding, false);
-        if (w.told) _ = c.now(file, w.group.spans, .others, false);
+        _ = c.now(w.first, file, w.group.spans, .deciding, false);
+        if (w.told) _ = c.now(w.first, file, w.group.spans, .others, false);
     }
-    /// A tile has rows that are wanted, and is about to read the columns that only those need. If most tiles so far had
-    /// some, the kernel is told of these chunks to their end.
+    /// A tile has rows that are wanted, and is about to read the columns that only those need. The kernel is told of
+    /// these chunks to their end if most tiles so far had some, or if it takes longer to wait for the disk at each tile
+    /// that will have some.
     fn passes(ctx: *anyopaque) void {
         const w: *Worker = @ptrCast(@alignCast(ctx));
         if (w.told) return;
+        const before = w.tallyOf().left.load(.monotonic);
+        const left = before + w.tiles.most;
+        const seen = w.tallyOf().seen.load(.monotonic) + w.tiles.most;
+        const rows = w.group.segment.rows;
         // In a large row group one tile says little about the others.
-        const first = w.left == 0 and w.group.segment.rows > few_tiles * C.Lease.most_rows;
-        if (first or 2 * (w.left + 1) < w.seen + 1) return;
+        if (before == 0 and rows > few_tiles * C.Lease.most_rows) return;
+        if (2 * left >= seen) {
+            w.home.coming.stays.store(true, .monotonic);
+        } else {
+            var bytes: usize = 0;
+            for (w.group.spans) |span| bytes +|= if (span.decides) 0 else span.len;
+            const waits = left / w.tiles.most *| rows / seen;
+            if (waits *| each_wait < bytes) return;
+        }
         w.told = true;
-        _ = w.home.coming.now(w.piece.file.backing.mapped, w.group.spans, .others, false);
+        _ = w.home.coming.now(w.first, w.piece.file.backing.mapped, w.group.spans, .others, false);
     }
+    /// About what a disk reads while somebody waits for a page of it.
+    const each_wait = 1 << 20;
     const few_tiles = 16;
-    fn mostStay(w: *const Worker) bool {
-        return 2 * w.left >= w.seen;
+    fn tallyOf(w: *Worker) *Piece.Tally {
+        return switch (w.piece.format) {
+            .parquet => |*g| if (g.part) |part| &part.all.tally else &w.tally,
+            .csv => &w.tally,
+        };
     }
     fn letGo(w: *Worker) void {
         w.scratch.clear();
@@ -258,8 +296,7 @@ const Worker = struct {
         w.len = 0;
         w.offered = false;
         w.idle = false;
-        w.seen = 0;
-        w.left = 0;
+        w.tally = .{};
     }
     fn release(w: *Worker) void {
         w.scratch.release();
@@ -347,7 +384,7 @@ const Local = struct {
         const stays = w.isAt(g);
         if (!stays) w.letGo();
         w.piece = p;
-        const found: Piece.Found = if (g.part) |part| part.found.load(.acquire) else .nothing_yet;
+        const found: Piece.Found = if (g.part) |part| part.all.found.load(.acquire) else .nothing_yet;
         const nothing = p.nothing or found != .nothing_yet;
         if (nothing) {
             w.letGo();
@@ -372,6 +409,7 @@ const Local = struct {
         }
         // Looking ahead costs the next row groups' footer entries, so it takes a sign that they aren't in memory.
         const again = r.coming.begin(n);
+        w.first = n - if (g.part) |part| part.nth else 0;
         var cold = again;
         if (p.file.backing != .bytes) {
             const file = mappedOf(p);
@@ -379,13 +417,13 @@ const Local = struct {
             w.told = r.coming.stays.load(.monotonic) and !g.goesOn();
             w.asks = !nothing and !stays and r.coming.asksFirst(w.group.spans);
             if (w.asks) {
-                if (r.coming.now(file.?, w.group.spans, .asked, again)) cold = true;
+                if (r.coming.now(w.first, file.?, w.group.spans, .asked, again)) cold = true;
                 w.asks = cold;
                 if (cold) w.told = true; // the others are for `isLeft`
             }
             if (!nothing and !w.asks and !g.goesOn()) {
-                if (r.coming.now(file.?, w.group.spans, .deciding, again)) cold = true;
-                if (w.told and r.coming.now(file.?, w.group.spans, .others, again)) cold = true;
+                if (r.coming.now(w.first, file.?, w.group.spans, .deciding, again)) cold = true;
+                if (w.told and r.coming.now(w.first, file.?, w.group.spans, .others, again)) cold = true;
             }
             if (cold) r.tellAhead(w);
         } else w.told = true;
@@ -436,7 +474,8 @@ const Local = struct {
         w.len = 0;
         const stops = fb.stop or r.closed.load(.acquire);
         if (stops or w.from == w.to) {
-            if (w.seen > 0) r.coming.stays.store(w.mostStay(), .monotonic);
+            const tally = w.tallyOf();
+            if (tally.seen.load(.monotonic) > 0) r.coming.stays.store(tally.mostStay(), .monotonic);
             // The next piece may go on from here.
             if (stops or w.to == w.segment.rows) w.letGo();
             w.scratch.clear();
@@ -460,14 +499,14 @@ const Local = struct {
         // Of several workers that find it at once, the first one counts it.
         const again = step.none and switch (w.piece.format) {
             .parquet => |*g| if (g.part) |part|
-                part.found.swap(if (step.ruled_out) .ruled_out else .none_passes, .acq_rel) == .ruled_out
+                part.all.found.swap(if (step.ruled_out) .ruled_out else .none_passes, .acq_rel) == .ruled_out
             else
                 false,
             .csv => false,
         };
         w.len = step.rows;
-        w.seen += 1;
-        w.left += @intFromBool(step.next != .passed);
+        if (step.next != .passed) _ = w.tallyOf().left.fetchAdd(step.rows, .monotonic);
+        _ = w.tallyOf().seen.fetchAdd(step.rows, .monotonic);
         if (step.ruled_out) r.coming.leaves.store(false, .monotonic);
         if (!again) step.count(r.lent, id);
         return step.next;
@@ -487,7 +526,7 @@ const Local = struct {
         if (p.file.backing != .mapped or w.segment.rows == 0 or r.plan.mode == .raw) return;
         switch (p.format) {
             .parquet => |*g| {
-                if (g.part) |part| if (part.open.fetchSub(1, .acq_rel) != 1) return;
+                if (g.part) |part| if (part.all.open.fetchSub(1, .acq_rel) != 1) return;
                 Coming.over(p.file.backing.mapped, w.group.spans);
             },
             .csv => |lines| {
@@ -656,17 +695,15 @@ const Local = struct {
                 try before.append(a, nth);
                 continue;
             }
-            const found = try a.create(std.atomic.Value(Piece.Found));
-            found.* = .init(.nothing_yet);
-            const left = try a.create(std.atomic.Value(usize));
-            left.* = .init(starts.len + 1);
+            const all_of = try a.create(Piece.All);
+            all_of.* = .{ .open = .init(starts.len + 1) };
             for (0..starts.len + 1) |i| {
                 var one = large.*;
                 one.part = .{
                     .from = if (i == 0) 0 else starts[i - 1],
                     .to = if (i == starts.len) cap else starts[i],
-                    .found = found,
-                    .open = left,
+                    .nth = i,
+                    .all = all_of,
                 };
                 const piece: Piece = .{
                     .file = p.file,
@@ -904,11 +941,9 @@ pub fn open(
             const left = if (none or by_bloom) null else by_footer;
             const part: ?Piece.Part = if (left != null) if (plan.first_rows) |limit| switch (limit) {
                 .exact => |want| if (before < want and want - before < rows) part: {
-                    const found = try a.create(std.atomic.Value(Piece.Found));
-                    found.* = .init(.nothing_yet);
-                    const open_ = try a.create(std.atomic.Value(usize));
-                    open_.* = .init(1);
-                    break :part .{ .from = 0, .to = want - before, .found = found, .open = open_ };
+                    const all = try a.create(Piece.All);
+                    all.* = .{ .open = .init(1) };
+                    break :part .{ .from = 0, .to = want - before, .nth = 0, .all = all };
                 } else null,
                 .about => null,
             } else null else null;

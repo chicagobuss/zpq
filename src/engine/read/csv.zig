@@ -330,7 +330,7 @@ const Surveyor = struct {
             const file = s.look.file orelse return;
             if (!s.coming.pays(file, s.size)) return;
             const again = s.coming.begin(i);
-            if (!s.coming.now(file, &.{s.spanOf(i)}, .deciding, again) and !again) return;
+            if (!s.coming.now(i, file, &.{s.spanOf(i)}, .deciding, again) and !again) return;
             const ahead = s.coming.look() orelse return;
             defer ahead.done();
             while (ahead.segment()) |next| if (!ahead.tell(file, &.{s.spanOf(next)})) return;

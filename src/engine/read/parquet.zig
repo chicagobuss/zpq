@@ -157,7 +157,8 @@ pub const RowGroup = struct {
         return .{ .start = all.start, .len = all.len };
     }
 
-    /// The size of the dictionary page of column `id`, if a cut can be decided by it and it is a small part of the chunk.
+    /// The size of the dictionary page of column `id`, if a cut can be decided by it and enough of the chunk comes
+    /// after it that the disk needn't read then.
     fn asked(g: RowGroup, plan: C.ReadPlan, id: C.ColumnId) usize {
         const cut = for (plan.cuts) |cut| {
             if (cut == .column and cut.column.id == id and !cut.column.keep_null and !cut.column.seen and cut.column.set != .all) break true;
@@ -165,7 +166,7 @@ pub const RowGroup = struct {
         if (g.passed != null or !cut) return 0;
         const cm = &(g.rg.columns.items[id.index()].meta_data orelse return 0);
         const len = g.dictionaryOf(id.index()) orelse return 0;
-        return if (covers(cm) and len <= g.storedOf(id.index()) / 8) len else 0;
+        return if (covers(cm) and g.storedOf(id.index()) - len >= 64 << 10) len else 0;
     }
 
     pub fn size(g: RowGroup) usize {

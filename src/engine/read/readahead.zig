@@ -4,29 +4,31 @@
 //!
 //! A worker that begins a row group tells of its chunks, and then of those of the next ones, for all workers. What is
 //! told and not yet begun stays below what the disk takes at once. Chunks that are only wanted once a row passes the
-//! filter are told of when rows do, and ahead of time while that was so in the row group before. Where a dictionary may
-//! rule out the row group, that is told of first, and the rest once it hasn't. A file that is in
-//! memory costs one question for each chunk, and nobody looks ahead in it. All of it is advice: what isn't told of is
-//! read all the same.
+//! filter are told of when enough rows do, and ahead of time while most did in the row group before. Where a dictionary
+//! may rule out the row group, that is told of first, and the rest once it hasn't. A file that is in memory costs one
+//! question for each chunk, and nobody looks ahead in it. All of it is advice: what isn't told of is read all the same.
 const std = @import("std");
 const builtin = @import("builtin");
 const parquet = @import("parquet.zig");
 const counts = @import("counts.zig");
 const fs = @import("host.zig").Fs;
 const system = @import("../../core/system.zig");
+const io = @import("../../core/blocking.zig").io;
 
 const Coming = @This();
 const Count = std.atomic.Value(usize);
 
 pub const works = builtin.os.tag == .linux;
 
-/// Of each segment, how many bytes were told of before it began. One that has begun has none.
+/// Of each segment, how many bytes were told of before it began, in whole pages. One that has begun has none. The
+/// lowest bits say which of its chunks weren't in memory and were told of, so that nobody does it again. See `Which`.
 early: []Count = &.{},
 /// The segment up to which all have begun or been passed over, and the next one to tell of.
 begun: Count = .init(0),
 next: usize = 0,
-/// Where in the file to go on with `next`, if there was no room for all of it.
+/// Where in the file to go on with `next`, if there was no room for all of it, and with what of it.
 from: usize = 0,
+telling: enum { asked, deciding, all } = .deciding,
 /// Told of, and not yet begun.
 ahead: Count = .init(0),
 workers: usize = 1,
@@ -40,6 +42,7 @@ leaves: std.atomic.Value(bool) = .init(false),
 busy: std.atomic.Value(bool) = .init(false),
 /// What the disk says of itself: asked for with the first chunk that isn't in memory.
 disk: std.atomic.Value(u64) = .init(0),
+asking: std.Io.Mutex = .init,
 
 /// At most this many segments ahead for each worker, and no more than have begun: with a small LIMIT that is one.
 const reach = 2;
@@ -59,7 +62,7 @@ pub fn begin(c: *Coming, n: usize) bool {
 }
 
 fn giveBack(c: *Coming, n: usize) bool {
-    const told = c.early[n].swap(0, .seq_cst);
+    const told = c.early[n].fetchAnd(Which.every, .seq_cst) & ~Which.every;
     if (told > 0) _ = c.ahead.fetchSub(told, .monotonic);
     return told > 0;
 }
@@ -98,11 +101,16 @@ pub const Look = struct {
         defer if (c.begun.load(.seq_cst) > n) {
             _ = c.giveBack(n);
         };
-        const first = c.asksFirst(spans);
-        const all = c.stays.load(.monotonic);
+        const others: @TypeOf(c.telling) = if (c.stays.load(.monotonic)) .all else .deciding;
+        if (c.from == 0) c.telling = if (c.asksFirst(spans)) .asked else others;
         for (spans) |span| {
-            if (if (first) span.asks == 0 else !span.decides and !all) continue;
-            const end = span.start + if (first) span.asks else span.len;
+            const len = switch (c.telling) {
+                .asked => span.asks,
+                .deciding => if (span.decides) span.len else 0,
+                .all => span.len,
+            };
+            if (len == 0) continue;
+            const end = span.start + len;
             if (end <= c.from) continue;
             const start = @max(span.start, c.from);
             if (here(file, start, end)) continue;
@@ -114,6 +122,11 @@ pub const Look = struct {
                 return false;
             }
         }
+        if (c.early[n].load(.monotonic) > Which.every) _ = c.early[n].fetchOr(switch (c.telling) {
+            .asked => Which.asked.bit(),
+            .deciding => Which.deciding.bit(),
+            .all => Which.deciding.bit() | Which.others.bit(),
+        }, .monotonic);
         l.pass();
         return true;
     }
@@ -140,11 +153,11 @@ pub fn asksFirst(c: *const Coming, spans: []const parquet.Span) bool {
     } else false;
 }
 
-/// Tell of a segment that a worker is in: of the dictionaries that are asked first, of the chunks that decide which rows are wanted, or of the others.
-/// Whether one of them wasn't in memory. With `again` it was told of before it began, and what the disk hasn't brought
-/// yet isn't counted a second time.
-pub fn now(c: *Coming, file: fs.Mapped, spans: []const parquet.Span, which: Which, again: bool) bool {
+/// Tell of segment `n`, which a worker is in, unless somebody has. Whether something of it wasn't in memory. With
+/// `again` some of it was told of before it began, and what the disk hasn't brought yet isn't counted a second time.
+pub fn now(c: *Coming, n: usize, file: fs.Mapped, spans: []const parquet.Span, which: Which, again: bool) bool {
     if (!works) return false;
+    if (c.early[n].load(.monotonic) & which.bit() != 0) return true;
     var missing = false;
     for (spans) |span| if (switch (which) {
         .asked => span.asks > 0,
@@ -153,6 +166,7 @@ pub fn now(c: *Coming, file: fs.Mapped, spans: []const parquet.Span, which: Whic
     }) {
         const end = span.start + if (which == .asked) span.asks else span.len;
         if (here(file, span.start, end)) continue;
+        if (!missing and c.early[n].fetchOr(which.bit(), .monotonic) & which.bit() != 0) return true;
         missing = true;
         _ = c.chunk(file, span.start, end, null);
         if (!again) counts.add(.told_ahead);
@@ -160,7 +174,17 @@ pub fn now(c: *Coming, file: fs.Mapped, spans: []const parquet.Span, which: Whic
     return missing;
 }
 
-pub const Which = enum { asked, deciding, others };
+/// The dictionaries that are asked first, the chunks that decide which rows are wanted, or the others.
+pub const Which = enum(u2) {
+    asked,
+    deciding,
+    others,
+
+    const every: usize = 7;
+    fn bit(w: Which) usize {
+        return @as(usize, 1) << @backingInt(w);
+    }
+};
 
 /// A page header that somebody looks at before any chunk is read. The disk is asked for its page of the file alone:
 /// a page fault there would wait, and bring a lot of what is around it.
@@ -244,24 +268,40 @@ fn chunk(c: *Coming, file: fs.Mapped, start: usize, stop: usize, early: ?*Count)
 /// The most that the kernel reads for one call, and how much may wait: what the disk takes at once, and no more than a
 /// quarter of the memory there is, or it would push out what nobody has read yet. For all files as for the first.
 fn limits(c: *Coming, file: fs.Mapped) struct { usize, usize } {
-    const Both = packed struct(u64) { block: u32, window: u32 }; // in units of 4 KiB
-    const known: Both = @bitCast(c.disk.load(.monotonic));
-    if (known.block > 0) return .{ @as(usize, known.block) << 12, @as(usize, known.window) << 12 };
-    var block: usize = fs.default_read_ahead;
-    var window: usize = system.discoverAvailableMemory(null) / 4;
-    if (fs.deviceOf(file.fd, "")) |both| {
-        const dev: [2]u32 = .{ @intCast(both >> 32), @truncate(both) };
-        block = fs.deviceReadAhead(dev);
-        if (fs.deviceQueueBytes(dev)) |queue| window = @min(window, @max(queue, block));
+    var known: Limits = @bitCast(c.disk.load(.monotonic));
+    if (known.block == 0) {
+        // The system opens some twenty files for the answer. All workers come here at once, and one of them asks.
+        c.asking.lockUncancelable(io);
+        defer c.asking.unlock(io);
+        known = @bitCast(c.disk.load(.monotonic));
+        if (known.block == 0) {
+            known = .of(file);
+            c.disk.store(@bitCast(known), .monotonic);
+        }
     }
-    block = std.mem.alignForward(usize, block, std.heap.pageSize());
-    const found: Both = .{
-        .block = std.math.lossyCast(u32, block >> 12),
-        .window = std.math.lossyCast(u32, window >> 12),
-    };
-    c.disk.store(@bitCast(found), .monotonic);
-    return .{ block, window };
+    return .{ @as(usize, known.block) << 12, @as(usize, known.window) << 12 };
 }
+
+/// In units of 4 KiB.
+const Limits = packed struct(u64) {
+    block: u32,
+    window: u32,
+
+    fn of(file: fs.Mapped) Limits {
+        var block: usize = fs.default_read_ahead;
+        var window: usize = system.discoverAvailableMemory(null) / 4;
+        if (fs.deviceOf(file.fd, "")) |both| {
+            const dev: [2]u32 = .{ @intCast(both >> 32), @truncate(both) };
+            block = fs.deviceReadAhead(dev);
+            if (fs.deviceQueueBytes(dev)) |queue| window = @min(window, @max(queue, block));
+        }
+        block = std.mem.alignForward(usize, block, std.heap.pageSize());
+        return .{
+            .block = std.math.lossyCast(u32, block >> 12),
+            .window = std.math.lossyCast(u32, window >> 12),
+        };
+    }
+};
 
 /// Whether every page of the `len` bytes at file offset `off` (mapped at page-aligned `addr`) is in the page cache:
 /// `cachestat` through `fd`, else `mincore` on the mapping (no descriptor, or a kernel before 6.5).

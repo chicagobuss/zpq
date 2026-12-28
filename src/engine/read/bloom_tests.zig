@@ -276,27 +276,31 @@ test "engine read: a Bloom filter that ends behind its file's pages is no filter
         }
         const file = try tools.refooted(a, bytes, more, meta);
         try tmp.dir.writeFile(t.io, .{ .sub_path = "x.parquet", .data = file });
-        var s3: @import("remote_tests.zig").Fixture = undefined;
-        try s3.serve(local);
-        defer s3.deinit();
-        var az: @import("azure_tests.zig").Fixture = undefined;
-        try az.serve(local);
-        defer az.deinit();
-        const Place = struct { name: []const u8, transport: ?*read.Transport };
-        for ([_]Place{
-            .{ .name = local, .transport = null },
-            .{ .name = "s3://bkt/obj", .transport = &s3.transport },
-            .{ .name = "az://ctr/obj", .transport = &az.transport },
-        }) |place| {
-            errdefer std.debug.print("{s}\n", .{place.name});
-            // The first row group has 16, and none has 4001.
-            for ([_][]const u8{ "id = 16", "id = 4001" }) |where| {
-                const sql = try std.fmt.allocPrint(a, "SELECT id FROM '{s}' WHERE {s}", .{ place.name, where });
-                const want = try answer(a, sql, .{ .workers = 1, .scan_all = true }, place.transport, null);
-                const got = try answer(a, sql, .{ .workers = 1 }, place.transport, null);
-                try t.expectEqualStrings(want.text, got.text);
-                try t.expectEqual(8 - damaged, got.by_bloom);
+        const check = struct {
+            fn run(alloc: std.mem.Allocator, name: []const u8, transport: ?*read.Transport, n_damaged: usize) !void {
+                errdefer std.debug.print("{s}\n", .{name});
+                // The first row group has 16, and none has 4001.
+                for ([_][]const u8{ "id = 16", "id = 4001" }) |where| {
+                    const sql = try std.fmt.allocPrint(alloc, "SELECT id FROM '{s}' WHERE {s}", .{ name, where });
+                    const want = try answer(alloc, sql, .{ .workers = 1, .scan_all = true }, transport, null);
+                    const got = try answer(alloc, sql, .{ .workers = 1 }, transport, null);
+                    try t.expectEqualStrings(want.text, got.text);
+                    try t.expectEqual(8 - n_damaged, got.by_bloom);
+                }
             }
+        }.run;
+        try check(a, local, null, damaged);
+        {
+            var s3: @import("remote_tests.zig").Fixture = undefined;
+            try s3.serve(local);
+            defer s3.deinit();
+            try check(a, "s3://bkt/obj", &s3.transport, damaged);
+        }
+        {
+            var az: @import("azure_tests.zig").Fixture = undefined;
+            try az.serve(local);
+            defer az.deinit();
+            try check(a, "az://ctr/obj", &az.transport, damaged);
         }
     }
 }

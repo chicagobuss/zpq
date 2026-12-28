@@ -134,7 +134,8 @@ class Zpq:
         `preconnect`: open connections to the S3 endpoint now, as the Lambda does during init.
         `max_expression_depth`: how deep a SQL query's expressions may nest, as DuckDB counts them (a whole number
         from 1; default 1000). It lengthens chains (`a + b + ...`) only, and is the context's, not a request's.
-        `keep_memory`: how much freed memory may stay for the next query while none runs (bytes or a size; default 0)."""
+        `keep_memory`: how much freed memory may stay for the next query while none runs (bytes or a size; default
+        256 MiB, or a quarter of `max_memory` if that is less; 0 keeps none)."""
         self._lib = load_library(library)
         opts = {} if max_memory is None else {"max_memory": max_memory}
         if budget_wait_ms is not None:

@@ -39,7 +39,8 @@
 - `zpq fanout` reads up to 16 replies at a time instead of four if the memory limit has room for them. That can take less
   time where the coordinator is far from its workers.
 - On Linux, queries use the memory again that they freed, instead of giving it back to the system and asking for more. In
-  libzpq, the new option `keep_memory` says how much of it may stay for the next query. The default is 0.
+  libzpq, the new option `keep_memory` says how much of it may stay for the next query. The default is 256 MiB, or a
+  quarter of `max_memory` if that is less. 0 keeps nothing between queries.
 
 ## 0.7.0 — 2026-12-27
 

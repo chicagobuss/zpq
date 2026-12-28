@@ -166,7 +166,8 @@ Every output pointer given is cleared before anything else. On a non-OK status `
 - `"max_memory"`: the context's ceiling on its queries' declared budgets (see Memory): bytes, or a size string
   (`"4GB"`). Default: the memory available, the CLI's default budget.
 - `"keep_memory"`: how much of the memory that queries free may stay for the next one while none runs (see
-  [Memory between queries](#memory-between-queries)): bytes, or a size string. At most `max_memory`. Default: 0.
+  [Memory between queries](#memory-between-queries)): bytes, or a size string. At most `max_memory`. Default: 256 MiB,
+  or a quarter of `max_memory` if that is less.
 - `"budget_wait_ms"`: how long a query waits for its memory budget when its request names no `budget_wait_ms`.
   Default: as long as it takes.
 - `"max_expression_depth"`: how deep a SQL query's expressions may nest, as DuckDB counts them (its
@@ -265,10 +266,10 @@ The system clears each page of memory that it hands out, which takes a good part
 query keeps blocks of 1 MiB and more that it frees and uses them again. Together with what it holds, they are never more
 than it held already at its most, so they change neither its budget nor which queries fit.
 
-When the last running query ends, they go back to the system, but for `keep_memory`. In a process that runs one query
-after another, a value of a few hundred megabytes makes many of them faster. It costs that much memory while the process
-is idle, and a small query can then take up to that much more than it would alone. `zpq_close` gives it all back. With
-several contexts in a process, their values add up.
+When the last running query ends, they go back to the system, but for `keep_memory`. That makes many queries faster in a
+process that runs one after another. It costs up to that much memory while the process is idle, and a small query can
+then take up to that much more than it would alone. Set it to 0 in a program that runs a query now and then and needs its
+memory for other things. `zpq_close` gives it all back. With several contexts in a process, their values add up.
 
 The C heap is the host's and keeps memory of its own, which this option doesn't change.
 

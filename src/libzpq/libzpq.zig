@@ -186,7 +186,7 @@ const Parsed = struct {
 };
 
 /// `keep_memory` where the host doesn't say, but never more than a quarter of the ceiling.
-const default_keep_memory: usize = 0;
+const default_keep_memory: usize = 256 << 20;
 
 fn parseOptions(text: []const u8) !Parsed {
     const trimmed = std.mem.trim(u8, text, " \t\r\n");
@@ -579,11 +579,21 @@ test "options: keep_memory is a size, and 0 is one" {
         const text = try std.fmt.bufPrint(&buf, "{{\"keep_memory\": {s}}}", .{bad});
         try testing.expectError(error.BadKeepMemory, parseOptions(text));
     }
-    // Never more than the ceiling.
-    var ctx: ?*Ctx = null;
-    try testing.expectEqual(0, zpq_open("{\"max_memory\": \"64MB\", \"keep_memory\": \"1GB\"}", &ctx, null));
-    defer zpq_close(ctx);
-    try testing.expectEqual(ctx.?.budget.ceiling, ctx.?.keep_memory);
+    // Never more than the ceiling, and where the host doesn't say, no more than a quarter of it.
+    for ([_]struct { [:0]const u8, usize }{
+        .{ "{\"max_memory\": 1000000, \"keep_memory\": 4000000}", 1000000 },
+        .{ "{\"max_memory\": 1000000, \"keep_memory\": 900000}", 900000 },
+        .{ "{\"max_memory\": 1000000, \"keep_memory\": 0}", 0 },
+        .{ "{\"max_memory\": 1000000}", 250000 },
+        .{ "{\"max_memory\": 1073741824}", 256 << 20 },
+        .{ "{\"max_memory\": 8589934592}", 256 << 20 },
+    }) |case| {
+        const options, const keeps = case;
+        var ctx: ?*Ctx = null;
+        try testing.expectEqual(0, zpq_open(options, &ctx, null));
+        defer zpq_close(ctx);
+        try testing.expectEqual(keeps, ctx.?.keep_memory);
+    }
 }
 
 test "what queries free stays for the next as far as the context says, also after errors and with two at once" {
@@ -606,10 +616,13 @@ test "what queries free stays for the next as far as the context says, also afte
         }
     };
     const start = kept();
-    for ([_]usize{ 0, 4 << 20, 64 << 20 }) |most| {
+    for ([_]struct { [:0]const u8, usize }{
+        .{ "{\"max_memory\": 268435456, \"keep_memory\": 0}", 0 },
+        .{ "{\"max_memory\": 268435456, \"keep_memory\": 4194304}", 4 << 20 },
+        .{ "{\"max_memory\": 268435456}", 64 << 20 },
+    }) |case| {
+        const options, const most = case;
         var ctx: ?*Ctx = null;
-        var buf: [96]u8 = undefined;
-        const options = try std.fmt.bufPrintSentinel(&buf, "{{\"max_memory\": \"256MB\", \"keep_memory\": {d}}}", .{most}, 0);
         try testing.expectEqual(0, zpq_open(options, &ctx, null));
         var good: std.atomic.Value(u32) = .init(0);
         for (0..20) |_| {

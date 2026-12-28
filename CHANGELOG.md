@@ -66,6 +66,10 @@
   That takes one round trip more, so zpq only does it where the footers say that it spares 32 MiB or more.
 - Files that have to come from disk can take less time and less reading. Linux hears of more dictionaries before the
   pages they may rule out, and of the other columns as soon as it's clear that most of their pages are needed.
+- zpq reads FLOAT and DOUBLE columns in ALP, an encoding for decimals such as prices and measurements that is new in the
+  Parquet format, which still calls it a preview. Until now such a column was refused by name. Copies keep these pages
+  as they are. zpq doesn't write ALP itself: `UPDATE` refuses to change a value on such a page, and a `SELECT` with `-o`
+  writes a new file in another encoding.
 - Window functions give the same result with any number of workers again. In 0.7.0, with more than one worker, a window
   could take some rows out of the order of the input, and another run could give another result. That changed answers of
   windows without `ORDER BY`, such as `row_number() OVER ()`, `lag(x) OVER ()` or a running `sum(x)`, and of those where

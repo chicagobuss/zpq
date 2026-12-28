@@ -226,6 +226,7 @@ const fixtureNames = [
   'count_certificate_plain',
   'format_repeated',
   'float16_rows',
+  'alp_extended.zstd',
 ];
 const fixtures = {};
 for (const name of fixtureNames) {
@@ -266,6 +267,12 @@ const queries = [
     files: [{ name: 'decimal_exact', bytes: fixtures.decimal_exact.bytes }],
     wasmSql: "SELECT sum(d9) AS s9, sum(d18) AS s18, sum(d38) AS s38, sum(dn) AS sdn FROM 'decimal_exact'",
     nativeSql: `SELECT sum(d9) AS s9, sum(d18) AS s18, sum(d38) AS s38, sum(dn) AS sdn FROM '${fixtures.decimal_exact.path}'`,
+  },
+  {
+    label: 'alp',
+    files: [{ name: 'alp', bytes: fixtures['alp_extended.zstd'].bytes }],
+    wasmSql: "SELECT float_alp_1024 AS f, double_alp_32 AS d FROM 'alp' WHERE double_alp_4096 > 5",
+    nativeSql: `SELECT float_plain AS f, double_plain AS d FROM '${fixtures['alp_extended.zstd'].path}' WHERE double_plain > 5`,
   },
   {
     // Both sides have 32,768 rows (> 16,384 threshold) across 16 row groups to exercise 8-worker join probing and

@@ -18,6 +18,7 @@
 //!       DELTA_BYTE_ARRAY            → []const u8
 //!       RLE                         → BOOLEAN values only (4-byte len prefix)
 //!       BYTE_STREAM_SPLIT           → transpose → PLAIN (numeric + FLBA)
+//!       ALP                         → f32/f64 only
 //!       (others, e.g. BIT_PACKED)   → error.UnsupportedEncoding
 //!
 //! Nullable columns: definition/repetition levels are threaded through
@@ -34,6 +35,7 @@ const plain = @import("encoding/plain.zig");
 const rle_dict = @import("encoding/rle_dict.zig");
 const dbp = @import("encoding/delta_binary_packed.zig");
 const dba = @import("encoding/delta_byte_array.zig");
+const alp = @import("encoding/alp.zig");
 const hybrid_rle = @import("encoding/hybrid_rle.zig");
 
 pub const Error = error{
@@ -92,6 +94,7 @@ fn ActiveDecoder(comptime T: type) type {
         flba: if (bytes) plain.FixedLenByteArrayDecoder else void,
         /// RLE-encoded BOOLEAN values: a bit-width-1 hybrid stream, distinct from PLAIN's bit-packed booleans.
         bool_rle: if (T == bool) hybrid_rle.BooleanRleDecoder else void,
+        alp: if (T == f32 or T == f64) alp.Decoder(T) else void,
     };
 }
 
@@ -1146,6 +1149,7 @@ pub fn ColumnChunkReader(comptime T: type) type {
             switch (self.active) {
                 .rle_dict => {},
                 .plain => if (!fixed) return false,
+                .alp => if (T != f32 and T != f64) unreachable,
                 else => return false,
             }
             try self.holdScratch();
@@ -1155,6 +1159,7 @@ pub fn ColumnChunkReader(comptime T: type) type {
             const passed = switch (self.active) {
                 .rle_dict => |*d| d.indices.skip(present) catch |err| return pageError(err),
                 .plain => |*d| if (comptime fixed) d.skip(present) else unreachable,
+                .alp => |*d| if (T == f32 or T == f64) d.skip(present) else unreachable,
                 else => unreachable,
             };
             if (passed != present) return error.UnexpectedPage;
@@ -1963,7 +1968,8 @@ pub fn ColumnChunkReader(comptime T: type) type {
 
         /// Install the page's value decoder once the version-specific framing has been stripped. `present_count`
         /// is the number of values physically present: V1 pages count nulls in it, V2 pages don't. Only the bit-packed
-        /// PLAIN BOOLEAN stream needs it; the delta byte-array decoders are sized by the page's level count.
+        /// PLAIN BOOLEAN stream needs it, and ALP to check its own count; the delta byte-array decoders are sized by
+        /// the page's level count.
         fn installValues(
             self: *Self,
             encoding: schema.Encoding,
@@ -2004,6 +2010,14 @@ pub fn ColumnChunkReader(comptime T: type) type {
                 },
                 .RLE => try self.installRleBoolean(values_bytes),
                 .BYTE_STREAM_SPLIT => try self.installByteStreamSplit(values_bytes),
+                .ALP => {
+                    if (T != f32 and T != f64) return error.UnsupportedEncoding;
+                    const d = alp.Decoder(T).init(values_bytes, present_count);
+                    self.active = .{ .alp = d catch |err| return switch (err) {
+                        error.UnsupportedEncoding => error.UnsupportedEncoding,
+                        else => error.UnexpectedPage,
+                    } };
+                },
                 else => return error.UnsupportedEncoding,
             }
         }
@@ -2300,6 +2314,58 @@ test "a code past the dictionary's end is reported for a leaf that is read, not 
         _ = passed catch continue;
         if (r.decode(out[0 .. 16 - from])) |_| return error.TestUnexpectedResult else |_| {}
     }
+}
+
+/// Each present value's bits, after passing over `from` rows of the chunk; a NULL is null.
+fn bitsForTest(
+    comptime T: type,
+    arena: std.mem.Allocator,
+    file: []const u8,
+    cm: schema.ColumnMetaData,
+    from: usize,
+) ![]?u64 {
+    const chunk = file[@intCast(cm.data_page_offset)..][0..@intCast(cm.total_compressed_size)];
+    const n = @as(usize, @intCast(cm.num_values)) - from;
+    var r = ColumnChunkReader(T).init(chunk, cm.codec, .{ .max_def = 1, .max_rep = 0 }, arena);
+    try testing.expect(try r.nextPage());
+    var left = from;
+    while (left > 0) {
+        if (r.pageValuesLeft() == 0) try testing.expect(try r.nextPage());
+        const some = @min(left, r.pageValuesLeft());
+        try testing.expect(try r.passLeaves(some));
+        left -= some;
+    }
+    const values = try arena.alloc(T, n);
+    const defs = try arena.alloc(u32, n);
+    try testing.expectEqual(n, try r.decodeWithLevels(values, defs));
+    const out = try arena.alloc(?u64, n);
+    for (out, values, defs) |*o, v, d| o.* = if (d == 0) null else @as(@Int(.unsigned, @bitSizeOf(T)), @bitCast(v));
+    return out;
+}
+
+test "ALP: every column of parquet-testing's file has the bits of its PLAIN column, from any row on" {
+    const file = try readFileSlice("ci/fixtures/parquet/alp_extended.zstd.parquet", testing.allocator);
+    defer testing.allocator.free(file);
+    var meta = try metadata.open(testing.allocator, file);
+    defer meta.deinit(testing.allocator);
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var compared: usize = 0;
+    inline for (.{ f32, f64 }, .{ "float", "double" }) |T, name| for (meta.row_groups.items) |rg| {
+        const plain_column = rg.columns.items[try metadata.resolveColumn(&meta, name ++ "_plain")].meta_data.?;
+        inline for (.{ "32", "1024", "4096" }) |size| {
+            const cm = rg.columns.items[try metadata.resolveColumn(&meta, name ++ "_alp_" ++ size)].meta_data.?;
+            for ([_]usize{ 0, 1, 7, 8, 31, 1023, 1024 }) |from| {
+                if (from >= cm.num_values) continue;
+                _ = arena_state.reset(.retain_capacity);
+                const want = try bitsForTest(T, arena, file, plain_column, from);
+                try testing.expectEqualSlices(?u64, want, try bitsForTest(T, arena, file, cm, from));
+                compared += want.len;
+            }
+        }
+    };
+    try testing.expect(compared > 6 * 9032);
 }
 
 test "PLAIN FIXED_LEN_BYTE_ARRAY decodes the same from V1 and V2 data pages" {
@@ -3014,6 +3080,30 @@ test "regression: the fuzz target bounds a page's claimed size, as production do
     }
 }
 
+/// A V1 page of three DOUBLEs in ALP, one of them an exception.
+fn alpPageForTest(arena: std.mem.Allocator) ![]u8 {
+    const body = try alp.pageForTest(f64, arena, 3, &.{
+        .{ .exponent = 2, .width = 7, .packed_values = &.{ 125, 0, 1 }, .positions = &.{1}, .exceptions = &.{0.1} },
+    });
+    const header = schema.PageHeader{
+        .type = .DATA_PAGE,
+        .uncompressed_page_size = @intCast(body.len),
+        .compressed_page_size = @intCast(body.len),
+        .crc = null,
+        .data_page_header = .{
+            .num_values = 3,
+            .encoding = .ALP,
+            .definition_level_encoding = .RLE,
+            .repetition_level_encoding = .RLE,
+        },
+        .dictionary_page_header = null,
+        .data_page_header_v2 = null,
+    };
+    var w = thrift.Writer.init(arena);
+    try header.write(&w);
+    return std.mem.concat(arena, u8, &.{ w.bytes(), body });
+}
+
 test "fuzz: column chunk bytes decode or fail with an error, never panic" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -3028,6 +3118,7 @@ test "fuzz: column chunk bytes decode or fail with an error, never panic" {
         try flbaPageForTest(arena, false, 2, true, &values),
         try flbaPageForTest(arena, true, 2, true, &values),
         try flbaPageForTest(arena, false, 2, false, &.{ "ab", "cd" }),
+        try alpPageForTest(arena),
     };
     try std.testing.fuzz({}, fuzzChunk, .{ .corpus = &seeds });
 }

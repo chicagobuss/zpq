@@ -1,0 +1,37 @@
+{
+  "fixtures": [
+    {"recipe": "alp", "files": ["alp_v1", "alp_v2", "plain_v1", "plain_v2"]},
+    {"name": "copy_v1", "zpq": ["query", "{fixture:alp_v1}", "-o", "{path}"]},
+    {"name": "copy_v2", "zpq": ["query", "{fixture:alp_v2}", "{fixture:alp_v2}", "-o", "{path}"]},
+    {"name": "updated", "zpq": ["query", "--query", "UPDATE '{fixture:alp_v2}' SET i = -5 WHERE i = 5", "-o", "{path}"]},
+    {"name": "extended", "path": "ci/fixtures/parquet/alp_extended.zstd.parquet"}
+  ],
+  "matrices": [
+    {
+      "vars": {
+        "v": {"v1": {}, "v2": {}},
+        "q": {
+          "rows": {"text": "SELECT * FROM"},
+          "filter": {"text": "SELECT i, price, f FROM", "rest": " WHERE price >= 20000 AND price < 30000"},
+          "late": {"text": "SELECT i, d, fn, dn, wide FROM", "rest": " WHERE price < 1100"},
+          "late-page": {"text": "SELECT i, d, fn, dn, fwide FROM", "rest": " WHERE i >= 3100 AND i < 3120 OR i = 8999"},
+          "null": {"text": "SELECT i, fn, dn FROM", "rest": " WHERE dn IS NULL AND i % 7 = 0"},
+          "same": {"text": "SELECT count(*) AS n, min(same) AS lo, count(none) AS c FROM", "rest": " WHERE same = 2.5"},
+          "bounds": {"text": "SELECT min(price) AS lo, max(price) AS hi, min(wide) AS wlo, max(wide) AS whi, min(fwide) AS flo, max(fwide) AS fhi, count(dn) AS c FROM"},
+          "top": {"text": "SELECT i, price, dn FROM", "rest": " ORDER BY price DESC, i LIMIT 25"}
+        }
+      },
+      "defaults": {"rest": ""},
+      "case": {"id": "alp:${v}:${q}", "fixture": "alp_${v}", "sql": "${text} '{path}'${rest}", "emit": "rows", "axes": [{"jobs": 1}, {"jobs": 3}, {"jobs": 3, "scan_all": true}], "oracle": {"compare": "ordered", "sql": "${text} '{fixture:plain_${v}}'${rest}"}}
+    }
+  ],
+  "cases": [
+    {"id": "alp:copy:v1", "fixture": "copy_v1", "sql": "SELECT i, price, fn, dn FROM '{path}'", "emit": "rows", "axes": [{"jobs": 1}, {"jobs": 3}], "oracle": {"compare": "ordered", "sql": "SELECT i, price, fn, dn FROM '{fixture:plain_v1}'"}},
+    {"id": "alp:copy:v2", "fixture": "copy_v2", "sql": "SELECT i, price, fn, dn FROM '{path}' WHERE price < 2000", "emit": "rows", "axes": [{"jobs": 1}, {"jobs": 3}], "oracle": {"compare": "ordered", "sql": "SELECT i, price, fn, dn FROM read_parquet(['{fixture:plain_v2}', '{fixture:plain_v2}']) WHERE price < 2000"}},
+    {"id": "alp:written", "fixture": "alp_v2", "cli": ["query", "{path}", "--filter", "price < 50000", "-o", "{out}"], "axes": [{"jobs": 1}, {"jobs": 3}], "oracle": {"compare": "written_as", "sql": "SELECT * FROM '{fixture:plain_v2}' WHERE price < 50000"}},
+    {"id": "alp:csv", "fixture": "alp_v1", "cli": ["query", "{path}", "--columns", "i,price", "--filter", "i < 5", "--format", "csv"], "oracle": {"compare": "golden", "golden": "conform/alp-rows.csv"}},
+    {"id": "alp:update:refused", "fixture": "alp_v2", "cli": ["query", "--query", "UPDATE '{path}' SET price = 5 WHERE i = 3", "-o", "{out}"], "refuse": {"error": "exit 2", "diag": "(ALP) cannot be rewritten in place; a SELECT with -o writes a new file instead", "no_output": true}},
+    {"id": "alp:update:beside", "fixture": "updated", "sql": "SELECT i, price, dn FROM '{path}'", "emit": "rows", "axes": [{"jobs": 1}, {"jobs": 3}], "oracle": {"compare": "ordered", "sql": "SELECT CASE WHEN i = 5 THEN -5 ELSE i END AS i, price, dn FROM '{fixture:plain_v2}'"}},
+    {"id": "alp:extended", "fixture": "extended", "sql": "SELECT count(*) AS n FROM '{path}' WHERE float_plain = float_alp_32 AND float_plain = float_alp_1024 AND float_plain = float_alp_4096 AND double_plain = double_alp_32 AND double_plain = double_alp_1024 AND double_plain = double_alp_4096", "axes": [{"jobs": 1}, {"jobs": 3}, {"jobs": 3, "scan_all": true}], "oracle": {"compare": "ordered", "sql": "SELECT 9024 AS n"}}
+  ]
+}

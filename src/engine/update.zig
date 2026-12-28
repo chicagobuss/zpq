@@ -679,7 +679,8 @@ fn editChunk(
         };
         const edited = page_edit.editDataPage(a, chunk, &dict, file, p, local, as.value, page_bounds) catch |err| switch (err) {
             error.UnsupportedPage, error.PadFieldUnreachable => {
-                problem.set("SET {s}: a page of row group {d} ({s}) cannot be rewritten in place", .{
+                problem.set("SET {s}: a page of row group {d} ({s}) cannot be rewritten in place; " ++
+                    "a SELECT with -o writes a new file instead", .{
                     as.name, rgi, if (p.encoding()) |enc| @tagName(enc) else "?",
                 });
                 return error.UpdateRefused;

@@ -30,6 +30,7 @@
   "case_seconds": {
     "agg.json": 7,
     "agg_wide_sum.json": 1,
+    "alp.json": 3,
     "agg_const_decimal.json": 1,
     "avg_decimal.json": 3,
     "bloom.json": 27,

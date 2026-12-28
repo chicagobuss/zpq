@@ -2,7 +2,7 @@
 import argparse
 from pathlib import Path
 
-from . import contracts, corrupt, parquet, scenarios, sparse
+from . import alp, contracts, corrupt, parquet, scenarios, sparse
 
 SCENARIOS = {
     name: getattr(scenarios, name) for name in (
@@ -28,6 +28,7 @@ SCENARIOS['layout'] = contracts.layout
 SCENARIOS['private_decode'] = contracts.private_decode
 SCENARIOS['smoke'] = contracts.smoke
 SCENARIOS['unknown_encodings'] = contracts.unknown_encodings
+SCENARIOS['alp'] = alp.alp
 SCENARIOS['bench'] = scenarios.bench
 SCENARIOS['skspill'] = contracts.skspill
 

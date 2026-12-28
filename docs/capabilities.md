@@ -3,13 +3,17 @@
 What each part of zpq reads, filters, computes, aggregates and writes.
 
 **Read** standard Parquet — V1 + V2 data pages; PLAIN / RLE / RLE_DICTIONARY / DELTA_BINARY_PACKED /
-DELTA_LENGTH_BYTE_ARRAY / DELTA_BYTE_ARRAY / BYTE_STREAM_SPLIT encodings; SNAPPY / ZSTD / GZIP / LZ4_RAW / UNCOMPRESSED
-codecs, plus the deprecated LZ4 codec in each container writers used for it (parquet-mr's Hadoop framing, a bare LZ4
-block, an LZ4 frame); all physical types including FIXED_LEN_BYTE_ARRAY; flat, struct, and LIST/MAP nested schemas.
+DELTA_LENGTH_BYTE_ARRAY / DELTA_BYTE_ARRAY / BYTE_STREAM_SPLIT / ALP encodings; SNAPPY / ZSTD / GZIP / LZ4_RAW /
+UNCOMPRESSED codecs, plus the deprecated LZ4 codec in each container writers used for it (parquet-mr's Hadoop framing,
+a bare LZ4 block, an LZ4 frame); all physical types including FIXED_LEN_BYTE_ARRAY; flat, struct, and LIST/MAP nested
+schemas.
 Row output and filters refuse repeated columns (LIST, MAP, legacy REPEATED); copies keep them. Bytes print losslessly:
 text when UTF-8, else `{"base64":...}`; UUIDs and INTERVALs in their own forms
 ([docs/binary-output.md](binary-output.md)).
 Encrypted Parquet is refused: zpq does not decrypt.
+ALP, for FLOAT and DOUBLE, is new in the Parquet format, which still calls it a preview. zpq reads it, and a copy that
+keeps a file's pages keeps them in ALP. It never encodes values in ALP itself: columns it writes anew get another
+encoding.
 
 Read Parquet locally, on S3 or on Azure Blob Storage. [CSV input](csv.md) is local only, and zpq does not read standard
 input. The same SELECT can read both formats; every SELECT needs a FROM. NDJSON (JSONL) is an output format.
@@ -652,7 +656,7 @@ groups while it stays within the row target and the byte target, counted as the 
 `total_uncompressed_size` (pages plus headers). This encoded accounting differs from the reencoder's PLAIN value
 accounting above. A source group already at target, or one its neighbours can't join within it (DuckDB's
 122,880-row groups), copies whole. Dictionary entries are interned
-and only nonidentity dictionary index streams are remapped; existing PLAIN, DELTA and BYTE_STREAM_SPLIT pages stay
+and only nonidentity dictionary index streams are remapped; existing PLAIN, DELTA, BYTE_STREAM_SPLIT and ALP pages stay
 encoded. The explicit memory limit applies the same one-sixteenth byte cap as reencoding, using encoded bytes here.
 Different codecs, unsupported chunk shapes, dictionary-page overflow or insufficient merge working memory can end
 a run early; the whole-group copy remains available. Compatible carried Bloom filters are unioned; incomplete or
@@ -741,8 +745,8 @@ keeping its mode, and refused if the file changed while it ran; `-o` writes it e
   nothing.
 - Refused, exit 2, naming the reason: a name in `WHERE` that a `SELECT` from the file takes for another column, repeated
   (LIST/MAP) columns, INT96 and FLOAT16 columns, encrypted files (exit 1 if the footer itself isn't encrypted), remote
-  targets (S3 or Azure), `-o -`, `SET required_col = NULL`, duplicate `SET` columns, a page zpq cannot rewrite exactly,
-  STRUCT fields (a leaf under a group), a value outside an 8- or 16-bit
+  targets (S3 or Azure), `-o -`, `SET required_col = NULL`, duplicate `SET` columns, a page zpq cannot rewrite exactly
+  (in ALP, for example), STRUCT fields (a leaf under a group), a value outside an 8- or 16-bit
   integer type's range, a glob, a second UPDATE of the same file while one runs, and the options that shape a result: `--format`, `--limit`,
   `--explain`, `--codec`, `--bloom-filter` and the profile options (`--select`, `--filter` and `--aggregate` cannot
   join `--query` at all). The options an UPDATE uses are `-o`, `--fsync`/`--no-fsync`, `--max-memory` and

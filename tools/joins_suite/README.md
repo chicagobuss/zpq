@@ -79,6 +79,7 @@ python3 tools/joins_suite/differential.py --zpq zig-out/bin/zpq --seeds 1-12 --q
 | fails | a join whose right-hand key fails for some rows, beside joins, EXISTS and IN that leave few rows or none; queries like `held` with a filter or a key that fails on either side, with and without LIMIT |
 | ors | an OR above inner and LEFT joins whose branches speak of one table, of two or of all three |
 | held | [NOT] EXISTS with conditions beside the key, one or two of them, and counts over a LEFT JOIN, with a left table of none up to as many rows as the right one; NULL and duplicate keys on both sides |
+| few | lines, orders and customers, each with the tenant it belongs to as a text, a small or a wide number, or a tenant and a state, also as CTEs with DISTINCT, IN, GROUP BY, UNION ALL and window functions; with long names, a NULL or one very long text, in one or several row groups, written by DuckDB (V1, V2, zstd) or zpq; the customers have to be joined after the orders, by `--explain` |
 
 `late`, `types`, `fails` and `held` run at 1, 2, 4 and 16 workers and `ors` at 1 and 4, the last three with `--scan-all`
 too. If the answer, its order or the error changes with that, the outcome is `wrong`. So it is if the plan of a `held`

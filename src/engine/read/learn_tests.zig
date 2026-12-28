@@ -195,7 +195,7 @@ test "engine read: what a column's values are like is worked out for whoever ask
         .{ .unsigned, &.{ 7, 5 }, .{ .distinct_upper = 8, .nulls = 0 } },
         .{ .unsigned, &.{ 7, std.math.maxInt(i64) + 1 }, .{ .distinct_upper = 20, .nulls = 0 } },
         .{ .signed, &.{ 5, null }, .{ .distinct_upper = 20 } },
-        .{ .signed, &.{}, .{ .distinct_upper = 0, .nulls = 0 } },
+        .{ .signed, &.{}, .{ .distinct_upper = 0, .nulls = 0, .room = 0 } },
     }) |case| {
         const kind, const groups, const want = case;
         try write(a, tmp.dir, "x.parquet", kind, groups);
@@ -284,7 +284,67 @@ test "engine read: how many texts are NULL is known, and how many bytes all have
         const src = try read.describe(null, a, t.allocator, null, path);
         const facts = (try read.learn(null, a, t.allocator, src, &.{.of(0)}, null)).facts.?;
         try t.expectEqual(3, facts.segments.?);
-        try t.expectEqualDeep(C.ColumnFacts{ .distinct_upper = 4, .nulls = 8, .texts = want }, try facts.column(.of(0)));
+        const said = try facts.column(.of(0));
+        try t.expectEqualDeep(C.ColumnFacts{ .distinct_upper = 4, .nulls = 8, .texts = want, .room = said.room }, said);
+    }
+}
+
+test "engine read: the room that a column takes says whether it can have a value of its own in each row" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fs.path.join(a, &.{ try tmp.dir.realPathFileAlloc(t.io, ".", a), "x.parquet" });
+    const out = try ParquetSink.init(a, &.{
+        .{ .name = "few", .meaning = .text },
+        .{ .name = "own", .meaning = .text },
+        .{ .name = "wide", .meaning = .int64 },
+    }, null);
+    defer out.deinit();
+    const rows = 4096;
+    out.options.cuts.rows = rows / 2;
+    var few: [rows]C.Text = undefined;
+    var own: [rows]C.Text = undefined;
+    var wide: [rows]i64 = undefined;
+    for (&few, &own, &wide, 0..) |*x, *y, *z, i| {
+        x.* = try std.fmt.allocPrint(a, "tenant {d}", .{i % 5});
+        y.* = try std.fmt.allocPrint(a, "{d}", .{i});
+        z.* = @as(i64, @intCast(i % 5)) << 60;
+    }
+    const sink = out.sink();
+    try sink.write(sink.ctx, .{ .tile = .{ .len = rows, .columns = &.{
+        .{ .data = .{ .bytes = &few } }, .{ .data = .{ .bytes = &own } }, .{ .data = .{ .int = &wide } },
+    } } });
+    try sink.commit(sink.ctx);
+    // Then a page may hold differences, as far as the footer says. At last each row group says how many values it has.
+    for ([_]enum { written, differences, counted }{ .written, .differences, .counted }) |how| {
+        var file: []const u8 = out.committed;
+        if (how != .written) {
+            const footer = std.mem.readInt(u32, file[file.len - 8 ..][0..4], .little);
+            var meta = try metadata.open(a, file);
+            for (meta.row_groups.items, 0..) |*group, g| for (group.columns.items, [_]i64{ 5, rows / 2, 4 }) |*one, n| {
+                if (g == 1) try one.meta_data.?.encodings.append(a, .DELTA_BINARY_PACKED);
+                if (how == .counted) one.meta_data.?.statistics.?.distinct_count = n;
+            };
+            var text: thrift.Writer = .init(a);
+            try meta.write(&text);
+            var len: [4]u8 = undefined;
+            std.mem.writeInt(u32, &len, @intCast(text.bytes().len), .little);
+            file = try std.mem.concat(a, u8, &.{ file[0 .. file.len - 8 - footer], text.bytes(), &len, "PAR1" });
+        }
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "x.parquet", .data = file });
+        const src = try read.describe(null, a, t.allocator, null, path);
+        const facts = (try read.learn(null, a, t.allocator, src, &.{ .of(0), .of(1), .of(2) }, null)).facts.?;
+        for ([_]bool{ true, false, true }, [_]u64{ 10, rows, 8 }, 0..) |is_few, counted, i| {
+            const room = (try facts.column(.of(i))).room;
+            switch (how) {
+                // Texts that all differ may be written as differences from the start.
+                .written => try t.expectEqual(is_few, (room orelse rows) < rows / 2),
+                .differences => try t.expectEqual(null, room),
+                .counted => try t.expectEqual(counted, room),
+            }
+        }
     }
 }
 

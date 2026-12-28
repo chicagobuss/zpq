@@ -130,6 +130,42 @@ const tpch = [_]c.Source{
     keyed("nation", 25, &.{ .{ "n_nationkey", .int32, 25 }, .{ "n_name", .text, null }, .{ "n_regionkey", .int32, 5 } }),
     keyed("region", 5, &.{ .{ "r_regionkey", .int32, 5 }, .{ "r_name", .text, null } }),
 };
+
+/// Every row belongs to one of a few tenants, by name and by a number that can be any. Each row group says how many it
+/// has. Of `region` and `tier`, which have few values too, only the room they take is known, and of `slug` nothing.
+const tenants = [_]c.Source{
+    ofTenant("lines", 1_500_000, "order_id", 300_000, "amount", 100),
+    ofTenant("bought", 300_000, "id", 300_000, "buyer_id", 60_000),
+    ofTenant("buyers", 60_000, "id", 60_000, "kind", 7),
+    ofTenant("calls", 100_000, "order_id", 70_000, "seconds", 100),
+};
+
+fn ofTenant(comptime name: []const u8, comptime rows: u64, comptime key: []const u8, comptime keys: u64, comptime other: []const u8, comptime others: u64) c.Source {
+    const own = struct {
+        const facts: []const c.ColumnFacts = &.{
+            // One row has no key.
+            .{ .distinct_upper = keys - 1, .nulls = 1, .bounds = .{ .lo = 0, .hi = keys - 2 }, .room = rows },
+            .{ .distinct_upper = others, .bounds = .{ .lo = 0, .hi = others - 1 } },
+            .{ .distinct_upper = rows, .room = 100 },
+            .{ .distinct_upper = rows, .bounds = .{ .lo = 0, .hi = std.math.maxInt(i64) }, .room = 40 },
+            .{ .distinct_upper = rows, .room = rows / 6 },
+            .{ .distinct_upper = rows, .bounds = .{ .lo = 0, .hi = std.math.maxInt(i64) }, .room = rows / 12 },
+            .{ .distinct_upper = rows - 1, .nulls = 1 },
+            .{ .distinct_upper = rows, .room = rows * 5 },
+        };
+    };
+    return .{ .name = name, .versions = &.{"1"}, .replayable = true, .schema = &.{
+        .{ .name = key, .meaning = .int64 },
+        .{ .name = other, .meaning = .int64 },
+        .{ .name = "tenant", .meaning = .text },
+        .{ .name = "wide", .meaning = .int64 },
+        .{ .name = "region", .meaning = .text },
+        .{ .name = "tier", .meaning = .int64 },
+        .{ .name = "slug", .meaning = .text },
+        .{ .name = "code", .meaning = .text },
+    }, .facts = .{ .rows = rows, .segments = 1, .about = known(own.facts) } };
+}
+
 const money: c.Meaning = .{ .decimal = .{ .precision = 15, .scale = 2 } };
 
 fn keyed(
@@ -141,7 +177,7 @@ fn keyed(
     comptime var facts: [list.len]c.ColumnFacts = undefined;
     inline for (list, &schema, &facts) |one, *field, *fact| {
         field.* = .{ .name = one[0], .meaning = one[1] };
-        fact.* = .{ .distinct_upper = one[2] };
+        fact.* = .{ .distinct_upper = one[2], .bounds = if (one[2]) |n| .{ .lo = 0, .hi = n - 1 } else null };
     }
     const fields = schema;
     const columns_ = facts;
@@ -177,7 +213,7 @@ fn sized(comptime rows: u64, comptime segments: u64, comptime unpacked: u64) c.F
 }
 
 fn describe(_: ?*anyopaque, _: std.mem.Allocator, name: []const u8) !c.Source {
-    for (tables ++ tpch) |table| if (std.mem.eql(u8, table.name, name)) return table;
+    for (tables ++ tpch ++ tenants) |table| if (std.mem.eql(u8, table.name, name)) return table;
     return error.NoFiles;
 }
 
@@ -215,6 +251,72 @@ fn expectJoins(sql: []const u8, want: []const u8) !void {
         try found.print(arena.allocator(), "{s}\n", .{line[at..]});
     }
     try t.expectEqualStrings(want, found.items);
+}
+
+test "plan: a table waits for its own key if the one it can be joined by now has few values" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Joined to the lines by their tenant, each line would meet a twentieth of all buyers.
+    const all = "tenant, wide, region, tier, slug, code";
+    for ([_][]const u8{
+        "buyers",
+        "(SELECT * FROM buyers WHERE kind = 3)",
+        "(SELECT * FROM buyers WHERE kind IN (SELECT amount FROM lines))",
+        "(SELECT * FROM buyers AS x WHERE EXISTS (SELECT 1 FROM bought WHERE buyer_id = x.id))",
+        "(SELECT DISTINCT id, " ++ all ++ " FROM buyers)",
+        "(SELECT id, " ++ all ++ ", max(kind) AS most FROM buyers GROUP BY id, " ++ all ++ ")",
+        "(SELECT *, row_number() OVER (PARTITION BY id ORDER BY kind) AS n FROM buyers)",
+        "(SELECT * FROM buyers WHERE kind < 3 UNION ALL SELECT * FROM buyers WHERE kind >= 3)",
+        "(SELECT id, lower(tenant) AS tenant, wide + 0 AS wide, region, tier, slug, code FROM buyers)",
+        "(SELECT x.* FROM buyers AS x JOIN bought AS y ON y.buyer_id = x.id)",
+    }, 0..) |buyers, n| for ([_][]const []const u8{
+        &.{"tenant"}, &.{"wide"}, &.{ "tenant", "wide" }, &.{"slug"}, &.{"region"}, &.{ "region", "tier" },
+    }, 0..) |keys, k| for ([_][]const u8{
+        "bought",
+        "(SELECT * FROM bought WHERE id IN (SELECT order_id FROM lines WHERE amount = 1))",
+        "(SELECT * FROM bought WHERE id < 9 UNION ALL SELECT * FROM bought WHERE id >= 9)",
+    }, 0..) |bought, m| for ([_][2][]const u8{
+        // By the texts of `code` as well, which may all be different.
+        .{ "o.id = l.order_id", "c.id = o.buyer_id" },
+        .{ "o.code = l.code", "c.code = o.code" },
+    }, 0..) |ids, by| for ([_]bool{ false, true }) |both| {
+        // Where the files say as little of the one as of the other, the smaller one is first.
+        if (k == 3 and (by == 1 or m > 0) or k > 3 and (n > 1 or m == 2)) continue;
+        var few: [2][]const u8 = .{ "", "" };
+        for (&few, "oc") |*on, table| for (keys) |key| {
+            on.* = try std.fmt.allocPrint(a, "{s} AND {c}.{s} = l.{s}", .{ on.*, table, key, key });
+        };
+        const sql = try std.fmt.allocPrint(a, "SELECT sum(l.amount) AS s FROM lines AS l JOIN {s} AS o ON {s}{s} JOIN {s} AS c ON {s}{s}", .{
+            bought, ids[0], if (both) few[0] else "", buyers, ids[1], few[1],
+        });
+        errdefer std.debug.print("{s}\n", .{sql});
+        const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+        defer lp.arena_destroy(parse);
+        const plan = try explained(a, parse, sql, .{});
+        var n_joins: usize = 0;
+        var lines = std.mem.splitScalar(u8, plan, '\n');
+        while (lines.next()) |line| if (std.mem.indexOf(u8, line, "inner join on ")) |at| {
+            n_joins += 1;
+            const has_own = for ([_][]const u8{ "id = ", "code = " }) |own| {
+                if (std.mem.indexOf(u8, line[at..], own) != null) break true;
+            } else false;
+            try t.expect(has_own);
+        };
+        try t.expect(n_joins >= 2);
+    };
+}
+
+test "plan: more rows than a key can have values don't pass for one row each" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+    defer lp.arena_destroy(parse);
+    // Three calls for two orders, and any number for a code: the smaller table is first.
+    const plan = try explained(a, parse, "SELECT count(*) AS n FROM lines AS l JOIN calls AS v ON v.order_id = l.order_id JOIN buyers AS c ON c.code = l.code", .{});
+    const code = std.mem.indexOf(u8, plan, "inner join on code = code") orelse return error.TestExpectedEqual;
+    try t.expect(code < std.mem.indexOf(u8, plan, "inner join on order_id = order_id").?);
 }
 
 /// What a query means, before how it will run.

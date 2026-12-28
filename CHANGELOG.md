@@ -11,6 +11,10 @@
 - `EXISTS` and `NOT EXISTS` with a condition beside the key, and counts per row over a LEFT JOIN, can take less time and
   much less memory. If fewer rows of the left table remain after its filters, zpq now holds those and only looks through
   the right one. It decides by the rows it reads.
+- A join of three or more tables that all carry a column with few values, such as `tenant` or `country`, could take a
+  hundred times as long as it should. If that column was text or a wide number, or came out of a subquery with
+  `DISTINCT` or `IN (SELECT ...)`, zpq could join two tables by it alone first. Now it joins by such a key later,
+  where the files show that it has few values: by counting them in each row group, or by the room the column takes.
 - Where some files of a table store a column as UBIGINT and others as BIGINT, a value past the BIGINT maximum is an error.
   In a query with a join, `IN (SELECT ...)` or `EXISTS`, the number of workers could decide whether zpq reported it. Now
   it always does.

@@ -1,7 +1,8 @@
 //! Puts the joins of a query into the order they are made in. A join reads its left side and holds its right one, and
 //! its rows come in the order of the left side. So of the tables that inner joins connect, the one with the most rows
 //! goes to the left (docs/output-format.md, "Join order"). After it comes always the smallest that something connects
-//! with those already there, but first those that don't multiply the rows.
+//! with those already there, but first those that don't multiply the rows. Where nobody knows whether one does, it comes
+//! after those that don't and before those that do.
 //!
 //! This goes by the query and by what its files say about themselves. It isn't told the memory limit or the number of
 //! workers, since the order of the rows may depend on neither.
@@ -522,8 +523,8 @@ const Orderer = struct {
                 // Without this one a form of the query could join tables that nothing connects any more.
                 if (!member.staysKey(n)) continue;
                 try connects.append(o.arena, link);
-                const values = .{ try o.different(members[other], members[other].at, key), try o.different(member, 0, right) };
-                try ends.append(o.arena, .{ .members = .{ other, i }, .different = values });
+                const keys = .{ try o.keyOf(members[other], members[other].at, key), try o.keyOf(member, 0, right) };
+                try ends.append(o.arena, .{ .members = .{ other, i }, .keys = keys });
             }
         }
         order.outerDeps(deps, outer, links.items, reads);
@@ -650,40 +651,65 @@ const Orderer = struct {
         }
     }
 
-    /// What an equality connects, and at each end the most values the key can have there, NULL aside.
-    const Ends = struct { members: [2]usize, different: [2]u64 };
+    /// What an equality connects, and what the files say of the key at each end.
+    const Ends = struct { members: [2]usize, keys: [2]Key };
+
+    /// How many different values a key can have.
+    const Key = struct {
+        /// No more than this. Null if the files don't say.
+        most: ?u64 = null,
+        /// How many there are from the smallest to the largest. 1 if nobody knows, or if most of them can't be there.
+        range: u64 = 1,
+    };
 
     /// The member to join to those that are `there`: of the ones that wait for no other, one that something connects
     /// with them. Then one that has few rows for each value of its keys. A table of customers that is joined by their
     /// nation makes thousands of rows out of each, and once their orders are there it makes one. At last the smallest.
+    ///
+    /// That a member has several rows for each value is certain where its keys have room for few values. That it has one
+    /// never is. It is likely if the keys range over as many values as there are rows. It's possible if the files let one
+    /// of the keys be different in every row, and least likely if it would take several keys. They come in that order.
     fn after(o: *const Orderer, there: u64, members: []const Member, deps: []const u64, ends: []const Ends) usize {
-        var best: ?struct { usize, [3]u64 } = null;
+        var best: ?struct { usize, [4]u64 } = null;
         for (members, deps, 0..) |member, waits, i| {
             if (there & bit(i) != 0 or waits & there != waits) continue;
             const rows = o.sizes[member.relation.index()].rows;
             var connected = false;
-            var keys: u64 = 1;
-            for (ends) |end| for (end.members, end.different, 0..) |one, values, side| {
+            var most: u64 = 1;
+            var range: u64 = 1;
+            var one_may_do = false;
+            for (ends) |end| for (end.members, end.keys, 0..) |one, key, side| {
                 if (one != i or there & bit(end.members[1 - side]) == 0) continue;
                 connected = true;
-                keys *|= @max(1, values);
+                // No more values than at the other end can match.
+                const values = @max(1, key.most orelse end.keys[1 - side].most orelse std.math.maxInt(u64));
+                most *|= values;
+                range *|= key.range;
+                one_may_do = one_may_do or rows / values <= 1;
             };
-            const cost: [3]u64 = .{ @intFromBool(!connected), @max(1, rows / keys), rows };
+            const unlikely: u64 = if (range >= rows) 0 else if (one_may_do) 1 else 2;
+            const cost: [4]u64 = .{ @intFromBool(!connected), @max(1, rows / most), unlikely, rows };
             if (best == null or std.mem.order(u64, &cost, &best.?[1]) == .lt) best = .{ i, cost };
         }
         return best.?[0];
     }
 
-    /// The most values a key can have, by the footers. It is made of one member's columns, the first of which is `at`.
-    fn different(o: *const Orderer, member: Member, at: usize, key: c.ProgramId) !u64 {
-        const unknown = std.math.maxInt(u64);
+    /// What the footers say of a key. It is made of one member's columns, the first of which is `at`.
+    fn keyOf(o: *const Orderer, member: Member, at: usize, key: c.ProgramId) !Key {
         const slot = switch (o.programs.of(key).does) {
             .column => |slot| slot - at,
-            else => return unknown,
+            else => return .{},
         };
-        const from = o.origin(member.relation, slot) orelse return unknown;
-        const facts = o.bound.sources[from.source.index()].facts orelse return unknown;
-        return (try facts.column(from.column)).distinct_upper orelse unknown;
+        const from = o.origin(member.relation, slot) orelse return .{};
+        const facts = o.bound.sources[from.source.index()].facts orelse return .{};
+        const column = try facts.column(from.column);
+        const range = column.distinct_upper orelse return .{ .most = column.room };
+        // A row without a value takes no part, so it needs none of its own.
+        const with_nulls = range +| (column.nulls orelse 0);
+        // As many as there are rows may only mean that the smallest and the largest aren't known.
+        if (column.bounds == null and with_nulls >= facts.rows orelse 0) return .{ .most = column.room };
+        const room = column.room orelse range;
+        return .{ .most = @min(range, room), .range = if (range / 2 <= room) with_nulls else 1 };
     }
 
     /// Which rows are left when a key's turn comes goes by the sizes of the tables, and in the usual form whether a

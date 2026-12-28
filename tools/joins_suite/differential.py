@@ -24,6 +24,9 @@ Shapes (pick with --shapes; default all):
   ors          an OR above inner and LEFT joins, whose branches speak of one table, of two or of all three
   held         [NOT] EXISTS with more conditions than the key, one or two of them, and counts over a LEFT JOIN, with far
                more rows on the right. The left ones are none to somewhat too many to be held in place of the right ones.
+  few          lines, orders and customers, all with the tenant they belong to (a text, a small or a wide number, or two
+               keys), in files of several kinds, also as CTEs with DISTINCT, IN, GROUP BY and window functions: the
+               customers have to be joined after the orders
 
 `late`, `types`, `fails` and `held` run at 1, 2, 4 and 16 workers and `ors` at 1 and 4, the last three with --scan-all
 too. All have to say the same, in the same order, be it an answer or an error, also where DuckDB refuses the query. And
@@ -37,7 +40,7 @@ Usage:
 Tables go under --dir, else $ZPQ_TEST_PARQUET_DIR/joins-differential, and are removed afterwards unless --keep.
 Exit status 1 when any query is wrong or crashes.
 """
-import argparse, json, os, random, shutil, sys
+import argparse, json, os, random, re, shutil, sys
 from collections import Counter, defaultdict
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -47,10 +50,11 @@ STRS = ['', 'a', 'A', 'ab', 'abc', 'abd', 'a ', ' a', 'key', 'key0', 'key00', 'k
         'ключ', 'ключи', '日本', '日本語', 'ß', 'ss', 'é', 'é', 'emoji😀', 'emoji😀😀']  # é and é: NFC vs NFD
 SHAPES = ['inner', 'star', 'snow', 'left', 'semi', 'semidup', 'anti', 'derived', 'nullpay', 'strkey', 'composite',
           'self', 'rows', 'exists', 'globfk', 'late', 'types',
-          'fails', 'ors', 'held']
+          'fails', 'ors', 'held', 'few']
 JOBS = {'late': [1, 2, 4, 16], 'types': [1, 2, 4, 16], 'fails': [1, 2, 4, 16], 'ors': [1, 4],
-        'held': [1, 2, 4, 16]}
-PLANS = {'held': 'with what comes by'}  # what --explain has to say
+        'held': [1, 2, 4, 16], 'few': [1, 4]}
+# What --explain has to say.
+PLANS = {'held': r'with what comes by', 'few': r'(?s)inner join on [^"]*\border_u?id = u?id\b.*inner join on [^"]*\bcustomer_u?id = u?id\b'}
 MET = 40000  # rows on the right in `held`: up to half as many can be held
 
 
@@ -71,6 +75,12 @@ def params(seed):
     p |= {'many': r.randint(16500, 24000), 'twice': r.randint(1, 6), 'fits': r.random() < 0.3}
     p |= {'held': r.choice([0, 1, 63, 64, 65, 1023, 1024, 1025, 2500, 9000, MET // 2 - 1, MET // 2, MET // 2 + 1, MET]),
           'nulls': r.choice([0, 1, 2, 9]), 'met': r.choice([0.002, 0.1, 1])}
+    p |= {'tenants': r.choice([1, 2, 5, 10, 100]), 'name': r.choice(['t', 't', 'an organization with a long name ']),
+          'odd': r.choice(['', '', '7 THEN NULL', "7 THEN repeat('L', 100000)"]), 'cut': r.choice([2048, 100000]),
+          'few': 'FORMAT PARQUET, ' + r.choice(['PARQUET_VERSION V1', 'PARQUET_VERSION V2', 'CODEC ZSTD']), 'by_zpq': r.random() < 0.4,
+          'uid': r.choice(["md5(({})::VARCHAR)", "'ID-' || lpad(({})::VARCHAR, 7, '0')"])}
+    if p['by_zpq']:  # nobody counted the values of these files, so what can be known is less
+        p |= {'tenants': min(10, p['tenants']), 'odd': '' if 'L' in p['odd'] else p['odd']}
     # INTEGER only when every generated key fits: an FK spans lo - 3 .. lo + nd + 3, every other key lies inside that.
     fits = -2147483648 <= lo - 3 and lo + p['nd'] + 3 <= 2147483647
     p['kt'] = 'INTEGER' if int32 and fits else 'BIGINT'
@@ -88,6 +98,9 @@ def gen_sql(seed, p, T):
     c2l = 'list_value(' + ', '.join(lit(s) for s in c2) + ')'
     pq = f"(FORMAT PARQUET, ROW_GROUP_SIZE {drg})"
     nul = lambda pr, e: f"CASE WHEN random() < {pr} THEN NULL ELSE {e} END"
+    # What the rows of a customer have in common.
+    of = lambda i, odd='': (f"({i}) % {p['tenants']} AS small, ({i}) % 4 AS status, CASE WHEN ({i}) = {odd or '0 THEN NULL'} ELSE {lit(p['name'])} || small END AS tenant, "
+                            "'st-' || status AS state, (hash(small) >> 1)::BIGINT AS wide, (hash(status) >> 1)::BIGINT AS wider")
     return f"""SET memory_limit='4GB'; SET threads=1; SELECT setseed({(seed % 97) / 100});
 COPY (SELECT i AS id,
   {nul(pfk, f'({lo} + (random() * {nd + 6})::BIGINT - 3)')}::{kt} AS fk,
@@ -141,6 +154,12 @@ COPY (SELECT i AS id, CASE WHEN i % 97 < {p['nulls']} THEN NULL ELSE (random() *
 COPY (SELECT {nul(0.05, f"CASE WHEN random() < {p['met']} THEN (random() * 3000)::BIGINT ELSE 90000 + i END")} AS k,
   {nul(0.05, "'t' || (random() * 600 / {})::BIGINT".format(p['met']))} AS t, {nul(0.2, '(random() * 3)::INTEGER')} AS s,
   {nul(0.3, "'v' || i")} AS v, repeat('p', 260) || i AS pad, i AS n FROM range(0, {MET}) t(i)) TO '{T}/met.parquet' (FORMAT PARQUET, ROW_GROUP_SIZE 10000);
+COPY (SELECT i AS id, i % 6000 AS order_id, {p['uid'].format('order_id')} AS order_uid, i % 100 AS amount, {of('(i % 6000) % 3000')} FROM range(0, 12000) t(i))
+  TO '{T}/lines.parquet' ({p['few']}, ROW_GROUP_SIZE 5000);
+COPY (SELECT i AS id, i % 3000 AS customer_id, {p['uid'].format('i')} AS uid, {p['uid'].format('customer_id')} AS customer_uid, {of('i % 3000')}
+  FROM range(0, 6000) t(i)) TO '{T}/orders.parquet' ({p['few']}, ROW_GROUP_SIZE {p['cut']});
+COPY (SELECT i AS id, {p['uid'].format('i')} AS uid, {of('i', p['odd'])}, {nul(0.1, 'i % 7')} AS kind FROM range(0, 3000) t(i))
+  TO '{T}/customers.parquet' ({p['few']}, ROW_GROUP_SIZE {p['cut']});
 """
 
 
@@ -396,6 +415,25 @@ def queries(seed, p, T, count, shapes):
             key = r.choice(['d.pk', 'd.pk', 'd.pk + 0 // (d.w - 6)'])
             sql = (f"SELECT {what} FROM {F} f {kind()} {D} d ON f.fk = {key} {kind()} {S} s ON {r.choice(['f.fk2', 'd.nk'])} = s.pk3 "
                    f"WHERE {r.choice(['', 'f.q <> 5 AND '])}({ors}){tail}")
+        elif shape == 'few':
+            L, O, C = (f"'{T}/{t}.parquet'" for t in ('lines', 'orders', 'customers'))
+            ks = r.choice([['tenant'], ['tenant'], ['wide'], ['small'], ['tenant', 'state'], ['wide', 'wider'], ['tenant', 'wider']])
+            k, columns = ks[0], 'tenant, state, wide, wider, small'
+            same = lambda a, b: ''.join(f' AND {a}.{k} = {b}.{k}' for k in ks)
+            # Of zpq's files it's only known what room a column has, and that's not enough to tell of what is made from customers.
+            ways = lambda t, own, n: r.choice([
+                f'SELECT * FROM {t}', f'SELECT * FROM {t} WHERE id % 9 <> 1', f'SELECT DISTINCT id, uid, {own}, {columns} FROM {t}',
+                f'SELECT id, uid, {own}, {columns}, count(*) AS n FROM {t} GROUP BY id, uid, {own}, {columns}',
+                f'SELECT *, row_number() OVER (PARTITION BY {k} ORDER BY id) AS n FROM {t}',
+                f'SELECT * FROM {t} WHERE id IN (SELECT {n} FROM {O if n == "customer_id" else L} WHERE small < 4)',
+                # Counted as twice its rows, so with orders it may as well be several rows for each id.
+                f'SELECT * FROM {t} WHERE id < 300' + (f' UNION ALL SELECT * FROM {t} WHERE id >= 300' if t == C else f' OR id >= 300'),
+                f"SELECT id, uid, {own}, lower(tenant) AS tenant, lower(state) AS state, wide + 0 AS wide, wider + 0 AS wider, small + 0 AS small FROM {t}"][:2 if p['by_zpq'] and t == C else None])
+            what, tail = r.choice([('c.kind, sum(l.amount) AS s', ' GROUP BY c.kind ORDER BY c.kind'), ('count(*) AS n, max(c.id) AS m', ''),
+                                   ('l.id, o.id AS oid, c.kind', ' WHERE l.amount < 3 AND c.id % 5 = 2')])
+            i = r.choice(['id', 'id', 'uid'])
+            sql = (f"WITH o1 AS ({ways(O, 'customer_id, customer_uid', 'order_id')}), c1 AS ({ways(C, 'kind', 'customer_id')}) SELECT {what} FROM {L} l "
+                   f"JOIN o1 o ON l.order_{i} = o.{i}{r.choice(['', same('l', 'o')])} JOIN c1 c ON o.customer_{i} = c.{i}{same(r.choice(['l', 'l', 'o']), 'c')}{tail}")
         elif shape == 'held':
             H, M = f"'{T}/held.parquet'", f"'{T}/met.parquet'"
             on = r.choice(['m.k = h.k', 'm.k = h.k', 'm.t = h.t', 'm.t = h.t AND m.k = h.k'])
@@ -513,6 +551,12 @@ def main():
         g = common.run_cmd([args.duckdb, '-no-agent', '-c', gen_sql(seed, p, T)], timeout=600)
         if g['rc'] != 0:
             raise SystemExit(f'seed {seed}: DuckDB could not build the tables: {common.first_line(g["err"])}')
+        for name in ('lines', 'orders', 'customers') if p['by_zpq'] and 'few' in shapes else ():
+            own, new = os.path.join(T, name + '.parquet'), os.path.join(T, name + '.new.parquet')
+            g = common.run_cmd([args.zpq, 'query', own, '--row-group-size', str(p['cut']), '-o', new], timeout=600)
+            if g['rc'] != 0:
+                raise SystemExit(f'seed {seed}: zpq could not write the tables: {common.first_line(g["err"])}')
+            os.replace(new, own)
         for n, q in enumerate(queries(seed, p, T, args.queries, shapes)):
             if n % 3 == 0:
                 why = tight(args.zpq, q, args.timeout)
@@ -522,7 +566,8 @@ def main():
                     fails.append(dict(q, seed=seed, cls=why[0], detail=why[1]))
                     print(f"{why[0].upper():6} {q['id']} {why[1]}\n  {q['sql']}", flush=True)
                     continue
-            d = common.run_duckdb(args.duckdb, q['sql'], timeout=args.timeout)
+            # DuckDB joins the tables of `few` by the tenant alone at times, and that makes many rows.
+            d = common.run_duckdb(args.duckdb, q['sql'], timeout=args.timeout, memory='1GB' if q['shape'] == 'few' else '8GB')
             if q['shape'] in JOBS:   # an answer must not go by the number of workers, nor may whether there is one
                 said = {j: (z['rc'], z['out'], common.first_line(z['err'])) for j in JOBS[q['shape']]
                         for z in [common.run_zpq(args.zpq, q['sql'], threads=j, timeout=args.timeout)]}
@@ -531,7 +576,7 @@ def main():
                     said['--scan-all'] = (z['rc'], z['out'], common.first_line(z['err']))
                 if q['shape'] in PLANS:
                     z = common.run_cmd([args.zpq, 'query', '--explain', '--query', q['sql']])
-                    if PLANS[q['shape']] not in z['out']:
+                    if not re.search(PLANS[q['shape']], z['out']):
                         said['plan'] = None
                 if len(set(said.values())) > 1:
                     why = 'has no such plan' if 'plan' in said else 'goes by the workers or by --scan-all'

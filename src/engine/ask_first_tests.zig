@@ -74,6 +74,7 @@ const tables = [_]files.Table{
     },
     .{ .name = "c", .k = &.{ 8, 5 * far, 0, 7, 5 * far, 3 * far }, .v = &.{ 2, 1, 1, 1, 1, 2 } },
     .{ .name = "z", .k = &.{ 0, 0, 0, 0, 0, 0, 0 }, .v = &.{ 1, 2, 3, 4, 5, 6, 7 } },
+    .{ .name = "m", .k = &.{ 20, 20, 20, 20, 20 }, .v = &.{ 3, 4, 5, 6, 7 } },
 };
 
 test "ask first: whoever is about to drop a held row is asked before it is held" {
@@ -172,13 +173,15 @@ test "ask first: whether a query fails doesn't go by who is asked first" {
         // In the key itself. Then there is another form of the query too, and none asks.
         .{ "SELECT l.v FROM $l JOIN $o ON l.k = o.v + 1 // (o.v - 6) JOIN $c ON c.k = o.k " ++ some, null },
         // The other side of a join has failed, and whoever gets there hears of it. What comes later may leave nobody out
-        // before that, though `o` has a partner for none of them.
-        .{ "SELECT l.v FROM $l JOIN " ++ failed ++ "JOIN " ++ late ++ "ON o.k = l.k AND o.v = l.v", null },
-        .{ "SELECT l.v FROM $l LEFT JOIN " ++ failed ++ "JOIN " ++ late ++ "ON o.k = l.k AND o.v = l.v", null },
-        .{ "SELECT l.v FROM $l JOIN " ++ failed ++ "JOIN $o ON o.k = l.k WHERE o.v > 4", null },
+        // before that, though `m` or `o` has a partner for none of them.
+        .{ "SELECT l.v FROM $l JOIN " ++ failed ++ "JOIN $m ON m.k = l.k WHERE m.v > 4", null },
+        .{ "SELECT l.v FROM $l LEFT JOIN " ++ failed ++ "JOIN $m ON m.k = l.k WHERE m.v > 4", null },
         .{ "SELECT l.v FROM $l JOIN " ++ failed ++
             "WHERE EXISTS (SELECT 1 FROM $o WHERE o.k = l.k AND o.v = l.v)", null },
         .{ "SELECT l.v FROM $l LEFT JOIN " ++ failed ++ "WHERE l.k IN (SELECT k FROM $o WHERE v > 4)", null },
+        // Each row has at most one partner in `o`, so that is joined first, and then nobody gets there.
+        .{ "SELECT l.v FROM $l JOIN " ++ failed ++ "JOIN " ++ late ++ "ON o.k = l.k AND o.v = l.v", 0 },
+        .{ "SELECT l.v FROM $l LEFT JOIN " ++ failed ++ "JOIN $o ON o.k = l.k WHERE o.v > 4", 0 },
         // Rows without a key hear of it as well, also where there are no others.
         .{ "SELECT z.v FROM $z JOIN $c ON z.k = 1 // (c.v - 2)", null },
         .{ "SELECT z.v FROM $z WHERE EXISTS (SELECT 1 FROM $c WHERE z.k = 1 // (c.v - 2))", null },

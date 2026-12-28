@@ -200,6 +200,7 @@ const Told = struct {
 pub const Sum = struct {
     nulls: ?u64 = 0,
     texts: ?u64 = 0,
+    room: ?u64 = 0,
     bounds: Bounds = .none,
 
     pub fn add(s: *Sum, m: *const schema.FileMetaData, rg: *const schema.RowGroup, id: usize, field: C.Field) !void {
@@ -210,6 +211,7 @@ pub const Sum = struct {
         // A chunk of nothing but NULLs has no bounds, and takes nothing away from the others'.
         if (missing == @as(u64, @intCast(rg.num_rows))) return;
         s.texts = both(s.texts, one.texts);
+        s.room = both(s.room, roomIn(m, &rg.columns.items[id].meta_data.?));
         s.bounds.widen(if (one.bounds) |bounds| switch (bounds) {
             .int => |b| .{ b.lower.?, b.upper.? },
             .wide => |b| .{ b.lower.?, b.upper.? },
@@ -221,6 +223,7 @@ pub const Sum = struct {
         const bounds: ?[2]i128 = if (s.bounds == .is) s.bounds.is else null;
         return .{
             .distinct_upper = distinct(lane, bounds, rows -| (s.nulls orelse 0)),
+            .room = s.room,
             .nulls = s.nulls,
             .texts = if (lane == .bytes) s.texts else null,
             .bounds = if (lane != .int or bounds == null) null else .{
@@ -252,6 +255,29 @@ pub fn chunk(m: *const schema.FileMetaData, rg: *const schema.RowGroup, id: usiz
         .bounds = range(field.meaning, rg, id, m, st),
         .texts = if (cm.type == .BYTE_ARRAY) cm.byte_array_bytes else null,
     };
+}
+
+/// How many different values a chunk has at most. Some writers count them. Otherwise each stands in it at least once,
+/// unless it is stored as a difference to another.
+fn roomIn(m: *const schema.FileMetaData, cm: *const schema.ColumnMetaData) ?u64 {
+    if (cm.type == .BOOLEAN) return 2;
+    if (cm.statistics) |s| if (s.distinct_count) |n| if (n > 0) return @intCast(n);
+    for (cm.encodings.items) |encoding| switch (encoding) {
+        .PLAIN, .PLAIN_DICTIONARY, .RLE_DICTIONARY, .RLE, .BIT_PACKED => {},
+        else => return null,
+    };
+    const each: u64 = switch (cm.type) {
+        .BOOLEAN => unreachable,
+        .INT32, .FLOAT, .BYTE_ARRAY => 4,
+        .INT64, .DOUBLE => 8,
+        .INT96 => 12,
+        .FIXED_LEN_BYTE_ARRAY => len: {
+            const stored = m.storedSchema(cm.leaf) orelse return null;
+            break :len @max(1, std.math.cast(u64, stored.element.type_length orelse return null) orelse return null);
+        },
+    };
+    const bytes = std.math.cast(u64, cm.total_uncompressed_size) orelse return null;
+    return if (cm.encodings.items.len == 0 or bytes == 0) null else bytes / each;
 }
 
 const Bounds = union(enum) {

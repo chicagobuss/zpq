@@ -226,6 +226,10 @@ pub const Facts = struct {
 };
 pub const ColumnFacts = struct {
     distinct_upper: ?u64 = null, // non-NULL values
+    /// No more different values than this, by what each row group says of its own: how many it has, or else how many
+    /// there is room for in what it takes without compression. Null if one says neither. Only the order of joins goes by
+    /// this.
+    room: ?u64 = null,
     /// Rows without a value, as the footers say. To choose a plan by, and no answer: that is `told`.
     nulls: ?u64 = null,
     /// Of a column of texts: how many bytes all of them have, one that comes several times counted each time. As for

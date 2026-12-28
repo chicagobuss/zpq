@@ -10,10 +10,12 @@ const shapes = @import("shapes.zig");
 const t = std.testing;
 
 /// Tables with a key and a value. A key of 0 stands for NULL.
-pub const Table = struct { name: []const u8, k: []const i64, v: []const i64 };
+/// `s` is only a column if there are texts for it.
+pub const Table = struct { name: []const u8, k: []const i64, v: []const i64, s: []const []const u8 = &.{} };
 const fields: c.Schema = &.{
     .{ .name = "k", .meaning = .{ .int = .{} }, .nullable = true },
     .{ .name = "v", .meaning = .{ .int = .{} } },
+    .{ .name = "s", .meaning = .text },
 };
 
 fn write(a: std.mem.Allocator, dir: std.Io.Dir, table: Table) !void {
@@ -22,14 +24,17 @@ fn write(a: std.mem.Allocator, dir: std.Io.Dir, table: Table) !void {
     for (table.k, 0..) |key, i| if (key != 0) {
         valid[i / 64] |= @as(u64, 1) << @intCast(i % 64);
     };
-    const out = try parquet.ParquetSink.init(a, fields, null);
+    const columns: []const c.Column = &.{
+        .{ .valid = valid, .data = .{ .int = @constCast(table.k) } },
+        .{ .data = .{ .int = @constCast(table.v) } },
+        .{ .data = .{ .bytes = @constCast(table.s) } },
+    };
+    const some: usize = if (table.s.len > 0) 3 else 2;
+    const out = try parquet.ParquetSink.init(a, fields[0..some], null);
     defer out.deinit();
     out.options.cuts.rows = 1000;
     const sink = out.sink();
-    try sink.write(sink.ctx, .{ .tile = .{ .len = table.k.len, .columns = &.{
-        .{ .valid = valid, .data = .{ .int = @constCast(table.k) } },
-        .{ .data = .{ .int = @constCast(table.v) } },
-    } } });
+    try sink.write(sink.ctx, .{ .tile = .{ .len = table.k.len, .columns = columns[0..some] } });
     try sink.commit(sink.ctx);
     const name = try std.fmt.allocPrint(a, "{s}.parquet", .{table.name});
     try dir.writeFile(t.io, .{ .sub_path = name, .data = out.committed });

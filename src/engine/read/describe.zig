@@ -376,6 +376,12 @@ fn finishDescribe(
     };
     source.schema = all.fields;
     source.copies_all = copied;
+    // Whoever has a part of a table can't say how large it is.
+    if (footers and settled == null) {
+        var rows: u64 = 0;
+        for (metas) |*meta| rows +|= @intCast(@max(0, meta.num_rows));
+        source.rows = rows;
+    }
     source.unsupported = unsupported.items;
     source.nested = all.nested;
     var may_not_fit: std.ArrayList(C.ColumnId) = .empty;

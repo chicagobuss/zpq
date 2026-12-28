@@ -135,6 +135,8 @@ const Tables = struct {
             field.nullable = true;
         };
         source.schema = schema;
+        // All who share the work have to bind the same, and each sees other files.
+        source.rows = null;
         try t.found.append(arena, .{ schema, name });
         return source;
     }

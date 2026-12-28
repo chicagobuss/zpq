@@ -3,7 +3,9 @@
 
 const std = @import("std");
 const files = @import("join_order_tests.zig");
+const metadata = @import("../core/parquet/metadata.zig");
 const query = @import("query.zig");
+const thrift = @import("../core/thrift.zig");
 const t = std.testing;
 
 const Ran = struct { rows: []const u8, asked: usize };
@@ -30,8 +32,18 @@ test "or: what it says of one table is asked before the join, and the rows are t
     const a = arena.allocator();
     // 0 is NULL. Every key is there more than once.
     const tables = [_]files.Table{
-        .{ .name = "l", .k = &.{ 1, 2, 3, 4, 0, 1, 2, 3, 0, 4 }, .v = &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 } },
-        .{ .name = "o", .k = &.{ 4, 3, 2, 1, 0, 1, 2 }, .v = &.{ 1, 2, 3, 4, 1, 2, 3 } },
+        .{
+            .name = "l",
+            .k = &.{ 1, 2, 3, 4, 0, 1, 2, 3, 0, 4 },
+            .v = &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 },
+            .s = &.{ "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10" },
+        },
+        .{
+            .name = "o",
+            .k = &.{ 4, 3, 2, 1, 0, 1, 2 },
+            .v = &.{ 1, 2, 3, 4, 1, 2, 3 },
+            .s = &.{ "v1", "v2", "v3", "v4", "v1", "v2", "v3" },
+        },
         .{ .name = "p", .k = &.{ 1, 2, 0, 3, 3 }, .v = &.{ 1, 2, 3, 4, 3 } },
     };
     const lo = "SELECT l.v, o.v AS w FROM $l JOIN $o ON l.k = o.k WHERE ";
@@ -56,6 +68,13 @@ test "or: what it says of one table is asked before the join, and the rows are t
         .{ lop, "l.v < 4 AND p.v = 4 OR l.v > 5 AND p.v = 2", 2 },
         .{ lop, "l.v < 4 AND p.v = 4 AND o.k = 1 OR l.v > 5 AND p.v = 2 AND o.k = 3", 3 },
         .{ lop, "l.v < 4 AND p.v = 4 AND o.k = 1 OR l.v > 5 AND p.v = 2", 2 },
+        // `l` is the largest table, so its texts are searched once the other conditions have been asked, unless all
+        // that this says of `l` reads one column.
+        .{ lo, "l.k < 4 AND o.v = 4 OR l.s LIKE '%8%' AND o.v = 2", 1 },
+        .{ lo, "l.k < 4 AND o.v = 4 OR l.k > 2 AND l.s LIKE '%8%' AND o.v = 2", 2 },
+        .{ lo, "l.s LIKE '%1%' AND o.v = 4 OR l.s LIKE '%8%' AND o.v = 2", 2 },
+        .{ lo, "l.k < 4 AND o.k = 1 OR l.v = 8 AND o.s LIKE '%2%'", 2 },
+        .{ lop, "l.k < 4 AND p.v = 4 AND o.k = 1 OR l.s LIKE '%6%' AND p.v = 2 AND o.k = 2", 2 },
         // A row of `l` without a partner has NULL for `o`. Those of `o` all have to be there to see which ones have none.
         .{ left, "l.v < 4 AND o.v = 4 OR l.v > 4 AND o.v IS NULL", 1 },
         .{ left, "l.v < 4 AND o.v IS NULL OR l.v > 4 AND o.v IS NULL", 1 },
@@ -85,6 +104,58 @@ test "or: a key that fails still sees every row" {
     // The key fails for the third row of `l`, which no branch lets through.
     const sql = "SELECT l.v FROM $l JOIN $o ON 6 // (l.v - 3) = -o.k WHERE l.v = 1 AND o.v = 3 OR l.v = 2 AND o.v = 1";
     try files.expectFailure(&.{ l, o }, sql, error.DivisionByZero);
+}
+
+test "or: whether a query fails doesn't go by how many rows a footer says there are" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // The third row of `l` has no partner, and nothing can be divided by its `v - 3`. Each key of `o` comes twice, so a
+    // join with `p` goes first.
+    const tables = [_]files.Table{
+        .{ .name = "l", .k = &.{ 1, 2, 9, 1, 9 }, .v = &.{ 1, 2, 3, 4, 5 }, .s = &.{ "a", "b", "c", "a8", "e" } },
+        .{ .name = "o", .k = &.{ 1, 2, 1, 2 }, .v = &.{ 4, 2, 2, 3 } },
+        .{ .name = "p", .k = &.{1}, .v = &.{1} },
+    };
+    const either = "(l.k < 2 AND o.v = 4 OR l.s LIKE '%8%' AND o.v = 2)";
+    const twice = "{\"v\":4}\n{\"v\":4}\n";
+    for ([_][2][]const u8{
+        .{
+            "SELECT l.v, l.w FROM (SELECT k, v, s, 1 // (v - 3) AS w FROM $l) l JOIN $o ON l.k = o.k WHERE " ++ either,
+            "{\"v\":1,\"w\":0}\n{\"v\":4,\"w\":1}\n{\"v\":4,\"w\":1}\n",
+        },
+        // These joins have no order, though the key is that of the last one.
+        .{ "SELECT l.v FROM $l JOIN $o ON l.k = o.k JOIN $p ON 1 // (l.v - 3) = p.k WHERE " ++ either, twice },
+        .{ "SELECT l.v FROM $l JOIN $o ON l.k = o.k JOIN $p ON 1 // (l.v - 3) = p.k AND " ++ either, twice },
+        // The subquery becomes one more join.
+        .{
+            "SELECT l.v FROM $l JOIN $o ON l.k = o.k WHERE " ++ either ++
+                " AND (SELECT max(p.v) FROM $p WHERE p.k = 1 // (l.v - 3)) > 0",
+            twice,
+        },
+    }) |case| {
+        var dir: files.Files = try .init(&tables, case[0]);
+        defer dir.deinit();
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        for ([_]bool{ false, true }) |lies| {
+            if (lies) try sayRows(a, dir.tmp.dir, "l.parquet", 1);
+            for ([_]usize{ 1, 3 }) |workers| for ([_]bool{ false, true }) |scan_all| {
+                try t.expectEqualStrings(case[1], (try run(a, dir.sql, workers, scan_all)).rows);
+            };
+        }
+    }
+}
+
+/// Puts a footer behind the present one, with `rows` in all. The row groups stay as they are.
+fn sayRows(a: std.mem.Allocator, dir: std.Io.Dir, name: []const u8, rows: i64) !void {
+    const raw = try dir.readFileAlloc(t.io, name, a, .limited(1 << 20));
+    var meta = try metadata.open(a, raw);
+    meta.num_rows = rows;
+    var footer: thrift.Writer = .init(a);
+    try meta.write(&footer);
+    var len: [4]u8 = undefined;
+    std.mem.writeInt(u32, &len, @intCast(footer.bytes().len), .little);
+    try dir.writeFile(t.io, .{ .sub_path = name, .data = try std.mem.concat(a, u8, &.{ raw, footer.bytes(), &len, "PAR1" }) });
 }
 
 test "or: one that is as deep as it may be isn't asked beside another condition" {

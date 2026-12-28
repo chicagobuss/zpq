@@ -25,6 +25,7 @@ const stars = @import("stars.zig");
 const diag_mod = @import("../../core/diag.zig");
 const remote_url = @import("../../core/remote_url.zig");
 const windows_ = @import("windows.zig");
+const unseen = @import("unseen.zig");
 const Diag = diag_mod.Diag;
 
 pub const Admit = admit.Admit;
@@ -620,6 +621,9 @@ const Binder = struct {
     /// Relations below this index belong to an outer `filters` map while a scalar subquery has detached `b.filters`;
     /// `pushBelow`, `attachFilter`, and `again` must not clone or rewrite them.
     filter_floor: usize = 0,
+    /// All of the FROM, while the conditions of its WHERE are put in place. Null if more joins may follow, as they may
+    /// for an ON.
+    whole_from: ?c.RelationId = null,
     /// CTE output relations that multiple consumers may share; outer WHERE predicates must not push into or merge with them.
     shared: std.AutoHashMapUnmanaged(c.RelationId, void) = .empty,
     /// Bounded slot range holding original aggregate outputs (past keys and ROLLUP `GROUPING(...)` marks, before
@@ -2092,6 +2096,10 @@ const Binder = struct {
     fn whereList(b: *Binder, table: Table, all: []const *Node) !c.RelationId {
         // Subqueries may put more columns beside those of `table`. Nobody can name them.
         var now = table;
+        // Each subquery that stands for a value may put one more join above these.
+        const all_joined = for (all) |each| {
+            if ((try b.subqueries(each)).len > 0) break false;
+        } else true;
         for (all) |each| for (try b.apart(each)) |one| {
             if (asksTable(one)) {
                 now.relation = try b.whereOne(now, one);
@@ -2105,6 +2113,8 @@ const Binder = struct {
                     b.reads_outer = false;
                 }
                 try b.resolve(one, now.columns, &.{});
+                if (all_joined) b.whole_from = now.relation;
+                defer b.whole_from = null;
                 now.relation = try b.filter(now.relation, one);
             }
         };
@@ -2735,7 +2745,7 @@ const Binder = struct {
                 var any = false;
                 for (inputs, [_]Side{ .left, .right }) |*input, one| {
                     if (one == .right and !j.rightMayLoseRows()) continue;
-                    const part = try b.partOf(node, width, one) orelse continue;
+                    const part = try b.partOf(node, inputs, one) orelse continue;
                     const own = if (one == .left) part else try b.shifted(part, width);
                     input.* = try b.pushBelow(input.*, own, false, below_scope, depth + 1) orelse try b.attachFilter(input.*, own, null, below_scope);
                     any = true;
@@ -4779,21 +4789,85 @@ const Binder = struct {
 
     /// `a.x OR a.y` of `(a.x AND b.x) OR (a.y AND b.y)`, if `side` is the one of `a`: that is true wherever all of it is.
     /// Null if one of the branches says nothing of that side alone, or if there is no room for it beside other conditions.
-    fn partOf(b: *Binder, node: *Node, width: usize, side: Side) !?*Node {
+    fn partOf(b: *Binder, node: *Node, inputs: []const c.RelationId, side: Side) !?*Node {
+        var part = try b.partBut(false, node, inputs, side) orelse return null;
+        // What reads one column can be asked of its dictionary, so then a search costs little.
+        if ((try b.slots(part)).len > 1) part = try b.partBut(true, node, inputs, side) orelse return null;
+        return if (try b.programs.fitsBeside(part)) part else null;
+    }
+
+    /// The same, but for the room, and if so wanted without what `isBetterLast`.
+    fn partBut(b: *Binder, without_searches: bool, node: *Node, inputs: []const c.RelationId, side: Side) !?*Node {
         const branches = try tree.operands(b.arena, lp.LP_OP_OR, node);
         if (branches.len == 1) return null;
+        const width = b.schemaOf(inputs[0]).len;
         const memory = b.programs.parse;
         var said: std.array_hash_map.String(void) = .empty;
         var out: ?*Node = null;
         for (branches) |branch| {
             var part: ?*Node = null;
             for (try tree.operands(b.arena, lp.LP_OP_AND, branch)) |one| {
-                if (try b.sideOf(one, width) == side) part = try tree.both(memory, part, one);
+                if (try b.sideOf(one, width) != side or without_searches and try b.isBetterLast(one, inputs)) continue;
+                part = try tree.both(memory, part, one);
             }
             const own = part orelse return null;
             if (!(try said.getOrPut(b.arena, try b.conditionText(own))).found_existing) out = try tree.either(memory, out, own);
         }
-        return if (try b.programs.fitsBeside(out.?)) out else null;
+        return out;
+    }
+
+    /// Whether `one`, about one side of a join of `inputs`, searches the texts of its largest table. The join has about
+    /// as many rows as that, and the rest of the condition may leave few of them to search. Before the join all are.
+    ///
+    /// Not if a row can fail anywhere in the FROM. Its joins have no order, so one could work out its key for a row that
+    /// only this condition would have dropped, and then a number in a footer would decide whether the query fails.
+    fn isBetterLast(b: *Binder, one: *Node, inputs: []const c.RelationId) !bool {
+        const width = b.schemaOf(inputs[0]).len;
+        var search: struct {
+            found: bool = false,
+            pub fn enter(s: *@This(), n: *Node) !Walk {
+                if (n.kind == lp.LP_EXPR_BINARY_OP) s.found = switch (n.u.binary.op) {
+                    lp.LP_OP_LIKE, lp.LP_OP_ILIKE => true,
+                    else => false,
+                };
+                return if (s.found) .stop else .children;
+            }
+        } = .{};
+        try walk(one, &search);
+        if (!search.found or b.rowsOf(b.whole_from orelse return false, null) == null) return false;
+        const most = @max(b.rowsOf(inputs[0], null) orelse return false, b.rowsOf(inputs[1], null) orelse return false);
+        for (try b.slots(one)) |slot| {
+            const own = if (slot < width) b.rowsOf(inputs[0], slot) else b.rowsOf(inputs[1], slot - width);
+            if ((own orelse return false) < most) return false;
+        }
+        return true;
+    }
+
+    /// How many rows the table of column `slot` has, or else the largest table that relation `id` is made of. Null if
+    /// nobody knows yet, if some row on the way can fail, or if others read the relation too, for this may not go through
+    /// the same one again and again.
+    fn rowsOf(b: *Binder, id: c.RelationId, slot: ?usize) ?u64 {
+        if (id.index() < b.filter_floor or b.shared.contains(id)) return null;
+        const r = b.relations.items[id.index()];
+        if (unseen.canFail(b.programs, b.sources.items, r)) return null;
+        // Of several conditions that wait here the relation has only the last.
+        if (b.filters.get(id)) |waiting| if (waiting.can_fail) return null;
+        switch (r.does) {
+            .source => |its| return b.sources.items[its.id.index()].rows,
+            .rows => |rows| {
+                const at = slot orelse return b.rowsOf(r.inputs[0], null);
+                const project = rows.project orelse return b.rowsOf(r.inputs[0], at);
+                const program = b.programs.of(project[at]);
+                return if (program.does == .column) b.rowsOf(r.inputs[0], program.does.column) else null;
+            },
+            .join => {
+                const width = b.schemaOf(r.inputs[0]).len;
+                if (slot) |at| return if (at < width) b.rowsOf(r.inputs[0], at) else b.rowsOf(r.inputs[1], at - width);
+                const left = b.rowsOf(r.inputs[0], null) orelse return null;
+                return @max(left, b.rowsOf(r.inputs[1], null) orelse return null);
+            },
+            else => return null,
+        }
     }
 
     const Side = enum { left, right, both };

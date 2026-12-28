@@ -116,6 +116,8 @@ pub const Source = struct {
     /// (`ColumnMetaData.leaf`), not path, but a schema with duplicate paths is
     /// still refused whenever a query reads or copies any column of this source.
     same_path: ?SamePath = null,
+    /// How many rows its footers say it has. The binder may go by this where the answer is the same either way.
+    rows: ?u64 = null,
     /// Bound owns these facts and any borrowed text for the query lifetime.
     facts: ?Facts = null,
     replayable: bool = false,

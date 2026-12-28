@@ -33,25 +33,30 @@ pub fn failing(arena: std.mem.Allocator, programs: *const Programs, bound: *cons
     for (out, bound.relations) |*fails, relation| {
         fails.* = for (relation.inputs) |input| {
             if (out[input.index()]) break true;
-        } else switch (relation.does) {
-            // A value that has no place in the column's type.
-            .source => |source| for (source.columns) |slot| {
-                const risky = bound.sources[source.id.index()].may_not_fit;
-                const own = slot.physical() orelse continue;
-                if (std.mem.indexOfScalar(c.ColumnId, risky, own.id) != null) break true;
-            } else false,
-            .rows => |rows| (rows.filter != null and programs.canFail(rows.filter.?)) or
-                (rows.project != null and anyCanFail(programs, rows.project.?)),
-            .group => |group| programs.groupCanFail(group),
-            .join => |join| programs.joinCanFail(join),
-            .sort => |sort| for (sort.keys) |key| {
-                if (programs.canFail(key.expr)) break true;
-            } else false,
-            .union_all, .regroup => false,
-            .window => true,
-        };
+        } else canFail(programs, bound.sources, relation);
     }
     return out;
+}
+
+/// Whether some row can be the reason that `relation` itself fails.
+pub fn canFail(programs: *const Programs, sources: []const c.Source, relation: c.Bound.Relation) bool {
+    return switch (relation.does) {
+        // A value that has no place in the column's type.
+        .source => |source| for (source.columns) |slot| {
+            const risky = sources[source.id.index()].may_not_fit;
+            const own = slot.physical() orelse continue;
+            if (std.mem.indexOfScalar(c.ColumnId, risky, own.id) != null) break true;
+        } else false,
+        .rows => |rows| (rows.filter != null and programs.canFail(rows.filter.?)) or
+            (rows.project != null and anyCanFail(programs, rows.project.?)),
+        .group => |group| programs.groupCanFail(group),
+        .join => |join| programs.joinCanFail(join),
+        .sort => |sort| for (sort.keys) |key| {
+            if (programs.canFail(key.expr)) break true;
+        } else false,
+        .union_all, .regroup => false,
+        .window => true,
+    };
 }
 
 /// Whether relation `id` makes the same of its input number `side` in any order. `unseen`: nobody sees that of its own.

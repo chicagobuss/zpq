@@ -8,7 +8,7 @@
 - An inner join of several tables decodes less: zpq asks for the join keys while it reads, beginning with the table that
   leaves the fewest rows. Where no row is left, the other columns aren't decoded.
 - `(a.x = 1 AND b.y = 2) OR (a.x = 2 AND b.y = 1)` above a join filters both tables before they are joined. In 0.7.0 it was
-  only asked afterwards.
+  only asked afterwards. A `LIKE` on the largest table still waits for the join if another column is asked beside it.
 - `EXISTS` and `NOT EXISTS` with a condition beside the key, and counts per row over a LEFT JOIN, can take less time and
   much less memory. If fewer rows of the left table remain after its filters, zpq now holds those and only looks through
   the right one. It decides by the rows it reads. It stays as it was if the left table takes many bytes to read, as with

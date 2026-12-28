@@ -35,11 +35,16 @@ pub fn schemaOf(a: A, bytes: []const u8, like: ?*const schema.FileMetaData) !sch
     var reader: thrift.Reader = .init(bytes);
     reader.readStructBegin();
     var spelled: ?[]const u8 = null;
+    var rows: i64 = 0;
     const end = while (true) {
         const at = reader;
         const field = reader.readFieldBegin() catch |err| return damaged(err);
         if (field.type == .Stop or field.id == 4 and spelled != null) break at;
         const from = reader.pos;
+        if (field.id == 3 and field.type == .I64) {
+            rows = reader.readZigZag(i64) catch |err| return damaged(err);
+            continue;
+        }
         reader.skip(field.type) catch |err| return damaged(err);
         if (field.id != 2) continue;
         // One that comes in two parts is like no other.
@@ -48,7 +53,9 @@ pub fn schemaOf(a: A, bytes: []const u8, like: ?*const schema.FileMetaData) !sch
     if (like) |other| if (spelled) |text| {
         if (text.len > 0 and std.mem.eql(u8, text, other.schema_bytes)) {
             try encryptedFirst(other, end);
-            return other.*;
+            var same = other.*;
+            same.num_rows = rows;
+            return same;
         }
     };
     // What is parsed points into its text, which ends here.

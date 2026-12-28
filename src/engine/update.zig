@@ -291,11 +291,13 @@ fn runCharged(stmt: *Statement, io: std.Io, options: Options, problem: *Problem)
             return error.UpdateRefused;
         }
     }
-    const map = try local_fs.mapFile(req.target);
-    defer map.unmap();
+    var map: ?local_fs.Mapped = try local_fs.mapFile(req.target);
+    defer if (map) |m| m.unmap();
+    const stamp = map.?.stamp;
+    const map_fd = map.?.fd;
     const locked = try local_fs.fdStamp(lock_fd);
-    if (locked.dev != map.stamp.dev or locked.ino != map.stamp.ino) return error.InputChanged;
-    const file: []const u8 = map.bytes;
+    if (locked.dev != stamp.dev or locked.ino != stamp.ino) return error.InputChanged;
+    const file: []const u8 = map.?.bytes;
     // Read the locked mapping. Opening the path again could see another file.
     stmt.describe(file) catch |err| {
         if (err == error.EncryptedFile) {
@@ -405,7 +407,7 @@ fn runCharged(stmt: *Statement, io: std.Io, options: Options, problem: *Problem)
     const in_place = if (options.output) |o| local_fs.sameFile(o, req.target) catch false else true;
     _ = try publication.prepare(io, if (in_place) req.target else options.output.?, &.{});
     const out_fd = publication.fd.?;
-    const share = if (map.fd) |in_fd| try local_fs.sharesBlocks(in_fd, out_fd) else false;
+    const share = if (map_fd) |in_fd| try local_fs.sharesBlocks(in_fd, out_fd) else false;
     var target: Target = .{ .fd = out_fd, .share = share, .seekable = true };
     var destination = target.target();
     if (@import("builtin").is_test) switch (options.fail) {
@@ -426,10 +428,10 @@ fn runCharged(stmt: *Statement, io: std.Io, options: Options, problem: *Problem)
     var out: parquet.SinkOut = .{ .sink = &writer };
 
     // A moved chunk's old bytes stay where they were, unreferenced, and its replacements go with it.
-    try copyWithReplacements(&out, map.fd, file, layout, 0, copy_end, true, &summary);
+    try copyWithReplacements(&out, map_fd, file, layout, 0, copy_end, true, &summary);
     for (layout.relocs) |r| {
         try out.pad(@intCast(@as(u64, @intCast(r.dst)) - out.pos()));
-        try copyWithReplacements(&out, map.fd, file, layout, @intCast(r.src), @intCast(r.src + r.len), false, &summary);
+        try copyWithReplacements(&out, map_fd, file, layout, @intCast(r.src), @intCast(r.src + r.len), false, &summary);
         std.debug.assert(out.pos() == r.dst + r.new_len);
     }
 
@@ -441,7 +443,7 @@ fn runCharged(stmt: *Statement, io: std.Io, options: Options, problem: *Problem)
     const common = std.mem.indexOfDiff(u8, footer, old_footer) orelse footer.len;
     if (common >= fastpath_block) {
         try out.pad(@intCast((fastpath_block + footer_start % fastpath_block - out.pos() % fastpath_block) % fastpath_block));
-        summary.kernel_bytes += try out.copyRange(map.fd, footer_start, old_footer[0..common]);
+        summary.kernel_bytes += try out.copyRange(map_fd, footer_start, old_footer[0..common]);
         summary.copied_bytes += common;
         try out.write(footer[common..]);
     } else try out.write(footer);
@@ -453,13 +455,16 @@ fn runCharged(stmt: *Statement, io: std.Io, options: Options, problem: *Problem)
 
     // The file must still be what was read: a write under it shows in the mapping and its stamp, and another file
     // renamed over its path, or its removal, in the exchange that publishes over it (`commitReplacing`).
-    try map.intact(req.target);
+    try map.?.intact(req.target);
+    // Nothing reads the mapping after `intact`, so release it (and its read fd) before replacing the target.
+    map.?.unmap();
+    map = null;
     if (@import("builtin").is_test and in_place) {
         publication.before_rename = before_publish;
         publication.hook_at = if (publish_hook_at_sync) .sync else .close;
         publication.fail_rollback = fail_rollback;
     }
-    const commit = if (in_place) publication.commitReplacing(io, map.stamp) else publication.commit(io);
+    const commit = if (in_place) publication.commitReplacing(io, stamp) else publication.commit(io);
     commit catch |err| {
         if (publication.target == null and err != error.RollbackFailed) {
             problem.set("UPDATE replaced {s}, but syncing its directory failed. Durability is unconfirmed.", .{

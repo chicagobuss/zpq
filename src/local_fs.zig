@@ -1060,8 +1060,8 @@ pub fn mapFile(path: []const u8) !Mapped {
 }
 
 /// A file mapped while another process truncates it raises SIGBUS on the first touch of a page past its new end,
-/// which killed the process (a libzpq host with it). Mappings register here; the handler maps a zero page over a
-/// faulting address inside one, marks it, and returns, so the read sees zeros and `Mapped.intact` refuses the
+/// which killed the process (a libzpq host with it). Mappings register here; the handler marks the one with the
+/// faulting address, maps a zero page there, and returns, so the read sees zeros and `Mapped.intact` refuses the
 /// answer. A fault anywhere else goes to the handler that was installed before, or kills the process as it did.
 /// The handler is in place only while some mapping is: the first one installs it and the last one out puts back
 /// the handler before it, unless the host has installed its own since (a libzpq host gets its SIGBUS back once
@@ -1128,6 +1128,8 @@ const guard = struct {
             if (start == 0 or len == std.math.maxInt(usize) or addr < start or addr - start >= len) continue;
             const page = std.heap.pageSize();
             const at = addr & ~(page - 1);
+            // Before the zeros are there: whoever reads them finds it said.
+            faulted[i].store(true, .release);
             const r = posix.system.mmap(
                 @ptrFromInt(at),
                 page,
@@ -1142,7 +1144,6 @@ const guard = struct {
             else
                 posix.errno(r) != .SUCCESS;
             if (failed) break;
-            faulted[i].store(true, .release);
             return;
         }
         // Not ours: as the handler before would have it.

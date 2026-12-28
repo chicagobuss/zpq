@@ -119,6 +119,9 @@ const Disk = struct {
     pumped: std.atomic.Value(u32) = .init(0),
     /// Supply a `rest` callback on the reader vtable (best-first top-N readers).
     with_rest: bool = false,
+    /// What that says after each segment, and the last segment that the reader was told is needed.
+    rests: []const c.Rest = &.{},
+    last: std.atomic.Value(usize) = .init(none),
     /// If its segments are parts of row groups: how many of those come before each.
     groups_before: []const u64 = &.{},
     too_soon: std.atomic.Value(u32) = .init(0),
@@ -190,6 +193,7 @@ const Disk = struct {
     const with_rest_vtable = with: {
         var v = without;
         v.rest = Input.rest;
+        v.until = Input.until;
         break :with v;
     };
 };
@@ -306,8 +310,13 @@ const Input = struct {
         }
     }
 
-    fn rest(_: *anyopaque, _: usize) c.Rest {
-        return .{};
+    fn rest(ctx: *anyopaque, n: usize) c.Rest {
+        const rests = of(ctx).disk.rests;
+        return if (n < rests.len) rests[n] else .{};
+    }
+
+    fn until(ctx: *anyopaque, n: usize) void {
+        _ = of(ctx).disk.last.fetchMin(n, .monotonic);
     }
 
     /// What was lent is gone: a step that kept it instead of copying it reads nonsense.
@@ -1888,6 +1897,39 @@ test "a keeper with can_run_ahead lets workers pass a slow head, keeps rest/prom
             bench.disk.not_before = &bench.disk.damaged;
             try often(&bench, &.{attemptOf(summed, workers, &.{})}, error.CorruptPage);
         }
+    }
+}
+
+test "enough rows of one segment end the read behind the last that can have better ones" {
+    // Segment n has n * 10 and n * 10 + 1, and the footers promise a little less.
+    var values: [40][2]i64 = undefined;
+    var pieces: [40][1]Piece = undefined;
+    var file: [40][]const Piece = undefined;
+    var bests: [40][1]i64 = undefined;
+    var rests: [40]c.Rest = undefined;
+    for (&values, &pieces, &file, 0..) |*two, *piece, *segment, n| {
+        two.* = .{ @intCast(n * 10), @intCast(n * 10 + 1) };
+        piece.* = .{.{ .rows = two }};
+        segment.* = piece;
+    }
+    for (&bests, &rests, 1..) |*best, *rest, next| {
+        best.* = .{@intCast(next * 10 - 5)};
+        rest.* = .{ .best = .{ .data = .{ .int = best } }, .later = rests[next..] };
+    }
+    for (0..5) |_| {
+        // The other worker is stuck in the first segment for as long as this one finds anything to do.
+        var disk: Disk = .{
+            .files = &.{&file},
+            .with_rest = true,
+            .rests = &rests,
+            .slow = .{ .segment = 0, .others = none, .patience = 5_000 },
+        };
+        var out: Out = .{};
+        defer out.rows.deinit(std.testing.allocator);
+        _ = try answer(&disk, &out, &.{"1"}, "SELECT n FROM a ORDER BY n LIMIT 2", 2, null);
+        try std.testing.expectEqualSlices(i64, &.{ 0, 1 }, out.rows.items);
+        try std.testing.expect(disk.finished_early <= 1);
+        try std.testing.expectEqual(0, disk.last.load(.monotonic));
     }
 }
 

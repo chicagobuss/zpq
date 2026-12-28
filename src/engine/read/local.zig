@@ -770,12 +770,16 @@ const Local = struct {
     fn rest(ctx: *anyopaque, n: usize) C.Rest {
         return get(ctx).visits.?.rest(n);
     }
+    fn until(ctx: *anyopaque, n: usize) void {
+        _ = get(ctx).coming.last.fetchMin(n, .monotonic);
+    }
     fn close(ctx: *anyopaque) void {
         get(ctx).closed.store(true, .release);
     }
     const vtable: C.Reader.VTable = .{
         .segment = segment,
         .nextTile = next,
+        .until = until,
         .close = close,
         .deinit = deinit,
     };

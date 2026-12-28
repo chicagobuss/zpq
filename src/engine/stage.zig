@@ -12,8 +12,8 @@
 //!     Worker.endSegment(w, segment, ?Rest) !Reply    if there is something to do then
 //!     Worker.drain(w) !Drained                       the same, only in a keeper
 //!
-//! `Reply` is `stage.Reply(Shared)`. A step that isn't a keeper can't say `enough` with it, and one that has no `more`
-//! can't say `more`: that doesn't compile.
+//! `Reply` is `stage.Reply(Shared)`. A step that isn't a keeper can't say `enough` or `last` with it, and one
+//! that has no `more` can't say `more`: that doesn't compile.
 
 const c = @import("contract.zig");
 
@@ -21,10 +21,12 @@ const c = @import("contract.zig");
 pub fn Reply(comptime Shared: type) type {
     return struct {
         /// Only a keeper has seen every row before this one.
-        enough: ?(if (@hasDecl(Shared, "seal")) u64 else noreturn) = null,
+        enough: ?Segment = null,
+        last: ?Segment = null,
         output: ?c.Offer = null,
         flow: Flow = .next,
 
+        const Segment = if (@hasDecl(Shared, "seal")) u64 else noreturn;
         pub const Flow = union(enum) {
             next,
             more: if (@hasDecl(Shared.Worker, "more")) void else noreturn,
@@ -34,6 +36,7 @@ pub fn Reply(comptime Shared: type) type {
         fn any(r: @This()) c.Reply {
             return .{
                 .enough = if (r.enough) |segment| segment else null,
+                .last = if (r.last) |segment| segment else null,
                 .output = r.output,
                 .flow = switch (r.flow) {
                     .next => .next,

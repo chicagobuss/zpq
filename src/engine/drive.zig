@@ -1015,6 +1015,9 @@ const RunningPhase = struct {
     /// last row too.
     enough: std.atomic.Value(usize) = .init(std.math.maxInt(usize)),
     failed: std.atomic.Value(usize) = .init(std.math.maxInt(usize)),
+    /// The last segment that is needed at all, as far as anybody knows. What becomes of a later one doesn't count, and
+    /// the one a LIMIT is met in comes no later. See `c.Reply.last`.
+    last: std.atomic.Value(usize) = .init(std.math.maxInt(usize)),
     /// Where the last phase's keeper sends its rows. No other keeper has an output.
     output: ?*RunningAttempt,
     /// Rows of the answer that could not be written. Whoever hands them out may be far ahead in a segment nobody needs,
@@ -1161,7 +1164,8 @@ const RunningArm = struct {
     fn needs(arm: *const RunningArm, segment: usize) bool {
         const n = arm.phase.before + segment;
         return segment < arm.count.load(.monotonic) and !arm.stopped.load(.monotonic) and
-            n <= arm.phase.enough.load(.monotonic) and n <= arm.phase.failed.load(.monotonic);
+            n <= arm.phase.enough.load(.monotonic) and n <= arm.phase.failed.load(.monotonic) and
+            n <= arm.phase.last.load(.monotonic);
     }
 
     fn stop(arm: *RunningArm, err: anyerror) void {
@@ -1386,7 +1390,8 @@ const Worker = struct {
             stop = w.hasEnough() or !arm.needs(segment);
             if (w.since >= Orders.rows and !stop) try w.reorder();
         }
-        if (stop) return false;
+        // The reader may have ended it because it isn't needed any more.
+        if (stop or !arm.needs(segment)) return false;
         const rest: ?c.Rest = if (arm.reader.vtable.rest) |rest| rest(arm.reader.ctx, segment) else null;
         for (w.states, 0..) |state, i| {
             const began = if (arm.timed) clock.monoNs() else 0;
@@ -1533,6 +1538,12 @@ const Worker = struct {
             if (reply.enough) |segment| {
                 std.debug.assert(i + 1 == w.states.len and reply.flow == .next); // the keeper, with nothing left to hand out
                 _ = w.arm.phase.enough.fetchMin(@intCast(segment), .monotonic);
+            }
+            if (reply.last orelse reply.enough) |segment| {
+                const last: usize = @intCast(segment);
+                // First the workers hear of it, so that one whose segment the reader ends knows why.
+                if (w.arm.phase.last.fetchMin(last, .monotonic) > last)
+                    w.arm.reader.vtable.until(w.arm.reader.ctx, last -| w.arm.phase.before);
             }
             if (reply.output) |offer| try w.push(i + 1, offer);
             switch (reply.flow) {

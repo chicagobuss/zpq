@@ -1754,7 +1754,12 @@ pub const Cut = union(enum) {
 /// NULL is the best there can be, so with NULLs last not one value is left. A
 /// footer can be incorrect, so this counts only together with every segment
 /// before it. It lives as long as the reader.
-pub const Rest = struct { best: ?Column = null };
+pub const Rest = struct {
+    best: ?Column = null,
+    /// The same of each segment after that one, as far as anything is known. None can hold better than the one before,
+    /// apart from those of which nothing is known, which come first.
+    later: []const Rest = &.{},
+};
 
 pub const Feedback = struct {
     /// Only the driver sets this to release one worker. Steps report Reply.enough.
@@ -1846,7 +1851,11 @@ pub const Reader = struct {
         /// file, which decides between equal rows. The answer is about every
         /// segment after n and lives as long as the reader.
         rest: ?*const fn (*anyopaque, usize) Rest = null,
+        /// No segment after this one is needed any more, so none of them has to be fetched ahead of time. Any worker may
+        /// say so, and a later call only counts if it names an earlier segment. A reader may ignore it.
+        until: *const fn (*anyopaque, usize) void = never,
     };
+    fn never(_: *anyopaque, _: usize) void {}
     /// Assign consecutive segments from zero, keeping the head active.
     /// False means past EOF. A skipped segment succeeds with zero tiles.
     /// A changed object ends the query.
@@ -1983,6 +1992,8 @@ pub const Reply = struct {
     /// the minimum and ignores only speculative failures beyond the prefix.
     /// Failure to deliver required output always counts.
     enough: ?u64 = null,
+    /// Only the phase keeper can say this too: no segment after this one is needed, though all up to it still are.
+    last: ?u64 = null,
     output: ?Offer = null,
     flow: union(enum) { next, more, not_proven: Reason } = .next,
 };

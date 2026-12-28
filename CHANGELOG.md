@@ -49,6 +49,11 @@
 - On Linux, queries use the memory again that they freed, instead of giving it back to the system and asking for more. In
   libzpq, the new option `keep_memory` says how much of it may stay for the next query. The default is 256 MiB, or a
   quarter of `max_memory` if that is less. 0 keeps nothing between queries.
+- `ORDER BY ... LIMIT` takes less time and reads less where the footers say which row groups come first. As soon as any
+  worker has enough rows, zpq knows which row group is the last that can matter, and reads none after it. Until now it
+  read on until all before that one were done. That is also fewer bytes from S3 and other remote storage.
+- Files that have to come from disk can take less time and less reading. Linux hears of more dictionaries before the
+  pages they may rule out, and of the other columns as soon as it's clear that most of their pages are needed.
 
 ## 0.7.0 — 2026-12-27
 

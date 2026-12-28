@@ -1102,11 +1102,14 @@ pub const SortStore = struct {
             const s = w.shared;
             if (s.plan.keys.len == 0) return s.endKeyless(segment);
             const r = rest orelse return .{};
+            // The worst of the best is only as it was when the others were last dropped.
+            if (w.held.best and w.held.rows.len > s.cap) try w.held.keepBest(s);
             s.lock.lockUncancelable(futex_io);
             defer s.lock.unlock(futex_io);
             if (s.enough or s.broken) return .{};
             const n: usize = @intCast(segment - s.next);
             while (s.waiting.items.len <= n) try s.waiting.append(s.allocator, null);
+            const by_own = s.lastFor(&w.held, segment, r);
             if (w.held.rows.len == 0) {
                 s.waiting.items[n] = .{ .held = .{ .rows = .{ .allocator = s.allocator, .cols = &.{} } }, .rest = r };
             } else {
@@ -1116,11 +1119,31 @@ pub const SortStore = struct {
             }
             // A visit that found no room to wait here fails alone. Those before it may still be enough.
             errdefer s.broken = true;
-            const enough = try s.settle();
-            if (enough == null) w.refreshFloor();
-            return .{ .enough = enough };
+            if (try s.settle()) |enough| return .{ .enough = enough };
+            w.refreshFloor();
+            const by_all = @max(s.lastFor(&s.first, segment, r) orelse return .{ .last = by_own }, s.next -| 1);
+            return .{ .last = @min(by_own orelse by_all, by_all) };
         }
     };
+
+    /// The last visit that can matter, if `held` has enough rows: those that follow hold nothing better than the worst
+    /// of these. It is no earlier than visit `n`, the last that `held` has rows of, in case a footer is incorrect: so
+    /// `settle` comes to the same end with it as without. `rest` is that of visit `n`.
+    fn lastFor(s: *const SortStore, held: *const Held, n: u64, rest: C.Rest) ?u64 {
+        if (s.cap == 0 or !held.best) return null;
+        const Worst = struct {
+            key: C.SortKey,
+            value: ?rows.Value,
+
+            fn reaches(worst: @This(), one: C.Rest) bool {
+                return orderBy(worst.key, worst.value, rows.value(one.best orelse return true, 0)) != .lt;
+            }
+        };
+        const worst: Worst = .{ .key = s.plan.keys[0], .value = held.keys.?.value(0, s.cap - 1) };
+        if (!worst.reaches(rest)) return n;
+        const more = std.sort.partitionPoint(C.Rest, rest.later, worst, Worst.reaches);
+        return if (more < rest.later.len) n + 1 + more else null;
+    }
 
     /// Put together what is in without a gap. The answer is the last visit that matters, once that is certain.
     fn settle(s: *SortStore) !?u64 {
@@ -1735,20 +1758,29 @@ const Stop = struct { place: u64, values: []const ?i64, rest: ?i64 };
 const Early = struct { rows: []const i64, enough: ?u64 };
 
 /// The first rows by value, and by place where that is equal. The segments end in the order `ends`, each at the worker
-/// that comes with it. A row's second column says where it was in the file: its segment times 100, and its row.
+/// that comes with it, apart from those that aren't needed any more by then. A row's second column says where it was in
+/// the file: its segment times 100, and its row.
 fn firstOf(a: Allocator, plan: C.SortPlan, visits: []const Stop, ends: []const usize, workers: usize) !Early {
     const schema: C.Schema = &.{ .{ .name = "v", .meaning = .{ .int = .{} }, .nullable = true }, .{ .name = "at", .meaning = .{ .int = .{} } } };
     const step: C.Step = .{ .relation = .of(0), .inputs = &.{}, .schema = schema, .op = .{ .sort = plan } };
     const st = try start(step, &.{}, .{ .allocator = a, .bytes = 1 << 20 }, workers, col_eval);
     defer st.deinit(st.ctx);
     var enough: ?u64 = null;
-    for (ends) |n| {
-        const reply = try give(st, &visits[n], n, n % workers);
+    var needed: u64 = std.math.maxInt(u64);
+    var rests: [8]C.Rest = undefined;
+    var known = visits.len;
+    while (known > 0 and visits[known - 1].rest == null) known -= 1;
+    for (visits, rests[0..visits.len], 1..) |*visit, *rest, next|
+        rest.* = .{ .best = bestOf(visit), .later = if (next < known) rests[next..known] else &.{} };
+    for (ends) |n| if (n <= needed) {
+        const reply = try giveAll(st, &visits[n], n, n % workers, rests[n]);
+        if (reply.last) |last| needed = @min(needed, last);
         if (reply.enough) |last| {
             try std.testing.expectEqual(null, enough);
+            try std.testing.expect(last <= needed);
             enough = last;
         }
-    }
+    };
     const tiles = (try st.seal(st.ctx)).sealed.rows.tiles;
     const found = if (tiles.len == 0) &.{} else tiles[0].columns[1].data.int;
     return .{ .rows = try std.testing.allocator.dupe(i64, found), .enough = enough };
@@ -1756,6 +1788,14 @@ fn firstOf(a: Allocator, plan: C.SortPlan, visits: []const Stop, ends: []const u
 
 /// The rows of visit `n`, a tile for each, and its end.
 fn give(st: C.RunningStep, visit: *const Stop, n: usize, worker: usize) !C.Reply {
+    return giveAll(st, visit, n, worker, .{ .best = bestOf(visit) });
+}
+
+fn bestOf(visit: *const Stop) ?C.Column {
+    return if (visit.rest) |*rest| .{ .data = .{ .int = rest[0..1] } } else null;
+}
+
+fn giveAll(st: C.RunningStep, visit: *const Stop, n: usize, worker: usize, rest: C.Rest) !C.Reply {
     const w = st.worker(st.ctx, worker);
     for (visit.values, 0..) |value, r| {
         const v = [1]i64{value orelse 0};
@@ -1766,8 +1806,7 @@ fn give(st: C.RunningStep, visit: *const Stop, n: usize, worker: usize) !C.Reply
         };
         _ = try w.tile(w.ctx, .{ .columns = &columns, .len = 1, .segment = visit.place, .first = r });
     }
-    const best: ?C.Column = if (visit.rest) |*rest| .{ .data = .{ .int = rest[0..1] } } else null;
-    return w.endSegment(w.ctx, n, .{ .best = best });
+    return w.endSegment(w.ctx, n, rest);
 }
 
 const smallest: []const C.SortKey = &.{.{ .expr = .of(0), .direction = .asc, .nulls = .last }};
@@ -1804,6 +1843,37 @@ test "sort: an equal value further on in the visits but earlier in the file come
         try expectFirst(.{ .keys = smallest, .limit = 2 }, &visits, &ends, &.{ 1, 300 }, 1);
         try expectFirst(.{ .keys = smallest, .limit = 9 }, &visits, &ends, &.{ 1, 300, 100, 0, 301, 101 }, null);
     }
+}
+
+test "sort: enough rows of any visit say which is the last that matters" {
+    const visits = [_]Stop{
+        .{ .place = 0, .values = &.{ 1, 9 }, .rest = 1 },
+        .{ .place = 1, .values = &.{1}, .rest = 2 },
+        .{ .place = 2, .values = &.{ 5, 2, 4 }, .rest = 3 },
+        .{ .place = 3, .values = &.{3}, .rest = 4 },
+        .{ .place = 4, .values = &.{4}, .rest = 5 },
+        .{ .place = 5, .values = &.{5}, .rest = null },
+    };
+    var rests: [5]C.Rest = undefined;
+    for (&rests, visits[0..5], 1..) |*rest, *visit, next| rest.* = .{ .best = bestOf(visit), .later = rests[next..] };
+    const step: C.Step = .{
+        .relation = .of(0),
+        .inputs = &.{},
+        .schema = &.{
+            .{ .name = "v", .meaning = .{ .int = .{} }, .nullable = true },
+            .{ .name = "at", .meaning = .{ .int = .{} } },
+        },
+        .op = .{ .sort = .{ .keys = smallest, .limit = 2 } },
+    };
+    const st = try start(step, &.{}, .{ .allocator = std.testing.allocator, .bytes = 1 << 20 }, 2, col_eval);
+    defer st.deinit(st.ctx);
+    // It has 2 and 4. Behind visit 4 nothing is under 5, and a 4 behind visit 3 may still come earlier in the file.
+    try std.testing.expectEqual(4, (try giveAll(st, &visits[2], 2, 1, rests[2])).last);
+    // One row is too few.
+    try std.testing.expectEqual(null, (try giveAll(st, &visits[1], 1, 1, rests[1])).last);
+    // All together have 1 and 1. That is the end, though nobody would have got that far by itself.
+    const reply = try giveAll(st, &visits[0], 0, 0, rests[0]);
+    try std.testing.expectEqual(1, reply.enough);
 }
 
 test "sort: with true footers, reading best first gives the rows that reading everything gives" {

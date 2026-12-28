@@ -80,6 +80,10 @@ pub fn visits(a: A, by: C.BestFirst, schema: C.Schema, looks: []const Look) !?Vi
             },
         },
     };
+    const known_to = for (0..rests.len) |i| {
+        if (rests[rests.len - 1 - i].best != null) break rests.len - i;
+    } else 0;
+    for (rests[0..known_to], 1..) |*rest, next| rest.later = rests[next..known_to];
     const ordered = try a.alloc(Best, looks.len);
     for (ordered, order) |*best, place| best.* = all[place];
     const promising = if (by.wanted) |n| try enough(a, by, looks, ordered, n) else null;

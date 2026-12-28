@@ -34,6 +34,8 @@ ahead: Count = .init(0),
 workers: usize = 1,
 /// Nothing from here on is told of before a worker has come this far. See `C.Reader.promising`.
 promising: usize = std.math.maxInt(usize),
+/// Nothing after this one is told of. See `C.Reader.VTable.until`.
+last: Count = .init(std.math.maxInt(usize)),
 /// Whether rows were left in most tiles of the row group that ended last.
 stays: std.atomic.Value(bool) = .init(false),
 /// Whether the last row group that a dictionary was asked about was left by it.
@@ -75,7 +77,7 @@ pub fn look(c: *Coming) ?Look {
         c.next = begun;
         c.from = 0;
     }
-    const stop = @min(c.early.len, begun + @min(begun, reach * c.workers));
+    const stop = @min(c.early.len, begun + @min(begun, reach * c.workers), c.last.load(.monotonic) +| 1);
     return .{ .coming = c, .stop = if (begun <= c.promising) @min(stop, c.promising) else stop };
 }
 

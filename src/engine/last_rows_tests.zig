@@ -6,6 +6,7 @@ const parquet = @import("output/parquet.zig");
 const claim = @import("read/best_tests.zig").claim;
 const query = @import("query.zig");
 const fs = @import("../local_fs.zig");
+const test_skip = @import("../test_skip.zig");
 const FakeS3 = @import("../io/fake_s3.zig").FakeS3;
 const t = std.testing;
 
@@ -836,14 +837,13 @@ test "last rows: a file that says it has other rows than those it has is no way 
     try t.expectEqualStrings(want.said, out.written());
 }
 
-test "last rows: a store is asked again only if that spares enough, and says what a local file says" {
-    var tmp = @import("../test_scratch.zig").tmpDir(.{});
-    defer tmp.cleanup();
-    var files: Files = .{ .arena = .init(t.allocator), .tmp = tmp };
-    defer files.arena.deinit();
+const far_group = 1000;
+
+/// A file that is worth asking a store for twice. Gives back its column `n`.
+fn writeFar(files: *Files) ![]const ?i64 {
     const a = files.arena.allocator();
     // 20 row groups with 2.5 MB of text in each, which doesn't get smaller. Many `k` are equal or NULL.
-    const rows, const group, const long = .{ 20_000, 1000, 2500 };
+    const rows, const long = .{ 20 * far_group, 2500 };
     var prng: std.Random.DefaultPrng = .init(3);
     const r = prng.random();
     const letters = try a.alloc(u8, 1 << 20);
@@ -856,7 +856,17 @@ test "last rows: a store is asked again only if that spares enough, and says wha
         text.* = letters[i * (long + 1) % (letters.len - long) ..][0..long];
         n.* = @intCast(i);
     }
-    try files.write("far", &.{ "k", "text", "n" }, &.{ whole, .text, whole }, .{ ks, texts, ns }, group);
+    try files.write("far", &.{ "k", "text", "n" }, &.{ whole, .text, whole }, .{ ks, texts, ns }, far_group);
+    return ns;
+}
+
+test "last rows: a store is asked again only if that spares enough, and says what a local file says" {
+    var tmp = @import("../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    var files: Files = .{ .arena = .init(t.allocator), .tmp = tmp };
+    defer files.arena.deinit();
+    const a = files.arena.allocator();
+    const ns = try writeFar(&files);
     const path = try std.fs.path.join(a, &.{ tmp.path, "far.parquet" });
     const bytes = try fs.readFile(a, path);
     const groups = (try @import("read/footer_tools.zig").whole(a, path)).row_groups.items;
@@ -921,7 +931,7 @@ test "last rows: a store is asked again only if that spares enough, and says wha
     const way = try both(a, path, "SELECT * FROM {far} ORDER BY k % 5000 LIMIT 3");
     const said = (try run(a, way.sql, .{ .usual = true })).said;
     const damaged = for (0..groups.len) |g| {
-        const its = ns[g * group ..][0..group];
+        const its = ns[g * far_group ..][0..far_group];
         const wins = for (its) |n| {
             if (std.mem.indexOf(u8, said, try std.fmt.allocPrint(a, "\"n\":{d}}}", .{n.?})) != null) break true;
         } else false;
@@ -957,4 +967,51 @@ test "last rows: a store is asked again only if that spares enough, and says wha
     try t.expectError(error.SourceChanged, q.run(t.allocator, lines.sink()));
     try t.expectEqualStrings("", out.written());
     try t.expect(server.get_bytes >= server.changes_after.?);
+}
+
+test "last rows: Azure is asked again by the same rule, for the same version" {
+    if (comptime test_skip.lacks(.posix)) return test_skip.skipNeeding(.posix, "POSIX socket fixture");
+    var tmp = @import("../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    var files: Files = .{ .arena = .init(t.allocator), .tmp = tmp };
+    defer files.arena.deinit();
+    const a = files.arena.allocator();
+    _ = try writeFar(&files);
+    const path = try std.fs.path.join(a, &.{ tmp.path, "far.parquet" });
+    var f: @import("read/azure_tests.zig").Fixture = undefined;
+    try f.serve(path);
+    defer f.deinit();
+    const from = " FROM '{s}' ";
+    inline for (.{
+        .{ "SELECT *" ++ from ++ "ORDER BY k NULLS FIRST LIMIT 2 OFFSET 1", 2 },
+        .{ "SELECT text" ++ from ++ "WHERE n >= 1500 ORDER BY k, n DESC LIMIT 3", 1 },
+        .{ "SELECT *" ++ from ++ "ORDER BY k LIMIT 10", null },
+    }) |case| {
+        const form = case[0];
+        const wait: ?usize = case[1];
+        errdefer std.debug.print("in {s}\n", .{form});
+        const want = try run(a, try std.fmt.allocPrint(a, form, .{path}), .{ .usual = true });
+        const before = f.server.get_bytes;
+        const far = try std.fmt.allocPrint(a, form, .{"az://ctr/obj"});
+        const got = try run(a, far, .{ .store = &f.transport, .workers = 3 });
+        try t.expectEqualStrings(want.said, got.said);
+        try t.expectEqual(wait, got.placed);
+        try t.expectEqual(wait != null, f.server.get_bytes - before < f.bytes.len / 3);
+    }
+
+    // Another version once the last row is known.
+    var q: query.Query = undefined;
+    const sql = "SELECT * FROM 'az://ctr/obj' ORDER BY k % 5000 LIMIT 3";
+    try q.init(t.allocator, sql, .{ .workers = 1 }, &f.transport, null);
+    defer q.deinit();
+    var first: u64 = 0;
+    for ((try @import("read/footer_tools.zig").whole(a, path)).row_groups.items) |g| {
+        first += @intCast(g.columns.items[0].meta_data.?.total_compressed_size);
+    }
+    f.server.changes_after = f.server.get_bytes + first;
+    var out: std.Io.Writer.Allocating = .init(a);
+    var lines = query.jsonl.Sink.init(q.schema(), &out.writer, null);
+    try t.expectError(error.SourceChanged, q.run(t.allocator, lines.sink()));
+    try t.expectEqualStrings("", out.written());
+    try t.expect(f.server.get_bytes >= f.server.changes_after.?);
 }

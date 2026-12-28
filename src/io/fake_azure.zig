@@ -81,6 +81,8 @@ pub const FakeAzure = struct {
     heads: u32 = 0,
     gets: u32 = 0,
     get_bytes: u64 = 0,
+    /// Once that many bytes were served, the next GET finds another version of what it asks for.
+    changes_after: ?u64 = null,
     puts: u32 = 0,
     put_blocks: u32 = 0,
     put_block_lists: u32 = 0,
@@ -413,11 +415,17 @@ pub const FakeAzure = struct {
             self.unlock();
             return sendError(a, fd, 404, "BlobNotFound", "The specified blob does not exist.");
         }
+        if (self.changes_after) |n| if (self.get_bytes >= n) {
+            found.?.etag[1] = '?';
+        };
         const etag = a.dupe(u8, found.?.etag) catch {
             self.unlock();
             return false;
         };
-        const data = a.dupe(u8, found.?.data) catch {
+        // Only what is sent: many requests at once for a large blob would take many times its size.
+        const len = found.?.data.len;
+        const from, const to = rangeOf(req.header("Range"), len) orelse .{ 0, 0 };
+        const data = a.dupe(u8, found.?.data[from..to]) catch {
             self.unlock();
             return false;
         };
@@ -442,25 +450,15 @@ pub const FakeAzure = struct {
 
         if (req.header("Range")) |rng| {
             if (!std.mem.startsWith(u8, rng, "bytes=")) return sendError(a, fd, 400, "InvalidHeaderValue", "Bad Range");
-            const spec = rng["bytes=".len..];
-            const dash = std.mem.indexOfScalar(u8, spec, '-') orelse return sendError(a, fd, 400, "InvalidHeaderValue", "Bad Range");
-            if (dash == 0) return sendError(a, fd, 400, "InvalidHeaderValue", "Suffix range unsupported");
-            const range_start = std.fmt.parseInt(usize, spec[0..dash], 10) catch return sendError(a, fd, 400, "InvalidHeaderValue", "Bad start");
-            const end_inc = if (dash + 1 < spec.len)
-                std.fmt.parseInt(usize, spec[dash + 1 ..], 10) catch return sendError(a, fd, 400, "InvalidHeaderValue", "Bad end")
-            else
-                data.len - 1;
-            if (range_start >= data.len or end_inc < range_start) return sendError(a, fd, 416, "InvalidRange", "Range out of bounds");
-            const clamped_end = @min(end_inc, data.len - 1);
-            const slice = data[range_start .. clamped_end + 1];
+            if (rangeOf(rng, len) == null) return sendError(a, fd, 416, "InvalidRange", "Range out of bounds");
             self.lock();
-            self.get_bytes += slice.len;
+            self.get_bytes += data.len;
             self.unlock();
-            const cr = std.fmt.allocPrint(a, "bytes {d}-{d}/{d}", .{ range_start, clamped_end, data.len }) catch return false;
+            const cr = std.fmt.allocPrint(a, "bytes {d}-{d}/{d}", .{ from, to - 1, len }) catch return false;
             return sendResp(a, fd, 206, "Partial Content", &.{
                 said,
                 .{ .name = "Content-Range", .value = cr },
-            }, slice);
+            }, data);
         }
 
         self.lock();
@@ -735,6 +733,17 @@ fn queryParam(a: std.mem.Allocator, query: []const u8, want: []const u8) ?[]cons
         }
     }
     return null;
+}
+
+/// The first byte that is asked for and the one after the last. Null if nobody can answer that.
+fn rangeOf(header: ?[]const u8, len: usize) ?[2]usize {
+    const said = header orelse return .{ 0, len };
+    if (!std.mem.startsWith(u8, said, "bytes=")) return null;
+    var ends = std.mem.splitScalar(u8, said["bytes=".len..], '-');
+    const from = std.fmt.parseInt(usize, ends.first(), 10) catch return null;
+    const last = ends.next() orelse return null;
+    const to = if (last.len == 0) len else @min(len, (std.fmt.parseInt(usize, last, 10) catch return null) +| 1);
+    return if (from < to) .{ from, to } else null;
 }
 
 fn sameEtag(left: []const u8, right: []const u8) bool {

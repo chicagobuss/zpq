@@ -444,8 +444,7 @@ pub const Client = struct {
             failure.stale = classification == .stale;
             return err;
         };
-        const close = if (response.header("Connection")) |v| std.ascii.eqlIgnoreCase(v, "close") else false;
-        if (!close) {
+        if (!response.closes()) {
             self.pool.connections.release(self.io, h);
             retained = true;
         }

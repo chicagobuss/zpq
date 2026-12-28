@@ -1077,7 +1077,7 @@ pub fn requestViaPool(
             trace.reused = handle.reused;
             if (send(context, arena, handle.conn)) |resp| {
                 avoid_addr = null;
-                if (resp.body_failure != null) p.discard(io, handle) else p.release(io, handle);
+                if (resp.body_failure != null or resp.closes()) p.discard(io, handle) else p.release(io, handle);
                 var out = resp;
                 if (out.first_byte_ns != 0) {
                     const d = out.first_byte_ns - t_send;
@@ -2220,6 +2220,7 @@ const ScriptedPool = struct {
     fresh_requests: usize = 0,
     stale_retries: usize = 0,
     backoff_retries: usize = 0,
+    discards: usize = 0,
     telemetry: Pool(1).Stats = .{},
     slots: [8]Slot = undefined,
 
@@ -2257,7 +2258,9 @@ const ScriptedPool = struct {
         return .{ .conn = &slot.conn, .node = slot, .permit = 0, .reused = reused };
     }
     pub fn release(_: *ScriptedPool, _: Io, _: Handle) void {}
-    pub fn discard(_: *ScriptedPool, _: Io, _: Handle) void {}
+    pub fn discard(self: *ScriptedPool, _: Io, _: Handle) void {
+        self.discards += 1;
+    }
     pub fn noteRetry(self: *ScriptedPool, _: Io, failure: retry.Failure) void {
         switch (failure) {
             .stale => self.stale_retries += 1,
@@ -2330,6 +2333,19 @@ test "getViaPool retries a connection that fails its handshake, including the fr
     const put_resp = try putViaPool(testing.io, &q, arena_state.allocator(), test_creds, url, "ok");
     try testing.expectEqual(@as(u16, 206), put_resp.status);
     try testing.expectEqual(@as(usize, 2), q.backoff_retries);
+}
+
+test "a connection that S3 says it closes isn't used again" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const last = "HTTP/1.1 206 Partial Content\r\nConnection: close\r\nContent-Length: 2\r\nContent-Range: bytes 0-1/2\r\n\r\nok";
+    for ([_][]const u8{ ok_206, last }, 0..) |response, discards| {
+        var p: ScriptedPool = .{ .steps = &.{.{ .live = .{ .reused = true, .response = response } }} };
+        defer p.deinit();
+        const got = try getViaPoolWithOpts(testing.io, &p, arena_state.allocator(), test_creds, .{ .bucket = "b", .key = "k" }, .{ .range = Range.span(0, 1) });
+        try testing.expectEqualStrings("ok", got.body);
+        try testing.expectEqual(discards, p.discards);
+    }
 }
 
 test "requestViaPool retries a dead reused connection at once only for an idempotent request" {

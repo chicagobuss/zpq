@@ -99,6 +99,11 @@ pub const Response = struct {
         return null;
     }
 
+    /// Whether the server takes no more requests on this connection. S3 says so with its hundredth answer.
+    pub fn closes(self: *const Response) bool {
+        return if (self.header("Connection")) |v| std.ascii.eqlIgnoreCase(v, "close") else false;
+    }
+
     pub fn bodyLen(self: *const Response) usize {
         return if (self.body.len != 0) self.body.len else self.body_len;
     }

@@ -474,10 +474,11 @@ const Turn = struct {
 
     /// So many times as many rows the right sides have to have, by their files, or it isn't worth it.
     const least_times = 2;
-    /// And no more than so many times as many rows as they have may be read for the left side. If most of those that pass
-    /// come at the very end, all of it has been read in vain. With five times as many that takes about as long as is
-    /// saved if few pass.
-    const most_times = 5;
+    /// And for each of those no more than so many bytes may be read for the left side, unpacked. If most of the left rows
+    /// that pass come at the very end, all of that has been read in vain. Then the usual way reads it once more, and has to
+    /// do without the right keys to leave some of it out. What is saved if few pass goes by the right rows. With so many
+    /// bytes for each of those the one takes about as long as the other. It counts all columns, whatever they are read for.
+    const most_bytes = 12;
     /// If a filter leaves no more than one of so many right rows, they are few enough to be held.
     const few_of = 32;
 
@@ -1364,18 +1365,18 @@ const Planner = struct {
     /// Find the joins that can be turned round, the outermost ones first. False if there are none.
     fn findTurns(p: *Planner) !bool {
         const failing = try unseen.failing(p.arena, p.programs, p.bound);
-        // How many rows the files have that a relation is made of. Its inputs come before it.
-        const read_rows = try p.arena.alloc(u64, p.turned.len);
-        for (read_rows, p.bound.relations, 0..) |*rows, relation, i| {
-            rows.* = if (relation.does == .source) p.rowsOf(.of(i), .all) orelse 0 else 0;
-            for (relation.inputs) |input| rows.* +|= read_rows[input.index()];
+        // What is read of the files that a relation is made of. Its inputs come before it.
+        const reads = try p.arena.alloc(u64, p.turned.len);
+        for (reads, p.bound.relations, 0..) |*bytes, relation, i| {
+            bytes.* = if (relation.does == .source) p.unpackedOf(.of(i)) else 0;
+            for (relation.inputs) |input| bytes.* +|= reads[input.index()];
         }
         var found = false;
         var at = p.turned.len;
         while (at > 0) {
             at -= 1;
             if (p.readers[at] == 0 or p.turned[at] != null) continue;
-            const turn = try p.turnOf(.of(at), failing, read_rows) orelse continue;
+            const turn = try p.turnOf(.of(at), failing, reads) orelse continue;
             p.turned[at] = turn;
             for (turn.joins) |one| p.turned[one.id.index()] = turn;
             found = true;
@@ -1385,7 +1386,7 @@ const Planner = struct {
 
     /// How joins are turned round so that relation `id` comes out. Null if it isn't made by one that can be. EXISTS
     /// that asks for no more than a key holds hardly anything as it is.
-    fn turnOf(p: *Planner, id: c.RelationId, failing: []const bool, read_rows: []const u64) !?*Turn {
+    fn turnOf(p: *Planner, id: c.RelationId, failing: []const bool, reads: []const u64) !?*Turn {
         const relation = p.relationAt(id);
         const last = switch (relation.does) {
             .join => id,
@@ -1404,8 +1405,11 @@ const Planner = struct {
             const fits = if (marks) (join.kind == .semi or join.kind == .anti) and join.residual != null else join.kind == .left;
             if (!fits or p.programs.joinCanFail(join)) break;
             if (ids.items.len > 0 and (p.readers[at.index()] != 1 or !p.sameKeys(ids.getLast(), at))) break;
-            // The usual way would read less of the left side by the right keys.
-            if (join.kind == .semi and join.left_keys.len == 1 and !try p.liesIn(join, one.inputs)) break;
+            // The usual way may leave out left rows by the right keys, whole row groups at a time. A turned join can't, and
+            // the usual way doesn't either once it has been tried (`turned`). So only where all right rows are there and
+            // the footers know of no left key outside theirs.
+            const one_key = join.left_keys.len == 1;
+            if (join.kind == .semi and (p.leavesOut(one.inputs[1]) or one_key and !try p.liesIn(join, one.inputs))) break;
             rows +|= p.rowsOf(one.inputs[1], .most) orelse break;
             try ids.append(p.arena, at);
             at = one.inputs[0];
@@ -1417,7 +1421,7 @@ const Planner = struct {
         const most = rows / Turn.least_times;
         if (ids.items.len == 0 or most == 0) return null;
         if (p.rowsOf(at, .most)) |held| if (held > most and !p.leavesOut(at)) return null;
-        if (read_rows[at.index()] > rows *| Turn.most_times) return null;
+        if (reads[at.index()] > rows *| Turn.most_bytes) return null;
         std.mem.reverse(c.RelationId, ids.items);
 
         const needed = try p.arena.alloc(bool, p.relationAt(at).schema.len);
@@ -1455,6 +1459,21 @@ const Planner = struct {
         const own = place.slot.physical() orelse return null;
         const facts = p.sourceAt(p.relationAt(place.relation).does.source.id).facts orelse return null;
         return .{ (try facts.column(own.id)).bounds orelse return null, facts.rows orelse 0 };
+    }
+
+    /// What is read of source `id` takes so many bytes without compression, by the footers. No limit if they don't say.
+    /// Values that lie packed can take next to nothing, and each is still work. So they count as two bytes at least.
+    fn unpackedOf(p: *const Planner, id: c.RelationId) u64 {
+        const source = p.relationAt(id).does.source;
+        const facts = p.sourceAt(source.id).facts orelse return std.math.maxInt(u64);
+        const rows = facts.rows orelse return std.math.maxInt(u64);
+        var bytes: u64 = 0;
+        for (source.columns) |slot| if (slot.physical()) |column| {
+            const own = column.id.index();
+            if (own >= facts.unpacked.len) return std.math.maxInt(u64);
+            bytes +|= @max(rows *| 2, facts.unpacked[own] orelse return std.math.maxInt(u64));
+        };
+        return bytes;
     }
 
     fn heldOf(arena: std.mem.Allocator, left: []const usize, out: []const usize) ![]usize {

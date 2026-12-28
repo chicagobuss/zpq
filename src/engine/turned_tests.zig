@@ -100,7 +100,7 @@ test "turned joins: whether a row has a partner, and how many, whichever side is
     const a = arena.allocator();
     const all = try tables(a, 1100);
     const with = "SELECT h.k, h.v FROM $h WHERE ";
-    const other = "EXISTS (SELECT 1 FROM $m WHERE m.k = h.k AND m.v <> h.k)";
+    const other = "EXISTS (SELECT 1 FROM $m WHERE m.k = h.k AND m.v <> h.k AND m.v <> h.v)";
     const more = "EXISTS (SELECT 1 FROM (SELECT * FROM $m) b WHERE b.k = h.k AND b.v < h.k AND b.v <> 2)";
     const pairs = " FROM $h LEFT JOIN $m ON m.k = h.v ";
     for ([_]Case{
@@ -161,15 +161,15 @@ test "turned joins: what can fail isn't held, since the usual way may never read
     defer arena.deinit();
     const a = arena.allocator();
     const all = try tables(a, 1100);
-    const there = "EXISTS (SELECT 1 FROM $m WHERE m.k = h.k AND m.v <> h.k";
-    const one_more = " AND EXISTS (SELECT 1 FROM (SELECT * FROM $m) b WHERE b.k = h.k AND b.v <> 3 AND b.v < h.k";
+    const there = "EXISTS (SELECT 1 FROM $m WHERE m.k = h.k AND m.v <> h.k AND m.v <> h.v";
+    const one_more = " AND NOT EXISTS (SELECT 1 FROM (SELECT * FROM $m) b WHERE b.k = h.k AND b.v <> 3 AND b.v < h.k";
     for ([_]Case{
         // It fails on the last row, and an earlier one is the answer.
         .{ .sql = "SELECT h.v FROM $h WHERE 9 // (h.v - @last@) < 10 AND NOT " ++ there ++ ") LIMIT 1", .turned = 0 },
         .{ .sql = "SELECT h.v, count(m.v) AS n FROM $h LEFT JOIN $m ON m.k = h.v WHERE 9 // (h.v - 70000) < 10 GROUP BY h.v", .turned = 0 },
-        .{ .sql = "SELECT h.v FROM $h WHERE " ++ there ++ " AND 9 // (m.v - 10) < 10)" },
-        .{ .sql = "SELECT h.v FROM $h WHERE " ++ there ++ " AND 9 // (m.v - 10) < 10)" ++ one_more ++ ")", .turned = 2 },
-        .{ .sql = "SELECT h.v FROM $h WHERE " ++ there ++ " AND 9 // (m.v - 10) < 10)" ++ one_more ++ " AND 9 // (b.v - 11) < 10)", .turned = 2 },
+        .{ .sql = "SELECT h.v FROM $h WHERE NOT " ++ there ++ " AND 9 // (m.v - 10) < 10)" },
+        .{ .sql = "SELECT h.v FROM $h WHERE NOT " ++ there ++ " AND 9 // (m.v - 10) < 10)" ++ one_more ++ ")", .turned = 2 },
+        .{ .sql = "SELECT h.v FROM $h WHERE NOT " ++ there ++ " AND 9 // (m.v - 10) < 10)" ++ one_more ++ " AND 9 // (b.v - 11) < 10)", .turned = 2 },
     }) |case| {
         const last = try std.fmt.allocPrint(a, "{d}", .{all[0].v[all[0].v.len - 1]});
         try check(a, &all, .{ .sql = try std.mem.replaceOwned(u8, a, case.sql, "@last@", last), .turned = case.turned });
@@ -202,20 +202,38 @@ test "turned joins: none is tried where that could take much longer than the usu
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const all = try tables(a, 1100);
-    const there = "EXISTS (SELECT 1 FROM $m WHERE m.k = h.k AND m.v <> h.k)";
+    var large: [2][15000]i64 = undefined;
+    for (&large[0], &large[1], 1..) |*key, *value, i| {
+        key.* = @intCast(i *% 0x9E3779B97F4A7C15 >> 1); // the writer can't pack these
+        value.* = @intCast(i % 5000 + 1);
+    }
+    const all = try tables(a, 1100) ++ [_]files.Table{.{ .name = "w", .k = &large[0], .v = &large[1] }};
+    const there = "EXISTS (SELECT 1 FROM $m WHERE m.k = h.k AND m.v <> h.v)";
+    const few = "EXISTS (SELECT 1 FROM $m WHERE m.k = h.k AND m.v <> h.k AND m.k < 300)";
+    const some = "EXISTS (SELECT 1 FROM $m WHERE m.k = h.k AND m.v <> h.k AND m.v % 9 = 2)";
     const outside = "EXISTS (SELECT 1 FROM $m WHERE m.v = h.k AND m.k <> h.v)";
+    const wide = "EXISTS (SELECT 1 FROM $m WHERE m.k = w.v AND m.v <> w.v)";
     for ([_]Case{
         // The usual way ends after a few rows.
         .{ .sql = "SELECT h.v FROM $h WHERE " ++ there ++ " LIMIT 3", .turned = 0 },
         .{ .sql = "SELECT h.v FROM $h WHERE NOT " ++ there ++ " LIMIT 3", .turned = 0 },
         .{ .sql = "SELECT count(*) AS n FROM (SELECT h.v FROM $h WHERE NOT " ++ there ++ " LIMIT 3) x", .turned = 0 },
-        // It leaves out left rows by the right keys. NOT EXISTS can't.
+        // It can leave out left rows by the right keys, whatever a filter on the right side goes by. NOT EXISTS can't.
+        .{ .sql = "SELECT h.k FROM $h WHERE " ++ few, .turned = 0 },
+        .{ .sql = "SELECT h.k FROM $h WHERE " ++ some, .turned = 0 },
+        .{ .sql = "SELECT h.k FROM $h WHERE NOT " ++ some },
         .{ .sql = "SELECT h.v FROM $h WHERE " ++ outside, .turned = 0 },
         .{ .sql = "SELECT h.v FROM $h WHERE NOT " ++ outside },
         // The left side is ten times as large. If its last rows are the ones that pass, it is read twice.
         .{ .sql = "SELECT m.k FROM $m WHERE m.v = 7 AND NOT EXISTS (SELECT 1 FROM $h WHERE h.v = m.k AND h.k <> 3)", .turned = 0 },
         .{ .sql = "SELECT m.k, count(h.k) AS n FROM $m LEFT JOIN $h ON h.v = m.k WHERE m.v = 7 GROUP BY m.k", .turned = 0 },
+        // Here it is about a third larger. One column is less than is saved, and two are more, whether the other
+        // one goes out, a filter asks for it or an expression has it.
+        .{ .sql = "SELECT w.v FROM $w WHERE w.v < 900 AND " ++ wide },
+        .{ .sql = "SELECT w.v, w.k FROM $w WHERE w.v < 900 AND " ++ wide, .turned = 0 },
+        .{ .sql = "SELECT w.v FROM $w WHERE w.v < 900 AND w.k <> 5 AND " ++ wide, .turned = 0 },
+        .{ .sql = "SELECT w.v, w.k FROM $w WHERE w.v < 900 AND w.k IS NOT NULL AND " ++ wide, .turned = 0 },
+        .{ .sql = "WITH x AS (SELECT v, k + v AS s FROM $w) SELECT w.v, w.s FROM x w WHERE w.v < 900 AND NOT " ++ wide, .turned = 0 },
     }) |case| try check(a, &all, case);
 }
 
@@ -261,7 +279,7 @@ test "turned joins: every way to answer believes a footer alike" {
     const all = try tables(a, 1100);
     const nowhere: [11][2]i64 = @splat(.{ 1 << 40, 2 << 40 });
     for ([_][]const u8{
-        "SELECT h.k, h.v FROM $h WHERE NOT EXISTS (SELECT 1 FROM $m WHERE m.k = h.k AND m.v <> h.k)",
+        "SELECT h.k, h.v FROM $h WHERE NOT EXISTS (SELECT 1 FROM $m WHERE m.k = h.k AND m.v <> h.v)",
         "SELECT h.v, count(m.k) AS n FROM $h LEFT JOIN $m ON m.k = h.v GROUP BY h.v",
         "SELECT h.v, count(m.k) AS n FROM $h LEFT JOIN $m ON m.k = h.v AND m.k < 3000 GROUP BY h.v",
     }) |sql| {

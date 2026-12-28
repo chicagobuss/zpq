@@ -10,7 +10,8 @@
   only asked afterwards.
 - `EXISTS` and `NOT EXISTS` with a condition beside the key, and counts per row over a LEFT JOIN, can take less time and
   much less memory. If fewer rows of the left table remain after its filters, zpq now holds those and only looks through
-  the right one. It decides by the rows it reads.
+  the right one. It decides by the rows it reads. It stays as it was if the left table takes many bytes to read, as with
+  long texts, and `EXISTS` does if the right table has a filter.
 - A join of three or more tables that all carry a column with few values, such as `tenant` or `country`, could take a
   hundred times as long as it should. If that column was text or a wide number, or came out of a subquery with
   `DISTINCT` or `IN (SELECT ...)`, zpq could join two tables by it alone first. Now it joins by such a key later,

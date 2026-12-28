@@ -30,8 +30,8 @@ Shapes (pick with --shapes; default all):
 
 `late`, `types`, `fails` and `held` run at 1, 2, 4 and 16 workers and `ors` at 1 and 4, the last three with --scan-all
 too. All have to say the same, in the same order, be it an answer or an error, also where DuckDB refuses the query. And
-`held` has to have such a plan, unless it has an EXISTS. Every third query of any shape also runs with 16 and 32 MB, with
---explain too. It may be refused there, and nothing else.
+`held` has to have such a plan, unless it has an EXISTS or a left table of more than 9000 rows. Every third query of any
+shape also runs with 16 and 32 MB, with --explain too. It may be refused there, and nothing else.
 
 Usage:
   python3 tools/joins_suite/differential.py --zpq zig-out/bin/zpq [--duckdb PATH] [--seeds 1-12] [--queries 40]
@@ -577,8 +577,9 @@ def main():
                 if q['shape'] in ('fails', 'ors', 'held'):
                     z = common.run_zpq(args.zpq, q['sql'], timeout=args.timeout, extra=['--scan-all'])
                     said['--scan-all'] = (z['rc'], z['out'], common.first_line(z['err']))
-                # An EXISTS only has it if the left keys lie within the right ones, by the footers.
-                if q['shape'] in PLANS and q['sql'].count('EXISTS') == q['sql'].count('NOT EXISTS'):
+                # An EXISTS only has it if the left keys lie within the right ones, by the footers. And there may not be too
+                # much to read on the left.
+                if q['shape'] in PLANS and p['held'] <= 9000 and q['sql'].count('EXISTS') == q['sql'].count('NOT EXISTS'):
                     z = common.run_cmd([args.zpq, 'query', '--explain', '--query', q['sql']])
                     if not re.search(PLANS[q['shape']], z['out']):
                         said['plan'] = None

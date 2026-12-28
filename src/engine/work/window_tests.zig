@@ -664,6 +664,67 @@ test "engine window: every row has the right answer, whatever is cut where and w
     };
 }
 
+/// A worker's own segment, tile by tile, at the same time as all others.
+fn bring(
+    running: Running,
+    n: usize,
+    values: []const i64,
+    per_tile: usize,
+    ready: *std.atomic.Value(usize),
+    failed: *std.atomic.Value(bool),
+) void {
+    _ = ready.fetchSub(1, .acq_rel);
+    while (ready.load(.acquire) > 0) std.atomic.spinLoopHint();
+    var from: usize = 0;
+    while (from < values.len) : (from += per_tile) running.give(n, .{
+        .segment = n,
+        .first = from,
+        .len = per_tile,
+        .columns = &.{.{ .data = .{ .int = values[from..][0..per_tile] } }},
+    }) catch failed.store(true, .monotonic);
+}
+
+test "engine window: equal rows stay in the order of the input while several workers bring theirs" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const per_tile = 16;
+    const each = 128 * per_tile;
+    const most = 8;
+    const values = try a.alloc(i64, most * each);
+    const in_all = try a.alloc(?rows.Value, values.len);
+    const in_its = try a.alloc(?rows.Value, values.len);
+    for (values, in_all, in_its, 0..) |*value, *all, *its, row| {
+        value.* = @intCast(row % 3);
+        all.* = .{ .int = @intCast(row + 1) };
+        its.* = .{ .int = @intCast(row / 3 + 1) };
+    }
+    const schema = [_]c.Field{.{ .name = "k", .meaning = .int64 }};
+    const calls = [_]c.WindowCall{.{ .what = .row_number }};
+    // One share for all, and some for the partitions.
+    const all: Window = try .of(a, &schema, .{ .partition = &.{}, .order = &.{}, .calls = &calls });
+    const its: Window = try .of(a, &schema, .{ .partition = &.{.of(0)}, .order = &.{asc(0)}, .calls = &calls });
+    for ([_]usize{ 2, 3, most }) |workers| for ([_]window.Sizes{ .{}, tiny }) |sizes| for (0..4) |round| {
+        errdefer std.debug.print("{d} workers, {any}, round {d}\n", .{ workers, sizes, round });
+        const len = workers * each;
+        const plain: c.Tile = .{ .len = len, .columns = &.{.{ .data = .{ .int = values[0..len] } }} };
+        for ([_]Window{ all, its }, [_][]const ?rows.Value{ in_all, in_its }) |one, want| {
+            const running: Running = try .start(t.allocator, sizes, one, workers);
+            defer running.deinit();
+            var ready: std.atomic.Value(usize) = .init(workers);
+            var failed: std.atomic.Value(bool) = .init(false);
+            var threads: [most]std.Thread = undefined;
+            for (threads[0..workers], 0..) |*thread, n|
+                thread.* = try .spawn(.{}, bring, .{
+                    running, n, values[n * each ..][0..each], per_tile, &ready, &failed,
+                });
+            for (threads[0..workers]) |thread| thread.join();
+            try t.expect(!failed.load(.monotonic));
+            try expectAll(t.allocator, try running.seal(true), one, plain, &.{want[0..len]});
+        }
+    };
+}
+
 test "engine window: what is added is the same in whatever way tiles say the rows, and each loop ran" {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();

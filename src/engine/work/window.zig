@@ -103,8 +103,8 @@ pub fn startWith(sizes: Sizes, step: C.Step, lease: C.Lease, workers: usize, eva
         a.free(s.workers);
         s.workers = &.{};
     }
-    for (s.workers) |*w| {
-        w.* = .{ .step = s, .kept = try .init(a, lanes, kept_shift), .scratch = .of(a, lease.bytes, workers) };
+    for (s.workers, 0..) |*w, n| {
+        w.* = .{ .step = s, .n = n, .kept = try .init(a, lanes, kept_shift), .scratch = .of(a, lease.bytes, workers) };
         made += 1;
     }
     s.busy = .init(workers);
@@ -250,8 +250,9 @@ const Sends = struct {
 
 /// Rows that are solved together, by one worker.
 pub const Share = struct {
-    /// As many as there are workers. So whoever brings rows finds one where nobody else is.
-    parts: []Part = &.{},
+    /// By worker, what it has brought. Whatever comes of one segment lies in one of them, since one worker brings it.
+    /// Otherwise a run would have rows on both sides of some that are elsewhere, and equal rows change places.
+    parts: []?kept.Rows = &.{},
     /// All of them, once no more come.
     rows: ?kept.Rows = null,
     /// Beside each row what it is answered.
@@ -277,7 +278,7 @@ pub const Share = struct {
     moved: []?[]u32 = &.{},
 
     fn deinit(share: *Share, a: Allocator) void {
-        for (share.parts) |*part| if (part.rows) |*some| some.deinit();
+        for (share.parts) |*part| if (part.*) |*some| some.deinit();
         a.free(share.parts);
         if (share.answers) |*some| some.deinit();
         share.first.deinit(a);
@@ -292,14 +293,21 @@ pub const Share = struct {
         if (share.rows) |*some| some.deinit();
     }
 
-    fn add(share: *Share, s: *WindowStore, input: C.Tile, columns: []const C.Column, lanes: rows.Lanes, names: []u32) !void {
-        const part = share.claim();
-        defer part.busy.store(false, .release);
-        if (part.rows == null) {
-            part.rows = try .init(s.a, s.sends.lanes, s.sizes.sent_shift);
-            part.rows.?.names = &s.names;
+    fn add(
+        share: *Share,
+        w: *const WindowStore.Worker,
+        input: C.Tile,
+        columns: []const C.Column,
+        lanes: rows.Lanes,
+        names: []u32,
+    ) !void {
+        const s = w.step;
+        const part = &share.parts[w.n];
+        if (part.* == null) {
+            part.* = try .init(s.a, s.sends.lanes, s.sizes.sent_shift);
+            part.*.?.names = &s.names;
         }
-        try part.rows.?.append(input, columns, lanes, names);
+        try part.*.?.append(input, columns, lanes, names);
     }
 
     /// One less reads its rows. The last one gives them back.
@@ -310,15 +318,7 @@ pub const Share = struct {
         share.first.letGo(all.a);
         share.last.letGo(all.a);
     }
-
-    fn claim(share: *Share) *Part {
-        while (true) for (share.parts) |*part| {
-            if (part.busy.cmpxchgStrong(false, true, .acquire, .monotonic) == null) return part;
-        };
-    }
 };
-
-const Part = struct { busy: std.atomic.Value(bool) = .init(false), rows: ?kept.Rows = null };
 
 /// A run of a share that is cut, found by the chunk it lies in. `rank` is its number in the order of the input.
 const Placed = struct {
@@ -422,8 +422,8 @@ pub const WindowStore = struct {
     /// Let as many workers bring rows as there will be.
     fn open(s: *WindowStore, all: []Share, workers: usize) !void {
         for (all) |*share| {
-            share.parts = try s.a.alloc(Part, workers);
-            @memset(share.parts, .{});
+            share.parts = try s.a.alloc(?kept.Rows, workers);
+            @memset(share.parts, null);
         }
     }
 
@@ -541,6 +541,7 @@ pub const WindowStore = struct {
 
     pub const Worker = struct {
         step: *WindowStore,
+        n: usize,
         kept: kept.Rows,
         /// By chunk of what is kept: for each row the name of what was sent of it.
         links: std.ArrayList([]u32) = .empty,
@@ -562,7 +563,7 @@ pub const WindowStore = struct {
 
             const names = try a.alloc(u32, n);
             if (s.shares.len == 1) {
-                try s.shares[0].add(s, input, columns, some, names);
+                try s.shares[0].add(w, input, columns, some, names);
             } else {
                 const hashes = try a.alloc(u64, n);
                 rows.hash(.{ .columns = columns[0..s.sends.partition] }, some.indices(), .equal, hashes, null);
@@ -641,7 +642,7 @@ pub const WindowStore = struct {
             for (all, 0..) |*share, k| {
                 const from = ends[k];
                 const end = if (k + 1 < all.len) ends[k + 1] else n;
-                if (from < end) try share.add(w.step, input, columns, .of(lanes[from..end]), names_there[from..end]);
+                if (from < end) try share.add(w, input, columns, .of(lanes[from..end]), names_there[from..end]);
             }
             for (order, names_there) |place, name| names[place] = name;
         }
@@ -670,7 +671,7 @@ pub const WindowStore = struct {
             const a = w.scratch.allocator();
             var n: usize = 0;
             const parts = try a.alloc(kept.Rows, share.parts.len);
-            for (share.parts) |*part| if (part.rows) |some| {
+            for (share.parts) |part| if (part) |some| {
                 parts[n] = some;
                 n += 1;
             };
@@ -679,7 +680,7 @@ pub const WindowStore = struct {
             // They are empty now, and only their own lists are left to free.
             for (parts[0..n]) |*part| part.deinit();
             share.rows.?.lendTexts(s.sends.lent);
-            for (share.parts) |*part| part.rows = null;
+            @memset(share.parts, null);
             s.a.free(share.parts);
             share.parts = &.{};
             if (share.rows.?.len > s.sizes.most_rows) return w.cut(share);

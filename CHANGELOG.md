@@ -63,6 +63,10 @@
   That takes one round trip more, so zpq only does it where the footers say that it spares 32 MiB or more.
 - Files that have to come from disk can take less time and less reading. Linux hears of more dictionaries before the
   pages they may rule out, and of the other columns as soon as it's clear that most of their pages are needed.
+- Window functions give the same result with any number of workers again. In 0.7.0, with more than one worker, a window
+  could take some rows out of the order of the input, and another run could give another result. That changed answers of
+  windows without `ORDER BY`, such as `row_number() OVER ()`, `lag(x) OVER ()` or a running `sum(x)`, and of those where
+  rows are equal in their `ORDER BY`.
 
 ## 0.7.0 — 2026-12-27
 

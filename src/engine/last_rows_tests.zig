@@ -5,6 +5,8 @@ const c = @import("contract.zig");
 const parquet = @import("output/parquet.zig");
 const claim = @import("read/best_tests.zig").claim;
 const query = @import("query.zig");
+const fs = @import("../local_fs.zig");
+const FakeS3 = @import("../io/fake_s3.zig").FakeS3;
 const t = std.testing;
 
 const Tmp = @TypeOf(@import("../test_scratch.zig").tmpDir(.{}));
@@ -139,6 +141,7 @@ const How = struct {
     /// So many attempts lose all memory that is left after the first write, or before it.
     robbed: usize = 0,
     after: usize = 1,
+    store: ?*query.Transport = null,
 };
 
 const Ran = struct {
@@ -159,7 +162,13 @@ const Ran = struct {
 
 fn run(a: std.mem.Allocator, sql: []const u8, how: How) !Ran {
     var q: query.Query = undefined;
-    try q.init(t.allocator, sql, .{ .workers = how.workers, .memory = how.memory, .all_workers = true, .one_form = how.usual, .scan_all = how.scan_all }, null, null);
+    try q.init(t.allocator, sql, .{
+        .workers = how.workers,
+        .memory = how.memory,
+        .all_workers = true,
+        .one_form = how.usual,
+        .scan_all = how.scan_all,
+    }, how.store, null);
     defer q.deinit();
     const has_both = q.bound.quicker != null;
     try t.expect(!(how.usual and has_both));
@@ -825,4 +834,127 @@ test "last rows: a file that says it has other rows than those it has is no way 
     var lines = query.jsonl.Sink.init(q.schema(), &out.writer, null);
     _ = try q.run(t.allocator, lines.sink());
     try t.expectEqualStrings(want.said, out.written());
+}
+
+test "last rows: a store is asked again only if that spares enough, and says what a local file says" {
+    var tmp = @import("../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    var files: Files = .{ .arena = .init(t.allocator), .tmp = tmp };
+    defer files.arena.deinit();
+    const a = files.arena.allocator();
+    // 20 row groups with 2.5 MB of text in each, which doesn't get smaller. Many `k` are equal or NULL.
+    const rows, const group, const long = .{ 20_000, 1000, 2500 };
+    var prng: std.Random.DefaultPrng = .init(3);
+    const r = prng.random();
+    const letters = try a.alloc(u8, 1 << 20);
+    for (letters) |*one| one.* = 'A' + r.uintLessThan(u8, 26) + @as(u8, 32) * r.uintLessThan(u8, 2);
+    const ks = try a.alloc(?i64, rows);
+    const texts = try a.alloc(?c.Text, rows);
+    const ns = try a.alloc(?i64, rows);
+    for (ks, texts, ns, 0..) |*k, *text, *n, i| {
+        k.* = if (r.uintLessThan(u16, 5000) == 0) null else r.uintLessThan(u16, 5000);
+        text.* = letters[i * (long + 1) % (letters.len - long) ..][0..long];
+        n.* = @intCast(i);
+    }
+    try files.write("far", &.{ "k", "text", "n" }, &.{ whole, .text, whole }, .{ ks, texts, ns }, group);
+    const path = try std.fs.path.join(a, &.{ tmp.path, "far.parquet" });
+    const bytes = try fs.readFile(a, path);
+    const groups = (try @import("read/footer_tools.zig").whole(a, path)).row_groups.items;
+
+    var server: FakeS3 = undefined;
+    try server.start(t.allocator);
+    defer server.deinit();
+    var endpoint: [64]u8 = undefined;
+    var env = [4:null]?[*:0]const u8{
+        "AWS_ACCESS_KEY_ID=fake-access",
+        "AWS_SECRET_ACCESS_KEY=sk",
+        "AWS_REGION=us-east-1",
+        try std.fmt.bufPrintSentinel(&endpoint, "S3_ENDPOINT_URL=http://127.0.0.1:{d}", .{server.port}, 0),
+    };
+    var store: query.Transport = .{ .gpa = t.allocator, .io = t.io, .env = .{ .block = .{ .slice = &env } } };
+    defer store.deinit();
+    try server.serveBytes("far", bytes);
+
+    const Way = struct { sql: []const u8, far: []const u8 };
+    const both = struct {
+        fn of(own: std.mem.Allocator, local: []const u8, form: []const u8) !Way {
+            const quoted = try std.fmt.allocPrint(own, "'{s}'", .{local});
+            return .{
+                .sql = try std.mem.replaceOwned(u8, own, form, "{far}", quoted),
+                .far = try std.mem.replaceOwned(u8, own, form, "{far}", "'s3://bkt/far'"),
+            };
+        }
+    }.of;
+    for ([_]struct { []const u8, ?usize }{
+        .{ "SELECT * FROM {far} ORDER BY k LIMIT 3", 2 },
+        .{ "SELECT * FROM {far} ORDER BY k DESC LIMIT 2 OFFSET 2", 2 },
+        .{ "SELECT * FROM {far} ORDER BY k NULLS FIRST LIMIT 4", 2 },
+        .{ "SELECT text, n FROM {far} WHERE n >= 1500 ORDER BY k, n DESC LIMIT 3", 1 },
+        .{ "SELECT * FROM {far} ORDER BY k % 3 LIMIT 5", 2 },
+        // The rows may come from too many row groups, or a condition or the order leave few to look at.
+        .{ "SELECT * FROM {far} ORDER BY k LIMIT 10", null },
+        .{ "SELECT * FROM {far} WHERE n >= 9000 ORDER BY k LIMIT 3", null },
+        .{ "SELECT * FROM {far} ORDER BY n DESC LIMIT 3", null },
+    }) |case| {
+        const form, const wait = case;
+        errdefer std.debug.print("in {s}\n", .{form});
+        var arena: std.heap.ArenaAllocator = .init(t.allocator);
+        defer arena.deinit();
+        const own = arena.allocator();
+        const way = try both(own, path, form);
+        const want = try run(own, way.sql, .{ .usual = true });
+        for ([_]How{
+            .{ .store = &store },
+            .{ .store = &store, .workers = 3, .memory = 32 << 20 },
+            .{ .store = &store, .workers = 3, .scan_all = true },
+        }) |how| {
+            errdefer std.debug.print("{d} workers, {?d} bytes, all: {}\n", .{ how.workers, how.memory, how.scan_all });
+            const before = server.get_bytes;
+            const got = try run(own, way.far, how);
+            try t.expectEqualStrings(want.said, got.said);
+            try t.expectEqual(if (how.scan_all) null else wait, got.placed);
+            if (got.placed != null) try t.expect(server.get_bytes - before < bytes.len / 3);
+        }
+    }
+
+    // A text that can't be read, in a row group with none of the rows, is nobody's business, as in a local file.
+    const way = try both(a, path, "SELECT * FROM {far} ORDER BY k % 5000 LIMIT 3");
+    const said = (try run(a, way.sql, .{ .usual = true })).said;
+    const damaged = for (0..groups.len) |g| {
+        const its = ns[g * group ..][0..group];
+        const wins = for (its) |n| {
+            if (std.mem.indexOf(u8, said, try std.fmt.allocPrint(a, "\"n\":{d}}}", .{n.?})) != null) break true;
+        } else false;
+        if (!wins) break g;
+    } else unreachable;
+    const broken = try a.dupe(u8, bytes);
+    @memset(broken[@intCast(groups[damaged].columns.items[1].meta_data.?.data_page_offset)..][0..64], 0);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "far.parquet", .data = broken });
+    try server.serveVersion("far", broken, "broken");
+    for ([_]struct { []const u8, ?*query.Transport }{ .{ way.sql, null }, .{ way.far, &store } }) |one| {
+        try t.expectEqualStrings(said, (try run(a, one[0], .{ .store = one[1] })).said);
+        try t.expect(std.meta.isError(run(a, one[0], .{ .store = one[1], .usual = true })));
+    }
+
+    try server.serveBytes("far", bytes);
+
+    // A server that can't tell two versions apart is asked once, for all of it.
+    server.get_etag = .weak;
+    const once = try run(a, way.far, .{ .store = &store });
+    try t.expectEqual(null, once.placed);
+    try t.expectEqualStrings(said, once.said);
+    server.get_etag = .always;
+
+    // Another version once the last row is known. No row of it may get into the answer.
+    var q: query.Query = undefined;
+    try q.init(t.allocator, way.far, .{ .workers = 1 }, &store, null);
+    defer q.deinit();
+    var first: u64 = 0;
+    for (groups) |g| first += @intCast(g.columns.items[0].meta_data.?.total_compressed_size);
+    server.changes_after = server.get_bytes + first;
+    var out: std.Io.Writer.Allocating = .init(a);
+    var lines = query.jsonl.Sink.init(q.schema(), &out.writer, null);
+    try t.expectError(error.SourceChanged, q.run(t.allocator, lines.sink()));
+    try t.expectEqualStrings("", out.written());
+    try t.expect(server.get_bytes >= server.changes_after.?);
 }

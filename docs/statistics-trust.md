@@ -49,8 +49,9 @@ and text bounds may be cut short. One by one:
   and every page listed after it, matching rows of the missing page are left out without an error. `--scan-all` uses no
   page index.
 - **Pages in an object store** are left out by the page index, if that came along with the footer: a page isn't fetched
-  if no row in it can match, whichever column it belongs to. So the row positions in a page index are believed, also for
-  columns outside the filter. Each page that is fetched has to have the size and the number of rows that the index says,
+  if no row in it can match, whichever column it belongs to. Nor is it, even without a filter, if zpq fetches the other
+  columns of `ORDER BY ... LIMIT n` last and none of the n rows is in it. So the row positions in a page index are
+  believed, also for columns outside the filter. Each page that is fetched has to have the size and the number of rows that the index says,
   or its row group is fetched whole. An index that is false only about pages left out isn't noticed, and pairs the values
   of its column with other rows. This is on by default and off with `--scan-all`, or with `scan_all` in a request to
   Lambda or libzpq, where it also holds for the workers of a fan-out.

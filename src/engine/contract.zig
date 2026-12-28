@@ -205,11 +205,22 @@ pub const Facts = struct {
         ctx: *anyopaque,
         column: *const fn (*anyopaque, ColumnId) error{OutOfMemory}!ColumnFacts,
         left: ?*const fn (*anyopaque, []const Cut) error{OutOfMemory}!Left = null,
+        spares: ?*const fn (*anyopaque, Search, []const ColumnId) error{OutOfMemory}!u64 = null,
     };
+    /// The first so many rows of a source by a sort. `by` is null if it goes by nothing that a footer has. `cuts` are
+    /// those that its condition makes.
+    pub const Search = struct { wanted: usize, by: ?BestFirst, cuts: []const Cut };
 
     pub fn column(f: Facts, id: ColumnId) error{OutOfMemory}!ColumnFacts {
         const about = f.about orelse return .{};
         return about.column(about.ctx, id);
+    }
+
+    /// About how many bytes, as they are stored, these columns have in row groups that such a search has to look at and
+    /// that none of its rows can be from, even if each of them is from another one. None if nobody knows.
+    pub fn spares(f: Facts, search: Search, columns: []const ColumnId) error{OutOfMemory}!u64 {
+        const about = f.about orelse return 0;
+        return if (about.spares) |ask| try ask(about.ctx, search, columns) else 0;
     }
 
     /// Between how many rows there are for certain.

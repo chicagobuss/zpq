@@ -6,6 +6,7 @@ const counts = @import("counts.zig");
 const cuts_of = @import("cuts.zig");
 const Kept = @import("footer.zig").Kept;
 const both = @import("footer.zig").both;
+const best = @import("best.zig");
 const snapshot = @import("snapshot.zig");
 const schema = @import("../../core/schema.zig");
 const dec_sum = @import("../../core/dec_sum.zig");
@@ -35,7 +36,7 @@ pub const About = struct {
             .known = try a.alloc(?C.ColumnFacts, source.schema.len),
         };
         @memset(s.known, null);
-        return .{ .ctx = s, .column = column, .left = left };
+        return .{ .ctx = s, .column = column, .left = left, .spares = spares };
     }
 
     fn column(ctx: *anyopaque, id: C.ColumnId) error{OutOfMemory}!C.ColumnFacts {
@@ -93,30 +94,14 @@ pub const About = struct {
 
     /// At most the rows of the row groups that no footer rules out, and at least those of the ones that it says pass.
     fn countLeft(s: *const About, cuts: []const C.Cut) !C.Facts.Left {
-        const unknown: C.Facts.Left = .{ .least = 0, .most = s.rows };
-        const ids = try s.brief.alloc(u32, cuts.len);
-        defer s.brief.free(ids);
-        for (ids, cuts) |*id, cut| id.* = @intCast(cut.column.id.index());
-        std.mem.sort(u32, ids, {}, std.sort.asc(u32));
-        var n: usize = 0;
-        for (ids) |id| if (n == 0 or id != ids[n - 1]) {
-            ids[n] = id;
-            n += 1;
-        };
-        const columns = ids[0..n];
-        for (s.source.unsupported) |one| for (columns) |id| if (one.column.index() == id) return unknown;
-        for (s.files) |f| switch (f.format) {
-            .parquet => |its| if (!its.footer.?.has(columns)) return unknown,
-            .csv => return unknown,
-        };
         var arena: std.heap.ArenaAllocator = .init(s.brief);
         defer arena.deinit();
+        const ids = try s.brief.alloc(u32, cuts.len);
+        defer s.brief.free(ids);
+        const columns = s.asked(ids, cuts, null) orelse return .{ .least = 0, .most = s.rows };
         var out: C.Facts.Left = .{ .least = 0, .most = 0 };
         for (s.files) |f| {
-            const footer = switch (f.format) {
-                .parquet => |its| its.footer.?,
-                .csv => return unknown,
-            };
+            const footer = f.format.parquet.footer.?;
             const table = try Kept.table(s.brief, footer.meta);
             defer s.brief.free(table);
             for (0..footer.kept.groups.len) |at| {
@@ -130,6 +115,77 @@ pub const About = struct {
             }
         }
         return out;
+    }
+
+    /// The columns of these cuts and `also`, ascending, in `ids`. Null if a footer can't be asked about one of them.
+    fn asked(s: *const About, ids: []u32, cuts: []const C.Cut, also: ?C.ColumnId) ?[]const u32 {
+        for (ids[0..cuts.len], cuts) |*id, cut| id.* = @intCast(cut.column.id.index());
+        if (also) |id| ids[cuts.len] = @intCast(id.index());
+        std.mem.sort(u32, ids, {}, std.sort.asc(u32));
+        var n: usize = 0;
+        for (ids) |id| if (n == 0 or id != ids[n - 1]) {
+            ids[n] = id;
+            n += 1;
+        };
+        const columns = ids[0..n];
+        for (s.source.unsupported) |one| for (columns) |id| if (one.column.index() == id) return null;
+        for (s.files) |f| switch (f.format) {
+            .parquet => |its| if (!its.footer.?.has(columns)) return null,
+            .csv => return null,
+        };
+        return columns;
+    }
+
+    fn spares(ctx: *anyopaque, search: C.Facts.Search, columns: []const C.ColumnId) error{OutOfMemory}!u64 {
+        const s: *const About = @ptrCast(@alignCast(ctx));
+        var arena: std.heap.ArenaAllocator = .init(s.brief);
+        defer arena.deinit();
+        return s.countSpared(arena.allocator(), search, columns) catch |err| switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => 0,
+        };
+    }
+
+    /// As if all row groups were of one size, and all columns compressed as well as the whole of the files is.
+    fn countSpared(s: *const About, a: A, search: C.Facts.Search, columns: []const C.ColumnId) !u64 {
+        const also = if (search.by) |by| by.column else null;
+        const ids = try a.alloc(u32, search.cuts.len + @intFromBool(also != null));
+        const read = s.asked(ids, search.cuts, also) orelse return 0;
+        var brief: std.heap.ArenaAllocator = .init(a);
+        var sort = search.by;
+        if (sort) |*by| by.wanted = search.wanted;
+        var looks: std.ArrayList(best.Look) = .empty;
+        var groups: u64 = 0;
+        var reached: usize = 0;
+        var stored: u64 = 0;
+        var unpacked: u64 = 0;
+        var own: u64 = 0;
+        for (s.files) |f| {
+            const footer = f.format.parquet.footer.?;
+            stored +|= f.len;
+            for (footer.kept.columns, footer.kept.unpacked) |id, bytes| for (columns) |one| {
+                if (one.index() == id) own +|= bytes orelse 0;
+            };
+            const table = try Kept.table(a, footer.meta);
+            for (footer.kept.groups, 0..) |kept, at| {
+                unpacked +|= std.math.cast(u64, kept.bytes) orelse return error.BadMetadata;
+                _ = brief.reset(.retain_capacity);
+                const rg = try footer.kept.groupIn(table, brief.allocator(), footer.meta, at, read);
+                const rows = try kept.count();
+                const own_footer: cuts_of.Footer = .{ .meta = footer.meta, .rg = &rg };
+                const segment: cuts_of.Segment = .{ .n = at, .rows = rows, .footer = own_footer };
+                groups += 1;
+                if (sort) |by|
+                    try looks.append(a, try .ahead(a, by, s.source.schema, segment, search.cuts))
+                else
+                    reached += @intFromBool(segment.judge(search.cuts) != .none);
+            }
+        }
+        if (sort) |by| reached = try best.reach(a, by, s.source.schema, looks.items);
+        const for_nothing = reached -| search.wanted;
+        if (for_nothing == 0 or unpacked == 0) return 0;
+        const its = @as(u128, own) * @min(stored, unpacked) / unpacked;
+        return @intCast(its * for_nothing / groups);
     }
 };
 

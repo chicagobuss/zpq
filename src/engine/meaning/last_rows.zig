@@ -29,6 +29,9 @@ const most_wanted = 4096;
 /// wanted, or most of it is read twice.
 const least_rows = 1 << 14;
 const least_times = 16;
+/// To come back to a store for the last rows takes a round trip more. It has to spare more bytes than would come
+/// meanwhile, and that depends on the line, which nobody knows.
+const least_spared = 32 << 20;
 
 pub const Form = struct {
     bound: c.Bound,
@@ -241,8 +244,7 @@ const Later = struct {
     fn lookInFile(l: *Later, id: c.RelationId, base: c.RelationId, wanted: usize) !bool {
         const from = l.relationAt(base);
         const source = l.bound.sources[from.does.source.id.index()];
-        // A store is asked for each column of a row group once more, which can take longer than all of it at once.
-        if (source.remote or !source.canReplayPinned()) return false;
+        if (!source.canReplayPinned()) return false;
         const rows = (source.facts orelse return false).rows orelse return false;
         if (rows > std.math.maxInt(i64) or rows < @max(least_rows, wanted *| least_times)) return false;
 
@@ -264,7 +266,7 @@ const Later = struct {
             column.* = .{ .fetch = 0, .slot = own };
             any = true;
         }
-        if (!any) return false;
+        if (!any or source.remote and !try l.paysFromAfar(id, base, wanted, columns)) return false;
         // Behind the columns of the source, and then behind those of the sort.
         const place = try l.handOn(input, try l.arena.dupe(usize, &.{from.schema.len}));
         const keys = try l.arena.dupe(Found, &.{.{ .slot = place[0] }});
@@ -274,6 +276,35 @@ const Later = struct {
             .columns = columns,
         };
         return true;
+    }
+
+    /// Whether a store is asked for enough less if it is asked for these columns at the end, for the last rows alone.
+    fn paysFromAfar(l: *Later, id: c.RelationId, base: c.RelationId, wanted: usize, columns: []const ?Found) !bool {
+        const own = l.relationAt(base).does.source;
+        const sort = l.relationAt(id);
+        var cuts: std.ArrayList(c.Cut) = .empty;
+        var at = sort.inputs[0];
+        while (l.relationAt(at).does == .rows) : (at = l.relationAt(at).inputs[0]) {
+            const filter = l.relationAt(at).does.rows.filter orelse continue;
+            for ((try l.programs.demands(l.arena, filter)).list.items) |d| {
+                const slot = l.passed(l.relationAt(at).inputs[0], d.slot) orelse continue;
+                const column = own.columns[slot].physical() orelse continue;
+                try cuts.append(l.arena, .{ .column = .{ .id = column.id, .set = d.set, .keep_null = d.keep_null } });
+            }
+        }
+        const key = sort.does.sort.keys[0];
+        const by: ?c.BestFirst = by: {
+            const slot = l.passed(sort.inputs[0], l.columnOf(key.expr) orelse break :by null) orelse break :by null;
+            const column = own.columns[slot].physical() orelse break :by null;
+            break :by .{ .column = column.id, .direction = key.direction, .nulls = key.nulls };
+        };
+        var later: std.ArrayList(c.ColumnId) = .empty;
+        for (columns) |found| {
+            const column = own.columns[(found orelse continue).slot].physical() orelse continue;
+            if (std.mem.indexOfScalar(c.ColumnId, later.items, column.id) == null) try later.append(l.arena, column.id);
+        }
+        const facts = l.bound.sources[own.id.index()].facts.?;
+        return try facts.spares(.{ .wanted = wanted, .by = by, .cuts = cuts.items }, later.items) >= least_spared;
     }
 
     /// Let these columns of the relation below, as `below` finds it, come along to `id`. Where they are there then.

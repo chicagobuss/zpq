@@ -71,6 +71,8 @@ pub const FakeS3 = struct {
     /// Object byte ranges served by GETs, for metadata-only and range-planning assertions.
     get_bytes: u64 = 0,
     lowest_get_offset: ?usize = null,
+    /// Once that many bytes were served, the next object GET finds another version of what it asks for.
+    changes_after: ?u64 = null,
     /// Substring of "METHOD target" on whose next `stalls_left` matches the server goes silent (`stall_at`), holding
     /// the connection open until the client closes it or the server stops.
     stall: ?[]const u8 = null,
@@ -645,6 +647,9 @@ pub const FakeS3 = struct {
             };
             const o = found orelse return self.reply(fd, lose, 404, "", "<Error><Code>NoSuchKey</Code></Error>", null);
             self.gets += 1;
+            if (self.changes_after) |n| if (self.get_bytes >= n) {
+                o.etag[0] = '?';
+            };
             if (self.gets_allowed) |n| if (self.gets > n) {
                 return self.reply(fd, lose, 403, "", "<Error><Code>AccessDenied</Code></Error>", null);
             };

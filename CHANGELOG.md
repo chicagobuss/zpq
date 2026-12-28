@@ -55,6 +55,9 @@
 - `ORDER BY ... LIMIT` takes less time and reads less where the footers say which row groups come first. As soon as any
   worker has enough rows, zpq knows which row group is the last that can matter, and reads none after it. Until now it
   read on until all before that one were done. That is also fewer bytes from S3 and other remote storage.
+- `SELECT * ... ORDER BY ... LIMIT` can fetch much less from S3 and other remote storage. zpq first reads the columns for
+  the filter and the order alone, and then the others only where the last rows are, as it did for local files already.
+  That takes one round trip more, so zpq only does it where the footers say that it spares 32 MiB or more.
 - Files that have to come from disk can take less time and less reading. Linux hears of more dictionaries before the
   pages they may rule out, and of the other columns as soon as it's clear that most of their pages are needed.
 

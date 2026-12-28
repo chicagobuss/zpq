@@ -32,6 +32,13 @@ pub const Look = struct {
     best: Best,
     sure: ?Sure,
 
+    /// The same for `reach`: as if the cuts left all rows of a segment that isn't ruled out.
+    pub fn ahead(a: A, by: C.BestFirst, schema: C.Schema, s: Segment, cuts: []const C.Cut) !Look {
+        var look: Look = try .at(a, by, schema, s, cuts);
+        if (look.best != .nothing) look.sure = try .of(a, by, schema[by.column.index()], s);
+        return look;
+    }
+
     /// Its footer and the cuts leave no row.
     pub const nothing: Look = .{ .best = .nothing, .sure = null };
 
@@ -44,6 +51,15 @@ pub const Look = struct {
         };
     }
 };
+
+/// How many segments such a sort has to look at, as far as the footers know. Where a condition leaves fewer rows than
+/// they say, there are more to look at.
+pub fn reach(a: A, by: C.BestFirst, schema: C.Schema, looks: []const Look) !usize {
+    var left: usize = 0;
+    for (looks) |look| left += @intFromBool(look.best != .nothing);
+    const its = try visits(a, by, schema, looks) orelse return left;
+    return @min(left, its.promising orelse left);
+}
 
 /// Null if no footer says anything: then the order of the file is as good as any.
 pub fn visits(a: A, by: C.BestFirst, schema: C.Schema, looks: []const Look) !?Visits {

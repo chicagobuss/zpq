@@ -37,6 +37,8 @@ const least = 4 << 10;
 const least_bytes = 256 << 10;
 /// A dictionary with no more entries than that is always worth counting by.
 const least_entries = 256;
+/// Entries are few if they have at least so many rows each: to go over them is little beside the rows then.
+const rows_per_entry = 8;
 
 /// A row group's bytes: all that are wanted, the pages that its index leaves, or the pages as they are read.
 pub const From = union(enum) {
@@ -120,8 +122,10 @@ pub const Tiles = struct {
     /// The rows of the largest row group that couldn't be counted, which was only known late. It is likely the same in
     /// others that aren't larger, so those aren't tried.
     not_counted: usize = 0,
-    /// The dictionaries of the row group to count are there, and `Values` of it have been handed out.
-    offered: bool = false,
+    /// What has been handed out of the row group, whose dictionaries are there then.
+    offered: ?C.Values = null,
+    /// What the rows before `to` had, if only a part of the row group has been counted. It has one column then.
+    counted: ?struct { to: usize, values: C.Plain, times: []u64 } = null,
 
     pub fn init(
         lease: C.Lease,
@@ -183,7 +187,8 @@ pub const Tiles = struct {
         t.out = &.{};
         t.told = &.{};
         t.none = false;
-        t.offered = false;
+        t.offered = null;
+        t.counted = null;
         t.group.clear();
         t.pages.trimAbove(t.group.most);
     }
@@ -318,20 +323,27 @@ pub const Tiles = struct {
         return @max(64, wanted.rows);
     }
 
-    /// All rows of a row group, as how often each entry of its dictionaries comes. That takes far less than to say of
-    /// every row what it has: a run of rows is one step. Null if one of the columns isn't all in a dictionary, or can't
-    /// be counted for any other reason, be it damage or a lack of memory. Then nothing is left of this, and the rows say
-    /// what is the matter, if anything is.
+    /// The rows `from` to `to` of a row group, as how often each entry of its dictionaries comes. That takes far less
+    /// than to say of every row what it has: a run of rows is one step. Null if one of the columns isn't all in a
+    /// dictionary, or can't be counted for any other reason, be it damage or a lack of memory. Then nothing is left of
+    /// this, and the rows say what is the matter, if anything is.
     pub fn countRows(
         t: *Tiles,
         scratch: *Scratch,
         g: parquet.RowGroup,
         file: parquet.Parts,
         plan: C.ReadPlan,
+        from: usize,
+        to: usize,
     ) error{Canceled}!?C.Counted {
-        if (!t.offered and !try t.mayCount(scratch, g, file, plan)) return null;
+        if (from == 0) {
+            if (t.offered == null and !try t.mayCount(scratch, g, file, plan)) return null;
+            // For a part, too, all of the entries are gone over. Rows take less then, but not among NULLs, where each has
+            // to find its value first.
+            if (to < g.to and t.offered.?.len > to / rows_per_entry and !hasNull(&t.columns[0], g, plan.columns[0])) return null;
+        } else if (t.counted == null or t.counted.?.to != from) return null;
         const last = core_page.last_value;
-        const counted = t.countThose(scratch, g, file, plan) catch |err| none: {
+        const counted = t.countThose(scratch, g, file, plan, from, to) catch |err| none: {
             if (err == error.Canceled) return error.Canceled;
             break :none null;
         };
@@ -363,7 +375,9 @@ pub const Tiles = struct {
             t.drop();
             scratch.clear();
         }
-        t.offered = values != null;
+        t.offered = values;
+        // The rows go on with what is open.
+        if (values != null) t.at = g.from;
         return values;
     }
 
@@ -379,8 +393,7 @@ pub const Tiles = struct {
                 values.* = try col.cast.entries(a, r.dictionary.?) orelse return null;
                 n.* = r.dictionary.?.len;
                 if (plan.which == .all and r.levels.max_def > 0) {
-                    const said = g.rg.columns.items[slot.column.id.index()].meta_data.?.statistics;
-                    if (said != null and said.?.null_count == 0) col.without_null = true else n.* += 1;
+                    if (hasNull(col, g, slot)) n.* += 1 else col.without_null = true;
                 }
                 all *|= n.*;
             },
@@ -412,13 +425,13 @@ pub const Tiles = struct {
         return .{ .len = all, .columns = columns };
     }
 
-    /// Whether NULL is nowhere where it wasn't among the `Values`: the levels of the pages say so too. If not, nothing is left of what has been read, and the rows say what is
-    /// the matter, if anything is.
-    pub fn hasNoNull(t: *Tiles, scratch: *Scratch, g: parquet.RowGroup) error{Canceled}!bool {
+    /// Whether NULL is nowhere in the `left` rows where it wasn't among the `Values`: the levels of the pages say so too.
+    /// If not, nothing is left of what has been read, and the rows say what is the matter, if anything is.
+    pub fn hasNoNull(t: *Tiles, scratch: *Scratch, left: usize) error{Canceled}!bool {
         const none = for (t.columns) |*col| {
             if (!col.without_null) continue;
             const own = switch (col.reader.?.raw.*) {
-                inline else => |*r| r.hasNoNull(g.to),
+                inline else => |*r| r.hasNoNull(left),
             };
             if (!(own catch |err| if (err == error.Canceled) return error.Canceled else false)) break false;
         } else true;
@@ -452,11 +465,20 @@ pub const Tiles = struct {
         } else true;
     }
 
+    /// Whether a column may have a NULL in this row group, by its footer.
+    fn hasNull(col: *const Column, g: parquet.RowGroup, slot: C.ReadSlot) bool {
+        const never = switch (col.reader.?.raw.*) {
+            inline else => |*r| r.levels.max_def == 0,
+        };
+        const said = g.rg.columns.items[slot.column.id.index()].meta_data.?.statistics;
+        return !never and (said == null or said.?.null_count != 0);
+    }
+
     /// Whether the dictionaries have few enough entries to count by, as the headers of their pages say. So one that has
     /// more is only decompressed once, for the rows.
     fn areFew(g: parquet.RowGroup, file: parquet.Parts, plan: C.ReadPlan) bool {
         // To look up so many takes more than the rows do, unless that may save the rows of later row groups too.
-        const most = @max(least_entries, if (plan.which == .none) g.to / 8 else g.to / 2);
+        const most = @max(least_entries, if (plan.which == .none) g.to / rows_per_entry else g.to / 2);
         return for (0..plan.columns.len) |i| {
             const span = (g.chunk(plan, i, std.math.maxInt(usize)) catch break false) orelse continue;
             const first = Page.read(file.get(span) catch break false) catch break false;
@@ -490,42 +512,57 @@ pub const Tiles = struct {
         return true;
     }
 
-    fn countThose(t: *Tiles, scratch: *Scratch, g: parquet.RowGroup, file: parquet.Parts, plan: C.ReadPlan) !?C.Counted {
-        if (!t.offered and !try t.takeDictionaries(scratch, g, file, plan)) return null;
+    fn countThose(
+        t: *Tiles,
+        scratch: *Scratch,
+        g: parquet.RowGroup,
+        file: parquet.Parts,
+        plan: C.ReadPlan,
+        from: usize,
+        to: usize,
+    ) !?C.Counted {
+        const before = if (from > 0) t.counted else null;
+        const all = to - from == g.to;
+        if (before == null and t.offered == null and !try t.takeDictionaries(scratch, g, file, plan)) return null;
         const a = t.group.allocator();
         const columns = try a.alloc(C.Counted.Counts, t.columns.len);
         const places = plan.counts == .places;
-        for (columns, t.columns) |*to, *col| {
+        var times: []u64 = &.{};
+        for (columns, t.columns) |*its, *col| {
             const r = &col.reader.?;
             r.enter();
             switch (r.raw.*) {
                 inline else => |*own| {
                     if (@TypeOf(own.*).Value == C.Text) r.armBytePage(own);
-                    const found = try own.readAllHistogram(g.to, places) orelse {
+                    const found = try own.readAllHistogram(to - from, places, if (all) null else .{
+                        .left = g.to - from,
+                        .before = if (before) |b| b.times else &.{},
+                    }) orelse {
                         if (places) t.not_counted = @max(t.not_counted, g.to);
                         return null;
                     };
                     if (found != .hist) return null;
-                    to.* = .{
-                        .values = try col.cast.entries(a, found.hist.dict) orelse return null,
-                        .times = found.hist.hist,
-                        .absent = g.to - found.hist.num_present,
+                    times = found.hist.hist;
+                    its.* = .{
+                        .values = if (before) |b| b.values else try col.cast.entries(a, found.hist.dict) orelse return null,
+                        .times = times,
+                        .absent = to - from - found.hist.num_present,
                         .first = if (places) found.hist.first orelse return null else &.{},
                         .in_order = found.hist.in_order,
                     };
                 },
             }
         }
-        const filter = plan.filter orelse return .{ .rows = g.to, .columns = columns };
+        if (!all) t.counted = .{ .to = to, .values = columns[0].values, .times = times };
+        const filter = plan.filter orelse return .{ .rows = to - from, .columns = columns };
         // The statistics say that every row passes, and the rows aren't asked either.
-        if (g.passed) |id| return .{ .rows = g.to, .columns = columns, .passed_filter = id };
+        if (g.passed) |id| return .{ .rows = to - from, .columns = columns, .passed_filter = id };
         // A NULL has no entry that the filter could be asked about.
         if (columns.len != 1 or columns[0].absent > 0) return null;
         const own = &columns[0];
         const some = C.Lease.most_rows;
         const codes = try a.alloc(u32, some);
         const keep = try a.alloc(u64, some / 64);
-        const times = try a.dupe(u64, own.times);
         var kept_rows: u64 = 0;
         var next: usize = 0;
         while (next < times.len) {
@@ -548,8 +585,7 @@ pub const Tiles = struct {
                 times[code] = 0;
             };
         }
-        if (kept_rows == 0) return null;
-        own.times = times;
+        if (kept_rows == 0 and all) return null;
         return .{ .rows = kept_rows, .columns = columns, .passed_filter = filter.program };
     }
 

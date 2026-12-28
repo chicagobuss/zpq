@@ -1517,19 +1517,27 @@ const Planner = struct {
 
     /// Whether the only left key lies between the least and the largest right one, by the footers.
     fn liesIn(p: *const Planner, join: c.Join, sides: []const c.RelationId) !bool {
-        const left, _ = try p.boundsOf(sides[0], join.left_keys[0]) orelse return false;
-        const right, _ = try p.boundsOf(sides[1], join.right_keys[0]) orelse return false;
+        const left = (try p.boundsOf(sides[0], join.left_keys[0]) orelse return false).span;
+        const right = (try p.boundsOf(sides[1], join.right_keys[0]) orelse return false).span;
         return right.lo <= left.lo and left.hi <= right.hi;
     }
 
-    /// Between which values a key lies that is a source's whole number, and how many rows that source has.
-    fn boundsOf(p: *const Planner, id: c.RelationId, key_id: c.ProgramId) !?struct { c.KeysPlan.Span, u64 } {
+    /// Of a column of whole numbers: between which values it lies, how many rows its source has, and how many bytes it
+    /// takes there without compression, if the footers say so.
+    const Bounds = struct { span: c.KeysPlan.Span, rows: u64, unpacked: ?u64 };
+
+    /// Null if a key is no such column of a source, or if the footers don't say between which values it lies.
+    fn boundsOf(p: *const Planner, id: c.RelationId, key_id: c.ProgramId) !?Bounds {
         const key = p.programs.of(key_id);
         if (key.does != .column or key.field.lane() != .int) return null;
         const place = p.origin(id, key.does.column) orelse return null;
         const own = place.slot.physical() orelse return null;
         const facts = p.sourceAt(p.relationAt(place.relation).does.source.id).facts orelse return null;
-        return .{ (try facts.column(own.id)).bounds orelse return null, facts.rows orelse 0 };
+        return .{
+            .span = (try facts.column(own.id)).bounds orelse return null,
+            .rows = facts.rows orelse 0,
+            .unpacked = if (own.id.index() < facts.unpacked.len) facts.unpacked[own.id.index()] else null,
+        };
     }
 
     /// What is read of source `id` takes so many bytes without compression, by the footers. No limit if they don't say.
@@ -1661,10 +1669,28 @@ const Planner = struct {
     /// rows a condition leaves isn't known by now, so the keys themselves may well take less.
     fn spanOf(p: *const Planner, id: c.RelationId, keys: []const c.ProgramId) !?c.KeysPlan.Span {
         if (p.scan_all or keys.len != 1) return null;
-        const span, const rows = try p.boundsOf(id, keys[0]) orelse return null;
-        if (span.lo > span.hi) return null;
-        const bytes = @as(u64, @bitCast(span.hi -% span.lo)) / 8;
-        return if (bytes <= @max(1 << 20, rows)) span else null;
+        const its = try p.boundsOf(id, keys[0]) orelse return null;
+        return if (bitsOf(its.span) <= @max(1 << 20, its.rows)) its.span else null;
+    }
+
+    /// The same for groups that are nothing but such a key. They take little themselves if few of the values come. That
+    /// shows in how many bytes the column has, and the bits may take a part of them: with 1000 values far apart in 4
+    /// million rows that was a tenth more time at most, with an eighth instead half as much again.
+    fn numbersOf(p: *const Planner, id: c.RelationId, keys: []const c.ProgramId) !@FieldType(c.GroupPlan, "numbers") {
+        if (p.scan_all or keys.len != 1) return null;
+        const its = try p.boundsOf(id, keys[0]) orelse return null;
+        // What lies packed can take next to nothing, and each value is still work.
+        const bytes = @max(its.rows *| 2, its.unpacked orelse return null);
+        const bits = bitsOf(its.span);
+        if (bits <= 64 << 10) return .{ .span = its.span };
+        if (bits > bytes / 16) return null;
+        // The same part of what the rows that are left take.
+        return .{ .span = its.span, .rows = std.math.lossyCast(u64, @as(u128, its.rows) * bits * 16 / bytes) };
+    }
+
+    /// How many bytes a bit for each value takes, or too many if there are none.
+    fn bitsOf(span: c.KeysPlan.Span) u64 {
+        return if (span.lo > span.hi) std.math.maxInt(u64) else @as(u64, @bitCast(span.hi -% span.lo)) / 8;
     }
 
     /// Where groups that HAVING doesn't want can go before all rows are there (`GroupPlan.having`), the first attempt
@@ -1835,7 +1861,7 @@ const Planner = struct {
             },
             else => return,
         };
-        if (plan.order == .any) p.nobodyAsks(from[0].read);
+        if (plan.order == .any) try p.nobodyAsks(from[0].read);
         if (op == .group and plan.keys.len == 1 and p.leavesNull(op.group, slots)) for (p.phases.items) |one| {
             if (one.into != from[0].read) continue;
             for (one.arms) |arm_| {
@@ -1884,18 +1910,22 @@ const Planner = struct {
     }
 
     /// Nobody asks where the groups of `id` begin, so neither do these ask those they are made of.
-    fn nobodyAsks(p: *Planner, id: c.StepId) void {
+    fn nobodyAsks(p: *Planner, id: c.StepId) !void {
+        const plan = &p.stepAt(id).op.group;
+        if (plan_check.needsNoPlaces(p.programs, plan.*))
+            plan.numbers = try p.numbersOf(p.relationAt(p.stepAt(id).relation).inputs[0], plan.keys);
         const made = for (p.phases.items) |one| {
             if (one.into == id) break one;
         } else return;
-        const plan = p.stepAt(id).op.group;
         for (made.arms) |arm_| {
             const below = p.stepAt(arm_.read);
+            const common = plan.numbers != null and below.op == .read and below.op.read.which != .none;
+            if (common) below.op.read.which_in_common = true;
             if (below.op == .read and below.op.read.counts == .places and below.op.read.filter == null and
-                plan_check.needsNoPlaces(p.programs, plan)) below.op.read.counts = .times;
+                plan_check.needsNoPlaces(p.programs, plan.*)) below.op.read.counts = .times;
             if (below.op != .group or below.op.group.order != .told) continue;
             below.op.group.order = .any;
-            p.nobodyAsks(arm_.read);
+            try p.nobodyAsks(arm_.read);
         }
     }
 

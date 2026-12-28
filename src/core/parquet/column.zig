@@ -907,17 +907,27 @@ pub fn ColumnChunkReader(comptime T: type) type {
         /// not dictionary-encoded throughout, or the dictionary is near-unique; the caller then decodes afresh.
         pub const HistOrValues = union(enum) { hist: HistLeaves, values: Leaves };
 
+        /// Leaves of a histogram that aren't all of the chunk.
+        pub const HistPart = struct {
+            /// How many leaves there still are, with these.
+            left: usize,
+            /// The `hist` of the leaves before these, or empty if these are the first. Its memory is used again, and
+            /// `dict` stays empty, since it is the same as then.
+            before: []u64 = &.{},
+        };
+
         /// `track_first` also notes each entry's first leaf (a GROUP BY key's group position), and then declines a
         /// chunk with a null leaf, whose group would need a position too.
         pub fn readAllHistogram(
             self: *Self,
             num_leaves: usize,
             track_first: bool,
+            part: ?HistPart,
         ) (Error || error{ShortDecode})!?HistOrValues {
             if (T == bool) {
                 return null;
             } else {
-                return self.readAllHistogramImpl(num_leaves, track_first);
+                return self.readAllHistogramImpl(num_leaves, track_first, part);
             }
         }
 
@@ -925,11 +935,14 @@ pub fn ColumnChunkReader(comptime T: type) type {
             self: *Self,
             num_leaves: usize,
             track_first: bool,
+            part: ?HistPart,
         ) (Error || error{ShortDecode})!?HistOrValues {
             if (self.levels.max_rep > 0) return null;
             if (track_first and num_leaves > no_leaf) return null;
+            const all = if (part) |p| p.left else num_leaves;
+            const before: []u64 = if (part) |p| p.before else &.{};
             self.options.fast_levels = true;
-            self.value_budget = num_leaves;
+            self.value_budget = all;
             try self.holdScratch();
             const max_def: u32 = @intCast(self.levels.max_def);
             var hist: []u64 = &.{};
@@ -957,8 +970,9 @@ pub fn ColumnChunkReader(comptime T: type) type {
                 if (remaining_in_page > 0) {
                     const first = dict_ptr == null;
                     const usable = self.active == .rle_dict and self.dictionary != null and
-                        self.keepCodes(self.dictionary.?.len, num_leaves);
+                        (before.len > 0 or self.keepCodes(self.dictionary.?.len, all));
                     if (first and !usable) {
+                        if (part != null) return null;
                         // Nothing folded yet: decode this chunk as values in place instead of starting over.
                         return .{ .values = try self.finishAsValues(&.{}, null, 0, num_leaves) };
                     }
@@ -972,7 +986,8 @@ pub fn ColumnChunkReader(comptime T: type) type {
                         const tables = n_dict * 4 * @sizeOf(u64);
                         if (n_dict <= num_leaves / 8 and tables <= hw.l2BytesPerWorkerOrDefault())
                             lanes = 4;
-                        hist = try self.arena.alloc(u64, n_dict * lanes);
+                        if (before.len > 0 and before.len != n_dict) return error.UnexpectedPage;
+                        hist = if (lanes == 1 and before.len > 0) before else try self.arena.alloc(u64, n_dict * lanes);
                         @memset(hist, 0);
                         if (track_first) {
                             first_leaf = try self.arena.alloc(u32, d.len);
@@ -1041,7 +1056,7 @@ pub fn ColumnChunkReader(comptime T: type) type {
             };
             hist = hist[0..n_dict];
             const dict = self.dictionary orelse return null;
-            const owned: []const T = if (T == []const u8) dict else try self.arena.dupe(T, dict);
+            const owned: []const T = if (before.len > 0) &.{} else if (T == []const u8) dict else try self.arena.dupe(T, dict);
             const found = in_order[0..if (track_first) n_dict - unfound else 0];
             return .{ .hist = .{
                 .hist = hist,
@@ -2198,7 +2213,7 @@ test "a second dictionary page, after data or after the first, is a corrupt chun
         try testing.expectError(error.UnexpectedDictionaryPage, values_reader.decode(out[0..n]));
 
         var hist_reader = ColumnChunkReader(i32).init(chunk.items, .UNCOMPRESSED, .{ .max_def = 0, .max_rep = 0 }, arena);
-        try testing.expectError(error.UnexpectedDictionaryPage, hist_reader.readAllHistogram(n * 8, false));
+        try testing.expectError(error.UnexpectedDictionaryPage, hist_reader.readAllHistogram(n * 8, false, null));
     };
 }
 
@@ -2963,7 +2978,7 @@ fn fuzzChunk(_: void, smith: *std.testing.Smith) anyerror!void {
                     } else _ = reader.decode(out) catch return;
                 },
                 .histogram => if (T != bool) {
-                    _ = reader.readAllHistogram(want, smith.value(bool)) catch return;
+                    _ = reader.readAllHistogram(want, smith.value(bool), null) catch return;
                 },
                 .codes => if (T != bool) {
                     _ = reader.readAllCodes(want) catch return;
@@ -3053,12 +3068,26 @@ test "readAllHistogram notes each entry's first leaf over RLE and bit-packed run
     };
     for ([_]bool{ false, true }) |track| {
         var reader = ColumnChunkReader(i32).init(chunk.items, .UNCOMPRESSED, .{ .max_def = 0, .max_rep = 0 }, arena);
-        const got = (try reader.readAllHistogram(n_leaves, track)).?.hist;
+        const got = (try reader.readAllHistogram(n_leaves, track, null)).?.hist;
         try testing.expectEqualSlices(u64, &want_hist, got.hist);
         if (track) {
             try testing.expectEqualSlices(u32, &want_first, got.first.?);
         } else try testing.expect(got.first == null);
     }
+
+    // In parts, whose ends are in a run, in packed codes, and in the last page. A page can have more than its part.
+    var parts = ColumnChunkReader(i32).init(chunk.items, .UNCOMPRESSED, .{ .max_def = 0, .max_rep = 0 }, arena);
+    var before: []u64 = &.{};
+    var at: usize = 0;
+    var sum: [6]u64 = @splat(0);
+    for ([_]usize{ 100, 803, 1040, n_leaves }) |to| {
+        const got = (try parts.readAllHistogram(to - at, false, .{ .left = n_leaves - at, .before = before })).?.hist;
+        try testing.expectEqual(to - at, got.num_present);
+        try testing.expectEqual(@as(usize, if (at == 0) 6 else 0), got.dict.len);
+        for (&sum, got.hist) |*all, n| all.* += n;
+        before, at = .{ got.hist, to };
+    }
+    try testing.expectEqualSlices(u64, &want_hist, &sum);
 
     // An OPTIONAL column with one null leaf: counted out without first leaves, declined with them.
     const levels = [_]u32{ 1, 1, 0, 1 } ++ @as([60]u32, @splat(1));
@@ -3074,7 +3103,7 @@ test "readAllHistogram notes each entry's first leaf over RLE and bit-packed run
     try appendPageForTest(arena, &nulls, false, levels.len, body.items);
     for ([_]bool{ false, true }) |track| {
         var reader = ColumnChunkReader(i32).init(nulls.items, .UNCOMPRESSED, .{ .max_def = 1, .max_rep = 0 }, arena);
-        const got = try reader.readAllHistogram(levels.len, track);
+        const got = try reader.readAllHistogram(levels.len, track, null);
         if (track) {
             try testing.expect(got == null);
         } else {
@@ -3102,7 +3131,7 @@ test "readAllHistogram with first leaves unwinds cleanly on every allocation fai
             defer arena.deinit();
             const flat: schema.Levels = .{ .max_def = 0, .max_rep = 0 };
             var reader = ColumnChunkReader(i32).init(bytes, .UNCOMPRESSED, flat, arena.allocator());
-            const got = (try reader.readAllHistogram(64, true)).?.hist;
+            const got = (try reader.readAllHistogram(64, true, null)).?.hist;
             try testing.expectEqualSlices(u32, &.{ 9, 10, 11, 0 }, got.first.?);
         }
     }.run, .{chunk.items});
@@ -3194,9 +3223,9 @@ test "regression: a histogram past 2^32 leaves counts untracked and is declined 
     const n: usize = 5 << 30;
     const flat: schema.Levels = .{ .max_def = 0, .max_rep = 0 };
     var untracked = ColumnChunkReader(i32).init(chunk.items, .UNCOMPRESSED, flat, arena);
-    try testing.expectEqual(@as(u64, n), (try untracked.readAllHistogram(n, false)).?.hist.hist[0]);
+    try testing.expectEqual(@as(u64, n), (try untracked.readAllHistogram(n, false, null)).?.hist.hist[0]);
     var tracked = ColumnChunkReader(i32).init(chunk.items, .UNCOMPRESSED, flat, arena);
-    try testing.expect(try tracked.readAllHistogram(n, true) == null);
+    try testing.expect(try tracked.readAllHistogram(n, true, null) == null);
 }
 
 test "flat levels validate eagerly and are read by the consumer window, as bits, runs or levels" {
@@ -3781,8 +3810,8 @@ fn expectBitsReadAsLevels(comptime T: type, arena: std.mem.Allocator, rnd: std.R
     }
     {
         var p = Pair.init(chunk.bytes, arena, true);
-        const want = p.expanded.readAllHistogram(n, false);
-        const got = p.bits.readAllHistogram(n, false);
+        const want = p.expanded.readAllHistogram(n, false, null);
+        const got = p.bits.readAllHistogram(n, false, null);
         if (want) |w_opt| {
             const g_opt = try got;
             try testing.expectEqual(w_opt == null, g_opt == null);

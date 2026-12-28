@@ -46,6 +46,7 @@ const per_entry = @import("../per_entry.zig");
 const Block = block.Block;
 const runs_of = @import("runs.zig");
 const Runs = runs_of.Runs;
+const Numbers = @import("numbers.zig").Numbers;
 const Scratch = @import("../../core/scratch.zig").Scratch;
 const hw = @import("../../core/hw.zig");
 
@@ -336,15 +337,6 @@ fn startFrom(
     s.sizes = sizes orelse .of(s.form, s.values_wait, lease.bytes, workers, s.parts.list.len, cache);
     if (s.form == null) s.sizes.lists = null;
     s.values_wait = s.values_wait and s.sizes.lists != null;
-    // With fixed sizes a query needs the same at every limit, so nothing goes by how the rows lie. And if all rows may be
-    // read twice, that is decided by the groups in a worker's table.
-    if (plan.apart) |most| if (s.sizes.lists != null and !any_distinct and s.layout.hashed and
-        s.layout.keys[0].lane == .int and s.cells == null and plan.few == null and plan.purpose == .answers and
-        plan.order != .kept and !lease.least and s.runsFit(most))
-    {
-        s.stretches = .{};
-        for (s.workers) |*w| w.stage = .end_runs;
-    };
     if (s.sizes.lists) |*lists| {
         const row = s.form.?.words.get(.nothing) * @sizeOf(u64);
         const bytes = if (plan.size) |size| size.rows *| row else std.math.maxInt(u64);
@@ -400,18 +392,7 @@ fn startFrom(
         @memset(s.pairs, .{ .least = lease.least });
         if (workers > 1) for (s.pairs) |*shared| try shared.init(a);
     }
-    // Some of the keys can be enough for codes, and all of them, which count if a table has a row twice, too many.
-    const by_codes = plan.loop == .coded and !s.values_wait and (if (s.by) |some| some.len else plan.keys.len) <= group_coded.most_keys;
-    if (by_codes) for (s.workers) |*w| {
-        w.codes = try .init(a, step.schema[0..plan.keys.len], s.by, workers, lease.bytes);
-        if (plan.size) |size| w.codes.?.coming = .{
-            .rows = std.math.lossyCast(usize, size.rows / workers),
-            .alike = std.math.lossyCast(usize, size.rows / @max(1, size.segments)),
-        };
-        w.codes.?.only_counts = for (plan.totals) |total| {
-            if (total.keep != .count or total.arg != null or total.filter != null) break false;
-        } else true;
-    };
+    if (plan.numbers == null) try s.goByRunsOrCodes();
     // Without keys there is one group, even over no rows at all.
     if (width == 0) {
         for (s.workers) |*w| _ = try w.own.findOne(&.{}, 0, 0, .{ .segment = 0, .row = 0 });
@@ -501,7 +482,11 @@ const Group = struct {
     shares: []Part = &.{},
     /// Where rows find their groups by the row before them, if they may: see `runs.zig`.
     stretches: ?runs_of.Stretches = null,
-    /// `Reader.rows`, which can be far fewer than the plan's `size` says.
+    /// With `GroupPlan.numbers`, if enough rows are to come and there is room: those that have come. No group in any
+    /// worker's table is one of them.
+    numbers: ?Numbers = null,
+    /// What `expects` was told, which can be far fewer than the plan's `size` says. Behind a join they are those of its left
+    /// table, which can be fewer than come out of it.
     coming: u64 = std.math.maxInt(u64),
     /// What the bits of the shares' groups may still take.
     bits_room: distinct.Room = .{},
@@ -610,6 +595,8 @@ const Group = struct {
         stage: Stage = .sort,
         /// Of the coded loop, until there are too many of them.
         codes: ?Codes = null,
+        /// With `Group.numbers`: which entries of the dictionary at hand have come.
+        taken: Numbers.Taken = .{},
         /// The last row that has come, if their order matters.
         last: ?c.Position = null,
         /// With `GroupPlan.only`: which rows it is about.
@@ -796,6 +783,15 @@ const Group = struct {
                 listed[n] = @intCast(code);
                 n += @intFromBool(times > 0);
             }
+            if (s.numbers) |*numbers| {
+                var others: usize = 0;
+                for (listed[0..n]) |code| {
+                    listed[others] = code;
+                    others += @intFromBool(!numbers.set(from.values.int[code]));
+                }
+                n = others;
+                mark(.group_by_number, std.math.lossyCast(usize, input.rows));
+            }
             w.entries.of += n;
             w.entries.rows +|= std.math.lossyCast(usize, input.rows);
             const for_all = w.bringsAll(n);
@@ -861,12 +857,20 @@ const Group = struct {
         pub fn knows(w: *Worker, values: c.Values) !bool {
             const s = w.shared;
             if (s.plan.keys.len == 0 or s.plan.totals.len > 0 or s.by != null) return error.UnexpectedCounts;
-            if (w.lends or w.own.len() == 0 or s.plan.order != .any and values.segment <= w.latest) return false;
+            if (s.numbers == null and w.own.len() == 0 or w.lends) return false;
+            if (s.plan.order != .any and values.segment <= w.latest) return false;
             w.scratch.clear();
             const a = w.scratch.allocator();
-            const input: c.Tile = .{ .columns = values.columns, .len = values.len, .segment = values.segment };
+            var input: c.Tile = .{ .columns = values.columns, .len = values.len, .segment = values.segment };
             const keys = try a.alloc(c.Column, s.plan.keys.len);
             for (keys, s.plan.keys) |*key, program| key.* = try w.programs.eval(program, input, .{ .allocator = a, .bytes = s.lease.bytes });
+            if (s.numbers) |*numbers| {
+                const left = try a.alloc(u64, (input.len + 63) / 64);
+                @memset(left, 0);
+                if (!(numbers.ask(keys[0], input, left) orelse return false)) return true;
+                if (w.own.len() == 0) return false;
+                input.keep = left;
+            }
             // Groups that were found by their codes have none yet.
             try w.own.needSlots();
             var from: usize = 0;
@@ -915,11 +919,28 @@ const Group = struct {
             return true;
         }
 
+        /// The rows that still need a group once the numbers among them have their bits. Null if there are none.
+        fn withoutNumbers(w: *Worker, keys: []const c.Column, input: c.Tile) !?c.Tile {
+            const numbers = if (w.shared.numbers) |*some| some else return input;
+            const left = try w.scratch.allocator().alloc(u64, (input.len + 63) / 64);
+            @memset(left, 0);
+            mark(.group_by_number, input.len);
+            var others = input;
+            others.keep = left;
+            if (block.Codes.of(keys[0])) |codes| if (codes.dictionary.id != null) {
+                const most = w.shared.sizes.cache / 2;
+                if (try w.taken.start(w.shared.lease.allocator, input.segment, codes.dictionary, most, false) != .too_many)
+                    return if (numbers.takeCodes(&w.taken, codes, input, left)) others else null;
+            };
+            return if (numbers.take(keys[0], input, left)) others else null;
+        }
+
         /// `by`: the columns that tell the groups apart, as in `Group.by`.
-        fn take(w: *Worker, keys: []const c.Column, by: []const c.Column, brought: Brought, input: c.Tile) !Reply {
-            const all = countBits(input.keep, &.{}, input.len);
+        fn take(w: *Worker, keys: []const c.Column, by: []const c.Column, brought: Brought, whole: c.Tile) !Reply {
+            const all = countBits(whole.keep, &.{}, whole.len);
             w.had +|= all;
-            w.read +|= input.len;
+            w.read +|= whole.len;
+            const input = try w.withoutNumbers(keys, whole) orelse return .{};
             const first = if (w.shared.stretches == null) 0 else try w.takeRuns(keys, brought, input);
             if (first == input.len) return .{};
             if (w.waits) return w.wait(keys, by, brought, input, first);
@@ -1920,6 +1941,7 @@ const Group = struct {
             w.sieve = null;
             if (w.codes) |*codes| codes.deinit();
             w.codes = null;
+            w.taken.deinit(w.shared.lease.allocator);
             w.shared.lease.allocator.free(w.settled);
             w.settled = &.{};
             w.freeOwn();
@@ -2091,6 +2113,45 @@ const Group = struct {
         if (s.finished.fetchAdd(1, .acq_rel) + 1 < shares.len) return;
         if (s.runsAreWhole()) try s.addRuns();
         if (s.plan.order == .appearance) try s.parts.cut(s.lease.allocator);
+    }
+
+    pub fn expects(s: *Group, most: u64) !void {
+        s.coming = most;
+        const its = s.plan.numbers orelse return;
+        // They can take no more than they do now, whatever comes. The attempt with fixed sizes takes no part of the
+        // memory.
+        if (!s.lease.least and most >= its.rows) {
+            std.debug.assert(s.finer == null and s.by == null and s.cells == null and s.plan.keys.len == 1);
+            s.numbers = try .init(s.lease.allocator, its.span, s.lease.bytes / 8);
+        }
+        if (s.numbers == null) try s.goByRunsOrCodes();
+    }
+
+    /// What else can spare the workers' tables something, where no key has a bit.
+    fn goByRunsOrCodes(s: *Group) !void {
+        const plan, const lease, const workers = .{ s.plan, s.lease, s.workers.len };
+        // With fixed sizes a query needs the same at every limit, so nothing goes by how the rows lie. And if all rows may
+        // be read twice, that is decided by the groups in a worker's table.
+        if (plan.apart) |most| if (s.sizes.lists != null and s.layout.distinct.len == 0 and s.layout.hashed and
+            s.layout.keys[0].lane == .int and s.cells == null and plan.few == null and plan.purpose == .answers and
+            plan.order != .kept and !lease.least and s.runsFit(most))
+        {
+            s.stretches = .{};
+            for (s.workers) |*w| w.stage = .end_runs;
+        };
+        // Some of the keys can be enough for codes, and all of them, which count if a table has a row twice, too many.
+        const by_codes = plan.loop == .coded and !s.values_wait and
+            (if (s.by) |some| some.len else plan.keys.len) <= group_coded.most_keys;
+        if (by_codes) for (s.workers) |*w| {
+            w.codes = try .init(lease.allocator, s.parts.schema[0..plan.keys.len], s.by, workers, lease.bytes);
+            if (plan.size) |size| w.codes.?.coming = .{
+                .rows = std.math.lossyCast(usize, size.rows / workers),
+                .alike = std.math.lossyCast(usize, size.rows / @max(1, size.segments)),
+            };
+            w.codes.?.only_counts = for (plan.totals) |total| {
+                if (total.keep != .count or total.arg != null or total.filter != null) break false;
+            } else true;
+        };
     }
 
     /// Whether there is room for the groups of runs, if there are so many. Nobody asks again once rows have come: to give
@@ -2765,7 +2826,12 @@ const Group = struct {
                 }
             }
         }
-        return .{ .sealed = .{ .shares = .{ .ctx = s, .len = len, .segments = s.source().segments(), .open = open } } };
+        var segments = s.source().segments();
+        if (s.numbers) |*numbers| {
+            len += numbers.count();
+            segments += numbers.pieces();
+        }
+        return .{ .sealed = .{ .shares = .{ .ctx = s, .len = len, .segments = segments, .open = open } } };
     }
 
     /// Whether as many groups as are wanted have so many rows, or different values. A key that was left out has fewer
@@ -2787,7 +2853,7 @@ const Group = struct {
 
     fn open(ctx: *anyopaque, workers: usize) anyerror!c.Reader {
         const s: *Group = @ptrCast(@alignCast(ctx));
-        return shares_of.open(s.source(), s.parts.schema, s.lease, workers);
+        return shares_of.open(s.source(), if (s.numbers) |*numbers| numbers else null, s.parts.schema, s.lease, workers);
     }
 
     pub fn deinit(s: *Group) void {
@@ -2804,6 +2870,7 @@ const Group = struct {
         a.free(s.pairs);
         a.free(s.pieces);
         if (s.stretches) |*stretches| stretches.deinit(a);
+        if (s.numbers) |*numbers| numbers.deinit(a);
         if (s.form) |form| form.deinit(a);
         if (s.shares.ptr != s.parts.list.ptr) a.free(s.shares);
         s.parts.deinit(a);

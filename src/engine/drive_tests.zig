@@ -388,7 +388,7 @@ pub const Bench = struct {
     stopped: ?c.Stopped = null,
     /// What the group step was lent, by attempt.
     lent: [2]c.Lease = undefined,
-    /// What it knew in the end of `RunningStep.coming`.
+    /// What `RunningStep.expects` has told it.
     coming: u64 = 0,
     out: Out = .{},
     /// Where the rows go instead of `out`.
@@ -694,6 +694,9 @@ const Sum = struct {
         s.* = .{ .gpa = gpa, .workers = try gpa.alloc(Worker, workers), .bench = bench, .fails = fails, .table = table };
         for (s.workers, 0..) |*w, n| w.* = .{ .shared = s, .n = n };
         return stage.running(Sum, s);
+    }
+    pub fn expects(s: *Sum, rows: u64) !void {
+        s.coming = rows;
     }
     pub fn seal(s: *Sum) !c.Outcome {
         s.bench.coming = s.coming;

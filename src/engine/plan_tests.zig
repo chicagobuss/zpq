@@ -1112,6 +1112,53 @@ test "plan: keys get their bits while they are read only if the footers say they
     }
 }
 
+test "plan: a count of distinct numbers has a bit for each only if the footers say that these are little beside the column" {
+    const Case = struct { rows: u64, unpacked: u64, bounds: ?c.KeysPlan.Span, sql: []const u8 = "SELECT count(DISTINCT k) AS n FROM s", scan_all: bool = false, bits: bool = false };
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const near: c.KeysPlan.Span = .{ .lo = -5, .hi = (512 << 10) - 5 };
+    for ([_]Case{
+        // Bits of 64 KiB are always little.
+        .{ .rows = 10, .unpacked = 80, .bounds = near, .bits = true },
+        .{ .rows = 10, .unpacked = 80, .bounds = .{ .lo = -5, .hi = near.hi + 8 } },
+        // So is a sixteenth of what the column takes, or of two bytes for each row if it is packed into less.
+        .{ .rows = 10, .unpacked = 4 << 20, .bounds = .{ .lo = 0, .hi = 2 << 20 }, .bits = true },
+        .{ .rows = 10, .unpacked = 4 << 20, .bounds = .{ .lo = 0, .hi = (2 << 20) + 8 } },
+        .{ .rows = 2 << 20, .unpacked = 80, .bounds = .{ .lo = 0, .hi = 2 << 20 }, .bits = true },
+        .{ .rows = 10, .unpacked = 80, .bounds = .{ .lo = std.math.minInt(i64), .hi = std.math.maxInt(i64) } },
+        .{ .rows = 10, .unpacked = 80, .bounds = null },
+        // Not if anything else is asked of them, or if no footer is believed.
+        .{ .rows = 10, .unpacked = 80, .bounds = near, .sql = "SELECT k, count(*) AS n FROM s GROUP BY k" },
+        .{ .rows = 10, .unpacked = 80, .bounds = near, .scan_all = true },
+    }, 0..) |case, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+        defer lp.arena_destroy(parse);
+        const facts: [1]c.ColumnFacts = .{.{ .bounds = case.bounds }};
+        const unpacked: [1]?u64 = .{case.unpacked};
+        var source: c.Source = .{ .name = "s", .schema = &.{.{ .name = "k", .meaning = .int64 }}, .replayable = true, .facts = .{
+            .rows = case.rows,
+            .segments = 1,
+            .unpacked = &unpacked,
+            .about = known(&facts),
+        } };
+        const describe_ = struct {
+            fn one(ctx: ?*anyopaque, _: std.mem.Allocator, _: []const u8) !c.Source {
+                return @as(*const c.Source, @ptrCast(@alignCast(ctx.?))).*;
+            }
+        }.one;
+        var programs: Programs = .{ .arena = a, .parse = parse };
+        const bound = try bind.bind(a, &programs, .{ .ctx = &source, .describe = describe_ }, case.sql, .{});
+        const plan = try choose.choose(a, &bound, &programs, .{ .scan_all = case.scan_all });
+        var had: ?c.KeysPlan.Span = null;
+        for (plan.attempts[0].steps) |one| if (one.op == .group) if (one.op.group.numbers) |its| {
+            had = its.span;
+        };
+        try t.expectEqual(if (case.bits) case.bounds else null, had);
+    }
+}
+
 test "plan: the largest counts of a text column are looked for by dictionary code first" {
     try expect(
         "SELECT b, count(*) AS n FROM t WHERE a > 1 GROUP BY b ORDER BY n DESC, b LIMIT 5 OFFSET 2",

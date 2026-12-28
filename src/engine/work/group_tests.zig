@@ -1210,7 +1210,7 @@ test "rows aren't read twice if the counts can leave out too few of the groups" 
             .cache = 32 << 10,
         });
         defer st.deinit(st.ctx);
-        st.coming.?.* = case.coming;
+        try st.expects.?(st.ctx, case.coming);
         const w = st.worker(st.ctx, 0);
         var key: usize = 0;
         var left: usize = if (case.first > 0) case.most else case.each[0];

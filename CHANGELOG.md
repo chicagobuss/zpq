@@ -33,6 +33,9 @@
   where the footers rule out most row groups and zpq has little memory. It no longer reads those that are left twice
   only because the groups of the whole file wouldn't fit into the memory.
 - `MIN` and `MAX` of longer texts take less time if there are many groups.
+- `count(DISTINCT x)` on its own, and `SELECT DISTINCT x` with `ORDER BY x`, take much less time and memory for whole
+  numbers and dates that lie close together, as most keys do. The footers only say where zpq keeps a bit for each number.
+  A number outside what they say counts too, and all rows are read or ruled out by their dictionary, as before.
 - `count(DISTINCT x)` within many groups takes less time if the rows are numbers or short texts, and less time and memory
   if one key, for example NULL, makes up a large part of the rows.
 - `count(DISTINCT x)` grouped by a column of a joined table takes less time and memory if the column has few values, as

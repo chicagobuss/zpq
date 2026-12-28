@@ -220,8 +220,8 @@ const Worker = struct {
     tiles: tiles.Tiles,
     /// Between segments, or through with one.
     idle: bool = true,
-    /// Whether what its rows can have has been handed out already, or can't be.
-    offered: bool = false,
+    /// The row from which on to hand out once more what its rows can have.
+    offers: usize = 0,
     /// Of a row group that is one piece, or a part of a CSV file.
     tally: Piece.Tally = .{},
     /// Whether the kernel knows of all chunks.
@@ -295,7 +295,7 @@ const Worker = struct {
         w.from = from;
         w.to = to;
         w.len = 0;
-        w.offered = false;
+        w.offers = 0;
         w.idle = false;
         w.tally = .{};
     }
@@ -466,8 +466,9 @@ const Local = struct {
         if (w.idle) return null;
         if (fb.known and try isAsSaid(w)) {
             counts.add(.known_by_entry);
-            (tiles.Step{ .next = .passed, .rows = w.to }).count(r.lent, id);
+            (tiles.Step{ .next = .passed, .rows = w.to - w.from - w.len }).count(r.lent, id);
             w.from = w.to;
+            w.len = 0;
         }
         const file = w.piece.file;
         const lent = w.len > 0;
@@ -545,28 +546,34 @@ const Local = struct {
             .csv => false,
         };
     }
-    /// What the rows of the segment can have, once, if the plan asks which values there are.
+    /// What the rows of the segment can have, if the plan asks which values there are. If the workers have in common which
+    /// have come, once more whenever it has gone over twice as many rows as the last time.
     fn valuesOf(r: *Local, w: *Worker) !?C.Values {
-        if (r.plan.which == .none or w.offered or !r.mayCount(w)) return null;
-        w.offered = true;
+        if (r.plan.which == .none or w.from < w.offers) return null;
+        w.offers = if (r.plan.which_in_common) @max(least_offered, 2 * w.from) else std.math.maxInt(usize);
+        if (w.from > 0) return w.tiles.offered;
+        if (!r.mayCount(w)) return null;
         const bytes = w.piece.file.backing.slice();
         const all: P.Parts = .{ .spans = &.{.{ .start = 0, .len = bytes.len }}, .bytes = bytes };
         return w.tiles.valuesOf(&w.scratch, w.group, all, r.plan);
     }
+    const least_offered = 64 << 10;
     /// Whether the rows have no more than what `valuesOf` has handed out.
     fn isAsSaid(w: *Worker) !bool {
-        if (!try w.tiles.hasNoNull(&w.scratch, w.group)) return false;
+        if (!try w.tiles.hasNoNull(&w.scratch, w.to - w.from - w.len)) return false;
         try w.piece.file.backing.intact(w.piece.file.path);
         return true;
     }
-    /// All rows of the segment as counts.
+    /// The rows of the segment as counts: all of them, or only those before `valuesOf` has something to hand out again.
     fn countRows(r: *Local, w: *Worker) !?tiles.Step {
-        if (r.plan.counts == .none or !r.mayCount(w)) return null;
+        if (r.plan.counts == .none or w.from == 0 and !r.mayCount(w)) return null;
+        const in_parts = w.tiles.offered != null and r.plan.columns.len == 1;
+        const to = if (in_parts) @min(w.to, w.offers) else w.to;
         const bytes = w.piece.file.backing.slice();
         const all: P.Parts = .{ .spans = &.{.{ .start = 0, .len = bytes.len }}, .bytes = bytes };
-        const counted = try w.tiles.countRows(&w.scratch, w.group, all, r.plan) orelse return null;
+        const counted = try w.tiles.countRows(&w.scratch, w.group, all, r.plan, w.from, to) orelse return null;
         const matched: usize = if (counted.passed_filter == null) 0 else @intCast(counted.rows);
-        return .{ .next = .{ .counted = counted }, .rows = w.to, .matched = matched };
+        return .{ .next = .{ .counted = counted }, .rows = to - w.from, .matched = matched };
     }
     fn decode(r: *Local, w: *Worker) !tiles.Step {
         const left = w.to - w.from;

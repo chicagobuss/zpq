@@ -953,3 +953,54 @@ test "counts by dictionary: what a reader has counted without being asked, or af
         if (case[2]) _ = try ran else try t.expectError(error.UnexpectedCounts, ran);
     }
 }
+
+test "counts by dictionary: a row group ends once all that it can have has come, also from another one" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    // So close together that each number gets a bit, and so many rows that the dictionary is asked again on the way.
+    const all = try a.alloc(Row, 3000);
+    for (all, 0..) |*row, i| row.* = .{ .l = @as(i64, @intCast(i)) - 1000, .i = @intCast(i % 7) };
+    const with_null = try std.mem.concat(a, Row, &.{ all, &.{.{}} });
+    const from = try made(a, &tmp, "close", &.{ all, with_null, all }, 50);
+    // The same, but the footers say that there is nothing above 1000.
+    const path = try std.fmt.allocPrint(a, "{s}/close", .{try tmp.dir.realPathFileAlloc(io, ".", a)});
+    const bytes = try tmp.dir.readFileAlloc(io, "close", a, .unlimited);
+    const footer = bytes.len - 8 - std.mem.readInt(u32, bytes[bytes.len - 8 ..][0..4], .little);
+    const top, const false_top = .{ std.mem.toBytes(@as(i64, 1999)), std.mem.toBytes(@as(i64, 1000)) };
+    var at = footer;
+    var said: usize = 0;
+    while (std.mem.indexOfPos(u8, bytes, at, &top)) |found| : (at = found + 8) {
+        @memcpy(bytes[found..][0..8], &false_top);
+        said += 1;
+    }
+    try t.expect(said >= 3);
+    try tmp.dir.writeFile(io, .{ .sub_path = "false", .data = bytes });
+    const false_one = try std.fmt.allocPrint(a, "'{s}/false'", .{std.fs.path.dirname(path).?});
+    for ([_][]const u8{ from, false_one }) |file| for ([_]struct { []const u8, ?u64 }{
+        .{ "SELECT count(DISTINCT l) AS n FROM {f}", 3 },
+        // NULL is a value like others here. Once it has come, the rest of its row group can go too.
+        .{ "SELECT count(*) AS n FROM (SELECT DISTINCT l FROM {f})", 3 },
+        .{ "SELECT DISTINCT l FROM {f} ORDER BY l", null },
+        .{ "SELECT count(DISTINCT l) AS n FROM {f} WHERE l > 5", null },
+        .{ "SELECT count(DISTINCT l) AS n FROM {f} WHERE i = 3", null },
+    }) |case| {
+        const sql = try std.mem.replaceOwned(u8, a, case[0], "{f}", file);
+        errdefer std.debug.print("{s}\n", .{sql});
+        const want = try ask(a, sql, .{ .scan_all = true });
+        try t.expectEqual(0, shapes.rowsBy(.group_by_number));
+        for ([_]usize{ 1, 3, 8 }) |workers| {
+            _ = marks.take(.known_by_entry);
+            const got = try ask(a, sql, .{ .workers = workers, .all_workers = true });
+            try t.expectEqualStrings(want.text, got.text);
+            try t.expect(shapes.rowsBy(.group_by_number) > 0);
+            const known = marks.take(.known_by_entry);
+            if (workers == 1) if (case[1]) |n| try t.expectEqual(n, known);
+        }
+        // With so little there are no bits.
+        const small = try ask(a, sql, .{ .workers = 2, .all_workers = true, .memory = 1 << 20 });
+        if (!std.mem.eql(u8, small.text, "OutOfMemory")) try t.expectEqualStrings(want.text, small.text);
+    };
+}

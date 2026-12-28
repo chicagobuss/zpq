@@ -186,7 +186,7 @@ pub const Near = struct {
     }
 
     /// Its number, if it has a bit.
-    inline fn bitOf(near: Near, x: i64) ?u64 {
+    pub inline fn bitOf(near: Near, x: i64) ?u64 {
         const at = @as(u64, @bitCast(x)) -% @as(u64, @bitCast(near.lo));
         return if (at < near.values) at else null;
     }

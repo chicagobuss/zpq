@@ -134,6 +134,11 @@ pub fn reached(path: shapes.Path) Reached {
             ,
             .rows = 1500,
         } },
+        .group_by_number => .{ .by = .{
+            .sql = "SELECT count(DISTINCT o_custkey) AS n FROM " ++ T ++ "orders.parquet'",
+            .answer = "{\"n\":160}",
+            .rows = 1500,
+        } },
         .group_left_out => .{ .by = .{
             .sql = "SELECT o_orderkey, sum(o_custkey) AS s FROM " ++ T ++
                 "orders.parquet' GROUP BY o_orderkey HAVING sum(o_custkey) > 159 ORDER BY o_orderkey LIMIT 2",

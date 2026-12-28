@@ -911,6 +911,10 @@ pub const GroupPlan = struct {
     /// By total, or empty: between which numbers the values of its DISTINCT call are, if few groups and few numbers make it
     /// worth a bit for each value of a group. Another value may come all the same.
     values_within: []const ?KeysPlan.Span = &.{},
+    /// Between which numbers the only key is, by the footers, if nobody asks more of the groups than which there are.
+    /// Then a bit for each says that, if at least `rows` are to come: with fewer it takes longer to clear the bits. Another
+    /// number may come all the same, and counts like any other.
+    numbers: ?struct { span: KeysPlan.Span, rows: u64 = 0 } = null,
     /// What there is to read before any row is left out, if the files say so. The step tells by it early whether codes are
     /// worth it, and whether all rows can wait until they are grouped.
     size: ?struct { rows: u64, segments: u64 } = null,
@@ -1360,6 +1364,9 @@ pub const ReadPlan = struct {
     /// before a whole row group READ offers `Values` if its dictionaries have few enough. `but_null`: nor does it matter
     /// whether its only column is NULL anywhere. See `plan_check.asksWhich`.
     which: enum { none, all, but_null } = .none,
+    /// The workers have in common which rows have come, so the last ones that are missing can come at any time. Then READ
+    /// counts a row group in parts, and offers its `Values` again before each.
+    which_in_common: bool = false,
     window: Window = .{},
 
     /// Top-level AND part of `ReadPlan.filter.program`, preserving original order.
@@ -1568,9 +1575,9 @@ pub const Next = union(enum) { offer: Offer, passed, counted: Counted, values: V
 /// only says if rows like these, whichever there are and however often, would leave all it has as it is, the first
 /// positions too. There can be more of them than a tile has, and they live as long as one.
 pub const Values = struct { segment: u64 = 0, len: usize, columns: []const Column };
-/// All rows of a row group, as how often each value comes. Nothing says which rows have it, nor what the other columns
-/// have there, so this is only for a step for which neither matters. It isn't an `Offer`: it goes from the reader to the
-/// keeper and can't be handed on. It lives as long as a tile.
+/// All rows of a row group, or of a part of it with `ReadPlan.which_in_common`, as how often each value comes. Nothing
+/// says which rows have it, nor what the other columns have there, so this is only for a step for which neither matters.
+/// It isn't an `Offer`: it goes from the reader to the keeper and can't be handed on. It lives as long as a tile.
 pub const Counted = struct {
     /// As in `Tile`.
     segment: u64 = 0,
@@ -2097,8 +2104,8 @@ pub const RunningStep = struct {
     /// As keeper, permits later segments to finish arbitrarily far ahead of the oldest active one.
     /// It needs no storage proportional to that gap. Assignment stays consecutive, increasing per worker.
     can_run_ahead: bool = false,
-    /// Where a keeper wants to have `Reader.rows`, if it does. It is there before the first row comes.
-    coming: ?*u64 = null,
+    /// Tells a keeper that wants to know it how many rows come at most, as `Reader.rows`, once and before the first one.
+    expects: ?*const fn (*anyopaque, u64) anyerror!void = null,
 };
 /// One worker's state in one step.
 pub const StepWorker = struct {

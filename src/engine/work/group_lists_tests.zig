@@ -1207,10 +1207,14 @@ test "running out of memory while rows wait, or while shares are read, loses not
     defer arena.deinit();
     const a = arena.allocator();
     const Once = struct {
-        fn run(gpa: A, scratch: A, input: Input, from: c.Tile, order: c.GroupPlan.Order, waiting: usize, values: bool) !void {
+        fn run(gpa: A, scratch: A, input: Input, from: c.Tile, order: c.GroupPlan.Order, waiting: usize, form: enum { totals, values, numbers }) !void {
             // Without those of texts, as with them no row goes by the one before it.
             const count: usize = if (input.sorted == null) totals.len else 4;
-            const step = if (values) try distinctStep(scratch, input, order, true) else try stepOf(scratch, input, order, count);
+            const step = switch (form) {
+                .totals => try stepOf(scratch, input, order, count),
+                .values => try distinctStep(scratch, input, order, true),
+                .numbers => try numbersStep(scratch, input),
+            };
             // With so little nobody keeps anything between two tiles. Else they would try to, and do without if that fails.
             const lease: c.Lease = .{ .allocator = gpa, .bytes = 1 << 10 };
             const running = try group.startWith(step, &.{}, lease, 2, evaluator, .{
@@ -1222,6 +1226,7 @@ test "running out of memory while rows wait, or while shares are read, loses not
                 .asides_together = waiting == 1 << 30,
             });
             defer running.deinit(running.ctx);
+            if (form == .numbers) try running.expects.?(running.ctx, from.len);
             const outcome = try feed(running, scratch, from, 2, zero);
             const reader = try stored.open(outcome.sealed, lease, 1);
             defer reader.deinit();
@@ -1239,7 +1244,7 @@ test "running out of memory while rows wait, or while shares are read, loses not
         whole.len = 800;
         for ([_]c.GroupPlan.Order{ .appearance, .told, .any }) |order| for ([_]usize{ 8 << 10, 1 << 30 }) |waiting| {
             shapes.forget();
-            try t.checkAllAllocationFailures(t.allocator, Once.run, .{ a, input, whole, order, waiting, false });
+            try t.checkAllAllocationFailures(t.allocator, Once.run, .{ a, input, whole, order, waiting, .totals });
             try t.expectEqual(input.close, shapes.rowsBy(.group_sets_aside) > 0);
             try t.expectEqual(input.sorted != null, shapes.rowsBy(.group_by_run) > 0);
         };
@@ -1247,10 +1252,53 @@ test "running out of memory while rows wait, or while shares are read, loses not
         whole.len = 400;
         for ([_]c.GroupPlan.Order{ .any, .appearance }, [_]usize{ 8 << 10, 1 << 30 }) |order, waiting| {
             shapes.forget();
-            try t.checkAllAllocationFailures(t.allocator, Once.run, .{ a, input, whole, order, waiting, true });
+            try t.checkAllAllocationFailures(t.allocator, Once.run, .{ a, input, whole, order, waiting, .values });
             try t.expectEqual(waiting == 1 << 30, shapes.rowsBy(.distinct_waited) > 0);
         }
     }
+    const numbers: Input = .{ .keys = &.{5}, .different = 9, .nulls = true, .codes = true };
+    var some = try numbers.tile(a);
+    some.len = 400;
+    shapes.forget();
+    try t.checkAllAllocationFailures(t.allocator, Once.run, .{ a, numbers, some, .any, 8 << 10, .numbers });
+    try t.expect(shapes.rowsBy(.group_by_number) > 0);
+}
+
+/// Groups that are nothing but numbers from -1000 to 1000, of which the footers know some.
+fn numbersStep(a: A, input: Input) !c.Step {
+    var step = try stepOf(a, input, .any, 0);
+    step.op.group.numbers = .{ .span = .{ .lo = -900, .hi = 100 }, .rows = 100 };
+    return step;
+}
+
+test "numbers that have a bit and those that the footers don't know of are each there once" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]bool{ false, true }) |nulls| for ([_]bool{ false, true }) |codes| {
+        const input: Input = .{ .keys = &.{5}, .different = 9, .nulls = nulls, .codes = codes };
+        const whole = try input.tile(a);
+        const m: Model = try .of(a, input, whole);
+        for ([_]usize{ 1, 3 }) |workers| for ([_]bool{ false, true }) |waits| for ([_]enum { bits, few, least }{ .bits, .few, .least }) |how| {
+            errdefer std.debug.print("{} {} {d} {} {}\n", .{ nulls, codes, workers, waits, how });
+            shapes.forget();
+            const lease: c.Lease = .{ .allocator = t.allocator, .bytes = 1 << 20, .least = how == .least };
+            // The others can wait for their shares, and whoever reads those makes them.
+            const running = try group.startWith(try numbersStep(a, input), &.{}, lease, workers, evaluator, if (waits) .{
+                .own = 512,
+                .lists = waitingLists(32, 1 << 20),
+                .all = .{ .waiting = 1 << 20, .as_groups = 1 << 30 },
+                .cache = 1 << 10,
+            } else null);
+            defer running.deinit(running.ctx);
+            try running.expects.?(running.ctx, if (how == .few) 99 else 100);
+            const outcome = try feed(running, a, whole, workers, zero);
+            try compare(a, outcome.sealed, input, whole, &m, 0, .any, zero);
+            try t.expectEqual(how == .bits, shapes.rowsBy(.group_by_number) > 0);
+            if (!waits) continue;
+            try t.expect(shapes.rowsBy(.group_waits) > 0);
+        };
+    };
 }
 
 test "running out of memory where values have bits loses nothing" {

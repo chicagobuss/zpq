@@ -241,7 +241,7 @@ pub const Explain = struct {
                     if (by.nulls == .first) ", after null" else "",
                 });
                 if (read.filter) |filter| if (filter.implied) try e.out.writeAll("; the filter asks no more than this");
-                for (read.tests) |ask| try e.out.print("; asks for the keys of [{d}] itself", .{ask.step.index()});
+                for (read.tests) |ask| try e.out.print("; may ask for the keys of [{d}] itself", .{ask.step.index()});
             },
             else => if (from) try e.out.writeAll("what it holds") else switch (one.op) {
                 .read => unreachable,

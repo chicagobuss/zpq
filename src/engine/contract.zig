@@ -1338,7 +1338,8 @@ pub const ReadPlan = struct {
     /// Probes of this arm that drop a row whose key a join's other side hasn't, where the key is made of columns of this
     /// read. READ may ask before them, after its filter and with the lookup that it is lent for each, and leave the other
     /// columns undecoded where no row stays. It marks a tile with those that it has asked for. They stand in the order of
-    /// their steps, and whoever opens the read puts those first that leave the fewest rows.
+    /// their steps, and whoever opens the read puts those first that leave the fewest rows, and leaves out what spares
+    /// the joins nothing.
     tests: []const KeyTest = &.{},
     /// The keys that probes of this arm look up. READ had better leave them in codes, if the file has some: what an entry
     /// of a dictionary finds is looked up once, however many rows have it.

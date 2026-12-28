@@ -775,7 +775,7 @@ test "plan: a join hands its keys to the read of the other side, and one worker 
         \\    [1] where rate > 1.0 select k, name
         \\    =>    [2] table of k with name
         \\  phase 1
-        \\    from [3] t (a, d) as codes, d < 3, a only as found in [2]; the filter asks no more than this; asks for the keys of [5] itself
+        \\    from [3] t (a, d) as codes, d < 3, a only as found in [2]; the filter asks no more than this; may ask for the keys of [5] itself
         \\    [4] where d < 3.0 select a
         \\    [5] inner join with [2] on a
         \\    =>    [6] group by name: sum(a), coded loop
@@ -1013,7 +1013,7 @@ test "plan: NOT IN and EXISTS are joins, and only EXISTS can narrow the read" {
         \\    [3] select k
         \\    =>    [4] which k there are
         \\  phase 2
-        \\    from [5] t (a, b), b only as found in [1]; asks for the keys of [6] itself; asks for the keys of [7] itself
+        \\    from [5] t (a, b), b only as found in [1]; may ask for the keys of [6] itself; may ask for the keys of [7] itself
         \\    [6] not_in join with [4] on a
         \\    [7] semi join with [1] on b
         \\    [8] select a
@@ -6258,7 +6258,7 @@ test "plan: a condition in every branch of an OR stands before it, as a key or f
         \\    [1] where rate > 1.0 OR rate > 2.0
         \\    =>    [2] table of k with name, rate
         \\  phase 1
-        \\    from [3] far (a, b), b one of 2 values, a only as found in [2], any of 2 branches; the filter asks no more than this; asks for the keys of [5] itself
+        \\    from [3] far (a, b), b one of 2 values, a only as found in [2], any of 2 branches; the filter asks no more than this; may ask for the keys of [5] itself
         \\    [4] where b = 'x' OR b = 'y'
         \\    [5] inner join with [2] on a
         \\    [6] where b = 'x' AND rate > 1.0 OR b = 'y' AND rate > 2.0
@@ -6281,7 +6281,7 @@ test "plan: a condition in every branch of an OR stands before it, as a key or f
         \\    [1] where rate = 1.0 OR rate = 2.0
         \\    =>    [2] table of k with name, rate
         \\  phase 1
-        \\    from [3] far (a, b), b one of 2 values, a only as found in [2], any of 3 branches; the filter asks no more than this; asks for the keys of [5] itself
+        \\    from [3] far (a, b), b one of 2 values, a only as found in [2], any of 3 branches; the filter asks no more than this; may ask for the keys of [5] itself
         \\    [4] where b = 'x' OR b = 'y'
         \\    [5] inner join with [2] on a
         \\    [6] where b = 'x' AND rate = 1.0 OR b = 'x' AND rate = 2.0 OR b = 'y' AND rate = 2.0

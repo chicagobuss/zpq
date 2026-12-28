@@ -669,7 +669,7 @@ const RunningAttempt = struct {
             .read => |plan| plan,
             else => return stored.open(a.products[id.index()].?, a.lease(id), a.workers),
         };
-        plan.tests = try a.fewestFirst(plan.tests);
+        plan.tests = try a.fewestFirst(plan.tests, spec.steps);
         const cuts = try a.arena.dupe(c.Cut, plan.cuts);
         for (cuts, plan.cuts) |*cut, planned| switch (planned) {
             .keys_of => |wanted| {
@@ -881,10 +881,15 @@ const RunningAttempt = struct {
         return a.query.plan.bound.relations[input.index()].does != .group;
     }
 
-    /// The tests in the order of how many rows each will leave: as large a part as the other side has left of its own,
-    /// since every row had a partner in all of it, mostly. All tables have been sealed by now, so that is counted.
-    fn fewestFirst(a: *RunningAttempt, tests: []const c.KeyTest) ![]const c.KeyTest {
-        if (tests.len < 2) return tests;
+    /// The tests that a read makes for an arm of these `steps`, in the order of how many rows each will leave: as large
+    /// a part as the other side has left of its own, since every row had a partner in all of it, mostly. All tables have
+    /// been sealed by now, so that is counted.
+    ///
+    /// A join that pairs rows looks its keys up in any case, and the first one gets every row that the tests leave. So
+    /// there is no use in asking for its keys before. What the tests after that would leave are more rows than it does:
+    /// to ask them of all took more time than they spared it.
+    fn fewestFirst(a: *RunningAttempt, tests: []const c.KeyTest, steps: []const c.StepId) ![]const c.KeyTest {
+        if (tests.len == 0) return tests;
         const One = struct {
             its: c.KeyTest,
             part: f64,
@@ -902,9 +907,23 @@ const RunningAttempt = struct {
             one.* = .{ .its = its, .part = if (all > 0) @as(f64, @floatFromInt(keys.rows)) / all else 1 };
         }
         std.sort.insertion(One, ordered, {}, One.before);
-        const out = try a.arena.alloc(c.KeyTest, tests.len);
-        for (out, ordered) |*to, one| to.* = one.its;
-        return out;
+        const first = for (steps) |id| {
+            if (a.pairs(id)) break id;
+        } else null;
+        var out: std.ArrayList(c.KeyTest) = try .initCapacity(a.arena, tests.len);
+        var without = false;
+        for (ordered) |one| {
+            without = without or one.its.step == first;
+            // A join that only keeps rows is made by the read, and nobody asks again.
+            if (!without or !a.pairs(one.its.step)) out.appendAssumeCapacity(one.its);
+        }
+        return out.items;
+    }
+
+    /// Whether a step looks each row's key up by itself, whoever has asked for it before.
+    fn pairs(a: *const RunningAttempt, id: c.StepId) bool {
+        const op = a.spec.steps[id.index()].op;
+        return op == .probe and op.probe.does != .keep;
     }
 
     /// For each worker what its own steps ask with, for the tests that the read can make in their place.

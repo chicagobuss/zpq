@@ -265,8 +265,9 @@ test "engine read: of several joins the one that leaves the fewest rows is asked
         errdefer std.debug.print("{s}\n", .{sql});
         _ = shapes.rowsBy(.join_passes_on);
         try t.expectEqualStrings(want.written(), try run(a, sql, workers, null));
-        // Those that are left come to both joins, and each looks them up again, unless it knows them by their code.
-        try t.expect(shapes.rowsBy(.join_passes_on) <= rows + one + 2 * both);
+        // The one with few keys is asked for all rows: by the read, or by its join if that is the first. The other one
+        // only sees what is left, and then a join after the read's question asks again.
+        try t.expect(shapes.rowsBy(.join_passes_on) <= rows + one + both);
     };
 }
 
@@ -275,20 +276,23 @@ test "engine read: a join that pairs rows is asked only for what it surely drops
     defer arena.deinit();
     const a = arena.allocator();
     const of = "FROM '" ++ file ++ "' ";
-    const from = "SELECT a.id, a.k, b.id AS other " ++ of ++ "a ";
+    // The first join of all looks the keys up right after the read, so nobody asks for those. This one drops no row.
+    const all_of = "a JOIN '" ++ file ++ "' c ON c.id = a.id ";
+    const from = "SELECT a.id, a.k, b.id AS other " ++ of ++ all_of;
     const some = "(SELECT id, k, id % 50 AS low " ++ of ++ "WHERE id > 2900 AND id < 3100) b ";
     for ([_]struct { []const u8, bool }{
-        .{ from ++ "JOIN " ++ some ++ "ON a.id = b.id", true },
+        .{ "SELECT a.id, a.k, b.id AS other " ++ of ++ "a JOIN " ++ some ++ "ON a.id = b.id", false },
+        .{ "SELECT a.id, a.k, b.id AS other " ++ of ++ "a JOIN '" ++ file ++ "' c ON c.id = a.k JOIN " ++ some ++ "ON a.id = b.id", true },
         // Many have the same key, and some have none, on both sides.
         .{ from ++ "JOIN " ++ some ++ "ON a.k = b.k", true },
         .{ from ++ "JOIN " ++ some ++ "ON a.k = b.k AND b.id < a.id", true },
         .{ from ++ "JOIN " ++ some ++ "ON a.id = b.id AND a.k = b.k", true },
-        .{ "SELECT a.id, a.k " ++ of ++ "a WHERE EXISTS (SELECT 1 FROM " ++ some ++ "WHERE a.k = b.k AND b.id < a.id)", true },
+        .{ "SELECT a.id, a.k " ++ of ++ all_of ++ "WHERE EXISTS (SELECT 1 FROM " ++ some ++ "WHERE a.k = b.k AND b.id < a.id)", true },
         // Nothing is held, so nothing is read.
-        .{ from ++ "JOIN " ++ some ++ "ON a.id = b.id AND b.id < 0", false },
+        .{ "SELECT a.id, a.k, b.id AS other " ++ of ++ "a JOIN " ++ some ++ "ON a.id = b.id AND b.id < 0", false },
         // What finds nothing goes on.
         .{ from ++ "LEFT JOIN " ++ some ++ "ON a.id = b.id", false },
-        .{ "SELECT a.id, a.k " ++ of ++ "a WHERE NOT EXISTS (SELECT 1 FROM " ++ some ++ "WHERE a.k = b.k AND b.id < a.id)", false },
+        .{ "SELECT a.id, a.k " ++ of ++ all_of ++ "WHERE NOT EXISTS (SELECT 1 FROM " ++ some ++ "WHERE a.k = b.k AND b.id < a.id)", false },
         // A key that is worked out isn't there yet.
         .{ from ++ "JOIN " ++ some ++ "ON a.id % 50 = b.low", false },
         // All rows are there, so there is nothing to spare.

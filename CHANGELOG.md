@@ -69,6 +69,10 @@
 - `SELECT * ... ORDER BY ... LIMIT` can fetch much less from S3 and other remote storage. zpq first reads the columns for
   the filter and the order alone, and then the others only where the last rows are, as it did for local files already.
   That takes one round trip more, so zpq only does it where the footers say that it spares 32 MiB or more.
+- Reading many columns of a wide table from S3 and other remote storage can take far fewer requests where zpq has too
+  little memory for whole row groups, as on a Lambda. Each column asked for itself; now small ones that lie near each
+  other share a request of up to 1 MiB. In our local test, with the memory of a 3 GB Lambda, a `SELECT *` over 1.3 GB
+  takes 537 instead of 1,369. With enough memory for whole row groups nothing changes.
 - Files that have to come from disk can take less time and less reading. Linux hears of more dictionaries before the
   pages they may rule out, and of the other columns as soon as it's clear that most of their pages are needed.
 - zpq reads FLOAT and DOUBLE columns in ALP, an encoding for decimals such as prices and measurements that is new in the

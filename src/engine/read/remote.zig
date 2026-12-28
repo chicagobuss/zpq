@@ -115,15 +115,31 @@ fn fewest() usize {
 }
 /// For the tests, whose files are so small that every gap would be read along.
 pub threadlocal var gap_here: if (testing) ?u64 else void = if (testing) null else {};
-/// One slice of a piece's `bytes` or of a feed load.
-const Slice = struct { piece: *Piece, from: usize, len: usize };
-/// Most pieces that can share one GET when their ranges touch across row groups.
+/// The longest gap that is read along to save a request, of so many that are under way.
+fn longestGap(in_flight: usize) u64 {
+    const usual = coalescer.gapWorthARequest(in_flight);
+    return if (testing) gap_here orelse usual else usual;
+}
+/// One slice of a piece's `bytes`, or of what one of its feeds sent for.
+const Slice = struct {
+    piece: *Piece,
+    load: ?*Load,
+    /// Where in those it goes, and the room for it there.
+    from: usize,
+    into: []u8,
+    /// So many bytes before it come along that nobody asked for.
+    gap: usize,
+};
+/// Most slices that can share one GET.
 const most_joined = store.Object.most_into;
-/// For one or more touching pieces' `bytes`, or for one of a piece's feeds.
+/// For one or more touching pieces' `bytes`, or for feeds of one piece whose bytes are near each other.
 const Request = struct {
+    /// Where in the file it begins.
+    start: usize,
     parts: [most_joined]Slice = undefined,
-    n: usize = 1,
-    load: ?*Load = null,
+    n: usize = 0,
+    /// Room for the longest gap. All of them are written there, one over the other.
+    aside: []u8 = &.{},
 
     fn slices(q: *const Request) []const Slice {
         return q.parts[0..q.n];
@@ -197,6 +213,8 @@ pub const Remote = struct {
     begun: usize = 0,
     /// The most bytes in one request. Nothing is divided if it is 0.
     part: usize = 0,
+    /// See `longestGap`.
+    gap: u64,
     /// What the feeds have sent for and nobody has asked the store for yet, and how many pieces have feeds.
     loads: std.DoublyLinkedList = .{},
     fed: usize = 0,
@@ -430,35 +448,24 @@ pub const Remote = struct {
     /// One of its requests has ended.
     fn arrive(r: *Remote, q: Request, result: anyerror!void) void {
         r.requests -= 1;
-        if (q.load) |load| {
-            const first = q.parts[0];
-            const p = first.piece;
-            p.active -= 1;
-            load.active -= 1;
-            result catch |err| if (first.from < load.err_at) {
-                load.err = err;
-                load.err_at = first.from;
-                r.unlist(load);
-            };
-            if (p.active == 0 and p.state == .leaving) r.drop(p);
-            r.changed();
-            return;
-        }
+        r.memory().free(q.aside);
         for (q.slices()) |part| {
             const p = part.piece;
             p.active -= 1;
-            result catch |err| if (part.from < p.err_at) {
-                r.failedAt(p - r.pieces.ptr, err);
-                p.err = err;
-                p.err_at = part.from;
+            const at, const why = if (part.load) |load| .{ &load.err_at, &load.err } else .{ &p.err_at, &p.err };
+            result catch |err| if (part.from < at.*) {
+                at.* = part.from;
+                why.* = err;
+                if (part.load) |load| r.unlist(load) else r.failedAt(p - r.pieces.ptr, err);
             };
-            if (p.active == 0) {
-                if (p.state == .leaving) {
-                    r.drop(p);
-                } else if (p.err) |err| {
-                    r.fail(p, err);
-                } else if (p.asked == p.bytes.len) p.state = .here;
-            }
+            if (part.load) |load| load.active -= 1;
+            if (p.active == 0) switch (p.state) {
+                .leaving => r.drop(p),
+                .coming => if (p.err) |err| r.fail(p, err) else if (p.asked == p.bytes.len) {
+                    p.state = .here;
+                },
+                else => {}, // page by page
+            };
         }
         r.changed();
     }
@@ -625,19 +632,59 @@ pub const Remote = struct {
     fn partOf(r: *const Remote, left: usize) usize {
         return if (r.part == 0 or left / 2 < r.part) left else r.part;
     }
-    /// The next request for a feed.
+    /// The next request for a feed. If that is a small one, it also brings what the feeds after it sent for, as long as
+    /// they are near in the file: a row group can have a hundred columns of a few KB each.
     fn nextPart(r: *Remote, load: *Load) Request {
-        const left = load.into.len - load.asked;
-        const len = r.partOf(left);
+        const most = @min(least_part, r.plan.window.part);
         const p = &r.pieces[load.piece];
-        var q: Request = .{ .load = load };
-        q.parts[0] = .{ .piece = p, .from = load.asked, .len = len };
-        load.asked += len;
-        load.active += 1;
-        p.active += 1;
+        var q: Request = .{ .start = load.start + load.asked };
+        var node = load.node.next;
         r.requests += 1;
-        if (load.asked == load.into.len) r.unlist(load);
+        r.add(&q, p, load, r.partOf(load.into.len - load.asked), 0);
+        if (load.asked < load.into.len) return q;
+        var wanted = q.parts[0].into.len;
+        var spare: usize = 0;
+        var bufs: usize = 1;
+        var last = load;
+        while (node) |one| {
+            const other: *Load = @fieldParentPtr("node", one);
+            const end = last.start + last.into.len;
+            if (other.piece != load.piece or other.asked > 0 or other.start < end) break;
+            const gap = other.start - end;
+            wanted += other.into.len;
+            spare += gap;
+            bufs += if (gap > 0) 2 else 1;
+            // As in `join`, no more comes along than is wanted.
+            if (gap > r.gap or spare > wanted or wanted + spare > most or bufs > most_joined) break;
+            if (!r.makeRoom(&q, gap)) break;
+            node = one.next;
+            r.add(&q, p, other, other.into.len, gap);
+            last = other;
+        }
         return q;
+    }
+    /// Ask for the next `len` bytes of a load, or of a piece that comes whole.
+    fn add(r: *Remote, q: *Request, p: *Piece, load: ?*Load, len: usize, gap: usize) void {
+        const all, const asked = if (load) |one| .{ one.into, &one.asked } else .{ p.bytes, &p.asked };
+        const into = all[asked.*..][0..len];
+        q.parts[q.n] = .{ .piece = p, .load = load, .from = asked.*, .into = into, .gap = gap };
+        q.n += 1;
+        asked.* += len;
+        p.active += 1;
+        if (load) |one| {
+            one.active += 1;
+            if (one.asked == all.len) r.unlist(one);
+        }
+    }
+    /// Memory for a gap, before anything is asked for. False if the query has none for it: then each column asks for
+    /// itself.
+    fn makeRoom(r: *Remote, q: *Request, gap: usize) bool {
+        if (gap <= q.aside.len) return true;
+        if (r.paid +| gap +| @max(r.largest, r.tiles) > r.cap()) return false;
+        const longer = r.memory().alloc(u8, gap) catch return false;
+        r.memory().free(q.aside);
+        q.aside = longer;
+        return true;
     }
 
     // What the transitions are used for.
@@ -682,10 +729,8 @@ pub const Remote = struct {
             }
             const first = place(p.spans, p.asked);
             const len = r.partOf(first.len);
-            var q: Request = .{};
-            q.parts[0] = .{ .piece = p, .from = p.asked, .len = len };
-            p.asked += len;
-            p.active += 1;
+            var q: Request = .{ .start = first.start };
+            r.add(&q, p, null, len, 0);
             r.requests += 1;
             if (r.joins()) {
                 const limit = r.part;
@@ -703,10 +748,7 @@ pub const Remote = struct {
                     if (!r.admit(other, false)) break;
                     if (other.state != .coming) break;
                     const step = @min(other.spans[0].len, limit - total);
-                    q.parts[q.n] = .{ .piece = other, .from = 0, .len = step };
-                    q.n += 1;
-                    other.asked = step;
-                    other.active += 1;
+                    r.add(&q, other, null, step, 0);
                     end += step;
                     total += step;
                 }
@@ -725,16 +767,17 @@ pub const Remote = struct {
     fn fetch(r: *Remote, q: Request) !void {
         var scratch = Arena.init(r.memory());
         defer scratch.deinit();
-        const first = q.parts[0];
-        const object = &first.piece.file.object;
-        if (q.load) |load| {
-            _ = try object.fetch(scratch.allocator(), load.start + first.from, load.into[first.from..][0..first.len]);
-            return;
-        }
-        const at = place(first.piece.spans, first.from);
         var bufs: [most_joined][]u8 = undefined;
-        for (q.slices(), bufs[0..q.n]) |part, *dst| dst.* = part.piece.bytes[part.from..][0..part.len];
-        try object.fetchMany(scratch.allocator(), at.start, bufs[0..q.n]);
+        var n: usize = 0;
+        for (q.slices()) |part| {
+            if (part.gap > 0) {
+                bufs[n] = q.aside[0..part.gap];
+                n += 1;
+            }
+            bufs[n] = part.into;
+            n += 1;
+        }
+        try q.parts[0].piece.file.object.fetchMany(scratch.allocator(), q.start, bufs[0..n]);
     }
     /// Decode the next tile of a piece that is `here`, without the lock. Null if there wasn't room, but now is more.
     ///
@@ -1053,8 +1096,7 @@ fn join(r: *Remote, prof: ?*profile.Thread) !void {
     const at_once = for (r.cuts) |cut| {
         if (cut == .positions) break true;
     } else false;
-    const usual = coalescer.gapWorthARequest(if (at_once) 1 else window.jobs);
-    const gap = if (testing) gap_here orelse usual else usual;
+    const gap = if (at_once) longestGap(1) else r.gap;
     for (r.pieces, 0..) |p, i| {
         if (p.state != .waiting or p.share != null) continue; // each column asks for its own pages
         wanted +|= p.size;
@@ -1145,6 +1187,7 @@ pub fn open(
         .copies = copies,
         .from_steps = lent,
         .free = lease.bytes,
+        .gap = longestGap(plan.window.jobs),
     };
     if (r.plan.window.bytes == 0) r.plan.window.bytes = lease.bytes;
     errdefer Remote.deinit(r);

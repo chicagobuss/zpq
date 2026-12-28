@@ -2088,6 +2088,59 @@ test "engine read: touching ranges across row groups share one GET" {
     try t.expect(f.server.get_bytes - before_tail[1] <= f.bytes.len);
 }
 
+test "engine read: small columns near each other share one GET page by page, if there is memory for what lies between" {
+    const remote = @import("remote.zig");
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var f: Fixture = undefined;
+    try f.start(); // 8 row groups, the columns of each about 2,060, 2,620, 130 and 2,030 bytes
+    defer f.deinit();
+    const near = try read.describe(null, a, t.allocator, null, "ci/fixtures/parquet/bloom_keys.parquet");
+    const src = try read.describe(&f.transport, a, t.allocator, &f.endings, url);
+    const lease: C.Lease = .{ .allocator = t.allocator, .bytes = 64 << 20 };
+    var p: C.ReadPlan = .{ .source = .of(0), .columns = &.{} };
+    p.window = .{ .bytes = 2 << 10, .segments = 8, .jobs = 2, .part = 1 << 20 };
+    defer remote.gap_here = null;
+    const Case = struct { columns: []const C.ReadSlot, gap: ?u64 = null, part: usize = 1 << 20, gets: u32 };
+    for ([_]Case{
+        .{ .columns = &.{ .of(0), .of(1), .of(3) }, .gets = 1 },
+        .{ .columns = &.{ .of(0), .of(1), .of(3) }, .gap = 0, .gets = 2 },
+        .{ .columns = &.{ .of(0), .of(1), .of(3) }, .part = 4 << 10, .gets = 3 },
+        // More would lie between the first two than is wanted of them.
+        .{ .columns = &.{ .of(0), .of(2), .of(3) }, .gets = 2 },
+    }) |c| {
+        p.columns = c.columns;
+        p.window.part = c.part;
+        remote.gap_here = c.gap;
+        const want = try Dump.all(a, null, near, .{ .source = .of(0), .columns = c.columns });
+        const before = f.server.gets;
+        var got: Dump = .{};
+        try got.one(a, &f.transport, lease, src, p);
+        try t.expectEqualStrings(want.text.items, got.text.items);
+        try t.expectEqual(8 * c.gets, f.server.gets - before);
+    }
+    // Memory that ends anywhere: an error, or every value in place.
+    p.columns = &.{ .of(0), .of(1), .of(3) };
+    p.window.part = 1 << 20;
+    remote.gap_here = null;
+    const want = try Dump.all(a, null, near, .{ .source = .of(0), .columns = p.columns });
+    var errors: usize = 0;
+    var after: usize = 0;
+    while (true) : (after += 1) {
+        var short = std.testing.FailingAllocator.init(t.allocator, .{ .fail_index = after });
+        var got: Dump = .{};
+        if (got.one(a, &f.transport, .{ .allocator = short.allocator(), .bytes = 64 << 20 }, src, p)) {
+            try t.expectEqualStrings(want.text.items, got.text.items);
+            if (!short.has_induced_failure) break;
+        } else |err| {
+            try t.expectEqual(error.OutOfMemory, err);
+            errors += 1;
+        }
+    }
+    try t.expect(errors > 20);
+}
+
 test "engine read: a store that fails or changes on a joined GET fails every group in it, and a dropped GET retries" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();

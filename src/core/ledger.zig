@@ -1,6 +1,7 @@
 //! The ledger of a query's memory ceiling, and the allocator that draws on it. `memory.zig` says how a query uses them.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const blocking = @import("blocking.zig");
 const page_store = @import("pages.zig");
 
@@ -204,9 +205,10 @@ pub const Charged = struct {
     refusal_note: ?*Refusal = null,
     /// Set by the first draw, and kept: whether this allocator has held any of the budget.
     drew: std.atomic.Value(bool) = .init(false),
-    /// Whether a block of `large` bytes or more is a mapping of its own instead of a part of `child`. It grows by
-    /// moving its pages, so the old one and the new one are never there together, and only the difference is drawn.
-    /// Set it before the first allocation. Without `mremap` it changes nothing.
+    /// Whether a block of `large` bytes or more is a mapping of its own instead of a part of `child`. On Linux it grows
+    /// by moving its pages, so the old one and the new one are never there together, and only the difference is drawn.
+    /// On Windows `pages.zig` reuses whole `VirtualAlloc` blocks and `remap` draws the new size before copying.
+    /// Set it before the first allocation.
     maps_large: bool = false,
     /// Whether what it holds is spare. Then nobody gives anything back for it, and it's refused instead.
     is_spare: bool = false,
@@ -256,7 +258,7 @@ pub const Charged = struct {
     }
 
     fn isMapped(self: *const Charged, len: usize) bool {
-        return moves_pages and self.maps_large and len >= large;
+        return (moves_pages or builtin.os.tag == .windows) and self.maps_large and len >= large;
     }
 
     fn home(self: *const Charged, len: usize) std.mem.Allocator {
@@ -292,7 +294,7 @@ pub const Charged = struct {
         const self: *Charged = @ptrCast(@alignCast(ctx));
         const mapped = self.isMapped(memory.len);
         if (self.isMapped(new_len) != mapped) return null;
-        const more = if (new_len <= memory.len) 0 else if (mapped) new_len - memory.len else new_len;
+        const more = if (new_len <= memory.len) 0 else if (mapped and moves_pages) new_len - memory.len else new_len;
         // Whoever is refused here asks for a new block next, which isn't smaller. That one is noted.
         if (more > 0 and !self.draw(more)) return null;
         defer self.budget.makeRoom(more);

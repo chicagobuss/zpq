@@ -27,7 +27,20 @@ const spawn = @import("spawn.zig");
 const system = std.heap.PageAllocator;
 const Allocator = std.mem.Allocator;
 
-pub const works = builtin.os.tag == .linux and !builtin.single_threaded;
+pub const works = (builtin.os.tag == .linux or builtin.os.tag == .windows) and !builtin.single_threaded;
+
+/// Round a Windows block's page count up to its bin boundary so `VirtualFree` can return whole allocations without cutting.
+/// Up to 12.5% of a block of 8 pages or more is committed beyond what the budget counts; it is tracked in `padding`, so less is kept.
+fn winCapPages(pages: usize) usize {
+    if (pages < 8) return pages;
+    const shift = std.math.log2_int(usize, pages) - 3;
+    return ((pages + (@as(usize, 1) << shift) - 1) >> shift) << shift;
+}
+
+fn blockLen(len: usize) usize {
+    if (comptime builtin.os.tag == .windows) return winCapPages(pagesOf(len)) * std.heap.pageSize();
+    return std.mem.alignForward(usize, len, std.heap.pageSize());
+}
 
 pub const allocator: Allocator = if (works)
     .{ .ptr = undefined, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } }
@@ -144,7 +157,12 @@ const Shard = struct {
             var next = s.by_bin[bin].last;
             for (0..8) |_| {
                 const b = next orelse break;
-                if (b.pages >= pages and std.mem.isAligned(@intFromPtr(b), alignment)) {
+                if (comptime builtin.os.tag == .windows) {
+                    if (b.pages == pages and std.mem.isAligned(@intFromPtr(b), alignment)) {
+                        s.remove(b);
+                        return b.bytes();
+                    }
+                } else if (b.pages >= pages and std.mem.isAligned(@intFromPtr(b), alignment)) {
                     s.remove(b);
                     const all = b.bytes();
                     if (b.pages - pages < least_kept) return all;
@@ -190,12 +208,12 @@ fn pagesOf(len: usize) usize {
 }
 
 fn take(len: usize, alignment: usize) ?[*]u8 {
-    const pages = pagesOf(len);
+    const pages = if (comptime builtin.os.tag == .windows) winCapPages(pagesOf(len)) else pagesOf(len);
     if (kept.load(.monotonic) < pages * std.heap.pageSize()) return null;
     const n = shardCount();
     const mine = ownShard(n);
     // One that is hardly longer, first here and then elsewhere. Only then a longer one is cut, the shortest of those.
-    const near = @min(bins, binOf(pages) + 3);
+    const near = @min(bins, binOf(pages) + if (comptime builtin.os.tag == .windows) @as(usize, 1) else @as(usize, 3));
     for (0..n) |i| {
         const s = &shards[(mine + i) % n];
         if (s.binFrom(binOf(pages), near) == null) continue;
@@ -204,6 +222,7 @@ fn take(len: usize, alignment: usize) ?[*]u8 {
         s.lock.unlock(blocking.io);
         if (found) |some| return leave(some, pages);
     }
+    if (comptime builtin.os.tag == .windows) return null;
     var tries: usize = 0;
     while (tries < 4) : (tries += 1) {
         var best: usize = bins;
@@ -256,6 +275,7 @@ fn give(most: usize) usize {
             const all = b.bytes();
             const some = std.mem.alignForward(usize, @max(most, least_given), std.heap.pageSize());
             s.remove(b);
+            if (comptime builtin.os.tag == .windows) break :blk all;
             if (all.len < some + least_kept * std.heap.pageSize()) break :blk all;
             // It isn't the oldest any more, but what is left of it will do for others.
             s.put(@alignCast(all[0 .. all.len - some]));
@@ -263,7 +283,9 @@ fn give(most: usize) usize {
         };
         const len = gone.len;
         // Unmapping takes the address space for itself, but this doesn't.
-        if (len >= least_given) _ = std.os.linux.madvise(gone.ptr, len, std.os.linux.MADV.DONTNEED);
+        if (comptime builtin.os.tag == .linux) {
+            if (len >= least_given) _ = std.os.linux.madvise(gone.ptr, len, std.os.linux.MADV.DONTNEED);
+        }
         system.unmap(gone);
         _ = kept.fetchSub(len, .monotonic);
         return len;
@@ -356,6 +378,16 @@ fn trim(most: usize) void {
 // ---- The allocator ----
 
 fn alloc(_: *anyopaque, len: usize, alignment: std.mem.Alignment, _: usize) ?[*]u8 {
+    if (comptime builtin.os.tag == .windows) {
+        if (alignment.toByteUnits() > 64 * 1024) return system.map(len, alignment);
+        const cap = blockLen(len);
+        const pad = cap - len;
+        if (pad > 0) _ = padding.fetchAdd(pad, .monotonic);
+        return take(cap, alignment.toByteUnits()) orelse system.map(cap, alignment) orelse {
+            if (pad > 0) _ = padding.fetchSub(pad, .release);
+            return null;
+        };
+    }
     addPadding(len);
     return take(len, alignment.toByteUnits()) orelse system.map(len, alignment) orelse {
         dropPadding(len);
@@ -363,7 +395,16 @@ fn alloc(_: *anyopaque, len: usize, alignment: std.mem.Alignment, _: usize) ?[*]
     };
 }
 
-fn free(_: *anyopaque, memory: []u8, _: std.mem.Alignment, _: usize) void {
+fn free(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, _: usize) void {
+    if (comptime builtin.os.tag == .windows) {
+        if (alignment.toByteUnits() > 64 * 1024) return system.unmap(whole(memory));
+        const cap = blockLen(memory.len);
+        const start: [*]align(std.heap.page_size_min) u8 = @alignCast(memory.ptr);
+        release(start[0..cap]);
+        const pad = cap - memory.len;
+        if (pad > 0) _ = padding.fetchSub(pad, .release);
+        return;
+    }
     release(whole(memory));
     dropPadding(memory.len);
 }
@@ -384,7 +425,18 @@ fn whole(memory: []u8) []align(std.heap.page_size_min) u8 {
     return start[0..std.mem.alignForward(usize, memory.len, std.heap.pageSize())];
 }
 
-fn resize(_: *anyopaque, memory: []u8, _: std.mem.Alignment, len: usize, _: usize) bool {
+fn resize(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, len: usize, _: usize) bool {
+    if (comptime builtin.os.tag == .windows) {
+        if (alignment.toByteUnits() > 64 * 1024) return system.realloc(memory, alignment, len, false) != null;
+        const old_cap = blockLen(memory.len);
+        const new_cap = blockLen(len);
+        if (new_cap != old_cap) return false;
+        const new_pad = new_cap - len;
+        const old_pad = old_cap - memory.len;
+        if (new_pad > 0) _ = padding.fetchAdd(new_pad, .monotonic);
+        if (old_pad > 0) _ = padding.fetchSub(old_pad, .release);
+        return true;
+    }
     const all = whole(memory);
     const now = std.mem.alignForward(usize, len, std.heap.pageSize());
     if (now > all.len) return false;
@@ -395,6 +447,14 @@ fn resize(_: *anyopaque, memory: []u8, _: std.mem.Alignment, len: usize, _: usiz
 }
 
 fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, len: usize, ret: usize) ?[*]u8 {
+    if (comptime builtin.os.tag == .windows) {
+        if (alignment.toByteUnits() > 64 * 1024) return system.realloc(memory, alignment, len, true);
+        if (resize(ctx, memory, alignment, len, ret)) return memory.ptr;
+        const p = alloc(ctx, len, alignment, ret) orelse return null;
+        @memcpy(p[0..@min(memory.len, len)], memory[0..@min(memory.len, len)]);
+        free(ctx, memory, alignment, ret);
+        return p;
+    }
     if (resize(ctx, memory, alignment, len, ret)) return memory.ptr;
     // Its pages move. A copy into a kept block would save the page faults of what is new, but it costs more than those.
     addPadding(len);
@@ -438,14 +498,23 @@ test "a freed block comes back, whole or cut, and what is kept is known to the p
     @memset(a, 7);
     const at = a.ptr;
     allocator.free(a);
-    try testing.expectEqual(before + 100 * page, kept.load(.monotonic));
-    const b = try allocator.alloc(u8, 60 * page);
-    try testing.expectEqual(at, b.ptr);
-    try testing.expectEqual(before + 40 * page, kept.load(.monotonic));
-    const c = try allocator.alloc(u8, 40 * page);
-    try testing.expectEqual(before, kept.load(.monotonic));
-    allocator.free(b);
-    allocator.free(c);
+    if (comptime builtin.os.tag == .windows) {
+        const cap = blockLen(100 * page - 5);
+        try testing.expectEqual(before + cap, kept.load(.monotonic));
+        const b = try allocator.alloc(u8, 100 * page);
+        try testing.expectEqual(at, b.ptr);
+        try testing.expectEqual(before, kept.load(.monotonic));
+        allocator.free(b);
+    } else {
+        try testing.expectEqual(before + 100 * page, kept.load(.monotonic));
+        const b = try allocator.alloc(u8, 60 * page);
+        try testing.expectEqual(at, b.ptr);
+        try testing.expectEqual(before + 40 * page, kept.load(.monotonic));
+        const c = try allocator.alloc(u8, 40 * page);
+        try testing.expectEqual(before, kept.load(.monotonic));
+        allocator.free(b);
+        allocator.free(c);
+    }
     makeRoom(0, 30 * page, 1 << 40);
     try testing.expect(kept.load(.monotonic) <= 30 * page);
 }
@@ -468,7 +537,7 @@ test "an aligned block is aligned, also a kept one" {
     if (!works) return;
     tested(0);
     defer testOver();
-    const large = 2 << 20;
+    const large: usize = if (builtin.os.tag == .windows) 64 << 10 else 2 << 20;
     allocator.free(try allocator.alloc(u8, 5 * large));
     for (0..3) |_| {
         const a = try allocator.alignedAlloc(u8, .fromByteUnits(large), large);
@@ -479,6 +548,7 @@ test "an aligned block is aligned, also a kept one" {
 
 test "while a block is cut, its rest still counts as kept" {
     if (!works) return;
+    if (comptime builtin.os.tag == .windows) return @import("../test_skip.zig").skipNeeding(.linux, "VirtualAlloc blocks are reused whole without cutting");
     const len = 4 * std.heap.pageSize();
     const n = 4000;
     tested(0);

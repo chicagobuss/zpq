@@ -569,6 +569,15 @@ pub const Connection = struct {
         return .{ .fd = opened.fd, .tls = undefined, .allocator = allocator, .plain = true, .remote_addr = opened.addr, .timeouts = peer.timeouts };
     }
 
+    /// How much the kernel now holds for this connection before the peer has to wait. Linux raises it while we read.
+    pub fn receiveBuffer(self: *const Connection) usize {
+        if (builtin.os.tag == .windows) return 0;
+        var size: c_int = 0;
+        var len: posix.socklen_t = @sizeOf(c_int);
+        _ = posix.system.getsockopt(self.fd, posix.SOL.SOCKET, posix.SO.RCVBUF, @ptrCast(&size), &len);
+        return @intCast(@max(size, 0));
+    }
+
     /// Use `t` from the next request on: a pooled connection takes the timeouts of the query that reuses it. The
     /// socket options follow at the next read or write.
     pub fn setTimeouts(self: *Connection, t: Timeouts) void {

@@ -379,9 +379,9 @@ const Scatter = struct {
     }
 
     fn collect(s: *Scatter, concurrency: usize) !void {
-        // AWS stalled at about 90 open Invoke calls. The cause is still unknown.
-        // Queue the remaining shares without changing how we divide the input.
-        const threads = try s.arena.alloc(std.Thread, @min(concurrency, 64, s.parts.len));
+        // The other shares wait in line. How the input is divided doesn't change.
+        const threads = try s.arena.alloc(std.Thread, @min(concurrency, s.parts.len));
+        s.client.pool.calls = @max(1, threads.len);
         var started: usize = 0;
         {
             defer for (threads[0..started]) |thread| thread.join();
@@ -439,7 +439,8 @@ pub const Report = struct {
 };
 
 pub fn run(a: A, charged: *ledger.Charged, client: *invoke.Client, request: V, opts: Options) !Report {
-    if (opts.workers == 0 or opts.concurrency == 0 or opts.concurrency > 256) return error.NoWorkersOrInputs;
+    if (opts.workers == 0 or opts.concurrency == 0 or opts.concurrency > invoke.max_calls)
+        return error.NoWorkersOrInputs;
     if ((opts.workers orelse 0) > std.math.maxInt(u32)) return error.InvalidCounts;
     const req = try std.json.parseFromValueLeaky(Request, a, request, .{ .ignore_unknown_fields = true });
     inline for (.{

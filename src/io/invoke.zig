@@ -9,6 +9,8 @@ const envValue = @import("../core/system.zig").winEnvValue;
 const A = std.mem.Allocator;
 const invoke_ms = 15 * 60_000;
 const retry = @import("retry.zig");
+/// Calls that a query may have open at once.
+pub const max_calls = 256;
 const max_attempts = 3; // AWS standard retry mode: the initial call plus two retries.
 const RetryKind = enum { connect, handshake, transport, throttle, server };
 pub const retry_names = [_][]const u8{ "connect_retries", "handshake_retries", "transport_retries", "throttle_retries", "server_retries" };
@@ -92,17 +94,20 @@ const Slots = struct {
 };
 
 pub const Pool = struct {
-    connections: pool_mod.Pool(256) = undefined,
+    connections: pool_mod.Pool(max_calls) = undefined,
     slots: Slots = .{},
     changed_input: @import("../core/diag.zig").Text = .{},
     coordinator_limit: ?usize = null,
+    tcp_memory: ?usize = null,
+    /// The calls that the query has open at once.
+    calls: usize = 1,
     worker_reason: @import("../core/diag.zig").Text = .{},
     retry_counts: [retry_names.len]std.atomic.Value(u64) = @splat(.init(0)),
     failure_mutex: std.Io.Mutex = .init,
     http_failure: ?HttpFailure = null,
     retry_start: u64 = 0,
     pub fn init(self: *Pool, a: A) !void {
-        self.* = .{};
+        self.* = .{ .tcp_memory = @import("../core/system.zig").tcpMemory() };
         try self.connections.init(a);
     }
     pub fn deinit(self: *Pool) void {
@@ -113,6 +118,14 @@ pub const Pool = struct {
         for (&out, &self.retry_counts) |*n, *counter| n.* = counter.load(.monotonic);
         return out;
     }
+    /// The largest receive buffer with which a connection is used again. Linux lets the buffer grow only while someone
+    /// reads, and it stays that large. Of a reply that waits to be read, a new connection takes in about 128 KiB, a kept
+    /// one up to 6 MiB. Together they can fill the memory for all connections. Linux then drops packets, also of the
+    /// replies being read, and the query stalls. So a grown connection is used again only if there is room for as many
+    /// like it as the query has calls.
+    fn maxReceiveBuffer(self: *const Pool) ?usize {
+        return (self.tcp_memory orelse return null) / self.calls;
+    }
     pub fn beginRequest(self: *Pool, io: std.Io) void {
         self.failure_mutex.lockUncancelable(io);
         defer self.failure_mutex.unlock(io);
@@ -120,6 +133,7 @@ pub const Pool = struct {
         self.changed_input.len = 0;
         self.worker_reason.len = 0;
         self.coordinator_limit = null;
+        self.calls = 1;
         self.retry_start = 0;
         self.slots = .{};
         for (self.snapshotRetries()) |n| self.retry_start += n;
@@ -349,7 +363,7 @@ pub const Client = struct {
             // Synchronous Invoke may be silent until the function finishes, even after response headers.
             .timeouts = .{ .first_byte_ms = invoke_ms, .idle_ms = invoke_ms },
             .deadline_ms = deadline,
-        }, .{ .fresh = fresh }) catch |err| {
+        }, .{ .fresh = fresh, .max_receive_buffer = self.pool.maxReceiveBuffer() }) catch |err| {
             if (retry.classifyConnect(err) != .fatal or err == error.ConnectionReset or err == error.UncleanClose) failure.kind = switch (err) {
                 error.HandshakeFailed, error.HandshakeTimeout => .handshake,
                 else => .connect,

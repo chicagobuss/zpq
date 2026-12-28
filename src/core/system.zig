@@ -218,7 +218,7 @@ test "a Lambda memory size no machine has is ignored, not an overflow" {
 const least_default: usize = 40 << 20;
 
 fn linuxDiscover() usize {
-    return defaultLimit(readLinuxMeminfo() orelse queryLinuxSysinfo(), cgroupMemoryLimit());
+    return defaultLimit(readLinuxMeminfo("MemAvailable:") orelse queryLinuxSysinfo(), cgroupMemoryLimit());
 }
 
 fn defaultLimit(available: ?usize, cgroup_limit: ?usize) usize {
@@ -263,15 +263,28 @@ fn cgroupMemoryLimit() ?usize {
     return best;
 }
 
-fn readLinuxMeminfo() ?usize {
+/// How much all TCP connections of the machine can hold together before Linux begins to regulate them: 3/4 of 1/16 of
+/// the memory. It works that out at start and states it in `tcp_mem`, but a Lambda function or a container can't read
+/// that. On a Lambda of 1769 MiB, whose machine has 2231, this gives 105 MiB, and packets were dropped from 130 on.
+pub fn tcpMemory() ?usize {
+    if (builtin.target.os.tag != .linux) return null;
+    return (readLinuxMeminfo("MemTotal:") orelse return null) / 64 * 3;
+}
+
+test "Linux has room for TCP connections" {
+    if (builtin.target.os.tag != .linux) return;
+    try std.testing.expect(tcpMemory().? > 1 << 20);
+}
+
+fn readLinuxMeminfo(comptime name: []const u8) ?usize {
     const fd = std.posix.openatZ(std.posix.AT.FDCWD, "/proc/meminfo", .{ .ACCMODE = .RDONLY }, 0) catch return null;
     defer _ = std.c.close(fd);
     var buf: [2048]u8 = undefined;
     const bytes = std.posix.read(fd, &buf) catch return null;
     var it = std.mem.tokenizeAny(u8, buf[0..bytes], "\n");
     while (it.next()) |line| {
-        if (std.mem.startsWith(u8, line, "MemAvailable:")) {
-            var parts = std.mem.tokenizeAny(u8, line["MemAvailable:".len..], " \t");
+        if (std.mem.startsWith(u8, line, name)) {
+            var parts = std.mem.tokenizeAny(u8, line[name.len..], " \t");
             const num_str = parts.next() orelse continue;
             const val = std.fmt.parseInt(usize, num_str, 10) catch continue;
             return val * 1024; // Convert kB to bytes

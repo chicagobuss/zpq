@@ -24,6 +24,11 @@
 - Reading over HTTPS with many connections on few CPUs can take less time. Threads that wanted memory for TLS at the same
   moment waited for each other and kept the CPU busy meanwhile. On a Lambda, the first `zpq fanout` with 64 workers took
   4.5 s in 0.7.0 and takes 1.8 s now, with 1 MiB of groups from each worker.
+- `zpq fanout` right after another one whose workers sent large replies takes less time on a Lambda. It used the same
+  connections again, whose buffers had grown until all of them together needed more memory than Linux gives to TCP. Now
+  it opens a new connection where the old one's buffer is too large. With 64 replies of 6 MB each, such a query took 21
+  to 30 s in 0.7.0 and takes 5 s now.
+- `zpq fanout` can have 256 calls open at once with `--concurrency 256`, and 128 without it. Until now it was 64 at most.
 
 ## 0.7.0 — 2026-12-27
 

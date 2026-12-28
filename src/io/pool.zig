@@ -41,6 +41,8 @@ pub const AcquireOptions = struct {
     /// When opening a new connection and multiple addresses exist, start past this address so a stalled peer is not
     /// picked immediately on retry.
     avoid_addr: ?tls.Ipv4 = null,
+    /// Close an idle connection that matches if its receive buffer has grown past this many bytes.
+    max_receive_buffer: ?usize = null,
 };
 
 pub const S3Observation = struct {
@@ -275,6 +277,13 @@ pub fn Pool(comptime N: usize) type {
                 if (slot.port != criteria.port) continue;
                 if (slot.use_tls != criteria.use_tls) continue;
                 if (!std.ascii.eqlIgnoreCase(slot.host, criteria.host)) continue;
+                if (opts.max_receive_buffer) |most| if (slot.conn.receiveBuffer() > most) {
+                    self.free.remove(n);
+                    self.free_len -= 1;
+                    expired.append(n);
+                    self.stats.discards += 1;
+                    continue;
+                };
 
                 self.free.remove(n);
                 self.free_len -= 1;
@@ -966,6 +975,27 @@ test "acquire reuses a connection idle for less than the timeout and closes one 
     try testing.expectEqual(@as(u64, 1), s.reuses);
     try testing.expect(s.max_idle_ns > @as(u64, @intCast(p.idle_timeout_ns)));
     try testing.expectEqual(@as(usize, 1), p.free_len);
+}
+
+test "acquire closes an idle connection whose receive buffer is past the limit" {
+    const io = testing.io;
+    const a = try TestListener.open();
+    defer a.close();
+    var p: Pool(4) = undefined;
+    try p.init(testing.allocator);
+    defer p.deinit();
+
+    const first = try p.acquire(io, a.criteria(), .{});
+    const size = first.conn.receiveBuffer();
+    try testing.expect(size > 0);
+    p.release(io, first);
+    const same = try p.acquire(io, a.criteria(), .{ .max_receive_buffer = size });
+    try testing.expect(same.reused);
+    p.release(io, same);
+    const other = try p.acquire(io, a.criteria(), .{ .max_receive_buffer = size - 1 });
+    defer p.release(io, other);
+    try testing.expect(!other.reused);
+    try testing.expectEqual(0, p.free_len);
 }
 
 test "acquire evicts expired connections of every host and opens fresh on request" {

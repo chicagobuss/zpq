@@ -23,6 +23,9 @@ const stored = @import("stored.zig");
 const clock = @import("../clock.zig");
 const profile = @import("../profile.zig");
 
+/// For tests: how many arms made their joins in another order than planned.
+pub var reordered: std.atomic.Value(usize) = .init(0);
+
 /// What the driver is given: where memory comes from, how to open a source, and how to start a step.
 pub const Host = struct {
     allocator: std.mem.Allocator,
@@ -339,7 +342,7 @@ const RunningAttempt = struct {
             const both = [_]c.RunningStep{ encoder orelse keeper, keeper };
             const ends = if (encoder == null) both[1..] else both[0..];
             var phase: RunningPhase = .{ .output = if (last) a else null, .own = own };
-            for (spec.arms) |one| try a.arm(one, spec.into, ends, &phase);
+            for (spec.arms) |one| try a.arm(try a.bestOrder(one), spec.into, ends, &phase);
             // Memory can run out after the last row has come too, when a step puts all of them in order.
             const all = phase.enough.load(.monotonic) == std.math.maxInt(usize);
             if (spec.arms.len == 1 and all) a.through = a.groupsOf(spec.arms[0].read, .all);
@@ -397,6 +400,59 @@ const RunningAttempt = struct {
         const encode = a.sink.encode orelse return null;
         if (a.workers == 1) return null;
         return try encode(a.sink.ctx, a.lease(null), a.workers);
+    }
+
+    /// The arm with its joins in the order that looks up the least, by what their tables hold. The planned one stays
+    /// unless it looks up 2.5 times as much. How many rows find a partner isn't known here. If a small table has keys
+    /// several times but drops nearly all rows, asking it last takes up to 2.3 times as long, however often it has them.
+    /// If it drops none, asking it first takes up to 2.1 times as long below that bar, and much more above it. Of 240
+    /// cases measured, no other bar has a smaller loss at its worst.
+    fn bestOrder(a: *RunningAttempt, planned: c.Arm) !c.Arm {
+        var best = planned;
+        if (planned.instead.len == 0) return best;
+        const several = try a.severalIn(planned);
+        if (several.len == 0) return best;
+        var least = a.lookupsPerRow(planned) / 2.5;
+        for (planned.instead) |other| {
+            const looks_up = a.lookupsPerRow(other);
+            // Those that find several partners stay as they are among themselves, and so do the rows.
+            if (looks_up > least or !std.mem.eql(c.StepId, several, try a.severalIn(other))) continue;
+            least = looks_up;
+            best = other;
+        }
+        if (builtin.is_test and best.steps.ptr != planned.steps.ptr) _ = reordered.fetchAdd(1, .monotonic);
+        return best;
+    }
+
+    /// The tables of an arm in which a row can find several partners, in the order they are asked in.
+    fn severalIn(a: *RunningAttempt, one: c.Arm) ![]const c.StepId {
+        var out: std.ArrayList(c.StepId) = .empty;
+        for (one.steps) |id| if (a.matchesOf(id)) |matches| {
+            if (!matches.once) try out.append(a.arena, a.spec.steps[id.index()].op.probe.held());
+        };
+        return out.items;
+    }
+
+    /// How many times an arm looks something up for each row that it reads, if all find what they look for, and in each
+    /// table as many as its keys have on average.
+    fn lookupsPerRow(a: *const RunningAttempt, one: c.Arm) f64 {
+        var all: f64 = 0;
+        var rows: f64 = 1;
+        for (one.steps) |id| {
+            if (a.spec.steps[id.index()].op != .probe) continue;
+            all += rows;
+            const matches = a.matchesOf(id) orelse continue;
+            const with_key: f64 = @floatFromInt(matches.with_key);
+            rows *= @max(1, with_key / @as(f64, @floatFromInt(@max(1, matches.different))));
+        }
+        return all;
+    }
+
+    /// What a join has on its other side, if a row goes out with each partner that it finds there.
+    fn matchesOf(a: *const RunningAttempt, id: c.StepId) ?c.Matches {
+        const op = a.spec.steps[id.index()].op;
+        if (op != .probe or op.probe.does != .pair) return null;
+        return a.products[op.probe.held().index()].?.matches;
     }
 
     /// Run one arm: its workers, and the reader's pumps beside them. `ends`: the steps after its own.
@@ -612,7 +668,7 @@ const RunningAttempt = struct {
     fn countsRead(a: *const RunningAttempt, id: c.StepId, source: c.SourceId) bool {
         var past = false;
         for (a.spec.phases) |phase| for (phase.arms) |one| {
-            if (one.read == id) {
+            if (one.has(id)) {
                 past = true;
                 continue;
             }

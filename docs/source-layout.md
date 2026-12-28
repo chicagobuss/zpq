@@ -52,7 +52,8 @@ Every query goes the same way, whether it comes as SQL or as flags, from the com
    totals from trusted footers, and `meaning/last_rows.zig` finds the columns that only the last rows need.
 3. **How it runs.** `choose.zig` makes a `Plan` from the `Bound`, and it alone decides that. A plan is a list of
    attempts, an attempt a list of phases that run one after another. A phase reads its input into one step that keeps
-   what it is given: groups, a join's table, sorted rows, or the output.
+   what it is given: groups, a join's table, sorted rows, or the output. `orders.zig` gives an arm other orders for its
+   joins, and the driver takes the best one once their tables are held.
 4. **Running it.** `drive.zig` starts all threads, lends all memory, tries again and publishes. Each worker takes the
    next segment of the input, pushes its tiles (blocks of rows, by column) through the steps, and tells them when the
    segment has ended.

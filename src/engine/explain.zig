@@ -163,6 +163,15 @@ pub const Explain = struct {
                 for (phase.arms) |arm| {
                     try e.step(p, attempt, arm.read, true);
                     for (arm.steps) |id| try e.step(p, attempt, id, false);
+                    for (arm.instead, 0..) |other, n_| {
+                        try e.out.writeAll(if (n_ == 0) "    joins, if some have several rows for each key: with " else ", or with ");
+                        var before: []const u8 = "";
+                        for (other.steps) |id| if (attempt.steps[id.index()].op == .probe) {
+                            try e.out.print("{s}[{d}]", .{ before, attempt.steps[id.index()].op.probe.held().index() });
+                            before = ", ";
+                        };
+                        if (n_ + 1 == arm.instead.len) try e.out.writeAll("\n");
+                    }
                 }
                 if (phase.arms.len == 0 and attempt.steps[phase.into.index()].op != .regroup) try e.out.writeAll("    nothing to read\n");
                 try e.out.writeAll("    =>");

@@ -106,6 +106,8 @@ pub const JoinIndex = struct {
             .index = self,
             .keys = self.keys.sealed(),
             .once = self.alone(),
+            .with_key = self.keys.with_key,
+            .different = self.keys.different,
         };
     }
 

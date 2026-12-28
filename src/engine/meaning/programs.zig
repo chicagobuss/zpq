@@ -1114,6 +1114,23 @@ pub const Programs = struct {
         return if (join.residual) |residual| p.canFail(residual) else false;
     }
 
+    /// Whether a filter, a SELECT list or a join can fail on some rows. Every other step can.
+    pub fn stepCanFail(p: *const Programs, op: c.Step.Op) bool {
+        const Check = struct {
+            programs: *const Programs,
+            fails: bool = false,
+            pub fn call(ctx: *@This(), id: c.ProgramId, _: ProgramUse) !void {
+                if (ctx.programs.canFail(id)) ctx.fails = true;
+            }
+        };
+        var check: Check = .{ .programs = p };
+        switch (op) {
+            .rows, .probe => forEachStepProgram(op, &check) catch unreachable,
+            .read, .group, .regroup, .keys, .cells, .build, .marks, .sort, .limit, .window, .scalar => return true,
+        }
+        return check.fails;
+    }
+
     /// Whether a grouping can fail on some rows, so that it matters which ones it gets.
     pub fn groupCanFail(p: *const Programs, group: c.Grouping) bool {
         for (group.keys) |key| if (p.canFail(key)) return true;

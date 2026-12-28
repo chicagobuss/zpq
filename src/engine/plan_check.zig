@@ -165,33 +165,41 @@ const Check = struct {
             if (v.attempt.borrowed_group != null and phase.into.index() == 0) return error.WrongProduct;
             try v.inputs(at, phase.into);
             for (phase.arms) |arm| {
-                const source = v.attempt.steps[arm.read.index()];
-                if (source.op == .read) {
-                    try v.inputs(at, arm.read);
-                    for (source.op.read.tests) |ask| try v.lookup(arm, ask);
-                    if (source.op.read.counts != .none) {
-                        const into = v.attempt.steps[phase.into.index()].op;
-                        if (into != .group or
-                            !canCount(v.programs, source.op.read, v.attempt.steps, arm.steps, into.group) or
-                            !countsFor(v.programs, source.op.read, into.group)) return error.InvalidCounts;
-                        if (phase.arms.len != 1 or v.attempt.budget.fixed) return error.InvalidCounts;
-                    }
-                    if (source.op.read.which != .none) {
-                        const into = v.attempt.steps[phase.into.index()].op;
-                        if (into != .group or !asksWhich(v.programs, source.op.read, arm.steps, into.group)) return error.InvalidCounts;
-                        if (phase.arms.len != 1 or v.attempt.budget.fixed) return error.InvalidCounts;
-                        if (source.op.read.which == .but_null and source.op.read.columns.len != 1) return error.InvalidCounts;
-                    }
-                } else {
-                    // The arm's stream is itself a product. Its own inputs were needed when it was made.
-                    v.reader = phase.into;
-                    try v.live(at, arm.read);
-                }
-                for (arm.steps) |id| {
-                    if (v.attempt.borrowed_group != null and id.index() == 0) return error.WrongProduct;
-                    try v.inputs(at, id);
+                try v.stream(at, phase, arm);
+                for (arm.instead) |other| {
+                    if (other.steps.len != arm.steps.len or other.instead.len > 0) return error.WrongProduct;
+                    try v.stream(at, phase, other);
                 }
             }
+        }
+    }
+
+    fn stream(v: *Check, at: usize, phase: c.Phase, one: c.Arm) Error!void {
+        const source = v.attempt.steps[one.read.index()];
+        if (source.op == .read) {
+            try v.inputs(at, one.read);
+            for (source.op.read.tests) |ask| try v.lookup(one, ask);
+            if (source.op.read.counts != .none) {
+                const into = v.attempt.steps[phase.into.index()].op;
+                if (into != .group or
+                    !canCount(v.programs, source.op.read, v.attempt.steps, one.steps, into.group) or
+                    !countsFor(v.programs, source.op.read, into.group)) return error.InvalidCounts;
+                if (phase.arms.len != 1 or v.attempt.budget.fixed) return error.InvalidCounts;
+            }
+            if (source.op.read.which != .none) {
+                const into = v.attempt.steps[phase.into.index()].op;
+                if (into != .group or !asksWhich(v.programs, source.op.read, one.steps, into.group)) return error.InvalidCounts;
+                if (phase.arms.len != 1 or v.attempt.budget.fixed) return error.InvalidCounts;
+                if (source.op.read.which == .but_null and source.op.read.columns.len != 1) return error.InvalidCounts;
+            }
+        } else {
+            // The arm's stream is itself a product. Its own inputs were needed when it was made.
+            v.reader = phase.into;
+            try v.live(at, one.read);
+        }
+        for (one.steps) |id| {
+            if (v.attempt.borrowed_group != null and id.index() == 0) return error.WrongProduct;
+            try v.inputs(at, id);
         }
     }
 
@@ -471,6 +479,39 @@ test "engine plan checks a borrowed lookup against the probe of this arm" {
     try t.expectError(error.InvalidLookup, v.run());
     ask.held = .of(0);
     steps[2].op.probe.does.keep.step = null;
+    try t.expectError(error.InvalidLookup, v.run());
+}
+
+test "engine plan checks every other order of an arm as it does the arm" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var p: Programs = .{ .arena = arena.allocator(), .parse = undefined };
+    const key = try p.column(&.{.{ .name = "k", .meaning = .int64 }}, 0);
+    const probe: c.Step = .{ .relation = .of(0), .inputs = &.{.of(0)}, .schema = &.{}, .op = .{ .probe = .{
+        .keys = &.{key},
+        .out = &.{},
+        .does = .{ .keep = .{ .table = .{ .step = .of(0) }, .when = .there } },
+    } } };
+    var steps = [_]c.Step{ stepOf(keys), stepOf(read), probe, stepOf(.{ .limit = .{} }), stepOf(read), probe };
+    var others = [_]c.Arm{.{ .read = .of(4), .steps = &.{.of(5)} }};
+    const attempt = attemptOf(&steps, &.{
+        .{ .into = .of(0), .arms = &.{} },
+        .{ .into = .of(3), .arms = &.{.{ .read = .of(1), .steps = &.{.of(2)}, .instead = &others }} },
+    });
+    var v: Check = .{ .attempt = &attempt, .programs = &p };
+    try v.run();
+    others[0].steps = &.{};
+    try t.expectError(error.WrongProduct, v.run());
+    others[0] = .{ .read = .of(4), .steps = &.{.of(5)}, .instead = &.{.{ .read = .of(1), .steps = &.{.of(2)} }} };
+    try t.expectError(error.WrongProduct, v.run());
+    others[0].instead = &.{};
+    // The test of a copied read has to name the step of its own arm.
+    var ask: c.KeyTest = .{ .step = .of(5), .held = .of(0), .columns = &.{.of(0)} };
+    for ([_]usize{ 2, 5 }) |at| steps[at].op.probe.does.keep.step = .of(at);
+    steps[4].op.read.columns = &.{.of(0)};
+    steps[4].op.read.tests = (&ask)[0..1];
+    try v.run();
+    ask.step = .of(2);
     try t.expectError(error.InvalidLookup, v.run());
 }
 

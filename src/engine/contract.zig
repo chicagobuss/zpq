@@ -370,7 +370,7 @@ pub const Attempt = struct {
             const op = a.steps[phase.into.index()].op;
             if (op != .build and op != .keys) continue;
             if (phase.into == id) return true;
-            for (phase.arms) |arm| if (arm.read == id or std.mem.indexOfScalar(StepId, arm.steps, id) != null) return true;
+            for (phase.arms) |arm| if (arm.has(id)) return true;
         }
         return false;
     }
@@ -594,6 +594,17 @@ pub const Arm = struct {
     /// of them holds no key at all, no step gets a row, so that none fails in the others for nothing. The arm is read
     /// all the same: what can't be read is an error in the usual form too. Only where `Attempt.on_pairs` is set.
     drops: []const StepId = &.{},
+    /// The same joins in other orders. Each reads the source by itself, so only one is run. The rows are the same and in
+    /// the same order if those joins that find several partners for a row stand as they do here. Which ones that are is
+    /// known once their tables are held.
+    instead: []const Arm = &.{},
+
+    pub fn has(arm: Arm, id: StepId) bool {
+        if (arm.read == id or std.mem.indexOfScalar(StepId, arm.steps, id) != null) return true;
+        return for (arm.instead) |other| {
+            if (other.has(id)) break true;
+        } else false;
+    }
 };
 
 pub const Step = struct {
@@ -1925,6 +1936,9 @@ pub const Matches = struct {
     keys: Keys,
     /// Whether no row can find more than one, since each complete key is there once, from all workers together.
     once: bool = false,
+    /// How many rows have a key, and how many different ones those are.
+    with_key: u64 = 0,
+    different: u64 = 0,
 };
 /// Which keys may have at least so many rows, by the hash of the key. There are a power of two of cells, and
 /// `cells.cellOf` says which one a hash has. Exactly one step reads it, over the rows that were counted.

@@ -2,7 +2,8 @@
 //! its rows come in the order of the left side. So of the tables that inner joins connect, the one with the most rows
 //! goes to the left (docs/output-format.md, "Join order"). After it comes always the smallest that something connects
 //! with those already there, but first those that don't multiply the rows. Where nobody knows whether one does, it comes
-//! after those that don't and before those that do.
+//! after those that don't and before those that do. It is known once the tables are held, and then those that don't can
+//! still go ahead (`../orders.zig`).
 //!
 //! This goes by the query and by what its files say about themselves. It isn't told the memory limit or the number of
 //! workers, since the order of the rows may depend on neither.

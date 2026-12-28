@@ -17,6 +17,8 @@
   hundred times as long as it should. If that column was text or a wide number, or came out of a subquery with
   `DISTINCT` or `IN (SELECT ...)`, zpq could join two tables by it alone first. Now it joins by such a key later,
   where the files show that it has few values: by counting them in each row group, or by the room the column takes.
+  Where the files don't show it, zpq sees it once it holds the tables, and joins those with one row for each key first.
+  The rows come in the same order.
 - Where some files of a table store a column as UBIGINT and others as BIGINT, a value past the BIGINT maximum is an error.
   In a query with a join, `IN (SELECT ...)` or `EXISTS`, the number of workers could decide whether zpq reported it. Now
   it always does.

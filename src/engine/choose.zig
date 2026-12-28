@@ -11,6 +11,7 @@ const c = @import("contract.zig");
 const enough = @import("meaning/enough.zig");
 const trust = @import("trust.zig");
 const unseen = @import("meaning/unseen.zig");
+const Orders = @import("orders.zig").Orders;
 const plan_check = @import("plan_check.zig");
 const Programs = @import("meaning/programs.zig").Programs;
 
@@ -373,6 +374,11 @@ fn planFrom(
         edges[0] = .{ .reason = .proof, .target = i + 1, .same_rows = true };
         @memcpy(edges[1..], after.edges);
         one.edges = edges;
+    };
+    // This comes last. The rows are the same in any of these orders, so what the attempts leave out doesn't go by it.
+    // Those with the least memory do without, and so does the form on pairs, which is slow for other reasons.
+    if (!settings.scan_all) for (planned.attempts.items) |*one| {
+        if (!one.budget.fixed and !one.on_pairs) try Orders.add(arena, programs, one);
     };
     if (std.debug.runtime_safety) plan_check.check(planned.attempts.items, programs);
     return .{ .bound = bound, .attempts = planned.attempts.items };
@@ -3710,19 +3716,7 @@ const Planner = struct {
     }
 
     fn canFail(p: *const Planner, op: c.Step.Op) bool {
-        const Check = struct {
-            programs: *const Programs,
-            fails: bool = false,
-            pub fn call(ctx: *@This(), id: c.ProgramId, _: Programs.ProgramUse) !void {
-                if (ctx.programs.canFail(id)) ctx.fails = true;
-            }
-        };
-        var check: Check = .{ .programs = p.programs };
-        switch (op) {
-            .rows, .probe => Programs.forEachStepProgram(op, &check) catch unreachable,
-            .read, .group, .regroup, .keys, .cells, .build, .marks, .sort, .limit, .window, .scalar => return true,
-        }
-        return check.fails;
+        return p.programs.stepCanFail(op);
     }
 
     /// Whether a column is known to have hardly more values than are `wanted` of it.

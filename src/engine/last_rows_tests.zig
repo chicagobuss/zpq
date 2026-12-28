@@ -190,12 +190,20 @@ fn run(a: std.mem.Allocator, sql: []const u8, how: How) !Ran {
     };
 }
 
+/// Whether this read is the same as another one, for an arm with its joins in another order.
+fn isCopy(attempt: c.Attempt, read: c.StepId) bool {
+    for (attempt.phases) |phase| for (phase.arms) |arm| for (arm.instead) |other| {
+        if (other.read == read and arm.read != read) return true;
+    };
+    return false;
+}
+
 /// All by which the reads of an attempt leave rows out, or don't look at them again, because of what a footer says, and
 /// which tables are asked by a read or before others are held. Two forms of a query with the same have the same rows and
 /// errors, whatever the footers say. The keys that have been found before aren't asked of the footers.
 pub fn trusted(a: std.mem.Allocator, attempt: c.Attempt) ![]const u8 {
     var lines: std.ArrayList([]const u8) = .empty;
-    for (attempt.steps) |step| if (step.op == .read) {
+    for (attempt.steps, 0..) |step, i| if (step.op == .read and !isCopy(attempt, .of(i))) {
         const plan = step.op.read;
         const from = plan.source.index();
         for (plan.cuts) |cut| switch (cut) {

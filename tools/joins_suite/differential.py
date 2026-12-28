@@ -30,13 +30,16 @@ Shapes (pick with --shapes; default all):
                customers have to be joined after the orders
   asks         three to five tables, most of them joined by the same key, some with a filter: a table can be asked which
                rows of another one are needed at all, whichever comes first
+  several      four to seven tables, of which one or two have several rows for each key: the joins with the others can
+               go ahead of theirs, and then all rows come in the same order
 
-`late`, `types`, `fails` and `held` run at 1, 2, 4 and 16 workers and `ors` and `asks` at 1 and 4, the last four with
---scan-all too, unless rows of `asks` come in no order. All have to say the same, in the same order, be it an answer or
-an error, also where DuckDB refuses the query. And `held` has to have such a plan, unless it has an EXISTS or a left
-table of more than 9000 rows. Every third query of any shape also runs with 16 and 32 MB, with --explain too. It may be
-refused there, and nothing else. Those of `asks` with wide texts always run so and may not be refused: there is no room
-for their rows unless the table with the filter is asked first. No attempt in their plan may hold all of them either.
+`late`, `types`, `fails` and `held` run at 1, 2, 4 and 16 workers, and `ors`, `asks` and `several` at 1 and 4. `fails`,
+`ors`, `held` and `asks` run with --scan-all too, unless rows of `asks` come in no order. All have to say the same, in
+the same order, be it an answer or an error, also where DuckDB refuses the query. And `held` has to have such a plan,
+unless it has an EXISTS or a left table of more than 9000 rows. Every third query of any shape also runs with 16 and 32
+MB, with --explain too. It may be refused there, and nothing else. The queries of `asks` with wide texts always run so
+and may not be refused: there is no room for their rows unless the table with the filter is asked first. No attempt in
+their plan may hold all of them either.
 
 Usage:
   python3 tools/joins_suite/differential.py --zpq zig-out/bin/zpq [--duckdb PATH] [--seeds 1-12] [--queries 40]
@@ -55,9 +58,9 @@ STRS = ['', 'a', 'A', 'ab', 'abc', 'abd', 'a ', ' a', 'key', 'key0', 'key00', 'k
         'ключ', 'ключи', '日本', '日本語', 'ß', 'ss', 'é', 'é', 'emoji😀', 'emoji😀😀']  # é and é: NFC vs NFD
 SHAPES = ['inner', 'star', 'snow', 'left', 'semi', 'semidup', 'anti', 'derived', 'nullpay', 'strkey', 'composite',
           'self', 'rows', 'exists', 'globfk', 'late', 'types',
-          'fails', 'ors', 'held', 'few', 'asks']
+          'fails', 'ors', 'held', 'few', 'asks', 'several']
 JOBS = {'late': [1, 2, 4, 16], 'types': [1, 2, 4, 16], 'fails': [1, 2, 4, 16], 'ors': [1, 4],
-        'held': [1, 2, 4, 16], 'few': [1, 4], 'asks': [1, 4]}
+        'held': [1, 2, 4, 16], 'few': [1, 4], 'asks': [1, 4], 'several': [1, 4]}
 # What --explain has to say.
 PLANS = {'held': r'with what comes by', 'few': r'(?s)inner join on [^"]*\border_u?id = u?id\b.*inner join on [^"]*\bcustomer_u?id = u?id\b'}
 MET = 40000  # rows on the right in `held`: up to half as many can be held
@@ -472,6 +475,34 @@ def queries(seed, p, T, count, shapes):
             i = r.choice(['id', 'id', 'uid'])
             sql = (f"WITH o1 AS ({ways(O, 'customer_id, customer_uid', 'order_id')}), c1 AS ({ways(C, 'kind', 'customer_id')}) SELECT {what} FROM {L} l "
                    f"JOIN o1 o ON l.order_{i} = o.{i}{r.choice(['', same('l', 'o')])} JOIN c1 c ON o.customer_{i} = c.{i}{same(r.choice(['l', 'l', 'o']), 'c')}{tail}")
+        elif shape == 'several':
+            L, O, C = (f"'{T}/{t}.parquet'" for t in ('lines', 'orders', 'customers'))
+            # A line has one of each of these, if any.
+            one = {'o': (O, 'o.id = l.order_id', 'o.status < l.amount'), 'q': (C, 'q.id = l.id', 'q.kind <> l.amount'),
+                   'g': (f'(SELECT small, count(*) AS id FROM {O} GROUP BY small)', 'g.small = l.small', 'g.id > l.amount'),
+                   'x': (O, 'x.uid = l.order_uid', 'x.status <> l.status')}
+            # And several of these: by a key with few values, which the files may say or not.
+            k = r.choice(['small', 'tenant', 'wide', 'tenant', 'wide'])
+            more = {t: (f'(SELECT * FROM {file} WHERE id < {n})', f'{t}.{k} = l.{k}{and_}', f'{t}.id <> l.amount')
+                    for t, file, n, and_ in (('c', C, p['tenants'] * 4, r.choice(['', f' AND c.wider = l.wider'])),
+                                             ('b', O, p['tenants'] * 3, ''))}
+            names = r.sample(sorted(one), r.randint(1, 3)) + r.sample(sorted(more), r.randint(1, 2))
+            while len(names) < 3: names = sorted(set(names + [r.choice(sorted(one))]))
+            r.shuffle(names)
+            frm, there, w = f'{L} l', ['l'], [r.choice(['l.id % 41 = 3', 'l.amount = 7', 'l.id < 300'])]
+            for t in names:
+                file, on, rest = {**one, **more}[t]
+                frm += f" {r.choice(['JOIN'] * 4 + ['LEFT JOIN'])} {file} {t} ON {on}{r.choice(['', '', '', ' AND ' + rest])}"
+                there.append(t)
+                if t == 'o' and r.random() < 0.6:   # this one has to wait for the orders
+                    frm += f" JOIN {C} p ON p.id = o.customer_id{r.choice(['', f' AND p.{k} = l.{k}'])}"
+                    there.append('p')
+                if len(there) > 2 and r.random() < 0.2: w.append(f'{there[-1]}.id <> {there[-2]}.id')
+            if r.random() < 0.3: w.append(f"l.order_id {r.choice(['', 'NOT '])}IN (SELECT id FROM {C} WHERE kind = 3)")
+            keys = ', '.join(f'{t}.id AS {t}id' for t in there)
+            what, tail = r.choice([(keys, ''), (keys, ''), ('count(*) AS n, sum(l.amount) AS s, ' + ', '.join(f'max({t}.id) AS {t}x' for t in there), ''),
+                                   (f'{there[-1]}.id AS k, count(*) AS n', ' GROUP BY 1 ORDER BY 1 NULLS FIRST')])
+            sql = f'SELECT {what} FROM {frm}{wh()}{tail}'
         elif shape == 'held':
             H, M = f"'{T}/held.parquet'", f"'{T}/met.parquet'"
             on = r.choice(['m.k = h.k', 'm.k = h.k', 'm.t = h.t', 'm.t = h.t AND m.k = h.k'])
@@ -602,7 +633,7 @@ def main():
         g = common.run_cmd([args.duckdb, '-no-agent', '-c', gen_sql(seed, p, T)], timeout=600)
         if g['rc'] != 0:
             raise SystemExit(f'seed {seed}: DuckDB could not build the tables: {common.first_line(g["err"])}')
-        for name in ('lines', 'orders', 'customers') if p['by_zpq'] and 'few' in shapes else ():
+        for name in ('lines', 'orders', 'customers') if p['by_zpq'] and {'few', 'several'} & set(shapes) else ():
             own, new = os.path.join(T, name + '.parquet'), os.path.join(T, name + '.new.parquet')
             g = common.run_cmd([args.zpq, 'query', own, '--row-group-size', str(p['cut']), '-o', new], timeout=600)
             if g['rc'] != 0:

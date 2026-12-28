@@ -842,6 +842,7 @@ test "plan: of the tables that inner joins connect the largest is read, and then
         \\    [7] where rate < rate
         \\    [8] select name, rate
         \\    [9] select name, rate
+        \\    joins, if some have several rows for each key: with [1], [3]
         \\    =>    [10] in input order
         \\
         ,
@@ -924,6 +925,7 @@ test "plan: of the tables that inner joins connect the largest is read, and then
         \\    [6] inner join with [1] on k
         \\    [7] select k
         \\    [8] select k
+        \\    joins, if some have several rows for each key: with [1], [3]
         \\    =>    [9] in input order
         \\
         ,

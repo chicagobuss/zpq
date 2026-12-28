@@ -81,13 +81,14 @@ python3 tools/joins_suite/differential.py --zpq zig-out/bin/zpq --seeds 1-12 --q
 | held | [NOT] EXISTS with conditions beside the key, one or two of them, and counts over a LEFT JOIN, with a left table of none up to as many rows as the right one; NULL and duplicate keys on both sides |
 | few | lines, orders and customers, each with the tenant it belongs to as a text, a small or a wide number, or a tenant and a state, also as CTEs with DISTINCT, IN, GROUP BY, UNION ALL and window functions; with long names, a NULL or one very long text, in one or several row groups, written by DuckDB (V1, V2, zstd) or zpq; the customers have to be joined after the orders, by `--explain` |
 | asks | three to five tables, most of them joined by the same key, some with a filter that can fail or not: a table can be asked which rows of another one are needed at all, whichever comes first |
+| several | four to seven tables, of which one or two have several rows for each key, that the files say or don't: the joins with the others can go ahead of theirs, and the rows still come in the same order |
 
-`late`, `types`, `fails` and `held` run at 1, 2, 4 and 16 workers and `ors` and `asks` at 1 and 4, the last four with
-`--scan-all` too, unless rows of `asks` come in no order. If the answer, its order or the error changes with that, the
-outcome is `wrong`. So it is if the plan of a `held` query holds the right side alone, unless it has an EXISTS or a left
-table of more than 9,000 rows. Every third query of any shape also runs with `--max-memory` 16MB and 32MB, and with
-`--explain` there. It may be refused, but not answered differently. The queries of `asks` with wide texts always run so
-and may not be refused: there is no room for their rows unless the table with the filter is asked first. No attempt in
-their plan may hold all of them either.
+`late`, `types`, `fails` and `held` run at 1, 2, 4 and 16 workers, and `ors`, `asks` and `several` at 1 and 4. `fails`,
+`ors`, `held` and `asks` run with `--scan-all` too, unless rows of `asks` come in no order. If the answer, its order or
+the error changes with that, the outcome is `wrong`. So it is if the plan of a `held` query holds the right side alone,
+unless it has an EXISTS or a left table of more than 9,000 rows. Every third query of any shape also runs with
+`--max-memory` 16MB and 32MB, and with `--explain` there. It may be refused, but not answered differently. The queries
+of `asks` with wide texts always run so and may not be refused: there is no room for their rows unless the table with
+the filter is asked first. No attempt in their plan may hold all of them either.
 
 Tables go under `--dir`, or `$ZPQ_TEST_PARQUET_DIR/joins-differential` when that isn't given. They are removed afterwards unless you pass `--keep`. The last line is the score, and above it is a table of classes by shape.

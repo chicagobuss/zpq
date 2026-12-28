@@ -49,20 +49,22 @@ pub const Parts = struct {
     /// groups begin.
     pub fn cut(parts: *Parts, a: Allocator) !void {
         var len: usize = 0;
-        var most: *const Part = &parts.list[0];
-        for (parts.list) |*part| {
-            len += part.len();
-            if (part.len() > most.len()) most = part;
-        }
+        for (parts.list) |*part| len += part.len();
         parts.order = try a.alloc(Place, len);
-        const each: usize = if (most.layout.least) piece_groups / 4 else piece_groups;
+        const each: usize = if (parts.list[0].layout.least) piece_groups / 4 else piece_groups;
         const wanted = std.math.clamp(len / each, 1, most_pieces);
         if (wanted == 1) return;
         mark(.group_in_pieces, len);
-        // Which groups are in which part is chance, so what cuts one part evenly does so with all of them.
-        const some = try a.alloc(c.Position, @min(most.len(), wanted * asked));
+        // Parts of runs have groups from some row groups only, so all parts are asked.
+        const some = try a.alloc(c.Position, @min(len, wanted * asked));
         defer a.free(some);
-        for (some, 0..) |*at, i| at.* = most.positions.items[@intCast(beginningOf(i, some.len, most.len()))];
+        var passed: usize = 0;
+        var which: usize = 0;
+        for (some, 0..) |*at, i| {
+            const n: usize = @intCast(beginningOf(i, some.len, len));
+            while (n - passed >= parts.list[which].len()) : (which += 1) passed += parts.list[which].len();
+            at.* = parts.list[which].positions.items[n - passed];
+        }
         std.mem.sortUnstable(c.Position, some, {}, struct {
             fn before(_: void, x: c.Position, y: c.Position) bool {
                 return x.before(y);
@@ -904,6 +906,28 @@ pub const Part = struct {
                 for (0..part.len()) |group| part.total(keep, which, group).deinit(part.a);
             },
         };
+    }
+
+    /// This group goes, and the last one takes its place. Only for a part without slots, NULLs and texts.
+    pub fn drop(part: *Part, group: usize) void {
+        std.debug.assert(part.slots.len == 0 and part.nulls.items.len == 0 and part.layout.hashed);
+        for (part.layout.totals, 0..) |own, which| switch (own.keep) {
+            inline else => |keep| if (@hasDecl(totals_of.Of(keep), "deinit")) part.total(keep, which, group).deinit(part.a),
+        };
+        part.n -= 1;
+        for (&part.records, part.layout.words) |*list, words| {
+            const last = part.n * words;
+            if (group < part.n) @memcpy(list.items[group * words ..][0..words], list.items[last..][0..words]);
+            list.items.len = last;
+        }
+        if (part.layout.positions) _ = part.positions.swapRemove(group);
+    }
+
+    /// The groups from `left` on go, and the room that they took. For the same parts as `drop`.
+    pub fn dropFrom(part: *Part, left: usize) void {
+        while (part.n > left) part.drop(part.n - 1);
+        for (&part.records) |*list| list.shrinkAndFree(part.a, list.items.len);
+        part.positions.shrinkAndFree(part.a, part.positions.items.len);
     }
 
     fn apart(part: *const Part) usize {

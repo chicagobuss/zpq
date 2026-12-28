@@ -45,6 +45,8 @@ const block = @import("block.zig");
 const Split = @import("split.zig").Split;
 const per_entry = @import("../per_entry.zig");
 const Block = block.Block;
+const runs_of = @import("runs.zig");
+const Runs = runs_of.Runs;
 const Scratch = @import("../../core/scratch.zig").Scratch;
 const hw = @import("../../core/hw.zig");
 
@@ -322,6 +324,7 @@ fn startFrom(
         part.* = .init(a, &s.layout);
         part.skip = @intCast(std.math.log2_int(usize, s.parts.list.len));
     }
+    s.shares = s.parts.list;
     // In a list there is room for a call's one argument, but not for totals or values that groups have already had.
     const any_distinct = s.layout.distinct.len > 0;
     const values_may = plan.values_wait != .no and plan.purpose == .answers and plan.order != .kept;
@@ -334,6 +337,15 @@ fn startFrom(
     s.sizes = sizes orelse .of(s.form, s.values_wait, lease.bytes, workers, s.parts.list.len, cache);
     if (s.form == null) s.sizes.lists = null;
     s.values_wait = s.values_wait and s.sizes.lists != null;
+    // With fixed sizes a query needs the same at every limit, so nothing goes by how the rows lie. And if all rows may be
+    // read twice, that is decided by the groups in a worker's table.
+    if (plan.apart) |most| if (s.sizes.lists != null and !any_distinct and s.layout.hashed and
+        s.layout.keys[0].lane == .int and s.cells == null and plan.few == null and plan.purpose == .answers and
+        plan.order != .kept and !lease.least and s.runsFit(most))
+    {
+        s.stretches = .{};
+        for (s.workers) |*w| w.stage = .end_runs;
+    };
     if (s.sizes.lists) |*lists| {
         const row = s.form.?.words.get(.nothing) * @sizeOf(u64);
         const bytes = if (plan.size) |size| size.rows *| row else std.math.maxInt(u64);
@@ -485,6 +497,11 @@ const Group = struct {
     /// Whether every row waits, so that the values of its DISTINCT calls do: `GroupPlan.values_wait`, if there is room.
     values_wait: bool = false,
     sizes: Sizes = undefined,
+    /// The parts that the drain puts together. In the end there may be others among `parts` too, but only once every
+    /// worker is through with these.
+    shares: []Part = &.{},
+    /// Where rows find their groups by the row before them, if they may: see `runs.zig`.
+    stretches: ?runs_of.Stretches = null,
     /// What the bits of the shares' groups may still take.
     bits_room: distinct.Room = .{},
     /// Whether any worker has added to the shares before the drain.
@@ -499,12 +516,16 @@ const Group = struct {
     begun: std.EnumArray(Stage, std.atomic.Value(usize)) = .initFill(.init(0)),
     finished: std.atomic.Value(usize) = .init(0),
 
-    /// What the drain does, one after the other. The three in the middle are only for DISTINCT calls.
+    /// What the drain does, one after the other. `share` and `add` are only for DISTINCT calls.
     const Stage = enum {
         /// The groups of an earlier step come in.
         regroup,
         /// And then the values that its DISTINCT calls have had.
         regroup_values,
+        /// The last rows that found their groups by the row before have come.
+        end_runs,
+        /// If their groups aren't whole, they go where the others are.
+        quit_runs,
         /// Each worker sorts its own groups by share.
         sort,
         /// Each share takes its groups from all workers.
@@ -526,6 +547,8 @@ const Group = struct {
         scratch: Scratch,
         programs: Remembering,
         own: Part,
+        /// Groups found by the row before. Null as long as there are none.
+        runs: ?Runs = null,
         /// By `Layout.distinct`: the values it has seen since it last gave them to all.
         pairs: []distinct.Set = &.{},
         /// By the same, what makes most rows with few values short work. None once the groups aren't its own.
@@ -734,6 +757,8 @@ const Group = struct {
             if (s.plan.counts.len != s.plan.totals.len) return error.UnexpectedCounts;
             w.latest = @max(w.latest, input.segment);
             w.had +|= input.rows;
+            // Nobody says between which keys they are.
+            if (w.shared.stretches) |*stretches| stretches.over.store(true, .monotonic);
             if (s.plan.keys.len > 0) {
                 w.read +|= input.rows;
                 const goes_on = try w.countedByKey(input);
@@ -894,7 +919,13 @@ const Group = struct {
             const all = countBits(input.keep, &.{}, input.len);
             w.had +|= all;
             w.read +|= input.len;
-            if (w.waits) return w.wait(keys, by, brought, input, 0);
+            const first = if (w.shared.stretches == null) 0 else try w.takeRuns(keys, brought, input);
+            if (first == input.len) return .{};
+            if (w.waits) return w.wait(keys, by, brought, input, first);
+            if (first > 0) return if (w.lends)
+                w.lend(false, keys, by, brought, input, first)
+            else
+                w.addOwn(false, keys, by, brought, input, first);
             if (w.shared.values_wait) {
                 if (all == 0) return .{};
                 const s = w.shared;
@@ -913,6 +944,51 @@ const Group = struct {
             };
             w.folded +|= @intCast(all - countBits(left.keep, &.{}, left.len));
             return w.addOwn(by_code, keys, by, brought, left, 0);
+        }
+
+        /// Rows find their groups by the row before them, up to the first that can't. Returns where that is.
+        fn takeRuns(w: *Worker, keys: []const c.Column, brought: Brought, input: c.Tile) !usize {
+            const s = w.shared;
+            const stretches = &s.stretches.?;
+            // To count at the place of a code takes less.
+            if (w.codes) |*codes| if (codes.only_counts and keys[0].data == .dictionary)
+                stretches.over.store(true, .monotonic);
+            if (stretches.over.load(.monotonic)) return 0;
+            if (w.runs == null) w.runs = .{ .part = .init(s.lease.allocator, &s.layout) };
+            const runs = &w.runs.?;
+            if (runs.segment != input.segment) {
+                try runs.end(stretches, &w.own);
+                runs.segment = input.segment;
+                runs.way = if (runs.failed) .note else .find;
+            }
+            if (runs.way == .note) {
+                runs.note(keys[0], input, 0);
+                return 0;
+            }
+            // No row that comes this way has NULL, so the groups needn't say it either.
+            var key = keys[0];
+            key.valid = &.{};
+            var from: usize = 0;
+            var buffer: [rows.block]u32 = undefined;
+            while (true) {
+                const first = from;
+                const lanes = rows.nextBlock(input, &from, &buffer) orelse return input.len;
+                var room: [rows.block]u32 = undefined;
+                var new_room: [rows.block]u32 = undefined;
+                const groups = room[0..lanes.each.len];
+                const new = runs.find(keys[0], lanes, groups, &new_room) orelse {
+                    try runs.fail(&w.own);
+                    runs.note(keys[0], input, first);
+                    return first;
+                };
+                if (new.len > 0) {
+                    var hashes: [rows.block]u64 = undefined;
+                    rows.hash(.{ .columns = &.{key} }, .{ .lanes = new }, .equal, hashes[0..new.len], null);
+                    try runs.part.addNew(&.{key}, input, new, hashes[0..new.len]);
+                }
+                try s.foldBlock(&runs.part, groups, lanes, brought);
+                mark(.group_by_run, lanes.each.len);
+            }
         }
 
         /// The rows from `first` on find their groups among this worker's own, as long as there is room for those.
@@ -1402,6 +1478,19 @@ const Group = struct {
             w.aside = .{};
         }
 
+        /// The groups of runs aren't whole, so they go where the others are: some at a time, and then the room for these
+        /// is free.
+        fn quitRuns(w: *Worker) !void {
+            const part = if (w.runs) |*runs| &runs.part else return;
+            const some = @max(part.len() / 8, rows.block);
+            if (part.len() > 0) try w.own.needSlots();
+            while (part.len() > 0) {
+                const left = part.len() -| some;
+                try w.own.takeRange(part, left, part.len());
+                part.dropFrom(left);
+            }
+        }
+
         /// How many groups what waits for share `n` of `shares` here can make: those it set aside are known, and of its
         /// rows each share has about as many.
         fn mostFor(w: *const Worker, n: usize, shares: usize) usize {
@@ -1769,6 +1858,8 @@ const Group = struct {
             if (w.shares) |*shares| shares.deinit(w.shared.lease.allocator);
             w.shares = null;
             w.own.deinit();
+            if (w.runs) |*runs| runs.deinit();
+            w.runs = null;
         }
 
         /// Where its waiting rows lie. Large pages go back quickly as it is.
@@ -1821,7 +1912,7 @@ const Group = struct {
         pub fn drain(w: *Worker) !c.Drained {
             const s = w.shared;
             const a = s.lease.allocator;
-            const shares = s.parts.list;
+            const shares = s.shares;
             // The same for all workers: none has more to come, so none gives any rows away from here on.
             const all_come = s.countsAtOnce();
             const no_values = s.pairs.len == 0 or all_come;
@@ -1848,6 +1939,14 @@ const Group = struct {
                     }
                     w.stage = .sort;
                 },
+                .end_runs => {
+                    if (w.runs) |*runs| try runs.end(&s.stretches.?, &w.own);
+                    w.stage = .quit_runs;
+                },
+                .quit_runs => {
+                    if (!s.runsAreWhole()) try w.quitRuns();
+                    w.stage = .sort;
+                },
                 .sort => {
                     // Once some have been given away, no worker is left alone with the values of the others.
                     if (w.weights.len > 0 and !s.begun_shares.load(.monotonic)) {
@@ -1866,6 +1965,7 @@ const Group = struct {
                         codes.deinit();
                     }
                     w.codes = null;
+                    if (w.runs) |*runs| if (s.runsAreWhole()) try runs.part.finish();
                     if (shares.len == 1 and w.waiting == null) {
                         std.mem.swap(Part, &w.own, &shares[0]);
                         // The groups are called what they were, so their bits can go along.
@@ -1918,7 +2018,7 @@ const Group = struct {
                 .deal => {
                     w.freeOwn();
                     if (s.plan.order != .appearance) return .done;
-                    while (s.next(.deal, shares.len)) |n| try s.parts.deal(a, n);
+                    while (s.next(.deal, s.parts.list.len)) |n| try s.parts.deal(a, n);
                     w.stage = .number;
                 },
                 .number => {
@@ -1943,10 +2043,50 @@ const Group = struct {
     }
 
     fn finish(s: *Group, share: usize) !void {
-        const shares = s.parts.list;
+        const shares = s.shares;
         try shares[share].finish();
-        if (s.plan.order != .appearance) return;
-        if (s.finished.fetchAdd(1, .acq_rel) + 1 == shares.len) try s.parts.cut(s.lease.allocator);
+        if (s.finished.fetchAdd(1, .acq_rel) + 1 < shares.len) return;
+        if (s.runsAreWhole()) try s.addRuns();
+        if (s.plan.order == .appearance) try s.parts.cut(s.lease.allocator);
+    }
+
+    /// Whether there is room for the groups of runs, if there are so many. Nobody asks again once rows have come: to give
+    /// up on the way takes longer than not to begin. How long texts are nobody knows.
+    fn runsFit(s: *const Group, groups: u64) bool {
+        for (s.plan.totals) |total| if (total.keep == .min_bytes or total.keep == .max_bytes) return false;
+        const each = s.layout.nothing.len * @sizeOf(u64) + if (s.layout.positions) @as(usize, @sizeOf(c.Position)) else 0;
+        return groups *| each / s.workers.len <= s.sizes.all.as_groups;
+    }
+
+    /// Whether nobody else has a row of the groups that were found by the row before. Once no more rows come, this is
+    /// the same for all workers.
+    fn runsAreWhole(s: *const Group) bool {
+        const stretches = if (s.stretches) |*some| some else return false;
+        if (stretches.over.load(.monotonic)) return false;
+        var found: u64 = 0;
+        var all: u64 = 0;
+        for (s.workers) |*w| {
+            if (w.runs) |*runs| found +|= runs.found;
+            all +|= w.had;
+        }
+        // For a few it isn't worth it to finish the shares of all others at once: see `leavesShares`.
+        return found > 0 and found >= all / 2;
+    }
+
+    /// They need no share, so each worker's are a part by themselves. Another worker may only now look for a share, so
+    /// `shares` stays as it is.
+    fn addRuns(s: *Group) !void {
+        var n: usize = 0;
+        for (s.workers) |*w| n += @intFromBool(w.runs != null and w.runs.?.part.len() > 0);
+        const all = try s.lease.allocator.alloc(Part, s.shares.len + n);
+        @memcpy(all[0..s.shares.len], s.shares);
+        n = s.shares.len;
+        for (s.workers) |*w| if (w.runs) |runs| if (runs.part.len() > 0) {
+            all[n] = runs.part;
+            w.runs = null;
+            n += 1;
+        };
+        s.parts.list = all;
     }
 
     /// Whether the drain leaves the shares to who reads them: only if the reader takes them in any order, and if
@@ -1954,6 +2094,8 @@ const Group = struct {
     /// more to come.
     fn leavesShares(s: *const Group) bool {
         if (s.plan.order == .appearance or s.plan.order == .kept or s.begun_shares.load(.monotonic)) return false;
+        // Those of runs are finished as they are.
+        if (s.runsAreWhole()) return false;
         // Nor may a reader have any before it's sure that these are the ones.
         if (s.layout.distinct.len > 0 and !s.values_wait or s.layout.hasLast() or s.cells != null) return false;
         return for (s.layout.answers) |answer| {
@@ -2619,7 +2761,9 @@ const Group = struct {
         for (s.pairs) |*shared| shared.deinit(a);
         a.free(s.pairs);
         a.free(s.pieces);
+        if (s.stretches) |*stretches| stretches.deinit(a);
         if (s.form) |form| form.deinit(a);
+        if (s.shares.ptr != s.parts.list.ptr) a.free(s.shares);
         s.parts.deinit(a);
         s.layout.deinit(a);
     }

@@ -4778,20 +4778,22 @@ const Binder = struct {
     }
 
     /// `a.x OR a.y` of `(a.x AND b.x) OR (a.y AND b.y)`, if `side` is the one of `a`: that is true wherever all of it is.
-    /// Null if one of the branches says nothing of that side alone.
+    /// Null if one of the branches says nothing of that side alone, or if there is no room for it beside other conditions.
     fn partOf(b: *Binder, node: *Node, width: usize, side: Side) !?*Node {
         const branches = try tree.operands(b.arena, lp.LP_OP_OR, node);
         if (branches.len == 1) return null;
         const memory = b.programs.parse;
+        var said: std.array_hash_map.String(void) = .empty;
         var out: ?*Node = null;
         for (branches) |branch| {
             var part: ?*Node = null;
             for (try tree.operands(b.arena, lp.LP_OP_AND, branch)) |one| {
-                if (try b.sideOf(one, width) == side) part = try tree.both(memory, part, try tree.clone(memory, one));
+                if (try b.sideOf(one, width) == side) part = try tree.both(memory, part, one);
             }
-            out = try tree.either(memory, out, part orelse return null);
+            const own = part orelse return null;
+            if (!(try said.getOrPut(b.arena, try b.conditionText(own))).found_existing) out = try tree.either(memory, out, own);
         }
-        return out;
+        return if (try b.programs.fitsBeside(out.?)) out else null;
     }
 
     const Side = enum { left, right, both };

@@ -6022,6 +6022,29 @@ test "plan: a condition in every branch of an OR stands before it, as a key or f
         \\    =>    [8] in input order
         \\
     );
+    // Two branches that say the same of a table ask it once.
+    try expect("SELECT a, name FROM far JOIN dim ON a = k WHERE (b = 'x' AND rate = 1.0) OR (b = 'x' AND rate = 2.0) OR (b = 'y' AND rate = 2.0)", .{},
+        \\0: far (a, b)
+        \\1: dim (k, name, rate)
+        \\2: 0 -> where b = 'x' OR b = 'y'
+        \\3: 1 -> where rate = 1.0 OR rate = 2.0
+        \\4: 2, 3 -> inner join on a = k
+        \\5: 4 -> where b = 'x' AND rate = 1.0 OR b = 'x' AND rate = 2.0 OR b = 'y' AND rate = 2.0
+        \\6: 5 -> select a, name
+        \\attempt 0: 1 worker, no memory limit
+        \\  phase 0
+        \\    from [0] dim (k, name, rate), rate one of 2 values; the filter asks no more than this
+        \\    [1] where rate = 1.0 OR rate = 2.0
+        \\    =>    [2] table of k with name, rate
+        \\  phase 1
+        \\    from [3] far (a, b), b one of 2 values, a only as found in [2], any of 3 branches; the filter asks no more than this; asks for the keys of [5] itself
+        \\    [4] where b = 'x' OR b = 'y'
+        \\    [5] inner join with [2] on a
+        \\    [6] where b = 'x' AND rate = 1.0 OR b = 'x' AND rate = 2.0 OR b = 'y' AND rate = 2.0
+        \\    [7] select a, name
+        \\    =>    [8] in input order
+        \\
+    );
     // Without a join it cuts what is read. Alternatives inside a branch are looked through as well.
     try expect("SELECT a FROM t WHERE (a = 1 AND b = 'x') OR ((a = 1 AND b = 'y') OR (a = 1 AND d > 2.0))", .{},
         \\0: t (a, b, d)

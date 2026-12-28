@@ -46,6 +46,8 @@ test "or: what it says of one table is asked before the join, and the rows are t
         .{ lo, "l.v < 4 AND o.v = 4 OR l.v > 7", 1 },
         .{ lo, "l.v < 4 AND o.v = 4 OR l.v = o.v", 0 },
         .{ lo, "l.v < 4 OR o.v = 4", 0 },
+        // Two branches that say the same of one table.
+        .{ lo, "l.v < 4 AND o.v = 4 OR l.v < 4 AND o.v = 3 OR l.v > 7 AND o.v = 2", 2 },
         // NULL is neither true nor false.
         .{ lo, "l.k > 1 AND o.v = 2 OR l.k IS NULL AND o.v = 1", 2 },
         // A NOT stays in one piece, and this one is about both.
@@ -83,4 +85,22 @@ test "or: a key that fails still sees every row" {
     // The key fails for the third row of `l`, which no branch lets through.
     const sql = "SELECT l.v FROM $l JOIN $o ON 6 // (l.v - 3) = -o.k WHERE l.v = 1 AND o.v = 3 OR l.v = 2 AND o.v = 1";
     try files.expectFailure(&.{ l, o }, sql, error.DivisionByZero);
+}
+
+test "or: one that is as deep as it may be isn't asked beside another condition" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const tables = [_]files.Table{
+        .{ .name = "l", .k = &.{ 1, 2, 3, 4 }, .v = &.{ 1, 2, 3, 9 } },
+        .{ .name = "o", .k = &.{ 1, 2, 3, 4 }, .v = &.{ 4, 1, 4, 2 } },
+    };
+    var deep: []const u8 = "l.v < 3";
+    for (0..@import("../core/limits.zig").default.filter_group_depth) |_|
+        deep = try std.fmt.allocPrint(a, "(l.v = 99 OR l.v > 0 AND {s})", .{deep});
+    const sql = try std.fmt.allocPrint(a, "SELECT l.v FROM $l JOIN $o ON l.k = o.k WHERE l.k > 0 AND (l.v > 0 AND {s} AND o.v = 4 OR l.v = 9 AND o.v = 2)", .{deep});
+    var dir: files.Files = try .init(&tables, sql);
+    defer dir.deinit();
+    const got = try run(a, dir.sql, 1, false);
+    try t.expectEqualStrings("{\"v\":1}\n{\"v\":9}\n", got.rows);
 }

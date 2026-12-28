@@ -916,6 +916,16 @@ pub const Programs = struct {
         return p.conditionWithScalarsPostAgg(fields, node, reads, scalar_fields, &.{});
     }
 
+    /// Whether condition `node` can stand beside another one, which takes a level more than by itself.
+    pub fn fitsBeside(p: *Programs, node: *const tree.Node) !bool {
+        const silent: Report = .{ .write = struct {
+            fn ignore(_: ?*anyopaque, _: []const u8) void {}
+        }.ignore };
+        var lower: Lower = .{ .arena = p.arena, .lp_arena = p.parse, .report = silent };
+        _ = lower.predicate(node, 1) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else false;
+        return true;
+    }
+
     pub fn conditionWithScalarsPostAgg(
         p: *Programs,
         fields: c.Schema,

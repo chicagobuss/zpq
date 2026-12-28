@@ -182,11 +182,15 @@ test "partial: flags are cut like a text" {
 }
 
 test "partial: whoever asks finds out what there is to split, and nothing of it is left behind" {
-    const one = "ci/fixtures/parquet/group_order.parquet";
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const one = try std.fs.path.join(a, &.{ "ci", "fixtures", "parquet", "group_order.parquet" });
+    const glob = try std.fs.path.join(a, &.{ "ci", "fixtures", "parquet", "group_ord*.parquet" });
     var q: Query = undefined;
     var question = asked("SELECT k, count(*) AS n FROM t GROUP BY k");
     // The name in the text needn't be that of a file: what the table is made of is said beside it.
-    try q.initCut(t.allocator, question, &.{ one, "ci/fixtures/parquet/group_ord*.parquet" }, .{}, null, null);
+    try q.initCut(t.allocator, question, &.{ one, glob }, .{}, null, null);
     {
         defer q.deinit();
         const source = q.bound.sources[q.cut.?.split.index()];
@@ -644,6 +648,8 @@ test "partial: a worker reads the version of a file that it is told to, or nothi
 }
 
 test "partial: a star in the name of a file that a pattern has found is only a star" {
+    const test_skip = @import("../test_skip.zig");
+    if (comptime test_skip.lacks(.posix)) return test_skip.skipNeeding(.posix, "asterisk in filename");
     var f: Table = undefined;
     try f.init("u");
     defer f.deinit();

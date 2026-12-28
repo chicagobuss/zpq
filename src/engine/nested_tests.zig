@@ -911,7 +911,10 @@ test "engine nested: a star for an unknown table is refused and names quoted tab
         "two.dots.parquet",
         "select.parquet",
     };
-    for (files) |name| try tmp.dir.writeFile(io, .{ .sub_path = name, .data = sample });
+    for (files) |name| {
+        if (comptime @import("builtin").os.tag == .windows) if (std.mem.indexOfScalar(u8, name, '?') != null) continue;
+        try tmp.dir.writeFile(io, .{ .sub_path = name, .data = sample });
+    }
     const root = try tmp.dir.realPathFileAlloc(io, ".", a);
 
     const expectBad = struct {
@@ -996,6 +999,7 @@ test "engine nested: a star for an unknown table is refused and names quoted tab
         .{ .from = try std.fmt.allocPrint(a, "'{s}' \"my t\"", .{f_path}), .shown = "\"my t\"" },
     };
     for (cases) |case| {
+        if (comptime @import("builtin").os.tag == .windows) if (std.mem.indexOfScalar(u8, case.shown, '?') != null) continue;
         const bad = try std.fmt.allocPrint(a, "SELECT zz.* FROM {s}", .{case.from});
         const msg = try std.fmt.allocPrint(
             a,

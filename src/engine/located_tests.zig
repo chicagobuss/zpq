@@ -223,7 +223,8 @@ test "engine errors: a file that can't be opened or isn't one is named, and so i
     }) |case| {
         errdefer std.debug.print("{s}\n", .{case[0]});
         var diag: Diag = .{};
-        const sql = try std.fmt.allocPrint(a, "SELECT * FROM '{s}/{s}'", .{ dir, case[0] });
+        const target = try std.fs.path.join(a, &.{ dir, case[0] });
+        const sql = try std.fmt.allocPrint(a, "SELECT * FROM '{s}'", .{target});
         try t.expectError(case[2], answer(a, sql, .{}, &diag));
         try t.expectEqualStrings(try std.fs.path.join(a, &.{ dir, case[1] }), diag.input.?);
         if (case[3]) |cause| try t.expectEqual(cause, diag.cause.?);
@@ -248,7 +249,8 @@ test "engine errors: a CSV file is named with the line where it goes wrong" {
         errdefer std.debug.print("{s}, {s}, {d} workers\n", .{ case[0], sum, workers });
         try tmp.dir.writeFile(io, .{ .sub_path = "f.csv", .data = try std.mem.concat(a, u8, &.{ text.written(), case[0], "1,2.5\n" }) });
         var diag: Diag = .{};
-        const sql = try std.fmt.allocPrint(a, "SELECT {s} AS s FROM '{s}/f.csv'", .{ sum, dir });
+        const target = try std.fs.path.join(a, &.{ dir, "f.csv" });
+        const sql = try std.fmt.allocPrint(a, "SELECT {s} AS s FROM '{s}'", .{ sum, target });
         try t.expectError(case[1], answer(a, sql, .{ .workers = workers, .all_workers = true }, &diag));
         try t.expectEqualStrings(try std.fs.path.join(a, &.{ dir, "f.csv" }), diag.input.?);
         try t.expectEqual(5002, diag.detail.csv.line);
@@ -280,16 +282,19 @@ test "engine errors: files that don't fit together are named, with what differs"
     }) |case| {
         errdefer std.debug.print("{s}\n", .{case[0]});
         var diag: Diag = .{};
-        const sql = try std.fmt.allocPrint(a, "SELECT * FROM '{s}/{s}*.csv'", .{ dir, case[0] });
+        const pattern = try std.fs.path.join(a, &.{ dir, try std.fmt.allocPrint(a, "{s}*.csv", .{case[0]}) });
+        const sql = try std.fmt.allocPrint(a, "SELECT * FROM '{s}'", .{pattern});
         try t.expectError(error.SchemaMismatch, answer(a, sql, .{}, &diag));
-        try t.expectEqualStrings(try std.fmt.allocPrint(a, "{s}/{s}{d}.csv", .{ dir, case[0], case[1] + 1 }), diag.input.?);
+        const want_in = try std.fs.path.join(a, &.{ dir, try std.fmt.allocPrint(a, "{s}{d}.csv", .{ case[0], case[1] + 1 }) });
+        try t.expectEqualStrings(want_in, diag.input.?);
         try t.expectEqualStrings(case[2], diag.column.get());
         const first, const other = switch (diag.detail) {
             .schema_mismatch => |*m| .{ m.first_input, m.other.get() },
             .column_types => |*types| .{ types.first_input, types.other_type.get() },
             else => return error.TestUnexpectedResult,
         };
-        try t.expectEqualStrings(try std.fmt.allocPrint(a, "{s}/{s}1.csv", .{ dir, case[0] }), first);
+        const want_first = try std.fs.path.join(a, &.{ dir, try std.fmt.allocPrint(a, "{s}1.csv", .{case[0]}) });
+        try t.expectEqualStrings(want_first, first);
         try t.expectEqualStrings(case[3], other);
     }
     // Only what is so is given as the reason.

@@ -258,7 +258,12 @@ test "engine query: another attempt goes on after the rows that are out, but not
         .old = old.written(),
         .new = new.written(),
     };
-    for ([_]?*const fn (*World) anyerror!void{ null, World.replaced, World.deleted }) |meanwhile| {
+    // Windows refuses to rename over or unlink a file while a mapping is held open.
+    const actions: []const ?*const fn (*World) anyerror!void = if (comptime @import("builtin").os.tag == .windows)
+        &.{null}
+    else
+        &.{ null, World.replaced, World.deleted };
+    for (actions) |meanwhile| {
         try runs(&world, null, meanwhile, want, if (meanwhile == null) null else error.SourceChanged);
     }
 }
@@ -285,7 +290,12 @@ test "engine query: a file that is read twice has to be the same one both times"
     };
     const twice = "WITH x AS (SELECT k FROM '{s}') SELECT k FROM x UNION ALL SELECT k + 1 AS k FROM x";
     const sql = try std.fmt.allocPrint(a, twice, .{world.path});
-    for ([_]?*const fn (*World) anyerror!void{ null, World.replaced, World.deleted }) |meanwhile| {
+    // Windows refuses to rename over or unlink a file while a mapping is held open.
+    const actions: []const ?*const fn (*World) anyerror!void = if (comptime @import("builtin").os.tag == .windows)
+        &.{null}
+    else
+        &.{ null, World.replaced, World.deleted };
+    for (actions) |meanwhile| {
         try world.reset();
         var q: query.Query = undefined;
         try q.init(t.allocator, sql, .{ .workers = 3, .memory = 64 << 20 }, null, null);

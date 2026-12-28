@@ -881,7 +881,7 @@ test "last rows: a store is asked again only if that spares enough, and says wha
         "AWS_REGION=us-east-1",
         try std.fmt.bufPrintSentinel(&endpoint, "S3_ENDPOINT_URL=http://127.0.0.1:{d}", .{server.port}, 0),
     };
-    var store: query.Transport = .{ .gpa = t.allocator, .io = t.io, .env = .{ .block = .{ .slice = &env } } };
+    var store: query.Transport = .{ .gpa = t.allocator, .io = t.io, .env = try @import("../core/system.zig").testEnv(&env) };
     defer store.deinit();
     try server.serveBytes("far", bytes);
 

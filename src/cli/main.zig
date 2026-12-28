@@ -1752,10 +1752,9 @@ test "every error that the planner or a parser raises exits with 2, or is known 
         "src/core/expr/sql_lower.zig", "src/core/expr/sql_names.zig", "src/core/filter/parser.zig",
     });
     // The sources lie beside the tests wherever these are built. A machine that only runs them has none.
-    var src = std.Io.Dir.cwd().openDir(io, "src", .{}) catch return error.SkipZigTest;
-    defer src.close(io);
     const folder = "src/engine/meaning";
-    var dir = try std.Io.Dir.cwd().openDir(io, folder, .{ .iterate = true });
+    var dir = std.Io.Dir.cwd().openDir(io, folder, .{ .iterate = true }) catch |err|
+        return if (err == error.FileNotFound) error.SkipZigTest else err;
     defer dir.close(io);
     var entries = dir.iterate();
     while (try entries.next(io)) |entry| {
@@ -1767,7 +1766,8 @@ test "every error that the planner or a parser raises exits with 2, or is known 
     var met: usize = 0;
     var unknown: usize = 0;
     for (paths.items) |path| {
-        const text = try std.Io.Dir.cwd().readFileAlloc(io, path, arena.allocator(), .limited(16 << 20));
+        const text = std.Io.Dir.cwd().readFileAlloc(io, path, arena.allocator(), .limited(16 << 20)) catch |err|
+            return if (err == error.FileNotFound) error.SkipZigTest else err;
         var in_test = false;
         var lines = std.mem.splitScalar(u8, text, '\n');
         while (lines.next()) |line| {

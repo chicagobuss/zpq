@@ -822,7 +822,9 @@ fn Values(comptime T: type, comptime absent: bool) type {
 test "lists: rows are all there with large pages and without" {
     const t = std.testing;
     const n = 3 * huge_pages.huge_page_size / @sizeOf(u64);
-    for ([_]bool{ false, true }) |large| {
+    // Huge-page advice is Linux-only, and Windows VirtualAlloc rejects 2 MiB alignment in std.testing.allocator.
+    const modes: []const bool = if (comptime @import("builtin").target.os.tag == .linux) &.{ false, true } else &.{false};
+    for (modes) |large| {
         const plan = Lists.planned(&.hashes, 64 << 20, 64, 64).?;
         try t.expect(plan.slab > 2 * huge_pages.huge_page_size);
         var l: Lists = try .init(t.allocator, &.hashes, plan, 0);

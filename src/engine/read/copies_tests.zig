@@ -152,6 +152,13 @@ pub fn copiedOrRefused(transport: *read.Transport, comptime url: []const u8, ori
     };
 }
 
+/// Overwrite an existing file in place without truncating, so Windows permits mutating a mapped file too.
+fn overwriteInPlace(dir: std.Io.Dir, sub_path: []const u8, data: []const u8) !void {
+    var f = try dir.openFile(t.io, sub_path, .{ .mode = .write_only });
+    defer f.close(t.io);
+    try f.writePositionalAll(t.io, data, 0);
+}
+
 test "engine read: a file that is changed in place while its last row group is lent isn't read to its end" {
     var tmp = @import("../../test_scratch.zig").tmpDir(.{});
     defer tmp.cleanup();
@@ -183,7 +190,7 @@ test "engine read: a file that is changed in place while its last row group is l
         try t.expectEqual(500, if (offer == .frame) offer.frame.rows else offer.tile.len);
         if (changes) {
             try std.Io.sleep(t.io, .fromMilliseconds(20), .awake); // or the time of the change may look the same
-            try tmp.dir.writeFile(t.io, .{ .sub_path = "x.parquet", .data = other });
+            try overwriteInPlace(tmp.dir, "x.parquet", other);
             try t.expectError(error.SourceChanged, r.nextTile(0, .{ .stop = stop }));
         } else try t.expectEqual(null, try r.nextTile(0, .{ .stop = stop }));
         // The driver gives everything back after an error too.
@@ -221,7 +228,7 @@ test "engine read: a file whose rows are only counted is asked about once for ea
             tiles += 1;
             if (changes and tiles == 3) {
                 try std.Io.sleep(t.io, .fromMilliseconds(20), .awake); // or the time of the change may look the same
-                try tmp.dir.writeFile(t.io, .{ .sub_path = "x.parquet", .data = bytes });
+                try overwriteInPlace(tmp.dir, "x.parquet", bytes);
             }
         };
         if (changes) {
@@ -275,7 +282,7 @@ test "engine read: what is counted is asked for, comes once, and says so if the 
         try t.expectEqual(all, seen[0].scanned);
         if (changes) {
             try std.Io.sleep(t.io, .fromMilliseconds(20), .awake); // or the time of the change may look the same
-            try tmp.dir.writeFile(t.io, .{ .sub_path = "x.parquet", .data = bytes });
+            try overwriteInPlace(tmp.dir, "x.parquet", bytes);
             try t.expectError(error.SourceChanged, r.nextTile(0, .{ .stop = stop }));
         } else try t.expectEqual(null, try r.nextTile(0, .{ .stop = stop }));
         try t.expectEqual(all, seen[0].scanned);

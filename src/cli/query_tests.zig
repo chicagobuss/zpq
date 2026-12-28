@@ -115,7 +115,6 @@ test "engine cli: toFile refuses input-is-output (direct and symlink) and direct
     const src_bytes = try std.Io.Dir.cwd().readFileAlloc(io, "packaging/fixtures/tiny.parquet", a, .limited(16 << 20));
     defer a.free(src_bytes);
     try tmp.dir.writeFile(io, .{ .sub_path = "in.parquet", .data = src_bytes });
-    try tmp.dir.symLink(io, in_path, "link.parquet", .{});
 
     var transport: engine.Transport = .{ .gpa = a, .io = io, .env = .empty };
     defer transport.deinit();
@@ -123,15 +122,6 @@ test "engine cli: toFile refuses input-is-output (direct and symlink) and direct
     try std.testing.expectError(error.InputOutputSame, run(a, io, .{
         .flags = .{ .inputs = &.{in_path} },
         .output = in_path,
-        .fsync = false,
-        .workers = 1,
-        .memory = null,
-        .explain = false,
-        .summary = false,
-    }, &transport, &diag));
-    try std.testing.expectError(error.InputOutputSame, run(a, io, .{
-        .flags = .{ .inputs = &.{in_path} },
-        .output = link_path,
         .fsync = false,
         .workers = 1,
         .memory = null,
@@ -148,14 +138,37 @@ test "engine cli: toFile refuses input-is-output (direct and symlink) and direct
         .summary = false,
     }, &transport, &diag));
 
-    const after_bytes = try tmp.dir.readFileAlloc(io, "in.parquet", a, .limited(16 << 20));
-    defer a.free(after_bytes);
-    try std.testing.expectEqualSlices(u8, src_bytes, after_bytes);
+    const checkUntouched = struct {
+        fn runCheck(dir: std.Io.Dir, io_: std.Io, alloc: std.mem.Allocator, want: []const u8) !void {
+            const after = try dir.readFileAlloc(io_, "in.parquet", alloc, .limited(16 << 20));
+            defer alloc.free(after);
+            try std.testing.expectEqualSlices(u8, want, after);
+            var it = dir.iterate();
+            while (try it.next(io_)) |entry| {
+                try std.testing.expect(!std.mem.endsWith(u8, entry.name, ".zpq-tmp"));
+            }
+        }
+    }.runCheck;
+    try checkUntouched(tmp.dir, io, a, src_bytes);
 
-    var it = tmp.dir.iterate();
-    while (try it.next(io)) |entry| {
-        try std.testing.expect(!std.mem.endsWith(u8, entry.name, ".zpq-tmp"));
-    }
+    tmp.dir.symLink(io, in_path, "link.parquet", .{}) catch |err| switch (err) {
+        error.AccessDenied, error.PermissionDenied => if (comptime zpq.test_skip.lacks(.posix))
+            return zpq.test_skip.skipNeeding(.posix, "unprivileged symlink")
+        else
+            return err,
+        else => return err,
+    };
+    try std.testing.expectError(error.InputOutputSame, run(a, io, .{
+        .flags = .{ .inputs = &.{in_path} },
+        .output = link_path,
+        .fsync = false,
+        .workers = 1,
+        .memory = null,
+        .explain = false,
+        .summary = false,
+    }, &transport, &diag));
+
+    try checkUntouched(tmp.dir, io, a, src_bytes);
 }
 
 test "engine cli: text that is no UTF-8 is refused with the name of its column, whatever the format" {

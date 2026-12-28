@@ -1200,7 +1200,6 @@ test "rows aren't read twice if the counts can leave out too few of the groups" 
         }, &.{}, .{ .allocator = t.allocator, .bytes = 1 << 30 }, 1, evaluator, .{
             .own = 128 << 10,
             .lists = null,
-            .waiting = 0,
             .cache = 32 << 10,
         });
         defer st.deinit(st.ctx);
@@ -1274,7 +1273,6 @@ test "whether rows with codes are read twice goes by what they bring, and by all
         }, &.{}, .{ .allocator = t.allocator, .bytes = 1 << 30 }, 1, evaluator, .{
             .own = if (case.close) 1 << 20 else 128 << 10,
             .lists = null,
-            .waiting = 0,
             .cache = if (case.close) 8 << 20 else 32 << 10,
         });
         defer st.deinit(st.ctx);

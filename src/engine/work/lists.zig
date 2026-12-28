@@ -160,6 +160,8 @@ pub const Lists = struct {
     /// The most bytes to ask for at once, and how many come in all, as far as anybody knows.
     slab: usize,
     coming: u64,
+    /// How many bytes this worker may keep before it has to consider giving rows away.
+    waiting: usize = 0,
     /// Whether to ask the system for large pages. Null until there is enough for one.
     wants_large: ?bool = null,
     /// What the last slab still has room for.
@@ -211,6 +213,18 @@ pub const Lists = struct {
         /// How many bytes all workers' rows take, if that is known before they come.
         coming: u64 = 0,
     };
+
+    /// Most lists a worker writes to at once in phase 0. Narrow rows (numbers and short texts) can split up to
+    /// four times finer (capped at 2048) when per-worker memory allows `2 * largest` per open list; wide rows,
+    /// small memory limits, or very many workers stay at `cache / 1024`.
+    pub fn maxShares(cache: usize, memory: usize, workers: usize, narrow: bool) usize {
+        const base = std.math.floorPowerOfTwo(usize, @max(256, cache / 1024));
+        if (!narrow) return base;
+        const by_cache = std.math.floorPowerOfTwo(usize, @max(256, @min(2048, cache / 256)));
+        const by_memory = memory / 16 / @max(1, workers) / (2 * largest);
+        const allowed = std.math.floorPowerOfTwo(usize, @max(1, by_memory));
+        return @max(base, @min(by_cache, allowed));
+    }
 
     /// Into how many shares to sort rows, if one worker's lists may take `bytes`: as many as have a few chunks each.
     /// Null if that is too little for it to be worth anything, or if a chunk would have too few rows.
@@ -911,4 +925,22 @@ test "lists: a share has its rows' texts one after the other, and long ones too"
         // Chunks of texts are used again as those of rows are.
         try t.expectEqual(slabs, l.slabs.items.len);
     }
+}
+
+test "lists: maxShares scales narrow rows up to 2048 and falls back on wide rows, low memory, or many workers" {
+    const t = std.testing;
+    // Wide rows always stay at cache / 1024.
+    try t.expectEqual(256, Lists.maxShares(256 << 10, 3 << 30, 8, false));
+    try t.expectEqual(512, Lists.maxShares(512 << 10, 3 << 30, 8, false));
+    try t.expectEqual(1024, Lists.maxShares(1 << 20, 3 << 30, 8, false));
+    // Narrow rows get up to 4x finer (capped at 2048) when memory per worker allows.
+    try t.expectEqual(1024, Lists.maxShares(256 << 10, 2 << 30, 4, true));
+    try t.expectEqual(2048, Lists.maxShares(512 << 10, 3 << 30, 8, true));
+    try t.expectEqual(2048, Lists.maxShares(512 << 10, 2 << 30, 8, true));
+    try t.expectEqual(2048, Lists.maxShares(1 << 20, 3 << 30, 8, true));
+    // Small memory or very many workers drop back toward today's cap.
+    try t.expectEqual(1024, Lists.maxShares(512 << 10, 2 << 30, 16, true));
+    try t.expectEqual(512, Lists.maxShares(512 << 10, 1 << 30, 16, true));
+    try t.expectEqual(1024, Lists.maxShares(512 << 10, 3 << 30, 24, true));
+    try t.expectEqual(512, Lists.maxShares(512 << 10, 3 << 30, 128, true));
 }

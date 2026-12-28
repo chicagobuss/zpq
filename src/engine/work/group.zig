@@ -138,8 +138,8 @@ pub const Sizes = struct {
     /// The most bytes that its own groups take.
     own: usize,
     /// How its other rows wait, and the most bytes that they take. No lists if there is too little room for some.
-    lists: ?Lists.Plan,
-    waiting: usize,
+    lists: ?Width,
+    narrow: ?Width = null,
     /// And how many they would take if each were a group. The attempt that everything else falls back on has no lists,
     /// but all groups at once. It must have room for as many as this one, or it would be chance what gets an answer.
     as_groups: usize = std.math.maxInt(usize),
@@ -155,6 +155,7 @@ pub const Sizes = struct {
     /// which isn't there if memory is short.
     asides_together: bool = false,
 
+    pub const Width = struct { plan: Lists.Plan, waiting: usize };
     const Most = struct { waiting: usize, as_groups: usize };
 
     /// The most that its own groups take while the rows that have the same key are close to each other.
@@ -165,17 +166,24 @@ pub const Sizes = struct {
     fn of(form: ?Form, values: bool, memory: usize, workers: usize, shares: usize, cache: usize) Sizes {
         const waiting = @min(most_waiting, memory / 16) / workers;
         // The end of each list had better be in the worker's own cache, and what belongs to it.
-        const most = std.math.floorPowerOfTwo(usize, @max(256, cache / 1024));
+        const most = Lists.maxShares(cache, memory, workers, false);
+        const least = @max(64, shares);
+        const lists = if (form) |*one| Lists.planned(one, waiting, least, @max(most, shares)) else null;
+        const finer = Lists.maxShares(cache, memory, workers, true);
+        const room = @max(waiting, @min(finer *| (4 * Lists.largest), memory / 16 / workers));
         return .{
             .own = @min(most_apart, memory / 8) / workers,
-            .waiting = waiting,
+            .lists = if (lists) |plan| .{ .plan = plan, .waiting = waiting } else null,
+            .narrow = if (lists != null and finer > most) narrow: {
+                const plan = Lists.planned(&form.?, room, least, @max(finer, shares)) orelse break :narrow null;
+                break :narrow if (plan.shares > lists.?.shares) .{ .plan = plan, .waiting = room } else null;
+            } else null,
             .cache = cache,
             .asides_together = waiting >= 1 << 20,
             .as_groups = memory / 4 / workers,
             // The values of a DISTINCT need room in either case: in a set each takes nearly as much as the row does. The
             // rows and what groups they come to are still no more than all there is.
             .all = .{ .waiting = memory / @as(usize, if (values) 2 else 4) / workers, .as_groups = memory / 2 / workers },
-            .lists = if (form) |*one| Lists.planned(one, waiting, @max(64, shares), @max(most, shares)) else null,
         };
     }
 };
@@ -324,19 +332,28 @@ fn startFrom(
     s.values_wait = waits and any_distinct;
     const cache = @max(least_cache, hw.l2BytesPerWorkerOrDefault());
     s.sizes = sizes orelse .of(s.form, s.values_wait, lease.bytes, workers, s.parts.list.len, cache);
-    if (s.form == null) s.sizes.lists = null; // which a test may ask for all the same
+    if (s.form == null) s.sizes.lists = null;
     s.values_wait = s.values_wait and s.sizes.lists != null;
     if (s.sizes.lists) |*lists| {
-        const rows_coming = if (plan.size) |size| size.rows else std.math.maxInt(u64);
-        const most = @max(s.sizes.waiting, s.sizes.all.waiting) * workers;
-        lists.coming = @min(rows_coming *| s.form.?.words.get(.nothing) *| @sizeOf(u64), most);
+        const row = s.form.?.words.get(.nothing) * @sizeOf(u64);
+        const bytes = if (plan.size) |size| size.rows *| row else std.math.maxInt(u64);
+        lists.plan.coming = @min(bytes, @max(lists.waiting, s.sizes.all.waiting) * workers);
+        // A share that already fits half the cache gains nothing from more lists (see sharesLeft).
+        if (bytes <= lists.plan.shares *| (s.sizes.cache / 2) or row > Group.narrow_row_bytes) s.sizes.narrow = null;
+        if (s.sizes.narrow) |*narrow| {
+            narrow.plan.coming = @min(bytes, @max(narrow.waiting, s.sizes.all.waiting) * workers);
+            if (!s.hasListText()) s.chosen.store(narrow, .monotonic);
+        } else s.chosen.store(lists, .monotonic);
     }
-    if (s.values_wait and plan.values_wait == .unless_uneven and workers > 1) for (s.workers) |*w| {
-        w.weights = try a.alloc(std.atomic.Value(usize), s.sizes.lists.?.shares);
-        @memset(w.weights, .init(0));
-        w.given = try a.alloc(usize, w.weights.len);
-        @memset(w.given, 0);
-    };
+    if (s.values_wait and plan.values_wait == .unless_uneven and workers > 1) {
+        const max_shares = (s.sizes.narrow orelse s.sizes.lists.?).plan.shares;
+        for (s.workers) |*w| {
+            w.weights = try a.alloc(std.atomic.Value(usize), max_shares);
+            @memset(w.weights, .init(0));
+            w.given = try a.alloc(usize, w.weights.len);
+            @memset(w.given, 0);
+        }
+    }
     // The groups of several workers, or those of lists, are made in another order than their first rows came.
     std.debug.assert(plan.order != .kept or workers == 1 and s.sizes.lists == null);
     if (workers > 1) {
@@ -472,6 +489,8 @@ const Group = struct {
     bits_room: distinct.Room = .{},
     /// Whether any worker has added to the shares before the drain.
     begun_shares: std.atomic.Value(bool) = .init(false),
+    /// Both widths live in sizes. The first worker to sample texts chooses for all of them.
+    chosen: std.atomic.Value(?*const Sizes.Width) = .init(null),
     /// With `shapes.givesUpAfter`: how many blocks of rows have waited.
     blocks_waited: std.atomic.Value(usize) = .init(0),
     /// What a reader takes that doesn't mind the order.
@@ -856,14 +875,13 @@ const Group = struct {
             const most = w.mostByEntry();
             if (w.shouldReadTwice(most, w.read, .first)) return false;
             if (w.own.size() <= most) return true;
-            if (s.sizes.lists) |plan| {
+            if (s.sizes.lists != null) {
                 if (w.codes) |*codes| {
                     codes.settle(&w.own);
                     codes.deinit();
                 }
                 w.codes = null;
-                if (w.waiting == null)
-                    w.waiting = try .init(s.lease.allocator, &s.form.?, plan, keys.len + s.form.?.values.len);
+                if (w.waiting == null) w.waiting = try s.openLists(keys, brought, input);
                 w.close = true;
                 w.waits = false;
                 try w.setAside();
@@ -878,8 +896,9 @@ const Group = struct {
             w.read +|= input.len;
             if (w.waits) return w.wait(keys, by, brought, input, 0);
             if (w.shared.values_wait) {
+                if (all == 0) return .{};
                 const s = w.shared;
-                w.waiting = try .init(s.lease.allocator, &s.form.?, s.sizes.lists.?, keys.len + s.form.?.values.len);
+                w.waiting = try s.openLists(keys, brought, input);
                 w.waits = true;
                 w.looked = if (try w.keepsFrequent(keys, by, input)) .{} else null;
                 return w.wait(keys, by, brought, input, 0);
@@ -935,7 +954,7 @@ const Group = struct {
                 if (w.shouldReadTwice(@min(most, s.sizes.own), w.read -| (input.len - from), judged))
                     return .{ .flow = .{ .not_proven = .proof } };
                 if (w.own.size() <= most) continue;
-                if (s.sizes.lists) |plan| {
+                if (s.sizes.lists != null) {
                     if (w.close and w.repeats()) {
                         try w.setAside();
                         continue;
@@ -947,8 +966,7 @@ const Group = struct {
                     }
                     w.codes = null;
                     try w.own.needSlots();
-                    if (w.waiting == null)
-                        w.waiting = try .init(s.lease.allocator, &s.form.?, plan, keys.len + s.form.?.values.len);
+                    if (w.waiting == null) w.waiting = try s.openLists(keys, brought, input);
                     w.waits = true;
                     w.looked = .{};
                     return w.wait(keys, by, brought, input, from);
@@ -1043,7 +1061,7 @@ const Group = struct {
             mark(.group_sets_aside, w.own.len());
             try w.asides.ensureUnusedCapacity(s.lease.allocator, 1);
             const room = if (s.sizes.asides_together) w.asides_room.allocator() else s.lease.allocator;
-            const aside = try w.own.setAside(room, s.sizes.lists.?.shares, s.sizes.closeBy());
+            const aside = try w.own.setAside(room, w.waiting.?.ends.len, s.sizes.closeBy());
             w.asides.appendAssumeCapacity(aside);
             w.aside.bytes += aside.size();
             w.aside.as_groups +|= aside.asGroups();
@@ -1059,7 +1077,7 @@ const Group = struct {
             var as_groups = w.aside.as_groups +| own.asGroups(&s.layout);
             // Unless all rows wait, the values of a DISTINCT go to its sets.
             const in_sets = own.valuesInSets(&s.layout);
-            if (bytes <= s.sizes.waiting and as_groups +| in_sets <= s.sizes.as_groups) return false;
+            if (bytes <= own.waiting and as_groups +| in_sets <= s.sizes.as_groups) return false;
             // Once a share has groups, the rows that come to it later look for them all over the memory again.
             if (s.begun_shares.load(.monotonic)) return true;
             if (s.values_wait) {
@@ -1217,7 +1235,7 @@ const Group = struct {
                 const n = try w.addKnown(keys, brought, input, all, &lane_room, &hash_room);
                 if (n > 0) {
                     mark(.group_waits, n);
-                    const texts = s.sizes.waiting / 8;
+                    const texts = lists.waiting / 8;
                     var done: usize = 0;
                     while (done < n) {
                         const lanes: rows.Lanes = .of(lane_room[done..n]);
@@ -1258,16 +1276,18 @@ const Group = struct {
         }
 
         fn weigh(w: *Worker) void {
-            if (w.waiting) |*lists| lists.countInto(w.given, w.weights);
+            if (w.waiting) |*lists| lists.countInto(w.given[0..lists.ends.len], w.weights[0..lists.ends.len]);
             w.weighed.store(std.math.lossyCast(usize, w.read), .monotonic);
         }
+
+        /// One in so many rows: keys at or above this share keep their own group and bitmap while values wait.
+        const frequent_share = 64;
 
         /// Values wait for all others of their group, and one with very many rows would be work for one worker alone. So
         /// keys that many of the first rows have get a group of this worker's own, and their values a bit each. Whether
         /// there are any. A row whose values don't all have one waits like any other.
         fn keepsFrequent(w: *Worker, keys: []const c.Column, by: []const c.Column, input: c.Tile) !bool {
             for (w.shared.layout.distinct) |spec| if (spec.near == null) return false;
-            const enough = 64; // one in so many rows
             var room: [4 * rows.block]struct { hash: u64, lane: u32 } = undefined;
             var n: usize = 0;
             var from: usize = 0;
@@ -1291,7 +1311,7 @@ const Group = struct {
             while (first < n) {
                 var end = first + 1;
                 while (end < n and all[end].hash == all[first].hash) end += 1;
-                if (end - first >= @max(enough / 8, n / enough))
+                if (end - first >= @max(frequent_share / 8, n / frequent_share))
                     _ = try w.own.findOne(keys, all[first].lane, all[first].hash, try input.position(all[first].lane));
                 first = end;
             }
@@ -1348,7 +1368,8 @@ const Group = struct {
             looked.rows += len;
             looked.found += known;
             if (looked.rows >= s.sizes.look) {
-                w.looked = if (looked.found < looked.rows / 4) null else .{};
+                const every: usize = if (s.values_wait) frequent_share else 4;
+                w.looked = if (looked.found *| every < looked.rows) null else .{};
             }
             if (known == 0) return left;
             mark(.group_found_own, known);
@@ -1374,7 +1395,8 @@ const Group = struct {
                     try w.giveTo(&s.parts.list[share], share, s.locks.len, ToSets{ .worker = w, .share = share });
                 }
             }
-            for (w.given, w.weights) |*given, *all| given.* = all.load(.monotonic); // see `wait`
+            const m = @min(w.given.len, w.waiting.?.ends.len);
+            for (w.given[0..m], w.weights[0..m]) |*given, *all| given.* = all.load(.monotonic); // see `wait`
             w.waiting.?.clear();
             w.freeAsides();
             w.aside = .{};
@@ -1939,11 +1961,58 @@ const Group = struct {
         } else true;
     }
 
+    /// Rows up to this average byte width (fixed words plus copied texts) use the finer phase 0 share count.
+    const narrow_row_bytes = 64;
+
+    fn hasListText(s: *const Group) bool {
+        if (!s.layout.hashed) for (s.layout.keys) |key| if (key.lane == .bytes) return true;
+        if (s.form) |form| for (form.values) |val| if (val.lane == .bytes) return true;
+        return false;
+    }
+
+    fn openLists(s: *Group, keys: []const c.Column, brought: Brought, input: c.Tile) !Lists {
+        const width = s.chosen.load(.acquire) orelse pick: {
+            const plan = if (s.narrowRows(keys, brought, input)) &s.sizes.narrow.? else &s.sizes.lists.?;
+            if (s.chosen.cmpxchgStrong(null, plan, .acq_rel, .acquire)) |other| break :pick other.?;
+            break :pick plan;
+        };
+        var lists: Lists = try .init(s.lease.allocator, &s.form.?, width.plan, keys.len + s.form.?.values.len);
+        lists.waiting = width.waiting;
+        return lists;
+    }
+
+    fn narrowRows(s: *const Group, keys: []const c.Column, brought: Brought, input: c.Tile) bool {
+        var from: usize = 0;
+        var room: [rows.block]u32 = undefined;
+        const lanes = rows.nextBlock(input, &from, &room) orelse return false;
+        var texts: usize = 0;
+        if (!s.layout.hashed) for (keys, s.layout.keys) |key, own| {
+            if (own.lane == .bytes) texts +|= sampleTextBytes(key, lanes, &.{});
+        };
+        if (brought == .values) for (s.form.?.values) |val| {
+            if (val.lane != .bytes) continue;
+            const arg = brought.values.args[val.total] orelse continue;
+            const keeps = brought.values.keeps;
+            texts +|= sampleTextBytes(arg, lanes, if (keeps.len == 0) &.{} else keeps[val.total]);
+        };
+        return s.form.?.words.get(.nothing) * @sizeOf(u64) +| texts / lanes.each.len <= narrow_row_bytes;
+    }
+
+    fn sampleTextBytes(col: c.Column, lanes: rows.Lanes, mask: []const u64) usize {
+        var total: usize = 0;
+        switch (Block(c.Text).of(col, lanes)) {
+            inline else => |blk| for (lanes.each, 0..) |lane, i| if (c.isSet(mask, lane)) {
+                if (blk.at(i)) |text| total +|= text.len;
+            },
+        }
+        return total;
+    }
+
     /// Whether the waiting rows are too much for the workers of their shares: if one share has much more than each worker
     /// would get, or if most rows are in ranges with far more than the others, whose values are too many for a worker's own
     /// cache. `.all` of them, or those so far that workers have `.in_common`, of a file with `rows`.
     fn isUneven(s: *const Group, which: enum { all, in_common }, rows_in_all: u64) bool {
-        const lists = s.workers[0].weights.len;
+        const lists = (s.chosen.load(.acquire) orelse return false).plan.shares;
         const each = lists / s.parts.list.len;
         var weighed: u64 = 0;
         var read: u64 = 0;
@@ -1952,7 +2021,7 @@ const Group = struct {
             const n = w.weighed.load(.monotonic);
             read += n;
             counted += @intFromBool(n > 0);
-            for (w.weights) |*waiting| weighed += waiting.load(.monotonic);
+            for (w.weights[0..lists]) |*waiting| weighed += waiting.load(.monotonic);
         }
         if (which == .in_common and (counted < 2 or weighed < 4 * least_weighed)) return false;
         // After a filter there can be so few that one worker is through with them before all have read the file again. If
@@ -2064,7 +2133,7 @@ const Group = struct {
         const least = s.parts.list.len;
         const each = s.sizes.cache / 2;
         const wanted = std.math.ceilPowerOfTwo(usize, waiting / each + 1) catch unreachable;
-        return if (waiting == 0) least else std.math.clamp(wanted, least, s.sizes.lists.?.shares);
+        return if (waiting == 0) least else std.math.clamp(wanted, least, s.chosen.load(.acquire).?.plan.shares);
     }
 
     fn fill(ctx: *anyopaque, part: *Part, share: usize) anyerror!void {
@@ -2604,6 +2673,14 @@ fn lastKeptLane(input: c.Tile) ?usize {
         if (w != 0) return i * 64 + (63 - @clz(w));
     }
     return null;
+}
+
+test "list width skips dictionary codes outside the aggregate filter" {
+    const col: c.Column = .{ .data = .{ .dictionary = .{
+        .values = .{ .bytes = &.{"yes"} },
+        .codes = &.{ 9, 9, 0 },
+    } } };
+    try std.testing.expectEqual(3, Group.sampleTextBytes(col, .of(&.{ 1, 2 }), &.{0b100}));
 }
 
 test "engine group: countBits and lastKeptLane handle boundaries, dirty trailing valid bits, and empty masks" {

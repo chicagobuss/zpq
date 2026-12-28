@@ -61,10 +61,10 @@ pub const Sizes = struct {
     lists: Lists.Plan,
 
     /// `n`: about how many rows come, if the files say so.
-    pub fn of(n: ?u64, workers: usize, cache: usize) Sizes {
+    pub fn of(n: ?u64, memory: usize, workers: usize, cache: usize) Sizes {
         // A share's table has two entries for each row, and the ends of the lists have to be at hand all the time.
         const bytes = (n orelse 1 << 27) *| (2 * @sizeOf(u64));
-        const most = std.math.floorPowerOfTwo(usize, @max(256, cache / 1024));
+        const most = Lists.maxShares(cache, memory, workers, true);
         const wanted = std.math.cast(usize, bytes / @max(1, cache)) orelse most;
         const shares = std.math.ceilPowerOfTwo(usize, std.math.clamp(wanted, 16, most)) catch unreachable;
         // Half of a list's last chunk stays empty, which should be little beside the others.
@@ -76,7 +76,7 @@ pub const Sizes = struct {
 
 pub fn start(step: c.Step, _: []const c.Product, lease: c.Lease, workers: usize, evaluator: c.Evaluator) !c.RunningStep {
     const cache = if (lease.least) least_cache else @max(least_cache, hw.l2BytesPerWorkerOrDefault());
-    return startWith(step, lease, workers, evaluator, .of(step.op.cells.rows, workers, cache));
+    return startWith(step, lease, workers, evaluator, .of(step.op.cells.rows, lease.bytes, workers, cache));
 }
 
 /// `sizes`: for a test, so that few rows are many shares.
@@ -346,13 +346,16 @@ const Writing = struct {
 test "a share's table fits into the cache, and the ends of all lists do" {
     const t = std.testing;
     for ([_]?u64{ 0, 1, 1000, 1 << 20, 100_000_000, 1 << 40, null }) |n| for ([_]usize{ 1, 8, 64 }) |workers| {
-        for ([_]usize{ 256 << 10, 1 << 20, 3 << 20 }) |cache| {
-            const plan = Sizes.of(n, workers, cache).lists;
-            try t.expect(std.math.isPowerOfTwo(plan.shares) and plan.shares >= 16 and plan.shares * 1024 <= 2 * cache);
+        for ([_]usize{ 256 << 10, 512 << 10, 1 << 20, 3 << 20 }) |cache| for ([_]usize{ 512 << 20, 3 << 30 }) |memory| {
+            const plan = Sizes.of(n, memory, workers, cache).lists;
+            try t.expect(std.math.isPowerOfTwo(plan.shares) and plan.shares >= 16 and plan.shares <= Lists.maxShares(cache, memory, workers, true));
             try t.expect(std.math.isPowerOfTwo(plan.chunk) and plan.chunk >= Lists.smallest and plan.chunk <= Lists.largest);
-        }
+        };
     };
-    try t.expectEqual(1024, Sizes.of(100_000_000, 8, 1 << 20).lists.shares);
+    try t.expectEqual(2048, Sizes.of(100_000_000, 3 << 30, 8, 512 << 10).lists.shares);
+    try t.expectEqual(2048, Sizes.of(100_000_000, 3 << 30, 8, 1 << 20).lists.shares);
+    try t.expectEqual(512, Sizes.of(100_000_000, 1 << 30, 16, 512 << 10).lists.shares);
+    try t.expectEqual(512, Sizes.of(100_000_000, 3 << 30, 128, 512 << 10).lists.shares);
 }
 
 test "each number of rows has a step, and no step before it has a larger one" {

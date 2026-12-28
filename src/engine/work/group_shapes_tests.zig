@@ -214,8 +214,7 @@ test "engine group: the groups are the same in whatever way tiles say the rows, 
                         .own, .shared => null, // what such a lease gives
                         .waiting => .{
                             .own = 1,
-                            .lists = .{ .shares = 16, .chunk = 512 },
-                            .waiting = 1 << 30,
+                            .lists = .{ .plan = .{ .shares = 16, .chunk = 512 }, .waiting = 1 << 30 },
                             .cache = 1 << 20,
                         },
                     }),

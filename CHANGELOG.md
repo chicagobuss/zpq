@@ -19,6 +19,8 @@
   in every row, which gave an empty result even without another join.
 - `regexp_replace`, `regexp_extract` and `regexp_matches` with a pattern like `^https?://([^/]+)/.*$` take less time.
 - `MIN` and `MAX` of longer texts take less time if there are many groups.
+- `count(DISTINCT x)` within many groups takes less time if the rows are numbers or short texts, and less time and memory
+  if one key, for example NULL, makes up a large part of the rows.
 
 ## 0.7.0 — 2026-12-27
 

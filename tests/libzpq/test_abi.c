@@ -112,7 +112,7 @@ static zpq_ctx *open_ctx(const char *options) {
 static void test_options(void) {
     CHECK(zpq_abi_version() == 1, "abi %d", zpq_abi_version());
     const char *good[] = {NULL, "", "{}", "{\"max_memory\": 1073741824}", "{\"max_memory\": \"256MB\"}",
-                          "{\"budget_wait_ms\": 0}", "{\"preconnect\": false}"};
+                          "{\"budget_wait_ms\": 0}", "{\"preconnect\": false}", "{\"keep_memory\": \"64MB\"}"};
     for (size_t i = 0; i < sizeof good / sizeof *good; i++) {
         zpq_ctx *c = open_ctx(good[i]);
         CHECK(c != NULL, "options %s refused", good[i] ? good[i] : "NULL");
@@ -124,6 +124,7 @@ static void test_options(void) {
                          "{\"max_memory\": -5}",
                          "{\"max_memory\": \"lots\"}",
                          "{\"budget_wait_ms\": -1}",
+                         "{\"keep_memory\": -1}",
                          "{\"preconnect\": 4}"};
     for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) {
         zpq_ctx *c = (zpq_ctx *)1;

@@ -93,6 +93,9 @@ typedef enum zpq_status {
  *                     Default: the memory available, as the CLI's default budget, so one query alone runs as it would
  *                     under `zpq query`. A request that names no "max_memory" takes the whole ceiling, or what open
  *                     Arrow streams leave of it; a stream takes half of that.
+ *   "keep_memory":    how much of the memory that queries free may stay for the next one while none runs, so that the
+ *                     system doesn't have to clear it again: bytes, or a size string. At most "max_memory".
+ *                     Default: 0. zpq_close gives it back.
  *   "budget_wait_ms": how long a query waits for its memory budget when its request names no "budget_wait_ms".
  *                     Default: as long as it takes, but only 30 s for Arrow streams that nobody reads.
  *   "max_expression_depth": how deep a SQL query's expressions may nest, as DuckDB counts them (its

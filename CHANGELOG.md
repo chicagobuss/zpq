@@ -38,6 +38,8 @@
   With 256 workers that each send 1 MiB, a query on a Lambda took 5.5 to 7.2 s in 0.7.0 and takes 3.1 to 3.3 s now.
 - `zpq fanout` reads up to 16 replies at a time instead of four if the memory limit has room for them. That can take less
   time where the coordinator is far from its workers.
+- On Linux, queries use the memory again that they freed, instead of giving it back to the system and asking for more. In
+  libzpq, the new option `keep_memory` says how much of it may stay for the next query. The default is 0.
 
 ## 0.7.0 — 2026-12-27
 

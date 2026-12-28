@@ -128,18 +128,21 @@ def _as_decimal(v):
 class Zpq:
     """A libzpq context: warm S3 connections and footers shared by every `run` on it."""
 
-    def __init__(self, max_memory=None, library=None, *, preconnect=False, budget_wait_ms=None, max_expression_depth=None):
+    def __init__(self, max_memory=None, library=None, *, preconnect=False, budget_wait_ms=None, max_expression_depth=None, keep_memory=None):
         """`max_memory`: the context's ceiling on its queries' declared budgets (default: the memory available).
         `budget_wait_ms`: how long a query waits for its budget when its request does not say (default: no limit).
         `preconnect`: open connections to the S3 endpoint now, as the Lambda does during init.
         `max_expression_depth`: how deep a SQL query's expressions may nest, as DuckDB counts them (a whole number
-        from 1; default 1000). It lengthens chains (`a + b + ...`) only, and is the context's, not a request's."""
+        from 1; default 1000). It lengthens chains (`a + b + ...`) only, and is the context's, not a request's.
+        `keep_memory`: how much freed memory may stay for the next query while none runs (bytes or a size; default 0)."""
         self._lib = load_library(library)
         opts = {} if max_memory is None else {"max_memory": max_memory}
         if budget_wait_ms is not None:
             opts["budget_wait_ms"] = budget_wait_ms
         if max_expression_depth is not None:
             opts["max_expression_depth"] = max_expression_depth
+        if keep_memory is not None:
+            opts["keep_memory"] = keep_memory
         if preconnect:
             opts["preconnect"] = True
         # Calls in flight, and whether close has begun: close waits for the first to drain before freeing the context.

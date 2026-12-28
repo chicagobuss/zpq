@@ -90,6 +90,8 @@ pub const Ctx = struct {
     /// How long a query waits for its budget when its request does not say; null: as long as it takes, but see
     /// `Budget.patience_ms`.
     budget_wait_ms: ?u64,
+    /// So much of what queries free may stay for the next ones.
+    keep_memory: usize,
     /// Guards `inflight`, `streams` and `closing`.
     lock: c.pthread_mutex_t = .{},
     cond: c.pthread_cond_t = .{},
@@ -161,6 +163,8 @@ const Options = struct {
     /// The context's ceiling on its queries' declared budgets: bytes, or a size string ("2GB"). Absent: the memory
     /// available, the CLI's default, so one query alone gets what `zpq query` would.
     max_memory: ?std.json.Value = null,
+    /// How much freed memory may stay for the next query while none runs: bytes, or a size string. At most the ceiling.
+    keep_memory: ?std.json.Value = null,
     /// How long a query waits for its budget when its request names no `budget_wait_ms`. Absent: as long as it takes.
     budget_wait_ms: ?std.json.Value = null,
     /// How deep a SQL query's expressions may nest, as DuckDB counts them (its `max_expression_depth`, default 1000): a
@@ -175,10 +179,14 @@ const Options = struct {
 /// `Options` as a context uses them.
 const Parsed = struct {
     ceiling: ?usize = null,
+    keep_memory: ?usize = null,
     budget_wait_ms: ?u64 = null,
     max_expression_depth: ?u32 = null,
     preconnect: bool = false,
 };
+
+/// `keep_memory` where the host doesn't say, but never more than a quarter of the ceiling.
+const default_keep_memory: usize = 0;
 
 fn parseOptions(text: []const u8) !Parsed {
     const trimmed = std.mem.trim(u8, text, " \t\r\n");
@@ -195,6 +203,12 @@ fn parseOptions(text: []const u8) !Parsed {
         },
         else => return error.BadMaxMemory,
     } else null;
+    const keep: ?usize = if (parsed.value.keep_memory) |v| switch (v) {
+        .null => null,
+        .integer => |n| if (n >= 0) @intCast(n) else return error.BadKeepMemory,
+        .string => |str| try zpq.core.system.parseSizeString(str),
+        else => return error.BadKeepMemory,
+    } else null;
     const wait: ?u64 = if (parsed.value.budget_wait_ms) |v| switch (v) {
         .null => null,
         .integer => |n| if (n >= 0) @intCast(n) else return error.BadBudgetWait,
@@ -207,6 +221,7 @@ fn parseOptions(text: []const u8) !Parsed {
     } else null;
     return .{
         .ceiling = ceiling,
+        .keep_memory = keep,
         .budget_wait_ms = wait,
         .max_expression_depth = depth,
         .preconnect = parsed.value.preconnect,
@@ -229,6 +244,7 @@ export fn zpq_open(options_json: ?[*:0]const u8, out_ctx: ?*?*Ctx, out_error: ?*
         .pool = .sized(ceiling),
         .budget = .init(ceiling),
         .budget_wait_ms = opts.budget_wait_ms,
+        .keep_memory = @min(opts.keep_memory orelse @min(default_keep_memory, ceiling / 4), ceiling),
     };
     ctx.pool.worker_io = ctx.threaded.io();
     ctx.pool.per_call_stats = false;
@@ -249,6 +265,7 @@ export fn zpq_open(options_json: ?[*:0]const u8, out_ctx: ?*?*Ctx, out_error: ?*
     if (opts.preconnect) service.preconnectS3(ctx.threaded.io(), gpa, env, &ctx.pool);
     // Scan threads and worker regions persist across this context's queries; the last close releases them.
     zpq.core.spawn.retainPool();
+    zpq.core.memory.keepMore(ctx.keep_memory);
     out.* = ctx;
     return @backingInt(Status.ok);
 }
@@ -493,6 +510,8 @@ export fn zpq_close(ctx: ?*Ctx) void {
     _ = c.pthread_mutex_unlock(&self.lock);
     self.runners.stop();
     self.pool.deinit();
+    // While there are threads to share this.
+    zpq.core.memory.keepLess(self.keep_memory);
     _ = zpq.core.spawn.releasePool();
     self.threaded.deinit();
     signals.release();
@@ -542,6 +561,69 @@ test "options: a ceiling, a wait, nothing, or an error" {
     try testing.expectError(error.BadMaxMemory, parseOptions("{\"max_memory\": -1}"));
     try testing.expectError(error.BadBudgetWait, parseOptions("{\"budget_wait_ms\": -1}"));
     try testing.expectError(error.BadBudgetWait, parseOptions("{\"budget_wait_ms\": \"1s\"}"));
+}
+
+test "options: keep_memory is a size, and 0 is one" {
+    try testing.expectEqual(@as(?usize, null), (try parseOptions("{}")).keep_memory);
+    try testing.expectEqual(@as(?usize, 0), (try parseOptions("{\"keep_memory\": 0}")).keep_memory);
+    try testing.expectEqual(@as(?usize, 0), (try parseOptions("{\"keep_memory\": \"0MB\"}")).keep_memory);
+    try testing.expectEqual(@as(?usize, 1 << 20), (try parseOptions("{\"keep_memory\": 1048576}")).keep_memory);
+    try testing.expect((try parseOptions("{\"keep_memory\": \"2GB\"}")).keep_memory.? > 1 << 30);
+    for ([_][]const u8{ "-1", "1.5", "true" }) |bad| {
+        var buf: [64]u8 = undefined;
+        const text = try std.fmt.bufPrint(&buf, "{{\"keep_memory\": {s}}}", .{bad});
+        try testing.expectError(error.BadKeepMemory, parseOptions(text));
+    }
+    // Never more than the ceiling.
+    var ctx: ?*Ctx = null;
+    try testing.expectEqual(0, zpq_open("{\"max_memory\": \"64MB\", \"keep_memory\": \"1GB\"}", &ctx, null));
+    defer zpq_close(ctx);
+    try testing.expectEqual(ctx.?.budget.ceiling, ctx.?.keep_memory);
+}
+
+test "what queries free stays for the next as far as the context says, also after errors and with two at once" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const kept = zpq.core.memory.keptBytes;
+    const from = " FROM 'ci/fixtures/parquet/mixed_codec.parquet' ";
+    // So the groups are all in one table, whose blocks are large enough to be kept.
+    const one_worker = ",\"parallelism\":1";
+    const query = "{\"sql\":\"SELECT b, a, count(*) AS n, max(b) AS m" ++ from ++ "GROUP BY b, a ORDER BY a DESC LIMIT 1\"" ++
+        one_worker;
+    const grouped = query ++ "}";
+    // The last row's divisor is 0, so by then the others are there. With as many workers as there are.
+    const fails = "{\"sql\":\"SELECT b, sum(1 // (47999 - a)) AS n" ++ from ++ "GROUP BY a, b ORDER BY n LIMIT 1\"}";
+    const Run = struct {
+        fn one(ctx: *Ctx, req: []const u8, expected: []const u8, good: *std.atomic.Value(u32)) void {
+            var out: ?[*:0]u8 = null;
+            if (zpq_run(ctx, req.ptr, req.len, &out, null) != 0) return;
+            defer zpq_free(out);
+            if (std.mem.find(u8, std.mem.span(out.?), expected) != null) _ = good.fetchAdd(1, .monotonic);
+        }
+    };
+    const start = kept();
+    for ([_]usize{ 0, 4 << 20, 64 << 20 }) |most| {
+        var ctx: ?*Ctx = null;
+        var buf: [96]u8 = undefined;
+        const options = try std.fmt.bufPrintSentinel(&buf, "{{\"max_memory\": \"256MB\", \"keep_memory\": {d}}}", .{most}, 0);
+        try testing.expectEqual(0, zpq_open(options, &ctx, null));
+        var good: std.atomic.Value(u32) = .init(0);
+        for (0..20) |_| {
+            Run.one(ctx.?, grouped, ":47999,", &good);
+            if (kept() > most) return error.KeepsTooMuch;
+            Run.one(ctx.?, fails, "\"error\"", &good);
+            if (kept() > most) return error.KeepsTooMuch;
+        }
+        // Or this would show nothing.
+        if (most == 64 << 20 and kept() == 0) return error.KeepsNothing;
+        var threads: [4]std.Thread = undefined;
+        const half = query ++ ",\"max_memory\":\"100MB\"}";
+        for (&threads) |*t| t.* = try std.Thread.spawn(.{}, Run.one, .{ ctx.?, half, ":47999,", &good });
+        for (threads) |t| t.join();
+        if (kept() > most) return error.KeepsTooMuch;
+        try testing.expectEqual(44, good.load(.monotonic));
+        zpq_close(ctx);
+        try testing.expectEqual(start, kept());
+    }
 }
 
 test "options: max_expression_depth is a whole number of levels from 1, and nothing else" {

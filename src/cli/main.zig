@@ -2231,7 +2231,6 @@ test "CLI exit codes and --summary=json match S3 equivalents for Azure and gs://
 }
 
 test "CLI inspect, schema, summary, and profile accept slash in Azure SAS sig without leaking pieces" {
-    if (comptime @import("builtin").os.tag == .windows) return error.SkipZigTest;
     const t = std.testing;
     const gpa = t.allocator;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
@@ -2248,7 +2247,7 @@ test "CLI inspect, schema, summary, and profile accept slash in Azure SAS sig wi
 
     const ep = try std.fmt.allocPrintSentinel(a, "AZURE_STORAGE_ENDPOINT=http://127.0.0.1:{d}", .{fake.port}, 0);
     const lines = [_:null]?[*:0]const u8{ ep, "AZURE_STORAGE_ACCOUNT=testacct" };
-    const env: std.process.Environ = .{ .block = .{ .slice = &lines } };
+    const env = zpq.core.system.testEnv(&lines);
 
     const sigs = [_][]const u8{
         "Kq7ZtWbX3mPdRv/Ny8LhGcTf5JsQw2BkUeAzVoIxMrE=",

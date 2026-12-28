@@ -77,7 +77,8 @@ pub inline fn winEnvValue(env: std.process.Environ, name: []const u8) ?[]const u
 /// - 80% of MemAvailable (from /proc/meminfo) or freeram on Linux, but at least `least_default` there, and no more than
 ///   75% of a cgroup v2 memory limit.
 /// - 50% of total physical memory (via sysctl) on macOS.
-/// - 80% of available physical memory (via GlobalMemoryStatusEx) on Windows, but at least `least_default` there.
+/// - 80% of the smaller of available physical memory and available commit limit (`ullAvailPhys` and
+///   `ullAvailPageFile` via GlobalMemoryStatusEx) on Windows, but at least `least_default` there.
 /// - 512 MB fallback on other platforms or on failure.
 pub fn discoverAvailableMemory(env: ?std.process.Environ) usize {
     // 1. AWS Lambda Environment

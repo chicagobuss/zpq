@@ -574,7 +574,8 @@ to leave the option out. zpq then takes at most three quarters of the container'
 
 The default limit (`src/core/system.zig`) is three quarters of the memory size on Lambda; on Linux, 80% of available
 memory, but at least 40 MiB before applying the cap of three quarters of a cgroup v2 `memory.max`; on macOS, half of
-physical memory; and 512 MiB where none of these can be read. Give it as bytes, or as a number (fractions allowed)
+physical memory; on Windows, 80% of the smaller of free physical memory and what the process can still commit, but at
+least 40 MiB; and 512 MiB where none of these can be read. Give it as bytes, or as a number (fractions allowed)
 followed by `K`, `M`, `G` or `T`, with or without a `B`, in any case, all powers of 1024: `--max-memory 2GB`,
 `--max-memory 1.5g`, `--max-memory 1073741824`. A space, an exponent (`1e9`) or a `MiB` spelling is refused (exit 2).
 

@@ -5452,7 +5452,6 @@ test "regression: engine cli: standard output goes on behind what the file alrea
 }
 
 test "engine cli: -o to S3 and Azure writes atomically, matches local bytes across -j, counts part memory, and aborts on failure" {
-    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const t = std.testing;
     const a = t.allocator;
     const io = t.io;

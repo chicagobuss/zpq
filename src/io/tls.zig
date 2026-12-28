@@ -316,6 +316,8 @@ pub const Peer = struct {
     /// Absolute millisecond deadline (`monoMs`) for this whole connect. Null: each stage uses only its own cap.
     deadline_ms: ?u64 = null,
     handshake_timing: ?*HandshakeTiming = null,
+    /// The most the kernel may hold of what has arrived and nobody has read, in bytes; 0 leaves it to the kernel.
+    receive_buffer: u32 = 0,
 
     pub fn loopback(port: u16) Peer {
         return .{ .addrs = &.{.{ 127, 0, 0, 1 }}, .port = port };
@@ -751,7 +753,7 @@ fn openTcpAny(peer: Peer) Error!OpenedTcp {
         const wait = stageBudget(peer.timeouts.connect_ms, peer.deadline_ms, peer.timeouts.clock_ms);
         if (peer.deadline_ms != null and wait == 0) return if (last == error.ConnectFailed) error.ConnectTimeout else last;
         const addr = peer.addrs[(peer.first +% k) % peer.addrs.len];
-        const fd = openTcp(addr, peer.port, wait, peer.timeouts.clock_ms, peer.deadline_ms, peer.timeouts.test_sndbuf) catch |err| switch (err) {
+        const fd = openTcp(addr, peer, wait) catch |err| switch (err) {
             error.ConnectFailed, error.ConnectTimeout => {
                 last = err;
                 continue;
@@ -777,8 +779,11 @@ fn sendNoSignal(fd: socket_t, buf: []const u8) @TypeOf(posix.system.sendto(fd, b
 /// established within `timeout_ms`. The connect itself runs non-blocking under `poll`, which bounds it the same way
 /// on Linux and Darwin (Darwin's connect ignores SO_SNDTIMEO). `clock_ms`, when set, is the deadline clock: the
 /// wait polls briefly and gives up when that clock passes, and a wall-clock backstop is a different failure.
-fn openTcp(ip: Ipv4, port: u16, timeout_ms: u32, clock_ms: ?*const fn () u64, deadline_ms: ?u64, test_sndbuf: u32) Error!socket_t {
-    if (builtin.os.tag == .windows) return WinSocket.open(ip, port, timeout_ms, clock_ms, deadline_ms, test_sndbuf);
+fn openTcp(ip: Ipv4, peer: Peer, timeout_ms: u32) Error!socket_t {
+    const clock_ms = peer.timeouts.clock_ms;
+    const test_sndbuf = peer.timeouts.test_sndbuf;
+    const port = peer.port;
+    if (builtin.os.tag == .windows) return WinSocket.open(ip, port, timeout_ms, clock_ms, peer.deadline_ms, test_sndbuf);
     // Darwin has no SOCK_CLOEXEC; set FD_CLOEXEC right after instead.
     const cloexec_flag = if (builtin.target.os.tag == .linux) posix.SOCK.CLOEXEC else 0;
     const r = posix.system.socket(posix.AF.INET, posix.SOCK.STREAM | cloexec_flag, posix.IPPROTO.TCP);
@@ -794,6 +799,12 @@ fn openTcp(ip: Ipv4, port: u16, timeout_ms: u32, clock_ms: ?*const fn () u64, de
     if (test_sndbuf > 0) {
         const sz: c_int = @intCast(test_sndbuf);
         _ = posix.system.setsockopt(fd, posix.SOL.SOCKET, posix.SO.SNDBUF, std.mem.asBytes(&sz), @sizeOf(c_int));
+    }
+    if (peer.receive_buffer > 0) {
+        // Before connecting, which settles the window's scale. Linux doubles the number to count its own overhead.
+        const sz: c_int = @intCast(peer.receive_buffer / 2);
+        const rc = posix.system.setsockopt(fd, posix.SOL.SOCKET, posix.SO.RCVBUF, std.mem.asBytes(&sz), @sizeOf(c_int));
+        if (posix.errno(rc) != .SUCCESS) return error.SocketFailed;
     }
 
     // `posix.sockaddr.in` carries Darwin's leading `len` byte and defaults `family`.
@@ -816,7 +827,7 @@ fn openTcp(ip: Ipv4, port: u16, timeout_ms: u32, clock_ms: ?*const fn () u64, de
             if (clock_ms) |clk| {
                 // The batch deadline, not a fresh timeout: a clock step between the budget and this wait
                 // still stops at the same instant as the other addresses.
-                const virtual_deadline = deadline_ms orelse (clk() + timeout_ms);
+                const virtual_deadline = peer.deadline_ms orelse (clk() + timeout_ms);
                 const real_start = monoMs();
                 while (true) {
                     if (clk() >= virtual_deadline) {

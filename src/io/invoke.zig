@@ -91,8 +91,21 @@ const Slots = struct {
     }
 };
 
+/// The most that Lambda takes or gives in one call.
+const max_payload = 6 << 20;
+pub const max_calls = 256;
+
+/// Only four bodies are read at once. On reused connections Linux can grow each receive buffer to hold
+/// a whole reply. Together the unread replies can exhaust TCP memory, dropping packets even for the four
+/// being read. Leave half of the pressure threshold for other traffic. Zero keeps kernel autotuning.
+fn receiveBuffer(tcp_memory: ?usize) u32 {
+    const each = (tcp_memory orelse return 0) / max_calls;
+    return if (each >= max_payload) 0 else @intCast(@max(each / 2, 4 << 10));
+}
+
 pub const Pool = struct {
-    connections: pool_mod.Pool(256) = undefined,
+    connections: pool_mod.Pool(max_calls) = undefined,
+    receive_buffer: u32 = 0,
     slots: Slots = .{},
     changed_input: @import("../core/diag.zig").Text = .{},
     coordinator_limit: ?usize = null,
@@ -102,7 +115,7 @@ pub const Pool = struct {
     http_failure: ?HttpFailure = null,
     retry_start: u64 = 0,
     pub fn init(self: *Pool, a: A) !void {
-        self.* = .{};
+        self.* = .{ .receive_buffer = receiveBuffer(@import("../core/system.zig").tcpMemory()) };
         try self.connections.init(a);
     }
     pub fn deinit(self: *Pool) void {
@@ -293,7 +306,7 @@ pub const Client = struct {
 
     fn request(self: *Client, a: A, index: usize, body: []const u8, reply: ?*Reply) ![]const u8 {
         if (self.endpoints.len == 0) return error.NoInvokeEndpoints;
-        if (body.len > 6 << 20) return error.InvokeRequestTooLarge;
+        if (body.len > max_payload) return error.InvokeRequestTooLarge;
         const endpoint = self.endpoints[index % self.endpoints.len];
         const invocation_deadline = tls.invocation_deadline_ms.load(.monotonic);
         const deadline = @min(tls.deadlineFromNow(invoke_ms), if (invocation_deadline == 0) std.math.maxInt(u64) else invocation_deadline);
@@ -349,6 +362,7 @@ pub const Client = struct {
             // Synchronous Invoke may be silent until the function finishes, even after response headers.
             .timeouts = .{ .first_byte_ms = invoke_ms, .idle_ms = invoke_ms },
             .deadline_ms = deadline,
+            .receive_buffer = self.pool.receive_buffer,
         }, .{ .fresh = fresh }) catch |err| {
             if (retry.classifyConnect(err) != .fatal or err == error.ConnectionReset or err == error.UncleanClose) failure.kind = switch (err) {
                 error.HandshakeFailed, error.HandshakeTimeout => .handshake,
@@ -369,7 +383,7 @@ pub const Client = struct {
             .body = body,
             .total_ms = left,
             .reject_response_header = "X-Amz-Function-Error",
-            .response_limit = 6 << 20,
+            .response_limit = max_payload,
             .on_body = if (reply) |r| .{ .ctx = r, .f = Reply.acquire } else null,
         }) catch |err| {
             if (err == error.BodyTooLarge) return error.InvokeResponseTooLarge;
@@ -394,7 +408,7 @@ pub const Client = struct {
                 null;
             return error.InvokeHttpFailed;
         }
-        if (response.body.len > 6 << 20) return error.InvokeResponseTooLarge;
+        if (response.body.len > max_payload) return error.InvokeResponseTooLarge;
         return response.body;
     }
     fn headers(self: *Client, a: A, endpoint: Endpoint, body: []const u8) ![]const http.Header {
@@ -444,4 +458,13 @@ test "fanout invoke: retry backoff cannot start an attempt after its deadline or
     try std.testing.expect(!try client.retryAfter(.handshake, 0, tls.deadlineFromNow(0)));
     try std.testing.expect(!try client.retryAfter(.server, max_attempts - 1, tls.deadlineFromNow(1000)));
     try std.testing.expectEqualDeep(@as([retry_names.len]u64, @splat(0)), pool.snapshotRetries());
+}
+
+test "fanout invoke: the connections share half of the kernel's TCP memory, unless it has room for every reply" {
+    const t = std.testing;
+    try t.expectEqual(0, receiveBuffer(null));
+    try t.expectEqual(0, receiveBuffer(max_calls * max_payload));
+    // What a VM of 1769 MiB has.
+    try t.expectEqual(26240 * 4096 / 2 / max_calls, receiveBuffer(26240 * 4096));
+    try t.expectEqual(4 << 10, receiveBuffer(0));
 }

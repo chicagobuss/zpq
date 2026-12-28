@@ -82,8 +82,9 @@ each 128 MiB, or up to 32 while each still reads 16 MiB, balanced by those bytes
 sizes, and takes 8 MiB for each row group in `--counts` (or each file, without it) and at least 32 workers, balanced by
 row groups. An aligned join gets up to 32 ranges.
 
-`--concurrency` (default 128, maximum 256) guides the choice of worker count and limits simultaneous calls. At most
-64 calls run at once, even with a higher setting. Extra shares wait their turn. For example,
+`--concurrency` (default 128, maximum 256) guides the choice of worker count and limits simultaneous calls. Extra
+shares wait their turn. The coordinator reads up to four reply bodies at once. On small Linux hosts it limits the
+receive buffer per connection so replies waiting to be read leave room for those four. For example,
 `--workers 200` still gives 200 shares, and `--concurrency 10` on a large query still allows the coordinator
 to choose 32 workers, ten at a time. Where the account or the function has fewer free
 slots than that, Lambda refuses the calls past them (HTTP 429), and each is sent again when one of the query's own calls

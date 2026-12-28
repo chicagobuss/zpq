@@ -21,6 +21,9 @@
 - `MIN` and `MAX` of longer texts take less time if there are many groups.
 - `count(DISTINCT x)` within many groups takes less time if the rows are numbers or short texts, and less time and memory
   if one key, for example NULL, makes up a large part of the rows.
+- `zpq fanout` keeps up to 128 worker calls open at once, or 256 with `--concurrency 256`. Until now it was never more than
+  64. On small Linux hosts such as a Lambda, many large replies at once could fill the memory that the kernel gives to
+  connections, and the query stalled. That no longer happens.
 
 ## 0.7.0 — 2026-12-27
 

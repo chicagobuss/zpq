@@ -45,10 +45,10 @@ var running: Count align(std.atomic.cache_line) = .init(0);
 /// So much may stay between queries: what all who called `keepMore` said.
 var idle: Count = .init(0);
 
-/// Smaller ones go back to the system: they aren't worth a place in a list.
-const least_kept = 8;
-/// In bytes: whoever asks for less doesn't ask here, or so little that it doesn't matter.
-pub const least = least_kept * std.heap.page_size_min;
+/// In pages. With a small limit every block that fills a page is one of these (`limitedAllocator`): none is too small.
+const least_kept = 1;
+/// In bytes: whoever asks for less makes room before it has its block, and for a page more, as that may be its padding.
+pub const least = 8 * std.heap.page_size_min;
 /// At least so much goes back at a time, or a query that grows by little would make a system call for each step.
 const least_given = 1 << 20;
 

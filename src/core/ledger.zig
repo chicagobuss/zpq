@@ -67,7 +67,8 @@ pub const SharedBudget = struct {
         while (cur + need <= self.limit) {
             cur = self.used.cmpxchgWeak(cur, cur + need, .acquire, .monotonic) orelse {
                 self.notePeak(cur + need);
-                if (need < page_store.least) page_store.makeRoom(cur + need, self.peak.load(.monotonic), self.limit);
+                if (need < page_store.least)
+                    page_store.makeRoom(cur + need + std.heap.pageSize(), self.peak.load(.monotonic), self.limit);
                 return need;
             };
         }
@@ -323,7 +324,7 @@ test "blocks in use and kept ones never take more pages than those in use did al
     var blocks: [n][]u8 = undefined;
     var most: usize = 0;
     // None of the first ones is long enough for the second ones, each of which leaves most of its last page empty.
-    for ([_][2]usize{ .{ n, 8 * page }, .{ n / 8 * 7, 8 * page + 1 }, .{ n, 8 * page } }) |phase| {
+    for ([_][2]usize{ .{ n, 8 * page }, .{ n / 8 * 7, 8 * page + 1 }, .{ n, 2 * page }, .{ n, page + 1 } }) |phase| {
         const count, const len = phase;
         var pages: usize = 0;
         for (blocks[0..count]) |*b| {

@@ -522,7 +522,7 @@ pub const Query = struct {
     fn dropFirst(ctx: *anyopaque) usize {
         const q: *Query = @ptrCast(@alignCast(ctx));
         const attempts = @constCast(q.plan.attempts);
-        @memset(attempts[0..choose.attempts_aside], attempts[choose.attempts_aside]);
+        @memset(attempts[0..q.plan.aside], attempts[q.plan.aside]);
         _ = q.aside.reset(.free_all);
         return q.keeps();
     }
@@ -802,7 +802,7 @@ pub const Query = struct {
             .allocator = allocator,
             .held = q.keeps(),
             .spare = q.spare(),
-            .first = if (q.hasFirst()) .{ .n = choose.attempts_aside, .ctx = @constCast(q), .drop = dropFirst } else null,
+            .first = if (q.hasFirst()) .{ .n = q.plan.aside, .ctx = @constCast(q), .drop = dropFirst } else null,
             .open = read.open,
             .transport = q.transport,
             .start = work.start,

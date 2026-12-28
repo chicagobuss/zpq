@@ -14,18 +14,14 @@ const How = struct {
     scan_all: bool = false,
     /// What the footer of `m` says of its keys.
     claims: ?[]const [2]i64 = null,
-    /// Only this one of the ways to answer, as if all others had failed.
-    only: ?usize = null,
+    /// Only this one of the ways to answer, as if all others had failed. They are counted from the one that turns joins.
+    only: ?isize = null,
     times: usize = 1,
 };
 
-const Ran = struct { rows: []const u8, turned: usize, ways: usize };
+const Ran = struct { rows: []const u8, turned: usize, ways: usize, aside: usize };
 
-/// The first attempt holds the right rows if few are left, and the second one the left ones.
-const if_few = 0;
-const turns = 1;
-
-/// The rows, and how many joins the second attempt turns round.
+/// The rows, how many joins are turned round, and how many attempts come before the usual way.
 fn run(a: std.mem.Allocator, sql: []const u8, how: How) !Ran {
     var q: query.Query = undefined;
     try q.init(t.allocator, sql, .{ .workers = how.workers, .all_workers = true, .memory = how.memory, .scan_all = how.scan_all }, null, null);
@@ -36,11 +32,11 @@ fn run(a: std.mem.Allocator, sql: []const u8, how: How) !Ran {
     const ways = q.plan.attempts.len;
     var turned: usize = 0;
     for (q.plan.attempts, 0..) |one, n| for (one.steps) |step| if (step.op == .marks) {
-        try t.expectEqual(turns, n);
+        try t.expectEqual(q.plan.aside - 1, n);
         turned += 1;
     };
     if (how.only) |n| {
-        const one = try q.arena.allocator().dupe(c.Attempt, q.plan.attempts[n..][0..1]);
+        const one = try q.arena.allocator().dupe(c.Attempt, q.plan.attempts[@intCast(@as(isize, @intCast(q.plan.aside)) - 1 + n)..][0..1]);
         one[0].edges = &.{};
         q.plan.attempts = one;
     }
@@ -52,7 +48,7 @@ fn run(a: std.mem.Allocator, sql: []const u8, how: How) !Ran {
         if (i > 0) try t.expectEqualStrings(rows, out.written());
         rows = out.written();
     }
-    return .{ .rows = rows, .turned = turned, .ways = ways };
+    return .{ .rows = rows, .turned = turned, .ways = ways, .aside = q.plan.aside };
 }
 
 /// `h` has 1100 rows, more than a tile, and `m` ten times as many, in 11 row groups. A key of 0 is NULL. Those of `h`
@@ -73,7 +69,7 @@ fn tables(a: std.mem.Allocator, held: usize) ![2]files.Table {
     return .{ .{ .name = "h", .k = hk, .v = hv }, .{ .name = "m", .k = mk, .v = mv } };
 }
 
-const Case = struct { sql: []const u8, turned: usize = 1, proven: bool = true };
+const Case = struct { sql: []const u8, turned: usize = 1, proven: bool = true, aside: ?usize = null };
 
 fn check(a: std.mem.Allocator, all: []const files.Table, case: Case) !void {
     errdefer std.debug.print("{s}\n", .{case.sql});
@@ -83,13 +79,14 @@ fn check(a: std.mem.Allocator, all: []const files.Table, case: Case) !void {
     try t.expectEqual(0, want.turned);
     for ([_]usize{ 1, 3, 16 }) |workers| {
         for ([_]?usize{ null, 8 << 20 }) |memory| {
-            // Once the first two attempts have failed they are gone, and the query can still be run.
+            // Once the attempts in front have failed they are gone, and the query can still be run.
             const got = try run(a, dir.sql, .{ .workers = workers, .memory = memory, .times = 2 });
             try t.expectEqualStrings(want.rows, got.rows);
             try t.expectEqual(case.turned, got.turned);
+            if (case.aside) |aside| try t.expectEqual(aside, got.aside);
         }
         if (case.turned == 0) continue;
-        const alone = run(a, dir.sql, .{ .workers = workers, .only = turns });
+        const alone = run(a, dir.sql, .{ .workers = workers, .only = 0 });
         if (case.proven) try t.expectEqualStrings(want.rows, (try alone).rows) else try t.expectError(error.NotProven, alone);
     }
 }
@@ -240,9 +237,10 @@ test "turned joins: none is tried where that could take much longer than the usu
         // It can leave out left rows by the right keys, whatever a filter on the right side goes by. NOT EXISTS can't.
         .{ .sql = "SELECT h.k FROM $h WHERE " ++ few, .turned = 0 },
         .{ .sql = "SELECT h.k FROM $h WHERE " ++ some, .turned = 0 },
-        .{ .sql = "SELECT h.k FROM $h WHERE NOT " ++ some },
+        // Only a filter on the right side can leave so few rows there that those are held after all.
+        .{ .sql = "SELECT h.k FROM $h WHERE NOT " ++ some, .aside = 2 },
         .{ .sql = "SELECT h.v FROM $h WHERE " ++ outside, .turned = 0 },
-        .{ .sql = "SELECT h.v FROM $h WHERE NOT " ++ outside },
+        .{ .sql = "SELECT h.v FROM $h WHERE NOT " ++ outside, .aside = 1 },
         // The left side is ten times as large. If its last rows are the ones that pass, it is read twice.
         .{ .sql = "SELECT m.k FROM $m WHERE m.v = 7 AND NOT EXISTS (SELECT 1 FROM $h WHERE h.v = m.k AND h.k <> 3)", .turned = 0 },
         .{ .sql = "SELECT m.k, count(h.k) AS n FROM $m LEFT JOIN $h ON h.v = m.k WHERE m.v = 7 GROUP BY m.k", .turned = 0 },
@@ -285,7 +283,7 @@ test "turned joins: the right side is held if its first rows show that few of th
         defer dir.deinit();
         const want = try run(a, dir.sql, .{ .scan_all = true });
         for ([_]usize{ 1, 3 }) |workers| {
-            const got = run(a, dir.sql, .{ .workers = workers, .only = if_few });
+            const got = run(a, dir.sql, .{ .workers = workers, .only = -1 });
             if (few) try t.expectEqualStrings(want.rows, (try got).rows) else try t.expectError(error.NotProven, got);
         }
     }
@@ -307,8 +305,8 @@ test "turned joins: every way to answer believes a footer alike" {
         defer dir.deinit();
         const want = try run(a, dir.sql, .{ .memory = 64 << 20, .claims = &nowhere });
         try t.expectEqual(1, want.turned);
-        for (turns..want.ways) |n| {
-            const got = try run(a, dir.sql, .{ .workers = 3, .memory = 64 << 20, .claims = &nowhere, .only = n });
+        for (0..want.ways - want.aside + 1) |n| {
+            const got = try run(a, dir.sql, .{ .workers = 3, .memory = 64 << 20, .claims = &nowhere, .only = @intCast(n) });
             try t.expectEqualStrings(want.rows, got.rows);
         }
     }

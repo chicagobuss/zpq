@@ -49,8 +49,8 @@ pub const Settings = struct {
     largest_read: bool = false,
     /// The query ends with a grouping, and its groups go to another program before they are finished.
     sends: bool = false,
-    /// Where the plan's first attempts go, `attempts_aside` of them, if a join may be turned round (`Turn`). Without
-    /// such a place none is. Its owner can take it back before the attempt after them, so that they cost that one no
+    /// Where the plan's first attempts go (`Plan.aside`), if a join may be turned round (`Turn`). Without such a place none
+    /// is. Its owner can take it back before the attempt after them, so that they cost that one no
     /// memory.
     aside: ?*std.heap.ArenaAllocator = null,
     /// Parse admission policy; defaults to DuckDB's expression depth limit.
@@ -94,8 +94,6 @@ const fewer_cells = 16 << 20;
 /// Sets for the values of each group are quick as long as the groups themselves stay in a worker's own cache. That is
 /// so with up to about so many different keys in each row group. All together have a few times as many.
 const most_with_sets = 4096;
-/// If joins may be turned round: one that holds the right rows if few of them are left, and one that turns.
-pub const attempts_aside = 2;
 
 pub fn choose(arena: std.mem.Allocator, bound: *const c.Bound, programs: *Programs, settings: Settings) !c.Plan {
     return planFrom(arena, bound, programs, settings, null);
@@ -269,6 +267,7 @@ fn planFrom(
     // All forms of the query leave out the same, so that one can go on where another has handed out rows. What they don't
     // have in common, none of them does. If that isn't about the keys of a table, it is the form that goes.
     var without: usize = 0;
+    var in_front: usize = 0;
     const same_trust = while (true) {
         if (try planned.unlike(&p)) |unlike| {
             const other, const belief = unlike;
@@ -297,13 +296,11 @@ fn planFrom(
                     if (try trust.unlikeInFooters(room.allocator(), programs, one, plain.?) != null) break false;
                 } else true;
                 if (like) {
-                    const its: [attempts_aside]Way = .{
-                        .{ .root = bound.root, .turns = .if_many },
-                        .{ .root = bound.root, .turns = .yes },
-                    };
-                    try planned.ways.insertSlice(arena, 0, &its);
-                    try planned.attempts.insertSlice(arena, 0, &first);
-                    planned.usually += its.len;
+                    const its: [2]Way = .{ .{ .root = bound.root, .turns = .if_many }, .{ .root = bound.root, .turns = .yes } };
+                    try planned.ways.insertSlice(arena, 0, its[its.len - first.len ..]);
+                    try planned.attempts.insertSlice(arena, 0, first);
+                    planned.usually += first.len;
+                    in_front = first.len;
                     break true;
                 }
                 _ = room.reset(.free_all);
@@ -381,7 +378,7 @@ fn planFrom(
         one.edges = edges;
     };
     if (std.debug.runtime_safety) plan_check.check(planned.attempts.items, programs);
-    return .{ .bound = bound, .attempts = planned.attempts.items };
+    return .{ .bound = bound, .attempts = planned.attempts.items, .aside = in_front };
 }
 
 /// An attempt for each way. The first `usually` ones answer the query as it stands, the others its form on pairs.
@@ -490,6 +487,8 @@ const Turn = struct {
     /// left side the held one.
     joins: []const struct { id: c.RelationId, left: []const usize },
     counts: ?@FieldType(@FieldType(c.MarksPlan, "does"), "count"),
+    /// Whether a condition leaves out right rows, so that there may be few of them.
+    few_right: bool,
     /// The steps that are there by now.
     held: c.StepId = undefined,
     after: ?c.Sealed(c.StoredRows) = null,
@@ -673,7 +672,7 @@ const Planner = struct {
     read_again: std.ArrayList(c.StepId) = .empty,
 
     /// The attempts for joins that may be turned round, in `room` alone, or null if there is no memory for it.
-    fn turnedRound(p: *Planner, settings: Settings, room: *std.heap.ArenaAllocator) !?[attempts_aside]c.Attempt {
+    fn turnedRound(p: *Planner, settings: Settings, room: *std.heap.ArenaAllocator) !?[]const c.Attempt {
         const own = p.arena;
         defer p.arena = own;
         p.arena = room.allocator();
@@ -692,14 +691,21 @@ const Planner = struct {
         };
     }
 
-    fn attemptsAside(p: *Planner) ![attempts_aside]c.Attempt {
+    /// One that turns, and before it one that holds the right rows if few of them are left. Where nothing leaves out any,
+    /// that one could only fail.
+    fn attemptsAside(p: *Planner) ![]const c.Attempt {
+        const may_be_few = for (p.turned) |turned| {
+            const turn = turned orelse continue;
+            if (turn.few_right) break true;
+        } else false;
         p.turns = .yes;
         const turned = try p.attempt();
+        if (!may_be_few) return p.arena.dupe(c.Attempt, &.{turned});
         // Like the usual one, but for what it does if there are many rows.
         p.turns = .if_many;
         p.splits = true;
         defer p.splits = false;
-        return .{ try p.attempt(), turned };
+        return p.arena.dupe(c.Attempt, &.{ try p.attempt(), turned });
     }
 
     fn planned(p: *Planner, settings: Settings, quick: []const Way, spare: []const Way) !Planned {
@@ -1468,6 +1474,7 @@ const Planner = struct {
         const marks = relation.does == .join;
         var ids: std.ArrayList(c.RelationId) = .empty;
         var rows: u64 = 0;
+        var few_right = false;
         var at = last;
         while (true) {
             const one = p.relationAt(at);
@@ -1482,6 +1489,7 @@ const Planner = struct {
             const one_key = join.left_keys.len == 1;
             if (join.kind == .semi and (p.leavesOut(one.inputs[1]) or one_key and !try p.liesIn(join, one.inputs))) break;
             rows +|= p.rowsOf(one.inputs[1], .most) orelse break;
+            few_right = few_right or p.leavesOut(one.inputs[1]);
             try ids.append(p.arena, at);
             at = one.inputs[0];
             if (!marks) break;
@@ -1511,7 +1519,7 @@ const Planner = struct {
         const counts = if (marks) null else try p.countOf(relation.does.group, p.relationAt(last).does.join, left.len) orelse return null;
         for (if (counts) |of| of.keys else left) |slot| needed[slot] = true;
         const turn = try p.arena.create(Turn);
-        turn.* = .{ .id = id, .base = at, .needed = needed, .most = most, .joins = joins, .counts = counts };
+        turn.* = .{ .id = id, .base = at, .needed = needed, .most = most, .joins = joins, .counts = counts, .few_right = few_right };
         return turn;
     }
 

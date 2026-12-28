@@ -360,6 +360,8 @@ pub const Bound = struct {
 pub const Plan = struct {
     bound: *const Bound,
     attempts: []const Attempt, // enter at zero, edges point strictly forward
+    /// So many of the first ones turn joins round or would do so, and have memory of their own.
+    aside: usize = 0,
 };
 pub const Attempt = struct {
     /// Step zero already holds the sealed groups of this relation. The caller owns them through the last phase.

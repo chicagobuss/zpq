@@ -53,7 +53,12 @@ fn gather(a: Allocator, column: C.Column, rows: anytype) !C.Column {
     };
     return .{ .valid = present, .data = switch (column.data) {
         .omitted => .omitted,
-        .dictionary => |its| .{ .dictionary = .{ .values = its.values, .codes = try gatherEach(u32, a, its.codes, rows), .id = its.id } },
+        .dictionary => |its| .{ .dictionary = .{
+            .values = its.values,
+            .codes = try gatherEach(u32, a, its.codes, rows),
+            .id = its.id,
+            .whole = its.whole,
+        } },
         inline else => |values, lane| @unionInit(
             @FieldType(C.Column, "data"),
             @tagName(lane),
@@ -555,6 +560,7 @@ fn fetchBeside(
             .values = its.values,
             .codes = try inLanes(u32, a, its.codes, len, lanes, rows),
             .id = its.id,
+            .whole = its.whole,
         } },
         inline else => |values, tag| @unionInit(
             @FieldType(C.Column, "data"),

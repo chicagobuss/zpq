@@ -837,6 +837,7 @@ pub const Tiles = struct {
                         .values = d.values,
                         .codes = d.codes[s.from..s.to],
                         .id = d.id,
+                        .whole = d.whole,
                     } },
                     inline else => |values, lane| @unionInit(
                         @FieldType(C.Column, "data"),
@@ -1059,6 +1060,7 @@ pub const Tiles = struct {
             const settled = g.meta.settledSchema(cm.leaf) orelse return error.BadMetadata;
             const own = g.meta.storedSchema(cm.leaf) orelse return error.BadMetadata;
             col.null_type = own.element.isNullType();
+            col.whole_dict = cm.encoding_stats == null or likely(&cm);
             if (slot.wants == .value) {
                 col.cast = try .init(&own.element, &settled);
                 col.texts = col.cast.lane == .bytes and !col.null_type;
@@ -1278,6 +1280,8 @@ const Column = struct {
     behind: usize = 0,
     /// The chunk's one dictionary in the column's lane.
     dictionary: ?C.Plain = null,
+    /// Whether the chunk's dictionary is likely to cover every page of the segment.
+    whole_dict: bool = true,
     /// An entry of it has no place in that lane, so only what rows have is converted.
     by_row: bool = false,
 
@@ -1330,6 +1334,7 @@ const Column = struct {
                     .values = col.dictionary.?,
                     .codes = codes.?,
                     .id = segment,
+                    .whole = col.whole_dict,
                 } } };
             },
         }

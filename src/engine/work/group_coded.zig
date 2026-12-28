@@ -113,6 +113,14 @@ const Coded = union(enum) {
         };
     }
 
+    /// Whether this dictionary is expected to cover the rest of the segment.
+    fn whole(coded: Coded) bool {
+        return switch (coded) {
+            .dictionary => |codes| codes.dictionary.whole,
+            .integers => true,
+        };
+    }
+
     /// How many codes there are.
     fn len(coded: Coded) usize {
         return switch (coded) {
@@ -203,6 +211,8 @@ pub const Codes = struct {
     const Known = struct {
         /// The key in this tile.
         codes: Coded = undefined,
+        /// Whether this dictionary is expected to cover the rest of the segment.
+        whole: bool = true,
         /// The last integers that were codes themselves. The next segment begins with these if its own are among them.
         window: ?Window = null,
         /// By code and with NULL as the last one: the number plus one, or zero if none is known yet.
@@ -275,13 +285,18 @@ pub const Codes = struct {
     /// the dictionary of an earlier one says nothing of the rows to come.
     pub fn pays(codes: *const Codes, now: bool, groups: usize) bool {
         const all = codes.coming;
-        if (codes.numbers.len == 0)
+        if (codes.numbers.len == 0) {
+            if (now and !codes.known[0].whole) return false;
             return codes.asked < codes.seen / 4 or now and codes.known[0].by_code.len < all.alike / 4;
+        }
         if (codes.grid.len > 0) return groups / 3 < codes.seen / 4 or codes.grid.len / 3 < all.rows / 4;
         // There is a grid once enough rows have come, with places for all values that the keys have codes for.
         if (!now or codes.no_grid) return false;
         var places: usize = 1;
-        for (codes.known[0..codes.numbers.len]) |known| places *|= known.by_code.len;
+        for (codes.known[0..codes.numbers.len]) |known| {
+            if (!known.whole) return false;
+            places *|= known.by_code.len;
+        }
         return places <= codes.most and places / 3 < all.rows / 4;
     }
 
@@ -297,6 +312,7 @@ pub const Codes = struct {
             // What a new dictionary may have if nobody knows whether the next tile has it too.
             const fresh = @max(input.len, rows.block);
             known.codes = try Coded.of(key, input, known, if (by.len == 1) fresh else 0) orelse return false;
+            known.whole = known.codes.whole();
             const id = known.codes.id();
             known.again = if (id != null and known.dictionary != null)
                 known.dictionary.?.segment == input.segment and std.meta.eql(known.dictionary.?.id, id.?)
@@ -305,7 +321,7 @@ pub const Codes = struct {
             again = again and known.again;
             if (known.again) continue;
             const n = 1 + known.codes.len();
-            const worth = if (id == null) fresh else codes.most;
+            const worth = if (id == null or !known.codes.whole()) fresh else codes.most;
             const counts = codes.only_counts and by.len == 1;
             if (n > @min(if (codes.together or counts) codes.most / 3 else codes.most, worth)) return false;
             if (counts) codes.settle(own);

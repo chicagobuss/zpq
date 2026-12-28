@@ -494,6 +494,9 @@ test "codes are worth many groups only while most rows are found by them, or wil
         try t.expectEqual(asked < 250, codes.pays(false, 1));
         codes.known[0].by_code = &.{};
         try t.expectEqual(asked < 250, codes.pays(false, 1));
+        codes.known[0].by_code = places[0..values];
+        codes.known[0].whole = false;
+        try t.expect(!codes.pays(true, 1));
     }
     // Of a grid: most of its places have a group already, or there are enough rows for all of them.
     var numbers: [2]@typeInfo(@FieldType(Codes, "numbers")).pointer.child = undefined;
@@ -536,6 +539,9 @@ test "codes are worth many groups only while most rows are found by them, or wil
         try t.expectEqual(want, codes.pays(true, 1));
         // The last codes say nothing of rows without any, nor of a grid that won't come.
         try t.expect(!codes.pays(false, 1));
+        codes.known[0].whole = false;
+        try t.expect(!codes.pays(true, 1));
+        codes.known[0].whole = true;
         codes.no_grid = true;
         try t.expect(!codes.pays(true, 1));
     }

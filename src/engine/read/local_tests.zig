@@ -466,3 +466,24 @@ test "engine read: a text column keeps codes, then plain texts in the same row g
     try t.expect(saw_plain);
     try t.expectEqual(@as(usize, 28_192), at);
 }
+
+test "engine read: a chunk with PLAIN fallback pages marks its dictionary not whole" {
+    const src = C.Source{ .name = "ci/fixtures/parquet/dictionary_fallback.parquet", .schema = &.{} };
+    const small: C.Lease = .{ .allocator = t.allocator, .bytes = 16 << 20, .rows = 512 };
+    const r = try read.open(null, small, src, .{ .source = .of(0), .columns = &.{.of(1)}, .mode = .codes }, 1, &.{}, none, .{});
+    defer r.deinit();
+    defer r.close();
+    // Row group 0 has RLE_DICTIONARY followed by PLAIN fallback pages; row group 1 is all RLE_DICTIONARY.
+    for ([_]bool{ false, true }, 0..) |expect_whole, seg| {
+        try t.expect(try r.segment(0, seg));
+        var saw_dict = false;
+        while (try r.nextTile(0, .{})) |step| {
+            const col = step.offer.tile.columns[0];
+            if (col.data == .dictionary) {
+                try t.expectEqual(expect_whole, col.data.dictionary.whole);
+                saw_dict = true;
+            }
+        }
+        try t.expect(saw_dict);
+    }
+}

@@ -1476,6 +1476,9 @@ pub const Dictionary = struct {
     /// Within this pinned source and column only. Null scopes the dictionary
     /// to one offer. Never identify a dictionary by a recycled buffer address.
     id: ?u64 = null,
+    /// Whether this dictionary is expected to cover the rest of the segment.
+    /// False for chunks whose encoding_stats show PLAIN fallback pages.
+    whole: bool = true,
 };
 /// The bits of a column or a tile, one for each lane. No bits at all means that every one is set.
 pub fn isSet(bits: []const u64, lane: usize) bool {

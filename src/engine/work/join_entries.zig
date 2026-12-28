@@ -177,6 +177,7 @@ pub const Entries = struct {
                     // These are other values than the key's, and the held rows themselves go by 0 as long as this isn't
                     // worth it. So the last name there is has none after it.
                     .id = if (codes.dictionary.id) |id| std.math.add(u64, id, 1) catch null else null,
+                    .whole = codes.dictionary.whole,
                 },
             },
         };

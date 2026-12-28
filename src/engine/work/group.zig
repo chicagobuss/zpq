@@ -555,8 +555,9 @@ const Group = struct {
         had: u64 = 0,
         /// The same with those that a filter left out.
         read: u64 = 0,
-        /// If `GroupPlan.few`: that it has more groups than it keeps to itself, and it is worth it.
-        goes_on: bool = false,
+        /// If `GroupPlan.few`: how it was judged the last time it was decided to go on. When `.all`, a later PLAIN tile or
+        /// a coded tile for which `pays` turns false asks once more by `.first`.
+        judged: ?Judged = null,
         /// How many rows it had read when it had so many groups, each time these were twice as many as the last time. The
         /// last two of those.
         doubled: [2]struct { read: u64 = 0, made: u64 = 0 } = @splat(.{}),
@@ -1088,7 +1089,7 @@ const Group = struct {
                     s.sizes.own;
                 // What a row brings goes to groups all over the memory, codes or not, and to read one key again takes less
                 // than that. Several keys take more, and rows that are only counted go to the place of their code.
-                const judged: Judged = if (by_codes and (by.len > 1 or w.codes.?.only_counts)) .all else .first;
+                const judged: Judged = if (by_code and by_codes and (by.len > 1 or w.codes.?.only_counts)) .all else .first;
                 if (w.shouldReadTwice(@min(most, s.sizes.own), w.read -| (input.len - from), judged))
                     return .{ .flow = .{ .not_proven = .proof } };
                 if (w.own.size() <= most) continue;
@@ -1119,17 +1120,19 @@ const Group = struct {
         }
 
         /// Whether to read all rows twice, and make only the groups that are wanted, takes less than to go on. The more
-        /// groups the rows make, the sooner it does, and they have to fit into the memory. This is asked once, when there
-        /// are more than `most`, as many as the worker keeps to itself: after that, what has been done is worth too much.
-        /// Their texts count too, since they are made for nothing if it begins again. `read`: how many rows made these.
+        /// groups the rows make, the sooner it does, and they have to fit into the memory. This is asked at most twice,
+        /// when there are more than `most`, as many as the worker keeps to itself: once if judged by `.all` while tiles
+        /// come by codes that pay, and once more by `.first` if a chunk falls back to PLAIN or `pays` turns false. Once
+        /// judged by `.first`, it is not asked again, since what has been done is worth too much. Their texts count too,
+        /// since they are made for nothing if it begins again. `read`: how many rows made these.
         fn shouldReadTwice(w: *Worker, most: usize, read: u64, judged: Judged) bool {
             const s = w.shared;
             const few = s.plan.few orelse return false;
-            if (w.goes_on) return false;
+            if (w.judged) |last| if (last == .first or judged == .all) return false;
             const groups: u64 = w.own.len();
             if (groups >= 2 * w.doubled[1].made) w.doubled = .{ w.doubled[1], .{ .read = read, .made = groups } };
             if (w.own.size() + w.own.texts.bytes <= most) return false;
-            w.goes_on = true;
+            w.judged = judged;
             const all = if (s.plan.size) |size| size.rows else std.math.maxInt(u64);
             if (all <= few.rows) return false;
             const made = groups *| s.layout.mostBytes() +| w.own.texts.bytes;

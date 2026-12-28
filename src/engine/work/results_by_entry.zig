@@ -199,6 +199,7 @@ pub const Results = struct {
                     .codes = codes,
                     // Whoever remembers something by the name has seen all values, so none may change after that.
                     .id = if (s.left == 0) dictionary.id else null,
+                    .whole = dictionary.whole,
                 },
             },
         };

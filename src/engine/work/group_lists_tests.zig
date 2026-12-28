@@ -1491,3 +1491,94 @@ test "frequent keys below a quarter keep their own bitmaps while DISTINCT values
         }
     }
 }
+
+test "a chunk that begins coded and falls back to plain is judged again for reading twice" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const step: c.Step = .{
+        .relation = .of(0),
+        .inputs = &.{},
+        .schema = &.{ fields[0], answers[0] },
+        .op = .{ .group = .{
+            .keys = &.{.of(0)},
+            .totals = &.{.{ .keep = .count }},
+            .order = .told,
+            .loop = .coded,
+            .few = .{ .rows = 0, .total = 0, .wanted = 5, .alone = true },
+            .size = .{ .rows = 200_000, .segments = 1 },
+        } },
+    };
+    const sizes: group.Sizes = .{
+        .own = 16 << 10,
+        .lists = waitingLists(32, 1 << 30),
+        .cache = 32 << 10,
+        .look = 512,
+    };
+    // 1,000 keys fed in 256-row tiles: `doubled` records (256, ~226) before `own` (16 KiB) is crossed on tile 2
+    // (~536 groups), so `groupsIn` sees the 1,000-key ceiling under `.all` while `.first` extrapolates past `read_again`.
+    const tile_len = 256;
+    const tiles = 16;
+    const n_dict = tile_len * tiles;
+    const dict_vals = try a.alloc(i64, 1000);
+    for (dict_vals, 0..) |*x, i| x.* = @intCast(i);
+    const codes = try a.alloc(u32, n_dict);
+    var prng: std.Random.DefaultPrng = .init(7);
+    for (codes) |*code| code.* = prng.random().uintLessThan(u32, 1000);
+    const plain = try a.alloc(i64, 512);
+    for (plain, 0..) |*x, i| x.* = @intCast(10_000 + i * 100);
+
+    // 1. Marked partial (`whole = false`): judged under `.first` as soon as `own` is crossed, instead of `.all`.
+    {
+        const running = try group.startWith(step, &.{}, .{ .allocator = t.allocator, .bytes = 64 << 20 }, 1, evaluator, sizes);
+        defer running.deinit(running.ctx);
+        const worker = running.worker(running.ctx, 0);
+        var stopped = false;
+        for (0..tiles) |i| {
+            const r = try worker.tile(worker.ctx, .{
+                .columns = &.{.{ .data = .{ .dictionary = .{
+                    .codes = codes[i * tile_len ..][0..tile_len],
+                    .values = .{ .int = dict_vals },
+                    .id = 1,
+                    .whole = false,
+                } } }},
+                .len = tile_len,
+                .segment = 0,
+                .first = i * tile_len,
+            });
+            if (std.meta.eql(r.flow, .{ .not_proven = .proof })) {
+                stopped = true;
+                break;
+            }
+        }
+        try t.expect(stopped);
+    }
+
+    // 2. Unmarked (`whole = true`, e.g. missing encoding_stats): coded tiles go on under `.all`, then the first PLAIN
+    // fallback tile triggers re-evaluation under `.first`.
+    {
+        const running = try group.startWith(step, &.{}, .{ .allocator = t.allocator, .bytes = 64 << 20 }, 1, evaluator, sizes);
+        defer running.deinit(running.ctx);
+        const worker = running.worker(running.ctx, 0);
+        for (0..tiles) |i| {
+            const r = try worker.tile(worker.ctx, .{
+                .columns = &.{.{ .data = .{ .dictionary = .{
+                    .codes = codes[i * tile_len ..][0..tile_len],
+                    .values = .{ .int = dict_vals },
+                    .id = 1,
+                } } }},
+                .len = tile_len,
+                .segment = 0,
+                .first = i * tile_len,
+            });
+            try t.expectEqual(@as(@TypeOf(r.flow), .next), r.flow);
+        }
+        const r1 = try worker.tile(worker.ctx, .{
+            .columns = &.{.{ .data = .{ .int = plain } }},
+            .len = plain.len,
+            .segment = 0,
+            .first = n_dict,
+        });
+        try t.expectEqual(@as(@TypeOf(r1.flow), .{ .not_proven = .proof }), r1.flow);
+    }
+}

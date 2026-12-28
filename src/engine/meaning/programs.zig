@@ -2266,7 +2266,12 @@ fn coerceColumn(
         const d = col.data.dictionary;
         const plain_vals = try coercePlain(a, d.values, &.{}, &.{}, from, to, beyond);
         // The same values and types give the same dictionary, so it keeps its id.
-        return .{ .valid = col.valid, .data = .{ .dictionary = .{ .values = plain_vals, .codes = d.codes, .id = d.id } } };
+        return .{ .valid = col.valid, .data = .{ .dictionary = .{
+            .values = plain_vals,
+            .codes = d.codes,
+            .id = d.id,
+            .whole = d.whole,
+        } } };
     }
     const src_plain: c.Plain = switch (col.data) {
         .boolean => |v| .{ .boolean = v },

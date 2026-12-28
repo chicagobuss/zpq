@@ -762,6 +762,7 @@ pub fn pick(alloc: Allocator, column: C.Column, lanes: []const u32) !C.Column {
             .values = its.values,
             .codes = try pickEach(u32, alloc, its.codes, lanes),
             .id = its.id,
+            .whole = its.whole,
         } },
         inline else => |values, lane| @unionInit(
             @FieldType(C.Column, "data"),

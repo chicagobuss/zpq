@@ -2422,7 +2422,10 @@ const Group = struct {
         if (each *| s.workers.len > s.lease.bytes / 3) return null;
         const pieces = std.math.ceilPowerOfTwo(u64, long / s.valuesInCache() + 1) catch return null;
         const most: usize = @intCast(std.math.clamp(pieces, least_pieces, 1024));
-        return .{ .plan = Lists.planned(form, @intCast(each), least_pieces, most) orelse return null, .all = all };
+        var plan = Lists.planned(form, @intCast(each), least_pieces, most) orelse return null;
+        // All workers get memory for these at the same time. Large pages only help if there are enough free ones.
+        plan.coming = bytes;
+        return .{ .plan = plan, .all = all };
     }
 
     /// The rows that the workers have counted in one list.

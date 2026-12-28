@@ -83,7 +83,7 @@ python3 tools/joins_suite/differential.py --zpq zig-out/bin/zpq --seeds 1-12 --q
 
 `late`, `types`, `fails` and `held` run at 1, 2, 4 and 16 workers and `ors` at 1 and 4, the last three with `--scan-all`
 too. If the answer, its order or the error changes with that, the outcome is `wrong`. So it is if the plan of a `held`
-query holds the right side alone. Every third query of any shape also runs with `--max-memory` 16MB and 32MB, and
-with `--explain` there. It may be refused, but not answered differently.
+query without EXISTS holds the right side alone. Every third query of any shape also runs with `--max-memory` 16MB and
+32MB, and with `--explain` there. It may be refused, but not answered differently.
 
 Tables go under `--dir`, or `$ZPQ_TEST_PARQUET_DIR/joins-differential` when that isn't given. They are removed afterwards unless you pass `--keep`. The last line is the score, and above it is a table of classes by shape.

@@ -285,11 +285,12 @@ fn planFrom(
         } else {
             const room = aside orelse break true;
             aside = null;
-            if (try p.turnedRound(settings, room)) |first| {
-                // Where memory is so short that all attempts read something again, there is none to compare them with.
-                const like = if (planned.usual(&p)) |usually| for (first) |one| {
-                    if (try trust.unlikeInFooters(room.allocator(), programs, one, usually) != null) break false;
-                } else true else false;
+            // Where memory is so short that all attempts read something again, there is none to compare them with.
+            const plain = planned.usual(&p);
+            if (plain != null and !Planner.stopsEarly(plain.?)) if (try p.turnedRound(settings, room)) |first| {
+                const like = for (first) |one| {
+                    if (try trust.unlikeInFooters(room.allocator(), programs, one, plain.?) != null) break false;
+                } else true;
                 if (like) {
                     const its: [attempts_aside]Way = .{
                         .{ .root = bound.root, .turns = .if_many },
@@ -301,7 +302,7 @@ fn planFrom(
                     break true;
                 }
                 _ = room.reset(.free_all);
-            }
+            };
             @memset(p.turned, null);
         }
         planned = try p.planned(settings, quick.items[without..], spare.items[without..]);
@@ -473,6 +474,10 @@ const Turn = struct {
 
     /// So many times as many rows the right sides have to have, by their files, or it isn't worth it.
     const least_times = 2;
+    /// And no more than so many times as many rows as they have may be read for the left side. If most of those that pass
+    /// come at the very end, all of it has been read in vain. With five times as many that takes about as long as is
+    /// saved if few pass.
+    const most_times = 5;
     /// If a filter leaves no more than one of so many right rows, they are few enough to be held.
     const few_of = 32;
 
@@ -1359,12 +1364,18 @@ const Planner = struct {
     /// Find the joins that can be turned round, the outermost ones first. False if there are none.
     fn findTurns(p: *Planner) !bool {
         const failing = try unseen.failing(p.arena, p.programs, p.bound);
+        // How many rows the files have that a relation is made of. Its inputs come before it.
+        const read_rows = try p.arena.alloc(u64, p.turned.len);
+        for (read_rows, p.bound.relations, 0..) |*rows, relation, i| {
+            rows.* = if (relation.does == .source) p.rowsOf(.of(i), .all) orelse 0 else 0;
+            for (relation.inputs) |input| rows.* +|= read_rows[input.index()];
+        }
         var found = false;
         var at = p.turned.len;
         while (at > 0) {
             at -= 1;
             if (p.readers[at] == 0 or p.turned[at] != null) continue;
-            const turn = try p.turnOf(.of(at), failing) orelse continue;
+            const turn = try p.turnOf(.of(at), failing, read_rows) orelse continue;
             p.turned[at] = turn;
             for (turn.joins) |one| p.turned[one.id.index()] = turn;
             found = true;
@@ -1374,7 +1385,7 @@ const Planner = struct {
 
     /// How joins are turned round so that relation `id` comes out. Null if it isn't made by one that can be. EXISTS
     /// that asks for no more than a key holds hardly anything as it is.
-    fn turnOf(p: *Planner, id: c.RelationId, failing: []const bool) !?*Turn {
+    fn turnOf(p: *Planner, id: c.RelationId, failing: []const bool, read_rows: []const u64) !?*Turn {
         const relation = p.relationAt(id);
         const last = switch (relation.does) {
             .join => id,
@@ -1393,6 +1404,8 @@ const Planner = struct {
             const fits = if (marks) (join.kind == .semi or join.kind == .anti) and join.residual != null else join.kind == .left;
             if (!fits or p.programs.joinCanFail(join)) break;
             if (ids.items.len > 0 and (p.readers[at.index()] != 1 or !p.sameKeys(ids.getLast(), at))) break;
+            // The usual way would read less of the left side by the right keys.
+            if (join.kind == .semi and join.left_keys.len == 1 and !try p.liesIn(join, one.inputs)) break;
             rows +|= p.rowsOf(one.inputs[1], .most) orelse break;
             try ids.append(p.arena, at);
             at = one.inputs[0];
@@ -1404,6 +1417,7 @@ const Planner = struct {
         const most = rows / Turn.least_times;
         if (ids.items.len == 0 or most == 0) return null;
         if (p.rowsOf(at, .most)) |held| if (held > most and !p.leavesOut(at)) return null;
+        if (read_rows[at.index()] > rows *| Turn.most_times) return null;
         std.mem.reverse(c.RelationId, ids.items);
 
         const needed = try p.arena.alloc(bool, p.relationAt(at).schema.len);
@@ -1424,6 +1438,23 @@ const Planner = struct {
         const turn = try p.arena.create(Turn);
         turn.* = .{ .id = id, .base = at, .needed = needed, .most = most, .joins = joins, .counts = counts };
         return turn;
+    }
+
+    /// Whether the only left key lies between the least and the largest right one, by the footers.
+    fn liesIn(p: *const Planner, join: c.Join, sides: []const c.RelationId) !bool {
+        const left, _ = try p.boundsOf(sides[0], join.left_keys[0]) orelse return false;
+        const right, _ = try p.boundsOf(sides[1], join.right_keys[0]) orelse return false;
+        return right.lo <= left.lo and left.hi <= right.hi;
+    }
+
+    /// Between which values a key lies that is a source's whole number, and how many rows that source has.
+    fn boundsOf(p: *const Planner, id: c.RelationId, key_id: c.ProgramId) !?struct { c.KeysPlan.Span, u64 } {
+        const key = p.programs.of(key_id);
+        if (key.does != .column or key.field.lane() != .int) return null;
+        const place = p.origin(id, key.does.column) orelse return null;
+        const own = place.slot.physical() orelse return null;
+        const facts = p.sourceAt(p.relationAt(place.relation).does.source.id).facts orelse return null;
+        return .{ (try facts.column(own.id)).bounds orelse return null, facts.rows orelse 0 };
     }
 
     fn heldOf(arena: std.mem.Allocator, left: []const usize, out: []const usize) ![]usize {
@@ -1540,15 +1571,10 @@ const Planner = struct {
     /// rows a condition leaves isn't known by now, so the keys themselves may well take less.
     fn spanOf(p: *const Planner, id: c.RelationId, keys: []const c.ProgramId) !?c.KeysPlan.Span {
         if (p.scan_all or keys.len != 1) return null;
-        const key = p.programs.of(keys[0]);
-        if (key.does != .column or key.field.lane() != .int) return null;
-        const place = p.origin(id, key.does.column) orelse return null;
-        const from = place.slot.physical() orelse return null;
-        const facts = p.sourceAt(p.relationAt(place.relation).does.source.id).facts orelse return null;
-        const span = (try facts.column(from.id)).bounds orelse return null;
+        const span, const rows = try p.boundsOf(id, keys[0]) orelse return null;
         if (span.lo > span.hi) return null;
         const bytes = @as(u64, @bitCast(span.hi -% span.lo)) / 8;
-        return if (bytes <= @max(1 << 20, facts.rows orelse 0)) span else null;
+        return if (bytes <= @max(1 << 20, rows)) span else null;
     }
 
     fn arm(p: *Planner, from: c.StepId) ![]Draft {
@@ -3342,6 +3368,13 @@ const Planner = struct {
                 .first_tile = !(keeps_all or p.sourceAt(plan.source).remote),
             };
         }
+    }
+
+    /// Whether an attempt may be through before it has read a table to its end.
+    fn stopsEarly(one: c.Attempt) bool {
+        return for (one.steps) |its| {
+            if (its.op == .read and (its.op.read.wanted != null or its.op.read.best_first != null)) break true;
+        } else false;
     }
 
     /// Whether every row that the read of an arm finds goes on to the arm's keeper.

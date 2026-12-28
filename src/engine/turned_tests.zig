@@ -198,6 +198,27 @@ test "turned joins: there is a plan where memory is too short to keep a table th
     }
 }
 
+test "turned joins: none is tried where that could take much longer than the usual way" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const all = try tables(a, 1100);
+    const there = "EXISTS (SELECT 1 FROM $m WHERE m.k = h.k AND m.v <> h.k)";
+    const outside = "EXISTS (SELECT 1 FROM $m WHERE m.v = h.k AND m.k <> h.v)";
+    for ([_]Case{
+        // The usual way ends after a few rows.
+        .{ .sql = "SELECT h.v FROM $h WHERE " ++ there ++ " LIMIT 3", .turned = 0 },
+        .{ .sql = "SELECT h.v FROM $h WHERE NOT " ++ there ++ " LIMIT 3", .turned = 0 },
+        .{ .sql = "SELECT count(*) AS n FROM (SELECT h.v FROM $h WHERE NOT " ++ there ++ " LIMIT 3) x", .turned = 0 },
+        // It leaves out left rows by the right keys. NOT EXISTS can't.
+        .{ .sql = "SELECT h.v FROM $h WHERE " ++ outside, .turned = 0 },
+        .{ .sql = "SELECT h.v FROM $h WHERE NOT " ++ outside },
+        // The left side is ten times as large. If its last rows are the ones that pass, it is read twice.
+        .{ .sql = "SELECT m.k FROM $m WHERE m.v = 7 AND NOT EXISTS (SELECT 1 FROM $h WHERE h.v = m.k AND h.k <> 3)", .turned = 0 },
+        .{ .sql = "SELECT m.k, count(h.k) AS n FROM $m LEFT JOIN $h ON h.v = m.k WHERE m.v = 7 GROUP BY m.k", .turned = 0 },
+    }) |case| try check(a, &all, case);
+}
+
 test "turned joins: with one row too many on the left the right side is held after all" {
     // Without a filter that would be known beforehand.
     var arena: std.heap.ArenaAllocator = .init(t.allocator);

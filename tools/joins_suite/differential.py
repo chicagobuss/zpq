@@ -30,8 +30,8 @@ Shapes (pick with --shapes; default all):
 
 `late`, `types`, `fails` and `held` run at 1, 2, 4 and 16 workers and `ors` at 1 and 4, the last three with --scan-all
 too. All have to say the same, in the same order, be it an answer or an error, also where DuckDB refuses the query. And
-`held` has to have such a plan. Every third query of any shape also runs with 16 and 32 MB, with --explain too.
-It may be refused there, and nothing else.
+`held` has to have such a plan, unless it has an EXISTS. Every third query of any shape also runs with 16 and 32 MB, with
+--explain too. It may be refused there, and nothing else.
 
 Usage:
   python3 tools/joins_suite/differential.py --zpq zig-out/bin/zpq [--duckdb PATH] [--seeds 1-12] [--queries 40]
@@ -566,15 +566,19 @@ def main():
                     fails.append(dict(q, seed=seed, cls=why[0], detail=why[1]))
                     print(f"{why[0].upper():6} {q['id']} {why[1]}\n  {q['sql']}", flush=True)
                     continue
+            # With a LIMIT and no order zpq takes the first rows of the file, and DuckDB any.
+            bare = q['sql'].startswith('SELECT h.id') and 'ORDER BY' not in q['sql']
+            first = q['sql'].replace(' LIMIT ', ' ORDER BY h.id LIMIT ') if bare else q['sql']
             # DuckDB joins the tables of `few` by the tenant alone at times, and that makes many rows.
-            d = common.run_duckdb(args.duckdb, q['sql'], timeout=args.timeout, memory='1GB' if q['shape'] == 'few' else '8GB')
+            d = common.run_duckdb(args.duckdb, first, timeout=args.timeout, memory='1GB' if q['shape'] == 'few' else '8GB')
             if q['shape'] in JOBS:   # an answer must not go by the number of workers, nor may whether there is one
                 said = {j: (z['rc'], z['out'], common.first_line(z['err'])) for j in JOBS[q['shape']]
                         for z in [common.run_zpq(args.zpq, q['sql'], threads=j, timeout=args.timeout)]}
                 if q['shape'] in ('fails', 'ors', 'held'):
                     z = common.run_zpq(args.zpq, q['sql'], timeout=args.timeout, extra=['--scan-all'])
                     said['--scan-all'] = (z['rc'], z['out'], common.first_line(z['err']))
-                if q['shape'] in PLANS:
+                # An EXISTS only has it if the left keys lie within the right ones, by the footers.
+                if q['shape'] in PLANS and q['sql'].count('EXISTS') == q['sql'].count('NOT EXISTS'):
                     z = common.run_cmd([args.zpq, 'query', '--explain', '--query', q['sql']])
                     if not re.search(PLANS[q['shape']], z['out']):
                         said['plan'] = None

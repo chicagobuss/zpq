@@ -27,9 +27,11 @@ Shapes (pick with --shapes; default all):
   few          lines, orders and customers, all with the tenant they belong to (a text, a small or a wide number, or two
                keys), in files of several kinds, also as CTEs with DISTINCT, IN, GROUP BY and window functions: the
                customers have to be joined after the orders
+  asks         three to five tables, most of them joined by the same key, some with a filter: a table can be asked which
+               rows of another one are needed at all, whichever comes first
 
-`late`, `types`, `fails` and `held` run at 1, 2, 4 and 16 workers and `ors` at 1 and 4, the last three with --scan-all
-too. All have to say the same, in the same order, be it an answer or an error, also where DuckDB refuses the query. And
+`late`, `types`, `fails` and `held` run at 1, 2, 4 and 16 workers and `ors` and `asks` at 1 and 4, the last four with
+--scan-all too, unless rows of `asks` come in no order. All have to say the same, in the same order, be it an answer or an error, also where DuckDB refuses the query. And
 `held` has to have such a plan, unless it has an EXISTS or a left table of more than 9000 rows. Every third query of any
 shape also runs with 16 and 32 MB, with --explain too. It may be refused there, and nothing else.
 
@@ -50,9 +52,9 @@ STRS = ['', 'a', 'A', 'ab', 'abc', 'abd', 'a ', ' a', 'key', 'key0', 'key00', 'k
         'ключ', 'ключи', '日本', '日本語', 'ß', 'ss', 'é', 'é', 'emoji😀', 'emoji😀😀']  # é and é: NFC vs NFD
 SHAPES = ['inner', 'star', 'snow', 'left', 'semi', 'semidup', 'anti', 'derived', 'nullpay', 'strkey', 'composite',
           'self', 'rows', 'exists', 'globfk', 'late', 'types',
-          'fails', 'ors', 'held', 'few']
+          'fails', 'ors', 'held', 'few', 'asks']
 JOBS = {'late': [1, 2, 4, 16], 'types': [1, 2, 4, 16], 'fails': [1, 2, 4, 16], 'ors': [1, 4],
-        'held': [1, 2, 4, 16], 'few': [1, 4]}
+        'held': [1, 2, 4, 16], 'few': [1, 4], 'asks': [1, 4]}
 # What --explain has to say.
 PLANS = {'held': r'with what comes by', 'few': r'(?s)inner join on [^"]*\border_u?id = u?id\b.*inner join on [^"]*\bcustomer_u?id = u?id\b'}
 MET = 40000  # rows on the right in `held`: up to half as many can be held
@@ -415,6 +417,24 @@ def queries(seed, p, T, count, shapes):
             key = r.choice(['d.pk', 'd.pk', 'd.pk + 0 // (d.w - 6)'])
             sql = (f"SELECT {what} FROM {F} f {kind()} {D} d ON f.fk = {key} {kind()} {S} s ON {r.choice(['f.fk2', 'd.nk'])} = s.pk3 "
                    f"WHERE {r.choice(['', 'f.q <> 5 AND '])}({ors}){tail}")
+        elif shape == 'asks':
+            about = {'d': (D, 'pk', ['d.grp = 1', 'd.w < 9', 'd.pn > 5']), 's': (S, 'pk3', ['s.g3 < 2', "s.nm3 LIKE 'z1%'"]),
+                     'u': (DU, 'dpk', ['u.dg = 1']), 'e': (E, 'eid', ['e.egrp <> 2', 'e.esal > 60'])}
+            frm, by, names = f'{F} f', ['f.fk', 'f.fk', 'f.fk', 'f.fk2'], r.sample(sorted(about), r.randint(2, 4))
+            for t in names:
+                file, key, filters = about[t]
+                own = f"{t}.{key}{r.choice(['', '', '', '', ' + 0'])}"
+                more = r.choice(['', '', '', '', f' AND {t}.{key} <> f.ek'])
+                only = r.choice(['', '', 'inside', 'above'])
+                if only == 'inside': file = f'(SELECT * FROM {file} {t} WHERE {r.choice(filters)})'
+                if only == 'above': w.append(r.choice(filters))
+                frm += f" {r.choice(['JOIN'] * 5 + ['LEFT JOIN'])} {file} {t} ON {r.choice(by)} = {own}{more}"
+                by += [f'{t}.{key}'] + {'d': ['d.nk'], 'e': ['e.boss']}.get(t, [])
+            keys = ', '.join(f'{t}.{about[t][1]}' for t in names)
+            what, tail = r.choice([('count(*) AS n, sum(f.v) AS sv, min(f.id) AS lo', ''), (f'f.id, {keys}', ''),
+                                   (f'f.id, {keys}', f' ORDER BY f.id, {keys} LIMIT {lim()}'),
+                                   (f'{names[0]}.{about[names[0]][1]} AS k, count(*) AS n', ' GROUP BY 1 ORDER BY 1 NULLS FIRST')])
+            sql = f'SELECT {what} FROM {frm}{wh()}{tail}'
         elif shape == 'few':
             L, O, C = (f"'{T}/{t}.parquet'" for t in ('lines', 'orders', 'customers'))
             ks = r.choice([['tenant'], ['tenant'], ['wide'], ['small'], ['tenant', 'state'], ['wide', 'wider'], ['tenant', 'wider']])
@@ -574,7 +594,7 @@ def main():
             if q['shape'] in JOBS:   # an answer must not go by the number of workers, nor may whether there is one
                 said = {j: (z['rc'], z['out'], common.first_line(z['err'])) for j in JOBS[q['shape']]
                         for z in [common.run_zpq(args.zpq, q['sql'], threads=j, timeout=args.timeout)]}
-                if q['shape'] in ('fails', 'ors', 'held'):
+                if q['shape'] in ('fails', 'ors', 'held') or q['shape'] == 'asks' and not q['sql'].startswith('SELECT f.id'):
                     z = common.run_zpq(args.zpq, q['sql'], timeout=args.timeout, extra=['--scan-all'])
                     said['--scan-all'] = (z['rc'], z['out'], common.first_line(z['err']))
                 # An EXISTS only has it if the left keys lie within the right ones, by the footers. And there may not be too

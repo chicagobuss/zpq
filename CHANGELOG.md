@@ -3,7 +3,8 @@
 ## 0.7.1 — unreleased
 
 - Joins of three or more tables can take less time and much less memory: zpq no longer holds the rows of one table that
-  another table in the join is about to rule out.
+  another table in the join is about to rule out. This includes a table joined by the same key: with a filter on `part`,
+  only the rows of `partsupp` for those parts are held, whichever of the two is joined first.
 - An inner join of several tables decodes less: zpq asks for the join keys while it reads, beginning with the table that
   leaves the fewest rows. Where no row is left, the other columns aren't decoded.
 - `(a.x = 1 AND b.y = 2) OR (a.x = 2 AND b.y = 1)` above a join filters both tables before they are joined. In 0.7.0 it was

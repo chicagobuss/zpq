@@ -1,5 +1,5 @@
 //! A join holds the rows of its other side. If a join further out is about to drop some of them, its table is asked
-//! first, and those are never held. The answer is the one that `--scan-all` gives, which asks nobody first.
+//! first, and those are never held. The same goes for one further in that goes by the same key. The answer is the one that `--scan-all` gives, which asks nobody first.
 
 const std = @import("std");
 const c = @import("contract.zig");
@@ -83,6 +83,7 @@ test "ask first: whoever is about to drop a held row is asked before it is held"
     const a = arena.allocator();
     const o = " FROM $l JOIN $o ON l.k = o.v ";
     const oc = o ++ "JOIN $c ON c.k = o.k ";
+    const mo = " FROM $l JOIN $m ON m.v = l.k JOIN $o ";
     for ([_]struct { []const u8, usize }{
         .{ "SELECT l.v, o.k, c.v AS w" ++ oc ++ "WHERE c.v = 1", 1 },
         .{ "SELECT l.v, o.k" ++ oc ++ "WHERE c.v = 1 LIMIT 3", 1 },
@@ -92,14 +93,14 @@ test "ask first: whoever is about to drop a held row is asked before it is held"
         // Two keys: `b` has rows for each pair of them.
         .{ "SELECT l.v, o.k FROM $l JOIN (SELECT k, v, v % 2 AS odd FROM $o) o ON l.k = o.v " ++
             "JOIN (SELECT k, v FROM $c WHERE v = 1) b ON b.k = o.k AND b.v = o.odd", 1 },
-        // One of the keys is another table's. Where `o.v` is joined with `l.k`, that is the one asked for.
-        .{ "SELECT l.v, o.k" ++ o ++ "JOIN (SELECT k, v FROM $c WHERE v = 1) b ON b.k = o.k AND b.v = o.v", 0 },
+        // Where `o.v` is joined with `l.k`, that is the one asked for, and it is the same. Other columns of `l` aren't.
+        .{ "SELECT l.v, o.k" ++ o ++ "JOIN (SELECT k, v FROM $c WHERE v = 1) b ON b.k = o.k AND b.v = o.v", 1 },
         .{ "SELECT l.v, o.k" ++ o ++ "JOIN $c ON c.k = o.k AND c.v = l.v WHERE c.v = 1", 0 },
         // Each asks the one that it is joined with.
         .{ "SELECT l.v, o.k, e.v AS w" ++ oc ++ "JOIN (SELECT * FROM $l) e ON e.k = c.v WHERE e.v < 3", 2 },
         // A table with all rows of its file isn't asked, nor is one asked that is read.
         .{ "SELECT l.v, o.k" ++ oc, 0 },
-        .{ "SELECT l.v" ++ o ++ "JOIN $c ON c.v = l.k WHERE c.v = 1", 0 },
+        .{ "SELECT l.v" ++ o ++ "JOIN $c ON c.v = l.v WHERE c.v = 1", 0 },
         // NOT IN and NOT EXISTS keep what isn't there.
         .{ "SELECT l.v, o.k" ++ oc ++ "WHERE c.v = 1 AND o.v NOT IN (SELECT v FROM $c)", 1 },
         .{ "SELECT l.v, o.k" ++ oc ++ "WHERE c.v = 1 AND o.k NOT IN (SELECT k FROM $c)", 1 },
@@ -119,9 +120,9 @@ test "ask first: whoever is about to drop a held row is asked before it is held"
         .{ "SELECT l.v, o.k, b.v AS w" ++ o ++ "LEFT JOIN (SELECT * FROM $c WHERE v > 5) b ON b.k = o.k", 0 },
         .{ "SELECT l.v, o.k" ++ o ++ "WHERE NOT EXISTS (SELECT 1 FROM $c WHERE c.k = o.k AND c.v > 5)", 0 },
         .{ "SELECT l.v, o.k" ++ o ++ "WHERE NOT EXISTS (SELECT 1 FROM $c WHERE c.k = o.k AND c.v > 5 AND c.v < l.v)", 0 },
-        // One table for two joins, of which each needs other rows.
+        // One table for two joins, of which each needs other rows. As both go by `l.k`, the one asks the other too.
         .{ "WITH x AS (SELECT * FROM $o WHERE v > 0) SELECT l.v, x.k, y.k AS yk FROM $l JOIN x ON l.k = x.v " ++
-            "JOIN x y ON l.k = y.v JOIN $c ON c.k = x.k JOIN (SELECT * FROM $c) b ON b.k = y.k WHERE c.v = 1 AND b.v = 2", 2 },
+            "JOIN x y ON l.k = y.v JOIN $c ON c.k = x.k JOIN (SELECT * FROM $c) b ON b.k = y.k WHERE c.v = 1 AND b.v = 2", 3 },
         // Several parts of one held side, each asked by itself.
         .{ "SELECT l.v, u.k FROM (SELECT * FROM $l UNION ALL SELECT * FROM $l) l " ++
             "JOIN (SELECT * FROM $o WHERE v > 1 UNION ALL SELECT * FROM $o WHERE v < 4) u ON l.k = u.v " ++
@@ -140,6 +141,32 @@ test "ask first: whoever is about to drop a held row is asked before it is held"
             "JOIN (SELECT * FROM $c WHERE v = 1) b ON b.k = x.k", 0 },
         .{ "WITH x AS (SELECT k, v FROM $o WHERE v < 6) SELECT l.v, x.k, (SELECT count(*) FROM x) AS n FROM $l " ++
             "JOIN x ON l.k = x.v JOIN $c ON c.k = x.k WHERE c.v = 1", 1 },
+        // `o` has all rows of its file, and `m` is joined before by the same key. It doesn't matter whose column is named.
+        .{ "SELECT l.v, o.k" ++ mo ++ "ON o.v = l.k WHERE m.v < 5", 1 },
+        .{ "SELECT l.v, o.k, m.v AS w" ++ mo ++ "ON o.v = m.v WHERE m.v < 5", 1 },
+        .{ "SELECT x.v, o.k FROM (SELECT l.v, l.k + 0 AS other, l.k AS own FROM $l JOIN $m ON m.v = l.k WHERE m.v < 5) x " ++
+            "JOIN $o ON o.v = x.own", 1 },
+        .{ "SELECT l.v, o.k" ++ mo ++ "ON o.v = l.k AND o.k <> l.v WHERE m.v < 5", 1 },
+        // `c` is joined after it, also by that key.
+        .{ "SELECT l.v, o.k, c.k AS w" ++ o ++ "JOIN $c ON c.v = l.k WHERE c.k > 8", 1 },
+        .{ "SELECT l.v, o.k, c.k AS w" ++ o ++ "JOIN $c ON c.v = o.v WHERE c.k > 8", 1 },
+        // Each asks the one before it, which has asked itself. And others in between.
+        .{ "SELECT l.v, o.k, e.v AS w" ++ mo ++ "ON o.v = l.k JOIN (SELECT * FROM $l) e ON e.k = l.k WHERE m.v < 5", 2 },
+        .{ "SELECT l.v, o.k, e.v AS w" ++ oc ++ "JOIN (SELECT * FROM $l) e ON e.k = l.k WHERE c.v = 1", 2 },
+        .{ "SELECT l.v, o.k, e.v AS w FROM $l JOIN $m ON m.v = l.k LEFT JOIN (SELECT * FROM $l) e ON e.v = l.v " ++
+            "JOIN $o ON o.v = l.k WHERE m.v < 5", 1 },
+        .{ "SELECT l.v, o.k" ++ mo ++ "ON o.v = l.k WHERE m.v < 5 AND NOT EXISTS (SELECT 1 FROM $z WHERE z.v = l.v)", 1 },
+        // Of two that have lost some, the one further in asks.
+        .{ "SELECT l.v, o.k" ++ mo ++ "ON o.v = l.k WHERE m.v < 5 AND o.k > 7", 1 },
+        // By another key, and by one that is worked out.
+        .{ "SELECT l.v, o.k" ++ mo ++ "ON o.v = l.v WHERE m.v < 5", 0 },
+        .{ "SELECT l.v, o.k" ++ mo ++ "ON o.v = l.k + 1 WHERE m.v < 5", 0 },
+        .{ "SELECT l.v, x.k FROM $l JOIN $m ON m.v = l.k JOIN (SELECT k, v::DOUBLE AS v FROM $o) x ON x.v = l.k WHERE m.v < 5", 0 },
+        // These keep all of theirs, or need no more than some have.
+        .{ "SELECT l.v, o.k FROM $l LEFT JOIN (SELECT * FROM $m WHERE v < 5) b ON b.v = l.k JOIN $o ON o.v = l.k", 0 },
+        .{ "SELECT x.v, o.k FROM (SELECT l.v, l.k FROM $l JOIN $m ON m.v = l.k WHERE m.v < 5 LIMIT 3) x JOIN $o ON o.v = x.k", 0 },
+        // Whoever can fail isn't held before the others.
+        .{ "SELECT l.v, o.k FROM $l JOIN (SELECT * FROM $m WHERE 9 // (v - 8) < -2) b ON b.v = l.k JOIN $o ON o.v = l.k", 0 },
     }) |case| {
         const text, const asks = case;
         errdefer std.debug.print("{s}\n", .{text});
@@ -283,6 +310,8 @@ test "ask first: every way to answer a query holds the same, so all of them beli
             "JOIN x ON x.k = o.k",
         "WITH x AS (SELECT k, v FROM $c WHERE v = 3) SELECT l.v, x.v AS w, (SELECT max(v) FROM x) AS m FROM $l JOIN $o ON l.k = o.v " ++
             "JOIN x ON x.k = o.k",
+        // `o` asks `c`, which is joined before it.
+        "SELECT l.v, o.k, c.v AS x FROM $l JOIN $c ON c.k = l.k JOIN $o ON o.v = l.k WHERE c.v = 3",
     }, 0..) |text, i| {
         errdefer std.debug.print("{s}\n", .{text});
         var dir: files.Files = try .init(&all, text);

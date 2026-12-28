@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const blocking = @import("blocking.zig");
+const page_store = @import("pages.zig");
 
 /// One `max_memory` shared by every worker, so required headroom stops scaling with `-j`. What is drawn never exceeds
 /// `limit`; only `force` can.
@@ -26,6 +27,22 @@ pub const SharedBudget = struct {
 
     /// `need`, or null and nothing. What is `spare` is given back before anybody is refused.
     pub fn drawExact(self: *SharedBudget, need: usize) ?usize {
+        defer self.makeRoom(need);
+        return self.drawUnsettled(need);
+    }
+
+    /// Pages that others freed may lie beside what is drawn, but never so many that both are more than this budget held
+    /// already. `drawFree` sees to that for small draws, of which there are millions: it has just read all that takes.
+    /// Whoever draws `drawn` for a block that may be one of those pages has the block first, and then calls this.
+    fn makeRoom(self: *const SharedBudget, drawn: usize) void {
+        if (drawn < page_store.least) return;
+        var root = self;
+        while (root.parent) |parent| root = parent;
+        page_store.makeRoom(root.used.load(.monotonic), root.peak.load(.monotonic), root.limit);
+    }
+
+    /// `drawExact`, and `makeRoom` has to follow.
+    fn drawUnsettled(self: *SharedBudget, need: usize) ?usize {
         const spare = self.spare orelse return self.drawFree(need);
         if (need > self.limit) return null;
         while (true) {
@@ -35,14 +52,14 @@ pub const SharedBudget = struct {
         }
     }
 
-    /// `drawExact` from what is free now. Nobody has to give anything back for it.
-    pub fn drawFree(self: *SharedBudget, need: usize) ?usize {
+    /// `drawExact` from what is free now. Nobody has to give anything back for it. `makeRoom` has to follow.
+    fn drawFree(self: *SharedBudget, need: usize) ?usize {
         if (self.parent) |parent| {
             self.lock.lockUncancelable(blocking.io);
             defer self.lock.unlock(blocking.io);
             const cur = self.used.load(.monotonic);
             if (need > self.limit -| cur) return null;
-            if (need > 0) _ = parent.drawExact(need) orelse return null;
+            if (need > 0) _ = parent.drawUnsettled(need) orelse return null;
             self.used.store(cur + need, .monotonic);
             return need;
         }
@@ -50,6 +67,7 @@ pub const SharedBudget = struct {
         while (cur + need <= self.limit) {
             cur = self.used.cmpxchgWeak(cur, cur + need, .monotonic, .monotonic) orelse {
                 self.notePeak(cur + need);
+                if (need < page_store.least) page_store.makeRoom(cur + need, self.peak.load(.monotonic), self.limit);
                 return need;
             };
         }
@@ -58,7 +76,9 @@ pub const SharedBudget = struct {
 
     /// Hold `n` whatever the limit: for what is already resident, or must go ahead alone for the query to progress.
     pub fn force(self: *SharedBudget, n: usize) void {
-        self.notePeak(self.used.fetchAdd(n, .monotonic) + n);
+        const now = self.used.fetchAdd(n, .monotonic) + n;
+        self.notePeak(now);
+        page_store.makeRoom(now, self.peak.load(.monotonic), self.limit);
     }
 
     fn notePeak(self: *SharedBudget, now: usize) void {
@@ -104,6 +124,7 @@ pub const Loan = struct {
             const n = l.spare.bytes(l.spare.ctx);
             if (n == 0) return;
             if (l.budget.drawFree(n) != null) {
+                l.budget.makeRoom(n);
                 l.counted = n;
                 break;
             }
@@ -207,7 +228,7 @@ pub const Charged = struct {
     }
 
     fn draw(self: *Charged, n: usize) bool {
-        return (if (self.is_spare) self.budget.drawFree(n) else self.budget.drawExact(n)) != null;
+        return (if (self.is_spare) self.budget.drawFree(n) else self.budget.drawUnsettled(n)) != null;
     }
 
     fn take(self: *Charged, n: usize) bool {
@@ -223,6 +244,7 @@ pub const Charged = struct {
     /// Count `n` bytes that somebody else allocated and that can't be refused any more. False if the budget has no room
     /// for them: a refusal like any other, but the bytes count all the same. `budget.release` gives them back.
     pub fn count(self: *Charged, n: usize) bool {
+        defer self.budget.makeRoom(n);
         if (self.take(n)) return true;
         self.budget.force(n);
         return false;
@@ -237,12 +259,13 @@ pub const Charged = struct {
     }
 
     fn home(self: *const Charged, len: usize) std.mem.Allocator {
-        return if (self.isMapped(len)) std.heap.page_allocator else self.child;
+        return if (self.isMapped(len)) page_store.allocator else self.child;
     }
 
     fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret: usize) ?[*]u8 {
         const self: *Charged = @ptrCast(@alignCast(ctx));
         if (!self.take(len)) return null;
+        defer self.budget.makeRoom(len);
         const p = self.home(len).rawAlloc(len, alignment.max(start), ret) orelse {
             self.budget.release(len);
             return null;
@@ -271,6 +294,7 @@ pub const Charged = struct {
         const more = if (new_len <= memory.len) 0 else if (mapped) new_len - memory.len else new_len;
         // Whoever is refused here asks for a new block next, which isn't smaller. That one is noted.
         if (more > 0 and !self.draw(more)) return null;
+        defer self.budget.makeRoom(more);
         const p = self.home(new_len).rawRemap(memory, alignment.max(start), new_len, ret) orelse {
             self.budget.release(more);
             return null;

@@ -212,12 +212,6 @@ pub const Parts = struct {
     }
 
     pub fn deinit(parts: *Parts, a: Allocator) void {
-        // A total says itself what it has apart, so that goes before the pages with the totals do.
-        for (parts.list) |*part| {
-            part.freeTotals();
-            part.n = 0;
-        }
-        huge_pages.giveBack(Part, parts.list);
         for (parts.list) |*part| part.deinit();
         a.free(parts.list);
         parts.freeNumbers(a);

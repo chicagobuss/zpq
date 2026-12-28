@@ -8,8 +8,16 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const ledger = @import("ledger.zig");
+const page_store = @import("pages.zig");
 pub const SharedBudget = ledger.SharedBudget;
 pub const Charged = ledger.Charged;
+/// Around all that a query does. Between the two, freed pages are kept for its next blocks (`pages.zig`).
+pub const beginQuery = page_store.begin;
+pub const endQuery = page_store.end;
+/// How much of them may also stay between queries: nothing, unless somebody asks for more.
+pub const keepMore = page_store.keepMore;
+pub const keepLess = page_store.keepLess;
+pub const keptBytes = page_store.keptBytes;
 
 /// Test budget for bounded single-worker slice decoding.
 pub const lean_decode: usize = 32 << 20;
@@ -96,7 +104,7 @@ const mimalloc: std.mem.Allocator = .{ .ptr = undefined, .vtable = &.{
 // Larger transient buffers use their own mappings so a freed growth buffer cannot stay in a partly occupied heap page.
 const SplitHeap = struct {
     small: std.mem.Allocator,
-    large: std.mem.Allocator = std.heap.page_allocator,
+    large: std.mem.Allocator = page_store.allocator,
     threshold: usize,
     /// A block that grows to at least this many bytes moves to a mapping, and grows on by remapping rather than by
     /// a copy; a fresh one stays on the heap below `threshold`. Null: `threshold`.

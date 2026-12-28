@@ -55,6 +55,9 @@ pub const Host = struct {
 /// An attempt that runs out of memory isn't helped along: whether that is enough would depend on how its workers happen
 /// to run. What each plan ends with is, which needs the same every time.
 pub fn run(given: Host, r: *c.Run, sink: c.Sink) !void {
+    // Pages that one step frees are kept for the next, and at the end no more than may stay.
+    memory.beginQuery();
+    defer memory.endQuery();
     var host = given;
     if (profile.enabled and host.profiler != null) r.timed = true;
     try checkEnd(r.plan, sink);

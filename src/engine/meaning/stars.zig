@@ -34,10 +34,8 @@ pub const Star = struct {
                 for (names, omitted) |name, *skip| {
                     if (name.there or !spelling.same(name.top(), wanted)) continue;
                     if (ref.table != null and from == null) continue;
-                    if (origin == null and ref.table != null and name.using_hidden)
-                        return unsupported(diag, "EXCLUDE of one table's column that USING joins");
-                    if (origin == null and name.using_hidden) continue;
                     if (origin != null and name.origin != origin or from != null and name.origin != from) continue;
+                    if (origin == null and name.using_hidden and ref.table == null) continue;
                     skip.* = true;
                     found = true;
                 }
@@ -46,6 +44,11 @@ pub const Star = struct {
                 Diag.refuse(diag, "a column in the EXCLUDE list is not found: {s}", .{wanted});
                 return error.ColumnsExcludeMissing;
             }
+            // A USING column belongs to both tables, even if they spell it differently.
+            if (origin == null and ref.table != null) for (names) |name| {
+                if (!name.there and name.using_hidden and tree.Spelling.any_case.same(name.top(), wanted))
+                    return unsupported(diag, "EXCLUDE of one table's column that USING joins");
+            };
         }
         return .{ .origin = origin, .omitted = omitted };
     }

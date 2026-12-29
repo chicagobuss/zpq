@@ -46,6 +46,8 @@ test "names: EXCLUDE prefers an exact spelling and otherwise drops all matches" 
         .{ "SELECT COLUMNS(* EXCLUDE (A)) FROM 'two.csv' LIMIT 1", "{\"a\":1,\"id\":7}" },
         .{ "SELECT t.* EXCLUDE (t.a) FROM 'two.csv' t LIMIT 1", "{\"A\":30,\"id\":7}" },
         .{ "SELECT * EXCLUDE (t.a) FROM 'one.csv' t CROSS JOIN 'mixed.csv' T", "ColumnsExcludeMissing" },
+        .{ "SELECT * EXCLUDE (t.id) FROM 'two.csv' t JOIN 'upper.csv' u USING (id)", "UnsupportedQuery" },
+        .{ "SELECT * EXCLUDE (o.id) FROM 'two.csv' t JOIN 'two.csv' u USING (id) CROSS JOIN 'one.csv' o", "ColumnsExcludeMissing" },
         .{ "SELECT * EXCLUDE (xy) FROM 'cases.csv'", "ColumnsNoMatch" },
     });
 }

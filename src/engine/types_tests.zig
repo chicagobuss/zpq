@@ -6798,6 +6798,28 @@ test "engine types: UNION ALL bare NULL adopts sibling type and strict type pair
     }
 }
 
+test "engine types: a frame that reaches past the last finite DATE only holds at infinity" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const inf = std.math.maxInt(i32);
+    try writeParquetFile(a, tmp.dir, "days.parquet", &.{
+        .{ .name = "k", .meaning = C.Meaning.int64 },
+        .{ .name = "d", .meaning = .date },
+    }, .{ .len = 4, .columns = &.{
+        .{ .data = .{ .int = &.{ 1, 2, 3, 4 } } },
+        .{ .data = .{ .int = &.{ -inf, inf, inf, inf - 1 } } },
+    } });
+    const path = try tmp.dir.realPathFileAlloc(futex_io, "days.parquet", a);
+    const sql = try std.fmt.allocPrint(a, "SELECT count(*) OVER (ORDER BY d RANGE BETWEEN 0 PRECEDING AND 1 FOLLOWING) AS n FROM '{s}'", .{path});
+    const ends = try std.mem.concat(a, u8, &.{ sql, " WHERE k < 4 ORDER BY d" });
+    try t.expectEqualStrings("{\"n\":1}\n{\"n\":2}\n{\"n\":2}\n", try runJsonl(a, ends, 1));
+    try t.expectError(error.WindowRangeOverflow, runJsonl(a, sql, 1));
+}
+
 test "engine types: functions of time, DATE +/- int, Column +/- INTERVAL, and INT96" {
     const t = std.testing;
     const a = t.allocator;

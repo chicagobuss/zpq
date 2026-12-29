@@ -3680,8 +3680,13 @@ const Binder = struct {
             // Something less, it is no time at all, and as a DATE it never is one, which is an error.
             return .{ .to = .{ .key = at, .bound = bound, .rises = own == .date or by.months == 0 and less } };
         }
-        // A DATE and a number make a number of days, and that has to be a DATE again.
-        const back = own == .date and moved == .int or own.eql(.uint64) and moved == .decimal and moved.decimal.scale == 0;
+        if (own == .date and moved == .int) {
+            const sum_program = &b.programs.list.items[bound.index()];
+            sum_program.does.value.call.bound.dateBound();
+            sum_program.field.meaning = .date;
+            return .{ .to = .{ .key = order.expr, .bound = bound } };
+        }
+        const back = own.eql(.uint64) and moved == .decimal and moved.decimal.scale == 0;
         const as: c.Meaning = if (back)
             own
         else if (commonMeaning(own, moved)) |common|

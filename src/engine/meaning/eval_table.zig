@@ -2427,31 +2427,34 @@ fn int96ToUs(v: i128, err: anyerror) anyerror!i64 {
     return err;
 }
 
-fn bindDateArith(comptime op: ast.Op) fn (Operand, Operand) ?BindResult(void) {
+fn bindDateArith(comptime op: ast.Op) fn (Operand, Operand) ?BindResult(bool) {
     return struct {
-        fn f(l: Operand, r: Operand) ?BindResult(void) {
+        fn f(l: Operand, r: Operand) ?BindResult(bool) {
             if (op == .sub and l.meaning == .date and r.meaning == .date) {
-                return .{ .meaning = c.Meaning.int64, .ctx = {} };
+                return .{ .meaning = c.Meaning.int64, .ctx = false };
             }
             if (l.meaning == .date and r.meaning == .int and r.meaning.lane() == .int) {
-                return .{ .meaning = date_arith_result_meaning, .ctx = {} };
+                return .{ .meaning = date_arith_result_meaning, .ctx = false };
             }
             if (op == .add and r.meaning == .date and l.meaning == .int and l.meaning.lane() == .int) {
-                return .{ .meaning = date_arith_result_meaning, .ctx = {} };
+                return .{ .meaning = date_arith_result_meaning, .ctx = false };
             }
             return null;
         }
     }.f;
 }
 
-fn dateArithKernel(comptime op: ast.Op) fn (void, i64, i64) anyerror!i64 {
+fn dateArithKernel(comptime op: ast.Op) fn (bool, i64, i64) anyerror!i64 {
     return struct {
-        fn f(_: void, a: i64, b: i64) anyerror!i64 {
-            return switch (op) {
+        fn f(frame: bool, a: i64, b: i64) anyerror!i64 {
+            if (frame and calendar.infinity(.date, a) != null) return a;
+            const days = switch (op) {
                 .add => std.math.add(i64, a, b) catch return error.IntegerOverflowAdd,
                 .sub => std.math.sub(i64, a, b) catch return error.IntegerOverflowSub,
                 else => comptime unreachable,
             };
+            if (frame and @abs(days) > @import("../../core/types.zig").max_date_days) return error.DateOutOfRange;
+            return days;
         }
     }.f;
 }
@@ -3298,6 +3301,12 @@ pub const BoundRule = struct {
     rule_idx: u16,
     meaning: c.Meaning,
     ctx_bytes: [max_ctx_size]u8 align(max_ctx_align) = @splat(0),
+
+    /// In a RANGE frame DATE ± days must give a DATE, even at infinity.
+    pub fn dateBound(self: *BoundRule) void {
+        self.meaning = .date;
+        self.ctx_bytes = putCtx(bool, true);
+    }
 
     fn putCtx(comptime Ctx: type, val: Ctx) [max_ctx_size]u8 {
         var buf: [max_ctx_size]u8 = @splat(0);

@@ -88,6 +88,7 @@
   could take some rows out of the order of the input, and another run could give another result. That changed answers of
   windows without `ORDER BY`, such as `row_number() OVER ()`, `lag(x) OVER ()` or a running `sum(x)`, and of those where
   rows are equal in their `ORDER BY`.
+- A `RANGE` of days now leaves infinite DATEs in place. Even `0 PRECEDING` could report an overflow.
 
 ## 0.7.0 — 2026-12-27
 

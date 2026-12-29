@@ -79,7 +79,7 @@ zpq profile: 13.21 ms wall, 18 threads, 590 events
 ```
 
 If a query ran with fewer workers than it was allowed, `workers` adds `(used N)`. If it read from S3 or Azure, a
-`remote` line shows how many requests ran at once and `ZPQ_S3_IN_FLIGHT`. Change hints are omitted when you set the
+`remote` line shows how many requests may run at once and `ZPQ_S3_IN_FLIGHT`. Change hints are omitted when you set the
 value yourself. `zpq info` prints the same `machine`, `workers`, `memory`, and `remote` lines without running a query.
 
 In `--profile-summary=json`, `meta` keeps `cpu_count` and `parallelism` and adds `physical_cores`,

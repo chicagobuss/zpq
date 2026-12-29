@@ -2510,7 +2510,7 @@ test "zpq info prints version, shared setup lines, safe env vars and tuning hint
     try std.testing.expect(std.mem.indexOf(u8, text, "\nmachine  ") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "\nworkers  ") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "\nmemory   ") != null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "\nremote   16 requests at once, set with ZPQ_S3_IN_FLIGHT\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "\nremote   up to 16 requests at once, set with ZPQ_S3_IN_FLIGHT\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "\nenv      ZPQ_GZIP_STD=1\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "AWS_SECRET") == null);
     try std.testing.expect(std.mem.indexOf(u8, text, "--profile-summary") != null);

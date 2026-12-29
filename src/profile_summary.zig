@@ -342,7 +342,10 @@ pub fn writeSetup(w: *std.Io.Writer, m: system.Machine, setup: Setup) !void {
         const reason = switch (m.worker_reason) {
             .explicit => "set with -j",
             .per_cpu => "one per CPU; -j N changes it",
-            .per_core => "one per core (above 16 CPUs); -j N changes it",
+            .per_core => if ((m.cores orelse 0) < system.hyperthread_threshold)
+                "at least 16 (above 16 CPUs); -j N changes it"
+            else
+                "one per core (above 16 CPUs); -j N changes it",
             .cgroup_quota => "container CPU quota; -j N changes it",
             .lambda_tier => "Lambda tier; -j N changes it",
         };
@@ -373,7 +376,7 @@ pub fn writeSetup(w: *std.Io.Writer, m: system.Machine, setup: Setup) !void {
     }
     if (setup.remote_in_flight > 0) {
         const tail = if (setup.remote_in_flight_env) ", set with ZPQ_S3_IN_FLIGHT" else "; ZPQ_S3_IN_FLIGHT changes it";
-        try w.print("{s}remote   {d} requests at once{s}\n", .{ setup.indent, setup.remote_in_flight, tail });
+        try w.print("{s}remote   up to {d} requests at once{s}\n", .{ setup.indent, setup.remote_in_flight, tail });
     }
 }
 
@@ -783,7 +786,7 @@ test "profile summary head shows machine, workers, memory and remote choices wit
     try testing.expect(std.mem.indexOf(u8, text, "  machine  32 CPUs on 16 cores\n") != null);
     try testing.expect(std.mem.indexOf(u8, text, "  workers  16 (used 3), one per core (above 16 CPUs); -j N changes it\n") != null);
     try testing.expect(std.mem.indexOf(u8, text, "  memory   peak 412 MB/50.0 GB, 80% of free; --max-memory SIZE changes it\n") != null);
-    try testing.expect(std.mem.indexOf(u8, text, "  remote   64 requests at once; ZPQ_S3_IN_FLIGHT changes it\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "  remote   up to 64 requests at once; ZPQ_S3_IN_FLIGHT changes it\n") != null);
     var lines = std.mem.splitScalar(u8, text, '\n');
     while (lines.next()) |line| try testing.expect(line.len <= 80);
 
@@ -811,6 +814,17 @@ test "profile summary head shows machine, workers, memory and remote choices wit
     }, .{});
     try testing.expect(std.mem.indexOf(u8, aw.written(), "machine  32 CPUs on 16 cores, container 4 CPU / 1.0 GB\n") != null);
     try testing.expect(std.mem.indexOf(u8, aw.written(), "memory   768 MB, 75% of limit; --max-memory SIZE changes it\n") != null);
+
+    aw.clearRetainingCapacity();
+    try writeSetup(&aw.writer, .{
+        .cpus = 24,
+        .cores = 12,
+        .workers = 16,
+        .worker_reason = .per_core,
+    }, .{});
+    try testing.expect(std.mem.indexOf(u8, aw.written(), "workers  16, at least 16 (above 16 CPUs); -j N changes it\n") != null);
+    lines = std.mem.splitScalar(u8, aw.written(), '\n');
+    while (lines.next()) |line| try testing.expect(line.len <= 80);
 
     p.meta.machine.workers = 4;
     p.meta.machine.worker_reason = .explicit;

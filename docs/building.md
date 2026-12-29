@@ -23,9 +23,10 @@ and macOS (x86_64 and arm64 as `zpq-<target>.tar.gz`, with Linux also packaged a
 (`zpq-x86_64-windows-gnu.zip` and `zpq-x86_64-windows-gnu-compat.zip`), each with a `.sha256` checksum and
 `release.json`, on the GitHub Release, where `releases/latest/download/zpq-<target>.tar.gz` (or `.zip`) always names
 the newest, and at `https://pub-4d2e7e2925bb43dc9d3c0323d6d61a84.r2.dev/releases/latest/<asset>` (or
-`releases/v<version>/`). The Windows binaries are cross-built from Linux and aren't signed, so Smart App Control blocks them; Windows takes 1.1×
-to 1.6× as long as Linux in WSL on the same 16-core laptop (median 1.4× across seven warm queries on 40 million rows at
-the default 16 workers), and `libzpq` and `zpq-lambda` aren't built for Windows. See [Windows installation](windows.md).
+`releases/v<version>/`). The Windows binaries are cross-built from Linux and aren't signed, so Smart App Control
+blocks them; Windows takes 1.1× to 1.6× as long as Linux in WSL on the same 16-core laptop (median 1.4× across seven
+warm queries on 40 million rows at the default 16 workers), and `libzpq` and `zpq-lambda` aren't built for Windows.
+See [Windows installation](windows.md).
 Linux and Windows x86_64 builds target x86-64-v3 (AVX2); the -compat archives run on any x86-64.
 An archive holds the binary, the man page, completions, `tiny.parquet` and the guides under
 `share/doc/zpq/`. `python3 tools/package_release.py --tag v<version>-rc2` builds a release candidate (`--tag` must match

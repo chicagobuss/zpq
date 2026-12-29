@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.7.1 — unreleased
+## 0.7.1 — 2026-12-29
 
 zpq 0.7.1 speeds up joins and grouping. On S3 and AWS Lambda, `ORDER BY ... LIMIT` reads much less, wide tables under tight memory take far fewer requests, and `zpq fanout` takes about half as long with 256 workers. Windows x86-64 CLI builds return, and Parquet's preview ALP floating-point encoding can now be read.
 
@@ -8,15 +8,15 @@ Five correctness bugs from 0.7.0 are repaired. Above 16 CPUs, zpq now defaults t
 
 | Benchmark | Before | Now | Machine and setting |
 |---|---:|---:|---|
-| 22 TPC-H queries, scale 10 | 2,346 ms (0.7.0) | 1,303 ms | 16-core Linux, one process, 16 workers, warm |
-| 464-query suite | 52.2 s (0.6.4), 37.6 s (0.7.0) | 32.6 s | 16-core Linux, 16 workers, warm |
-| 32 grouped `count(DISTINCT)` queries | 7,050 ms (0.6.4), 6,973 ms (0.7.0) | 5,582 ms | 16-core Linux, 16 workers, warm |
+| 22 TPC-H queries, scale 10 | 2,207 ms (0.7.0) | 1,303 ms | 16-core Linux, one process, 16 workers, warm |
+| 464-query suite | 52.2 s (0.6.4), 37.4 s (0.7.0) | 32.6 s | 16-core Linux, 16 workers, warm |
+| 32 grouped `count(DISTINCT)` queries | 7,050 ms (0.6.4), 6,916 ms (0.7.0) | 5,582 ms | 16-core Linux, 16 workers, warm |
 | ClickBench 23 on S3 (`ORDER BY ... LIMIT`) | 22.2 s / 2.7 GB (0.7.0) | 6.1 s / 0.8 GB | 3,008 MB AWS Lambda in bucket region |
 | `zpq fanout`, 256 workers × 1 MiB | 7.1 s (0.7.0) | 3.3 s | AWS Lambda, simulated workers (1.25 s reply) |
 | Default workers: TPC-H / ClickBench | 1,585 / 5,816 ms (32) | 1,381 / 5,613 ms (16) | 16-core (32-thread) Linux, fresh processes |
 | Windows x86-64 CLI vs Linux | no 0.7.0 build | 1.1×–1.6× (median 1.4×) | 16-core laptop vs WSL, 16 workers, 7 warm queries |
 
-In the first three rows, the times of 0.7.0 are from builds of 26 December, the day before its release, and those of 0.6.4 from 13 December.
+In the second and third rows, the times of 0.6.4 are from 13 December.
 
 Known limits and slowdowns:
 
@@ -24,10 +24,10 @@ Known limits and slowdowns:
 - `libzpq` and `zpq-lambda` aren't built for Windows, and Windows takes 1.1× to 1.6× as long as Linux in WSL (~20–25 ms startup).
 - The 16-worker default cuts processor time nearly in half on the 16-core machine, while eight ClickBench queries take 6 to 12% longer than at 32 workers.
 - 21 of the 464 queries measured more than 10% slower than 0.6.4 (16 workers, warm), 7 of them by 10 ms or more. One of the 7 had waited for the disk, and takes 80 ms instead of 107 when it's repeated. The others are two groupings by two columns (69 to 100 ms and 67 to 91) and four top 10 by sum (189 to 222, 186 to 209, 177 to 200 and 97 to 108).
-- Compared with 0.7.0, five of the 464 are more than 10% slower, by at most 20 ms (ClickBench 5, 185 to 205 ms), again without the one that had waited for the disk. With each version's default workers, ClickBench 20 takes 176 instead of 147 ms.
+- Compared with 0.7.0, 9 of the 464 are more than 10% slower; one of them is the query that had waited for the disk, and the other eight lose at most 21 ms (179 to 200 ms, and ClickBench 5, 186 to 205). With each version's default workers, ClickBench 20 takes 176 instead of 145 ms, and ClickBench 27 takes 143 instead of 129.
 - With limits of about 64 to 256 MB, some groupings over joins take up to 7 times as long as in 0.7.0, with correct answers. With 10 to 25% more memory they take as long as before.
 - Joining three large tables with a small one can take up to 2.2 times as long as in the better order, if the small one has at least 128 rows for each key and drops nearly all rows.
-- `count(DISTINCT x)` within groups can hold more memory while rows wait: ClickBench 8 needs 883 instead of 438 MiB (16 workers), and takes 205 instead of 316 ms.
+- `count(DISTINCT x)` within groups can hold more memory while rows wait: ClickBench 8 needs 883 instead of 437 MiB (16 workers), and takes 205 instead of 317 ms.
 - Sorted-run `GROUP BY` trusts footer statistics and can run slower on files with incorrect statistics (`--scan-all` avoids trusting footers).
 - ALP support is read and raw-copy only; zpq doesn't write ALP pages.
 
@@ -55,7 +55,7 @@ Known limits and slowdowns:
 ### Remote storage & Lambda
 
 - `SELECT * ... ORDER BY ... LIMIT` fetches much less from S3 and other remote storage. zpq reads the filter and order columns first, then fetches the remaining columns only for winning rows when footers show it saves 32 MiB or more.
-- Reading wide tables (`SELECT *`) from S3 and other remote storage under tight memory takes far fewer requests. zpq now coalesces nearby small columns up to 1 MiB, reads ahead in small tiles, and holds each dictionary once. In our local test over 105 columns and 1.3 GB, requests drop from 1,369 to 537 at 3 GB Lambda memory, from 30,581 to 1,594 at `--max-memory 64MB`, and from 30,751 to 1,784 at 128 MB Lambda memory.
+- Reading wide tables (`SELECT *`) from S3 and other remote storage under tight memory takes far fewer requests. zpq now coalesces nearby small columns up to 1 MiB, reads ahead in small tiles, and holds each dictionary once. In our local test over 105 columns, requests drop from 1,369 to 537 at 3 GB Lambda memory, from 30,581 to 1,594 at `--max-memory 64MB`, and from 30,751 to 1,784 at 128 MB Lambda memory.
 - Reading over HTTPS with many connections on few CPUs takes less time by avoiding allocator lock contention during TLS setup. On AWS Lambda with 64 simulated workers sending 1 MiB each after 1.25 s, the first `zpq fanout` query drops from 2.6 s in 0.7.0 to 2.0 s.
 - `zpq fanout` now replaces connections whose TCP receive buffers grew too large instead of reusing them. On AWS Lambda with 64 replies of 6 MB each, an immediate follow-up query drops from 8–38 s in 0.7.0 to 4.8 s.
 - `zpq fanout` now allows up to 256 concurrent calls (`--concurrency 256`, default 128, up from 64) and reads up to 16 replies at a time instead of four when memory permits. On AWS Lambda with 256 simulated workers sending 1 MiB each, a query drops from 5.5–7.2 s in 0.7.0 to 3.1–3.3 s.

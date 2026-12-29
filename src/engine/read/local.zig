@@ -233,10 +233,25 @@ const Worker = struct {
     asks: bool = false,
     home: *Local,
     /// Windows overlapped `ReadFile` state so scanned chunks avoid faulting into the mapping's working set.
-    win_event: ?fs.fd_t = null,
-    read_buf: std.ArrayList(u8) = .empty,
-    read_spans: []const P.Span = &.{},
-    all_read: bool = false,
+    /// Zero-sized outside Windows so other targets carry no extra fields and never touch `fs.fd_t`.
+    win: WinRead = .{},
+
+    const WinRead = if (builtin.os.tag == .windows) struct {
+        event: ?fs.fd_t = null,
+        buf: std.ArrayList(u8) = .empty,
+        spans: []const P.Span = &.{},
+        all: bool = false,
+    } else struct {};
+
+    fn parts(w: *const Worker, bytes: []const u8) P.Parts {
+        return if (comptime builtin.os.tag == .windows)
+            .{ .spans = w.win.spans, .bytes = w.win.buf.items, .fallback = bytes }
+        else
+            .{ .spans = &.{}, .bytes = &.{}, .fallback = bytes };
+    }
+    fn allRead(w: *const Worker) bool {
+        return if (comptime builtin.os.tag == .windows) w.win.all else false;
+    }
 
     /// The dictionaries haven't ruled out the row group.
     fn isLeft(ctx: *anyopaque) void {
@@ -287,8 +302,10 @@ const Worker = struct {
     fn letGo(w: *Worker) void {
         w.scratch.clear();
         w.tiles.close();
-        w.read_spans = &.{};
-        w.all_read = false;
+        if (comptime builtin.os.tag == .windows) {
+            w.win.spans = &.{};
+            w.win.all = false;
+        }
         w.idle = true;
     }
     /// Whether its readers are just where `g` begins, since it has read the piece before.
@@ -313,7 +330,7 @@ const Worker = struct {
     fn release(w: *Worker) void {
         w.scratch.release();
         w.tiles.release();
-        if (comptime builtin.os.tag == .windows) w.read_buf.clearAndFree(w.home.arena.child_allocator);
+        if (comptime builtin.os.tag == .windows) w.win.buf.clearAndFree(w.home.arena.child_allocator);
         _ = w.group_arena.reset(.free_all);
     }
 };
@@ -463,8 +480,8 @@ const Local = struct {
     /// Copy chunks sure to be read via overlapped `ReadFile` on Windows so their pages stay out of the mapping's
     /// working set (avoiding serial `UnmapViewOfFile` teardown). On any miss or refusal the mapping serves as usual.
     fn copyWindows(r: *Local, w: *Worker, f: *const File) void {
-        w.read_spans = &.{};
-        w.all_read = false;
+        w.win.spans = &.{};
+        w.win.all = false;
         const file = f.backing.mapped;
         const fd = file.fd orelse return;
         if (w.group.spans.len == 0) return;
@@ -485,23 +502,23 @@ const Local = struct {
         }
         if (total == 0) return;
         const a = r.arena.child_allocator;
-        if (w.win_event == null) w.win_event = fs.createWinEvent() catch return;
-        if (w.read_buf.capacity < total) {
-            w.read_buf.clearAndFree(a);
-            w.read_buf.ensureTotalCapacityPrecise(a, total) catch return;
+        if (w.win.event == null) w.win.event = fs.createWinEvent() catch return;
+        if (w.win.buf.capacity < total) {
+            w.win.buf.clearAndFree(a);
+            w.win.buf.ensureTotalCapacityPrecise(a, total) catch return;
         }
-        w.read_buf.items.len = total;
+        w.win.buf.items.len = total;
         var pos: usize = 0;
         for (kept.items) |span| {
             if (span.len == 0) continue;
-            fs.preadWindows(fd, w.read_buf.items[pos..][0..span.len], span.start, w.win_event.?) catch return;
+            fs.preadWindows(fd, w.win.buf.items[pos..][0..span.len], span.start, w.win.event.?) catch return;
             pos += span.len;
         }
         if (kept.items.len == w.group.spans.len) {
             f.backing.intact(f.path) catch return;
-            w.all_read = true;
+            w.win.all = true;
         }
-        w.read_spans = kept.items;
+        w.win.spans = kept.items;
     }
     fn hasPageIndex(g: P.RowGroup, cuts: []const C.Cut, start: usize, file_len: usize) bool {
         for (cuts) |cut| {
@@ -564,7 +581,7 @@ const Local = struct {
             return null;
         }
         // This is about what was lent before, and about what is read now. Where nothing is read, the last check will do.
-        if (r.reads(w) and !w.all_read) try file.backing.intact(file.path);
+        if (r.reads(w) and !w.allRead()) try file.backing.intact(file.path);
         if (try r.valuesOf(w)) |values| {
             // Then nothing else of the row group may be read, so this is about what has been read of it.
             try file.backing.intact(file.path);
@@ -628,8 +645,7 @@ const Local = struct {
         w.offers = if (r.plan.which_in_common) @max(least_offered, 2 * w.from) else std.math.maxInt(usize);
         if (w.from > 0) return w.tiles.offered;
         if (!r.mayCount(w, true)) return null;
-        const bytes = w.piece.file.backing.slice();
-        const all: P.Parts = .{ .spans = w.read_spans, .bytes = w.read_buf.items, .fallback = bytes };
+        const all = w.parts(w.piece.file.backing.slice());
         return w.tiles.valuesOf(&w.scratch, w.group, all, r.plan);
     }
     const least_offered = 64 << 10;
@@ -645,8 +661,7 @@ const Local = struct {
         const in_parts = w.tiles.offered != null and r.plan.columns.len == 1;
         if (!in_parts and !r.mayCount(w, r.plan.counts != .places)) return null;
         const to = if (in_parts) @min(w.to, w.offers) else w.to;
-        const bytes = w.piece.file.backing.slice();
-        const all: P.Parts = .{ .spans = w.read_spans, .bytes = w.read_buf.items, .fallback = bytes };
+        const all = w.parts(w.piece.file.backing.slice());
         return w.tiles.countRows(&w.scratch, w.group, all, r.plan, w.from, to, r.cuts);
     }
     fn decode(r: *Local, w: *Worker) !tiles.Step {
@@ -658,8 +673,7 @@ const Local = struct {
                 return .{ .next = .{ .offer = offer }, .rows = offer.tile.len };
             },
         }
-        const bytes = w.piece.file.backing.slice();
-        const all: P.Parts = .{ .spans = w.read_spans, .bytes = w.read_buf.items, .fallback = bytes };
+        const all = w.parts(w.piece.file.backing.slice());
         if (r.plan.mode == .raw) {
             var orig = r.origin(w.piece.file);
             orig.next = r.nextGroup(w.piece);
@@ -922,8 +936,8 @@ const Local = struct {
             w.scratch.deinit();
             w.tiles.deinit();
             if (comptime builtin.os.tag == .windows) {
-                w.read_buf.deinit(a);
-                if (w.win_event) |ev| fs.close(ev);
+                w.win.buf.deinit(a);
+                if (w.win.event) |ev| fs.close(ev);
             }
             w.group_arena.deinit();
         }

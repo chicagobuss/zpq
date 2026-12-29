@@ -8,23 +8,26 @@ Five correctness bugs from 0.7.0 are repaired. Above 16 CPUs, zpq now defaults t
 
 | Benchmark | Before | Now | Machine and setting |
 |---|---:|---:|---|
-| 22 TPC-H queries, scale 10 | 2,346 ms (0.7.0) | 1,295 ms (TBD final) | 16-core Linux, one process, 16 cores, warm |
-| 464-query suite | 52.3 s (saved 0.6.4) | 33.2 s (TBD final) | 16-core Linux, 16 workers, warm |
-| 32 grouped `count(DISTINCT)` queries | 7,050 ms (saved 0.6.4) | 5,770 ms (TBD final) | 16-core Linux, 16 workers, warm |
+| 22 TPC-H queries, scale 10 | 2,346 ms (0.7.0) | 1,303 ms | 16-core Linux, one process, 16 workers, warm |
+| 464-query suite | 52.2 s (0.6.4), 37.6 s (0.7.0) | 32.6 s | 16-core Linux, 16 workers, warm |
+| 32 grouped `count(DISTINCT)` queries | 7,050 ms (0.6.4), 6,973 ms (0.7.0) | 5,582 ms | 16-core Linux, 16 workers, warm |
 | ClickBench 23 on S3 (`ORDER BY ... LIMIT`) | 22.2 s / 2.7 GB (0.7.0) | 6.1 s / 0.8 GB | 3,008 MB AWS Lambda in bucket region |
 | `zpq fanout`, 256 workers × 1 MiB | 7.1 s (0.7.0) | 3.3 s | AWS Lambda, simulated workers (1.25 s reply) |
 | Default workers: TPC-H / ClickBench | 1,585 / 5,816 ms (32) | 1,381 / 5,613 ms (16) | 16-core (32-thread) Linux, fresh processes |
 | Windows x86-64 CLI vs Linux | no 0.7.0 build | TBD (shipped v3 vs Linux) | Windows 11 laptop vs Linux in WSL |
+
+In the first three rows, the times of 0.7.0 are from builds of 26 December, the day before its release, and those of 0.6.4 from 13 December.
 
 Known limits and slowdowns:
 
 - `zpq.exe` isn't signed, so Windows Smart App Control refuses to run it when enabled.
 - `libzpq` and `zpq-lambda` aren't built for Windows, and Windows remains slower than Linux on the same hardware (TBD final ratio).
 - The 16-worker default cuts processor time nearly in half on the 16-core machine, while eight ClickBench queries take 6 to 12% longer than at 32 workers.
-- Four two-column dictionary groupings and four top-10 sums over short texts remain slower than 0.6.4 (up to 34 ms and 46 ms slower, 16 workers, warm).
+- 21 of the 464 queries measured more than 10% slower than 0.6.4 (16 workers, warm), 7 of them by 10 ms or more. One of the 7 had waited for the disk, and takes 80 ms instead of 107 when it's repeated. The others are two groupings by two columns (69 to 100 ms and 67 to 91) and four top 10 by sum (189 to 222, 186 to 209, 177 to 200 and 97 to 108).
+- Compared with 0.7.0, five of the 464 are more than 10% slower, by at most 20 ms (ClickBench 5, 185 to 205 ms), again without the one that had waited for the disk. With each version's default workers, ClickBench 20 takes 176 instead of 147 ms.
 - With limits of about 64 to 256 MB, some groupings over joins take up to 7 times as long as in 0.7.0, with correct answers. With 10 to 25% more memory they take as long as before.
 - Joining three large tables with a small one can take up to 2.2 times as long as in the better order, if the small one has at least 128 rows for each key and drops nearly all rows.
-- `count(DISTINCT x)` within groups can hold more memory while rows wait, in two of our queries about 2.1 and 2.5 times as much (ClickBench 8: 920 MiB with 16 workers).
+- `count(DISTINCT x)` within groups can hold more memory while rows wait: ClickBench 8 needs 883 instead of 438 MiB (16 workers), and takes 205 instead of 316 ms.
 - Sorted-run `GROUP BY` trusts footer statistics and can run slower on files with incorrect statistics (`--scan-all` avoids trusting footers).
 - ALP support is read and raw-copy only; zpq doesn't write ALP pages.
 

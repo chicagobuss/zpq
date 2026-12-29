@@ -207,3 +207,58 @@ test "Decoder respects partial fill" {
     try testing.expectEqual(@as(i32, 200), out[0]);
     try testing.expectEqual(@as(i32, 200), out[1]);
 }
+
+test "Decoder rejects damaged bit-packed codes at every width 1..16 at page end and fast path" {
+    const a = testing.allocator;
+    const groups = 33; // 264 values: crosses the 256-value slow-path pad boundary
+    const count = groups * 8;
+    var buf: [2 + groups * 16 + 8]u8 = undefined;
+    var out: [count]i32 = undefined;
+    var codes: [count]u32 = undefined;
+    for (1..17) |width| {
+        const bw: u8 = @intCast(width);
+        const dict_len = (@as(usize, 1) << @intCast(width)) - 1;
+        const dict = try a.alloc(i32, dict_len);
+        defer a.free(dict);
+        for (dict, 0..) |*v, i| v.* = @intCast(i * 3 + 7);
+        for (&codes, 0..) |*code, i| code.* = @intCast(i % dict_len);
+
+        const pack = struct {
+            fn write(dst: []u8, vals: []const u32, w: u8, n_groups: usize) usize {
+                dst[0] = w;
+                dst[1] = @intCast((n_groups << 1) | 1);
+                @memset(dst[2 .. 2 + n_groups * w], 0);
+                for (vals, 0..) |val, i| {
+                    var bit = i * w;
+                    var rem = val;
+                    var left = w;
+                    while (left > 0) : (left -= 1) {
+                        dst[2 + bit / 8] |= @as(u8, @intCast(rem & 1)) << @intCast(bit % 8);
+                        rem >>= 1;
+                        bit += 1;
+                    }
+                }
+                return 2 + n_groups * w;
+            }
+        }.write;
+
+        const end = pack(&buf, &codes, bw, groups);
+        @memset(buf[end..][0..8], 0xaa);
+        for ([_]usize{ end, end + 8 }) |stop| {
+            var ok = try Decoder(i32).init(buf[0..stop], dict);
+            try testing.expectEqual(count, try ok.decode(&out));
+            for (out, codes) |got, code| try testing.expectEqual(dict[code], got);
+        }
+        for ([_]usize{ 0, 7, count - 1 }) |bad_lane| {
+            const saved = codes[bad_lane];
+            codes[bad_lane] = @intCast(dict_len);
+            const bad_end = pack(&buf, &codes, bw, groups);
+            @memset(buf[bad_end..][0..8], 0xaa);
+            for ([_]usize{ bad_end, bad_end + 8 }) |stop| {
+                var bad = try Decoder(i32).init(buf[0..stop], dict);
+                try testing.expectError(error.IndexOutOfRange, bad.decode(&out));
+            }
+            codes[bad_lane] = saved;
+        }
+    }
+}

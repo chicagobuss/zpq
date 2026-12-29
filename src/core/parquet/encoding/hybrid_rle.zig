@@ -354,15 +354,7 @@ pub const HybridRleDecoder = struct {
     }
 
     fn decodeBitPacked(self: *HybridRleDecoder, dest: []u32) Error!void {
-        // Comptime-specialize on bit_width. Lifts runtime shifts and
-        // masks into compile-time constants — every shift is an
-        // direct, every mask is a constant. The 32-value inner
-        // batch is `inline for`-unrolled so LLVM can vectorize.
-        //
-        // Code-size cost: 32 specializations × ~40 ops body ≈ ~40 KB
-        // total bloat. Acceptable for zpq's hot path; trade-off matches
-        // arrow-rs's `unpack32` and DuckDB FastPFor's bitpacking — the
-        // industry-standard fast-bit-unpacking shape.
+        // Each width has constant byte offsets, shifts and mask.
         return switch (self.bit_width) {
             inline 1...32 => |bw| self.decodeBitPackedFixed(bw, dest),
             // bit_width=0 short-circuits in `decode()` before reaching
@@ -400,16 +392,12 @@ pub const HybridRleDecoder = struct {
         // Per-call mask. comptime so it folds into constants.
         const mask: u32 = comptime if (bw == 32) std.math.maxInt(u32) else (@as(u32, 1) << bw) - 1;
 
-        // Fast path: when we have ≥ 8 trailing bytes after the last
-        // byte we need, we can do unchecked little-endian u64 reads
-        // per value. The "extra" bits read past the value's own bits
-        // get masked away. This is the common case — page payloads
-        // typically have trailing data (next run, end-of-page).
+        // Both kernels may read into the next run, but never use those bits.
         if (self.pos + bytes_needed + 8 <= self.bytes.len) {
             unpackFastFixed(bw, mask, self.bytes, self.pos, dest);
         } else {
             // Slow path, near the end of the stream: copy bytes into a
-            // stack pad with 8 trailing zeros so the u64 reads at the
+            // stack pad with 8 trailing zeros so the loads at the
             // end of the dest sequence are safe. Level decoding asks for
             // a whole page's levels in one call, so `dest` is unbounded;
             // unpack in chunks of `pad_values` (1024 bytes at bw 32).
@@ -424,7 +412,7 @@ pub const HybridRleDecoder = struct {
                 const n_bytes = (n * @as(usize, bw) + 7) / 8;
                 @memcpy(pad_buf[0..n_bytes], self.bytes[pos..][0..n_bytes]);
                 @memset(pad_buf[n_bytes..][0..8], 0);
-                unpackFastFixed(bw, mask, &pad_buf, 0, dest[done..][0..n]);
+                unpackFastFixed(bw, mask, pad_buf[0 .. n_bytes + 8], 0, dest[done..][0..n]);
                 done += n;
                 pos += n_bytes;
             }
@@ -682,13 +670,29 @@ pub const BooleanRleDecoder = struct {
     }
 };
 
-/// Stateless 32-value-at-a-time unpacker. Loops over 32-value batches
-/// then handles the tail per-value. Caller guarantees 8 trailing bytes
-/// of safety in `src` after `(src_off + dest.len * bw + 7) / 8`. This
-/// is the hot kernel; everything that can be comptime-lifted is.
-///
-/// Output is `u32`, so values up to 32 bits fit. Caller passes the
-/// pre-computed `mask`.
+const cpu = @import("builtin").cpu;
+const shuffle_bytes = switch (cpu.arch) {
+    .x86_64 => std.Target.x86.featureSetHas(cpu.features, .avx2),
+    .aarch64 => cpu.arch.endian() == .little and std.Target.aarch64.featureSetHas(cpu.features, .neon),
+    else => false,
+};
+
+/// Eight values occupy exactly bw bytes. Put the bytes touching each value at the bottom of its little-endian
+/// lane. The load reaches at most seven bytes beyond the group, within the caller's padding.
+inline fn unpackEight(comptime bw: u8, src: []const u8, mask: u32) @Vector(8, u32) {
+    const n = if (bw <= 8) 8 else 16;
+    const bytes: @Vector(n, u8) = src[0..n].*;
+    comptime var pick: [32]i32 = @splat(-1);
+    comptime var shifts: [8]u5 = undefined;
+    inline for (0..8) |i| {
+        shifts[i] = i * bw % 8;
+        inline for (0..(shifts[i] + bw + 7) / 8) |j| pick[i * 4 + j] = i * bw / 8 + j;
+    }
+    const words: @Vector(8, u32) = @bitCast(@shuffle(u8, bytes, @as(@Vector(n, u8), @splat(0)), pick));
+    return (words >> shifts) & @as(@Vector(8, u32), @splat(mask));
+}
+
+/// Whole groups only, with eight readable bytes after the last group.
 inline fn unpackFastFixed(
     comptime bw: u8,
     mask: u32,
@@ -696,13 +700,26 @@ inline fn unpackFastFixed(
     src_off: usize,
     dest: []u32,
 ) void {
-    // 32-value batches first. `inline for (0..32)` is the autovec
-    // trigger LLVM needs to issue wide loads + bit ops in parallel.
-    // Within a batch, `start_bit_in_batch = i * bw`, byte_off relative
-    // to the batch start = `start_bit_in_batch / 8`, bit_off within
-    // that byte = `start_bit_in_batch % 8`. We read a u64 LE at the
-    // byte_off, shift right by bit_off, mask. 32*bw is always a
-    // multiple of 8, so consecutive 32-batches stay byte-aligned.
+    unpackFastFixedWith(shuffle_bytes and bw <= 16, bw, mask, src, src_off, dest);
+}
+
+inline fn unpackFastFixedWith(
+    comptime use_shuffle: bool,
+    comptime bw: u8,
+    mask: u32,
+    src: []const u8,
+    src_off: usize,
+    dest: []u32,
+) void {
+    if (use_shuffle and bw <= 16) {
+        std.debug.assert(dest.len % 8 == 0);
+        var at = src_off;
+        for (0..dest.len / 8) |group| {
+            dest[group * 8 ..][0..8].* = unpackEight(bw, src[at..], mask);
+            at += bw;
+        }
+        return;
+    }
     var i: usize = 0;
     while (i + 32 <= dest.len) : (i += 32) {
         const batch_start_byte = src_off + (i * @as(usize, bw)) / 8;
@@ -932,6 +949,99 @@ fn putBitPackedRun(out: []u8, o: usize, values: []const u32, groups: usize, bit_
 // ============================================================
 
 const testing = std.testing;
+
+test "packed groups match scalar extraction at every width, unaligned and at page end" {
+    @setEvalBranchQuota(10_000);
+    var rng: std.Random.DefaultPrng = .init(789);
+    var bytes: [16 + 1 + 33 * 32 + 9]u8 = undefined;
+    var want: [33 * 8]u32 = undefined;
+    var got: [33 * 8]u32 = undefined;
+    var shuf_out: [33 * 8]u32 = undefined;
+    var old_out: [33 * 8]u32 = undefined;
+    inline for (1..33) |width| {
+        const bw: u8 = @intCast(width);
+        const mask = @as(u32, std.math.maxInt(u32)) >> @as(u5, @intCast(32 - width));
+        for ([_]usize{ 1, 5, 33 }) |groups| {
+            const count = groups * 8;
+            for (0..16) |start| {
+                rng.random().bytes(&bytes);
+                bytes[start] = @intCast((groups << 1) | 1);
+                const end = start + 1 + groups * width;
+                for (want[0..count], 0..) |*v, i| {
+                    const bit = i * width;
+                    const word = readLe(u64, bytes[start + 1 + bit / 8 ..][0..8]);
+                    v.* = @as(u32, @truncate(word >> @intCast(bit % 8))) & mask;
+                }
+                if (comptime bw <= 16) {
+                    unpackFastFixedWith(true, bw, mask, bytes[0 .. end + 8], start + 1, shuf_out[0..count]);
+                    unpackFastFixedWith(false, bw, mask, bytes[0 .. end + 8], start + 1, old_out[0..count]);
+                    try testing.expectEqualSlices(u32, want[0..count], shuf_out[0..count]);
+                    try testing.expectEqualSlices(u32, want[0..count], old_out[0..count]);
+                }
+                for (0..10) |trail| {
+                    var d = HybridRleDecoder.init(bytes[start .. end + trail], bw);
+                    try testing.expectEqual(count, try d.decode(got[0..count]));
+                    try testing.expectEqualSlices(u32, want[0..count], got[0..count]);
+                }
+                // Partial-group decode exercising bp_carry across 3 + 11 + remainder.
+                var pd = HybridRleDecoder.init(bytes[start..end], bw);
+                const p0 = try pd.decode(got[0..3]);
+                const p1 = if (count > 3) try pd.decode(got[3..@min(count, 14)]) else 0;
+                const p2 = if (count > 14) try pd.decode(got[14..count]) else 0;
+                try testing.expectEqual(count, p0 + p1 + p2);
+                try testing.expectEqualSlices(u32, want[0..count], got[0..count]);
+                var short = HybridRleDecoder.init(bytes[start .. end - 1], bw);
+                try testing.expectError(error.UnexpectedEndOfStream, short.decode(got[0..count]));
+            }
+        }
+    }
+}
+
+test "packed groups never read past the checked end across guard page at widths 1..16" {
+    if (comptime @import("builtin").os.tag != .linux) return;
+    const linux = std.os.linux;
+    const posix = std.posix;
+    const page_size: usize = 4096;
+    const map = try posix.mmap(
+        null,
+        page_size * 2,
+        .{ .READ = true, .WRITE = true },
+        .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
+        -1,
+        0,
+    );
+    defer posix.munmap(map);
+    try testing.expectEqual(.SUCCESS, linux.errno(linux.mprotect(map.ptr + page_size, page_size, .{})));
+
+    var rng: std.Random.DefaultPrng = .init(4242);
+    var want: [33 * 8]u32 = undefined;
+    var got: [33 * 8]u32 = undefined;
+    for (1..17) |width| {
+        const bw: u8 = @intCast(width);
+        const mask = (@as(u32, 1) << @intCast(width)) - 1;
+        for ([_]usize{ 1, 5, 33 }) |groups| {
+            const count = groups * 8;
+            const run_len = 1 + groups * width;
+            for (0..9) |trail| {
+                const start = page_size - (run_len + trail);
+                const slice = map[start..page_size];
+                rng.random().bytes(slice);
+                slice[0] = @intCast((groups << 1) | 1);
+                for (want[0..count], 0..) |*v, i| {
+                    const bit = i * width;
+                    var raw: u64 = 0;
+                    const base = 1 + bit / 8;
+                    const take = @min(8, run_len - base);
+                    for (0..take) |j| raw |= @as(u64, slice[base + j]) << @intCast(j * 8);
+                    v.* = @as(u32, @truncate(raw >> @intCast(bit % 8))) & mask;
+                }
+                var d = HybridRleDecoder.init(slice, bw);
+                try testing.expectEqual(count, try d.decode(got[0..count]));
+                try testing.expectEqualSlices(u32, want[0..count], got[0..count]);
+            }
+        }
+    }
+}
 
 test "a long bit-packed run ending the stream decodes in one call" {
     // Level decoding asks for a whole page at once. A run this close to the end of the bytes takes the padded

@@ -505,10 +505,10 @@ jobs:
           body_path: RELEASE_NOTES.md
           fail_on_unmatched_files: true
 
-      # R2 mirrors the GitHub Release; a failed upload (say, rotated credentials) must not block the release.
+      # R2 mirrors the GitHub Release after it exists: upload archives, packages and checksums first, then release.json
+      # last so latest/release.json never points at missing files; a failed upload makes the job red.
       - name: Upload to R2 (public mirror)
         if: ${{ github.server_url == 'https://github.com' && inputs.dry_run != true }}
-        continue-on-error: true
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
@@ -518,6 +518,9 @@ jobs:
           R2_ENDPOINT="https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
           for file in release/*; do
             name=$(basename "$file")
+            [ "$name" = release.json ] && continue
             aws s3 cp "$file" "s3://zpq/releases/${TAG}/${name}" --endpoint-url "$R2_ENDPOINT"
             aws s3 cp "$file" "s3://zpq/releases/latest/${name}" --endpoint-url "$R2_ENDPOINT"
           done
+          aws s3 cp release/release.json "s3://zpq/releases/${TAG}/release.json" --endpoint-url "$R2_ENDPOINT"
+          aws s3 cp release/release.json "s3://zpq/releases/latest/release.json" --endpoint-url "$R2_ENDPOINT"

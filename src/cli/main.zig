@@ -645,6 +645,33 @@ fn runQuery(
     return runEngine(init, gpa, &options, diag, arena);
 }
 
+fn engineSetup(options: *const QueryOptions, env: std.process.Environ) struct {
+    workers: usize,
+    memory: ?usize,
+    meta: ?zpq.profile.Meta,
+} {
+    var workers = options.parallelism;
+    var meta: ?zpq.profile.Meta = null;
+    if (options.profile_out.wanted()) {
+        var m = zpq.profile.Meta.discover(env);
+        if (options.parallelism > 0) {
+            m.machine.workers = options.parallelism;
+            m.machine.worker_reason = .explicit;
+        } else workers = m.machine.workers;
+        if (options.max_memory) |mm| {
+            m.machine.memory = mm;
+            m.machine.memory_reason = .explicit;
+        }
+        m.s3_in_flight = zpq.io.s3.inFlight(env);
+        m.s3_in_flight_env = zpq.core.system.winEnvValue(env, "ZPQ_S3_IN_FLIGHT") != null;
+        meta = m;
+    } else if (workers == 0) {
+        workers = zpq.core.system.discoverAvailableParallelism(env);
+    }
+    // Keep options.max_memory as-is so profiling never turns an unbudgeted query into an explicitly limited one.
+    return .{ .workers = workers, .memory = options.max_memory, .meta = meta };
+}
+
 fn runEngine(
     init: std.process.Init,
     gpa: std.mem.Allocator,
@@ -658,25 +685,23 @@ fn runEngine(
         diagnosticPrint("zpq query: --summary=json requires --profile-summary=json\n", .{});
         return error.BadArgs;
     }
-    const eff_workers = if (options.parallelism > 0) options.parallelism else zpq.core.system.discoverAvailableParallelism(env);
     var profile_out = options.profile_out;
     defer profile_out.close();
+    if (profile_out.wanted() and comptime !zpq.profile.enabled) {
+        diagnosticPrint("zpq query: this build has no profiler (built with -Dprofile=false)\n", .{});
+        return error.BadArgs;
+    }
+    const setup = engineSetup(options, env);
     const stdout_answer = options.explain or options.output == null or std.mem.eql(u8, options.output.?, "-");
     try profile_out.checkCollisions(options.output, &.{}, if (stdout_answer) std.Io.File.stdout().handle else null);
     var profiler: ?*zpq.profile.Profiler = null;
     defer if (profiler) |p| p.destroy();
     var memory_reserve: usize = 0;
-    if (profile_out.wanted()) {
-        if (comptime !zpq.profile.enabled) {
-            diagnosticPrint("zpq query: this build has no profiler (built with -Dprofile=false)\n", .{});
-            return error.BadArgs;
-        }
+    if (setup.meta) |found| {
         try profile_out.open(init.io);
-        var meta = zpq.profile.Meta.discover(env);
-        meta.parallelism = eff_workers;
+        var meta = found;
         meta.query = try commandLine(arena, init.minimal.args);
-        const max_mem_limit = options.max_memory orelse zpq.core.system.discoverAvailableMemory(env);
-        const prof_opts = zpq.profile.Options.forBudget(max_mem_limit);
+        const prof_opts = zpq.profile.Options.forBudget(meta.machine.memory);
         profiler = try zpq.profile.Profiler.create(gpa, prof_opts, meta);
         memory_reserve = prof_opts.reservedBytes();
     }
@@ -745,9 +770,9 @@ fn runEngine(
         .fsync = options.fsync,
         .scan_all = options.scan_all,
         .trust_stats = options.trust_stats,
-        .workers = eff_workers,
+        .workers = setup.workers,
         .all_workers = options.all_workers,
-        .memory = options.max_memory,
+        .memory = setup.memory,
         .memory_reserve = memory_reserve,
         .admit = admit,
         .explain = options.explain,
@@ -2399,6 +2424,29 @@ test "zpq inspect remote globs use pooled engine path and report zpq inspect err
     try t.expectEqual(@as(usize, 2), exp_top.len);
     try t.expectEqualStrings("s3://test--usw2-az1--x-s3/d1.parquet", exp_top[0]);
     try t.expectEqualStrings("s3://test--usw2-az1--x-s3/d2.parquet", exp_top[1]);
+}
+
+test "profiling leaves query memory unbudgeted and preserves explicit overrides" {
+    const env = std.process.Environ.empty;
+    const plain = engineSetup(&.{}, env);
+    try std.testing.expectEqual(@as(?usize, null), plain.memory);
+    try std.testing.expect(plain.meta == null);
+    for ([_]ProfileOut{ .{ .summary = .text }, .{ .trace_path = "trace.json" } }) |po| {
+        const prof = engineSetup(&.{ .profile_out = po }, env);
+        try std.testing.expectEqual(@as(?usize, null), prof.memory);
+        try std.testing.expectEqual(plain.workers, prof.workers);
+        try std.testing.expect(prof.meta.?.machine.memory > 0);
+        try std.testing.expect(prof.meta.?.machine.memory_reason != .explicit);
+    }
+    const explicit = engineSetup(&.{
+        .parallelism = 3,
+        .max_memory = 128 << 20,
+        .profile_out = .{ .summary = .text },
+    }, env);
+    try std.testing.expectEqual(@as(usize, 3), explicit.workers);
+    try std.testing.expectEqual(@as(?usize, 128 << 20), explicit.memory);
+    try std.testing.expectEqual(zpq.core.system.WorkerReason.explicit, explicit.meta.?.machine.worker_reason);
+    try std.testing.expectEqual(zpq.core.system.MemoryReason.explicit, explicit.meta.?.machine.memory_reason);
 }
 
 test {

@@ -334,7 +334,16 @@ pub fn handleWithColumns(io: std.Io, allocator: std.mem.Allocator, env: std.proc
             var query_buf: [MAX_PROFILE_QUERY]u8 = undefined;
             meta.query = zpq.profile.utf8Prefix(zpq.core.remote_url.redactQueriesBuf(&query_buf, trimmed), MAX_PROFILE_QUERY);
             meta.s3_preconnect_ns = pool.preconnect_ns;
-            meta.parallelism = workersOf(req.parallelism, env);
+            if (req.parallelism > 0) {
+                meta.machine.workers = req.parallelism;
+                meta.machine.worker_reason = .explicit;
+            }
+            if (max_memory != null) {
+                meta.machine.memory = budget;
+                meta.machine.memory_reason = .explicit;
+            }
+            meta.s3_in_flight = zpq.io.s3.inFlight(env);
+            meta.s3_in_flight_env = zpq.core.system.winEnvValue(env, "ZPQ_S3_IN_FLIGHT") != null;
             // Read, not stored: requests on one pool may run at once (libzpq).
             if (pool.initialized.load(.acquire))
                 meta.s3_preconnect_opened = pool.inner.preconnect_parked.load(.monotonic);

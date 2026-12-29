@@ -4924,7 +4924,7 @@ test "engine cli: --profile and --profile-summary cover SQL, pruning, Parquet, C
     {
         const sql = try std.fmt.allocPrint(a, "SELECT count(*) AS n, sum(x) AS s FROM '{s}' WHERE g >= 2", .{pq_in});
         defer a.free(sql);
-        const p = try zpq.profile.Profiler.create(a, .{ .sample_interval_ns = 0 }, .{ .parallelism = 2, .query = sql });
+        const p = try zpq.profile.Profiler.create(a, .{ .sample_interval_ns = 0 }, .{ .machine = .{ .workers = 2 }, .query = sql });
         defer p.destroy();
         var tr: engine.Transport = .{ .gpa = a, .io = io, .env = .empty };
         defer tr.deinit();
@@ -4997,7 +4997,7 @@ test "engine cli: --profile and --profile-summary cover SQL, pruning, Parquet, C
         defer a.free(sql);
         const pq_out = try std.fmt.allocPrint(a, "{s}/out_{d}.parquet", .{ dir_path, workers });
         defer a.free(pq_out);
-        const p = try zpq.profile.Profiler.create(a, .{ .sample_interval_ns = 0 }, .{ .parallelism = workers, .query = sql });
+        const p = try zpq.profile.Profiler.create(a, .{ .sample_interval_ns = 0 }, .{ .machine = .{ .workers = workers }, .query = sql });
         defer p.destroy();
         var tr: engine.Transport = .{ .gpa = a, .io = io, .env = .empty };
         defer tr.deinit();
@@ -5032,7 +5032,7 @@ test "engine cli: --profile and --profile-summary cover SQL, pruning, Parquet, C
         defer a.free(csv_in);
         const sql = try std.fmt.allocPrint(a, "SELECT count(*) AS n FROM '{s}'", .{csv_in});
         defer a.free(sql);
-        const p = try zpq.profile.Profiler.create(a, .{ .sample_interval_ns = 0 }, .{ .parallelism = 1, .query = sql });
+        const p = try zpq.profile.Profiler.create(a, .{ .sample_interval_ns = 0 }, .{ .machine = .{ .workers = 1 }, .query = sql });
         defer p.destroy();
         var tr: engine.Transport = .{ .gpa = a, .io = io, .env = .empty };
         defer tr.deinit();
@@ -5066,7 +5066,7 @@ test "engine cli: --profile and --profile-summary cover SQL, pruning, Parquet, C
         defer a.free(sql);
         const untouched = try std.fmt.allocPrint(a, "{s}/must_not_exist.parquet", .{dir_path});
         defer a.free(untouched);
-        const p = try zpq.profile.Profiler.create(a, .{ .sample_interval_ns = 0 }, .{ .parallelism = 2, .query = sql });
+        const p = try zpq.profile.Profiler.create(a, .{ .sample_interval_ns = 0 }, .{ .machine = .{ .workers = 2 }, .query = sql });
         defer p.destroy();
         var called = false;
         const Hook = struct {
@@ -5112,7 +5112,7 @@ test "engine cli: --profile and --profile-summary cover SQL, pruning, Parquet, C
     {
         const bad_sql = try std.fmt.allocPrint(a, "SELECT missing_col FROM '{s}'", .{pq_in});
         defer a.free(bad_sql);
-        const p = try zpq.profile.Profiler.create(a, .{ .sample_interval_ns = 0 }, .{ .parallelism = 1, .query = bad_sql });
+        const p = try zpq.profile.Profiler.create(a, .{ .sample_interval_ns = 0 }, .{ .machine = .{ .workers = 1 }, .query = bad_sql });
         defer p.destroy();
         var called = false;
         const Hook = struct {
@@ -5152,7 +5152,7 @@ test "engine cli: --profile and --profile-summary cover SQL, pruning, Parquet, C
         defer a.free(t2);
         const sql = try std.fmt.allocPrint(a, "SELECT id, count(*) AS n FROM (SELECT id FROM '{s}' UNION ALL SELECT id FROM '{s}') WHERE id > 0 GROUP BY id ORDER BY id", .{ t1, t2 });
         defer a.free(sql);
-        const p = try zpq.profile.Profiler.create(a, .{ .sample_interval_ns = 0 }, .{ .parallelism = 1, .query = sql });
+        const p = try zpq.profile.Profiler.create(a, .{ .sample_interval_ns = 0 }, .{ .machine = .{ .workers = 1 }, .query = sql });
         defer p.destroy();
         var tr: engine.Transport = .{ .gpa = a, .io = io, .env = .empty };
         defer tr.deinit();
@@ -5201,7 +5201,7 @@ test "engine cli: --profile and --profile-summary cover SQL, pruning, Parquet, C
         defer a.free(sql);
         const out_arrow = try std.fmt.allocPrint(a, "{s}/out.arrow", .{dir_path});
         defer a.free(out_arrow);
-        const p = try zpq.profile.Profiler.create(a, .{ .sample_interval_ns = 0 }, .{ .parallelism = 1, .query = sql });
+        const p = try zpq.profile.Profiler.create(a, .{ .sample_interval_ns = 0 }, .{ .machine = .{ .workers = 1 }, .query = sql });
         defer p.destroy();
         var tr: engine.Transport = .{ .gpa = a, .io = io, .env = .empty };
         defer tr.deinit();
@@ -5303,7 +5303,7 @@ test "engine cli: --profile and --profile-summary cover SQL, pruning, Parquet, C
     // 9. One-worker slow-sink GZIP recompression matches file.encode_ns while keeping nested encode/write spans.
     {
         const sql = "SELECT * FROM 'packaging/fixtures/tiny.parquet'";
-        const p = try zpq.profile.Profiler.create(a, .{ .sample_interval_ns = 0 }, .{ .parallelism = 1, .query = sql });
+        const p = try zpq.profile.Profiler.create(a, .{ .sample_interval_ns = 0 }, .{ .machine = .{ .workers = 1 }, .query = sql });
         defer p.destroy();
         var q: engine.Query = undefined;
         const source: engine.Query.Source = if (enable_sql) .{ .sql = sql } else .{

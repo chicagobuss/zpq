@@ -13,7 +13,6 @@
 //! buffer and its spans nest by construction.
 
 const std = @import("std");
-const winEnvValue = @import("core/system.zig").winEnvValue;
 const builtin = @import("builtin");
 const test_skip = @import("test_skip.zig");
 const build_options = @import("build_options");
@@ -355,13 +354,9 @@ pub const Meta = struct {
     version: []const u8 = build_options.version,
     build_mode: []const u8 = @tagName(builtin.mode),
     target: []const u8 = @tagName(builtin.target.cpu.arch) ++ "-" ++ @tagName(builtin.target.os.tag) ++ "-" ++ @tagName(builtin.target.abi),
-    cpu_count: usize = 0,
-    /// `system.discoverAvailableParallelism`: what the engine sizes its workers from.
-    parallelism: usize = 0,
-    /// `system.discoverAvailableMemory`: the memory tier the engine budgets against.
-    memory_bytes: usize = 0,
-    on_lambda: bool = false,
-    lambda_memory_mb: ?usize = null,
+    machine: system.Machine = .{},
+    s3_in_flight: usize = 0,
+    s3_in_flight_env: bool = false,
     /// The query as the caller expressed it (argv or the request), for the reader.
     query: []const u8 = "",
     /// Set when this process opened S3 connections during init. Null when it did not try.
@@ -370,17 +365,7 @@ pub const Meta = struct {
     s3_preconnect_opened: u64 = 0,
 
     pub fn discover(env: ?std.process.Environ) Meta {
-        const mb: ?usize = if (env) |e|
-            (if (winEnvValue(e, "AWS_LAMBDA_FUNCTION_MEMORY_SIZE")) |s| std.fmt.parseInt(usize, s, 10) catch null else null)
-        else
-            null;
-        return .{
-            .cpu_count = std.Thread.getCpuCount() catch 1,
-            .parallelism = system.discoverAvailableParallelism(env),
-            .memory_bytes = system.discoverAvailableMemory(env),
-            .on_lambda = system.onLambda(env),
-            .lambda_memory_mb = mb,
-        };
+        return .{ .machine = .discover(env) };
     }
 };
 
@@ -784,14 +769,21 @@ pub const Profiler = struct {
     /// The run metadata as a JSON object, the query cut to at most `max_query` bytes on a character boundary.
     pub fn writeMetaJson(self: *const Profiler, w: *std.Io.Writer, max_query: usize) !void {
         const m = self.meta;
+        const mc = m.machine;
         try w.writeByte('{');
         try w.writeAll("\"zpq_version\":");
         try writeJsonString(w, m.version);
-        try w.print(",\"build_mode\":\"{s}\",\"target\":\"{s}\",\"cpu_count\":{d},\"parallelism\":{d}," ++
-            "\"memory_bytes\":{d},\"on_lambda\":{},\"lambda_memory_mb\":", .{
-            m.build_mode, m.target, m.cpu_count, m.parallelism, m.memory_bytes, m.on_lambda,
+        try w.print(",\"build_mode\":\"{s}\",\"target\":\"{s}\",\"cpu_count\":{d},\"physical_cores\":", .{
+            m.build_mode, m.target, mc.cpus,
         });
-        if (m.lambda_memory_mb) |mb| try w.print("{d}", .{mb}) else try w.writeAll("null");
+        if (mc.cores) |cores| try w.print("{d}", .{cores}) else try w.writeAll("null");
+        try w.print(",\"parallelism\":{d},\"parallelism_reason\":\"{s}\"," ++
+            "\"memory_bytes\":{d},\"memory_reason\":\"{s}\",\"on_lambda\":{},\"lambda_memory_mb\":", .{
+            mc.workers, @tagName(mc.worker_reason), mc.memory, @tagName(mc.memory_reason), mc.lambda_mb != null,
+        });
+        if (mc.lambda_mb) |mb| try w.print("{d}", .{mb}) else try w.writeAll("null");
+        if (mc.cpu_quota) |q| try w.print(",\"cpu_quota\":{d}", .{q});
+        if (mc.memory_limit) |cap| try w.print(",\"cgroup_memory_bytes\":{d}", .{cap});
         try w.print(",\"start_unix_s\":{d},\"query\":", .{self.epoch_real_s});
         try writeRedactedJsonString(w, m.query, max_query);
         if (m.s3_preconnect_ns) |ns| {

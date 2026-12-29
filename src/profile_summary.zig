@@ -12,6 +12,7 @@
 
 const std = @import("std");
 const profile = @import("profile.zig");
+const system = @import("core/system.zig");
 
 const Phase = profile.Phase;
 const Kind = profile.Kind;
@@ -75,6 +76,7 @@ pub const Summary = struct {
     reconcile: Reconcile = .{},
     usage: profile.Usage = .{},
     workers: u64 = 0,
+    workers_used: u64 = 0,
     worker_user_ns: u64 = 0,
     worker_sys_ns: u64 = 0,
     worker_minor_faults: u64 = 0,
@@ -193,7 +195,10 @@ fn tally(s: *Summary, ev: Event) void {
     s.phases[@backingInt(ev.kind.phase())].spans += 1;
     switch (ev.kind) {
         .parse_query => s.reconcile.parse_ns += dur,
-        .scan => s.reconcile.decode_wall_ns += dur,
+        .scan => {
+            s.reconcile.decode_wall_ns += dur;
+            s.workers_used = @max(s.workers_used, a[0]);
+        },
         .decode => s.reconcile.decode_ns += dur,
         .filter => s.reconcile.eval_ns += dur,
         .aggregate => s.reconcile.agg_ns += dur,
@@ -217,6 +222,7 @@ fn tally(s: *Summary, ev: Event) void {
         },
         .scan_worker => {
             s.workers += 1;
+            s.workers_used = @max(s.workers_used, a[0] + 1);
             s.worker_user_ns += a[2];
             s.worker_sys_ns += a[3];
             s.worker_minor_faults += a[4];
@@ -301,6 +307,76 @@ fn rssLabel(scope: profile.RssScope) []const u8 {
     };
 }
 
+pub const Setup = struct {
+    indent: []const u8 = "",
+    workers_used: u64 = 0,
+    memory_peak: ?u64 = null,
+    memory_limit: u64 = 0,
+    remote_in_flight: usize = 0,
+    remote_in_flight_env: bool = false,
+};
+
+fn writeBytes(w: *std.Io.Writer, bytes: u64) !void {
+    if (bytes >= 1 << 30) return w.print("{d:.1} GB", .{mb(bytes) / 1024.0});
+    return w.print("{d:.0} MB", .{mb(bytes)});
+}
+
+/// Write the `machine`, `workers`, `memory`, and optional `remote` lines shared by `--profile-summary` and `zpq info`.
+pub fn writeSetup(w: *std.Io.Writer, m: system.Machine, setup: Setup) !void {
+    if (m.cpus > 0) {
+        try w.print("{s}machine  {d} CPU{s}", .{ setup.indent, m.cpus, if (m.cpus == 1) "" else "s" });
+        if (m.cores) |cores| try w.print(" on {d} core{s}", .{ cores, if (cores == 1) "" else "s" });
+        if (m.lambda_mb) |lmb| {
+            try w.print(", Lambda {d} MB", .{lmb});
+        } else if (m.cpu_quota != null or m.memory_limit != null) {
+            try w.writeAll(", container ");
+            if (m.cpu_quota) |q| try w.print("{d} CPU", .{q});
+            if (m.cpu_quota != null and m.memory_limit != null) try w.writeAll(" / ");
+            if (m.memory_limit) |cap| try writeBytes(w, cap);
+        }
+        try w.writeByte('\n');
+    }
+    if (m.workers > 0) {
+        try w.print("{s}workers  {d}", .{ setup.indent, m.workers });
+        if (setup.workers_used > 0 and setup.workers_used < m.workers) try w.print(" (used {d})", .{setup.workers_used});
+        const reason = switch (m.worker_reason) {
+            .explicit => "set with -j",
+            .per_cpu => "one per CPU; -j N changes it",
+            .per_core => "one per core (above 16 CPUs); -j N changes it",
+            .cgroup_quota => "container CPU quota; -j N changes it",
+            .lambda_tier => "Lambda tier; -j N changes it",
+        };
+        try w.print(", {s}\n", .{reason});
+    }
+    const mem_reason = switch (m.memory_reason) {
+        .explicit => "set with --max-memory",
+        .lambda_tier => "75% of Lambda; --max-memory SIZE changes it",
+        .cgroup_limit => "75% of limit; --max-memory SIZE changes it",
+        .linux_available, .windows_available => "80% of free; --max-memory SIZE changes it",
+        .macos_half => "50% of RAM; --max-memory SIZE changes it",
+        .fallback => "default; --max-memory SIZE changes it",
+    };
+    if (setup.memory_limit > 0) {
+        try w.print("{s}memory   peak ", .{setup.indent});
+        try writeBytes(w, setup.memory_peak orelse 0);
+        try w.writeByte('/');
+        try writeBytes(w, setup.memory_limit);
+        try w.print(", {s}\n", .{mem_reason});
+    } else if (setup.memory_peak) |peak| {
+        try w.print("{s}memory   peak ", .{setup.indent});
+        try writeBytes(w, peak);
+        try w.writeByte('\n');
+    } else if (m.memory > 0) {
+        try w.print("{s}memory   ", .{setup.indent});
+        try writeBytes(w, m.memory);
+        try w.print(", {s}\n", .{mem_reason});
+    }
+    if (setup.remote_in_flight > 0) {
+        const tail = if (setup.remote_in_flight_env) ", set with ZPQ_S3_IN_FLIGHT" else "; ZPQ_S3_IN_FLIGHT changes it";
+        try w.print("{s}remote   {d} requests at once{s}\n", .{ setup.indent, setup.remote_in_flight, tail });
+    }
+}
+
 /// The summary for a terminal: 80 columns.
 pub fn writeText(s: Summary, p: *const profile.Profiler, w: *std.Io.Writer) !void {
     const cores = ratio(s.usage.user_ns + s.usage.sys_ns, s.total_ns);
@@ -315,17 +391,15 @@ pub fn writeText(s: Summary, p: *const profile.Profiler, w: *std.Io.Writer) !voi
     try w.print("  rss peak {d:.0} MB ({s})", .{ mb(s.peak_rss), rssLabel(p.peak_rss_scope) });
     if (p.start_rss > 0) try w.print(", {d:.0} MB at start", .{mb(p.start_rss)});
     try w.writeByte('\n');
-    if (p.ledger_limit > 0) {
-        try w.print("  memory ledger peak {d:.0} MB of {d:.0} MB (--max-memory)\n", .{
-            mb(p.ledger_peak), mb(p.ledger_limit),
-        });
-    } else if (p.ledger_peak > 0) {
-        try w.print("  memory ledger peak {d:.0} MB\n", .{mb(p.ledger_peak)});
-    }
     const m = p.meta;
-    const lambda = if (m.on_lambda) ", on Lambda" else "";
-    try w.print("  {s} {s} {s}, {d} cpus, parallelism {d}{s}\n", .{
-        m.version, m.build_mode, m.target, m.cpu_count, m.parallelism, lambda,
+    try w.print("  {s} {s} {s}\n", .{ m.version, m.build_mode, m.target });
+    try writeSetup(w, m.machine, .{
+        .indent = "  ",
+        .workers_used = s.workers_used,
+        .memory_peak = if (p.ledger_peak > 0 or p.ledger_limit > 0) p.ledger_peak else null,
+        .memory_limit = p.ledger_limit,
+        .remote_in_flight = if (s.io.requests() > 0) m.s3_in_flight else 0,
+        .remote_in_flight_env = m.s3_in_flight_env,
     });
     if (m.s3_preconnect_ns) |ns| {
         try w.print("  s3 preconnect: {d} connection(s) in {d:.2} ms\n", .{ m.s3_preconnect_opened, ms(ns) });
@@ -480,6 +554,7 @@ pub fn writeJson(s: Summary, p: *const profile.Profiler, w: *std.Io.Writer) !voi
     if (s.workers > 0) {
         var workers = try o.object("workers");
         try workers.int("count", s.workers);
+        try workers.int("used", s.workers_used);
         try workers.int("user_ns", s.worker_user_ns);
         try workers.int("sys_ns", s.worker_sys_ns);
         try workers.int("minor_faults", s.worker_minor_faults);
@@ -632,7 +707,7 @@ test "the summary omits unmeasured fields and keeps text within 80 columns" {
     try testing.expect(std.mem.indexOf(u8, aw.written(), "prune") == null);
     try testing.expect(std.mem.indexOf(u8, aw.written(), "engine read") == null);
     try testing.expect(std.mem.indexOf(u8, aw.written(), "engine parse") != null);
-    try testing.expect(std.mem.indexOf(u8, aw.written(), "memory ledger peak 0 MB\n") != null);
+    try testing.expect(std.mem.indexOf(u8, aw.written(), "  memory   peak 0 MB\n") != null);
     var lines = std.mem.splitScalar(u8, aw.written(), '\n');
     while (lines.next()) |line| try testing.expect(line.len <= 80);
 
@@ -675,4 +750,78 @@ test "the summary omits unmeasured fields and keeps text within 80 columns" {
             try testing.expect(prune.get(k) == null);
         }
     }
+}
+
+test "profile summary head shows machine, workers, memory and remote choices within 80 columns" {
+    if (!profile.enabled) return error.SkipZigTest;
+    const p = try profile.Profiler.create(testing.allocator, .{ .sample_interval_ns = 0 }, .{
+        .machine = .{
+            .cpus = 32,
+            .cores = 16,
+            .workers = 16,
+            .worker_reason = .per_core,
+            .memory = 51200 << 20,
+            .memory_reason = .linux_available,
+        },
+        .s3_in_flight = 64,
+        .query = "SELECT 1",
+    });
+    defer p.destroy();
+    const t0 = p.epoch_ns;
+    const main = p.thread(.main).?;
+    main.record(.scan, t0, t0 + 10, profile.args(.{3}));
+    main.record(.http_get, t0, t0 + 5, profile.args(.{ 0, 10, 10 }));
+    main.record(.query, t0, t0 + 15, profile.args(.{}));
+    p.noteLedger(412 << 20, 51200 << 20);
+    p.finish();
+
+    const s = try compute(testing.allocator, p);
+    var aw: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer aw.deinit();
+    try writeText(s, p, &aw.writer);
+    const text = aw.written();
+    try testing.expect(std.mem.indexOf(u8, text, "  machine  32 CPUs on 16 cores\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "  workers  16 (used 3), one per core (above 16 CPUs); -j N changes it\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "  memory   peak 412 MB/50.0 GB, 80% of free; --max-memory SIZE changes it\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "  remote   64 requests at once; ZPQ_S3_IN_FLIGHT changes it\n") != null);
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| try testing.expect(line.len <= 80);
+
+    aw.clearRetainingCapacity();
+    try writeJson(s, p, &aw.writer);
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, aw.written(), .{});
+    defer parsed.deinit();
+    const meta = parsed.value.object.get("meta").?.object;
+    try testing.expectEqual(@as(i64, 32), meta.get("cpu_count").?.integer);
+    try testing.expectEqual(@as(i64, 16), meta.get("physical_cores").?.integer);
+    try testing.expectEqual(@as(i64, 16), meta.get("parallelism").?.integer);
+    try testing.expectEqualStrings("per_core", meta.get("parallelism_reason").?.string);
+    try testing.expectEqualStrings("linux_available", meta.get("memory_reason").?.string);
+
+    aw.clearRetainingCapacity();
+    try writeSetup(&aw.writer, .{
+        .cpus = 32,
+        .cores = 16,
+        .workers = 4,
+        .worker_reason = .cgroup_quota,
+        .cpu_quota = 4,
+        .memory = 768 << 20,
+        .memory_reason = .cgroup_limit,
+        .memory_limit = 1 << 30,
+    }, .{});
+    try testing.expect(std.mem.indexOf(u8, aw.written(), "machine  32 CPUs on 16 cores, container 4 CPU / 1.0 GB\n") != null);
+    try testing.expect(std.mem.indexOf(u8, aw.written(), "memory   768 MB, 75% of limit; --max-memory SIZE changes it\n") != null);
+
+    p.meta.machine.workers = 4;
+    p.meta.machine.worker_reason = .explicit;
+    p.meta.machine.memory_reason = .explicit;
+    var s_local = s;
+    s_local.io = .{};
+    aw.clearRetainingCapacity();
+    try writeText(s_local, p, &aw.writer);
+    try testing.expect(std.mem.indexOf(u8, aw.written(), "  workers  4 (used 3), set with -j\n") != null);
+    try testing.expect(std.mem.indexOf(u8, aw.written(), "  memory   peak 412 MB/50.0 GB, set with --max-memory\n") != null);
+    try testing.expect(std.mem.indexOf(u8, aw.written(), "  remote ") == null);
+    lines = std.mem.splitScalar(u8, aw.written(), '\n');
+    while (lines.next()) |line| try testing.expect(line.len <= 80);
 }

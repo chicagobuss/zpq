@@ -1424,7 +1424,7 @@ const Group = struct {
                 var hash_room: [rows.block]u64 = undefined;
                 rows.hash(.{ .columns = by }, all.indices(), .equal, hash_room[0..all.each.len], null);
                 var n = try w.addKnown(keys, brought, input, all, &lane_room, &hash_room);
-                if (drops) n = try w.dropRepeats(keys, brought, input, all, n, &lane_room, &hash_room);
+                if (drops) n = try w.dropRepeats(keys, brought, input, n, &lane_room, &hash_room);
                 if (n > 0) {
                     mark(.group_waits, n);
                     const texts = lists.waiting / 8;
@@ -1653,15 +1653,14 @@ const Group = struct {
             return others;
         }
 
-        /// Of the first `n` lanes, which may still be `all`, those stay in front that bring a DISTINCT call something new, as
-        /// far as this tile tells. Whatever else the others bring goes to groups of this worker's own. Once these have all
-        /// their room there are no more, and a row without one stays too. Returns how many stay.
+        /// Of the first `n` lanes those stay in front that bring a DISTINCT call something new, as far as this tile tells.
+        /// Whatever else the others bring goes to groups of this worker's own. Once these have all their room there are no
+        /// more, and a row without one stays too. Returns how many stay.
         fn dropRepeats(
             w: *Worker,
             keys: []const c.Column,
             brought: Brought,
             input: c.Tile,
-            all: rows.Lanes,
             n: usize,
             lanes: *[rows.block]u32,
             hashes: *[rows.block]u64,
@@ -1670,8 +1669,6 @@ const Group = struct {
             const seen = &w.repeats_seen;
             const values = brought.values;
             if (n == 0) return n;
-            // `addKnown` moves nothing if none was known.
-            if (n == all.each.len and all.each.ptr != lanes) @memcpy(lanes[0..n], all.each);
             var room: [Repeats.most_values]?c.Column = undefined;
             const args = room[0..s.layout.distinct.len];
             for (args, s.layout.distinct) |*arg, spec| arg.* = values.args[spec.first_total];

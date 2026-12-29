@@ -2,106 +2,89 @@
 
 ## 0.7.1 — unreleased
 
+### Performance & execution
+
 - Above 16 CPUs, zpq now defaults to one worker per physical core (never fewer than 16), capped by any cgroup CPU quota
-  or Lambda memory tier as before; up to 16 CPUs it still uses one worker per hardware thread. `-j N`, library and
-  service settings still accept any count. `--profile-summary` now shows the machine, worker, memory and remote request
+  or Lambda memory tier as before; up to 16 CPUs it still uses one worker per hardware thread. `-j N`, library, and
+  service settings still accept any count. `--profile-summary` now shows the machine, worker, memory, and remote request
   choices with why each was picked and how to change it (and `used N` when a query ran fewer workers). The new `zpq info`
   command prints the same summary without running a query.
+- Joins of three or more tables take less time and much less memory: zpq avoids holding rows that another table in the
+  join will rule out (including tables joined by the same key, such as `part` and `partsupp`), and inner joins test join
+  keys while reading so non-matching rows skip decoding other columns.
+- Selective two-table joins (where a filter leaves few rows on one side and the other side is large, as in TPC-H Q12)
+  take less time and much less memory by holding the smaller filtered side first and filtering out non-matching keys
+  before probing the hash table.
+- `(a.x = 1 AND b.y = 2) OR (a.x = 2 AND b.y = 1)` above a join now filters both tables before joining (except a `LIKE`
+  on the largest table when another column is also tested). In 0.7.0 it was evaluated only after the join.
+- `EXISTS` and `NOT EXISTS` with an extra condition beside the key, and counts per row over a `LEFT JOIN`, take less time
+  and much less memory when fewer rows of the left table remain after filtering.
+- In 0.7.0, joining three or more tables that share a low-cardinality column such as `tenant` or `country` could join by
+  that column first and take far longer than necessary. zpq now avoids joining by such columns first and reorders joins
+  during execution when another order takes less time, while preserving row order.
+- `GROUP BY` takes much less time where a file is sorted by the key (such as TPC-H `lineitem` by `l_orderkey`), and
+  much less memory when `HAVING` leaves few groups. Single-key counts over dictionary-encoded columns (including behind
+  a filter) also take less time by counting dictionary codes while reading.
+- Top-N group queries such as `GROUP BY id ORDER BY count(*) DESC, id LIMIT 10` take much less time under tight memory
+  when footers rule out most row groups, instead of reading surviving row groups twice.
+- `MIN` and `MAX` of longer texts take less time when there are many groups.
+- `count(DISTINCT x)` on its own, and `SELECT DISTINCT x` with `ORDER BY x`, take much less time and memory for integers
+  and dates that lie close together.
+- `count(DISTINCT x)` within groups takes less time and memory across many cases: narrow numbers or short texts across
+  many groups, frequent repeated values or NULLs, one dominant group (now shared across workers instead of reading the
+  file a second time), and grouping by a low-cardinality column from a joined table.
+- `regexp_matches` takes much less time on patterns with many alternatives such as `ERROR|WARN` and now accepts repeated
+  non-capturing groups like `(?:a+)+`. `regexp_replace`, `regexp_extract`, and `regexp_matches` also take less time on
+  patterns like `^https?://([^/]+)/.*$`.
+- `ORDER BY ... LIMIT` takes less time and reads less (locally and from remote storage) when footers show which row
+  groups come first, stopping as soon as no later row group can enter the top N.
+- On Linux, queries reuse freed memory instead of returning it to the OS and reallocating it. In `libzpq`, the new
+  `keep_memory` option sets how much freed memory stays between queries (default 256 MiB, or a quarter of `max_memory` if
+  smaller; `0` keeps nothing).
+- Cold disk reads on Linux take less time and read fewer bytes by telling the kernel about more dictionaries before pages
+  they may rule out, and about payload columns as soon as most pages are needed.
 
-- `regexp_matches` reuses work across rows for alternatives like `ERROR|WARN`. Groups like `(?:a+)+` are accepted.
-- Joins of three or more tables can take less time and much less memory: zpq no longer holds the rows of one table that
-  another table in the join is about to rule out. This includes a table joined by the same key: with a filter on `part`,
-  only the rows of `partsupp` for those parts are held, whichever of the two is joined first.
-- An inner join of several tables decodes less: zpq asks for the join keys while it reads, beginning with the table that
-  leaves the fewest rows. Where no row is left, the other columns aren't decoded.
-- `(a.x = 1 AND b.y = 2) OR (a.x = 2 AND b.y = 1)` above a join filters both tables before they are joined. In 0.7.0 it was
-  only asked afterwards. A `LIKE` on the largest table still waits for the join if another column is asked beside it.
-- `EXISTS` and `NOT EXISTS` with a condition beside the key, and counts per row over a LEFT JOIN, can take less time and
-  much less memory. If fewer rows of the left table remain after its filters, zpq now holds those and only looks through
-  the right one. It decides by the rows it reads. It stays as it was if the left table takes many bytes to read, as with
-  long texts, and `EXISTS` does if the right table has a filter.
-- A join can take less time and much less memory if a filter leaves few rows of one table and the other is large and has
-  no filter, as in TPC-H Q12. zpq now holds those rows first, and then only those of the other table that belong to them.
-- A join takes less time if few rows of the larger table find a partner and the keys of the smaller one lie far apart.
-- A join of three or more tables that all carry a column with few values, such as `tenant` or `country`, could take a
-  hundred times as long as it should. If that column was text or a wide number, or came out of a subquery with
-  `DISTINCT` or `IN (SELECT ...)`, zpq could join two tables by it alone first. Now it joins by such a key later,
-  where the files show that it has few values: by counting them in each row group, or by the room the column takes.
-  Where the files don't show it, zpq sees it once it holds the tables. While it reads the largest one, it counts how
-  many rows find a partner in each of the others, and changes the order of the joins when another one takes less time.
-  The rows come in the same order.
-- `* EXCLUDE (a)` also dropped `A`, and `t.*` and `t.x` could read from `T`. Ambiguous table names now give an error.
-- Where some files of a table store a column as UBIGINT and others as BIGINT, a value past the BIGINT maximum is an error.
-  In a query with a join, `IN (SELECT ...)` or `EXISTS`, the number of workers could decide whether zpq reported it. Now
-  it always does.
-- `a JOIN b ON a.k = 1 // b.k` is an error where `b.k` is 0. If the query also had another join, `IN (SELECT ...)` or
-  `EXISTS` that no row of `a` passed, zpq gave an empty result. Now it reports the error. It also does if `a.k` is NULL
-  in every row, which gave an empty result even without another join.
-- `regexp_replace`, `regexp_extract` and `regexp_matches` with a pattern like `^https?://([^/]+)/.*$` take less time.
-- `GROUP BY` takes much less time where a file is sorted by the key, as TPC-H's `lineitem` is by `l_orderkey`. If `HAVING`
-  leaves few of these groups, it also takes much less memory.
-- A query for the largest groups, such as `GROUP BY id ORDER BY count(*) DESC, id LIMIT 10`, can take much less time
-  where the footers rule out most row groups and zpq has little memory. It no longer reads those that are left twice
-  only because the groups of the whole file wouldn't fit into the memory.
-- `MIN` and `MAX` of longer texts take less time if there are many groups.
-- `count(DISTINCT x)` on its own, and `SELECT DISTINCT x` with `ORDER BY x`, take much less time and memory for whole
-  numbers and dates that lie close together, as most keys do. The footers only say where zpq keeps a bit for each number.
-  A number outside what they say counts too, and all rows are read or ruled out by their dictionary, as before.
-- `count(DISTINCT x)` within many groups takes less time if the rows are numbers or short texts, and less time and memory
-  if one key, for example NULL, makes up a large part of the rows.
-- `count(DISTINCT x)` within groups takes less time where many rows repeat a value that their group had shortly before. If
-  there is enough memory, zpq now sees that in the rows. Until now it guessed it from the size of the columns. It also
-  takes less time and memory where many values are NULL.
-- `count(DISTINCT x)` within groups takes less time where one group has a large part of the rows: the workers share out
-  its values. In 0.7.0 zpq began again and read the file a second time.
-- `count(DISTINCT x)` grouped by a column of a joined table takes less time and memory if the column has few values, as
-  in customers by state. zpq now sees from the files that there are few groups, as it did for a column of the table that
-  it reads last.
-- Reading over HTTPS with many connections on few CPUs can take less time. Threads that wanted memory for TLS at the same
-  moment waited for each other and kept the CPU busy meanwhile. On a Lambda, the first `zpq fanout` with 64 workers took
-  2.6 s in 0.7.0 and takes 2.0 s now. Measured with stand-ins for the workers that each send 1 MiB after 1.25 s.
-- `zpq fanout` right after another one whose workers sent large replies takes less time on a Lambda. It used the same
-  connections again, whose buffers had grown until all of them together needed more memory than Linux gives to TCP. Now
-  it opens a new connection where the old one's buffer is too large. With 64 replies of 6 MB each, such a query took 8
-  to 38 s in 0.7.0 and takes 4.8 s now.
-- `zpq fanout` can have 256 calls open at once with `--concurrency 256`, and 128 without it. Until now it was 64 at most.
-  With 256 workers that each send 1 MiB, a query on a Lambda took 5.5 to 7.2 s in 0.7.0 and takes 3.1 to 3.3 s now.
-- `zpq fanout` reads up to 16 replies at a time instead of four if the memory limit has room for them. That can take less
-  time where the coordinator is far from its workers.
-- On Linux, queries use the memory again that they freed, instead of giving it back to the system and asking for more. In
-  libzpq, the new option `keep_memory` says how much of it may stay for the next query. The default is 256 MiB, or a
-  quarter of `max_memory` if that is less. 0 keeps nothing between queries.
-- `ORDER BY ... LIMIT` takes less time and reads less where the footers say which row groups come first. As soon as any
-  worker has enough rows, zpq knows which row group is the last that can matter, and reads none after it. Until now it
-  read on until all before that one were done. That is also fewer bytes from S3 and other remote storage.
-- `SELECT * ... ORDER BY ... LIMIT` can fetch much less from S3 and other remote storage. zpq first reads the columns for
-  the filter and the order alone, and then the others only where the last rows are, as it did for local files already.
-  That takes one round trip more, so zpq only does it where the footers say that it spares 32 MiB or more.
-- Reading many columns of a wide table from S3 and other remote storage can take far fewer requests where zpq has too
-  little memory for whole row groups, as on a Lambda. Each column asked for itself; now small ones that lie near each
-  other share a request of up to 1 MiB. In our local test, with the memory of a 3 GB Lambda, a `SELECT *` over 1.3 GB
-  takes 537 instead of 1,369. With enough memory for whole row groups nothing changes.
-- With little memory, a `SELECT *` over many columns on S3 and other remote storage could take a request for every page,
-  and so many minutes. Now zpq reads ahead there too, with few rows at a time, and holds each dictionary once instead of
-  both compressed and not. In our local test, over 105 columns and 1.3 GB, that takes 1,594 requests instead of 30,581
-  with `--max-memory 64MB`, and 1,784 instead of 30,751 with the memory of a 128 MB Lambda.
-- Files that have to come from disk can take less time and less reading. Linux hears of more dictionaries before the
-  pages they may rule out, and of the other columns as soon as it's clear that most of their pages are needed.
-- zpq reads FLOAT and DOUBLE columns in ALP, an encoding for decimals such as prices and measurements that is new in the
-  Parquet format, which still calls it a preview. Until now such a column was refused by name. Copies keep these pages
-  as they are. zpq doesn't write ALP itself: `UPDATE` refuses to change a value on such a page, and a `SELECT` with `-o`
-  writes a new file in another encoding.
-- Window functions give the same result with any number of workers again. In 0.7.0, with more than one worker, a window
-  could take some rows out of the order of the input, and another run could give another result. That changed answers of
-  windows without `ORDER BY`, such as `row_number() OVER ()`, `lag(x) OVER ()` or a running `sum(x)`, and of those where
-  rows are equal in their `ORDER BY`.
-- A `RANGE` of days now leaves infinite DATEs in place. Even `0 PRECEDING` could report an overflow.
+### Remote storage & Lambda
+
+- `SELECT * ... ORDER BY ... LIMIT` fetches much less from S3 and other remote storage by reading filter and order
+  columns first and fetching the remaining columns only for winning rows when footers show it saves 32 MiB or more.
+- Reading wide tables (`SELECT *`) from S3 and other remote storage under tight memory takes far fewer requests by
+  coalescing nearby small columns up to 1 MiB, reading ahead in small tiles, and holding each dictionary once. In our
+  local test over 105 columns and 1.3 GB, requests drop from 1,369 to 537 at 3 GB Lambda memory, from 30,581 to 1,594 at
+  `--max-memory 64MB`, and from 30,751 to 1,784 at 128 MB Lambda memory.
+- Reading over HTTPS with many connections on few CPUs takes less time by avoiding allocator lock contention during TLS
+  setup. On AWS Lambda with 64 simulated workers sending 1 MiB each after 1.25 s, the first `zpq fanout` query drops from
+  2.6 s in 0.7.0 to 2.0 s.
+- `zpq fanout` replaces connections whose TCP receive buffers grew too large instead of reusing them on subsequent
+  queries. On AWS Lambda with 64 replies of 6 MB each, an immediate follow-up query drops from 8–38 s in 0.7.0 to 4.8 s.
+- `zpq fanout` now allows up to 256 concurrent calls (`--concurrency 256`, default 128, up from 64) and reads up to 16
+  replies at a time instead of four when memory permits. On AWS Lambda with 256 simulated workers sending 1 MiB each, a
+  query drops from 5.5–7.2 s in 0.7.0 to 3.1–3.3 s.
+
+### Formats & platforms
+
+- zpq reads `FLOAT` and `DOUBLE` columns encoded with ALP, a new Parquet encoding for decimals that Parquet still marks
+  as a preview (0.7.0 refused such columns by name). Raw copies keep ALP pages as they are; zpq doesn't write ALP
+  (`UPDATE` refuses to edit ALP pages, and `SELECT` with `-o` writes another encoding).
 - Windows x86_64 returns as release archives (`zpq-x86_64-windows-gnu.zip` for x86-64-v3 / AVX2, checked at startup,
   and `zpq-x86_64-windows-gnu-compat.zip` for any x86-64 CPU), shipping the CLI with its `.sha256` checksum. `libzpq`
   and `zpq-lambda` aren't built for Windows. The binary isn't signed, so Windows Smart App Control blocks it. Windows is
   slower than Linux ([TBD: Windows vs Linux speed figures pending Windows speed work]). On Windows, zpq defaults to 80%
   of the smaller of available physical memory and available commit limit (at least 40 MiB), discovers L2 cache size per
   worker, and sets UTF-8 console output when attached to a console.
+
+### Fixes
+
+- Window functions give the same result with any number of workers again. In 0.7.0, with more than one worker, a window
+  could take rows out of input order across runs, changing answers for windows without `ORDER BY` (such as
+  `row_number() OVER ()`, `lag(x) OVER ()`, or running `sum(x)`) and for tied `ORDER BY` rows.
+- A `RANGE` of days now leaves infinite `DATE` values in place; in 0.7.0 even `0 PRECEDING` could report an overflow.
+- `* EXCLUDE (a)` no longer also drops `A`, and `t.*` / `t.x` no longer read from `T`. Ambiguous table names now give an
+  error.
+- Where some files of a table store a column as `UBIGINT` and others as `BIGINT`, a value past the `BIGINT` maximum now
+  always reports an error in queries with a join, `IN (SELECT ...)`, or `EXISTS`, regardless of worker count.
+- `a JOIN b ON a.k = 1 // b.k` where `b.k` is `0` now always reports the error instead of returning an empty result when
+  another join, `IN (SELECT ...)`, or `EXISTS` leaves no rows of `a`, or when `a.k` is NULL in every row.
 
 ## 0.7.0 — 2026-12-27
 

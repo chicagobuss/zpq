@@ -6806,10 +6806,11 @@ test "engine types: a frame that reaches past the last finite DATE only holds at
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     const inf = std.math.maxInt(i32);
-    try writeParquetFile(a, tmp.dir, "days.parquet", &.{
+    const fields: C.Schema = &.{
         .{ .name = "k", .meaning = C.Meaning.int64 },
         .{ .name = "d", .meaning = .date },
-    }, .{ .len = 4, .columns = &.{
+    };
+    try writeParquetFile(a, tmp.dir, "days.parquet", fields, .{ .len = 4, .columns = &.{
         .{ .data = .{ .int = &.{ 1, 2, 3, 4 } } },
         .{ .data = .{ .int = &.{ -inf, inf, inf, inf - 1 } } },
     } });
@@ -6818,6 +6819,14 @@ test "engine types: a frame that reaches past the last finite DATE only holds at
     const ends = try std.mem.concat(a, u8, &.{ sql, " WHERE k < 4 ORDER BY d" });
     try t.expectEqualStrings("{\"n\":1}\n{\"n\":2}\n{\"n\":2}\n", try runJsonl(a, ends, 1));
     try t.expectError(error.WindowRangeOverflow, runJsonl(a, sql, 1));
+
+    try writeParquetFile(a, tmp.dir, "early.parquet", fields, .{ .len = 3, .columns = &.{
+        .{ .data = .{ .int = &.{ 1, 2, 3 } } },
+        .{ .data = .{ .int = &.{ -inf - 1, -inf, -inf + 1 } } },
+    } });
+    const early = try tmp.dir.realPathFileAlloc(futex_io, "early.parquet", a);
+    const following = "SELECT count(*) OVER (ORDER BY d RANGE BETWEEN UNBOUNDED PRECEDING AND 2 FOLLOWING) FROM '{s}'";
+    try t.expectError(error.WindowRangeOverflow, runJsonl(a, try std.fmt.allocPrint(a, following, .{early}), 1));
 }
 
 test "engine types: functions of time, DATE +/- int, Column +/- INTERVAL, and INT96" {

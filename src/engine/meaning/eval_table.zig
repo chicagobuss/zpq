@@ -2447,13 +2447,15 @@ fn bindDateArith(comptime op: ast.Op) fn (Operand, Operand) ?BindResult(bool) {
 fn dateArithKernel(comptime op: ast.Op) fn (bool, i64, i64) anyerror!i64 {
     return struct {
         fn f(frame: bool, a: i64, b: i64) anyerror!i64 {
+            const max_date_days = @import("../../core/types.zig").max_date_days;
             if (frame and calendar.infinity(.date, a) != null) return a;
+            if (frame and @abs(a) > max_date_days) return error.DateOutOfRange;
             const days = switch (op) {
                 .add => std.math.add(i64, a, b) catch return error.IntegerOverflowAdd,
                 .sub => std.math.sub(i64, a, b) catch return error.IntegerOverflowSub,
                 else => comptime unreachable,
             };
-            if (frame and @abs(days) > @import("../../core/types.zig").max_date_days) return error.DateOutOfRange;
+            if (frame and @abs(days) > max_date_days) return error.DateOutOfRange;
             return days;
         }
     }.f;

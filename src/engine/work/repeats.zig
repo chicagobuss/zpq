@@ -26,7 +26,7 @@ pub const Repeats = struct {
     /// To look at a row takes about a tenth of what it takes to let it wait.
     const worth = 8;
     const enough = 4 * rows.block;
-    const pause = 32 * rows.block;
+    const pause = 128 * rows.block;
 
     pub fn deinit(seen: *Repeats, a: std.mem.Allocator) void {
         a.free(seen.slots);

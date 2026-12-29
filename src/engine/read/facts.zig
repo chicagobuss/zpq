@@ -3,7 +3,7 @@
 const std = @import("std");
 const C = @import("../contract.zig");
 const counts = @import("counts.zig");
-const cuts_of = @import("cuts.zig");
+const Look = @import("footer.zig").Footer.Look;
 const Kept = @import("footer.zig").Kept;
 const both = @import("footer.zig").both;
 const best = @import("best.zig");
@@ -52,12 +52,7 @@ pub const About = struct {
     }
 
     fn workOut(s: *const About, id: u32) !C.ColumnFacts {
-        // Its statistics are in an order that we don't know either.
-        for (s.source.unsupported) |one| if (one.column.index() == id) return .{};
-        for (s.files) |f| switch (f.format) {
-            .parquet => |its| if (!its.footer.?.has(&.{id})) return .{},
-            .csv => return .{},
-        };
+        if (!s.has(&.{id})) return .{};
         counts.add(.columns_asked_about);
         var arena: std.heap.ArenaAllocator = .init(s.brief);
         defer arena.deinit();
@@ -65,10 +60,7 @@ pub const About = struct {
         defer sum.own.deinit(s.brief);
         var told: Told = .{};
         for (s.files) |f| {
-            const footer = switch (f.format) {
-                .parquet => |its| its.footer.?,
-                .csv => return .{},
-            };
+            const footer = f.format.parquet.footer.?;
             const table = try Kept.table(s.brief, footer.meta);
             defer s.brief.free(table);
             for (0..footer.kept.groups.len) |n| {
@@ -104,14 +96,14 @@ pub const About = struct {
             const footer = f.format.parquet.footer.?;
             const table = try Kept.table(s.brief, footer.meta);
             defer s.brief.free(table);
+            const look: Look = .{ .footer = &footer, .columns = columns, .table = table };
             for (0..footer.kept.groups.len) |at| {
                 _ = arena.reset(.free_all);
-                const rg = try footer.kept.groupIn(table, arena.allocator(), footer.meta, at, columns);
-                const rows = std.math.cast(usize, rg.num_rows) orelse return error.BadMetadata;
-                const segment: cuts_of.Segment = .{ .n = at, .rows = rows, .footer = .{ .meta = footer.meta, .rg = &rg } };
+                var rg: schema.RowGroup = undefined;
+                const segment = try look.at(arena.allocator(), at, at, &rg);
                 const verdict = segment.judge(cuts);
-                if (verdict != .none) out.most +|= rows;
-                if (verdict == .every) out.least +|= rows;
+                if (verdict != .none) out.most +|= segment.rows;
+                if (verdict == .every) out.least +|= segment.rows;
             }
         }
         return out;
@@ -127,13 +119,16 @@ pub const About = struct {
             ids[n] = id;
             n += 1;
         };
-        const columns = ids[0..n];
-        for (s.source.unsupported) |one| for (columns) |id| if (one.column.index() == id) return null;
+        return if (s.has(ids[0..n])) ids[0..n] else null;
+    }
+
+    fn has(s: *const About, columns: []const u32) bool {
+        for (s.source.unsupported) |one| for (columns) |id| if (one.column.index() == id) return false;
         for (s.files) |f| switch (f.format) {
-            .parquet => |its| if (!its.footer.?.has(columns)) return null,
-            .csv => return null,
+            .parquet => |its| if (!its.footer.?.has(columns)) return false,
+            .csv => return false,
         };
-        return columns;
+        return true;
     }
 
     fn spares(ctx: *anyopaque, search: C.Facts.Search, columns: []const C.ColumnId) error{OutOfMemory}!u64 {
@@ -164,15 +159,14 @@ pub const About = struct {
                 if (one.index() == id) stored +|= bytes orelse 0;
             };
             const table = try Kept.table(a, footer.meta);
-            for (footer.kept.groups, 0..) |kept, at| {
+            const look: Look = .{ .footer = &footer, .columns = read, .table = table };
+            for (0..footer.kept.groups.len) |at| {
                 _ = brief.reset(.retain_capacity);
-                const rg = try footer.kept.groupIn(table, brief.allocator(), footer.meta, at, read);
-                const rows = try kept.count();
-                const own_footer: cuts_of.Footer = .{ .meta = footer.meta, .rg = &rg };
-                const segment: cuts_of.Segment = .{ .n = at, .rows = rows, .footer = own_footer };
+                var rg: schema.RowGroup = undefined;
+                const segment = try look.at(brief.allocator(), at, at, &rg);
                 groups += 1;
                 if (sort) |by|
-                    try looks.append(a, try .ahead(a, by, s.source.schema, segment, search.cuts))
+                    try looks.append(a, try .at(a, by, s.source.schema, segment, search.cuts, .estimate))
                 else
                     reached += @intFromBool(segment.judge(search.cuts) != .none);
             }

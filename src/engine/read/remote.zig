@@ -1292,7 +1292,7 @@ pub fn open(
                 .state = if (nothing) .gone else .waiting,
             });
             if (plan.best_first) |by|
-                try looks.append(a, if (left) |g| try .at(a, by, src.schema, g.segment, cuts) else .nothing);
+                try looks.append(a, if (left) |g| try .at(a, by, src.schema, g.segment, cuts, .read) else .nothing);
             if (plan.reaches(before)) reached = n + 1;
             if (left != null) before +|= take;
             if (sufficient == null and plan.satisfied(before)) sufficient = n + 1;

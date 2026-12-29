@@ -186,7 +186,7 @@ pub const Footer = struct {
             return g.segment;
         }
         if (look.table.len == 0) return .{ .n = n, .rows = try kept.count() };
-        const some = try look.at(a, at, n);
+        const some = try look.at(a, at, n, try a.create(schema.RowGroup));
         return if (some.judge(cuts) == .none) null else some;
     }
 
@@ -196,7 +196,7 @@ pub const Footer = struct {
 
     /// Row group `at` with no more entries than it takes to judge it by `cuts`.
     pub fn judged(f: *const Footer, a: A, at: usize, n: usize, cuts: []const C.Cut) !Segment {
-        return (try Look.init(a, f, null, cuts)).at(a, at, n);
+        return (try Look.init(a, f, null, cuts)).at(a, at, n, try a.create(schema.RowGroup));
     }
 
     /// The same few entries of one row group after another: those that `cuts` and the column `also` ask for. No table if
@@ -222,10 +222,9 @@ pub const Footer = struct {
             a.free(l.table);
         }
 
-        /// It lives in `a`, and only until the next one.
-        pub fn at(l: Look, a: A, group_at: usize, n: usize) !Segment {
+        /// The entries in `rg` live in `a`, and only until the next call.
+        pub fn at(l: Look, a: A, group_at: usize, n: usize, rg: *schema.RowGroup) !Segment {
             const f = l.footer;
-            const rg = try a.create(schema.RowGroup);
             rg.* = try f.kept.groupIn(l.table, a, f.meta, group_at, l.columns);
             return .{ .n = n, .rows = try f.kept.groups[group_at].count(), .footer = .{ .meta = f.meta, .rg = rg } };
         }

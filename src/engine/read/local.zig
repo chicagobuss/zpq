@@ -957,7 +957,7 @@ pub fn open(
                         .nothing = segment.judge(cuts) == .none,
                         .format = .{ .csv = .{ .reading = reading, .part = part } },
                     };
-                    if (by) |one| looks[i] = try .at(a, one, source.schema, segment, cuts);
+                    if (by) |one| looks[i] = try .at(a, one, source.schema, segment, cuts, .read);
                     i += 1;
                     if (plan.reaches(before)) end = i;
                     if (!r.pieces[i - 1].nothing) {
@@ -1014,7 +1014,7 @@ pub fn open(
                     .part = part,
                 } },
             };
-            if (by) |one| looks[i] = if (left) |segment| try .at(a, one, source.schema, segment, cuts) else .nothing;
+            if (by) |one| looks[i] = if (left) |segment| try .at(a, one, source.schema, segment, cuts, .read) else .nothing;
             i += 1;
             if (plan.reaches(before)) end = i;
             if (left) |segment| {

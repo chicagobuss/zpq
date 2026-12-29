@@ -273,12 +273,16 @@ test "engine read: S3 fetches nothing ahead of time that may not be needed, and 
     var claims: [8][2]i64 = undefined;
     for (&claims, 0..) |*one, g| one.* = @splat(@intCast(10 * g));
     try @import("best_tests.zig").claim(&f.transport, arena.allocator(), src, 0, &claims);
-    for ([_]struct { usize, ?usize }{ .{ 1, 1 }, .{ 500, 1 }, .{ 501, 2 }, .{ 1500, 3 }, .{ 3501, null } }) |case| {
-        const wanted, const promising = case;
+    // With a cut even disjoint ranges cannot tell how many rows will pass.
+    for ([_]struct { usize, ?usize, []const C.Cut }{
+        .{ 1, 1, &.{} },    .{ 500, 1, &.{} },     .{ 501, 2, &.{} },
+        .{ 1500, 3, &.{} }, .{ 3501, null, &.{} }, .{ 1, null, &.{within(0, null)} },
+    }) |case| {
+        const wanted, const promising, const cuts = case;
         var p = plan(8);
         p.window.jobs = 1;
         p.best_first = .{ .column = .of(0), .direction = .asc, .nulls = .last, .wanted = wanted };
-        const r = try read.open(&f.transport, .{ .allocator = t.allocator, .bytes = 4 << 20 }, src, p, 1, &.{}, none, .{});
+        const r = try read.open(&f.transport, .{ .allocator = t.allocator, .bytes = 4 << 20 }, src, p, 1, cuts, none, .{});
         defer r.deinit();
         try t.expectEqual(if (promising) |m| C.Reader.Promising{ .segments = m } else null, r.promising);
         const before = f.server.gets;

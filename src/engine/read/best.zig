@@ -32,23 +32,15 @@ pub const Look = struct {
     best: Best,
     sure: ?Sure,
 
-    /// The same for `reach`: as if the cuts left all rows of a segment that isn't ruled out.
-    pub fn ahead(a: A, by: C.BestFirst, schema: C.Schema, s: Segment, cuts: []const C.Cut) !Look {
-        var look: Look = try .at(a, by, schema, s, cuts);
-        if (look.best != .nothing) look.sure = try .of(a, by, schema[by.column.index()], s);
-        return look;
-    }
-
     /// Its footer and the cuts leave no row.
     pub const nothing: Look = .{ .best = .nothing, .sure = null };
 
-    pub fn at(a: A, by: C.BestFirst, schema: C.Schema, s: Segment, cuts: []const C.Cut) !Look {
-        const field = schema[by.column.index()];
-        return .{
-            .best = if (s.rows == 0 or s.judge(cuts) == .none) .nothing else try of(a, by, field, s),
-            // Cuts leave rows out, and no footer says how many.
-            .sure = if (cuts.len == 0 and by.wanted != null) try .of(a, by, field, s) else null,
-        };
+    /// Only the estimate for the planner may count all rows of a segment that the cuts don't rule out.
+    pub fn at(a: A, by: C.BestFirst, fields: C.Schema, s: Segment, cuts: []const C.Cut, use: enum { read, estimate }) !Look {
+        if (s.rows == 0 or s.judge(cuts) == .none) return .nothing;
+        const field = fields[by.column.index()];
+        const count = by.wanted != null and (cuts.len == 0 or use == .estimate);
+        return .{ .best = try of(a, by, field, s), .sure = if (count) try .of(a, by, field, s) else null };
     }
 };
 

@@ -4,6 +4,7 @@ const std = @import("std");
 const c = @import("../contract.zig");
 const Diag = @import("../../core/diag.zig").Diag;
 const dec_sum = @import("../../core/dec_sum.zig");
+const float_list = @import("../../core/float_list.zig");
 const json_string = @import("../../core/json_string.zig");
 
 /// Read a non-NULL byte slice from a `.bytes` or dictionary-encoded `.bytes` column.
@@ -125,6 +126,7 @@ fn one(comptime Style: type, w: *std.Io.Writer, meaning: c.Meaning, values: c.Pl
         .binary => |b| try Style.bytes(w, values.bytes[i], if (b.always_base64) .base64 else .bytes),
         .uuid => try Style.bytes(w, values.bytes[i], .uuid),
         .interval => try Style.bytes(w, values.bytes[i], .interval),
+        .float_list => |elem| try Style.floatList(w, elem, values.bytes[i]),
     }
 }
 
@@ -148,4 +150,6 @@ const Json = struct {
     pub fn temporal(w: *std.Io.Writer, _: json_string.TemporalSpec, value: i128) !void {
         try w.print("{d}", .{value});
     }
+
+    pub const floatList = float_list.writeJson;
 };

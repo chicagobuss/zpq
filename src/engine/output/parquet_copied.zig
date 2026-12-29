@@ -1776,6 +1776,7 @@ pub fn storageMatchesField(e: *const schema.SchemaElement, f: C.Field) bool {
         .uuid => e.type == .FIXED_LEN_BYTE_ARRAY and e.type_length == 16 and
             if (e.effectiveLogicalType()) |lt| lt == .UUID else false,
         .interval => e.type == .FIXED_LEN_BYTE_ARRAY and e.type_length == 12 and e.converted_type == .INTERVAL,
+        .float_list => false,
         .date => e.type == .INT32 and if (e.effectiveLogicalType()) |lt| lt == .DATE else false,
         .time => |cl| if (e.effectiveLogicalType()) |lt| switch (lt) {
             .TIME => |t| t.isAdjustedToUTC == cl.utc and switch (cl.unit) {

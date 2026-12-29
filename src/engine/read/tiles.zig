@@ -572,7 +572,9 @@ pub const Tiles = struct {
             if (own.wants != .value) break false;
             // The file may not have the column.
             if (own.id.index() >= g.rg.columns.items.len) break false;
-            if (!likely(&(g.rg.columns.items[own.id.index()].meta_data orelse break false))) break false;
+            const cm = &(g.rg.columns.items[own.id.index()].meta_data orelse break false);
+            if ((g.meta.storedLevels(cm.leaf) orelse break false).max_rep > 0) break false;
+            if (!likely(cm)) break false;
         } else true;
     }
 
@@ -762,6 +764,7 @@ pub const Tiles = struct {
             // The feed lets go of the pages before that one, so the reader has to be past them.
             try col.passPages();
             if (feed.err) |err| return err;
+            if (feed.repeated) continue;
             const last = try feed.begin(from) orelse continue;
             if (col.texts and (t.most < grid or isEnough(last.page, last.end - from))) to = @min(to, last.end);
         };
@@ -1192,20 +1195,24 @@ pub const Tiles = struct {
                 continue; // nobody will look at it, or another slot reads it
             };
             const cm = g.rg.columns.items[id.index()].meta_data orelse return error.BadMetadata;
-            if (cm.num_values != g.rg.num_rows) return error.ColumnRowCountMismatch;
+            const is_list = (g.meta.storedLevels(cm.leaf) orelse return error.BadMetadata).max_rep == 1;
+            if (!is_list and cm.num_values != g.rg.num_rows) return error.ColumnRowCountMismatch;
             const settled = g.meta.settledSchema(cm.leaf) orelse return error.BadMetadata;
             const own = g.meta.storedSchema(cm.leaf) orelse return error.BadMetadata;
             col.null_type = own.element.isNullType();
             col.whole_dict = cm.encoding_stats == null or likely(&cm);
             if (slot.wants == .value) {
-                col.cast = try .init(&own.element, &settled);
-                col.texts = col.cast.lane == .bytes and !col.null_type;
+                col.cast = if (is_list)
+                    .{ .lane = .bytes, .null_type = false, .bytes = .text, .unsigned = false }
+                else
+                    try .init(&own.element, &settled);
+                col.texts = !is_list and col.cast.lane == .bytes and !col.null_type;
             }
             // Texts stay codes wherever the file has a dictionary, so a join or a later GROUP BY can use them.
             // The filter and a test ask once for an entry of a dictionary, however many rows have it.
-            const codes = plan.mode == .codes or (plan.counts == .places and i == plan.count_key) or
+            const codes = !is_list and (plan.mode == .codes or (plan.counts == .places and i == plan.count_key) or
                 std.mem.indexOfScalar(?usize, t.filtered, i) != null or
-                slot.wants == .value and (col.texts or t.isAsked(plan, id));
+                slot.wants == .value and (col.texts or t.isAsked(plan, id)));
             var first: usize = 0;
             const src: RGSrc = switch (file) {
                 .parts => |parts| src: {

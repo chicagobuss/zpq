@@ -161,6 +161,7 @@ const Form = enum {
             .date, .time, .timestamp => if (elem.type == .INT32) .int32 else .int64,
             .int96 => if (elem.type == .INT96) error.INT96ReencodeNotSupported else .instant96,
             .text, .json, .binary, .uuid, .interval => .text,
+            .float_list => return error.NestedReencodeNotSupported,
         };
     }
 

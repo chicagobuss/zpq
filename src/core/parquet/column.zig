@@ -169,6 +169,8 @@ pub const DecodeOptions = struct {
     expand_limit: usize = std.math.maxInt(usize),
     /// Per chunk (`chunkOptions`): the range an INT32 column's narrow integer annotation allows.
     int_range: ?IntRange = null,
+    /// Keep repeated list rep/def levels encoded instead of expanding to `[]u32`.
+    list_runs: bool = false,
 };
 
 /// `o` for the chunk `cm` describes: its pages bounded by `inflateLimit`, and its values by an INT32 column's narrow
@@ -532,6 +534,9 @@ pub fn ColumnChunkReader(comptime T: type) type {
         /// The page's nulls, with `current_def_stream` or `current_def_bits`.
         current_def_nulls: usize = 0,
         current_rep_levels: ?[]u32 = null,
+        current_rep_bytes: []const u8 = &.{},
+        current_page_v2_rows: ?usize = null,
+        page_on_arena: bool = false,
         current_def_pos: usize = 0,
         current_page_num_values: usize = 0,
 
@@ -1303,6 +1308,51 @@ pub fn ColumnChunkReader(comptime T: type) type {
             return own;
         }
 
+        /// The next `n` values as raw little-endian bytes where the page lies, or null if not plain/FLBA.
+        pub fn lendRawBytes(self: *Self, n: usize) ?[]const u8 {
+            return switch (T) {
+                f32, f64 => if (self.active == .plain) self.active.plain.lendBytes(n) else null,
+                []const u8 => if (self.active == .flba) self.active.flba.lendBytes(n) else null,
+                else => null,
+            };
+        }
+
+        /// Decode `n` raw little-endian element bytes into `dest`, or skip past them when `dest` is null.
+        pub fn decodeRawBytes(self: *Self, dest: ?[]u8, n: usize) Error!void {
+            if (n == 0) return;
+            if (self.lendRawBytes(n)) |raw| {
+                if (dest) |d| @memcpy(d, raw);
+                return;
+            }
+            var buf: [256]T = undefined;
+            var off: usize = 0;
+            var left = n;
+            while (left > 0) {
+                const take = @min(left, buf.len);
+                if (try self.decodePackedFromCurrentPage(buf[0..take]) != take) return error.UnexpectedPage;
+                if (dest) |d| {
+                    if (comptime (T == f32 or T == f64)) {
+                        for (buf[0..take]) |v| {
+                            std.mem.writeInt(
+                                @Int(.unsigned, @bitSizeOf(T)),
+                                d[off..][0..@sizeOf(T)],
+                                @bitCast(v),
+                                .little,
+                            );
+                            off += @sizeOf(T);
+                        }
+                    } else if (comptime T == []const u8) {
+                        for (buf[0..take]) |s| {
+                            if (s.len != self.type_length) return error.UnexpectedPage;
+                            @memcpy(d[off..][0..s.len], s);
+                            off += s.len;
+                        }
+                    } else unreachable;
+                }
+                left -= take;
+            }
+        }
+
         /// Leave the current page and install the next data page: false at the chunk's end. With `pageValuesLeft`,
         /// lets a caller decode a page at a time and free what the drained page allocated before reading the next.
         pub fn nextPage(self: *Self) Error!bool {
@@ -1423,7 +1473,7 @@ pub fn ColumnChunkReader(comptime T: type) type {
         /// are where the levels are pure overhead.
         fn canSkipDefLevels(self: *const Self, def_bytes: []const u8, bit_width: u8, num_values: usize) bool {
             if (!self.options.fast_levels) return false;
-            if (self.levels.max_rep != 0) return false;
+            if (self.levels.max_rep != 0 and !self.options.list_runs) return false;
             return defStreamAllPresent(def_bytes, bit_width, @intCast(self.levels.max_def), num_values);
         }
 
@@ -1610,6 +1660,7 @@ pub fn ColumnChunkReader(comptime T: type) type {
             };
             if (width == 0) return error.UnsupportedEncoding;
             const unsplit = try unsplitByteStreamSplit(self.arena, values_bytes, width);
+            self.page_on_arena = true;
             self.active = switch (T) {
                 []const u8 => .{ .flba = plain.FixedLenByteArrayDecoder.init(unsplit, width) },
                 i32, i64, f32, f64 => .{ .plain = plain.Decoder(T).init(unsplit) },
@@ -1820,6 +1871,8 @@ pub fn ColumnChunkReader(comptime T: type) type {
 
             const num_values: usize = @intCast(dph.num_values);
             try self.beginPage(num_values);
+            if (dph.num_rows < 0) return error.UnexpectedPage;
+            self.current_page_v2_rows = @intCast(dph.num_rows);
 
             const rep_len: usize = @intCast(dph.repetition_levels_byte_length);
             const def_len: usize = @intCast(dph.definition_levels_byte_length);
@@ -1863,6 +1916,9 @@ pub fn ColumnChunkReader(comptime T: type) type {
             self.current_def_bits = null;
             self.current_def_nulls = 0;
             self.current_rep_levels = null;
+            self.current_rep_bytes = &.{};
+            self.current_page_v2_rows = null;
+            self.page_on_arena = false;
             self.current_def_all_present = false;
             self.current_def_pos = 0;
             self.current_page_num_values = num_values;
@@ -1897,6 +1953,10 @@ pub fn ColumnChunkReader(comptime T: type) type {
         }
 
         fn installRepLevels(self: *Self, rep_bytes: []const u8, num_values: usize) Error!void {
+            if (self.options.list_runs) {
+                self.current_rep_bytes = rep_bytes;
+                return;
+            }
             const buf = try self.levelBuffer(.rep, num_values);
             try levelsInto(rep_bytes, self.levels.max_rep, buf);
             self.current_rep_levels = buf;
@@ -1945,9 +2005,9 @@ pub fn ColumnChunkReader(comptime T: type) type {
                 }
                 return;
             }
-            if (self.options.fast_levels and self.levels.max_rep == 0 and
+            if (self.options.list_runs or (self.options.fast_levels and self.levels.max_rep == 0 and
                 (self.options.level_runs orelse
-                    hybrid_rle.HybridRleDecoder.preferLevelRuns(def_bytes, bit_width, num_values)))
+                    hybrid_rle.HybridRleDecoder.preferLevelRuns(def_bytes, bit_width, num_values))))
             {
                 const stream = hybrid_rle.HybridRleDecoder.init(def_bytes, bit_width);
                 var validation = stream;

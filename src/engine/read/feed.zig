@@ -108,7 +108,9 @@ pub const Feeds = struct {
             const rest: usize = @intCast(@as(u128, if (enough) room - least else room) * (span.len - own) / total);
             const most = own + rest;
             const start_share = if (mode == .grow and enough) own else most;
-            col.* = .{ .a = a, .file = file, .span = span, .share = start_share, .most = most };
+            const cm = g.rg.columns.items[plan.columns[i].column.id.index()].meta_data;
+            const repeated = if (cm) |m| if (g.meta.storedLevels(m.leaf)) |lv| lv.max_rep > 0 else false else false;
+            col.* = .{ .a = a, .file = file, .span = span, .share = start_share, .most = most, .repeated = repeated };
             const one = &col.*.?;
             const page = g.pageSize(plan.columns[i].column.id.index());
             const one_page = someOf(g, plan, i, span.len, 1);
@@ -247,6 +249,7 @@ pub const Feed = struct {
     err: ?anyerror = null,
     /// The size of a page that there was no memory for.
     refused: usize = 0,
+    repeated: bool = false,
 
     fn deinit(f: *Feed) void {
         for (f.coming.items) |load| f.free(load);
@@ -270,7 +273,7 @@ pub const Feed = struct {
             try f.file.read(f.span.start, own);
             f.dictionary = own;
         }
-        if (row < f.mark.row) f.mark = .{ .at = f.head };
+        if (f.repeated or row < f.mark.row) f.mark = .{ .at = f.head };
         if (f.mark.at < f.first.at) {
             for (f.coming.items) |load| {
                 f.file.far.drop(f.file.far.ctx, load);
@@ -281,6 +284,10 @@ pub const Feed = struct {
             f.held.clearRetainingCapacity();
             f.past = 0;
             f.first = f.mark;
+        }
+        if (f.repeated) {
+            f.from = f.head;
+            return 0;
         }
         _ = try f.begin(row);
         f.from = f.mark.at;

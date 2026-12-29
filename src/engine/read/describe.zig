@@ -351,7 +351,7 @@ fn finishDescribe(
         },
         .csv => {},
     };
-    const all = try columns[0].dupe(arena);
+    var all = try columns[0].dupe(arena);
     for (columns[1..], columns[0 .. columns.len - 1], 1..) |next, last, i| {
         if (next.fields.ptr == last.fields.ptr) continue;
         if (all.apart(next)) |at| {
@@ -432,6 +432,8 @@ const Columns = struct {
     unsupported: []?[]const u8,
     /// Where files that can all be read disagree on the type.
     conflicts: []?C.Source.Conflict,
+    /// Display label for a repeated column when paired with a `float_list` across files.
+    list_label: []?[]const u8 = &.{},
     /// Which of them `C.Source.may_not_fit` is about.
     may_not_fit: []bool,
     nested: []const C.Source.Nested = &.{},
@@ -444,6 +446,7 @@ const Columns = struct {
             .fields = try a.dupe(C.Field, c.fields),
             .unsupported = try a.dupe(?[]const u8, c.unsupported),
             .conflicts = try a.dupe(?C.Source.Conflict, c.conflicts),
+            .list_label = if (c.list_label.len > 0) try a.dupe(?[]const u8, c.list_label) else &.{},
             .may_not_fit = try a.dupe(bool, c.may_not_fit),
             .nested = nested: {
                 const nested = try a.dupe(C.Source.Nested, c.nested);
@@ -469,18 +472,54 @@ const Columns = struct {
         return std.mem.eql(u8, name, other) or (std.ascii.eqlIgnoreCase(name, other) and !all.has(parent, other));
     }
 
+    /// The single-leaf repeated nested entry for column `i`, if no other leaf shares its top-level name.
+    fn soloRepeated(c: Columns, i: usize) ?C.Source.Nested {
+        const hit = for (c.nested) |one| {
+            if (one.column.index() == i) break if (one.repeated) one else return null;
+        } else return null;
+        for (c.nested) |one| {
+            if (one.column.index() != i and one.path.len > 0 and hit.path.len > 0 and
+                std.mem.eql(u8, one.path[0], hit.path[0])) return null;
+        }
+        return hit;
+    }
+
+    /// True when one side reads column `i` as `float_list` and the other stores a single-leaf repeated column under
+    /// the same top-level name (e.g. `LIST(INT32)`).
+    fn mixedList(all: Columns, next: Columns, i: usize) bool {
+        if (i >= all.fields.len or i >= next.fields.len) return false;
+        if (all.fields[i].meaning == .float_list) {
+            const y = next.soloRepeated(i) orelse return false;
+            return y.path.len > 0 and all.isSame(&.{}, all.fields[i].name, y.path[0]);
+        }
+        if (next.fields[i].meaning == .float_list) {
+            const x = all.soloRepeated(i) orelse return false;
+            return x.path.len > 0 and all.isSame(&.{}, x.path[0], next.fields[i].name);
+        }
+        return false;
+    }
+
     /// The first column that isn't the same in `next`, or null.
     fn apart(all: Columns, next: Columns) ?usize {
         const both = @min(all.fields.len, next.fields.len);
-        for (all.fields[0..both], next.fields[0..both], 0..) |f, g, i| if (!all.isSame(&.{}, f.name, g.name)) return i;
+        for (all.fields[0..both], next.fields[0..both], 0..) |f, g, i| {
+            if (!all.isSame(&.{}, f.name, g.name) and !mixedList(all, next, i)) return i;
+        }
         // `"a.b"` and field `b` of `a` may be labelled alike.
-        const nested = @min(all.nested.len, next.nested.len);
-        for (all.nested[0..nested], next.nested[0..nested]) |x, y| {
+        var ai: usize = 0;
+        var ni: usize = 0;
+        while (true) {
+            while (ai < all.nested.len and mixedList(all, next, all.nested[ai].column.index())) ai += 1;
+            while (ni < next.nested.len and mixedList(all, next, next.nested[ni].column.index())) ni += 1;
+            if (ai == all.nested.len or ni == next.nested.len) break;
+            const x, const y = .{ all.nested[ai], next.nested[ni] };
             if (x.column != y.column or x.path.len != y.path.len) return @min(x.column.index(), y.column.index());
             for (x.path, y.path, 0..) |a, b, depth| if (!all.isSame(x.path[0..depth], a, b)) return x.column.index();
+            ai += 1;
+            ni += 1;
         }
-        if (all.nested.len > nested) return all.nested[nested].column.index();
-        if (next.nested.len > nested) return next.nested[nested].column.index();
+        if (ai < all.nested.len) return all.nested[ai].column.index();
+        if (ni < next.nested.len) return next.nested[ni].column.index();
         return if (all.fields.len == next.fields.len) null else both;
     }
 
@@ -488,13 +527,48 @@ const Columns = struct {
         return if (i < c.fields.len) c.fields[i].name else "no more columns";
     }
 
+    fn labelAt(c: Columns, i: usize) ?[]const u8 {
+        if (i < c.list_label.len) if (c.list_label[i]) |lbl| return lbl;
+        return c.unsupported[i];
+    }
+
     /// `next` is what file number `file` has. Nothing may be `apart`.
-    fn merge(all: Columns, next: Columns, file: usize) void {
-        for (all.nested, next.nested) |x, y| {
-            for (@constCast(x.optional), y.optional) |*to, optional| to.* = to.* or optional;
+    fn merge(all: *Columns, next: Columns, file: usize) void {
+        var kept: usize = 0;
+        for (all.nested) |x| {
+            if (mixedList(all.*, next, x.column.index())) continue;
+            for (next.nested) |y| if (y.column == x.column) {
+                for (@constCast(x.optional), y.optional) |*to, optional| to.* = to.* or optional;
+                break;
+            };
+            @constCast(all.nested)[kept] = x;
+            kept += 1;
         }
+        all.nested = all.nested[0..kept];
         for (all.may_not_fit, next.may_not_fit) |*may_not, other| may_not.* = may_not.* or other;
-        for (all.fields, all.unsupported, all.conflicts, next.fields, next.unsupported) |*f, *ty, *conflict, g, other| {
+        for (0..all.fields.len) |i| {
+            const f, const ty, const conflict = .{ &all.fields[i], &all.unsupported[i], &all.conflicts[i] };
+            const g, const other = .{ next.fields[i], next.unsupported[i] };
+            const a_fl = f.meaning == .float_list;
+            const b_fl = g.meaning == .float_list;
+            if ((a_fl and other != null) or (ty.* != null and b_fl)) {
+                if (conflict.* == null) {
+                    conflict.* = .{
+                        .type = f.meaning,
+                        .other = file,
+                        .other_type = g.meaning,
+                        .first_label = if (ty.* != null) all.labelAt(i) else null,
+                        .other_label = if (other != null) next.labelAt(i) else null,
+                    };
+                }
+                if (ty.* != null and b_fl) {
+                    f.name = g.name;
+                    f.meaning = g.meaning;
+                }
+                ty.* = null;
+                f.nullable = f.nullable or g.nullable;
+                continue;
+            }
             // That a type can't be read at all comes first, whichever file it is in.
             if (ty.* == null) ty.* = other;
             // A query that doesn't read a column whose files have no one type for it still answers.
@@ -514,15 +588,27 @@ fn parquetColumns(a: A, meta: *const schema.FileMetaData) !Columns {
         .fields = try a.alloc(C.Field, labels.names.len),
         .unsupported = try a.alloc(?[]const u8, labels.names.len),
         .conflicts = try a.alloc(?C.Source.Conflict, labels.names.len),
+        .list_label = try a.alloc(?[]const u8, labels.names.len),
         .may_not_fit = try a.alloc(bool, labels.names.len),
     };
     @memset(out.conflicts, null);
+    @memset(out.list_label, null);
     const stored = meta.stored orelse meta.schema.items;
     var nested: std.ArrayList(C.Source.Nested) = .empty;
     var leaves: schema.LeafIterator = .init(meta.schema.items);
     while (leaves.next()) |leaf| {
         const i = leaf.index;
         const top = &meta.schema.items[leaf.top];
+        if (floatListOf(meta.schema.items, leaf.top, leaf)) |fl| {
+            out.fields[i] = .{
+                .name = try a.dupe(u8, top.name),
+                .meaning = .{ .float_list = fl.elem },
+                .nullable = fl.outer_opt,
+            };
+            out.unsupported[i] = null;
+            out.may_not_fit[i] = false;
+            continue;
+        }
         // A repeated field has several values in a row, so its own type doesn't matter.
         const repeated = leaf.max_rep > 0;
         const meaning: ?C.Meaning = if (repeated) null else meaningOf(leaf.element);
@@ -537,6 +623,12 @@ fn parquetColumns(a: A, meta: *const schema.FileMetaData) !Columns {
         const own = &stored[leaves.pos - 1];
         out.may_not_fit[i] = meaning != null and (try Cast.init(own, leaf.element)).canFail(own);
         out.unsupported[i] = if (meaning == null) try nameOf(a, if (repeated) top else leaf.element) else null;
+        if (repeated) {
+            out.list_label[i] = if (top == leaf.element)
+                out.unsupported[i]
+            else
+                try std.fmt.allocPrint(a, "{s}({s})", .{ out.unsupported[i].?, try nameOf(a, leaf.element) });
+        }
         if (labels.nested[i]) {
             const path = try a.alloc([]const u8, leaf.path.len);
             const optional = try a.alloc(bool, path.len);
@@ -558,6 +650,7 @@ fn parquetColumns(a: A, meta: *const schema.FileMetaData) !Columns {
 const Cast = @import("cast.zig").Cast;
 const canCopyMeta = @import("parquet.zig").canCopyMeta;
 pub const meaningOf = @import("../../core/parquet/meaning.zig").meaningOf;
+const floatListOf = @import("../../core/parquet/meaning.zig").floatListOf;
 
 /// What the file calls a type.
 fn nameOf(a: A, e: *const schema.SchemaElement) ![]const u8 {
@@ -860,7 +953,7 @@ test "engine read: a name in other letters is the same column, unless another co
         .{ &.{ &.{"k"}, &.{ "a", "b" } }, &.{ &.{"k"}, &.{"a.b"} }, 1 },
     }, 0..) |case, n| {
         errdefer std.debug.print("case {d}\n", .{n});
-        const first = try made(a, case[0]);
+        var first = try made(a, case[0]);
         const next = try made(a, case[1]);
         try t.expectEqual(case[2], first.apart(next));
         if (case[2] == null) first.merge(next, 1);

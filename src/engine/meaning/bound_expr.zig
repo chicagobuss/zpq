@@ -651,7 +651,7 @@ noinline fn bindCase(ctx: BindCtx, cs: @FieldType(syntax.Expr, "case_"), depth: 
             var b = orig;
             if (b.meaning() != .null_only) {
                 try rejectNonAggU64(b);
-                if (b.meaning() == .interval) return error.TypeMismatch;
+                if (b.meaning().isOpaque()) return error.TypeMismatch;
                 b = try promoteBranchTemporal(ctx, b, promote_time_us, has_int96, common_us);
                 deepest = @max(deepest, b.depth());
             }
@@ -665,7 +665,7 @@ noinline fn bindCase(ctx: BindCtx, cs: @FieldType(syntax.Expr, "case_"), depth: 
         var b = orig;
         if (b.meaning() != .null_only) {
             try rejectNonAggU64(b);
-            if (b.meaning() == .interval) return error.TypeMismatch;
+            if (b.meaning().isOpaque()) return error.TypeMismatch;
             b = try promoteBranchTemporal(ctx, b, promote_time_us, has_int96, common_us);
             deepest = @max(deepest, b.depth());
         }
@@ -1623,7 +1623,7 @@ fn bindCoalesceOrExtreme(
         const only = kept_vals.items[0];
         const m = only.meaning();
         try rejectNonAggU64(only);
-        if (m == .interval) return error.TypeMismatch;
+        if (m.isOpaque()) return error.TypeMismatch;
         if (kind != .coalesce and (m == .int96 or m == .boolean)) return error.TypeMismatch;
         return only;
     }
@@ -1634,7 +1634,7 @@ fn bindCoalesceOrExtreme(
     var has_time_us = false;
     for (kept_vals.items) |b| {
         try rejectNonAggU64(b);
-        if (b.meaning() == .interval) return error.TypeMismatch;
+        if (b.meaning().isOpaque()) return error.TypeMismatch;
         noteBranchTemporal(b.meaning(), &has_int96, &common_us, &has_time_ms, &has_time_us);
     }
     if (kind != .coalesce and has_int96) return error.TypeMismatch;
@@ -1824,7 +1824,7 @@ fn resolveCommonMeaning(
         if (m == .null_only) continue;
         has_any = true;
         try rejectNonAggU64(b);
-        if (m == .interval) return error.TypeMismatch;
+        if (m.isOpaque()) return error.TypeMismatch;
         switch (m) {
             .boolean => {
                 if (reject_bool) return error.TypeMismatch;
@@ -1872,7 +1872,7 @@ fn resolveCommonMeaning(
                 has_float = true;
                 if (fl != .f32) all_f32 = false;
             },
-            .null_only, .interval => unreachable,
+            .null_only, .interval, .float_list => unreachable,
         }
     }
 

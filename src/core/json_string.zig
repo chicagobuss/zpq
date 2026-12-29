@@ -281,7 +281,7 @@ pub fn writeCsvField(writer: anytype, s: []const u8) !void {
     try writer.writeByte('"');
 }
 
-fn CsvQuoting(comptime W: type) type {
+pub fn CsvQuoting(comptime W: type) type {
     return struct {
         inner: W,
 
@@ -300,7 +300,7 @@ fn CsvQuoting(comptime W: type) type {
         }
 
         pub fn print(self: @This(), comptime fmt: []const u8, args: anytype) !void {
-            var buf: [256]u8 = undefined;
+            var buf: [512]u8 = undefined;
             const out = std.fmt.bufPrint(&buf, fmt, args) catch return error.WriteFailed;
             try self.writeAll(out);
         }

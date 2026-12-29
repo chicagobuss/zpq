@@ -1278,6 +1278,7 @@ fn printLogicalType(ws: *Stdout, lt: schema.LogicalType) !void {
         .BSON => try ws.writeAll("BSON"),
         .UUID => try ws.writeAll("UUID"),
         .FLOAT16 => try ws.writeAll("FLOAT16"),
+        .FINITE_VECTOR => |fv| try ws.print("FINITE_VECTOR({d})", .{fv.num_elements}),
     }
 }
 

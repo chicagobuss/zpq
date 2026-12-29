@@ -143,6 +143,7 @@ fn settleTypes(
     const out = try arena.dupe(schema.FileMetaData, metas);
     var it: schema.LeafIterator = .init(metas[0].schema.items);
     while (it.next()) |leaf| {
+        if (leaf.max_rep > 0) continue;
         const at = it.pos - 1;
         const to = try given(arena, metas, types, leaf.index, at) orelse settled(metas, at) orelse continue;
         for (out, metas) |*m, *from| {

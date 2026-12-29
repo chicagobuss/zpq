@@ -74,6 +74,54 @@ pub fn meaningOf(e: *const schema.SchemaElement) ?types.Meaning {
     };
 }
 
+pub const ListInfo = struct {
+    elem: types.Meaning.Float,
+    outer_opt: bool,
+    elem_opt: bool,
+    fixed_len: ?u32 = null,
+};
+
+/// Canonical 3-level Parquet LIST of FLOAT, DOUBLE, or FLOAT16.
+pub fn floatListOf(items: []const schema.SchemaElement, top_idx: usize, leaf: schema.LeafIterator.Leaf) ?ListInfo {
+    if (leaf.max_rep != 1 or leaf.path.len != 3 or top_idx + 2 >= items.len) return null;
+    const top, const mid, const elem = .{ &items[top_idx], &items[top_idx + 1], leaf.element };
+    if (elem != &items[top_idx + 2] or top.type != null or top.num_children != 1 or top.repetition_type == .REPEATED)
+        return null;
+    if (mid.type != null or mid.repetition_type != .REPEATED or mid.num_children != 1) return null;
+    if (mid.logical_type != null or mid.converted_type != null or elem.repetition_type == .REPEATED) return null;
+    const f: types.Meaning.Float = if (elem.type == .FLOAT and
+        elem.logical_type == null and elem.converted_type == null)
+        .f32
+    else if (elem.type == .DOUBLE and elem.logical_type == null and elem.converted_type == null)
+        .f64
+    else if (elem.type == .FIXED_LEN_BYTE_ARRAY and elem.type_length == 2 and
+        schema.isFloat16(elem.*) and elem.converted_type == null)
+        .f16
+    else
+        return null;
+    const outer_opt = (top.repetition_type orelse .REQUIRED) == .OPTIONAL;
+    const elem_opt = (elem.repetition_type orelse .REQUIRED) == .OPTIONAL;
+    const want_def: u32 = 1 + @as(u32, @intFromBool(outer_opt)) + @as(u32, @intFromBool(elem_opt));
+    if (leaf.max_def != want_def) return null;
+    const fixed_len: ?u32 = switch (top.effectiveLogicalType() orelse return null) {
+        .LIST => null,
+        .FINITE_VECTOR => |fv| if (fv.num_elements > 0 and !elem_opt and
+            (top.converted_type == null or top.converted_type == .LIST))
+            @intCast(fv.num_elements)
+        else
+            return null,
+        else => return null,
+    };
+    return .{ .elem = f, .outer_opt = outer_opt, .elem_opt = elem_opt, .fixed_len = fixed_len };
+}
+
+pub fn floatListAt(meta: *const schema.FileMetaData, id: schema.LeafId) ?ListInfo {
+    var walk: schema.LeafIterator = undefined;
+    const own = if (meta.stored == null) meta.* else meta.asStored();
+    const leaf = own.leafAt(@backingInt(id), &walk) orelse return null;
+    return floatListOf(own.schema.items, leaf.top, leaf);
+}
+
 /// The format has added annotations before, and a file with one newer than this reader still has values. They are read
 /// as if it weren't there, by the older annotation beside it or else as they are stored. Null if `e` has no such one.
 pub fn withoutUnknown(e: *const schema.SchemaElement) ?schema.SchemaElement {

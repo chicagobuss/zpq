@@ -2777,7 +2777,7 @@ const Planner = struct {
                 const distinct_lane: ?c.Lane = if (call.distinct) blk: {
                     const arg_id = call.arg orelse return error.UnsupportedAggregate;
                     const arg_field = programs.of(arg_id).field;
-                    if (arg_field.meaning == .interval) return error.UnsupportedAggregate;
+                    if (arg_field.meaning.isOpaque()) return error.UnsupportedAggregate;
                     break :blk arg_field.lane();
                 } else null;
                 const of = try addTotal(&totals, arena, .{
@@ -2806,7 +2806,7 @@ const Planner = struct {
             },
             .min, .max => {
                 const arg_field = programs.of(call.arg.?).field;
-                if (arg_field.meaning == .interval) return error.UnsupportedAggregate;
+                if (arg_field.meaning.isOpaque()) return error.UnsupportedAggregate;
                 const is_max = call.kind == .max;
                 const keep: @FieldType(c.Total, "keep") = switch (arg_field.lane()) {
                     .boolean => if (is_max) .max_bool else .min_bool,
@@ -2972,8 +2972,8 @@ const Planner = struct {
                 const arg_id = call.arg orelse return error.UnsupportedAggregate;
                 const arg2_id = call.arg2 orelse return error.UnsupportedAggregate;
                 if (call.distinct) return error.UnsupportedAggregate;
-                if (programs.of(arg_id).field.meaning == .interval or
-                    programs.of(arg2_id).field.meaning == .interval) return error.UnsupportedAggregate;
+                if (programs.of(arg_id).field.meaning.isOpaque() or
+                    programs.of(arg2_id).field.meaning.isOpaque()) return error.UnsupportedAggregate;
                 const of = try addTotal(&totals, arena, .{
                     .keep = if (call.kind == .arg_max) .arg_max else .arg_min,
                     .arg = arg_id,
@@ -3071,7 +3071,7 @@ const Planner = struct {
             },
             .int96 => .hll_w128,
             .text, .json, .binary => .hll_bytes,
-            .time, .uuid, .interval, .null_only => null,
+            .time, .uuid, .interval, .float_list, .null_only => null,
         };
     }
 
@@ -3541,7 +3541,7 @@ const Planner = struct {
         const grouping = p.relationAt(id).does.group;
         const n = grouping.keys.len;
         const value = p.programs.of(all[n]).field;
-        if (grouping.calls.len == 0 or value.meaning == .null_only or value.meaning == .interval) return null;
+        if (grouping.calls.len == 0 or value.meaning == .null_only or value.meaning.isOpaque()) return null;
         const calls = try p.arena.dupe(c.Call, grouping.calls);
         for (calls) |*call| {
             const arg = p.programs.of(call.arg orelse return null);
@@ -3582,7 +3582,7 @@ const Planner = struct {
         };
         const of = value orelse return null;
         const meaning = p.programs.of(of).field.meaning;
-        if (meaning == .null_only or meaning == .interval) return null;
+        if (meaning == .null_only or meaning.isOpaque()) return null;
         if (try p.setsPay(under, grouping.keys, of) or try p.haveBits(under, grouping.keys, of)) return null;
         // What a group has of the other calls takes up to so much more.
         var each: u64 = 0;
@@ -4192,7 +4192,7 @@ const Planner = struct {
                         // Rows that a filter leaves are written with FLOAT16 as DOUBLE, and copied row groups can't be.
                         .float => |float| if (filter != null and float == .f16) return false,
                         // From values it is only written as INT64 nanoseconds. So it's all or nothing.
-                        .int96 => if (filter != null or !s.copies_all) return false,
+                        .int96, .float_list => if (filter != null or !s.copies_all) return false,
                         else => {},
                     }
                 }
@@ -4207,7 +4207,7 @@ const Planner = struct {
         for (source.unsupported) |one| if (std.mem.indexOfScalar(c.ColumnId, columns, one.column) != null) return true;
         for (source.nested) |one| if (std.mem.indexOfScalar(c.ColumnId, columns, one.column) != null) return true;
         return for (columns) |column| switch (source.schema[column.index()].meaning) {
-            .int96 => break true,
+            .int96, .float_list => break true,
             .float => |float| if (float == .f16) break true,
             else => {},
         } else false;
@@ -4217,6 +4217,7 @@ const Planner = struct {
     /// groups or lists among them. Others that a query selects are encoded again.
     fn copiesSome(p: *const Planner, source: c.Source, columns: []const c.ColumnId) bool {
         if (p.some_columns or p.bound.shape != null) return true;
+        for (columns) |column| if (source.schema[column.index()].meaning == .float_list) return true;
         return for (source.unsupported) |one| {
             if (one.reason == .copy_only and std.mem.indexOfScalar(c.ColumnId, columns, one.column) != null) break true;
         } else false;

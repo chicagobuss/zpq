@@ -7,7 +7,9 @@ DELTA_LENGTH_BYTE_ARRAY / DELTA_BYTE_ARRAY / BYTE_STREAM_SPLIT / ALP encodings; 
 UNCOMPRESSED codecs, plus the deprecated LZ4 codec in each container writers used for it (parquet-mr's Hadoop framing,
 a bare LZ4 block, an LZ4 frame); all physical types including FIXED_LEN_BYTE_ARRAY; flat, struct, and LIST/MAP nested
 schemas.
-Row output and filters refuse repeated columns (LIST, MAP, legacy REPEATED); copies keep them. Bytes print losslessly:
+Row output supports numeric `LIST` columns of `FLOAT`, `DOUBLE`, and `FLOAT16` (including `FINITE_VECTOR`), and
+filters allow `IS [NOT] NULL` and `COUNT` on them; whole-file copies keep them. Other repeated columns (other `LIST`s,
+`MAP`, legacy `REPEATED`) are refused by row output and filters; copies keep them. Bytes print losslessly:
 text when UTF-8, else `{"base64":...}`; UUIDs and INTERVALs in their own forms
 ([docs/binary-output.md](binary-output.md)).
 Encrypted Parquet is refused: zpq does not decrypt.

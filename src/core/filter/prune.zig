@@ -207,6 +207,9 @@ fn pruneNullCheck(
     file_meta: ?*const schema.FileMetaData,
     trust: statistics.Trust,
 ) Decision {
+    if (file_meta) |fm| if (col_idx < rg.columns.items.len) if (rg.columns.items[col_idx].meta_data) |cm| {
+        if ((fm.storedLevels(cm.leaf) orelse return .unknown).max_rep > 0) return .unknown;
+    };
     const null_count = statistics.chunkStats(rg, col_idx, file_meta, trust).null_count orelse return .unknown;
     const all_null = null_count >= rg.num_rows;
     if (is_not) {

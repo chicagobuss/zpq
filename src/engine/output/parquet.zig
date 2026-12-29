@@ -47,6 +47,8 @@ pub const Layout = struct {
     /// Plain copies coalesce consecutive small source row groups; filtered queries retain source grouping
     /// for row groups proved fully matching.
     coalesce: bool = true,
+    /// True when rows pass through as whole raw row groups without re-encoding.
+    plain_copy: bool = true,
     /// First colliding flattened `avg_state` column name, checked before emitting Parquet output.
     duplicate_column: ?[]const u8 = null,
 
@@ -430,11 +432,14 @@ pub const ParquetSink = struct {
         return elems;
     }
 
-    fn checkLayout(self: *const ParquetSink) error{DuplicateOutputColumn}!void {
+    fn checkLayout(self: *const ParquetSink) error{ DuplicateOutputColumn, NestedReencodeNotSupported }!void {
         if (self.layout) |l| if (l.duplicate_column) |dup| {
             Diag.setColumn(self.diag, dup);
             return error.DuplicateOutputColumn;
         };
+        if (self.layout == null or !self.layout.?.plain_copy) {
+            for (self.out_schema) |f| if (f.meaning == .float_list) return error.NestedReencodeNotSupported;
+        }
     }
 
     fn beginFn(ctx: *anyopaque, lease: C.Lease) anyerror!void {
@@ -501,6 +506,7 @@ pub const ParquetSink = struct {
             },
             .tile => |t| {
                 if (t.columns.len != self.out_schema.len) return error.SchemaMismatch;
+                for (self.out_schema) |f| if (f.meaning == .float_list) return error.NestedReencodeNotSupported;
                 if (self.layout) |all| for (all.leaves) |leaf| if (leaf.repeated) return error.SchemaMismatch;
                 try self.flushCopied();
                 try self.collect(t);
@@ -890,6 +896,7 @@ fn canEncodeAs(e: *const schema.SchemaElement, f: C.Field) bool {
             e.type == .BYTE_ARRAY,
         .uuid => e.type == .FIXED_LEN_BYTE_ARRAY and e.type_length == 16,
         .interval => e.type == .FIXED_LEN_BYTE_ARRAY and e.type_length == 12,
+        .float_list => false,
     };
 }
 
@@ -923,6 +930,7 @@ pub fn buildLayout(
         .elements = elements,
         .leaves = build.leaves.items,
         .coalesce = how.plain_copy,
+        .plain_copy = how.plain_copy,
         .duplicate_column = try flat_names.firstDuplicate(arena, shape),
     };
 }
@@ -981,6 +989,31 @@ const Build = struct {
                 field.nullable = column.nullable;
                 const own = b.sources[column.slot];
                 const repeated = isRepeated(own);
+                if (field.meaning == .float_list and own.len > 1) {
+                    const start = b.path.items.len;
+                    defer b.path.shrinkRetainingCapacity(start);
+                    for (own[0 .. own.len - 1], 0..) |src_e, k| {
+                        var e = src_e;
+                        if (k == 0) e.name = one.name else try b.path.append(b.arena, e.name);
+                        if (src_e.logical_type_raw.len > 0)
+                            e.logical_type_raw = try b.arena.dupe(u8, src_e.logical_type_raw);
+                        try b.elements.append(b.arena, e);
+                    }
+                    var leaf_e = own[own.len - 1];
+                    if (leaf_e.logical_type_raw.len > 0)
+                        leaf_e.logical_type_raw = try b.arena.dupe(u8, leaf_e.logical_type_raw);
+                    try b.path.append(b.arena, leaf_e.name);
+                    try b.leaves.append(b.arena, .{
+                        .slot = column.slot,
+                        .element = b.elements.items.len,
+                        .path = try b.arena.dupe([]const u8, b.path.items),
+                        .around = try b.arena.dupe(usize, b.around.items),
+                        .nullable = field.nullable or field.meaning == .null_only,
+                        .repeated = repeated,
+                    });
+                    try b.elements.append(b.arena, leaf_e);
+                    return .{ .first = column.slot };
+                }
                 try b.leaves.append(b.arena, .{
                     .slot = column.slot,
                     .element = b.elements.items.len,
@@ -1181,6 +1214,7 @@ fn buildSchemaElement(f: C.Field) schema.SchemaElement {
             e.type_length = 12;
             e.converted_type = .INTERVAL;
         },
+        .float_list => e.type = .BYTE_ARRAY,
         .date => {
             e.type = .INT32;
             e.converted_type = .DATE;

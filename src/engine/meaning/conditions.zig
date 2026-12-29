@@ -216,7 +216,7 @@ const Column = struct {
     fn class(x: Column) rules_mod.ColumnClass {
         if (x.make_date) return .temporal;
         return switch (x.meaning) {
-            .interval => .interval,
+            .interval, .float_list => .interval,
             .decimal => .decimal,
             .float => |f| switch (f) {
                 .f16 => .float16,
@@ -326,8 +326,9 @@ fn refuse(diag: ?*Diag, column: Column, reason: rules_mod.Refusal) anyerror {
             return error.TypedLiteralColumn;
         },
         .interval_compare => hint: {
-            what = .of("INTERVAL comparison");
-            break :hint Comparand.interval_hint;
+            const is_list = column.meaning == .float_list;
+            what = .of(if (is_list) "list comparison" else "INTERVAL comparison");
+            break :hint if (is_list) Comparand.list_hint else Comparand.interval_hint;
         },
         .varchar_vs_number => hint: {
             what = .of(column.meaning.name());
@@ -423,7 +424,7 @@ fn compareStored(ctx: BindCtx, column: Column, op: Operator, text: []const u8) a
             const value = try textOf(ctx, column.name, text);
             return stored(.{ .string = .{ .col_idx = slot, .op = op, .value = value } });
         },
-        .interval => return refuse(ctx.diag, column, .interval_compare),
+        .interval, .float_list => return refuse(ctx.diag, column, .interval_compare),
     }
 }
 

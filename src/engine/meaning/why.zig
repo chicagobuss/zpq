@@ -145,6 +145,7 @@ pub fn unfitBranches(d: *Diag, values: []const Unfit) void {
     var int96, var uuid = .{ false, false };
     for (values) |one| {
         if (one.meaning == .interval) return mismatch(d, .of("CASE with INTERVAL"), Comparand.interval_hint);
+        if (one.meaning == .float_list) return mismatch(d, .of("CASE with list"), Comparand.list_hint);
         if (one.meaning == .int96) int96 = true;
         if (one.meaning == .uuid) uuid = true;
     }

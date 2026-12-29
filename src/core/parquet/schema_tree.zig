@@ -248,7 +248,7 @@ fn classifyGroupKind(
         else => {},
     };
     if (elem.logical_type) |lt| switch (lt) {
-        .LIST => return .list,
+        .LIST, .FINITE_VECTOR => return .list,
         .MAP => return .map,
         else => {},
     };

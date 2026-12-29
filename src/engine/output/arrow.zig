@@ -73,7 +73,7 @@ pub fn format(a: Allocator, meaning: C.Meaning) ![:0]const u8 {
         .int96 => "tsn:UTC",
         .text, .json => "u",
         .binary, .uuid => "z",
-        .interval => return error.ArrowLogicalTypeNotSupported,
+        .interval, .float_list => return error.ArrowLogicalTypeNotSupported,
     };
     return a.dupeSentinel(u8, fixed, 0);
 }
@@ -108,7 +108,7 @@ pub const Cell = enum {
             .decimal => .i128,
             .time => |clock| if (clock.unit == .millis) .i32 else .i64,
             .timestamp, .int96 => .i64,
-            .text, .json, .binary, .uuid, .interval => .text,
+            .text, .json, .binary, .uuid, .interval, .float_list => .text,
         };
     }
 

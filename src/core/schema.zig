@@ -124,6 +124,7 @@ pub const IntType = struct { bitWidth: i8, isSigned: bool };
 pub const DecimalType = struct { scale: i32, precision: i32 };
 pub const TimestampType = struct { isAdjustedToUTC: bool, unit: TimeUnit };
 pub const TimeType = struct { isAdjustedToUTC: bool, unit: TimeUnit };
+pub const FiniteVectorType = struct { num_elements: i32 };
 
 pub const LogicalType = union(enum) {
     STRING: struct {},
@@ -140,6 +141,7 @@ pub const LogicalType = union(enum) {
     BSON: struct {},
     UUID: struct {},
     FLOAT16: struct {},
+    FINITE_VECTOR: FiniteVectorType,
 
     pub fn read(reader: *thrift.Reader) !LogicalType {
         const saved_id = reader.last_field_id;
@@ -196,6 +198,7 @@ pub const LogicalType = union(enum) {
                     try reader.skip(.Struct);
                     lt = .{ .FLOAT16 = .{} };
                 },
+                20 => lt = .{ .FINITE_VECTOR = try readFiniteVector(reader) },
                 else => try reader.skip(field.type),
             }
         }
@@ -268,6 +271,25 @@ pub const LogicalType = union(enum) {
             }
         }
         return res;
+    }
+
+    fn readFiniteVector(reader: *thrift.Reader) !FiniteVectorType {
+        const saved_id = reader.last_field_id;
+        reader.last_field_id = 0;
+        defer reader.last_field_id = saved_id;
+        var n: ?i32 = null;
+        reader.readStructBegin();
+        while (true) {
+            const field = try reader.readFieldBegin();
+            if (field.type == .Stop) break;
+            switch (field.id) {
+                1 => n = try reader.readZigZag(i32),
+                else => try reader.skip(field.type),
+            }
+        }
+        const v = n orelse return error.InvalidFiniteVector;
+        if (v <= 0) return error.InvalidFiniteVector;
+        return .{ .num_elements = v };
     }
 
     pub fn write(self: LogicalType, writer: *thrift.Writer) !void {
@@ -351,6 +373,12 @@ pub const LogicalType = union(enum) {
             .FLOAT16 => {
                 try writer.writeFieldBegin(.Struct, 15);
                 writer.writeStructBegin();
+                try writer.writeStructEnd();
+            },
+            .FINITE_VECTOR => |fv| {
+                try writer.writeFieldBegin(.Struct, 20);
+                writer.writeStructBegin();
+                try writer.writeFieldI32(1, fv.num_elements);
                 try writer.writeStructEnd();
             },
         }
@@ -536,7 +564,8 @@ pub const SchemaElement = struct {
                     .none,
                 .DATE, .DECIMAL => .i32,
                 .TIME => |tm| if (tm.unit == .MILLIS) .i32 else .none,
-                .STRING, .MAP, .LIST, .ENUM, .TIMESTAMP, .UNKNOWN, .JSON, .BSON, .UUID, .FLOAT16 => .none,
+                .STRING, .MAP, .LIST, .FINITE_VECTOR, .ENUM, .TIMESTAMP, .UNKNOWN, .JSON, .BSON, .UUID, .FLOAT16 =>
+                    .none,
             } else if (self.converted_type) |ct| switch (ct) {
                 .INT_8, .INT_16, .INT_32, .DATE, .TIME_MILLIS, .DECIMAL => .i32,
                 .UINT_8, .UINT_16, .UINT_32 => .u32,
@@ -562,7 +591,7 @@ pub const SchemaElement = struct {
                     .none,
                 .DECIMAL, .TIMESTAMP => .i64,
                 .TIME => |tm| if (tm.unit == .MICROS or tm.unit == .NANOS) .i64 else .none,
-                .STRING, .MAP, .LIST, .ENUM, .DATE, .UNKNOWN, .JSON, .BSON, .UUID, .FLOAT16 => .none,
+                .STRING, .MAP, .LIST, .FINITE_VECTOR, .ENUM, .DATE, .UNKNOWN, .JSON, .BSON, .UUID, .FLOAT16 => .none,
             } else if (self.converted_type) |ct| switch (ct) {
                 .INT_64, .TIME_MICROS, .TIMESTAMP_MILLIS, .TIMESTAMP_MICROS, .DECIMAL => .i64,
                 .UINT_64 => .u64,
@@ -587,7 +616,7 @@ pub const SchemaElement = struct {
             .BYTE_ARRAY => if (self.logical_type) |lt| switch (lt) {
                 .STRING, .ENUM, .JSON, .BSON => .unsigned_bytes,
                 .DECIMAL => .decimal_bytes,
-                .MAP, .LIST, .DATE, .TIME, .TIMESTAMP, .INTEGER, .UNKNOWN, .UUID, .FLOAT16 => .none,
+                .MAP, .LIST, .FINITE_VECTOR, .DATE, .TIME, .TIMESTAMP, .INTEGER, .UNKNOWN, .UUID, .FLOAT16 => .none,
             } else if (self.converted_type) |ct| switch (ct) {
                 .UTF8, .ENUM, .JSON, .BSON => .unsigned_bytes,
                 .DECIMAL => .decimal_bytes,
@@ -617,7 +646,8 @@ pub const SchemaElement = struct {
                     .UUID => if (len == 16) .unsigned_bytes else .none,
                     .FLOAT16 => if (len == 2) .f16 else .none,
                     .DECIMAL => .decimal_bytes,
-                    .STRING, .MAP, .LIST, .ENUM, .DATE, .TIME, .TIMESTAMP, .INTEGER, .UNKNOWN, .JSON, .BSON => .none,
+                    .STRING, .MAP, .LIST, .FINITE_VECTOR, .ENUM, .DATE, .TIME, .TIMESTAMP, .INTEGER, .UNKNOWN,
+                    .JSON, .BSON => .none,
                 } else if (self.converted_type) |ct| switch (ct) {
                     .DECIMAL => .decimal_bytes,
                     .UTF8,
@@ -3267,5 +3297,29 @@ test "ColumnOrdersTracker and finalizeOutputClaims preserve foreign orders, stri
         var rgs = [_]RowGroup{try makeRg(a, false)};
         try std.testing.expect((try finalizeOutputClaims(a, &elems, &leaves, &rgs, &tr, false)) == null);
         try std.testing.expectEqual(@as(usize, 0), rgs[0].columns.items[0].column_index_out.len);
+    }
+}
+
+test "LogicalType FINITE_VECTOR round-trips and rejects missing or non-positive lengths" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var w = thrift.Writer.init(a);
+    try (LogicalType{ .FINITE_VECTOR = .{ .num_elements = 3 } }).write(&w);
+    var r = thrift.Reader.init(w.bytes());
+    const got = try LogicalType.read(&r);
+    try std.testing.expectEqual(@as(i32, 3), got.FINITE_VECTOR.num_elements);
+
+    for ([_]?i32{ 0, -1, null }) |bad_n| {
+        var bw = thrift.Writer.init(a);
+        bw.writeStructBegin();
+        try bw.writeFieldBegin(.Struct, 20);
+        bw.writeStructBegin();
+        if (bad_n) |n| try bw.writeFieldI32(1, n);
+        try bw.writeStructEnd();
+        try bw.writeStructEnd();
+        var br = thrift.Reader.init(bw.bytes());
+        try std.testing.expectError(error.InvalidFiniteVector, LogicalType.read(&br));
     }
 }

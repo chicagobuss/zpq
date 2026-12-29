@@ -148,7 +148,14 @@ pub const Source = struct {
     };
     /// What the column is in the first file, and in the first other one that
     /// disagrees. `other` counts `paths`.
-    pub const Conflict = struct { type: Meaning, other: usize, other_type: Meaning };
+    pub const Conflict = struct {
+        type: Meaning,
+        other: usize,
+        other_type: Meaning,
+        /// File-stored type name when a side has no `Meaning` (e.g. a non-float LIST).
+        first_label: ?[]const u8 = null,
+        other_label: ?[]const u8 = null,
+    };
     /// `file` counts `paths`.
     pub const SamePath = struct { file: usize, path: []const u8 };
     /// `path` has the names from the top level down, at least two. A column in

@@ -6,6 +6,7 @@ const std = @import("std");
 const C = @import("../contract.zig");
 const Diag = @import("../../core/diag.zig").Diag;
 const dec_sum = @import("../../core/dec_sum.zig");
+const float_list = @import("../../core/float_list.zig");
 const json_string = @import("../../core/json_string.zig");
 const cells = @import("cells.zig");
 const flat_names = @import("flat_names.zig");
@@ -104,6 +105,7 @@ const Style = struct {
     pub fn temporal(w: *std.Io.Writer, spec: json_string.TemporalSpec, value: i128) !void {
         try json_string.writeTemporal(w, spec, value);
     }
+    pub const floatList = float_list.writeCsv;
 };
 
 fn writeCsvFloat(w: *std.Io.Writer, f: anytype) !void {

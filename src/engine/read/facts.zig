@@ -197,8 +197,13 @@ const Told = struct {
         const st = stats.chunkStats(rg, id, &own, .plausible);
         const said: schema.Statistics = cm.statistics orelse .{};
         // In this file each row has a value then. A footer that counts NULLs all the same isn't one to answer with.
-        const always = (own.storedLevels(cm.leaf) orelse return error.BadMetadata).max_def == 0;
-        const nulls: ?u64 = if (always) 0 else if (st.null_count) |n| std.math.cast(u64, n) else null;
+        const is_list = field.meaning == .float_list;
+        const always = (own.storedLevels(cm.leaf) orelse return error.BadMetadata).max_def == 0 or
+            (is_list and !field.nullable);
+        const nulls: ?u64 = if (always) 0 else if (!is_list)
+            if (st.null_count) |n| std.math.cast(u64, n) else null
+        else
+            null;
         const present = if (nulls) |n| rows - @min(n, rows) else rows;
         // Whoever gave a bound saw a value, whether we can read that bound or not.
         const any_bound = said.min_value != null or said.max_value != null or said.min != null or said.max != null;
@@ -213,7 +218,7 @@ const Told = struct {
 
         var least: End = .unknown;
         var greatest: End = .unknown;
-        if (range(field.meaning, rg, id, m, st)) |bounds| switch (bounds) {
+        if (!is_list) if (range(field.meaning, rg, id, m, st)) |bounds| switch (bounds) {
             inline .int, .wide => |b| {
                 least = .{ .whole = b.lower.? };
                 greatest = .{ .whole = b.upper.? };
@@ -313,12 +318,20 @@ pub fn chunk(m: *const schema.FileMetaData, rg: *const schema.RowGroup, id: usiz
     const cm = rg.columns.items[id].meta_data orelse return null;
     const st = stats.chunkStats(rg, id, m, .corroborated);
     // A column that can't be NULL needs no count.
-    const nulls: ?i64 = if (field.nullable) st.null_count else 0;
-    const nans: ?i64 = if (rg.columns.items[id].nan_free) 0 else if (cm.statistics) |s| s.nan_count else null;
+    const is_list = field.meaning == .float_list;
+    const nulls: ?i64 = if (!field.nullable) 0 else if (is_list) null else st.null_count;
+    const nans: ?i64 = if (is_list)
+        null
+    else if (rg.columns.items[id].nan_free)
+        0
+    else if (cm.statistics) |s|
+        s.nan_count
+    else
+        null;
     return .{
         .nulls = if (nulls) |n| std.math.cast(u64, n) else null,
         .nans = if (nans) |n| std.math.cast(u64, n) else null,
-        .bounds = range(field.meaning, rg, id, m, st),
+        .bounds = if (is_list) null else range(field.meaning, rg, id, m, st),
     };
 }
 

@@ -444,6 +444,7 @@ pub const Temporal = enum {
 pub const Unfit = struct {
     n: usize = 0,
     interval: bool = false,
+    float_list: bool = false,
     uuid: bool = false,
     string: bool = false,
     int_lane: bool = false,
@@ -453,6 +454,7 @@ pub const Unfit = struct {
 
     pub fn add(a: *Unfit, is: Comparand, constant_text: bool, int_lane: bool) void {
         if (is == .interval) a.interval = true;
+        if (is == .float_list) a.float_list = true;
         if (is == .uuid) a.uuid = true;
         if (is == .string) a.string = true;
         if (int_lane) a.int_lane = true;
@@ -466,6 +468,7 @@ pub const Unfit = struct {
         const untyped = "a constant time is typed: write DATE '2024-01-01' or\n" ++
             "  TIMESTAMP '2024-01-01 10:00:00', not the bare text";
         if (a.interval) return Comparand.interval_hint;
+        if (a.float_list) return Comparand.list_hint;
         if (a.uuid) return switch (func) {
             .coalesce, .least, .greatest => "UUID does not mix with another type; use CAST(u AS VARCHAR)",
             else => "does not take UUID; use CAST(u AS VARCHAR)",
@@ -506,6 +509,7 @@ pub const Comparand = enum {
     string,
     uuid,
     interval,
+    float_list,
     date,
     ts_ms,
     ts_us,
@@ -522,6 +526,7 @@ pub const Comparand = enum {
     pub const blob_hint = "the file doesn't mark these bytes as text: compare with a text ('5'), or use TRY_CAST(decode(x) AS BIGINT)";
 
     pub const interval_hint = "INTERVAL values can only be selected, counted, or checked for NULL";
+    pub const list_hint = "list values can only be selected, counted, or checked for NULL";
 
     const date_hint = "a DATE takes only - DATE (whole days) and + or - an integer; a\n" ++
         "  TIMESTAMP takes no arithmetic: use date_diff, date_trunc or date_part";
@@ -530,6 +535,7 @@ pub const Comparand = enum {
     /// What to write instead of `l op r`, which have no such operator. Empty if nobody knows.
     pub fn arithmetic(op: Op, l: Comparand, r: Comparand) []const u8 {
         if (l == .interval or r == .interval) return interval_hint;
+        if (l == .float_list or r == .float_list) return list_hint;
         if (op == .concat) return "|| joins text; cast the other side with CAST(x AS VARCHAR)";
         if (l.isTimeOfDay() or r.isTimeOfDay()) return time_hint;
         if (l.isTime() and r.isTime() and op == .sub) return if (l == .date or r == .date)
@@ -543,7 +549,16 @@ pub const Comparand = enum {
 
     /// The same for `-x`.
     pub fn negation(x: Comparand) []const u8 {
-        return if (x == .interval) interval_hint else if (x.isTimeOfDay()) time_hint else if (x.isTime()) date_hint else "";
+        return if (x == .interval)
+            interval_hint
+        else if (x == .float_list)
+            list_hint
+        else if (x.isTimeOfDay())
+            time_hint
+        else if (x.isTime())
+            date_hint
+        else
+            "";
     }
 
     pub fn ofMeaning(m: types.Meaning) Comparand {
@@ -569,13 +584,14 @@ pub const Comparand = enum {
             .text, .json, .binary => .string,
             .uuid => .uuid,
             .interval => .interval,
+            .float_list => .float_list,
         };
     }
 
     /// A DATE, TIMESTAMP or TIME.
     pub fn isTime(self: Comparand) bool {
         return switch (self) {
-            .exact, .mean, .float, .double, .boolean, .string, .uuid, .interval => false,
+            .exact, .mean, .float, .double, .boolean, .string, .uuid, .interval, .float_list => false,
             else => true,
         };
     }
@@ -585,13 +601,14 @@ pub const Comparand = enum {
     }
 
     pub fn comparable(a: Comparand, b: Comparand) bool {
-        if (a == .interval or b == .interval) return false;
+        if (a == .interval or b == .interval or a == .float_list or b == .float_list) return false;
         return a == b or !(a.isTime() or b.isTime() or a == .string or b == .string or a == .uuid or b == .uuid);
     }
 
     /// What to write in place of a comparison of two that aren't comparable, if there's something to say.
     pub fn instead(a: Comparand, b: Comparand) []const u8 {
         if (a == .interval or b == .interval) return interval_hint;
+        if (a == .float_list or b == .float_list) return list_hint;
         if (a == .uuid or b == .uuid)
             return "a UUID compares only with another UUID or a UUID string literal (`u = '00000000-0000-0000-0000-000000000000'`), " ++
                 "and for `=` and `<>` with a BLOB; with a text column, write `CAST(u AS VARCHAR) = s`";
@@ -614,6 +631,7 @@ pub const Comparand = enum {
             .string => "VARCHAR",
             .uuid => "UUID",
             .interval => "INTERVAL",
+            .float_list => "LIST",
             .date => "DATE",
             .ts_ms => "TIMESTAMP_MS",
             .ts_us => "TIMESTAMP",

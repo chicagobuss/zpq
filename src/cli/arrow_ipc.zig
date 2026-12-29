@@ -199,6 +199,7 @@ pub const Stream = struct {
     fn typeName(col: zpq.engine.contract.Field) []const u8 {
         return switch (col.meaning) {
             .interval => "INTERVAL",
+            .float_list => col.meaning.name(),
             .float => "FLOAT16",
             else => @tagName(col.meaning),
         };

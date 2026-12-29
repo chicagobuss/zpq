@@ -2203,7 +2203,7 @@ fn scalarCompareLeaf(
             .{ .string = .{ .col_idx = col_idx, .op = op, .value = val.bytes } }
         else
             null,
-        .interval, .null_only => null,
+        .interval, .float_list, .null_only => null,
     };
 }
 

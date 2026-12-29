@@ -14,6 +14,8 @@ const DecodeOptions = column_mod.DecodeOptions;
 const DecodeScratch = column_mod.DecodeScratch;
 const SliceScratch = @import("../parquet/page.zig").SliceScratch;
 const flbaWidth = @import("column.zig").flbaWidth;
+const float_list = @import("../float_list.zig");
+const meaning_mod = @import("../parquet/meaning.zig");
 const widen = @import("column.zig").widen;
 const liftLevels = @import("column.zig").liftLevels;
 const valuesCol = @import("column.zig").valuesCol;
@@ -56,6 +58,7 @@ pub const SliceReader = struct {
     /// the dictionary, which lives as long as the reader. Only plain ones of the pages before the last, which are gone by
     /// then, are copied (`copyBytes`). Numbers are borrowed where one page has the whole slice (`lent`).
     borrow_page: bool = false,
+    list: ?*float_list.Cursor = null,
 
     const Raw = union(enum) {
         i32: column_mod.ColumnChunkReader(i32),
@@ -94,7 +97,15 @@ pub const SliceReader = struct {
         if (!supports(rg, meta, ci)) return null;
         enterChunk(rg, ci);
         const cm = rg.columns.items[ci].meta_data orelse return error.ColumnMetaMissing;
-        const decode_options = column_mod.chunkOptions(decode_options_in, meta, cm);
+        const list_info = meaning_mod.floatListAt(meta, cm.leaf);
+        const is_list = list_info != null;
+        if (is_list and (rg.num_rows < 0 or cm.num_values < 0 or (rg.num_rows > 0 and cm.num_values < rg.num_rows)))
+            return error.BadMetadata;
+        var decode_options = column_mod.chunkOptions(decode_options_in, meta, cm);
+        if (is_list) {
+            decode_options.list_runs = true;
+            decode_options.fast_levels = true;
+        }
         const levels = meta.storedLevels(cm.leaf) orelse return error.BadMetadata;
         const wide = meta.widened(cm.leaf);
         const se = meta.storedSchema(cm.leaf);
@@ -136,7 +147,12 @@ pub const SliceReader = struct {
                     else => comptime unreachable,
                 };
                 const Reader = column_mod.ColumnChunkReader(T);
-                var r = Reader.initWithOptions(chunk, cm.codec, levels, a, decode_options, scratch);
+                const pages_alloc = if (is_list) pages.allocator() else a;
+                var r = Reader.initWithOptions(chunk, cm.codec, levels, pages_alloc, decode_options, scratch);
+                if (is_list) {
+                    r.recycleDataPages();
+                    r.pages.borrow = true;
+                }
                 r.value_budget = @intCast(cm.num_values);
                 break :blk @unionInit(Raw, tag, r);
             },
@@ -144,12 +160,16 @@ pub const SliceReader = struct {
                 const Reader = column_mod.ColumnChunkReader([]const u8);
                 // The dictionary is the slot's chunk store. Decoder temps stay on the page arena, which resets
                 // between pages. Compressed data pages replace one scratch buffer instead of accumulating there.
-                const pages_alloc = if (slot) |s| s.pages.allocator() else a;
+                const pages_alloc = if (slot != null or is_list) pages.allocator() else a;
                 var r = Reader.initWithOptions(chunk, cm.codec, levels, pages_alloc, decode_options, scratch);
                 r.recycleDataPages();
+                if (is_list) r.pages.borrow = true;
                 if (slot) |s| {
                     r.dictionary_arena = s.dictionary.allocator();
                     r.pages.dictionary_arena = s.dictionary.allocator();
+                } else if (is_list) {
+                    r.dictionary_arena = a;
+                    r.pages.dictionary_arena = a;
                 }
                 r.value_budget = @intCast(cm.num_values);
                 r.type_length = switch (cm.type) {
@@ -163,6 +183,11 @@ pub const SliceReader = struct {
         switch (raw.*) {
             inline else => |*r| r.pages.more = src.more,
         }
+        const ls: ?*float_list.Cursor = if (list_info) |info| blk: {
+            const p = try a.create(float_list.Cursor);
+            p.* = .{ .info = info };
+            break :blk p;
+        } else null;
         return .{
             .raw = raw,
             .scratch = scratch,
@@ -179,13 +204,18 @@ pub const SliceReader = struct {
             .float16 = if (se) |e| schema.isFloat16(e.element) else false,
             .int96 = cm.type == .INT96,
             .wide = wide,
-            .left = @intCast(cm.num_values),
+            .left = @intCast(if (is_list) rg.num_rows else cm.num_values),
             .site = .{ .rg = rg, .column = ci },
+            .list = ls,
         };
     }
 
     /// The reader was given the chunk without the pages that have its first `rows` rows.
     pub fn startsAt(self: *SliceReader, rows: usize) void {
+        if (self.list != null) {
+            std.debug.assert(rows == 0);
+            return;
+        }
         self.left -= rows;
         switch (self.raw.*) {
             inline else => |*r| {
@@ -201,6 +231,7 @@ pub const SliceReader = struct {
     }
 
     pub fn deinit(self: *SliceReader) void {
+        if (self.list) |ls| ls.deinit(self.scratch.gpa);
         if (self.retained) {
             // Reuse charged backing pages; the pool trims its retained capacity after the row group.
             _ = self.pages.reset(.retain_capacity);
@@ -231,17 +262,19 @@ pub const SliceReader = struct {
     /// Whether leaf `ci` has a sliced form (what `init` returns non-null for).
     pub fn supports(rg: *const schema.RowGroup, meta: *const schema.FileMetaData, ci: usize) bool {
         const cm = rg.columns.items[ci].meta_data orelse return false;
-        return (meta.storedLevels(cm.leaf) orelse return false).max_rep == 0;
+        const l = meta.storedLevels(cm.leaf) orelse return false;
+        return l.max_rep == 0 or (l.max_rep == 1 and meaning_mod.floatListAt(meta, cm.leaf) != null);
     }
 
     /// Read only definition levels from here on, for a column that only count(col) reads: no value is decoded, so one
     /// that would not decode fails no such query. A REQUIRED column has none.
     pub fn levelsOnly(self: *SliceReader) void {
-        if (self.levels.max_def > 0 and self.levels.max_rep == 0) self.levels_only = true;
+        if (self.levels.max_def > 0 and (self.levels.max_rep == 0 or self.list != null)) self.levels_only = true;
     }
 
     /// Only these rows of the next flat slice will be used. The mask lives for this call alone.
     pub fn nextKept(self: *SliceReader, a: std.mem.Allocator, n: usize, keep: []const u64) !column_view.Column {
+        if (self.list != null) return self.nextLists(a, n, keep, false);
         if (keep.len == 0) return self.next(a, n);
         switch (self.raw.*) {
             inline else => |*r| {
@@ -256,6 +289,7 @@ pub const SliceReader = struct {
 
     /// The next `n` rows (fewer only at the chunk's end), on `a`.
     pub fn next(self: *SliceReader, a: std.mem.Allocator, n_want: usize) !column_view.Column {
+        if (self.list != null) return self.nextLists(a, n_want, &.{}, false);
         const col = try self.nextStored(a, n_want);
         const w = self.wide orelse return col;
         const wide = if (w.converts()) try self.widened(a, col, w) else col;
@@ -608,6 +642,7 @@ pub const SliceReader = struct {
     /// Nothing of it is decompressed or decoded, so nobody learns of damage in it. Returns the rows passed over, or null
     /// if there are more.
     pub fn passPage(self: *SliceReader, most: usize) !?usize {
+        if (self.list != null) return null;
         const rows = switch (self.raw.*) {
             inline else => |*r| try self.passPageOf(r, @min(most, self.left)),
         } orelse return null;
@@ -646,6 +681,10 @@ pub const SliceReader = struct {
     /// group be read without decoding what is between them. A dictionary code that was counted hasn't been checked; one
     /// that is read afterwards is, also out of a group that the count ended in.
     pub fn skip(self: *SliceReader, a: std.mem.Allocator, n_want: usize) !void {
+        if (self.list != null) {
+            _ = try self.nextLists(a, n_want, &.{}, true);
+            return;
+        }
         const n = @min(n_want, self.left);
         var left = n;
         while (try self.passPage(left)) |rows| left -= rows;
@@ -701,6 +740,46 @@ pub const SliceReader = struct {
             off += v.len;
         }
         return vals;
+    }
+
+    pub inline fn listPageImmutable(_: *const SliceReader, r: anytype) bool {
+        return r.pages.codec == .UNCOMPRESSED and r.pages.more == null and !r.page_on_arena;
+    }
+
+    pub fn copyListBytes(_: *SliceReader, a: std.mem.Allocator, live: [][]const u8) !void {
+        _ = try copyBytes(a, live);
+    }
+
+    pub fn nextListPage(self: *SliceReader, r: anytype) !bool {
+        self.resetPages();
+        r.releaseExpansion();
+        if (@TypeOf(r.*).Value == []const u8) self.armBytePage(r);
+        if (!try r.nextPage()) return false;
+        if (@TypeOf(r.*).Value == []const u8) try self.holdDictionary(r);
+        return true;
+    }
+
+    fn nextLists(self: *SliceReader, a: std.mem.Allocator, n_want: usize, keep: []const u64, discard: bool) !column_view.Column {
+        enterChunk(self.site.rg, self.site.column);
+        const n = @min(n_want, self.left);
+        self.left -= n;
+        const mode: float_list.SliceOpts.Mode = if (self.levels_only)
+            .levels
+        else if (discard)
+            .skip
+        else if (self.borrow_page)
+            .lend
+        else
+            .copy;
+        const opts: float_list.SliceOpts = .{
+            .max_def = @intCast(self.levels.max_def),
+            .mode = mode,
+            .at_end = self.left == 0,
+        };
+        return switch (self.raw.*) {
+            inline .f32, .f64, .bytes => |*r| self.list.?.nextSlice(self, r, a, self.scratch.gpa, n, keep, opts),
+            else => error.UnsupportedColumn,
+        };
     }
 
     /// A DECIMAL slice: the f64 view with the exact integers beside.
@@ -1586,4 +1665,309 @@ test "decimal: nullable BYTE_ARRAY round-trip to FLBA preserves definition level
     const back = (try decodeSingleChunk(arena, out_elem, re_enc.bytes, .UNCOMPRESSED, 4)).f64;
     try testing.expectEqualSlices(u32, &.{ 1, 0, 1, 0 }, back.def_levels.?);
     try testing.expectEqualSlices(i128, &.{ -5000, 0, 999999, 0 }, back.unscaled.?.i128);
+}
+
+fn rleU8(a: std.mem.Allocator, vals: []const u32, bw: u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < vals.len) {
+        var j = i + 1;
+        while (j < vals.len and vals[j] == vals[i]) j += 1;
+        try out.append(a, @intCast((j - i) << 1));
+        try out.append(a, @intCast(vals[i]));
+        i = j;
+    }
+    _ = bw;
+    return out.items;
+}
+
+fn testListMeta(a: std.mem.Allocator, phys: schema.Type, type_len: ?i32, outer_opt: bool, elem_opt: bool, num_rows: i64, chunk_len: i64, num_values: i64, dict_off: ?i64) !schema.FileMetaData {
+    var items: std.ArrayList(schema.SchemaElement) = .empty;
+    try items.append(a, .{ .type = null, .type_length = null, .repetition_type = null, .name = "schema", .num_children = 1, .scale = null, .precision = null, .field_id = null });
+    try items.append(a, .{ .type = null, .type_length = null, .repetition_type = if (outer_opt) .OPTIONAL else .REQUIRED, .name = "emb", .num_children = 1, .logical_type = .{ .LIST = .{} }, .converted_type = .LIST, .scale = null, .precision = null, .field_id = null });
+    try items.append(a, .{ .type = null, .type_length = null, .repetition_type = .REPEATED, .name = "list", .num_children = 1, .scale = null, .precision = null, .field_id = null });
+    try items.append(a, .{ .type = phys, .type_length = type_len, .repetition_type = if (elem_opt) .OPTIONAL else .REQUIRED, .name = "element", .num_children = null, .logical_type = if (phys == .FIXED_LEN_BYTE_ARRAY) .{ .FLOAT16 = .{} } else null, .scale = null, .precision = null, .field_id = null });
+    var cm: schema.ColumnMetaData = .{
+        .type = phys,
+        .encodings = .empty,
+        .path_in_schema = .empty,
+        .codec = .UNCOMPRESSED,
+        .num_values = num_values,
+        .total_uncompressed_size = chunk_len,
+        .total_compressed_size = chunk_len,
+        .data_page_offset = if (dict_off) |d| d else 0,
+        .index_page_offset = null,
+        .dictionary_page_offset = dict_off,
+        .leaf = .of(0),
+    };
+    try cm.path_in_schema.appendSlice(a, &.{ "emb", "list", "element" });
+    var rg: schema.RowGroup = .{ .columns = .empty, .total_byte_size = chunk_len, .num_rows = num_rows };
+    try rg.columns.append(a, .{ .file_path = null, .file_offset = 0, .meta_data = cm });
+    var meta: schema.FileMetaData = .{ .version = 2, .schema = items, .num_rows = num_rows, .created_by = null, .row_groups = .empty };
+    try meta.row_groups.append(a, rg);
+    try meta.indexLeaves(a);
+    return meta;
+}
+
+fn appendListPage(a: std.mem.Allocator, out: *std.ArrayList(u8), reps: []const u32, defs: []const u32, raw_vals: []const u8, enc: schema.Encoding, v2_rows: ?i32) !void {
+    const thrift = @import("../thrift.zig");
+    const rb = try rleU8(a, reps, 1);
+    const db = try rleU8(a, defs, 2);
+    var w = thrift.Writer.init(a);
+    if (v2_rows) |nr| {
+        const len: i32 = @intCast(rb.len + db.len + raw_vals.len);
+        const h: schema.PageHeader = .{ .type = .DATA_PAGE_V2, .uncompressed_page_size = len, .compressed_page_size = len, .crc = null, .data_page_header = null, .dictionary_page_header = null, .data_page_header_v2 = .{
+            .num_values = @intCast(reps.len),
+            .num_nulls = 0,
+            .num_rows = nr,
+            .encoding = enc,
+            .definition_levels_byte_length = @intCast(db.len),
+            .repetition_levels_byte_length = @intCast(rb.len),
+            .is_compressed = false,
+        } };
+        try h.write(&w);
+        try out.appendSlice(a, w.bytes());
+        try out.appendSlice(a, rb);
+        try out.appendSlice(a, db);
+        try out.appendSlice(a, raw_vals);
+    } else {
+        const len: i32 = @intCast(8 + rb.len + db.len + raw_vals.len);
+        const h: schema.PageHeader = .{ .type = .DATA_PAGE, .uncompressed_page_size = len, .compressed_page_size = len, .crc = null, .dictionary_page_header = null, .data_page_header_v2 = null, .data_page_header = .{
+            .num_values = @intCast(reps.len),
+            .encoding = enc,
+            .definition_level_encoding = .RLE,
+            .repetition_level_encoding = .RLE,
+        } };
+        try h.write(&w);
+        try out.appendSlice(a, w.bytes());
+        var lbuf: [4]u8 = undefined;
+        std.mem.writeInt(u32, &lbuf, @intCast(rb.len), .little);
+        try out.appendSlice(a, &lbuf);
+        try out.appendSlice(a, rb);
+        std.mem.writeInt(u32, &lbuf, @intCast(db.len), .little);
+        try out.appendSlice(a, &lbuf);
+        try out.appendSlice(a, db);
+        try out.appendSlice(a, raw_vals);
+    }
+}
+
+test "SliceReader: 3-level float lists cover page-crossing V1, V2, shapes, BSS, skip, levelsOnly, and corruption" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // V1 multi-page: NULL list, empty [], [1.0, null], [2.0, 3.0] split across page 1 (nullable) and page 2 (all-present).
+    var chunk: std.ArrayList(u8) = .empty;
+    const v1 = [_]f32{ 1.0, 2.0 };
+    const v2 = [_]f32{ 3.0, 4.0, 5.0 };
+    try appendListPage(a, &chunk, &.{ 0, 0, 0, 1, 0 }, &.{ 0, 1, 3, 2, 3 }, std.mem.sliceAsBytes(&v1), .PLAIN, null);
+    try appendListPage(a, &chunk, &.{ 1, 0, 1 }, &.{ 3, 3, 3 }, std.mem.sliceAsBytes(&v2), .PLAIN, null);
+    var meta = try testListMeta(a, .FLOAT, null, true, true, 5, @intCast(chunk.items.len), 8, null);
+    var sr = (try SliceReader.init(a, t.allocator, &meta.row_groups.items[0], &meta, .{ .bytes = chunk.items, .byte_origin = 0 }, 0, .{})).?;
+    defer sr.deinit();
+    sr.borrow_page = true;
+    const col = (try sr.next(a, 5)).string;
+    try t.expectEqualSlices(u32, &.{ 0, 3, 3, 3, 3 }, col.def_levels.?);
+    try t.expectEqualStrings("", col.values[1]);
+    try t.expectEqual(@as(usize, 1), col.values[2].len & 1);
+    const r3 = try float_list.parse(.f32, col.values[3]);
+    try t.expectEqual(@as(usize, 2), r3.len);
+    try t.expectEqual(@as(f64, 2.0), float_list.readAt(.f32, r3.values, 0));
+    try t.expectEqual(@as(f64, 3.0), float_list.readAt(.f32, r3.values, 1));
+    const r4 = try float_list.parse(.f32, col.values[4]);
+    try t.expectEqual(@as(f64, 4.0), float_list.readAt(.f32, r4.values, 0));
+    try t.expectEqual(@as(f64, 5.0), float_list.readAt(.f32, r4.values, 1));
+
+    // levelsOnly and skip + nextKept.
+    var lv = (try SliceReader.init(a, t.allocator, &meta.row_groups.items[0], &meta, .{ .bytes = chunk.items, .byte_origin = 0 }, 0, .{})).?;
+    defer lv.deinit();
+    lv.levelsOnly();
+    const lc = (try lv.next(a, 5)).string;
+    try t.expectEqualSlices(u32, &.{ 0, 3, 3, 3, 3 }, lc.def_levels.?);
+    try t.expectEqual(@as(usize, 5), lc.levels_only_rows);
+
+    var sk = (try SliceReader.init(a, t.allocator, &meta.row_groups.items[0], &meta, .{ .bytes = chunk.items, .byte_origin = 0 }, 0, .{})).?;
+    defer sk.deinit();
+    try sk.skip(a, 3);
+    const keep_mask = [_]u64{0b10};
+    const kept = (try sk.nextKept(a, 2, &keep_mask)).string;
+    try t.expectEqualStrings("", kept.values[0]);
+    try t.expectEqual(@as(f64, 4.0), float_list.readAt(.f32, (try float_list.parse(.f32, kept.values[1])).values, 0));
+
+    // FLOAT16 BYTE_STREAM_SPLIT on REQUIRED/REQUIRED.
+    var bss_chunk: std.ArrayList(u8) = .empty;
+    const hvals = [_]f16{ 1.5, -2.0 };
+    const hraw = std.mem.sliceAsBytes(&hvals);
+    const hplanes = [_]u8{ hraw[0], hraw[2], hraw[1], hraw[3] };
+    try appendListPage(a, &bss_chunk, &.{ 0, 1 }, &.{ 1, 1 }, &hplanes, .BYTE_STREAM_SPLIT, 1);
+    var bss_meta = try testListMeta(a, .FIXED_LEN_BYTE_ARRAY, 2, false, false, 1, @intCast(bss_chunk.items.len), 2, null);
+    var bsr = (try SliceReader.init(a, t.allocator, &bss_meta.row_groups.items[0], &bss_meta, .{ .bytes = bss_chunk.items, .byte_origin = 0 }, 0, .{})).?;
+    defer bsr.deinit();
+    bsr.borrow_page = true;
+    const bc = (try bsr.next(a, 1)).string;
+    try t.expectEqual(@as(f64, -2.0), float_list.readAt(.f16, (try float_list.parse(.f16, bc.values[0])).values, 1));
+
+    // Damaged V2 rep=1 at start and rep=1 on NULL list must fail cleanly.
+    var bad_v2: std.ArrayList(u8) = .empty;
+    try appendListPage(a, &bad_v2, &.{1}, &.{1}, hraw[0..2], .PLAIN, 1);
+    var bad_v2_meta = try testListMeta(a, .FIXED_LEN_BYTE_ARRAY, 2, false, false, 1, @intCast(bad_v2.items.len), 1, null);
+    var br1 = (try SliceReader.init(a, t.allocator, &bad_v2_meta.row_groups.items[0], &bad_v2_meta, .{ .bytes = bad_v2.items, .byte_origin = 0 }, 0, .{})).?;
+    defer br1.deinit();
+    try t.expectError(error.UnexpectedPage, br1.next(a, 1));
+
+    var bad_null: std.ArrayList(u8) = .empty;
+    const one_f = [_]f32{1.0};
+    try appendListPage(a, &bad_null, &.{ 0, 1 }, &.{ 0, 3 }, std.mem.sliceAsBytes(&one_f), .PLAIN, null);
+    var bad_null_meta = try testListMeta(a, .FLOAT, null, true, true, 1, @intCast(bad_null.items.len), 2, null);
+    var br2 = (try SliceReader.init(a, t.allocator, &bad_null_meta.row_groups.items[0], &bad_null_meta, .{ .bytes = bad_null.items, .byte_origin = 0 }, 0, .{})).?;
+    defer br2.deinit();
+    try t.expectError(error.UnexpectedPage, br2.next(a, 1));
+}
+
+test "SliceReader: FINITE_VECTOR(3) accepts finite rows and NULLs and rejects length or non-finite values" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Valid optional FINITE_VECTOR(3): NULL, [1.0, -2.5, 0.0]
+    var ok_chunk: std.ArrayList(u8) = .empty;
+    const ok_vals = [_]f32{ 1.0, -2.5, 0.0 };
+    try appendListPage(a, &ok_chunk, &.{ 0, 0, 1, 1 }, &.{ 0, 2, 2, 2 }, std.mem.sliceAsBytes(&ok_vals), .PLAIN, null);
+    var ok_meta = try testListMeta(a, .FLOAT, null, true, false, 2, @intCast(ok_chunk.items.len), 4, null);
+    ok_meta.schema.items[1].logical_type = .{ .FINITE_VECTOR = .{ .num_elements = 3 } };
+    var sr = (try SliceReader.init(a, t.allocator, &ok_meta.row_groups.items[0], &ok_meta, .{ .bytes = ok_chunk.items, .byte_origin = 0 }, 0, .{})).?;
+    defer sr.deinit();
+    const col = (try sr.next(a, 2)).string;
+    try t.expectEqualSlices(u32, &.{ 0, 2 }, col.def_levels.?);
+    try t.expectEqual(@as(usize, 3), (try float_list.parse(.f32, col.values[1])).len);
+
+    // Reject short, long, empty, NaN, +Inf, -Inf.
+    const bad_cases = [_]struct { reps: []const u32, defs: []const u32, vals: []const f32 }{
+        .{ .reps = &.{ 0, 1 }, .defs = &.{ 2, 2 }, .vals = &.{ 1.0, 2.0 } },
+        .{ .reps = &.{ 0, 1, 1, 1 }, .defs = &.{ 2, 2, 2, 2 }, .vals = &.{ 1.0, 2.0, 3.0, 4.0 } },
+        .{ .reps = &.{0}, .defs = &.{1}, .vals = &.{} },
+        .{ .reps = &.{ 0, 1, 1 }, .defs = &.{ 2, 2, 2 }, .vals = &.{ 1.0, std.math.nan(f32), 3.0 } },
+        .{ .reps = &.{ 0, 1, 1 }, .defs = &.{ 2, 2, 2 }, .vals = &.{ 1.0, std.math.inf(f32), 3.0 } },
+        .{ .reps = &.{ 0, 1, 1 }, .defs = &.{ 2, 2, 2 }, .vals = &.{ 1.0, -std.math.inf(f32), 3.0 } },
+    };
+    for (bad_cases) |bc| {
+        var chunk: std.ArrayList(u8) = .empty;
+        try appendListPage(a, &chunk, bc.reps, bc.defs, std.mem.sliceAsBytes(bc.vals), .PLAIN, null);
+        var meta = try testListMeta(a, .FLOAT, null, true, false, 1, @intCast(chunk.items.len), @intCast(bc.reps.len), null);
+        meta.schema.items[1].logical_type = .{ .FINITE_VECTOR = .{ .num_elements = 3 } };
+        var br = (try SliceReader.init(a, t.allocator, &meta.row_groups.items[0], &meta, .{ .bytes = chunk.items, .byte_origin = 0 }, 0, .{})).?;
+        defer br.deinit();
+        try t.expectError(error.InvalidBinaryValue, br.next(a, 1));
+    }
+}
+
+test "SliceReader: float list feed copies borrowed V1 page rows before next page invalidates buffer" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const FakeFeed = struct {
+        gpa: std.mem.Allocator,
+        pages: []const []const u8,
+        chunk: []const u8,
+        held: ?[]u8 = null,
+
+        fn deinit(f: *@This()) void {
+            if (f.held) |b| f.gpa.free(b);
+            f.held = null;
+        }
+
+        fn get(ctx: *anyopaque, off: usize) error{ PageNotFetched, OutOfMemory }![]const u8 {
+            const f: *@This() = @ptrCast(@alignCast(ctx));
+            if (f.held) |b| {
+                @memset(b, 0xAA);
+                f.gpa.free(b);
+                f.held = null;
+            }
+            if (off >= f.chunk.len) return error.PageNotFetched;
+            var end = f.chunk.len;
+            var at: usize = 0;
+            for (f.pages) |p| {
+                if (off == at) {
+                    end = at + p.len;
+                    break;
+                }
+                at += p.len;
+            }
+            const copy = try f.gpa.dupe(u8, f.chunk[off..end]);
+            f.held = copy;
+            return copy;
+        }
+    };
+
+    // Case 1: whole rows in page 1, followed by page 2 (all 6 rows read in one slice).
+    var p1: std.ArrayList(u8) = .empty;
+    var p2: std.ArrayList(u8) = .empty;
+    const vals1 = [_]f32{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    const vals2 = [_]f32{ 9, 10, 11, 12 };
+    try appendListPage(
+        a,
+        &p1,
+        &.{ 0, 1, 0, 1, 0, 1, 0, 1 },
+        &.{ 3, 3, 3, 3, 3, 3, 3, 3 },
+        std.mem.sliceAsBytes(&vals1),
+        .PLAIN,
+        null,
+    );
+    try appendListPage(a, &p2, &.{ 0, 1, 0, 1 }, &.{ 3, 3, 3, 3 }, std.mem.sliceAsBytes(&vals2), .PLAIN, null);
+    const chunk1 = try std.mem.concat(a, u8, &.{ p1.items, p2.items });
+    var feed1: FakeFeed = .{ .gpa = t.allocator, .pages = &.{ p1.items, p2.items }, .chunk = chunk1 };
+    defer feed1.deinit();
+    var meta1 = try testListMeta(a, .FLOAT, null, true, true, 6, @intCast(chunk1.len), 12, null);
+    var sr1 = (try SliceReader.init(a, t.allocator, &meta1.row_groups.items[0], &meta1, .{
+        .bytes = &.{},
+        .byte_origin = 0,
+        .more = .{ .ctx = &feed1, .len = chunk1.len, .get = FakeFeed.get },
+    }, 0, .{})).?;
+    defer sr1.deinit();
+    sr1.borrow_page = true;
+    const c1 = (try sr1.next(a, 6)).string;
+    for (0..6) |i| {
+        const v = try float_list.parse(.f32, c1.values[i]);
+        try t.expectEqual(@as(usize, 2), v.len);
+        try t.expectEqual(@as(f64, @floatFromInt(i * 2 + 1)), float_list.readAt(.f32, v.values, 0));
+        try t.expectEqual(@as(f64, @floatFromInt(i * 2 + 2)), float_list.readAt(.f32, v.values, 1));
+    }
+
+    // Case 2: row 3 splits across page 1 ([7]) and page 2 ([8]).
+    var s1: std.ArrayList(u8) = .empty;
+    var s2: std.ArrayList(u8) = .empty;
+    const sv1 = [_]f32{ 1, 2, 3, 4, 5, 6, 7 };
+    const sv2 = [_]f32{ 8, 9, 10, 11, 12 };
+    try appendListPage(
+        a,
+        &s1,
+        &.{ 0, 1, 0, 1, 0, 1, 0 },
+        &.{ 3, 3, 3, 3, 3, 3, 3 },
+        std.mem.sliceAsBytes(&sv1),
+        .PLAIN,
+        null,
+    );
+    try appendListPage(a, &s2, &.{ 1, 0, 1, 0, 1 }, &.{ 3, 3, 3, 3, 3 }, std.mem.sliceAsBytes(&sv2), .PLAIN, null);
+    const chunk2 = try std.mem.concat(a, u8, &.{ s1.items, s2.items });
+    var feed2: FakeFeed = .{ .gpa = t.allocator, .pages = &.{ s1.items, s2.items }, .chunk = chunk2 };
+    defer feed2.deinit();
+    var meta2 = try testListMeta(a, .FLOAT, null, true, true, 6, @intCast(chunk2.len), 12, null);
+    var sr2 = (try SliceReader.init(a, t.allocator, &meta2.row_groups.items[0], &meta2, .{
+        .bytes = &.{},
+        .byte_origin = 0,
+        .more = .{ .ctx = &feed2, .len = chunk2.len, .get = FakeFeed.get },
+    }, 0, .{})).?;
+    defer sr2.deinit();
+    sr2.borrow_page = true;
+    const c2 = (try sr2.next(a, 6)).string;
+    for (0..6) |i| {
+        const v = try float_list.parse(.f32, c2.values[i]);
+        try t.expectEqual(@as(usize, 2), v.len);
+        try t.expectEqual(@as(f64, @floatFromInt(i * 2 + 1)), float_list.readAt(.f32, v.values, 0));
+        try t.expectEqual(@as(f64, @floatFromInt(i * 2 + 2)), float_list.readAt(.f32, v.values, 1));
+    }
 }

@@ -43,6 +43,7 @@ pub const Meaning = union(enum) {
     binary: Binary,
     uuid,
     interval,
+    float_list: Float,
     null_only,
 
     pub const Int = struct { bits: u8 = 64, signed: bool = true };
@@ -98,6 +99,11 @@ pub const Meaning = union(enum) {
             .binary => "BLOB",
             .uuid => "UUID",
             .interval => "INTERVAL",
+            .float_list => |f| switch (f) {
+                .f16 => "FLOAT16[]",
+                .f32 => "FLOAT[]",
+                .f64 => "DOUBLE[]",
+            },
             .null_only => "NULL",
         };
     }
@@ -124,7 +130,7 @@ pub const Meaning = union(enum) {
             .decimal => |d| if (d.precision <= 18) .int else .wide,
             .date, .time, .timestamp => .int,
             .int96 => .wide,
-            .text, .json, .binary, .uuid, .interval => .bytes,
+            .text, .json, .binary, .uuid, .interval, .float_list => .bytes,
         };
     }
 
@@ -146,6 +152,10 @@ pub const Meaning = union(enum) {
             .binary => |b| b.fixed_len == null,
             else => m.isTextOrBytes(),
         };
+    }
+
+    pub fn isOpaque(m: Meaning) bool {
+        return m == .interval or m == .float_list;
     }
 
     pub fn eql(a: Meaning, b: Meaning) bool {

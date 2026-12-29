@@ -106,6 +106,15 @@ pub fn Decoder(comptime T: type) type {
             return @as([*]const T, @ptrCast(@alignCast(left.ptr)))[0..n];
         }
 
+        /// The next `n` values as raw little-endian bytes without alignment requirements, or null if fewer are left.
+        pub fn lendBytes(self: *Self, n: usize) ?[]const u8 {
+            const left = self.bytes[self.pos..];
+            if (native_endian != .little or n > left.len / elem_size) return null;
+            const len = n * elem_size;
+            self.pos += len;
+            return left[0..len];
+        }
+
         /// Go on past `n` values, or as many as are left. Returns how many that were.
         pub fn skip(self: *Self, n: usize) usize {
             const some = @min(n, (self.bytes.len - self.pos) / elem_size);
@@ -206,6 +215,14 @@ pub const FixedLenByteArrayDecoder = struct {
         }
         self.pos += n * self.type_length;
         return n;
+    }
+
+    pub fn lendBytes(self: *FixedLenByteArrayDecoder, n: usize) ?[]const u8 {
+        const left = self.bytes[self.pos..];
+        if (self.type_length == 0 or n > left.len / self.type_length) return null;
+        const len = n * self.type_length;
+        self.pos += len;
+        return left[0..len];
     }
 };
 

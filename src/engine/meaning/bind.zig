@@ -397,7 +397,9 @@ fn prune(
                         },
                         // Every other use was refused where the query names it.
                         .copy_only => {},
-                        .mismatch => |conflict| if (slot.column.wants != .presence) return disagree(programs.diag, name, from.paths, conflict),
+                        .mismatch => |conflict| if (slot.column.wants != .presence or
+                            conflict.first_label != null or conflict.other_label != null)
+                            return disagree(programs.diag, name, from.paths, conflict),
                     }
                 };
             },
@@ -978,7 +980,8 @@ const Binder = struct {
         if (op == lp.LP_COMPOUND_UNION_ALL) {
             return .{ .relation = try b.add(&.{ u.l_rel, u.r_rel }, u.schema, .union_all), .columns = u.columns };
         }
-        for (u.schema) |field| if (field.meaning == .interval) return b.unsupported("GROUP BY INTERVAL");
+        for (u.schema) |field| if (field.meaning.isOpaque())
+            return b.unsupported(if (field.meaning == .float_list) "GROUP BY list" else "GROUP BY INTERVAL");
         const n = u.schema.len;
         if (op == lp.LP_COMPOUND_UNION) {
             const unioned = try b.add(&.{ u.l_rel, u.r_rel }, u.schema, .union_all);
@@ -1086,7 +1089,7 @@ const Binder = struct {
     }
 
     fn noCastHint(m: c.Meaning) bool {
-        return m == .interval or m.eql(.uint64);
+        return m.isOpaque() or m.eql(.uint64);
     }
 
     fn castsToTimestamp(m: c.Meaning) bool {
@@ -1197,6 +1200,16 @@ const Binder = struct {
             // By itself a column is passed on, and whoever gets it may not ask for its value.
             var lookup: Lookup = .{ .b = b, .names = input.columns, .items = &.{}, .asked = item.node, .alone = item.node };
             try walk(item.node, &lookup);
+            if (item.bracket_alias) |raw| if (slotOf(item.node)) |slot| {
+                const meaning = if (slot < scalar_slot)
+                    input.schema[slot].meaning
+                else
+                    b.scalars.items[slot - scalar_slot].field.meaning;
+                if (meaning == .float_list) {
+                    Diag.refuse(b.programs.diag, "list indexing (`{s}`) is not supported", .{raw});
+                    return error.UnsupportedQuery;
+                }
+            };
             if (item.from == null) {
                 if (slotOf(item.node)) |slot| {
                     if (slot < scalar_slot) {
@@ -2022,8 +2035,8 @@ const Binder = struct {
     fn keysOf(b: *Binder, left: c.ProgramId, right: c.ProgramId) !?[2]c.ProgramId {
         const l = b.programs.of(left).field;
         const r = b.programs.of(right).field;
-        if (l.meaning == .interval or r.meaning == .interval) {
-            Diag.set(b.programs.diag, (if (l.meaning == .interval) l else r).name, .none);
+        if (l.meaning.isOpaque() or r.meaning.isOpaque()) {
+            Diag.set(b.programs.diag, (if (l.meaning.isOpaque()) l else r).name, .none);
             return error.JoinKeyType;
         }
         // Text and BLOB are compared by the bytes that are stored, and those are the key already.
@@ -3295,7 +3308,7 @@ const Binder = struct {
         if (arg_meaning == .null_only and of.kind == .string_agg) arg = try b.programs.coerce(arg.?, .text);
         const meaning: c.Meaning = switch (of.kind) {
             .count => meaning: {
-                if (of.distinct and arg_meaning == .interval) {
+                if (of.distinct and arg_meaning.isOpaque()) {
                     setIntervalMismatch(diag, "count_distinct", arg_meaning);
                     return error.TypeMismatch;
                 }
@@ -3314,7 +3327,7 @@ const Binder = struct {
                     setBoolAggMismatch(diag, if (of.kind == .min) "bool_and" else "bool_or", arg_meaning);
                     return error.TypeMismatch;
                 }
-                if (arg_meaning == .interval) {
+                if (arg_meaning.isOpaque()) {
                     setIntervalMismatch(diag, @tagName(of.kind), arg_meaning);
                     return error.TypeMismatch;
                 }
@@ -3619,7 +3632,7 @@ const Binder = struct {
                 const arg = try b.value(relation, args[0]);
                 const its = b.programs.of(arg).field;
                 const meaning = its.meaning;
-                if (meaning == .interval) {
+                if (meaning.isOpaque()) {
                     setIntervalMismatch(b.programs.diag, name, meaning);
                     return error.TypeMismatch;
                 }
@@ -3808,6 +3821,8 @@ const Binder = struct {
         unnamed: bool = false,
         /// If it is a column just as it is: what that hands on beside its name.
         from: ?Name = null,
+        /// Raw `[...]` alias text, checked after binding to refuse list indexing such as `emb[1]`.
+        bracket_alias: ?[]const u8 = null,
         /// Bare `avg_state(x)` in a SELECT list (never wrapped in an expression or window).
         avg_state_bare: bool = false,
         avg_state: ?struct { sum_slot: usize, count_slot: usize, decimal_scale: ?i8 = null } = null,
@@ -3934,6 +3949,9 @@ const Binder = struct {
             if (call.alias) |given| {
                 item.name = given;
                 item.given = true;
+                if (wrapped) if (column.u.result_column.alias) |raw| if (raw[0] == '[') {
+                    item.bracket_alias = std.mem.span(raw);
+                };
             } else if (try hasSubquery(node)) {
                 if (!b.unnamed_select) return error.SelectAliasRequired;
                 item.name = try tree.text(b.programs.parse, node);
@@ -4576,7 +4594,9 @@ const Binder = struct {
             Diag.set(b.programs.diag, name.column, .{ .unsupported_type = .of(ty) });
             return error.UnsupportedColumn;
         }
-        if (name.conflicting) |one| if (wants == .value) return disagree(b.programs.diag, name.column, one.paths, one.its);
+        if (name.conflicting) |one| if (wants == .value or
+            one.its.first_label != null or one.its.other_label != null)
+            return disagree(b.programs.diag, name.column, one.paths, one.its);
     }
 
     /// The answer would show the column by a name that is another one's.
@@ -4760,10 +4780,11 @@ const Binder = struct {
     }
 
     fn asKey(b: *Binder, id: c.ProgramId, comptime clause: []const u8) !c.ProgramId {
-        if (b.programs.of(id).field.meaning != .interval) return id;
+        const m = b.programs.of(id).field.meaning;
+        if (!m.isOpaque()) return id;
         if (b.programs.diag) |d| d.detail = .{ .type_mismatch = .{
-            .what = diag_mod.Text.of(clause ++ " INTERVAL"),
-            .hint = interval_hint,
+            .what = diag_mod.Text.of(if (m == .float_list) clause ++ " list" else clause ++ " INTERVAL"),
+            .hint = if (m == .float_list) list_hint else interval_hint,
         } };
         return error.TypeMismatch;
     }
@@ -5200,9 +5221,10 @@ fn disagree(diag: ?*Diag, name: []const u8, paths: []const []const u8, conflict:
     const x, const y = .{ conflict.type, conflict.other_type };
     if (paths.len > conflict.other) Diag.disagree(diag, name, paths[0], paths[conflict.other], .{ .column_types = .{
         .first_input = "",
-        .first_type = storedAs(x),
-        .other_type = storedAs(y),
-        .why = if (x == .time and y == .time)
+        .first_type = if (conflict.first_label) |s| .of(s) else storedAs(x),
+        .other_type = if (conflict.other_label) |s| .of(s) else storedAs(y),
+        .why = if ((x == .time and y == .time) or conflict.first_label != null or conflict.other_label != null or
+            x == .float_list or y == .float_list)
             .times
         else if (isExact(x) and isExact(y) and commonMeaning(x, y) == null)
             .too_many_digits
@@ -5212,7 +5234,8 @@ fn disagree(diag: ?*Diag, name: []const u8, paths: []const []const u8, conflict:
     return error.SchemaMismatch;
 }
 
-const interval_hint = "INTERVAL values can only be selected, counted, or checked for NULL";
+const interval_hint = @import("../../core/expr/ast.zig").Comparand.interval_hint;
+const list_hint = @import("../../core/expr/ast.zig").Comparand.list_hint;
 const number_hint = "CAST the text to a number";
 
 fn setTypeMismatch(diag: ?*Diag, func_name: []const u8, arg: c.Meaning, hint: []const u8) void {
@@ -5237,7 +5260,7 @@ fn setBoolAggMismatch(diag: ?*Diag, func_name: []const u8, arg: c.Meaning) void 
 }
 
 fn setIntervalMismatch(diag: ?*Diag, func_name: []const u8, arg: c.Meaning) void {
-    setTypeMismatch(diag, func_name, arg, interval_hint);
+    setTypeMismatch(diag, func_name, arg, if (arg == .float_list) list_hint else interval_hint);
 }
 
 fn extractQuantileQ(node: *const Node) ?f64 {
@@ -5300,7 +5323,7 @@ const agg_type_refusals = [_]AggRefusal{
 fn matchesAggRefusal(kind: @FieldType(AggRefusal, "kind"), prog: programs_mod.Program) bool {
     const m = prog.field.meaning;
     return switch (kind) {
-        .interval => m == .interval,
+        .interval => m.isOpaque(),
         .int96 => m == .int96,
         .boolean => m == .boolean,
         .decimal => m == .decimal,
@@ -5349,7 +5372,11 @@ fn checkAggTypes(
         if (!hit) continue;
         switch (rule.err) {
             .interval_mismatch => {
-                setTypesMismatch(diag, fn_name, m_arg, m_val, interval_hint);
+                const hint = if (m_arg == .float_list or (m_val != null and m_val.? == .float_list))
+                    list_hint
+                else
+                    interval_hint;
+                setTypesMismatch(diag, fn_name, m_arg, m_val, hint);
                 return error.TypeMismatch;
             },
             .int96_mismatch => {
@@ -5380,7 +5407,7 @@ fn sumMeaning(arg: c.Meaning, rules: Programs.Rules, diag: ?*Diag) error{ TypeMi
             setTypeMismatch(diag, "sum", arg, "not supported for these types");
             return error.TypeMismatch;
         },
-        .interval => {
+        .interval, .float_list => {
             setIntervalMismatch(diag, "sum", arg);
             return error.TypeMismatch;
         },
@@ -5402,7 +5429,7 @@ fn avgMeaning(arg: c.Meaning, rules: Programs.Rules, diag: ?*Diag) error{ TypeMi
             setTypeMismatch(diag, "avg", arg, "not supported for these types");
             return error.TypeMismatch;
         },
-        .interval => {
+        .interval, .float_list => {
             setIntervalMismatch(diag, "avg", arg);
             return error.TypeMismatch;
         },

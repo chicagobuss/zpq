@@ -428,7 +428,11 @@ pub const RowGroup = struct {
         const names = switch (slot.wants) {
             .value, .presence => {
                 const cm = g.rg.columns.items[id].meta_data orelse return error.BadMetadata;
-                return @intCast((g.meta.storedLevels(cm.leaf) orelse return error.BadMetadata).max_def);
+                const lv = g.meta.storedLevels(cm.leaf) orelse return error.BadMetadata;
+                if (slot.wants == .presence and lv.max_rep == 1)
+                    if (@import("../../core/parquet/meaning.zig").floatListAt(g.meta, cm.leaf)) |fl|
+                        if (!fl.outer_opt) return 0;
+                return @intCast(lv.max_def);
             },
             .group => |names| names,
         };

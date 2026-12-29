@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build and stage immutable, deterministic CLI tarballs; never upload or publish."""
+"""Build and stage immutable, deterministic CLI release archives; never upload or publish."""
 import argparse
 import gzip
 import hashlib
@@ -31,9 +31,13 @@ SHARED_FILES = {"LICENSE": ROOT / "LICENSE",
                              "statistics-trust.md", "local_io.md", "output-format.md", "csv.md",
                              "binary-output.md", "writer-statistics.md", "decode-errors.md",
                              "hardware-execution.md", "execution_knobs.md")}}
-# Each target's archives as (name suffix, -Dcpu). Linux x86_64 ships x86-64-v3 (AVX2), which the binary checks at
-# startup, and a baseline "-compat" archive for older CPUs; .deb and .rpm come from the unsuffixed archive.
-VARIANTS = {"x86_64-linux-musl": (("", "x86_64_v3"), ("-compat", "baseline"))}
+WINDOWS_FILES = {"share/doc/zpq/windows.md": ROOT / "docs/windows.md"}
+# Each target's archives as (name suffix, -Dcpu). Linux and Windows x86_64 ship x86-64-v3 (AVX2), which the binary
+# checks at startup, and a baseline "-compat" archive for older CPUs; .deb and .rpm come from the unsuffixed archive.
+VARIANTS = {
+    "x86_64-linux-musl": (("", "x86_64_v3"), ("-compat", "baseline")),
+    "x86_64-windows-gnu": (("", "x86_64_v3"), ("-compat", "baseline")),
+}
 PACKAGE_ARCHES = {"x86_64-linux-musl": ("amd64", "x86_64"), "aarch64-linux-musl": ("arm64", "aarch64")}
 # The oldest macOS each Mac archive runs on; without one Zig 0.17 targets its default, macOS 15.0. Its libc builds
 # for 11.0 on Apple Silicon and 10.7 on Intel (lib/std/zig/target.zig, available_libcs), but std.Io.Threaded binds
@@ -122,11 +126,16 @@ def nfpm_docs(config_path):
 
 def check_package_docs(files, nfpm_path=ROOT / "packaging/nfpm.yaml"):
     """Verify every archive/package doc exists, deb/rpm match the archive doc set, and no installed link is dead."""
-    missing_files = [f"{name} -> {path}" for name, path in sorted(files.items()) if not path.is_file()]
+    windows_files = {**files, **WINDOWS_FILES}
+    missing_files = [f"{name} -> {path}" for name, path in sorted(windows_files.items()) if not path.is_file()]
     if missing_files:
         raise SystemExit("shipped files missing from tree:\n  " + "\n  ".join(missing_files))
-    if missing := dangling_references(files):
+    if missing := dangling_references(files) + [m for m in dangling_references(windows_files) if m.startswith("share/doc/zpq/windows.md:")]:
         raise SystemExit("shipped docs reference files the archive lacks:\n  " + "\n  ".join(missing))
+    if not re.search(r"^## .*\bunreleased\b", (ROOT / "CHANGELOG.md").read_text(), re.M):
+        doc_pages = {**windows_files, "README.md": ROOT / "README.md", "docs/building.md": ROOT / "docs/building.md", "CHANGELOG.md": ROOT / "CHANGELOG.md"}
+        if tbd := [n for n, p in sorted(doc_pages.items()) if n.endswith((".md", ".1")) and re.search(r"\bTBD\b", p.read_text())]:
+            raise SystemExit("docs still contain TBD:\n  " + "\n  ".join(tbd))
     archive_docs = {n.removeprefix("share/doc/zpq/") for n in files if n.startswith("share/doc/zpq/")}
     by_pkg = nfpm_docs(nfpm_path)
     errors = []
@@ -149,6 +158,8 @@ def release_notes(tag):
     m = re.search(r"^## " + re.escape(version) + r"\b.*?\n(.*?)(?=^## )", (ROOT / "CHANGELOG.md").read_text(), re.S | re.M)
     if not m or not m[1].strip():
         raise SystemExit(f"CHANGELOG.md has no section for {version}, or it is empty")
+    if re.search(r"\bTBD\b", m[1]):
+        raise SystemExit(f"CHANGELOG.md section for {version} still contains TBD")
     return m[1].strip() + "\n"
 
 
@@ -278,7 +289,7 @@ def main():
             raise SystemExit(f"{target} binary's Mach-O header has {' and '.join(weak)}")
         files = {("bin/zpq.exe" if windows else "bin/zpq"): binary, **SHARED_FILES}
         if windows:
-            files["share/doc/zpq/windows.md"] = ROOT / "docs/windows.md"
+            files.update(WINDOWS_FILES)
         # No version or revision in the name, so .../releases/latest/download/<name> works for every release; both
         # are in MANIFEST.json, release.json and `zpq --version`.
         name = f"zpq-{target}{suffix}.{'zip' if windows else 'tar.gz'}"

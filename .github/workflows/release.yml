@@ -1,8 +1,8 @@
 name: Release
 
-# Tag-driven release. Builds the CLI for 4 platforms, packages each as
-# a tar.gz with sha256 and attaches to a GitHub Release, then mirrors
-# it to R2. Native smoke jobs run the artifacts before publication.
+# Tag-driven release. Builds the CLI for 5 platforms, packages each as
+# a tar.gz (zip on Windows) with sha256 and attaches to a GitHub Release,
+# then mirrors it to R2. Native smoke jobs run the artifacts before publication.
 # The Mac archives build for the minimum macOS tools/package_release.py names (MACOS_MINIMUM).
 #
 # The same file runs as a Forgejo pre-flight (tools/release/preflight.sh): a dry run of an exact commit, before the
@@ -76,6 +76,8 @@ jobs:
             artifact: zpq-macos-x86_64
           - target: aarch64-macos
             artifact: zpq-macos-arm64
+          - target: x86_64-windows-gnu
+            artifact: zpq-windows-x86_64
     steps:
       - uses: actions/checkout@v4
         with:
@@ -140,6 +142,7 @@ jobs:
           name: ${{ matrix.artifact }}
           path: |
             dist/*.tar.gz*
+            dist/*.zip*
             dist/*.deb*
             dist/*.rpm*
             dist/release.json
@@ -151,11 +154,14 @@ jobs:
           name: ${{ matrix.artifact }}
           path: |
             dist/*.tar.gz*
+            dist/*.zip*
             dist/*.deb*
             dist/*.rpm*
             dist/release.json
 
+      # Windows smokes directly from its packaged zip archive in smoke-windows below.
       - name: Prepare shipped native smoke bundle
+        if: matrix.target != 'x86_64-windows-gnu'
         env:
           TARGET: ${{ matrix.target }}
         run: |
@@ -171,7 +177,7 @@ jobs:
           (cd $dest/bin && sha256sum $names > SHA256SUMS)
 
       - name: Upload native smoke bundle
-        if: github.server_url == 'https://github.com'
+        if: github.server_url == 'https://github.com' && matrix.target != 'x86_64-windows-gnu'
         uses: actions/upload-artifact@v4
         with:
           name: smoke-${{ matrix.target }}
@@ -182,7 +188,7 @@ jobs:
             dist/${{ matrix.target }}/bin/SHA256SUMS
 
       - name: Upload native smoke bundle (Forgejo)
-        if: github.server_url != 'https://github.com'
+        if: github.server_url != 'https://github.com' && matrix.target != 'x86_64-windows-gnu'
         uses: christopherhx/gitea-upload-artifact@81f940d004763f986ba3582c007fd842dd5cb0d7 # v4
         with:
           name: smoke-${{ matrix.target }}
@@ -312,6 +318,94 @@ jobs:
           zig-out/bin/zpq-check --cases tools/check/cases/release.json --zpq release/$TARGET/bin/zpq --no-cache
           if [[ $TARGET == *-linux-musl ]]; then release/$TARGET/bin/zpq-integration; fi
 
+  # Verify the packaged Windows zip on both forges, and execute its binary on GitHub's Windows runner.
+  # Forgejo has no Windows runner and queues a job before evaluating its `if`, so on Forgejo this job runs on the
+  # pre-flight Linux label (checking the zip, checksum and manifest) and skips only running zpq.exe.
+  smoke-windows:
+    needs: build
+    name: Native release smoke (x86_64-windows-gnu)
+    runs-on: ${{ github.server_url == 'https://github.com' && 'windows-latest' || 'preflight-ubuntu-latest' }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        if: github.server_url == 'https://github.com'
+        with:
+          python-version: '3.14'
+
+      - name: Download Windows release artifact
+        if: github.server_url == 'https://github.com'
+        uses: actions/download-artifact@v4
+        with:
+          name: zpq-windows-x86_64
+          path: win-release
+
+      - name: Download Windows release artifact (Forgejo)
+        if: github.server_url != 'https://github.com'
+        uses: christopherhx/gitea-download-artifact@75635f32b4c1c41c4b3d64e8f85210112ed4c9c7 # v4
+        with:
+          name: zpq-windows-x86_64
+          path: win-release
+
+      - name: Verify zip archives and manifests
+        shell: bash
+        run: |
+          py=$([ "$(uname -s)" = Linux ] && echo python3 || echo python)
+          "$py" - <<'PY'
+          import hashlib, json, zipfile
+          from pathlib import Path
+          root = Path("win-release")
+          rel = json.loads((root / "release.json").read_text())
+          for suffix, want_cpu in (("", "x86_64_v3"), ("-compat", "baseline")):
+              key = "x86_64-windows-gnu" + suffix
+              want_zip, fname = (root / f"zpq-{key}.zip.sha256").read_text().split()
+              assert fname == f"zpq-{key}.zip", fname
+              arc = root / fname
+              got_zip = hashlib.sha256(arc.read_bytes()).hexdigest()
+              assert got_zip == want_zip, (key, got_zip, want_zip)
+              unpacked = root / f"unpacked{suffix}"
+              with zipfile.ZipFile(arc) as zf:
+                  zf.extractall(unpacked)
+              man = json.loads((unpacked / "MANIFEST.json").read_text())
+              art = rel["artifacts"][key]
+              assert art["file"] == fname and art["sha256"] == want_zip and art["cpu"] == want_cpu
+              assert man["version"] == rel["version"] and man["revision"] == rel["revision"] and man["cpu"] == want_cpu
+              assert man["binary_sha256"] == art["binary_sha256"]
+              assert "share/doc/zpq/windows.md" in man["files"]
+              for relpath, digest in man["files"].items():
+                  p = unpacked / relpath
+                  assert p.is_file() and hashlib.sha256(p.read_bytes()).hexdigest() == digest, (key, relpath)
+              print(f"verified {fname} ({want_cpu}, {len(man['files'])} files, binary {art['binary_sha256'][:12]})")
+          PY
+
+      - name: Run shipped Windows CLIs
+        if: github.server_url == 'https://github.com'
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json, os, subprocess
+          from pathlib import Path
+          for suffix, checks_v3 in (("", True), ("-compat", False)):
+              root = Path(f"win-release/unpacked{suffix}").resolve()
+              zpq = str(root / "bin/zpq.exe")
+              man = json.loads((root / "MANIFEST.json").read_text())
+              def run(*args, env=None, check=True):
+                  return subprocess.run([zpq, *args], cwd=root, env=env, capture_output=True, text=True, check=check, timeout=30)
+              ver = run("--version").stdout.strip()
+              want = f"zpq {man['version']} ({man['revision']})"
+              assert ver == want, (suffix, ver, want)
+              assert json.loads(run("query", "share/zpq/tiny.parquet", "--aggregate", "count(*) AS n, sum(value) AS s").stdout) == {"n": 3, "s": 60}
+              assert json.loads(run("query", "--query", "SELECT id * 2 AS x FROM 'share/zpq/tiny.parquet' WHERE value >= 20 ORDER BY x LIMIT 1").stdout) == {"x": 4}
+              run("query", "share/zpq/tiny.parquet", "--filter", "value >= 20", "--columns", "id,value", "-o", "out.parquet")
+              assert json.loads(run("query", "out.parquet", "--aggregate", "count(*) AS n, sum(value) AS s").stdout) == {"n": 2, "s": 50}
+              p = run("--version", env={**os.environ, "ZPQ_TEST_CPU_MISSING": "avx2"}, check=False)
+              if checks_v3:
+                  want_err = "zpq: this CPU lacks AVX2, which this x86-64-v3 build needs; use the x86_64-windows-gnu-compat archive, which runs on any x86-64"
+                  assert p.returncode == 3 and p.stdout == "" and want_err in p.stderr, (p.returncode, p.stdout, p.stderr)
+              else:
+                  assert p.returncode == 0 and p.stdout.strip() == want, (p.returncode, p.stdout, p.stderr)
+              print(f"windows CLI smoke passed ({suffix or 'v3'}):", ver)
+          PY
+
   # The pre-flight's own (Forgejo): the candidate's core suite on Linux ARM and Apple silicon, before main moves.
   # Hosted runners see a commit only once it is public, so this is where a release captain first sees the candidate on
   # those two; 0.6.3's footer parse first ran there on public main, and went red. Both run their units
@@ -352,7 +446,7 @@ jobs:
 
   release:
     name: Create Release
-    needs: [build, smoke]
+    needs: [build, smoke, smoke-windows]
     runs-on: ${{ github.server_url == 'https://github.com' && 'ubuntu-latest' || 'preflight-ubuntu-latest' }}
     permissions:
       contents: write
@@ -378,7 +472,7 @@ jobs:
           TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           mkdir -p release
-          find artifacts -type f \( -name "*.tar.gz" -o -name "*.deb" -o -name "*.rpm" -o -name "*.sha256" \) \
+          find artifacts -type f \( -name "*.tar.gz" -o -name "*.zip" -o -name "*.deb" -o -name "*.rpm" -o -name "*.sha256" \) \
             -exec cp {} release/ \;
           python3 - <<'PY_MERGE'
           import json

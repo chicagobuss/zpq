@@ -70,8 +70,8 @@ export PATH="$PWD/zpq/bin:$PATH"
 | Windows x86_64 (needs AVX2) | `zpq-x86_64-windows-gnu.zip` |
 | Windows x86_64, older CPUs without AVX2 | `zpq-x86_64-windows-gnu-compat.zip` |
 
-The release has `.deb` and `.rpm` packages as well: `sudo apt install ./zpq_0.7.0_amd64.deb` or
-`sudo dnf install ./zpq-0.7.0-1.x86_64.rpm`, and the same for arm64.
+The release has `.deb` and `.rpm` packages as well: `sudo apt install ./zpq_0.7.1_amd64.deb` or
+`sudo dnf install ./zpq-0.7.1-1.x86_64.rpm`, and the same for arm64.
 
 **Windows:** The Windows zips ship the CLI only (`libzpq` and `zpq-lambda` aren't built for Windows). The binary isn't
 signed, so Windows Smart App Control blocks it. Windows is slower than Linux
@@ -81,7 +81,7 @@ To build it yourself you need Zig 0.17.1 or a later 0.17 release, and nothing el
 checks it against a pinned checksum.
 
 ```bash
-git clone --branch v0.7.0 https://github.com/chicagobuss/zpq && cd zpq
+git clone --branch v0.7.1 https://github.com/chicagobuss/zpq && cd zpq
 zig build cli -Doptimize=ReleaseFast                                  # zig-out/bin/zpq
 zig build cli -Doptimize=ReleaseFast -Dtarget=aarch64-linux-musl      # a static arm64 Linux binary, from anywhere
 ```

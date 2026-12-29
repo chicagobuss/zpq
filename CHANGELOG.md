@@ -2,7 +2,7 @@
 
 ## 0.7.1 — unreleased
 
-zpq 0.7.1 speeds up joins and grouping. Queries against S3 and AWS Lambda take far less time and fewer requests. Windows x86-64 CLI builds return, and Parquet's preview ALP floating-point encoding can now be read.
+zpq 0.7.1 speeds up joins and grouping. On S3 and AWS Lambda, `ORDER BY ... LIMIT` reads much less, wide tables under tight memory take far fewer requests, and `zpq fanout` takes about half as long with 256 workers. Windows x86-64 CLI builds return, and Parquet's preview ALP floating-point encoding can now be read.
 
 Five correctness bugs from 0.7.0 are repaired. Above 16 CPUs, zpq now defaults to one worker per physical core instead of one per hardware thread. A new `zpq info` command shows how zpq picked its workers and memory. TPC-H times below come from that benchmark's queries and aren't official TPC-H results.
 
@@ -22,13 +22,16 @@ Known limits and slowdowns:
 - `libzpq` and `zpq-lambda` aren't built for Windows, and Windows remains slower than Linux on the same hardware (TBD final ratio).
 - The 16-worker default cuts processor time nearly in half on the 16-core machine, while eight ClickBench queries take 6 to 12% longer than at 32 workers.
 - Four two-column dictionary groupings and four top-10 sums over short texts remain slower than 0.6.4 (up to 34 ms and 46 ms slower, 16 workers, warm).
+- With limits of about 64 to 256 MB, some groupings over joins take up to 7 times as long as in 0.7.0, with correct answers. With 10 to 25% more memory they take as long as before.
+- Joining three large tables with a small one can take up to 2.2 times as long as in the better order, if the small one has at least 128 rows for each key and drops nearly all rows.
+- `count(DISTINCT x)` within groups can hold more memory while rows wait, in two of our queries about 2.1 and 2.5 times as much (ClickBench 8: 920 MiB with 16 workers).
 - Sorted-run `GROUP BY` trusts footer statistics and can run slower on files with incorrect statistics (`--scan-all` avoids trusting footers).
 - ALP support is read and raw-copy only; zpq doesn't write ALP pages.
 
 ### Performance & execution
 
 - Above 16 CPUs, zpq now defaults to one worker per physical core (never fewer than 16). Cgroup CPU quotas and Lambda memory tiers still cap the count as before. Up to 16 CPUs, zpq still uses one worker per hardware thread, and `-j N`, library, and service settings still accept any count.
-- `--profile-summary` now shows the machine, worker, memory, and remote request choices. It also prints why each was picked, how to change it, and `used N` when a query ran fewer workers. The new `zpq info` command prints the same summary without running a query.
+- `--profile-summary` now shows the machine, worker, memory, and remote request choices. It also prints why each was picked, how to change it, and `used N` when a query ran fewer workers. The new `zpq info` command prints the same choices without running a query.
 - Joins of three or more tables take less time and much less memory. zpq no longer holds rows that another table in the join will rule out, including tables joined by the same key such as `part` and `partsupp`. Inner joins also test join keys while reading so non-matching rows skip decoding other columns.
 - Selective two-table joins take less time and much less memory when a filter leaves few rows on one side and the other side is large, as in TPC-H Q12. zpq holds the smaller filtered side first and filters out non-matching keys before probing the hash table.
 - `(a.x = 1 AND b.y = 2) OR (a.x = 2 AND b.y = 1)` above a join now filters both tables before joining. A `LIKE` on the largest table still waits for the join when another column is also tested. In 0.7.0 the whole `OR` waited until after the join.
@@ -38,7 +41,7 @@ Known limits and slowdowns:
 - Top-N group queries such as `GROUP BY id ORDER BY count(*) DESC, id LIMIT 10` take much less time under tight memory when footers rule out most row groups. zpq no longer reads the surviving row groups twice.
 - `MIN` and `MAX` of longer texts take less time when there are many groups.
 - `count(DISTINCT x)` on its own, and `SELECT DISTINCT x` with `ORDER BY x`, take much less time and memory for integers and dates that lie close together.
-- `count(DISTINCT x)` within groups takes less time and memory for narrow numbers and short texts across many groups, and where values repeat frequently or are mostly NULL. When one group dominates, workers now share out its values instead of reading the file a second time. Grouping by a low-cardinality column from a joined table also takes less time and memory.
+- `count(DISTINCT x)` within groups takes less time on large files, for numbers and short texts, and where values repeat frequently. Files of a few million rows often take as long as before, and some queries hold more memory (see the known limits). When one group dominates, workers now share out its values instead of reading the file a second time. Grouping by a low-cardinality column from a joined table also takes less time and memory.
 - `regexp_matches` takes much less time on patterns with many alternatives such as `ERROR|WARN`, and now accepts repeated non-capturing groups like `(?:a+)+`. `regexp_replace`, `regexp_extract`, and `regexp_matches` also take less time on patterns like `^https?://([^/]+)/.*$`.
 - `ORDER BY ... LIMIT` takes less time and reads less, both locally and from remote storage, when footers show which row groups come first. zpq now stops as soon as no later row group can enter the top N.
 - On Linux, queries reuse freed memory instead of returning it to the OS and reallocating it. In `libzpq`, the new `keep_memory` option sets how much freed memory stays between queries. The default is 256 MiB, or a quarter of `max_memory` if smaller; `0` keeps nothing.
@@ -66,7 +69,7 @@ Known limits and slowdowns:
 - A `RANGE` of days now leaves infinite `DATE` values in place. In 0.7.0 even `0 PRECEDING` could report an overflow.
 - `* EXCLUDE (a)` no longer also drops `A`, and `t.*` or `t.x` no longer read from `T`. Ambiguous table names now give an error.
 - Where some files of a table store a column as `UBIGINT` and others as `BIGINT`, a value past the `BIGINT` maximum now always reports an error in queries with a join, `IN (SELECT ...)`, or `EXISTS`. In 0.7.0 the number of workers could decide whether it was reported.
-- `a JOIN b ON a.k = 1 // b.k` where `b.k` is `0` now always reports the error instead of returning an empty result. In 0.7.0 it returned no rows when another join, `IN (SELECT ...)`, or `EXISTS` left no rows of `a`, or when `a.k` was NULL in every row.
+- `a JOIN b ON a.k = 1 // b.k` where `b.k` is `0` now also reports the error when `IN (SELECT ...)` or `EXISTS` leaves no rows of `a`, or when `a.k` is NULL in every row. In 0.7.0 it returned no rows then. If a `WHERE` or another inner join leaves no rows of `a`, the result can still be empty without an error.
 
 ## 0.7.0 — 2026-12-27
 

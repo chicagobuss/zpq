@@ -69,13 +69,13 @@ values are decoded, so that time is part of `decode`.
 `--profile-summary` condenses the trace. Each section answers one question.
 
 ```
-zpq profile: 13.21 ms wall, 18 threads, 590 events
-  cpu user 80.2 ms, sys 31.8 ms (8.5 cores); 14100 minor faults
-  rss peak 97 MB (this run), 3 MB at start
+zpq profile: 3.34 ms wall, 14 threads, 461 events
+  cpu user 3.0 ms, sys 3.8 ms (2.1 cores); 1513 minor faults
+  rss peak 16 MB (this run), 4 MB at start
   0.7.1 fast x86_64-linux-gnu
-  machine  32 CPUs on 16 cores
-  workers  16 (used 3), one per core (above 16 CPUs); -j N changes it
-  memory   peak 412 MB/50.0 GB, 80% of free; --max-memory SIZE changes it
+  machine  20 CPUs on 20 cores
+  workers  20 (used 12), one per core (above 16 CPUs); -j N changes it
+  memory   peak 5 MB/13.8 GB, 80% of free; --max-memory SIZE changes it
 ```
 
 If a query ran with fewer workers than it was allowed, `workers` adds `(used N)`. If it read from S3 or Azure, a
@@ -96,11 +96,10 @@ that can miss a spike shorter than the sampling period); where there is neither,
 lifetime`). A warm process still holds memory from earlier runs, and the peak includes it; `at start` (JSON `start_rss`)
 is the resident memory when the run began, so the difference is what this run added.
 
-An aggregate or a write adds `memory   peak X/Y, ...` (JSON `ledger_peak`, `ledger_limit`):
-the most its memory ledger held at once, by its own count. Against `rss peak` it shows how close that count is to what
-was resident. Well above it, the query refuses or narrows before it needs to. Some way below it is expected: the
-binary, thread stacks, mapped input and what the allocator keeps back aren't in the ledger (see `--max-memory` in
-[capabilities.md](capabilities.md)).
+`memory   peak X/Y, ...` (JSON `ledger_peak`, `ledger_limit`) is the most that the query's memory ledger held at once,
+by its own count, and its limit. Against `rss peak` it shows how close that count is to what was resident. Well above
+it, the query refuses or narrows before it needs to. Some way below it is expected: the binary, thread stacks, mapped
+input and what the allocator keeps back aren't in the ledger (see `--max-memory` in [capabilities.md](capabilities.md)).
 
 ```
 phase          wall ms   busy ms  share ms  alone ms    spans
@@ -213,33 +212,39 @@ zpq query packaging/fixtures/tiny.parquet \
 ```
 
 ```
-zpq profile: 1.30 ms wall, 2 threads, 34 events
-  cpu user 1.2 ms, sys 0.0 ms (0.9 cores); 182 minor faults
-  rss peak 8 MB (this run), 3 MB at start
-  memory ledger peak 0 MB of 8266 MB (--max-memory)
-  0.7.0 fast x86_64-linux-musl, 20 cpus, parallelism 20
+zpq profile: 0.77 ms wall, 2 threads, 34 events
+  cpu user 0.0 ms, sys 1.0 ms (1.3 cores); 112 minor faults
+  rss peak 10 MB (this run), 4 MB at start
+  0.7.1 fast x86_64-linux-gnu
+  machine  20 CPUs on 20 cores
+  workers  20 (used 1), one per core (above 16 CPUs); -j N changes it
+  memory   peak 0 MB/13.8 GB, 80% of free; --max-memory SIZE changes it
 
 phase          wall ms   busy ms  share ms  alone ms    spans
-  plan            0.56      0.56      0.56      0.56        2
-  decode          0.07      0.07      0.07      0.07       11
+  plan            0.23      0.23      0.23      0.23        2
+  decode          0.06      0.06      0.06      0.06       11
   filter          0.00      0.00      0.00      0.00        2
   aggregate       0.02      0.02      0.02      0.02        4
   write           0.01      0.01      0.01      0.01        1
   merge           0.01      0.01      0.01      0.01        7
-  other           0.63      0.63      0.63      0.63        3
+  other           0.45      0.45      0.45      0.45        3
   (idle)          0.00                0.00
+  busy: time in the phase summed over threads (page-fault stalls included);
+  share: its share of wall time while phases overlap (sums to wall);
+  alone: wall time it ran with no other phase (the serial part)
 
 prune  row groups: 2 total, 0 skipped, 0 full match
-scan   2 workers: user 0.6 ms, sys 0.0 ms, 29 minor faults
-engine parse 0.47 decode 0.07 (wall 0.10) eval 0.00 ms
+scan   2 workers: user 0.0 ms, sys 0.0 ms, 21 minor faults
+engine parse 0.15 decode 0.06 (wall 0.09) eval 0.00 ms
        agg 0.03 encode 0.00 ms
 ```
 
 Reading it top down:
 
-- `tiny.parquet` has 2 row groups, so the scan ran 2 workers (even with 20 CPUs available).
-- `other` holds 0.63 ms of the 1.30 ms wall time (thread setup and teardown take much of it for a tiny 3-row file),
-  followed by `plan` (0.56 ms) and `decode` (0.07 ms).
+- For a file this small one worker is enough, so `workers` says `used 1` of 20. `scan` counts a worker once for each
+  step that it worked in: here it read the 2 row groups and then made the answer, so it says 2.
+- `other` holds 0.45 ms of the 0.77 ms wall time (thread setup and teardown take much of it for a tiny 3-row file),
+  followed by `plan` (0.23 ms) and `decode` (0.06 ms).
 - `engine` repeats the same `parse`, `decode` (summed and wall), `eval`, `agg`, and `encode` numbers in milliseconds
   (matching `--profile-summary=json`'s nanosecond fields).
 

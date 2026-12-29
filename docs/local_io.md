@@ -1,14 +1,16 @@
 # Local reads
 
-A local Parquet file is mapped read-only. zpq has no other way to read one: no reader threads, no io_uring, no
-`O_DIRECT`, and nothing to choose. What is read stays in the system's page cache, so the next query on the file finds it
-there.
+A local Parquet file is mapped read-only: no reader threads, no io_uring, no `O_DIRECT`, and nothing to choose. On
+Windows, zpq copies the column chunks that a row group is sure to need with `ReadFile` if they take 8 MiB or less (less
+under a small memory limit), because giving back mapped memory is slow there. What is read stays in the system's page
+cache, so the next query on the file finds it there.
 
 On Linux, zpq tells the kernel which parts of a file come next (`posix_fadvise(POSIX_FADV_WILLNEED)`, falling back to
 `madvise(MADV_WILLNEED)`), because a file that isn't in memory would otherwise be read by one page fault after another:
 
 - **Column chunks.** A worker that begins a row group tells of the chunks the query needs there, and then of those of the
-  row groups after it. How far ahead that goes is limited by what the disk can take at once.
+  row groups after it. How far ahead that goes is limited by what the disk can take at once. Where dictionaries may rule
+  out the row group, only those are told of at first, and the rest once they haven't.
 - **Columns that a filter decides about** are told of once at least two tiles hold survivors and at least half of seen
   tiles survive, or ahead of time if at least half of the previous row group's tiles had survivors.
 - **Footers.** If the footers of many files aren't in memory (detected via `getrusage` major faults), up to 16 threads

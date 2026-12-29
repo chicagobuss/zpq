@@ -74,8 +74,9 @@ The release has `.deb` and `.rpm` packages as well: `sudo apt install ./zpq_0.7.
 `sudo dnf install ./zpq-0.7.1-1.x86_64.rpm`, and the same for arm64.
 
 **Windows:** The Windows zips ship the CLI only (`libzpq` and `zpq-lambda` aren't built for Windows). The binary isn't
-signed, so Windows Smart App Control blocks it. Windows is slower than Linux
-([TBD: Windows vs Linux speed figures pending Windows speed work]). [Windows notes](docs/windows.md).
+signed, so Windows Smart App Control blocks it. Windows is slower than Linux (1.1× to 1.6× as long as Linux in WSL on
+the same 16-core laptop across seven warm queries on 40 million rows at the default 16 workers, median 1.4×).
+[Windows notes](docs/windows.md).
 
 To build it yourself you need Zig 0.17.1 or a later 0.17 release, and nothing else. The first build downloads BoringSSL and
 checks it against a pinned checksum.

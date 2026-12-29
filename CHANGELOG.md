@@ -14,14 +14,14 @@ Five correctness bugs from 0.7.0 are repaired. Above 16 CPUs, zpq now defaults t
 | ClickBench 23 on S3 (`ORDER BY ... LIMIT`) | 22.2 s / 2.7 GB (0.7.0) | 6.1 s / 0.8 GB | 3,008 MB AWS Lambda in bucket region |
 | `zpq fanout`, 256 workers × 1 MiB | 7.1 s (0.7.0) | 3.3 s | AWS Lambda, simulated workers (1.25 s reply) |
 | Default workers: TPC-H / ClickBench | 1,585 / 5,816 ms (32) | 1,381 / 5,613 ms (16) | 16-core (32-thread) Linux, fresh processes |
-| Windows x86-64 CLI vs Linux | no 0.7.0 build | TBD (shipped v3 vs Linux) | Windows 11 laptop vs Linux in WSL |
+| Windows x86-64 CLI vs Linux | no 0.7.0 build | 1.1×–1.6× (median 1.4×) | 16-core laptop vs WSL, 16 workers, 7 warm queries |
 
 In the first three rows, the times of 0.7.0 are from builds of 26 December, the day before its release, and those of 0.6.4 from 13 December.
 
 Known limits and slowdowns:
 
 - `zpq.exe` isn't signed, so Windows Smart App Control refuses to run it when enabled.
-- `libzpq` and `zpq-lambda` aren't built for Windows, and Windows remains slower than Linux on the same hardware (TBD final ratio).
+- `libzpq` and `zpq-lambda` aren't built for Windows, and Windows takes 1.1× to 1.6× as long as Linux in WSL (~20–25 ms startup).
 - The 16-worker default cuts processor time nearly in half on the 16-core machine, while eight ClickBench queries take 6 to 12% longer than at 32 workers.
 - 21 of the 464 queries measured more than 10% slower than 0.6.4 (16 workers, warm), 7 of them by 10 ms or more. One of the 7 had waited for the disk, and takes 80 ms instead of 107 when it's repeated. The others are two groupings by two columns (69 to 100 ms and 67 to 91) and four top 10 by sum (189 to 222, 186 to 209, 177 to 200 and 97 to 108).
 - Compared with 0.7.0, five of the 464 are more than 10% slower, by at most 20 ms (ClickBench 5, 185 to 205 ms), again without the one that had waited for the disk. With each version's default workers, ClickBench 20 takes 176 instead of 147 ms.
@@ -63,7 +63,7 @@ Known limits and slowdowns:
 ### Formats & platforms
 
 - zpq reads `FLOAT` and `DOUBLE` columns encoded with ALP, a new Parquet encoding for decimals that Parquet still marks as a preview. 0.7.0 refused such columns by name. Raw copies keep ALP pages as they are, while `UPDATE` refuses to edit ALP pages and `SELECT` with `-o` writes another encoding.
-- Windows x86_64 returns as two CLI archives with `.sha256` checksums: `zpq-x86_64-windows-gnu.zip` (x86-64-v3 / AVX2, checked at startup) and `zpq-x86_64-windows-gnu-compat.zip` (any x86-64 CPU). `libzpq` and `zpq-lambda` aren't built for Windows, and the binary isn't signed, so Windows Smart App Control blocks it. Windows is slower than Linux ([TBD: Windows vs Linux speed figures pending Windows speed work]).
+- Windows x86_64 returns as two CLI archives with `.sha256` checksums: `zpq-x86_64-windows-gnu.zip` (x86-64-v3 / AVX2, checked at startup) and `zpq-x86_64-windows-gnu-compat.zip` (any x86-64 CPU). `libzpq` and `zpq-lambda` aren't built for Windows, and the binary isn't signed, so Windows Smart App Control blocks it. Across seven warm queries on 40 million rows on a 16-core Windows 11 laptop (shipped x86-64-v3 builds), Windows takes 1.1× to 1.6× as long as Linux in WSL at the default 16 workers (median 1.4×, geometric mean 1.36×; 0.9× to 1.6× with `-j 16`, geometric mean 1.29×), including about 20–25 ms of Windows process startup vs ~1 ms on Linux.
 - On Windows, zpq defaults to 80% of the smaller of available physical memory and available commit limit (at least 40 MiB). It also discovers L2 cache size per worker, sets UTF-8 console output when attached to a console, copies hot Parquet spans with overlapped `ReadFile`, and reuses freed memory blocks.
 
 ### Fixes

@@ -23,8 +23,11 @@ Defender SmartScreen may also warn on first run.
 
 ## Differences and limits on Windows
 
-- **Speed:** Windows is slower than Linux on the same hardware ([TBD: Windows vs Linux speed figures pending Windows
-  speed work]).
+- **Speed:** Windows is slower than Linux on the same hardware. Across seven warm queries on a 40-million-row Parquet
+  file on a 16-core Windows 11 laptop (shipped x86-64-v3 builds, 5 alternating rounds), Windows took 1.1× to 1.6× as
+  long as Linux in WSL at the default 16 workers (median 1.4×, geometric mean 1.36×; 0.9× to 1.6× with `-j 16`,
+  geometric mean 1.29×). About 20–25 ms of each short call is Windows process startup, compared with about 1 ms on
+  Linux.
 - **CLI only:** `libzpq` and `zpq-lambda` aren't built for Windows.
 - **Memory default:** Without `--max-memory`, zpq uses 80% of the smaller of available physical memory and available
   commit limit, at least 40 MiB (see [capabilities](capabilities.md)).

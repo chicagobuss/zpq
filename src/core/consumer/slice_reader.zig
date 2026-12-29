@@ -743,7 +743,7 @@ pub const SliceReader = struct {
     }
 
     pub inline fn listPageImmutable(_: *const SliceReader, r: anytype) bool {
-        return r.pages.codec == .UNCOMPRESSED and r.pages.more == null and !r.page_on_arena;
+        return r.pages.codec == .UNCOMPRESSED and r.pages.more == null;
     }
 
     pub fn copyListBytes(_: *SliceReader, a: std.mem.Allocator, live: [][]const u8) !void {

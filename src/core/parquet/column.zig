@@ -17,7 +17,7 @@
 //!       DELTA_LENGTH_BYTE_ARRAY     → []const u8
 //!       DELTA_BYTE_ARRAY            → []const u8
 //!       RLE                         → BOOLEAN values only (4-byte len prefix)
-//!       BYTE_STREAM_SPLIT           → transpose → PLAIN (numeric + FLBA)
+//!       BYTE_STREAM_SPLIT           → per-tile unsplit (numeric + FLBA)
 //!       ALP                         → f32/f64 only
 //!       (others, e.g. BIT_PACKED)   → error.UnsupportedEncoding
 //!
@@ -36,6 +36,7 @@ const rle_dict = @import("encoding/rle_dict.zig");
 const dbp = @import("encoding/delta_binary_packed.zig");
 const dba = @import("encoding/delta_byte_array.zig");
 const alp = @import("encoding/alp.zig");
+const bss = @import("encoding/byte_stream_split.zig");
 const hybrid_rle = @import("encoding/hybrid_rle.zig");
 
 pub const Error = error{
@@ -95,6 +96,7 @@ fn ActiveDecoder(comptime T: type) type {
         /// RLE-encoded BOOLEAN values: a bit-width-1 hybrid stream, distinct from PLAIN's bit-packed booleans.
         bool_rle: if (T == bool) hybrid_rle.BooleanRleDecoder else void,
         alp: if (T == f32 or T == f64) alp.Decoder(T) else void,
+        byte_stream_split: if (T == bool) void else bss.Decoder,
     };
 }
 
@@ -460,27 +462,6 @@ fn NeonExpand(comptime T: type) type {
     };
 }
 
-/// BYTE_STREAM_SPLIT un-split. The encoded buffer holds `width` contiguous
-/// byte-planes of N bytes each (N = encoded.len / width); value `i` is
-/// reassembled from `encoded[0*N+i], encoded[1*N+i], … encoded[(width-1)*N+i]`.
-/// The result is byte-for-byte identical to PLAIN, so callers feed it to the
-/// existing PLAIN / FLBA decoder for the type — BSS is just a transpose of
-/// PLAIN. Returns a freshly-allocated buffer of `encoded.len` bytes.
-fn unsplitByteStreamSplit(arena: std.mem.Allocator, encoded: []const u8, width: usize) Error![]u8 {
-    if (width == 0 or encoded.len % width != 0) return error.UnexpectedPage;
-    const n = encoded.len / width;
-    const out = try arena.alloc(u8, encoded.len);
-    var j: usize = 0;
-    while (j < width) : (j += 1) {
-        const plane = encoded[j * n ..][0..n];
-        var i: usize = 0;
-        while (i < n) : (i += 1) {
-            out[i * width + j] = plane[i];
-        }
-    }
-    return out;
-}
-
 /// A chunk's dictionary codes pay while its entries are at most one in this many rows: past that, codes buy nothing
 /// over values, and the per-entry work rivals the per-row. The reader keeps no codes past it unless a consumer asks.
 pub const dictionary_rows_per_entry: usize = 8;
@@ -536,7 +517,6 @@ pub fn ColumnChunkReader(comptime T: type) type {
         current_rep_levels: ?[]u32 = null,
         current_rep_bytes: []const u8 = &.{},
         current_page_v2_rows: ?usize = null,
-        page_on_arena: bool = false,
         current_def_pos: usize = 0,
         current_page_num_values: usize = 0,
 
@@ -1155,6 +1135,7 @@ pub fn ColumnChunkReader(comptime T: type) type {
                 .rle_dict => {},
                 .plain => if (!fixed) return false,
                 .alp => if (T != f32 and T != f64) unreachable,
+                .byte_stream_split => {},
                 else => return false,
             }
             try self.holdScratch();
@@ -1165,6 +1146,11 @@ pub fn ColumnChunkReader(comptime T: type) type {
                 .rle_dict => |*d| d.indices.skip(present) catch |err| return pageError(err),
                 .plain => |*d| if (comptime fixed) d.skip(present) else unreachable,
                 .alp => |*d| if (T == f32 or T == f64) d.skip(present) else unreachable,
+                .byte_stream_split => |*d| blk: {
+                    const take = @min(present, d.total - d.pos);
+                    d.pos += take;
+                    break :blk take;
+                },
                 else => unreachable,
             };
             if (passed != present) return error.UnexpectedPage;
@@ -1324,6 +1310,11 @@ pub fn ColumnChunkReader(comptime T: type) type {
                 if (dest) |d| @memcpy(d, raw);
                 return;
             }
+            if (comptime T != bool) if (self.active == .byte_stream_split) {
+                const d = &self.active.byte_stream_split;
+                if (dest) |out| try d.decodeBytes(out, n) else try d.skip(n);
+                return;
+            };
             var buf: [256]T = undefined;
             var off: usize = 0;
             var left = n;
@@ -1477,9 +1468,44 @@ pub fn ColumnChunkReader(comptime T: type) type {
             return defStreamAllPresent(def_bytes, bit_width, @intCast(self.levels.max_def), num_values);
         }
 
+        fn tryDecodeBssMasked(self: *Self, values: []T, bits: ?[]const u64, num_present: usize) Error!bool {
+            if (comptime (T == bool or T == []const u8)) return false;
+            if (self.active != .byte_stream_split or self.levels.max_rep != 0 or values.len == 0) return false;
+            const sel = self.selection orelse return false;
+            const rem = self.value_budget + self.pageValuesLeft();
+            if (sel.left < rem) return false;
+            const off = sel.left - rem;
+            if (off >= sel.len or values.len > sel.len - off) return false;
+            if (hybrid_rle.countBits(sel.keep, off, values.len) * 8 >= values.len) return false;
+            const d = &self.active.byte_stream_split;
+            if (num_present > d.total - d.pos) return error.UnexpectedPage;
+            @memset(values, defaultValue());
+            const base = d.pos;
+            var p: usize = 0;
+            var i: usize = 0;
+            while (i < values.len) {
+                const chunk = @min(64, values.len - i);
+                const km = bss.readWord(sel.keep, off + i, chunk);
+                const vm = if (bits) |bm| bss.readWord(bm, self.current_def_pos + i, chunk) else ~@as(u64, 0);
+                var m = km & vm;
+                while (m != 0) : (m &= m - 1) {
+                    const b: usize = @ctz(m);
+                    const before = if (bits != null) @popCount(vm & ((@as(u64, 1) << @intCast(b)) - 1)) else b;
+                    values[i + b] = d.readValue(T, base + p + before);
+                }
+                p += if (bits != null) @popCount(vm) else chunk;
+                i += chunk;
+            }
+            std.debug.assert(p == num_present);
+            d.pos = base + num_present;
+            if (T == i32) try self.checkIntRange(values);
+            return true;
+        }
+
         /// REQUIRED-column path: ask the active per-page decoder for
         /// `dest.len` values directly.
         fn decodePageSlicePresent(self: *Self, dest: []T) Error!void {
+            if (try self.tryDecodeBssMasked(dest, null, dest.len)) return;
             const got = try self.decodePackedFromCurrentPage(dest);
             if (got != dest.len) return error.UnexpectedPage;
         }
@@ -1499,9 +1525,7 @@ pub fn ColumnChunkReader(comptime T: type) type {
             if (self.current_def_all_present) {
                 @memset(def_levels_out, @intCast(self.levels.max_def));
                 if (rep_levels_out) |rl_out| @memset(rl_out, 0);
-                const got = try self.decodePackedFromCurrentPage(values);
-                if (got != values.len) return error.UnexpectedPage;
-                return;
+                return self.decodePageSlicePresent(values);
             }
             if (self.current_def_bits) |bits| return self.decodeBitsSlice(values, def_levels_out, rep_levels_out, bits);
 
@@ -1531,11 +1555,7 @@ pub fn ColumnChunkReader(comptime T: type) type {
             // num_present after the scan. Profile (2026-05-07) showed
             // `decodePageSlice` at 28% of decode CPU; the scatter loop
             // was a big chunk of that.
-            if (num_present == values.len) {
-                const got = try self.decodePackedFromCurrentPage(values);
-                if (got != values.len) return error.UnexpectedPage;
-                return;
-            }
+            if (num_present == values.len) return self.decodePageSlicePresent(values);
 
             self.has_nulls = true;
 
@@ -1560,12 +1580,9 @@ pub fn ColumnChunkReader(comptime T: type) type {
             hybrid_rle.bitsToLevels(def_levels_out, bits, off);
             if (rep_levels_out) |rl_out| @memset(rl_out, 0);
             const num_present = hybrid_rle.countBits(bits, off, values.len);
-            if (num_present == values.len) {
-                const got = try self.decodePackedFromCurrentPage(values);
-                if (got != values.len) return error.UnexpectedPage;
-                return;
-            }
+            if (num_present == values.len) return self.decodePageSlicePresent(values);
             self.has_nulls = true;
+            if (try self.tryDecodeBssMasked(values, bits, num_present)) return;
             const Expand = ValidityExpand(T);
             if (comptime plain_is_le_bytes) {
                 // A short payload goes through the packed decoder, so a narrow integer out of range in the bytes
@@ -1602,6 +1619,10 @@ pub fn ColumnChunkReader(comptime T: type) type {
                     @memset(dest, defaultValue());
                     break :blk dest.len;
                 },
+                .byte_stream_split => |*d| if (comptime T == bool) unreachable else if (comptime T == []const u8)
+                    try d.decodeSlices(self.arena, dest)
+                else
+                    d.decodeValues(T, dest),
                 inline else => |*d| if (@TypeOf(d.*) == void)
                     unreachable
                 else
@@ -1656,16 +1677,11 @@ pub fn ColumnChunkReader(comptime T: type) type {
             const width: usize = switch (T) {
                 i32, i64, f32, f64 => @sizeOf(T),
                 []const u8 => self.type_length,
-                else => 0, // bool — no fixed width
+                else => 0,
             };
             if (width == 0) return error.UnsupportedEncoding;
-            const unsplit = try unsplitByteStreamSplit(self.arena, values_bytes, width);
-            self.page_on_arena = true;
-            self.active = switch (T) {
-                []const u8 => .{ .flba = plain.FixedLenByteArrayDecoder.init(unsplit, width) },
-                i32, i64, f32, f64 => .{ .plain = plain.Decoder(T).init(unsplit) },
-                else => unreachable,
-            };
+            if (comptime T == bool) unreachable;
+            self.active = .{ .byte_stream_split = try bss.Decoder.init(values_bytes, width) };
         }
 
         /// PLAIN values, shared by the V1 and V2 installers so the two can't disagree on a type's layout.
@@ -1918,7 +1934,6 @@ pub fn ColumnChunkReader(comptime T: type) type {
             self.current_rep_levels = null;
             self.current_rep_bytes = &.{};
             self.current_page_v2_rows = null;
-            self.page_on_arena = false;
             self.current_def_all_present = false;
             self.current_def_pos = 0;
             self.current_page_num_values = num_values;
@@ -2093,29 +2108,244 @@ const metadata = @import("metadata.zig");
 const readFileSlice = @import("test_fixtures.zig").readFileSlice;
 const thrift = @import("../thrift.zig");
 
-test "unsplitByteStreamSplit transposes byte-planes back to PLAIN" {
+test "ColumnChunkReader decodes BYTE_STREAM_SPLIT per tile, masked, skipped, and checked" {
     var arena_inst = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_inst.deinit();
-    const arena = arena_inst.allocator();
+    const a = arena_inst.allocator();
 
-    // 3 four-byte values laid out as 4 planes of 3 bytes:
-    //   value0 = {0xA0,0xB0,0xC0,0xD0}, value1 = {0xA1,…}, value2 = {0xA2,…}
-    // plane j = the j-th byte of every value, concatenated.
-    const encoded = [_]u8{
-        0xA0, 0xA1, 0xA2, // plane 0 (byte 0 of each value)
-        0xB0, 0xB1, 0xB2, // plane 1
-        0xC0, 0xC1, 0xC2, // plane 2
-        0xD0, 0xD1, 0xD2, // plane 3
+    const buildPage = struct {
+        fn mk(
+            alloc: std.mem.Allocator,
+            dst: *std.ArrayList(u8),
+            comptime T: type,
+            width: usize,
+            vals: []const []const u8,
+            defs: ?[]const u32,
+            max_def: u32,
+        ) !void {
+            var present: usize = 0;
+            if (defs) |dl| {
+                for (dl) |dv| present += @intFromBool(dv == max_def);
+            } else present = vals.len;
+            const enc = try alloc.alloc(u8, present * width);
+            var p: usize = 0;
+            for (vals, 0..) |raw, i| {
+                if (defs) |dl| if (dl[i] != max_def) continue;
+                for (0..width) |j| enc[j * present + p] = raw[j];
+                p += 1;
+            }
+            var body: std.ArrayList(u8) = .empty;
+            if (defs) |dl| {
+                const bw: u8 = @intCast(32 - @clz(max_def));
+                const def_enc = try hybrid_rle.encode(alloc, dl, bw);
+                var len_le: [4]u8 = undefined;
+                std.mem.writeInt(u32, &len_le, @intCast(def_enc.len), .little);
+                try body.appendSlice(alloc, &len_le);
+                try body.appendSlice(alloc, def_enc);
+            }
+            try body.appendSlice(alloc, enc);
+            const hdr: schema.PageHeader = .{
+                .type = .DATA_PAGE,
+                .uncompressed_page_size = @intCast(body.items.len),
+                .compressed_page_size = @intCast(body.items.len),
+                .crc = null,
+                .dictionary_page_header = null,
+                .data_page_header_v2 = null,
+                .data_page_header = .{
+                    .num_values = @intCast(vals.len),
+                    .encoding = .BYTE_STREAM_SPLIT,
+                    .definition_level_encoding = .RLE,
+                    .repetition_level_encoding = .RLE,
+                },
+            };
+            var hdr_w: thrift.Writer = .init(alloc);
+            try hdr.write(&hdr_w);
+            try dst.appendSlice(alloc, hdr_w.bytes());
+            try dst.appendSlice(alloc, body.items);
+            _ = T;
+        }
+    }.mk;
+
+    const total: usize = 150;
+    const raw_i32 = try a.alloc([]const u8, total);
+    const raw_i64 = try a.alloc([]const u8, total);
+    const raw_f32 = try a.alloc([]const u8, total);
+    const raw_f64 = try a.alloc([]const u8, total);
+    const raw_flba5 = try a.alloc([]const u8, total);
+    const defs1 = try a.alloc(u32, total);
+    const defs2 = try a.alloc(u32, total);
+    for (0..total) |i| {
+        const b32 = try a.dupe(u8, &std.mem.toBytes(@as(i32, @intCast(i % 200))));
+        const b64 = try a.dupe(u8, &std.mem.toBytes(@as(i64, @intCast(i)) * -10007));
+        const bf32 = try a.dupe(u8, &std.mem.toBytes(@as(f32, @floatFromInt(i)) * 0.125));
+        const bf64 = try a.dupe(u8, &std.mem.toBytes(@as(f64, @floatFromInt(i)) * -2.5));
+        const bf5 = try a.alloc(u8, 5);
+        for (bf5, 0..) |*x, j| x.* = @truncate(i *% 17 +% j *% 31 +% 9);
+        raw_i32[i] = b32;
+        raw_i64[i] = b64;
+        raw_f32[i] = bf32;
+        raw_f64[i] = bf64;
+        raw_flba5[i] = bf5;
+        defs1[i] = if (i % 7 == 0) 0 else 1;
+        defs2[i] = if (i % 11 == 0) 0 else if (i % 5 == 0) 1 else 2;
+    }
+
+    var keep_sparse: [3]u64 = @splat(0);
+    for ([_]usize{ 0, 5, 19, 63, 64, 127, 140 }) |idx| keep_sparse[idx / 64] |= @as(u64, 1) << @intCast(idx % 64);
+    const keep_empty: [3]u64 = @splat(0);
+    const keep_all: [3]u64 = @splat(~@as(u64, 0));
+
+    // i32 with IntRange UINT_8, REQUIRED across two pages + sparse, empty, and full masks.
+    var c_i32: std.ArrayList(u8) = .empty;
+    try buildPage(a, &c_i32, i32, 4, raw_i32[0..73], null, 0);
+    try buildPage(a, &c_i32, i32, 4, raw_i32[73..], null, 0);
+    const uint8_range: IntRange = .{ .min = 0, .max = 255 };
+    for ([_][]const u64{ &keep_sparse, &keep_empty, &keep_all }) |mask| {
+        var r = ColumnChunkReader(i32).initWithOptions(
+            c_i32.items,
+            .UNCOMPRESSED,
+            .{ .max_def = 0, .max_rep = 0 },
+            a,
+            .{ .int_range = uint8_range },
+            null,
+        );
+        r.value_budget = total;
+        r.selection = .{ .keep = mask, .len = total, .left = total };
+        const out = try a.alloc(i32, total);
+        try testing.expectEqual(total, try r.decode(out));
+        for (out, 0..) |v, i| if ((mask[i / 64] >> @intCast(i % 64)) & 1 != 0) {
+            try testing.expectEqual(@as(i32, @intCast(i % 200)), v);
+        };
+    }
+
+    // f64 OPTIONAL (bitmap max_def=1) and f32 OPTIONAL (max_def=2) with sparse mask + truncated BSS error on kept=0.
+    var c_f64: std.ArrayList(u8) = .empty;
+    try buildPage(a, &c_f64, f64, 8, raw_f64[0..64], defs1[0..64], 1);
+    try buildPage(a, &c_f64, f64, 8, raw_f64[64..], defs1[64..], 1);
+    var rf64 = ColumnChunkReader(f64).initWithOptions(
+        c_f64.items,
+        .UNCOMPRESSED,
+        .{ .max_def = 1, .max_rep = 0 },
+        a,
+        .{ .fast_levels = true },
+        null,
+    );
+    rf64.value_budget = total;
+    rf64.selection = .{ .keep = &keep_sparse, .len = total, .left = total };
+    const out64 = try a.alloc(f64, total);
+    const dl64 = try a.alloc(u32, total);
+    try testing.expectEqual(total, try rf64.decodeWithLevels(out64, dl64));
+    for (out64, dl64, 0..) |v, dv, i| {
+        try testing.expectEqual(defs1[i], dv);
+        if ((keep_sparse[i / 64] >> @intCast(i % 64)) & 1 != 0 and dv == 1) {
+            try testing.expectEqual(@as(f64, @floatFromInt(i)) * -2.5, v);
+        }
+    }
+
+    var c_f32: std.ArrayList(u8) = .empty;
+    try buildPage(a, &c_f32, f32, 4, raw_f32[0..80], defs2[0..80], 2);
+    try buildPage(a, &c_f32, f32, 4, raw_f32[80..], defs2[80..], 2);
+    var rf32 = ColumnChunkReader(f32).initWithOptions(
+        c_f32.items,
+        .UNCOMPRESSED,
+        .{ .max_def = 2, .max_rep = 0 },
+        a,
+        .{},
+        null,
+    );
+    rf32.value_budget = total;
+    rf32.selection = .{ .keep = &keep_sparse, .len = total, .left = total };
+    const out32 = try a.alloc(f32, total);
+    const dl32 = try a.alloc(u32, total);
+    try testing.expectEqual(total, try rf32.decodeWithLevels(out32, dl32));
+    for (out32, dl32, 0..) |v, dv, i| {
+        try testing.expectEqual(defs2[i], dv);
+        if ((keep_sparse[i / 64] >> @intCast(i % 64)) & 1 != 0 and dv == 2) {
+            try testing.expectEqual(@as(f32, @floatFromInt(i)) * 0.125, v);
+        }
+    }
+
+    // Truncated BSS page still returns UnexpectedPage even when kept == 0.
+    var short_chunk: std.ArrayList(u8) = .empty;
+    const short_hdr: schema.PageHeader = .{
+        .type = .DATA_PAGE,
+        .uncompressed_page_size = 64,
+        .compressed_page_size = 64,
+        .crc = null,
+        .dictionary_page_header = null,
+        .data_page_header_v2 = null,
+        .data_page_header = .{
+            .num_values = 16,
+            .encoding = .BYTE_STREAM_SPLIT,
+            .definition_level_encoding = .RLE,
+            .repetition_level_encoding = .RLE,
+        },
     };
-    const out = try unsplitByteStreamSplit(arena, &encoded, 4);
-    try testing.expectEqualSlices(u8, &.{
-        0xA0, 0xB0, 0xC0, 0xD0,
-        0xA1, 0xB1, 0xC1, 0xD1,
-        0xA2, 0xB2, 0xC2, 0xD2,
-    }, out);
+    var short_hw: thrift.Writer = .init(a);
+    try short_hdr.write(&short_hw);
+    try short_chunk.appendSlice(a, short_hw.bytes());
+    try short_chunk.appendNTimes(a, 0, 64);
+    var rtrunc = ColumnChunkReader(f64).init(short_chunk.items, .UNCOMPRESSED, .{ .max_def = 0, .max_rep = 0 }, a);
+    rtrunc.value_budget = 16;
+    try testing.expect(try rtrunc.nextPage());
+    rtrunc.selection = .{ .keep = &keep_empty, .len = 16, .left = 16 };
+    try testing.expectError(error.UnexpectedPage, rtrunc.decode(out64[0..16]));
 
-    // Width that doesn't divide the buffer is a malformed page.
-    try testing.expectError(error.UnexpectedPage, unsplitByteStreamSplit(arena, &encoded, 5));
+    // FLBA width 5 OPTIONAL (falls through to dense per-tile SIMD) + width 2 decodeRawBytes + passLeaves.
+    var c_flba: std.ArrayList(u8) = .empty;
+    try buildPage(a, &c_flba, []const u8, 5, raw_flba5, defs1, 1);
+    var rflba = ColumnChunkReader([]const u8).initWithOptions(
+        c_flba.items,
+        .UNCOMPRESSED,
+        .{ .max_def = 1, .max_rep = 0 },
+        a,
+        .{ .fast_levels = true },
+        null,
+    );
+    rflba.type_length = 5;
+    rflba.value_budget = total;
+    rflba.selection = .{ .keep = &keep_sparse, .len = total, .left = total };
+    const outs = try a.alloc([]const u8, total);
+    const dls = try a.alloc(u32, total);
+    try testing.expectEqual(total, try rflba.decodeWithLevels(outs, dls));
+    for (outs, dls, 0..) |sl, dv, i| {
+        try testing.expectEqual(defs1[i], dv);
+        if (dv == 1) try testing.expectEqualSlices(u8, raw_flba5[i], sl);
+    }
+
+    // FLBA width 2 (FLOAT16 lists) via decodeRawBytes.
+    const raw_f16 = try a.alloc([]const u8, 12);
+    for (raw_f16, 0..) |*slot, i| slot.* = try a.dupe(u8, &std.mem.toBytes(@as(u16, @intCast(0x3c00 + i * 7))));
+    var c_f16: std.ArrayList(u8) = .empty;
+    try buildPage(a, &c_f16, []const u8, 2, raw_f16, null, 0);
+    var rf16 = ColumnChunkReader([]const u8).init(c_f16.items, .UNCOMPRESSED, .{ .max_def = 0, .max_rep = 0 }, a);
+    rf16.type_length = 2;
+    rf16.value_budget = 12;
+    try testing.expect(try rf16.nextPage());
+    try rf16.decodeRawBytes(null, 4);
+    const dst_f16 = try a.alloc(u8, 5 * 2);
+    try rf16.decodeRawBytes(dst_f16, 5);
+    for (0..5) |i| try testing.expectEqualSlices(u8, raw_f16[4 + i], dst_f16[i * 2 ..][0..2]);
+
+    var c_i64: std.ArrayList(u8) = .empty;
+    try buildPage(a, &c_i64, i64, 8, raw_i64, null, 0);
+    var ri64 = ColumnChunkReader(i64).init(c_i64.items, .UNCOMPRESSED, .{ .max_def = 0, .max_rep = 0 }, a);
+    ri64.value_budget = total;
+    try testing.expect(try ri64.nextPage());
+    try testing.expect(try ri64.passLeaves(40));
+    const one64 = try a.alloc(i64, 1);
+    try testing.expectEqual(@as(usize, 1), try ri64.decode(one64));
+    try testing.expectEqual(@as(i64, 40) * -10007, one64[0]);
+
+    var c_raw: std.ArrayList(u8) = .empty;
+    try buildPage(a, &c_raw, f64, 8, raw_f64[0..12], null, 0);
+    var rraw = ColumnChunkReader(f64).init(c_raw.items, .UNCOMPRESSED, .{ .max_def = 0, .max_rep = 0 }, a);
+    rraw.value_budget = 12;
+    try testing.expect(try rraw.nextPage());
+    try rraw.decodeRawBytes(null, 5);
+    const dst_raw = try a.alloc(u8, 3 * 8);
+    try rraw.decodeRawBytes(dst_raw, 3);
+    for (0..3) |i| try testing.expectEqualSlices(u8, raw_f64[5 + i], dst_raw[i * 8 ..][0..8]);
 }
 
 test "chunk-start seek installs a dictionary only when one actually leads the chunk" {

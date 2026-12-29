@@ -26,7 +26,7 @@ const Tables = struct {
     tmp: scratch.TmpDir,
     arena: std.heap.ArenaAllocator,
 
-    const names = "abdez";
+    const names = "abcdez";
 
     fn init() !Tables {
         var tables: Tables = .{ .tmp = scratch.tmpDir(.{}), .arena = .init(t.allocator) };
@@ -65,11 +65,15 @@ const Tables = struct {
                 .g = @intCast(id % 50),
                 .n = if (bad) 1 << 40 else @intCast(id),
                 .x = x,
-                .s = if (bad) "none" else try std.fmt.allocPrint(a, "{d}", .{x}),
+                .s = if (bad) "none" else if (name == 'c')
+                    try std.fmt.allocPrint(a, "text {d} of time {d}", .{ id, time })
+                else
+                    try std.fmt.allocPrint(a, "{d}", .{x}),
                 .there = id % 11 != 0,
             });
         };
-        try tables.save(name, rows, 100);
+        // In `c` the texts take far more room than the groups, so their rows are counted before the texts are read.
+        try tables.save(name, rows, if (name == 'c') 3000 else 100);
     }
 
     const Row = struct { id: i64, g: i64, n: i64, x: i64, s: c.Text, there: bool };
@@ -185,6 +189,10 @@ const sinks = [_]c.Sink.Mode{ .resumable, .rechecked, .staged, .irreversible };
 const joined = " FROM $a JOIN $b ON a.id = b.id AND int(a.s AS INT) = b.x ";
 const same = "int(a.s AS INT) = b.x";
 
+/// `$c` lacks the bad rows, so its largest groups are none that those are in. Each of them has 180 rows.
+const largest = " FROM $a JOIN (SELECT g, count(*) AS n, count(DISTINCT s) AS d FROM $c GROUP BY g " ++
+    "ORDER BY n DESC LIMIT 10) l ON a.g = l.g AND int(a.s AS INT) * 0 + 180 = l.n ";
+
 const first_limit = "int(a.s AS INT) <= z.x WHERE a.id >= 1003 LIMIT 3";
 
 test "on pairs: a row that nobody is compared with is no error, whatever the workers, the limit and the output" {
@@ -228,6 +236,7 @@ test "on pairs: a row that nobody is compared with is no error, whatever the wor
         .{ .needs_pairs, "SELECT a.id, b.s" ++ joined ++ "ORDER BY a.n DESC, b.n LIMIT 9" },
         .{ .needs_pairs, "SELECT d.id FROM $d WHERE d.n < (SELECT count(*) / 5" ++ joined ++ ")" },
         .{ .needs_pairs, "SELECT id FROM $d UNION ALL SELECT a.id" ++ joined },
+        .{ .needs_pairs, "SELECT a.id, l.g, l.n, l.d" ++ largest },
         // Without a row on the other side there is nothing to compare at all, whichever side that is.
         .{ .any, "SELECT a.id FROM $a JOIN $e ON int(a.s AS INT) = e.x" },
         .{ .any, "SELECT a.id FROM $e JOIN $a ON int(a.s AS INT) = e.x" },
@@ -361,6 +370,8 @@ test "on pairs: whatever goes before leads there, also when rows are out" {
             "JOIN $b ON a.id = b.id AND " ++ same,
         "SELECT a.id FROM (SELECT id, s, count(*) AS n FROM $a GROUP BY id, s ORDER BY n DESC LIMIT 5) a " ++
             "JOIN $b ON a.id = b.id AND " ++ same,
+        // And here from its largest groups, once their rows are counted.
+        "SELECT a.id, l.d" ++ largest,
         // By size `d` would come before `b`, and only the key that can fail connects it with `a`.
         "SELECT a.id FROM $a JOIN (SELECT * FROM $b ORDER BY id LIMIT 500) b ON a.id = b.id " ++
             "JOIN (SELECT * FROM $d ORDER BY id LIMIT 400) d ON d.id = b.id AND int(a.s AS INT) = d.n",
@@ -372,6 +383,10 @@ test "on pairs: whatever goes before leads there, also when rows are out" {
             try q.init(t.allocator, try tables.sql(text, .CAST), how, null, null);
             defer q.deinit();
             const attempts = q.plan.attempts;
+            const counts_first = for (attempts[0].steps) |step| {
+                if (step.op == .group and step.op.group.loop == .candidates) break true;
+            } else false;
+            try t.expectEqual(std.mem.endsWith(u8, text, largest), counts_first);
             for (attempts) |one| {
                 if (one.on_pairs) break;
                 var leads: std.EnumSet(c.Reason) = .empty;

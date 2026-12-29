@@ -1387,23 +1387,28 @@ test "candidates are proven only if what was left out cannot win" {
 }
 
 test "candidates count a dictionary that goes on, and never two that only have the same name" {
-    for ([_]?u64{ null, 0, 9 }) |id| for ([_]usize{ 1, 2, 5 }) |tiles| {
-        const store = try candidates.start(countOf(3), &.{}, .{ .allocator = t.allocator, .bytes = 0 }, 2, evaluator);
+    // The three texts have seven rows each, and NULL has four: it is only among the largest if there may be four of them.
+    for ([_]?u64{ null, 0, 9 }) |id| for ([_]usize{ 1, 2, 5 }) |tiles| for ([_][2]usize{ .{ 1, 3 }, .{ 3, 3 }, .{ 4, 4 } }) |case| {
+        const wanted, const len = case;
+        const store = try candidates.start(countOf(wanted), &.{}, .{ .allocator = t.allocator, .bytes = 0 }, 2, evaluator);
         defer store.deinit(store.ctx);
         _ = try countInTiles(store, 0, &.{ "x", "y", "z" }, &.{ 4, 1, 0 }, 3, tiles, id);
         _ = try countInTiles(store, 2, &.{ "z", "x", "y" }, &.{ 7, 2, 1 }, 1, tiles, id); // the same worker
         _ = try countInTiles(store, 3, &.{ "y", "x" }, &.{ 5, 1 }, 0, tiles, id);
         const table = (try store.seal(store.ctx)).sealed.groups;
-        try t.expectEqual(4, table.len);
+        try t.expectEqual(len, table.len);
         var arena: std.heap.ArenaAllocator = .init(t.allocator);
         defer arena.deinit();
-        const got = try table.gather(table.ctx, &.{ 0, 1, 2, 3 }, .{ .allocator = arena.allocator(), .bytes = 0 });
-        for (0..4) |i| {
+        const got = try table.gather(table.ctx, (&[_]usize{ 0, 1, 2, 3 })[0..len], .{ .allocator = arena.allocator(), .bytes = 0 });
+        for (0..len) |i| {
             const want: i64 = if (rows.value(got.columns[0], i)) |text| switch (text.bytes[0]) {
                 'z' => 0 + 7,
                 'x' => 4 + 2 + 1,
                 else => 1 + 1 + 5,
-            } else 3 + 1;
+            } else null_rows: {
+                try t.expectEqual(4, wanted);
+                break :null_rows 3 + 1;
+            };
             try expectValue(.{ .int = want }, got.columns[1], i);
         }
     };
@@ -1420,7 +1425,7 @@ test "candidates need a dictionary that names each text once, and count NULL as 
         const plain: c.Tile = .{ .columns = &.{.{ .data = .{ .bytes = &.{ "a", "a" } } }}, .len = 2 };
         try t.expectEqual(.proof, (try worker.tile(worker.ctx, plain)).flow.not_proven);
     }
-    const store = try start(countOf(2), &.{}, lease, 2, evaluator);
+    const store = try start(countOf(3), &.{}, lease, 2, evaluator);
     defer store.deinit(store.ctx);
     _ = try countIn(store, 0, &.{ "", "b" }, &.{ 2, 0 }, 5);
     _ = try countIn(store, 1, &.{ "b", "" }, &.{ 1, 1 }, 1);

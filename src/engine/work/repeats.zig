@@ -5,6 +5,7 @@
 const std = @import("std");
 const c = @import("../contract.zig");
 const rows = @import("rows.zig");
+const mark = @import("../shapes.zig").mark;
 
 /// What one worker has seen of the tile at hand. A row that isn't found makes more work, but no other answer.
 pub const Repeats = struct {
@@ -129,6 +130,51 @@ pub const Repeats = struct {
         @memcpy(lanes[0..all], lane_room[0..all]);
         @memcpy(hashes[0..all], hash_room[0..all]);
         return all;
+    }
+
+    /// The tile without the rows that have the same keys as the row right before them. For groups that are nothing but
+    /// their keys these bring nothing, and to leave them out here is less work than to hash them. If they are few, or the
+    /// keys aren't whole numbers or codes, it stays as it is.
+    pub fn withoutNext(a: std.mem.Allocator, keys: []const c.Column, input: c.Tile) !c.Tile {
+        for (keys) |key| if (key.data != .int and key.data != .dictionary) return input;
+        const stay = try a.alloc(u64, (input.len + 63) / 64);
+        var all: usize = 0;
+        var left: usize = 0;
+        var before: u64 = 0; // whether the last row of the word before was there
+        for (stay, 0..) |*to, word| {
+            const from = 64 * word;
+            const n = @min(64, input.len - from);
+            const there = if (input.keep.len > 0) input.keep[word] else @as(u64, std.math.maxInt(u64)) >> @intCast(64 - n);
+            var same = there << 1 | before;
+            for (keys) |key| {
+                same &= switch (key.data) {
+                    .int => |ints| likeNext(i64, ints, from, n),
+                    .dictionary => |dictionary| likeNext(u32, dictionary.codes, from, n),
+                    else => unreachable,
+                };
+                if (key.valid.len > 0) same &= key.valid[word] & (key.valid[word] << 1 | if (word > 0) key.valid[word - 1] >> 63 else 0);
+            }
+            to.* = there & ~same;
+            before = there >> 63;
+            all += @popCount(there);
+            left += @popCount(to.*);
+        }
+        if (all - left < all / worth) return input;
+        mark(.group_drops_next, all - left);
+        var others = input;
+        others.keep = stay;
+        return others;
+    }
+
+    /// Which of these `n` values are the same as the one before.
+    fn likeNext(comptime T: type, values: []const T, from: usize, n: usize) u64 {
+        if (n == 64 and from > 0) {
+            const V = @Vector(64, T);
+            return @bitCast(@as(V, values[from..][0..64].*) == @as(V, values[from - 1 ..][0..64].*));
+        }
+        var same: u64 = 0;
+        for (@max(1, from)..from + n) |i| same |= @as(u64, @intFromBool(values[i] == values[i - 1])) << @intCast(i - from);
+        return same;
     }
 
     /// Those that it `drops` go behind the others. How many others there are.
@@ -284,4 +330,55 @@ test "repeats: each row that is found has the same as one before it in its tile,
         }
     }
     try t.expect(seen.first < 12 * len);
+}
+
+test "repeats: of rows with the same keys side by side the first one stays" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng: std.Random.DefaultPrng = .init(72);
+    const r = prng.random();
+    for (0..200) |round| {
+        const len = r.intRangeAtMost(usize, 1, 200);
+        const ints = try a.alloc(i64, len);
+        const codes = try a.alloc(u32, len);
+        const change = r.intRangeAtMost(u8, 1, 6);
+        for (ints, codes, 0..) |*int, *code, i| {
+            const new = i == 0 or r.uintLessThan(u8, change) == 0;
+            int.* = if (new) r.uintLessThan(u8, 3) else ints[i - 1];
+            code.* = if (new) r.uintLessThan(u8, 3) else codes[i - 1];
+        }
+        const words = (len + 63) / 64;
+        const valid = try a.alloc(u64, words);
+        const keep = try a.alloc(u64, words);
+        for (valid, keep) |*one, *other| {
+            one.* = r.int(u64) | r.int(u64);
+            other.* = r.int(u64) | r.int(u64);
+        }
+        if (len % 64 > 0) keep[words - 1] &= (@as(u64, 1) << @intCast(len % 64)) - 1;
+        const keys = [_]c.Column{
+            .{ .data = .{ .int = ints }, .valid = if (round % 3 == 0) valid else &.{} },
+            .{ .data = .{ .dictionary = .{ .values = .{ .int = &.{ 7, 8, 9 } }, .codes = codes } } },
+        };
+        const some = keys[round % 2 ..][0 .. 1 + round / 2 % (2 - round % 2)];
+        const input: c.Tile = .{ .columns = &.{}, .len = len, .keep = if (round % 5 < 3) &.{} else keep };
+        const got = try Repeats.withoutNext(a, some, input);
+        const matcher: rows.Source.Matcher = .init(.{ .columns = some }, .{ .columns = some }, .equal);
+        var last: ?usize = null;
+        var gone: usize = 0;
+        for (0..len) |lane| {
+            if (!c.isSet(input.keep, lane)) {
+                try t.expect(!c.isSet(got.keep, lane));
+                continue;
+            }
+            if (c.isSet(got.keep, lane)) {
+                last = lane;
+            } else {
+                gone += 1;
+                try t.expect(matcher.equal(last.?, lane)); // the last one that stays has the same
+            }
+        }
+        if (change == 6 and len > 150 and round % 3 != 0 and round % 5 < 3) try t.expect(gone > len / 4);
+    }
 }

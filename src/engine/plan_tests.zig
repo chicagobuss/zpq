@@ -1174,7 +1174,7 @@ test "plan: the largest counts of a text column are looked for by dictionary cod
         \\  phase 3, 1 worker or more, as what it reads is worth
         \\    from [7] what it holds
         \\    =>    [8] in input order
-        \\attempt 1: 2 workers, no memory limit, then attempt 2 if memory runs out, or attempt 3 if rows are out by then
+        \\attempt 1: 2 workers, no memory limit, then attempt 2 if memory runs out
         \\  phase 0
         \\    from [0] t (a, b), a > 1; the filter asks no more than this
         \\    [1] where a > 1 select b
@@ -2199,14 +2199,13 @@ test "plan: whoever may not read a table of WITH again goes on with the next way
     try t.expectEqualDeep(@as([]const c.Edge, &.{
         .{ .reason = .capacity, .target = 2, .same_rows = true },
         .{ .reason = .capacity, .target = 3 },
-        .{ .reason = .capacity, .target = 6, .same_rows = true },
+        .{ .reason = .capacity, .target = 5, .same_rows = true },
     }), plan.attempts[1].edges);
     // If the cells prove nothing, neither do fewer. The next ones are those with fixed sizes.
-    for ([_]usize{ 3, 4 }) |i| try t.expectEqualDeep(@as([]const c.Edge, &.{
-        .{ .reason = .proof, .target = 5 },
-        .{ .reason = .capacity, .target = i + 1 },
-        .{ .reason = .capacity, .target = 6, .same_rows = true },
-    }), plan.attempts[i].edges);
+    const none: c.Edge = .{ .reason = .proof, .target = 5, .same_rows = true };
+    const fixed: c.Edge = .{ .reason = .capacity, .target = 5, .same_rows = true };
+    try t.expectEqualDeep(@as([]const c.Edge, &.{ none, .{ .reason = .capacity, .target = 4 }, fixed }), plan.attempts[3].edges);
+    try t.expectEqualDeep(@as([]const c.Edge, &.{ none, fixed }), plan.attempts[4].edges);
 }
 
 test "plan: a table of WITH is kept first, however large, if a key of a join can fail" {
@@ -2485,19 +2484,19 @@ test "plan: every attempt leads to those with fixed sizes, and only the same rea
     const usual: []const []const E = &.{ &.{.{ .reason = .capacity, .target = 1, .same_rows = true }}, &.{} };
     const quick: []const []const E = &.{
         &.{
-            .{ .reason = .proof, .target = 1 },
+            .{ .reason = .proof, .target = 1, .same_rows = true },
             .{ .reason = .capacity, .target = 1 },
             .{ .reason = .capacity, .target = 2, .same_rows = true },
         },
+        &.{.{ .reason = .capacity, .target = 2, .same_rows = true }},
         &.{
-            .{ .reason = .capacity, .target = 2 },
+            .{ .reason = .proof, .target = 3, .same_rows = true },
             .{ .reason = .capacity, .target = 3, .same_rows = true },
         },
-        &.{ .{ .reason = .proof, .target = 3 }, .{ .reason = .capacity, .target = 3 } },
         &.{},
     };
-    // The way by cells asks the footers nothing about the keys, so its rows are those of the usual one. That can go on
-    // even if it proves nothing after an earlier one has handed out some. The one by candidates does ask them.
+    // Neither the way by cells nor the one by candidates asks the footers anything about the keys, so their rows are
+    // those of the usual one. That can go on even if they prove nothing after an earlier one has handed out some.
     // If there may be many rows, there is a second with fewer cells, and everything that ends the first leads there.
     const counted: []const []const E = &.{
         &.{.{ .reason = .capacity, .target = 1, .same_rows = true }},
@@ -2535,11 +2534,11 @@ test "plan: every attempt leads to those with fixed sizes, and only the same rea
     };
     // Where the dictionaries say that it is as well to count all at once, that comes first.
     const at_once: []const []const E = &.{
+        &.{.{ .reason = .capacity, .target = 1, .same_rows = true }},
         &.{
-            .{ .reason = .capacity, .target = 1 },
+            .{ .reason = .proof, .target = 2, .same_rows = true },
             .{ .reason = .capacity, .target = 2, .same_rows = true },
         },
-        &.{ .{ .reason = .proof, .target = 2 }, .{ .reason = .capacity, .target = 2 } },
         &.{
             .{ .reason = .proof, .target = 3, .same_rows = true },
             .{ .reason = .capacity, .target = 3, .same_rows = true },
@@ -2573,10 +2572,10 @@ test "plan: every attempt leads to those with fixed sizes, and only the same rea
     };
     // With little memory a look at the candidates still comes before a look at all keys.
     const twice_both: []const []const E = &.{
-        &.{ twice[0][0], twice[0][1], .{ .reason = .capacity, .target = 4, .same_rows = true } },
-        &.{ twice[1][0], twice[1][1], .{ .reason = .capacity, .target = 4, .same_rows = true } },
-        &.{ .{ .reason = .capacity, .target = 3 }, .{ .reason = .capacity, .target = 4, .same_rows = true } },
-        &.{ .{ .reason = .proof, .target = 4 }, .{ .reason = .capacity, .target = 4 } },
+        twice[0],
+        twice[1],
+        twice[2],
+        twice[3],
         twice[4],
         &.{
             .{ .reason = .proof, .target = 6, .same_rows = true },
@@ -2596,51 +2595,39 @@ test "plan: every attempt leads to those with fixed sizes, and only the same rea
     // with cells that come before those with fixed sizes are left out.
     const both_of_many_limited: []const []const E = &.{
         &.{
-            .{ .reason = .proof, .target = 1 },
+            .{ .reason = .proof, .target = 1, .same_rows = true },
             .{ .reason = .capacity, .target = 1 },
             .{ .reason = .capacity, .target = 4, .same_rows = true },
         },
-        &.{ .{ .reason = .capacity, .target = 2 }, .{ .reason = .capacity, .target = 5, .same_rows = true } },
+        &.{ .{ .reason = .capacity, .target = 2 }, .{ .reason = .capacity, .target = 4, .same_rows = true } },
         &.{
-            .{ .reason = .proof, .target = 4 },
+            .{ .reason = .proof, .target = 4, .same_rows = true },
             .{ .reason = .capacity, .target = 3 },
-            .{ .reason = .capacity, .target = 5, .same_rows = true },
+            .{ .reason = .capacity, .target = 4, .same_rows = true },
         },
-        &.{
-            .{ .reason = .proof, .target = 4 },
-            .{ .reason = .capacity, .target = 4 },
-            .{ .reason = .capacity, .target = 5, .same_rows = true },
-        },
-        &.{ .{ .reason = .proof, .target = 5 }, .{ .reason = .capacity, .target = 5 } },
+        &.{ .{ .reason = .proof, .target = 4, .same_rows = true }, .{ .reason = .capacity, .target = 4, .same_rows = true } },
+        &.{ .{ .reason = .proof, .target = 5, .same_rows = true }, .{ .reason = .capacity, .target = 5, .same_rows = true } },
         &.{ .{ .reason = .proof, .target = 6, .same_rows = true }, .{ .reason = .capacity, .target = 6, .same_rows = true } },
         &.{ .{ .reason = .proof, .target = 7, .same_rows = true }, .{ .reason = .capacity, .target = 7, .same_rows = true } },
         &.{},
     };
     const at_once_limited: []const []const E = &.{
-        &.{ .{ .reason = .capacity, .target = 1 }, .{ .reason = .capacity, .target = 3, .same_rows = true } },
-        &.{
-            .{ .reason = .proof, .target = 2 },
-            .{ .reason = .capacity, .target = 2 },
-            .{ .reason = .capacity, .target = 3, .same_rows = true },
-        },
-        &.{ .{ .reason = .proof, .target = 3 }, .{ .reason = .capacity, .target = 3 } },
+        &.{ .{ .reason = .capacity, .target = 1 }, .{ .reason = .capacity, .target = 2, .same_rows = true } },
+        &.{ .{ .reason = .proof, .target = 2, .same_rows = true }, .{ .reason = .capacity, .target = 2, .same_rows = true } },
+        &.{ .{ .reason = .proof, .target = 3, .same_rows = true }, .{ .reason = .capacity, .target = 3, .same_rows = true } },
         &.{ .{ .reason = .proof, .target = 4, .same_rows = true }, .{ .reason = .capacity, .target = 4, .same_rows = true } },
         &.{.{ .reason = .capacity, .target = 5, .same_rows = true }},
         &.{},
     };
     const both_limited: []const []const E = &.{
         &.{
-            .{ .reason = .proof, .target = 1 },
+            .{ .reason = .proof, .target = 1, .same_rows = true },
             .{ .reason = .capacity, .target = 1 },
             .{ .reason = .capacity, .target = 3, .same_rows = true },
         },
-        &.{ .{ .reason = .capacity, .target = 2 }, .{ .reason = .capacity, .target = 4, .same_rows = true } },
-        &.{
-            .{ .reason = .proof, .target = 3 },
-            .{ .reason = .capacity, .target = 3 },
-            .{ .reason = .capacity, .target = 4, .same_rows = true },
-        },
-        &.{ .{ .reason = .proof, .target = 4 }, .{ .reason = .capacity, .target = 4 } },
+        &.{ .{ .reason = .capacity, .target = 2 }, .{ .reason = .capacity, .target = 3, .same_rows = true } },
+        &.{ .{ .reason = .proof, .target = 3, .same_rows = true }, .{ .reason = .capacity, .target = 3, .same_rows = true } },
+        &.{ .{ .reason = .proof, .target = 4, .same_rows = true }, .{ .reason = .capacity, .target = 4, .same_rows = true } },
         &.{ .{ .reason = .proof, .target = 5, .same_rows = true }, .{ .reason = .capacity, .target = 5, .same_rows = true } },
         &.{.{ .reason = .capacity, .target = 6, .same_rows = true }},
         &.{},
@@ -2649,20 +2636,20 @@ test "plan: every attempt leads to those with fixed sizes, and only the same rea
         &.{
             .{ .reason = .proof, .target = 1, .same_rows = true },
             .{ .reason = .capacity, .target = 1 },
-            .{ .reason = .capacity, .target = 5, .same_rows = true },
+            .{ .reason = .capacity, .target = 4, .same_rows = true },
         },
         &.{
             .{ .reason = .proof, .target = 2, .same_rows = true },
             .{ .reason = .capacity, .target = 2 },
-            .{ .reason = .capacity, .target = 5, .same_rows = true },
+            .{ .reason = .capacity, .target = 4, .same_rows = true },
         },
         &.{
             .{ .reason = .proof, .target = 3, .same_rows = true },
             .{ .reason = .capacity, .target = 3 },
-            .{ .reason = .capacity, .target = 5, .same_rows = true },
+            .{ .reason = .capacity, .target = 4, .same_rows = true },
         },
-        &.{ .{ .reason = .capacity, .target = 4 }, .{ .reason = .capacity, .target = 5, .same_rows = true } },
-        &.{ .{ .reason = .proof, .target = 5 }, .{ .reason = .capacity, .target = 5 } },
+        &.{.{ .reason = .capacity, .target = 4, .same_rows = true }},
+        &.{ .{ .reason = .proof, .target = 5, .same_rows = true }, .{ .reason = .capacity, .target = 5, .same_rows = true } },
         &.{ .{ .reason = .proof, .target = 6, .same_rows = true }, .{ .reason = .capacity, .target = 6, .same_rows = true } },
         &.{ .{ .reason = .proof, .target = 7, .same_rows = true }, .{ .reason = .capacity, .target = 7, .same_rows = true } },
         &.{},
@@ -3794,6 +3781,33 @@ test "plan: values that repeat wait only if there is room for all rows, and othe
         const grouping = try firstGroupingWith(arena.allocator(), sql, .usual, null);
         try t.expectEqual(.no, grouping.values_wait);
         try t.expectEqual(sets, grouping.keys.len == 1 and grouping.totals[0].distinct != null);
+    }
+}
+
+test "plan: rows are counted before the different values of the largest groups if that takes little" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    for ([_]struct { []const u8, []const u8, bool }{
+        .{ "region", "count(DISTINCT person)", true },
+        .{ "region", "sum(place), avg(address), count(DISTINCT visit)", true },
+        .{ "region", "count(DISTINCT page), count(DISTINCT visit)", true },
+        // All groups are quick to make.
+        .{ "region", "sum(person)", false },
+        // Many rows have a key of their own in a dictionary, or there is none.
+        .{ "place", "count(DISTINCT visit)", false },
+        .{ "plain", "count(DISTINCT visit)", false },
+        // To read the keys takes longer than the values.
+        .{ "address", "count(DISTINCT region)", false },
+        // Nobody knows how much is left of the rows, or how large a value is.
+        .{ "region", "count(DISTINCT person) FILTER (WHERE visit > 3), count(DISTINCT visit + 1)", false },
+    }) |case| {
+        const key, const calls, const first = case;
+        for ([_]?usize{ null, 64 << 20, 8 << 20 }) |memory| {
+            errdefer std.debug.print("{s}: {s}, {?d}\n", .{ key, calls, memory });
+            const sql = try std.fmt.allocPrint(arena.allocator(), "SELECT {s}, count(*) AS n, {s} FROM visits GROUP BY {s} ORDER BY n DESC LIMIT 10", .{ key, calls, key });
+            const grouping = try firstGroupingWith(arena.allocator(), sql, .quick, memory);
+            try t.expectEqual(first, grouping.loop == .candidates);
+        }
     }
 }
 

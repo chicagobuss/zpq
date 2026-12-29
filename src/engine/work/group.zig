@@ -972,7 +972,11 @@ const Group = struct {
             const all = countBits(whole.keep, &.{}, whole.len);
             w.had +|= all;
             w.read +|= whole.len;
-            const input = try w.withoutNumbers(keys, whole) orelse return .{};
+            const others = try w.withoutNumbers(keys, whole) orelse return .{};
+            const input = if (w.shared.plan.totals.len > 0 or w.shared.stretches != null or whole.positions.len > 0)
+                others
+            else
+                try Repeats.withoutNext(w.scratch.allocator(), by, others);
             const first = if (w.shared.stretches == null) 0 else try w.takeRuns(keys, brought, input);
             if (first == input.len) return .{};
             if (w.waits) return w.wait(keys, by, brought, input, first);

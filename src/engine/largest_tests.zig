@@ -12,7 +12,7 @@ const row_groups = 8;
 const per_group = 400;
 const rows = row_groups * per_group;
 
-const Row = struct { s: ?[]const u8, v: i64 };
+pub const Row = struct { s: ?[]const u8, v: i64 };
 
 /// Most texts are there once, and many are long. One row in forty has the text of an earlier one, wherever that stands,
 /// and one in a thousand has none. `v` is the number of the row.
@@ -37,7 +37,7 @@ fn someRows(a: std.mem.Allocator, seed: u64) ![]Row {
 }
 
 /// `none`: what stands for NULL in `v`.
-fn writeFile(a: std.mem.Allocator, dir: std.Io.Dir, all: []const Row, per: usize, none: ?i64) !void {
+pub fn writeFile(a: std.mem.Allocator, dir: std.Io.Dir, all: []const Row, per: usize, none: ?i64) !void {
     const out = try parquet.ParquetSink.init(a, &.{
         .{ .name = "s", .meaning = .text, .nullable = true },
         .{ .name = "v", .meaning = .{ .int = .{} }, .nullable = none != null },
@@ -486,6 +486,84 @@ test "engine: row counts can rule out keys for distinct texts only if enough tex
             try t.expectEqualStrings("{\"v\":0,\"n\":512}\n", try first);
             try t.expectEqual(all.len, shapes.rowsBy(.cells_by_code));
             try t.expect(shapes.rowsBy(.group_leaves_out) > all.len / 2);
+        }
+        // By their rows the first groups are certain, however often a text repeats.
+        const by_rows = try std.fmt.allocPrint(a, "SELECT v, count(*) AS n, count(DISTINCT s) AS d, count(DISTINCT v) AS e " ++
+            "FROM '{s}/x.parquet' GROUP BY v ORDER BY n DESC, v LIMIT 1", .{tmp.path});
+        var counted: query.Query = undefined;
+        try counted.init(t.allocator, by_rows, settings, null, null);
+        defer counted.deinit();
+        const looks = for (counted.plan.attempts[0].steps) |step| {
+            if (step.op == .group) break step.op.group.loop == .candidates;
+        } else false;
+        try t.expect(looks);
+        try t.expectEqualStrings(
+            if (repeated) "{\"v\":0,\"n\":512,\"d\":1,\"e\":1}\n" else "{\"v\":0,\"n\":512,\"d\":512,\"e\":1}\n",
+            try limits.alone(a, &counted, 0, 1 << 30).text,
+        );
+    }
+}
+
+test "engine: keys that are counted before their values are right, whatever a footer says of them" {
+    const metadata = @import("../core/parquet/metadata.zig");
+    const tools = @import("read/footer_tools.zig");
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = @import("../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    const all = try a.alloc(Row, 4096);
+    for (all, 0..) |*row, i| row.* = .{
+        .v = @intCast(if (i % 8 == 0) i / 8 % 2 else 2 + i % 61),
+        .s = try std.fmt.allocPrint(a, "{x}", .{@bitReverse(@as(u32, @intCast(i)))}),
+    };
+    try writeFile(a, tmp.dir, all, 1024, null);
+    const path = try std.fs.path.join(a, &.{ tmp.path, "x.parquet" });
+    const sql = try std.fmt.allocPrint(a, "SELECT v, count(*) AS n, count(DISTINCT s) AS d, min(s) AS e FROM '{s}' GROUP BY v ORDER BY n DESC, v LIMIT 3", .{path});
+    const want = try limits.answer(a, sql, .{ .workers = 1, .scan_all = true });
+    const bytes = try tmp.dir.readFileAlloc(t.io, "x.parquet", a, .unlimited);
+    const Lie = enum { elsewhere, no_value, few_values, small };
+    for ([_]Lie{ .elsewhere, .no_value, .few_values, .small }) |lie| {
+        var meta = try metadata.open(a, bytes);
+        for (meta.row_groups.items, 0..) |*group, g| {
+            const key = &group.columns.items[1].meta_data.?;
+            const st = &key.statistics.?;
+            switch (lie) {
+                // No row group has any of the keys that are wanted, or only one has.
+                .elsewhere => {
+                    st.min_value = &comptime std.mem.toBytes(@as(i64, 1000));
+                    st.max_value = &comptime std.mem.toBytes(@as(i64, 4000));
+                },
+                .no_value => if (g > 0) {
+                    st.* = .{ .null_count = 1024 };
+                },
+                .few_values => st.distinct_count = 1,
+                .small => {
+                    key.total_uncompressed_size = 1;
+                    group.columns.items[0].meta_data.?.total_uncompressed_size = 1 << 40;
+                },
+            }
+        }
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "x.parquet", .data = try tools.refooted(a, bytes, &.{}, &meta) });
+        for ([_]usize{ 1, 3 }) |workers| {
+            errdefer std.debug.print("{t}, {d} workers\n", .{ lie, workers });
+            var q: query.Query = undefined;
+            try q.init(t.allocator, sql, .{ .workers = workers, .memory = 1 << 30, .all_workers = true }, null, null);
+            defer q.deinit();
+            const looks = for (q.plan.attempts[0].steps) |step| {
+                if (step.op == .group) break step.op.group.loop == .candidates;
+            } else false;
+            try t.expect(looks);
+            try t.expectEqualStrings(want, try limits.alone(a, &q, 0, 1 << 30).text);
+            var answered: usize = 0;
+            var memory: usize = 128 << 10;
+            while (memory <= 8 << 20) : (memory += memory / 2) {
+                errdefer std.debug.print("{d} bytes\n", .{memory});
+                const said = limits.answer(a, sql, .{ .workers = workers, .memory = memory, .all_workers = true });
+                if (said) |text| try t.expectEqualStrings(want, text) else |err| try t.expectEqual(error.ExceededMemoryBudget, err);
+                answered += @intFromBool(if (said) |_| true else |_| false);
+            }
+            try t.expect(answered > 5);
         }
     }
 }

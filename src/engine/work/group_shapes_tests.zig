@@ -271,6 +271,7 @@ test "engine group: the groups are the same in whatever way tiles say the rows, 
             .group_all_wait,
             .group_spread,
             .group_drops_repeats,
+            .group_drops_next, // `repeats.zig` has each form
             .group_sets_aside,
             .group_share_read,
             .distinct_waited,

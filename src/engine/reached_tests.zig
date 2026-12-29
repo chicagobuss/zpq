@@ -257,6 +257,14 @@ pub fn reached(path: shapes.Path) Reached {
             ,
             .rows = 10_000,
         } },
+        // Four of five rows have the same key as the row before them.
+        .group_drops_next => .{ .by = .{
+            .sql = "SELECT count(DISTINCT s + 0) AS n FROM " ++ F ++ "skew_filter.parquet'",
+            .answer =
+            \\{"n":976}
+            ,
+            .rows = 25_000,
+        } },
         .group_in_pieces => .{ .by = .{
             .sql = "SELECT k, count(*) AS n FROM " ++ F ++ "ordered_budget.parquet' GROUP BY k",
             .written = "SELECT right(k, 5) AS k, n FROM $ LIMIT 2 OFFSET 30000",

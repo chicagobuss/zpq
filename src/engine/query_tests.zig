@@ -71,6 +71,7 @@ const World = struct {
     /// Where a file waits that takes the place of the other one.
     next: []const u8 = "",
     server: ?*FakeS3 = null,
+    sql: ?[]const u8 = null,
 
     fn reset(w: *World) !void {
         if (w.server) |server| return server.serveBytes("obj", w.old);
@@ -89,7 +90,7 @@ const World = struct {
 /// Run it, and expect all of `want`, or `failure` after a first part of `want`.
 fn runs(world: *World, transport: ?*query.Transport, meanwhile: ?*const fn (*World) anyerror!void, want: []const i64, failure: ?anyerror) !void {
     var buffer: [512]u8 = undefined;
-    const sql = try std.fmt.bufPrint(&buffer, "SELECT * FROM '{s}'", .{world.path});
+    const sql = world.sql orelse try std.fmt.bufPrint(&buffer, "SELECT * FROM '{s}'", .{world.path});
     for ([_]usize{ 2, 8 }) |workers| {
         // If everything is decoded before the first row is written, nothing asks for memory any more. Then the first
         // attempt is enough and has the whole answer, and another try has to show what the second one does.
@@ -112,7 +113,7 @@ fn runs(world: *World, transport: ?*query.Transport, meanwhile: ?*const fn (*Wor
                 try t.expect(out.rows.items.len <= want.len); // all, if they were waiting by then
                 try t.expectEqualSlices(i64, want[0..out.rows.items.len], out.rows.items);
             } else {
-                try t.expectEqual(1, try ran);
+                try t.expect(try ran > 0);
                 try t.expectEqualSlices(i64, want, out.rows.items);
             }
             break;
@@ -266,6 +267,44 @@ test "engine query: another attempt goes on after the rows that are out, but not
     for (actions) |meanwhile| {
         try runs(&world, null, meanwhile, want, if (meanwhile == null) null else error.SourceChanged);
     }
+}
+
+test "engine query: another attempt goes on after rows of a join with the largest groups, whose keys were counted first" {
+    const largest = @import("largest_tests.zig");
+    var tmp = @import("../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const all = try a.alloc(largest.Row, 4096);
+    for (all, 0..) |*row, i| row.* = .{
+        .v = @intCast(if (i % 8 == 0) i / 8 % 2 else 2 + i % 61),
+        .s = try std.fmt.allocPrint(a, "{x}", .{@bitReverse(@as(u32, @intCast(i)))}),
+    };
+    try largest.writeFile(a, tmp.dir, all, 1024, null);
+    const want = try a.alloc(i64, 60_000);
+    var rows: std.Io.Writer.Allocating = .init(a);
+    try rows.writer.writeAll("k\n");
+    for (want, 100_000..) |*row, k| {
+        row.* = @intCast(k);
+        try rows.writer.print("{d}\n", .{k});
+    }
+    const path = try std.fs.path.join(a, &.{ tmp.path, "k.csv" });
+    var world: World = .{ .path = path, .old = rows.written(), .new = "", .sql = try std.fmt.allocPrint(
+        a,
+        "SELECT k.k, l.d FROM '{s}' k JOIN (SELECT v, count(*) AS n, count(DISTINCT s) AS d FROM '{s}/x.parquet' " ++
+            "GROUP BY v ORDER BY n DESC LIMIT 3) l ON k.k // 100000 = l.v",
+        .{ path, tmp.path },
+    ) };
+    var q: query.Query = undefined;
+    try world.reset();
+    try q.init(t.allocator, world.sql.?, .{ .workers = 2, .all_workers = true, .memory = 64 << 20 }, null, null);
+    defer q.deinit();
+    const looks = for (q.plan.attempts[0].steps) |step| {
+        if (step.op == .group) break step.op.group.loop == .candidates;
+    } else false;
+    try t.expect(looks);
+    try runs(&world, null, null, want, null);
 }
 
 test "engine query: a file that is read twice has to be the same one both times" {

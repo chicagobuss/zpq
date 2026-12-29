@@ -1,6 +1,6 @@
 //! Which keys can be among the largest counts? Answered without looking at most of them.
 //!
-//! For every dictionary the rows are counted by code, and only the texts of the largest counts are kept. What is left
+//! For every dictionary the rows are counted by code, and only the values of the largest counts are kept. What is left
 //! out had at most `missed` rows there. So a key that was never kept has at most the sum of all `missed`, and if
 //! enough kept keys are sure of more than that, none of those left out can take their place. Which of the kept ones
 //! win is for a second, exact count. If they are not sure of more, that is no proof, and another plan takes over.
@@ -44,7 +44,7 @@ const Candidates = struct {
     plan: c.GroupPlan,
     evaluator: c.Evaluator,
     lease: c.Lease,
-    /// The text, then its count.
+    /// The value, then its count.
     layout: groups.Layout,
     workers: []Worker,
     /// The kept keys of all workers, with the rows that are sure to be theirs.
@@ -65,7 +65,7 @@ const Candidates = struct {
             at: c.Position,
             /// Names the dictionary within the segment. Without a name it ends with its tile.
             id: ?u64,
-            texts: []const c.Text,
+            values: c.Plain,
             hashes: []const u64,
             counts: []u64,
             nulls: u64 = 0,
@@ -100,16 +100,17 @@ const Candidates = struct {
             return .{};
         }
 
-        /// False if a text has two codes, which would have its rows split between them. Two texts with one hash look
+        /// False if a value has two codes, which would have its rows split between them. Two values with one hash look
         /// the same here, which costs a proof but never makes one.
         fn begin(w: *Worker, dictionary: c.Dictionary, at: c.Position) !bool {
             w.of_dictionary.clear();
             const a = w.of_dictionary.allocator();
-            const values = dictionary.values.bytes;
-            // The winners' texts are read after the last tile, when the reader may have let go of them.
-            const texts = if (dictionary.id == null) values else try owned(a, values);
-            const hashes = try a.alloc(u64, values.len);
-            rows.hashValues(.{ .bytes = texts }, hashes);
+            // The winners' values are read after the last tile, when the reader may have let go of them.
+            const values = if (dictionary.id == null) dictionary.values else try owned(a, dictionary.values);
+            const hashes = try a.alloc(u64, switch (values) {
+                inline else => |all| all.len,
+            });
+            rows.hashValues(values, hashes);
             var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
             try seen.ensureTotalCapacity(w.scratch.allocator(), @intCast(hashes.len));
             for (hashes) |hash| {
@@ -117,11 +118,11 @@ const Candidates = struct {
             }
             const counts = try a.alloc(u64, hashes.len);
             @memset(counts, 0);
-            w.counted = .{ .at = at, .id = dictionary.id, .texts = texts, .hashes = hashes, .counts = counts };
+            w.counted = .{ .at = at, .id = dictionary.id, .values = values, .hashes = hashes, .counts = counts };
             return true;
         }
 
-        /// Keep the texts of the largest counts, now that no more rows come with these codes.
+        /// Keep the values of the largest counts, now that no more rows come with these codes.
         fn settle(w: *Worker) !void {
             const counted = w.counted orelse return;
             w.counted = null;
@@ -131,16 +132,19 @@ const Candidates = struct {
             std.mem.sortUnstable(u32, order, counts, more);
             // The order of candidates is of no use to anyone, so all that are kept here begin at the same place.
             const at = counted.at;
-            const texts: [1]c.Column = .{.{ .data = .{ .bytes = counted.texts } }};
-            // Some more than are wanted: a key can be large in all without being among the largest everywhere.
-            const room = @min(order.len, w.shared.plan.loop.candidates *| 4 +| 64);
+            const values: [1]c.Column, const absent: [1]c.Column = switch (counted.values) {
+                inline else => |all, lane| .{
+                    .{.{ .data = @unionInit(@FieldType(c.Column, "data"), @tagName(lane), all) }},
+                    .{.{ .valid = &.{0}, .data = @unionInit(@FieldType(c.Column, "data"), @tagName(lane), &.{std.mem.zeroes(@TypeOf(all[0]))}) }},
+                },
+            };
+            // Some more than are wanted: a key can be large in all without being among the largest everywhere. Numbers
+            // take so little room that all of them are kept, and then there is always a proof.
+            const room = if (counted.values == .bytes) @min(order.len, w.shared.plan.loop.candidates *| 4 +| 64) else order.len;
             for (order[0..room]) |code|
-                if (counts[code] > 0) try w.keep(&texts, code, counted.hashes[code], counts[code], at);
+                if (counts[code] > 0) try w.keep(&values, code, counted.hashes[code], counts[code], at);
             if (room < order.len) w.missed += counts[order[room]];
-            if (counted.nulls > 0) {
-                const absent: [1]c.Column = .{.{ .valid = &.{0}, .data = .{ .bytes = &.{""} } }};
-                try w.keep(&absent, 0, rows.hashOfNull(), counted.nulls, at);
-            }
+            if (counted.nulls > 0) try w.keep(&absent, 0, rows.hashOfNull(), counted.nulls, at);
         }
 
         fn keep(w: *Worker, key: []const c.Column, lane: u32, hash: u64, count: u64, at: c.Position) !void {
@@ -150,22 +154,26 @@ const Candidates = struct {
     };
 
     pub fn seal(s: *Candidates) !c.Outcome {
-        const all = &s.kept.list[0];
+        const a = s.lease.allocator;
+        var all: groups.Part = .init(a, &s.layout);
+        defer all.deinit();
         var missed: u64 = 0;
         for (s.workers) |*w| {
             std.debug.assert(w.counted == null); // every segment has ended
             missed += w.missed;
             try all.takeRange(&w.kept, 0, w.kept.len());
         }
-        if (missed > 0) {
-            const wanted = s.plan.loop.candidates;
-            const sure = try s.lease.allocator.alloc(u64, all.len());
-            defer s.lease.allocator.free(sure);
-            for (sure, 0..) |*n, group| n.* = all.total(.count, 0, group).n;
-            std.mem.sortUnstable(u64, sure, {}, std.sort.desc(u64));
-            if (sure.len < wanted or sure[wanted - 1] <= missed) return .{ .not_proven = .proof };
-        }
-        try all.finish();
+        const wanted = s.plan.loop.candidates;
+        const sure = try a.alloc(u64, all.len());
+        defer a.free(sure);
+        for (sure, 0..) |*n, group| n.* = all.total(.count, 0, group).n;
+        std.mem.sortUnstable(u64, sure, {}, std.sort.desc(u64));
+        const least = if (wanted == 0 or sure.len < wanted) 0 else sure[wanted - 1];
+        if (missed > 0 and least <= missed) return .{ .not_proven = .proof };
+        // Whoever has fewer rows than that, with all that were missed, isn't among them either.
+        const kept = &s.kept.list[0];
+        for (0..all.len()) |group| if (all.total(.count, 0, group).n +| missed >= least) try kept.takeRange(&all, group, group + 1);
+        try kept.finish();
         try s.kept.numberAll(s.lease.allocator);
         return .{ .sealed = .{ .groups = s.kept.table() } };
     }
@@ -190,7 +198,11 @@ const Candidates = struct {
 
 const no_proof: Candidates.Reply = .{ .flow = .{ .not_proven = .proof } };
 
-fn owned(a: std.mem.Allocator, values: []const c.Text) ![]const c.Text {
+fn owned(a: std.mem.Allocator, all: c.Plain) !c.Plain {
+    const values = switch (all) {
+        .bytes => |texts| texts,
+        inline else => |numbers, lane| return @unionInit(c.Plain, @tagName(lane), try a.dupe(@TypeOf(numbers[0]), numbers)),
+    };
     var len: usize = 0;
     for (values) |value| len += value.len;
     const bytes = try a.alloc(u8, len);
@@ -201,7 +213,7 @@ fn owned(a: std.mem.Allocator, values: []const c.Text) ![]const c.Text {
         @memcpy(bytes[at..][0..value.len], value);
         at += value.len;
     }
-    return texts;
+    return .{ .bytes = texts };
 }
 
 fn more(counts: []const u64, a: u32, b: u32) bool {

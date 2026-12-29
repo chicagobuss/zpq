@@ -225,7 +225,12 @@ fn planFrom(
             // If the groups may be few, making them says so, and that they are the answer. But with the values of
             // count(DISTINCT x) in sets that takes long, and to count the rows of each key doesn't.
             text_counts = !quickly and values and quick.items.len == 0 and
-                p.readsQuickly(top.group) and p.countBeforeTexts(top);
+                p.readsQuickly(top.group) and try p.countBeforeValues(top);
+            // The reader leaves out the rows of all other keys before it takes their values from the pages.
+            if (quickly and !values and try p.countBeforeValues(top)) try quick.append(arena, .{ .root = bound.root, .top = .{
+                .group = top.group,
+                .loop = .{ .candidates = top.loop.cells.wanted },
+            } });
             if (quickly and !values and !splits) try quick.append(arena, .{ .root = bound.root, .top = .{ .group = top.group, .loop = .{ .few = top.loop.cells } } });
             if ((twice or text_counts) and p.writesInRoom(top.group))
                 try quick.append(arena, .{ .root = bound.root, .top = top });
@@ -331,7 +336,8 @@ fn planFrom(
         const last = ways[len - 1];
         if (way.top != null or way.tries or way.turns != .no or way.root != last.root) {
             // If the counts of all keys leave too many of them, cells do so too, and the usual way makes groups of the values.
-            const target = if (one.budget.fixed or !way.inCells() and !(splits and i < usual_at)) next else if (i < usual_at) usual_at else first_fixed;
+            const by_cells = way.inCells() or splits and i < usual_at and way.top != null and way.top.?.loop == .cells;
+            const target = if (one.budget.fixed or !by_cells) next else if (i < usual_at) usual_at else first_fixed;
             const same_rows = !way.asksFooters() and !ways[target].asksFooters() and
                 (way.top != null or way.tries or way.turns != .no);
             try edges.append(arena, .{ .reason = .proof, .target = target, .same_rows = same_rows });
@@ -443,8 +449,9 @@ const Way = struct {
     fn asksFooters(way: Way) bool {
         const top = way.top orelse return false;
         return switch (top.loop) {
-            .few, .cells => false,
-            .candidates, .first => true,
+            // Counts are of the rows themselves, and by the time the keys are looked for, they have been found.
+            .few, .candidates, .cells => false,
+            .first => true,
         };
     }
 };
@@ -3274,20 +3281,28 @@ const Planner = struct {
     }
 
     /// A short last row group can be plain even when all earlier ones have dictionaries. Compare
-    /// unpacked sizes across the file. Look for keys cheap to read twice and texts that take at
-    /// least the four bytes of a PLAIN length per row. Only the second pass can prove the cut.
-    fn countBeforeTexts(p: *const Planner, top: Top) bool {
+    /// unpacked sizes across the file. Look for keys cheap to read twice. If groups go by their
+    /// different values, only the second pass can prove the cut, so these are texts that take at
+    /// least the four bytes of a PLAIN length per row. If they go by their rows, it is enough
+    /// that hardly any row of the first pass needs more than its key's code.
+    fn countBeforeValues(p: *const Planner, top: Top) !bool {
         const cells = top.loop.cells;
-        const value = cells.values.?.of;
-        if (cells.keys.len != 1 or p.programs.of(value).field.lane() != .bytes) return false;
+        if (cells.keys.len != 1 or p.programs.of(cells.keys[0]).does != .column) return false;
         const under = p.relationAt(top.group).inputs[0];
+        const value = if (cells.values) |values| values.of else for (p.relationAt(top.group).does.group.calls) |call| {
+            if (call.distinct and try p.bitsPay(under, cells.keys, call.arg.?) == null) break call.arg.?;
+        } else return false;
+        if (cells.values != null and p.programs.of(value).field.lane() != .bytes) return false;
         const rows = p.rowsOf(under, .all) orelse return false;
         const facts, const key = p.storedAs(under, cells.keys[0]) orelse return false;
         const source, const column = p.storedAs(under, value) orelse return false;
         if (key >= facts.unpacked.len or column >= source.unpacked.len) return false;
         const keys = facts.unpacked[key] orelse return false;
-        const texts = source.unpacked[column] orelse return false;
-        if (texts < rows *| 4 or keys > texts / 2) return false;
+        const all = source.unpacked[column] orelse return false;
+        if (keys > all / 2) return false;
+        if (cells.values != null) {
+            if (all < rows *| 4) return false;
+        } else if (key >= facts.dictionaries.len or (facts.dictionaries[key] orelse return false) > rows / 2) return false;
         // Estimate four bytes per dictionary entry, as in setsPay. With few keys compared
         // with the limit almost all of them may have to keep their texts anyway.
         if (key < facts.dictionaries.len) if (facts.dictionaries[key]) |bytes| {
@@ -3670,6 +3685,13 @@ const Planner = struct {
         if (bytes == 0) return .no;
         if (counted) return if (hasRoomApart(bytes, p.peak)) .unless_uneven else .always;
         if (all_have_bits) return .always;
+        // Of the largest groups each can have more rows than a worker's share. If they don't all have room to wait, what is
+        // too much goes to sets in the end, and then that takes longer than sets from the start.
+        if (p.top) |top| if (top.loop == .candidates) {
+            var words: u64 = 1 + grouping.keys.len;
+            for (grouping.calls) |call| words += if (call.arg) |arg| wordsOf(p, arg) else 0;
+            if (p.guesses[under.index()].rows *| (words * @sizeOf(u64)) <= p.peak / 2) return .always;
+        };
         if (p.tries and p.canTry(under)) p.tried = true;
         return p.howApart(under, bytes);
     }
@@ -3958,12 +3980,23 @@ const Planner = struct {
         else
             grouping.keys;
         const from = try p.arms(input);
-        for (keys) |key| if (p.programs.of(key).field.lane() == .bytes) p.readCodes(from);
+        for (keys) |key| if (top.loop == .candidates or p.programs.of(key).field.lane() == .bytes) p.readCodes(from);
         const first = switch (top.loop) {
             .first => |first| first,
             .candidates => |wanted| {
-                const plan = try grouped(p.arena, p.programs, grouping, p.relationAt(input).schema, .{ .candidates = wanted });
-                return p.phase(from, top.group, &.{}, .{ .group = plan });
+                const n = for (grouping.calls, 0..) |call, i| {
+                    if (call.kind == .count and call.arg == null and call.filter == null) break i;
+                } else unreachable;
+                const rows: c.Grouping = .{ .keys = keys, .calls = grouping.calls[n..][0..1] };
+                const plan = try grouped(p.arena, p.programs, rows, p.relationAt(input).schema, .{ .candidates = wanted });
+                // The next read leaves out rows, so what can fail in one of them has to fail here.
+                if (grouping.calls.len > 1) for (from) |one| {
+                    const read_ = &p.stepAt(one.read).op.read;
+                    read_.unread = try p.unread(input, keys, p.sourceAt(read_.source).may_not_fit);
+                };
+                const found = try p.phase(from, top.group, &.{}, .{ .group = plan });
+                p.stepAt(found).schema = try std.mem.concat(p.arena, c.Field, &.{ group.schema[0..1], group.schema[1 + n ..][0..1] });
+                return found;
             },
             .cells => |asked| {
                 const by = try p.enoughFor(input, keys, from);

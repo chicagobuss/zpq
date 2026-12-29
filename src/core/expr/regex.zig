@@ -570,6 +570,7 @@ const Parser = struct {
 
     fn parseRepeat(p: *Parser, atom: Node) Error!Node {
         var node = atom;
+        var quantified = false;
         while (p.peek()) |c| {
             var min: u32 = 0;
             var max: ?u32 = null;
@@ -595,8 +596,9 @@ const Parser = struct {
                 },
                 else => return node,
             }
-            // RE2 rejects a repetition of a repetition (`a**`).
-            if (node == .repeat) return error.InvalidRegex;
+            // A group may itself be a repeat. Only adjacent quantifiers like `a**` are invalid.
+            if (quantified) return error.InvalidRegex;
+            quantified = true;
             const greedy = !p.eat('?');
             const inner = try p.arena.create(Node);
             inner.* = node;
@@ -1016,7 +1018,11 @@ const Compiler = struct {
             .repeat => |r| {
                 if (r.min > max_repeat or (r.max != null and (r.max.? > max_repeat or r.max.? < r.min)))
                     return error.InvalidRegex;
-                for (0..r.min) |_| try c.compile(r.node.*);
+                for (0..r.min) |_| {
+                    const start = c.pc();
+                    try c.compile(r.node.*);
+                    if (c.pc() == start) break; // Repeating an empty program need only compile it once.
+                }
                 if (r.max) |max| {
                     // Each optional copy nests inside the one before: `x{1,3}` is `x(x(x)?)?`.
                     var exits: std.ArrayList(u32) = .empty;
@@ -1293,6 +1299,9 @@ fn expectReplace(t: Case) !void {
 
 test "regexp_replace answers as DuckDB 2.0 (RE2) does" {
     const table = [_]Case{
+        .{ .want = "Xb", .text = "aaab", .pattern = "(?:a+)+", .replacement = "X" },
+        .{ .want = "Xb", .text = "aaab", .pattern = "(?:a*)*", .replacement = "X" },
+        .{ .want = "Xb", .text = "aaab", .pattern = "(?:a{1,2})*", .replacement = "X" },
         .{ .want = "aXcabc", .text = "abcabc", .pattern = "b", .replacement = "X" },
         .{ .want = "aXcaXc", .text = "abcabc", .pattern = "b", .replacement = "X", .options = "g" },
         .{ .want = "-abc", .text = "abc", .pattern = "x*", .replacement = "-" },

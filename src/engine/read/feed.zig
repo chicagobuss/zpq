@@ -1,5 +1,5 @@
 //! The pages of a column that is too large to be fetched whole. They come from the store in the order they are read,
-//! and each is let go once the next one is asked for. Its dictionary stays.
+//! and each is let go once the next one is asked for. Its dictionary stays until the reader has unpacked it.
 //!
 //! The page headers say where pages end and how many rows they hold; no page index is needed.
 //!

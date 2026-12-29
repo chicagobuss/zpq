@@ -2766,6 +2766,8 @@ test "plan: the last attempt asks a store for one row group at a time, and as mu
                 try t.expect(window.segments > attempt.workers and window.bytes >= 1 << 20);
             }
         }
+        const said = try explained(arena.allocator(), parse, "SELECT a FROM far", .{ .workers = workers, .memory = memory });
+        try t.expectEqual(sizes.len / 2, std.mem.count(u8, said, "with the smallest sizes, reading ahead, 1 worker"));
     };
 }
 

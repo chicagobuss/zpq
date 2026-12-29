@@ -1338,7 +1338,7 @@
     },
     {
      "jobs": 4,
-     "max_memory": "640K"
+     "max_memory": "832K"
     }
    ],
    "oracle": {
@@ -1506,7 +1506,7 @@
     },
     {
      "jobs": 4,
-     "max_memory": "640K"
+     "max_memory": "768K"
     }
    ],
    "oracle": {
@@ -1555,7 +1555,7 @@
     },
     {
      "jobs": 4,
-     "max_memory": "512K"
+     "max_memory": "576K"
     }
    ],
    "oracle": {
@@ -1985,7 +1985,7 @@
     },
     {
      "jobs": 4,
-     "max_memory": "640K"
+     "max_memory": "704K"
     }
    ],
    "oracle": {
@@ -2069,7 +2069,7 @@
     },
     {
      "jobs": 4,
-     "max_memory": "512K"
+     "max_memory": "576K"
     }
    ],
    "oracle": {
@@ -6318,7 +6318,7 @@
     },
     {
      "jobs": 4,
-     "max_memory": "512K"
+     "max_memory": "640K"
     }
    ],
    "oracle": {
@@ -7108,7 +7108,7 @@
     },
     {
      "jobs": 1,
-     "max_memory": "256K"
+     "max_memory": "288K"
     }
    ],
    "oracle": {

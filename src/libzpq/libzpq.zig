@@ -597,7 +597,7 @@ test "options: keep_memory is a size, and 0 is one" {
 }
 
 test "what queries free stays for the next as far as the context says, also after errors and with two at once" {
-    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    if (comptime zpq.test_skip.lacks(.linux)) return zpq.test_skip.skipNeeding(.linux, "Linux page retention between queries");
     const kept = zpq.core.memory.keptBytes;
     const from = " FROM 'ci/fixtures/parquet/mixed_codec.parquet' ";
     // So the groups are all in one table, whose blocks are large enough to be kept.

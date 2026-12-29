@@ -41,41 +41,6 @@ fn hasKept(t: C.Tile) bool {
     return false;
 }
 
-/// What `column` has in these rows, side by side. They are numbers, or null for a row that isn't there: that is a NULL.
-fn gather(a: Allocator, column: C.Column, rows: anytype) !C.Column {
-    const all_there = std.meta.Elem(@TypeOf(rows)) == usize;
-    const missing = !all_there and std.mem.indexOfScalar(?usize, rows, null) != null;
-    const present: []u64 = if (missing or column.valid.len > 0) try a.alloc(u64, (rows.len + 63) / 64) else &.{};
-    @memset(present, 0);
-    if (present.len > 0) for (rows, 0..) |one, i| {
-        const row: usize = if (all_there) one else one orelse continue;
-        present[i >> 6] |= @as(u64, @intFromBool(R.valid(column.valid, row))) << @truncate(i);
-    };
-    return .{ .valid = present, .data = switch (column.data) {
-        .omitted => .omitted,
-        .dictionary => |its| .{ .dictionary = .{
-            .values = its.values,
-            .codes = try gatherEach(u32, a, its.codes, rows),
-            .id = its.id,
-            .whole = its.whole,
-        } },
-        inline else => |values, lane| @unionInit(
-            @FieldType(C.Column, "data"),
-            @tagName(lane),
-            try gatherEach(std.meta.Elem(@TypeOf(values)), a, values, rows),
-        ),
-    } };
-}
-
-fn gatherEach(comptime T: type, a: Allocator, values: []const T, rows: anytype) ![]const T {
-    const none: T = if (T == C.Text) "" else std.mem.zeroes(T);
-    const out = try a.alloc(T, rows.len);
-    if (std.meta.Elem(@TypeOf(rows)) == usize) {
-        for (out, rows) |*value, row| value.* = values[row];
-    } else for (out, rows) |*value, row| value.* = if (row) |there| values[there] else none;
-    return out;
-}
-
 fn residualTrue(col: C.Column, row: usize) error{ExpectedBooleanColumn}!bool {
     if (R.columnType(col) != .boolean) return error.ExpectedBooleanColumn;
     const v = R.value(col, row) orelse return false;
@@ -847,8 +812,8 @@ const ProbeStore = struct {
             const a = w.eval_memory.allocator();
             const row = try w.pairOf(a, t);
             const held = store.index.payload_tile.columns;
-            for (store.tests.this) |slot| row[slot] = try gather(a, t.columns[slot], w.cand_probe[0..n]);
-            for (store.tests.held) |slot| row[t.columns.len + slot] = try gather(a, held[slot], build);
+            for (store.tests.this) |slot| row[slot] = try R.pick(a, t.columns[slot], w.cand_probe[0..n]);
+            for (store.tests.held) |slot| row[t.columns.len + slot] = try R.pick(a, held[slot], build);
             const cand_tile: C.Tile = .{ .columns = row, .len = n, .segment = t.segment };
             return store.evaluator.eval(store.also.?, cand_tile, .{
                 .allocator = a,
@@ -959,7 +924,7 @@ const ProbeStore = struct {
             const a = w.out_memory.allocator();
             const width = t.columns.len;
             const row = try w.pairOf(a, t);
-            for (store.pairs.this) |slot| row[slot] = try gather(a, t.columns[slot], out_probe);
+            for (store.pairs.this) |slot| row[slot] = try R.pick(a, t.columns[slot], out_probe);
             if (store.pairs.held.len > 0) {
                 const out_build = w.out_build[from_pair..][0..out_len];
                 const held = store.index.payload_tile.columns;
@@ -968,9 +933,9 @@ const ProbeStore = struct {
                     to.* = from orelse break false;
                 } else true;
                 for (store.pairs.held) |slot| row[width + slot] = if (all)
-                    try gather(a, held[slot], rows)
+                    try R.pick(a, held[slot], rows)
                 else
-                    try gather(a, held[slot], out_build);
+                    try R.pick(a, held[slot], out_build);
             }
             var out: C.Tile = .{ .columns = row, .len = out_len, .segment = t.segment, .first = w.out_ordinal };
             mark(.join_pairs, out_len);

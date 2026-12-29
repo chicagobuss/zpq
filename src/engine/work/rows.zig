@@ -749,12 +749,15 @@ pub fn nextBlock(input: C.Tile, from: *usize, buffer: []u32) ?Lanes {
     return if (n > 0) .of(buffer[0..n]) else null;
 }
 
-/// These lanes of a column side by side, in the form it comes in. A NULL still has some value or code, whatever it is.
-pub fn pick(alloc: Allocator, column: C.Column, lanes: []const u32) !C.Column {
-    const present: []u64 = if (column.valid.len == 0) &.{} else try alloc.alloc(u64, wordCount(lanes.len));
+/// These lanes of a column side by side, in the form it comes in. A missing lane of an outer join gives a NULL.
+pub fn pick(alloc: Allocator, column: C.Column, lanes: anytype) !C.Column {
+    const optional = std.meta.Elem(@TypeOf(lanes)) == ?usize;
+    const missing = optional and std.mem.indexOfScalar(?usize, lanes, null) != null;
+    const present: []u64 = if (missing or column.valid.len > 0) try alloc.alloc(u64, wordCount(lanes.len)) else &.{};
     @memset(present, 0);
     if (present.len > 0) for (lanes, 0..) |lane, i| {
-        present[i >> 6] |= @as(u64, @intFromBool(valid(column.valid, lane))) << @truncate(i);
+        const at = if (optional) lane orelse continue else lane;
+        present[i >> 6] |= @as(u64, @intFromBool(valid(column.valid, at))) << @truncate(i);
     };
     return .{ .valid = present, .data = switch (column.data) {
         .omitted => column.data,
@@ -772,9 +775,12 @@ pub fn pick(alloc: Allocator, column: C.Column, lanes: []const u32) !C.Column {
     } };
 }
 
-fn pickEach(comptime T: type, alloc: Allocator, from: []const T, lanes: []const u32) ![]const T {
+fn pickEach(comptime T: type, alloc: Allocator, from: []const T, lanes: anytype) ![]const T {
     const out = try alloc.alloc(T, lanes.len);
-    for (out, lanes) |*to, lane| move(T, to, &from[lane]);
+    if (std.meta.Elem(@TypeOf(lanes)) == ?usize) {
+        const none: T = if (T == C.Text) "" else std.mem.zeroes(T);
+        for (out, lanes) |*to, lane| to.* = if (lane) |at| from[at] else none;
+    } else for (out, lanes) |*to, lane| move(T, to, &from[lane]);
     return out;
 }
 
@@ -1423,7 +1429,7 @@ test "the kept rows of a tile come in blocks, whatever is left out between them"
         .codes = &.{ 0, 1, 9999, 1 },
         .id = 7,
     } } };
-    const picked = try pick(arena.allocator(), coded, &.{ 1, 2, 3 });
+    const picked = try pick(arena.allocator(), coded, &[_]u32{ 1, 2, 3 });
     try t.expectEqual(7, picked.data.dictionary.id.?);
     try t.expectEqualStrings("b", value(picked, 0).?.bytes);
     try t.expectEqual(null, value(picked, 1));

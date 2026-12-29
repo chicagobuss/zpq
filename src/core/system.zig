@@ -1,5 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const hw = @import("hw.zig");
 
 const win_test_env = if (builtin.is_test and builtin.os.tag == .windows) struct {
     var buf: [16 << 10]u8 = undefined;
@@ -72,6 +73,44 @@ pub inline fn winEnvValue(env: std.process.Environ, name: []const u8) ?[]const u
     return env.getPosix(name);
 }
 
+/// Why the engine chose its worker count or memory budget.
+pub const WorkerReason = enum { explicit, per_cpu, per_core, cgroup_quota, lambda_tier };
+pub const MemoryReason = enum { explicit, lambda_tier, cgroup_limit, linux_available, macos_half, windows_available, fallback };
+
+/// Machine limits and default choices, shared by `--profile-summary` and `zpq info`.
+pub const Machine = struct {
+    cpus: usize = 0,
+    cores: ?usize = null,
+    workers: usize = 0,
+    worker_reason: WorkerReason = .per_cpu,
+    cpu_quota: ?usize = null,
+    memory: usize = 0,
+    memory_reason: MemoryReason = .fallback,
+    memory_limit: ?usize = null,
+    lambda_mb: ?usize = null,
+
+    /// Reads physical core topology unconditionally; hot query paths use `discoverAvailableParallelism`.
+    pub fn discover(env: ?std.process.Environ) Machine {
+        const cpus = std.Thread.getCpuCount() catch 1;
+        const cores = physicalCores();
+        const quota = cgroupCpuQuota();
+        const lambda_mb = lambdaMemoryMb(env);
+        const w = resolveParallelism(cpus, cores, quota, lambda_mb);
+        const mem = discoverMemory(env);
+        return .{
+            .cpus = cpus,
+            .cores = cores,
+            .workers = w.workers,
+            .worker_reason = w.reason,
+            .cpu_quota = quota,
+            .memory = mem.bytes,
+            .memory_reason = mem.reason,
+            .memory_limit = mem.limit,
+            .lambda_mb = lambda_mb,
+        };
+    }
+};
+
 /// Discover available system memory in bytes, returning:
 /// - 75% of AWS Lambda memory if running in a Lambda container.
 /// - 80% of MemAvailable (from /proc/meminfo) or freeram on Linux, but at least `least_default` there, and no more than
@@ -81,43 +120,119 @@ pub inline fn winEnvValue(env: std.process.Environ, name: []const u8) ?[]const u
 ///   `ullAvailPageFile` via GlobalMemoryStatusEx) on Windows, but at least `least_default` there.
 /// - 512 MB fallback on other platforms or on failure.
 pub fn discoverAvailableMemory(env: ?std.process.Environ) usize {
-    // 1. AWS Lambda Environment
-    if (getLambdaMemory(env)) |mem| {
-        return mem;
-    }
+    return discoverMemory(env).bytes;
+}
 
-    // 2. OS-specific discovery
+fn discoverMemory(env: ?std.process.Environ) struct { bytes: usize, reason: MemoryReason, limit: ?usize = null } {
+    if (getLambdaMemory(env)) |mem| return .{ .bytes = mem, .reason = .lambda_tier };
     if (builtin.target.os.tag == .linux) {
-        return linuxDiscover();
-    } else if (builtin.target.os.tag == .macos) {
-        return macosDiscover();
-    } else if (builtin.target.os.tag == .windows) {
-        return windowsDiscover();
+        const avail = readLinuxMeminfo("MemAvailable:") orelse queryLinuxSysinfo();
+        const cgroup = cgroupMemoryLimit();
+        const bytes = defaultLimit(avail, cgroup);
+        const reason: MemoryReason = if (cgroup != null and bytes == cgroup.? / 4 * 3)
+            .cgroup_limit
+        else if (avail != null)
+            .linux_available
+        else
+            .fallback;
+        return .{ .bytes = bytes, .reason = reason, .limit = cgroup };
     }
-
-    // Default fallback
-    return 512 * 1024 * 1024;
+    if (builtin.target.os.tag == .macos) {
+        var memsize: u64 = 0;
+        var len: usize = @sizeOf(u64);
+        if (std.c.sysctlbyname("hw.memsize", &memsize, &len, null, 0) == 0)
+            return .{ .bytes = @intCast(memsize * 5 / 10), .reason = .macos_half };
+    }
+    if (builtin.target.os.tag == .windows) {
+        const avail = queryWindowsAvailableMemory();
+        return .{ .bytes = defaultLimit(avail, null), .reason = if (avail != null) .windows_available else .fallback };
+    }
+    return .{ .bytes = 512 << 20, .reason = .fallback };
 }
 
 /// Lambda meters CPU time at one vCPU per this many MB of memory.
 pub const LAMBDA_MB_PER_VCPU: usize = 1769;
 
-/// Effective usable CPU parallelism: the CPUs this process may run on (`getCpuCount` reads the affinity mask), capped
-/// by the cgroup CPU quota rounded up.
+/// Up to this many CPUs use one worker per hardware thread; above it, default to physical cores (at least this many).
+pub const hyperthread_threshold: usize = 16;
+
+/// Effective usable CPU parallelism: one worker per CPU up to `hyperthread_threshold`, or per physical core (never
+/// fewer than `hyperthread_threshold`) above that, capped by the cgroup CPU quota rounded up.
 ///
 /// Lambda shows neither the quota nor a tight mask: every tier up to 3008 MB has 2 CPUs in its mask (6 at 10240 MB),
 /// and `/sys/fs/cgroup` is not mounted, yet CPU time is metered per memory tier. There the tier stands in for the
 /// quota, rounded up like it: 3008 MB is ~1.7 vCPU of time, and rounding down left the write path one decode thread.
 pub fn discoverAvailableParallelism(env: ?std.process.Environ) usize {
     const visible = std.Thread.getCpuCount() catch 1;
-    return resolveParallelism(visible, cgroupCpuQuota(), lambdaMemoryMb(env));
+    const cores = if (visible > hyperthread_threshold) physicalCores() else null;
+    return resolveParallelism(visible, cores, cgroupCpuQuota(), lambdaMemoryMb(env)).workers;
 }
 
-/// `visible` CPUs capped by `quota_cpus` when a cgroup quota is set, else on Lambda by the memory tier's vCPUs.
-pub fn resolveParallelism(visible: usize, quota_cpus: ?usize, lambda_mem_mb: ?usize) usize {
-    const tier_cpus = if (lambda_mem_mb) |mb| std.math.divCeil(usize, mb, LAMBDA_MB_PER_VCPU) catch 1 else visible;
-    const limit = quota_cpus orelse tier_cpus;
-    return @max(1, @min(visible, limit));
+/// Resolve the default worker count and reason from visible CPUs, optional physical cores, cgroup quota, and Lambda tier.
+pub fn resolveParallelism(visible: usize, cores: ?usize, quota_cpus: ?usize, lambda_mem_mb: ?usize) struct { workers: usize, reason: WorkerReason } {
+    const by_core = visible > hyperthread_threshold and (cores orelse 0) > 0;
+    const base = if (by_core) @min(visible, @max(cores.?, hyperthread_threshold)) else visible;
+    if (quota_cpus) |q| {
+        if (q <= base) return .{ .workers = @max(1, q), .reason = .cgroup_quota };
+    } else if (lambda_mem_mb) |mb| {
+        const tier = std.math.divCeil(usize, mb, LAMBDA_MB_PER_VCPU) catch 1;
+        if (tier <= base) return .{ .workers = @max(1, tier), .reason = .lambda_tier };
+    }
+    return .{ .workers = @max(1, base), .reason = if (by_core) .per_core else .per_cpu };
+}
+
+/// Physical cores available to this process, or null when the OS topology cannot be read.
+pub fn physicalCores() ?usize {
+    if (comptime builtin.target.os.tag == .linux) return countLinuxCores(hw.allowedCpus() orelse return null, readThreadSiblings);
+    if (comptime builtin.target.os.tag == .macos) {
+        var count: u32 = 0;
+        var len: usize = @sizeOf(u32);
+        if (std.c.sysctlbyname("hw.physicalcpu", &count, &len, null, 0) != 0) return null;
+        return if (len == @sizeOf(u32) and count > 0) count else null;
+    }
+    if (comptime builtin.target.os.tag == .windows) return windowsPhysicalCores();
+    return null;
+}
+
+fn readThreadSiblings(cpu: usize, buf: []u8) ?[]const u8 {
+    var path_buf: [96]u8 = undefined;
+    const path = std.fmt.bufPrintSentinel(&path_buf, "/sys/devices/system/cpu/cpu{d}/topology/thread_siblings_list", .{cpu}, 0) catch return null;
+    return hw.readFile(path, buf);
+}
+
+fn countLinuxCores(allowed: hw.CpuSet, readSiblings: *const fn (usize, []u8) ?[]const u8) ?usize {
+    var left = allowed;
+    var cores: usize = 0;
+    var buf: [4096]u8 = undefined;
+    while (left.findFirstSet()) |cpu| {
+        const siblings = hw.parseCpuList(readSiblings(cpu, &buf) orelse return null) orelse return null;
+        if (!siblings.isSet(cpu)) return null;
+        cores += 1;
+        left = left.differenceWith(siblings);
+    }
+    return if (cores > 0) cores else null;
+}
+
+fn windowsPhysicalCores() ?usize {
+    const w = std.os.windows;
+    const win = struct {
+        const Info = extern struct { mask: usize, relationship: i32, reserved: [2]u64 };
+        extern "kernel32" fn GetActiveProcessorGroupCount() callconv(.winapi) u16;
+        extern "kernel32" fn GetProcessAffinityMask(w.HANDLE, *usize, *usize) callconv(.winapi) w.BOOL;
+        extern "kernel32" fn GetLogicalProcessorInformation(?[*]Info, *u32) callconv(.winapi) w.BOOL;
+    };
+    if (win.GetActiveProcessorGroupCount() != 1) return null;
+    var proc_mask: usize = 0;
+    var sys_mask: usize = 0;
+    if (!win.GetProcessAffinityMask(w.GetCurrentProcess(), &proc_mask, &sys_mask).toBool() or proc_mask == 0) return null;
+    var buf: [512]win.Info = undefined;
+    var len: u32 = @sizeOf(@TypeOf(buf));
+    if (!win.GetLogicalProcessorInformation(&buf, &len).toBool()) return null;
+    var cores: usize = 0;
+    for (buf[0 .. len / @sizeOf(win.Info)]) |entry| {
+        if (entry.relationship == 0 and (entry.mask & proc_mask) != 0) cores += 1;
+    }
+    return if (cores > 0) cores else null;
 }
 
 fn lambdaMemoryMb(env: ?std.process.Environ) ?usize {
@@ -126,34 +241,41 @@ fn lambdaMemoryMb(env: ?std.process.Environ) ?usize {
     return std.fmt.parseInt(usize, val_str, 10) catch null;
 }
 
+/// Tightest value of cgroup v2 `file` across this process's cgroup and its ancestors, or null if absent.
+fn cgroupV2Min(comptime file: []const u8, parse: *const fn ([]const u8) ?usize) ?usize {
+    if (builtin.target.os.tag != .linux) return null;
+    var buf: [4096]u8 = undefined;
+    const self_cgroup = hw.readFile("/proc/self/cgroup", &buf) orelse return null;
+    var lines = std.mem.tokenizeScalar(u8, self_cgroup, '\n');
+    const rel = while (lines.next()) |line| {
+        if (std.mem.startsWith(u8, line, "0::")) break line[3..];
+    } else return null;
+    var best: ?usize = null;
+    var dir = std.mem.trimEnd(u8, rel, "/");
+    while (true) {
+        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const path = std.fmt.bufPrintSentinel(&path_buf, "/sys/fs/cgroup{s}/" ++ file, .{dir}, 0) catch break;
+        var file_buf: [64]u8 = undefined;
+        if (hw.readFile(path, &file_buf)) |text| {
+            if (parse(text)) |n| best = @min(best orelse n, n);
+        }
+        if (dir.len == 0) break;
+        dir = dir[0 .. std.mem.lastIndexOfScalar(u8, dir, '/') orelse 0];
+    }
+    return best;
+}
+
+fn parseUsize(text: []const u8) ?usize {
+    return std.fmt.parseInt(usize, std.mem.trim(u8, text, " \n"), 10) catch null;
+}
+
 /// CPUs granted by the tightest cgroup CPU quota over this process, or null when none is set or none is readable.
 /// cgroup v2 limits nest, so the process's own cgroup and every ancestor count; for v1 only the `cpu` mount root is
 /// read, which inside a container is the container's own group.
 fn cgroupCpuQuota() ?usize {
     if (builtin.target.os.tag != .linux) return null;
-    var buf: [4096]u8 = undefined;
-    const self_cgroup = readSmallFile("/proc/self/cgroup", &buf) orelse return null;
-    var lines = std.mem.tokenizeScalar(u8, self_cgroup, '\n');
-    const v2_path = while (lines.next()) |line| {
-        if (std.mem.startsWith(u8, line, "0::")) break line[3..];
-    } else null;
-
-    if (v2_path) |rel| {
-        var best: ?usize = null;
-        var dir = std.mem.trimEnd(u8, rel, "/");
-        while (true) {
-            var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-            const path = std.fmt.bufPrintSentinel(&path_buf, "/sys/fs/cgroup{s}/cpu.max", .{dir}, 0) catch break;
-            var file_buf: [64]u8 = undefined;
-            if (readSmallFile(path, &file_buf)) |text| {
-                if (parseCpuMax(text)) |n| best = @min(best orelse n, n);
-            }
-            if (dir.len == 0) break;
-            dir = dir[0 .. std.mem.lastIndexOfScalar(u8, dir, '/') orelse 0];
-        }
-        // A hybrid host lists a v2 group but may keep the cpu controller on v1.
-        if (best) |n| return n;
-    }
+    // A hybrid host lists a v2 group but may keep the cpu controller on v1.
+    if (cgroupV2Min("cpu.max", parseCpuMax)) |n| return n;
 
     var quota_buf: [32]u8 = undefined;
     var period_buf: [32]u8 = undefined;
@@ -161,8 +283,8 @@ fn cgroupCpuQuota() ?usize {
         .{ "/sys/fs/cgroup/cpu/cpu.cfs_quota_us", "/sys/fs/cgroup/cpu/cpu.cfs_period_us" },
         .{ "/sys/fs/cgroup/cpu,cpuacct/cpu.cfs_quota_us", "/sys/fs/cgroup/cpu,cpuacct/cpu.cfs_period_us" },
     }) |files| {
-        const quota = readSmallFile(files[0], &quota_buf) orelse continue;
-        const period = readSmallFile(files[1], &period_buf) orelse continue;
+        const quota = hw.readFile(files[0], &quota_buf) orelse continue;
+        const period = hw.readFile(files[1], &period_buf) orelse continue;
         return parseCfsQuota(quota, period);
     }
     return null;
@@ -184,37 +306,88 @@ fn parseCfsQuota(quota_text: []const u8, period_text: []const u8) ?usize {
     return @max(1, @as(usize, @intCast(@divFloor(quota + period - 1, period))));
 }
 
-fn readSmallFile(path: [:0]const u8, buf: []u8) ?[]const u8 {
-    const fd = std.posix.openatZ(std.posix.AT.FDCWD, path, .{ .ACCMODE = .RDONLY }, 0) catch return null;
-    defer _ = std.c.close(fd);
-    const n = std.posix.read(fd, buf) catch return null;
-    return buf[0..n];
+test "default parallelism rule covers small hosts, SMT, mixed cores, quotas, Lambda and unreadable topology" {
+    const cases = [_]struct {
+        visible: usize,
+        cores: ?usize,
+        quota: ?usize,
+        lambda_mb: ?usize,
+        workers: usize,
+        reason: WorkerReason,
+    }{
+        .{ .visible = 1, .cores = 1, .quota = null, .lambda_mb = null, .workers = 1, .reason = .per_cpu },
+        .{ .visible = 4, .cores = 2, .quota = null, .lambda_mb = null, .workers = 4, .reason = .per_cpu },
+        .{ .visible = 8, .cores = 4, .quota = null, .lambda_mb = null, .workers = 8, .reason = .per_cpu },
+        .{ .visible = 16, .cores = 8, .quota = null, .lambda_mb = null, .workers = 16, .reason = .per_cpu },
+        .{ .visible = 16, .cores = null, .quota = null, .lambda_mb = null, .workers = 16, .reason = .per_cpu },
+        .{ .visible = 20, .cores = 14, .quota = null, .lambda_mb = null, .workers = 16, .reason = .per_core },
+        .{ .visible = 24, .cores = 12, .quota = null, .lambda_mb = null, .workers = 16, .reason = .per_core },
+        .{ .visible = 24, .cores = 16, .quota = null, .lambda_mb = null, .workers = 16, .reason = .per_core },
+        .{ .visible = 24, .cores = 18, .quota = null, .lambda_mb = null, .workers = 18, .reason = .per_core },
+        .{ .visible = 32, .cores = 16, .quota = null, .lambda_mb = null, .workers = 16, .reason = .per_core },
+        .{ .visible = 32, .cores = 24, .quota = null, .lambda_mb = null, .workers = 24, .reason = .per_core },
+        .{ .visible = 72, .cores = 36, .quota = null, .lambda_mb = null, .workers = 36, .reason = .per_core },
+        .{ .visible = 8, .cores = null, .quota = 2, .lambda_mb = null, .workers = 2, .reason = .cgroup_quota },
+        .{ .visible = 4, .cores = null, .quota = 16, .lambda_mb = null, .workers = 4, .reason = .per_cpu },
+        .{ .visible = 32, .cores = 16, .quota = 4, .lambda_mb = null, .workers = 4, .reason = .cgroup_quota },
+        .{ .visible = 32, .cores = 16, .quota = 24, .lambda_mb = null, .workers = 16, .reason = .per_core },
+        .{ .visible = 2, .cores = null, .quota = 1, .lambda_mb = 3008, .workers = 1, .reason = .cgroup_quota },
+        .{ .visible = 2, .cores = null, .quota = 2, .lambda_mb = 1024, .workers = 2, .reason = .cgroup_quota },
+        .{ .visible = 2, .cores = null, .quota = null, .lambda_mb = 1024, .workers = 1, .reason = .lambda_tier },
+        .{ .visible = 2, .cores = null, .quota = null, .lambda_mb = 1769, .workers = 1, .reason = .lambda_tier },
+        .{ .visible = 2, .cores = null, .quota = null, .lambda_mb = 3008, .workers = 2, .reason = .lambda_tier },
+        .{ .visible = 6, .cores = null, .quota = null, .lambda_mb = 10240, .workers = 6, .reason = .lambda_tier },
+        .{ .visible = 2, .cores = null, .quota = null, .lambda_mb = 10240, .workers = 2, .reason = .per_cpu },
+        .{ .visible = 1, .cores = null, .quota = null, .lambda_mb = 0, .workers = 1, .reason = .lambda_tier },
+        .{ .visible = 32, .cores = null, .quota = null, .lambda_mb = null, .workers = 32, .reason = .per_cpu },
+        .{ .visible = 32, .cores = 0, .quota = null, .lambda_mb = null, .workers = 32, .reason = .per_cpu },
+    };
+    for (cases) |c| {
+        const got = resolveParallelism(c.visible, c.cores, c.quota, c.lambda_mb);
+        try std.testing.expectEqual(c.workers, got.workers);
+        try std.testing.expectEqual(c.reason, got.reason);
+    }
 }
 
-test "Lambda parallelism rounds the memory tier's vCPUs up, capped by the visible CPUs" {
-    // The masks Lambda reports: 2 CPUs up to 3008 MB, 6 at 10240 MB.
-    try std.testing.expectEqual(@as(usize, 1), resolveParallelism(2, null, 1024));
-    try std.testing.expectEqual(@as(usize, 1), resolveParallelism(2, null, 1769));
-    try std.testing.expectEqual(@as(usize, 2), resolveParallelism(2, null, 3008));
-    try std.testing.expectEqual(@as(usize, 6), resolveParallelism(6, null, 10240));
-    // The tier never grants more than the mask shows.
-    try std.testing.expectEqual(@as(usize, 2), resolveParallelism(2, null, 10240));
-    try std.testing.expectEqual(@as(usize, 1), resolveParallelism(1, null, 0));
-}
-
-test "a cgroup quota caps parallelism and takes precedence over the Lambda tier" {
-    try std.testing.expectEqual(@as(usize, 2), resolveParallelism(8, 2, null));
-    try std.testing.expectEqual(@as(usize, 4), resolveParallelism(4, 16, null));
-    try std.testing.expectEqual(@as(usize, 1), resolveParallelism(2, 1, 3008));
-    try std.testing.expectEqual(@as(usize, 2), resolveParallelism(2, 2, 1024));
-    // No quota and not on Lambda: every visible CPU.
-    try std.testing.expectEqual(@as(usize, 8), resolveParallelism(8, null, null));
+test "Linux core counting respects affinity masks, mixed cores, and unreadable sysfs" {
+    const Fake = struct {
+        fn smt(cpu: usize, buf: []u8) ?[]const u8 {
+            const base = cpu % 16;
+            return std.fmt.bufPrint(buf, "{d},{d}\n", .{ base, base + 16 }) catch null;
+        }
+        fn mixed(cpu: usize, buf: []u8) ?[]const u8 {
+            if (cpu < 16) return std.fmt.bufPrint(buf, "{d}-{d}\n", .{ cpu & ~@as(usize, 1), (cpu & ~@as(usize, 1)) + 1 }) catch null;
+            return std.fmt.bufPrint(buf, "{d}\n", .{cpu}) catch null;
+        }
+        fn missing(_: usize, _: []u8) ?[]const u8 {
+            return null;
+        }
+        fn corrupt(_: usize, _: []u8) ?[]const u8 {
+            return "not-a-cpu-list\n";
+        }
+    };
+    var mask24: hw.CpuSet = .empty;
+    mask24.setRangeValue(.{ .start = 0, .end = 24 }, true);
+    var mask32: hw.CpuSet = .empty;
+    mask32.setRangeValue(.{ .start = 0, .end = 32 }, true);
+    try std.testing.expectEqual(@as(?usize, 16), countLinuxCores(mask24, Fake.smt));
+    try std.testing.expectEqual(@as(?usize, 16), countLinuxCores(mask24, Fake.mixed));
+    try std.testing.expectEqual(@as(?usize, 24), countLinuxCores(mask32, Fake.mixed));
+    try std.testing.expectEqual(@as(?usize, null), countLinuxCores(mask24, Fake.missing));
+    try std.testing.expectEqual(@as(?usize, null), countLinuxCores(mask24, Fake.corrupt));
+    try std.testing.expectEqual(@as(?hw.CpuSet, null), hw.parseCpuList(""));
+    try std.testing.expectEqual(@as(?hw.CpuSet, null), hw.parseCpuList("5-3"));
 }
 
 test "discovered parallelism is at least one and never above the visible CPUs" {
     const n = discoverAvailableParallelism(null);
     try std.testing.expect(n >= 1);
     try std.testing.expect(n <= (std.Thread.getCpuCount() catch 1));
+    if (builtin.target.os.tag == .linux) {
+        const cores = physicalCores() orelse return error.TestUnexpectedResult;
+        try std.testing.expect(cores >= 1);
+        try std.testing.expect(cores <= (std.Thread.getCpuCount() catch 1));
+    }
 }
 
 test "cgroup quota files parse to whole CPUs, rounded up" {
@@ -267,10 +440,6 @@ test "a Lambda memory size no machine has is ignored, not an overflow" {
 /// none available, and a small query needn't fail for that: the kernel makes room for this much, or swaps.
 const least_default: usize = 40 << 20;
 
-fn linuxDiscover() usize {
-    return defaultLimit(readLinuxMeminfo("MemAvailable:") orelse queryLinuxSysinfo(), cgroupMemoryLimit());
-}
-
 fn defaultLimit(available: ?usize, cgroup_limit: ?usize) usize {
     const host: usize = if (available) |bytes| @max(bytes / 10 * 8, least_default) else 512 << 20;
     // A container or `systemd-run -p MemoryMax=` caps the process below what the host has free: budget for the cap,
@@ -290,27 +459,7 @@ test "the default limit has a lower bound where the host has nothing free, and n
 
 /// The tightest cgroup v2 `memory.max` over this process's cgroup and its ancestors, or null when none is set.
 fn cgroupMemoryLimit() ?usize {
-    if (builtin.target.os.tag != .linux) return null;
-    var buf: [4096]u8 = undefined;
-    const self_cgroup = readSmallFile("/proc/self/cgroup", &buf) orelse return null;
-    var lines = std.mem.tokenizeScalar(u8, self_cgroup, '\n');
-    const rel = while (lines.next()) |line| {
-        if (std.mem.startsWith(u8, line, "0::")) break line[3..];
-    } else return null;
-    var best: ?usize = null;
-    var dir = std.mem.trimEnd(u8, rel, "/");
-    while (true) {
-        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const path = std.fmt.bufPrintSentinel(&path_buf, "/sys/fs/cgroup{s}/memory.max", .{dir}, 0) catch break;
-        var file_buf: [64]u8 = undefined;
-        if (readSmallFile(path, &file_buf)) |text| {
-            const n = std.fmt.parseInt(usize, std.mem.trim(u8, text, " \n"), 10) catch null;
-            if (n) |v| best = @min(best orelse v, v);
-        }
-        if (dir.len == 0) break;
-        dir = dir[0 .. std.mem.lastIndexOfScalar(u8, dir, '/') orelse 0];
-    }
-    return best;
+    return cgroupV2Min("memory.max", parseUsize);
 }
 
 /// How much all TCP connections of the machine can hold together before Linux begins to regulate them: 3/4 of 1/16 of
@@ -369,26 +518,6 @@ fn queryLinuxSysinfo() ?usize {
         return @as(usize, @intCast(info.freeram)) * @as(usize, @intCast(info.mem_unit));
     }
     return null;
-}
-
-fn macosDiscover() usize {
-    const CTL_HW = 6;
-    const HW_MEMSIZE = 24;
-    var memsize: u64 = 0;
-    var len: usize = @sizeOf(u64);
-    var mib = [_]c_int{ CTL_HW, HW_MEMSIZE };
-    const sysctl = struct {
-        extern fn sysctl(name: [*]const c_int, namelen: c_uint, oldp: ?*anyopaque, oldlenp: ?*usize, newp: ?*anyopaque, newlen: usize) callconv(.c) c_int;
-    }.sysctl;
-
-    if (sysctl(&mib, 2, &memsize, &len, null, 0) == 0) {
-        return @intCast(memsize * 5 / 10); // 50% of total physical memory
-    }
-    return 512 * 1024 * 1024;
-}
-
-fn windowsDiscover() usize {
-    return defaultLimit(queryWindowsAvailableMemory(), null);
 }
 
 fn queryWindowsAvailableMemory() ?usize {

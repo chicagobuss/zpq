@@ -10,7 +10,7 @@ const blocking = @import("blocking.zig");
 
 /// Linux's fixed affinity mask capacity. An unrepresentable CPU is reported as unknown, never aliased to CPU 0.
 const cpu_capacity = std.os.linux.CPU_SETSIZE * 8;
-const CpuSet = std.StaticBitSet(cpu_capacity);
+pub const CpuSet = std.StaticBitSet(cpu_capacity);
 
 /// One L2 cache. Without a size it is unknown.
 const L2 = struct {
@@ -77,10 +77,16 @@ fn discover() usize {
         return l2.bytesPerWorker();
     }
     if (comptime builtin.target.os.tag != .linux) return 0;
+    return leastShare(allowedCpus() orelse return 0, Linux.init(), forced);
+}
+
+/// CPUs this process may run on (Linux affinity mask), or null when unavailable.
+pub fn allowedCpus() ?CpuSet {
+    if (comptime builtin.target.os.tag != .linux) return null;
     var mask: std.os.linux.cpu_set_t = undefined;
     // Query the main thread's mask, not an initializing worker's possibly narrower mask.
-    if (std.os.linux.sched_getaffinity(std.os.linux.getpid(), @sizeOf(@TypeOf(mask)), &mask) != 0) return 0;
-    return leastShare(.{ .masks = mask }, Linux.init(), forced);
+    if (std.os.linux.sched_getaffinity(std.os.linux.getpid(), @sizeOf(@TypeOf(mask)), &mask) != 0) return null;
+    return .{ .masks = mask };
 }
 
 /// The smallest share of a worker among the CPUs in `allowed`, by what `machine` says of each cache's first one; zero
@@ -201,7 +207,7 @@ fn cacheLevel(cpu: usize, index: u32) ?u8 {
     return std.fmt.parseInt(u8, cacheFile(cpu, index, "level", &buf) orelse return null, 10) catch null;
 }
 
-fn readFile(path: [:0]const u8, buf: []u8) ?[]const u8 {
+pub fn readFile(path: [:0]const u8, buf: []u8) ?[]const u8 {
     if (builtin.target.os.tag != .linux) return null;
     const fd = std.posix.openat(std.posix.AT.FDCWD, path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0) catch
         return null;
@@ -222,7 +228,7 @@ fn parseSize(text: []const u8) ?usize {
     return std.math.mul(usize, n, scale) catch null;
 }
 
-fn parseCpuList(text: []const u8) ?CpuSet {
+pub fn parseCpuList(text: []const u8) ?CpuSet {
     var out: CpuSet = .empty;
     var parts = std.mem.splitScalar(u8, std.mem.trim(u8, text, " \t\r\n"), ',');
     while (parts.next()) |part| {

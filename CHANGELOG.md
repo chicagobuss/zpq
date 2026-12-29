@@ -43,6 +43,8 @@ Known limits and slowdowns:
 - `ORDER BY ... LIMIT` takes less time and reads less, both locally and from remote storage, when footers show which row groups come first. zpq now stops as soon as no later row group can enter the top N.
 - On Linux, queries reuse freed memory instead of returning it to the OS and reallocating it. In `libzpq`, the new `keep_memory` option sets how much freed memory stays between queries. The default is 256 MiB, or a quarter of `max_memory` if smaller; `0` keeps nothing.
 - Cold disk reads on Linux take less time and read fewer bytes. zpq now tells the kernel about more dictionaries before pages they may rule out, and about payload columns as soon as most pages are needed.
+- Queries that read dictionary-coded columns take a little less CPU time on x86-64 builds with AVX2 and on ARM64.
+- Joins where matching rows cluster inside a mostly unmatched table take a little less CPU time.
 
 ### Remote storage & Lambda
 

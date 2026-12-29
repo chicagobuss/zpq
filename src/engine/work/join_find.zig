@@ -51,9 +51,8 @@ pub const Finder = struct {
     room: []u32 = &.{},
     /// Whose codes those are. A name holds only within a segment: the next arm of a UNION ALL can use it again.
     dictionary: ?struct { segment: u64, id: u64 } = null,
-    /// After a dense block, skip the outline for a growing pause (1, 2, 4, ... up to 63 blocks) and reset it on any
-    /// block that isn't dense. A reader and the join after it can share a finder, and to the join comes only what the
-    /// reader has found. The two want different things.
+    /// Outline pause state per lookup kind (`leftByBits`). A reader and the join after it can share a finder, and to
+    /// the join comes only what the reader has found. The two want different things.
     unhelped: std.EnumArray(KeyIndex.Wants, Pause) = .initFill(.{}),
 
     const Pause = struct { wait: u8 = 0, next: u8 = 0 };
@@ -139,8 +138,8 @@ pub const Finder = struct {
 
     /// Which of these rows have to be looked for in the table. They may be in `hits`. Null if none has to be, and then
     /// none is there. The table is a cache miss for each key once it is large, and the bits are a few to a key, near each other
-    /// for keys that are. Where most rows are there anyway it takes both, so the pause doubles after each dense block up
-    /// to 63 and resets on any block that isn't dense.
+    /// for keys that are. Where most rows are there anyway it takes both, so the pause grows after each dense block
+    /// (1, 3, 7, ..., 63) and resets on any block that isn't dense.
     fn leftByBits(f: *Finder, wants: KeyIndex.Wants, lanes: rows.Lanes, hits: *Hits) ?rows.Lanes {
         const set = if (f.index.outline) |*outline| switch (outline.of) {
             .numbers => |*set| set,
@@ -154,7 +153,7 @@ pub const Finder = struct {
         f.keepByBit(set, lanes, hits);
         if (lanes.each.len >= rows.block / 8) {
             if (hits.len * 4 > lanes.each.len * 3) {
-                pause.next = if (pause.next == 0) 1 else @min(63, pause.next * 2);
+                pause.next = @min(63, pause.next * 2 + 1);
                 pause.wait = pause.next;
             } else {
                 pause.next = 0;
@@ -390,7 +389,7 @@ test "join find: outline pause doubles after dense blocks and resets on a sparse
         const sparse_col: [1]c.Column = .{.{ .data = .{ .int = &sparse } }};
 
         try finder.start(&dense_col, rows.block, 0);
-        for ([_]u8{ 1, 2, 4, 8, 16, 32, 63, 63 }) |expected| {
+        for ([_]u8{ 1, 3, 7, 15, 31, 63, 63 }) |expected| {
             finder.find(.numbers, .of(&lanes), &hits);
             try t.expectEqual(rows.block, hits.len);
             try t.expectEqual(Finder.Pause{ .wait = expected, .next = expected }, finder.unhelped.get(.numbers));

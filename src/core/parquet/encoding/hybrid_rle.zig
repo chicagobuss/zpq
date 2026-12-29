@@ -1001,7 +1001,7 @@ test "packed groups never read past the checked end across guard page at widths 
     if (comptime @import("builtin").os.tag != .linux) return;
     const linux = std.os.linux;
     const posix = std.posix;
-    const page_size: usize = 4096;
+    const page_size: usize = std.heap.pageSize();
     const map = try posix.mmap(
         null,
         page_size * 2,

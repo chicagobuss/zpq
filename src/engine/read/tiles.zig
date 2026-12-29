@@ -460,6 +460,7 @@ pub const Tiles = struct {
             scratch.clear();
             if (plan.counts != .places or had_offered or t.not_counted == prev_not_counted) return null;
         }
+        if (plan.counts != .places) return null;
         return t.countByOffer(scratch, g, file, plan, from, to, cuts);
     }
 

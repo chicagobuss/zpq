@@ -76,8 +76,8 @@ const least_part = 1 << 20;
 const least_requests = 8;
 /// Under a small limit the row groups on their way may take half of it, up to so much, and under a large one a quarter.
 const small_window = 64 << 20;
-/// The same for an attempt whose sizes are fixed. Much less would mean very many requests. Nothing is read ahead there:
-/// how much of that is in at a time would depend on how fast it comes.
+/// The same for the last attempts, whose sizes are fixed. Much less would mean very many requests. Nothing is read
+/// ahead there: how much of that is in at a time would depend on how fast it comes.
 const least_ahead_bytes = 1 << 20;
 /// What several others read is kept, which is quicker. How many more times than once the last attempts may read files
 /// instead.
@@ -624,6 +624,8 @@ const Planner = struct {
     fixed: bool = false,
     /// With `fixed`: whether values have bits all the same.
     fixed_bits: bool = false,
+    /// Whether one with fixed sizes reads ahead all the same. It is followed by one that doesn't.
+    fixed_ahead: bool = false,
     /// Whether an attempt may do as `byValues` says, whether it did, and whether there is too little memory for that.
     splits: bool = false,
     split: bool = false,
@@ -784,6 +786,14 @@ const Planner = struct {
                     @memset(p.again, false);
                     crowded = try p.appendFree(way, settings, ways, attempts);
                     @memcpy(p.again, again);
+                }
+                // Without reading ahead, each page of a file that is far away is a request. One worker with small tiles
+                // can have room for that where the attempts before this one had none.
+                if (sizes == .fixed and usual and p.readsFar()) {
+                    p.fixed_ahead = true;
+                    defer p.fixed_ahead = false;
+                    try ways.append(p.arena, way);
+                    try attempts.append(p.arena, try p.attempt());
                 }
                 // A bit each can take far less memory than sets of the values, or far more if most groups have few. So
                 // with fixed sizes there is one attempt with them first, and all that can be answered without them still
@@ -1880,15 +1890,21 @@ const Planner = struct {
             .source = source.id,
             .pruning = if (p.scan_all) .none else source.pruning,
             .columns = source.columns,
-            .window = if (!p.sourceAt(source.id).remote) .{} else if (p.fixed) .{
+            .window = if (!p.sourceAt(source.id).remote) .{} else if (p.fixed and !p.fixed_ahead) .{
                 .segments = 1,
                 .bytes = least_ahead_bytes,
             } else p.fromAfar(),
         } });
     }
 
-    /// How a source is read that is far away, if its sizes aren't fixed. All connections are busy as long as the memory
-    /// for that is there. The less there is, the smaller the parts.
+    fn readsFar(p: *const Planner) bool {
+        return for (p.bound.sources) |one| {
+            if (one.remote) break true;
+        } else false;
+    }
+
+    /// How a source is read that is far away, unless it's one of the last attempts. All connections are busy as long as
+    /// the memory for that is there. The less there is, the smaller the parts.
     fn fromAfar(p: *const Planner) c.Window {
         const memory = @min(p.peak, p.far.memory);
         const usual = @max(memory / 4, @min(memory / 2, small_window));

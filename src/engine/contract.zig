@@ -422,7 +422,8 @@ pub const Budget = struct {
     peak: usize,
     /// One worker, the least lease for everybody, and no way around a lack of
     /// memory. So what the attempt needs depends on the query and its files,
-    /// and it succeeds at every limit from there on.
+    /// and it succeeds at every limit from there on. One that reads ahead from
+    /// a store may need more, so another without that comes after it.
     fixed: bool = false,
 };
 /// What a reader or a step works with. The driver charges the allocator to one

@@ -73,6 +73,10 @@
   little memory for whole row groups, as on a Lambda. Each column asked for itself; now small ones that lie near each
   other share a request of up to 1 MiB. In our local test, with the memory of a 3 GB Lambda, a `SELECT *` over 1.3 GB
   takes 537 instead of 1,369. With enough memory for whole row groups nothing changes.
+- With little memory, a `SELECT *` over many columns on S3 and other remote storage could take a request for every page,
+  and so many minutes. Now zpq reads ahead there too, with few rows at a time, and holds each dictionary once instead of
+  both compressed and not. In our local test, over 105 columns and 1.3 GB, that takes 1,594 requests instead of 30,581
+  with `--max-memory 64MB`, and 1,784 instead of 30,751 with the memory of a 128 MB Lambda.
 - Files that have to come from disk can take less time and less reading. Linux hears of more dictionaries before the
   pages they may rule out, and of the other columns as soon as it's clear that most of their pages are needed.
 - zpq reads FLOAT and DOUBLE columns in ALP, an encoding for decimals such as prices and measurements that is new in the

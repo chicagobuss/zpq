@@ -2519,6 +2519,7 @@ test "plan: every attempt leads to those with fixed sizes, and only the same rea
             .{ .reason = .proof, .target = 4, .same_rows = true },
             .{ .reason = .capacity, .target = 4, .same_rows = true },
         },
+        &.{.{ .reason = .capacity, .target = 5, .same_rows = true }},
         &.{},
     };
     const both_of_many: []const []const E = &.{
@@ -2543,6 +2544,7 @@ test "plan: every attempt leads to those with fixed sizes, and only the same rea
             .{ .reason = .proof, .target = 3, .same_rows = true },
             .{ .reason = .capacity, .target = 3, .same_rows = true },
         },
+        &.{.{ .reason = .capacity, .target = 4, .same_rows = true }},
         &.{},
     };
     // Where it costs little to read twice, all groups are made only if that takes less. Otherwise their rows are
@@ -2623,6 +2625,7 @@ test "plan: every attempt leads to those with fixed sizes, and only the same rea
         },
         &.{ .{ .reason = .proof, .target = 3 }, .{ .reason = .capacity, .target = 3 } },
         &.{ .{ .reason = .proof, .target = 4, .same_rows = true }, .{ .reason = .capacity, .target = 4, .same_rows = true } },
+        &.{.{ .reason = .capacity, .target = 5, .same_rows = true }},
         &.{},
     };
     const both_limited: []const []const E = &.{
@@ -2639,6 +2642,7 @@ test "plan: every attempt leads to those with fixed sizes, and only the same rea
         },
         &.{ .{ .reason = .proof, .target = 4 }, .{ .reason = .capacity, .target = 4 } },
         &.{ .{ .reason = .proof, .target = 5, .same_rows = true }, .{ .reason = .capacity, .target = 5, .same_rows = true } },
+        &.{.{ .reason = .capacity, .target = 6, .same_rows = true }},
         &.{},
     };
     const twice_both_limited: []const []const E = &.{
@@ -2703,6 +2707,7 @@ test "plan: every attempt leads to those with fixed sizes, and only the same rea
         .{ "SELECT t.a FROM t JOIN dim ON t.a = dim.k ORDER BY t.a", .{ 1, usual }, .{ 1, usual } },
         .{ "SELECT x.b, count(*) FROM t AS x LEFT JOIN dim ON x.a = dim.k GROUP BY 1 ORDER BY 2 DESC LIMIT 5", .{ 2, quick }, .{ 2, quick } },
         .{ "SELECT b, count(*) AS n FROM t GROUP BY b ORDER BY n DESC LIMIT 5", .{ 2, both_of_many }, .{ 4, both_of_many_limited } },
+        // Of a table that is far away, the one before the last still reads ahead.
         .{ "SELECT name, count(*) AS n FROM coded_far GROUP BY name ORDER BY n DESC LIMIT 5", .{ 1, at_once }, .{ 2, at_once_limited } },
         .{ "SELECT other, count(*) AS n FROM coded_far GROUP BY other ORDER BY n DESC LIMIT 5", .{ 2, both }, .{ 3, both_limited } },
         .{ "SELECT name, count(*) AS n FROM coded GROUP BY name ORDER BY n DESC LIMIT 5", .{ 3, twice_both }, .{ 4, twice_both_limited } },
@@ -2738,7 +2743,7 @@ test "plan: every attempt leads to those with fixed sizes, and only the same rea
     };
 }
 
-test "plan: a fixed attempt asks a store for one row group at a time, and as much at every limit" {
+test "plan: the last attempt asks a store for one row group at a time, and as much at every limit" {
     for ([_]?usize{ null, 64 << 10, 1 << 30 }) |memory| for ([_]usize{ 1, 8 }) |workers| {
         var arena: std.heap.ArenaAllocator = .init(t.allocator);
         defer arena.deinit();
@@ -2748,13 +2753,17 @@ test "plan: a fixed attempt asks a store for one row group at a time, and as muc
         const written = try bind.bind(arena.allocator(), &programs, .{ .describe = describe }, "SELECT a FROM far", .{});
         const bound = try joins.ordered(arena.allocator(), &programs, written);
         const plan = try choose.choose(arena.allocator(), &bound, &programs, .{ .workers = workers, .memory = memory });
-        for (plan.attempts) |attempt| {
+        // The one before it has the same small sizes, but reads ahead like the first.
+        const sizes: []const bool = if (workers == 1 and memory == null) &.{false} else &.{ false, true, true };
+        try t.expectEqual(sizes.len, plan.attempts.len);
+        for (plan.attempts, sizes, 0..) |attempt, fixed, i| {
             const window = attempt.steps[0].op.read.window;
-            if (attempt.budget.fixed) {
+            try t.expectEqual(fixed, attempt.budget.fixed);
+            if (i == 2) {
                 try t.expectEqual(c.Window{ .jobs = 0, .segments = 1, .bytes = 1 << 20 }, window);
             } else {
                 try t.expect(window.jobs >= 8 and window.jobs <= 64);
-                try t.expect(window.segments > workers and window.bytes >= 1 << 20);
+                try t.expect(window.segments > attempt.workers and window.bytes >= 1 << 20);
             }
         }
     };

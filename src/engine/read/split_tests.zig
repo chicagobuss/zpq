@@ -632,3 +632,300 @@ test "engine read: worker count changes division, never output bytes" {
         }
     }
 }
+
+const ListGroup = struct { rows: usize, dim: usize };
+
+fn writeWideList(a: A, dir: std.Io.Dir, name: []const u8, codec: schema.CompressionCodec) !void {
+    return writeListGroups(a, dir, name, codec, &.{.{ .rows = 1024, .dim = 1536 }});
+}
+
+fn writeListGroups(
+    a: A,
+    dir: std.Io.Dir,
+    name: []const u8,
+    codec: schema.CompressionCodec,
+    groups: []const ListGroup,
+) !void {
+    const compression = @import("../../core/parquet/compression.zig");
+    var buf: std.ArrayList(u8) = .empty;
+    try buf.appendSlice(a, "PAR1");
+
+    var items: std.ArrayList(schema.SchemaElement) = .empty;
+    try items.append(a, .{
+        .type = null, .type_length = null, .repetition_type = null, .name = "schema",
+        .num_children = 2, .scale = null, .precision = null, .field_id = null,
+    });
+    try items.append(a, .{
+        .type = .INT64, .type_length = null, .repetition_type = .REQUIRED, .name = "id",
+        .num_children = null, .scale = null, .precision = null, .field_id = null,
+    });
+    try items.append(a, .{
+        .type = null, .type_length = null, .repetition_type = .OPTIONAL, .name = "emb",
+        .num_children = 1, .logical_type = .{ .LIST = .{} }, .converted_type = .LIST,
+        .scale = null, .precision = null, .field_id = null,
+    });
+    try items.append(a, .{
+        .type = null, .type_length = null, .repetition_type = .REPEATED, .name = "list",
+        .num_children = 1, .scale = null, .precision = null, .field_id = null,
+    });
+    try items.append(a, .{
+        .type = .FLOAT, .type_length = null, .repetition_type = .REQUIRED, .name = "element",
+        .num_children = null, .scale = null, .precision = null, .field_id = null,
+    });
+
+    var meta: schema.FileMetaData = .{
+        .version = 1, .schema = items, .num_rows = 0, .created_by = null, .row_groups = .empty,
+    };
+    var base_row: usize = 0;
+    for (groups) |grp| {
+        const n_rows = grp.rows;
+        const dim = grp.dim;
+        const total_vals = n_rows * dim;
+        const ids = try a.alloc(i64, n_rows);
+        for (ids, 0..) |*v, i| v.* = @intCast(base_row + i);
+        const id_off: i64 = @intCast(buf.items.len);
+        const id_raw = std.mem.sliceAsBytes(ids);
+        const id_hdr: schema.PageHeader = .{
+            .type = .DATA_PAGE,
+            .uncompressed_page_size = @intCast(id_raw.len),
+            .compressed_page_size = @intCast(id_raw.len),
+            .crc = null,
+            .dictionary_page_header = null,
+            .data_page_header_v2 = null,
+            .data_page_header = .{
+                .num_values = @intCast(n_rows),
+                .encoding = .PLAIN,
+                .definition_level_encoding = .RLE,
+                .repetition_level_encoding = .RLE,
+            },
+        };
+        var id_hw: thrift.Writer = .init(a);
+        try id_hdr.write(&id_hw);
+        try buf.appendSlice(a, id_hw.bytes());
+        try buf.appendSlice(a, id_raw);
+        const id_sz: i64 = @intCast(buf.items.len - @as(usize, @intCast(id_off)));
+
+        // Build 1-page V1 list: rep levels (0, 1*(dim-1)) per row, all-present def levels (RLE=1), PLAIN floats.
+        const n_groups = (total_vals + 7) / 8;
+        var rep_stream: std.ArrayList(u8) = .empty;
+        var hdr_u = (n_groups << 1) | 1;
+        while (true) {
+            const b: u8 = @intCast(hdr_u & 0x7f);
+            hdr_u >>= 7;
+            try rep_stream.append(a, if (hdr_u != 0) b | 0x80 else b);
+            if (hdr_u == 0) break;
+        }
+        const packed_rep = try a.alloc(u8, n_groups);
+        @memset(packed_rep, 0xff);
+        for (0..n_rows) |r_i| {
+            const bit = r_i * dim;
+            packed_rep[bit / 8] &= ~(@as(u8, 1) << @intCast(bit % 8));
+        }
+        try rep_stream.appendSlice(a, packed_rep);
+        var def_stream: std.ArrayList(u8) = .empty;
+        var def_u = total_vals << 1;
+        while (true) {
+            const b: u8 = @intCast(def_u & 0x7f);
+            def_u >>= 7;
+            try def_stream.append(a, if (def_u != 0) b | 0x80 else b);
+            if (def_u == 0) break;
+        }
+        try def_stream.append(a, 2);
+
+        const floats = try a.alloc(f32, total_vals);
+        for (0..n_rows) |r_i| {
+            for (0..dim) |d_i| {
+                floats[r_i * dim + d_i] = @floatFromInt((((base_row + r_i) * 7 + d_i) % 13) + 1);
+            }
+        }
+        var payload: std.ArrayList(u8) = .empty;
+        var len_le: [4]u8 = undefined;
+        std.mem.writeInt(u32, &len_le, @intCast(rep_stream.items.len), .little);
+        try payload.appendSlice(a, &len_le);
+        try payload.appendSlice(a, rep_stream.items);
+        std.mem.writeInt(u32, &len_le, @intCast(def_stream.items.len), .little);
+        try payload.appendSlice(a, &len_le);
+        try payload.appendSlice(a, def_stream.items);
+        try payload.appendSlice(a, std.mem.sliceAsBytes(floats));
+        const stored = try compression.compress(a, payload.items, codec);
+
+        const emb_off: i64 = @intCast(buf.items.len);
+        const emb_hdr: schema.PageHeader = .{
+            .type = .DATA_PAGE,
+            .uncompressed_page_size = @intCast(payload.items.len),
+            .compressed_page_size = @intCast(stored.len),
+            .crc = null,
+            .dictionary_page_header = null,
+            .data_page_header_v2 = null,
+            .data_page_header = .{
+                .num_values = @intCast(total_vals),
+                .encoding = .PLAIN,
+                .definition_level_encoding = .RLE,
+                .repetition_level_encoding = .RLE,
+            },
+        };
+        var emb_hw: thrift.Writer = .init(a);
+        try emb_hdr.write(&emb_hw);
+        try buf.appendSlice(a, emb_hw.bytes());
+        try buf.appendSlice(a, stored);
+        const emb_sz: i64 = @intCast(buf.items.len - @as(usize, @intCast(emb_off)));
+
+        var c0: schema.ColumnMetaData = .{
+            .type = .INT64, .encodings = .empty, .path_in_schema = .empty, .codec = .UNCOMPRESSED,
+            .num_values = @intCast(n_rows), .total_uncompressed_size = id_sz, .total_compressed_size = id_sz,
+            .data_page_offset = id_off, .index_page_offset = null, .dictionary_page_offset = null, .leaf = .of(0),
+        };
+        try c0.path_in_schema.append(a, "id");
+        var c1: schema.ColumnMetaData = .{
+            .type = .FLOAT, .encodings = .empty, .path_in_schema = .empty, .codec = codec,
+            .num_values = @intCast(total_vals),
+            .total_uncompressed_size = @intCast(emb_hw.bytes().len + payload.items.len),
+            .total_compressed_size = emb_sz,
+            .data_page_offset = emb_off, .index_page_offset = null, .dictionary_page_offset = null, .leaf = .of(1),
+        };
+        try c1.path_in_schema.appendSlice(a, &.{ "emb", "list", "element" });
+        var rg: schema.RowGroup = .{
+            .columns = .empty,
+            .total_byte_size = id_sz + c1.total_uncompressed_size,
+            .num_rows = @intCast(n_rows),
+        };
+        try rg.columns.append(a, .{ .file_path = null, .file_offset = id_off, .meta_data = c0 });
+        try rg.columns.append(a, .{ .file_path = null, .file_offset = emb_off, .meta_data = c1 });
+        try meta.row_groups.append(a, rg);
+        base_row += n_rows;
+    }
+    meta.num_rows = @intCast(base_row);
+    var fw: thrift.Writer = .init(a);
+    try meta.write(&fw);
+    try buf.appendSlice(a, fw.bytes());
+    var len_le: [4]u8 = undefined;
+    std.mem.writeInt(u32, &len_le, @intCast(fw.bytes().len), .little);
+    try buf.appendSlice(a, &len_le);
+    try buf.appendSlice(a, "PAR1");
+    try dir.writeFile(io, .{ .sub_path = name, .data = buf.items });
+}
+
+test "engine read: wide list under 32768 rows divides when uncompressed plain, not when compressed or unread" {
+    var folder: Folder = undefined;
+    try folder.init();
+    defer folder.deinit();
+    const a = folder.arena.allocator();
+    try writeWideList(a, folder.tmp.dir, "plain.parquet", .UNCOMPRESSED);
+    try writeWideList(a, folder.tmp.dir, "snappy.parquet", .SNAPPY);
+    const list_q = try folder.with(
+        "SELECT id, cosine_distance(emb, (SELECT emb FROM $ WHERE id = 0)) AS d FROM $ ORDER BY d, id LIMIT 5",
+        "plain.parquet",
+    );
+    const raw_q = try folder.with(
+        "SELECT id, emb FROM $ WHERE id IN (0, 255, 256, 512, 1023) ORDER BY id",
+        "plain.parquet",
+    );
+    const id_q = try folder.with("SELECT id FROM $ ORDER BY id LIMIT 5", "plain.parquet");
+    const snappy_q = try folder.with(
+        "SELECT id, cosine_distance(emb, (SELECT emb FROM $ WHERE id = 0)) AS d FROM $ ORDER BY d, id LIMIT 5",
+        "snappy.parquet",
+    );
+    defer split.absent = false;
+    for ([_][]const u8{ list_q, raw_q }) |sql| {
+        const want = try answer(a, sql, .{ .workers = 1 }, null);
+        try t.expectEqual(null, want.failed);
+        for ([_]bool{ false, true }) |abs| {
+            split.absent = abs;
+            const got = try answer(a, sql, .{ .workers = 4, .all_workers = true }, 1 << 20);
+            try t.expectEqual(null, got.failed);
+            try t.expect(got.divided > 0);
+            try t.expectEqualStrings(want.text, got.text);
+        }
+    }
+    split.absent = false;
+    const id_got = try answer(a, id_q, .{ .workers = 4, .all_workers = true }, 1 << 20);
+    try t.expectEqual(null, id_got.failed);
+    try t.expectEqual(0, id_got.divided);
+    const sn_want = try answer(a, snappy_q, .{ .workers = 1 }, null);
+    const sn_got = try answer(a, snappy_q, .{ .workers = 4, .all_workers = true }, 1 << 20);
+    try t.expectEqual(null, sn_got.failed);
+    try t.expectEqual(0, sn_got.divided);
+    try t.expectEqualStrings(sn_want.text, sn_got.text);
+}
+
+test "engine read: bogus footer row count on wide list caps split allocation and fails ShortDecode" {
+    const metadata = @import("../../core/parquet/metadata.zig");
+    var folder: Folder = undefined;
+    try folder.init();
+    defer folder.deinit();
+    const a = folder.arena.allocator();
+    try writeWideList(a, folder.tmp.dir, "plain.parquet", .UNCOMPRESSED);
+    const raw = try folder.tmp.dir.readFileAlloc(io, "plain.parquet", a, .unlimited);
+    var meta = try metadata.open(a, raw);
+    const fake_rows: i64 = 1_000_000_000_000;
+    meta.num_rows = fake_rows;
+    for (meta.row_groups.items) |*group| {
+        group.num_rows = fake_rows;
+        group.columns.items[0].meta_data.?.num_values = fake_rows;
+        group.columns.items[1].meta_data.?.num_values = fake_rows;
+        group.columns.items[1].meta_data.?.total_uncompressed_size = 1_000_000_000_000_000;
+    }
+    var out_meta: thrift.Writer = .init(a);
+    try meta.write(&out_meta);
+    const kept = raw[0 .. raw.len - 8 - std.mem.readInt(u32, raw[raw.len - 8 ..][0..4], .little)];
+    var len_buf: [4]u8 = undefined;
+    std.mem.writeInt(u32, &len_buf, @intCast(out_meta.bytes().len), .little);
+    const data = try std.mem.concat(a, u8, &.{ kept, out_meta.bytes(), &len_buf, "PAR1" });
+    try folder.tmp.dir.writeFile(io, .{ .sub_path = "fake.parquet", .data = data });
+    const sql = try folder.with(
+        "SELECT id, cosine_distance(emb, (SELECT emb FROM $ WHERE id = 0)) AS d FROM $ ORDER BY d LIMIT 3",
+        "fake.parquet",
+    );
+    var q: query.Query = undefined;
+    try q.init(t.allocator, sql, .{ .workers = 4, .all_workers = true, .memory = 64 << 20 }, null, null);
+    defer q.deinit();
+    var out: std.Io.Writer.Allocating = .init(a);
+    var sink = query.jsonl.Sink.init(q.schema(), &out.writer, null);
+    try t.expectError(error.ShortDecode, q.run(t.allocator, sink.sink()));
+    try t.expect(q.held.peak.load(.monotonic) <= 32 << 20);
+}
+
+test "engine read: one wide list row group does not shrink tiles of short list row groups" {
+    var folder: Folder = undefined;
+    try folder.init();
+    defer folder.deinit();
+    const a = folder.arena.allocator();
+    const cases = [_]struct { name: []const u8, groups: []const ListGroup, lens: []const usize }{
+        .{
+            .name = "wide_first.parquet",
+            .groups = &.{ .{ .rows = 2, .dim = 600_000 }, .{ .rows = 4096, .dim = 4 } },
+            .lens = &.{ 1, 1, 4096 },
+        },
+        .{
+            .name = "short_first.parquet",
+            .groups = &.{ .{ .rows = 4096, .dim = 4 }, .{ .rows = 2, .dim = 600_000 } },
+            .lens = &.{ 4096, 1, 1 },
+        },
+    };
+    for (cases) |c| {
+        try writeListGroups(a, folder.tmp.dir, c.name, .UNCOMPRESSED, c.groups);
+        const path = try std.fs.path.join(a, &.{ folder.path, c.name });
+        const plan: C.ReadPlan = .{ .source = .of(0), .columns = &.{ .of(0), .of(1) } };
+        const src: C.Source = .{ .name = path, .schema = &.{}, .paths = &.{path} };
+        const lease: C.Lease = .{ .allocator = t.allocator, .bytes = 1 << 30 };
+        const r = try read.open(null, lease, src, plan, 1, &.{}, none, .{});
+        defer r.deinit();
+        defer r.close();
+        var got_lens: std.ArrayList(usize) = .empty;
+        var seg: usize = 0;
+        while (try r.segment(0, seg)) : (seg += 1) {
+            while (try r.nextTile(0, .{})) |came| try got_lens.append(a, came.offer.tile.len);
+        }
+        try t.expectEqualSlices(usize, c.lens, got_lens.items);
+
+        const sql = try folder.with(
+            "SELECT id, inner_product(emb, emb) AS d FROM $ ORDER BY d DESC, id LIMIT 5",
+            c.name,
+        );
+        const want = try answer(a, sql, .{ .workers = 1 }, null);
+        try t.expectEqual(null, want.failed);
+        const got = try answer(a, sql, .{ .workers = 4, .all_workers = true }, 1 << 20);
+        try t.expectEqual(null, got.failed);
+        try t.expectEqualStrings(want.text, got.text);
+    }
+}

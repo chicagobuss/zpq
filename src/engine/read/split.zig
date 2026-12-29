@@ -11,6 +11,7 @@
 //! be a wait for each chunk of the file, one after the other, so the disk is asked for all of them first.
 const std = @import("std");
 const C = @import("../contract.zig");
+const schema = @import("../../core/schema.zig");
 const parquet = @import("parquet.zig");
 const Page = @import("feed.zig").Page;
 const Coming = @import("readahead.zig");
@@ -42,6 +43,8 @@ const grid = C.Lease.most_rows;
 /// Most grid blocks a row group may allocate work tables for (262,144 × 16,384 = 4.29 billion rows, 2 MiB per list).
 /// Larger claims stay undivided so a damaged footer can't allocate gigabytes before a reader checks the pages.
 const max_blocks = 1 << 18;
+/// Target uncompressed bytes per tile and split step for repeated (list) columns.
+const tile_bytes: u64 = 2 << 20;
 /// What is done twice may be one part in so many of what is done.
 const share = 4;
 /// To read and use a value is about as much work as to unpack so many bytes.
@@ -93,20 +96,37 @@ pub fn work(g: parquet.RowGroup, plan: C.ReadPlan) u64 {
     return n;
 }
 
-/// The most parts that `rows` rows can be divided into.
-pub fn most(rows: usize) usize {
-    return @max(1, std.math.divCeil(usize, rows, grid) catch unreachable);
+/// Tile and split grid in rows: `grid` for ordinary columns, and a power of two targeting `tile_bytes` for lists.
+pub fn gridFor(has_list: bool, rows: usize, unpacked: u64) usize {
+    if (!has_list or rows == 0 or unpacked == 0) return grid;
+    const target = std.math.cast(usize, @max(1, tile_bytes / @max(1, unpacked / rows))) orelse return grid;
+    return if (target >= grid) grid else @as(usize, 1) << @intCast(std.math.log2_int(usize, target));
 }
 
-/// Grid blocks for a row group of `rows` rows, or null if the claim is too large to divide.
-fn blocksOf(rows: usize) ?usize {
-    const n = most(rows);
+/// Whether `plan` actually reads any repeated (list) column of `meta`.
+pub fn readsList(plan: C.ReadPlan, meta: *const schema.FileMetaData) bool {
+    for (plan.columns) |slot| {
+        const own = slot.physical() orelse continue;
+        if (std.mem.indexOfScalar(C.ColumnId, plan.unread, own.id) != null) continue;
+        if (meta.storedLevels(.of(own.id.index()))) |lv| if (lv.max_rep > 0) return true;
+    }
+    return false;
+}
+
+/// The most parts that `rows` rows can be divided into.
+pub fn most(rows: usize, step: usize) usize {
+    return @max(1, std.math.divCeil(usize, rows, step) catch std.math.maxInt(usize));
+}
+
+/// Grid blocks for a row group of `rows` rows at `step`, or null if the claim is too large to divide.
+fn blocksOf(rows: usize, step: usize) ?usize {
+    const n = most(rows, step);
     return if (n <= max_blocks) n else null;
 }
 
 /// Whether so many rows can be divided at all.
-pub fn isLarge(rows: usize) bool {
-    return rows >= 2 * grid;
+pub fn isLarge(rows: usize, step: usize) bool {
+    return rows >= 2 * step;
 }
 
 /// The least work in a part, if the row groups of the read have `all` and `workers` share them.
@@ -142,38 +162,48 @@ pub fn starts(
     mapped: ?Mapped,
     plan: C.ReadPlan,
     each: u64,
+    step: usize,
 ) error{OutOfMemory}![]const usize {
     const rows = g.segment.rows;
     const all = work(g, plan);
-    if (!isLarge(rows) or all < 2 * each) return &.{};
-    const blocks = blocksOf(rows) orelse return &.{};
-    // What has to be unpacked again to begin with a row, for each multiple of `grid`.
+    if (!isLarge(rows, step) or all < 2 * each) return &.{};
+    const blocks = blocksOf(rows, step) orelse return &.{};
+    // What has to be unpacked again to begin with a row, for each multiple of `step`.
     const again = try brief.alloc(u64, blocks);
     defer brief.free(again);
     @memset(again, 0);
     for (0..plan.columns.len) |i| {
         const span = (g.chunk(plan, i, bytes.len) catch return &.{}) orelse continue;
-        const there = !(testing and absent) and
-            (mapped == null or Coming.here(mapped.?, span.start, span.start + span.len));
-        walk(bytes[span.start..][0..span.len], rows, again, there) catch return &.{};
+        const cm = &g.rg.columns.items[plan.columns[i].physical().?.id.index()].meta_data.?;
+        const list = if ((g.meta.storedLevels(cm.leaf) orelse return &.{}).max_rep > 0) cm else null;
+        const there = !(testing and absent) and (mapped == null or if (list == null)
+            Coming.here(mapped.?, span.start, span.start + span.len)
+        else
+            Some.isHere(mapped.?, span));
+        walk(bytes[span.start..][0..span.len], rows, step, again, there, list) catch return &.{};
     }
     var out: std.ArrayList(usize) = .empty;
-    const size: Size = .{ .rows = rows, .work = all };
+    const size: Size = .{ .rows = rows, .work = all, .step = step };
     var from: usize = 0;
+    var rem: usize = if (step < grid) @min(rows / step, std.math.cast(usize, all / each) orelse rows / step) else 0;
     while (true) {
-        const n = size.rowsOf(each, if (from == 0) 0 else again[from / grid]);
+        const min_n = size.rowsOf(each, if (from == 0) 0 else again[from / step]);
+        const avg = if (rem > 1) (rows - from) / rem else 0;
+        const n = if (rem > 1 and min_n <= avg + step) @max(step, (avg + step / 2) / step * step) else min_n;
         if (n >= rows - from) break;
         // Of the next few places the one that costs least, or else the first one after them that isn't too dear.
         const near = from + n + n / 2;
         var best: ?usize = null;
         var to = from + n;
-        while (to < rows) : (to += grid) {
+        while (to < rows) : (to += step) {
             if (to > near and best != null) break;
-            if (size.rowsOf(each, again[to / grid]) > rows - to) continue;
-            if (best == null or again[to / grid] < again[best.? / grid]) best = to;
+            const pad: usize = if (rem > 1 and share *| again[to / step] <= each) step else 0;
+            if (size.rowsOf(each, again[to / step]) > rows - to + pad) continue;
+            if (best == null or again[to / step] < again[best.? / step]) best = to;
         }
         from = best orelse break;
         try out.append(a, from);
+        if (rem > 0) rem -= 1;
     }
     return out.items;
 }
@@ -181,39 +211,55 @@ pub fn starts(
 const Size = struct {
     rows: usize,
     work: u64,
+    step: usize = grid,
 
-    /// How many rows a part has at least, if it begins with unpacking `again` bytes: a multiple of `grid`.
+    /// How many rows a part has at least, if it begins with unpacking `again` bytes: a multiple of `step`.
     fn rowsOf(s: Size, each: u64, again: u64) usize {
         const bytes: u128 = @max(each, share *| again);
         const n = std.math.lossyCast(usize, bytes * s.rows / s.work);
-        return std.mem.alignForward(usize, @min(@max(n, 1), s.rows), grid);
+        return std.mem.alignForward(usize, @min(@max(n, 1), s.rows), s.step);
     }
 };
 
 /// Add what a column's chunk costs again at each of the places. Without `all` only its first page of values is looked at.
-fn walk(chunk: []const u8, rows: usize, again: []u64, all: bool) !void {
+fn walk(chunk: []const u8, rows: usize, step: usize, again: []u64, all: bool, cm: ?*const schema.ColumnMetaData) !void {
     var rest = chunk;
     var row: usize = 0;
     var dictionary: u64 = 0;
-    while (row < rows) {
+    var slow: u64 = 0;
+    var max_slow: u64 = 0;
+    while (if (cm != null) rest.len > 0 else row < rows) {
         const page = try Page.read(rest);
-        if (page.size > rest.len or page.rows > rows - row) return error.BadPageHeader;
+        if (page.size == 0 or page.size > rest.len) return error.BadPageHeader;
         rest = rest[page.size..];
         if (page.dictionary) {
             dictionary = page.unpacked;
             continue;
         }
+        if (cm) |l| {
+            if (l.codec != .UNCOMPRESSED or !page.raw) {
+                slow +|= page.unpacked;
+                max_slow = @max(max_slow, page.unpacked);
+            }
+            if (!all) break;
+            continue;
+        }
+        if (page.rows > rows - row) return error.BadPageHeader;
         if (!all and page.rows > 0) {
             for (again, 0..) |*one, i| {
-                if (i * grid % page.rows != 0) one.* +|= page.unpacked;
+                if (i * step % page.rows != 0) one.* +|= page.unpacked;
             }
             break;
         }
         const end = row + page.rows;
-        var at = std.mem.alignForward(usize, row + 1, grid);
-        while (at < end) : (at += grid) again[at / grid] +|= page.unpacked;
+        var at = std.mem.alignForward(usize, row + 1, step);
+        while (at < end) : (at += step) again[at / step] +|= page.unpacked;
         row = end;
     }
+    if (cm) |l| if (slow > 0) for (again[1..], 1..) |*one, i| {
+        const est = if (all) slow else std.math.lossyCast(u64, l.total_uncompressed_size);
+        one.* +|= @max(max_slow, @as(u64, @intCast(@as(u128, est) * (i * step) / rows)));
+    };
     for (again) |*one| one.* +|= dictionary;
 }
 
@@ -236,7 +282,8 @@ pub const Some = struct {
         places: []const i64,
         before: i64,
     ) error{OutOfMemory}!?Some {
-        const n = blocksOf(g.segment.rows) orelse return null;
+        if (readsList(plan, g.meta)) return null;
+        const n = blocksOf(g.segment.rows, grid) orelse return null;
         const s: Some = .{ .begun = try a.alloc(u64, n), .again = try a.alloc(u64, n) };
         @memset(s.begun, 0);
         @memset(s.again, 0);
@@ -355,12 +402,16 @@ test "engine read: a part has at least its work, and more if much is unpacked ag
 }
 
 test "engine read: how many parts there can be" {
-    try t.expectEqual(1, most(0));
-    try t.expectEqual(1, most(grid));
-    try t.expectEqual(2, most(grid + 1));
-    try t.expectEqual(@as(?usize, max_blocks), blocksOf(max_blocks * grid));
-    try t.expectEqual(@as(?usize, null), blocksOf(max_blocks * grid + 1));
-    try t.expectEqual(@as(?usize, null), blocksOf(1 << 53));
+    try t.expectEqual(1, most(0, grid));
+    try t.expectEqual(1, most(grid, grid));
+    try t.expectEqual(2, most(grid + 1, grid));
+    try t.expectEqual(@as(?usize, max_blocks), blocksOf(max_blocks * grid, grid));
+    try t.expectEqual(@as(?usize, null), blocksOf(max_blocks * grid + 1, grid));
+    try t.expectEqual(@as(?usize, null), blocksOf(1 << 53, grid));
+    try t.expectEqual(@as(?usize, max_blocks), blocksOf(max_blocks * 256, 256));
+    try t.expectEqual(@as(?usize, null), blocksOf(max_blocks * 256 + 1, 256));
+    try t.expectEqual(@as(?usize, null), blocksOf(max_blocks + 1, 1));
+    try t.expectEqual(@as(?usize, null), blocksOf(1 << 53, 1));
     const eq = struct {
         fn ok(workers: usize, groups: usize) !bool {
             const w = try t.allocator.alloc(u64, groups);
@@ -386,4 +437,97 @@ test "engine read: how many parts there can be" {
     try t.expect(!try enough(16, &uneven, t.allocator));
     try t.expect(!try enough(16, uneven[176..], t.allocator));
     try t.expect(!try enough(16, uneven[169..], t.allocator));
+}
+
+test "engine read: gridFor and walkList size list work by bytes" {
+    try t.expectEqual(grid, gridFor(false, 31_747, 196 << 20));
+    try t.expectEqual(grid, gridFor(true, 0, 196 << 20));
+    try t.expectEqual(grid, gridFor(true, 31_747, 0));
+    try t.expectEqual(grid, gridFor(true, 10_000, 1 << 20)); // ~100 B/row stays on default grid
+    try t.expectEqual(@as(usize, 256), gridFor(true, 31_747, 196 << 20)); // ~6 KiB/row
+    try t.expectEqual(@as(usize, 1024), gridFor(true, 200_000, 320 << 20)); // ~1.6 KiB/row
+    try t.expectEqual(@as(usize, 1), gridFor(true, 2, 16 << 20)); // > 2 MiB/row clamps to 1
+
+    const mk = struct {
+        fn push(out: *std.ArrayList(u8), a: A, ty: schema.PageType, enc: schema.Encoding, unp: i32, cmp: i32) !void {
+            const h: schema.PageHeader = .{
+                .type = ty,
+                .uncompressed_page_size = unp,
+                .compressed_page_size = cmp,
+                .crc = null,
+                .dictionary_page_header = if (ty == .DICTIONARY_PAGE)
+                    .{ .num_values = 4, .encoding = .PLAIN, .is_sorted = null }
+                else
+                    null,
+                .data_page_header = if (ty == .DATA_PAGE) .{
+                    .num_values = 100,
+                    .encoding = enc,
+                    .definition_level_encoding = .RLE,
+                    .repetition_level_encoding = .RLE,
+                } else null,
+                .data_page_header_v2 = null,
+            };
+            const thrift = @import("../../core/thrift.zig");
+            var w: thrift.Writer = .init(a);
+            defer w.deinit();
+            try h.write(&w);
+            try out.appendSlice(a, w.buffer.items);
+            try out.appendNTimes(a, 0, @intCast(cmp));
+        }
+    }.push;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const cm = struct {
+        fn of(codec: schema.CompressionCodec, unp: i64) schema.ColumnMetaData {
+            return .{
+                .type = .FLOAT,
+                .encodings = .empty,
+                .path_in_schema = .empty,
+                .codec = codec,
+                .num_values = 0,
+                .total_uncompressed_size = unp,
+                .total_compressed_size = unp,
+                .data_page_offset = 0,
+                .index_page_offset = null,
+                .dictionary_page_offset = null,
+            };
+        }
+    }.of;
+
+    // Uncompressed PLAIN list charges 0 again.
+    var plain: std.ArrayList(u8) = .empty;
+    try mk(&plain, a, .DATA_PAGE, .PLAIN, 1000, 1000);
+    var again: [4]u64 = @splat(0);
+    const plain_cm = cm(.UNCOMPRESSED, 1000);
+    try walk(plain.items, 1024, 256, &again, true, &plain_cm);
+    try t.expectEqualSlices(u64, &.{ 0, 0, 0, 0 }, &again);
+
+    // Dict + one RLE_DICTIONARY page + PLAIN pages charges dict + only that slow page.
+    var mixed: std.ArrayList(u8) = .empty;
+    try mk(&mixed, a, .DICTIONARY_PAGE, .PLAIN, 100, 100);
+    try mk(&mixed, a, .DATA_PAGE, .RLE_DICTIONARY, 200, 200);
+    try mk(&mixed, a, .DATA_PAGE, .PLAIN, 1000, 1000);
+    again = @splat(0);
+    const mixed_cm = cm(.UNCOMPRESSED, 1200);
+    try walk(mixed.items, 1024, 256, &again, true, &mixed_cm);
+    try t.expectEqualSlices(u64, &.{ 100, 300, 300, 300 }, &again);
+
+    // Compressed 1-page charges max_slow (1000) across interior split points.
+    again = @splat(0);
+    const snappy_cm = cm(.SNAPPY, 1000);
+    try walk(plain.items, 1024, 256, &again, true, &snappy_cm);
+    try t.expectEqualSlices(u64, &.{ 0, 1000, 1000, 1000 }, &again);
+
+    // Non-PLAIN encoding when !all falls back to total_unpacked prefix.
+    again = @splat(0);
+    try walk(mixed.items, 1024, 256, &again, false, &mixed_cm);
+    try t.expectEqualSlices(u64, &.{ 100, 400, 700, 1000 }, &again);
+
+    // Damaged header size returns BadPageHeader.
+    var bad: std.ArrayList(u8) = .empty;
+    try mk(&bad, a, .DATA_PAGE, .PLAIN, 50, 50);
+    const bad_cm = cm(.UNCOMPRESSED, 50);
+    try t.expectError(error.BadPageHeader, walk(bad.items[0 .. bad.items.len - 1], 1024, 256, &again, true, &bad_cm));
 }

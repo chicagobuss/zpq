@@ -486,8 +486,9 @@ pub const Page = struct {
     dictionary: bool,
     /// How many a dictionary has.
     entries: usize,
-    /// Its values are there themselves, not as codes.
+    /// Its values are there themselves, not as codes; `raw` is strictly PLAIN.
     plain: bool,
+    raw: bool,
     /// It has a value for each row, as every page of a flat column does. Only V2 says how many it has of both.
     flat: bool,
 
@@ -520,6 +521,7 @@ pub const Page = struct {
             .dictionary = h.type == .DICTIONARY_PAGE,
             .entries = if (h.dictionary_page_header) |x| std.math.cast(usize, x.num_values) orelse 0 else 0,
             .plain = if (encoding) |e| e != .RLE_DICTIONARY and e != .PLAIN_DICTIONARY else false,
+            .raw = if (encoding) |e| e == .PLAIN else false,
             .flat = if (h.data_page_header_v2) |v2| v2.num_values == v2.num_rows else true,
         };
     }

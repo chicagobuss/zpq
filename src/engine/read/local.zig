@@ -621,7 +621,16 @@ const Local = struct {
         if (p.file.backing != .mapped or w.segment.rows == 0 or r.plan.mode == .raw) return;
         switch (p.format) {
             .parquet => |*g| {
-                if (g.part) |part| if (part.all.open.fetchSub(1, .acq_rel) != 1) return;
+                if (g.part) |part| {
+                    const last = part.all.open.fetchSub(1, .acq_rel) == 1;
+                    const rows = w.group.segment.rows;
+                    for (w.group.spans) |s| if (s.len >= 32 << 20) {
+                        const a = s.start + @as(usize, @intCast(@as(u128, s.len) * part.from / rows));
+                        const b = s.start + @as(usize, @intCast(@as(u128, s.len) * (part.to orelse rows) / rows));
+                        Coming.over(p.file.backing.mapped, &.{.{ .start = a, .len = b - a }});
+                    } else if (last) Coming.over(p.file.backing.mapped, &.{s});
+                    return;
+                }
                 Coming.over(p.file.backing.mapped, w.group.spans);
             },
             .csv => |lines| {
@@ -713,6 +722,7 @@ const Local = struct {
         const wanted: ?[]const i64 = for (r.cuts) |cut| {
             if (cut == .positions) break cut.positions;
         } else null;
+        var any_list = false;
         {
             var weights: std.ArrayList(u64) = .empty;
             defer weights.deinit(brief);
@@ -724,11 +734,13 @@ const Local = struct {
                 };
                 if (p.nothing) continue;
                 const rows = g.rows() catch return;
-                if (split.isLarge(rows)) any_large = true;
+                const grp = g.footer.kept.groups[g.at];
+                const is_list = split.readsList(r.plan, g.footer.meta);
+                if (is_list) any_list = true;
+                if (split.isLarge(rows, r.gridOf(&g) catch return)) any_large = true;
                 const weight: u64 = if (wanted) |want|
                     if (g.first) |first| segments.theirs(want, first, rows).len else rows
-                else
-                    rows;
+                else if (is_list and g.part == null and grp.kept_unpacked > 0) grp.kept_unpacked else rows;
                 try weights.append(brief, weight);
             }
             if (!any_large or try split.enough(workers, weights.items, brief)) return;
@@ -745,7 +757,7 @@ const Local = struct {
         const whole = wanted == null and (r.plan.counts != .none or r.plan.which != .none) and workers <= r.pieces.len;
         var all: u64 = 0;
         for (r.pieces) |*p| {
-            const own = largeOf(p) orelse continue;
+            const own = r.largeOf(p) orelse continue;
             _ = group_arena.reset(.free_all);
             const g = r.groupOf(group_arena.allocator(), p, own) catch |err|
                 return if (err == error.OutOfMemory) error.OutOfMemory;
@@ -757,7 +769,7 @@ const Local = struct {
         if (wanted) |rows| {
             all = 0;
             for (r.pieces, some) |*p, *one| {
-                const own = largeOf(p) orelse continue;
+                const own = r.largeOf(p) orelse continue;
                 _ = group_arena.reset(.free_all);
                 const g = r.groupOf(group_arena.allocator(), p, own) catch |err|
                     return if (err == error.OutOfMemory) error.OutOfMemory;
@@ -768,11 +780,11 @@ const Local = struct {
             }
         }
         if (all == 0) return;
-        const each = split.least(all, workers);
+        const each = if (any_list) @max(split.least(0, workers), all / workers) else split.least(all, workers);
         var pieces: std.ArrayList(Piece) = .empty;
         var before: std.ArrayList(u64) = .empty;
         for (r.pieces, 0..) |*p, nth| {
-            const large = largeOf(p) orelse {
+            const large = r.largeOf(p) orelse {
                 var one = p.*;
                 one.n = pieces.items.len;
                 try pieces.append(a, one);
@@ -789,7 +801,8 @@ const Local = struct {
                 // Whoever has all of it looks for a NaN once.
                 if (r.plan.pruning == .full and nans.mayRuleOut(g.segment, r.cuts)) break :starts &.{};
                 if (whole and tiles.Tiles.inDictionaries(g, r.plan)) break :starts &.{};
-                break :starts try split.starts(a, brief, g, p.file.backing.slice(), mappedOf(p), r.plan, each);
+                const step = r.gridOf(large) catch break :starts &.{};
+                break :starts try split.starts(a, brief, g, p.file.backing.slice(), mappedOf(p), r.plan, each, step);
             };
             if (cap) |end| {
                 var k = starts.len;
@@ -882,10 +895,15 @@ const Local = struct {
     fn mappedOf(p: *const Piece) ?fs.Mapped {
         return if (p.file.backing == .mapped) p.file.backing.mapped else null;
     }
+    fn gridOf(r: *const Local, g: *const Piece.Group) !usize {
+        const grp = g.footer.kept.groups[g.at];
+        return split.gridFor(split.readsList(r.plan, g.footer.meta), try grp.count(), grp.kept_unpacked);
+    }
     /// The row group of a piece that may be worth dividing.
-    fn largeOf(p: *const Piece) ?*const Piece.Group {
+    fn largeOf(r: *const Local, p: *const Piece) ?*const Piece.Group {
         return switch (p.format) {
-            .parquet => |*g| if (!p.nothing and split.isLarge(g.rows() catch return null)) g else null,
+            .parquet => |*g| if (!p.nothing and
+                split.isLarge(g.rows() catch return null, r.gridOf(g) catch return null)) g else null,
             .csv => null,
         };
     }

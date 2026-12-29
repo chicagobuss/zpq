@@ -36,6 +36,7 @@ pub fn learn(ctx: ?*anyopaque, a: A, brief: A, source: C.Source, columns: []cons
     var rows: ?u64 = 0;
     var segments: u64 = 0;
     var pieces: u64 = 0;
+    const has_list = for (ids) |id| if (source.schema[id].meaning == .float_list) break true else {} else false;
     const kept = if (source.remote) (try files[0].afar()).kept else null;
     const wanted = if (kept != null) try missing(brief, source, files) else &.{};
     defer brief.free(wanted);
@@ -73,7 +74,9 @@ pub fn learn(ctx: ?*anyopaque, a: A, brief: A, source: C.Source, columns: []cons
         }
         for (entries.groups) |group| rows = std.math.add(u64, rows orelse break, try group.count()) catch null;
         segments += entries.groups.len;
-        for (entries.groups) |group| pieces +|= split.most(try group.count());
+        for (entries.groups) |group| {
+            pieces +|= split.most(try group.count(), split.gridFor(has_list, try group.count(), group.kept_unpacked));
+        }
     }
     early.deinit(brief);
     const own = try a.create(snapshot.Snapshot);

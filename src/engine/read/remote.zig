@@ -39,6 +39,7 @@ const bloom = @import("bloom.zig");
 const nans = @import("nans.zig");
 const counts = @import("counts.zig");
 const segments = @import("cuts.zig");
+const split = @import("split.zig");
 const profile = @import("../../profile.zig");
 const testing = @import("builtin").is_test;
 const Arena = std.heap.ArenaAllocator;
@@ -1272,6 +1273,7 @@ pub fn open(
             const wanted = if (some) |one| one.spans else all;
             const before_all = if (nothing) null else try r.columnFirst(left.?, sizeOf(wanted), f.object.len);
             const spans = if (before_all) |one| try a.dupe(parquet.Span, &.{one.span}) else wanted;
+            const rg_grid = split.gridFor(split.readsList(plan, f.footer.meta), rg_rows, kept.kept_unpacked);
             try pieces.append(a, .{
                 .file = f,
                 .path = std.math.cast(u32, i) orelse return error.TooManyFiles,
@@ -1287,7 +1289,7 @@ pub fn open(
                 .footer_says = if (left == null) .none else if (left.?.passed != null) .every else .some,
                 .by_bloom = by_bloom,
                 // Copying a row group whole decodes nothing.
-                .decoded = if (raw) 0 else if (left) |g| g.held(plan, lease.rows) else 0,
+                .decoded = if (raw) 0 else if (left) |g| g.held(plan, @min(lease.rows, rg_grid)) else 0,
                 .least = if (left) |g| (if (plan.window.part > 0) try feed.leastRoom(g, plan) else 0) else 0,
                 .state = if (nothing) .gone else .waiting,
             });

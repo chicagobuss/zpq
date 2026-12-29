@@ -13,6 +13,7 @@ const Feeds = @import("feed.zig").Feeds;
 const parquet = @import("parquet.zig");
 const Chosen = @import("chosen.zig").Chosen;
 const judging = @import("cuts.zig");
+const split = @import("split.zig");
 const testing = @import("builtin").is_test;
 const page_index = @import("pages.zig");
 const schema = @import("../../core/schema.zig");
@@ -84,6 +85,8 @@ pub const Tiles = struct {
     columns: []Column = &.{},
     /// The row the readers are at. Null when there are none.
     at: ?usize = null,
+    /// The lease's row ceiling, a power of two at most `grid`.
+    limit: usize,
     /// The most rows in a tile, a power of two. If it is less than `grid`, tiles of a row group that is all here are
     /// divided, and all their ends stay.
     most: usize,
@@ -146,6 +149,7 @@ pub const Tiles = struct {
             .a = a,
             .pages = .init(a),
             .group = .of(a, lease.bytes, workers),
+            .limit = most,
             .most = most,
             .rows = most,
             .evaluator = evaluator,
@@ -180,7 +184,8 @@ pub const Tiles = struct {
     /// The row group is done with.
     pub fn close(t: *Tiles) void {
         t.drop();
-        t.rows = t.most;
+        t.most = t.limit;
+        t.rows = t.limit;
     }
 
     fn drop(t: *Tiles) void {
@@ -1040,6 +1045,8 @@ pub const Tiles = struct {
     /// Open the readers of the columns that decide which rows are wanted.
     fn begin(t: *Tiles, g: parquet.RowGroup, file: From, plan: C.ReadPlan, from: usize) !void {
         t.drop();
+        t.most = @min(t.most, split.gridFor(split.readsList(plan, g.meta), g.segment.rows, split.work(g, plan)));
+        t.rows = @min(t.rows, t.most);
         const a = t.group.allocator();
         t.pages.rewind();
         try t.pages.reserve(plan.columns.len);

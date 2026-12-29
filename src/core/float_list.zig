@@ -156,41 +156,55 @@ pub const Cursor = struct {
         left: usize = 0,
         rle_val: u1 = 0,
         rle_left: usize = 0,
-        buf: [64]u32 = undefined,
-        pos: usize = 0,
-        len: usize = 0,
+        bits: u64 = 0,
+        bit_len: u7 = 0,
 
         fn ensure(c: *RepCursor) !void {
-            if (c.rle_left > 0 or c.pos < c.len) return;
+            if (c.rle_left > 0 or c.bit_len > 0) return;
             if (c.d.takeRleRun(c.left) catch return error.UnexpectedPage) |run| {
                 if (run.value > 1) return error.UnexpectedPage;
                 c.rle_val = @intCast(run.value);
                 c.rle_left = run.count;
                 return;
             }
-            const k = @min(c.left, c.buf.len, c.d.packedLeft());
-            if (k == 0 or (c.d.decode(c.buf[0..k]) catch return error.UnexpectedPage) != k)
-                return error.UnexpectedPage;
-            c.pos = 0;
-            c.len = k;
+            const nbytes: usize = @min(8, (c.left + 7) / 8, c.d.packedLeft() / 8);
+            if (nbytes == 0 or nbytes > c.d.bytes.len - c.d.pos) return error.UnexpectedPage;
+            var word: u64 = 0;
+            @memcpy(std.mem.asBytes(&word)[0..nbytes], c.d.bytes[c.d.pos..][0..nbytes]);
+            c.d.pos += nbytes;
+            c.d.remaining_in_run -= nbytes * 8;
+            c.bits = std.mem.littleToNative(u64, word);
+            c.bit_len = @intCast(@min(c.left, nbytes * 8));
         }
 
         fn peekBit(c: *RepCursor) !u1 {
             if (c.left == 0) return error.UnexpectedPage;
             try c.ensure();
-            return if (c.rle_left > 0) c.rle_val else @intCast(c.buf[c.pos]);
+            return if (c.rle_left > 0) c.rle_val else @truncate(c.bits);
         }
 
         fn nextBit(c: *RepCursor) !u1 {
             const bit = try c.peekBit();
             c.left -= 1;
-            if (c.rle_left > 0) c.rle_left -= 1 else c.pos += 1;
+            if (c.rle_left > 0) c.rle_left -= 1 else {
+                c.bits >>= 1;
+                c.bit_len -= 1;
+            }
             return bit;
         }
 
         fn takeOnes(c: *RepCursor) !usize {
             var total: usize = 0;
             while (c.left > 0) {
+                while (c.rle_left == 0 and c.bit_len == 0 and @min(c.left, c.d.packedLeft()) >= 64) {
+                    if (c.d.bytes.len - c.d.pos < 8) return error.UnexpectedPage;
+                    if (std.mem.readInt(u64, c.d.bytes[c.d.pos..][0..8], .little) != ~@as(u64, 0)) break;
+                    c.d.pos += 8;
+                    c.d.remaining_in_run -= 64;
+                    c.left -= 64;
+                    total += 64;
+                }
+                if (c.left == 0) break;
                 try c.ensure();
                 if (c.rle_left > 0) {
                     if (c.rle_val == 0) break;
@@ -198,13 +212,12 @@ pub const Cursor = struct {
                     c.left -= c.rle_left;
                     c.rle_left = 0;
                 } else {
-                    var end = c.pos;
-                    while (end < c.len and c.buf[end] == 1) end += 1;
-                    const take = end - c.pos;
-                    c.pos = end;
+                    const take: u7 = @min(c.bit_len, @as(u7, @ctz(~c.bits)));
+                    c.bits = if (take == 64) 0 else c.bits >> @intCast(take);
+                    c.bit_len -= take;
                     c.left -= take;
                     total += take;
-                    if (c.pos < c.len) break;
+                    if (c.bit_len > 0) break;
                 }
             }
             return total;
@@ -438,4 +451,33 @@ test "float_list: wire layout round-trip, corruption checks, and JSON/CSV format
     var jh: std.Io.Writer.Allocating = .init(a);
     try writeJson(&jh.writer, .f16, std.mem.sliceAsBytes(&h));
     try t.expectEqualStrings("[-2.5]", jh.written());
+
+    // RepCursor bit-packed word boundaries: 64+ consecutive ones, non-multiple-of-8 tail, and truncation.
+    const rep_stream = [_]u8{
+        0x15, // bit-packed header: 10 groups = 80 values (10 bytes)
+        0xfe, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x0f, 0x00,
+    };
+    var rc: Cursor.RepCursor = .{ .d = .init(&rep_stream, 1), .left = 70 };
+    try t.expectEqual(@as(u1, 0), try rc.nextBit());
+    try t.expectEqual(@as(usize, 67), try rc.takeOnes());
+    try t.expectEqual(@as(u1, 0), try rc.nextBit());
+    try t.expectEqual(@as(u1, 0), try rc.nextBit());
+    try t.expectEqual(@as(usize, 0), rc.left);
+    var trunc: Cursor.RepCursor = .{ .d = .init(rep_stream[0..3], 1), .left = 70 };
+    try t.expectError(error.UnexpectedPage, trunc.nextBit());
+
+    // Fast u64 all-ones word scan: multi-word run, exact 64-bit boundary EOF, and truncation mid-run.
+    const ones24: [24]u8 = @splat(0xff);
+    const ones16: [16]u8 = @splat(0xff);
+    const multi_stream = [_]u8{0x33} ++ ones24 ++ [_]u8{0x07}; // 25 groups = 200 values
+    var mc: Cursor.RepCursor = .{ .d = .init(&multi_stream, 1), .left = 196 };
+    try t.expectEqual(@as(usize, 195), try mc.takeOnes());
+    try t.expectEqual(@as(u1, 0), try mc.nextBit());
+    try t.expectEqual(@as(usize, 0), mc.left);
+    const exact_stream = [_]u8{0x21} ++ ones16;
+    var exact_eof: Cursor.RepCursor = .{ .d = .init(&exact_stream, 1), .left = 128 };
+    try t.expectEqual(@as(usize, 128), try exact_eof.takeOnes());
+    try t.expectEqual(@as(usize, 0), exact_eof.left);
+    var fast_trunc: Cursor.RepCursor = .{ .d = .init(exact_stream[0..10], 1), .left = 128 };
+    try t.expectError(error.UnexpectedPage, fast_trunc.takeOnes());
 }

@@ -3718,8 +3718,9 @@ const Planner = struct {
     /// are few groups and most rows have a value that was there shortly before. The footers say neither, but how much room
     /// a column takes tells enough to choose between two ways to the same answer. For texts it doesn't.
     fn setsPay(p: *const Planner, under: c.RelationId, keys: []const c.ProgramId, value: c.ProgramId) !bool {
-        // With fixed sizes nothing goes by the limit.
-        if (!p.fixed and hasRoomApart(try p.bytesApart(under, keys, value), p.peak)) return false;
+        // With fixed sizes nothing goes by the limit. And above a join, say, rows with room for all don't wait either.
+        if (!p.fixed and p.sourceBelow(under) != null and
+            hasRoomApart(try p.bytesApart(under, keys, value), p.peak)) return false;
         if (!p.areFew(under, keys)) return false;
         const facts, const column = p.storedAs(under, value) orelse return false;
         if (column >= facts.unpacked.len) return false;

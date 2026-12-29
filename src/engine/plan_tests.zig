@@ -3782,6 +3782,19 @@ test "plan: values that repeat wait only if there is room for all rows, and othe
         errdefer std.debug.print("{s}, {?d}\n", .{ sql, memory });
         try t.expectEqual(wait, (try firstGroupingWith(arena.allocator(), sql, .quick, memory)).values_wait);
     }
+    // Above a join nobody finds out how many repeat, so there it doesn't take a limit. After another step it does.
+    for ([_]struct { []const u8, []const u8, bool }{
+        .{ "person", "JOIN visits y ON x.visit = y.visit", true },
+        .{ "visit", "JOIN visits y ON x.visit = y.visit", false },
+        .{ "person", "WHERE x.visit > (SELECT visit FROM visits LIMIT 1)", false },
+    }) |case| {
+        const value, const from, const sets = case;
+        const sql = try std.fmt.allocPrint(arena.allocator(), "SELECT x.region, count(DISTINCT x.{s}) AS n " ++
+            "FROM visits x {s} GROUP BY x.region", .{ value, from });
+        const grouping = try firstGroupingWith(arena.allocator(), sql, .usual, null);
+        try t.expectEqual(.no, grouping.values_wait);
+        try t.expectEqual(sets, grouping.keys.len == 1 and grouping.totals[0].distinct != null);
+    }
 }
 
 test "plan: the different values of each group are groups first, or go to sets where they can't be" {

@@ -150,11 +150,11 @@ pub fn reached(path: shapes.Path) Reached {
         } },
         .group_counted => .{
             .by = .{
-                // Without a WHERE on another column the dictionary alone would say it.
-                .sql = "SELECT k, count(*) AS n FROM " ++ F ++ "duckdb_v1_dictionary.parquet' WHERE v >= 0 GROUP BY k ORDER BY n, k LIMIT 2",
+                // A bare column, even with a WHERE, is counted in the reader; an expression over a dictionary still goes here.
+                .sql = "SELECT k + 1 AS k, count(*) AS n FROM " ++ F ++ "duckdb_v1_dictionary.parquet' GROUP BY k + 1 ORDER BY n, k LIMIT 2",
                 .answer =
-                \\{"k":0,"n":500}
-                \\{"k":1000000007,"n":500}
+                \\{"k":1,"n":500}
+                \\{"k":1000000008,"n":500}
                 ,
                 .rows = 100_000,
             },

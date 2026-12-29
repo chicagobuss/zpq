@@ -526,6 +526,7 @@ test "engine: sorted dictionary keys with a limit go by runs, even if a footer l
         try tmp.dir.writeFile(t.io, .{ .sub_path = "sorted_dict.parquet", .data = out.committed });
     }
     const dict_path = try std.fs.path.join(a, &.{ tmp.path, "sorted_dict.parquet" });
+    // Dense filter on a low-cardinality sorted dictionary (300 keys / 4000 rows) is counted by code in the reader.
     const dict_sql = try std.fmt.allocPrint(
         a,
         "SELECT k, count(*) AS n FROM '{s}' WHERE v % 4 < 3 GROUP BY k ORDER BY n DESC LIMIT 5",
@@ -536,6 +537,20 @@ test "engine: sorted dictionary keys with a limit go by runs, even if a footer l
         shapes.forget();
         const got = try limits.answer(a, dict_sql, .{ .workers = workers, .memory = 1 << 30, .all_workers = true });
         try t.expectEqualStrings(dict_want, got);
+        try t.expect(shapes.rowsBy(.group_by_times) > 0);
+    }
+    // Once too few rows survive (or a dictionary has too many entries, like sorted10m), the reader declines and
+    // sorted dictionary tiles go by runs.
+    const run_sql = try std.fmt.allocPrint(
+        a,
+        "SELECT k, count(*) AS n FROM '{s}' WHERE v % 10 = 0 GROUP BY k ORDER BY n DESC LIMIT 5",
+        .{dict_path},
+    );
+    const run_want = try limits.answer(a, run_sql, .{ .workers = 1, .scan_all = true });
+    for ([_]usize{ 1, 4 }) |workers| {
+        shapes.forget();
+        const got = try limits.answer(a, run_sql, .{ .workers = workers, .memory = 1 << 30, .all_workers = true });
+        try t.expectEqualStrings(run_want, got);
         try t.expect(shapes.rowsBy(.group_by_run) > 0);
     }
     // With payload aggregates beside top-k count, runs stay off so two-pass cells can skip unused payload columns.

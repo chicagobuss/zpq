@@ -39,6 +39,9 @@ const fewest = C.worth_a_worker;
 const wanted = 64;
 /// Every part begins where a tile does in the row group.
 const grid = C.Lease.most_rows;
+/// Most grid blocks a row group may allocate work tables for (262,144 × 16,384 = 4.29 billion rows, 2 MiB per list).
+/// Larger claims stay undivided so a damaged footer can't allocate gigabytes before a reader checks the pages.
+const max_blocks = 1 << 18;
 /// What is done twice may be one part in so many of what is done.
 const share = 4;
 /// To read and use a value is about as much work as to unpack so many bytes.
@@ -95,6 +98,12 @@ pub fn most(rows: usize) usize {
     return @max(1, std.math.divCeil(usize, rows, grid) catch unreachable);
 }
 
+/// Grid blocks for a row group of `rows` rows, or null if the claim is too large to divide.
+fn blocksOf(rows: usize) ?usize {
+    const n = most(rows);
+    return if (n <= max_blocks) n else null;
+}
+
 /// Whether so many rows can be divided at all.
 pub fn isLarge(rows: usize) bool {
     return rows >= 2 * grid;
@@ -137,8 +146,9 @@ pub fn starts(
     const rows = g.segment.rows;
     const all = work(g, plan);
     if (!isLarge(rows) or all < 2 * each) return &.{};
+    const blocks = blocksOf(rows) orelse return &.{};
     // What has to be unpacked again to begin with a row, for each multiple of `grid`.
-    const again = try brief.alloc(u64, most(rows));
+    const again = try brief.alloc(u64, blocks);
     defer brief.free(again);
     @memset(again, 0);
     for (0..plan.columns.len) |i| {
@@ -226,7 +236,7 @@ pub const Some = struct {
         places: []const i64,
         before: i64,
     ) error{OutOfMemory}!?Some {
-        const n = most(g.segment.rows);
+        const n = blocksOf(g.segment.rows) orelse return null;
         const s: Some = .{ .begun = try a.alloc(u64, n), .again = try a.alloc(u64, n) };
         @memset(s.begun, 0);
         @memset(s.again, 0);
@@ -348,6 +358,9 @@ test "engine read: how many parts there can be" {
     try t.expectEqual(1, most(0));
     try t.expectEqual(1, most(grid));
     try t.expectEqual(2, most(grid + 1));
+    try t.expectEqual(@as(?usize, max_blocks), blocksOf(max_blocks * grid));
+    try t.expectEqual(@as(?usize, null), blocksOf(max_blocks * grid + 1));
+    try t.expectEqual(@as(?usize, null), blocksOf(1 << 53));
     const eq = struct {
         fn ok(workers: usize, groups: usize) !bool {
             const w = try t.allocator.alloc(u64, groups);

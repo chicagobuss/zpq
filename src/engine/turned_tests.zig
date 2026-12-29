@@ -334,10 +334,76 @@ test "turned joins: footers that claim far too many rows end in an error" {
         var dir: files.Files = try .init(all[0..2], sql);
         defer dir.deinit();
         for (false_ones) |name| dir.sql = try claimRows(a, &dir, name);
-        for ([_]usize{ 1, 16 }) |workers| for ([_]bool{ false, true }) |scan_all| {
-            if (run(a, dir.sql, .{ .workers = workers, .scan_all = scan_all })) |_| return error.TestUnexpectedResult else |_| {}
+        for ([_]usize{ 1, 16 }) |workers| for ([_]bool{ false, true }) |scan_all| for ([_]?usize{ 64 << 20, null }) |memory| {
+            var q: query.Query = undefined;
+            try q.init(t.allocator, dir.sql, .{ .workers = workers, .all_workers = true, .memory = memory, .scan_all = scan_all }, null, null);
+            defer q.deinit();
+            // Do not let a memory refusal silently fall back to one worker.
+            const attempts = try q.arena.allocator().dupe(c.Attempt, q.plan.attempts);
+            for (attempts) |*one| {
+                const kept = try q.arena.allocator().alloc(c.Edge, one.edges.len);
+                var n: usize = 0;
+                for (one.edges) |e| if (e.reason != .capacity) {
+                    kept[n] = e;
+                    n += 1;
+                };
+                one.edges = kept[0..n];
+            }
+            q.plan.attempts = attempts;
+            var out: std.Io.Writer.Allocating = .init(a);
+            var sink = query.jsonl.Sink.init(q.schema(), &out.writer, null);
+            if (q.run(t.allocator, sink.sink())) |_| {
+                return error.TestUnexpectedResult;
+            } else |err| {
+                try t.expect(err != error.OutOfMemory and err != error.ExceededMemoryBudget);
+            }
+            try t.expect(q.held.peak.load(.monotonic) <= 32 << 20);
         };
     };
+}
+
+test "damaged footer claiming 1e12 rows returns ShortDecode with bounded memory" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const all = try tables(a, 1100);
+    var dir: files.Files = try .init(all[0..1], "SELECT sum(v) FROM $h");
+    defer dir.deinit();
+    const raw = try dir.tmp.dir.readFileAlloc(t.io, "h.parquet", a, .unlimited);
+    var meta = try metadata.open(a, raw);
+    const fake_rows: i64 = 1_000_000_000_000;
+    meta.num_rows = fake_rows;
+    for (meta.row_groups.items) |*group| {
+        group.num_rows = fake_rows;
+        for (group.columns.items) |*chunk| chunk.meta_data.?.num_values = fake_rows;
+    }
+    var out_meta: thrift.Writer = .init(a);
+    try meta.write(&out_meta);
+    const kept = raw[0 .. raw.len - 8 - std.mem.readInt(u32, raw[raw.len - 8 ..][0..4], .little)];
+    var len_buf: [4]u8 = undefined;
+    std.mem.writeInt(u32, &len_buf, @intCast(out_meta.bytes().len), .little);
+    const data = try std.mem.concat(a, u8, &.{ kept, out_meta.bytes(), &len_buf, "PAR1" });
+    try dir.tmp.dir.writeFile(t.io, .{ .sub_path = "h.parquet", .data = data });
+    for ([_]?usize{ 64 << 20, null }) |memory| {
+        var q: query.Query = undefined;
+        try q.init(t.allocator, dir.sql, .{ .workers = 4, .all_workers = true, .memory = memory }, null, null);
+        defer q.deinit();
+        const attempts = try q.arena.allocator().dupe(c.Attempt, q.plan.attempts);
+        for (attempts) |*one| {
+            const kept_edges = try q.arena.allocator().alloc(c.Edge, one.edges.len);
+            var n: usize = 0;
+            for (one.edges) |e| if (e.reason != .capacity) {
+                kept_edges[n] = e;
+                n += 1;
+            };
+            one.edges = kept_edges[0..n];
+        }
+        q.plan.attempts = attempts;
+        var out: std.Io.Writer.Allocating = .init(a);
+        var sink = query.jsonl.Sink.init(q.schema(), &out.writer, null);
+        try t.expectError(error.ShortDecode, q.run(t.allocator, sink.sink()));
+        try t.expect(q.held.peak.load(.monotonic) <= 32 << 20);
+    }
 }
 
 /// Three files in place of a table's one, and the query with their names. Each claims as many rows as a footer may. With

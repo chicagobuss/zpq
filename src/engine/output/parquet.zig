@@ -135,6 +135,16 @@ pub fn resolveBlooms(
 
     for (specs) |spec| {
         const idx = findOutputColumn(names, spec.column) orelse {
+            for (layout.leaves) |leaf| if (leaf.repeated) {
+                const top = if (leaf.path.len > 1) leaf.path[0] else "";
+                const slot_name = if (leaf.slot < out_schema.len) out_schema[leaf.slot].name else "";
+                if ((top.len > 0 and std.ascii.eqlIgnoreCase(top, spec.column)) or
+                    (slot_name.len > 0 and std.ascii.eqlIgnoreCase(slot_name, spec.column)))
+                {
+                    Diag.setColumn(diag, spec.column);
+                    return error.BloomFilterUnsupportedColumn;
+                }
+            };
             Diag.setColumn(diag, spec.column);
             return error.UnknownColumn;
         };
@@ -432,14 +442,11 @@ pub const ParquetSink = struct {
         return elems;
     }
 
-    fn checkLayout(self: *const ParquetSink) error{ DuplicateOutputColumn, NestedReencodeNotSupported }!void {
+    fn checkLayout(self: *const ParquetSink) error{DuplicateOutputColumn}!void {
         if (self.layout) |l| if (l.duplicate_column) |dup| {
             Diag.setColumn(self.diag, dup);
             return error.DuplicateOutputColumn;
         };
-        if (self.layout == null or !self.layout.?.plain_copy) {
-            for (self.out_schema) |f| if (f.meaning == .float_list) return error.NestedReencodeNotSupported;
-        }
     }
 
     fn beginFn(ctx: *anyopaque, lease: C.Lease) anyerror!void {
@@ -506,8 +513,10 @@ pub const ParquetSink = struct {
             },
             .tile => |t| {
                 if (t.columns.len != self.out_schema.len) return error.SchemaMismatch;
-                for (self.out_schema) |f| if (f.meaning == .float_list) return error.NestedReencodeNotSupported;
-                if (self.layout) |all| for (all.leaves) |leaf| if (leaf.repeated) return error.SchemaMismatch;
+                if (self.layout) |all| for (all.leaves) |leaf| {
+                    if (leaf.repeated and self.out_schema[leaf.slot].meaning != .float_list)
+                        return error.SchemaMismatch;
+                };
                 try self.flushCopied();
                 try self.collect(t);
             },
@@ -989,27 +998,48 @@ const Build = struct {
                 field.nullable = column.nullable;
                 const own = b.sources[column.slot];
                 const repeated = isRepeated(own);
-                if (field.meaning == .float_list and own.len > 1) {
+                if (field.meaning == .float_list) {
                     const start = b.path.items.len;
                     defer b.path.shrinkRetainingCapacity(start);
-                    for (own[0 .. own.len - 1], 0..) |src_e, k| {
-                        var e = src_e;
-                        if (k == 0) e.name = one.name else try b.path.append(b.arena, e.name);
-                        if (src_e.logical_type_raw.len > 0)
-                            e.logical_type_raw = try b.arena.dupe(u8, src_e.logical_type_raw);
-                        try b.elements.append(b.arena, e);
+                    var leaf_e: schema.SchemaElement = undefined;
+                    if (b.plain_copy and own.len > 1) {
+                        for (own[0 .. own.len - 1], 0..) |src_e, k| {
+                            var e = src_e;
+                            if (k == 0) e.name = one.name else try b.path.append(b.arena, e.name);
+                            if (src_e.logical_type_raw.len > 0)
+                                e.logical_type_raw = try b.arena.dupe(u8, src_e.logical_type_raw);
+                            try b.elements.append(b.arena, e);
+                        }
+                        leaf_e = own[own.len - 1];
+                        if (leaf_e.logical_type_raw.len > 0)
+                            leaf_e.logical_type_raw = try b.arena.dupe(u8, leaf_e.logical_type_raw);
+                        try b.path.append(b.arena, leaf_e.name);
+                    } else {
+                        var top = groupElement(one.name, if (field.nullable) .OPTIONAL else .REQUIRED, 1);
+                        top.converted_type = .LIST;
+                        // Re-encoded FINITE_VECTOR(n) writes as LIST: PyArrow refuses it on groups and DuckDB needs CT.
+                        top.logical_type = .{ .LIST = .{} };
+                        var mid = groupElement("list", .REPEATED, 1);
+                        leaf_e = buildSchemaElement(.{
+                            .name = "element",
+                            .meaning = .{ .float = field.meaning.float_list },
+                            .nullable = true,
+                        });
+                        if (own.len > 1) top.field_id = own[0].field_id;
+                        if (own.len == 3) {
+                            mid.field_id = own[1].field_id;
+                            leaf_e.field_id = own[2].field_id;
+                        }
+                        try b.elements.appendSlice(b.arena, &.{ top, mid });
+                        try b.path.appendSlice(b.arena, &.{ "list", "element" });
                     }
-                    var leaf_e = own[own.len - 1];
-                    if (leaf_e.logical_type_raw.len > 0)
-                        leaf_e.logical_type_raw = try b.arena.dupe(u8, leaf_e.logical_type_raw);
-                    try b.path.append(b.arena, leaf_e.name);
                     try b.leaves.append(b.arena, .{
                         .slot = column.slot,
                         .element = b.elements.items.len,
                         .path = try b.arena.dupe([]const u8, b.path.items),
                         .around = try b.arena.dupe(usize, b.around.items),
-                        .nullable = field.nullable or field.meaning == .null_only,
-                        .repeated = repeated,
+                        .nullable = field.nullable,
+                        .repeated = true,
                     });
                     try b.elements.append(b.arena, leaf_e);
                     return .{ .first = column.slot };
@@ -2781,12 +2811,31 @@ test "parquet output: BloomStats, held filters are charged, and resolveBlooms re
         defer arena_state.deinit();
         const aa = arena_state.allocator();
         const elems = [_]schema.SchemaElement{
-            .{ .type = null, .type_length = null, .repetition_type = null, .name = "schema", .num_children = 5, .scale = null, .precision = null, .field_id = null },
+            .{
+                .type = null,
+                .type_length = null,
+                .repetition_type = null,
+                .name = "schema",
+                .num_children = 6,
+                .scale = null,
+                .precision = null,
+                .field_id = null,
+            },
             .{ .type = .INT64, .type_length = null, .repetition_type = .REQUIRED, .name = "id", .num_children = null, .scale = null, .precision = null, .field_id = null },
             .{ .type = .BOOLEAN, .type_length = null, .repetition_type = .REQUIRED, .name = "flag", .num_children = null, .scale = null, .precision = null, .field_id = null },
             .{ .type = .INT96, .type_length = null, .repetition_type = .OPTIONAL, .name = "ts", .num_children = null, .scale = null, .precision = null, .field_id = null },
             .{ .type = .FIXED_LEN_BYTE_ARRAY, .type_length = 16, .repetition_type = .OPTIONAL, .name = "d38", .num_children = null, .logical_type = .{ .DECIMAL = .{ .scale = 10, .precision = 38 } }, .scale = null, .precision = null, .field_id = null },
             .{ .type = .INT64, .type_length = null, .repetition_type = .REPEATED, .name = "items", .num_children = null, .scale = null, .precision = null, .field_id = null },
+            .{
+                .type = .FLOAT,
+                .type_length = null,
+                .repetition_type = .OPTIONAL,
+                .name = "element",
+                .num_children = null,
+                .scale = null,
+                .precision = null,
+                .field_id = null,
+            },
         };
         const leaves = [_]Layout.Leaf{
             .{ .slot = 0, .element = 1, .path = &.{"id"}, .nullable = false },
@@ -2794,6 +2843,7 @@ test "parquet output: BloomStats, held filters are charged, and resolveBlooms re
             .{ .slot = 2, .element = 3, .path = &.{"ts"}, .nullable = true },
             .{ .slot = 3, .element = 4, .path = &.{"d38"}, .nullable = true },
             .{ .slot = 4, .element = 5, .path = &.{"items"}, .nullable = true, .repeated = true },
+            .{ .slot = 5, .element = 6, .path = &.{ "emb", "list", "element" }, .nullable = true, .repeated = true },
         };
         const lay: Layout = .{ .elements = &elems, .leaves = &leaves };
         const fake_schema = [_]C.Field{
@@ -2802,6 +2852,7 @@ test "parquet output: BloomStats, held filters are charged, and resolveBlooms re
             .{ .name = "ts", .meaning = .int96, .nullable = true },
             .{ .name = "d38", .meaning = .{ .decimal = .{ .precision = 38, .scale = 10 } }, .nullable = true },
             .{ .name = "items", .meaning = .{ .int = .{} }, .nullable = true },
+            .{ .name = "emb", .meaning = .{ .float_list = .f32 }, .nullable = true },
         };
 
         const Spec = struct { column: []const u8, fpp: f64 = 0.01 };
@@ -2811,7 +2862,7 @@ test "parquet output: BloomStats, held filters are charged, and resolveBlooms re
         for (ok[1..]) |v| try t.expectEqual(@as(?f64, null), v);
 
         try t.expectError(error.UnknownColumn, resolveBlooms(aa, &fake_schema, lay, &[_]Spec{.{ .column = "missing" }}, &diag));
-        for ([_][]const u8{ "flag", "ts", "d38", "items" }) |bad| {
+        for ([_][]const u8{ "flag", "ts", "d38", "items", "emb", "EMB", "emb.list.element" }) |bad| {
             try t.expectError(error.BloomFilterUnsupportedColumn, resolveBlooms(aa, &fake_schema, lay, &[_]Spec{.{ .column = bad }}, &diag));
         }
     }

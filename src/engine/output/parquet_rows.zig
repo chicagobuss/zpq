@@ -110,16 +110,21 @@ pub const File = struct {
     /// Column `n` of a row group. What this returns is in `kept`, and borrows nothing else but the file's schema.
     pub fn encode(file: File, scratch: Allocator, kept: Allocator, n: usize, values: Encoded) !encoder.EncodedColumn {
         const leaf = file.leaves[n];
+        const fl: ?@import("../../core/float_list.zig").Float = switch (file.out_schema[leaf.slot].meaning) {
+            .float_list => |f| f,
+            else => null,
+        };
         const plan = try encoder.plan(scratch, .{
             .values = values,
             .schema_elem = &file.elements[leaf.element],
             .path_in_schema = leaf.path,
-            .in_optional_group = leaf.around.len > 0,
+            .in_optional_group = if (fl != null) leaf.nullable else leaf.around.len > 0,
             .codec = file.options.codec orelse .SNAPPY,
             .zstd = file.options.zstd,
             .parquet_version = file.options.parquet_version,
             .bloom_fpp = file.falsePositives(n),
             .dictionary_bloom = file.options.dictionary_bloom,
+            .float_list = fl,
         });
         const pages = try scratch.alloc(encoder.BuiltPage, plan.pageCount());
         for (pages, 0..) |*page, at| page.* = try plan.page(scratch, at);
@@ -143,6 +148,7 @@ const Form = enum {
     float,
     double,
     text,
+    float_list,
 
     fn of(field: C.Field, elem: *const schema.SchemaElement) !Form {
         return switch (field.meaning) {
@@ -161,7 +167,7 @@ const Form = enum {
             .date, .time, .timestamp => if (elem.type == .INT32) .int32 else .int64,
             .int96 => if (elem.type == .INT96) error.INT96ReencodeNotSupported else .instant96,
             .text, .json, .binary, .uuid, .interval => .text,
-            .float_list => return error.NestedReencodeNotSupported,
+            .float_list => .float_list,
         };
     }
 
@@ -173,7 +179,7 @@ const Form = enum {
             .int64, .uint64, .int64_from_wide, .instant96 => .i64,
             .float => .f32,
             .double => .f64,
-            .half, .text => .string,
+            .half, .text, .float_list => .string,
         };
     }
 };
@@ -207,7 +213,7 @@ const Column = struct {
         return .{
             .form = form,
             .most = most,
-            .width = switch (elem.type orelse .BYTE_ARRAY) {
+            .width = if (form == .float_list) null else switch (elem.type orelse .BYTE_ARRAY) {
                 .BOOLEAN => 1,
                 .INT32, .FLOAT => 32,
                 .INT64, .DOUBLE => 64,
@@ -250,7 +256,8 @@ const Column = struct {
                 if (c.present(row)) sum += 8 * (4 + @as(u64, coded.entries.items[code].len));
             }
         } else for (c.values.string.items[from..to], from..) |text, row| {
-            if (c.present(row)) sum += 8 * (4 + @as(u64, text.len));
+            const extra: u64 = if (c.form == .float_list) 0 else 4;
+            if (c.present(row)) sum += 8 * (extra + @as(u64, text.len));
         }
         return sum;
     }
@@ -325,7 +332,7 @@ pub const Rows = struct {
             const elem = &file.elements[leaf.element];
             const form: Form = if (leaf.avg_decimal_scale != null) .decimal_wide_24 else try .of(file.out_schema[leaf.slot], elem);
             column.* = .init(form, leaf.maxLevel(), elem);
-            column.by_row = file.falsePositives(n) != null;
+            column.by_row = file.falsePositives(n) != null or form == .float_list;
             texts += @intFromBool(form == .text);
         }
         return .{
@@ -620,8 +627,8 @@ pub const Rows = struct {
                     column.values.string.appendAssumeCapacity(to);
                 }
             },
-            .text => {
-                if (from.data == .dictionary and from.data.dictionary.values == .bytes) {
+            .text, .float_list => {
+                if (column.form == .text and from.data == .dictionary and from.data.dictionary.values == .bytes) {
                     const its = from.data.dictionary;
                     var codes: [work.block]u32 = undefined;
                     const own = codes[0..lanes.each.len];

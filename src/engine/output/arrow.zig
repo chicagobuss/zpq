@@ -7,6 +7,7 @@ const frames = @import("frames.zig");
 const flat_names = @import("flat_names.zig");
 const Recheck = @import("recheck.zig").Recheck;
 const dec_sum = @import("../../core/dec_sum.zig");
+const float_list = @import("../../core/float_list.zig");
 const Diag = @import("../../core/diag.zig").Diag;
 const Allocator = std.mem.Allocator;
 
@@ -22,6 +23,13 @@ pub const Batch = struct {
 
     /// What Arrow recommends that a buffer begins at a multiple of, wherever it is copied to.
     pub const alignment = 64;
+    pub const Child = struct {
+        length: usize,
+        nulls: usize,
+        buffers: [3][]const u8,
+        /// Two for fixed-width child elements, three for texts.
+        count: usize,
+    };
     pub const Part = struct {
         nulls: usize,
         /// Which rows have a value (empty if all do), the values, and for texts the bytes, with where each one ends as the
@@ -29,15 +37,26 @@ pub const Batch = struct {
         buffers: [3][]const u8,
         /// Two, or three for texts.
         count: usize,
+        child: ?Child = null,
     };
 
     /// The same rows are always the same batches with the same buffers.
     fn addTo(batch: Batch, hash: anytype) void {
         hash.update(std.mem.asBytes(&batch.rows));
-        for (batch.columns) |part| for (part.buffers[0..part.count]) |buffer| {
+        for (batch.columns) |part| {
+            hashBuffers(hash, part.buffers[0..part.count]);
+            if (part.child) |ch| {
+                hash.update(std.mem.asBytes(&ch.length));
+                hashBuffers(hash, ch.buffers[0..ch.count]);
+            }
+        }
+    }
+
+    fn hashBuffers(hash: anytype, buffers: []const []const u8) void {
+        for (buffers) |buffer| {
             hash.update(std.mem.asBytes(&buffer.len));
             hash.update(buffer);
-        };
+        }
     }
 };
 
@@ -73,9 +92,17 @@ pub fn format(a: Allocator, meaning: C.Meaning) ![:0]const u8 {
         .int96 => "tsn:UTC",
         .text, .json => "u",
         .binary, .uuid => "z",
-        .interval, .float_list => return error.ArrowLogicalTypeNotSupported,
+        .interval => return error.ArrowLogicalTypeNotSupported,
+        .float_list => "+l",
     };
     return a.dupeSentinel(u8, fixed, 0);
+}
+
+pub fn childFormat(meaning: C.Meaning) ?[:0]const u8 {
+    return switch (meaning) {
+        .float_list => |elem| switch (elem) { .f16 => "e", .f32 => "f", .f64 => "g" },
+        else => null,
+    };
 }
 
 /// How a value lies in the buffer of values. A text has its end there.
@@ -93,6 +120,7 @@ pub const Cell = enum {
     f32,
     f64,
     text,
+    list,
 
     pub fn of(meaning: C.Meaning) Cell {
         return switch (meaning) {
@@ -108,7 +136,8 @@ pub const Cell = enum {
             .decimal => .i128,
             .time => |clock| if (clock.unit == .millis) .i32 else .i64,
             .timestamp, .int96 => .i64,
-            .text, .json, .binary, .uuid, .interval, .float_list => .text,
+            .text, .json, .binary, .uuid, .interval => .text,
+            .float_list => .list,
         };
     }
 
@@ -119,7 +148,7 @@ pub const Cell = enum {
             .u8 => u8,
             .i16 => i16,
             .u16 => u16,
-            .i32, .text => i32,
+            .i32, .text, .list => i32,
             .u32 => u32,
             .i64 => i64,
             .u64 => u64,
@@ -282,6 +311,13 @@ pub const Rows = struct {
         return end;
     }
 
+    fn varScale(meaning: C.Meaning) ?usize {
+        return switch (meaning) {
+            .float_list => |fl| float_list.elemWidth(fl),
+            else => if (Cell.of(meaning) == .text) 1 else null,
+        };
+    }
+
     /// Those of `lanes`, from the first on, with which there are `enough` bytes or all are in, and what they weigh. That
     /// is known before anything is copied: a dictionary takes little to say a long text a thousand times.
     fn fitting(r: *Rows, tile: C.Tile, lanes: []const u32, enough: usize, diag: ?*Diag) !struct { []const u32, u64 } {
@@ -289,16 +325,19 @@ pub const Rows = struct {
         const each = bitsOfRow(fields);
         var bytes: [run]u64 = undefined;
         @memset(bytes[0..lanes.len], 0);
-        for (fields, 0..) |field, i| if (Cell.of(field.meaning) == .text)
-            addLengths(bytes[0..lanes.len], r.of.in(tile, i), lanes) catch |err| return blame(diag, field, err);
+        for (fields, 0..) |field, i| if (varScale(field.meaning) != null)
+            addLengths(bytes[0..lanes.len], field.meaning, r.of.in(tile, i), lanes) catch |err|
+                return blame(diag, field, err);
         const full = 8 * @as(u64, @max(enough, least)) - r.weight;
         var weight: u64 = 0;
         var n = for (bytes[0..lanes.len], 1..) |texts, k| {
             weight += each + 8 * texts;
             if (weight >= full) break k;
         } else lanes.len;
-        if ((r.weight + weight) / 8 > most_text) for (r.columns, fields, 0..) |own, field, i| if (Cell.of(field.meaning) == .text) {
-            n = @min(n, try textsThatFit(r.of.in(tile, i), lanes[0..n], most_text - own.texts.items.len));
+        if ((r.weight + weight) / 8 > most_text) for (r.columns, fields, 0..) |own, field, i| {
+            if (varScale(field.meaning) == null) continue;
+            const room = most_text - own.texts.items.len;
+            n = @min(n, try itemsThatFit(field.meaning, r.of.in(tile, i), lanes[0..n], room));
             if (n == 0) return if (r.rows > 0) error.BatchFull else blame(diag, field, error.ArrowBinaryBatchTooLarge);
         };
         weight = each * n;
@@ -333,9 +372,10 @@ pub const Rows = struct {
             if (r.weight + r.weigh(batch, .{ from, middle }, each) < 8 * batch_bytes) rows = middle + 1 else most = middle;
         }
         // Only its text can be so long that it doesn't fit: those before it are fewer than `batch_bytes`.
-        if (r.columns.len > 0) for (r.columns, r.of.fields, batch.columns) |own, field, part| if (Cell.of(field.meaning) == .text) {
+        if (r.columns.len > 0) for (r.columns, r.of.fields, batch.columns) |own, field, part| {
+            const sc = varScale(field.meaning) orelse continue;
             const ends = endsOf(part)[from..];
-            if (own.texts.items.len + @as(usize, @intCast(ends[rows] - ends[0])) > most_text) {
+            if (own.texts.items.len + @as(usize, @intCast(ends[rows] - ends[0])) * sc > most_text) {
                 rows -= 1;
                 break;
             }
@@ -347,9 +387,9 @@ pub const Rows = struct {
     fn weigh(r: *const Rows, batch: Batch, some: struct { usize, usize }, each: u64) u64 {
         const from, const rows = some;
         var weight = each * rows;
-        for (r.of.fields, batch.columns) |field, part| if (Cell.of(field.meaning) == .text) {
+        for (r.of.fields, batch.columns) |field, part| if (varScale(field.meaning)) |sc| {
             const ends = endsOf(part)[from..];
-            weight += 8 * @as(u64, @intCast(ends[rows] - ends[0]));
+            weight += 8 * @as(u64, @intCast(ends[rows] - ends[0])) * sc;
         };
         return weight;
     }
@@ -361,19 +401,21 @@ pub const Rows = struct {
         errdefer r.cut();
         for (r.columns, r.of.fields, batch.columns) |*own, field, part| {
             const there, const values, const texts = part.buffers;
-            const nulls = there.len > 0 and !allSet(wordsOf(there), some.from, some.rows);
-            if (nulls or own.there.words.items.len > 0) {
-                if (own.there.words.items.len == 0) try own.there.ones(a, r.rows);
-                try own.there.append(a, r.rows, if (nulls) wordsOf(there) else null, some.from, some.rows);
-            }
+            try own.there.appendFrom(a, r.rows, there, some.from, some.rows);
             const cell: Cell = .of(field.meaning);
             switch (cell) {
                 .bit => try own.bits.append(a, r.rows, wordsOf(values), some.from, some.rows),
-                .text => {
+                .text, .list => {
+                    const w: usize = if (cell == .list) float_list.elemWidth(field.meaning.float_list) else 1;
                     const ends = endsOf(part)[some.from..][0 .. some.rows + 1];
-                    const before = @as(i32, @intCast(own.texts.items.len)) - ends[0];
+                    const c_from: usize = @intCast(ends[0]);
+                    const c_len: usize = @intCast(ends[some.rows] - ends[0]);
+                    const had = own.texts.items.len / w;
+                    const before = @as(i32, @intCast(had)) - ends[0];
                     for (try own.moreEnds(a, some.rows), ends[1..]) |*to, end| to.* = before + end;
-                    try own.texts.appendSlice(a, texts[@intCast(ends[0])..@intCast(ends[some.rows])]);
+                    if (cell == .list) try own.bits.appendFrom(a, had, part.child.?.buffers[0], c_from, c_len);
+                    const src = if (cell == .list) part.child.?.buffers[1] else texts;
+                    try own.texts.appendSlice(a, src[c_from * w ..][0 .. c_len * w]);
                 },
                 else => try own.values.appendSlice(a, values[some.from * cell.width() ..][0 .. some.rows * cell.width()]),
             }
@@ -447,6 +489,26 @@ pub const Rows = struct {
                     end.* = @intCast(own.texts.items.len);
                 }
             },
+            .list => {
+                const fl = meaning.float_list;
+                const w = float_list.elemWidth(fl);
+                var count = own.texts.items.len / w;
+                const ends = try own.moreEnds(a, lanes.len);
+                for (lanes, ends) |lane, *end| {
+                    if (C.isSet(column.valid, lane)) {
+                        const v = try float_list.parse(fl, try valueAt(.bytes, column, lane));
+                        if (v.valid) |vb| {
+                            if (own.bits.words.items.len == 0) try own.bits.ones(a, count);
+                            try own.bits.appendBytes(a, count, vb, v.len);
+                        } else if (own.bits.words.items.len > 0) {
+                            try own.bits.append(a, count, null, 0, v.len);
+                        }
+                        try own.texts.appendSlice(a, v.values);
+                        count += v.len;
+                    }
+                    end.* = @intCast(count);
+                }
+            },
             inline else => |known| {
                 const To = known.Type();
                 const out = try own.more(To, a, lanes.len);
@@ -475,15 +537,19 @@ pub const Rows = struct {
     fn cut(r: *Rows) void {
         for (r.columns, r.of.fields) |*own, field| {
             const cell: Cell = .of(field.meaning);
-            own.there.cut(r.rows);
-            if (own.there.zeros(r.rows) == 0) own.there.words.clearRetainingCapacity();
-            own.bits.cut(r.rows);
-            if (cell == .bit) continue;
-            const values = if (cell == .text and r.rows > 0) r.rows + 1 else r.rows;
+            own.there.trim(r.rows);
+            if (cell == .bit) {
+                own.bits.cut(r.rows);
+                continue;
+            }
+            const varlen = cell == .text or cell == .list;
+            const values = if (varlen and r.rows > 0) r.rows + 1 else r.rows;
             own.values.shrinkRetainingCapacity(@min(own.values.items.len, values * cell.width()));
-            if (cell != .text) continue;
+            if (!varlen) continue;
             const ends = std.mem.bytesAsSlice(i32, own.values.items);
-            own.texts.shrinkRetainingCapacity(if (ends.len > 0) @intCast(ends[ends.len - 1]) else 0);
+            const end: usize = if (ends.len > 0) @intCast(ends[ends.len - 1]) else 0;
+            own.texts.shrinkRetainingCapacity(end * varScale(field.meaning).?);
+            if (cell == .list) own.bits.trim(end);
         }
     }
 
@@ -497,26 +563,43 @@ pub const Rows = struct {
         for (r.columns, r.of.fields, r.parts) |own, field, *part| {
             const cell: Cell = .of(field.meaning);
             const there = std.mem.sliceAsBytes(own.there.words.items);
+            const child: ?Batch.Child = if (cell == .list) ch: {
+                const elems = own.texts.items.len / float_list.elemWidth(field.meaning.float_list);
+                const c_nulls = own.bits.zeros(elems);
+                const c_there = std.mem.sliceAsBytes(own.bits.words.items);
+                break :ch .{ .length = elems, .nulls = c_nulls, .count = 2, .buffers = .{
+                    if (c_nulls > 0) c_there[0..bytesFor(elems)] else "",
+                    own.texts.items,
+                    "",
+                } };
+            } else null;
             part.* = .{ .nulls = own.there.zeros(r.rows), .count = if (cell == .text) 3 else 2, .buffers = .{
                 if (there.len > 0) there[0..bytesFor(r.rows)] else "",
                 if (cell == .bit) std.mem.sliceAsBytes(own.bits.words.items)[0..bytesFor(r.rows)] else own.values.items,
-                own.texts.items,
-            } };
+                if (cell == .text) own.texts.items else "",
+            }, .child = child };
         }
         return .{ .rows = r.rows, .columns = r.parts };
     }
 };
 
+fn dupeAligned(a: Allocator, buffer: []const u8) ![]const u8 {
+    // Bits are read in words, and what is after the last one is 0 there.
+    const own = try a.alignedAlloc(u8, .of(i128), std.mem.alignForward(usize, buffer.len, 8));
+    @memcpy(own[0..buffer.len], buffer);
+    @memset(own[buffer.len..], 0);
+    return own[0..buffer.len];
+}
+
 fn retain(frame: C.Frame, a: Allocator) !C.Frame {
     const batch: *const Batch = @ptrCast(@alignCast(frame.metadata.?));
     const columns = try a.dupe(Batch.Part, batch.columns);
-    for (columns) |*part| for (&part.buffers) |*buffer| {
-        // Bits are read in words, and what is after the last one is 0 there.
-        const own = try a.alignedAlloc(u8, .of(i128), std.mem.alignForward(usize, buffer.len, 8));
-        @memcpy(own[0..buffer.len], buffer.*);
-        @memset(own[buffer.len..], 0);
-        buffer.* = own[0..buffer.len];
-    };
+    for (columns) |*part| {
+        for (part.buffers[0..part.count]) |*buffer| buffer.* = try dupeAligned(a, buffer.*);
+        if (part.child) |*ch| for (ch.buffers[0..ch.count]) |*buffer| {
+            buffer.* = try dupeAligned(a, buffer.*);
+        };
+    }
     const own = try a.create(Batch);
     own.* = .{ .rows = batch.rows, .columns = columns };
     var kept = frame;
@@ -545,6 +628,28 @@ const Bits = struct {
             if (shift > 0 and k + 1 < words.len) words[k + 1] |= word >> @intCast(64 - @as(u7, shift));
         }
         b.cut(rows + n);
+    }
+
+    fn appendBytes(b: *Bits, a: Allocator, rows: usize, src: []const u8, n: usize) !void {
+        var off: usize = 0;
+        while (off < n) : (off += 64) {
+            const take = @min(8, src.len - off / 8);
+            var word: u64 = 0;
+            @memcpy(std.mem.asBytes(&word)[0..take], src[off / 8 ..][0..take]);
+            try b.append(a, rows + off, &.{std.mem.littleToNative(u64, word)}, 0, @min(64, n - off));
+        }
+    }
+
+    fn appendFrom(b: *Bits, a: Allocator, had: usize, src: []const u8, from: usize, n: usize) !void {
+        const nulls = src.len > 0 and !allSet(Rows.wordsOf(src), from, n);
+        if (!nulls and b.words.items.len == 0) return;
+        if (b.words.items.len == 0) try b.ones(a, had);
+        try b.append(a, had, if (nulls) Rows.wordsOf(src) else null, from, n);
+    }
+
+    fn trim(b: *Bits, rows: usize) void {
+        b.cut(rows);
+        if (b.zeros(rows) == 0) b.words.clearRetainingCapacity();
     }
 
     fn cut(b: *Bits, rows: usize) void {
@@ -610,17 +715,23 @@ fn sums(out: anytype, column: C.Column, lanes: []const u32) !void {
         to.* = if (C.isSet(column.valid, lane)) @intCast(try dec_sum.fit38(try dec_sum.readI192Le(try valueAt(.bytes, column, lane)))) else 0;
 }
 
-fn addLengths(bytes: []u64, column: C.Column, lanes: []const u32) !void {
-    for (bytes, lanes) |*sum, lane| if (C.isSet(column.valid, lane)) {
-        sum.* += (try valueAt(.bytes, column, lane)).len;
+fn byteLen(meaning: C.Meaning, raw: []const u8) !usize {
+    return switch (meaning) {
+        .float_list => |fl| (try float_list.parse(fl, raw)).len * float_list.elemWidth(fl),
+        else => raw.len,
     };
 }
 
-/// How many of the texts in `lanes`, from the first on, have at most `room` bytes together.
-pub fn textsThatFit(column: C.Column, lanes: []const u32, room: usize) !usize {
+fn addLengths(bytes: []u64, meaning: C.Meaning, column: C.Column, lanes: []const u32) !void {
+    for (bytes, lanes) |*sum, lane| if (C.isSet(column.valid, lane)) {
+        sum.* += try byteLen(meaning, try valueAt(.bytes, column, lane));
+    };
+}
+
+pub fn itemsThatFit(meaning: C.Meaning, column: C.Column, lanes: []const u32, room: usize) !usize {
     var left = room;
     for (lanes, 0..) |lane, i| if (C.isSet(column.valid, lane)) {
-        const len = (try valueAt(.bytes, column, lane)).len;
+        const len = try byteLen(meaning, try valueAt(.bytes, column, lane));
         if (len > left) return i;
         left -= len;
     };
@@ -787,3 +898,74 @@ pub const Sink = struct {
         return frames.start(Rows, s.columns, batch_bytes, lease, workers);
     }
 };
+
+test "arrow: numeric list columns split, join, retain, and roll back cut identically" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // 4 rows: NULL, [], [null, 1.5], [2.0, -3.5]
+    const f32_a = [_]f32{ 0.0, 1.5 };
+    const f32_b = [_]f32{ 2.0, -3.5 };
+    const f32_rows = [_][]const u8{
+        "",
+        "",
+        try float_list.encodeNullable(a, 2, &.{0b10}, std.mem.sliceAsBytes(&f32_a)),
+        std.mem.sliceAsBytes(&f32_b),
+    };
+    const f16_v = [_]f16{ -2.5, 4.0 };
+    const f16_rows = [_][]const u8{ "", std.mem.sliceAsBytes(&f16_v), "", "" };
+    const outer_valid = [_]u64{0b1110};
+    const schema_fields = [_]C.Field{
+        .{ .name = "v32", .meaning = .{ .float_list = .f32 }, .nullable = true },
+        .{ .name = "v16", .meaning = .{ .float_list = .f16 }, .nullable = true },
+    };
+    const cols: Columns = .all(&schema_fields);
+    const tile: C.Tile = .{
+        .len = 4,
+        .columns = &.{
+            .{ .data = .{ .bytes = &f32_rows }, .valid = &outer_valid },
+            .{ .data = .{ .bytes = &f16_rows }, .valid = &.{} },
+        },
+    };
+
+    // Single batch from all 4 rows.
+    var whole: Rows = .init(a, cols);
+    defer whole.deinit();
+    const f0 = whole.fill(tile, 0, batch_bytes);
+    try t.expectEqual(@as(usize, 4), f0.lane);
+    const want_frame = try retain(whole.frame(), a);
+    const want_batch: *const Batch = @ptrCast(@alignCast(want_frame.metadata.?));
+
+    // Split after 2 rows into two retained frames and join back; buffers must match bit-for-bit.
+    var p1: Rows = .init(a, cols);
+    defer p1.deinit();
+    _ = try p1.take(tile, 0, 1, null);
+    // Simulate a failed mid-row rollback via `cut()` on the joined buffer (keeps prior rows/child intact).
+    var joined: Rows = .init(a, cols);
+    defer joined.deinit();
+    const left_half = try retain(whole.frame(), a);
+    const lb: *const Batch = @ptrCast(@alignCast(left_half.metadata.?));
+    try joined.join(lb.*, .{ .from = 0, .rows = 2, .weight = 0 });
+    try joined.join(lb.*, .{ .from = 2, .rows = 2, .weight = 0 });
+    const got = joined.lend();
+    var h_want = std.hash.Wyhash.init(0);
+    var h_got = std.hash.Wyhash.init(0);
+    want_batch.addTo(&h_want);
+    got.addTo(&h_got);
+    try t.expectEqual(h_want.final(), h_got.final());
+    try t.expectEqual(@as(usize, 1), got.columns[0].nulls);
+    try t.expectEqual(@as(usize, 4), got.columns[0].child.?.length);
+    try t.expectEqual(@as(usize, 1), got.columns[0].child.?.nulls);
+    try t.expectEqual(@as(usize, 0), got.columns[1].child.?.nulls);
+    try t.expectEqualStrings("", got.columns[1].child.?.buffers[0]);
+
+    // Verify `cut()` keeps child validity & element bytes matching the committed rows.
+    const saved_len = joined.columns[0].texts.items.len;
+    try joined.columns[0].texts.appendSlice(a, std.mem.sliceAsBytes(&f32_b));
+    try joined.columns[0].bits.append(a, 4, &.{0}, 0, 2);
+    joined.cut();
+    try t.expectEqual(saved_len, joined.columns[0].texts.items.len);
+    try t.expectEqual(@as(usize, 1), joined.columns[0].bits.zeros(4));
+}

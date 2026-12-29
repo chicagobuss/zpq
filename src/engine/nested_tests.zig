@@ -1366,7 +1366,7 @@ test "engine nested: numeric lists query, count, ignore false leaf null_count, a
             return error.TestUnexpectedResult;
         } else |err| try t.expectEqual(error.TypeMismatch, err);
     }
-    // Unfiltered queries copy float_list row groups intact; filtered or ordered queries refuse re-encoding.
+    // Unfiltered queries copy float_list row groups intact; filtered or ordered queries re-encode as canonical LIST.
     for ([_]struct { sql: []const u8, schema: []const u8 }{
         .{ .sql = "SELECT * FROM $", .schema = "id! emb?{list!{element?}}" },
         .{ .sql = "SELECT id, emb FROM $", .schema = "id! emb?{list!{element?}}" },
@@ -1388,12 +1388,23 @@ test "engine nested: numeric lists query, count, ignore false leaf null_count, a
             want;
         try t.expectEqualStrings(expect_back, try answer(a, .{ .sql = try over(a, back_sql, copied_path) }, .{}, null));
     }
-    for ([_][]const u8{
-        "SELECT id, emb FROM $ WHERE id > 0",
-        "SELECT id, emb FROM $ WHERE id < 0",
-        "SELECT id, emb FROM $ ORDER BY id",
-    }) |pq_sql|
-        try t.expectError(error.NestedReencodeNotSupported, Written.of(a, try over(a, pq_sql, path), .{}));
+    for ([_]struct { sql: []const u8, want: []const u8 }{
+        .{
+            .sql = "SELECT id, emb FROM $ WHERE id > 0",
+            .want = "{\"id\":1,\"emb\":[]}\n{\"id\":2,\"emb\":[null,1]}\n{\"id\":3,\"emb\":[2,-3.5]}\n",
+        },
+        .{ .sql = "SELECT id, emb FROM $ WHERE id < 0", .want = "" },
+        .{ .sql = "SELECT id, emb FROM $ ORDER BY id", .want = want },
+    }) |rw| {
+        const w = try Written.of(a, try over(a, rw.sql, path), .{});
+        try t.expectEqual(@as(usize, 0), w.copied);
+        try t.expectEqualStrings("id! emb?{list!{element?}}", try w.fields());
+        try tmp.dir.writeFile(io, .{ .sub_path = "reenc.parquet", .data = w.bytes.items });
+        const reenc_path = try tmp.dir.realPathFileAlloc(io, "reenc.parquet", a);
+        const sql_back = try over(a, "SELECT id, emb FROM $ ORDER BY id", reenc_path);
+        const got_back = try answer(a, .{ .sql = sql_back }, .{}, null);
+        try t.expectEqualStrings(rw.want, got_back);
+    }
     // Bare bracket suffix (`emb[1]`) is refused as unsupported indexing, while `AS "1"` remains a quoted alias.
     for ([_][]const u8{
         "SELECT emb[1] FROM $",
@@ -1921,4 +1932,214 @@ test "engine nested: distance literals round to the partner list element type fo
     // Two literals stay DOUBLE (0.1 exact in f64, not rounded to f32 0.10000000149011612).
     const two_lit = try over(a, "SELECT inner_product([0.1], [1]) AS d FROM $ LIMIT 1", path);
     try t.expectEqualStrings("{\"d\":0.1}\n", try answer(a, .{ .sql = two_lit }, .{}, null));
+}
+
+test "engine nested: re-encode float, double, float16, and FINITE_VECTOR lists deterministically" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const wPage = struct {
+        fn run(
+            alloc: std.mem.Allocator,
+            dst: *std.ArrayList(u8),
+            rep_b: []const u8,
+            def_b: []const u8,
+            raw: []const u8,
+            nv: i32,
+        ) !struct { i64, i64 } {
+            const off: i64 = @intCast(dst.items.len);
+            const plen: i32 = @intCast(8 + rep_b.len + def_b.len + raw.len);
+            var hw = thrift.Writer.init(alloc);
+            try (schema.PageHeader{
+                .type = .DATA_PAGE, .uncompressed_page_size = plen, .compressed_page_size = plen,
+                .crc = null, .dictionary_page_header = null, .data_page_header_v2 = null,
+                .data_page_header = .{
+                    .num_values = nv, .encoding = .PLAIN,
+                    .definition_level_encoding = .RLE, .repetition_level_encoding = .RLE,
+                },
+            }).write(&hw);
+            try dst.appendSlice(alloc, hw.bytes());
+            var lb: [4]u8 = undefined;
+            std.mem.writeInt(u32, &lb, @intCast(rep_b.len), .little);
+            try dst.appendSlice(alloc, &lb);
+            try dst.appendSlice(alloc, rep_b);
+            std.mem.writeInt(u32, &lb, @intCast(def_b.len), .little);
+            try dst.appendSlice(alloc, &lb);
+            try dst.appendSlice(alloc, def_b);
+            try dst.appendSlice(alloc, raw);
+            return .{ off, @as(i64, @intCast(dst.items.len)) - off };
+        }
+        fn colMeta(
+            alloc: std.mem.Allocator,
+            ty: schema.Type,
+            name: []const u8,
+            sp: struct { i64, i64 },
+            nv: i64,
+            leaf: u32,
+        ) !schema.ColumnChunk {
+            var cm: schema.ColumnMetaData = .{
+                .type = ty, .encodings = .empty, .path_in_schema = .empty, .codec = .UNCOMPRESSED,
+                .num_values = nv, .total_uncompressed_size = sp[1], .total_compressed_size = sp[1],
+                .data_page_offset = sp[0], .index_page_offset = null, .dictionary_page_offset = null,
+                .leaf = .of(leaf),
+            };
+            try cm.path_in_schema.appendSlice(alloc, &.{ name, "list", "element" });
+            return .{ .file_path = null, .file_offset = sp[0], .meta_data = cm };
+        }
+    };
+
+    var body: std.ArrayList(u8) = .empty;
+    try body.appendSlice(a, "PAR1");
+    const ids = [_]i64{ 0, 1, 2 };
+    const id_raw = std.mem.sliceAsBytes(&ids);
+    const id_off: i64 = @intCast(body.items.len);
+    var hw0 = thrift.Writer.init(a);
+    try (schema.PageHeader{
+        .type = .DATA_PAGE, .uncompressed_page_size = @intCast(id_raw.len),
+        .compressed_page_size = @intCast(id_raw.len), .crc = null,
+        .dictionary_page_header = null, .data_page_header_v2 = null,
+        .data_page_header = .{
+            .num_values = 3, .encoding = .PLAIN,
+            .definition_level_encoding = .RLE, .repetition_level_encoding = .RLE,
+        },
+    }).write(&hw0);
+    try body.appendSlice(a, hw0.bytes());
+    try body.appendSlice(a, id_raw);
+    const id_sz: i64 = @as(i64, @intCast(body.items.len)) - id_off;
+
+    // 3 rows for f64/f16: NULL, [], [null, 2.5]; for FINITE_VECTOR(2) f32: [1, 2], [3, -4], [0, 5]
+    const rep_n = [_]u8{ 0x06, 0x00, 0x02, 0x01 };
+    const def_n = [_]u8{ 0x02, 0x00, 0x02, 0x01, 0x02, 0x02, 0x02, 0x03 };
+    const f64_v = [_]f64{2.5};
+    const f16_v = [_]f16{2.5};
+    const d_sp = try wPage.run(a, &body, &rep_n, &def_n, std.mem.sliceAsBytes(&f64_v), 4);
+    const h_sp = try wPage.run(a, &body, &rep_n, &def_n, std.mem.sliceAsBytes(&f16_v), 4);
+    const rep_fv = [_]u8{ 0x02, 0x00, 0x02, 0x01, 0x02, 0x00, 0x02, 0x01, 0x02, 0x00, 0x02, 0x01 };
+    const def_fv = [_]u8{ 0x0c, 0x02 };
+    const fv_v = [_]f32{ 1, 2, 3, -4, 0, 5 };
+    const fv_sp = try wPage.run(a, &body, &rep_fv, &def_fv, std.mem.sliceAsBytes(&fv_v), 6);
+
+    var items: std.ArrayList(schema.SchemaElement) = .empty;
+    try items.append(a, .{
+        .type = null, .type_length = null, .repetition_type = null, .name = "schema",
+        .num_children = 4, .scale = null, .precision = null, .field_id = null,
+    });
+    try items.append(a, .{
+        .type = .INT64, .type_length = null, .repetition_type = .REQUIRED, .name = "id",
+        .num_children = null, .scale = null, .precision = null, .field_id = null,
+    });
+    inline for (.{
+        .{ "vd", schema.Type.DOUBLE, @as(?i32, null), schema.LogicalType{ .LIST = .{} }, .OPTIONAL, null },
+        .{
+            "vh",
+            schema.Type.FIXED_LEN_BYTE_ARRAY,
+            @as(?i32, 2),
+            schema.LogicalType{ .LIST = .{} },
+            .OPTIONAL,
+            schema.LogicalType{ .FLOAT16 = .{} },
+        },
+        .{
+            "vfv",
+            schema.Type.FLOAT,
+            @as(?i32, null),
+            schema.LogicalType{ .FINITE_VECTOR = .{ .num_elements = 2 } },
+            .REQUIRED,
+            null,
+        },
+    }) |c| {
+        try items.append(a, .{
+            .type = null, .type_length = null, .repetition_type = .OPTIONAL, .name = c[0],
+            .num_children = 1, .logical_type = c[3], .converted_type = .LIST,
+            .scale = null, .precision = null, .field_id = null,
+        });
+        try items.append(a, .{
+            .type = null, .type_length = null, .repetition_type = .REPEATED, .name = "list",
+            .num_children = 1, .scale = null, .precision = null, .field_id = null,
+        });
+        try items.append(a, .{
+            .type = c[1], .type_length = c[2], .repetition_type = c[4], .name = "element",
+            .num_children = null, .logical_type = c[5], .scale = null, .precision = null, .field_id = null,
+        });
+    }
+    const total_sz = id_sz + d_sp[1] + h_sp[1] + fv_sp[1];
+    var rg: schema.RowGroup = .{ .columns = .empty, .total_byte_size = total_sz, .num_rows = 3 };
+    var c0: schema.ColumnMetaData = .{
+        .type = .INT64, .encodings = .empty, .path_in_schema = .empty, .codec = .UNCOMPRESSED,
+        .num_values = 3, .total_uncompressed_size = id_sz, .total_compressed_size = id_sz,
+        .data_page_offset = id_off, .index_page_offset = null, .dictionary_page_offset = null, .leaf = .of(0),
+    };
+    try c0.path_in_schema.append(a, "id");
+    try rg.columns.append(a, .{ .file_path = null, .file_offset = id_off, .meta_data = c0 });
+    try rg.columns.append(a, try wPage.colMeta(a, .DOUBLE, "vd", d_sp, 4, 1));
+    try rg.columns.append(a, try wPage.colMeta(a, .FIXED_LEN_BYTE_ARRAY, "vh", h_sp, 4, 2));
+    try rg.columns.append(a, try wPage.colMeta(a, .FLOAT, "vfv", fv_sp, 6, 3));
+    var meta: schema.FileMetaData = .{
+        .version = 2, .schema = items, .num_rows = 3, .created_by = null, .row_groups = .empty,
+    };
+    try meta.row_groups.append(a, rg);
+    var fw = thrift.Writer.init(a);
+    try meta.write(&fw);
+    try body.appendSlice(a, fw.bytes());
+    var lb: [4]u8 = undefined;
+    std.mem.writeInt(u32, &lb, @intCast(fw.bytes().len), .little);
+    try body.appendSlice(a, &lb);
+    try body.appendSlice(a, "PAR1");
+    try tmp.dir.writeFile(io, .{ .sub_path = "all_fl.parquet", .data = body.items });
+    const path = try tmp.dir.realPathFileAlloc(io, "all_fl.parquet", a);
+
+    // Plain copy keeps FINITE_VECTOR(2); re-encoded write emits canonical LIST for all three.
+    const cp = try Written.of(a, try over(a, "SELECT * FROM $", path), .{});
+    try t.expect(cp.copied > 0);
+    var cp_meta = try metadata.open(a, cp.bytes.items);
+    defer cp_meta.deinit(a);
+    try t.expect(cp_meta.schema.items[8].effectiveLogicalType().? == .FINITE_VECTOR);
+
+    const sel = "SELECT id, vd, vh, vfv, cosine_distance(vfv, [1, 2]) AS d FROM $ WHERE id >= 0 ORDER BY id";
+    const w1 = try Written.of(a, try over(a, sel, path), .{ .workers = 1, .all_workers = true });
+    const w16 = try Written.of(a, try over(a, sel, path), .{ .workers = 16, .all_workers = true });
+    try t.expectEqualSlices(u8, w1.bytes.items, w16.bytes.items);
+    var rw_meta = try metadata.open(a, w1.bytes.items);
+    defer rw_meta.deinit(a);
+    try t.expect(rw_meta.schema.items[8].effectiveLogicalType().? == .LIST);
+    try t.expectEqual(schema.ConvertedType.LIST, rw_meta.schema.items[8].converted_type.?);
+    try t.expectEqual(schema.FieldRepetitionType.OPTIONAL, rw_meta.schema.items[10].repetition_type.?);
+    try tmp.dir.writeFile(io, .{ .sub_path = "out_all.parquet", .data = w1.bytes.items });
+    const out_path = try tmp.dir.realPathFileAlloc(io, "out_all.parquet", a);
+    const want =
+        "{\"id\":0,\"vd\":null,\"vh\":null,\"vfv\":[1,2],\"d\":0.0000000000000002220446049250313}\n" ++
+        "{\"id\":1,\"vd\":[],\"vh\":[],\"vfv\":[3,-4],\"d\":1.4472135954999579}\n" ++
+        "{\"id\":2,\"vd\":[null,2.5],\"vh\":[null,2.5],\"vfv\":[0,5],\"d\":0.10557280900008414}\n";
+    const out_sql = try over(a, "SELECT * FROM $ ORDER BY id", out_path);
+    try t.expectEqualStrings(want, try answer(a, .{ .sql = out_sql }, .{}, null));
+
+    // Codec/version variations (V1 + UNCOMPRESSED/ZSTD) round-trip identically.
+    inline for (.{
+        .{ schema.CompressionCodec.UNCOMPRESSED, schema.ParquetVersion.v1 },
+        .{ schema.CompressionCodec.ZSTD, schema.ParquetVersion.v2 },
+    }) |cfg| {
+        var q: query.Query = undefined;
+        try q.initSource(t.allocator, .{ .sql = try over(a, sel, path) }, null, .{ .copies = true }, null, null);
+        defer q.deinit();
+        var buf: Written = .{ .a = a };
+        var sink = parquet.ParquetSink.initTarget(
+            q.schema(),
+            q.parquetLayout(),
+            .{ .ctx = &buf, .write = Written.write },
+        );
+        defer sink.deinit();
+        sink.options = .{ .codec = cfg[0], .parquet_version = cfg[1] };
+        _ = try q.run(t.allocator, sink.sink());
+        var bm = try metadata.open(a, buf.bytes.items);
+        defer bm.deinit(a);
+        try t.expectEqual(cfg[1].footer(), bm.version);
+        try t.expectEqual(cfg[0], bm.row_groups.items[0].columns.items[1].meta_data.?.codec);
+        try tmp.dir.writeFile(io, .{ .sub_path = "cfg.parquet", .data = buf.bytes.items });
+        const cp_path = try tmp.dir.realPathFileAlloc(io, "cfg.parquet", a);
+        const cp_sql = try over(a, "SELECT * FROM $ ORDER BY id", cp_path);
+        try t.expectEqualStrings(want, try answer(a, .{ .sql = cp_sql }, .{}, null));
+    }
 }

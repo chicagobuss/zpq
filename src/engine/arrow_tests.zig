@@ -740,7 +740,7 @@ test "arrow: a column ends before its texts have more bytes than an i32 can say"
     const column: c.Column = .{ .valid = &.{0b1101}, .data = .{ .bytes = &.{ "four", "not there", "five5", "six666" } } };
     const all = [_]u32{ 0, 1, 2, 3 };
     for ([_][2]usize{ .{ 3, 0 }, .{ 4, 2 }, .{ 8, 2 }, .{ 9, 3 }, .{ 14, 3 }, .{ 15, 4 } }) |case|
-        try t.expectEqual(case[1], try arrow.textsThatFit(column, &all, case[0]));
+        try t.expectEqual(case[1], try arrow.itemsThatFit(.text, column, &all, case[0]));
 }
 
 test "arrow: there may be no memory at any point" {

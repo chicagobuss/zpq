@@ -4207,7 +4207,7 @@ const Planner = struct {
         for (source.unsupported) |one| if (std.mem.indexOfScalar(c.ColumnId, columns, one.column) != null) return true;
         for (source.nested) |one| if (std.mem.indexOfScalar(c.ColumnId, columns, one.column) != null) return true;
         return for (columns) |column| switch (source.schema[column.index()].meaning) {
-            .int96, .float_list => break true,
+            .int96 => break true,
             .float => |float| if (float == .f16) break true,
             else => {},
         } else false;

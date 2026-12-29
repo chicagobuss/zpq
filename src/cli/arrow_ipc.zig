@@ -66,7 +66,9 @@ const Metadata = struct {
     }
 };
 
-const Kind = enum(u8) { int = 2, float = 3, binary = 4, utf8 = 5, boolean = 6, decimal = 7, date = 8, time = 9, timestamp = 10 };
+const Kind = enum(u8) {
+    int = 2, float = 3, binary = 4, utf8 = 5, boolean = 6, decimal = 7, date = 8, time = 9, timestamp = 10, list = 12,
+};
 
 const Type = struct {
     kind: Kind,
@@ -85,7 +87,8 @@ const Type = struct {
                 'i' => 32,
                 else => 64,
             }, .signed = std.ascii.isLower(f[0]) },
-            'f', 'g' => .{ .kind = .float, .bits = if (f[0] == 'f') 32 else 64 },
+            'e', 'f', 'g' => .{ .kind = .float, .bits = if (f[0] == 'e') 16 else if (f[0] == 'f') 32 else 64 },
+            '+' => if (std.mem.eql(u8, f, "+l")) .{ .kind = .list, .bits = 0 } else error.ArrowTypeNotSupported,
             'u', 'z' => .{ .kind = if (f[0] == 'u') .utf8 else .binary, .bits = 0 },
             'b' => .{ .kind = .boolean, .bits = 1 },
             'd' => blk: {
@@ -108,7 +111,7 @@ const Type = struct {
     }
     fn encode(t: Type, m: *Metadata) !usize {
         switch (t.kind) {
-            .boolean, .utf8, .binary => return m.table(&.{}, 4, 4),
+            .boolean, .utf8, .binary, .list => return m.table(&.{}, 4, 4),
             .int, .decimal, .time => {
                 const at = try m.table(&.{ 4, 8 }, 12, 4);
                 switch (t.kind) {
@@ -130,7 +133,8 @@ const Type = struct {
             },
             .timestamp, .date, .float => {
                 const at = try m.table(if (t.zone.len != 0) &.{ 4, 8 } else &.{4}, 12, 4);
-                m.put(u16, at + 4, if (t.kind == .float) (if (t.bits == 32) @as(u16, 1) else 2) else t.unit);
+                const v: u16 = if (t.kind != .float) t.unit else if (t.bits == 16) 0 else if (t.bits == 32) 1 else 2;
+                m.put(u16, at + 4, v);
                 if (t.zone.len != 0) m.link(at + 8, try m.string(t.zone));
                 return at;
             },
@@ -185,16 +189,25 @@ pub const Stream = struct {
                 return err;
             };
             t.* = try Type.fromFormat(fmt);
-            const at = try m.table(&.{ 4, 8, 9, 12, 0, 16 }, 20, 4);
-            m.link(list + 4 + 4 * i, at);
-            m.link(at + 4, try m.string(col.name));
-            m.put(u8, at + 8, @intFromBool(col.nullable));
-            m.put(u8, at + 9, @backingInt(t.kind));
-            m.link(at + 12, try t.encode(&m));
-            m.link(at + 16, try m.vector(0, 4, 4));
+            const child_fmt = zpq.engine.arrow.childFormat(col.meaning);
+            m.link(list + 4 + 4 * i, try encodeField(&m, col.name, col.nullable, t.*, child_fmt));
         }
         try m.write(&s.writer);
         s.open = true;
+    }
+    fn encodeField(m: *Metadata, name: []const u8, nullable: bool, t: Type, child_fmt: ?[:0]const u8) !usize {
+        const at = try m.table(&.{ 4, 8, 9, 12, 0, 16 }, 20, 4);
+        m.link(at + 4, try m.string(name));
+        m.put(u8, at + 8, @intFromBool(nullable));
+        m.put(u8, at + 9, @backingInt(t.kind));
+        m.link(at + 12, try t.encode(m));
+        const children = try m.vector(@intFromBool(child_fmt != null), 4, 4);
+        if (child_fmt) |cf| {
+            const ct = try Type.fromFormat(cf);
+            m.link(children + 4, try encodeField(m, "item", true, ct, null));
+        }
+        m.link(at + 16, children);
+        return at;
     }
     fn typeName(col: zpq.engine.contract.Field) []const u8 {
         return switch (col.meaning) {
@@ -212,42 +225,56 @@ pub const Stream = struct {
         if (s.header == null) s.header = .init(s.arena);
         _ = s.header.?.reset(.retain_capacity);
         const a = s.header.?.allocator();
-        const nulls = try a.alloc(usize, got.columns.len);
-        var spans: std.ArrayList(Span) = try .initCapacity(a, 3 * got.columns.len);
-        var body: std.ArrayList([]const u8) = try .initCapacity(a, 6 * got.columns.len);
+        var nodes: std.ArrayList(Node) = try .initCapacity(a, 2 * got.columns.len);
+        var spans: std.ArrayList(Span) = try .initCapacity(a, 6 * got.columns.len);
+        var body: std.ArrayList([]const u8) = try .initCapacity(a, 12 * got.columns.len);
         var end: usize = 0;
-        for (got.columns, nulls) |part, *null_count| {
-            null_count.* = part.nulls;
-            for (part.buffers[0..part.count]) |bytes| {
-                spans.appendAssumeCapacity(.{ .at = end, .len = bytes.len });
-                const next = std.mem.alignForward(usize, end + bytes.len, padding.len);
-                body.appendSliceAssumeCapacity(&.{ bytes, padding[0 .. next - end - bytes.len] });
-                end = next;
+        for (got.columns) |part| {
+            nodes.appendAssumeCapacity(.{ .len = got.rows, .nulls = part.nulls });
+            for (part.buffers[0..part.count]) |bytes| pushBuf(&spans, &body, &end, bytes);
+            if (part.child) |ch| {
+                nodes.appendAssumeCapacity(.{ .len = ch.length, .nulls = ch.nulls });
+                for (ch.buffers[0..ch.count]) |bytes| pushBuf(&spans, &body, &end, bytes);
             }
         }
-        try s.recordHeader(a, got.rows, nulls, spans.items, end);
+        try s.recordHeader(a, got.rows, nodes.items, spans.items, end);
         try s.writer.writeSegments(body.items);
         s.rows += got.rows;
     }
+    const Node = struct { len: usize, nulls: usize };
     /// Where a buffer lies in the body of a record batch.
     const Span = struct { at: usize, len: usize };
     /// What goes between two of them.
     const padding: [zpq.engine.arrow.Batch.alignment]u8 = @splat(0);
 
+    fn pushBuf(spans: *std.ArrayList(Span), body: *std.ArrayList([]const u8), end: *usize, bytes: []const u8) void {
+        spans.appendAssumeCapacity(.{ .at = end.*, .len = bytes.len });
+        const next = std.mem.alignForward(usize, end.* + bytes.len, padding.len);
+        body.appendSliceAssumeCapacity(&.{ bytes, padding[0 .. next - end.* - bytes.len] });
+        end.* = next;
+    }
+
     /// What comes before a body of so many bytes.
-    fn recordHeader(s: *Stream, a: Allocator, rows: usize, nulls: []const usize, spans: []const Span, body: usize) !void {
+    fn recordHeader(
+        s: *Stream,
+        a: Allocator,
+        rows: usize,
+        nodes_in: []const Node,
+        spans: []const Span,
+        body: usize,
+    ) !void {
         var m: Metadata = .{ .a = a };
         const msg = try m.message(3);
         const header = try m.table(&.{ 8, 16, 20 }, 24, 8);
         m.link(msg + 8, header);
         m.put(i64, header + 8, @intCast(rows));
-        const nodes = try m.vector(nulls.len, 16, 8);
+        const nodes = try m.vector(nodes_in.len, 16, 8);
         m.link(header + 16, nodes);
         const buffers = try m.vector(spans.len, 16, 8);
         m.link(header + 20, buffers);
-        for (nulls, 0..) |null_count, i| {
-            m.put(i64, nodes + 4 + i * 16, @intCast(rows));
-            m.put(i64, nodes + 4 + i * 16 + 8, @intCast(null_count));
+        for (nodes_in, 0..) |node, i| {
+            m.put(i64, nodes + 4 + i * 16, @intCast(node.len));
+            m.put(i64, nodes + 4 + i * 16 + 8, @intCast(node.nulls));
         }
         for (spans, 0..) |span, i| {
             m.put(u64, buffers + 4 + i * 16, span.at);
@@ -309,4 +336,49 @@ test "Arrow IPC empty schema stream has one schema and an end marker" {
     const fields = header + 4 + std.mem.readInt(u32, meta[header + 4 ..][0..4], .little);
     try std.testing.expectEqual(0, std.mem.readInt(u32, meta[fields..][0..4], .little));
     try std.testing.expectEqualSlices(u8, "\xff\xff\xff\xff\x00\x00\x00\x00", bytes[8 + len ..]);
+}
+
+test "Arrow IPC list schema and pre-order record batch nodes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var sink: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer sink.deinit();
+    var s: Stream = .{ .arena = arena.allocator(), .diag = null, .writer = .{ .sink = &sink.writer } };
+    const cols = [_]zpq.engine.contract.Field{
+        .{ .name = "id", .meaning = .int32, .nullable = false },
+        .{ .name = "v", .meaning = .{ .float_list = .f16 }, .nullable = true },
+    };
+    try Stream.fields(&s, &cols);
+    const ids = std.mem.asBytes(&[_]i32{ 1, 2 });
+    const offs = std.mem.asBytes(&[_]i32{ 0, 2, 2 });
+    const vals = std.mem.asBytes(&[_]f16{ 1.0, -2.5 });
+    try Stream.lent(&s, .{
+        .rows = 2,
+        .columns = &.{
+            .{ .nulls = 0, .buffers = .{ "", ids, "" }, .count = 2 },
+            .{
+                .nulls = 1,
+                .buffers = .{ &.{0b01}, offs, "" },
+                .count = 2,
+                .child = .{ .length = 2, .nulls = 1, .buffers = .{ &.{0b10}, vals, "" }, .count = 2 },
+            },
+        },
+    });
+    try s.finish();
+    const bytes = sink.written();
+    const s_len = std.mem.readInt(u32, bytes[4..8], .little);
+    const rb = bytes[8 + s_len ..];
+    try std.testing.expectEqualSlices(u8, "\xff\xff\xff\xff", rb[0..4]);
+    const rb_len = std.mem.readInt(u32, rb[4..8], .little);
+    const meta = rb[8..][0..rb_len];
+    const msg = std.mem.readInt(u32, meta[0..4], .little);
+    try std.testing.expectEqual(3, meta[msg + 6]); // MessageHeader.RecordBatch
+    const header = msg + 8 + std.mem.readInt(u32, meta[msg + 8 ..][0..4], .little);
+    const nodes = header + 16 + std.mem.readInt(u32, meta[header + 16 ..][0..4], .little);
+    const bufs = header + 20 + std.mem.readInt(u32, meta[header + 20 ..][0..4], .little);
+    try std.testing.expectEqual(@as(u32, 3), std.mem.readInt(u32, meta[nodes..][0..4], .little));
+    try std.testing.expectEqual(@as(u32, 6), std.mem.readInt(u32, meta[bufs..][0..4], .little));
+    // Third node is the child item array: length=2, null_count=1.
+    try std.testing.expectEqual(@as(i64, 2), std.mem.readInt(i64, meta[nodes + 4 + 2 * 16 ..][0..8], .little));
+    try std.testing.expectEqual(@as(i64, 1), std.mem.readInt(i64, meta[nodes + 4 + 2 * 16 + 8 ..][0..8], .little));
 }

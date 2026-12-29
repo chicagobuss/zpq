@@ -21,6 +21,7 @@ const delta_binary_packed = @import("../parquet/encoding/delta_binary_packed.zig
 const bloom = @import("../parquet/bloom.zig");
 const prefix16 = @import("../bytes.zig").prefix16;
 const decimal_mod = @import("../parquet/decimal.zig");
+const float_list = @import("../float_list.zig");
 
 pub const Error = error{
     NullableNotSupported,
@@ -98,6 +99,8 @@ pub const ColumnInput = struct {
     /// The default dictionary row target may grow under its byte budgets; a non-default target remains a hard limit.
     page_bytes: usize = default_page_bytes,
     page_rows: usize = default_page_rows,
+    /// Non-null when encoding canonical 3-level numeric LIST rows stored in `values.string`.
+    float_list: ?float_list.Float = null,
 
     fn hasLevels(in: ColumnInput) bool {
         return in.in_optional_group or in.schema_elem.repetition_type == .OPTIONAL;
@@ -161,6 +164,8 @@ pub const Plan = struct {
         flba_decimal: usize,
         /// A repeated column: the whole chunk is one page, its levels as they are.
         nested,
+        /// A canonical 3-level numeric LIST stored in `values.string`, split at row boundaries.
+        float_list: float_list.Float,
     };
 
     pub fn pageCount(self: *const Plan) usize {
@@ -183,6 +188,7 @@ pub const Plan = struct {
         const sub = sliceRows(self.in.values, lo, hi);
         const def_levels = if (self.def_levels) |d| d[lo..hi] else null;
         const rows: i64 = @intCast(hi - lo);
+        var page_vals: usize = hi - lo;
         var page_stats: ?schema.Statistics = null;
         var bounds: ?BytesBounds = null;
         const payload: []const u8 = switch (self.kind) {
@@ -229,9 +235,53 @@ pub const Plan = struct {
                 page_stats = try flbaDecimalStats(arena, c.values, def_levels, self.max_def, width);
                 break :blk try std.mem.concat(arena, u8, &.{ def_prefix, values_bytes });
             },
+            .float_list => |fl| blk: {
+                const elem_opt = self.in.schema_elem.repetition_type == .OPTIONAL;
+                const empty_def: u32 = @intFromBool(self.in.in_optional_group);
+                const present_def: u32 = empty_def + 1 + @intFromBool(elem_opt);
+                const w = float_list.elemWidth(fl);
+                var rep: std.ArrayList(u32) = .empty;
+                var def: std.ArrayList(u32) = .empty;
+                var vals: std.ArrayList(u8) = .empty;
+                defer {
+                    rep.deinit(arena);
+                    def.deinit(arena);
+                    vals.deinit(arena);
+                }
+                for (sub.string.values, 0..) |raw, r| {
+                    if (self.in.in_optional_group and def_levels != null and def_levels.?[r] == 0) {
+                        try rep.append(arena, 0);
+                        try def.append(arena, 0);
+                        continue;
+                    }
+                    const lv = float_list.parse(fl, raw) catch return error.CorruptInput;
+                    if (lv.len == 0) {
+                        try rep.append(arena, 0);
+                        try def.append(arena, empty_def);
+                    } else if (lv.valid == null) {
+                        try rep.append(arena, 0);
+                        try rep.appendNTimes(arena, 1, lv.len - 1);
+                        try def.appendNTimes(arena, present_def, lv.len);
+                        try vals.appendSlice(arena, lv.values);
+                    } else {
+                        if (!elem_opt) return error.UnsupportedType;
+                        for (0..lv.len) |k| {
+                            try rep.append(arena, @intFromBool(k > 0));
+                            try def.append(arena, if (lv.isValid(k)) present_def else empty_def + 1);
+                            if (lv.isValid(k)) try vals.appendSlice(arena, lv.values[k * w ..][0..w]);
+                        }
+                    }
+                }
+                page_vals = rep.items.len;
+                const rep_p = try levelPrefix(arena, rep.items, 1);
+                defer arena.free(rep_p);
+                const def_p = try levelPrefix(arena, def.items, bitWidthFor(@max(present_def, 1)));
+                defer arena.free(def_p);
+                break :blk try std.mem.concat(arena, u8, &.{ rep_p, def_p, vals.items });
+            },
         };
         // A page header's sizes and count are i32: a page past them (one value of 2 GiB) cannot be written.
-        if (hi - lo > pageLimit() or payload.len > pageLimit()) return error.TooLarge;
+        if (page_vals > pageLimit() or payload.len > pageLimit()) return error.TooLarge;
         // What the next step doesn't need is given back first: a page can be one value of many megabytes.
         const payload_len = payload.len;
         const compressed = compressed: {
@@ -246,7 +296,7 @@ pub const Plan = struct {
             .compressed_page_size = @intCast(compressed.len),
             .crc = null,
             .data_page_header = .{
-                .num_values = @intCast(rows),
+                .num_values = @intCast(page_vals),
                 .encoding = self.values_encoding,
                 .definition_level_encoding = .RLE,
                 .repetition_level_encoding = .RLE,
@@ -266,7 +316,10 @@ pub const Plan = struct {
                 .size = @intCast(bytes.len),
                 .first_row = lo,
                 .rows = hi - lo,
-                .null_count = st.null_count orelse countNulls(def_levels, self.max_def, hi - lo),
+                .null_count = if (self.kind == .float_list)
+                    -1
+                else
+                    st.null_count orelse countNulls(def_levels, self.max_def, hi - lo),
                 .nan_count = st.nan_count,
                 .min = st.min_value,
                 .max = st.max_value,
@@ -551,9 +604,50 @@ pub const BuiltPage = struct {
 
 /// Decide how `in` is written (see `Plan`). A dictionary chunk has its dictionary page built here.
 pub fn plan(arena: std.mem.Allocator, in: ColumnInput) Error!Plan {
+    if (in.float_list) |fl| return planFloatList(arena, in, fl);
     if (in.values == .i128) return planDecimal(arena, in);
     if (in.values.codes() != null) return planCoded(arena, in);
     return planValues(arena, in);
+}
+
+fn planFloatList(arena: std.mem.Allocator, in: ColumnInput, fl: float_list.Float) Error!Plan {
+    const rows = in.values.string.values;
+    const row_def = in.values.string.def_levels;
+    const w = float_list.elemWidth(fl);
+    const limit = pageLimit();
+    var ends: std.ArrayList(usize) = .empty;
+    var total: i64 = 0;
+    var start: usize = 0;
+    var pv: usize = 0;
+    var pb: usize = 0;
+    for (rows, 0..) |raw, i| {
+        const is_null = in.in_optional_group and row_def != null and row_def.?[i] == 0;
+        const lv = if (is_null) null else float_list.parse(fl, raw) catch return error.CorruptInput;
+        const rv: usize = if (lv) |v| @max(1, v.len) else 1;
+        const rb: usize = if (lv) |v| v.len * w else 0;
+        if (i > start and (i - start >= in.page_rows or pb >= in.page_bytes or pv +| rv > limit)) {
+            try ends.append(arena, i);
+            start = i;
+            pv = 0;
+            pb = 0;
+        }
+        if (rv > limit) return error.TooLarge;
+        pv += rv;
+        pb +|= rb;
+        total += @intCast(rv);
+    }
+    if (rows.len > 0) try ends.append(arena, rows.len);
+    return .{
+        .in = in,
+        .kind = .{ .float_list = fl },
+        .ends = ends.items,
+        .stats = null,
+        .values_encoding = .PLAIN,
+        .num_values = total,
+        .def_levels = row_def,
+        .max_def = sourceMaxDef(in.values),
+        .optional = in.hasLevels(),
+    };
 }
 
 /// Rows `lo..hi` of a flat column: values, levels and codes cut alike. A repeated column is passed whole (it is one
@@ -4670,4 +4764,107 @@ test "a proven unique short byte column skips only a declined dictionary attempt
         const got = try encodeViaPlan(a, skipped);
         try std.testing.expectEqualSlices(u8, expected.bytes, got.bytes);
     };
+}
+
+test "float_list: plan splits at row boundaries, encodes levels and omits bounds" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const page_index = @import("page_index.zig");
+
+    const f32_a = [_]f32{ 1.0, -2.5, 3.25 };
+    const f32_b = [_]f32{ 4.0, 0.0, 6.0 };
+    const valid_b = [_]u8{0b101};
+    const rows_f32 = [_][]const u8{
+        "",
+        "",
+        try float_list.encodeNullable(a, f32_b.len, &valid_b, std.mem.sliceAsBytes(&f32_b)),
+        std.mem.sliceAsBytes(&f32_a),
+    };
+    const row_defs = [_]u32{ 0, 1, 1, 1 };
+    for ([_]bool{ true, false }) |outer_opt| {
+        const elem: schema.SchemaElement = .{
+            .name = "element",
+            .type = .FLOAT,
+            .type_length = null,
+            .repetition_type = .OPTIONAL,
+            .num_children = null,
+            .scale = null,
+            .precision = null,
+            .field_id = null,
+        };
+        const rows = if (outer_opt) rows_f32[0..] else rows_f32[1..];
+        const defs: ?[]const u32 = if (outer_opt) row_defs[0..] else null;
+        const enc = try encodeViaPlan(a, .{
+            .values = .{ .string = .{
+                .values = rows,
+                .def_levels = defs,
+                .max_def = @intFromBool(outer_opt),
+                .has_nulls = outer_opt,
+            } },
+            .schema_elem = &elem,
+            .path_in_schema = &.{ "emb", "list", "element" },
+            .in_optional_group = outer_opt,
+            .codec = .UNCOMPRESSED,
+            .page_bytes = 8,
+            .float_list = .f32,
+        });
+        try testing.expect(enc.meta.statistics == null);
+        try testing.expectEqual(@as(usize, 2), enc.pages.len);
+        try testing.expectEqual(@as(u64, 0), enc.pages[0].first_row);
+        try testing.expectEqual(@as(u64, if (outer_opt) 3 else 2), enc.pages[1].first_row);
+        try testing.expectEqual(@as(i64, if (outer_opt) 8 else 7), enc.meta.num_values);
+        try testing.expect((try page_index.columnIndex(a, enc.pages, &elem)) == null);
+    }
+
+    // f64 and f16 round-trip headers cleanly; single row exceeding pageLimit returns TooLarge.
+    const f64_v = [_]f64{ -0.0, 1.5 };
+    const f16_v = [_]f16{ -2.5, 4.0 };
+    inline for (.{
+        .{ float_list.Float.f64, schema.Type.DOUBLE, @as(?i32, null), std.mem.sliceAsBytes(&f64_v) },
+        .{ float_list.Float.f16, schema.Type.FIXED_LEN_BYTE_ARRAY, @as(?i32, 2), std.mem.sliceAsBytes(&f16_v) },
+    }) |tc| {
+        var elem: schema.SchemaElement = .{
+            .name = "element",
+            .type = tc[1],
+            .type_length = tc[2],
+            .repetition_type = .OPTIONAL,
+            .num_children = null,
+            .logical_type = if (tc[0] == .f16) .{ .FLOAT16 = .{} } else null,
+            .scale = null,
+            .precision = null,
+            .field_id = null,
+        };
+        const rows = [_][]const u8{ tc[3], "" };
+        const enc = try encodeViaPlan(a, .{
+            .values = .{ .string = .{ .values = &rows } },
+            .schema_elem = &elem,
+            .path_in_schema = &.{ "v", "list", "element" },
+            .codec = .SNAPPY,
+            .float_list = tc[0],
+        });
+        try testing.expectEqual(@as(i64, 3), enc.meta.num_values);
+        try testing.expectEqual(@as(usize, 1), enc.pages.len);
+    }
+
+    test_page_limit = 2;
+    defer test_page_limit = std.math.maxInt(i32);
+    const elem32: schema.SchemaElement = .{
+        .name = "element",
+        .type = .FLOAT,
+        .type_length = null,
+        .repetition_type = .OPTIONAL,
+        .num_children = null,
+        .scale = null,
+        .precision = null,
+        .field_id = null,
+    };
+    const big_row = [_][]const u8{std.mem.sliceAsBytes(&f32_a)};
+    try testing.expectError(error.TooLarge, encodeViaPlan(a, .{
+        .values = .{ .string = .{ .values = &big_row } },
+        .schema_elem = &elem32,
+        .path_in_schema = &.{ "v", "list", "element" },
+        .codec = .UNCOMPRESSED,
+        .float_list = .f32,
+    }));
 }

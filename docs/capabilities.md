@@ -8,8 +8,11 @@ UNCOMPRESSED codecs, plus the deprecated LZ4 codec in each container writers use
 a bare LZ4 block, an LZ4 frame); all physical types including FIXED_LEN_BYTE_ARRAY; flat, struct, and LIST/MAP nested
 schemas.
 Row output supports numeric `LIST` columns of `FLOAT`, `DOUBLE`, and `FLOAT16` (including `FINITE_VECTOR`), and
-filters allow `IS [NOT] NULL` and `COUNT` on them; whole-file copies keep them. Other repeated columns (other `LIST`s,
-`MAP`, legacy `REPEATED`) are refused by row output and filters; copies keep them. Bytes print losslessly:
+filters allow `IS [NOT] NULL` and `COUNT` on them; whole-file copies keep them, and filtered or computed Parquet
+and Arrow output write them as ordinary `LIST` columns (re-encoded `FINITE_VECTOR(n)` becomes `LIST` because PyArrow
+refuses `FINITE_VECTOR` on group nodes and DuckDB reads it as a struct without `ConvertedType.LIST`). Other repeated
+columns (other `LIST`s, `MAP`, legacy `REPEATED`) are refused by row output and filters; copies keep them. Bytes print
+losslessly:
 text when UTF-8, else `{"base64":...}`; UUIDs and INTERVALs in their own forms
 ([docs/binary-output.md](binary-output.md)).
 Encrypted Parquet is refused: zpq does not decrypt.
@@ -638,7 +641,11 @@ digits stops the query with an error rather than wrapping or rounding, but only 
 compare a DECIMAL column with a literal exactly, at the column's scale. Arithmetic over a NULL is NULL, for every type,
 as in SQL: `x * 2` is NULL where `x` is, aggregates skip it, and a NULL row raises no overflow or division by zero.
 
-**Arrow IPC output** (`--format arrow`): streams query results as uncompressed Arrow IPC record batches (each ends with 65,536 rows, or with the row that brings its values to 1 MiB) to stdout or a local `-o` file over the same flat column types as `libzpq`'s Arrow C stream (nullable integers, floats, `decimal128`, temporal types, UTF-8, and binary); repeated `LIST`/`MAP` leaves, `DECIMAL` precision above 38, and unsupported types refuse before writing. See [output-format.md](output-format.md).
+**Arrow IPC output** (`--format arrow`): streams query results as uncompressed Arrow IPC record batches (each ends with
+65,536 rows, or with the row that brings its values to 1 MiB) to stdout or a local `-o` file over the same column types
+as `libzpq`'s Arrow C stream (nullable integers, floats, `decimal128`, temporal types, UTF-8, binary, and numeric `LIST`
+columns of `FLOAT`, `DOUBLE`, and `FLOAT16`); other repeated `LIST`/`MAP` leaves, `DECIMAL` precision above 38, and
+unsupported types refuse before writing. See [output-format.md](output-format.md).
 
 **Parquet version.** `--parquet-version v1|v2` chooses a value-encoding profile; v2 is the default.
 v2 writes a version 2 footer, V1 data pages, PLAIN dictionary pages and RLE_DICTIONARY dictionary data pages;

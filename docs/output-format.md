@@ -20,7 +20,8 @@ be passed explicitly (a named `-o` without `--format` writes Parquet regardless 
 It uses the same flat column types as the libzpq Arrow interface, including decimal128, temporal types,
 nullable integers, UTF-8 and binary. Buffers are 64-byte aligned. A record batch ends with 65,536 rows, or with the
 row that brings its values to 1 MiB, so the stream has the same bytes for every `-j` and `--max-memory`.
-Arrow refuses repeated leaves (including LIST and MAP), decimal precision above 38, unsupported integer widths,
+Arrow supports FLOAT, DOUBLE, and FLOAT16 LIST columns (including FINITE_VECTOR(n), exported as LIST), and refuses other
+repeated leaves (including non-numeric LIST and MAP), decimal precision above 38, unsupported integer widths,
 and logical annotations without a libzpq Arrow representation. The schema is checked before output begins.
 If a query fails after starting an Arrow stream on stdout, its incomplete final message signals truncation to the reader.
 
@@ -37,8 +38,8 @@ The JSON output has no whitespace between tokens. Each row object has one key pe
 - for `--select` and SQL, the order of the list;
 - for an aggregate, the GROUP BY keys and then the aggregates, in the order given, or in SQL's SELECT order.
 
-A key is the column's name or its alias. A STRUCT leaf is named by its dotted path (`"st.a"`). Repeated columns (LIST, MAP)
-are refused in row output.
+A key is the column's name or its alias. A STRUCT leaf is named by its dotted path (`"st.a"`). Repeated columns other
+than FLOAT, DOUBLE, and FLOAT16 LISTs (and FINITE_VECTOR(n)) are refused in row output.
 
 In a query, `x.y` without quotes is the first of these that exists:
 - if a table is called `x`: its column `y`, field `y` of a struct `x`, field `y` of any struct in table `x`, a column

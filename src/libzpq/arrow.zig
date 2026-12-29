@@ -92,6 +92,18 @@ pub fn makeSchema(cols: zpq.engine.contract.Schema) !Schema {
         out.n_children += 1;
         child.format = (try zpq.engine.arrow.format(co.arena.allocator(), col.meaning)).ptr;
         child.name = (try dupeZ(co.arena.allocator(), col.name)).ptr;
+        if (zpq.engine.arrow.childFormat(col.meaning)) |cfmt| {
+            const ca = co.arena.allocator();
+            const list = try ca.alloc(*Schema, 1);
+            const item = try ca.create(Schema);
+            const io = try Storage.create();
+            item.* = .{
+                .format = cfmt.ptr, .name = "item", .flags = 2, .release = releaseSchema, .private_data = io,
+            };
+            list[0] = item;
+            child.children = list.ptr;
+            child.n_children = 1;
+        }
     }
     return out;
 }
@@ -152,6 +164,20 @@ fn addColumn(out: *Array) !struct { *Array, std.mem.Allocator } {
     return .{ child, co.arena.allocator() };
 }
 
+fn fillBuffers(a: std.mem.Allocator, charge: *Charge, dst: []?*const anyopaque, bufs: []const []const u8) !void {
+    for (dst, bufs, 0..) |*to, from, i| {
+        // Without its first buffer a column has a value in every row. The others are there even if they are empty.
+        if (i == 0 and from.len == 0) {
+            to.* = null;
+            continue;
+        }
+        try charge.add(from.len);
+        const bytes = try a.alignedAlloc(u8, .fromByteUnits(Batch.alignment), from.len);
+        @memcpy(bytes, from);
+        to.* = bytes.ptr;
+    }
+}
+
 /// A batch with storage of its own: the one that comes is only lent.
 pub fn copyOf(batch: Batch, charge: *Charge) !Array {
     var out = try structOf(batch.rows, batch.columns.len);
@@ -159,20 +185,20 @@ pub fn copyOf(batch: Batch, charge: *Charge) !Array {
     for (batch.columns) |part| {
         const child, const a = try addColumn(&out);
         const buffers = try a.alloc(?*const anyopaque, part.count);
-        for (buffers, part.buffers[0..part.count], 0..) |*to, from, i| {
-            // Without its first buffer a column has a value in every row. The others are there even if they are empty.
-            if (i == 0 and from.len == 0) {
-                to.* = null;
-                continue;
-            }
-            try charge.add(from.len);
-            const bytes = try a.alignedAlloc(u8, .fromByteUnits(Batch.alignment), from.len);
-            @memcpy(bytes, from);
-            to.* = bytes.ptr;
-        }
+        try fillBuffers(a, charge, buffers, part.buffers[0..part.count]);
         child.null_count = @intCast(part.nulls);
         child.n_buffers = @intCast(part.count);
         child.buffers = buffers.ptr;
+        if (part.child) |ch| {
+            child.children = (try a.alloc(*Array, 1)).ptr;
+            const item, const ia = try addColumn(child);
+            item.length = @intCast(ch.length);
+            item.null_count = @intCast(ch.nulls);
+            const cbufs = try ia.alloc(?*const anyopaque, ch.count);
+            try fillBuffers(ia, charge, cbufs, ch.buffers[0..ch.count]);
+            item.n_buffers = @intCast(ch.count);
+            item.buffers = cbufs.ptr;
+        }
     }
     return out;
 }
@@ -367,4 +393,46 @@ test "copyOf charges the validity bitmap against the result cap" {
     try std.testing.expectEqual(values.len + validity.len, exact.bytes);
     try std.testing.expectEqual(@as(i64, 1), copied.children.?[0].null_count);
     try std.testing.expect(copied.children.?[0].buffers.?[0] != null);
+}
+
+test "makeSchema, cloneSchema, and copyOf handle numeric list child arrays and charge child buffers" {
+    const t = std.testing;
+    const cols = [_]zpq.engine.contract.Field{
+        .{ .name = "v", .meaning = .{ .float_list = .f32 }, .nullable = true },
+    };
+    var sc = try makeSchema(&cols);
+    defer sc.release.?(&sc);
+    var cloned = try cloneSchema(sc);
+    defer cloned.release.?(&cloned);
+    try t.expectEqualStrings("+l", std.mem.span(cloned.children.?[0].format.?));
+    try t.expectEqual(@as(i64, 1), cloned.children.?[0].n_children);
+    try t.expectEqualStrings("f", std.mem.span(cloned.children.?[0].children.?[0].format.?));
+    try t.expectEqualStrings("item", std.mem.span(cloned.children.?[0].children.?[0].name.?));
+
+    const offs = std.mem.asBytes(&[_]i32{ 0, 2, 2 });
+    const c_valid = [_]u8{0b10};
+    const vals = std.mem.asBytes(&[_]f32{ 0.0, -1.5 });
+    const batch: Batch = .{
+        .rows = 2,
+        .columns = &.{.{
+            .nulls = 1,
+            .buffers = .{ &.{0b01}, offs, "" },
+            .count = 2,
+            .child = .{ .length = 2, .nulls = 1, .buffers = .{ &c_valid, vals, "" }, .count = 2 },
+        }},
+    };
+    // Cap covering parent buffers but not child buffers must fail cleanly without leaking.
+    var small: Charge = .{ .cap = 1 + offs.len };
+    try t.expectError(error.ResultTooLarge, copyOf(batch, &small));
+
+    var exact: Charge = .{ .cap = 1 + offs.len + c_valid.len + vals.len };
+    var out = try copyOf(batch, &exact);
+    defer out.release.?(&out);
+    try t.expectEqual(exact.cap, exact.bytes);
+    const list = out.children.?[0];
+    try t.expectEqual(@as(i64, 1), list.n_children);
+    const item = list.children.?[0];
+    try t.expectEqual(@as(i64, 2), item.length);
+    try t.expectEqual(@as(i64, 1), item.null_count);
+    try t.expect(item.buffers.?[0] != null and item.buffers.?[1] != null);
 }

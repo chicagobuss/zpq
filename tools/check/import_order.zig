@@ -319,6 +319,7 @@ fn allowedByLayer(path: []const u8, target: []const u8) bool {
     if (std.mem.startsWith(u8, path, "core/writer/")) {
         return std.mem.startsWith(u8, target, "core/writer/") or
             std.mem.startsWith(u8, target, "core/parquet/") or
+            std.mem.eql(u8, target, "core/float_list.zig") or
             isBaseCoreFile(target) or
             std.mem.eql(u8, target, "clock.zig") or
             std.mem.eql(u8, target, "profile.zig");

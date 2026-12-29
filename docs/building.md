@@ -19,11 +19,14 @@ just lambda-deploy zpq-filter-s3 x86_64   # push to AWS
 `zpq --version` reports the release the binary was built from.
 
 The CLI is `zig-out/bin/zpq`; the Lambda bootstrap is `zig-out/bin/zpq-lambda`. Tagged releases ship the CLI for Linux
-and macOS (x86_64 and arm64 as `zpq-<target>.tar.gz`, with Linux also packaged as `.deb` and `.rpm`), each with a
-`.sha256` checksum and `release.json`, on the GitHub Release, where `releases/latest/download/zpq-<target>.tar.gz`
-always names the newest, and at `https://pub-4d2e7e2925bb43dc9d3c0323d6d61a84.r2.dev/releases/latest/<asset>` (or
-`releases/v<version>/`). There's no Windows build of 0.7.0. [What to use on Windows](windows.md).
-Linux x86_64 builds target x86-64-v3 (AVX2); the -compat archive runs on any x86-64.
+and macOS (x86_64 and arm64 as `zpq-<target>.tar.gz`, with Linux also packaged as `.deb` and `.rpm`) and Windows
+(`zpq-x86_64-windows-gnu.zip` and `zpq-x86_64-windows-gnu-compat.zip`), each with a `.sha256` checksum and
+`release.json`, on the GitHub Release, where `releases/latest/download/zpq-<target>.tar.gz` (or `.zip`) always names
+the newest, and at `https://pub-4d2e7e2925bb43dc9d3c0323d6d61a84.r2.dev/releases/latest/<asset>` (or
+`releases/v<version>/`). The Windows binaries are cross-built from Linux and aren't signed, so Smart App Control blocks
+them; Windows is slower than Linux ([TBD: Windows vs Linux speed figures pending Windows speed work]), and `libzpq` and
+`zpq-lambda` aren't built for Windows. See [Windows installation](windows.md).
+Linux and Windows x86_64 builds target x86-64-v3 (AVX2); the -compat archives run on any x86-64.
 An archive holds the binary, the man page, completions, `tiny.parquet` and the guides under
 `share/doc/zpq/`. `python3 tools/package_release.py --tag v<version>-rc2` builds a release candidate (`--tag` must match
 `build.zig.zon`'s `.version`): the tag's suffix goes into `zpq --version`, the binary's `created_by` and `release.json`

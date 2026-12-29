@@ -1,34 +1,45 @@
 # Windows installation
 
-There's no Windows build of 0.7.0. [0.6.4](https://github.com/chicagobuss/zpq/releases/tag/v0.6.4) runs on Windows.
-Parquet files that 0.6.4 writes can carry incorrect statistics if it joins small row groups or runs `UPDATE`, and a filter
-on such a file can then miss rows. [Which files, and what to do](statistics-trust.md#files-written-by-060-to-064). Reading
-them with `--scan-all` works in 0.6.4 too. The repair described there needs 0.7.0 on Linux or macOS. If you have to stay
-on Windows, keep the originals, and query them instead of the joined or updated file.
+## Install
 
-## Install 0.6.4
-
-Download `zpq-x86_64-windows-gnu.zip` and its `.sha256` file from the 0.6.4 release.
+Download `zpq-x86_64-windows-gnu.zip` and `zpq-x86_64-windows-gnu.zip.sha256` from the
+[latest release](https://github.com/chicagobuss/zpq/releases/latest) (on older x86-64 CPUs without AVX2, use
+`zpq-x86_64-windows-gnu-compat.zip` instead; the default archive targets x86-64-v3 and checks at startup).
 In PowerShell, compare `Get-FileHash .\zpq-x86_64-windows-gnu.zip -Algorithm SHA256`
-with the digest in the checksum file. Extract the archive, then run `bin\zpq.exe --version`.
+with the digest in the checksum file. Extract the archive, then run `.\bin\zpq.exe --version`.
 Add the extracted `bin` directory to your user PATH if you want to run `zpq` from other directories.
 
 For example, from the extracted directory:
 
 ```powershell
-.\bin\zpq.exe query .\data.parquet --aggregate 'count(*)'
-.\bin\zpq.exe query .\data.parquet --output .\copy.parquet
+.\bin\zpq.exe query .\share\zpq\tiny.parquet --aggregate 'count(*)'
+.\bin\zpq.exe query .\share\zpq\tiny.parquet --output .\copy.parquet
 ```
 
-The x86-64 Windows build uses Windows certificate chain policy for HTTPS. UPDATE works on local files. It checks the input before replacing it and checks the replaced backup for concurrent changes. If it detects a change, it restores the backup and reports an error. If restoration fails, the error names the retained backup.
+## Signing and Smart App Control
 
-## 0.7.0 on Windows
+`zpq.exe` isn't signed, so Windows Smart App Control blocks it on systems where Smart App Control is enabled. Windows
+Defender SmartScreen may also warn on first run.
 
-You can't build 0.7.0 on Windows. 0.6.4 is the version to use. The CLI cross-builds from Linux, but
-that program is untested:
+## Differences and limits on Windows
+
+- **Speed:** Windows is slower than Linux on the same hardware ([TBD: Windows vs Linux speed figures pending Windows
+  speed work]).
+- **CLI only:** `libzpq` and `zpq-lambda` aren't built for Windows.
+- **Memory default:** Without `--max-memory`, zpq uses 80% of the smaller of available physical memory and available
+  commit limit, at least 40 MiB (see [capabilities](capabilities.md)).
+- **HTTPS and `UPDATE`:** The Windows build uses Windows certificate chain policy for HTTPS (S3 and Azure). `UPDATE`
+  works on local files: it checks the input before replacing it and checks the replaced backup for concurrent changes,
+  restoring the backup on conflict or naming the retained backup if restoration fails.
+- **Files written by 0.6.4:** Parquet files written by 0.6.0 to 0.6.4 can carry incorrect statistics if they joined
+  small row groups or ran `UPDATE`; 0.7.1 can read them with `--scan-all` or rewrite them
+  ([which files, and what to do](statistics-trust.md#files-written-by-060-to-064)).
+
+## Building for Windows
+
+You can't build zpq natively on Windows yet. Cross-build the CLI from Linux or macOS with Zig 0.17.1 or a later 0.17
+release:
 
 ```sh
 zig build cli -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseFast -Dstrip=true
 ```
-
-`libzpq` and `zpq-lambda` aren't built for Windows.

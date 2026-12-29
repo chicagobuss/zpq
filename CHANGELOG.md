@@ -90,6 +90,12 @@
   windows without `ORDER BY`, such as `row_number() OVER ()`, `lag(x) OVER ()` or a running `sum(x)`, and of those where
   rows are equal in their `ORDER BY`.
 - A `RANGE` of days now leaves infinite DATEs in place. Even `0 PRECEDING` could report an overflow.
+- Windows x86_64 returns as release archives (`zpq-x86_64-windows-gnu.zip` for x86-64-v3 / AVX2, checked at startup,
+  and `zpq-x86_64-windows-gnu-compat.zip` for any x86-64 CPU), shipping the CLI with its `.sha256` checksum. `libzpq`
+  and `zpq-lambda` aren't built for Windows. The binary isn't signed, so Windows Smart App Control blocks it. Windows is
+  slower than Linux ([TBD: Windows vs Linux speed figures pending Windows speed work]). On Windows, zpq defaults to 80%
+  of the smaller of available physical memory and available commit limit (at least 40 MiB), discovers L2 cache size per
+  worker, and sets UTF-8 console output when attached to a console.
 
 ## 0.7.0 — 2026-12-27
 

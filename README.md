@@ -67,13 +67,15 @@ export PATH="$PWD/zpq/bin:$PATH"
 | Linux arm64 | `zpq-aarch64-linux-musl.tar.gz` |
 | macOS, Apple silicon | `zpq-aarch64-macos.tar.gz` |
 | macOS, Intel | `zpq-x86_64-macos.tar.gz` |
+| Windows x86_64 (needs AVX2) | `zpq-x86_64-windows-gnu.zip` |
+| Windows x86_64, older CPUs without AVX2 | `zpq-x86_64-windows-gnu-compat.zip` |
 
 The release has `.deb` and `.rpm` packages as well: `sudo apt install ./zpq_0.7.0_amd64.deb` or
 `sudo dnf install ./zpq-0.7.0-1.x86_64.rpm`, and the same for arm64.
 
-There's no Windows build of 0.7.0. [0.6.4](https://github.com/chicagobuss/zpq/releases/tag/v0.6.4) runs on Windows, but Parquet files that
-it writes can carry incorrect statistics if it joins small row groups or runs `UPDATE`.
-[Which files, and what to do](docs/statistics-trust.md#files-written-by-060-to-064).
+**Windows:** The Windows zips ship the CLI only (`libzpq` and `zpq-lambda` aren't built for Windows). The binary isn't
+signed, so Windows Smart App Control blocks it. Windows is slower than Linux
+([TBD: Windows vs Linux speed figures pending Windows speed work]). [Windows notes](docs/windows.md).
 
 To build it yourself you need Zig 0.17.1 or a later 0.17 release, and nothing else. The first build downloads BoringSSL and
 checks it against a pinned checksum.

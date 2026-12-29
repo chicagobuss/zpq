@@ -587,7 +587,8 @@ const Group = struct {
         /// last two of those.
         doubled: [2]struct { read: u64 = 0, made: u64 = 0 } = @splat(.{}),
         all_wait: ?bool = null,
-        /// For all to see: how many rows it has had, and how many bytes wait for their share.
+        /// For all to see: how many rows it has had, and how many bytes those take that wait for their share. Not what
+        /// their chunks take: a worker that is behind has few rows, but as many lists as the others.
         so_far: struct { had: std.atomic.Value(usize) = .init(0), waiting: std.atomic.Value(usize) = .init(0) } = .{},
         /// With `GroupPlan.Wait.unless_uneven` or if the group `spreads`, by list: how many rows have come to it, as of when it last counted them for
         /// all to see. It does that once it has had `weighs_at` of them, and before it gives any away. Otherwise empty.
@@ -1246,7 +1247,7 @@ const Group = struct {
             const own = &w.waiting.?;
             const bytes = w.aside.bytes + own.size();
             w.so_far.had.store(std.math.lossyCast(usize, w.had), .monotonic);
-            w.so_far.waiting.store(bytes, .monotonic);
+            w.so_far.waiting.store(w.aside.bytes +| own.filled(), .monotonic);
             var as_groups = w.aside.as_groups +| own.asGroups(&s.layout);
             // Unless all rows wait, the values of a DISTINCT go to its sets.
             const in_sets = own.valuesInSets(&s.layout);
@@ -1290,7 +1291,7 @@ const Group = struct {
                 waiting +|= one.so_far.waiting.load(.monotonic);
             }
             const all = @as(u128, waiting) * size.rows / @max(1, had);
-            const own = w.aside.bytes + w.waiting.?.size();
+            const own = w.aside.bytes +| w.waiting.?.filled();
             return all *| now / @max(1, own) / s.workers.len <= most / 3 * 2;
         }
 

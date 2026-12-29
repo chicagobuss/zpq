@@ -1173,6 +1173,46 @@ test "rows with DISTINCT values wait if there is room for the groups that their 
     };
 }
 
+test "whether all rows can wait doesn't go by the nearly empty lists of workers that are behind" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const workers = 8;
+    const len = 40;
+    const input: Input = .{ .keys = &.{0}, .different = 1 << 30 };
+    for ([_]bool{ true, false }) |fits| {
+        _ = arena.reset(.retain_capacity);
+        const a = arena.allocator();
+        errdefer std.debug.print("fits: {}\n", .{fits});
+        const whole = try input.tile(a);
+        // The hash, the key and one value for each row.
+        const count = 3;
+        const all = Input.len * 3 * @sizeOf(u64);
+        var step = try stepOf(a, input, .any, count);
+        step.op.group.size = .{ .rows = Input.len, .segments = 1 };
+        shapes.forget();
+        const running = try group.startWith(step, &.{}, .{ .allocator = t.allocator, .bytes = 1 << 20 }, workers, evaluator, .{
+            .own = 1 << 10,
+            .lists = waitingLists(32, 64 << 10),
+            // With a third to spare, and with chunks that aren't quite full in the end either.
+            .all = .{ .waiting = if (fits) all * 7 / 2 / workers else all / workers, .as_groups = 1 << 30 },
+            .cache = 64 << 10,
+            .look = 16,
+        });
+        defer running.deinit(running.ctx);
+        // Each has two tiles, and one of them all the others.
+        var from: usize = 0;
+        while (from < whole.len) : (from += len) {
+            const n = from / len;
+            const worker = running.worker(running.ctx, if (n < 2 * workers) n % workers else 0);
+            const some = try cut(a, whole, from, @min(len, whole.len - from), from / per_segment, from % per_segment);
+            _ = try worker.tile(worker.ctx, some);
+        }
+        const outcome = try finish(running, workers);
+        try compare(a, outcome.sealed, input, whole, &try .of(a, input, whole), count, .any, zero);
+        try t.expectEqual(fits, shapes.rowsBy(.group_all_wait) > 0);
+    }
+}
+
 test "a worker's groups go beyond its cache only if the rows so far say that they will be few enough" {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();

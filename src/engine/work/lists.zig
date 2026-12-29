@@ -303,6 +303,11 @@ pub const Lists = struct {
         return l.chunks * l.chunk + l.texts.bytes;
     }
 
+    /// How many the rows themselves take. With few of them nearly all of the chunks is empty, as each list has one.
+    pub fn filled(l: *const Lists) usize {
+        return l.rows *| (l.form.words.get(l.more) * @sizeOf(u64)) +| l.said;
+    }
+
     /// How many bytes they would take at most as groups, if each were one. That can be more than there are addresses: any
     /// number of rows can have one text in common.
     pub fn asGroups(l: *const Lists, layout: *const Layout) usize {

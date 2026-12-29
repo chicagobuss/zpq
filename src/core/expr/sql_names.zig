@@ -3,6 +3,7 @@
 //! (`sum(v) OVER (ORDER BY v)`), and any name that is a keyword in double quotes (`"year"(d)`). Only the forms whose
 //! printing is known exactly are named; for the rest the caller asks for an alias.
 const std = @import("std");
+const ast = @import("ast.zig");
 const limits = @import("../limits.zig");
 const c = @import("liteparser_c");
 const keywords = @import("duck_keywords.zig");
@@ -172,11 +173,14 @@ fn print(
             if (f.over) |ov| try after(allocator, work, try overClause(allocator, ov));
             try after(allocator, work, ")");
             if (!star) {
+                const is_dist = ast.Distance.parse(name) != null;
                 var i: usize = @intCast(f.args.count);
                 while (i > 0) {
                     i -= 1;
                     const arg: *const c.LpNode = f.args.items[i] orelse return error.Unnameable;
                     if (f.over != null and arg.kind == c.LP_EXPR_STAR) return error.Unnameable;
+                    if (is_dist and arg.kind == c.LP_EXPR_COLUMN_REF and
+                        (arg.u.column_ref.quoted & c.LP_QUOTED_BRACKET) != 0) return error.Unnameable;
                     try then(allocator, work, arg, depth + 1);
                     if (i > 0) try after(allocator, work, ", ");
                 }
@@ -231,7 +235,7 @@ pub fn writeName(allocator: std.mem.Allocator, out: *std.ArrayList(u8), name: []
 /// The functions DuckDB prints as `name(args)` from the name as written: those zpq has, checked against DuckDB's
 /// own names. A function it parses into another form (`EXTRACT`, `POSITION`) is rewritten before this sees it.
 fn plainCall(name: []const u8) bool {
-    return known.has(name);
+    return known.has(name) or ast.Distance.parse(name) != null;
 }
 
 /// A window function the planner accepts. Named only with an OVER clause, so a plain `sum(v)` keeps the name it had.

@@ -15,6 +15,7 @@ const c = @import("../contract.zig");
 const shapes = @import("../shapes.zig");
 const ast = @import("../../core/expr/ast.zig");
 const calendar = @import("../../core/expr/calendar.zig");
+const distance = @import("distance.zig");
 const text_cast = @import("../../core/expr/text_cast.zig");
 const text_format = @import("../../core/expr/text_format.zig");
 const text_ops = @import("../../core/expr/text_ops.zig");
@@ -100,6 +101,7 @@ pub const CallExtra = union(enum) {
     re_replace: *const regex.Replace,
     re_extract: *const regex.Extract,
     re_match: *const regex.Match,
+    distance: ast.Distance,
 };
 
 /// Metadata supplied to every rule's `bind` function.
@@ -564,6 +566,9 @@ pub fn rule(
             const ctx: Ctx = if (Ctx == void) {} else if (@sizeOf(Ctx) == 0) .{} else std.mem.bytesToValue(Ctx, ctx_bytes[0..@sizeOf(Ctx)]);
             if (comptime op_val.eql(.{ .bin = .concat })) {
                 return runConcatSlice(s0, s1, active, out, scratch);
+            }
+            if (comptime op_val.eql(.{ .func = .vector_distance })) {
+                return distance.runSlice(ctx, s0, s1, active, out, out_valid, scratch);
             }
             if (active == null) {
                 if (comptime arity_val == 1) {
@@ -2986,6 +2991,7 @@ pub const rules = blk: {
             rule(.int, .{ .func = .strlen }, bindStrlen, strlenKernel, .{ .scalar_only = .variable_bytes }, null),
             rule(.int, .{ .func = .length }, bindLength, lengthKernel, .{ .scalar_only = .variable_bytes }, null),
             rule(.int, .{ .func = .strpos }, bindStrpos, strposKernel, .{ .scalar_only = .variable_bytes }, null),
+            rule(.double, .{ .func = .vector_distance }, bindDistance, distance.evalScalar, .{ .scalar_only = .variable_bytes }, null),
             rule(.int, .{ .func = .ascii }, bindAscii, asciiKernel, .{ .scalar_only = .variable_bytes }, null),
             rule(.bytes, .{ .func = .chr }, bindChr, chrKernel, .{ .scalar_only = .variable_bytes }, null),
             rule(.bytes, .{ .func = .decode }, bindDecode, decodeKernel, .{ .scalar_only = .variable_bytes }, null),
@@ -3094,6 +3100,11 @@ fn concatKernel(_: void, a: c.Text, b: c.Text, scratch: std.mem.Allocator) anyer
     @memcpy(buf[0..a.len], a);
     @memcpy(buf[a.len..], b);
     return buf;
+}
+
+fn bindDistance(l: Operand, r: Operand, extra: CallExtra) ?BindResult(distance.Ctx) {
+    if (l.meaning != .float_list or r.meaning != .float_list) return null;
+    return .{ .meaning = c.Meaning.float64, .ctx = .{ .metric = extra.distance, .left = l.meaning.float_list, .right = r.meaning.float_list } };
 }
 
 fn bindStrlen(a: Operand) ?BindResult(void) {
@@ -4385,7 +4396,7 @@ fn sampleMeanings(comptime T: type) []const c.Meaning {
             .int96,
         },
         f64 => &.{c.Meaning.float64},
-        c.Text => &.{ .text, .{ .binary = .{} }, .interval },
+        c.Text => &.{ .text, .{ .binary = .{} }, .interval, .{ .float_list = .f16 } },
         else => @compileError("unsupported sample meaning"),
     };
 }
@@ -4443,6 +4454,7 @@ fn sampleExtras(comptime Rule: type) []const CallExtra {
         },
         .func => |f| switch (f) {
             .strpos => &.{.{ .str_lit = "2" }},
+            .vector_distance => &.{ .{ .distance = .cosine }, .{ .distance = .euclidean }, .{ .distance = .inner_product } },
             .str_test => &.{
                 .{ .str_test = .{ .kind = .contains, .needle = "4" } },
                 .{ .str_test = .{ .kind = .starts_with, .needle = "4" } },

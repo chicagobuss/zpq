@@ -75,6 +75,7 @@ const rules = [_]Rule{
             shapes,
             "engine/meaning/",
             "core/types.zig",
+            "core/float_list.zig",
             "core/limits.zig",
             "core/resolver.zig",
             "core/rules.zig",

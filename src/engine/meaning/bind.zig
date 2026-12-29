@@ -9,6 +9,7 @@ const std = @import("std");
 const c = @import("../contract.zig");
 const lp = @import("liteparser_c");
 const sql_names = @import("../../core/expr/sql_names.zig");
+const ast = @import("../../core/expr/ast.zig");
 const programs_mod = @import("programs.zig");
 const conditions_mod = @import("conditions.zig");
 const Programs = programs_mod.Programs;
@@ -1202,7 +1203,7 @@ const Binder = struct {
             try walk(item.node, &lookup);
             if (item.bracket_alias) |raw| if (slotOf(item.node)) |slot| {
                 const meaning = if (slot < scalar_slot)
-                    input.schema[slot].meaning
+                    b.relations.items[input.relation.index()].schema[slot].meaning
                 else
                     b.scalars.items[slot - scalar_slot].field.meaning;
                 if (meaning == .float_list) {
@@ -4213,6 +4214,18 @@ const Binder = struct {
                     if (stars.isColumns(node)) return stars.refused(l.b.programs.diag);
                     inline for (.{ "ROLLUP", "CUBE", "GROUPING SETS" }) |one|
                         if (std.ascii.eqlIgnoreCase(std.mem.span(node.u.function.name), one)) return l.b.unsupported(one);
+                    if (ast.Distance.parse(std.mem.span(node.u.function.name)) != null and node.u.function.args.count == 2) {
+                        for (0..2) |i| {
+                            const arg: *Node = node.u.function.args.items[i] orelse continue;
+                            if (arg.kind != lp.LP_EXPR_COLUMN_REF) continue;
+                            const ref = arg.u.column_ref;
+                            if (ref.schema != null or ref.table != null or (ref.quoted & lp.LP_QUOTED_BRACKET) == 0) continue;
+                            if ((try l.find(arg)) != null) continue;
+                            const text = try std.fmt.allocPrintSentinel(l.b.arena, "[{s}]", .{std.mem.span(ref.column)}, 0);
+                            arg.kind = lp.LP_EXPR_LITERAL_STRING;
+                            arg.u = .{ .literal = .{ .value = text.ptr } };
+                        }
+                    }
                     return .children;
                 },
                 lp.LP_EXPR_COLUMN_REF => {},

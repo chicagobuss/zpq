@@ -471,7 +471,8 @@ LpNode *lp_make_literal_bool(LpParseContext *ctx, int value) {
 static unsigned int tok_quoted(LpToken *tok, unsigned int bit) {
     if (!tok || !tok->z || tok->n == 0) return 0;
     char q = tok->z[0];
-    return (q == '"' || q == '`' || q == '[' || q == '\'') ? bit : 0;
+    if (q == '[') return bit | (bit == LP_QUOTED_COLUMN ? LP_QUOTED_BRACKET : 0);
+    return (q == '"' || q == '`' || q == '\'') ? bit : 0;
 }
 
 static int token_ci_eq(LpToken *tok, const char *s);

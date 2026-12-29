@@ -8898,14 +8898,14 @@ test "types: every error that an evaluation raises is one of a row, or one of th
         "DivisionByZero",          "DecimalOverflow",              "IntegerOverflowAdd",         "IntegerOverflowSub",
         "IntegerOverflowMul",      "IntegerOverflowDiv",           "IntegerOverflowAbs",         "IntegerOverflowRound",
         "InsufficientPadding",     "ConversionInvalid",            "ConversionOutOfRange",       "DecodeInvalidUtf8",
-        "InvalidBinaryValue",      "DateOutOfRange",               "TimestampOutOfRange",        "InfiniteDate",
+        "InvalidBinaryValue",      "ListNullElement",              "ListLengthMismatch",         "DateOutOfRange",               "TimestampOutOfRange",        "InfiniteDate",
         "Int96CastDateOutOfRange", "Int96CastTimestampOutOfRange", "Int96CastVarcharOutOfRange", "Int96DateTruncOutOfRange",
         "Int96DatePartOutOfRange", "Int96StrftimeOutOfRange",      "Int96DateDiffOutOfRange",    "Int96DateNameOutOfRange",
         "Int96EpochOutOfRange",    "Int96EpochNsOutOfRange",       "InvalidRegex",               "UnsupportedRegex",
         "RegexTooBig",
     };
     // The format of `strftime` is compiled when a query is bound.
-    const others = [_][]const u8{ "TypeMismatch", "UnsupportedType", "ColumnNotRead", "InvalidFormat", "OutOfMemory", "Canceled" };
+    const others = [_][]const u8{ "TypeMismatch", "UnsupportedType", "ColumnNotRead", "InvalidFormat", "InvalidVectorLiteral", "OutOfMemory", "Canceled" };
     const programs: Programs = .{ .arena = std.testing.allocator, .parse = undefined, .diag = null };
     inline for (of_a_row) |name| try std.testing.expect(programs.evaluator().row_error(@field(anyerror, name)));
     // Raised where a column's values are read, `core/parquet/int96.zig`.
@@ -8921,7 +8921,7 @@ test "types: every error that an evaluation raises is one of a row, or one of th
     for ([_][]const u8{
         "src/engine/meaning/eval_arith.zig", "src/engine/meaning/eval_table.zig", "src/engine/meaning/eval_tile.zig",
         "src/core/expr/calendar.zig",        "src/core/expr/text_ops.zig",        "src/core/expr/regex.zig",
-        "src/core/expr/text_format.zig",
+        "src/core/expr/text_format.zig",   "src/engine/meaning/distance.zig",
     }) |path| {
         // The sources lie beside the tests wherever these are built. A machine that only runs them has none.
         const text = std.Io.Dir.cwd().readFileAlloc(futex_io, path, arena.allocator(), .limited(16 << 20)) catch |err|

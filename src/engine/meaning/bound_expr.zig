@@ -13,6 +13,7 @@ const resolver_mod = @import("../../core/resolver.zig");
 const Diag = @import("../../core/diag.zig").Diag;
 const Limits = @import("../../core/limits.zig").Limits;
 const conditions = @import("conditions.zig");
+const distance = @import("distance.zig");
 const constants = @import("../../core/filter/constants.zig");
 const why = @import("why.zig");
 const eval_table = @import("eval_table.zig");
@@ -681,6 +682,9 @@ noinline fn bindCase(ctx: BindCtx, cs: @FieldType(syntax.Expr, "case_"), depth: 
 }
 
 noinline fn bindCall(ctx: BindCtx, call: @FieldType(syntax.Expr, "call"), depth: u32) anyerror!BoundExpr {
+    if (ast.Distance.parse(call.name)) |metric| {
+        return bindDistance(ctx, metric, call.args, depth);
+    }
     if (std.ascii.eqlIgnoreCase(call.name, "coalesce")) {
         return bindCoalesceOrExtreme(ctx, call.args, .coalesce, depth);
     }
@@ -1273,6 +1277,34 @@ fn bindDecode(ctx: BindCtx, raw_args: []const *const syntax.Expr, depth: u32) an
         return wrapCall1Arena(ctx.arena, bound, child, h);
     }
     return error.TypeMismatch;
+}
+
+fn bindDistance(ctx: BindCtx, metric: ast.Distance, raw_args: []const *const syntax.Expr, depth: u32) anyerror!BoundExpr {
+    if (raw_args.len != 2) return error.WrongArity;
+    var args: [2]BoundExpr = undefined;
+    var any_null = false;
+    var other_elem: ?c.Meaning.Float = null;
+    for (raw_args, &args) |raw, *dst| {
+        if (raw.* == .string) continue;
+        dst.* = try bindNode(ctx, raw.*, depth + 1);
+        if (dst.meaning() == .null_only) {
+            any_null = true;
+        } else if (dst.meaning() != .float_list) {
+            return error.TypeMismatch;
+        } else {
+            other_elem = dst.meaning().float_list;
+        }
+    }
+    for (raw_args, &args) |raw, *dst| {
+        if (raw.* != .string) continue;
+        const target = other_elem orelse .f64;
+        const packed_bytes = try distance.parseLiteral(ctx.arena, raw.string, target);
+        dst.* = .{ .literal = .{ .meaning = .{ .float_list = target }, .val = .{ .bytes_const = packed_bytes } } };
+    }
+    const h = try ctx.checkHeight(@max(args[0].depth(), args[1].depth()));
+    if (any_null) return makeEvalOrNull(ctx.arena, c.Meaning.float64, &args, h);
+    const bound = eval_table.bindFuncWith(.vector_distance, &.{ args[0].operand(), args[1].operand() }, .{ .distance = metric }) orelse return error.TypeMismatch;
+    return wrapCallNArena(ctx.arena, bound, &args, h);
 }
 
 fn bindStrpos(ctx: BindCtx, raw_args: []const *const syntax.Expr, depth: u32) anyerror!BoundExpr {

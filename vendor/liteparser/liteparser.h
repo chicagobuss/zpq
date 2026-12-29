@@ -829,9 +829,10 @@ const char *lp_error_code_name(LpErrorCode code);
 **   0 = continue
 **   2 = abort
 */
-#define LP_QUOTED_SCHEMA 1u
-#define LP_QUOTED_TABLE  2u
-#define LP_QUOTED_COLUMN 4u
+#define LP_QUOTED_SCHEMA  1u
+#define LP_QUOTED_TABLE   2u
+#define LP_QUOTED_COLUMN  4u
+#define LP_QUOTED_BRACKET 8u
 
 struct LpVisitor {
     void *user_data;

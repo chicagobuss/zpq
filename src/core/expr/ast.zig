@@ -336,6 +336,8 @@ pub const Func = enum {
     last_day,
     /// `strpos(s, 'x')` / `instr`: the 1-based character position of the first `x` in `s`, 0 where there is none, a BIGINT.
     strpos,
+    /// Vector distance / inner product over two numeric lists (`Distance.names`), returning DOUBLE.
+    vector_distance,
     /// `concat_ws('sep', a, b, ...)`: the non-NULL texts joined by the constant separator; empty where all are NULL.
     concat_ws,
     /// `ascii(s)`: the code point of the first character, an INTEGER; 0 for the empty text.
@@ -360,6 +362,27 @@ pub const Func = enum {
             .cast_dec => "DECIMAL",
             else => null,
         };
+    }
+};
+
+/// Supported vector distance functions and their SQL aliases (single source of truth).
+pub const Distance = enum(u8) {
+    cosine,
+    euclidean,
+    inner_product,
+
+    pub const names = [_]struct { name: []const u8, metric: Distance }{
+        .{ .name = "cosine_distance", .metric = .cosine },           .{ .name = "list_cosine_distance", .metric = .cosine },
+        .{ .name = "array_cosine_distance", .metric = .cosine },     .{ .name = "euclidean_distance", .metric = .euclidean },
+        .{ .name = "list_distance", .metric = .euclidean },          .{ .name = "array_distance", .metric = .euclidean },
+        .{ .name = "inner_product", .metric = .inner_product },      .{ .name = "list_inner_product", .metric = .inner_product },
+        .{ .name = "array_inner_product", .metric = .inner_product }, .{ .name = "list_dot_product", .metric = .inner_product },
+        .{ .name = "array_dot_product", .metric = .inner_product },
+    };
+
+    pub fn parse(name: []const u8) ?Distance {
+        for (names) |entry| if (std.ascii.eqlIgnoreCase(name, entry.name)) return entry.metric;
+        return null;
     }
 };
 
@@ -526,7 +549,8 @@ pub const Comparand = enum {
     pub const blob_hint = "the file doesn't mark these bytes as text: compare with a text ('5'), or use TRY_CAST(decode(x) AS BIGINT)";
 
     pub const interval_hint = "INTERVAL values can only be selected, counted, or checked for NULL";
-    pub const list_hint = "list values can only be selected, counted, or checked for NULL";
+    pub const list_hint =
+        "list values can only be selected, counted, checked for NULL, or passed to a distance function";
 
     const date_hint = "a DATE takes only - DATE (whole days) and + or - an integer; a\n" ++
         "  TIMESTAMP takes no arithmetic: use date_diff, date_trunc or date_part";

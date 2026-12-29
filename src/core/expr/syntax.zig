@@ -363,6 +363,7 @@ pub fn resolveFunc(name: []const u8) ?ast.Func {
     if (std.ascii.eqlIgnoreCase(name, "dayname") or std.ascii.eqlIgnoreCase(name, "monthname")) return .date_name;
     if (std.ascii.eqlIgnoreCase(name, "last_day")) return .last_day;
     if (std.ascii.eqlIgnoreCase(name, "strpos") or std.ascii.eqlIgnoreCase(name, "instr")) return .strpos;
+    if (ast.Distance.parse(name) != null) return .vector_distance;
     if (std.ascii.eqlIgnoreCase(name, "concat_ws")) return .concat_ws;
     if (std.ascii.eqlIgnoreCase(name, "ascii")) return .ascii;
     if (std.ascii.eqlIgnoreCase(name, "chr")) return .chr;

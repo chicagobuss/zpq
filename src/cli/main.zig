@@ -898,7 +898,7 @@ const refusals = [_][]const u8{
     "GroupingSetsTooMany",      "CteRecursive",                 "CteDuplicate",              "CteCircular",                  "LateralNotSupported",       "QueryTooDeep",
     "UnsupportedQuery",         "UnsupportedColumn",            "UnsupportedStep",           "BadSetting",                   "JoinKeyType",               "JoinKeyTypeMismatch",
     "UnsupportedJoin",          "UnsupportedAggregate",         "FloatArithmeticComparison", "SetOperationColumns",          "SetOperationTypes",         "WindowDefaultType",
-    "WindowTimestampDefault",   "BadS3Url",                     "CsvRemoteInput",            "ArrowLogicalTypeNotSupported",
+    "WindowTimestampDefault",   "BadS3Url",                     "CsvRemoteInput",            "ArrowLogicalTypeNotSupported", "InvalidVectorLiteral",
 };
 
 fn queryExitCode(err: anyerror, execution_started: bool) u8 {
@@ -1761,26 +1761,25 @@ test "every error that the planner or a parser raises exits with 2, or is known 
     // A new name fails here until somebody has said which of the two it is.
     const others = [_][]const u8{
         // About a file, the memory or the place where something is, not about the query.
-        "BadMagic",           "NotParquet",           "TooSmall",          "SchemaMismatch",       "InvalidDecimalType",
-        "OpenFailed",         "UnsupportedEncoding",  "IntegerNotBigint",  "IntegerNotDouble",     "ExceededMemoryBudget",
-        "OutOfMemory",        "Canceled",             "Overflow",          "DuplicatePath",
+        "BadMagic",           "NotParquet",           "TooSmall",              "SchemaMismatch",     "InvalidDecimalType",
+        "OpenFailed",         "UnsupportedEncoding",  "IntegerNotBigint",      "IntegerNotDouble",   "ExceededMemoryBudget",
+        "OutOfMemory",        "Canceled",             "Overflow",              "DuplicatePath",
 
         // A value, also one that is computed before the query starts because it is constant.
-               "DateOutOfRange",
-        "DecimalOverflow",    "Unsigned64OutOfRange", "SubqueryRows",
+             "DateOutOfRange",
+        "DecimalOverflow",    "Unsigned64OutOfRange", "SubqueryRows",          "ListNullElement",    "ListLengthMismatch",
+        "InvalidBinaryValue",
         // Checks of the engine's own work, and what its callers turn into another error.
-             "ColumnNotRead",        "MissingScalarProducer",
-        "ScalarNotReady",     "UnsupportedPlan",      "TooMany",           "LimitConflict",        "NullConstant",
-        "UnexpectedToken",    "Unnameable",
+        "ColumnNotRead",        "MissingScalarProducer", "ScalarNotReady",     "UnsupportedPlan",
+        "TooMany",            "LimitConflict",        "NullConstant",          "UnexpectedToken",    "Unnameable",
         // Only fan-out ends with these, and its command exits with 1 for every error.
-                  "CannotSplit",       "NotPrepared",          "UnknownOrderColumn",
-        "UnexpectedProduct",  "UnexpectedFileRead",   "BadMetadata",
+        "CannotSplit",        "NotPrepared",          "UnknownOrderColumn",    "UnexpectedProduct",  "UnexpectedFileRead",
+        "BadMetadata",
         // Joins of requests in JSON, which the Lambda and fan-out have. No option of the CLI asks for one.
-              "JoinKeyNotFound",      "JoinNotInComposite",
-        "AlignedJoinKeyType", "AlignedJoinUnordered", "AlignedJoinNoKeys", "InexactSourceVersion",
+               "JoinKeyNotFound",      "JoinNotInComposite",    "AlignedJoinKeyType", "AlignedJoinUnordered",
+        "AlignedJoinNoKeys",  "InexactSourceVersion",
         // Only a program that fills in the library's own types can cause these.
-        "InvalidPlan",
-        "InvalidBoundPlan",
+        "InvalidPlan",           "InvalidBoundPlan",
     };
     const io = std.testing.io;
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -2211,6 +2210,7 @@ test "CLI exit codes and --summary=json match S3 equivalents for Azure and gs://
     // Exit codes stay identical to S3's equivalent cases.
     try t.expectEqual(@as(u8, 2), queryExitCode(error.BadS3Url, false));
     try t.expectEqual(@as(u8, 2), queryExitCode(error.BadOutputUrl, false));
+    try t.expectEqual(@as(u8, 2), queryExitCode(error.InvalidVectorLiteral, false));
     try t.expectEqual(@as(u8, 1), queryExitCode(error.NoCredentials, false));
     try t.expectEqual(@as(u8, 1), queryExitCode(error.DnsFailed, false));
     try t.expectEqual(@as(u8, 1), queryExitCode(error.OpenFailed, false));

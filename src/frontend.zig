@@ -435,6 +435,9 @@ pub fn queryError(to: Report, err: anyerror, diag: *const Diag) void {
             .{},
         ),
         error.DecodeInvalidUtf8 => to.print("zpq query: decode() input is not valid UTF-8\n", .{}),
+        error.ListNullElement => to.print("zpq query: vector distance argument cannot contain NULL elements\n", .{}),
+        error.ListLengthMismatch => to.print("zpq query: vector distance arguments must have the same length\n", .{}),
+        error.InvalidVectorLiteral => to.print("zpq query: invalid vector literal; expected [number, ...]\n", .{}),
         error.InsufficientPadding => to.print("zpq query: lpad/rpad needs padding and its pad text is empty\n", .{}),
         error.DecimalScaleTooLarge => to.print(
             "zpq query: a DECIMAL product would have more than 38 digits after the\n" ++

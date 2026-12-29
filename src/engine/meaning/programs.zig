@@ -1814,6 +1814,8 @@ fn rowError(err: anyerror) bool {
         error.ConversionOutOfRange,
         error.DecodeInvalidUtf8,
         error.InvalidBinaryValue,
+        error.ListNullElement,
+        error.ListLengthMismatch,
         error.DateOutOfRange,
         error.TimestampOutOfRange,
         error.InfiniteDate,

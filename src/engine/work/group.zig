@@ -1470,11 +1470,11 @@ const Group = struct {
             return s.isUneven(.in_common);
         }
 
-        /// Whether long lists are likely to be shared out in the drain: if all rows wait until then.
+        /// Whether long lists can still be shared out in the drain: if all rows wait until then. The chunks of a few
+        /// rows are nearly empty and don't say how much room all of them need. So it's a yes until `tooMany` asks.
         fn canSpread(w: *const Worker) bool {
             const s = w.shared;
-            if (!s.spreads or s.begun_shares.load(.monotonic)) return false;
-            return w.all_wait orelse w.allFit(w.aside.bytes + w.waiting.?.size(), s.sizes.all.waiting);
+            return s.spreads and !s.begun_shares.load(.monotonic) and (w.all_wait orelse true);
         }
 
         fn weigh(w: *Worker) void {

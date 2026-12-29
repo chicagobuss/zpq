@@ -832,6 +832,49 @@ test "the values of a group with most rows are shared out, whatever they are" {
     };
 }
 
+test "a DISTINCT gives up for one large group only once its rows say that not all of them can wait" {
+    const len = 1 << 17;
+    const workers = 2;
+    const schema = &.{ fields[0], answers[0] };
+    const step: c.Step = .{ .relation = .of(0), .inputs = &.{}, .schema = schema, .op = .{ .group = .{
+        .keys = &.{.of(0)},
+        .totals = &.{.{ .keep = .count, .arg = .of(1), .distinct = .int }},
+        .order = .any,
+        .values_wait = .unless_uneven,
+        .size = .{ .rows = len, .segments = 1 },
+    } } };
+    // All rows take about 1.5 MiB for each worker.
+    for ([_]usize{ 256 << 10, 1 << 30 }, [_]bool{ true, false }) |waiting, gives_up| {
+        const lease: c.Lease = .{ .allocator = t.allocator, .bytes = 64 << 20 };
+        shapes.forget();
+        const running = try group.startWith(step, &.{}, lease, workers, evaluator, .{
+            .own = 16 << 10,
+            .lists = waitingLists(32, waiting),
+            .all = .{ .waiting = 512 << 10, .as_groups = 1 << 30 },
+            .cache = 32 << 10,
+            .look = 512,
+        });
+        defer running.deinit(running.ctx);
+        const gave_up = for (0..len / per_tile) |n| {
+            var keys: [per_tile]i64 = @splat(7);
+            var values: [per_tile]i64 = undefined;
+            for (&values, n * per_tile..) |*x, i| x.* = @intCast(i);
+            const worker = running.worker(running.ctx, n % workers);
+            const reply = try worker.tile(worker.ctx, .{
+                .columns = &.{ .{ .data = .{ .int = &keys } }, .{ .data = .{ .int = &values } } },
+                .len = per_tile,
+                .segment = 0,
+                .first = n * per_tile,
+            });
+            if (reply.flow == .not_proven) break true;
+        } else false;
+        try t.expectEqual(gives_up, gave_up);
+        if (gave_up) continue;
+        _ = try finish(running, workers);
+        try t.expect(shapes.rowsBy(.group_spread) > 0);
+    }
+}
+
 test "all rows wait if the input says that they fit, and if that isn't so the answer is the same" {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();

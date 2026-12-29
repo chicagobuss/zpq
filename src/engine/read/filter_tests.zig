@@ -183,6 +183,41 @@ test "engine read: damage counts from the next wanted row of its page on, and no
     }
 }
 
+test "engine read: a part of a filter reads its column only where the parts before it leave a row" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var x: Case = try .init(a, try .open(a, helpers.texts), 0, 1);
+    const from, const to = try x.damage(0, 1);
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "damaged.parquet", .data = x.file.bytes });
+    const path = try tmp.dir.realPathFileAlloc(t.io, "damaged.parquet", a);
+    // `n` is the number of the row, and no statistics say what CASE makes of it.
+    for ([_]struct { usize, usize, enum { before, after }, bool }{
+        .{ from, to, .before, true },
+        .{ from, to, .after, false },
+        .{ from + 1, to, .before, false },
+        .{ from, to - 1, .before, false },
+    }, 0..) |case, i| {
+        const but = "CASE WHEN n >= {d} AND n < {d} THEN 0 ELSE 1 END = 1";
+        const out = try std.fmt.allocPrint(a, but, .{ case[0], case[1] });
+        const parts: [2][]const u8 = if (case[2] == .before) .{ out, "length(s) > 0" } else .{ "length(s) > 0", out };
+        for ([_]usize{ 1, 8 }) |workers| for ([_]bool{ false, true }) |scan_all| {
+            errdefer std.debug.print("case {d}, {d} workers, scan_all: {}\n", .{ i, workers, scan_all });
+            var got: [2][]const u8 = undefined;
+            for (&got, [_][]const u8{ "ci/fixtures/parquet/" ++ helpers.texts, path }) |*one, file| {
+                const sql = "SELECT count(*) AS c, count(DISTINCT s) AS d FROM '{s}' WHERE {s} AND {s}";
+                const filled = try std.fmt.allocPrint(a, sql, .{ file, parts[0], parts[1] });
+                one.* = try answer(a, filled, .{ .workers = workers, .scan_all = scan_all });
+            }
+            try t.expect(std.mem.startsWith(u8, got[0], "{\"c\":"));
+            try t.expectEqual(case[3], std.mem.eql(u8, got[0], got[1]));
+            try t.expectEqual(case[3], std.mem.startsWith(u8, got[1], "{\"c\":"));
+        };
+    }
+}
+
 test "engine read: a filter in the reader lets the same rows out, whatever is damaged and wherever it fails" {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();

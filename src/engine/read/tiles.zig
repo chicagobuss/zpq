@@ -99,6 +99,8 @@ pub const Tiles = struct {
     /// Of each test, what it has been good for, and those that are made in this row group.
     worth: []Worth = &.{},
     tests: []const usize = &.{},
+    /// The turn of the columns that decide nothing: one for each part of the filter and each test comes before.
+    last: usize = 1,
     /// How many segments the arms before this one had.
     before: u64 = 0,
     /// What the cuts say of the dictionaries of `columns`. It goes when those do.
@@ -672,6 +674,7 @@ pub const Tiles = struct {
             .passed_filter = g.passed,
         };
         var any = out.keep.len == 0 or std.mem.indexOfNone(u64, out.keep, &.{0}) != null;
+        var turn: usize = 1;
         if (any and out.passed_filter == null) if (plan.filter) |filter| {
             const room: C.Lease = .{ .allocator = a, .bytes = t.bytes };
             const n_parts = if (filter.parts.len > 0) filter.parts.len else 1;
@@ -683,6 +686,10 @@ pub const Tiles = struct {
             };
             var cur: usize = 0;
             for (0..n_parts) |p| {
+                if (p > 0) {
+                    try t.fill(cols, turn, a, chunk, g.segment.n, from, n, out.keep);
+                    turn += 1;
+                }
                 const prog = if (filter.parts.len > 0) filter.parts[p].program else filter.program;
                 const keep = bufs[cur];
                 const coded = if (t.filtered[p]) |i| if (cols[i].data == .dictionary) i else null else null;
@@ -723,7 +730,6 @@ pub const Tiles = struct {
             out.passed_filter = filter.program;
         };
         t.matched = if (out.passed_filter == null) 0 else kept(out.keep, n);
-        var turn: usize = 1;
         for (t.tests) |i| {
             if (!any) break;
             const one, const lookup = .{ plan.tests[i], t.lookups[i] };
@@ -891,7 +897,7 @@ pub const Tiles = struct {
         try t.begin(g, file, plan, from);
         t.hits = try .init(t.group.allocator(), cuts.len);
         if (from == g.from) for (t.columns, plan.columns) |*col, slot| {
-            if (col.turn <= t.tests.len and try ruledOut(scratch, col, slot.column.id, g, cuts, plan.pruning)) return false;
+            if (col.turn < t.last and try ruledOut(scratch, col, slot.column.id, g, cuts, plan.pruning)) return false;
         };
         if (t.left) |left| left.call(left.ctx);
         if (plan.pruning == .full and file == .parts and g.passed == null and t.contradicted != g.segment.n) {
@@ -921,8 +927,10 @@ pub const Tiles = struct {
         var tests: std.ArrayList(usize) = try .initCapacity(a, t.worth.len);
         for (t.worth, 0..) |*one, i| if (one.another()) tests.appendAssumeCapacity(i);
         t.tests = tests.items;
+        t.last = 1 + t.tests.len;
         if (g.passed == null) if (plan.filter) |filter| {
             const n_parts = if (filter.parts.len > 0) filter.parts.len else 1;
+            t.last = n_parts + t.tests.len;
             const filtered = try a.alloc(?usize, n_parts);
             @memset(filtered, null);
             var possible_coded: usize = 0;
@@ -944,7 +952,7 @@ pub const Tiles = struct {
         for (columns, plan.columns) |*col, slot| {
             const own = slot.physical() orelse {
                 col.first = g.segment.first orelse return error.UnsupportedColumn;
-                col.turn = t.tests.len + 1;
+                col.turn = t.last;
                 continue;
             };
             col.wants = own.wants;
@@ -953,13 +961,22 @@ pub const Tiles = struct {
         try t.openThose(true, g, file, plan, from);
     }
 
-    /// 0 for a column that the filter or a cut needs, then one more for each test, and the last for all others.
+    /// 0 for a column that a cut or the filter's first part needs, then one more for each other part and each test, and
+    /// the last for all others.
     fn turnOf(t: *const Tiles, plan: C.ReadPlan, id: C.ColumnId, passed: bool) usize {
-        if (judging.decides(plan, id, passed)) return 0;
-        for (t.tests, 1..) |i, turn| {
+        if (judging.decides(plan, id, true)) return 0;
+        if (judging.decides(plan, id, passed)) {
+            for (plan.filter.?.parts, 0..) |part, turn| {
+                // A part that reads several columns doesn't say which.
+                const i = partSlot(plan, part) orelse return turn;
+                if (plan.columns[i].reads(id)) return turn;
+            }
+            return 0;
+        }
+        for (t.tests, t.last - t.tests.len..) |i, turn| {
             if (std.mem.indexOfScalar(C.ColumnId, plan.tests[i].columns, id) != null) return turn;
         }
-        return t.tests.len + 1;
+        return t.last;
     }
 
     /// Whether a test that is made in this row group asks with the column, or a join does later.
@@ -1046,7 +1063,7 @@ pub const Tiles = struct {
     /// Open the readers of the columns that decide which rows are wanted, or of the others, whose turn is the last.
     fn openThose(t: *Tiles, decide: bool, g: parquet.RowGroup, file: From, plan: C.ReadPlan, from: usize) !void {
         const a = t.group.allocator();
-        for (t.columns, plan.columns, 0..) |*col, any, i| if ((col.turn <= t.tests.len) == decide) {
+        for (t.columns, plan.columns, 0..) |*col, any, i| if ((col.turn < t.last) == decide) {
             const slot = any.physical() orelse continue;
             const id = slot.id;
             if (slot.wants != .value) col.level = try g.level(slot);

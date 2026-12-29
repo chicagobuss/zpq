@@ -4,7 +4,7 @@
 
 zpq 0.7.1 speeds up joins and grouping. On S3 and AWS Lambda, `ORDER BY ... LIMIT` reads much less, wide tables under tight memory take far fewer requests, and `zpq fanout` takes about half as long with 256 workers. Windows x86-64 CLI builds return, and Parquet's preview ALP floating-point encoding can now be read.
 
-Six correctness bugs from 0.7.0 are repaired. Above 16 CPUs, zpq now defaults to one worker per physical core instead of one per hardware thread. A new `zpq info` command shows how zpq picked its workers and memory. TPC-H times below come from that benchmark's queries and aren't official TPC-H results.
+Seven bugs from 0.7.0 are repaired, six of them about correct results. Above 16 CPUs, zpq now defaults to one worker per physical core instead of one per hardware thread. A new `zpq info` command shows how zpq picked its workers and memory. TPC-H times below come from that benchmark's queries and aren't official TPC-H results.
 
 | Benchmark | Before | Now | Machine and setting |
 |---|---:|---:|---|
@@ -74,6 +74,7 @@ Known limits and slowdowns:
 - Where some files of a table store a column as `UBIGINT` and others as `BIGINT`, a value past the `BIGINT` maximum now always reports an error in queries with a join, `IN (SELECT ...)`, or `EXISTS`. In 0.7.0 the number of workers could decide whether it was reported.
 - `a JOIN b ON a.k = 1 // b.k` where `b.k` is `0` now also reports the error when `IN (SELECT ...)` or `EXISTS` leaves no rows of `a`, or when `a.k` is NULL in every row. In 0.7.0 it returned no rows then. If a `WHERE` or another inner join leaves no rows of `a`, the result can still be empty without an error.
 - If another program cuts a file short while zpq reads it, zpq now always reports that. In 0.7.0, a second worker could in rare cases read zeros in place of the missing part.
+- A damaged file whose footer claims far too many rows no longer makes zpq reserve memory for them before it reads any data. In 0.7.0 a file of a few kilobytes could take gigabytes, up to the memory limit.
 
 ## 0.7.0 — 2026-12-27
 

@@ -70,8 +70,8 @@ export PATH="$PWD/zpq/bin:$PATH"
 | Windows x86_64 (needs AVX2) | `zpq-x86_64-windows-gnu.zip` |
 | Windows x86_64, older CPUs without AVX2 | `zpq-x86_64-windows-gnu-compat.zip` |
 
-The release has `.deb` and `.rpm` packages as well: `sudo apt install ./zpq_0.7.1_amd64.deb` or
-`sudo dnf install ./zpq-0.7.1-1.x86_64.rpm`, and the same for arm64.
+The release has `.deb` and `.rpm` packages as well (x86_64 needs AVX2): `sudo apt install ./zpq_0.7.1_amd64.deb` or
+`sudo dnf install ./zpq-0.7.1-1.x86_64.rpm`. For ARM64, take the files with `arm64` and `aarch64` in their names.
 
 **Windows:** The Windows zips ship the CLI only (`libzpq` and `zpq-lambda` aren't built for Windows). The binary isn't
 signed, so Windows Smart App Control blocks it. Windows is slower than Linux (1.1× to 1.6× as long as Linux in WSL on

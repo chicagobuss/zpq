@@ -4,7 +4,7 @@
 
 zpq 0.7.1 speeds up joins and grouping. On S3 and AWS Lambda, `ORDER BY ... LIMIT` reads much less, wide tables under tight memory take far fewer requests, and `zpq fanout` takes about half as long with 256 workers. Windows x86-64 CLI builds return, and Parquet's preview ALP floating-point encoding can now be read.
 
-Five correctness bugs from 0.7.0 are repaired. Above 16 CPUs, zpq now defaults to one worker per physical core instead of one per hardware thread. A new `zpq info` command shows how zpq picked its workers and memory. TPC-H times below come from that benchmark's queries and aren't official TPC-H results.
+Six correctness bugs from 0.7.0 are repaired. Above 16 CPUs, zpq now defaults to one worker per physical core instead of one per hardware thread. A new `zpq info` command shows how zpq picked its workers and memory. TPC-H times below come from that benchmark's queries and aren't official TPC-H results.
 
 | Benchmark | Before | Now | Machine and setting |
 |---|---:|---:|---|
@@ -12,8 +12,8 @@ Five correctness bugs from 0.7.0 are repaired. Above 16 CPUs, zpq now defaults t
 | 464-query suite | 52.2 s (0.6.4), 37.4 s (0.7.0) | 32.6 s | 16-core Linux, 16 workers, warm |
 | 32 grouped `count(DISTINCT)` queries | 7,050 ms (0.6.4), 6,916 ms (0.7.0) | 5,582 ms | 16-core Linux, 16 workers, warm |
 | ClickBench 23 on S3 (`ORDER BY ... LIMIT`) | 22.2 s / 2.7 GB (0.7.0) | 6.1 s / 0.8 GB | 3,008 MB AWS Lambda in bucket region |
-| `zpq fanout`, 256 workers × 1 MiB | 7.1 s (0.7.0) | 3.3 s | AWS Lambda, simulated workers (1.25 s reply) |
-| Default workers: TPC-H / ClickBench | 1,585 / 5,816 ms (32) | 1,381 / 5,613 ms (16) | 16-core (32-thread) Linux, fresh processes |
+| `zpq fanout`, 256 workers × 1 MiB | 5.5–7.2 s (0.7.0) | 3.1–3.3 s | AWS Lambda, simulated workers (1.25 s reply) |
+| Default workers: TPC-H / ClickBench | 1,585 / 5,816 ms (0.7.1, 32 workers) | 1,381 / 5,613 ms (0.7.1, 16 workers) | 16-core (32-thread) Linux, fresh processes |
 | Windows x86-64 CLI vs Linux | no 0.7.0 build | 1.1×–1.6× (median 1.4×) | 16-core laptop vs WSL, 16 workers, 7 warm queries |
 
 In the second and third rows, the times of 0.6.4 are from 13 December.
@@ -23,8 +23,8 @@ Known limits and slowdowns:
 - `zpq.exe` isn't signed, so Windows Smart App Control refuses to run it when enabled.
 - `libzpq` and `zpq-lambda` aren't built for Windows, and Windows takes 1.1× to 1.6× as long as Linux in WSL (~20–25 ms startup).
 - The 16-worker default cuts processor time nearly in half on the 16-core machine, while eight ClickBench queries take 6 to 12% longer than at 32 workers.
-- 21 of the 464 queries measured more than 10% slower than 0.6.4 (16 workers, warm), 7 of them by 10 ms or more. One of the 7 had waited for the disk, and takes 80 ms instead of 107 when it's repeated. The others are two groupings by two columns (69 to 100 ms and 67 to 91) and four top 10 by sum (189 to 222, 186 to 209, 177 to 200 and 97 to 108).
-- Compared with 0.7.0, 9 of the 464 are more than 10% slower; one of them is the query that had waited for the disk, and the other eight lose at most 21 ms (179 to 200 ms, and ClickBench 5, 186 to 205). With each version's default workers, ClickBench 20 takes 176 instead of 145 ms, and ClickBench 27 takes 143 instead of 129.
+- 20 of the 464 queries are more than 10% slower than 0.6.4 (16 workers, warm), 6 of them by 10 ms or more: two groupings by two columns (69 to 100 ms and 67 to 91) and four top 10 by sum (189 to 222, 186 to 209, 177 to 200 and 97 to 108).
+- Compared with 0.7.0, 8 of the 464 are more than 10% slower, by at most 21 ms (179 to 200 ms, and ClickBench 5, 186 to 205). With each version's default workers, ClickBench 20 takes 176 instead of 145 ms, and ClickBench 27 takes 143 instead of 129.
 - With limits of about 64 to 256 MB, some groupings over joins take up to 7 times as long as in 0.7.0, with correct answers. With 10 to 25% more memory they take as long as before.
 - Joining three large tables with a small one can take up to 2.2 times as long as in the better order, if the small one has at least 128 rows for each key and drops nearly all rows.
 - `count(DISTINCT x)` within groups can hold more memory while rows wait: ClickBench 8 needs 883 instead of 437 MiB (16 workers), and takes 205 instead of 317 ms.
@@ -47,7 +47,7 @@ Known limits and slowdowns:
 - `count(DISTINCT x)` within groups takes less time on large files, for numbers and short texts, and where values repeat frequently. Files of a few million rows often take as long as before, and some queries hold more memory (see the known limits). When one group dominates, workers now share out its values instead of reading the file a second time. Grouping by a low-cardinality column from a joined table also takes less time and memory.
 - `regexp_matches` takes much less time on patterns with many alternatives such as `ERROR|WARN`, and now accepts repeated non-capturing groups like `(?:a+)+`. `regexp_replace`, `regexp_extract`, and `regexp_matches` also take less time on patterns like `^https?://([^/]+)/.*$`.
 - `ORDER BY ... LIMIT` takes less time and reads less, both locally and from remote storage, when footers show which row groups come first. zpq now stops as soon as no later row group can enter the top N.
-- On Linux, queries reuse freed memory instead of returning it to the OS and reallocating it. In `libzpq`, the new `keep_memory` option sets how much freed memory stays between queries. The default is 256 MiB, or a quarter of `max_memory` if smaller; `0` keeps nothing.
+- On Linux and Windows, queries reuse freed memory instead of returning it to the OS and reallocating it. In `libzpq` on Linux, some of it now also stays with the process between queries: up to 256 MiB, or a quarter of `max_memory` if that's smaller. 0.7.0 returned it. To get that back, set the new `keep_memory` option to `0`.
 - Cold disk reads on Linux take less time and read fewer bytes. zpq now tells the kernel about more dictionaries before pages they may rule out, and about payload columns as soon as most pages are needed.
 - Queries that read dictionary-coded columns take a little less CPU time on x86-64 builds with AVX2 and on ARM64.
 - Joins where matching rows cluster inside a mostly unmatched table take a little less CPU time.
@@ -58,21 +58,22 @@ Known limits and slowdowns:
 - Reading wide tables (`SELECT *`) from S3 and other remote storage under tight memory takes far fewer requests. zpq now coalesces nearby small columns up to 1 MiB, reads ahead in small tiles, and holds each dictionary once. In our local test over 105 columns, requests drop from 1,369 to 537 at 3 GB Lambda memory, from 30,581 to 1,594 at `--max-memory 64MB`, and from 30,751 to 1,784 at 128 MB Lambda memory.
 - Reading over HTTPS with many connections on few CPUs takes less time by avoiding allocator lock contention during TLS setup. On AWS Lambda with 64 simulated workers sending 1 MiB each after 1.25 s, the first `zpq fanout` query drops from 2.6 s in 0.7.0 to 2.0 s.
 - `zpq fanout` now replaces connections whose TCP receive buffers grew too large instead of reusing them. On AWS Lambda with 64 replies of 6 MB each, an immediate follow-up query drops from 8–38 s in 0.7.0 to 4.8 s.
-- `zpq fanout` now allows up to 256 concurrent calls (`--concurrency 256`, default 128, up from 64) and reads up to 16 replies at a time instead of four when memory permits. On AWS Lambda with 256 simulated workers sending 1 MiB each, a query drops from 5.5–7.2 s in 0.7.0 to 3.1–3.3 s.
+- `zpq fanout` now runs up to 128 calls at once by default and up to 256 with `--concurrency 256`. 0.7.0 accepted the same values but never ran more than 64. It also reads up to 16 replies at a time instead of four when memory permits. On AWS Lambda with 256 simulated workers sending 1 MiB each, a query drops from 5.5–7.2 s in 0.7.0 to 3.1–3.3 s.
 
 ### Formats & platforms
 
-- zpq reads `FLOAT` and `DOUBLE` columns encoded with ALP, a new Parquet encoding for decimals that Parquet still marks as a preview. 0.7.0 refused such columns by name. Raw copies keep ALP pages as they are, while `UPDATE` refuses to edit ALP pages and `SELECT` with `-o` writes another encoding.
-- Windows x86_64 returns as two CLI archives with `.sha256` checksums: `zpq-x86_64-windows-gnu.zip` (x86-64-v3 / AVX2, checked at startup) and `zpq-x86_64-windows-gnu-compat.zip` (any x86-64 CPU). `libzpq` and `zpq-lambda` aren't built for Windows, and the binary isn't signed, so Windows Smart App Control blocks it. Across seven warm queries on 40 million rows on a 16-core Windows 11 laptop (shipped x86-64-v3 builds), Windows takes 1.1× to 1.6× as long as Linux in WSL at the default 16 workers (median 1.4×, geometric mean 1.36×; 0.9× to 1.6× with `-j 16`, geometric mean 1.29×), including about 20–25 ms of Windows process startup vs ~1 ms on Linux.
+- zpq reads `FLOAT` and `DOUBLE` columns encoded with ALP, a new Parquet encoding for floating-point numbers that Parquet still marks as a preview. 0.7.0 refused such columns by name. Raw copies keep ALP pages as they are, while `UPDATE` refuses to edit ALP pages and `SELECT` with `-o` writes another encoding.
+- Windows x86_64 returns as two CLI archives with `.sha256` checksums: `zpq-x86_64-windows-gnu.zip` (x86-64-v3 / AVX2, checked at startup) and `zpq-x86_64-windows-gnu-compat.zip` (any x86-64 CPU). `libzpq` and `zpq-lambda` aren't built for Windows, and the binary isn't signed, so Windows Smart App Control blocks it. Across seven warm queries on 40 million rows on a 16-core Windows 11 laptop (shipped x86-64-v3 builds, 16 workers), Windows takes 1.1× to 1.6× as long as Linux in WSL (median 1.4×), including about 20–25 ms of Windows process startup vs ~1 ms on Linux.
 - On Windows, zpq defaults to 80% of the smaller of available physical memory and available commit limit (at least 40 MiB). It also discovers L2 cache size per worker, sets UTF-8 console output when attached to a console, copies hot Parquet spans with overlapped `ReadFile`, and reuses freed memory blocks.
 
 ### Fixes
 
 - Window functions give the same result with any number of workers again. In 0.7.0, with more than one worker, a window could take rows out of input order across runs. That changed answers for windows without `ORDER BY` (such as `row_number() OVER ()`, `lag(x) OVER ()`, or running `sum(x)`) and for tied `ORDER BY` rows.
 - A `RANGE` of days now leaves infinite `DATE` values in place. In 0.7.0 even `0 PRECEDING` could report an overflow.
-- `* EXCLUDE (a)` no longer also drops `A`, and `t.*` or `t.x` no longer read from `T`. Ambiguous table names now give an error.
+- If a table has both `a` and `A`, `* EXCLUDE (a)` now drops only `a`. If a query has both `t` and `T`, `t.*` and `t.x` read only from `t`. Ambiguous table names now give an error.
 - Where some files of a table store a column as `UBIGINT` and others as `BIGINT`, a value past the `BIGINT` maximum now always reports an error in queries with a join, `IN (SELECT ...)`, or `EXISTS`. In 0.7.0 the number of workers could decide whether it was reported.
 - `a JOIN b ON a.k = 1 // b.k` where `b.k` is `0` now also reports the error when `IN (SELECT ...)` or `EXISTS` leaves no rows of `a`, or when `a.k` is NULL in every row. In 0.7.0 it returned no rows then. If a `WHERE` or another inner join leaves no rows of `a`, the result can still be empty without an error.
+- If another program cuts a file short while zpq reads it, zpq now always reports that. In 0.7.0, a second worker could in rare cases read zeros in place of the missing part.
 
 ## 0.7.0 — 2026-12-27
 

@@ -50,6 +50,23 @@ pub fn Decoder(comptime T: type) type {
         }
 
         pub fn decode(self: *Self, dest: []T) Error!usize {
+            return decodeInto(T, &self.indices, self.covers_all, self.dictionary, dest);
+        }
+
+        /// Decode fixed-width dictionary entries directly into raw bytes (`W` bytes per entry).
+        pub fn decodeFixed(self: *Self, comptime W: usize, dict_raw: []const u8, dest: []u8) Error!usize {
+            const dict = std.mem.bytesAsSlice([W]u8, dict_raw);
+            const out = std.mem.bytesAsSlice([W]u8, dest);
+            return decodeInto([W]u8, &self.indices, self.covers_all, dict, out);
+        }
+
+        fn decodeInto(
+            comptime E: type,
+            indices: *hybrid_rle.HybridRleDecoder,
+            covers_all: bool,
+            dictionary: []const E,
+            dest: []E,
+        ) Error!usize {
             // Indices come from the file, and one past the dictionary is an out-of-bounds read in ReleaseFast.
             // Checking costs nothing when the bit width can't express such an index (`covers_all`), once per run
             // for RLE runs, and a branch-free clamp plus an OR-ed flag in the gather for bit-packed ones.
@@ -59,20 +76,20 @@ pub fn Decoder(comptime T: type) type {
             var idx_buf: [256]u32 = undefined;
             var written: usize = 0;
             while (written < dest.len) {
-                if (try self.indices.takeRleRun(dest.len - written)) |run| {
-                    if (run.value >= self.dictionary.len) return error.IndexOutOfRange;
-                    @memset(dest[written..][0..run.count], self.dictionary[run.value]);
+                if (try indices.takeRleRun(dest.len - written)) |run| {
+                    if (run.value >= dictionary.len) return error.IndexOutOfRange;
+                    @memset(dest[written..][0..run.count], dictionary[run.value]);
                     written += run.count;
                     continue;
                 }
                 const want = @min(dest.len - written, idx_buf.len);
-                const n = try self.indices.decode(idx_buf[0..want]);
+                const n = try indices.decode(idx_buf[0..want]);
                 if (n == 0) break;
-                if (self.covers_all) {
-                    _ = gather(dest[written..][0..n], self.dictionary, idx_buf[0..n], false);
+                if (covers_all) {
+                    _ = gather(E, dest[written..][0..n], dictionary, idx_buf[0..n], false);
                 } else {
-                    if (self.dictionary.len == 0) return error.IndexOutOfRange;
-                    if (gather(dest[written..][0..n], self.dictionary, idx_buf[0..n], true)) return error.IndexOutOfRange;
+                    if (dictionary.len == 0) return error.IndexOutOfRange;
+                    if (gather(E, dest[written..][0..n], dictionary, idx_buf[0..n], true)) return error.IndexOutOfRange;
                 }
                 written += n;
             }
@@ -84,7 +101,7 @@ pub fn Decoder(comptime T: type) type {
         ///
         /// Unrolled by 8: for i64/f64 LLVM coalesces the eight scalar stores into two 256-bit writes, for i32/f32
         /// into one. The numeric decode path is write-bandwidth-bound and coalesced stores close most of the gap.
-        inline fn gather(dest: []T, dict: []const T, idx: []const u32, comptime clamp: bool) bool {
+        inline fn gather(comptime E: type, dest: []E, dict: []const E, idx: []const u32, comptime clamp: bool) bool {
             const last: u32 = if (clamp) @intCast(@min(dict.len - 1, std.math.maxInt(u32))) else 0;
             var oob: u32 = 0;
             var i: usize = 0;
@@ -260,5 +277,47 @@ test "Decoder rejects damaged bit-packed codes at every width 1..16 at page end 
             }
             codes[bad_lane] = saved;
         }
+    }
+}
+
+test "decodeFixed gathers 2-, 4-, and 8-byte dictionary entries and rejects bad codes" {
+    inline for ([_]usize{ 2, 4, 8 }) |W| {
+        const dict_raw = [_]u8{
+            0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80,
+            0x11, 0x21, 0x31, 0x41, 0x51, 0x61, 0x71, 0x81,
+            0x12, 0x22, 0x32, 0x42, 0x52, 0x62, 0x72, 0x82,
+        };
+        const raw = dict_raw[0 .. 3 * W];
+        var slices: [3][]const u8 = undefined;
+        for (0..3) |i| slices[i] = raw[i * W ..][0..W];
+        // bw=2, covers_all=false: RLE(4x idx 1) + bit-packed(1 group: 2,0,1,2,0,1,2,0)
+        const stream = [_]u8{ 2, 0x08, 0x01, 0x03, 0b10_01_00_10, 0b00_10_01_00 };
+        var dec = try Decoder([]const u8).init(&stream, &slices);
+        var out: [12 * W]u8 = undefined;
+        try testing.expectEqual(@as(usize, 5), try dec.decodeFixed(W, raw, out[0 .. 5 * W]));
+        try testing.expectEqual(@as(usize, 7), try dec.decodeFixed(W, raw, out[5 * W ..]));
+        const want_idx = [_]usize{ 1, 1, 1, 1, 2, 0, 1, 2, 0, 1, 2, 0 };
+        for (want_idx, 0..) |idx, i| try testing.expectEqualSlices(u8, slices[idx], out[i * W ..][0..W]);
+
+        // covers_all=true (2 entries fit bw=1) and partial fill across 256-entry staging buffer (264 entries).
+        const raw2 = dict_raw[0 .. 2 * W];
+        var s2: [2][]const u8 = .{ raw2[0..W], raw2[W .. 2 * W] };
+        const groups = 33;
+        var packed_stream: [2 + groups]u8 = undefined;
+        packed_stream[0] = 1;
+        packed_stream[1] = (groups << 1) | 1;
+        @memset(packed_stream[2..], 0b1010_1010);
+        var dec2 = try Decoder([]const u8).init(&packed_stream, &s2);
+        var big: [groups * 8 * W]u8 = undefined;
+        try testing.expectEqual(@as(usize, groups * 8), try dec2.decodeFixed(W, raw2, &big));
+        for (0..groups * 8) |i| try testing.expectEqualSlices(u8, s2[i & 1], big[i * W ..][0..W]);
+
+        // Out-of-range index, empty dict, and truncated stream.
+        var bad = try Decoder([]const u8).init(&[_]u8{ 2, 0x08, 0x03 }, &slices);
+        try testing.expectError(error.IndexOutOfRange, bad.decodeFixed(W, raw, out[0 .. 4 * W]));
+        var empty = try Decoder([]const u8).init(&[_]u8{0}, &[_][]const u8{});
+        try testing.expectError(error.IndexOutOfRange, empty.decodeFixed(W, "", out[0 .. 4 * W]));
+        var trunc = try Decoder([]const u8).init(stream[0..5], &slices);
+        try testing.expectError(error.UnexpectedEndOfStream, trunc.decodeFixed(W, raw, &out));
     }
 }

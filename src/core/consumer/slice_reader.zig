@@ -1863,6 +1863,94 @@ test "SliceReader: FINITE_VECTOR(3) accepts finite rows and NULLs and rejects le
     }
 }
 
+test "SliceReader: dictionary-encoded numeric lists gather FLOAT16, FLOAT, and DOUBLE across pages" {
+    const t = std.testing;
+    const thrift = @import("../thrift.zig");
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const cases = [_]struct {
+        pt: schema.Type,
+        tlen: ?i32,
+        enc: schema.Encoding,
+        dict: []const u8,
+        want: []const f64,
+    }{
+        .{
+            .pt = .FIXED_LEN_BYTE_ARRAY,
+            .tlen = 2,
+            .enc = .RLE_DICTIONARY,
+            .dict = std.mem.sliceAsBytes(&[_]f16{ 1.5, -2.0, 0.25 }),
+            .want = &.{ 1.5, -2.0, 0.25 },
+        },
+        .{
+            .pt = .FLOAT,
+            .tlen = null,
+            .enc = .PLAIN_DICTIONARY,
+            .dict = std.mem.sliceAsBytes(&[_]f32{ 1.5, -2.0, 0.25 }),
+            .want = &.{ 1.5, -2.0, 0.25 },
+        },
+        .{
+            .pt = .DOUBLE,
+            .tlen = null,
+            .enc = .RLE_DICTIONARY,
+            .dict = std.mem.sliceAsBytes(&[_]f64{ 1.5, -2.0, 0.25 }),
+            .want = &.{ 1.5, -2.0, 0.25 },
+        },
+    };
+    const elem_of = [_]float_list.Float{ .f16, .f32, .f64 };
+    for (cases, elem_of) |c, fl| {
+        var chunk: std.ArrayList(u8) = .empty;
+        var w = thrift.Writer.init(a);
+        const dh: schema.PageHeader = .{
+            .type = .DICTIONARY_PAGE,
+            .uncompressed_page_size = @intCast(c.dict.len),
+            .compressed_page_size = @intCast(c.dict.len),
+            .crc = null,
+            .data_page_header = null,
+            .dictionary_page_header = .{ .num_values = 3, .encoding = .PLAIN, .is_sorted = null },
+            .data_page_header_v2 = null,
+        };
+        try dh.write(&w);
+        try chunk.appendSlice(a, w.bytes());
+        try chunk.appendSlice(a, c.dict);
+        // Page 1: NULL list, [dict[1], dict[1]], first element of next row (dict[2]) split across page boundary.
+        const p1 = [_]u8{ 2, 0x04, 0x01, 0x02, 0x02 }; // RLE(2x idx 1) + RLE(1x idx 2)
+        try appendListPage(a, &chunk, &.{ 0, 0, 1, 0 }, &.{ 0, 3, 3, 3 }, &p1, c.enc, null);
+        // Page 2: continuation (dict[0]), NULL element, then dict[2].
+        const p2 = [_]u8{ 2, 0x03, 0b00_00_10_00, 0x00 }; // bit-packed: 0,2,0,0... (2 consumed)
+        try appendListPage(a, &chunk, &.{ 1, 1, 1 }, &.{ 3, 2, 3 }, &p2, c.enc, null);
+        var meta = try testListMeta(a, c.pt, c.tlen, true, true, 3, @intCast(chunk.items.len), 7, 0);
+        const src: RGSrc = .{ .bytes = chunk.items, .byte_origin = 0 };
+        var sr = (try SliceReader.init(a, t.allocator, &meta.row_groups.items[0], &meta, src, 0, .{})).?;
+        defer sr.deinit();
+        const col = (try sr.next(a, 3)).string;
+        try t.expectEqualSlices(u32, &.{ 0, 3, 3 }, col.def_levels.?);
+        const v1 = try float_list.parse(fl, col.values[1]);
+        try t.expectEqual(@as(usize, 2), v1.len);
+        try t.expectEqual(c.want[1], float_list.readAt(fl, v1.values, 0));
+        try t.expectEqual(c.want[1], float_list.readAt(fl, v1.values, 1));
+        const v2 = try float_list.parse(fl, col.values[2]);
+        try t.expectEqual(@as(usize, 4), v2.len);
+        try t.expectEqual(c.want[2], float_list.readAt(fl, v2.values, 0));
+        try t.expectEqual(c.want[0], float_list.readAt(fl, v2.values, 1));
+        try t.expect(!v2.isValid(2));
+        try t.expectEqual(c.want[2], float_list.readAt(fl, v2.values, 3));
+
+        // Bad dictionary index (3 >= 3) must error cleanly.
+        var bad_chunk: std.ArrayList(u8) = .empty;
+        try bad_chunk.appendSlice(a, w.bytes());
+        try bad_chunk.appendSlice(a, c.dict);
+        try appendListPage(a, &bad_chunk, &.{0}, &.{3}, &.{ 2, 0x02, 0x03 }, c.enc, null);
+        var bad_meta = try testListMeta(a, c.pt, c.tlen, true, true, 1, @intCast(bad_chunk.items.len), 1, 0);
+        const bsrc: RGSrc = .{ .bytes = bad_chunk.items, .byte_origin = 0 };
+        var br = (try SliceReader.init(a, t.allocator, &bad_meta.row_groups.items[0], &bad_meta, bsrc, 0, .{})).?;
+        defer br.deinit();
+        try t.expectError(error.UnexpectedPage, br.next(a, 1));
+    }
+}
+
 test "SliceReader: float list feed copies borrowed V1 page rows before next page invalidates buffer" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);

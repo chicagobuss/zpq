@@ -492,6 +492,8 @@ pub fn ColumnChunkReader(comptime T: type) type {
         /// Cached dictionary, if the chunk has one. Populated on the
         /// first DICTIONARY_PAGE we encounter.
         dictionary: ?[]const T = null,
+        /// Raw PLAIN dictionary bytes for fixed-width `[]const u8` (same lifetime as `dictionary`).
+        dictionary_raw: []const u8 = &.{},
         /// A data page of this chunk has been installed: a dictionary page may no longer follow.
         data_page_seen: bool = false,
         /// Where the dictionary page is, if data pages were passed over before anybody needed it.
@@ -1315,6 +1317,26 @@ pub fn ColumnChunkReader(comptime T: type) type {
                 if (dest) |out| try d.decodeBytes(out, n) else try d.skip(n);
                 return;
             };
+            if (dest) |out| if (self.active == .rle_dict) {
+                if (self.pending_expansion > 0) try self.chargeExpansion();
+                const d = &self.active.rle_dict;
+                if (comptime (T == f32 or T == f64) and builtin.target.cpu.arch.endian() == .little) {
+                    const W = @sizeOf(T);
+                    if (out.len != n * W) return error.UnexpectedPage;
+                    const got = d.decodeFixed(W, std.mem.sliceAsBytes(d.dictionary), out) catch |e| return pageError(e);
+                    if (got != n) return error.UnexpectedPage;
+                    return;
+                } else if (comptime T == []const u8) switch (self.type_length) {
+                    inline 2, 4, 8 => |W| {
+                        if (out.len != n * W or self.dictionary_raw.len != d.dictionary.len * W)
+                            return error.UnexpectedPage;
+                        if ((d.decodeFixed(W, self.dictionary_raw, out) catch |e| return pageError(e)) != n)
+                            return error.UnexpectedPage;
+                        return;
+                    },
+                    else => {},
+                };
+            };
             var buf: [256]T = undefined;
             var off: usize = 0;
             var left = n;
@@ -1828,6 +1850,7 @@ pub fn ColumnChunkReader(comptime T: type) type {
                         var d = plain.FixedLenByteArrayDecoder.init(pg.bytes, self.type_length);
                         const n = d.decode(buf) catch return error.UnexpectedPage;
                         if (n != num) return error.UnexpectedPage;
+                        self.dictionary_raw = pg.bytes[0 .. num * self.type_length];
                     } else {
                         var d = plain.ByteArrayDecoder.init(pg.bytes);
                         const n = d.decode(buf) catch return error.UnexpectedPage;

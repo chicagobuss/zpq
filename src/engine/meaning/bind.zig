@@ -573,6 +573,33 @@ pub const Name = struct {
         return name.unsupported == null and name.conflicting == null;
     }
 
+    pub fn top(name: Name) []const u8 {
+        return if (name.path.len > 0) name.path[0] else name.column;
+    }
+
+    /// A table is named once for each of its columns. Two tables may have the same name until somebody uses it.
+    pub fn find(names: []const Name, comptime what: enum { table, using }, wanted: []const u8, diag: ?*Diag) !?usize {
+        if (what == .table and wanted.len == 0) return null;
+        for (Spelling.in_order) |spelling| {
+            var found: ?usize = null;
+            for (names, 0..) |name, slot| {
+                if (name.there) continue;
+                if (what == .using and (name.using_hidden or name.path.len > 0)) continue;
+                if (!spelling.same(if (what == .table) name.table else name.column, wanted)) continue;
+                const id = if (what == .table) name.origin else slot;
+                if (found != null and found != id) {
+                    Diag.setColumn(diag, wanted);
+                    if (what == .table)
+                        Diag.refuse(diag, "ambiguous table name `{s}`. Give one table another alias", .{wanted});
+                    return error.AmbiguousColumn;
+                }
+                found = id;
+            }
+            if (found != null) return found;
+        }
+        return null;
+    }
+
     /// Whether both are in the same group, the one that the first `depth` names lead to.
     pub fn isIn(name: Name, other: Name, depth: usize) bool {
         return name.path.len >= depth and other.path.len >= depth and name.origin == other.origin and
@@ -1528,17 +1555,9 @@ const Binder = struct {
         return find.found;
     }
 
-    fn findUsingColumn(columns: []const Name, col_name: []const u8) !usize {
-        for (Spelling.in_order) |spelling| {
-            var found: ?usize = null;
-            for (columns, 0..) |name, slot| {
-                if (name.using_hidden) continue;
-                if (name.path.len > 0 or !spelling.same(name.column, col_name)) continue;
-                if (found != null) return error.AmbiguousColumn;
-                found = slot;
-            }
-            if (found) |slot| return slot;
-        }
+    fn usingColumn(b: *Binder, columns: []const Name, wanted: []const u8) !usize {
+        if (try Name.find(columns, .using, wanted, b.programs.diag)) |slot| return slot;
+        Diag.setColumn(b.programs.diag, wanted);
         return error.UnknownColumn;
     }
 
@@ -1550,14 +1569,8 @@ const Binder = struct {
         for (using_cols) |uc| {
             if (uc.kind != lp.LP_EXPR_COLUMN_REF) return error.SqlParseError;
             const col_name = try b.unquoted(uc.u.column_ref.column);
-            const l_slot = findUsingColumn(left.columns, col_name) catch |err| {
-                if (err == error.UnknownColumn) Diag.setColumn(b.programs.diag, col_name);
-                return err;
-            };
-            const r_slot = findUsingColumn(right.columns, col_name) catch |err| {
-                if (err == error.UnknownColumn) Diag.setColumn(b.programs.diag, col_name);
-                return err;
-            };
+            const l_slot = try b.usingColumn(left.columns, col_name);
+            const r_slot = try b.usingColumn(right.columns, col_name);
             if (hidden_seen[r_slot]) return error.AmbiguousColumn;
             hidden_seen[r_slot] = true;
             try b.use(left.columns[l_slot], .value);
@@ -3888,7 +3901,7 @@ const Binder = struct {
                 // The columns of one table keep their names, also two that only letter case tells apart.
                 const own: ?usize = if (select_.joined) null else items.items.len;
                 for (input.columns, 0..) |name, slot| {
-                    if (!star.has(name)) continue;
+                    if (!star.has(name, slot)) continue;
                     var one = try groups.item(slot, null, false);
                     one.name = try b.freeName(items.items, own, name.column);
                     one.chosen = true;
@@ -4045,7 +4058,7 @@ const Binder = struct {
     ) !bool {
         var found: ?Name = null;
         for (columns, 0..) |column, slot| if (!column.there) {
-            const top = if (column.path.len > 0) column.path[0] else column.column;
+            const top = column.top();
             if (!spelling.same(top, name)) continue;
             if (found) |one| if (column.path.len == 0 or one.path.len == 0 or !std.mem.eql(u8, one.path[0], top)) {
                 Diag.setColumn(b.programs.diag, name);
@@ -4261,24 +4274,25 @@ const Binder = struct {
             if (names.len == @as(usize, if (ref.table == null) 1 else 2)) {
                 inline for (.{ .leaf, .joined }) |how| for (Spelling.in_order) |spelling|
                     if (try l.spelled(spelling).only(how, ref)) |slot| return slot;
-                if (l.isTable(ref) and !path.quoted) for (Spelling.in_order) |spelling| {
+                if (!path.quoted and try l.tableOf(ref.table) != null) for (Spelling.in_order) |spelling| {
                     const dotted = .{ .table = ref.schema, .names = names };
                     if (try l.spelled(spelling).only(.dotted, dotted)) |slot| return slot;
                 };
             }
             // Behind its table (`q.a` or `q.a.b`): last, so any matching column or leaf still wins.
-            if (ref.schema orelse ref.table) |table| if (names.len > 1) for (Spelling.in_order) |spelling| {
-                if (l.spelled(spelling).groupAt(std.mem.span(table), names[1..])) |around| {
+            if (names.len <= 1) return null;
+            if (try l.tableOf(ref.schema orelse ref.table)) |origin| for (Spelling.in_order) |spelling| {
+                if (l.spelled(spelling).groupAt(origin, names[1..])) |around| {
                     return l.b.isGroup(l.names, around);
                 }
             };
             return null;
         }
 
-        fn groupAt(l: Lookup, table: ?[]const u8, names: []const []const u8) ?Name {
+        fn groupAt(l: Lookup, origin: ?usize, names: []const []const u8) ?Name {
             for (l.names) |name| {
                 if (name.there or name.path.len <= names.len) continue;
-                if (table) |one| if (!l.spelling.same(name.table, one)) continue;
+                if (origin) |id| if (name.origin != id) continue;
                 if (!l.alike(name.path[0..names.len], names)) continue;
                 var around = name;
                 around.path = name.path[0..names.len];
@@ -4298,7 +4312,12 @@ const Binder = struct {
             const path = try l.pathOf(node);
             if (path.names.len < 2) return null;
             const written = .{ .table = @as(@TypeOf(ref.schema), null), .names = path.names };
-            const flat = if (path.quoted) try l.only(.quoted, written) else if (l.isTable(ref)) null else try l.only(.dotted, written);
+            const flat = if (path.quoted)
+                try l.only(.quoted, written)
+            else if (ref.schema == null and try l.tableOf(ref.table) != null)
+                null
+            else
+                try l.only(.dotted, written);
             if (flat orelse try l.only(.path, written)) |slot| return slot;
             if (ref.schema == null) return null;
             const inside = .{ .table = ref.schema, .names = path.names[1..] };
@@ -4309,13 +4328,12 @@ const Binder = struct {
             return if (column) |slot| l.ambiguous(try std.mem.join(l.b.arena, ".", path.names), l.names[slot], l.names[field]) else field;
         }
 
-        /// Whether what is in front of the only dot is one of the tables, in any letters.
-        fn isTable(l: Lookup, ref: anytype) bool {
-            const table = std.mem.span(ref.table orelse return false);
-            if (ref.schema != null) return false;
-            return for (l.names) |name| {
-                if (Spelling.any_case.same(name.table, table)) break true;
-            } else false;
+        /// An inner table hides an outer one, even if only the outer one has the column.
+        fn tableOf(l: Lookup, table: ?[*:0]const u8) !?usize {
+            const wanted = std.mem.span(table orelse return null);
+            const diag = l.b.programs.diag;
+            return try Name.find(l.names[l.inner..], .table, wanted, diag) orelse
+                Name.find(l.names[0..l.inner], .table, wanted, diag);
         }
 
         /// The first column of the group that `node` names, if it names a whole one and not a group in another.
@@ -4333,10 +4351,11 @@ const Binder = struct {
         }
 
         fn groupNamed(l: Lookup, table: ?[*:0]const u8, wanted: []const u8) !?Name {
+            const origin = if (table != null) try l.tableOf(table) orelse return null else null;
             var found: ?Name = null;
             for (l.names) |name| {
                 if (name.there or name.path.len == 0 or !l.spelling.same(name.path[0], wanted)) continue;
-                if (table) |one| if (!l.spelling.same(name.table, std.mem.span(one))) continue;
+                if (origin) |id| if (name.origin != id) continue;
                 if (found) |one| if (!one.isIn(name, 1)) {
                     if (l.firstReadable(one)) |first| if (l.firstReadable(name)) |second| {
                         return l.ambiguousOf(wanted, first, second, one.origin != name.origin);
@@ -4390,11 +4409,13 @@ const Binder = struct {
 
         /// The one column that `wanted` fits, or fits best. Those from `inner` on hide the others, in whatever letter case.
         fn only(l: Lookup, comptime how: How, wanted: anytype) !?usize {
+            const origin = if (wanted.table != null) try l.tableOf(wanted.table) orelse return null else null;
             for ([_][2]usize{ .{ l.inner, l.names.len }, .{ 0, l.inner } }) |range| {
                 var found: ?usize = null;
                 var other: ?usize = null;
                 var hides = false;
                 for (l.names[range[0]..range[1]], range[0]..) |name, slot| {
+                    if (origin) |id| if (name.origin != id) continue;
                     if (!try l.spelled(.any_case).fits(how, name, wanted)) continue;
                     if (l.spelling == .exact and !try l.fits(how, name, wanted)) {
                         hides = true;
@@ -4423,19 +4444,12 @@ const Binder = struct {
         /// Which parts are spelled exactly, one bit each: what is in front counts more. Of two fields `a.b`, that of table
         /// `a` is closer, and then that of table `A`.
         fn closeness(l: Lookup, comptime how: How, name: Name, wanted: anytype) !u64 {
+            if (how != .path) return @intFromBool(try l.spelled(.exact).fits(how, name, wanted));
             var bits: u64 = 0;
-            if (wanted.table) |table| {
-                bits = @intFromBool(Spelling.exact.same(name.table, std.mem.span(table)));
-            } else if (how == .path) for (Spelling.in_order) |spelling| {
+            if (wanted.table == null) for (Spelling.in_order) |spelling| {
                 bits += @intFromBool(spelling.same(name.table, wanted.names[0]));
             };
-            if (how == .path) {
-                for (name.path, wanted.names) |own, one| bits = bits << 1 | @intFromBool(Spelling.exact.same(own, one));
-            } else {
-                var column = wanted;
-                column.table = null;
-                bits = bits << 1 | @intFromBool(try l.spelled(.exact).fits(how, name, column));
-            }
+            for (name.path, wanted.names) |own, one| bits = bits << 1 | @intFromBool(Spelling.exact.same(own, one));
             return bits;
         }
 
@@ -4518,7 +4532,6 @@ const Binder = struct {
         fn fits(l: Lookup, comptime how: How, name: Name, wanted: anytype) !bool {
             const flat = how == .named or how == .dotted or how == .quoted;
             if (name.there or flat != (name.path.len == 0)) return false;
-            if (wanted.table) |table| if (!l.spelling.same(name.table, std.mem.span(table))) return false;
             return switch (how) {
                 .named => (wanted.table != null or !name.using_hidden) and
                     l.spelling.same(name.column, std.mem.span(wanted.column)),

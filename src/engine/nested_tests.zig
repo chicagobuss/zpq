@@ -226,9 +226,8 @@ test "engine nested: a field is called by its path, its group is none, and quote
     try t.expect(diag.detail == .none);
     const same_name = try over(a, "SELECT x.st.a FROM $ x JOIN $ x USING (id)", nested);
     try t.expectEqualStrings("AmbiguousColumn", try answer(a, .{ .sql = same_name }, .{}, &diag));
-    try t.expectEqualStrings("st.a", diag.column.get());
-    try t.expectEqualStrings("x.st.a", diag.detail.ambiguous_column.one.get());
-    try t.expectEqualStrings("x.st.a", diag.detail.ambiguous_column.other.get());
+    try t.expectEqualStrings("x", diag.column.get());
+    try t.expectEqualStrings("ambiguous table name `x`. Give one table another alias", diag.detail.refused.get());
     // The column that USING hides isn't found by way of its dot either.
     const using = "SELECT count(a.b) AS n FROM $ x JOIN $ y USING (\"a.b\")";
     try t.expectEqualStrings("{\"n\":2}\n", try answer(a, .{ .sql = try over(a, using, twin) }, .{}, null));

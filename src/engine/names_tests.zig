@@ -40,6 +40,32 @@ fn expectAll(cases: []const [2][]const u8) !void {
     }
 }
 
+test "names: EXCLUDE prefers an exact spelling and otherwise drops all matches" {
+    try expectAll(&.{
+        .{ "SELECT * EXCLUDE (a) FROM 'two.csv' LIMIT 1", "{\"A\":30,\"id\":7}" },
+        .{ "SELECT COLUMNS(* EXCLUDE (A)) FROM 'two.csv' LIMIT 1", "{\"a\":1,\"id\":7}" },
+        .{ "SELECT t.* EXCLUDE (t.a) FROM 'two.csv' t LIMIT 1", "{\"A\":30,\"id\":7}" },
+        .{ "SELECT * EXCLUDE (t.a) FROM 'one.csv' t CROSS JOIN 'mixed.csv' T", "ColumnsExcludeMissing" },
+        .{ "SELECT * EXCLUDE (xy) FROM 'cases.csv'", "ColumnsNoMatch" },
+    });
+}
+
+test "names: choose the table before looking for any of its columns" {
+    const joined = " FROM 'two.csv' t JOIN 'upper.csv' T ON t.id = T.id LIMIT 1";
+    const twice = " FROM 'one.csv' t CROSS JOIN 'mixed.csv' t LIMIT 1";
+    try expectAll(&.{
+        .{ "SELECT t.*" ++ joined, "{\"a\":1,\"A_1\":30,\"id\":7}" },
+        .{ "SELECT T.*" ++ joined, "{\"ID\":7,\"B\":70}" },
+        .{ "SELECT t.B" ++ joined, "UnknownColumn" },
+        .{ "SELECT t.*" ++ twice, "AmbiguousColumn" },
+        .{ "SELECT t.x" ++ twice, "AmbiguousColumn" },
+        .{ "SELECT x" ++ twice, "{\"x\":1}" },
+        .{ "SELECT COLUMNS('^x$')" ++ twice, "{\"x\":1}" },
+        .{ "SELECT one.* FROM 'one.csv' CROSS JOIN 'one.csv'", "AmbiguousColumn" },
+        .{ "SELECT tt.* FROM 'one.csv' tT CROSS JOIN 'mixed.csv' Tt", "AmbiguousColumn" },
+    });
+}
+
 test "names: the exact spelling comes before one that differs in letter case" {
     try expectAll(&.{
         .{ "SELECT a FROM 'two.csv' LIMIT 1", "{\"a\":1}" },

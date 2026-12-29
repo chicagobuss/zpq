@@ -23,6 +23,7 @@
   Where the files don't show it, zpq sees it once it holds the tables. While it reads the largest one, it counts how
   many rows find a partner in each of the others, and changes the order of the joins when another one takes less time.
   The rows come in the same order.
+- `* EXCLUDE (a)` also dropped `A`, and `t.*` and `t.x` could read from `T`. Ambiguous table names now give an error.
 - Where some files of a table store a column as UBIGINT and others as BIGINT, a value past the BIGINT maximum is an error.
   In a query with a join, `IN (SELECT ...)` or `EXISTS`, the number of workers could decide whether zpq reported it. Now
   it always does.

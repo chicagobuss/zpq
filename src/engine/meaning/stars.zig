@@ -13,57 +13,46 @@ const list = tree.list;
 
 /// What one star stands for among `names`.
 pub const Star = struct {
-    table: ?[]const u8,
-    exclude: []const *Node,
+    origin: ?usize,
+    omitted: []const bool,
 
-    /// `diag` says which table or column in EXCLUDE there isn't.
     pub fn of(arena: std.mem.Allocator, node: *Node, names: []const Name, diag: ?*Diag) !Star {
         for (list(node.u.star.changes)) |change| return unsupported(diag, std.mem.span(change.u.function.name));
-        const star: Star = .{
-            .table = if (node.u.star.table) |table| std.mem.span(table) else null,
-            .exclude = list(node.u.star.exclude),
-        };
-        if (star.table) |table| {
-            const exists = table.len > 0 and for (names) |name| {
-                if (!name.there and std.ascii.eqlIgnoreCase(table, name.table)) break true;
-            } else false;
-            if (!exists) {
-                try noTable(arena, diag, table, names);
-                return error.ColumnsNoMatch;
-            }
-        }
-        for (star.exclude) |one| {
+        const origin = if (node.u.star.table) |table| try Name.find(names, .table, std.mem.span(table), diag) orelse {
+            try noTable(arena, diag, std.mem.span(table), names);
+            return error.ColumnsNoMatch;
+        } else null;
+        const exclude = list(node.u.star.exclude);
+        const omitted = try arena.alloc(bool, if (exclude.len == 0) 0 else names.len);
+        @memset(omitted, false);
+        for (exclude) |one| {
             const ref = one.u.column_ref;
-            for (names) |name| {
-                if (isCalled(name, one) and (star.table == null or star.fromTable(name))) break;
+            const wanted = std.mem.span(ref.column);
+            const from = if (ref.table) |table| try Name.find(names, .table, std.mem.span(table), diag) else origin;
+            for (tree.Spelling.in_order) |spelling| {
+                var found = false;
+                for (names, omitted) |name, *skip| {
+                    if (name.there or !spelling.same(name.top(), wanted)) continue;
+                    if (ref.table != null and from == null) continue;
+                    if (origin == null and ref.table != null and name.using_hidden)
+                        return unsupported(diag, "EXCLUDE of one table's column that USING joins");
+                    if (origin == null and name.using_hidden) continue;
+                    if (origin != null and name.origin != origin or from != null and name.origin != from) continue;
+                    skip.* = true;
+                    found = true;
+                }
+                if (found) break;
             } else {
-                Diag.refuse(diag, "a column in the EXCLUDE list is not found: {s}", .{std.mem.span(ref.column)});
+                Diag.refuse(diag, "a column in the EXCLUDE list is not found: {s}", .{wanted});
                 return error.ColumnsExcludeMissing;
             }
-            // USING shows one table's column and hides the other's. Whichever this is, the other would take its place.
-            if (star.table == null and ref.table != null) for (names) |name| {
-                if (name.using_hidden and std.ascii.eqlIgnoreCase(topOf(name), std.mem.span(ref.column)))
-                    return unsupported(diag, "EXCLUDE of one table's column that USING joins");
-            };
         }
-        return star;
+        return .{ .origin = origin, .omitted = omitted };
     }
 
-    pub fn has(star: Star, name: Name) bool {
-        if (name.there or !star.fromTable(name)) return false;
-        return for (star.exclude) |one| {
-            if (isCalled(name, one)) break false;
-        } else true;
-    }
-
-    fn fromTable(star: Star, name: Name) bool {
-        return if (star.table) |table| std.ascii.eqlIgnoreCase(table, name.table) else !name.using_hidden;
-    }
-
-    fn isCalled(name: Name, by: *const Node) bool {
-        const ref = by.u.column_ref;
-        return !name.there and std.ascii.eqlIgnoreCase(topOf(name), std.mem.span(ref.column)) and
-            (ref.table == null or std.ascii.eqlIgnoreCase(name.table, std.mem.span(ref.table)));
+    pub fn has(star: Star, name: Name, slot: usize) bool {
+        if (name.there or star.omitted.len > 0 and star.omitted[slot]) return false;
+        return if (star.origin) |id| name.origin == id else !name.using_hidden;
     }
 };
 
@@ -85,22 +74,24 @@ pub fn written(
         const before = out.items.len;
         var pick: Pick = try .of(arena, call, names, diag);
         var last: ?Name = null;
-        for (names) |name| {
-            if (!try pick.has(name)) continue;
+        for (names, 0..) |name, slot| {
+            if (!try pick.has(name, slot)) continue;
             // A group stands in the list as a whole.
             if (last) |one| if (one.isIn(name, 1)) continue;
             last = name;
             const copy = try tree.clone(memory, item);
             const place = (try find(copy, diag)).?;
+            // Don't introduce a table qualifier that would itself be ambiguous.
+            const table = Name.find(names, .table, name.table, null) catch null;
             place.kind = lp.LP_EXPR_COLUMN_REF;
             place.u = .{ .column_ref = .{
                 .schema = null,
-                .table = if (name.table.len > 0) (try arena.dupeSentinel(u8, name.table, 0)).ptr else null,
-                .column = (try arena.dupeSentinel(u8, topOf(name), 0)).ptr,
+                .table = if (table != null) (try arena.dupeSentinel(u8, name.table, 0)).ptr else null,
+                .column = (try arena.dupeSentinel(u8, name.top(), 0)).ptr,
                 .quoted = lp.LP_QUOTED_COLUMN,
             } };
             if (copy.u.result_column.alias == null)
-                copy.u.result_column.alias = (try tree.quoted(arena, topOf(name))).ptr;
+                copy.u.result_column.alias = (try tree.quoted(arena, name.top())).ptr;
             try out.append(arena, copy);
         }
         if (out.items.len > before) continue;
@@ -142,10 +133,11 @@ const Pick = union(enum) {
         };
     }
 
-    fn has(pick: *Pick, name: Name) !bool {
+    fn has(pick: *Pick, name: Name, slot: usize) !bool {
         switch (pick.*) {
-            .star => |star| return star.has(name),
-            .like => |*like| return !name.there and !name.using_hidden and try like.pattern.apply(&like.scratch, topOf(name)),
+            .star => |star| return star.has(name, slot),
+            .like => |*like| return !name.there and !name.using_hidden and
+                try like.pattern.apply(&like.scratch, name.top()),
         }
     }
 };
@@ -165,11 +157,6 @@ fn find(item: *Node, diag: ?*Diag) !?*Node {
     } = .{};
     try tree.walk(item, &look);
     return if (look.more) refused(diag) else look.found;
-}
-
-/// The column's name, or that of the group in which it is.
-fn topOf(name: Name) []const u8 {
-    return if (name.path.len > 0) name.path[0] else name.column;
 }
 
 fn unsupported(diag: ?*Diag, what: []const u8) error{UnsupportedQuery} {

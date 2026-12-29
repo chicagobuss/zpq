@@ -505,8 +505,8 @@ jobs:
           body_path: RELEASE_NOTES.md
           fail_on_unmatched_files: true
 
-      # R2 mirrors the GitHub Release after it exists: upload archives, packages and checksums first, then release.json
-      # last so latest/release.json never points at missing files; a failed upload makes the job red.
+      # R2 mirrors the GitHub Release after it exists: finish the tag's folder before touching latest, and upload
+      # release.json last in each so it never points at missing files; a failed upload makes the job red.
       - name: Upload to R2 (public mirror)
         if: ${{ github.server_url == 'https://github.com' && inputs.dry_run != true }}
         env:
@@ -516,11 +516,11 @@ jobs:
           TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           R2_ENDPOINT="https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
-          for file in release/*; do
-            name=$(basename "$file")
-            [ "$name" = release.json ] && continue
-            aws s3 cp "$file" "s3://zpq/releases/${TAG}/${name}" --endpoint-url "$R2_ENDPOINT"
-            aws s3 cp "$file" "s3://zpq/releases/latest/${name}" --endpoint-url "$R2_ENDPOINT"
+          for dir in "$TAG" latest; do
+            for file in release/*; do
+              name=$(basename "$file")
+              [ "$name" = release.json ] && continue
+              aws s3 cp "$file" "s3://zpq/releases/$dir/$name" --endpoint-url "$R2_ENDPOINT"
+            done
+            aws s3 cp release/release.json "s3://zpq/releases/$dir/release.json" --endpoint-url "$R2_ENDPOINT"
           done
-          aws s3 cp release/release.json "s3://zpq/releases/${TAG}/release.json" --endpoint-url "$R2_ENDPOINT"
-          aws s3 cp release/release.json "s3://zpq/releases/latest/release.json" --endpoint-url "$R2_ENDPOINT"

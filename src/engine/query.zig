@@ -254,7 +254,10 @@ pub const Query = struct {
             q.cut = try partial.bindParsed(arena, &q.programs, files.catalog(), source.part.question, query);
             q.bound = q.cut.?.bound;
             for (q.bound.sources) |one| if (read.isCsv(one)) return partial.noCsv(&q.programs);
-            if (source.part.question.settled == null and partial.joins(&q.cut.?)) return error.NotPrepared;
+            const asks = source.part.question;
+            if (partial.joins(&q.cut.?)) {
+                if (asks.settled == null or asks.joined == null) return error.NotPrepared;
+            } else if (asks.joined != null) return error.NotPrepared;
             chosen.sends = !q.cut.?.ofRows();
         } else q.bound = try bind.bindNode(arena, &q.programs, files.catalog(), query.root, query.column_set, settings.copies);
         parse_span.end(.parse_query, profile.args(.{}));
@@ -1538,7 +1541,7 @@ pub const Gather = struct {
         g.cut = try partial.bind(a, &g.programs, catalog, question);
         if (orders.len != 0) try g.orderBy(orders, limit);
         const bound = &g.cut.bound;
-        bound.* = try joins.orderedAfter(a, &g.programs, bound.*, g.cut.begins());
+        bound.* = try joins.orderedAfter(a, &g.programs, bound.*, g.cut.begins(), g.cut.joined);
         g.plan = try choose.afterCut(a, bound, &g.programs, g.cut.begins(), charged.budget.limit);
         g.schema = try Query.answerOf(a, bound, &g.programs, &g.plan);
     }
@@ -1632,11 +1635,12 @@ test "fanout reads the upper levels of ROLLUP, distinct and joins from merged gr
         defer std.debug.assert(budget.used.load(.monotonic) == 0);
         var scratch: std.heap.ArenaAllocator = .init(charged.allocator());
         defer scratch.deinit();
-        if (q.bound.sources.len > 1) {
+        {
             var prep: Query = undefined;
             try prep.initCut(t.allocator, question, &.{path}, .{}, null, null);
             defer prep.deinit();
             question.settled = try partial.settled(&prep, scratch.allocator());
+            question.joined = if (prep.cut.?.joined) |order_of| try scratch.allocator().dupe(usize, order_of) else null;
         }
         var g: Gather = undefined;
         var m: partial.Merger = undefined;

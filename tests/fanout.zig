@@ -1778,6 +1778,8 @@ test "fanout SQL refuses an incompatible or failed last share before writing any
         .{ "{\"partial_version\":2,\"groups\":\"AAAA\"}", "UnsupportedPartialVersion" ++ other_version },
         // What a 0.6 worker answers.
         .{ "{\"error\":\"bad_json\",\"reason\":\"BadFieldType\",\"field\":\"operation\"}", "UnsupportedPartialVersion" ++ other_version },
+        // What a 0.7.1 worker answers if another one has prepared a join.
+        .{ "{\"error\":\"bad_json\",\"reason\":\"BadFieldType\",\"field\":\"split\"}", "UnsupportedPartialVersion" ++ other_version },
         .{ "{\"error\":\"engine\",\"reason\":\"OtherProgram\"}", "OtherProgram" ++ other_version },
         .{ "{\"error\":\"engine\",\"reason\":\"ExceededMemoryBudget\"}", "ExceededMemoryBudget" },
     }) |failure| {

@@ -303,6 +303,8 @@ pub const Bound = struct {
     /// slot of the root is a column by itself. Otherwise this alone says what
     /// is written, and a slot that only says where a group is isn't a column.
     shape: ?[]const Shape = null,
+    /// The order in which the tables of each chain of joins are joined, one chain after the other (`meaning/joins.zig`).
+    joined: []const usize = &.{},
 
     pub const Shape = struct {
         /// One name of a path. A dot in it is part of the name.

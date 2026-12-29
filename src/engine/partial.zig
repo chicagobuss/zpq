@@ -39,6 +39,8 @@ pub const Question = struct {
     /// What `settled` said, once somebody has looked at all files of the split table. All columns are read as these types.
     /// A query with a join needs it: only all of the files say whether one program would go by the split table's order.
     settled: ?[]const u8 = null,
+    /// `Cut.joined`, as whoever looked at all files had it.
+    joined: ?[]const usize = null,
     admit: ?Admit = .{},
 };
 
@@ -58,6 +60,8 @@ pub const Cut = struct {
     tables: []const Table,
     /// Two sides that have the same one agree on all of that.
     fingerprint: [32]u8,
+    /// In which order all of the tables would be joined (`c.Bound.joined`). Each worker does the same with its share.
+    joined: ?[]const usize = null,
 
     pub const Table = struct { name: []const u8, is_split: bool };
 
@@ -100,7 +104,16 @@ pub fn bindParsed(arena: std.mem.Allocator, programs: *Programs, catalog: bind_.
     const place = try find(arena, programs, &bound, &tables);
     const named = try arena.alloc(Cut.Table, bound.sources.len);
     for (named, bound.sources) |*table, source| table.* = tables.of(source);
-    var cut: Cut = .{ .tables = named, .bound = bound, .at = place.at, .split = place.split, .totals = &.{}, .answers = &.{}, .fingerprint = undefined };
+    var cut: Cut = .{
+        .tables = named,
+        .bound = bound,
+        .at = place.at,
+        .split = place.split,
+        .totals = &.{},
+        .answers = &.{},
+        .fingerprint = undefined,
+        .joined = question.joined,
+    };
     if (!cut.ofRows()) try totalsOf(arena, programs, &cut);
     cut.fingerprint = fingerprint(programs, &cut, question);
     return cut;
@@ -308,6 +321,7 @@ pub const Preparation = struct {
     versions: []const ?[]const u8,
     others: []const Query.SplitFiles.Other,
     schema: []const u8,
+    joined: ?[]const usize = null,
     /// See `Query.SplitFiles`.
     shares: ?[]const key_ranges.Share = null,
     round: []const u8,
@@ -440,21 +454,23 @@ pub fn noCsv(programs: *const Programs) error{CannotSplit} {
     return refuse(programs, "a query over CSV files can't be split among workers", .{});
 }
 
-/// Whether the split table is joined with others.
+/// Whether the split table is joined with others, or whoever has the answers has an order of joins to choose. Neither
+/// the workers nor that one see all of the files.
 pub fn joins(cut: *const Cut) bool {
-    return for (cut.bound.relations[0..cut.at.index()]) |relation| {
-        if (relation.does == .join) break true;
+    return for (cut.bound.relations, 0..) |relation, i| {
+        if (if (i < cut.at.index()) relation.does == .join else joining.joins(relation)) break true;
     } else false;
 }
 
 /// Groups are numbered by where they begin, and of rows that are as good as each other the first wins or comes first.
 /// The workers go by the split table for that, so one program has to do the same. The cut's sources know what is in all of the files.
-pub fn checkOrder(arena: std.mem.Allocator, programs: *Programs, cut: *const Cut) !void {
+pub fn checkOrder(arena: std.mem.Allocator, programs: *Programs, cut: *Cut) !void {
     var own = cut.bound;
     own.root = cut.at;
     own.shape = null;
     own.quicker = null;
     own = try joining.orderedAlone(arena, programs, own);
+    cut.joined = own.joined;
     if (!joining.beginsWith(&own, own.relations[own.root.index()].inputs[0], cut.split))
         return refuse(programs, "the query can't be split among workers by this table, because its joins begin with another one that is larger", .{});
 }
@@ -472,8 +488,9 @@ pub fn worked(arena: std.mem.Allocator, programs: *Programs, cut: *const Cut, bo
         sort.limit = sort.limit.? +| sort.offset;
         sort.offset = 0;
         own.relations = relations;
-        own = try joining.orderedWith(arena, programs, own, .{ .one_form = one_form, .largest_read = true, .first = cut.split });
-    } else own = try joining.orderedFrom(arena, programs, own, cut.split);
+        const how: joining.Without = .{ .one_form = one_form, .largest_read = true, .joined = cut.joined };
+        own = try joining.orderedWith(arena, programs, own, how);
+    } else own = try joining.orderedAs(arena, programs, own, cut.joined);
     const root = own.relations[own.root.index()];
     if (!joining.beginsWith(&own, if (cut.ofRows()) own.root else root.inputs[0], cut.split))
         return refuse(programs, "the query can't be split among workers, because its joins have to begin with another table", .{});

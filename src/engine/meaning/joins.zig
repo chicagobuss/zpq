@@ -40,15 +40,20 @@ pub fn ordered(arena: std.mem.Allocator, programs: *Programs, bound: c.Bound) !c
 pub const Without = struct {
     one_form: bool = false,
     largest_read: bool = false,
-    /// See `orderedFrom`.
-    first: ?c.SourceId = null,
+    /// See `orderedAs`.
+    joined: ?[]const usize = null,
 };
 
 pub fn orderedWith(arena: std.mem.Allocator, programs: *Programs, bound: c.Bound, without: Without) !c.Bound {
     const needs_pairs = needsPairs(programs, bound);
     var out = try quickest(arena, programs, bound, without, needs_pairs);
     if (!needs_pairs) return out;
-    const form: Form = .{ .largest_read = without.largest_read, .has_other = true, .on_pairs = true, .first = without.first };
+    const form: Form = .{
+        .largest_read = without.largest_read,
+        .has_other = true,
+        .on_pairs = true,
+        .joined = without.joined,
+    };
     const other = (try arranged(arena, programs, bound, form)).?;
     const added = try beside(arena, out, try bind.narrowed(arena, programs, other));
     out.relations = added.relations;
@@ -80,7 +85,8 @@ fn needsPairs(programs: *const Programs, bound: c.Bound) bool {
 /// Without the form for keys that fail. If there will be one, the usual form is `needed` in any case: the quicker one may
 /// not go by the same footers.
 fn quickest(arena: std.mem.Allocator, programs: *Programs, bound: c.Bound, without: Without, needed: bool) !c.Bound {
-    const own = try arranged(arena, programs, bound, .{ .largest_read = without.largest_read, .has_other = needed, .first = without.first });
+    const form: Form = .{ .largest_read = without.largest_read, .has_other = needed, .joined = without.joined };
+    const own = try arranged(arena, programs, bound, form);
     const usual = if (own) |out| try bind.narrowed(arena, programs, out) else bound;
     if (without.one_form) return usual;
     const other = try last_rows.of(arena, programs, if (own) |*out| out else &bound) orelse return usual;
@@ -107,13 +113,14 @@ pub fn beginsWith(bound: *const c.Bound, relation: c.RelationId, first: c.Source
 /// One form for both the whole table and each share. Where a key might fail on an unmatched row, use the
 /// pair form directly so the worker has just one grouping and one mapping of totals to answers.
 pub fn orderedAlone(arena: std.mem.Allocator, programs: *Programs, bound: c.Bound) !c.Bound {
-    return orderedFrom(arena, programs, bound, null);
+    return orderedAs(arena, programs, bound, null);
 }
 
-/// When first is given the share must drive the join, even if it is smaller than a replicated table.
-pub fn orderedFrom(arena: std.mem.Allocator, programs: *Programs, bound: c.Bound, first: ?c.SourceId) !c.Bound {
+/// `joined` is what `Bound.joined` came to for the whole of all tables. Who has a share of one counts fewer rows and
+/// values, and would find another order.
+pub fn orderedAs(arena: std.mem.Allocator, programs: *Programs, bound: c.Bound, joined: ?[]const usize) !c.Bound {
     const pairs = needsPairs(programs, bound);
-    const form: Form = .{ .largest_read = true, .has_other = pairs, .on_pairs = pairs, .first = first };
+    const form: Form = .{ .largest_read = true, .has_other = pairs, .on_pairs = pairs, .joined = joined };
     var out = try bind.narrowed(arena, programs, try arranged(arena, programs, bound, form) orelse return bound);
     if (pairs) out.on_pairs = .{ .root = out.root, .scalars = out.scalars };
     return out;
@@ -121,10 +128,16 @@ pub fn orderedFrom(arena: std.mem.Allocator, programs: *Programs, bound: c.Bound
 
 /// Only joins above the borrowed group are ours to arrange. Neither a SEMI JOIN nor column pruning
 /// may move into the worker's part. Keep its relation numbers, programs and schema exactly as bound.
-pub fn orderedAfter(arena: std.mem.Allocator, programs: *Programs, bound: c.Bound, group: c.RelationId) !c.Bound {
+pub fn orderedAfter(
+    arena: std.mem.Allocator,
+    programs: *Programs,
+    bound: c.Bound,
+    group: c.RelationId,
+    joined: ?[]const usize,
+) !c.Bound {
     const start = group.index() + 1;
     const pairs = needsPairs(programs, bound);
-    const form: Form = .{ .start = start, .largest_read = true, .has_other = pairs, .on_pairs = pairs };
+    const form: Form = .{ .start = start, .largest_read = true, .has_other = pairs, .on_pairs = pairs, .joined = joined };
     var out = try arranged(arena, programs, bound, form) orelse return bound;
     if (pairs) out.on_pairs = .{ .root = out.root, .scalars = out.scalars };
     return out;
@@ -132,7 +145,7 @@ pub fn orderedAfter(arena: std.mem.Allocator, programs: *Programs, bound: c.Boun
 
 const Form = struct {
     start: usize = 0,
-    first: ?c.SourceId = null,
+    joined: ?[]const usize = null,
     /// See `Without`.
     largest_read: bool,
     /// There is the usual form and the one for keys that fail. What can fail stands in different places in the two. So a
@@ -141,6 +154,11 @@ const Form = struct {
     has_other: bool,
     /// Each join as its `on_pairs` has it.
     on_pairs: bool = false,
+
+    /// Whether somebody has named more tables than there are. Who arranges only the last joins leaves the others.
+    fn isLeft(form: Form, given: ?[]const usize) bool {
+        return form.start == 0 and given != null and given.?.len > 0;
+    }
 };
 
 /// The joins in their order, or null if there are none.
@@ -191,13 +209,13 @@ fn inOrder(arena: std.mem.Allocator, programs: *Programs, bound: c.Bound, form: 
     for (old[form.start..]) |relation| changes = changes or relation.does == .join and relation.does.join.on_pairs != null;
     for (old[form.start..]) |relation| {
         if (changes or joins(relation)) break;
-    } else return bound;
+    } else return if (form.isLeft(form.joined)) error.NotPrepared else bound;
     var o: Orderer = .{
         .on_pairs = form.on_pairs,
         .arena = arena,
         .programs = programs,
         .bound = &bound,
-        .first = form.first,
+        .given = form.joined,
         .readers = try arena.alloc(usize, old.len),
         .sizes = try arena.alloc(Size, old.len),
         .now = try arena.alloc(c.RelationId, old.len),
@@ -228,7 +246,10 @@ fn inOrder(arena: std.mem.Allocator, programs: *Programs, bound: c.Bound, form: 
         if (moves) places[at] = .{ .chain = chain };
         changes = changes or moves;
     }
-    if (!changes) return bound;
+    if (form.isLeft(o.given)) return error.NotPrepared;
+    var out = bound;
+    out.joined = o.joined.items;
+    if (!changes) return out;
     try o.relations.appendSlice(arena, old[0..form.start]);
     for (o.now[0..form.start], 0..) |*now, i| now.* = .of(i);
     for (old[form.start..], o.now[form.start..], places[form.start..]) |relation, *now, place| switch (place) {
@@ -246,7 +267,6 @@ fn inOrder(arena: std.mem.Allocator, programs: *Programs, bound: c.Bound, form: 
             });
         },
     };
-    var out = bound;
     out.relations = o.relations.items;
     out.root = o.now[bound.root.index()];
     if (bound.scalars.len > 0) {
@@ -258,7 +278,7 @@ fn inOrder(arena: std.mem.Allocator, programs: *Programs, bound: c.Bound, form: 
 }
 
 /// Whether this join may change places with others.
-fn joins(relation: c.Bound.Relation) bool {
+pub fn joins(relation: c.Bound.Relation) bool {
     if (relation.does != .join) return false;
     const join = relation.does.join;
     return !join.unique and (join.kind == .inner or join.kind == .left);
@@ -386,8 +406,9 @@ const Orderer = struct {
     arena: std.mem.Allocator,
     programs: *Programs,
     bound: *const c.Bound,
-    /// The table to read, if somebody has said so.
-    first: ?c.SourceId,
+    /// What is left of the order that somebody has said, and the one that is taken. See `Bound.joined`.
+    given: ?[]const usize,
+    joined: std.ArrayList(usize) = .empty,
     /// By relation: how many others read it.
     readers: []usize,
     sizes: []Size,
@@ -539,13 +560,26 @@ const Orderer = struct {
         const eligible = try order.probeEligible(o.arena, plain, connects.items);
 
         chain.order = try o.arena.alloc(usize, members.len);
-        chain.order[0] = o.largest(members, eligible);
-        if (chain.free) try o.holdLargest(chain, eligible);
-        var there = bit(chain.order[0]);
-        for (chain.order[1..]) |*next| {
-            next.* = o.after(there, members, deps, ends.items);
-            there |= bit(next.*);
+        var there: u64 = 0;
+        if (o.given) |given| {
+            if (given.len < members.len) return error.NotPrepared;
+            for (chain.order, given[0..members.len]) |*next, i| {
+                if (i >= members.len or there & bit(i) != 0) return error.NotPrepared;
+                if (deps[i] & there != deps[i] or there == 0 and !eligible[i]) return error.NotPrepared;
+                next.* = i;
+                there |= bit(i);
+            }
+            o.given = given[members.len..];
+        } else {
+            chain.order[0] = o.largest(members, eligible);
+            if (chain.free) try o.holdLargest(chain, eligible);
+            there = bit(chain.order[0]);
+            for (chain.order[1..]) |*next| {
+                next.* = o.after(there, members, deps, ends.items);
+                there |= bit(next.*);
+            }
         }
+        try o.joined.appendSlice(o.arena, chain.order);
         // Two tables test their pairs after the last join and work out their keys on every row, whichever is read.
         const late = chain.links.len > 0 and for (chain.conditions.items) |condition| {
             if (condition.part != .sure) break true;
@@ -556,12 +590,9 @@ const Orderer = struct {
         } else false;
     }
 
-    /// The member to read: the one that has to be, or else the largest, and the first of equals. If one may turn out to be larger than all whose size
+    /// The member to read: the largest, and the first of equals. If one may turn out to be larger than all whose size
     /// is settled, the first member stays the first.
     fn largest(o: *const Orderer, members: []const Member, eligible: []const bool) usize {
-        if (o.first) |source| for (members, eligible, 0..) |member, may, i| {
-            if (may and beginsWith(o.bound, member.relation, source)) return i;
-        };
         var best: ?usize = null;
         var most: u64 = 0;
         var perhaps: u64 = 0;

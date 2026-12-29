@@ -53,6 +53,8 @@ pub const Part = struct {
     of: u32 = 1,
     /// What all files of the table settled at, as `prepare_partial` answered it.
     settled: ?[]const u8 = null,
+    /// In which order it joins, from the same answer.
+    joined: ?[]const usize = null,
 
     /// Which keys of the join it has. Null if it reads the joined table whole.
     range: ?Range = null,
@@ -73,6 +75,7 @@ pub const Part = struct {
         files: []const []const u8,
         row_groups: ?[]const ?[3]u32 = null,
         schema: ?[]const u8 = null,
+        joined: ?[]const usize = null,
         share: ?[2]u32 = null,
         by_key: ?@import("zpq").engine.partial.ByKey = null,
         range: ?Range = null,
@@ -127,8 +130,8 @@ pub const Part = struct {
             return if (versions.len == 0) part else f.bad("versions");
         };
         if (operation == .prepare_partial and
-            (split.share != null or split.row_groups != null or split.schema != null or split.range != null or
-                versions.len != 0)) return f.bad("split");
+            (split.share != null or split.row_groups != null or split.schema != null or split.joined != null or
+                split.range != null or versions.len != 0)) return f.bad("split");
         const joins = if (part.flags) |flags| flags.join != null else false;
         if (split.by_key != null and (operation != .prepare_partial or !joins)) return f.bad("split");
         if (split.range) |range| {
@@ -137,6 +140,7 @@ pub const Part = struct {
         }
         part.options.by_key = split.by_key;
         part.range = split.range;
+        part.joined = split.joined;
         part.name = split.name;
         part.settled = if (split.schema) |text| try decode(arena, f, "split", text) else null;
         if (split.share) |share| {

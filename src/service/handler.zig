@@ -614,6 +614,7 @@ fn runPart(setting: @import("answer.zig").Setting, memory: std.mem.Allocator, op
         .limit = part.limit,
         .admit = setting.admit,
         .settled = part.settled,
+        .joined = part.joined,
     };
     if (operation == .prepare_partial) {
         const names = try arena.allocator().alloc([]const u8, part.files.len);

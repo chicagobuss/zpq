@@ -73,6 +73,7 @@ const Message = struct {
         row_groups: ?[]const [3]u32 = null,
         share: ?[2]u32 = null,
         schema: ?[]const u8 = null,
+        joined: ?[]const usize = null,
         by_key: ?partial.ByKey = null,
         range: ?engine.key_ranges.Range = null,
     },
@@ -154,10 +155,11 @@ fn refusal(v: V) ?anyerror {
     if (v.object.contains("error")) {
         const name = v.object.get("reason") orelse return error.InvalidWorkerResponse;
         if (name != .string) return error.InvalidWorkerResponse;
-        // We choose the operation. A 0.6 worker rejects partial and prepare_partial as a bad field.
-        if (v.object.get("field")) |field| {
-            if (field == .string and std.mem.eql(u8, field.string, "operation")) return error.UnsupportedPartialVersion;
-        }
+        // We choose the operation and make the split. A 0.6 worker rejects partial and prepare_partial as a bad field,
+        // and a 0.7.1 worker a split that says in which order to join.
+        if (v.object.get("field")) |field| if (field == .string) for ([_][]const u8{ "operation", "split" }) |ours| {
+            if (std.mem.eql(u8, field.string, ours)) return error.UnsupportedPartialVersion;
+        };
         inline for (.{
             error.CannotSplit,
             error.NotPrepared,
@@ -591,9 +593,10 @@ fn round(
             return error.InvalidWorkerResponse;
         if (msg.flags != null and !std.mem.eql(u8, msg.split.?.name, files.split))
             return error.InvalidWorkerResponse;
-        msg.split = .{ .name = files.split, .files = files.inputs, .schema = files.schema };
+        msg.split = .{ .name = files.split, .files = files.inputs, .schema = files.schema, .joined = files.joined };
         question.split = files.split;
         question.settled = try decode(tmp, files.schema);
+        question.joined = files.joined;
         const catalog = try tmp.alloc(engine.MemoryFile, 1 + files.others.len);
         catalog[0] = .{ .name = files.split, .bytes = question.settled.? };
         for (files.others, catalog[1..]) |other, *file| file.* = .{

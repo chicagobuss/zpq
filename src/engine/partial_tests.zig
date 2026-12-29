@@ -320,6 +320,7 @@ const Table = struct {
         defer q.deinit();
         var out = question;
         out.settled = try partial.settled(&q, a);
+        out.joined = if (q.cut.?.joined) |joined| try a.dupe(usize, joined) else null;
         return out;
     }
 
@@ -518,6 +519,27 @@ test "partial: the best rows from several programs are those of one, and equal o
             for ([_]Settings{ .{ .workers = 1 }, .{ .workers = 3, .all_workers = true }, .{ .workers = 2, .scan_all = true } }) |settings|
                 try t.expectEqualStrings(want, try table.gathered(question, try table.answered(question, shares, settings), order, 64 << 20));
         }
+    }
+}
+
+test "partial: whoever has a share joins its tables in the order of one that has all of it" {
+    // In all files together `b` has more different values than `a`, and in any one of them fewer. Neither of the other
+    // tables has a column for its key, so how many rows each finds is guessed by these, and each finds several.
+    var table: Table = undefined;
+    try table.init("u, u % 100 AS a, u % 7 % 5 * 1000 + u % 50 AS b");
+    defer table.deinit();
+    const from = " FROM $ JOIN # x ON a = x.id + 0 JOIN # y ON b = y.id % 5 * 1000 + y.id % 50 ";
+    for ([_][]const u8{
+        "SELECT u % 10 AS g, arg_min(x.w, u % 3) AS p, arg_min(y.w, u % 3) AS q" ++ from ++
+            "WHERE (x.w + y.w) % 7 = 3 GROUP BY u % 10",
+        "SELECT u, x.w AS p, y.w AS q" ++ from ++ "ORDER BY u % 3 LIMIT 50",
+    }) |sql| {
+        errdefer std.debug.print("{s}\n", .{sql});
+        const want = try table.wanted(table.all, sql);
+        const shares: []const []const usize = &.{ &.{0}, &.{ 1, 2 }, &.{3}, &.{4} };
+        const question = try table.prepared(asked(try table.over(sql, "t")), shares);
+        const answers = try table.answered(question, shares, .{ .workers = 2 });
+        try t.expectEqualStrings(want, try table.gathered(question, answers, &.{ 2, 0, 3, 1 }, 64 << 20));
     }
 }
 

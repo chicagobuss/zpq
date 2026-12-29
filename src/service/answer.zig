@@ -546,6 +546,7 @@ pub fn preparePartial(
         .others = prepared.others,
         .shares = prepared.shares,
         .schema = enc.encode(encoded, schema),
+        .joined = q.cut.?.joined,
     };
     const seal = std.fmt.bytesToHex(engine.partial.sealOf(question, files, options, reply), .lower);
     reply.seal = &seal;

@@ -42,7 +42,7 @@ const root_base_files = [_][]const u8{
 };
 
 const rules = [_]Rule{
-    .{ &.{contract}, &.{"core/types.zig"} },
+    .{ &.{contract}, &.{ "core/bytes.zig", "core/types.zig" } },
     .{ &.{ "engine/stage.zig", passing, per_entry }, &.{contract} },
     .{ &.{"engine/stored.zig"}, &.{ contract, "core/scratch.zig" } },
     .{ &.{shapes}, &.{ contract, "engine/work/rows.zig" } },

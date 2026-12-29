@@ -8,6 +8,7 @@
 //!     seal      then the keeper turns what it holds into a product that later phases read
 //!     cut       something a reader may leave out. SQL's LIMIT and OFFSET go by their own names
 const std = @import("std");
+const keyOrder = @import("../core/bytes.zig").keyOrder;
 const types = @import("../core/types.zig");
 
 /// A number into one of the query's lists. Each list has a type of its own, so a step's number can't be given where a
@@ -664,6 +665,11 @@ pub const RowsPlan = struct {
     /// It does a part of what a join above or below asks: a key that is worked out before, or a condition that waits.
     /// If it fails on a row, `Bound.on_pairs` may still have an answer.
     for_join: bool = false,
+
+    /// Whether a column can have another place after it. Without any left there is only the number of rows.
+    pub fn movesColumns(rows: RowsPlan) bool {
+        return if (rows.project) |list| list.len > 0 else false;
+    }
 };
 pub const SortKey = struct {
     expr: ProgramId,
@@ -1469,7 +1475,7 @@ pub const Window = struct {
 pub const Text = []const u8;
 /// The order of text everywhere, byte by byte. For `std.mem.sort`.
 pub fn textBefore(_: void, a: Text, b: Text) bool {
-    return std.mem.lessThan(u8, a, b);
+    return keyOrder(a, b) == .lt;
 }
 pub const Plain = union(Lane) {
     boolean: []const bool,

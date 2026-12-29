@@ -1064,6 +1064,7 @@ test "counts by dictionary: single-key groups through offer, bailout, split piec
         .{ .file = main_f, .sql = "SELECT s, count(*) AS n FROM {f} WHERE i = 0 AND s <> 'a' GROUP BY s ORDER BY n DESC, s NULLS FIRST", .counted = true },
         .{ .file = main_f, .sql = "SELECT s, count(*) AS n FROM {f} WHERE i = 0 AND d < 0 GROUP BY s", .counted = false },
         .{ .file = main_f, .sql = "SELECT d, count(*) AS n FROM {f} WHERE i = 0 GROUP BY d ORDER BY n DESC, d", .counted = false },
+        .{ .file = main_f, .sql = "SELECT count(*) AS n FROM {f} WHERE i <> 0", .counted = true },
         .{ .file = sparse_f, .sql = "SELECT l, count(*) AS n FROM {f} WHERE i < 5 GROUP BY l ORDER BY n DESC, l LIMIT 10", .counted = false },
         .{ .file = split_f, .sql = "SELECT l, count(*) AS n FROM {f} WHERE i = 0 GROUP BY l ORDER BY n DESC LIMIT 4", .counted = true, .divided = true },
         .{ .file = mixed_f, .sql = "SELECT k, count(*) AS n FROM {f} GROUP BY k ORDER BY n DESC, k LIMIT 5", .counted = false },

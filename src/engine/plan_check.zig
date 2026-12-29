@@ -68,7 +68,7 @@ pub fn canCount(
         if (rows.filter != filter.program or rows.for_join) return false;
         const program = programs.of(filter.program);
         if (program.scalars.len > 0) return false;
-        if (plan.keys.len == 0 and (read_.columns.len != 1 or rows.project != null or program.reads.len != 1 or program.reads[0] != 0))
+        if (plan.keys.len == 0 and (read_.columns.len != 1 or rows.movesColumns() or program.reads.len != 1 or program.reads[0] != 0))
             return false;
         // They leave out no row that the filter takes.
         for (read_.cuts) |cut| if (cut != .column or cut.column.seen) return false;
@@ -618,6 +618,7 @@ test "engine plan lets a read count groups of its only column, and what one filt
         stepOf(.{ .rows = .{ .filter = both } }),
         stepOf(.{ .rows = .{ .filter = own, .project = &.{x} } }),
         stepOf(.{ .rows = .{ .filter = both, .project = &.{y} } }),
+        stepOf(.{ .rows = .{ .filter = own, .project = &.{} } }),
     };
     try t.expect(canCount(&p, read_, &steps, &.{.of(0)}, good));
     // A pure-column projection and a multi-column filter are accepted for a single key.
@@ -656,6 +657,8 @@ test "engine plan lets a read count groups of its only column, and what one filt
     ungrouped.keys = &.{};
     try t.expect(!canCount(&p, two_col, &steps, &.{.of(6)}, ungrouped));
     try t.expect(!canCount(&p, read_, &steps, &.{.of(7)}, ungrouped));
+    // Of no column at all the number of rows is still known.
+    try t.expect(canCount(&p, read_, &steps, &.{.of(9)}, ungrouped));
     inline for (.{
         .{ "keys", @as([]const c.ProgramId, &.{ x, x }), false },
         .{ "keys", @as([]const c.ProgramId, &.{y}), false },

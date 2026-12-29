@@ -891,6 +891,8 @@ pub const GroupPlan = struct {
     /// Fewer keys that make the same groups.
     enough: ?Enough = null,
     order: Order = .appearance,
+    /// Whether the only reader lets go of nearly all groups as they come, and never has more than a few.
+    passes: bool = false,
     /// Leave out rows that belong to none of the largest groups. Only for the general loop.
     only: ?Only = null,
     /// There is another way that reads all rows twice, but makes only few of the groups. Report a failed proof once a

@@ -1981,6 +1981,13 @@ const Planner = struct {
             },
             else => return,
         };
+        plan.passes = switch (op) {
+            .group => |group| group.keys.len == 0 and for (group.totals) |total| {
+                if (total.distinct != null) break false;
+            } else true,
+            .sort => |sort| !sort.inPlace() and sort.limit.? +| sort.offset <= rows_at_once,
+            else => false,
+        };
         if (plan.order == .any) try p.nobodyAsks(from[0].read);
         if (op == .group and plan.keys.len == 1 and p.leavesNull(op.group, slots)) for (p.phases.items) |one| {
             if (one.into != from[0].read) continue;

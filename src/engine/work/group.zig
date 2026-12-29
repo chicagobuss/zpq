@@ -339,6 +339,10 @@ fn startFrom(
     const cache = @max(least_cache, hw.l2BytesPerWorkerOrDefault());
     s.sizes = sizes orelse .of(s.form, s.values_wait, lease.bytes, workers, s.parts.list.len, cache);
     if (s.form == null) s.sizes.lists = null;
+    // If nobody ever has all groups, rows can wait that have no room for as many. Without texts all rows are as long as the
+    // first ones, so these say how much room they need.
+    s.passes = sizes == null and plan.passes and s.mayLeaveShares() and !any_distinct and plan.apart == null and !s.hasListText();
+    if (s.passes) s.sizes.all = .{ .waiting = lease.bytes / 2 / workers, .as_groups = std.math.maxInt(usize) };
     s.values_wait = s.values_wait and s.sizes.lists != null;
     if (s.sizes.lists) |*lists| {
         const row = s.form.?.words.get(.nothing) * @sizeOf(u64);
@@ -459,6 +463,8 @@ const Group = struct {
     const Reply = stage.Reply(@This());
     pub const can_run_ahead = true;
     plan: c.GroupPlan,
+    /// `GroupPlan.passes`, and nothing here speaks against leaving all shares to that reader.
+    passes: bool = false,
     /// Where the groups come from if no rows do.
     finer: ?Finer,
     evaluator: c.Evaluator,
@@ -1246,7 +1252,7 @@ const Group = struct {
             const s = w.shared;
             const own = &w.waiting.?;
             const bytes = w.aside.bytes + own.size();
-            w.so_far.had.store(std.math.lossyCast(usize, w.had), .monotonic);
+            w.so_far.had.store(std.math.lossyCast(usize, if (s.passes) w.read else w.had), .monotonic);
             w.so_far.waiting.store(w.aside.bytes +| own.filled(), .monotonic);
             var as_groups = w.aside.as_groups +| own.asGroups(&s.layout);
             // Unless all rows wait, the values of a DISTINCT go to its sets.
@@ -1263,7 +1269,8 @@ const Group = struct {
                 }
                 as_groups = w.sample.of(as_groups);
             }
-            const all = w.all_wait orelse known: {
+            // More of the later rows can pass a filter or find a partner. That shows long before the room is full.
+            const all = if (s.passes and w.all_wait == true) w.allFit(bytes, s.sizes.all.waiting) else w.all_wait orelse known: {
                 const fits = w.allFit(bytes, s.sizes.all.waiting) and w.allFit(as_groups, s.sizes.all.as_groups);
                 // The first rows of a file can be unlike the others. So a no isn't final before there are twice as many.
                 const early = s.plan.size != null and bytes <= 2 * own.waiting and as_groups <= 2 *| s.sizes.as_groups;
@@ -1290,7 +1297,9 @@ const Group = struct {
                 had +|= one.so_far.had.load(.monotonic);
                 waiting +|= one.so_far.waiting.load(.monotonic);
             }
-            const all = @as(u128, waiting) * size.rows / @max(1, had);
+            // A join can make more rows than there were to read.
+            const rows_in_all = if (s.passes) @max(size.rows, had) else size.rows;
+            const all = @as(u128, waiting) * rows_in_all / @max(1, had);
             const own = w.aside.bytes +| w.waiting.?.filled();
             return all *| now / @max(1, own) / s.workers.len <= most / 3 * 2;
         }
@@ -2440,9 +2449,13 @@ const Group = struct {
     /// nothing can fail in one that would be read after others are through. The same for all workers, since none has
     /// more to come.
     fn leavesShares(s: *const Group) bool {
-        if (s.plan.order == .appearance or s.plan.order == .kept or s.begun_shares.load(.monotonic)) return false;
         // Those of runs are finished as they are.
-        if (s.runsAreWhole()) return false;
+        return !s.begun_shares.load(.monotonic) and s.mayLeaveShares() and !s.runsAreWhole();
+    }
+
+    /// What the plan has to say about that.
+    fn mayLeaveShares(s: *const Group) bool {
+        if (s.plan.order == .appearance or s.plan.order == .kept) return false;
         // Nor may a reader have any before it's sure that these are the ones.
         if (s.layout.distinct.len > 0 and !s.values_wait or s.layout.hasLast() or s.cells != null) return false;
         return for (s.layout.answers) |answer| {

@@ -12,6 +12,7 @@ const parquet = @import("output/parquet.zig");
 const query = @import("query.zig");
 const read = @import("read.zig");
 const Scratch = @import("../core/scratch.zig").Scratch;
+const shapes = @import("shapes.zig");
 const work = @import("work.zig");
 const t = std.testing;
 const none = std.math.maxInt(usize);
@@ -621,6 +622,65 @@ test "engine limits: a query succeeds from one limit on, the same for any number
                 try t.expectError(error.ExceededMemoryBudget, text);
             } else try t.expectEqualStrings(want, try text);
         };
+    }
+}
+
+test "engine limits: rows wait without room for all their groups if nobody has these at once" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = @import("../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    const len = 300_000;
+    const each = 50_000;
+    {
+        const out = try parquet.ParquetSink.init(a, fields[0..2], null);
+        defer out.deinit();
+        out.options.cuts.rows = each;
+        const ids = try a.alloc(i64, each);
+        const names = try a.alloc([]const u8, each);
+        const letters = try a.alloc(u8, each + 60);
+        for (letters, 0..) |*letter, i| letter.* = 'a' + @as(u8, @intCast((i *% 0x9E3779B97F4A7C15 >> 40) % 26));
+        const sink = out.sink();
+        for (0..len / each) |n| {
+            // In no order, and one of a thousand is there twice. The names are longer later on.
+            for (ids, names, n * each.., 0..) |*id, *name, i, at| {
+                const which: u64 = if (i % 1000 == 999) i - 500 else i;
+                id.* = @bitCast(which *% 0x9E3779B97F4A7C15);
+                name.* = if (n < 2) "abcd" else letters[at..][0..60];
+            }
+            const columns = [_]c.Column{ .{ .data = .{ .int = ids } }, .{ .data = .{ .bytes = names } } };
+            try sink.write(sink.ctx, .{ .tile = .{ .len = each, .columns = &columns } });
+        }
+        try sink.commit(sink.ctx);
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "ids.parquet", .data = out.committed });
+    }
+    const path = try std.fs.path.join(a, &.{ tmp.path, "ids.parquet" });
+    for ([_]struct { what: []const u8, where: []const u8 = "", by: []const u8 = "id", rest: []const u8, limit: usize = 14 << 20, waits: ?bool = false }{
+        .{ .what = "id, count(*) AS n", .rest = "HAVING count(*) > 1 ORDER BY n DESC, id LIMIT 400", .waits = true },
+        // Ids with as many rows stay in the order of their first rows.
+        .{ .what = "id, count(*) AS n", .rest = "HAVING count(*) > 1 ORDER BY n DESC LIMIT 400", .limit = 20 << 20, .waits = true },
+        // A sort of all groups has them all at once.
+        .{ .what = "id, count(*) AS n", .rest = "HAVING count(*) > 1 ORDER BY n DESC, id" },
+        // The first names don't say how much room all of them need.
+        .{ .what = "id, min(name) AS n", .rest = "ORDER BY n DESC, id LIMIT 400" },
+        // Few of the first rows pass, and nearly all of the later ones.
+        .{ .what = "id % 30011 AS k, sum(id % 7) AS n", .where = "WHERE name <> 'abcd' OR id % 50 = 0", .by = "id % 30011", .rest = "ORDER BY n DESC, k LIMIT 400", .limit = 10 << 20, .waits = null },
+    }) |one| {
+        errdefer std.debug.print("{s} {s}\n", .{ one.what, one.rest });
+        const sql = try std.fmt.allocPrint(a, "SELECT {s} FROM '{s}' {s} GROUP BY {s} {s}", .{ one.what, path, one.where, one.by, one.rest });
+        const want = try answer(a, sql, .{ .workers = 1, .memory = 1 << 30 });
+        for ([_]usize{ 1, 2, 4 }) |workers| {
+            errdefer std.debug.print("{d} workers\n", .{workers});
+            shapes.forget();
+            const ran = try ranBy(a, sql, .{ .workers = workers, .memory = one.limit, .all_workers = true });
+            if (ran.text) |text| try t.expectEqualStrings(want, text) else |e| if (one.waits != false or e != error.ExceededMemoryBudget) return e;
+            try t.expect(ran.peak <= one.limit);
+            // How many rows are to come several workers find out in another order each time.
+            if (workers > 1) continue;
+            if (one.waits) |waits| try t.expectEqual(waits, shapes.rowsBy(.group_all_wait) > 0);
+            if (one.waits == true) try t.expectEqual(0, shapes.rowsBy(.group_gives_rows));
+        }
     }
 }
 

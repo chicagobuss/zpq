@@ -285,10 +285,14 @@ pub const Lists = struct {
         };
     }
 
-    pub fn deinit(l: *Lists) void {
+    fn freeSlabs(l: *Lists) void {
         for (l.slabs.items) |some| l.a.free(some);
-        l.slabs.deinit(l.a);
         for (l.large.items) |some| l.a.free(some);
+    }
+
+    pub fn deinit(l: *Lists) void {
+        l.freeSlabs();
+        l.slabs.deinit(l.a);
         l.large.deinit(l.a);
         l.texts.deinit(l.a);
         for (l.seen) |*seen| seen.at.deinit(l.a);
@@ -378,9 +382,16 @@ pub const Lists = struct {
         return (end - at - @sizeOf(Header)) / @sizeOf(u64) / l.form.words.get(own.more);
     }
 
-    /// The rows have gone into groups that have their own texts. The memory is kept for the next ones.
+    /// The rows have gone into groups that have their own texts. The memory is kept for the next ones, unless these were to
+    /// be all there are: then it is far more than the next ones may take, and the groups need it.
     pub fn clear(l: *Lists) void {
-        for (0..l.ends.len) |share| for ([_]usize{ l.close(share), l.chunkOf(l.text_ends[share]) }) |last| {
+        if (l.chunks * l.chunk > 4 * l.waiting) {
+            l.freeSlabs();
+            l.slabs.clearRetainingCapacity();
+            l.large.clearRetainingCapacity();
+            l.left = &.{};
+            l.spare = 0;
+        } else for (0..l.ends.len) |share| for ([_]usize{ l.close(share), l.chunkOf(l.text_ends[share]) }) |last| {
             var at = last;
             while (at != 0) {
                 const before = header(at).before;
@@ -870,8 +881,9 @@ test "lists: rows are all there with large pages and without" {
         var l: Lists = try .init(t.allocator, &.hashes, plan, 0);
         defer l.deinit();
         l.wants_large = large;
-        // The second time in the memory of the first.
-        for (0..2) |_| {
+        // The second time in the memory of the first, and the third time in new memory.
+        for ([_]usize{ 64 << 20, 64 << 10, 64 << 20 }) |most| {
+            l.waiting = most;
             var random: std.Random.DefaultPrng = .init(70);
             var room: [rows.block]u64 = undefined;
             var sums: [64]u64 = @splat(0);
@@ -899,7 +911,7 @@ test "lists: rows are all there with large pages and without" {
             }
             try t.expectEqual(n, had);
             l.clear();
-            try t.expectEqual(slabs, l.slabs.items.len + l.large.items.len);
+            try t.expectEqual(if (most == 64 << 20) slabs else 0, l.slabs.items.len + l.large.items.len);
         }
     }
 }

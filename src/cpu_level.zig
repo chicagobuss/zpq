@@ -1,7 +1,7 @@
 //! The x86-64-v3 release build's startup check: on a CPU without one of the level's features the binary would die
 //! with SIGILL somewhere in its first query, so it says which feature is missing and where the compat build is, and
 //! exits 3. Compiled in only where the target CPU assumes the features; a baseline build checks nothing.
-//! The x86_64 Linux musl build also checks at ELF entry (cpu_start.c), before libc can use compiler-rt's v3 code.
+//! The x86_64 Linux musl and Windows gnu builds also check at entry (cpu_start.c), before CRT/libc can use v3 code.
 //! This check runs first thing in `main`, including the test hook used on hosts that support every feature.
 
 const std = @import("std");
@@ -33,9 +33,11 @@ pub fn firstMissing(leaf1_ecx: u32, leaf7_ebx: u32, ext_ecx: u32, xcr0: u32) ?Fe
     return null;
 }
 
+const compat_archive = if (builtin.target.os.tag == .windows) "x86_64-windows-gnu-compat" else "x86_64-linux-musl-compat";
+
 pub fn message(buf: []u8, f: Feature) []const u8 {
     return std.fmt.bufPrint(buf, "zpq: this CPU lacks {s}, which this x86-64-v3 build needs; " ++
-        "use the x86_64-linux-musl-compat archive, which runs on any x86-64\n", .{name(f)}) catch buf;
+        "use the {s} archive, which runs on any x86-64\n", .{ name(f), compat_archive }) catch buf;
 }
 
 fn name(f: Feature) []const u8 {
@@ -86,7 +88,18 @@ pub fn require() void {
     } orelse return;
     var buf: [160]u8 = undefined;
     const line = message(&buf, missing);
-    _ = std.posix.system.write(2, line.ptr, line.len);
+    if (builtin.os.tag == .windows) {
+        const win = struct {
+            extern "kernel32" fn GetStdHandle(u32) callconv(.winapi) ?*anyopaque;
+            extern "kernel32" fn WriteFile(*anyopaque, [*]const u8, u32, *u32, ?*anyopaque) callconv(.winapi) i32;
+        };
+        if (win.GetStdHandle(@bitCast(@as(i32, -12)))) |h| if (h != std.os.windows.INVALID_HANDLE_VALUE) {
+            var n: u32 = 0;
+            _ = win.WriteFile(h, line.ptr, @intCast(line.len), &n, null);
+        };
+    } else {
+        _ = std.posix.system.write(2, line.ptr, line.len);
+    }
     std.process.exit(exit_code);
 }
 
@@ -105,6 +118,6 @@ test "each missing x86-64-v3 feature is named, first by the level's order, and t
     try testing.expectEqual(@as(?Feature, .avx), firstMissing(0, 0, 0, 0));
     var buf: [160]u8 = undefined;
     try testing.expectEqualStrings("zpq: this CPU lacks AVX2, which this x86-64-v3 build needs; use the " ++
-        "x86_64-linux-musl-compat archive, which runs on any x86-64\n", message(&buf, .avx2));
+        compat_archive ++ " archive, which runs on any x86-64\n", message(&buf, .avx2));
     for (std.enums.values(Feature)) |f| try testing.expect(std.mem.indexOf(u8, message(&buf, f), "-compat") != null);
 }

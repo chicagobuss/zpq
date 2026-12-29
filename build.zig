@@ -1424,10 +1424,12 @@ fn exampleModule(b: *std.Build, core: Core, target: std.Build.ResolvedTarget, op
     });
 }
 
-// libc's initialization calls compiler-rt before constructors or Zig's main. Check at ELF entry, while only
-// baseline instructions and raw syscalls are safe; the engine, allocator and compiler-rt keep their target CPU.
+// CRT/libc initialization calls compiler-rt before constructors or Zig's main. Check at entry (and before mingw's
+// PE TLS callbacks on Windows), while only baseline instructions and OS calls are safe; the rest keeps its target CPU.
 fn addCpuStart(b: *std.Build, exe: *std.Build.Step.Compile, target: std.Build.ResolvedTarget) void {
-    if (target.result.cpu.arch != .x86_64 or target.result.os.tag != .linux or !target.result.abi.isMusl()) return;
+    const supported = (target.result.os.tag == .linux and target.result.abi.isMusl()) or
+        (target.result.os.tag == .windows and target.result.abi == .gnu);
+    if (target.result.cpu.arch != .x86_64 or !supported) return;
     if (!std.Target.x86.featureSetHasAll(target.result.cpu.features, .{
         .avx, .avx2, .bmi, .bmi2, .fma, .f16c, .lzcnt, .movbe,
     })) return;

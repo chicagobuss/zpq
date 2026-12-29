@@ -1366,6 +1366,8 @@ pub const ReadPlan = struct {
     /// it counts only what that keeps, and the step that has the same one is passed by. `places`: it also says where each
     /// value comes first. `plan_check.zig` has what else has to be true of such a read and its steps.
     counts: enum { none, times, places } = .none,
+    /// Which slot of `columns` holds the group key when `counts` counts by a key.
+    count_key: usize = 0,
     /// All that the keeper after this read asks is which rows there are, not how many have the same in all columns. So
     /// before a whole row group READ offers `Values` if its dictionaries have few enough. `but_null`: nor does it matter
     /// whether its only column is NULL anywhere. See `plan_check.asksWhich`.
@@ -1591,7 +1593,7 @@ pub const Counted = struct {
     /// As in `Tile`.
     segment: u64 = 0,
     rows: u64,
-    /// One for each slot of the read.
+    /// One for each slot of the read, or the one counted key slot when grouping.
     columns: []const Counts,
     /// The filter that these rows have passed, if there is one: the others aren't in here.
     passed_filter: ?ProgramId = null,
@@ -1603,8 +1605,10 @@ pub const Counted = struct {
         times: []const u64,
         /// How many rows are NULL.
         absent: u64,
-        /// The first row that has each of them, as in `Tile.first`, if `ReadPlan.counts` asks for that. Then none is NULL.
+        /// The first row that has each of them, as in `Tile.first`, if `ReadPlan.counts` asks for that.
         first: []const u32 = &.{},
+        /// The first row that is NULL, as in `Tile.first`, when `first` is asked for and `absent > 0`.
+        absent_first: ?u32 = null,
         /// With `first`: the ones that some row has, by where the first of those is.
         in_order: []const u32 = &.{},
     };
@@ -1616,14 +1620,16 @@ pub const Counted = struct {
                 inline else => |values| values.len,
             };
             if (entries != column.times.len) return error.BadCounts;
-            if (column.first.len > 0 and (column.first.len != entries or column.absent > 0)) return error.BadCounts;
+            const places = column.first.len > 0 or column.absent_first != null;
+            if (places and (column.first.len != entries or (column.absent > 0) != (column.absent_first != null)))
+                return error.BadCounts;
             var rows = column.absent;
             var come: usize = 0;
             for (column.times) |n| {
                 rows = try std.math.add(u64, rows, n);
                 come += @intFromBool(n > 0);
             }
-            if (column.first.len > 0) {
+            if (places) {
                 // None is in the list twice. A filter takes some of them away later, and those stay in it.
                 for (column.in_order, 0..) |code, i| {
                     if (code >= entries) return error.BadCounts;

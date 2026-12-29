@@ -3131,6 +3131,8 @@ const Planner = struct {
         plan.counts = slots;
         if (plan_check.canCount(p.programs, read_.read, p.steps.items, from[0].steps.items, plan.*)) {
             read_.read.counts = if (plan.keys.len > 0) .places else .times;
+            if (plan.keys.len == 1)
+                read_.read.count_key = plan_check.keySlot(p.programs, p.steps.items, from[0].steps.items, plan.*).?;
         } else plan.counts = &.{};
         if (plan_check.asksWhich(p.programs, read_.read, from[0].steps.items, plan.*)) read_.read.which = .all;
     }

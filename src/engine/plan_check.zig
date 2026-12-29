@@ -39,10 +39,18 @@ fn leavesGroupsOut(attempt: *const c.Attempt) bool {
     } else false;
 }
 
+/// The slot of the read that gives the one group key, through a projection if there is one.
+pub fn keySlot(programs: *const Programs, all: []const c.Step, steps: []const c.StepId, plan: c.GroupPlan) ?usize {
+    const key = programs.of(plan.keys[0]).does;
+    if (key != .column) return null;
+    const list = (if (steps.len == 1) all[steps[0].index()].op.rows.project else null) orelse return key.column;
+    if (key.column >= list.len) return null;
+    for (list) |prog| if (programs.of(prog).does != .column) return null;
+    return programs.of(list[key.column]).does.column;
+}
+
 /// Whether a read that asks for a `c.Counted` may do so with these steps and this keeper after it. Nothing may depend on
-/// where a row stands, or on what its other columns have. The only rows that may be left out are those that a filter of
-/// the only column doesn't take, and the only key is that column. `all`: the attempt's steps, of which `steps` are the
-/// arm's.
+/// where a row stands. `all`: the attempt's steps, of which `steps` are the arm's.
 pub fn canCount(
     programs: *const Programs,
     read_: c.ReadPlan,
@@ -53,13 +61,15 @@ pub fn canCount(
     if (read_.columns.len == 0 or read_.mode == .raw) return false;
     if (read_.tests.len > 0 or read_.looked_up.len > 0) return false;
     if (read_.filter) |filter| {
-        if (steps.len != 1 or read_.columns.len != 1) return false;
+        if (steps.len != 1) return false;
         const between = all[steps[0].index()];
         if (between.op != .rows or between.inputs.len > 0) return false;
         const rows = between.op.rows;
-        if (rows.filter != filter.program or rows.project != null or rows.for_join) return false;
+        if (rows.filter != filter.program or rows.for_join) return false;
         const program = programs.of(filter.program);
-        if (program.scalars.len > 0 or program.reads.len != 1 or program.reads[0] != 0) return false;
+        if (program.scalars.len > 0) return false;
+        if (plan.keys.len == 0 and (read_.columns.len != 1 or rows.project != null or program.reads.len != 1 or program.reads[0] != 0))
+            return false;
         // They leave out no row that the filter takes.
         for (read_.cuts) |cut| if (cut != .column or cut.column.seen) return false;
     } else if (steps.len > 0 or read_.cuts.len > 0) return false;
@@ -67,10 +77,10 @@ pub fn canCount(
     if (plan.purpose != .answers or plan.order == .kept) return false;
     if (plan.keys.len > 0) {
         // A row group brings each group one number then, and it is known where the group begins.
-        if (plan.keys.len != 1 or read_.columns.len != 1 or (plan.loop != .general and plan.loop != .coded)) return false;
-        const key = programs.of(plan.keys[0]).does;
-        if (key != .column or key.column != 0) return false;
-        const own = read_.columns[0].physical() orelse return false;
+        if (plan.keys.len != 1 or (plan.loop != .general and plan.loop != .coded)) return false;
+        const slot = keySlot(programs, all, steps, plan) orelse return false;
+        if ((read_.filter == null and read_.columns.len != 1) or slot >= read_.columns.len) return false;
+        const own = read_.columns[slot].physical() orelse return false;
         if (own.wants != .value) return false;
         for (plan.totals) |total| if (total.keep != .count or total.arg != null) return false;
     } else if (plan.loop != .general or plan.few != null) return false;
@@ -184,6 +194,8 @@ const Check = struct {
                 if (into != .group or
                     !canCount(v.programs, source.op.read, v.attempt.steps, one.steps, into.group) or
                     !countsFor(v.programs, source.op.read, into.group)) return error.InvalidCounts;
+                if (source.op.read.count_key != if (into.group.keys.len == 1) keySlot(v.programs, v.attempt.steps, one.steps, into.group).? else 0)
+                    return error.InvalidCounts;
                 if (phase.arms.len != 1 or v.attempt.budget.fixed) return error.InvalidCounts;
             }
             if (source.op.read.which != .none) {
@@ -578,10 +590,12 @@ test "engine plan lets a read count groups of its only column, and what one filt
     const x = try p.column(fields, 0);
     const y = try p.column(fields, 1);
     const some = p.list.items.len;
-    try p.list.appendNTimes(p.arena, p.of(x), 3); // each is another program than the key's
+    try p.list.appendNTimes(p.arena, p.of(x), 4); // each is another program than the key's
     p.list.items[some + 1].scalars = &.{.of(0)};
     p.list.items[some + 2].reads = &.{ 0, 1 };
-    const own: c.ProgramId, const waiting: c.ProgramId, const both: c.ProgramId = .{ .of(some), .of(some + 1), .of(some + 2) };
+    p.list.items[some + 3].does = .{ .scalar = .of(0) };
+    const own: c.ProgramId, const waiting: c.ProgramId, const both: c.ProgramId, const expr: c.ProgramId =
+        .{ .of(some), .of(some + 1), .of(some + 2), .of(some + 3) };
     const Filter = @FieldType(c.ReadPlan, "filter");
     const by = struct {
         fn by(program: c.ProgramId) Filter {
@@ -597,13 +611,22 @@ test "engine plan lets a read count groups of its only column, and what one filt
     const steps = [_]c.Step{
         stepOf(.{ .rows = .{ .filter = own } }),
         stepOf(.{ .rows = .{ .filter = x } }),
-        stepOf(.{ .rows = .{ .filter = own, .project = &.{x} } }),
+        stepOf(.{ .rows = .{ .filter = own, .project = &.{expr} } }),
         stepOf(.{ .rows = .{ .filter = own, .for_join = true } }),
         stepOf(.{ .limit = .{} }),
         stepOf(.{ .rows = .{ .filter = waiting } }),
         stepOf(.{ .rows = .{ .filter = both } }),
+        stepOf(.{ .rows = .{ .filter = own, .project = &.{x} } }),
+        stepOf(.{ .rows = .{ .filter = both, .project = &.{y} } }),
     };
     try t.expect(canCount(&p, read_, &steps, &.{.of(0)}, good));
+    // A pure-column projection and a multi-column filter are accepted for a single key.
+    try t.expect(canCount(&p, read_, &steps, &.{.of(7)}, good));
+    var two_col = read_;
+    two_col.columns = &.{ .of(0), .of(1) };
+    two_col.filter = by(both);
+    try t.expect(canCount(&p, two_col, &steps, &.{.of(8)}, good));
+    try t.expectEqual(@as(?usize, 1), keySlot(&p, &steps, &.{.of(8)}, good));
     // Without the filter there is no step, and without the step no filter.
     var whole = read_;
     whole.filter = null;
@@ -619,11 +642,9 @@ test "engine plan lets a read count groups of its only column, and what one filt
     try t.expect(!canCount(&p, read_, &needs, &.{.of(0)}, good));
     inline for (.{
         .{ "filter", by(waiting), 5 },
-        .{ "filter", by(both), 6 },
         .{ "cuts", @as([]const c.Cut, &.{seen}), 0 },
         .{ "cuts", @as([]const c.Cut, &.{.{ .positions = &.{} }}), 0 },
         .{ "cuts", @as([]const c.Cut, &.{.{ .any = &.{} }}), 0 },
-        .{ "columns", @as([]const c.ReadSlot, &.{ .of(0), .of(1) }), 0 },
         .{ "columns", @as([]const c.ReadSlot, &.{presence}), 0 },
     }) |change| {
         var bad = read_;
@@ -631,6 +652,10 @@ test "engine plan lets a read count groups of its only column, and what one filt
         errdefer std.debug.print("read: {s}, step {d}\n", .{ change[0], change[2] });
         try t.expect(!canCount(&p, bad, &steps, &.{.of(change[2])}, good));
     }
+    var ungrouped = good;
+    ungrouped.keys = &.{};
+    try t.expect(!canCount(&p, two_col, &steps, &.{.of(6)}, ungrouped));
+    try t.expect(!canCount(&p, read_, &steps, &.{.of(7)}, ungrouped));
     inline for (.{
         .{ "keys", @as([]const c.ProgramId, &.{ x, x }), false },
         .{ "keys", @as([]const c.ProgramId, &.{y}), false },
@@ -651,6 +676,18 @@ test "engine plan lets a read count groups of its only column, and what one filt
         errdefer std.debug.print("group: {s}\n", .{change[0]});
         try t.expectEqual(change[2], canCount(&p, read_, &steps, &.{.of(0)}, other));
     }
+    // Check.stream rejects a mismatched count_key.
+    var check_steps = [_]c.Step{
+        stepOf(.{ .read = .{ .source = .of(0), .columns = &.{ .of(0), .of(1) }, .filter = by(both), .counts = .places, .count_key = 0 } }),
+        stepOf(.{ .rows = .{ .filter = both, .project = &.{y} } }),
+        stepOf(.{ .group = good }),
+    };
+    const phases = [_]c.Phase{.{ .into = .of(2), .arms = &.{.{ .read = .of(0), .steps = &.{.of(1)} }} }};
+    const bad_attempt = attemptOf(&check_steps, &phases);
+    var v: Check = .{ .attempt = &bad_attempt, .programs = &p };
+    try t.expectError(error.InvalidCounts, v.run());
+    check_steps[0].op.read.count_key = 1;
+    try v.run();
 }
 
 test "engine plan keeps a result through intervening phases and refuses a read before sealing" {

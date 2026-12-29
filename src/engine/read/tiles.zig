@@ -37,8 +37,10 @@ const least = 4 << 10;
 const least_bytes = 256 << 10;
 /// A dictionary with no more entries than that is always worth counting by.
 const least_entries = 256;
-/// Entries are few if they have at least so many rows each: to go over them is little beside the rows then.
+/// Entries are few if they have at least so many rows each: to go over them is little beside the rows then. Grouped
+/// counts save a hash-table lookup per row, so a sixth pays; ungrouped totals keep an eighth.
 const rows_per_entry = 8;
+const group_rows_per_entry = 6;
 
 /// A row group's bytes: all that are wanted, the pages that its index leaves, or the pages as they are read.
 pub const From = union(enum) {
@@ -128,6 +130,9 @@ pub const Tiles = struct {
     offered: ?C.Values = null,
     /// What the rows before `to` had, if only a part of the row group has been counted. It has one column then.
     counted: ?struct { to: usize, values: C.Plain, times: []u64 } = null,
+    /// Reused per-entry buffers and result slot for `countByOffer`.
+    count_buf: struct { times: []u64 = &.{}, first: []u32 = &.{}, in_order: []u32 = &.{} } = .{},
+    count_col: [1]C.Counted.Counts = undefined,
 
     pub fn init(
         lease: C.Lease,
@@ -191,6 +196,7 @@ pub const Tiles = struct {
         t.none = false;
         t.offered = null;
         t.counted = null;
+        t.count_buf = .{};
         t.group.clear();
         t.pages.trimAbove(t.group.most);
     }
@@ -325,36 +331,136 @@ pub const Tiles = struct {
         return @max(64, wanted.rows);
     }
 
-    /// The rows `from` to `to` of a row group, as how often each entry of its dictionaries comes. That takes far less
-    /// than to say of every row what it has: a run of rows is one step. Null if one of the columns isn't all in a
-    /// dictionary, or can't be counted for any other reason, be it damage or a lack of memory. Then nothing is left of
-    /// this, and the rows say what is the matter, if anything is.
-    pub fn countRows(
-        t: *Tiles,
-        scratch: *Scratch,
-        g: parquet.RowGroup,
-        file: parquet.Parts,
-        plan: C.ReadPlan,
-        from: usize,
-        to: usize,
-    ) error{Canceled}!?C.Counted {
-        if (from == 0) {
-            if (t.offered == null and !try t.mayCount(scratch, g, file, plan)) return null;
-            // For a part, too, all of the entries are gone over. Rows take less then, but not among NULLs, where each has
-            // to find its value first.
-            if (to < g.to and t.offered.?.len > to / rows_per_entry and !hasNull(&t.columns[0], g, plan.columns[0])) return null;
-        } else if (t.counted == null or t.counted.?.to != from) return null;
-        const last = core_page.last_value;
-        const counted = t.countThose(scratch, g, file, plan, from, to) catch |err| none: {
-            if (err == error.Canceled) return error.Canceled;
-            break :none null;
+    fn roomFor(t: *Tiles, n: usize) !void {
+        if (t.count_buf.times.len == n) return;
+        const a = t.group.allocator();
+        t.count_buf = .{ .times = try a.alloc(u64, n), .first = try a.alloc(u32, n), .in_order = try a.alloc(u32, n) };
+    }
+
+    fn countByOffer(t: *Tiles, scratch: *Scratch, g: parquet.RowGroup, file: parquet.Parts, plan: C.ReadPlan, from: usize, to: usize, cuts: []const C.Cut) error{Canceled}!?Step {
+        if (from != g.from or to != g.to or to - from > std.math.maxInt(u32)) return null;
+        if (!inDictionaries(g, plan) or !areFew(g, file, plan)) return null;
+        var cur, var any_none, var kept_rows: u64, var absent: u64, var absent_first: u32 = .{ from, false, 0, 0, 0 };
+        var values: C.Plain, var dict_id: ?u64, var times: ?[]u64 = .{ undefined, null, null };
+        var found: usize, var unfound: usize = .{ 0, 0 };
+        while (cur < to) {
+            scratch.clear();
+            const step = t.offer(scratch, g, .{ .parts = file }, plan, cur, cuts) catch |err| {
+                if (err == error.Canceled) return error.Canceled;
+                t.drop();
+                scratch.clear();
+                return null;
+            };
+            // Recoverable errors, index contradictions, or pruning inside `offer` can drop `t.group` and clear `count_buf`.
+            if (times != null and t.count_buf.times.len == 0) {
+                t.drop();
+                scratch.clear();
+                return null;
+            }
+            if (step.next == .passed) {
+                if (step.ruled_out) return step;
+                any_none = any_none or step.none;
+                cur += step.rows;
+                continue;
+            }
+            const give: Step = .{ .next = step.next, .rows = (cur + step.rows) - from, .matched = step.matched, .none = any_none or step.none };
+            const one = step.next.offer.tile;
+            const col = one.columns[plan.count_key];
+            if (col.data != .dictionary) {
+                if (times == null) return give;
+                break;
+            }
+            const d = col.data.dictionary;
+            const n_dict = per_entry.entries(d);
+            if (times == null) {
+                const tile_kept = if (one.keep.len == 0) one.len else kept(one.keep, one.len);
+                if (tile_kept *| (to - cur) / step.rows < n_dict + n_dict / 2) return give;
+                t.roomFor(n_dict) catch return give;
+                @memset(t.count_buf.times, 0);
+                times, values, dict_id, unfound = .{ t.count_buf.times, d.values, d.id, n_dict };
+            } else if (d.id != dict_id or n_dict != times.?.len) break;
+            const counts_arr = times.?;
+            for (0..(one.len + 63) / 64) |wi| {
+                const base = wi * 64;
+                const left = one.len - base;
+                var kword: u64 = if (one.keep.len > 0) one.keep[wi] else ~@as(u64, 0);
+                if (left < 64) kword &= (@as(u64, 1) << @intCast(left)) - 1;
+                if (kword == 0) continue;
+                kept_rows += @popCount(kword);
+                const vword = if (col.valid.len > 0) col.valid[wi] else ~@as(u64, 0);
+                const nulls = kword & ~vword;
+                if (nulls != 0) {
+                    if (absent == 0) absent_first = @intCast(one.first + base + @ctz(nulls));
+                    absent += @popCount(nulls);
+                }
+                var bits = kword & vword;
+                if (bits == ~@as(u64, 0) and unfound == 0) {
+                    for (d.codes[base..][0..64]) |code| counts_arr[code] += 1;
+                    continue;
+                }
+                while (bits != 0) : (bits &= bits - 1) {
+                    const b = @ctz(bits);
+                    const code = d.codes[base + b];
+                    if (unfound > 0 and counts_arr[code] == 0) {
+                        t.count_buf.first[code] = @intCast(one.first + base + b);
+                        t.count_buf.in_order[found] = code;
+                        found += 1;
+                        unfound -= 1;
+                    }
+                    counts_arr[code] += 1;
+                }
+            }
+            cur += step.rows;
+            any_none = any_none or step.none;
+        }
+        const got_times = times orelse return .{ .next = .passed, .rows = to - from, .matched = 0, .none = any_none };
+        t.count_col[0] = .{
+            .values = values,
+            .times = got_times,
+            .absent = absent,
+            .first = t.count_buf.first,
+            .absent_first = if (absent > 0) absent_first else null,
+            .in_order = t.count_buf.in_order[0..found],
         };
-        if (counted == null) {
+        counts.add(.counted_by_entry);
+        return .{
+            .next = .{ .counted = .{ .rows = kept_rows, .columns = &t.count_col, .passed_filter = if (plan.filter) |f| f.program else null } },
+            .rows = cur - from,
+            .matched = if (plan.filter != null) @intCast(kept_rows) else 0,
+            .none = any_none,
+        };
+    }
+
+    /// The rows `from` to `to` of a row group, as how often each entry of its dictionaries comes. Whole unfiltered or
+    /// unprojected chunks without known NULLs use `countThose`; single-key pure counts otherwise go tile-by-tile via `offer`.
+    /// Null falls back to decoding rows from `from`.
+    pub fn countRows(t: *Tiles, scratch: *Scratch, g: parquet.RowGroup, file: parquet.Parts, plan: C.ReadPlan, from: usize, to: usize, cuts: []const C.Cut) error{Canceled}!?Step {
+        const had_offered = t.offered != null;
+        const use_hist = had_offered or (from == 0 and g.from == 0 and to == g.segment.rows and g.to > t.not_counted and
+            (plan.counts != .places or (plan.columns.len == 1 and !hasKnownNull(g, plan.columns[0]))));
+        if (use_hist) {
+            if (from == 0) {
+                if (!had_offered and !try t.mayCount(scratch, g, file, plan)) return null;
+                // For a part, too, all of the entries are gone over. Rows take less then, but not among NULLs, where each has
+                // to find its value first.
+                if (to < g.to and t.offered.?.len > to / rows_per_entry and !hasNull(&t.columns[0], g, plan.columns[0])) return null;
+            } else if (t.counted == null or t.counted.?.to != from) return null;
+            const prev_not_counted = t.not_counted;
+            const last = core_page.last_value;
+            const counted = t.countThose(scratch, g, file, plan, from, to) catch |err| none: {
+                if (err == error.Canceled) return error.Canceled;
+                break :none null;
+            };
+            if (counted) |some| {
+                counts.add(.counted_by_entry);
+                return .{ .next = .{ .counted = some }, .rows = to - from, .matched = if (some.passed_filter == null) 0 else @intCast(some.rows) };
+            }
             core_page.last_value = last;
             t.drop();
             scratch.clear();
-        } else counts.add(.counted_by_entry);
-        return counted;
+            if (plan.counts != .places or had_offered or t.not_counted == prev_not_counted) return null;
+        }
+        return t.countByOffer(scratch, g, file, plan, from, to, cuts);
     }
 
     /// What the rows of this row group can have, for a plan that asks `which` there are. Null if a column isn't all in a
@@ -458,13 +564,20 @@ pub const Tiles = struct {
 
     /// Whether the footer says that all that the plan wants of this row group may be in dictionaries.
     pub fn inDictionaries(g: parquet.RowGroup, plan: C.ReadPlan) bool {
-        return plan.columns.len > 0 and for (plan.columns) |slot| {
+        if (plan.columns.len == 0) return false;
+        const cols = if (plan.counts == .places) plan.columns[plan.count_key .. plan.count_key + 1] else plan.columns;
+        return for (cols) |slot| {
             const own = slot.physical() orelse break false;
             if (own.wants != .value) break false;
             // The file may not have the column.
             if (own.id.index() >= g.rg.columns.items.len) break false;
             if (!likely(&(g.rg.columns.items[own.id.index()].meta_data orelse break false))) break false;
         } else true;
+    }
+
+    fn hasKnownNull(g: parquet.RowGroup, slot: C.ReadSlot) bool {
+        const stats = (g.rg.columns.items[slot.column.id.index()].meta_data orelse return false).statistics orelse return false;
+        return (stats.null_count orelse 0) > 0;
     }
 
     /// Whether a column may have a NULL in this row group, by its footer.
@@ -480,8 +593,12 @@ pub const Tiles = struct {
     /// more is only decompressed once, for the rows.
     fn areFew(g: parquet.RowGroup, file: parquet.Parts, plan: C.ReadPlan) bool {
         // To look up so many takes more than the rows do, unless that may save the rows of later row groups too.
-        const most = @max(least_entries, if (plan.which == .none) g.to / rows_per_entry else g.to / 2);
-        return for (0..plan.columns.len) |i| {
+        const rows = g.to - g.from;
+        const per: usize = if (plan.which != .none) 2 else if (plan.counts == .places) group_rows_per_entry else rows_per_entry;
+        const most = @max(least_entries, rows / per);
+        const start: usize = if (plan.counts == .places) plan.count_key else 0;
+        const stop: usize = if (plan.counts == .places) start + 1 else plan.columns.len;
+        return for (start..stop) |i| {
             const span = (g.chunk(plan, i, std.math.maxInt(usize)) catch break false) orelse continue;
             const first = Page.read(file.get(span) catch break false) catch break false;
             if (!first.dictionary or first.entries > most) break false;
@@ -716,7 +833,8 @@ pub const Tiles = struct {
                 const i = slot_opt orelse continue;
                 if (cols[i].data != .dictionary) continue;
                 // Whoever wants its values gets them as they would have come without the filter.
-                const mine = plan.mode != .codes and !t.columns[i].texts and !t.isAsked(plan, plan.columns[i].column.id) and
+                const mine = plan.mode != .codes and !(plan.counts == .places and i == plan.count_key) and
+                    !t.columns[i].texts and !t.isAsked(plan, plan.columns[i].column.id) and
                     !judging.forFilterOnly(plan, plan.columns[i].column.id);
                 if (mine) {
                     const some = try a.dupe(u64, out.keep);
@@ -1084,7 +1202,8 @@ pub const Tiles = struct {
             }
             // Texts stay codes wherever the file has a dictionary, so a join or a later GROUP BY can use them.
             // The filter and a test ask once for an entry of a dictionary, however many rows have it.
-            const codes = plan.mode == .codes or std.mem.indexOfScalar(?usize, t.filtered, i) != null or
+            const codes = plan.mode == .codes or (plan.counts == .places and i == plan.count_key) or
+                std.mem.indexOfScalar(?usize, t.filtered, i) != null or
                 slot.wants == .value and (col.texts or t.isAsked(plan, id));
             var first: usize = 0;
             const src: RGSrc = switch (file) {

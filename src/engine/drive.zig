@@ -1526,7 +1526,7 @@ const Worker = struct {
         const to: usize = @intFromBool(filter != null);
         if (w.states.len != to + 1) return error.UnexpectedCounts;
         if (filter != null) switch (w.arm.attempt.steps[w.arm.orders.all[0].steps[0].index()].op) {
-            .rows => |rows| if (rows.filter != filter or rows.project != null) return error.UnexpectedCounts,
+            .rows => |rows| if (rows.filter != filter or rows.for_join or (rows.project != null and plan.counts != .places)) return error.UnexpectedCounts,
             else => return error.UnexpectedCounts,
         };
         const state = w.states[to];

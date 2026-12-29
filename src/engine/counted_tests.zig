@@ -222,7 +222,7 @@ test "counts by dictionary: a query takes them where it can, and nowhere else" {
         .{ true, "SELECT i, count(*) AS n FROM {f} WHERE i <> 200 GROUP BY i ORDER BY n DESC" },
         .{ true, "SELECT i, count(*) AS n FROM {f} WHERE i <> 200 GROUP BY i ORDER BY n DESC LIMIT 5" },
         .{ true, "SELECT i + 1 AS j, count(*) AS n FROM {f} WHERE i % 3 = 1 GROUP BY i HAVING count(*) > 2" },
-        .{ false, "SELECT i, count(*) AS n FROM {f} WHERE k <> 'alpha' GROUP BY i" },
+        .{ true, "SELECT i, count(*) AS n FROM {f} WHERE k <> 'alpha' GROUP BY i" },
         .{ false, "SELECT i, count(*) AS n FROM {f} WHERE i > (SELECT stddev(i) FROM {f}) GROUP BY i" },
         .{ false, "SELECT i, count(*) AS n, sum(i) AS s FROM {f} GROUP BY i" },
         .{ false, "SELECT i, k, count(*) AS n FROM {f} GROUP BY i, k" },
@@ -463,6 +463,11 @@ test "counts by dictionary: every way for a column not to add up is noticed" {
     }
     const over: c.Counted.Counts = .{ .values = values, .times = &.{ std.math.maxInt(u64), 6 }, .absent = 0 };
     try t.expectError(error.Overflow, (c.Counted{ .rows = 5, .columns = &.{over} }).check());
+    // With places, absent_first is required exactly when absent > 0, including an empty dictionary.
+    try (c.Counted{ .rows = 5, .columns = &.{.{ .values = values, .times = &.{ 2, 2 }, .absent = 1, .first = &.{ 2, 0 }, .absent_first = 4, .in_order = &.{ 1, 0 } }} }).check();
+    try (c.Counted{ .rows = 3, .columns = &.{.{ .values = .{ .int = &.{} }, .times = &.{}, .absent = 3, .absent_first = 0 }} }).check();
+    try t.expectError(error.BadCounts, (c.Counted{ .rows = 5, .columns = &.{.{ .values = values, .times = &.{ 2, 2 }, .absent = 1, .first = &.{ 2, 0 }, .in_order = &.{ 1, 0 } }} }).check());
+    try t.expectError(error.BadCounts, (c.Counted{ .rows = 4, .columns = &.{.{ .values = values, .times = &.{ 2, 2 }, .absent = 0, .first = &.{ 2, 0 }, .absent_first = 1, .in_order = &.{ 1, 0 } }} }).check());
 }
 
 test "counts by dictionary: groups of a column, and what a filter leaves of it, are those of the rows" {
@@ -519,19 +524,24 @@ test "counts by dictionary: a dictionary with too many entries is only decompres
     defer tmp.cleanup();
     var rows: [1000]Row = undefined;
     for (&rows, 0..) |*row, i| row.* = .{ .s = try std.fmt.allocPrint(a, "the value {d}", .{i}) };
-    // There may be an eighth as many entries as rows.
-    for ([_]usize{ 7, 8 }) |times| {
-        const from = try made(a, &tmp, "x", &.{ &rows, &rows, &rows }, times);
-        for ([_][]const u8{
-            "max(s) FROM {f}",
-            "count(*), min(s) FROM {f} WHERE s > 'the value 3'",
-            "s, count(*) FROM {f} GROUP BY s",
-        }) |rest| {
+    // Ungrouped totals require an eighth as many entries as rows; grouped counts allow a sixth.
+    for ([_]struct { times: usize, group: bool, want: bool }{
+        .{ .times = 7, .group = false, .want = false },
+        .{ .times = 8, .group = false, .want = true },
+        .{ .times = 5, .group = true, .want = false },
+        .{ .times = 6, .group = true, .want = true },
+    }) |case| {
+        const from = try made(a, &tmp, "x", &.{ &rows, &rows, &rows }, case.times);
+        const forms: []const []const u8 = if (case.group)
+            &.{"s, count(*) FROM {f} GROUP BY s"}
+        else
+            &.{ "max(s) FROM {f}", "count(*), min(s) FROM {f} WHERE s > 'the value 3'" };
+        for (forms) |rest| {
             const sql = try std.mem.concat(a, u8, &.{ "SELECT ", try std.mem.replaceOwned(u8, a, rest, "{f}", from) });
-            errdefer std.debug.print("{d} times: {s}\n", .{ times, sql });
+            errdefer std.debug.print("{d} times: {s}\n", .{ case.times, sql });
             _ = marks.take(.dictionary_first);
-            try t.expectEqual(times == 8, try same(a, sql) > 0);
-            try t.expectEqual(times == 8, marks.take(.dictionary_first) > 0);
+            try t.expectEqual(case.want, try same(a, sql) > 0);
+            try t.expectEqual(case.want, marks.take(.dictionary_first) > 0);
         }
     }
 }
@@ -1003,4 +1013,72 @@ test "counts by dictionary: a row group ends once all that it can have has come,
         const small = try ask(a, sql, .{ .workers = 2, .all_workers = true, .memory = 1 << 20 });
         if (!std.mem.eql(u8, small.text, "OutOfMemory")) try t.expectEqualStrings(want.text, small.text);
     };
+}
+
+test "counts by dictionary: single-key groups through offer, bailout, split pieces, and fallback" {
+    const thrift = @import("../core/thrift.zig");
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const main_rows: []const Row = &.{
+        .{ .i = 0, .l = 1, .d = -0.0, .s = "a" },
+        .{ .i = 0, .l = 1, .d = 0.0, .s = "a" },
+        .{ .i = 0, .l = null, .d = null, .s = null },
+        .{ .i = 0, .l = null, .d = 1.0, .s = null },
+        .{ .i = 0, .l = 2, .d = 2.0, .s = "b" },
+        .{ .i = 0, .l = 2, .d = 3.0, .s = "b" },
+        .{ .i = 1, .l = 3, .d = 4.0, .s = "c" },
+        .{ .i = 1, .l = 3, .d = 5.0, .s = "c" },
+        .{ .i = 0, .l = 4, .d = 1.0, .s = "d" },
+        .{ .i = 0, .l = 4, .d = 2.0, .s = "d" },
+        .{ .i = 0, .l = 5, .d = 3.0, .s = "e" },
+        .{ .i = 0, .l = 5, .d = 4.0, .s = "e" },
+    };
+    const main_f = try made(a, &tmp, "main", &.{main_rows}, 2000);
+    const sparse_rows = try a.alloc(Row, 2000);
+    for (sparse_rows, 0..) |*row, i| row.* = .{ .i = @intCast(i), .l = @intCast(i % 500) };
+    const sparse_f = try made(a, &tmp, "sparse", &.{sparse_rows}, 20);
+    const split_f = try made(a, &tmp, "split", &.{main_rows[0..8]}, 12_500);
+    // Strip encoding_stats from mixed_text_join.parquet (20,000 dict rows then 8,192 PLAIN rows).
+    const raw = try std.Io.Dir.cwd().readFileAlloc(io, fixtures ++ "mixed_text_join.parquet", a, .limited(4 << 20));
+    const meta = try metadata.open(a, raw);
+    for (meta.row_groups.items) |rg| for (rg.columns.items) |*col| {
+        col.meta_data.?.encoding_stats = null;
+    };
+    var fw: thrift.Writer = .init(a);
+    try meta.write(&fw);
+    var flen: [4]u8 = undefined;
+    std.mem.writeInt(u32, &flen, @intCast(fw.bytes().len), .little);
+    const fstart = raw.len - 8 - std.mem.readInt(u32, raw[raw.len - 8 ..][0..4], .little);
+    try tmp.dir.writeFile(io, .{ .sub_path = "mixed", .data = try std.mem.concat(a, u8, &.{ raw[0..fstart], fw.bytes(), &flen, "PAR1" }) });
+    const mixed_f = try std.fmt.allocPrint(a, "'{s}/mixed'", .{try tmp.dir.realPathFileAlloc(io, ".", a)});
+    const usual = split.tested;
+    defer split.tested = usual;
+    split.tested = 1 << 10;
+    for ([_]struct { file: []const u8, sql: []const u8, counted: bool, divided: bool = false }{
+        .{ .file = main_f, .sql = "SELECT l, count(*) AS n FROM {f} GROUP BY l ORDER BY n DESC LIMIT 4", .counted = true },
+        .{ .file = main_f, .sql = "SELECT l, count(*) AS n FROM {f} WHERE i = 0 GROUP BY l ORDER BY n DESC LIMIT 4", .counted = true },
+        .{ .file = main_f, .sql = "SELECT s, count(*) AS n FROM {f} WHERE i = 0 AND d >= 1.0 GROUP BY s ORDER BY n DESC, s NULLS FIRST", .counted = true },
+        .{ .file = main_f, .sql = "SELECT s, count(*) AS n FROM {f} WHERE i = 0 AND s <> 'a' GROUP BY s ORDER BY n DESC, s NULLS FIRST", .counted = true },
+        .{ .file = main_f, .sql = "SELECT s, count(*) AS n FROM {f} WHERE i = 0 AND d < 0 GROUP BY s", .counted = false },
+        .{ .file = main_f, .sql = "SELECT d, count(*) AS n FROM {f} WHERE i = 0 GROUP BY d ORDER BY n DESC, d", .counted = false },
+        .{ .file = sparse_f, .sql = "SELECT l, count(*) AS n FROM {f} WHERE i < 5 GROUP BY l ORDER BY n DESC, l LIMIT 10", .counted = false },
+        .{ .file = split_f, .sql = "SELECT l, count(*) AS n FROM {f} WHERE i = 0 GROUP BY l ORDER BY n DESC LIMIT 4", .counted = true, .divided = true },
+        .{ .file = mixed_f, .sql = "SELECT k, count(*) AS n FROM {f} GROUP BY k ORDER BY n DESC, k LIMIT 5", .counted = false },
+        .{ .file = mixed_f, .sql = "SELECT k, count(*) AS n FROM {f} WHERE v % 2 = 0 GROUP BY k ORDER BY n DESC, k LIMIT 5", .counted = true },
+    }) |case| {
+        const sql = try std.mem.replaceOwned(u8, a, case.sql, "{f}", case.file);
+        errdefer std.debug.print("{s}\n", .{sql});
+        _ = marks.take(.divided);
+        _ = marks.take(.counted_by_entry);
+        if (case.divided) {
+            const want = (try ask(a, sql, .{ .scan_all = true })).text;
+            const got = try ask(a, sql, .{ .workers = 8, .all_workers = true });
+            try t.expectEqualStrings(want, got.text);
+            try t.expect(marks.take(.divided) > 0);
+        } else try t.expectEqual(case.counted, try same(a, sql) > 0);
+        try t.expectEqual(case.counted, marks.take(.counted_by_entry) > 0);
+    }
 }

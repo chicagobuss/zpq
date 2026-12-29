@@ -793,16 +793,16 @@ const Group = struct {
             const s = w.shared;
             if (s.plan.keys.len != 1 or input.columns.len != 1 or s.values_wait) return error.UnexpectedCounts;
             const from = input.columns[0];
-            const places = from.first.len > 0;
+            const places = from.first.len > 0 or from.absent_first != null;
             // Without places nobody asks where a group begins, and NULL is a value like others.
             if (!places and s.layout.positions) return error.UnexpectedCounts;
-            if (places and (from.first.len != from.times.len or from.absent > 0)) return error.UnexpectedCounts;
+            if (places and (from.first.len != from.times.len or (from.absent > 0) != (from.absent_first != null))) return error.UnexpectedCounts;
             w.scratch.clear();
             const a = w.scratch.allocator();
             const listed = try a.alloc(u32, from.times.len);
             var n: usize = 0;
             // Of values that are one key, such as 0 and -0, the group has the one that came first.
-            if (places) {
+            if (places and from.values == .double) {
                 for (from.in_order) |code| {
                     listed[n] = code;
                     n += @intFromBool(from.times[code] > 0);
@@ -857,7 +857,8 @@ const Group = struct {
                         &.{if (lane == .bytes) "" else std.mem.zeroes(std.meta.Elem(@TypeOf(values)))},
                     )),
                 } };
-                return w.takeTimes(&.{key}, &.{from.absent}, .{ .columns = &.{}, .len = 1, .segment = input.segment });
+                const pos = [_]c.Position{.{ .segment = input.segment, .row = from.absent_first orelse 0 }};
+                return w.takeTimes(&.{key}, &.{from.absent}, .{ .columns = &.{}, .len = 1, .segment = input.segment, .positions = if (places) &pos else &.{} });
             }
             return true;
         }

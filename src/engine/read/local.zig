@@ -537,14 +537,13 @@ const Local = struct {
             },
         }
     }
-    /// Whether the segment is a whole row group, none of which is ruled out by more than the plan's filter.
-    fn mayCount(r: *const Local, w: *const Worker) bool {
+    /// Whether the segment may be counted by dictionary; `whole` requires an undivided row group from row 0.
+    fn mayCount(r: *const Local, w: *const Worker, whole: bool) bool {
         // The cuts of the plan ask no more than its filter does, and that is asked of every value.
         if (r.cuts.len != r.plan.cuts.len or r.plan.filter == null and r.cuts.len > 0) return false;
-        return !r.copies and w.from == 0 and switch (w.piece.format) {
-            .parquet => |*g| g.part == null,
-            .csv => false,
-        };
+        if (r.copies or w.piece.format != .parquet) return false;
+        if (whole) return w.from == 0 and w.piece.format.parquet.part == null;
+        return w.from == w.group.from;
     }
     /// What the rows of the segment can have, if the plan asks which values there are. If the workers have in common which
     /// have come, once more whenever it has gone over twice as many rows as the last time.
@@ -552,7 +551,7 @@ const Local = struct {
         if (r.plan.which == .none or w.from < w.offers) return null;
         w.offers = if (r.plan.which_in_common) @max(least_offered, 2 * w.from) else std.math.maxInt(usize);
         if (w.from > 0) return w.tiles.offered;
-        if (!r.mayCount(w)) return null;
+        if (!r.mayCount(w, true)) return null;
         const bytes = w.piece.file.backing.slice();
         const all: P.Parts = .{ .spans = &.{.{ .start = 0, .len = bytes.len }}, .bytes = bytes };
         return w.tiles.valuesOf(&w.scratch, w.group, all, r.plan);
@@ -566,14 +565,13 @@ const Local = struct {
     }
     /// The rows of the segment as counts: all of them, or only those before `valuesOf` has something to hand out again.
     fn countRows(r: *Local, w: *Worker) !?tiles.Step {
-        if (r.plan.counts == .none or w.from == 0 and !r.mayCount(w)) return null;
+        if (r.plan.counts == .none) return null;
         const in_parts = w.tiles.offered != null and r.plan.columns.len == 1;
+        if (!in_parts and !r.mayCount(w, r.plan.counts != .places)) return null;
         const to = if (in_parts) @min(w.to, w.offers) else w.to;
         const bytes = w.piece.file.backing.slice();
         const all: P.Parts = .{ .spans = &.{.{ .start = 0, .len = bytes.len }}, .bytes = bytes };
-        const counted = try w.tiles.countRows(&w.scratch, w.group, all, r.plan, w.from, to) orelse return null;
-        const matched: usize = if (counted.passed_filter == null) 0 else @intCast(counted.rows);
-        return .{ .next = .{ .counted = counted }, .rows = to - w.from, .matched = matched };
+        return w.tiles.countRows(&w.scratch, w.group, all, r.plan, w.from, to, r.cuts);
     }
     fn decode(r: *Local, w: *Worker) !tiles.Step {
         const left = w.to - w.from;

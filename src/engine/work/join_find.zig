@@ -51,10 +51,12 @@ pub const Finder = struct {
     room: []u32 = &.{},
     /// Whose codes those are. A name holds only within a segment: the next arm of a UNION ALL can use it again.
     dictionary: ?struct { segment: u64, id: u64 } = null,
-    /// For so many blocks to come the bits aren't asked before the table, since they left out too little. A reader and
-    /// the join after it can share a finder, and to the join comes only what the reader has found. The two want different
-    /// things.
-    unhelped: std.EnumArray(KeyIndex.Wants, u8) = .initFill(0),
+    /// After a dense block, skip the outline for a growing pause (1, 2, 4, ... up to 63 blocks) and reset it on any
+    /// block that isn't dense. A reader and the join after it can share a finder, and to the join comes only what the
+    /// reader has found. The two want different things.
+    unhelped: std.EnumArray(KeyIndex.Wants, Pause) = .initFill(.{}),
+
+    const Pause = struct { wait: u8 = 0, next: u8 = 0 };
 
     /// The number of a code that no row has asked for. A table never has so many keys.
     const unasked = K.none - 1;
@@ -137,19 +139,27 @@ pub const Finder = struct {
 
     /// Which of these rows have to be looked for in the table. They may be in `hits`. Null if none has to be, and then
     /// none is there. The table is a cache miss for each key once it is large, and the bits are a few to a key, near each other
-    /// for keys that are. Where most rows are there anyway it takes both, so then only one block of many asks.
+    /// for keys that are. Where most rows are there anyway it takes both, so the pause doubles after each dense block up
+    /// to 63 and resets on any block that isn't dense.
     fn leftByBits(f: *Finder, wants: KeyIndex.Wants, lanes: rows.Lanes, hits: *Hits) ?rows.Lanes {
         const set = if (f.index.outline) |*outline| switch (outline.of) {
             .numbers => |*set| set,
             .texts => return lanes,
         } else return lanes;
-        const wait = f.unhelped.getPtr(wants);
-        if (wait.* > 0) {
-            wait.* -= 1;
+        const pause = f.unhelped.getPtr(wants);
+        if (pause.wait > 0) {
+            pause.wait -= 1;
             return lanes;
         }
         f.keepByBit(set, lanes, hits);
-        if (lanes.each.len >= rows.block / 8 and hits.len * 4 > lanes.each.len * 3) wait.* = 63;
+        if (lanes.each.len >= rows.block / 8) {
+            if (hits.len * 4 > lanes.each.len * 3) {
+                pause.next = if (pause.next == 0) 1 else @min(63, pause.next * 2);
+                pause.wait = pause.next;
+            } else {
+                pause.next = 0;
+            }
+        }
         return if (hits.len == 0) null else .of(hits.lanes[0..hits.len]);
     }
 
@@ -295,8 +305,12 @@ pub const Finder = struct {
 };
 
 test "join find: the bits before a table leave out no key that is there, whether they help or not" {
+    try checkBits(5000);
+    try checkBits(20000);
+}
+
+fn checkBits(comptime held: usize) !void {
     const t = std.testing;
-    const held = 5000;
     const step = 1_000_003;
     var keys: [held]i64 = undefined;
     for (&keys, 0..) |*key, row| key.* = @as(i64, @intCast(row)) * step;
@@ -335,6 +349,7 @@ test "join find: the bits before a table leave out no key that is there, whether
     var hits: Hits = .{};
     while (rows.nextBlock(tile, &from, &room)) |lanes| for ([_]KeyIndex.Wants{ .numbers, .keys }) |wants| {
         finder.find(wants, lanes, &hits);
+        if (lanes.each[0] == 0) try t.expectEqual(Finder.Pause{ .wait = 1, .next = 1 }, finder.unhelped.get(wants));
         var n: usize = 0;
         for (lanes.each) |lane| {
             const key = asked[lane];
@@ -345,4 +360,60 @@ test "join find: the bits before a table leave out no key that is there, whether
         }
         try t.expectEqual(n, hits.len);
     };
+}
+
+test "join find: outline pause doubles after dense blocks and resets on a sparse block" {
+    inline for ([_]usize{ 5000, 20000 }) |held| {
+        const t = std.testing;
+        const step = 1_000_003;
+        var keys: [held]i64 = undefined;
+        for (&keys, 0..) |*key, row| key.* = @as(i64, @intCast(row)) * step;
+        const columns: [1]c.Column = .{.{ .data = .{ .int = &keys } }};
+        var index: KeyIndex = try .init(t.allocator, &columns, held, .of(&keys, &.{}, 0, held), null, .numbers, 1);
+        defer index.deinit();
+        var round: usize = 0;
+        while (index.fill(round, .{ .n = 0, .of = 1 })) round += 1;
+        try index.finish(&.{});
+
+        var dense: [rows.block]i64 = undefined;
+        var sparse: [rows.block]i64 = undefined;
+        var lanes: [rows.block]u32 = undefined;
+        for (0..rows.block) |i| {
+            dense[i] = keys[i * 31 % held];
+            sparse[i] = -1 - @as(i64, @intCast(i)) * step;
+            lanes[i] = @intCast(i);
+        }
+        var finder: Finder = .init(t.allocator, &index, 1, 1 << 20);
+        defer finder.deinit();
+        var hits: Hits = .{};
+        const dense_col: [1]c.Column = .{.{ .data = .{ .int = &dense } }};
+        const sparse_col: [1]c.Column = .{.{ .data = .{ .int = &sparse } }};
+
+        try finder.start(&dense_col, rows.block, 0);
+        for ([_]u8{ 1, 2, 4, 8, 16, 32, 63, 63 }) |expected| {
+            finder.find(.numbers, .of(&lanes), &hits);
+            try t.expectEqual(rows.block, hits.len);
+            try t.expectEqual(Finder.Pause{ .wait = expected, .next = expected }, finder.unhelped.get(.numbers));
+            try t.expectEqual(Finder.Pause{}, finder.unhelped.get(.keys));
+            for (0..expected) |_| {
+                finder.find(.numbers, .of(&lanes), &hits);
+                try t.expectEqual(rows.block, hits.len);
+            }
+            try t.expectEqual(Finder.Pause{ .wait = 0, .next = expected }, finder.unhelped.get(.numbers));
+        }
+
+        // A short non-dense tail leaves an active pause sequence intact.
+        try finder.start(&sparse_col, rows.block, 0);
+        finder.find(.numbers, .of(lanes[0 .. rows.block / 8 - 1]), &hits);
+        try t.expectEqual(@as(usize, 0), hits.len);
+        try t.expectEqual(Finder.Pause{ .wait = 0, .next = 63 }, finder.unhelped.get(.numbers));
+
+        // A full non-dense block resets the pause so the next dense block starts at 1.
+        finder.find(.numbers, .of(&lanes), &hits);
+        try t.expectEqual(@as(usize, 0), hits.len);
+        try t.expectEqual(Finder.Pause{ .wait = 0, .next = 0 }, finder.unhelped.get(.numbers));
+        try finder.start(&dense_col, rows.block, 0);
+        finder.find(.numbers, .of(&lanes), &hits);
+        try t.expectEqual(Finder.Pause{ .wait = 1, .next = 1 }, finder.unhelped.get(.numbers));
+    }
 }

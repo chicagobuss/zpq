@@ -329,6 +329,10 @@ pub const Regex = struct {
                             pc = to[0];
                         },
                         .save => |slot| {
+                            if (list.width == 0) {
+                                pc += 1;
+                                continue;
+                            }
                             try s.jobs.append(s.gpa, .{ .restore = .{ .slot = slot, .old = s.caps.items[slot] } });
                             s.caps.items[slot] = pos;
                             pc += 1;
@@ -341,7 +345,7 @@ pub const Regex = struct {
                             pc += 1;
                         },
                         .char, .class, .match => {
-                            @memcpy(list.capsOf(pc), s.caps.items);
+                            if (list.width != 0) @memcpy(list.capsOf(pc), s.caps.items);
                             break;
                         },
                     }
@@ -400,6 +404,7 @@ const ThreadList = struct {
 /// A matcher's working memory, reused from text to text. One per thread: a compiled `Regex` is shared read-only.
 pub const Scratch = struct {
     gpa: std.mem.Allocator,
+    dfa: ?*Dfa = null,
     visited: std.ArrayList(u64) = .empty,
     jobs: std.ArrayList(Regex.Job) = .empty,
     caps: std.ArrayList(?usize) = .empty,
@@ -459,6 +464,7 @@ pub const Scratch = struct {
     }
 
     pub fn deinit(s: *Scratch) void {
+        if (s.dfa) |d| s.gpa.destroy(d);
         s.visited.deinit(s.gpa);
         s.jobs.deinit(s.gpa);
         s.caps.deinit(s.gpa);
@@ -1140,18 +1146,122 @@ pub const Extract = struct {
     }
 };
 
+/// A tile's boolean searches share Pike transitions. Offsets into rows keep the
+/// hot loop to one dependent load per byte. Only reached states use PC storage.
+const Dfa = struct {
+    const unknown = 0xffff;
+    const accept = 0xfffe;
+    const full = 0xfffd;
+    const stride = 129;
+    rows: [256 * stride]u16 = undefined,
+    sets: [256][]const u32 = undefined,
+    pcs: [16384]u32 = undefined,
+    used: usize = 0,
+    count: usize = 0,
+    program: [*]const Inst,
+    start: u16 = unknown,
+
+    fn supports(re: *const Regex) bool {
+        if (re.prefix.len != 0 or re.insts.len > 2048) return false;
+        for (re.insts) |inst| switch (inst) {
+            .assert => return false,
+            .char => |cp| if (cp >= 128) return false,
+            else => {},
+        };
+        // All valid non-ASCII code points must agree, including case folds.
+        for (re.classes) |c| {
+            const r = c.ranges;
+            if (r.len != 0 and (r.len != 1 or r[0].lo != 128 or r[0].hi != max_cp)) return false;
+        }
+        return true;
+    }
+
+    fn step(d: *Dfa, re: *const Regex, s: *Scratch, state: u16, cp: u8) Error!u16 {
+        const list = &s.lists[0];
+        try list.init(s.gpa, re.insts.len, 0);
+        if (state != unknown) {
+            for (d.sets[state / stride]) |pc| {
+                const takes = switch (re.insts[pc]) {
+                    .char => |want| cp == want,
+                    .class => |k| re.classes[k].has(cp),
+                    else => false,
+                };
+                if (takes) try re.addThread(s, list, pc + 1, 0, "");
+            }
+        }
+        // An unanchored search starts again after every character.
+        try re.addThread(s, list, 0, 0, "");
+        if (list.contains(@intCast(re.insts.len - 1))) return accept;
+        const set = list.dense[0..list.len];
+        for (d.sets[0..d.count], 0..) |prev, i| {
+            if (std.mem.eql(u32, set, prev)) return @intCast(i * stride);
+        }
+        if (d.count == d.sets.len or d.used + set.len > d.pcs.len) return full;
+        const saved = d.pcs[d.used..][0..set.len];
+        @memcpy(saved, set);
+        d.used += set.len;
+        d.sets[d.count] = saved;
+        const offset = d.count * stride;
+        @memset(d.rows[offset..][0..stride], unknown);
+        d.count += 1;
+        return @intCast(offset);
+    }
+
+    fn find(re: *const Regex, s: *Scratch, text: []const u8) Error!?bool {
+        if (s.dfa == null) {
+            s.dfa = try s.gpa.create(Dfa);
+            s.dfa.?.* = .{ .program = re.insts.ptr };
+        }
+        const d = s.dfa.?;
+        if (d.program != re.insts.ptr) d.* = .{ .program = re.insts.ptr };
+        if (d.start == unknown) d.start = try d.step(re, s, unknown, 0);
+        if (d.start == full) return null;
+        if (d.start == accept) return true;
+        var state: u16 = 0;
+        var i: usize = 0;
+        while (i < text.len) : (i += 1) {
+            if (state == 0) {
+                while (i < text.len and text[i] < 128 and d.rows[text[i]] == 0) i += 1;
+                if (i == text.len) return false;
+            }
+            var cp = text[i];
+            if (cp >= 128) {
+                const ch = decode(text, i);
+                if (ch.cp == invalid_cp) {
+                    state = 0;
+                    continue;
+                }
+                i += ch.len - 1;
+                cp = 128;
+            }
+            const edge = &d.rows[state + cp];
+            if (edge.* == unknown) edge.* = try d.step(re, s, state, cp);
+            state = edge.*;
+            if (state == accept) return true;
+            if (state == full) {
+                d.start = full; // Retry once and stay on the general engine for this tile.
+                return null;
+            }
+        }
+        return false;
+    }
+};
+
 /// `regexp_matches(s, pattern [, options])`: whether the pattern matches anywhere in the text. The `g` option is only
 /// for `regexp_replace`.
 pub const Match = struct {
     re: Regex,
+    cache: bool,
 
     pub fn compile(arena: std.mem.Allocator, pattern: []const u8, options: []const u8) Error!Match {
         const parsed = try parseOptions(options);
         if (parsed.global) return error.InvalidRegex;
-        return .{ .re = try Regex.compile(arena, pattern, parsed.flags) };
+        const re = try Regex.compile(arena, pattern, parsed.flags);
+        return .{ .re = re, .cache = Dfa.supports(&re) };
     }
 
     pub fn apply(m: *const Match, s: *Scratch, text: []const u8) Error!bool {
+        if (m.cache) if (try Dfa.find(&m.re, s, text)) |yes| return yes;
         try s.match.resize(s.gpa, 2 * m.re.groups);
         return m.re.find(s, text, 0, s.match.items);
     }
@@ -1676,4 +1786,34 @@ test "regexp tailFacts: vector ASCII scan agrees with scalar UTF-8 and newline f
         try testing.expectEqualDeep(expected, scratch.tailFacts(text[0..len]));
         try testing.expectEqualDeep(expected, scratch.tailFacts(text[0..len]));
     }
+}
+
+test "regexp_matches caches only interchangeable characters and stops on exhaustion" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{ "(?i)k|s", "^a", "a|я", "[α-ω]", "a\\b" }) |p|
+        try testing.expect(!(try Match.compile(a, p, "")).cache);
+
+    const m = try Match.compile(a, "(foo|bar).z", "");
+    try testing.expect(m.cache);
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(gpa: std.mem.Allocator, match: Match) !void {
+            var s = Scratch.init(gpa);
+            defer s.deinit();
+            try testing.expect(!try match.apply(&s, "foo\xffz"));
+            try testing.expect(try match.apply(&s, "яbar😀z"));
+            try testing.expect(try match.apply(&s, "\xfffoo\x00z"));
+            try testing.expect(!try match.apply(&s, "bar\nz"));
+        }
+    }.run, .{m});
+
+    var s = Scratch.init(testing.allocator);
+    defer s.deinit();
+    const many = try Match.compile(a, "[ab]{300}", "");
+    const letters: [300]u8 = @splat('a');
+    try testing.expect(try many.apply(&s, &letters));
+    try testing.expectEqual(@as(u16, Dfa.full), s.dfa.?.start);
+    try testing.expect(!try many.apply(&s, letters[0..299]));
+    try testing.expect(try m.apply(&s, "fooüz"));
 }

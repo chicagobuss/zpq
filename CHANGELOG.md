@@ -2,6 +2,7 @@
 
 ## 0.7.1 — unreleased
 
+- `regexp_matches` reuses work across rows for alternatives like `ERROR|WARN`. Groups like `(?:a+)+` are accepted.
 - Joins of three or more tables can take less time and much less memory: zpq no longer holds the rows of one table that
   another table in the join is about to rule out. This includes a table joined by the same key: with a filter on `part`,
   only the rows of `partsupp` for those parts are held, whichever of the two is joined first.

@@ -2,7 +2,7 @@
 
 const std = @import("std");
 
-pub const Page = enum { zpq, query, inspect, schema, conform, fanout };
+pub const Page = enum { zpq, query, inspect, schema, conform, fanout, info };
 
 pub fn text(page: Page) []const u8 {
     return switch (page) {

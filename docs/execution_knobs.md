@@ -1,7 +1,19 @@
-# Settings from the environment
+# Execution settings
 
-zpq decides by itself how a query runs, and there is no switch that picks one way over another. What the environment can
-set is listed here. Nothing on this page changes an answer or a byte of a written file. Leave these unset in ordinary use.
+zpq decides by itself how a query runs, and there is no switch that picks one way over another. Nothing on this page
+changes an answer or a byte of a written file. Leave these unset in ordinary use.
+
+Run `zpq info` to see the machine, the defaults zpq chose and any tuning variables that are set. Run a query with
+`--profile-summary` to see what that query actually used.
+
+## Query flags
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `-j`, `--threads N` | 1 per CPU up to 16; above 16 CPUs, 1 per physical core (at least 16), capped by container quota or Lambda tier | Worker threads for one query. Lower it on a shared machine. Passing `-j N` overrides the default with any positive count |
+| `--max-memory SIZE` | 80% of free memory on Linux (capped at 75% of a cgroup v2 limit), 50% of RAM on macOS, 80% of available memory on Windows, 75% on Lambda | Memory budget for one query (for example `500MB` or `2GB`). Leave unset in a container to follow its limit |
+
+## Environment variables
 
 | Variable | Default | Meaning |
 | --- | --- | --- |

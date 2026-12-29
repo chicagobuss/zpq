@@ -1,0 +1,8 @@
+zpq info: show machine, defaults and tuning hints
+
+  zpq info
+
+Prints the version, how zpq was built, the CPUs, cores, memory and container
+limits zpq sees, the defaults a query uses (threads, memory and concurrent S3
+requests), and any non-secret tuning variables that are set. No query runs, no
+credentials are read or printed, and the exit code is 0.

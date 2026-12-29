@@ -6,6 +6,7 @@ zpq: query, join and rewrite Parquet files
   zpq schema FILE                  show the columns and their types
   zpq conform FILE                 test whether zpq can read a file
   zpq fanout [options]             run one query on many Lambda workers
+  zpq info                         show machine, defaults and tuning hints
 
 Try it:
   zpq query --query "SELECT count(*) FROM 'hits.parquet'"

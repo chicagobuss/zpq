@@ -2,7 +2,7 @@
 _zpq() {
   local cur="${COMP_WORDS[COMP_CWORD]}" prev="${COMP_WORDS[COMP_CWORD-1]}" words='' item
   if [[ $COMP_CWORD == 1 ]]; then
-    COMPREPLY=($(compgen -W 'query inspect schema conform fanout help --help --version' -- "$cur")); return
+    COMPREPLY=($(compgen -W 'query inspect schema conform fanout info help --help --version' -- "$cur")); return
   fi
   case "${COMP_WORDS[1]} $prev" in
     "inspect --format") COMPREPLY=($(compgen -W 'json' -- "$cur")); return ;;
@@ -18,7 +18,8 @@ _zpq() {
     schema) words='--help' ;;
     conform) words='--help' ;;
     fanout) words='--sql --input --aggregate --group-by --filter --order-by --limit --request --function --region --workers --concurrency --counts --endpoint --sign-endpoints --max-memory --scan-all --help' ;;
-    help) words='query inspect schema conform fanout' ;;
+    info) words='--help' ;;
+    help) words='query inspect schema conform fanout info' ;;
   esac
   if [[ "$cur" == -* || "${COMP_WORDS[1]}" == help ]]; then
     COMPREPLY=($(compgen -W "$words" -- "$cur"))

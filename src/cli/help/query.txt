@@ -60,8 +60,11 @@ How CSV is read (zpq finds out all of this by itself):
                               an error.
 
 Speed, memory and trust:
-  -j, --threads N             Use N threads. Default: one for each CPU that zpq
-                              may use. The answer doesn't depend on it.
+  -j, --threads N             Use N threads. Default: one per CPU up to 16,
+                              then one per physical core (at least 16), capped
+                              by container or Lambda limits. See `zpq info` and
+                              --profile-summary. The answer doesn't depend on
+                              it.
       --max-memory SIZE       What a query may hold in memory, such as 500MB or
                               2GB. A query that needs more ends with an error.
                               Default: 80% of what is free on Linux, half of the

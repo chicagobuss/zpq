@@ -2,6 +2,12 @@
 
 ## 0.7.1 — unreleased
 
+- Above 16 CPUs, zpq now defaults to one worker per physical core (never fewer than 16), capped by any cgroup CPU quota
+  or Lambda memory tier as before; up to 16 CPUs it still uses one worker per hardware thread. `-j N`, library and
+  service settings still accept any count. `--profile-summary` now shows the machine, worker, memory and remote request
+  choices with why each was picked and how to change it (and `used N` when a query ran fewer workers). The new `zpq info`
+  command prints the same summary without running a query.
+
 - `regexp_matches` reuses work across rows for alternatives like `ERROR|WARN`. Groups like `(?:a+)+` are accepted.
 - Joins of three or more tables can take less time and much less memory: zpq no longer holds the rows of one table that
   another table in the join is about to rule out. This includes a table joined by the same key: with a filter on `part`,

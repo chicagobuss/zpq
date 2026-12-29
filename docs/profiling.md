@@ -72,8 +72,18 @@ values are decoded, so that time is part of `decode`.
 zpq profile: 13.21 ms wall, 18 threads, 590 events
   cpu user 80.2 ms, sys 31.8 ms (8.5 cores); 14100 minor faults
   rss peak 97 MB (this run), 3 MB at start
-  0.4.0 fast x86_64-linux-gnu, 16 cpus, parallelism 16
+  0.7.1 fast x86_64-linux-gnu
+  machine  32 CPUs on 16 cores
+  workers  16 (used 3), one per core (above 16 CPUs); -j N changes it
+  memory   peak 412 MB/50.0 GB, 80% of free; --max-memory SIZE changes it
 ```
+
+If a query ran with fewer workers than it was allowed, `workers` adds `(used N)`. If it read from S3 or Azure, a
+`remote` line shows how many requests ran at once and `ZPQ_S3_IN_FLIGHT`. Change hints are omitted when you set the
+value yourself. `zpq info` prints the same `machine`, `workers`, `memory`, and `remote` lines without running a query.
+
+In `--profile-summary=json`, `meta` keeps `cpu_count` and `parallelism` and adds `physical_cores`,
+`parallelism_reason`, `memory_reason`, and (when present) `cpu_quota` and `cgroup_memory_bytes`; `workers` adds `used`.
 
 A Lambda run that started S3 connections during init adds `s3 preconnect: N connection(s) in X.XX ms`: how many had parked by the time the profile was taken, and how long init spent starting them. The handshakes run after init returns. The same two numbers are `s3_preconnect_ns` and `s3_preconnect_opened` in the JSON metadata.
 
@@ -86,7 +96,7 @@ that can miss a spike shorter than the sampling period); where there is neither,
 lifetime`). A warm process still holds memory from earlier runs, and the peak includes it; `at start` (JSON `start_rss`)
 is the resident memory when the run began, so the difference is what this run added.
 
-An aggregate or a write adds `memory ledger peak X MB of Y MB (--max-memory)` (JSON `ledger_peak`, `ledger_limit`):
+An aggregate or a write adds `memory   peak X/Y, ...` (JSON `ledger_peak`, `ledger_limit`):
 the most its memory ledger held at once, by its own count. Against `rss peak` it shows how close that count is to what
 was resident. Well above it, the query refuses or narrows before it needs to. Some way below it is expected: the
 binary, thread stacks, mapped input and what the allocator keeps back aren't in the ledger (see `--max-memory` in

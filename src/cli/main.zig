@@ -135,6 +135,20 @@ fn runMain(init: std.process.Init) !void {
         try printHelp(.zpq);
         return;
     };
+    if (std.mem.eql(u8, cmd, "info")) {
+        if (iter.next()) |arg| {
+            if (help.asked(arg)) return printHelp(.info);
+            diagnosticPrint("zpq info: takes no arguments; see `zpq info --help`\n", .{});
+            exitWith(2);
+        }
+        var aw: std.Io.Writer.Allocating = .init(gpa);
+        defer aw.deinit();
+        try writeInfo(&aw.writer, init.minimal.environ);
+        var ws: Stdout = .{};
+        try ws.writeAll(aw.written());
+        try ws.flush();
+        return;
+    }
     if (std.mem.eql(u8, cmd, "fanout")) {
         const result = @import("fanout.zig").run(init, &iter, gpa) catch |err| {
             if (err == error.BadArgs) exitWith(2);
@@ -2447,6 +2461,64 @@ test "profiling leaves query memory unbudgeted and preserves explicit overrides"
     try std.testing.expectEqual(@as(?usize, 128 << 20), explicit.memory);
     try std.testing.expectEqual(zpq.core.system.WorkerReason.explicit, explicit.meta.?.machine.worker_reason);
     try std.testing.expectEqual(zpq.core.system.MemoryReason.explicit, explicit.meta.?.machine.memory_reason);
+}
+
+fn writeInfo(w: *std.Io.Writer, env: std.process.Environ) !void {
+    const info = @import("cli_version");
+    const target = @import("builtin").target;
+    const rev = info.revision[0..@min(info.revision.len, 9)];
+    const cpu_name = if (std.mem.indexOfAny(u8, info.cpu, "+-")) |sep| info.cpu[0..sep] else info.cpu;
+    try w.print("zpq {s} ({s}) {s} {s}-{s}-{s}", .{
+        build_options.version,     rev,                     @tagName(@import("builtin").mode),
+        @tagName(target.cpu.arch), @tagName(target.os.tag), @tagName(target.abi),
+    });
+    if (cpu_name.len > 0 and cpu_name.len <= 20) try w.print(" {s}", .{cpu_name});
+    if (info.strip) try w.writeAll(" stripped");
+    try w.writeByte('\n');
+    try zpq.profile_summary.writeSetup(w, zpq.core.system.Machine.discover(env), .{
+        .remote_in_flight = zpq.io.s3.inFlight(env),
+        .remote_in_flight_env = zpq.core.system.winEnvValue(env, "ZPQ_S3_IN_FLIGHT") != null,
+    });
+    const tuning_vars = [_][]const u8{
+        "ZPQ_S3_WINDOW_KIB", "ZPQ_S3_FOOTER_PROBE",      "ZPQ_S3_PRECONNECT",
+        "ZPQ_GZIP_STD",      "ZPQ_ZSTD_SCALAR",          "ZPQ_SHARE_BLOCKS",
+        "ZPQ_HW_L2_BYTES",   "ZPQ_MAX_EXPRESSION_DEPTH", "TMPDIR",
+    };
+    var any_env = false;
+    for (tuning_vars) |name| if (zpq.core.system.winEnvValue(env, name)) |val| {
+        try w.print("{s}{s}={s}\n", .{ if (!any_env) "env      " else "         ", name, val });
+        any_env = true;
+    };
+    try w.writeAll(
+        "\nUse -j N with fewer threads on a shared machine.\n" ++
+            "Leave --max-memory unset in a container to follow its limit, or set it to cap\n" ++
+            "a query below host RAM. Run a query with --profile-summary to see actual usage.\n",
+    );
+}
+
+test "zpq info prints version, shared setup lines, safe env vars and tuning hints" {
+    var aw: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer aw.deinit();
+    const lines_env = [_:null]?[*:0]const u8{
+        "ZPQ_S3_IN_FLIGHT=16",
+        "ZPQ_GZIP_STD=1",
+        "AWS_SECRET_ACCESS_KEY=sk",
+    };
+    try writeInfo(&aw.writer, zpq.core.system.testEnv(&lines_env));
+    const text = aw.written();
+    try std.testing.expect(std.mem.startsWith(u8, text, "zpq "));
+    try std.testing.expect(std.mem.indexOf(u8, text, "\nmachine  ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "\nworkers  ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "\nmemory   ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "\nremote   16 requests at once, set with ZPQ_S3_IN_FLIGHT\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "\nenv      ZPQ_GZIP_STD=1\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "AWS_SECRET") == null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "--profile-summary") != null);
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        errdefer std.debug.print("line ({d} cols): {s}\n", .{ line.len, line });
+        try std.testing.expect(line.len <= 80);
+    }
 }
 
 test {

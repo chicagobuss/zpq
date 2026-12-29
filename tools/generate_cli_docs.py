@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 
 ROOT = Path(__file__).resolve().parents[1]
-COMMANDS = ("query", "inspect", "schema", "conform", "fanout")
+COMMANDS = ("query", "inspect", "schema", "conform", "fanout", "info")
 VALUES = {"--format": "json ndjson csv arrow parquet", "--codec": "snappy zstd gzip lz4 lz4_raw uncompressed",
           "--parquet-version": "v1 v2", "--compress-priority": "size speed", "--input-format": "auto parquet csv"}
 

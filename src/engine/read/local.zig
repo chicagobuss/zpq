@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const C = @import("../contract.zig");
 const host = @import("host.zig");
 const fs = host.Fs;
@@ -11,6 +12,8 @@ const Diag = @import("../../core/diag.zig").Diag;
 const segments = @import("cuts.zig");
 const Segment = segments.Segment;
 const tiles = @import("tiles.zig");
+const page_index = @import("pages.zig");
+const fast = @import("../../core/writer/fastpath.zig");
 const split = @import("split.zig");
 const snapshot = @import("snapshot.zig");
 const counts = @import("counts.zig");
@@ -229,10 +232,16 @@ const Worker = struct {
     /// Whether the kernel knows only of dictionaries yet, and of nothing else before one of them has left the row group.
     asks: bool = false,
     home: *Local,
+    /// Windows overlapped `ReadFile` state so scanned chunks avoid faulting into the mapping's working set.
+    win_event: ?fs.fd_t = null,
+    read_buf: std.ArrayList(u8) = .empty,
+    read_spans: []const P.Span = &.{},
+    all_read: bool = false,
 
     /// The dictionaries haven't ruled out the row group.
     fn isLeft(ctx: *anyopaque) void {
         const w: *Worker = @ptrCast(@alignCast(ctx));
+        if (comptime builtin.os.tag == .windows) w.home.coming.leaves.store(true, .monotonic);
         if (!w.asks) return;
         w.asks = false;
         const c = &w.home.coming;
@@ -278,6 +287,8 @@ const Worker = struct {
     fn letGo(w: *Worker) void {
         w.scratch.clear();
         w.tiles.close();
+        w.read_spans = &.{};
+        w.all_read = false;
         w.idle = true;
     }
     /// Whether its readers are just where `g` begins, since it has read the piece before.
@@ -302,6 +313,7 @@ const Worker = struct {
     fn release(w: *Worker) void {
         w.scratch.release();
         w.tiles.release();
+        if (comptime builtin.os.tag == .windows) w.read_buf.clearAndFree(w.home.arena.child_allocator);
         _ = w.group_arena.reset(.free_all);
     }
 };
@@ -316,6 +328,7 @@ const Local = struct {
     copies: bool,
     /// The most rows in a tile.
     rows: usize,
+    lease_bytes: usize,
     /// If it goes best first.
     visits: ?best.Visits = null,
     lent: C.Lent,
@@ -438,7 +451,70 @@ const Local = struct {
             w.from = 0;
             w.to = 0;
         }
+        if (comptime builtin.os.tag == .windows) {
+            if (w.from < w.to and !stays and p.file.backing == .mapped and !r.copies and r.plan.mode != .raw and
+                g.part == null and r.plan.first_rows == null and r.plan.wanted == null)
+            {
+                r.copyWindows(w, p.file);
+            }
+        }
         return true;
+    }
+    /// Copy chunks sure to be read via overlapped `ReadFile` on Windows so their pages stay out of the mapping's
+    /// working set (avoiding serial `UnmapViewOfFile` teardown). On any miss or refusal the mapping serves as usual.
+    fn copyWindows(r: *Local, w: *Worker, f: *const File) void {
+        w.read_spans = &.{};
+        w.all_read = false;
+        const file = f.backing.mapped;
+        const fd = file.fd orelse return;
+        if (w.group.spans.len == 0) return;
+        if (r.coming.asksFirst(w.group.spans)) return;
+        if (r.plan.which != .none and tiles.Tiles.inDictionaries(w.group, r.plan)) return;
+        const all_cols = r.coming.stays.load(.monotonic);
+        const room = @min(r.lease_bytes / @max(16 * r.workers.len, 16), 8 << 20);
+        const ga = w.group_arena.allocator();
+        var kept: std.ArrayList(P.Span) = .empty;
+        kept.ensureTotalCapacity(ga, w.group.spans.len) catch return;
+        var total: usize = 0;
+        for (w.group.spans) |span| {
+            if (!span.decides and !all_cols) continue;
+            if (r.plan.pruning == .full and hasPageIndex(w.group, r.cuts, span.start, file.bytes.len)) continue;
+            total +|= span.len;
+            if (total > room) return;
+            kept.appendAssumeCapacity(span);
+        }
+        if (total == 0) return;
+        const a = r.arena.child_allocator;
+        if (w.win_event == null) w.win_event = fs.createWinEvent() catch return;
+        if (w.read_buf.capacity < total) {
+            w.read_buf.clearAndFree(a);
+            w.read_buf.ensureTotalCapacityPrecise(a, total) catch return;
+        }
+        w.read_buf.items.len = total;
+        var pos: usize = 0;
+        for (kept.items) |span| {
+            if (span.len == 0) continue;
+            fs.preadWindows(fd, w.read_buf.items[pos..][0..span.len], span.start, w.win_event.?) catch return;
+            pos += span.len;
+        }
+        if (kept.items.len == w.group.spans.len) {
+            f.backing.intact(f.path) catch return;
+            w.all_read = true;
+        }
+        w.read_spans = kept.items;
+    }
+    fn hasPageIndex(g: P.RowGroup, cuts: []const C.Cut, start: usize, file_len: usize) bool {
+        for (cuts) |cut| {
+            if (!page_index.asks(cut)) continue;
+            const cid = cut.column.id.index();
+            if (cid >= g.rg.columns.items.len) continue;
+            const col = g.rg.columns.items[cid];
+            if (col.column_index_offset == null or col.offset_index_offset == null) continue;
+            const cm = &(col.meta_data orelse continue);
+            const range = fast.chunkRange(cm, file_len) orelse continue;
+            if (range.start == start) return true;
+        }
+        return false;
     }
     fn tellAhead(r: *Local, w: *Worker) void {
         const look = r.coming.look() orelse return;
@@ -488,7 +564,7 @@ const Local = struct {
             return null;
         }
         // This is about what was lent before, and about what is read now. Where nothing is read, the last check will do.
-        if (r.reads(w)) try file.backing.intact(file.path);
+        if (r.reads(w) and !w.all_read) try file.backing.intact(file.path);
         if (try r.valuesOf(w)) |values| {
             // Then nothing else of the row group may be read, so this is about what has been read of it.
             try file.backing.intact(file.path);
@@ -553,7 +629,7 @@ const Local = struct {
         if (w.from > 0) return w.tiles.offered;
         if (!r.mayCount(w, true)) return null;
         const bytes = w.piece.file.backing.slice();
-        const all: P.Parts = .{ .spans = &.{.{ .start = 0, .len = bytes.len }}, .bytes = bytes };
+        const all: P.Parts = .{ .spans = w.read_spans, .bytes = w.read_buf.items, .fallback = bytes };
         return w.tiles.valuesOf(&w.scratch, w.group, all, r.plan);
     }
     const least_offered = 64 << 10;
@@ -570,7 +646,7 @@ const Local = struct {
         if (!in_parts and !r.mayCount(w, r.plan.counts != .places)) return null;
         const to = if (in_parts) @min(w.to, w.offers) else w.to;
         const bytes = w.piece.file.backing.slice();
-        const all: P.Parts = .{ .spans = &.{.{ .start = 0, .len = bytes.len }}, .bytes = bytes };
+        const all: P.Parts = .{ .spans = w.read_spans, .bytes = w.read_buf.items, .fallback = bytes };
         return w.tiles.countRows(&w.scratch, w.group, all, r.plan, w.from, to, r.cuts);
     }
     fn decode(r: *Local, w: *Worker) !tiles.Step {
@@ -583,7 +659,7 @@ const Local = struct {
             },
         }
         const bytes = w.piece.file.backing.slice();
-        const all: P.Parts = .{ .spans = &.{.{ .start = 0, .len = bytes.len }}, .bytes = bytes };
+        const all: P.Parts = .{ .spans = w.read_spans, .bytes = w.read_buf.items, .fallback = bytes };
         if (r.plan.mode == .raw) {
             var orig = r.origin(w.piece.file);
             orig.next = r.nextGroup(w.piece);
@@ -845,6 +921,10 @@ const Local = struct {
         for (r.workers) |*w| {
             w.scratch.deinit();
             w.tiles.deinit();
+            if (comptime builtin.os.tag == .windows) {
+                w.read_buf.deinit(a);
+                if (w.win_event) |ev| fs.close(ev);
+            }
             w.group_arena.deinit();
         }
         for (r.files) |f| f.backing.unmap();
@@ -871,6 +951,7 @@ pub fn open(
         .arena = .init(lease.allocator),
         .cuts = cuts,
         .rows = lease.rows,
+        .lease_bytes = lease.bytes,
         .lent = lent,
     };
     errdefer Local.deinit(r);

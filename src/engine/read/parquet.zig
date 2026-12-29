@@ -56,10 +56,12 @@ fn placed(start: ?i64, len: ?i32) ?Span {
     return if (n == 0) null else .{ .start = from, .len = n };
 }
 
-/// The parts of a file that have what is wanted, one after another in `bytes`. A mapped file is one part.
+/// The parts of a file that have what is wanted, one after another in `bytes`. A mapped file is one part, or sits in
+/// `fallback` behind spans copied out of it.
 pub const Parts = struct {
     spans: []const Span,
     bytes: []const u8,
+    fallback: []const u8 = &.{},
 
     /// The bytes of the part that has `want`, and where in the file they begin.
     pub fn with(p: Parts, want: Span) !RGSrc {
@@ -69,6 +71,8 @@ pub const Parts = struct {
                 return .{ .bytes = p.bytes[at..][0..span.len], .byte_origin = span.start };
             at += span.len;
         }
+        if (want.start <= p.fallback.len and want.len <= p.fallback.len - want.start)
+            return .{ .bytes = p.fallback, .byte_origin = 0 };
         return error.BadRange;
     }
 

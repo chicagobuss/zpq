@@ -45,22 +45,27 @@ const win = struct {
     extern "kernel32" fn MapViewOfFile(w.HANDLE, u32, u32, u32, usize) callconv(.winapi) ?*anyopaque;
     extern "kernel32" fn UnmapViewOfFile(*const anyopaque) callconv(.winapi) w.BOOL;
     extern "kernel32" fn GetLastError() callconv(.winapi) u32;
+    extern "kernel32" fn CreateEventW(?*anyopaque, w.BOOL, w.BOOL, ?[*:0]const u16) callconv(.winapi) ?w.HANDLE;
+    extern "kernel32" fn GetOverlappedResult(w.HANDLE, *Overlapped, *u32, w.BOOL) callconv(.winapi) w.BOOL;
 
     fn path(s: []const u8) ![:0]u16 {
         if (s.len >= std.fs.max_path_bytes) return error.NameTooLong;
         if (std.mem.indexOfScalar(u8, s, 0) != null) return error.InvalidPath;
         return std.unicode.wtf8ToWtf16LeAllocZ(std.heap.page_allocator, s);
     }
-    fn open(s: []const u8, access: u32, disposition: u32) !fd_t {
+    fn openFlags(s: []const u8, access: u32, disposition: u32, flags: u32) !fd_t {
         const wide = try path(s);
         defer std.heap.page_allocator.free(wide);
-        const fd = CreateFileW(wide.ptr, access, 7, null, disposition, 0x80, null);
+        const fd = CreateFileW(wide.ptr, access, 7, null, disposition, flags, null);
         if (fd != w.INVALID_HANDLE_VALUE) return fd;
         return switch (GetLastError()) {
             2, 3 => error.FileNotFound,
             80, 183 => error.PathAlreadyExists,
             else => error.OpenFailed,
         };
+    }
+    fn open(s: []const u8, access: u32, disposition: u32) !fd_t {
+        return openFlags(s, access, disposition, 0x80);
     }
     fn openIdentity(s: []const u8) !fd_t {
         const wide = try path(s);
@@ -822,6 +827,7 @@ pub const Mapped = struct {
     slot: ?usize = null,
     /// Open for as long as the mapping, so `intact` asks the file that is mapped, whatever the path names by then.
     /// Null when the process's descriptors ran short (`fdsShort`): closed once mapped, as the mapping needs none.
+    /// On Windows opened with `FILE_FLAG_OVERLAPPED`, so plain `local_fs.read` must not be used on it.
     fd: ?fd_t,
     /// The file as it was mapped.
     stamp: Stamp,
@@ -1023,12 +1029,52 @@ fn statStamp(st: posix.system.Stat) Stamp {
     };
 }
 
+/// Open `path` with `FILE_FLAG_OVERLAPPED` so workers can issue concurrent positional `ReadFile` calls without
+/// serializing on the synchronous file-object lock.
+pub fn openReadOverlapped(path: []const u8) !fd_t {
+    if (std.mem.indexOfScalar(u8, path, 0) != null) return error.FileNotFound;
+    if (comptime builtin.os.tag != .windows) return openRead(path);
+    return win.openFlags(path, 0x80000000, 3, 0x40000080);
+}
+
+pub fn createWinEvent() !fd_t {
+    if (comptime builtin.os.tag != .windows) unreachable;
+    return win.CreateEventW(null, .TRUE, .FALSE, null) orelse error.OpenFailed;
+}
+
+/// Positional read on an overlapped Windows handle. Returns `error.ShortRead` if the file ended early.
+pub fn preadWindows(fd: fd_t, buf: []u8, offset: u64, event: fd_t) !void {
+    if (comptime builtin.os.tag != .windows) unreachable;
+    var done: usize = 0;
+    while (done < buf.len) {
+        const off = offset + done;
+        var ov: win.Overlapped = .{
+            .internal = 0,
+            .internal_high = 0,
+            .offset = @truncate(off),
+            .offset_high = @truncate(off >> 32),
+            .event = event,
+        };
+        const want: u32 = @intCast(@min(buf.len - done, 1 << 28));
+        var n: u32 = 0;
+        if (!win.ReadFile(fd, buf[done..].ptr, want, &n, &ov).toBool()) {
+            const err = win.GetLastError();
+            if (err == 38) return error.ShortRead; // ERROR_HANDLE_EOF
+            if (err != 997) return error.ReadFailed;
+            if (!win.GetOverlappedResult(fd, &ov, &n, .TRUE).toBool())
+                return if (win.GetLastError() == 38) error.ShortRead else error.ReadFailed;
+        }
+        if (n == 0) return error.ShortRead;
+        done += n;
+    }
+}
+
 /// Opens `path` without blocking (a FIFO would wait for a writer forever), checks it is a regular file, and maps it.
 pub fn mapFile(path: []const u8) !Mapped {
     // A request in JSON can hold such a name, but no file has it, and std ends the process for it.
     if (std.mem.indexOfScalar(u8, path, 0) != null) return error.FileNotFound;
     if (builtin.os.tag == .windows) {
-        const fd = try openRead(path);
+        const fd = try openReadOverlapped(path);
         errdefer close(fd);
         const size = try fileSize(fd);
         if (size == 0) return error.EmptyFile;
@@ -1567,4 +1613,47 @@ test "review_windows: UPDATE preserves a writer arriving immediately before repl
         removeFile(staged);
         removeFile(backup);
     }
+}
+
+test "Windows overlapped ReadFile detects truncation and in-place writes and allows replacing the path" {
+    if (comptime builtin.os.tag != .windows) return;
+    const a = testing.allocator;
+    var tmp = @import("test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    const target = try std.fmt.allocPrint(a, "{s}/overlapped.bin", .{tmp.path});
+    defer a.free(target);
+    const staged = try std.fmt.allocPrint(a, "{s}/overlapped.new", .{tmp.path});
+    defer a.free(staged);
+
+    const wfd = try createFile(target);
+    try writeAll(wfd, "0123456789abcdef");
+    close(wfd);
+
+    const rfd = try openReadOverlapped(target);
+    defer close(rfd);
+    const ev = try createWinEvent();
+    defer close(ev);
+    const before = try fdStamp(rfd);
+
+    var buf: [8]u8 = undefined;
+    try preadWindows(rfd, &buf, 4, ev);
+    try testing.expectEqualStrings("456789ab", &buf);
+
+    // Truncating the open file in place turns a read past the new end into ShortRead and changes fdStamp.
+    const trunc = try createFile(target);
+    try writeAll(trunc, "0123");
+    close(trunc);
+    try testing.expectError(error.ShortRead, preadWindows(rfd, &buf, 4, ev));
+    const after_trunc = try fdStamp(rfd);
+    try testing.expect(!std.meta.eql(before, after_trunc));
+
+    // ReplaceFileW replaces the path while an overlapped handle is open and the handle keeps reading its bytes.
+    const next = try createFile(staged);
+    try writeAll(next, "replacement-data");
+    close(next);
+    try replaceWindows(staged, target);
+    var orig: [4]u8 = undefined;
+    try preadWindows(rfd, &orig, 0, ev);
+    try testing.expectEqualStrings("0123", &orig);
+    try testing.expectEqual(after_trunc, try fdStamp(rfd));
 }

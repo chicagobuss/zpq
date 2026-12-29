@@ -7847,7 +7847,7 @@ test "fanout: groups of the workers' groups are made from those, not from the ta
         try gathered.init(&charged, .{ .text = .{ .sql = sql }, .split = "t", .program = "test" }, .{ .describe = describe }, &.{}, null);
         defer gathered.deinit();
         const attempt = gathered.plan.attempts[0];
-        try t.expectEqual(gathered.cut.group, attempt.borrowed_group.?);
+        try t.expectEqual(gathered.cut.at, attempt.borrowed.?);
         var groups: usize = 0;
         for (attempt.steps) |s| {
             try t.expect(s.op != .read);
@@ -7892,11 +7892,11 @@ test "fanout borrowed groups run HAVING, windows, order and LIMIT without readin
         defer gathered.deinit();
         const bound = gathered.cut.bound;
         try t.expect(bound.scalars.len > 0);
-        const id = gathered.cut.group;
+        const id = gathered.cut.at;
         const plan = gathered.plan;
         try t.expectEqual(1, plan.attempts.len);
         const attempt = plan.attempts[0];
-        try t.expectEqual(id, attempt.borrowed_group.?);
+        try t.expectEqual(id, attempt.borrowed.?);
         for (attempt.steps) |s| try t.expect(s.op != .read and s.op != .scalar);
         var out = std.Io.Writer.Allocating.init(a);
         var sink = json.Sink.init(bound.relations[bound.root.index()].schema, &out.writer, null);
@@ -7909,7 +7909,7 @@ test "fanout borrowed groups run HAVING, windows, order and LIMIT without readin
         host.borrowed.?.product = .{ .mergeable = .{ .view = view, .state = @ptrCast(&bound) } };
         host.borrowed.?.schema = &.{};
         try t.expectError(error.UnexpectedProduct, drive.run(host, &run, sink.sink()));
-        try gathered.finish(host.borrowed.?.product.mergeable, &out.writer);
+        try gathered.finish(host.borrowed.?.product, &out.writer);
         try t.expectEqualStrings(want, out.written());
     }
 }

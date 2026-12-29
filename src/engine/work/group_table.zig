@@ -224,7 +224,7 @@ pub const Parts = struct {
     }
 };
 
-const Place = struct { part: u32, group: u32 };
+pub const Place = struct { part: u32, group: u32 };
 
 /// A group and where it begins, to sort by that.
 const Beginning = struct {

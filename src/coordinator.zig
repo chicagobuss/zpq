@@ -1,4 +1,4 @@
-//! One contiguous share per Invoke. Only the groups, their binding and small statistics survive a reply.
+//! One contiguous share per Invoke. Only the groups or rows, their binding and small statistics survive a reply.
 const std = @import("std");
 const engine = @import("engine/query.zig");
 const partial = engine.partial;

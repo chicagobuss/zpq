@@ -26,11 +26,18 @@ and outputs. See [remote output](remote-output.md) for the write options and how
 
 ## Fanning one query out: `zpq fanout`
 
-Use `--sql` for a grouped query or an aggregate over the whole input. The coordinator splits the driving
-table into contiguous runs of row groups. Workers apply filters and compute unfinished groups. The coordinator
-combines equal keys, then runs the rest of the query, including HAVING, expressions over aggregates, windows
+Use `--sql` for a grouped query, an aggregate over the whole input or the first rows of an ORDER BY. The coordinator
+splits the driving table into contiguous runs of row groups. Workers apply filters and compute unfinished groups. The
+coordinator combines equal keys, then runs the rest of the query, including HAVING, expressions over aggregates, windows
 over the grouped result, ORDER BY and LIMIT. A small table used by a subquery below the grouping is read by
-each worker. SQL answers are an array in `agg`, including when the array contains just one row.
+each worker.
+
+For an ORDER BY with a LIMIT and no grouping, such as the nearest neighbours of an embedding, each worker sends the
+first LIMIT + OFFSET rows of its part, and the coordinator takes the first of all of those. Equal rows come in the same
+order as from a single process. Only the columns that the answer shows or sorts by are sent, so `SELECT id,
+cosine_distance(v, [...]) AS d ... ORDER BY d LIMIT 10` sends no embedding.
+
+SQL answers are an array in `agg`, including when the array contains just one row.
 
 ```sh
 zpq fanout --function zpq-worker:7 --sql "
@@ -58,13 +65,16 @@ ordered by its key, each worker can get a range of keys instead of a run of row 
 - `GROUPING SETS` where no set has all the keys of the others, such as `((g), (c))`. Others work, and so do `ROLLUP` and
   `CUBE`, but none of them with a `DISTINCT` aggregate.
 - A join of the split table with itself.
-- A query that reads another table or a subquery after the GROUP BY, for example in HAVING.
-- A query without an aggregate or a GROUP BY, or with a window, ORDER BY or LIMIT before it. `SELECT DISTINCT` works.
+- A query that reads another table or a subquery after the GROUP BY, for example in HAVING, or after the LIMIT.
+- A query that only selects rows, unless it has an ORDER BY with a LIMIT. One without the other can't be split.
+  `SELECT DISTINCT` works.
+- A window before the GROUP BY or the ORDER BY with a LIMIT.
 - A LEFT JOIN whose left side is a subquery with DISTINCT, GROUP BY, ORDER BY or LIMIT.
 - A query over CSV files.
 
 Two limits show only while the query runs. If the reply of one worker would be larger than 6 MB, the query ends with
-`AnswerTooLarge`, and more workers can help. If the coordinator runs out of memory, it ends with `ExceededMemoryBudget`,
+`AnswerTooLarge`. For groups more workers can help. For an ORDER BY only a smaller LIMIT or fewer columns do, since each
+worker may have to send LIMIT + OFFSET rows. If the coordinator runs out of memory, it ends with `ExceededMemoryBudget`,
 and a larger `--max-memory` helps.
 
 ### How the work is divided
@@ -140,7 +150,7 @@ The `max_memory` inside `request` applies to each worker.
 The summary reports `coordinator_limit_bytes` and the peak charged through the final sort as
 `coordinator_peak_bytes`. Packaging the reply follows. If the coordinator returns
 `ExceededMemoryBudget`, increase its memory. More workers can help when a worker hits
-`AnswerTooLarge`. They cannot reduce the number of distinct keys the coordinator has to keep.
+`AnswerTooLarge` with groups. They cannot reduce the number of distinct keys the coordinator has to keep.
 
 When named files store a column used by the query as different types, the coordinator discards the
 first round, prepares the files together and asks once more with a common schema and pinned versions.

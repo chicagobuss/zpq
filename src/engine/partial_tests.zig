@@ -9,6 +9,7 @@ const read = @import("read.zig");
 const Query = query.Query;
 const Programs = @import("meaning/programs.zig").Programs;
 const Settings = @import("choose.zig").Settings;
+const ledger = @import("../core/memory.zig");
 const scratch = @import("../test_scratch.zig");
 const t = std.testing;
 
@@ -111,10 +112,43 @@ test "partial: a query is cut at the first GROUP BY above the split table" {
     }
 }
 
+test "partial: rows are cut at the first ORDER BY with a LIMIT, and have no more columns than somebody needs" {
+    for ([_]struct { []const u8, []const []const u8 }{
+        .{ "SELECT * FROM t ORDER BY a LIMIT 3", &.{ "k", "a", "b", "s" } },
+        // What the order is made of is worked out by the workers, and the column that it is made of stays there.
+        .{ "SELECT k, length(s) AS n FROM t WHERE b > 1 ORDER BY n DESC LIMIT 3 OFFSET 2", &.{ "k", "n" } },
+        .{ "SELECT s FROM t ORDER BY a LIMIT 3", &.{ "s", "" } },
+        .{ "SELECT max(k) FROM (SELECT * FROM t ORDER BY a LIMIT 3)", &.{ "k", "a" } },
+        .{ "SELECT name FROM t JOIN small ON k = id ORDER BY a LIMIT 3", &.{ "name", "" } },
+        .{ "SELECT a FROM (SELECT * FROM t ORDER BY k LIMIT 9) ORDER BY b LIMIT 3", &.{ "k", "a", "b" } },
+    }) |case| {
+        const sql, const names = case;
+        errdefer std.debug.print("{s}\n", .{sql});
+        var room: Room = undefined;
+        try room.init();
+        defer room.deinit();
+        const cut = try room.bind(usual, asked(sql));
+        try t.expect(cut.ofRows());
+        try t.expectEqual(names.len, cut.schema().len);
+        for (names, cut.schema()) |name, field| if (name.len > 0) try t.expectEqualStrings(name, field.name);
+    }
+    // Both sides have to mean the same number of rows.
+    const sql = "SELECT k FROM t ORDER BY a LIMIT ";
+    try t.expect(!std.mem.eql(u8, &try printOf(usual, asked(sql ++ "3")), &try printOf(usual, asked(sql ++ "4"))));
+}
+
 test "partial: a query that can't be cut is refused with the reason" {
     for ([_][2][]const u8{
         .{ "SELECT k FROM t", "no aggregate" },
-        .{ "SELECT k FROM t ORDER BY k LIMIT 3", "no aggregate" },
+        .{ "SELECT k FROM t ORDER BY k", "no aggregate" },
+        .{ "SELECT k FROM t LIMIT 3", "no ORDER BY with a LIMIT" },
+        .{ "SELECT count(*) FROM (SELECT k FROM t ORDER BY k OFFSET 5)", "unless it is both" },
+        .{ "SELECT k, row_number() OVER (ORDER BY a) AS n FROM t ORDER BY n LIMIT 3", "a window" },
+        .{ "SELECT k FROM t UNION ALL SELECT id FROM small ORDER BY 1 LIMIT 3", "UNION" },
+        .{ "SELECT x.k FROM t x JOIN t y ON x.k = y.a ORDER BY 1 LIMIT 3", "more than once" },
+        .{ "SELECT k FROM t WHERE a < (SELECT max(b) FROM t) ORDER BY 1 LIMIT 3", "subquery" },
+        .{ "SELECT k, name FROM (SELECT k FROM t ORDER BY k LIMIT 3) JOIN small ON k = id", "reads small after the LIMIT" },
+        .{ "SELECT k + (SELECT max(id) FROM small) AS n FROM (SELECT k FROM t ORDER BY k LIMIT 3)", "subquery after the LIMIT" },
         .{ "SELECT count(*) FROM small", "doesn't read t" },
         .{ "SELECT k, count(DISTINCT a), count(DISTINCT b) FROM t GROUP BY k", "beside an aggregate of other values" },
         .{ "SELECT count(DISTINCT a), count(*) FROM t", "beside an aggregate of other values" },
@@ -316,6 +350,40 @@ const Table = struct {
         return answers;
     }
 
+    /// The answer to the whole query, by somebody who has no files and so much memory.
+    fn gathered(f: *Table, question: partial.Question, answers: []const Answer, order: []const usize, memory: usize) ![]const u8 {
+        const a = f.arena.allocator();
+        var budget: ledger.SharedBudget = .{ .limit = memory };
+        var charged: ledger.Charged = .{ .budget = &budget, .child = t.allocator };
+        const schemas: partial.Schemas = try .of(a, answers[order[0]].bytes);
+        var gather: query.Gather = undefined;
+        try gather.init(&charged, question, schemas.catalog(), &.{}, null);
+        defer gather.deinit();
+        var merger: partial.Merger = undefined;
+        try merger.init(.{ .allocator = charged.allocator(), .bytes = memory }, &gather.cut, question.program);
+        defer merger.deinit();
+        for (order) |i| {
+            const bytes = try t.allocator.dupe(u8, answers[i].bytes);
+            defer t.allocator.free(bytes);
+            merger.add(&answers[i].share, bytes) catch |err| return charged.refusal(err);
+            @memset(bytes, 0xaa);
+        }
+        var out: std.Io.Writer.Allocating = .init(a);
+        try gather.finish(try merger.finish(), &out.writer);
+        return out.written();
+    }
+    /// The same answer from one program that has all of the files.
+    fn wanted(f: *Table, which: []const u8, sql: []const u8) ![]const u8 {
+        const a = f.arena.allocator();
+        var q: Query = undefined;
+        try q.init(t.allocator, try f.over(sql, try std.fmt.allocPrint(a, "'{s}'", .{which})), .{ .workers = 2 }, null, null);
+        defer q.deinit();
+        var out: std.Io.Writer.Allocating = .init(a);
+        var sink = query.json.Sink.initShape(q.schema(), q.shape(), &out.writer, null);
+        _ = try q.run(t.allocator, sink.sink());
+        return out.written();
+    }
+
     /// What the answers come to, for somebody without files.
     fn merged(f: *Table, question: partial.Question, answers: []const Answer, order: []const usize) ![]const u8 {
         const a = f.arena.allocator();
@@ -335,8 +403,8 @@ const Table = struct {
             }
             try merger.add(&answers[i].share, bytes);
         }
-        const groups = try merger.finish();
-        const lines = try a.dupe(c.Field, cut.groups());
+        const groups = (try merger.finish()).mergeable;
+        const lines = try a.dupe(c.Field, cut.schema());
         for (lines, cut.bound.relations[cut.bound.root.index()].schema) |*field, said| field.name = said.name;
         var out: std.Io.Writer.Allocating = .init(a);
         var lines_sink = query.jsonl.Sink.init(lines, &out.writer, null);
@@ -409,6 +477,103 @@ test "partial: groups from several programs are those of one, in the same order,
     }
 }
 
+test "partial: the best rows from several programs are those of one, and equal ones stay in the order of the input" {
+    var table: Table = undefined;
+    try table.init(everything);
+    defer table.deinit();
+    for ([_][]const u8{
+        "SELECT * FROM $ ORDER BY u LIMIT 10",
+        // Hardly any row differs in what they are sorted by, or none does.
+        "SELECT u, s FROM $ ORDER BY yes, day LIMIT 700 OFFSET 30",
+        "SELECT u, k FROM $ ORDER BY k NULLS FIRST LIMIT 1500",
+        "SELECT u, k FROM $ ORDER BY k DESC NULLS LAST LIMIT 9 OFFSET 990",
+        "SELECT u FROM $ ORDER BY day LIMIT 5000",
+        // Two rows that are the same are two rows.
+        "SELECT yes, day FROM $ ORDER BY yes DESC LIMIT 40",
+        "SELECT u AS k, k AS u FROM $ ORDER BY k % 10, s DESC LIMIT 20",
+        "SELECT text, d + u AS e FROM $ WHERE u % 13 < 9 ORDER BY length(text) DESC, money LIMIT 25",
+        "SELECT far, small FROM $ ORDER BY far DESC, small LIMIT 33",
+        // Fewer rows than wanted, or none.
+        "SELECT * FROM $ WHERE u % 97 = 3 ORDER BY d DESC LIMIT 4000",
+        "SELECT * FROM $ WHERE u < 0 ORDER BY d LIMIT 7",
+        "SELECT u FROM $ ORDER BY s LIMIT 0",
+        "SELECT u FROM $ ORDER BY s LIMIT 5 OFFSET 1000000",
+        // More comes after them.
+        "SELECT k, count(*) AS n, min(s) AS a FROM (SELECT * FROM $ ORDER BY s LIMIT 300) GROUP BY k",
+        "SELECT u, row_number() OVER (ORDER BY u) AS n, sum(u) OVER () AS a FROM (SELECT * FROM $ ORDER BY s, yes LIMIT 50) ORDER BY n DESC LIMIT 6",
+        "WITH b AS (SELECT u, k FROM $ ORDER BY day LIMIT 60) SELECT x.u, y.k FROM b x JOIN b y ON x.u = y.u WHERE x.k > 5",
+        "SELECT name, count(*) AS n, max(s) AS a FROM (SELECT s, name FROM $ JOIN # ON u % 500 = id ORDER BY day LIMIT 200) GROUP BY name ORDER BY n DESC LIMIT 4",
+        // The other table is larger than the files that some workers have, and rows have several partners.
+        "SELECT u, name, w FROM $ JOIN # ON u % 500 = id ORDER BY day LIMIT 200",
+        "SELECT u, w FROM # JOIN $ ON id = u % 500 WHERE u % 3 = 1 ORDER BY k DESC LIMIT 100 OFFSET 7",
+        "SELECT u, name FROM $ LEFT JOIN # ON w = u ORDER BY name NULLS FIRST LIMIT 90",
+        "SELECT * FROM $ WHERE u IN (SELECT w FROM #) ORDER BY yes, k LIMIT 45",
+        "SELECT u, s FROM $ WHERE u > (SELECT max(id) FROM #) AND NOT EXISTS (SELECT 1 FROM # WHERE w = u) ORDER BY day LIMIT 45",
+        "SELECT u, x.w FROM $ JOIN # x ON x.id = u % 500 AND CAST(CASE WHEN u % 8 < 3 THEN '1' ELSE 'bad' END AS INT) = x.w % 8 JOIN (SELECT id FROM # WHERE w < 0) y ON y.id = u % 7 ORDER BY day LIMIT 5",
+    }) |sql| {
+        errdefer std.debug.print("{s}\n", .{sql});
+        const want = try table.wanted(table.all, sql);
+        for ([_][]const []const usize{ &.{&.{ 0, 1, 2, 3, 4 }}, &.{ &.{0}, &.{ 1, 2 }, &.{3}, &.{4} } }, [_][]const usize{ &.{0}, &.{ 2, 0, 3, 1 } }) |shares, order| {
+            const question = try table.prepared(asked(try table.over(sql, "t")), shares);
+            for ([_]Settings{ .{ .workers = 1 }, .{ .workers = 3, .all_workers = true }, .{ .workers = 2, .scan_all = true } }) |settings|
+                try t.expectEqualStrings(want, try table.gathered(question, try table.answered(question, shares, settings), order, 64 << 20));
+        }
+    }
+}
+
+test "partial: the best rows of a file's row groups, also if there are more workers than row groups or one finds nothing" {
+    var table: Table = undefined;
+    try table.init("u");
+    defer table.deinit();
+    const lists = "ci/fixtures/parquet/embedding_ties.parquet"; // 4 row groups, each distance many times
+    for ([_][2][]const u8{
+        .{ "ci/fixtures/parquet/census_topk.parquet", "SELECT * FROM $ ORDER BY u % 5 LIMIT 40 OFFSET 3" },
+        // All of these stand in one row group.
+        .{ "ci/fixtures/parquet/full_match.parquet", "SELECT * FROM $ WHERE n > 1500 ORDER BY n % 3 LIMIT 12" },
+        .{ "ci/fixtures/parquet/struct_fields.parquet", "SELECT q.s, q.a FROM $ q ORDER BY q.x DESC LIMIT 7" },
+        .{ lists, "SELECT id, cosine_distance(v, [1, 2, 0, 1]) AS d FROM $ ORDER BY d LIMIT 10" },
+        .{ lists, "SELECT id, v, title FROM $ WHERE id % 4 <> 1 ORDER BY cosine_distance(v, [1, 2, 0, 1]) DESC NULLS FIRST LIMIT 20 OFFSET 2" },
+    }) |case| {
+        const file, const sql = case;
+        errdefer std.debug.print("{s}\n", .{sql});
+        const question = asked(try table.over(sql, "t"));
+        const want = try table.wanted(file, sql);
+        for ([_]u32{ 1, 3, 11 }) |of| {
+            const a = table.arena.allocator();
+            const shares = try a.alloc([]const read.Piece, of);
+            const order = try a.alloc(usize, of);
+            for (shares, order, 0..) |*share, *place, i| {
+                const at: u32 = @intCast(i);
+                share.* = try a.dupe(read.Piece, &.{.{ .path = file, .span = .{ .start = at, .end = at + 1, .of = of } }});
+                place.* = of - 1 - i;
+            }
+            const answers = try table.answeredBy(question, shares, .{ .workers = 2 });
+            try t.expectEqualStrings(want, try table.gathered(question, answers, order, 64 << 20));
+        }
+    }
+}
+
+test "partial: rows that take too much room are refused, by the worker and by whoever puts them together" {
+    var table: Table = undefined;
+    try table.init(everything);
+    defer table.deinit();
+    const shares: []const []const usize = &.{ &.{0}, &.{ 1, 2 }, &.{ 3, 4 } };
+    const question = asked("SELECT * FROM t ORDER BY day LIMIT 2000");
+    const answers = try table.answered(question, shares, .{ .workers = 1 });
+    // The limit counts the rows of all shares, not only those of the answer.
+    try t.expectError(error.ExceededMemoryBudget, table.gathered(question, answers, &.{ 0, 1, 2 }, 512 << 10));
+    _ = try table.gathered(question, answers, &.{ 0, 1, 2 }, 64 << 20);
+
+    const files: []const read.Piece = &.{.{ .path = table.paths[0] }};
+    const share: partial.Share = .{ .round = @splat(0), .files = files };
+    var diag: Diag = .{};
+    var q: Query = undefined;
+    try q.initSource(t.allocator, .{ .part = .{ .question = question, .files = files } }, null, .{ .workers = 2 }, null, &diag);
+    defer q.deinit();
+    try t.expectError(error.AnswerTooLarge, partial.answer(&q, t.allocator, &share, question.program, 10_000, false));
+    try t.expect(std.mem.indexOf(u8, diag.detail.refused.get(), "rows take more than the 10000 bytes") != null);
+}
+
 test "partial: a sum may leave the range of its type in a share, but not in the end" {
     var table: Table = undefined;
     // Two rows of the first file and one of the next.
@@ -472,29 +637,34 @@ test "partial: an answer that got damaged is an error, whatever is wrong with it
     var table: Table = undefined;
     try table.init("s, u % 9 AS k, CAST(u AS DOUBLE) AS d");
     defer table.deinit();
+    for ([_][]const u8{
+        "SELECT k, max(s) AS m, sum(d) AS a, arg_min(s, d) AS b, count(*) AS n FROM t GROUP BY k",
+        "SELECT CASE WHEN k > 3 THEN s END AS m, k, d, CASE WHEN k = 2 THEN TRUE END AS yes, CAST(k AS DECIMAL(30, 2)) AS w FROM t ORDER BY d LIMIT 9",
+    }) |sql| try damaged(&table, asked(sql));
+}
+fn damaged(table: *Table, question: partial.Question) !void {
     const a = table.arena.allocator();
-    const question = asked("SELECT k, max(s) AS m, sum(d) AS a, arg_min(s, d) AS b, count(*) AS n FROM t GROUP BY k");
     const own = try table.answered(question, &.{&.{0}}, .{ .workers = 1 });
     const bytes = own[0].bytes;
     for ([_]usize{ 0, 7, 8, 15, 16, bytes.len / 2, bytes.len - 1 }) |len|
-        try t.expectError(error.DamagedGroups, table.merged(question, &.{.{ .share = own[0].share, .bytes = bytes[0..len] }}, &.{0}));
+        try t.expectError(error.DamagedGroups, table.gathered(question, &.{.{ .share = own[0].share, .bytes = bytes[0..len] }}, &.{0}, 64 << 20));
     const wrong = try a.dupe(u8, bytes);
     // The first Zstd frame follows the decoded and compressed lengths. Even with a
     // recomputed checksum an impossible decoded size must fail before allocation.
     const frame = std.mem.indexOf(u8, bytes, "\x28\xb5\x2f\xfd") orelse return error.MissingFrame;
     std.mem.writeInt(u64, wrong[frame - 16 ..][0..8], std.math.maxInt(u64), .little);
     std.mem.writeInt(u64, wrong[bytes.len - 8 ..][0..8], std.hash.XxHash64.hash(0, wrong[0 .. bytes.len - 8]), .little);
-    try t.expectError(error.DamagedGroups, table.merged(question, &.{.{ .share = own[0].share, .bytes = wrong }}, &.{0}));
+    try t.expectError(error.DamagedGroups, table.gathered(question, &.{.{ .share = own[0].share, .bytes = wrong }}, &.{0}, 64 << 20));
     @memcpy(wrong, bytes);
     for (0..bytes.len) |at| {
         wrong[at] ^= 0xff;
         defer wrong[at] = bytes[at];
-        try t.expectError(error.DamagedGroups, table.merged(question, &.{.{ .share = own[0].share, .bytes = wrong }}, &.{0}));
+        try t.expectError(error.DamagedGroups, table.gathered(question, &.{.{ .share = own[0].share, .bytes = wrong }}, &.{0}, 64 << 20));
         if (at >= bytes.len - 8) continue;
         // With a sum that fits it may even be groups, but never leads out of the bytes.
         std.mem.writeInt(u64, wrong[bytes.len - 8 ..][0..8], std.hash.XxHash64.hash(0, wrong[0 .. bytes.len - 8]), .little);
         defer @memcpy(wrong[bytes.len - 8 ..], bytes[bytes.len - 8 ..]);
-        _ = table.merged(question, &.{.{ .share = own[0].share, .bytes = wrong }}, &.{0}) catch {};
+        _ = table.gathered(question, &.{.{ .share = own[0].share, .bytes = wrong }}, &.{0}, 64 << 20) catch {};
     }
 }
 
@@ -751,7 +921,7 @@ test "partial: a worker needn't care for what is made of the groups" {
         try merger.init(.{ .allocator = t.allocator, .bytes = 1 << 30 }, &cut, question.program);
         defer merger.deinit();
         try merger.add(&share, bytes);
-        try t.expectEqual(6, (try merger.finish()).view.len);
+        try t.expectEqual(6, (try merger.finish()).mergeable.view.len);
     }
 }
 

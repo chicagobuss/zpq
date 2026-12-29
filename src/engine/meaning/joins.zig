@@ -37,13 +37,18 @@ pub fn ordered(arena: std.mem.Allocator, programs: *Programs, bound: c.Bound) !c
 }
 
 /// What can be switched off: see `choose.Settings`.
-pub const Without = struct { one_form: bool = false, largest_read: bool = false };
+pub const Without = struct {
+    one_form: bool = false,
+    largest_read: bool = false,
+    /// See `orderedFrom`.
+    first: ?c.SourceId = null,
+};
 
 pub fn orderedWith(arena: std.mem.Allocator, programs: *Programs, bound: c.Bound, without: Without) !c.Bound {
     const needs_pairs = needsPairs(programs, bound);
     var out = try quickest(arena, programs, bound, without, needs_pairs);
     if (!needs_pairs) return out;
-    const form: Form = .{ .largest_read = without.largest_read, .has_other = true, .on_pairs = true };
+    const form: Form = .{ .largest_read = without.largest_read, .has_other = true, .on_pairs = true, .first = without.first };
     const other = (try arranged(arena, programs, bound, form)).?;
     const added = try beside(arena, out, try bind.narrowed(arena, programs, other));
     out.relations = added.relations;
@@ -75,7 +80,7 @@ fn needsPairs(programs: *const Programs, bound: c.Bound) bool {
 /// Without the form for keys that fail. If there will be one, the usual form is `needed` in any case: the quicker one may
 /// not go by the same footers.
 fn quickest(arena: std.mem.Allocator, programs: *Programs, bound: c.Bound, without: Without, needed: bool) !c.Bound {
-    const own = try arranged(arena, programs, bound, .{ .largest_read = without.largest_read, .has_other = needed });
+    const own = try arranged(arena, programs, bound, .{ .largest_read = without.largest_read, .has_other = needed, .first = without.first });
     const usual = if (own) |out| try bind.narrowed(arena, programs, out) else bound;
     if (without.one_form) return usual;
     const other = try last_rows.of(arena, programs, if (own) |*out| out else &bound) orelse return usual;
@@ -94,7 +99,7 @@ pub fn beginsWith(bound: *const c.Bound, relation: c.RelationId, first: c.Source
     var at = bound.relations[relation.index()];
     while (true) switch (at.does) {
         .source => |source| return source.id == first,
-        .rows, .join => at = bound.relations[at.inputs[0].index()],
+        .rows, .join, .sort => at = bound.relations[at.inputs[0].index()],
         else => return false,
     };
 }

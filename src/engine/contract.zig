@@ -371,8 +371,8 @@ pub const Plan = struct {
     aside: usize = 0,
 };
 pub const Attempt = struct {
-    /// Step zero already holds the sealed groups of this relation. The caller owns them through the last phase.
-    borrowed_group: ?RelationId = null,
+    /// Step zero already holds the sealed groups or rows of this relation. The caller owns them through the last phase.
+    borrowed: ?RelationId = null,
     steps: []const Step, // dependency order
     phases: []const Phase,
     workers: usize,

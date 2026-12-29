@@ -41,8 +41,11 @@ pub const File = struct {
     pub fn open(a: A, name: []const u8) !File {
         const path = try std.fmt.allocPrint(a, "ci/fixtures/parquet/{s}", .{name});
         const src = try read.describe(null, a, t.allocator, null, path);
+        const meta = try @import("footer_tools.zig").whole(a, path);
         var columns: std.ArrayList(C.ReadSlot) = .empty;
         for (src.schema, 0..) |_, id| {
+            // What the tiles are compared with (`wholeColumn`) has one value per row.
+            if (meta.storedLevels(.of(id))) |its| if (its.max_rep > 0) continue;
             for (src.unsupported) |u| {
                 if (u.column.index() == id) break;
             } else try columns.append(a, .of(id));
@@ -52,7 +55,7 @@ pub const File = struct {
             .name = name,
             .bytes = bytes,
             .all = .{.{ .start = 0, .len = bytes.len }},
-            .meta = try @import("footer_tools.zig").whole(a, path),
+            .meta = meta,
             .columns = columns.items,
         };
     }

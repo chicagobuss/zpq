@@ -1,5 +1,6 @@
 //! A query that many programs answer together. Each worker groups the rows of its share of one table, and sends its
-//! groups before they are finished. Whoever asked them puts the groups together and does the rest.
+//! groups before they are finished. Whoever asked them puts the groups together and does the rest. Of an ORDER BY with
+//! a LIMIT each sends the best rows of its share, and whoever asked them takes the best of those.
 //!
 //! Both sides bind the same question by themselves and cut it here, in the same place. That goes by the text and the
 //! schemas alone, never by what a file says of its rows: each worker has other files, and whoever asked has none.
@@ -20,6 +21,7 @@ const read = @import("read.zig");
 const sent = @import("work/sent.zig");
 const wire = @import("work/wire.zig");
 const block = @import("work/rows.zig").block;
+const nextBlock = @import("work/rows.zig").nextBlock;
 const Query = @import("query.zig").Query;
 
 pub const Text = asked.Text;
@@ -43,12 +45,13 @@ pub const Question = struct {
 /// Where the query is cut in two, and what goes from one side to the other.
 pub const Cut = struct {
     bound: c.Bound,
-    /// What the workers do is all that this grouping is made of, up to its groups before they are finished. The rest is
-    /// done once, and reads nothing but them.
-    group: c.RelationId,
+    /// What the workers do is all that this is made of. The rest is done once, and reads nothing but what they send:
+    /// of a grouping its groups before they are finished, and of a sort as many of its first rows as the LIMIT and the
+    /// OFFSET take. A row that a share leaves out has that many of its own before it, so nobody misses it.
+    at: c.RelationId,
     /// The table that is split. It is read in one place.
     split: c.SourceId,
-    /// What each group keeps, and how each call is read from that.
+    /// What each group keeps, and how each call is read from that. Rows have neither.
     totals: []const c.Total,
     answers: []const c.Answer,
     /// By source: what the text calls it, and whether that is the split table.
@@ -58,12 +61,19 @@ pub const Cut = struct {
 
     pub const Table = struct { name: []const u8, is_split: bool };
 
-    pub fn grouping(cut: *const Cut) c.Grouping {
-        return cut.bound.relations[cut.group.index()].does.group;
+    pub fn ofRows(cut: *const Cut) bool {
+        return cut.bound.relations[cut.at.index()].does == .sort;
     }
-    /// The columns that groups consist of: their keys, then the answer to each call.
-    pub fn groups(cut: *const Cut) c.Schema {
-        return cut.bound.relations[cut.group.index()].schema;
+    pub fn grouping(cut: *const Cut) c.Grouping {
+        return cut.bound.relations[cut.at.index()].does.group;
+    }
+    /// The columns of what is sent. Those of groups are their keys, then the answer to each call.
+    pub fn schema(cut: *const Cut) c.Schema {
+        return cut.bound.relations[cut.at.index()].schema;
+    }
+    /// What whoever asked begins with. Rows are put in order once more, and equal ones stay as the shares are numbered.
+    pub fn begins(cut: *const Cut) c.RelationId {
+        return if (cut.ofRows()) cut.bound.relations[cut.at.index()].inputs[0] else cut.at;
     }
 };
 
@@ -88,8 +98,17 @@ pub fn bindParsed(arena: std.mem.Allocator, programs: *Programs, catalog: bind_.
     // Whether the shorter form may be used depends on the files.
     bound.quicker = null;
     const place = try find(arena, programs, &bound, &tables);
-    const relation = bound.relations[place.group.index()];
-    const plan = try choose.groupPlan(arena, programs, relation.does.group, bound.relations[relation.inputs[0].index()].schema, .general);
+    const named = try arena.alloc(Cut.Table, bound.sources.len);
+    for (named, bound.sources) |*table, source| table.* = tables.of(source);
+    var cut: Cut = .{ .tables = named, .bound = bound, .at = place.at, .split = place.split, .totals = &.{}, .answers = &.{}, .fingerprint = undefined };
+    if (!cut.ofRows()) try totalsOf(arena, programs, &cut);
+    cut.fingerprint = fingerprint(programs, &cut, question);
+    return cut;
+}
+
+fn totalsOf(arena: std.mem.Allocator, programs: *Programs, cut: *Cut) !void {
+    const relation = cut.bound.relations[cut.at.index()];
+    const plan = try choose.groupPlan(arena, programs, relation.does.group, cut.bound.relations[relation.inputs[0].index()].schema, .general);
     for (plan.totals) |total| {
         if (total.distinct != null) return refuse(programs, "a DISTINCT aggregate can't be split among workers if it has a FILTER or stands beside an aggregate of other values", .{});
         switch (total.keep) {
@@ -99,11 +118,8 @@ pub fn bindParsed(arena: std.mem.Allocator, programs: *Programs, catalog: bind_.
                 return refuse(programs, "this aggregate can't be split among workers", .{}),
         }
     }
-    const named = try arena.alloc(Cut.Table, bound.sources.len);
-    for (named, bound.sources) |*table, source| table.* = tables.of(source);
-    var cut: Cut = .{ .tables = named, .bound = bound, .group = place.group, .split = place.split, .totals = plan.totals, .answers = plan.answers, .fingerprint = undefined };
-    cut.fingerprint = fingerprint(programs, &cut, question);
-    return cut;
+    cut.totals = plan.totals;
+    cut.answers = plan.answers;
 }
 
 /// The catalog, but with each column of the split table as one that may be NULL: one worker's files may say that it
@@ -146,10 +162,19 @@ const Tables = struct {
     }
 };
 
-const Place = struct { group: c.RelationId, split: c.SourceId };
+const Place = struct { at: c.RelationId, split: c.SourceId };
 
-/// The first grouping above the split table, if nothing in between needs all of its rows at once, and nothing after it
-/// needs more than its groups.
+/// Whether shares of its input can be put together without all of the rows.
+fn cutsAt(relation: c.Bound.Relation) bool {
+    return switch (relation.does) {
+        .group => true,
+        .sort => |sort| sort.keys.len > 0 and sort.limit != null,
+        else => false,
+    };
+}
+
+/// The first grouping or ORDER BY with a LIMIT above the split table, if nothing in between needs all of its rows at
+/// once, and nothing after it needs more than what it comes to.
 fn find(arena: std.mem.Allocator, programs: *Programs, bound: *const c.Bound, tables: *const Tables) !Place {
     const split = remote_url.stripQuery(tables.split);
     const all = bound.relations;
@@ -165,13 +190,13 @@ fn find(arena: std.mem.Allocator, programs: *Programs, bound: *const c.Bound, ta
     if (!of_split[root]) return refuse(programs, "the query doesn't read {s}, the table to split among workers", .{split});
     const used = try reached(arena, all, root, null);
     for (all, of_split, used) |relation, is, counts| {
-        if (counts and is and relation.does == .group) break;
-    } else return refuse(programs, "{s} can't be split among workers, because the query has no aggregate and no GROUP BY", .{split});
+        if (counts and is and cutsAt(relation)) break;
+    } else return refuse(programs, "{s} can't be split among workers, because the query has no aggregate, no GROUP BY and no ORDER BY with a LIMIT", .{split});
 
     // Inputs come before what is made of them, so this goes up from the table.
     var source: ?c.SourceId = null;
     var here: usize = 0;
-    const group = for (all, of_split, used, 0..) |relation, is, counts, i| {
+    const at = for (all, of_split, used, 0..) |relation, is, counts, i| {
         if (!counts or !is) continue;
         if (relation.does == .source) {
             if (source != null) return twice(programs, split);
@@ -186,26 +211,28 @@ fn find(arena: std.mem.Allocator, programs: *Programs, bound: *const c.Bound, ta
                 .join => |join| if (side == 1 and join.kind != .inner)
                     return refuse(programs, "{s} can't be split among workers, because it is what another table's rows are looked up in", .{split}),
                 .window => return refuse(programs, "{s} can't be split among workers, because a window needs all of its rows", .{split}),
-                .sort => return refuse(programs, "{s} can't be split among workers, because an ORDER BY or LIMIT before the GROUP BY needs all of its rows", .{split}),
+                .sort => if (!cutsAt(relation))
+                    return refuse(programs, "{s} can't be split among workers, because an ORDER BY or LIMIT before the GROUP BY needs all of its rows, unless it is both", .{split}),
                 .union_all => return refuse(programs, "{s} can't be split among workers, because a UNION puts its rows together with others", .{split}),
             }
         }
         here = i;
-        if (relation.does == .group) break i;
+        if (cutsAt(relation)) break i;
     } else unreachable;
 
-    const above = try reached(arena, all, root, group);
-    for (all, above, 0..) |relation, counts, i| if (counts and i != group) {
+    const last = if (all[at].does == .group) "GROUP BY" else "LIMIT";
+    const above = try reached(arena, all, root, at);
+    for (all, above, 0..) |relation, counts, i| if (counts and i != at) {
         if (relation.does == .source) {
             const name = remote_url.stripQuery(bound.sources[relation.does.source.id.index()].name);
             if (of_split[i]) return twice(programs, split);
-            return refuse(programs, "the query can't be split among workers, because it reads {s} after the GROUP BY", .{name});
+            return refuse(programs, "the query can't be split among workers, because it reads {s} after the {s}", .{ name, last });
         }
         var uses: Uses = .{ .programs = programs };
         try Programs.forEachRelationProgram(.visit, {}, relation.does, &uses);
-        if (uses.scalar) return refuse(programs, "the query can't be split among workers, because it uses a subquery after the GROUP BY", .{});
+        if (uses.scalar) return refuse(programs, "the query can't be split among workers, because it uses a subquery after the {s}", .{last});
     };
-    return .{ .group = .of(group), .split = source.? };
+    return .{ .at = .of(at), .split = source.? };
 }
 
 /// What the relation `root` is made of, itself included. What `leaf` is made of doesn't count.
@@ -247,8 +274,12 @@ fn fingerprint(programs: *const Programs, cut: *const Cut, question: Question) [
         mix(&h, relation.does.source.id == cut.split);
         mix(&h, relation.schema);
     };
-    mix(&h, cut.grouping().calls.len);
-    mix(&h, cut.groups());
+    if (cut.ofRows()) {
+        const sort = cut.bound.relations[cut.at.index()].does.sort;
+        mix(&h, sort.limit);
+        mix(&h, sort.offset);
+    } else mix(&h, cut.grouping().calls.len);
+    mix(&h, cut.schema());
     for (cut.totals) |total| {
         mix(&h, total.keep);
         mix(&h, total.distinct);
@@ -411,16 +442,16 @@ pub fn noCsv(programs: *const Programs) error{CannotSplit} {
 
 /// Whether the split table is joined with others.
 pub fn joins(cut: *const Cut) bool {
-    return for (cut.bound.relations[0..cut.group.index()]) |relation| {
+    return for (cut.bound.relations[0..cut.at.index()]) |relation| {
         if (relation.does == .join) break true;
     } else false;
 }
 
-/// Groups are numbered by where they begin, and of rows that are as good as each other the first wins. The workers go by
-/// the split table for that, so one program has to do the same. The cut's sources know what is in all of the files.
+/// Groups are numbered by where they begin, and of rows that are as good as each other the first wins or comes first.
+/// The workers go by the split table for that, so one program has to do the same. The cut's sources know what is in all of the files.
 pub fn checkOrder(arena: std.mem.Allocator, programs: *Programs, cut: *const Cut) !void {
     var own = cut.bound;
-    own.root = cut.group;
+    own.root = cut.at;
     own.shape = null;
     own.quicker = null;
     own = try joining.orderedAlone(arena, programs, own);
@@ -428,17 +459,25 @@ pub fn checkOrder(arena: std.mem.Allocator, programs: *Programs, cut: *const Cut
         return refuse(programs, "the query can't be split among workers by this table, because its joins begin with another one that is larger", .{});
 }
 
-/// The query of a worker, from its cut on. It ends with the groups, and reads the split table in its order, so that the
-/// groups of one share all begin before those of the next, or in the same order in each.
-pub fn worked(arena: std.mem.Allocator, programs: *Programs, cut: *const Cut, bound: c.Bound) !c.Bound {
+/// The query of a worker, from its cut on. It ends with the groups or the best rows, and reads the split table in its
+/// order, so that the groups of one share all begin before those of the next, or in the same order in each.
+pub fn worked(arena: std.mem.Allocator, programs: *Programs, cut: *const Cut, bound: c.Bound, one_form: bool) !c.Bound {
     var own = bound;
-    own.root = cut.group;
+    own.root = cut.at;
     own.shape = null;
     own.quicker = null;
-    own = try joining.orderedFrom(arena, programs, own, cut.split);
+    if (cut.ofRows()) {
+        const relations = try arena.dupe(c.Bound.Relation, own.relations);
+        const sort = &relations[cut.at.index()].does.sort;
+        sort.limit = sort.limit.? +| sort.offset;
+        sort.offset = 0;
+        own.relations = relations;
+        own = try joining.orderedWith(arena, programs, own, .{ .one_form = one_form, .largest_read = true, .first = cut.split });
+    } else own = try joining.orderedFrom(arena, programs, own, cut.split);
     const root = own.relations[own.root.index()];
-    if (!joining.beginsWith(&own, root.inputs[0], cut.split))
+    if (!joining.beginsWith(&own, if (cut.ofRows()) own.root else root.inputs[0], cut.split))
         return refuse(programs, "the query can't be split among workers, because its joins have to begin with another table", .{});
+    if (cut.ofRows()) return own;
     // The joins may have moved every column. What each call is read from must be the same all the same.
     const plan = try choose.groupPlan(arena, programs, root.does.group, own.relations[root.inputs[0].index()].schema, .general);
     const same = plan.totals.len == cut.totals.len and plan.answers.len == cut.answers.len and
@@ -451,7 +490,7 @@ pub fn worked(arena: std.mem.Allocator, programs: *Programs, cut: *const Cut, bo
     return own;
 }
 
-/// Run the query of a worker and write down its groups. `most`: bytes that the answer may take.
+/// Run the query of a worker and write down its groups or rows. `most`: bytes that the answer may take.
 pub fn answer(q: *const Query, allocator: std.mem.Allocator, share: *const Share, program: []const u8, most: usize, timed: bool) !struct { []u8, c.Run } {
     var taker = Taker.init(q, allocator, share, program, most);
     defer taker.deinit();
@@ -466,6 +505,7 @@ pub const Taker = struct {
     share: *const Share,
     program: []const u8,
     most: usize,
+    lease: c.Lease = undefined,
 
     pub fn init(q: *const Query, allocator: std.mem.Allocator, share: *const Share, program: []const u8, most: usize) Taker {
         return .{ .q = q, .out = .{ .a = allocator }, .share = share, .program = program, .most = most };
@@ -480,16 +520,15 @@ pub const Taker = struct {
     }
 
     pub fn sink(t: *Taker) c.Sink {
-        return .{ .ctx = t, .mode = .staged, .begin = begin, .groups = groups, .write = write, .commit = commit, .abort = abort };
+        const take = if (t.q.cut.?.ofRows()) null else &groups;
+        return .{ .ctx = t, .mode = .staged, .begin = begin, .groups = take, .write = write, .commit = commit, .abort = abort };
     }
 
-    fn begin(ctx: *anyopaque, _: c.Lease) !void {
+    fn begin(ctx: *anyopaque, lease: c.Lease) !void {
         const t: *Taker = @ptrCast(@alignCast(ctx));
-        t.out.bytes.clearRetainingCapacity();
-    }
-    fn groups(ctx: *anyopaque, given: c.MergeableGroups, lease: c.Lease) !void {
-        const t: *Taker = @ptrCast(@alignCast(ctx));
+        t.lease = lease;
         const out = &t.out;
+        out.bytes.clearRetainingCapacity();
         const cut = &t.q.cut.?;
         var arena: std.heap.ArenaAllocator = .init(lease.allocator);
         defer arena.deinit();
@@ -511,8 +550,9 @@ pub const Taker = struct {
             }
         }
         try out.raw(&cut.fingerprint);
-        _ = arena.reset(.retain_capacity);
-
+    }
+    fn groups(ctx: *anyopaque, given: c.MergeableGroups, lease: c.Lease) !void {
+        const t: *Taker = @ptrCast(@alignCast(ctx));
         var some: wire.Out = .{ .a = lease.allocator };
         defer some.bytes.deinit(lease.allocator);
         var from: usize = 0;
@@ -523,26 +563,44 @@ pub const Taker = struct {
                 try sent.write(&some, .of(given), from, n);
                 from += n;
             }
-            const small = try compression.compress(a, some.bytes.items, .ZSTD);
-            try out.word(some.bytes.items.len);
-            try out.text(small);
-            _ = arena.reset(.retain_capacity);
-            if (out.bytes.items.len > t.most) return t.tooLarge();
+            try t.piece(some.bytes.items);
         }
-        try out.word(0);
-        try out.word(std.hash.XxHash64.hash(0, out.bytes.items));
-        if (out.bytes.items.len > t.most) return t.tooLarge();
+    }
+    /// The rows of one share, in their order.
+    fn write(ctx: *anyopaque, offer: c.Offer) !void {
+        const t: *Taker = @ptrCast(@alignCast(ctx));
+        if (offer != .tile or !t.q.cut.?.ofRows()) return error.UnexpectedProduct;
+        var some: wire.Out = .{ .a = t.lease.allocator };
+        defer some.bytes.deinit(some.a);
+        var from: usize = 0;
+        var lanes: [block]u32 = undefined;
+        while (nextBlock(offer.tile, &from, &lanes)) |these| {
+            some.bytes.clearRetainingCapacity();
+            try sent.writeRows(&some, t.q.cut.?.schema(), offer.tile.columns, these.each);
+            try t.piece(some.bytes.items);
+        }
+    }
+    fn piece(t: *Taker, bytes: []const u8) !void {
+        var arena: std.heap.ArenaAllocator = .init(t.lease.allocator);
+        defer arena.deinit();
+        try t.out.word(bytes.len);
+        try t.out.text(try compression.compress(arena.allocator(), bytes, .ZSTD));
+        if (t.out.bytes.items.len > t.most) return t.tooLarge();
     }
     fn tooLarge(t: *const Taker) error{AnswerTooLarge} {
-        Diag.refuse(t.q.programs.diag, "a worker's groups take more than the {d} bytes that its answer may have", .{t.most});
+        const what = if (t.q.cut.?.ofRows()) "rows" else "groups";
+        Diag.refuse(t.q.programs.diag, "a worker's {s} take more than the {d} bytes that its answer may have", .{ what, t.most });
         return error.AnswerTooLarge;
     }
-    fn write(_: *anyopaque, _: c.Offer) !void {
-        return error.UnexpectedProduct;
+    fn commit(ctx: *anyopaque) !void {
+        const t: *Taker = @ptrCast(@alignCast(ctx));
+        try t.out.word(0);
+        try t.out.word(std.hash.XxHash64.hash(0, t.out.bytes.items));
+        if (t.out.bytes.items.len > t.most) return t.tooLarge();
     }
-    fn commit(_: *anyopaque) !void {}
     fn abort(ctx: *anyopaque) void {
-        begin(ctx, undefined) catch unreachable;
+        const t: *Taker = @ptrCast(@alignCast(ctx));
+        t.out.bytes.clearRetainingCapacity();
     }
 };
 
@@ -618,14 +676,18 @@ pub const Schemas = struct {
     }
 };
 
-/// Puts the groups of all shares together, one answer after the other, in whatever order they come. It keeps nothing of
-/// an answer's bytes. After SplitTypesDiffer only check may be used. Other errors end the round.
+/// Puts the groups or rows of all shares together, one answer after the other, in whatever order they come. It keeps
+/// nothing of an answer's bytes. After SplitTypesDiffer only check may be used. Other errors end the round.
 pub const Merger = struct {
     lease: c.Lease,
     cut: *const Cut,
     program: []const u8,
     arena: std.heap.ArenaAllocator,
-    merged: sent.Merged,
+    merged: union(enum) {
+        groups: sent.Merged,
+        /// Each says as its segment whose it is, and those of one share stand in their order.
+        rows: std.ArrayList(c.Tile),
+    },
     /// By share: whether it is in.
     came: []bool = &.{},
     /// File lists of replicas at preparation, borrowed for the round.
@@ -637,11 +699,13 @@ pub const Merger = struct {
 
     /// It has to stay where it is. `cut` stays with it.
     pub fn init(m: *Merger, lease: c.Lease, cut: *const Cut, program: []const u8) !void {
-        m.* = .{ .lease = lease, .cut = cut, .program = program, .arena = .init(lease.allocator), .merged = undefined };
-        try m.merged.init(lease.allocator, cut.groups(), cut.grouping().keys.len, cut.totals, cut.answers);
+        m.* = .{ .lease = lease, .cut = cut, .program = program, .arena = .init(lease.allocator), .merged = .{ .rows = .empty } };
+        if (cut.ofRows()) return;
+        m.merged = .{ .groups = undefined };
+        try m.merged.groups.init(lease.allocator, cut.schema(), cut.grouping().keys.len, cut.totals, cut.answers);
     }
     pub fn deinit(m: *Merger) void {
-        m.merged.deinit();
+        if (m.merged == .groups) m.merged.groups.deinit();
         m.arena.deinit();
     }
 
@@ -690,7 +754,14 @@ pub const Merger = struct {
             if (len > m.lease.bytes) return error.ExceededMemoryBudget;
             const decoded = try compression.decompress(m.lease.allocator, small, .ZSTD, len);
             defer m.lease.allocator.free(decoded);
-            try m.merged.add(share.index, decoded);
+            switch (m.merged) {
+                .groups => |*groups| try groups.add(share.index, decoded),
+                .rows => |*tiles| {
+                    var room: std.heap.ArenaAllocator = .init(m.lease.allocator);
+                    defer room.deinit();
+                    try sent.readRows(m.arena.allocator(), tiles, room.allocator(), m.cut.schema(), share.index, decoded);
+                },
+            }
         }
         if (opened.in.left.len != 0) return error.DamagedGroups;
     }
@@ -754,10 +825,20 @@ pub const Merger = struct {
     }
 
     /// Every share is in. The groups are complete, each is there once, and they are numbered as one program would have
-    /// them that has all of the input. They stay until `deinit`.
-    pub fn finish(m: *Merger) !c.MergeableGroups {
+    /// them that has all of the input. Rows stand as they do there, but for those that a share has left out. All of it
+    /// stays until `deinit`.
+    pub fn finish(m: *Merger) !c.Product {
         if (m.came.len == 0 or std.mem.indexOfScalar(bool, m.came, false) != null) return error.ShareMissing;
-        return m.merged.finish();
+        switch (m.merged) {
+            .groups => |*groups| return .{ .mergeable = try groups.finish() },
+            .rows => |tiles| {
+                std.mem.sort(c.Tile, tiles.items, {}, earlier);
+                return .{ .rows = .{ .tiles = tiles.items } };
+            },
+        }
+    }
+    fn earlier(_: void, one: c.Tile, other: c.Tile) bool {
+        return one.segment < other.segment;
     }
 };
 

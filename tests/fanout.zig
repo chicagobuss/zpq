@@ -1606,6 +1606,29 @@ test "fanout SQL uses one grouping and runs the rest after all shares arrive" {
     }
 }
 
+test "fanout SQL takes the first rows of an ORDER BY from those of each share, with equal ones in the order of the input" {
+    var fixture: Fixture = undefined;
+    try fixture.start();
+    defer fixture.stop();
+    const from = " FROM '" ++ grouped ++ "' f ";
+    const dim = "(SELECT DISTINCT n FROM '" ++ full ++ "') d ON f.i = d.n ";
+    const near = "cosine_distance(v, [1, 2, 0, 1])";
+    const vectors = " FROM 'ci/fixtures/parquet/embedding_ties.parquet' ";
+    for ([_]struct { []const u8, ?usize }{
+        .{ "SELECT *" ++ from ++ "ORDER BY k LIMIT 9", null },
+        .{ "SELECT i, x" ++ from ++ "ORDER BY k DESC, x LIMIT 5 OFFSET 11", null },
+        .{ "SELECT i" ++ from ++ "WHERE i = 17 ORDER BY x LIMIT 5", null },
+        .{ "SELECT k, count(*) AS n FROM (SELECT *" ++ from ++ "ORDER BY x, k LIMIT 20) GROUP BY k", null },
+        .{ "SELECT f.i, d.n" ++ from ++ "LEFT JOIN " ++ dim ++ "ORDER BY f.k LIMIT 12", 24 },
+        .{ "SELECT id, " ++ near ++ " AS d" ++ vectors ++ "ORDER BY d LIMIT 10", null },
+        .{ "SELECT v, title" ++ vectors ++ "WHERE id % 4 <> 1 ORDER BY " ++ near ++ " DESC NULLS FIRST LIMIT 10", null },
+    }) |case| {
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        try compareSql(arena.allocator(), &fixture, case[0], &.{ 1, 8, 128 }, case[1]);
+    }
+}
+
 /// The two TPC-H tests read files too large for the repository: a lineitem of 128 row groups and a region.
 fn noLineitem() error{SkipZigTest} {
     return zpq.test_skip.skipNeeding(.named_file, "ZPQ_FANOUT_LINEITEM and ZPQ_FANOUT_REGION");

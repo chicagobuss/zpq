@@ -162,9 +162,8 @@ const Check = struct {
     fn run(v: *Check) Error!void {
         for (v.attempt.steps, 0..) |step, i| {
             v.reader = .of(i);
-            if (i == 0) if (v.attempt.borrowed_group) |relation| {
-                if (step.relation != relation or step.op != .group or step.op.group.purpose != .regroup or step.inputs.len != 0)
-                    return error.WrongProduct;
+            if (i == 0) if (v.attempt.borrowed) |relation| {
+                if (step.relation != relation or step.inputs.len != 0 or !holdsBorrowed(step.op)) return error.WrongProduct;
                 // Its programs and their scalar inputs belong to the workers.
                 continue;
             };
@@ -172,7 +171,7 @@ const Check = struct {
             if (step.op != .scalar) try v.references(step.op);
         }
         for (v.attempt.phases, 0..) |phase, at| {
-            if (v.attempt.borrowed_group != null and phase.into.index() == 0) return error.WrongProduct;
+            if (v.attempt.borrowed != null and phase.into.index() == 0) return error.WrongProduct;
             try v.inputs(at, phase.into);
             for (phase.arms) |arm| {
                 try v.stream(at, phase, arm);
@@ -182,6 +181,14 @@ const Check = struct {
                 }
             }
         }
+    }
+
+    fn holdsBorrowed(op: c.Step.Op) bool {
+        return switch (op) {
+            .group => |group| group.purpose == .regroup,
+            .sort => |sort| sort.keys.len == 0 and sort.limit == null and sort.offset == 0,
+            else => false,
+        };
     }
 
     fn stream(v: *Check, at: usize, phase: c.Phase, one: c.Arm) Error!void {
@@ -210,7 +217,7 @@ const Check = struct {
             try v.live(at, one.read);
         }
         for (one.steps) |id| {
-            if (v.attempt.borrowed_group != null and id.index() == 0) return error.WrongProduct;
+            if (v.attempt.borrowed != null and id.index() == 0) return error.WrongProduct;
             try v.inputs(at, id);
         }
     }
@@ -222,7 +229,7 @@ const Check = struct {
 
     fn live(v: *Check, at: usize, input: c.StepId) Error!void {
         v.producer = input.index();
-        if (input.index() != 0 or v.attempt.borrowed_group == null) for (v.attempt.phases[0..at]) |phase| {
+        if (input.index() != 0 or v.attempt.borrowed == null) for (v.attempt.phases[0..at]) |phase| {
             if (phase.into == input) break;
         } else return error.NotSealed;
         // Release looks through the entire suffix. If it sees this use immediately before the
@@ -733,9 +740,9 @@ test "engine plan borrows only step zero and never produces it" {
     var attempt = attemptOf(&steps, &.{.{ .into = .of(2), .arms = &.{.{ .read = .of(0), .steps = &.{} }} }});
     var v: Check = .{ .attempt = &attempt, .programs = &p };
     try t.expectError(error.NotSealed, v.run());
-    attempt.borrowed_group = .of(1);
+    attempt.borrowed = .of(1);
     try t.expectError(error.WrongProduct, v.run());
-    attempt.borrowed_group = .of(0);
+    attempt.borrowed = .of(0);
     try v.run();
     attempt.phases = &.{.{ .into = .of(2), .arms = &.{.{ .read = .of(1), .steps = &.{} }} }};
     try t.expectError(error.NotSealed, v.run());

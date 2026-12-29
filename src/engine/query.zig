@@ -255,7 +255,7 @@ pub const Query = struct {
             q.bound = q.cut.?.bound;
             for (q.bound.sources) |one| if (read.isCsv(one)) return partial.noCsv(&q.programs);
             if (source.part.question.settled == null and partial.joins(&q.cut.?)) return error.NotPrepared;
-            chosen.sends = true;
+            chosen.sends = !q.cut.?.ofRows();
         } else q.bound = try bind.bindNode(arena, &q.programs, files.catalog(), query.root, query.column_set, settings.copies);
         parse_span.end(.parse_query, profile.args(.{}));
         const plan_span = profile.Span.begin(prof);
@@ -265,7 +265,7 @@ pub const Query = struct {
         if (settings.timed) q.open_ns += since(learning);
         if (trusted) q.bound = try told.answered(arena, &q.programs, q.bound);
         // Before `ordered`, which takes a join's key from either table. In a file it has the type of the one it is asked of.
-        const last = if (q.cut) |cut| cut.group else q.bound.root;
+        const last = if (q.cut) |cut| cut.at else q.bound.root;
         const sources = try arena.alloc([]const parquet.Element, q.bound.relations[last.index()].schema.len);
         // An ID in a file says which column of its table that is. So the answer has those of one table, or none, and a
         // column of groups, like a maximum, isn't the table's column any more.
@@ -283,7 +283,7 @@ pub const Query = struct {
             };
         }
         // Whoever wants all rows read compares that with the ordinary way to answer.
-        q.bound = if (q.cut) |*cut| try partial.worked(arena, &q.programs, cut, q.bound) else try joins.orderedWith(arena, &q.programs, q.bound, .{
+        q.bound = if (q.cut) |*cut| try partial.worked(arena, &q.programs, cut, q.bound, chosen.one_form or chosen.scan_all) else try joins.orderedWith(arena, &q.programs, q.bound, .{
             .one_form = chosen.one_form or chosen.scan_all,
             .largest_read = chosen.largest_read or chosen.scan_all,
         });
@@ -1499,7 +1499,7 @@ test "fanout split name follows the driving input past joins, scalar subqueries 
     }
 }
 
-/// Owns the binding of the merged groups until the tail's last row. It has no reader transport.
+/// Owns the binding of the merged groups or rows until the tail's last row. It has no reader transport.
 pub const Gather = struct {
     charged: *ledger.Charged,
     arena: std.heap.ArenaAllocator,
@@ -1538,8 +1538,8 @@ pub const Gather = struct {
         g.cut = try partial.bind(a, &g.programs, catalog, question);
         if (orders.len != 0) try g.orderBy(orders, limit);
         const bound = &g.cut.bound;
-        bound.* = try joins.orderedAfter(a, &g.programs, bound.*, g.cut.group);
-        g.plan = try choose.afterGroup(a, bound, &g.programs, g.cut.group, charged.budget.limit);
+        bound.* = try joins.orderedAfter(a, &g.programs, bound.*, g.cut.begins());
+        g.plan = try choose.afterCut(a, bound, &g.programs, g.cut.begins(), charged.budget.limit);
         g.schema = try Query.answerOf(a, bound, &g.programs, &g.plan);
     }
 
@@ -1576,7 +1576,7 @@ pub const Gather = struct {
         g.arena.deinit();
     }
 
-    pub fn finish(g: *Gather, groups: c.MergeableGroups, writer: *std.Io.Writer) !void {
+    pub fn finish(g: *Gather, merged: c.Product, writer: *std.Io.Writer) !void {
         const bound = &g.cut.bound;
         var sink = json.Sink.initShape(g.schema, bound.shape, writer, null);
         var run: c.Run = .{ .plan = &g.plan };
@@ -1585,7 +1585,7 @@ pub const Gather = struct {
             .held = g.charged.budget.used.load(.monotonic),
             .open = noRead,
             .start = work.start,
-            .borrowed = .{ .schema = bound.relations[g.cut.group.index()].schema, .product = .{ .mergeable = groups } },
+            .borrowed = .{ .schema = bound.relations[g.cut.begins().index()].schema, .product = merged },
         }, &run, sink.sink());
     }
 

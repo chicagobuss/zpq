@@ -66,7 +66,7 @@ test "the parts of a query that workers answer make its answer" {
             try t.expect(reply.partial_version == 1 and reply.files_in == 1 and reply.bytes_in > 0);
         }
         try t.expectEqual(8000, rows);
-        const groups = try merger.finish();
+        const groups = (try merger.finish()).mergeable;
         const tile = try groups.view.gather(groups.view.ctx, &.{ 0, 1, 2 }, .{ .allocator = a, .bytes = 1 << 30 });
         try t.expectEqual(3, groups.view.len);
         const want = try w.ask("{\"sql\":\"SELECT u % 3 AS k, count(*) AS n, sum(u) AS a FROM '" ++ file ++ "' WHERE u > 300000000000 GROUP BY 1\"}");

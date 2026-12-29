@@ -308,12 +308,17 @@ const RunningAttempt = struct {
         @memset(a.running, null);
         a.products = try a.arena.alloc(?c.Product, a.spec.steps.len);
         @memset(a.products, null);
-        if (a.spec.borrowed_group) |id| {
+        if (a.spec.borrowed) |id| {
             const input = a.host.borrowed orelse return error.ProductMissing;
             if (a.spec.steps.len == 0 or id.index() >= a.query.plan.bound.relations.len) return error.UnexpectedProduct;
             const step = a.spec.steps[0];
             const rel = a.query.plan.bound.relations[id.index()];
-            if (input.product != .mergeable or step.op != .group or step.op.group.purpose != .regroup or step.relation != id or rel.does != .group or
+            const suits = switch (step.op) {
+                .group => |group| group.purpose == .regroup and rel.does == .group and input.product == .mergeable,
+                .sort => input.product == .rows,
+                else => false,
+            };
+            if (!suits or step.relation != id or
                 step.inputs.len != 0 or step.schema.ptr != rel.schema.ptr or step.schema.len != rel.schema.len or
                 input.schema.ptr != rel.schema.ptr or input.schema.len != rel.schema.len) return error.UnexpectedProduct;
             for (a.spec.phases) |phase| {

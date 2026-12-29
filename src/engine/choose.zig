@@ -99,15 +99,15 @@ pub fn choose(arena: std.mem.Allocator, bound: *const c.Bound, programs: *Progra
     return planFrom(arena, bound, programs, settings, null);
 }
 
-/// Start at the groups sealed by the merger. All reads and scalar subqueries below them ran on the workers.
-pub fn afterGroup(
+/// Start at the groups or rows sealed by the merger. All reads and scalar subqueries below them ran on the workers.
+pub fn afterCut(
     arena: std.mem.Allocator,
     bound: *const c.Bound,
     programs: *Programs,
-    group: c.RelationId,
+    cut: c.RelationId,
     memory: usize,
 ) !c.Plan {
-    return planFrom(arena, bound, programs, .{ .memory = memory }, group);
+    return planFrom(arena, bound, programs, .{ .memory = memory }, cut);
 }
 
 fn planFrom(
@@ -893,16 +893,13 @@ const Planner = struct {
         if (p.borrowed) |id| {
             if (id.index() >= p.bound.relations.len) return error.UnexpectedProduct;
             const rel = p.relationAt(id);
-            if (rel.does != .group or rel.inputs.len != 1) return error.UnexpectedProduct;
-            var group = try grouped(p.arena, p.programs, rel.does.group, p.relationAt(rel.inputs[0]).schema, .general);
-            group.purpose = .regroup;
             // The worker's programs may refer to scalars that are deliberately absent here.
-            try p.steps.append(p.arena, .{
-                .relation = id,
-                .inputs = &.{},
-                .schema = rel.schema,
-                .op = .{ .group = group },
-            });
+            const op: c.Step.Op = if (rel.does != .group) .{ .sort = .{} } else group: {
+                var group = try grouped(p.arena, p.programs, rel.does.group, p.relationAt(rel.inputs[0]).schema, .general);
+                group.purpose = .regroup;
+                break :group .{ .group = group };
+            };
+            try p.steps.append(p.arena, .{ .relation = id, .inputs = &.{}, .schema = rel.schema, .op = op });
             p.sealed[id.index()] = .of(0);
         } else for (p.scalars, 0..) |sc, i| {
             const from = try p.arms(sc.relation);
@@ -938,7 +935,7 @@ const Planner = struct {
             if (std.mem.indexOfScalar(c.StepId, p.read_again.items, arm_.read) != null) try p.leaveOut(arm_, one.into);
         };
         return .{
-            .borrowed_group = p.borrowed,
+            .borrowed = p.borrowed,
             .steps = p.steps.items,
             .phases = p.phases.items,
             .workers = p.workers,
@@ -2227,7 +2224,8 @@ const Planner = struct {
         var id = id_;
         var slot = slot_;
         var joined = false;
-        while (true) {
+        // What others have made has no column of a file that could be read here.
+        while (p.borrowed != id) {
             const relation = p.relationAt(id);
             switch (relation.does) {
                 .source => |source| return .{ .{ .relation = id, .slot = source.columns[slot] }, joined },
@@ -2250,6 +2248,7 @@ const Planner = struct {
                 else => return null,
             }
         }
+        return null;
     }
 
     /// Rows of relation `id` that can't meet these demands are of no use to anyone. Tell the reads they come from, and

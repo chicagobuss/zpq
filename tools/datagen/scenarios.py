@@ -166,6 +166,19 @@ def census(out_dir):
     print(f"wrote {dict_fixture}")
 
 
+def embedding_ties(out_dir):
+    """Short vectors, some of them NULL, each at the same distance as several others in every row group."""
+    n = 60
+    v = [None if i % 13 == 7 else [float(i % 5), 1.0, float(i * 7 % 3), 0.5] for i in range(n)]
+    path = out_dir / "embedding_ties.parquet"
+    pq.write_table(pa.table({
+        "id": pa.array(range(n), pa.int64()),
+        "title": pa.array([f"title {i % 9}" for i in range(n)]),
+        "v": pa.array(v, pa.list_(pa.float32())),
+    }), path, row_group_size=15, compression="zstd")
+    print(path)
+
+
 def count_certificate(out_dir):
     """Clustered integer COUNT keys with NULLs, ties and late out-of-range secondary values."""
     rows = 32768

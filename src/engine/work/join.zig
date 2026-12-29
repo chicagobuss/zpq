@@ -701,7 +701,7 @@ const ProbeStore = struct {
                     const own: *Worker = @ptrCast(@alignCast(ctx));
                     const from = own.store;
                     if (from.fault) |err| return if (std.mem.allEqual(u64, keep_, 0)) {} else err;
-                    return own.finder.keepThere(keys, len, segment, keep_, &own.lane_room, &own.hits);
+                    return own.finder.filter(true, keys, len, segment, keep_, &own.lane_room, &own.hits);
                 }
             };
             return .{ .ctx = w, .ask = Of.ask };

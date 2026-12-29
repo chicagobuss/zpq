@@ -10,7 +10,6 @@ const Finder = @import("join_find.zig").Finder;
 const Hits = @import("join_find.zig").Hits;
 const KeyIndex = @import("key_index.zig").KeyIndex;
 const Scratch = @import("../../core/scratch.zig").Scratch;
-const mark = @import("../shapes.zig").mark;
 const Allocator = std.mem.Allocator;
 
 /// One for every lane of a tile.
@@ -111,23 +110,16 @@ pub const Asking = struct {
     pub fn ask(a: *Asking, keys: []const C.Column, len: usize, segment: u64, keep: []u64) !void {
         std.debug.assert(keep.len == (len + 63) / 64);
         if (a.fault) |err| return if (std.mem.allEqual(u64, keep, 0)) {} else err;
-        if (a.when == .there) return a.finder.keepThere(keys, len, segment, keep, &a.room, &a.hits);
-        if (a.index.rows == 0) return; // Nothing is in an empty list, not even a NULL.
-        if (a.when == .not_in) {
+        if (a.when == .there) return a.finder.filter(true, keys, len, segment, keep, &a.room, &a.hits);
+        // Nothing is in an empty list, not even a NULL.
+        if (a.when == .not_in and a.index.rows > 0) {
             // Nobody can say what isn't in a list that has a NULL.
             if (a.index.hasNull()) return @memset(keep, 0);
             if (keys[0].valid.len > 0) for (keep, keys[0].valid[0..keep.len]) |*word, valid| {
                 word.* &= valid;
             };
         }
-        try a.finder.start(keys, len, segment);
-        const asked: C.Tile = .{ .columns = keys, .len = len, .keep = keep };
-        var from: usize = 0;
-        while (R.nextBlock(asked, &from, &a.room)) |lanes| {
-            mark(.join_passes_on, lanes.each.len);
-            a.finder.find(.keys, lanes, &a.hits);
-            for (a.hits.lanes[0..a.hits.len]) |lane| keep[lane >> 6] &= ~(@as(u64, 1) << @truncate(lane));
-        }
+        try a.finder.filter(false, keys, len, segment, keep, &a.room, &a.hits);
     }
 };
 

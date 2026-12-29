@@ -153,9 +153,10 @@ pub const Finder = struct {
         return if (hits.len == 0) null else .of(hits.lanes[0..hits.len]);
     }
 
-    /// Of the rows in `keep` only those stay whose key is there.
-    pub fn keepThere(
+    /// Keep the hits, or take them out.
+    pub fn filter(
         f: *Finder,
+        comptime keep_hits: bool,
         keys: []const c.Column,
         len: usize,
         segment: u64,
@@ -163,16 +164,16 @@ pub const Finder = struct {
         room: *[rows.block]u32,
         hits: *Hits,
     ) !void {
-        if (f.index.rows == 0) return @memset(keep, 0);
+        if (f.index.rows == 0) return if (keep_hits) @memset(keep, 0) else {};
         try f.start(keys, len, segment);
         const asked: c.Tile = .{ .columns = keys, .len = len, .keep = keep };
         var from: usize = 0;
         while (rows.nextBlock(asked, &from, room)) |lanes| {
             mark(.join_passes_on, lanes.each.len);
             f.find(.keys, lanes, hits);
-            // `nextBlock` leaves out none that is kept, and never comes back to one.
-            clear(keep, lanes.each[0], lanes.each[lanes.each.len - 1]);
-            for (hits.lanes[0..hits.len]) |lane| keep[lane >> 6] |= @as(u64, 1) << @truncate(lane);
+            // Each hit comes once, and its bit is set unless we clear the block first.
+            if (keep_hits) clear(keep, lanes.each[0], lanes.each[lanes.each.len - 1]);
+            for (hits.lanes[0..hits.len]) |lane| keep[lane >> 6] ^= @as(u64, 1) << @truncate(lane);
         }
     }
 

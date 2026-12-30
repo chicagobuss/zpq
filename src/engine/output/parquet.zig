@@ -42,6 +42,7 @@ pub const Element = schema.SchemaElement;
 pub const Layout = struct {
     /// The root `schema`, and then what is in it, each group before its own.
     elements: []const schema.SchemaElement,
+    notes: []const u8 = "",
     /// Its columns, in order.
     leaves: []const Leaf,
     /// Plain copies coalesce consecutive small source row groups; filtered queries retain source grouping
@@ -804,7 +805,7 @@ pub const ParquetSink = struct {
             };
             var tw = thrift.Writer.init(footer_buf_arena.allocator());
             defer tw.deinit();
-            try fmd.write(&tw);
+            try fmd.writeWithNotes(&tw, if (self.layout) |lay| lay.notes else "");
             var len_le: [4]u8 = undefined;
             std.mem.writeInt(u32, &len_le, std.math.cast(u32, tw.bytes().len) orelse return error.TooLarge, .little);
             try self.emitBytesKind(tw.bytes(), .footer_write);

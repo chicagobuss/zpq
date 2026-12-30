@@ -109,8 +109,9 @@ pub const Footer = struct {
         len: usize,
         columns: []const u32,
         span: Span,
+        keep_notes: bool,
     ) !Footer {
-        return of(a, described, try .read(a, brief, bytes, len, columns, span));
+        return of(a, described, try Kept.read(a, brief, bytes, len, columns, span, keep_notes));
     }
 
     /// What stays of `kept` lives in `a` already.
@@ -276,7 +277,7 @@ pub fn forOpen(
     };
     const ids = try wanted(a, plan, cuts, described);
     if (seen) |f| if (f.footer) |footer| if (footer.has(ids)) return footer;
-    var footer: Footer = try .read(a, brief, described, try bytes, len, ids, if (seen) |f| f.span else .all);
+    var footer: Footer = try .read(a, brief, described, try bytes, len, ids, if (seen) |f| f.span else .all, false);
     footer.kept.trusted = trusted;
     return footer;
 }
@@ -342,6 +343,7 @@ pub const Kept = struct {
     bloom: []const bool,
     /// The same for what their dictionaries take as they are stored. Null if a chunk has none.
     dictionaries: []const ?u64,
+    notes: ?[]const u8 = null,
     created_by: ?[]const u8,
     column_orders: ?[]const i16,
     /// `C.Source.trusted`.
@@ -350,7 +352,7 @@ pub const Kept = struct {
     /// Read `bytes`, the footer of a file of `len` bytes, without its trailer. What stays comes from `a`, also the
     /// copies of entries, so `bytes` may go. A row group is parsed in memory from `brief`, which gets all of it back.
     /// Those outside of `span` are only checked.
-    pub fn read(a: A, brief: A, bytes: []const u8, len: usize, columns: []const u32, span: Span) !Kept {
+    pub fn read(a: A, brief: A, bytes: []const u8, len: usize, columns: []const u32, span: Span, notes: bool) !Kept {
         var file_arena: std.heap.ArenaAllocator = .init(brief);
         defer file_arena.deinit();
         const file = file_arena.allocator();
@@ -400,6 +402,7 @@ pub const Kept = struct {
             .stored = pass.stored,
             .bloom = pass.bloom,
             .dictionaries = pass.dictionaries,
+            .notes = if (notes) try @import("notes.zig").retain(a, brief, &meta) else null,
             .created_by = if (meta.created_by) |by| try a.dupe(u8, by) else null,
             .column_orders = if (meta.column_orders) |orders| try a.dupe(i16, orders.items) else null,
         };
@@ -710,7 +713,7 @@ const footerOf = metadata.footerOf;
 
 fn expectSame(a: A, footer: []const u8, which: enum { all, even, none }) !bool {
     const whole = metadata.openFooter(a, footer) catch |err| {
-        const got = Kept.read(a, t.allocator, footer, 1 << 40, &.{}, .all);
+        const got = Kept.read(a, t.allocator, footer, 1 << 40, &.{}, .all, false);
         if (err == error.OutOfMemory) return err;
         try t.expectError(err, got);
         return false;
@@ -721,7 +724,7 @@ fn expectSame(a: A, footer: []const u8, which: enum { all, even, none }) !bool {
     }
     // A copy that goes at once: nothing kept may point into it.
     const brief = try t.allocator.dupe(u8, footer);
-    const kept = Kept.read(a, t.allocator, brief, 1 << 40, ids.items, .all) catch |err| {
+    const kept = Kept.read(a, t.allocator, brief, 1 << 40, ids.items, .all, false) catch |err| {
         t.allocator.free(brief);
         return err;
     };
@@ -877,7 +880,7 @@ test "engine read: a damaged footer is refused with the columns nobody reads" {
         if (harm == .encrypted) footer = try std.mem.concat(a, u8, &.{ footer[0 .. footer.len - 1], secret });
         const want = if (metadata.openFooter(a, footer)) |_| return error.TestUnexpectedResult else |err| err;
         for ([_][]const u32{ &.{}, &.{0} }) |columns| {
-            try t.expectError(want, Kept.read(a, t.allocator, footer, 1 << 40, columns, .all));
+            try t.expectError(want, Kept.read(a, t.allocator, footer, 1 << 40, columns, .all, false));
         }
     }
 }
@@ -890,7 +893,7 @@ test "engine read: a footer cut short anywhere is refused, and gives back all it
     const footer = try footerOf(bytes);
     for (0..footer.len) |n| {
         const want = if (metadata.openFooter(a, footer[0..n])) |_| return error.TestUnexpectedResult else |err| err;
-        try t.expectError(want, Kept.read(a, t.allocator, footer[0..n], 1 << 40, &.{0}, .all));
+        try t.expectError(want, Kept.read(a, t.allocator, footer[0..n], 1 << 40, &.{0}, .all, false));
     }
 }
 
@@ -933,12 +936,15 @@ test "engine read: Span supports whole row-group ranges and rejects out-of-range
     const omitted_footer = try a.dupe(u8, omitted_tw.bytes());
 
     for ([_][]const u8{ empty_list_footer, omitted_footer }) |footer| {
-        const whole = try Kept.read(a, t.allocator, footer, 1 << 40, &.{0}, .{ .start = 0, .end = 0, .of = null });
+        const empty_span: Span = .{ .start = 0, .end = 0, .of = null };
+        const whole = try Kept.read(a, t.allocator, footer, 1 << 40, &.{0}, empty_span, false);
         try t.expectEqual(@as(usize, 0), whole.groups.len);
-        const frac = try Kept.read(a, t.allocator, footer, 1 << 40, &.{0}, .{ .start = 0, .end = 1, .of = 1 });
+        const frac = try Kept.read(a, t.allocator, footer, 1 << 40, &.{0}, .{ .start = 0, .end = 1, .of = 1 }, false);
         try t.expectEqual(@as(usize, 0), frac.groups.len);
-        try t.expectError(error.RowGroupOutOfRange, Kept.read(a, t.allocator, footer, 1 << 40, &.{0}, .{ .start = 0, .end = 1, .of = null }));
-        try t.expectError(error.RowGroupOutOfRange, Kept.read(a, t.allocator, footer, 1 << 40, &.{0}, .{ .start = 1, .end = 1, .of = null }));
+        for (0..2) |start| {
+            const span: Span = .{ .start = @intCast(start), .end = 1, .of = null };
+            try t.expectError(error.RowGroupOutOfRange, Kept.read(a, t.allocator, footer, 1 << 40, &.{0}, span, false));
+        }
     }
 
     // `invalid` preserves RowGroupOutOfRange instead of rewriting it to NotParquet, and records the input path.
@@ -957,5 +963,6 @@ test "engine read: Span supports whole row-group ranges and rejects out-of-range
     var bad_tw: thrift.Writer = .init(a);
     try bad_meta.write(&bad_tw);
     const want_bad = if (metadata.openFooter(a, bad_tw.bytes())) |_| return error.TestUnexpectedResult else |err| err;
-    try t.expectError(want_bad, Kept.read(a, t.allocator, bad_tw.bytes(), 1 << 40, &.{0}, .{ .start = 0, .end = 99, .of = null }));
+    const too_far: Span = .{ .start = 0, .end = 99, .of = null };
+    try t.expectError(want_bad, Kept.read(a, t.allocator, bad_tw.bytes(), 1 << 40, &.{0}, too_far, false));
 }

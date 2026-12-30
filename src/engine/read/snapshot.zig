@@ -126,13 +126,31 @@ pub fn address(src: C.Source, i: usize) Address {
     return .of(path);
 }
 
+pub fn firstParquet(src: C.Source) ?Parquet {
+    return switch ((file(src, 0) orelse return null).format) {
+        .parquet => |p| p,
+        .csv => null,
+    };
+}
+
+/// Each output slot already traces to the same input slot. Check the whole tree too, including group names and
+/// optionality. The root's name and repetition describe no column.
+pub fn schemaNotes(input: Parquet, out: []const schema.SchemaElement) []const u8 {
+    const notes = (input.footer orelse return "").kept.notes orelse return "";
+    const stored = input.meta.asStored().schema.items;
+    if (stored.len != out.len) return "";
+    for (stored, out, 0..) |*a, *b, i| {
+        if (a.num_children != b.num_children or a.field_id != b.field_id) return "";
+        if (i != 0 and !std.mem.eql(u8, a.name, b.name)) return "";
+        if (i != 0 and !@import("../../core/parquet/metadata.zig").sameDeclaration(a, b)) return "";
+    }
+    return notes;
+}
+
 /// Settled Parquet `SchemaElement`s of source column `col` and before it of the groups around it, from the outermost
 /// (file 0, already settled across all files by `describe`). None for CSV or sources without a Parquet snapshot.
 pub fn sourceElements(a: std.mem.Allocator, src: C.Source, col: C.ColumnId) ![]const schema.SchemaElement {
-    const meta = switch ((file(src, 0) orelse return &.{}).format) {
-        .parquet => |its| its.meta,
-        .csv => return &.{},
-    };
+    const meta = (firstParquet(src) orelse return &.{}).meta;
     const items = meta.schema.items;
     var walk: schema.LeafIterator = undefined;
     const leaf = meta.leafAt(col.index(), &walk) orelse return &.{};

@@ -61,7 +61,7 @@ pub fn learn(ctx: ?*anyopaque, a: A, brief: A, source: C.Source, columns: []cons
         const end = if (wanted.len > 0) try ahead.take(i) else null;
         defer if (end) |one| one.deinit();
         its.footer = if (end) |one|
-            Footer.read(a, brief, its.meta, one.footer(), one.len(), ids, its.span) catch |err|
+            Footer.read(a, brief, its.meta, one.footer(), one.len(), ids, its.span, source.keep_notes) catch |err|
                 return invalid(diag, source.paths[i], err)
         else
             early.take(brief, a, i, its.meta) orelse try footerOf(ctx, a, brief, source, i, its.meta, ids, diag);
@@ -269,17 +269,18 @@ fn footerOf(
     if (source.remote) {
         const bytes = try remoteBytes(ctx, brief, source, i);
         defer brief.free(bytes);
-        return Footer.read(a, brief, described, bytes, seen.?.len, columns, span) catch |err|
+        return Footer.read(a, brief, described, bytes, seen.?.len, columns, span, source.keep_notes) catch |err|
             invalid(diag, path, err);
     }
     if (seen) |f| {
         if (f.whole) |bytes|
-            return readMapped(a, brief, described, bytes, columns, span) catch |err| invalid(diag, path, err);
+            return readMapped(a, brief, described, bytes, columns, span, source.keep_notes) catch |err|
+                invalid(diag, path, err);
         if (its.?.kept) |kept| {
             const bytes = kept.endings.take(kept.ending);
             defer kept.endings.free(bytes);
             if (bytes.len > 0)
-                return Footer.read(a, brief, described, bytes, f.len, columns, span) catch |err|
+                return Footer.read(a, brief, described, bytes, f.len, columns, span, source.keep_notes) catch |err|
                     invalid(diag, path, err);
         }
     }
@@ -287,7 +288,7 @@ fn footerOf(
     // changed meanwhile, neither what was read nor what was found to be damaged means anything.
     const map = try @import("local.zig").map(path, source.versions[i]);
     defer map.unmap();
-    const footer = readMapped(a, brief, described, map.bytes, columns, span);
+    const footer = readMapped(a, brief, described, map.bytes, columns, span, source.keep_notes);
     if (footer) |_| {} else |err| if (err == error.OutOfMemory) return err;
     map.intact(path) catch return error.SourceChanged;
     return footer catch |err| invalid(diag, path, err);
@@ -300,8 +301,9 @@ fn readMapped(
     file: []const u8,
     columns: []const u32,
     span: snapshot.Span,
+    keep_notes: bool,
 ) !Footer {
-    return .read(a, brief, described, try metadata.footerOf(file), file.len, columns, span);
+    return .read(a, brief, described, try metadata.footerOf(file), file.len, columns, span, keep_notes);
 }
 
 /// The footer of remote path `i`, without its trailer, from the version that describe saw. It is a block of its own from

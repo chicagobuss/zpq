@@ -370,7 +370,7 @@ test "engine read: a long list of values takes no memory before it is clear that
     const Footer = @import("footer.zig").Footer;
     const bytes = try @import("../../local_fs.zig").readFile(a, path);
     const meta = try @import("footer_tools.zig").whole(a, path);
-    const foot: Footer = try .read(a, a, meta, try metadata.footerOf(bytes), bytes.len, &.{0}, .all);
+    const foot: Footer = try .read(a, a, meta, try metadata.footerOf(bytes), bytes.len, &.{0}, .all, false);
     try t.expect(foot.kept.hasBloom(0));
     const keys = try a.alloc(i64, 100_000);
     for (keys, 0..) |*key, i| key.* = @intCast(1_000_000 + i);
@@ -695,6 +695,7 @@ test "engine read: UBIGINT Bloom filters and remote dictionaries prune values ac
             bloom_logical.len,
             &.{0},
             .all,
+            false,
         );
         try t.expect(foot.kept.hasBloom(0));
         const cuts = [_]C.Cut{.{ .column = .{

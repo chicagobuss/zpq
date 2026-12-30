@@ -264,7 +264,8 @@ pub const Query = struct {
         const plan_span = profile.Span.begin(prof);
         const trusted = chosen.trust_stats and !chosen.scan_all and q.cut == null;
         const learning = if (settings.timed) clock.monoNs() else 0;
-        q.bound.sources = try learned(arena, brief, q.transport, &q.bound, trusted, q.programs.diag);
+        const writing = settings.copies and q.cut == null;
+        q.bound.sources = try learned(arena, brief, q.transport, &q.bound, trusted, writing, q.programs.diag);
         if (settings.timed) q.open_ns += since(learning);
         if (trusted) q.bound = try told.answered(arena, &q.programs, q.bound);
         // Before `ordered`, which takes a join's key from either table. In a file it has the type of the one it is asked of.
@@ -273,12 +274,15 @@ pub const Query = struct {
         // An ID in a file says which column of its table that is. So the answer has those of one table, or none, and a
         // column of groups, like a maximum, isn't the table's column any more.
         var ids_of: ?c.SourceId = null;
+        // Group presence slots have no origin and aren't leaves. Every leaf must pass through in file order.
+        var passed: usize = 0;
         var keep_ids = true;
         for (sources, 0..) |*dst, slot| {
             const orig = originOf(&q.bound, &q.programs, last, slot) orelse {
                 dst.* = &.{};
                 continue;
             };
+            if (!orig.grouped and orig.column.index() == passed) passed += 1;
             dst.* = try read.sourceElements(arena, q.bound.sources[orig.source.index()], orig.column);
             for (dst.*) |element| if (element.field_id != null) {
                 if (orig.grouped or (ids_of orelse orig.source) != orig.source) keep_ids = false;
@@ -301,15 +305,14 @@ pub const Query = struct {
         try q.copyOnly();
         q.answer = try answerOf(arena, &q.bound, &q.programs, &q.plan);
         const plain_copy = q.isPlainCopy();
-        const root_name: []const u8 = if (q.keepsRootName())
-            read.rootName(q.bound.sources[0]) orelse "schema"
-        else
-            "schema";
+        const input = if (q.bound.sources.len == 1) snapshot.firstParquet(q.bound.sources[0]) else null;
         q.parquet_layout = try parquet.buildLayout(arena, q.answer, q.bound.shape, sources, .{
             .plain_copy = plain_copy,
-            .root_name = root_name,
+            .root_name = if (input != null and q.keepsRootName()) input.?.meta.schema.items[0].name else "schema",
             .keep_ids = keep_ids,
         });
+        if (input != null and passed == q.parquet_layout.leaves.len)
+            q.parquet_layout.notes = snapshot.schemaNotes(input.?, q.parquet_layout.elements);
         // Only the parser's memory can pass the limit, and binding adds to it too.
         if (q.held.used.load(.monotonic) > q.held.limit and q.hasFirst()) _ = dropFirst(q);
         if (q.held.used.load(.monotonic) > q.held.limit) return error.OutOfMemory;
@@ -389,7 +392,7 @@ pub const Query = struct {
         var cut = try partial.bind(arena, &q.programs, files.catalog(), question);
         for (cut.bound.sources) |one| if (read.isCsv(one)) return partial.noCsv(&q.programs);
         if (partial.joins(&cut)) {
-            cut.bound.sources = try learned(arena, files.brief, q.transport, &cut.bound, false, q.programs.diag);
+            cut.bound.sources = try learned(arena, files.brief, q.transport, &cut.bound, false, false, q.programs.diag);
             try partial.checkOrder(arena, &q.programs, &cut);
         }
         return cut;
@@ -494,13 +497,19 @@ pub const Query = struct {
         transport: ?*Transport,
         bound: *const c.Bound,
         trusted: bool,
+        writing: bool,
         diag: ?*Diag,
     ) ![]const c.Source {
         const all = try arena.dupe(c.Source, bound.sources);
         for (all, 0..) |*source, id| {
             var columns: std.ArrayList(c.ColumnId) = .empty;
-            for (bound.relations) |relation| if (relation.does == .source and relation.does.source.id.index() == id)
+            source.keep_notes = writing and all.len == 1 and source.paths.len == 1;
+            for (bound.relations) |relation| {
+                // A self-join through a CTE can introduce NULLs even with just one source.
+                if (relation.does == .join) source.keep_notes = false;
+                if (relation.does != .source or relation.does.source.id.index() != id) continue;
                 for (relation.does.source.columns) |slot| if (slot.physical()) |own| try columns.append(arena, own.id);
+            }
             source.trusted = trusted;
             source.* = try read.learn(transport, arena, allocator, source.*, columns.items, diag);
         }
@@ -705,7 +714,6 @@ pub const Query = struct {
     /// Whether the query keeps the single input file's own schema (plain copy, `--columns`, or filtered `SELECT *`)
     /// so its root schema element name (`duckdb_schema`, `spark_schema`, etc.) stays as in the source file.
     fn keepsRootName(q: *const Query) bool {
-        if (q.bound.sources.len != 1) return false;
         if (q.isPlainCopy()) return true;
         var id = q.bound.root;
         while (true) {

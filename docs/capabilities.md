@@ -759,8 +759,18 @@ column for column (names, types and nesting). Columns of different types get one
 that disagree on a column's type has one, and a file with another type may be encoded again. The first input that
 differs in another way is refused, naming the file and the column where it parts from the first input's. When copied
 row groups declare different column orders, byte-copying continues and omits `column_orders` from the output footer.
-File key-value metadata (an embedded Arrow schema among it) is carried by no write but UPDATE, so it never decides a
-concatenation.
+Parquet output from one file without joins keeps the embedded Arrow schema or Spark row schema and version when all
+columns pass through in order with the same names, types, field IDs and nesting. Filters and sorts can thus preserve
+Arrow fixed-size lists and timestamps with a time zone. An Arrow schema with a dictionary anywhere in it is dropped,
+even on a plain copy, since merging row groups can change dictionary order or overflow its codes. String categories
+then read back as strings.
+
+The only file metadata allowed inside an Arrow schema is a pandas note identical to the one in the footer. A stored
+index follows its rows. Only an unnamed range starting at zero with step one is kept. Other ranges cause both notes
+to be dropped, even on a plain copy. Store the index in a column to preserve labels through a filter or sort.
+zpq checks the message framing, field tree and index description without validating every field inside the notes.
+Other file keys are dropped. A concatenation takes none of these notes.
+UPDATE keeps the original metadata as described below.
 
 **UPDATE.** `zpq query --query "UPDATE 'f.parquet' SET col = literal [, col = NULL ...] WHERE predicate"` sets the
 matching rows' values by rewriting only the data pages that hold them; every other byte of the file is copied as it

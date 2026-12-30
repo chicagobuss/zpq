@@ -113,6 +113,8 @@ pub const Source = struct {
     /// Whether that is so too if all that is asked of such a column is which
     /// rows have a value. In a CSV file each value is looked at then as well.
     checks_presence: bool = false,
+    /// Keep the source schema metadata for a possible single-file rewrite.
+    keep_notes: bool = false,
     /// A path that two columns of a file share. Chunks resolve by leaf number
     /// (`ColumnMetaData.leaf`), not path, but a schema with duplicate paths is
     /// still refused whenever a query reads or copies any column of this source.

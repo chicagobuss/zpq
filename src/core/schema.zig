@@ -1974,6 +1974,8 @@ pub const FileMetaData = struct {
     stored: ?[]const SchemaElement = null,
     /// `leaf_index` over `stored`, when the two schemas give a leaf other levels.
     stored_index: ?*const LeafIndex = null,
+    /// Borrowed field 5, including the list header. Repeated fields are ambiguous.
+    key_values: ?[]const u8 = null,
     /// `schema` as the footer spells it, so files written alike compare in one step (`sameSchemaBytes`). Empty once
     /// `schema` is edited.
     schema_bytes: []const u8 = &.{},
@@ -2121,6 +2123,12 @@ pub const FileMetaData = struct {
                 },
                 3 => meta.num_rows = try reader.readZigZag(i64),
                 4 => return true,
+                5 => {
+                    const start = reader.pos;
+                    try reader.skip(field.type);
+                    const first = field.type == .List and meta.key_values == null;
+                    meta.key_values = if (first) reader.data[start..reader.pos] else "";
+                },
                 6 => meta.created_by = try reader.readString(),
                 // A repeated field replaces the earlier one only once it has been read whole: freeing the old list
                 // first left it to the errdefer above to free again when the new one failed.
@@ -2175,6 +2183,10 @@ pub const FileMetaData = struct {
     }
 
     pub fn write(self: *const FileMetaData, writer: *thrift.Writer) !void {
+        try self.writeWithNotes(writer, "");
+    }
+
+    pub fn writeWithNotes(self: *const FileMetaData, writer: *thrift.Writer, notes: []const u8) !void {
         writer.writeStructBegin();
         try writer.writeFieldI32(1, self.version);
         // Field 2: schema list
@@ -2187,6 +2199,10 @@ pub const FileMetaData = struct {
         try writer.writeFieldListBegin(4, .Struct, self.row_groups.items.len);
         for (self.row_groups.items) |*rg| {
             try rg.write(writer);
+        }
+        if (notes.len != 0) {
+            try writer.writeFieldBegin(.List, 5);
+            try writer.writeBytes(notes);
         }
         if (self.created_by) |cb| try writer.writeFieldString(6, cb);
         // Field 7: column_orders, one ColumnOrder union per leaf. Each member zpq knows is an empty struct, so a member

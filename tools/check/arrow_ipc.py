@@ -206,6 +206,145 @@ def literal_kinds(cli, work):
                 assert field.type == pa.bool_(), (sql, field)
 
 
+def parquet_schema_notes(cli, work):
+    """A LIST can mean fixed-size or large. Only its original Arrow schema tells a reader which."""
+    import base64
+    import duckdb
+    import polars as pl
+
+    src, dst = work / "src.parquet", work / "out.parquet"
+    arrow = b"ARROW:schema"
+    spark = b"org.apache.spark.sql.parquet.row.metadata"
+    version = b"org.apache.spark.version"
+
+    def rewrite(*args, jobs=1, sql=None):
+        dst.unlink(missing_ok=True)
+        query = ["--query", f"SELECT * FROM '{src}' {sql}"] if sql else [src, *args]
+        subprocess.run([cli, "query", *query, "-j", str(jobs), "-o", dst], check=True, timeout=20)
+        return pq.read_metadata(dst).metadata or {}
+
+    ids = pa.array(range(6))
+    pairs = [[1.0, 2.0], None, [], [None], [4.0], [5.0]]
+    for cols in ({"fixed": pa.array([[x, x] for x in range(6)], pa.list_(pa.float32(), 2))},
+                 {"large": pa.array(pairs, pa.large_list(pa.float32()))},
+                 {"ts": ids.cast(pa.timestamp("us", tz="Europe/Paris")),
+                  "label": pa.array(["a", "b"] * 3, pa.large_string())},
+                 {"nested": pa.StructArray.from_arrays([pa.array(pairs, pa.large_list(pa.float32()))], ["v"])}):
+        pq.write_table(pa.table({"id": ids, **cols}), src, row_group_size=2)
+        before = pq.read_table(src)
+        for args in ((), ("--parquet-version", "v1")):
+            assert rewrite(*args)[arrow] == pq.read_metadata(src).metadata[arrow]
+            assert pq.read_table(dst).equals(before, check_metadata=True)
+            assert duckdb.sql(f"SELECT * FROM '{dst}'").fetchall() == duckdb.sql(f"SELECT * FROM '{src}'").fetchall()
+            first = dst.read_bytes()
+            for j in (2, 4, 8):
+                rewrite(*args, jobs=j)
+                assert first == dst.read_bytes()
+
+    # A value rewrite makes required list elements optional. The physical type alone still matches.
+    required = pa.list_(pa.field("element", pa.float32(), nullable=False), 2)
+    pq.write_table(pa.table({"id": ids, "v": pa.array([[0, 1]] * 6, required)}), src)
+    assert arrow in rewrite()
+    assert not rewrite("--parquet-version", "v1")
+    assert pq.read_schema(dst).field("v").type.value_field.nullable
+
+    # The same column names and types do not imply that the original values passed through.
+    table = pa.table({"id": ids, "v": ids})
+    pq.write_table(table, src)
+    assert rewrite("--filter", "id < 3")[arrow] == pq.read_metadata(src).metadata[arrow]
+    for projection in ("id AS x,v", "id", "id+1 AS id,v", "v AS id,id AS v"):
+        assert not rewrite("--select", projection), projection
+    other = work / "other.parquet"
+    pq.write_table(table.replace_schema_metadata({b"extra": b"other"}), other)
+    assert not rewrite(other)
+    assert pq.read_metadata(dst).num_rows == 12
+
+    hints = {spark: b'{"type":"struct","fields":[{"name":"id","type":"long","nullable":true,"metadata":{}}]}',
+             version: b"4.0.1"}
+    with pq.ParquetWriter(src, pa.schema([("id", pa.int64())]), store_schema=False) as w:
+        w.add_key_value_metadata({**hints, b"row_count": b"6"})
+        w.write_table(table.select(["id"]))
+    assert rewrite("--filter", "id < 3") == hints
+    src.write_bytes(src.read_bytes().replace(hints[spark], b"?" * len(hints[spark])))
+    assert not rewrite()
+
+    # The test environment has Arrow without pandas. Write the two copies as Table.from_pandas does.
+    def with_index(index, table=table):
+        note = {"index_columns": [index], "column_indexes": [], "columns": [
+            {"name": name, "field_name": name, "pandas_type": "int64", "numpy_type": "int64", "metadata": None}
+            for name in table.column_names]}
+        pq.write_table(table.replace_schema_metadata({b"pandas": json.dumps(note).encode()}), src)
+        return pq.read_metadata(src).metadata
+
+    default = dict(kind="range", name=None, start=0, stop=6, step=1)
+    for index in (default, "v"):
+        notes = with_index(index)
+        assert rewrite("--filter", "id < 3") == rewrite(sql="ORDER BY id DESC") == notes
+        assert not rewrite("--select", "id")
+    for index in (dict(default, name="rid"), dict(default, start=2, stop=8), dict(default, step=2, stop=12)):
+        with_index(index)
+        assert not rewrite() and not rewrite("--filter", "id >= 2")
+    with_index(default)
+    src.write_bytes(src.read_bytes().replace(b'"stop": 6', b'"stop": 5'))
+    assert not rewrite()  # Valid JSON, different from the embedded copy.
+
+    with_index(dict(default, stop=3), pa.table({"id": [1, 2, 3]}))
+    sql = f"WITH t AS (SELECT * FROM '{src}') SELECT b.id FROM t a LEFT JOIN t b ON a.id = b.id + 1"
+    dst.unlink(missing_ok=True)
+    subprocess.run([cli, "query", "--query", sql, "-j", "1", "-o", dst], check=True, timeout=20)
+    assert not pq.read_metadata(dst).metadata and pq.read_table(dst)["id"].to_pylist() == [None, 1, 2]
+
+    pl.DataFrame({"id": [2, 3, 1], "label": ["b", "c", "a"]}).write_parquet(src)
+    assert rewrite(sql="ORDER BY id LIMIT 2")[arrow] == pq.read_metadata(src).metadata[arrow]
+    assert pq.read_table(dst)["label"].to_pylist() == ["a", "b"]
+
+    # Two dictionaries fit int8 separately. Coalescing the groups or sorting can overflow the index.
+    def dictionary(values, ordered=False):
+        return pa.array(values).dictionary_encode().cast(pa.dictionary(pa.int8(), pa.string(), ordered=ordered))
+
+    for groups, ordered in (([list(map(str, range(i, i + 80))) for i in (0, 80)], False),
+                            ([["b", "c"], ["a", "b", "c"]], True)):
+        batches = [pa.table({"label": dictionary(group, ordered)}) for group in groups]
+        with pq.ParquetWriter(src, batches[0].schema) as writer:
+            for batch in batches:
+                writer.write_table(batch)
+        assert not rewrite()
+        assert pq.read_table(dst)["label"].to_pylist() == groups[0] + groups[1]
+        assert not rewrite(sql="ORDER BY label DESC")
+        assert pq.read_table(dst)["label"].to_pylist() == sorted(groups[0] + groups[1], reverse=True)
+
+    nested = pa.StructArray.from_arrays([dictionary(["low", "mid", "high"] * 2, True)], ["lvl"])
+    pq.write_table(pa.table({"id": ids, "s": nested}), src)
+    assert not rewrite(sql="WHERE id < 5 ORDER BY id DESC")
+    assert pq.read_table(dst)["s"].to_pylist() == nested.to_pylist()[:5][::-1]
+
+    urls = [f"https://example.org/a/long/shared/path/to/page/{i:08d}" for i in range(4096)]
+    nested = pa.StructArray.from_arrays([pa.array(urls)], ["url"])
+    sizes = []
+    for keep in (False, True):
+        pq.write_table(pa.table({"id": range(len(urls)), "s": nested}), src, store_schema=keep)
+        assert (arrow in rewrite(sql="ORDER BY id DESC")) == keep
+        col = pq.read_metadata(dst).row_group(0).column(1)
+        assert "DELTA_BYTE_ARRAY" in col.encodings
+        sizes.append(col.total_compressed_size)
+    assert sizes[0] == sizes[1]
+
+    pq.write_table(table.replace_schema_metadata({b"pandas": b'{"index_columns":[{"kind":"range","stop":6}]}'}), src)
+    assert not rewrite("--filter", "id < 3")
+    with pq.ParquetWriter(src, table.schema, store_schema=False) as w:
+        w.add_key_value_metadata({arrow: pq.read_metadata(other).metadata[arrow]})
+        w.write_table(table)
+    assert not rewrite()  # The embedded schema alone carries other file-level keys.
+    pq.write_table(table, src)
+    good = pq.read_metadata(src).metadata[arrow]
+    data = src.read_bytes()
+    ipc = base64.b64decode(good)
+    for bad in (b"!" * len(good), b"A" * len(good), base64.b64encode(ipc[:8] + b"\xff" * 4 + ipc[12:])):
+        src.write_bytes(data.replace(good, bad))
+        assert not rewrite()
+        assert pq.read_table(dst).equals(table)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cli", required=True)
@@ -220,6 +359,7 @@ def main():
         union_null(args.cli, Path(tmp))
         hugeint_escape(args.cli, Path(tmp))
         literal_kinds(args.cli, Path(tmp))
+        parquet_schema_notes(args.cli, Path(tmp))
         if args.wide:
             wide_batch(args.cli, Path(tmp))
         if args.lib:

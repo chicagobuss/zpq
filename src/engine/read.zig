@@ -139,12 +139,3 @@ pub fn csvType(src: C.Source, column: usize) ?@import("../core/csv/types.zig").T
     if (csv.asked) |asked| if (!asked[column]) return null;
     return csv.types[column];
 }
-
-/// Root schema element name of file 0 of a Parquet source (e.g. `"duckdb_schema"` or `"schema"`), or null.
-pub fn rootName(src: C.Source) ?[]const u8 {
-    const meta = switch ((@import("read/snapshot.zig").file(src, 0) orelse return null).format) {
-        .parquet => |its| its.meta,
-        .csv => return null,
-    };
-    return if (meta.schema.items.len > 0) meta.schema.items[0].name else null;
-}

@@ -1006,7 +1006,13 @@ test "a TLS response cut short is an error whether or not the server sent close_
     const End = test_server.Behavior.End;
     const short = "HTTP/1.1 206 Partial Content\r\nContent-Length: 16\r\n\r\nabc";
     const unframed = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nabc";
-    const Case = struct { response: []const u8, end: End, into: bool = false, want: anyerror![]const u8 };
+    const Case = struct {
+        response: []const u8,
+        end: End,
+        into: bool = false,
+        closed_before_write: bool = false,
+        want: anyerror![]const u8,
+    };
     for ([_]Case{
         .{ .response = short, .end = .close_notify, .want = error.BodyTruncated },
         .{ .response = short, .end = .tcp_close, .want = error.BodyTruncated },
@@ -1029,8 +1035,21 @@ test "a TLS response cut short is an error whether or not the server sent close_
         // Bytes that are not TLS are a read error, not the end of the body.
         .{ .response = short, .end = .garbage, .want = error.RecvFailed },
         .{ .response = short, .end = .garbage, .into = true, .want = error.RecvFailed },
-        // A complete response is complete however the connection ends afterwards.
-        .{ .response = "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc", .end = .tcp_close, .want = "abc" },
+        // A complete response is complete however the connection ends afterwards; once the peer's close_notify or
+        // FIN has arrived before the next write, writing succeeds and reading returns ClosedBeforeResponse (as on
+        // idle AWS S3 connections).
+        .{
+            .response = "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc",
+            .end = .close_notify,
+            .closed_before_write = true,
+            .want = "abc",
+        },
+        .{
+            .response = "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc",
+            .end = .tcp_close,
+            .closed_before_write = true,
+            .want = "abc",
+        },
         .{ .response = "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc", .end = .garbage, .want = "abc" },
     }) |case| {
         var server: test_server.Server = undefined;
@@ -1051,6 +1070,11 @@ test "a TLS response cut short is an error whether or not the server sent close_
                 return err;
             };
             try testing.expectEqualStrings(body, resp.body);
+            if (case.closed_before_write) {
+                var pfd = [_]test_posix.pollfd{.{ .fd = conn.fd, .events = test_posix.POLL.IN, .revents = 0 }};
+                try testing.expect(test_posix.system.poll(&pfd, 1, 2000) > 0);
+                try testing.expectError(error.ClosedBeforeResponse, sendRequest(a, &conn, req));
+            }
         } else |want_err| {
             if (got) |resp| {
                 std.debug.print("{s} / {t}: accepted body {s}\n", .{ case.response, case.end, resp.body });

@@ -25,10 +25,10 @@ const Io = std.Io;
 const tls = @import("tls.zig");
 const retry = @import("retry.zig");
 
-/// Idle connections older than this are closed rather than reused. Pooled S3 connections were all found dead after a
-/// Lambda sandbox sat frozen for about 5 s, so stay under that; reopening costs one TLS handshake per connection, which
-/// is far cheaper than a request sent into a dead socket. Measured on `clock.bootNs`, which keeps counting while the
-/// sandbox is frozen.
+/// Default idle limit for pooled S3 connections. S3 drops idle keep-alive sockets between 4 s and 6 s (queuing TLS
+/// `close_notify` + FIN), so evicting at 4 s avoids writing into sockets that are almost certainly closed; callers
+/// targeting peers that keep idle connections longer (such as Lambda Invoke) raise `idle_timeout_ns`. Measured on
+/// `clock.bootNs`, which advances during freezes and host suspend alike.
 pub const IDLE_TIMEOUT_NS: i64 = 4 * std.time.ns_per_s;
 
 pub const Error = error{

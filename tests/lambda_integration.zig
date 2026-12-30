@@ -316,9 +316,10 @@ pub const FakeS3 = struct {
                 const r = sys.poll(&pfd, 1, self.idle_close_ms);
                 if (posix.errno(r) != .SUCCESS) return;
                 if (r == 0) {
-                    // FIN now; `deinit` closes the descriptor.
+                    // FIN now while keeping the receive side open until `deinit`, so the client sits in CLOSE_WAIT
+                    // before its next write (matching AWS S3's idle close without a loopback RST race).
                     _ = self.idle_closes.fetchAdd(1, .monotonic);
-                    _ = sys.shutdown(fd, posix.SHUT.RDWR);
+                    _ = sys.shutdown(fd, posix.SHUT.WR);
                     return;
                 }
             }
@@ -499,6 +500,14 @@ fn spawnLambda(allocator: std.mem.Allocator, runtime_endpoint: []const u8) !std.
     return spawnLambdaWithEnv(allocator, runtime_endpoint, &.{});
 }
 
+/// Match real AWS Lambda's hard 1,024-file limit on the child process (Linux only).
+fn applyLambdaLimits(pid: posix.pid_t) void {
+    if (comptime builtin.os.tag != .linux) return;
+    const linux = std.os.linux;
+    const nofile: linux.rlimit = .{ .cur = 1024, .max = 1024 };
+    _ = linux.prlimit(pid, .NOFILE, &nofile, null);
+}
+
 pub fn spawnLambdaWithEnv(
     allocator: std.mem.Allocator,
     runtime_endpoint: []const u8,
@@ -514,12 +523,14 @@ pub fn spawnLambdaWithEnv(
     try env_map.put("AWS_REGION", "us-west-2");
     try env_map.put("PATH", "/usr/bin:/bin");
 
-    return try std.process.spawn(std.testing.io, .{
+    const child = try std.process.spawn(std.testing.io, .{
         .argv = &.{LAMBDA_BIN},
         .environ_map = &env_map,
         .stdout = .pipe,
         .stderr = .pipe,
     });
+    if (child.id) |pid| applyLambdaLimits(pid);
+    return child;
 }
 
 pub fn killChild(child: *std.process.Child) void {

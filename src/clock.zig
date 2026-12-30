@@ -33,8 +33,9 @@ pub fn monoNs() i64 {
     return @as(i64, @intCast(ts.sec)) * std.time.ns_per_s + @as(i64, @intCast(ts.nsec));
 }
 
-/// Nanoseconds since boot, counting time the system spends suspended: CLOCK_BOOTTIME on Linux. For ages that must
-/// include time a frozen Lambda sandbox spends between invocations, which CLOCK_MONOTONIC is not specified to count.
+/// Nanoseconds since boot, counting time the system spends suspended: CLOCK_BOOTTIME on Linux. On AWS Lambda's
+/// microVM, CLOCK_MONOTONIC and CLOCK_BOOTTIME both advance across freezes; CLOCK_BOOTTIME also includes host suspend
+/// where CLOCK_MONOTONIC is not specified to, and the two cannot be subtracted to detect a Lambda freeze.
 pub fn bootNs() i64 {
     if (builtin.os.tag == .windows) return windowsMonoNs();
     const ts = read(.boot);

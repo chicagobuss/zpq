@@ -109,9 +109,15 @@ pub const Pool = struct {
     failure_mutex: std.Io.Mutex = .init,
     http_failure: ?HttpFailure = null,
     retry_start: u64 = 0,
+    /// Idle Invoke connections older than this are closed rather than reused. Unlike S3 (which drops idle sockets
+    /// between 4 s and 6 s), AWS Lambda's Invoke front end keeps idle TLS connections alive across sandbox freezes
+    /// through at least 120 s.
+    pub const idle_timeout_ns: i64 = 120 * std.time.ns_per_s;
+
     pub fn init(self: *Pool, a: A) !void {
         self.* = .{ .tcp_memory = @import("../core/system.zig").tcpMemory() };
         try self.connections.init(a);
+        self.connections.idle_timeout_ns = idle_timeout_ns;
     }
     pub fn deinit(self: *Pool) void {
         self.connections.deinit();
@@ -504,6 +510,7 @@ test "fanout invoke: retry backoff cannot start an attempt after its deadline or
     var pool: Pool = undefined;
     try pool.init(std.testing.allocator);
     defer pool.deinit();
+    try std.testing.expectEqual(Pool.idle_timeout_ns, pool.connections.idle_timeout_ns);
     var client: Client = .{ .io = std.testing.io, .env = .empty, .pool = &pool, .endpoints = &.{} };
     try std.testing.expect(!try client.retryAfter(.handshake, 0, tls.deadlineFromNow(0)));
     try std.testing.expect(!try client.retryAfter(.server, max_attempts - 1, tls.deadlineFromNow(1000)));

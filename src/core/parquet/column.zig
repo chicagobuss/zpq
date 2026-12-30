@@ -1431,7 +1431,7 @@ pub fn ColumnChunkReader(comptime T: type) type {
         /// The rows passed over, or null when the next page must be installed to be read (it holds more rows, or the
         /// chunk is done).
         pub fn passPageWithin(self: *Self, max_rows: usize) Error!?usize {
-            std.debug.assert(self.levels.max_rep == 0 and self.pageValuesLeft() == 0);
+            std.debug.assert((self.levels.max_rep == 0 or self.options.list_runs) and self.pageValuesLeft() == 0);
             try self.holdScratch();
             self.resetPageState();
             while (try self.pages.peek()) |p| switch (p.header.type) {
@@ -1443,13 +1443,19 @@ pub fn ColumnChunkReader(comptime T: type) type {
                 },
                 .INDEX_PAGE => self.pages.pass(p),
                 .DATA_PAGE, .DATA_PAGE_V2 => {
-                    // A flat column's leaves are its rows, nulls included.
-                    const rows: usize = if (p.header.data_page_header) |h|
-                        @intCast(h.num_values)
-                    else if (p.header.data_page_header_v2) |h| @intCast(h.num_values) else return error.UnexpectedPage;
+                    const is_list = self.levels.max_rep > 0;
+                    const rows: usize, const vals: usize, const stand_in: bool =
+                        if (p.header.data_page_header) |h| blk: {
+                        if (is_list) return null;
+                        break :blk .{ @intCast(h.num_values), @intCast(h.num_values), false };
+                    } else if (p.header.data_page_header_v2) |h| .{
+                        @intCast(if (is_list) h.num_rows else h.num_values),
+                        @intCast(h.num_values),
+                        is_list and h.encoding == .BIT_PACKED and p.header.compressed_page_size == 0,
+                    } else return error.UnexpectedPage;
                     if (rows > max_rows) return null;
-                    if (self.selection) |s| if (!s.canPass(self.value_budget, rows)) return null;
-                    try self.chargePage(rows);
+                    if (self.selection) |s| if (!is_list and !s.canPass(self.value_budget, rows)) return null;
+                    if (!stand_in) try self.chargePage(vals);
                     self.data_page_seen = true;
                     self.pages.pass(p);
                     return rows;

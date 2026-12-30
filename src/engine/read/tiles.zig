@@ -776,8 +776,75 @@ pub const Tiles = struct {
         return to;
     }
 
-    /// The `n` rows from `from` on. Null if none of them is wanted: then only the columns that decide it were decoded.
-    fn tile(
+    pub const Filtered = struct {
+        ruled_out: bool = false,
+        matched: usize = 0,
+        out: []const page_index.Range = &.{},
+    };
+
+    /// Evaluate deciding turns over already-fetched deciding bytes, returning excluded rows.
+    /// Returns `null` on a decode/filter error so the caller falls back to a full row-group read.
+    pub fn filterRows(
+        t: *Tiles,
+        a: A,
+        scratch: *Scratch,
+        g: parquet.RowGroup,
+        parts: parquet.Parts,
+        plan: C.ReadPlan,
+        cuts: []const C.Cut,
+    ) !?Filtered {
+        defer t.drop();
+        t.begin(g, .{ .parts = parts }, plan, 0) catch |err|
+            return if (err == error.OutOfMemory or err == error.Canceled) err else null;
+        t.hits = try .init(t.group.allocator(), cuts.len);
+        for (t.columns, plan.columns) |*col, slot| if (col.turn < t.last) {
+            const skip = ruledOut(scratch, col, slot.column.id, g, cuts, plan.pruning) catch |err|
+                return if (err == error.OutOfMemory or err == error.Canceled) err else null;
+            if (skip) return .{ .ruled_out = true };
+        };
+        var out: std.ArrayList(page_index.Range) = .empty;
+        var matched: usize = 0;
+        var gap: usize = 0;
+        var from: usize = 0;
+        while (from < g.to) {
+            scratch.clear();
+            const n = @min(g.to - from, t.most);
+            const decided = t.evalDeciding(scratch.allocator(), g, plan, from, n, cuts, false) catch |err|
+                return if (err == error.OutOfMemory or err == error.Canceled) err else null;
+            if (decided.any) {
+                if (decided.tile.keep.len == 0) {
+                    if (from > gap) try out.append(a, .{ .from = gap, .to = from });
+                    gap = from + n;
+                    matched += n;
+                } else for (decided.tile.keep[0 .. (n + 63) / 64], 0..) |raw, wi| {
+                    const base = from + wi * 64;
+                    const len = @min(64, n - wi * 64);
+                    const mask = if (len < 64) (@as(u64, 1) << @intCast(len)) - 1 else ~@as(u64, 0);
+                    var w = raw & mask;
+                    if (w == 0) continue;
+                    matched += @popCount(w);
+                    if (w == mask) {
+                        if (base > gap) try out.append(a, .{ .from = gap, .to = base });
+                        gap = base + len;
+                        continue;
+                    }
+                    while (w != 0) : (w &= w - 1) {
+                        const r = base + @ctz(w);
+                        if (r > gap) try out.append(a, .{ .from = gap, .to = r });
+                        gap = r + 1;
+                    }
+                }
+            }
+            if (decided.stop) break;
+            from += n;
+        }
+        if (g.to > gap) try out.append(a, .{ .from = gap, .to = g.to });
+        return .{ .matched = matched, .out = out.items };
+    }
+
+    const Decided = struct { cols: []C.Column, tile: C.Tile, any: bool, turn: usize, stop: bool = false };
+
+    fn evalDeciding(
         t: *Tiles,
         a: A,
         g: parquet.RowGroup,
@@ -785,10 +852,11 @@ pub const Tiles = struct {
         from: usize,
         n: usize,
         cuts: []const C.Cut,
-    ) !?C.Tile {
-        const chunk = t.group.allocator();
+        record_worth: bool,
+    ) !Decided {
         const cols = try a.alloc(C.Column, plan.columns.len);
         @memset(cols, .{ .data = .omitted });
+        const chunk = t.group.allocator();
         try t.fill(cols, 0, a, chunk, g.segment.n, from, n, &.{});
         const first_row = if (g.segment.first) |first| first + @as(i64, @intCast(from)) else null;
         var out: C.Tile = .{
@@ -801,6 +869,7 @@ pub const Tiles = struct {
         };
         var any = out.keep.len == 0 or std.mem.indexOfNone(u64, out.keep, &.{0}) != null;
         var turn: usize = 1;
+        var stop = false;
         if (any and out.passed_filter == null) if (plan.filter) |filter| {
             const room: C.Lease = .{ .allocator = a, .bytes = t.bytes };
             const n_parts = if (filter.parts.len > 0) filter.parts.len else 1;
@@ -828,12 +897,15 @@ pub const Tiles = struct {
                         covers(&g.rg.columns.items[plan.columns[i].column.id.index()].meta_data.?) and
                         try t.answers[0].none(t.evaluator, prog, room, out, i))
                     {
-                        const rest = try chunk.alloc(page_index.Range, 1);
-                        rest[0] = .{ .from = from + n, .to = g.segment.rows };
-                        t.out = rest;
-                        t.told = &.{};
-                        t.none = true;
-                        counts.add(.ruled_out_by_filter);
+                        stop = true;
+                        if (record_worth) {
+                            const rest = try chunk.alloc(page_index.Range, 1);
+                            rest[0] = .{ .from = from + n, .to = g.segment.rows };
+                            t.out = rest;
+                            t.told = &.{};
+                            t.none = true;
+                            counts.add(.ruled_out_by_filter);
+                        }
                     };
                     break;
                 }
@@ -856,7 +928,7 @@ pub const Tiles = struct {
             };
             out.passed_filter = filter.program;
         };
-        t.matched = if (out.passed_filter == null) 0 else kept(out.keep, n);
+        if (record_worth) t.matched = if (out.passed_filter == null) 0 else kept(out.keep, n);
         for (t.tests) |i| {
             if (!any) break;
             const one, const lookup = .{ plan.tests[i], t.lookups[i] };
@@ -875,10 +947,29 @@ pub const Tiles = struct {
             try lookup.ask(lookup.ctx, keys, n, t.before + g.segment.n, keep);
             counts.add(.keys_asked);
             const left = ones(keep);
-            t.worth[i].count(before, left);
+            if (record_worth) t.worth[i].count(before, left);
             any = left > 0;
             out.keep = keep;
         }
+        return .{ .cols = cols, .tile = out, .any = any, .turn = turn, .stop = stop };
+    }
+
+    /// The `n` rows from `from` on. Null if none of them is wanted: then only the columns that decide it were decoded.
+    fn tile(
+        t: *Tiles,
+        a: A,
+        g: parquet.RowGroup,
+        plan: C.ReadPlan,
+        from: usize,
+        n: usize,
+        cuts: []const C.Cut,
+    ) !?C.Tile {
+        const chunk = t.group.allocator();
+        const decided = try t.evalDeciding(a, g, plan, from, n, cuts, true);
+        const cols = decided.cols;
+        var out = decided.tile;
+        const any = decided.any;
+        const turn = decided.turn;
         if (any and t.tests.len > 0) {
             const asked = try a.alloc(C.StepId, t.tests.len);
             for (asked, t.tests) |*step, i| step.* = plan.tests[i].step;
@@ -1246,6 +1337,8 @@ pub const Tiles = struct {
             }, &t.pages) orelse return error.UnsupportedColumn;
             const r = &col.reader.?;
             if (slot.wants != .value) r.levelsOnly();
+            if (is_list and file == .some) if (file.some.chosen.chunks[i]) |ch| if (ch.parted)
+                r.expectListPages(try ch.pageRows(a));
             r.startsAt(first);
             col.behind = from - first;
             r.borrow_page = true;

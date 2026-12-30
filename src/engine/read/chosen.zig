@@ -79,7 +79,7 @@ test "engine read: pages that spare nothing are looked at in fewer row groups" {
     try t.expect(l.keep(32 << 10) and !l.another());
 }
 
-inline fn fewest() usize {
+pub inline fn fewest() usize {
     return if (testing) least_here else least;
 }
 
@@ -114,6 +114,13 @@ pub const Chunk = struct {
     pages: []const Located,
     /// Whether a page is left out. If not, the chunk is read as any other, and `pages` is there for `agrees` alone.
     parted: bool = true,
+    list: bool = false,
+
+    pub fn pageRows(c: Chunk, a: A) ![]const usize {
+        const out = try a.alloc(usize, c.pages.len);
+        for (out, c.pages) |*dst, one| dst.* = one.rows;
+        return out;
+    }
 
     fn agrees(c: Chunk, file: parquet.Parts) bool {
         if (c.dictionary > 0) {
@@ -122,7 +129,10 @@ pub const Chunk = struct {
         }
         for (c.pages) |one| if (one.fetched) {
             const page = pageAt(file, one.start, one.len) orelse return false;
-            if (page.dictionary or !page.flat or page.rows != one.rows) return false;
+            if (page.dictionary) return false;
+            if (!c.list) {
+                if (!page.flat or page.rows != one.rows) return false;
+            } else if (page.v2 and page.rows != one.rows) return false;
         };
         return true;
     }
@@ -165,17 +175,20 @@ pub const Chunk = struct {
 /// No data page is written in this encoding, so whoever tries to open it fails, and never takes it for an empty one.
 fn standIn(rows: usize) schema.PageHeader {
     return .{
-        .type = .DATA_PAGE,
+        .type = .DATA_PAGE_V2,
         .uncompressed_page_size = 0,
         .compressed_page_size = 0,
         .crc = null,
         .dictionary_page_header = null,
-        .data_page_header_v2 = null,
-        .data_page_header = .{
+        .data_page_header = null,
+        .data_page_header_v2 = .{
             .num_values = @intCast(rows),
+            .num_nulls = 0,
+            .num_rows = @intCast(rows),
             .encoding = .BIT_PACKED,
-            .definition_level_encoding = .RLE,
-            .repetition_level_encoding = .RLE,
+            .definition_levels_byte_length = 0,
+            .repetition_levels_byte_length = 0,
+            .is_compressed = false,
         },
     };
 }
@@ -235,7 +248,36 @@ pub fn choose(
             if (slot.reads(cut.column.id)) break;
         } else if (try page_index.rulesOut(brief, g, tail.parts(), cut.column.id, cuts)) return null;
     };
+    return selectWithTail(a, brief, g, plan, cuts, out, object, &tail, looks, fewest());
+}
 
+/// Select payload pages overlapping rows outside `out`, omitting already-fetched deciding columns.
+pub fn selectPages(
+    a: A,
+    brief: A,
+    g: parquet.RowGroup,
+    plan: C.ReadPlan,
+    out: []const page_index.Range,
+    object: *const Object,
+    min_gap: usize,
+) !?Chosen {
+    var tail: Tail = .{ .a = brief, .kept = object.kept orelse return null };
+    return selectWithTail(a, brief, g, plan, &.{}, out, object, &tail, null, min_gap);
+}
+
+fn selectWithTail(
+    a: A,
+    brief: A,
+    g: parquet.RowGroup,
+    plan: C.ReadPlan,
+    cuts: []const C.Cut,
+    out: []const page_index.Range,
+    object: *const Object,
+    tail: *Tail,
+    looks: ?*Looks,
+    min_gap: usize,
+) !?Chosen {
+    const only_payload = looks == null;
     const chunks = try brief.alloc(?Chunk, plan.columns.len);
     var spans: std.ArrayList(parquet.Span) = .empty;
     var spared: usize = 0;
@@ -243,27 +285,40 @@ pub fn choose(
         to.* = null;
         const span = try g.chunk(plan, i, object.len) orelse continue;
         if (span.len == 0) continue;
+        if (only_payload and for (g.spans) |s| {
+            if (s.start == span.start and s.len == span.len) break s.decides;
+        } else false) continue;
         const id = plan.columns[i].column.id;
         const chunk = g.rg.columns.items[id.index()];
         try tail.add(chunk.offset_index_offset, chunk.offset_index_length);
-        const asked = for (cuts) |cut| {
+        const asked = !only_payload and for (cuts) |cut| {
             if (page_index.asks(cut) and cut.column.id == id) break true;
         } else false;
+        const cm = chunk.meta_data orelse {
+            try spans.append(brief, span);
+            continue;
+        };
+        const is_list = (g.meta.storedLevels(cm.leaf) orelse return null).max_rep == 1;
         const located = try pagesOf(brief, g, chunk, span, tail.parts(), asked) orelse {
-            // Its index may have ruled out rows, and nobody can say whether it is about these pages.
             if (asked and try page_index.rulesOut(brief, g, tail.parts(), id, cuts)) return null;
             try spans.append(brief, span);
             continue;
         };
-        const less = leaveOut(located, out);
+        const less = leaveOut(located, out, min_gap);
         const dictionary = located[0].start - span.start;
         if (less == 0) {
-            if (asked) to.* = .{ .start = span.start, .dictionary = dictionary, .pages = located, .parted = false };
+            if (asked) to.* = .{
+                .start = span.start,
+                .dictionary = dictionary,
+                .pages = located,
+                .parted = false,
+                .list = is_list,
+            };
             try spans.append(brief, span);
             continue;
         }
         spared += less;
-        to.* = .{ .start = span.start, .dictionary = dictionary, .pages = located };
+        to.* = .{ .start = span.start, .dictionary = dictionary, .pages = located, .list = is_list };
         if (dictionary > 0) try spans.append(brief, .{ .start = span.start, .len = dictionary });
         for (located) |page| if (page.fetched) {
             if (spans.items.len > 0) {
@@ -282,7 +337,7 @@ pub fn choose(
     for (chunks) |chunk| if (chunk) |one| {
         keeps += std.mem.sliceAsBytes(one.pages).len;
     };
-    if (!looks.keep(keeps)) return null;
+    if (looks) |l| if (!l.keep(keeps)) return null;
     for (chunks) |*chunk| if (chunk.*) |*one| {
         one.pages = try a.dupe(Located, one.pages);
     };
@@ -311,7 +366,10 @@ fn pagesOf(
     asked: bool,
 ) !?[]Located {
     const cm = chunk.meta_data orelse return null;
-    if (cm.num_values != g.rg.num_rows or (g.meta.storedLevels(cm.leaf) orelse return null).max_rep > 0) return null;
+    const levels = g.meta.storedLevels(cm.leaf) orelse return null;
+    if (levels.max_rep > 1 or (levels.max_rep == 0 and cm.num_values != g.rg.num_rows)) return null;
+    if (levels.max_rep == 1 and @import("../../core/parquet/meaning.zig").floatListAt(g.meta, cm.leaf) == null)
+        return null;
     const at, const long = .{ chunk.offset_index_offset, chunk.offset_index_length };
     const index = try page_index.indexOf(schema.OffsetIndex, a, file, at, long) orelse return null;
     const places = index.page_locations.items;
@@ -331,7 +389,7 @@ fn pagesOf(
 }
 
 /// Mark the pages that have nothing but rows of `out`, and return their size.
-fn leaveOut(pages: []Located, out: []const page_index.Range) usize {
+fn leaveOut(pages: []Located, out: []const page_index.Range, min_gap: usize) usize {
     var row: usize = 0;
     var next: usize = 0;
     for (pages) |*page| {
@@ -346,7 +404,7 @@ fn leaveOut(pages: []Located, out: []const page_index.Range) usize {
         const from = i;
         var bytes: usize = 0;
         while (i < pages.len and !pages[i].fetched) : (i += 1) bytes += pages[i].len;
-        if (bytes < fewest()) {
+        if (bytes < min_gap) {
             for (pages[from..i]) |*page| page.fetched = true;
         } else spared += bytes;
         if (i == from) i += 1;

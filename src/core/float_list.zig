@@ -148,8 +148,17 @@ pub const Cursor = struct {
     rep: RepCursor = .{},
     page_rows: usize = 0,
     v2_rows: ?usize = null,
+    expected_pages: ?[]const usize = null,
+    expected_idx: usize = 0,
+    expected_rows: ?usize = null,
     vals: std.ArrayList(u8) = .empty,
     valid: std.ArrayList(u8) = .empty,
+
+    pub fn passExpected(cur: *Cursor, rows: usize) error{IndexDisagrees}!void {
+        const exp = cur.expected_pages orelse return;
+        if (cur.expected_idx >= exp.len or exp[cur.expected_idx] != rows) return error.IndexDisagrees;
+        cur.expected_idx += 1;
+    }
 
     const RepCursor = struct {
         d: hybrid.HybridRleDecoder = .init(&.{}, 1),
@@ -239,25 +248,36 @@ pub const Cursor = struct {
         upto: usize,
     ) !bool {
         if (cur.v2_rows) |want| if (cur.page_rows != want) return error.UnexpectedPage;
+        if (cur.expected_rows) |want| if (cur.page_rows != want) return error.IndexDisagrees;
         if (b_start.*) |from| {
             try sr.copyListBytes(a, rows[from..upto]);
             b_start.* = null;
         }
         while (true) {
             if (!try sr.nextListPage(r)) {
+                if (cur.expected_pages) |exp| if (cur.expected_idx != exp.len) return error.IndexDisagrees;
                 cur.rep = .{};
                 cur.v2_rows = null;
+                cur.expected_rows = null;
                 cur.page_rows = 0;
                 return false;
             }
             cur.v2_rows = r.current_page_v2_rows;
+            cur.expected_rows = null;
             cur.page_rows = 0;
+            if (cur.expected_pages) |exp| {
+                if (cur.expected_idx >= exp.len) return error.IndexDisagrees;
+                cur.expected_rows = exp[cur.expected_idx];
+                cur.expected_idx += 1;
+            }
             if (r.current_page_num_values == 0) {
                 if (cur.v2_rows) |want| if (want != 0) return error.UnexpectedPage;
+                if (cur.expected_rows) |want| if (want != 0) return error.IndexDisagrees;
                 continue;
             }
             cur.rep = .{ .d = .init(r.current_rep_bytes, 1), .left = r.current_page_num_values };
             if (cur.v2_rows) |want| if (want == 0 or (try cur.rep.peekBit()) != 0) return error.UnexpectedPage;
+            if (cur.expected_rows) |want| if (want == 0 or (try cur.rep.peekBit()) != 0) return error.IndexDisagrees;
             return true;
         }
     }
@@ -313,13 +333,16 @@ pub const Cursor = struct {
         var b_start: ?usize = null;
         rows: for (0..n) |i| {
             if (cur.rep.left == 0) {
-                if (!try cur.loadPage(sr, r, a, rows, &b_start, i)) return error.ShortDecode;
+                if (!try cur.loadPage(sr, r, a, rows, &b_start, i))
+                    return if (cur.expected_pages != null) error.IndexDisagrees else error.ShortDecode;
             }
             if ((try cur.rep.nextBit()) != 0) return error.UnexpectedPage;
             cur.page_rows += 1;
+            if (cur.expected_rows) |exp_rows| if (cur.page_rows > exp_rows) return error.IndexDisagrees;
             const want = !no_vals and (keep.len == 0 or (keep[i / 64] >> @intCast(i % 64)) & 1 != 0);
             var piece = 1 + try cur.rep.takeOnes();
-            const single_page = cur.rep.left > 0 or cur.v2_rows != null;
+            const single_page = cur.rep.left > 0 or cur.v2_rows != null or
+                (cur.expected_rows != null and cur.page_rows == cur.expected_rows.?);
             cur.vals.clearRetainingCapacity();
             cur.valid.clearRetainingCapacity();
             var defs: DefIter(@TypeOf(r)) = .{};
@@ -370,6 +393,10 @@ pub const Cursor = struct {
                     first = false;
                 }
                 if (cur.rep.left == 0) {
+                    if (cur.expected_rows) |exp_rows| {
+                        if (cur.page_rows != exp_rows) return error.IndexDisagrees;
+                        break;
+                    }
                     const loaded = try cur.loadPage(sr, r, a, rows, &b_start, i);
                     if (!loaded or cur.v2_rows != null) break;
                 }
@@ -395,9 +422,13 @@ pub const Cursor = struct {
             else
                 try encodeNullable(a, count, cur.valid.items, cur.vals.items);
         }
+        if (cur.rep.left == 0) {
+            if (cur.expected_rows) |want| if (cur.page_rows != want) return error.IndexDisagrees;
+        }
         if (opts.at_end) {
-            if (cur.rep.left != 0) return error.UnexpectedPage;
-            if (try cur.loadPage(sr, r, a, rows, &b_start, n)) return error.UnexpectedPage;
+            const bad = if (cur.expected_pages != null) error.IndexDisagrees else error.UnexpectedPage;
+            if (cur.rep.left != 0) return bad;
+            if (try cur.loadPage(sr, r, a, rows, &b_start, n)) return bad;
         }
         return .{ .string = .{
             .values = rows,

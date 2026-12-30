@@ -31,7 +31,7 @@ const least_rows = 1 << 14;
 const least_times = 16;
 /// To come back to a store for the last rows takes a round trip more. It has to spare more bytes than would come
 /// meanwhile, and that depends on the line, which nobody knows.
-const least_spared = 32 << 20;
+const least_spared = c.least_spared;
 
 pub const Form = struct {
     bound: c.Bound,

@@ -16,6 +16,9 @@ pub const What = enum {
     /// Row groups of which one column came alone, and those of them that then came whole.
     column_first,
     column_undecided,
+    /// Row groups that fetched deciding columns before payload, and those dropped with no surviving rows.
+    filter_first,
+    filter_pruned,
     /// Chunks that weren't in memory and that the kernel was told of before anybody read them.
     told_ahead,
     /// The bytes of those that the kernel was told of.

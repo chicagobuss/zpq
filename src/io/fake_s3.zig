@@ -127,6 +127,8 @@ pub const FakeS3 = struct {
     /// When set, a data GET is counted in `gets_arrived` and not answered until `release_gets`. `release_one_get`
     /// lets exactly one of those answers go out, so a test can open the data-wave gate and watch the rest start.
     hold_gets: bool = false,
+    /// Minimum response body length (bytes) required for `hold_gets` to block a GET.
+    hold_min_len: usize = 0,
     gets_arrived: std.atomic.Value(u32) = .init(0),
     /// Data GETs currently blocked in `hold_gets`, and the most that were blocked at once.
     gets_waiting: std.atomic.Value(u32) = .init(0),
@@ -726,7 +728,8 @@ pub const FakeS3 = struct {
         } else {
             status = 400;
         }
-        const hold_this = self.hold_gets and std.mem.eql(u8, method, "GET") and param(query, "uploads") == null;
+        const hold_this = self.hold_gets and std.mem.eql(u8, method, "GET") and param(query, "uploads") == null and
+            resp_body.len >= self.hold_min_len;
         self.unlock();
         locked = false;
         if (hold_this) {

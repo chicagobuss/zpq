@@ -599,6 +599,8 @@ pub const Phase = struct {
 };
 /// So many decoded bytes are worth a worker of their own.
 pub const worth_a_worker = 2 << 20;
+/// Waiting for a second round trip to a store has to spare at least this many bytes.
+pub const least_spared = 32 << 20;
 /// How many workers so much input is worth. Each costs a little: a thread, a
 /// state in every step, pages of memory that nobody has touched yet. For less
 /// than some decoded bytes that is more than it saves. What isn't known limits

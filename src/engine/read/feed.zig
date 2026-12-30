@@ -130,6 +130,15 @@ pub const Feeds = struct {
         return f;
     }
 
+    /// Replace feeds whose spans are already in `kept` with in-memory mapped slices so they are not re-fetched.
+    pub fn pin(f: *Feeds, g: parquet.RowGroup, plan: C.ReadPlan, kept: parquet.Parts) void {
+        for (f.columns, 0..) |*col, i| if (col.*) |*one| {
+            const span = (g.chunk(plan, i, one.file.len()) catch continue) orelse continue;
+            const bytes = kept.get(span) catch continue;
+            one.* = .{ .a = f.a, .file = .{ .mapped = bytes }, .span = .{ .start = 0, .len = bytes.len }, .share = 0 };
+        };
+    }
+
     /// Nothing of it may be on its way any more.
     pub fn deinit(f: *Feeds) void {
         for (f.columns) |*col| if (col.*) |*one| one.deinit();
@@ -491,6 +500,7 @@ pub const Page = struct {
     raw: bool,
     /// It has a value for each row, as every page of a flat column does. Only V2 says how many it has of both.
     flat: bool,
+    v2: bool,
 
     pub fn read(bytes: []const u8) !Page {
         var r = thrift.Reader.init(bytes);
@@ -523,6 +533,7 @@ pub const Page = struct {
             .plain = if (encoding) |e| e != .RLE_DICTIONARY and e != .PLAIN_DICTIONARY else false,
             .raw = if (encoding) |e| e == .PLAIN else false,
             .flat = if (h.data_page_header_v2) |v2| v2.num_values == v2.num_rows else true,
+            .v2 = h.type == .DATA_PAGE_V2,
         };
     }
 };

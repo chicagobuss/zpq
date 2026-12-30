@@ -638,14 +638,31 @@ pub const SliceReader = struct {
         if (self.retained) return;
     }
 
+    /// Expect every list page (fetched and skipped stand-ins) to match these row counts from `OffsetIndex`.
+    pub fn expectListPages(self: *SliceReader, rows: []const usize) void {
+        self.list.?.expected_pages = rows;
+    }
+
     /// Pass over the next page by its header, or over what is left of the one at hand, if that is at most `most` rows.
     /// Nothing of it is decompressed or decoded, so nobody learns of damage in it. Returns the rows passed over, or null
     /// if there are more.
     pub fn passPage(self: *SliceReader, most: usize) !?usize {
-        if (self.list != null) return null;
+        if (self.list) |ls| {
+            // Only an index that was checked says how many lists a page has. Its own header may be false.
+            if (ls.expected_pages == null or ls.rep.left > 0) return null;
+            if (ls.v2_rows) |want| if (ls.page_rows != want) return error.UnexpectedPage;
+            if (ls.expected_rows) |want| if (ls.page_rows != want) return error.IndexDisagrees;
+            ls.v2_rows = null;
+            ls.expected_rows = null;
+            ls.page_rows = 0;
+            switch (self.raw.*) {
+                inline else => |*r| r.leavePage(),
+            }
+        }
         const rows = switch (self.raw.*) {
             inline else => |*r| try self.passPageOf(r, @min(most, self.left)),
         } orelse return null;
+        if (self.list) |ls| try ls.passExpected(rows);
         self.left -= rows;
         return rows;
     }
@@ -682,7 +699,20 @@ pub const SliceReader = struct {
     /// that is read afterwards is, also out of a group that the count ended in.
     pub fn skip(self: *SliceReader, a: std.mem.Allocator, n_want: usize) !void {
         if (self.list != null) {
-            _ = try self.nextLists(a, n_want, &.{}, true);
+            var left = @min(n_want, self.left);
+            while (left > 0) {
+                if (try self.passPage(left)) |rows| {
+                    left -= rows;
+                    continue;
+                }
+                const ls = self.list.?;
+                const n = if (ls.expected_pages == null) left else if (ls.rep.left > 0)
+                    @min(left, ls.expected_rows.? -| ls.page_rows)
+                else
+                    1;
+                _ = try self.nextLists(a, @max(1, n), &.{}, true);
+                left -= @max(1, n);
+            }
             return;
         }
         const n = @min(n_want, self.left);

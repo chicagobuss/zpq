@@ -4,6 +4,7 @@ const t = std.testing;
 const C = @import("../contract.zig");
 const read = @import("../read.zig");
 const none = @import("tiles_tests.zig").none;
+const all_pass = @import("tiles_tests.zig").all_pass;
 const query = @import("../query.zig");
 const chosen = @import("chosen.zig");
 const counts = @import("counts.zig");
@@ -943,4 +944,513 @@ test "engine read: after a look for a NaN only the pages come that the index lea
         inline for (.{ one, three }) |settings|
             try t.expectEqualStrings(want, (try ask(a, &f, sql, 1, settings)).text);
     };
+}
+
+const ListMode = enum { every4, all, only1, p0_and_p2, half, pcts };
+const ListDamage = enum { none, swapped, outside, rows, rows_late, v2_lie };
+const ListSpec = struct {
+    rgs: usize = 4, pages: usize = 8, rows: usize = 8, dim: usize = 128,
+    v2: bool = false, oi: bool = true, dict: bool = false, mode: ListMode = .every4, damage: ListDamage = .none,
+};
+fn putLen(a: std.mem.Allocator, out: *std.ArrayList(u8), s: []const u8) !void {
+    try out.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(u32, @intCast(s.len))));
+    try out.appendSlice(a, s);
+}
+fn packLevels(a: std.mem.Allocator, vals: []const u32, bw: u5) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var x = ((vals.len + 7) / 8 << 1) | 1;
+    while (true) : (x >>= 7) {
+        try out.append(a, @as(u8, @intCast(x & 0x7f)) | @as(u8, if (x > 0x7f) 0x80 else 0));
+        if (x <= 0x7f) break;
+    }
+    const buf = try out.addManyAsSlice(a, (vals.len + 7) / 8 * bw);
+    @memset(buf, 0);
+    for (vals, 0..) |v, i| buf[(i / 8) * bw + ((i % 8) * bw) / 8] |= @truncate(v << @intCast(((i % 8) * bw) % 8));
+    return out.items;
+}
+fn putPage(a: std.mem.Allocator, buf: *std.ArrayList(u8), enc: schema.Encoding, n: usize, pay: []const u8,
+    v2: ?schema.DataPageHeaderV2, dict_n: ?i32, first_row: usize) !schema.PageLocation {
+    const start: i64 = @intCast(buf.items.len);
+    const pl: i32 = @intCast(pay.len);
+    const hdr: schema.PageHeader = if (dict_n) |dn| .{ .type = .DICTIONARY_PAGE, .uncompressed_page_size = pl,
+        .compressed_page_size = pl, .crc = null, .data_page_header = null, .data_page_header_v2 = null,
+        .dictionary_page_header = .{ .num_values = dn, .encoding = .PLAIN, .is_sorted = null } }
+    else if (v2) |h| .{ .type = .DATA_PAGE_V2, .uncompressed_page_size = pl, .compressed_page_size = pl,
+        .crc = null, .dictionary_page_header = null, .data_page_header = null, .data_page_header_v2 = h }
+    else .{ .type = .DATA_PAGE, .uncompressed_page_size = pl, .compressed_page_size = pl, .crc = null,
+        .dictionary_page_header = null, .data_page_header_v2 = null, .data_page_header = .{ .num_values = @intCast(n),
+            .encoding = enc, .definition_level_encoding = .RLE, .repetition_level_encoding = .RLE } };
+    var hw: thrift.Writer = .init(a);
+    try hdr.write(&hw);
+    try buf.appendSlice(a, hw.bytes());
+    try buf.appendSlice(a, pay);
+    return .{ .offset = start, .compressed_page_size = @intCast(@as(i64, @intCast(buf.items.len)) - start),
+        .first_row_index = @intCast(first_row) };
+}
+fn addChunk(a: std.mem.Allocator, chunks: *std.ArrayList(schema.ColumnChunk), ty: schema.Type,
+    path: []const []const u8, encs: []const schema.Encoding, nvals: usize, off_i: i64, end_len: usize,
+    dict_off: ?i64, st: ?schema.Statistics) !void {
+    const sz: i64 = @intCast(@as(i64, @intCast(end_len)) - (dict_off orelse off_i));
+    try chunks.append(a, .{ .file_path = null, .file_offset = 0, .meta_data = .{
+        .type = ty, .encodings = .fromOwnedSlice(try a.dupe(schema.Encoding, encs)),
+        .path_in_schema = .fromOwnedSlice(try a.dupe([]const u8, path)), .codec = .UNCOMPRESSED,
+        .num_values = @intCast(nvals), .total_uncompressed_size = sz, .total_compressed_size = sz,
+        .data_page_offset = off_i, .index_page_offset = null, .dictionary_page_offset = dict_off,
+        .statistics = st } });
+}
+fn se(name: []const u8, ty: ?schema.Type, rep: ?schema.FieldRepetitionType, kids: ?i32,
+    lt: ?schema.LogicalType, ct: ?schema.ConvertedType) schema.SchemaElement {
+    return .{ .name = name, .type = ty, .type_length = null, .repetition_type = rep, .num_children = kids,
+        .logical_type = lt, .converted_type = ct, .scale = null, .precision = null, .field_id = null };
+}
+fn writeListIndexed(a: std.mem.Allocator, spec: ListSpec) ![]u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    try buf.appendSlice(a, "PAR1");
+    const nc: usize = if (spec.dict) 4 else 3;
+    var items: std.ArrayList(schema.SchemaElement) = .empty;
+    try items.appendSlice(a, (&[_]schema.SchemaElement{
+        se("schema", null, null, @intCast(nc), null, null),
+        se("id", .INT64, .REQUIRED, null, null, null),
+        se("tag", .BYTE_ARRAY, .REQUIRED, null, .{ .STRING = .{} }, .UTF8),
+        se("emb", null, .OPTIONAL, 1, .{ .LIST = .{} }, .LIST),
+        se("list", null, .REPEATED, 1, null, null),
+        se("element", .FLOAT, .OPTIONAL, null, null, null),
+        se("cat", .BYTE_ARRAY, .REQUIRED, null, .{ .STRING = .{} }, .UTF8),
+    })[0 .. if (spec.dict) 7 else 6]);
+    var meta: schema.FileMetaData = .{ .version = if (spec.v2) 2 else 1, .schema = items,
+        .num_rows = 0, .created_by = null, .row_groups = .empty };
+    const emb_oi = try a.alloc([]schema.PageLocation, spec.rgs);
+    const rg_rows = spec.pages * spec.rows;
+    var base: usize = 0;
+    for (0..spec.rgs) |rg_i| {
+        const rg_start: i64 = @intCast(buf.items.len);
+        var chunks: std.ArrayList(schema.ColumnChunk) = .empty;
+        const id_off: i64 = @intCast(buf.items.len);
+        var id_pay: std.ArrayList(u8) = .empty;
+        var tag_pay: std.ArrayList(u8) = .empty;
+        for (0..rg_rows) |r| {
+            const pg = r / spec.rows;
+            const hit = switch (spec.mode) {
+                .every4 => pg % 4 == 1, .all => true, .only1 => pg == 1, .p0_and_p2 => pg == 0 or pg == 2,
+                .half => pg % 2 == 0, .pcts => r < ([_]usize{ 16, 18, 20, 18, 16 })[rg_i % 5],
+            };
+            try id_pay.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(i64, @intCast(base + r))));
+            try putLen(a, &tag_pay, if (hit) "k-in" else "k-out");
+        }
+        _ = try putPage(a, &buf, .PLAIN, rg_rows, id_pay.items, null, null, 0);
+        try addChunk(a, &chunks, .INT64, &.{"id"}, &.{.PLAIN}, rg_rows, id_off, buf.items.len, null, null);
+        const tag_off: i64 = @intCast(buf.items.len);
+        _ = try putPage(a, &buf, .PLAIN, rg_rows, tag_pay.items, null, null, 0);
+        try addChunk(a, &chunks, .BYTE_ARRAY, &.{"tag"}, &.{.PLAIN}, rg_rows, tag_off, buf.items.len, null, null);
+        const emb_off: i64 = @intCast(buf.items.len);
+        const locs = try a.alloc(schema.PageLocation, spec.pages);
+        var nvals: usize = 0;
+        for (0..spec.pages) |pg| {
+            var reps: std.ArrayList(u32) = .empty;
+            var defs: std.ArrayList(u32) = .empty;
+            var vals: std.ArrayList(u8) = .empty;
+            var nulls: i32 = 0;
+            for (0..spec.rows) |r| if (r == 0 or (r == 1 and spec.rows > 1)) {
+                try reps.append(a, 0);
+                try defs.append(a, @intFromBool(r == 1));
+                nulls += 1;
+            } else for (0..spec.dim) |d| {
+                try reps.append(a, @intFromBool(d > 0));
+                if (r == 2 and d == 1 and spec.dim > 1) {
+                    try defs.append(a, 2);
+                    nulls += 1;
+                } else {
+                    try defs.append(a, 3);
+                    const fv: f32 = @floatFromInt(((base + pg * spec.rows + r) * 7 + d) % 17 + 1);
+                    try vals.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(u32, @bitCast(fv))));
+                }
+            };
+            const rb = try packLevels(a, reps.items, 1);
+            const db = try packLevels(a, defs.items, 2);
+            var pay: std.ArrayList(u8) = .empty;
+            if (spec.v2) try pay.appendSlice(a, rb) else try putLen(a, &pay, rb);
+            if (spec.v2) try pay.appendSlice(a, db) else try putLen(a, &pay, db);
+            try pay.appendSlice(a, vals.items);
+            const v2h: ?schema.DataPageHeaderV2 = if (spec.v2) .{
+                .num_values = @intCast(reps.items.len),
+                .num_nulls = nulls,
+                .num_rows = @intCast(if (spec.damage == .v2_lie and pg == 2)
+                    spec.rows + 1
+                else if (spec.damage == .v2_lie and pg == 6)
+                    spec.rows - 1
+                else
+                    spec.rows),
+                .encoding = .PLAIN,
+                .repetition_levels_byte_length = @intCast(rb.len),
+                .definition_levels_byte_length = @intCast(db.len),
+                .is_compressed = false,
+            } else null;
+            locs[pg] = try putPage(a, &buf, .PLAIN, reps.items.len, pay.items, v2h, null, pg * spec.rows);
+            nvals += reps.items.len;
+        }
+        switch (spec.damage) {
+            .none, .v2_lie => {},
+            .swapped => std.mem.swap(schema.PageLocation, &locs[0], &locs[1]),
+            .outside => locs[locs.len - 1].compressed_page_size += 1024,
+            .rows => for (locs[1..], 1..) |*p, i| { p.first_row_index += @intCast(i % 2); },
+            .rows_late => locs[2].first_row_index += 1,
+        }
+        emb_oi[rg_i] = locs;
+        try addChunk(a, &chunks, .FLOAT, &.{ "emb", "list", "element" }, &.{ .PLAIN, .RLE }, nvals,
+            emb_off, buf.items.len, null, null);
+        if (spec.dict) {
+            const kept = rg_i == spec.rgs - 1;
+            const doff: i64 = @intCast(buf.items.len);
+            var dp: std.ArrayList(u8) = .empty;
+            const ws: []const []const u8 = if (kept) &.{"keep"} else &.{ "aaa", "drop", "zzz" };
+            for (ws) |w| try putLen(a, &dp, w);
+            _ = try putPage(a, &buf, .PLAIN, 0, dp.items, null, if (kept) 1 else 3, 0);
+            var cp: std.ArrayList(u8) = .empty;
+            try cp.append(a, if (kept) 0 else 2);
+            if (!kept) {
+                const ix = try a.alloc(u32, rg_rows);
+                for (ix, 0..) |*v, r| v.* = if (r == 0) 0 else if (r == 1) 2 else 1;
+                try cp.appendSlice(a, try packLevels(a, ix, 2));
+            }
+            const coff: i64 = @intCast(buf.items.len);
+            _ = try putPage(a, &buf, .PLAIN_DICTIONARY, rg_rows, cp.items, null, null, 0);
+            try addChunk(a, &chunks, .BYTE_ARRAY, &.{"cat"}, &.{.PLAIN_DICTIONARY}, rg_rows, coff, buf.items.len,
+                doff, .{ .min_value = if (kept) "keep" else "aaa", .max_value = if (kept) "keep" else "zzz",
+                    .null_count = 0 });
+        }
+        try meta.row_groups.append(a, .{ .columns = chunks, .num_rows = @intCast(rg_rows),
+            .total_byte_size = @intCast(@as(i64, @intCast(buf.items.len)) - rg_start) });
+        base += rg_rows;
+    }
+    if (spec.oi) for (meta.row_groups.items, emb_oi) |*rg, locs| {
+        var ow: thrift.Writer = .init(a);
+        try (schema.OffsetIndex{ .page_locations = .fromOwnedSlice(locs) }).write(&ow);
+        rg.columns.items[2].offset_index_offset = @intCast(buf.items.len);
+        rg.columns.items[2].offset_index_length = @intCast(ow.bytes().len);
+        try buf.appendSlice(a, ow.bytes());
+    };
+    meta.num_rows = @intCast(base);
+    var fw: thrift.Writer = .init(a);
+    try meta.write(&fw);
+    try buf.appendSlice(a, fw.bytes());
+    try buf.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(u32, @intCast(fw.bytes().len))));
+    try buf.appendSlice(a, "PAR1");
+    return buf.items;
+}
+fn knobs(on: bool) void {
+    chosen.least_here = if (on) 1 else 64 << 10;
+    remote.gap_here = if (on) 0 else null;
+    remote.filter_spared_here = if (on) 1 else null;
+}
+fn serveListBytes(f: *Fixture, bytes: []const u8) !void {
+    try f.server.start(t.allocator);
+    errdefer f.server.deinit();
+    f.bytes = try t.allocator.dupe(u8, bytes);
+    errdefer t.allocator.free(f.bytes);
+    try f.server.serveBytes("obj", f.bytes);
+    f.env = .{ "AWS_ACCESS_KEY_ID=fake-access", "AWS_SECRET_ACCESS_KEY=sk", "AWS_REGION=us-east-1",
+        try std.fmt.bufPrintSentinel(&f.endpoint, "S3_ENDPOINT_URL=http://127.0.0.1:{d}", .{f.server.port}, 0) };
+    f.transport = .{ .gpa = t.allocator, .io = t.io, .env = @import("../../core/system.zig").testEnv(&f.env) };
+    f.budget = .{ .limit = std.math.maxInt(usize) };
+    f.endings = .init(t.allocator, &f.budget, read.Endings.usual);
+    f.transport.tail = try indexedTail(f.bytes);
+}
+fn evalIds(comptime p02: bool) C.Evaluator {
+    return .{ .ctx = undefined, .evaluate = struct {
+        fn f(_: *const anyopaque, _: C.ProgramId, tile: C.Tile, lease: C.Lease) anyerror!C.Column {
+            const out = try lease.allocator.alloc(bool, tile.len);
+            for (tile.columns[0].data.int, out) |v, *b|
+                b.* = if (p02) v <= 7 or (v >= 16 and v <= 23) else @mod(@divFloor(v, 8), 4) == 1;
+            return .{ .data = .{ .boolean = out } };
+        }
+    }.f };
+}
+fn openListReader(a: std.mem.Allocator, f: *Fixture, win: usize, lease: C.Lease, workers: usize,
+    ev: C.Evaluator) !C.Reader {
+    const p: C.ReadPlan = .{ .source = .of(0), .columns = &.{ .of(0), .of(2) },
+        .window = .{ .bytes = win, .segments = workers, .jobs = @max(2, workers * 2) },
+        .filter = .{ .program = .of(0), .reads = &.{.of(0)}, .only = &.{}, .implied = false } };
+    return read.open(&f.transport, lease, try read.describe(&f.transport, a, t.allocator, &f.endings, url),
+        p, workers, &.{}, ev, .{});
+}
+fn askFilter(a: std.mem.Allocator, f: *Fixture, sql: []const u8, least: usize, spared: usize, st: anytype) !Asked {
+    remote.filter_spared_here = spared;
+    defer remote.filter_spared_here = null;
+    return ask(a, f, sql, least, st);
+}
+test "engine read: filter-first handles V1/V2 lists, damaged indexes, empty, no-index, full, and tight memory" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var qvec: std.ArrayList(u8) = .empty;
+    for (0..128) |d| try qvec.appendSlice(a, if (d > 0) ",1.0" else "1.0");
+    const sqls = [_][]const u8{
+        "SELECT id, emb FROM '" ++ url ++ "' WHERE tag LIKE '%in%'",
+        try std.fmt.allocPrint(a, "SELECT id, cosine_distance(emb, [{s}]) AS d FROM '{s}' " ++
+            "WHERE tag LIKE '%in%' AND id % 8 >= 3 ORDER BY d, id LIMIT 5", .{ qvec.items, url }),
+        "SELECT id, emb FROM '" ++ url ++ "' WHERE tag LIKE '%none%'",
+        "SELECT id, emb FROM '" ++ url ++ "' WHERE cat = 'keep' AND tag LIKE '%in%'",
+    };
+    const Check = enum {
+        pruned, empty_pruned, no_ff, all_kept, ignored_idx, contradicted, feeds_pin, dict_due, v2_lie,
+    };
+    const table = [_]struct { s: ListSpec = .{}, sql: u2 = 0, env: ?[*:0]const u8 = null, w: usize = 1,
+        all: bool = false, req: usize = 2 << 20, c: Check }{
+        .{ .c = .pruned }, .{ .s = .{ .v2 = true }, .w = 4, .c = .pruned },
+        .{ .sql = 1, .c = .pruned }, .{ .all = true, .c = .no_ff },
+        .{ .sql = 2, .c = .empty_pruned }, .{ .s = .{ .rgs = 1, .oi = false }, .c = .no_ff },
+        .{ .s = .{ .rgs = 8, .mode = .all }, .env = "ZPQ_S3_IN_FLIGHT=1", .c = .all_kept },
+        .{ .s = .{ .rgs = 1, .pages = 4, .mode = .only1, .damage = .swapped }, .c = .ignored_idx },
+        .{ .s = .{ .rgs = 1, .pages = 4, .mode = .only1, .damage = .outside }, .c = .ignored_idx },
+        .{ .s = .{ .rgs = 1, .pages = 4, .mode = .only1, .damage = .rows }, .c = .contradicted },
+        .{ .s = .{ .rgs = 1, .pages = 4, .v2 = true, .mode = .only1, .damage = .rows }, .c = .contradicted },
+        .{ .s = .{ .rgs = 1, .v2 = true, .damage = .v2_lie }, .c = .v2_lie },
+        .{ .s = .{ .rgs = 2, .dim = 64 }, .env = "ZPQ_S3_WINDOW_KIB=12", .w = 4, .c = .pruned },
+        .{ .s = .{ .rgs = 2, .dim = 64, .mode = .all }, .env = "ZPQ_S3_WINDOW_KIB=12", .w = 4, .c = .feeds_pin },
+        .{ .s = .{ .rgs = 4, .dict = true, .mode = .half }, .sql = 3, .env = "ZPQ_S3_WINDOW_KIB=20",
+            .req = 1024, .c = .dict_due },
+    };
+    for (table, 0..) |row, ri| {
+        errdefer std.debug.print("row {d} {t}\n", .{ ri, row.c });
+        var f: Fixture = undefined;
+        try serveListBytes(&f, try writeListIndexed(a, row.s));
+        defer f.deinit();
+        f.transport.request = row.req;
+        var env: [5:null]?[*:0]const u8 = .{ f.env[0], f.env[1], f.env[2], f.env[3], row.env };
+        if (row.env != null) f.transport.env = @import("../../core/system.zig").testEnv(&env);
+        const whole = try askFilter(a, &f, sqls[row.sql], off, off, one);
+        inline for (.{ counts.What.filter_first, .fetched_in_part, .filter_pruned, .index_contradicted,
+            .ruled_out_by_dictionary }) |w| _ = counts.take(w);
+        const got = if (row.all)
+            try askFilter(a, &f, sqls[row.sql], 1, 1, .{ .workers = row.w, .memory = 64 << 20, .scan_all = true })
+        else
+            try askFilter(a, &f, sqls[row.sql], 1, 1, .{ .workers = row.w, .memory = 64 << 20 });
+        if (row.c == .v2_lie) {
+            var fc: Fixture = undefined;
+            try serveListBytes(&fc, try writeListIndexed(a, .{ .rgs = row.s.rgs, .v2 = true }));
+            defer fc.deinit();
+            const want = (try askFilter(a, &fc, sqls[row.sql], off, off, one)).text;
+            const sa = .{ .workers = 1, .memory = 64 << 20, .scan_all = true };
+            try t.expectEqualStrings("UnexpectedPage", whole.text);
+            try t.expectEqualStrings("UnexpectedPage", (try askFilter(a, &f, sqls[row.sql], 1, 1, sa)).text);
+            try t.expectEqualStrings(want, got.text);
+            continue;
+        }
+        try t.expectEqualStrings(whole.text, got.text);
+        switch (row.c) {
+            .pruned => try t.expect(counts.take(.filter_first) > 0 and counts.take(.fetched_in_part) > 0 and
+                got.bytes < whole.bytes),
+            .empty_pruned => try t.expect(got.text.len == 0 and counts.take(.filter_pruned) == 4 and
+                got.bytes < whole.bytes),
+            .no_ff => try t.expect(counts.take(.filter_first) == 0 and counts.take(.fetched_in_part) == 0 and
+                (row.all or std.meta.eql(whole, got))),
+            .all_kept => try t.expect(got.bytes == whole.bytes and got.gets < whole.gets + 8),
+            .ignored_idx => try t.expectEqual(0, counts.take(.index_contradicted)),
+            .contradicted => try t.expect(counts.take(.index_contradicted) > 0),
+            .feeds_pin => try t.expect(got.bytes <= whole.bytes),
+            .dict_due => try t.expect(counts.take(.ruled_out_by_dictionary) == 3 and counts.take(.filter_first) > 0 and
+                counts.take(.fetched_in_part) > 0 and got.bytes < whole.bytes),
+            .v2_lie => unreachable,
+        }
+    }
+    const b = try writeListIndexed(a, .{ .pages = 4, .rgs = 1, .mode = .p0_and_p2, .damage = .rows_late });
+    var f: Fixture = undefined;
+    try serveListBytes(&f, b);
+    defer f.deinit();
+    knobs(true);
+    defer knobs(false);
+    const r = try openListReader(a, &f, 64 << 20, .{ .allocator = t.allocator, .bytes = 64 << 20, .rows = 8 },
+        1, evalIds(true));
+    defer r.deinit();
+    defer r.close();
+    try t.expect(try r.segment(0, 0));
+    var seen: ?anyerror = null;
+    while (true) { _ = r.nextTile(0, .{}) catch |err| { seen = err; break; } orelse break; }
+    try t.expectEqual(@as(?anyerror, error.IndexDisagrees), seen);
+}
+fn waitFlag(flag: *std.atomic.Value(bool), ms: usize) bool {
+    var w: usize = 0;
+    while (!flag.load(.acquire) and w < ms) : (w += 5) std.Io.sleep(t.io, .fromMilliseconds(5), .awake) catch break;
+    return flag.load(.acquire);
+}
+fn waitPiecesHere(rem: *remote.Remote) !void {
+    var w: usize = 0;
+    while (w < 5000) : (w += 5) {
+        rem.lock.lockUncancelable(t.io);
+        const ok = rem.pieces[0].state == .here and rem.pieces[1].state == .here;
+        rem.lock.unlock(t.io);
+        if (ok) return;
+        try std.Io.sleep(t.io, .fromMilliseconds(5), .awake);
+    }
+    return error.PiecesNotReady;
+}
+const Gate = struct {
+    var reached: std.atomic.Value(bool) = .init(false);
+    var release: std.atomic.Value(bool) = .init(false);
+    var all: bool = false;
+    fn reset(any: bool) void {
+        reached.store(false, .release);
+        release.store(false, .release);
+        all = any;
+    }
+    fn hook(rg: usize, helper: bool) void {
+        if (all or (rg == 1 and helper)) { reached.store(true, .release); _ = waitFlag(&release, 5000); }
+    }
+};
+const WorkerJob = struct {
+    reader: C.Reader, id: usize, seg: usize, stop: bool = false, gate: bool = false,
+    done: std.atomic.Value(bool) = .init(false), err: ?anyerror = null, got_null: bool = false,
+    fn run(j: *WorkerJob) void {
+        if (j.gate) remote.on_decide_unlocked = Gate.hook;
+        defer if (j.gate) { remote.on_decide_unlocked = null; };
+        defer j.done.store(true, .release);
+        if (!(j.reader.segment(j.id, j.seg) catch |err| { j.err = err; return; })) return;
+        if (j.stop) {
+            j.got_null = (j.reader.nextTile(j.id, .{ .stop = true }) catch |err| { j.err = err; return; }) == null;
+        } else while (j.reader.nextTile(j.id, .{}) catch |err| { j.err = err; return; }) |_| {}
+    }
+};
+test "engine read: owner stop waits while a helper is deciding its row group" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    knobs(true);
+    defer knobs(false);
+    Gate.reset(false);
+    var f: Fixture = undefined;
+    try serveListBytes(&f, try writeListIndexed(arena.allocator(), .{ .rgs = 2 }));
+    defer f.deinit();
+    f.server.hold_min_len, f.server.hold_gets = .{ 2000, true };
+    const r = try openListReader(arena.allocator(), &f, 1 << 20,
+        .{ .allocator = t.allocator, .bytes = 64 << 20 }, 2, evalIds(false));
+    defer r.deinit();
+    var ahead: Ahead = .{ .reader = r };
+    const pt = try std.Thread.spawn(.{}, Ahead.run, .{&ahead});
+    defer pt.join();
+    defer r.close();
+    defer f.server.release_gets.store(true, .release);
+    try waitPiecesHere(@ptrCast(@alignCast(r.ctx)));
+    var helper: WorkerJob = .{ .reader = r, .id = 0, .seg = 0, .gate = true };
+    const ht = try std.Thread.spawn(.{}, WorkerJob.run, .{&helper});
+    defer ht.join();
+    defer Gate.release.store(true, .release);
+    try t.expect(waitFlag(&Gate.reached, 5000));
+    var owner: WorkerJob = .{ .reader = r, .id = 1, .seg = 1, .stop = true };
+    const ot = try std.Thread.spawn(.{}, WorkerJob.run, .{&owner});
+    defer ot.join();
+    try std.Io.sleep(t.io, .fromMilliseconds(25), .awake);
+    try t.expect(!owner.done.load(.acquire));
+    Gate.release.store(true, .release);
+    try t.expect(waitFlag(&owner.done, 5000) and owner.err == null and owner.got_null);
+    f.server.release_gets.store(true, .release);
+    try t.expect(waitFlag(&helper.done, 5000) and waitFlag(&ahead.done, 5000) and helper.err == null);
+}
+fn openTightPair(a: std.mem.Allocator, f: *Fixture) !C.Reader {
+    const bytes = try writeListIndexed(a, .{ .rgs = 2, .pages = 4, .dim = 256, .mode = .all });
+    try serveListBytes(f, bytes);
+    const rg0 = (try metadata.open(a, bytes)).row_groups.items[0].columns.items;
+    const one_rg: usize = @intCast(rg0[0].meta_data.?.total_compressed_size +
+        rg0[2].meta_data.?.total_compressed_size);
+    return openListReader(a, f, one_rg * 3, .{ .allocator = t.allocator, .bytes = one_rg * 2 + 8192, .rows = 8 },
+        2, all_pass);
+}
+test "engine read: pump stays alive while an unsure row group waits for an earlier held one" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    knobs(true);
+    defer knobs(false);
+    var f: Fixture = undefined;
+    const r = try openTightPair(arena.allocator(), &f);
+    defer f.deinit();
+    defer r.deinit();
+    var ahead: Ahead = .{ .reader = r };
+    const pt = try std.Thread.spawn(.{}, Ahead.run, .{&ahead});
+    defer pt.join();
+    defer r.close();
+    try waitPiecesHere(@ptrCast(@alignCast(r.ctx)));
+    try t.expect(try r.segment(0, 0) and (try r.nextTile(0, .{})) != null);
+    var w1: WorkerJob = .{ .reader = r, .id = 1, .seg = 1 };
+    const t1 = try std.Thread.spawn(.{}, WorkerJob.run, .{&w1});
+    defer t1.join();
+    try std.Io.sleep(t.io, .fromMilliseconds(25), .awake);
+    try t.expect(!w1.done.load(.acquire) and !ahead.done.load(.acquire));
+    _ = try r.nextTile(0, .{ .stop = true });
+    try t.expect(waitFlag(&w1.done, 5000) and waitFlag(&ahead.done, 5000) and w1.err == null);
+}
+test "engine read: LIMIT met while owner of a later piece waits for room" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    knobs(true);
+    defer knobs(false);
+    Gate.reset(true);
+    var f: Fixture = undefined;
+    const r = try openTightPair(arena.allocator(), &f);
+    defer f.deinit();
+    defer r.deinit();
+    defer r.close();
+    const rem: *remote.Remote = @ptrCast(@alignCast(r.ctx));
+    var w1: WorkerJob = .{ .reader = r, .id = 1, .seg = 1, .gate = true };
+    const t1 = try std.Thread.spawn(.{}, WorkerJob.run, .{&w1});
+    defer t1.join();
+    defer Gate.release.store(true, .release);
+    try std.Io.sleep(t.io, .fromMilliseconds(50), .awake);
+    rem.lock.lockUncancelable(t.io);
+    while (rem.claim(null)) |q| rem.arrive(q, rem.fetch(q));
+    rem.lock.unlock(t.io);
+    try t.expect(waitFlag(&Gate.reached, 5000));
+    try t.expect(try r.segment(0, 0) and (try r.nextTile(0, .{})) != null);
+    Gate.release.store(true, .release);
+    for (0..1000) |_| {
+        rem.lock.lockUncancelable(t.io);
+        const waiting = rem.pieces[1].state == .here;
+        rem.lock.unlock(t.io);
+        if (waiting) break;
+        try std.Io.sleep(t.io, .fromMilliseconds(1), .awake);
+    } else return error.OwnerDidNotWait;
+    try std.Io.sleep(t.io, .fromMilliseconds(20), .awake);
+    r.vtable.until(r.ctx, 0);
+    _ = try r.nextTile(0, .{ .stop = true });
+    try t.expect(waitFlag(&w1.done, 5000) and w1.err == null and rem.paid == 0 and rem.held == 0);
+}
+test "engine read: deciding ahead issues more payload GETs than workers across 200 row groups" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var f: Fixture = undefined;
+    try serveListBytes(&f, try writeListIndexed(a, .{ .rgs = 200, .rows = 4, .dim = 64, .mode = .pcts }));
+    defer f.deinit();
+    var env: [5:null]?[*:0]const u8 = .{ f.env[0], f.env[1], f.env[2], f.env[3], "ZPQ_S3_IN_FLIGHT=32" };
+    f.transport.env = @import("../../core/system.zig").testEnv(&env);
+    const sql = "SELECT id, emb FROM '" ++ url ++ "' WHERE tag LIKE '%in%'";
+    const whole = try askFilter(a, &f, sql, off, off, .{ .workers = 2, .memory = 64 << 20 });
+    var q: query.Query = undefined;
+    try q.init(t.allocator, sql, .{ .workers = 2, .all_workers = true, .memory = 64 << 20 }, &f.transport, null);
+    defer q.deinit();
+    f.server.hold_min_len, f.server.hold_gets = .{ 1000, true };
+    f.server.max_waiting.store(0, .release);
+    const before = f.server.get_bytes;
+    const Job = struct {
+        a: std.mem.Allocator, q: *query.Query, text: []const u8 = "", err: ?anyerror = null,
+        done: std.atomic.Value(bool) = .init(false),
+        fn run(j: *@This()) void {
+            defer j.done.store(true, .release);
+            knobs(true);
+            defer knobs(false);
+            var out: std.Io.Writer.Allocating = .init(j.a);
+            var sink: query.jsonl.Sink = .init(j.q.schema(), &out.writer, null);
+            _ = j.q.run(t.allocator, sink.sink()) catch |err| { j.err = err; return; };
+            j.text = out.written();
+        }
+    };
+    var job: Job = .{ .a = a, .q = &q };
+    const jt = try std.Thread.spawn(.{}, Job.run, .{&job});
+    defer jt.join();
+    defer f.server.release_gets.store(true, .release);
+    var w: usize = 0;
+    while (f.server.gets_waiting.load(.acquire) < 8 and w < 5000) : (w += 5)
+        try std.Io.sleep(t.io, .fromMilliseconds(5), .awake);
+    const peak = f.server.max_waiting.load(.acquire);
+    f.server.release_gets.store(true, .release);
+    try t.expect(waitFlag(&job.done, 10_000) and job.err == null and peak >= 8 and
+        f.server.get_bytes - before < whole.bytes);
+    try t.expectEqualStrings(whole.text, job.text);
 }

@@ -65,9 +65,10 @@ const Piece = struct {
     size: usize,
     /// If `spans` has only some pages of its chunks.
     chosen: ?*const chosen.Chosen = null,
-    /// If its bounds leave a row only where a column has a NaN. Then `spans` is that column alone, until somebody has
-    /// looked.
-    unsure: ?Unsure = null,
+    /// If only deciding bytes come first (NaN probe or selective filter).
+    unsure: ?Stage = null,
+    /// True once a tile from this piece has been handed to steps downstream.
+    emitted: bool = false,
     /// Whether it goes out as it is stored. That is settled by the row group and the plan's cuts alone. If the window had
     /// a say in it, a file written with less memory would be another one.
     raw: bool,
@@ -87,7 +88,7 @@ const Piece = struct {
     /// `fixed`: byte bound for an unfiltered LIMIT (`rows still wanted / rows * size`, at least `least`).
     /// `grow`: filtered or joined LIMIT; start at two pages and widen once past the initial step.
     soon: union(enum) { no, fixed: usize, grow } = .no,
-    state: enum { waiting, coming, here, lent, leaving, gone, failed } = .waiting,
+    state: enum { waiting, coming, here, deciding, lent, leaving, gone, failed } = .waiting,
     /// Its spans, one after another.
     bytes: []u8 = &.{},
     /// Instead of `bytes`, if it comes page by page.
@@ -105,12 +106,21 @@ const Piece = struct {
     err: ?anyerror = null,
     err_at: usize = std.math.maxInt(usize),
 };
-/// The column that decides, and all that the plan wants.
-const Unsure = struct { column: usize, all: []const parquet.Span };
+/// Either a NaN-only probe column or deciding columns fetched before payload spans.
+const Stage = struct {
+    all: []const parquet.Span,
+    kind: union(enum) {
+        nan: usize,
+        filter: struct { payload: []const parquet.Span, has_oi: bool },
+    },
+};
 /// To spare fewer bytes than this isn't worth the request more that it takes if there is a NaN.
 const least_spared = 64 << 10;
 /// For the tests, whose files are small.
 pub threadlocal var least_spared_here: if (testing) usize else void = if (testing) least_spared else {};
+pub threadlocal var filter_spared_here: if (testing) ?usize else void = if (testing) null else {};
+pub threadlocal var on_decide_unlocked: if (testing) ?*const fn (usize, bool) void else void =
+    if (testing) null else {};
 fn fewest() usize {
     return if (testing) least_spared_here else least_spared;
 }
@@ -218,6 +228,7 @@ pub const Remote = struct {
     part: usize = 0,
     /// See `longestGap`.
     gap: u64,
+    least_gap: usize,
     /// What the feeds have sent for and nobody has asked the store for yet, and how many pieces have feeds.
     loads: std.DoublyLinkedList = .{},
     fed: usize = 0,
@@ -266,7 +277,7 @@ pub const Remote = struct {
         // No worker comes to these any more. Whoever is in one lets go of it by itself.
         for (r.pieces[@min(n + 1, r.pieces.len)..]) |*p| switch (p.state) {
             .waiting, .coming, .here => if (!p.begun) r.drop(p),
-            .lent, .leaving, .gone, .failed => {},
+            .deciding, .lent, .leaving, .gone, .failed => {},
         };
         r.change.broadcast(io);
         r.work.broadcast(io);
@@ -306,14 +317,14 @@ pub const Remote = struct {
         // The window has room for what the workers are in. Ahead of them no more is asked for than can be under way.
         const under_way = if (window.part == 0) window.bytes else window.jobs *| window.part;
         if (!wanted and r.unbegun > 0 and r.paid - r.begun +| n > under_way) return false;
-        r.take(p, n) catch |err| {
+        r.take(p, n, null) catch |err| {
             r.fail(p, err);
             return true;
         };
         r.changed();
         return true;
     }
-    fn take(r: *Remote, p: *Piece, n: usize) !void {
+    fn take(r: *Remote, p: *Piece, n: usize, kept: ?parquet.Parts) !void {
         if (p.share == null) {
             p.bytes = try r.memory().alloc(u8, n);
             p.state = .coming;
@@ -334,10 +345,11 @@ pub const Remote = struct {
                 .fixed => .least,
                 .grow => .grow,
             });
+            if (kept) |k| feeds.pin(g, r.plan, k);
             p.feeds = feeds;
             p.state = .here;
             r.fed += 1;
-            for (feeds.columns) |*col| if (col.*) |*one| one.sendFor(list);
+            for (feeds.columns) |*col| if (col.*) |*one| if (one.file == .far) one.sendFor(list);
         }
         p.paid = n;
         r.paid += n;
@@ -411,26 +423,164 @@ pub const Remote = struct {
         std.debug.assert(p.active == 0 and p.feeds == null);
         r.drop(p);
         r.want(p, spans);
-        r.take(p, p.share orelse p.size) catch |err| return r.fail(p, err);
+        r.take(p, p.share orelse p.size, null) catch |err| return r.fail(p, err);
         r.begin(p);
         r.front = @min(r.front, p - r.pieces.ptr);
         r.changed();
     }
-    /// The bounds of a piece leave none of its rows, unless a column has a NaN. That column is here: look for one. If
-    /// there is none, nobody wants the piece. Otherwise the rest is due.
-    fn decide(r: *Remote, w: *Worker, p: *Piece) !void {
-        const one = p.unsure.?;
-        p.state = .lent;
-        r.lock.unlock(io);
-        const free = r.hasNoNan(w, p, one.column);
-        r.lock.lockUncancelable(io);
-        p.state = .here;
-        if (try free) {
-            r.drop(p);
-            return counts.add(.ruled_out_by_nan);
+    fn hasEarlierHeld(r: *const Remote, p: *const Piece) bool {
+        for (r.pieces[0 .. p - r.pieces.ptr]) |*other| if (other.paid > 0) return true;
+        return false;
+    }
+    fn readyUnsure(r: *Remote, after: usize) ?*Piece {
+        const end = @min(r.pieces.len, r.ahead, r.last +| 1);
+        for (r.pieces[@min(after + 1, end)..end]) |*other| {
+            if (other.state != .here or other.begun) continue;
+            const st = other.unsure orelse continue;
+            if (st.kind != .filter) continue;
+            const need = @max(sizeOf(st.kind.filter.payload), r.plan.window.bytes, other.least);
+            if (r.paid +| r.aside +| need +| @max(r.largest, r.tiles) <= r.cap()) return other;
         }
-        counts.add(.column_undecided);
-        r.fetchAnew(p, one.all);
+        return null;
+    }
+    fn fetchMore(
+        r: *Remote,
+        p: *Piece,
+        payload_spans: []const parquet.Span,
+        new_chosen: ?*const chosen.Chosen,
+        wait_room: bool,
+    ) void {
+        const old_spans = p.spans;
+        const old_bytes = p.bytes;
+        const old_chosen = p.chosen;
+        const old_len = old_bytes.len;
+        p.chosen = new_chosen;
+        r.want(p, payload_spans);
+        const need = p.share orelse (old_len +| p.size);
+        while (!r.closed and p - r.pieces.ptr <= r.last and r.hasEarlierHeld(p)) {
+            const extra = if (p.share != null) r.paid +| need else r.paid - p.paid +| need;
+            if (extra +| r.aside +| @max(r.largest, r.tiles) <= r.cap()) break;
+            if (!wait_room) {
+                p.spans, p.size, p.chosen, p.share = .{ old_spans, old_len, old_chosen, null };
+                return;
+            }
+            r.change.waitUncancelable(io, &r.lock);
+        }
+        if (r.closed or p - r.pieces.ptr > r.last) {
+            p.spans, p.size, p.chosen, p.share = .{ old_spans, old_len, old_chosen, null };
+            r.settle(p);
+            return;
+        }
+        if (p.share) |share| {
+            const old_paid = p.paid;
+            if (p.begun) r.begun -= old_paid else r.unbegun -= 1;
+            r.held -= 1;
+            r.paid -= old_paid;
+            p.paid = 0;
+            r.take(p, share, .{ .spans = old_spans, .bytes = old_bytes }) catch |err| {
+                p.paid = old_paid;
+                p.share = null;
+                r.held += 1;
+                r.paid += old_paid;
+                if (p.begun) r.begun += old_paid else r.unbegun += 1;
+                return r.fail(p, err);
+            };
+            if (p.begun) r.unbegun -= 1;
+            p.paid += old_paid;
+            r.paid += old_paid;
+            r.settle(p);
+            return r.changed();
+        }
+        const total = old_len +| p.size;
+        const combined = std.mem.concat(r.arena.allocator(), parquet.Span, &.{ old_spans, p.spans }) catch |err|
+            return r.fail(p, err);
+        const buf = r.memory().alloc(u8, total) catch |err| return r.fail(p, err);
+        @memcpy(buf[0..old_len], old_bytes);
+        r.memory().free(old_bytes);
+        r.paid = r.paid - p.paid + total;
+        if (p.begun) r.begun = r.begun - p.paid + total;
+        p.bytes, p.paid, p.asked, p.spans, p.size = .{ buf, total, old_len, combined, total };
+        p.state = if (total == old_len) .here else .coming;
+        r.front = @min(r.front, p - r.pieces.ptr);
+        r.settle(p);
+        r.changed();
+    }
+    /// Run stage-1 deciding checks unlocked, then either drop the piece or fetch only the needed payload pages.
+    fn decide(r: *Remote, id: usize, w: *Worker, p: *Piece, helper: bool) !void {
+        const stage = p.unsure.?;
+        switch (stage.kind) {
+            .nan => |column| {
+                p.state = .deciding;
+                r.lock.unlock(io);
+                const free = r.hasNoNan(w, p, column);
+                r.lock.lockUncancelable(io);
+                p.state = .here;
+                defer r.changed();
+                if (p - r.pieces.ptr > r.last) return r.drop(p);
+                if (try free) {
+                    r.drop(p);
+                    return counts.add(.ruled_out_by_nan);
+                }
+                counts.add(.column_undecided);
+                r.fetchAnew(p, stage.all);
+            },
+            .filter => |one| {
+                var brief: Arena = .init(r.memory());
+                defer brief.deinit();
+                const g = r.parse(brief.allocator(), p) catch |err|
+                    return if (helper and err != error.OutOfMemory and err != error.Canceled) {} else err;
+                p.state = .deciding;
+                r.lock.unlock(io);
+                if (testing) if (on_decide_unlocked) |hook| hook(p - r.pieces.ptr, helper);
+                const filtered = w.tiles.filterRows(
+                    brief.allocator(),
+                    &w.scratch,
+                    g,
+                    .{ .spans = p.spans, .bytes = p.bytes },
+                    r.plan,
+                    r.cuts,
+                );
+                r.lock.lockUncancelable(io);
+                p.state = .here;
+                defer r.changed();
+                if (p - r.pieces.ptr > r.last) return r.drop(p);
+                const found = (try filtered) orelse {
+                    return r.fetchMore(p, one.payload, p.chosen, !helper);
+                };
+                if (found.ruled_out or found.matched == 0) {
+                    const step: tiles.Step = .{ .next = .passed, .rows = p.rows, .ruled_out = found.ruled_out };
+                    step.count(r.from_steps, id);
+                    r.drop(p);
+                    return counts.add(.filter_pruned);
+                }
+                const pruned: ?*const chosen.Chosen = if (chosen.selectPages(
+                    r.arena.allocator(),
+                    brief.allocator(),
+                    g,
+                    r.plan,
+                    found.out,
+                    &p.file.object,
+                    r.least_gap,
+                ) catch null) |some| blk: {
+                    const own = r.arena.allocator().create(chosen.Chosen) catch break :blk null;
+                    own.* = some;
+                    break :blk own;
+                } else null;
+                const payload_spans = if (pruned) |some| some.spans else one.payload;
+                const payload_size = sizeOf(one.payload);
+                const kept_bytes = if (pruned) |some| sizeOf(some.spans) else payload_size;
+                if (kept_bytes * 4 > payload_size * 3) {
+                    for (r.pieces[(p - r.pieces.ptr) + 1 ..]) |*other| {
+                        if (other.state != .waiting) continue;
+                        const st = other.unsure orelse continue;
+                        if (st.kind != .filter) continue;
+                        r.settle(other);
+                        r.want(other, touching(r.arena.allocator(), st.all) catch st.all);
+                    }
+                }
+                r.fetchMore(p, payload_spans, pruned orelse p.chosen, !helper);
+            },
+        }
     }
     fn hasNoNan(r: *Remote, w: *Worker, p: *const Piece, id: usize) !bool {
         if (w.group == null) {
@@ -449,7 +599,7 @@ pub const Remote = struct {
         if (n < r.failed.n) r.failed = .{ .n = n, .why = err };
     }
     /// One of its requests has ended.
-    fn arrive(r: *Remote, q: Request, result: anyerror!void) void {
+    pub fn arrive(r: *Remote, q: Request, result: anyerror!void) void {
         r.requests -= 1;
         r.aside -= q.aside.len;
         r.memory().free(q.aside);
@@ -713,7 +863,7 @@ pub const Remote = struct {
     /// (never skipping earlier pieces), and when `r.joins()` may append consecutive touching whole pieces of the same
     /// file up to `r.part` bytes; each added piece is admitted with `wanted = false` under `r.ahead`, `r.failed.n`,
     /// and the window, so workers that start before pumps still join leading small row groups safely.
-    fn claim(r: *Remote, mine: ?usize) ?Request {
+    pub fn claim(r: *Remote, mine: ?usize) ?Request {
         if (r.requests >= r.parallel()) return null;
         var node = if (mine == null) r.loads.first else null;
         while (node) |one| : (node = one.next) {
@@ -769,7 +919,7 @@ pub const Remote = struct {
         r.lock.lockUncancelable(io);
         r.arrive(q, result);
     }
-    fn fetch(r: *Remote, q: Request) !void {
+    pub fn fetch(r: *Remote, q: Request) !void {
         var scratch = Arena.init(r.memory());
         defer scratch.deinit();
         var bufs: [most_joined][]u8 = undefined;
@@ -865,22 +1015,69 @@ pub const Remote = struct {
         own.* = some;
         return own;
     }
-    const First = struct { column: usize, span: parquet.Span };
-    /// The column to fetch before all else that is wanted of row group `g`, which is `size` bytes. Null if its bounds
-    /// leave rows whatever is in it, or if it is hardly worth it. A row group without a NaN never takes a request more.
-    fn columnFirst(r: *const Remote, g: RowGroup, size: usize, len: usize) !?First {
-        if (r.plan.mode == .raw or g.passed != null or r.plan.first_rows != null) return null;
-        // With fixed sizes the memory that a query takes may not depend on the values.
-        if (r.plan.pruning != .full or r.plan.window.jobs == 0) return null;
-        const id = nans.deciding(g.segment, r.cuts) orelse return null;
-        for (r.plan.columns, 0..) |slot, i| {
-            if (!slot.reads(.of(@intCast(id)))) continue;
-            const span = try g.chunk(r.plan, i, len) orelse continue;
-            if (span.len == 0 or size -| span.len < fewest()) return null;
-            counts.add(.column_first);
-            return .{ .column = id, .span = span };
+    fn isDeciding(spans: []const parquet.Span, sp: parquet.Span) bool {
+        for (spans) |gs| {
+            if (gs.decides and sp.start >= gs.start and sp.start - gs.start +| sp.len <= gs.len) return true;
         }
-        return null;
+        return false;
+    }
+
+    /// Choose stage-1 spans when a NaN check or selective filter can avoid fetching large payload columns.
+    fn stageOf(
+        r: *const Remote,
+        a: A,
+        g: RowGroup,
+        wanted: []const parquet.Span,
+        some: ?*const chosen.Chosen,
+        object: *const store.Object,
+    ) !?struct { spans: []const parquet.Span, stage: Stage } {
+        if (r.plan.mode == .raw or g.passed != null or r.plan.first_rows != null) return null;
+        if (r.plan.pruning != .full or r.plan.window.jobs == 0) return null;
+        const size = sizeOf(wanted);
+        if (nans.deciding(g.segment, r.cuts)) |id| {
+            for (r.plan.columns, 0..) |slot, i| {
+                if (!slot.reads(.of(@intCast(id)))) continue;
+                const span = try g.chunk(r.plan, i, object.len) orelse continue;
+                if (span.len == 0 or size -| span.len < fewest()) return null;
+                counts.add(.column_first);
+                return .{
+                    .spans = try a.dupe(parquet.Span, &.{span}),
+                    .stage = .{ .all = try touching(a, wanted), .kind = .{ .nan = id } },
+                };
+            }
+        }
+        if (r.plan.wanted != null) return null;
+        if (r.plan.filter == null and r.cuts.len == 0 and r.plan.tests.len == 0) return null;
+        for (r.cuts) |cut| if (cut == .positions) return null;
+        // Skip filter_first if ColumnIndex already parted a deciding column; check for any payload OffsetIndex.
+        var has_oi = false;
+        for (r.plan.columns, 0..) |slot, i| {
+            const sp = (try g.chunk(r.plan, i, object.len)) orelse continue;
+            if (isDeciding(g.spans, sp)) {
+                if (some) |s| if (s.chunks[i]) |c| if (c.parted) return null;
+                continue;
+            }
+            if (has_oi) continue;
+            const kept = object.kept orelse continue;
+            const ch = g.rg.columns.items[(slot.physical() orelse continue).id.index()];
+            const off = std.math.cast(usize, ch.offset_index_offset orelse continue) orelse continue;
+            const n = std.math.cast(usize, ch.offset_index_length orelse continue) orelse continue;
+            has_oi = n > 0 and kept.endings.reaches(kept.ending, off, n);
+        }
+        var deciding: std.ArrayList(parquet.Span) = .empty;
+        var payload: std.ArrayList(parquet.Span) = .empty;
+        for (wanted) |span| {
+            try (if (isDeciding(g.spans, span)) &deciding else &payload).append(a, span);
+        }
+        const dec_size = sizeOf(deciding.items);
+        if (dec_size == 0 or dec_size *| 8 > sizeOf(payload.items)) return null;
+        return .{
+            .spans = try touching(a, deciding.items),
+            .stage = .{
+                .all = wanted,
+                .kind = .{ .filter = .{ .payload = try touching(a, payload.items), .has_oi = has_oi } },
+            },
+        };
     }
     /// Ask for the dictionaries of the pieces from the `first`th on, which nobody has sent for yet, and let go of those
     /// that they rule out. That only spares something: if it fails, whoever reads a piece says what is the matter.
@@ -901,7 +1098,7 @@ pub const Remote = struct {
             @memset(all.*, 0);
         }
         for (pieces) |*p| {
-            if (p.state == .waiting and p.footer_says == .some) spares[p.path][p.at] = p.size;
+            if (p.state == .waiting and p.footer_says == .some) spares[p.path][p.at] = fullSize(p);
         }
         const ruled_out = try askBloom(r, a, r.memory(), r.free, .{
             .spares = spares,
@@ -920,6 +1117,7 @@ pub const Remote = struct {
             p.spans = &.{};
             p.size = 0;
             p.decoded = 0;
+            r.due -= 1;
         };
     }
     // What the driver calls.
@@ -984,27 +1182,38 @@ pub const Remote = struct {
         defer r.lock.unlock(io);
         const p = &r.pieces[n];
         r.takeBack(w);
+        while (p.state == .deciding) r.change.waitUncancelable(io, &r.lock);
         if (fb.stop or w.from == p.rows or n > r.last) r.leave(w, p) else r.begin(p);
         // It may have become one that nobody needs while this worker waited.
-        while (!r.closed) if (n > r.last) {
+        while (!r.closed) if (p.state == .deciding) {
+            r.change.waitUncancelable(io, &r.lock);
+        } else if (n > r.last) {
             r.leave(w, p);
             break;
         } else switch (p.state) {
             .gone, .leaving => break,
             .here => if (p.unsure != null) {
-                try r.decide(w, p);
+                r.begin(p);
+                try r.decide(id, w, p, false);
                 w.scratch.clear();
             } else if (r.lend(w, p) catch |err| again: {
                 if (err != error.IndexDisagrees) return err;
+                if (p.emitted) return err;
                 r.fetchWhole(p);
                 break :again null;
             }) |step| {
+                if (step.next == .offer) p.emitted = true;
                 step.count(r.from_steps, id);
                 return step.next;
             },
             .failed => return p.err.?,
             .waiting, .coming => {
                 if (n > r.failed.n) return r.failed.why;
+                if (p.state == .coming and w.from == 0) if (r.readyUnsure(n)) |other| {
+                    try r.decide(id, w, other, true);
+                    w.scratch.clear();
+                    if (other.unsure == null) continue;
+                };
                 if (r.claim(n)) |q| {
                     r.begin(p);
                     r.send(q);
@@ -1014,6 +1223,7 @@ pub const Remote = struct {
                 if (p.state != .waiting and p.state != .coming) continue;
                 r.change.waitUncancelable(io, &r.lock);
             },
+            .deciding => unreachable,
             .lent => return error.UnreleasedTile,
         };
         w.n = null;
@@ -1057,6 +1267,10 @@ fn sizeOf(spans: []const parquet.Span) usize {
     var n: usize = 0;
     for (spans) |span| n +|= span.len;
     return n;
+}
+
+fn fullSize(p: *const Piece) usize {
+    return if (p.unsure) |one| sizeOf(one.all) else p.size;
 }
 
 /// The same bytes, with one span for those that touch: `join` never sees what a piece wants after its first column.
@@ -1193,6 +1407,7 @@ pub fn open(
         .from_steps = lent,
         .free = lease.bytes,
         .gap = longestGap(plan.window.jobs),
+        .least_gap = chosen.fewest(),
     };
     if (r.plan.window.bytes == 0) r.plan.window.bytes = lease.bytes;
     errdefer Remote.deinit(r);
@@ -1271,8 +1486,8 @@ pub fn open(
             const nothing = left == null or take == 0 or if (some) |one| one.nothing() else false;
             const all = if (left != null and take > 0) try left.?.beside(a, plan, cuts, f.object.len) else &.{};
             const wanted = if (some) |one| one.spans else all;
-            const before_all = if (nothing) null else try r.columnFirst(left.?, sizeOf(wanted), f.object.len);
-            const spans = if (before_all) |one| try a.dupe(parquet.Span, &.{one.span}) else wanted;
+            const first_stage = if (nothing) null else try r.stageOf(a, left.?, wanted, some, &f.object);
+            const spans = if (first_stage) |one| one.spans else wanted;
             const rg_grid = split.gridFor(split.readsList(plan, f.footer.meta), rg_rows, kept.kept_unpacked);
             try pieces.append(a, .{
                 .file = f,
@@ -1284,7 +1499,7 @@ pub fn open(
                 .spans = spans,
                 .size = sizeOf(spans),
                 .chosen = some,
-                .unsure = if (before_all) |one| .{ .column = one.column, .all = try touching(a, wanted) } else null,
+                .unsure = if (first_stage) |one| one.stage else null,
                 .raw = raw,
                 .footer_says = if (left == null) .none else if (left.?.passed != null) .every else .some,
                 .by_bloom = by_bloom,
@@ -1312,6 +1527,11 @@ pub fn open(
     }
     const promising_mark = if (r.visits) |visits| visits.promising else sufficient;
     if (promising_mark == null) r.askDictionaries(0, workers) else r.unasked = true;
+    var filter_payload: usize = 0;
+    for (r.pieces) |p| if (p.state == .waiting) if (p.unsure) |one| if (one.kind == .filter) {
+        filter_payload +|= sizeOf(one.kind.filter.payload);
+    };
+    const min_spared = if (testing) filter_spared_here orelse C.least_spared else C.least_spared;
     var soon: usize = 0;
     for (r.pieces) |p| r.largest = @max(r.largest, p.decoded);
     const keeps_all = if (plan.wanted) |w| w.keeps_all else false;
@@ -1337,13 +1557,14 @@ pub fn open(
         } else p.soon = .no;
         if (p.footer_says != .none) prior_rows +|= p.rows;
         if (p.state == .waiting) if (p.unsure) |one| {
-            // A column that is as large as that comes page by page, and with it all the others.
-            if (r.shareOf(p) != null) {
+            const unusable = one.kind == .filter and
+                (filter_payload < min_spared or (r.due <= 1 and !one.kind.filter.has_oi));
+            if (unusable or r.shareOf(p) != null) {
                 r.settle(p);
                 r.want(p, one.all);
-            }
+            } else if (one.kind == .filter) counts.add(.filter_first);
         } else r.want(p, p.spans);
-        if (n < promising_mark orelse r.pieces.len) soon +|= p.size;
+        if (n < promising_mark orelse r.pieces.len) soon +|= fullSize(p);
     }
     // A little that is wanted comes in smaller parts, so that all connections have a share in it.
     const window = r.plan.window;

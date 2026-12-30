@@ -936,3 +936,196 @@ test "engine read: once the first row groups are through, tiles ask for no more 
         }
     }
 }
+
+test "engine read: scattered filter keeps mask for dictionary f16/f32/f64 lists" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const n_rows: usize = 128;
+    const dim: usize = 8;
+    const n_dict: usize = 16;
+    const query = @import("../query.zig");
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const Case = struct {
+        name: []const u8,
+        ty: schema.Type,
+        tlen: ?i32,
+        lt: ?schema.LogicalType,
+        w: usize,
+    };
+    const cases = [_]Case{
+        .{ .name = "f16.parquet", .ty = .FIXED_LEN_BYTE_ARRAY, .tlen = 2, .lt = .{ .FLOAT16 = .{} }, .w = 2 },
+        .{ .name = "f32.parquet", .ty = .FLOAT, .tlen = null, .lt = null, .w = 4 },
+        .{ .name = "f64.parquet", .ty = .DOUBLE, .tlen = null, .lt = null, .w = 8 },
+    };
+    for (cases) |c| {
+        var buf: std.ArrayList(u8) = .empty;
+        try buf.appendSlice(a, "PAR1");
+        const id_off: i64 = @intCast(buf.items.len);
+        var id_pay: std.ArrayList(u8) = .empty;
+        for (0..n_rows) |r| try id_pay.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(i64, @intCast(r))));
+        var id_w: @import("../../core/thrift.zig").Writer = .init(a);
+        try (schema.PageHeader{
+            .type = .DATA_PAGE,
+            .uncompressed_page_size = @intCast(id_pay.items.len),
+            .compressed_page_size = @intCast(id_pay.items.len),
+            .crc = null,
+            .dictionary_page_header = null,
+            .data_page_header_v2 = null,
+            .data_page_header = .{
+                .num_values = n_rows,
+                .encoding = .PLAIN,
+                .definition_level_encoding = .RLE,
+                .repetition_level_encoding = .RLE,
+            },
+        }).write(&id_w);
+        try buf.appendSlice(a, id_w.bytes());
+        try buf.appendSlice(a, id_pay.items);
+        const id_end = buf.items.len;
+
+        const dict_off: i64 = @intCast(buf.items.len);
+        var dict_pay: std.ArrayList(u8) = .empty;
+        for (0..n_dict) |k| {
+            const v: f64 = @floatFromInt(k + 1);
+            switch (c.w) {
+                2 => try dict_pay.appendSlice(a, &std.mem.toBytes(@as(u16, @bitCast(@as(f16, @floatCast(v)))))),
+                4 => try dict_pay.appendSlice(a, &std.mem.toBytes(@as(u32, @bitCast(@as(f32, @floatCast(v)))))),
+                else => try dict_pay.appendSlice(a, &std.mem.toBytes(@as(u64, @bitCast(v)))),
+            }
+        }
+        var dw: @import("../../core/thrift.zig").Writer = .init(a);
+        try (schema.PageHeader{
+            .type = .DICTIONARY_PAGE,
+            .uncompressed_page_size = @intCast(dict_pay.items.len),
+            .compressed_page_size = @intCast(dict_pay.items.len),
+            .crc = null,
+            .data_page_header = null,
+            .data_page_header_v2 = null,
+            .dictionary_page_header = .{ .num_values = n_dict, .encoding = .PLAIN, .is_sorted = null },
+        }).write(&dw);
+        try buf.appendSlice(a, dw.bytes());
+        try buf.appendSlice(a, dict_pay.items);
+
+        const emb_off: i64 = @intCast(buf.items.len);
+        const nvals = n_rows * dim;
+        var reps = try a.alloc(u32, nvals);
+        var defs = try a.alloc(u32, nvals);
+        var idxs = try a.alloc(u32, nvals);
+        for (0..n_rows) |r| for (0..dim) |d| {
+            reps[r * dim + d] = @intFromBool(d > 0);
+            defs[r * dim + d] = 3;
+            idxs[r * dim + d] = @intCast((r * 5 + d) % n_dict);
+        };
+        const hybrid = @import("../../core/parquet/encoding/hybrid_rle.zig");
+        const rb = try hybrid.encode(a, reps, 1);
+        const db = try hybrid.encode(a, defs, 2);
+        const ib = try hybrid.encode(a, idxs, 4);
+        var pay: std.ArrayList(u8) = .empty;
+        for ([_][]const u8{ rb, db }) |lv| {
+            try pay.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(u32, @intCast(lv.len))));
+            try pay.appendSlice(a, lv);
+        }
+        try pay.append(a, 4);
+        try pay.appendSlice(a, ib);
+        var ew: @import("../../core/thrift.zig").Writer = .init(a);
+        try (schema.PageHeader{
+            .type = .DATA_PAGE,
+            .uncompressed_page_size = @intCast(pay.items.len),
+            .compressed_page_size = @intCast(pay.items.len),
+            .crc = null,
+            .dictionary_page_header = null,
+            .data_page_header_v2 = null,
+            .data_page_header = .{
+                .num_values = nvals,
+                .encoding = .RLE_DICTIONARY,
+                .definition_level_encoding = .RLE,
+                .repetition_level_encoding = .RLE,
+            },
+        }).write(&ew);
+        try buf.appendSlice(a, ew.bytes());
+        try buf.appendSlice(a, pay.items);
+        const emb_end = buf.items.len;
+
+        var items: std.ArrayList(schema.SchemaElement) = .empty;
+        try items.appendSlice(a, &.{
+            .{ .name = "s", .type = null, .type_length = null, .repetition_type = null, .num_children = 2,
+                .scale = null, .precision = null, .field_id = null },
+            .{ .name = "id", .type = .INT64, .type_length = null, .repetition_type = .REQUIRED, .num_children = null,
+                .scale = null, .precision = null, .field_id = null },
+            .{ .name = "emb", .type = null, .type_length = null, .repetition_type = .OPTIONAL, .num_children = 1,
+                .logical_type = .{ .LIST = .{} }, .converted_type = .LIST,
+                .scale = null, .precision = null, .field_id = null },
+            .{ .name = "list", .type = null, .type_length = null, .repetition_type = .REPEATED, .num_children = 1,
+                .scale = null, .precision = null, .field_id = null },
+            .{ .name = "element", .type = c.ty, .type_length = c.tlen, .repetition_type = .OPTIONAL,
+                .num_children = null, .logical_type = c.lt, .scale = null, .precision = null, .field_id = null },
+        });
+        var chunks: std.ArrayList(schema.ColumnChunk) = .empty;
+        try chunks.appendSlice(a, &.{
+            .{ .file_path = null, .file_offset = 0, .meta_data = .{
+                .type = .INT64, .encodings = .fromOwnedSlice(try a.dupe(schema.Encoding, &.{.PLAIN})),
+                .path_in_schema = .fromOwnedSlice(try a.dupe([]const u8, &.{"id"})), .codec = .UNCOMPRESSED,
+                .num_values = n_rows, .total_uncompressed_size = @intCast(id_end - @as(usize, @intCast(id_off))),
+                .total_compressed_size = @intCast(id_end - @as(usize, @intCast(id_off))),
+                .data_page_offset = id_off, .index_page_offset = null, .dictionary_page_offset = null,
+                .statistics = null } },
+            .{ .file_path = null, .file_offset = 0, .meta_data = .{
+                .type = c.ty, .encodings = .fromOwnedSlice(try a.dupe(schema.Encoding, &.{ .RLE_DICTIONARY, .RLE })),
+                .path_in_schema = .fromOwnedSlice(try a.dupe([]const u8, &.{ "emb", "list", "element" })),
+                .codec = .UNCOMPRESSED, .num_values = nvals,
+                .total_uncompressed_size = @intCast(emb_end - @as(usize, @intCast(dict_off))),
+                .total_compressed_size = @intCast(emb_end - @as(usize, @intCast(dict_off))),
+                .data_page_offset = emb_off, .index_page_offset = null, .dictionary_page_offset = dict_off,
+                .statistics = null } },
+        });
+        var meta: schema.FileMetaData = .{
+            .version = 1, .schema = items, .num_rows = n_rows, .created_by = null, .row_groups = .empty,
+        };
+        try meta.row_groups.append(a, .{
+            .columns = chunks, .num_rows = n_rows, .total_byte_size = @intCast(emb_end - 4),
+        });
+        var fw: @import("../../core/thrift.zig").Writer = .init(a);
+        try meta.write(&fw);
+        try buf.appendSlice(a, fw.bytes());
+        try buf.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(u32, @intCast(fw.bytes().len))));
+        try buf.appendSlice(a, "PAR1");
+        try tmp.dir.writeFile(t.io, .{ .sub_path = c.name, .data = buf.items });
+
+        const path = try std.fmt.allocPrint(a, "{s}/{s}", .{ dir, c.name });
+        // id % 32 == 0 hits rows 0,32,64,96 so both 64-row mask words are non-zero (`sparse` would drop `keep`).
+        const sql = try std.fmt.allocPrint(a, "SELECT id, emb FROM '{s}' WHERE id % 32 = 0 ORDER BY id", .{path});
+        var want: []const u8 = "";
+        for ([_]bool{ false, true }) |scan_all| {
+            var q: query.Query = undefined;
+            try q.init(t.allocator, sql, .{ .workers = 1, .all_workers = true, .scan_all = scan_all }, null, null);
+            defer q.deinit();
+            var out: std.Io.Writer.Allocating = .init(a);
+            var sink: query.jsonl.Sink = .init(q.schema(), &out.writer, null);
+            _ = try q.run(t.allocator, sink.sink());
+            if (!scan_all) {
+                want = out.written();
+                try t.expectEqual(@as(usize, 4), std.mem.count(u8, want, "\n"));
+            } else try t.expectEqualStrings(want, out.written());
+        }
+        // Check against unfiltered query filtered to those rows.
+        const all_sql = try std.fmt.allocPrint(a, "SELECT id, emb FROM '{s}' ORDER BY id", .{path});
+        var qa: query.Query = undefined;
+        try qa.init(t.allocator, all_sql, .{ .workers = 1, .all_workers = true }, null, null);
+        defer qa.deinit();
+        var all_out: std.Io.Writer.Allocating = .init(a);
+        var asink: query.jsonl.Sink = .init(qa.schema(), &all_out.writer, null);
+        _ = try qa.run(t.allocator, asink.sink());
+        var expected: std.ArrayList(u8) = .empty;
+        var lines = std.mem.splitScalar(u8, all_out.written(), '\n');
+        var ri: usize = 0;
+        while (lines.next()) |ln| : (ri += 1) {
+            if (ln.len > 0 and ri % 32 == 0) {
+                try expected.appendSlice(a, ln);
+                try expected.append(a, '\n');
+            }
+        }
+        try t.expectEqualStrings(expected.items, want);
+    }
+}

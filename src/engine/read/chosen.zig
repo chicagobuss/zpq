@@ -305,7 +305,7 @@ fn selectWithTail(
             try spans.append(brief, span);
             continue;
         };
-        const less = leaveOut(located, out, min_gap);
+        const less = leaveOut(located, out, min_gap, is_list and plan.columns[i].column.wants == .value);
         const dictionary = located[0].start - span.start;
         if (less == 0) {
             if (asked) to.* = .{
@@ -389,14 +389,18 @@ pub fn pagesOf(
     return if (end == span.start + span.len) pages else null;
 }
 
-/// Mark the pages that have nothing but rows of `out`, and return their size.
-fn leaveOut(pages: []Located, out: []const page_index.Range, min_gap: usize) usize {
+/// Mark the pages that have nothing but rows of `out`, and return their size. For list values, also fetch the
+/// page after any page whose last row may be wanted so `float_list` can verify the next row starts there.
+fn leaveOut(pages: []Located, out: []const page_index.Range, min_gap: usize, is_list: bool) usize {
     var row: usize = 0;
     var next: usize = 0;
+    var need_next = false;
     for (pages) |*page| {
         const end = row + page.rows;
         while (next < out.len and out[next].to < end) next += 1;
-        page.fetched = next == out.len or out[next].from > row;
+        page.fetched = need_next or next == out.len or out[next].from > row;
+        need_next = is_list and ((need_next and page.rows == 0) or
+            (page.rows > 0 and (next == out.len or out[next].from >= end)));
         row = end;
     }
     var spared: usize = 0;

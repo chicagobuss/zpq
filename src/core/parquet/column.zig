@@ -1317,25 +1317,31 @@ pub fn ColumnChunkReader(comptime T: type) type {
                 if (dest) |out| try d.decodeBytes(out, n) else try d.skip(n);
                 return;
             };
-            if (dest) |out| if (self.active == .rle_dict) {
+            if (comptime T != bool) if (self.active == .rle_dict) {
                 if (self.pending_expansion > 0) try self.chargeExpansion();
                 const d = &self.active.rle_dict;
-                if (comptime (T == f32 or T == f64) and builtin.target.cpu.arch.endian() == .little) {
-                    const W = @sizeOf(T);
-                    if (out.len != n * W) return error.UnexpectedPage;
-                    const got = d.decodeFixed(W, std.mem.sliceAsBytes(d.dictionary), out) catch |e| return pageError(e);
-                    if (got != n) return error.UnexpectedPage;
-                    return;
-                } else if (comptime T == []const u8) switch (self.type_length) {
-                    inline 2, 4, 8 => |W| {
-                        if (out.len != n * W or self.dictionary_raw.len != d.dictionary.len * W)
-                            return error.UnexpectedPage;
-                        if ((d.decodeFixed(W, self.dictionary_raw, out) catch |e| return pageError(e)) != n)
-                            return error.UnexpectedPage;
+                if (dest) |out| {
+                    if (comptime (T == f32 or T == f64) and builtin.target.cpu.arch.endian() == .little) {
+                        const W = @sizeOf(T);
+                        if (out.len != n * W) return error.UnexpectedPage;
+                        const raw = std.mem.sliceAsBytes(d.dictionary);
+                        const got = d.decodeFixed(W, raw, out) catch |e| return pageError(e);
+                        if (got != n) return error.UnexpectedPage;
                         return;
-                    },
-                    else => {},
-                };
+                    } else if (comptime T == []const u8) switch (self.type_length) {
+                        inline 2, 4, 8 => |W| {
+                            if (out.len != n * W or self.dictionary_raw.len != d.dictionary.len * W)
+                                return error.UnexpectedPage;
+                            if ((d.decodeFixed(W, self.dictionary_raw, out) catch |e| return pageError(e)) != n)
+                                return error.UnexpectedPage;
+                            return;
+                        },
+                        else => {},
+                    };
+                } else {
+                    if ((d.indices.skip(n) catch |e| return pageError(e)) != n) return error.UnexpectedPage;
+                    return;
+                }
             };
             var buf: [256]T = undefined;
             var off: usize = 0;
@@ -2375,6 +2381,105 @@ test "ColumnChunkReader decodes BYTE_STREAM_SPLIT per tile, masked, skipped, and
     const dst_raw = try a.alloc(u8, 3 * 8);
     try rraw.decodeRawBytes(dst_raw, 3);
     for (0..3) |i| try testing.expectEqualSlices(u8, raw_f64[5 + i], dst_raw[i * 8 ..][0..8]);
+}
+
+test "decodeRawBytes skips unwanted rle_dict codes including out-of-range ones and still rejects wanted ones" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    // bit_width = 3 with 4 entries (0..3) so code 5 is representable and out of range.
+    const makeChunk = struct {
+        fn build(al: std.mem.Allocator, dict_bytes: []const u8, body: []const u8, n: i32) ![]u8 {
+            var out: std.ArrayList(u8) = .empty;
+            const dh: schema.PageHeader = .{
+                .type = .DICTIONARY_PAGE,
+                .uncompressed_page_size = @intCast(dict_bytes.len),
+                .compressed_page_size = @intCast(dict_bytes.len),
+                .crc = null,
+                .data_page_header = null,
+                .data_page_header_v2 = null,
+                .dictionary_page_header = .{ .num_values = 4, .encoding = .PLAIN, .is_sorted = null },
+            };
+            var w1 = thrift.Writer.init(al);
+            try dh.write(&w1);
+            try out.appendSlice(al, w1.bytes());
+            try out.appendSlice(al, dict_bytes);
+            const ph: schema.PageHeader = .{
+                .type = .DATA_PAGE,
+                .uncompressed_page_size = @intCast(body.len),
+                .compressed_page_size = @intCast(body.len),
+                .crc = null,
+                .dictionary_page_header = null,
+                .data_page_header_v2 = null,
+                .data_page_header = .{
+                    .num_values = n,
+                    .encoding = .RLE_DICTIONARY,
+                    .definition_level_encoding = .RLE,
+                    .repetition_level_encoding = .RLE,
+                },
+            };
+            var w2 = thrift.Writer.init(al);
+            try ph.write(&w2);
+            try out.appendSlice(al, w2.bytes());
+            try out.appendSlice(al, body);
+            return out.items;
+        }
+    }.build;
+    const seq = [_]u24{ 0, 5, 2, 1, 3, 5, 0, 2 };
+    var packed_val: u24 = 0;
+    for (seq, 0..) |v, i| packed_val |= v << @intCast(i * 3);
+    const body = [_]u8{
+        3,
+        0x03,
+        @truncate(packed_val),
+        @truncate(packed_val >> 8),
+        @truncate(packed_val >> 16),
+        0x08,
+        5,
+        0x08,
+        2,
+    };
+    inline for (.{
+        .{ .T = []const u8, .W = @as(usize, 2) },
+        .{ .T = f32, .W = @as(usize, 4) },
+        .{ .T = f64, .W = @as(usize, 8) },
+    }) |case| {
+        const W = case.W;
+        const dict_raw = try a.alloc(u8, 4 * W);
+        for (0..4) |k| {
+            const val: u64 = 0x3c00 + k * 17;
+            @memcpy(dict_raw[k * W ..][0..W], std.mem.asBytes(&val)[0..W]);
+        }
+        const chunk = try makeChunk(a, dict_raw, &body, 16);
+        var r = ColumnChunkReader(case.T).init(chunk, .UNCOMPRESSED, .{ .max_def = 0, .max_rep = 0 }, a);
+        if (case.T == []const u8) r.type_length = W;
+        r.value_budget = 16;
+        try testing.expect(try r.nextPage());
+        var got: [W]u8 = undefined;
+        // Bit-packed group: skip 0,5 (out-of-range), read 2,1,3, skip 5 (out-of-range), read 0,2.
+        try r.decodeRawBytes(null, 2);
+        for ([_]usize{ 2, 1, 3 }) |e| {
+            try r.decodeRawBytes(&got, 1);
+            try testing.expectEqualSlices(u8, dict_raw[e * W ..][0..W], &got);
+        }
+        try r.decodeRawBytes(null, 1);
+        for ([_]usize{ 0, 2 }) |e| {
+            try r.decodeRawBytes(&got, 1);
+            try testing.expectEqualSlices(u8, dict_raw[e * W ..][0..W], &got);
+        }
+        // RLE runs: skip four 5s (out-of-range), read four 2s.
+        try r.decodeRawBytes(null, 4);
+        var rle_got: [4 * W]u8 = undefined;
+        try r.decodeRawBytes(&rle_got, 4);
+        for (0..4) |i| try testing.expectEqualSlices(u8, dict_raw[2 * W ..][0..W], rle_got[i * W ..][0..W]);
+        // Wanted out-of-range code is still rejected.
+        var bad = ColumnChunkReader(case.T).init(chunk, .UNCOMPRESSED, .{ .max_def = 0, .max_rep = 0 }, a);
+        if (case.T == []const u8) bad.type_length = W;
+        bad.value_budget = 16;
+        try testing.expect(try bad.nextPage());
+        try bad.decodeRawBytes(null, 1);
+        try testing.expectError(error.UnexpectedPage, bad.decodeRawBytes(&got, 1));
+    }
 }
 
 test "chunk-start seek installs a dictionary only when one actually leads the chunk" {

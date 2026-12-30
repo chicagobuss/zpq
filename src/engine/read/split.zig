@@ -268,7 +268,9 @@ fn walkIndex(
         const hdr = Page.read(bytes[pg.start..][0..pg.len]) catch return false;
         if (hdr.size != pg.len or hdr.dictionary) return false;
         if (is_list) {
-            if (hdr.v2 and hdr.rows != pg.rows) return false;
+            if (hdr.v2 and (hdr.rows != pg.rows or (hdr.values > 0 and
+                !v2StartsNewRow(bytes[pg.start + hdr.header ..][0 .. pg.len - hdr.header], hdr.rep_len))))
+                return false;
         } else if (!hdr.flat or hdr.rows != pg.rows) return false;
     };
     addPageWork(pages, &chunk.meta_data.?, dict_len, dictionary, step, again);
@@ -290,6 +292,13 @@ fn addPageWork(pages: []const chosen.Located, cm: *const schema.ColumnMetaData, 
     if (dictionary > 0) for (again) |*one| {
         one.* +|= dictionary;
     };
+}
+
+fn v2StartsNewRow(after_header: []const u8, rep_len: usize) bool {
+    if (rep_len > after_header.len) return false;
+    var d = HybridRleDecoder.init(after_header[0..rep_len], 1);
+    var first: [1]u32 = undefined;
+    return (d.decode(&first) catch return false) == 1 and first[0] == 0;
 }
 
 /// Count rows from a V2 list page's uncompressed repetition levels (`max_rep == 1`). Null if malformed or truncated.

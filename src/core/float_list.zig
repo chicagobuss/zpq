@@ -341,8 +341,12 @@ pub const Cursor = struct {
             if (cur.expected_rows) |exp_rows| if (cur.page_rows > exp_rows) return error.IndexDisagrees;
             const want = !no_vals and (keep.len == 0 or (keep[i / 64] >> @intCast(i % 64)) & 1 != 0);
             var piece = 1 + try cur.rep.takeOnes();
+            if (cur.expected_rows) |exp_rows| if (cur.page_rows == exp_rows and cur.rep.left != 0)
+                return error.IndexDisagrees;
+            const at_last_page = cur.expected_pages != null and cur.expected_idx == cur.expected_pages.?.len;
             const single_page = cur.rep.left > 0 or
-                (cur.expected_rows != null and cur.page_rows == cur.expected_rows.?);
+                (cur.expected_rows != null and cur.page_rows == cur.expected_rows.? and
+                    (!want or at_last_page or i + 1 < n));
             cur.vals.clearRetainingCapacity();
             cur.valid.clearRetainingCapacity();
             var defs: DefIter(@TypeOf(r)) = .{};
@@ -395,7 +399,7 @@ pub const Cursor = struct {
                 if (cur.rep.left == 0) {
                     if (cur.expected_rows) |exp_rows| {
                         if (cur.page_rows != exp_rows) return error.IndexDisagrees;
-                        break;
+                        if (!want or at_last_page or i + 1 < n) break;
                     }
                     if (!try cur.loadPage(sr, r, a, rows, &b_start, i)) break;
                 }

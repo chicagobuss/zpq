@@ -1087,13 +1087,14 @@ pub const Tiles = struct {
         n: usize,
         keep: []const u64,
     ) !void {
-        // With a wanted row in every word, only tiny pages could be skipped.
+        // With a wanted row in every word, flat columns skip little; lists still skip unwanted rows.
         const sparse = if (std.mem.indexOfScalar(u64, keep, 0) != null) keep else &.{};
         for (cols, t.columns) |*to, *col| if (col.turn == turn and col.leader == null) {
+            const want = if (col.reader) |*r| if (r.list != null) keep else sparse else sparse;
             to.* = if (col.first) |first|
                 try positions(a, first + @as(i64, @intCast(from)), n)
             else
-                try col.next(a, chunk, segment, n, sparse);
+                try col.next(a, chunk, segment, n, want);
         };
         for (cols, t.columns) |*to, *col| if (col.turn == turn) if (col.leader) |leader| {
             to.* = .{
@@ -1380,7 +1381,7 @@ pub const Tiles = struct {
                         .chunk = chunk_bytes.?,
                         .span_start = span.start,
                         .dict_len = dict_len,
-                        .pages = pages[p_start..p_end],
+                        .pages = pages[p_start..@min(pages.len, p_end + 1)],
                     };
                 }
             }

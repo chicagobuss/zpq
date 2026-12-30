@@ -12,6 +12,7 @@ const metadata = @import("../../core/parquet/metadata.zig");
 const schema = @import("../../core/schema.zig");
 const thrift = @import("../../core/thrift.zig");
 const remote = @import("remote.zig");
+const split = @import("split.zig");
 const Fixture = @import("remote_tests.zig").Fixture;
 const Dump = @import("remote_tests.zig").Dump;
 
@@ -952,7 +953,7 @@ const ListDamage = enum { none, swapped, outside, rows, rows_late, v2_lie };
 const ListSpec = struct {
     rgs: usize = 4, pages: usize = 8, rows: usize = 8, dim: usize = 128,
     v2: bool = false, oi: bool = true, dict: bool = false, mode: ListMode = .every4, damage: ListDamage = .none,
-    created_by: ?[]const u8 = "parquet-cpp-arrow version 24.0.0", cross: bool = false,
+    created_by: ?[]const u8 = "parquet-cpp-arrow version 24.0.0", cross: bool = false, cross_late: bool = false,
 };
 fn putLen(a: std.mem.Allocator, out: *std.ArrayList(u8), s: []const u8) !void {
     try out.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(u32, @intCast(s.len))));
@@ -1052,17 +1053,18 @@ fn writeListIndexed(a: std.mem.Allocator, spec: ListSpec) ![]u8 {
             var defs: std.ArrayList(u32) = .empty;
             var vals: std.ArrayList(u8) = .empty;
             var nulls: i32 = 0;
-            if (spec.cross and pg == 1) for (spec.dim / 2..spec.dim) |d| {
+            if ((spec.cross and pg == 1) or (spec.cross_late and pg == 3)) for (spec.dim / 2..spec.dim) |d| {
                 try reps.append(a, 1);
                 try defs.append(a, 3);
-                const fv: f32 = @floatFromInt(((base + spec.rows - 1) * 7 + d) % 17 + 1);
+                const fv: f32 = @floatFromInt(((base + (pg - 1) * spec.rows + spec.rows - 1) * 7 + d) % 17 + 1);
                 try vals.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(u32, @bitCast(fv))));
             };
             for (0..spec.rows) |r| if (r == 0 or (r == 1 and spec.rows > 1)) {
                 try reps.append(a, 0);
                 try defs.append(a, @intFromBool(r == 1));
                 nulls += 1;
-            } else for (0..if (spec.cross and pg == 0 and r == spec.rows - 1) spec.dim / 2 else spec.dim) |d| {
+            } else for (0..if (((spec.cross and pg == 0) or (spec.cross_late and pg == 2)) and
+                r == spec.rows - 1) spec.dim / 2 else spec.dim) |d| {
                 try reps.append(a, @intFromBool(d > 0));
                 if (r == 2 and d == 1 and spec.dim > 1) {
                     try defs.append(a, 2);
@@ -1168,7 +1170,7 @@ fn evalIds(comptime p02: bool) C.Evaluator {
         fn f(_: *const anyopaque, _: C.ProgramId, tile: C.Tile, lease: C.Lease) anyerror!C.Column {
             const out = try lease.allocator.alloc(bool, tile.len);
             for (tile.columns[0].data.int, out) |v, *b|
-                b.* = if (p02) v <= 7 or (v >= 16 and v <= 23) else @mod(@divFloor(v, 8), 4) == 1;
+                b.* = if (p02) v < 7 or (v >= 16 and v < 23) else @mod(@divFloor(v, 8), 4) == 1;
             return .{ .data = .{ .boolean = out } };
         }
     }.f };
@@ -1215,9 +1217,9 @@ test "engine read: filter-first handles V1/V2 lists, damaged indexes, empty, no-
         .{ .s = .{ .rgs = 1, .v2 = true, .damage = .v2_lie }, .c = .v2_lie },
         .{ .s = .{ .rgs = 2, .dim = 64 }, .env = "ZPQ_S3_WINDOW_KIB=12", .w = 4, .c = .pruned },
         .{ .s = .{ .rgs = 2, .dim = 64, .mode = .all }, .env = "ZPQ_S3_WINDOW_KIB=12", .w = 4, .c = .feeds_pin },
-        .{ .s = .{ .rgs = 4, .dict = true, .mode = .half }, .sql = 3, .env = "ZPQ_S3_WINDOW_KIB=20",
+        .{ .s = .{ .rgs = 4, .dict = true, .mode = .every4 }, .sql = 3, .env = "ZPQ_S3_WINDOW_KIB=20",
             .req = 1024, .c = .dict_due },
-        .{ .s = .{ .rgs = 4, .dict = true, .mode = .half, .oi = false }, .sql = 3, .env = "ZPQ_S3_WINDOW_KIB=20",
+        .{ .s = .{ .rgs = 4, .dict = true, .mode = .every4, .oi = false }, .sql = 3, .env = "ZPQ_S3_WINDOW_KIB=20",
             .req = 1024, .c = .dict_left },
         .{ .s = .{ .dim = 4 }, .c = .no_ff },
     };
@@ -1237,14 +1239,10 @@ test "engine read: filter-first handles V1/V2 lists, damaged indexes, empty, no-
         else
             try askFilter(a, &f, sqls[row.sql], 1, 1, .{ .workers = row.w, .memory = 64 << 20 });
         if (row.c == .v2_lie) {
-            var fc: Fixture = undefined;
-            try serveListBytes(&fc, try writeListIndexed(a, .{ .rgs = row.s.rgs, .v2 = true }));
-            defer fc.deinit();
-            const want = (try askFilter(a, &fc, sqls[row.sql], off, off, one)).text;
             const sa = .{ .workers = 1, .memory = 64 << 20, .scan_all = true };
             try t.expectEqualStrings("UnexpectedPage", whole.text);
             try t.expectEqualStrings("UnexpectedPage", (try askFilter(a, &f, sqls[row.sql], 1, 1, sa)).text);
-            try t.expectEqualStrings(want, got.text);
+            try t.expectEqualStrings("UnexpectedPage", got.text);
             continue;
         }
         try t.expectEqualStrings(whole.text, got.text);
@@ -1559,5 +1557,74 @@ test "engine read: list OffsetIndex allowlist guards S3 and drops untrusted inde
             f2.transport.tail = 8 + std.mem.readInt(u32, ps.committed[ps.committed.len - 8 ..][0..4], .little);
             try t.expectEqualStrings(whole_ref, (try askFilter(a, &f2, row_sql, 1, 1, one)).text);
         }
+    }
+    // Copied files without original.created.by (parquet-concat shape) never return short cut rows on page 0 or later.
+    for ([_]bool{ false, true }) |v2| {
+        const rs59 = try writeListIndexed(a, .{
+            .rgs = 1, .pages = 4, .rows = 8, .dim = 128, .v2 = v2, .oi = true,
+            .cross = true, .cross_late = true, .created_by = "parquet-rs version 59.0.0",
+        });
+        var fc: Fixture = undefined;
+        try serveListBytes(&fc, rs59);
+        defer fc.deinit();
+        const fname = if (v2) "rs59_v2.parquet" else "rs59_v1.parquet";
+        try tmp.dir.writeFile(t.io, .{ .sub_path = fname, .data = rs59 });
+        const local_path = try std.fmt.allocPrint(a, "{s}/{s}", .{ dir_path, fname });
+        const saved_tested = split.tested;
+        split.tested = 1;
+        defer split.tested = saved_tested;
+        for ([_]usize{ 7, 23 }) |rid| {
+            const s3_sql = try std.fmt.allocPrint(a, "SELECT id, emb FROM '{s}' WHERE id = {d}", .{ url, rid });
+            const want = (try askFilter(a, &fc, s3_sql, off, off, one)).text;
+            try t.expectEqual(@as(usize, 128), std.mem.count(u8, want, ","));
+            for ([_]usize{ 1, 4 }) |workers| {
+                const st = .{ .workers = workers, .memory = 64 << 20 };
+                try t.expectEqualStrings(want, (try askFilter(a, &fc, s3_sql, 1, 1, st)).text);
+                const d_sql = try std.fmt.allocPrint(
+                    a, "SELECT id, emb FROM '{s}' WHERE id = {d}", .{ local_path, rid },
+                );
+                const got = try answer(a, d_sql, null, st);
+                if (!v2 and workers == 4) {
+                    try t.expect(std.mem.eql(u8, got, want) or std.mem.eql(u8, got, "IndexDisagrees"));
+                } else try t.expectEqualStrings(want, got);
+                const d_sa = .{ .workers = workers, .memory = 64 << 20, .scan_all = true };
+                try t.expectEqualStrings(want, try answer(a, d_sql, null, d_sa));
+            }
+        }
+    }
+    // Allowlisted real Polars 2.2.0 multi-page fixture and Arrow2/Polars synthetic S3 pruning checks.
+    var fp: Fixture = undefined;
+    try serve(&fp, dir ++ "polars_list_pages.parquet");
+    defer fp.deinit();
+    fp.transport.tail = try indexedTail(fp.bytes);
+    var mid_bytes: usize = 0;
+    var end_bytes: usize = 0;
+    for ([_]usize{ 20, 25 }) |rid| {
+        const sql = try std.fmt.allocPrint(a, "SELECT id, emb FROM '{s}' WHERE id = {d}", .{ url, rid });
+        const whole = try askFilter(a, &fp, sql, off, off, one);
+        try t.expectEqual(@as(usize, 32), std.mem.count(u8, whole.text, ","));
+        inline for (.{ counts.What.filter_first, .fetched_in_part, .index_contradicted }) |w| _ = counts.take(w);
+        const got = try askFilter(a, &fp, sql, 1, 1, one);
+        try t.expectEqualStrings(whole.text, got.text);
+        const sa_opt = .{ .workers = 1, .memory = 64 << 20, .scan_all = true };
+        try t.expectEqualStrings(whole.text, (try askFilter(a, &fp, sql, 1, 1, sa_opt)).text);
+        try t.expect(counts.take(.filter_first) > 0 and counts.take(.fetched_in_part) > 0 and
+            counts.take(.index_contradicted) == 0 and got.bytes < whole.bytes);
+        if (rid == 20) mid_bytes = got.bytes else end_bytes = got.bytes;
+    }
+    try t.expect(mid_bytes < end_bytes);
+    for ([_][]const u8{ "Arrow2 - Native Rust implementation of Arrow", "Polars" }) |writer| {
+        const raw = try writeListIndexed(a, .{
+            .rgs = 1, .pages = 4, .rows = 8, .dim = 128, .oi = true, .created_by = writer,
+        });
+        var ft: Fixture = undefined;
+        try serveListBytes(&ft, raw);
+        defer ft.deinit();
+        const whole = try askFilter(a, &ft, row_sql, off, off, one);
+        inline for (.{ counts.What.filter_first, .fetched_in_part, .index_contradicted }) |w| _ = counts.take(w);
+        const got = try askFilter(a, &ft, row_sql, 1, 1, one);
+        try t.expectEqualStrings(whole.text, got.text);
+        try t.expect(counts.take(.filter_first) > 0 and counts.take(.fetched_in_part) > 0 and
+            counts.take(.index_contradicted) == 0 and got.bytes < whole.bytes);
     }
 }

@@ -86,40 +86,61 @@ pub fn usable(
     return policy(created_by, physical, elem).accepts(min, max);
 }
 
-/// Writers and first versions verified in upstream source to finish every repeated record in its page when
-/// writing an OffsetIndex. Unlisted, versionless, or unparseable writers are read as if unindexed.
+/// Unversioned created_by strings whose full release history keeps repeated records whole in every indexed page:
+/// Arrow2 (archived at 0.18.0; v0.11..0.18 + parquet2 v0.12..0.17) and Polars (forked from arrow2; #12604..#29106).
+const whole_list_exact = [_][]const u8{
+    "Arrow2 - Native Rust implementation of Arrow",
+    "Polars",
+};
+
+/// Writers and first versions (or exact unversioned strings above) verified in upstream source to finish every
+/// repeated record in its page when writing an OffsetIndex. Everything else is read as if unindexed.
 const whole_list_writers = [_]struct { app: []const u8, since: Version }{
     .{ .app = "parquet-cpp-arrow", .since = .{ .number = .{ 12, 0, 0 } } },
     .{ .app = "parquet-mr", .since = .{ .number = .{ 1, 11, 0 } } },
     .{ .app = "parquet-rs", .since = .{ .number = .{ 41, 0, 0 } } },
     .{ .app = "parquet-go", .since = .{ .number = .{ 18, 8, 0 } } },
     .{ .app = "zpq", .since = .{ .number = .{ 0, 7, 2 } } },
+    .{ .app = "Polars", .since = .{ .number = .{ 0, 0, 0 } } },
+    .{ .app = "Polars (python)", .since = .{ .number = .{ 0, 0, 0 } } },
+    .{ .app = "Polars (standalone)", .since = .{ .number = .{ 0, 0, 0 } } },
+    .{ .app = "Polars (cli)", .since = .{ .number = .{ 0, 0, 0 } } },
 };
 
 /// Whether a list column's OffsetIndex can be trusted to start every page at a row boundary.
 pub fn keepsListsWhole(created_by: ?[]const u8) bool {
-    const w = parseVersioned(created_by) orelse return false;
+    const text = std.mem.trim(u8, created_by orelse return false, spaces);
+    for (whole_list_exact) |exact| {
+        if (std.mem.eql(u8, text, exact)) return true;
+    }
+    const w = parseVersioned(text) orelse return false;
     for (whole_list_writers) |entry| {
         if (std.mem.eql(u8, w.app, entry.app)) return w.version.order(entry.since) != .lt;
     }
     return false;
 }
 
-fn parseVersioned(created_by: ?[]const u8) ?struct { app: []const u8, version: Version } {
-    const text = std.mem.trim(u8, created_by orelse return null, spaces);
+fn parseVersioned(text: []const u8) ?struct { app: []const u8, version: Version } {
     var words = std.mem.tokenizeAny(u8, text, spaces);
-    const app = words.next() orelse return null;
-    if (!std.mem.eql(u8, words.next() orelse return null, "version")) return null;
-    const version = parseVersion(words.next() orelse return null) orelse return null;
-    const rest = std.mem.trim(u8, words.rest(), spaces);
-    if (rest.len != 0) {
-        if (rest.len < 2 or rest[0] != '(' or rest[rest.len - 1] != ')') return null;
-        const inner = std.mem.trim(u8, rest[1 .. rest.len - 1], spaces);
-        var build = std.mem.tokenizeAny(u8, inner, spaces);
-        if (!std.mem.eql(u8, build.next() orelse return null, "build")) return null;
-        if (std.mem.findAny(u8, build.rest(), "()") != null) return null;
+    const first = words.next() orelse return null;
+    var app_end = first.len;
+    while (words.next()) |tok| {
+        if (!std.mem.eql(u8, tok, "version")) {
+            app_end = @intFromPtr(tok.ptr) - @intFromPtr(text.ptr) + tok.len;
+            continue;
+        }
+        const version = parseVersion(words.next() orelse return null) orelse return null;
+        const rest = std.mem.trim(u8, words.rest(), spaces);
+        if (rest.len != 0) {
+            if (rest.len < 2 or rest[0] != '(' or rest[rest.len - 1] != ')') return null;
+            const inner = std.mem.trim(u8, rest[1 .. rest.len - 1], spaces);
+            var build = std.mem.tokenizeAny(u8, inner, spaces);
+            if (!std.mem.eql(u8, build.next() orelse return null, "build")) return null;
+            if (std.mem.findAny(u8, build.rest(), "()") != null) return null;
+        }
+        return .{ .app = text[0..app_end], .version = version };
     }
-    return .{ .app = app, .version = version };
+    return null;
 }
 
 fn signedOrder(physical: schema.Type, elem: ?schema.StoredElement) bool {
@@ -234,8 +255,13 @@ test "writer statistics: list OffsetIndex allowlist" {
         null,
         "",
         "hyparquet",
-        "Arrow2 - Native Rust implementation of Arrow",
-        "Polars",
+        "Arrow2",
+        "Polars (python)",
+        "Polars (python) version latest",
+        "Polars (other) version 2.2.0",
+        "Polars (python) version 2.2.0 trailing",
+        "foo Polars version 2.2.0",
+        "version 2.2.0",
         "parquet-cpp version 1.5.1",
         "parquet-cpp-arrow version 11.0.0",
         "parquet-mr version 1.10.0 (build abc)",
@@ -250,6 +276,13 @@ test "writer statistics: list OffsetIndex allowlist" {
         "parquet-cpp-arrow version 24.0.0 trailing",
     }) |by| try testing.expect(!keepsListsWhole(by));
     for ([_][]const u8{
+        "Arrow2 - Native Rust implementation of Arrow",
+        "Polars",
+        "Polars version 2.0.0",
+        "Polars (python) version 2.2.0 (build 08b2814ce6386c0efe0fea512912353f42a8b7b6)",
+        "Polars (standalone) version 0.55.2 (build <unknown>)",
+        "Polars (cli) version 0.55.2 (build abc)",
+        "Polars (python) version 2.0.0-rc.2 (build abc)",
         "parquet-cpp-arrow version 12.0.0",
         "parquet-cpp-arrow version 27.0.0",
         "parquet-mr version 1.11.0 (build abc)",

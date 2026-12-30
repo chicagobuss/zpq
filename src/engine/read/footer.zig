@@ -122,8 +122,14 @@ pub const Footer = struct {
         meta.version = kept.version;
         meta.created_by = kept.created_by;
         meta.original_created_by = kept.original_created_by;
+        meta.trust_unknown = kept.trusted;
         meta.column_orders = if (kept.column_orders) |orders| .fromOwnedSlice(@constCast(orders)) else null;
         return .{ .meta = meta, .kept = kept };
+    }
+
+    pub fn setTrusted(f: *Footer, trusted: bool) void {
+        f.kept.trusted = trusted;
+        @constCast(f.meta).trust_unknown = trusted;
     }
 
     /// All of it in one block of `a`, but for what `described` holds. So if there is no room, nothing was taken.
@@ -278,9 +284,9 @@ pub fn forOpen(
         break :blk meta;
     };
     const ids = try wanted(a, plan, cuts, described);
-    if (seen) |f| if (f.footer) |footer| if (footer.has(ids)) return footer;
+    if (seen) |f| if (f.footer) |footer| if (footer.kept.trusted == trusted and footer.has(ids)) return footer;
     var footer: Footer = try .read(a, brief, described, try bytes, len, ids, if (seen) |f| f.span else .all, false);
-    footer.kept.trusted = trusted;
+    footer.setTrusted(trusted);
     return footer;
 }
 

@@ -516,8 +516,13 @@ fn checkBadStats(meta: *const schema.FileMetaData, rg: *const schema.RowGroup, c
     const cm = chunk.meta_data orelse return false;
     if (meta.storedLevels(cm.leaf)) |lv| if (lv.max_rep > 0) return false;
     const elem = meta.storedSchema(cm.leaf);
-    const pol = cm.writer_stats;
-    const cs = stats_mod.chunkStats(rg, ci, meta, .corroborated);
+    // `bad_statistics` warns only about known-defective writers and self-contradictions, not unknown writers.
+    var known = meta.*;
+    known.trust_unknown = true;
+    var ctx = writers.chunkContext(cm, &known);
+    ctx.trust_unknown = true;
+    const pol = writers.policy(known.created_by, cm.type, elem, ctx);
+    const cs = stats_mod.chunkStats(rg, ci, &known, .corroborated);
     var lo: ?[]const u8 = null;
     var hi: ?[]const u8 = null;
     var b: [3]bool = .{ false, false, false };

@@ -122,7 +122,9 @@ fn ofColumn(
     if (levels.max_rep > 0) return it;
     if (!stats.pageIndexWriterUsable(&values, cm, element, g.meta)) return it;
     if (!stats.pageIndexIsPlausible(&values, &rows, cm, element, levels, g.rg.num_rows, .corroborated)) return it;
-    const pol = writer_stats.policy(g.meta.created_by, cm.type, element, writer_stats.chunkContext(cm, g.meta));
+    var ctx = writer_stats.chunkContext(cm, g.meta);
+    ctx.trust_unknown = g.meta.trust_unknown;
+    const pol = writer_stats.policy(g.meta.created_by, cm.type, element, ctx);
 
     // Row groups of one page each, with nothing in them but this column.
     const all = try a.alloc(schema.ColumnChunk, id.index() + 1);

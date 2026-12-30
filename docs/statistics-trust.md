@@ -5,11 +5,21 @@ NULLs. The spec says these must be accurate, but some writers get them wrong. A 
 gives `2.00` as the `min` of a column that contains `1.00`.
 
 - **By default** zpq believes a file's metadata about what it can skip: statistics that don't contradict themselves, the
-  page index, Bloom filters and dictionaries. It doesn't answer `min`, `max` or `count(column)` from statistics, but reads
-  the values.
+  page index, Bloom filters and dictionaries. For the two statistics that failed most often across real writers — NULL
+  counts and `FLOAT`/`DOUBLE`/`FLOAT16` ranges — zpq believes only writers on its [proven list](writer-statistics.md).
+  Unlisted, unversioned and untested writers lose only those two shortcuts; ranges of integers, dates, texts and
+  decimals stay believed unless a known-defect rule applies (known defective writers such as `@dsnp/parquetjs`,
+  `parquet.js`, `parquets`, and `php-parquet` lose bounds on all columns, signed integers and dates included). It
+  doesn't answer `min`, `max` or `count(column)` from statistics, but reads the values.
 - **`--scan-all`** turns all of that off, and zpq tests every row.
-- **`--trust-stats`** answers from statistics too, for files whose writer you know. It also takes a missing count of NaN
-  for zero, so `>`, `>=` and `ORDER BY ... DESC LIMIT` can leave out rows with NaN.
+- **`--trust-stats`** answers from statistics too, for files whose writer you know, and believes unlisted writers' NULL
+  counts and float ranges as well (known defects stay ignored). It also takes a missing count of NaN for zero, so `>`,
+  `>=` and `ORDER BY ... DESC LIMIT` can leave out rows with NaN.
+
+If your files come from a writer that isn't on the [proven list](writer-statistics.md), you have three options: pass
+`--trust-stats` when you know that writer's statistics are accurate, rewrite a file once with `zpq repack IN -o OUT`
+(which recomputes statistics from the values under `zpq`'s own name), or open an issue with a small file from that
+writer containing `NULL`, `NaN`, infinities and `-0.0` so its source and output can be verified and listed.
 
 zpq can't always notice that statistics, a page index or a Bloom filter are damaged or false. By default, and with
 `--trust-stats`, they can then leave out rows that belong in the answer, or let in rows that don't. `--scan-all` uses
@@ -105,10 +115,16 @@ of the rows and which ones a `LIMIT` without `ORDER BY` returns.
 `--fast-levels` is still accepted and changes nothing: whether a page has NULLs is always read from its levels, never from
 statistics.
 
-## Files written by 0.6.0 to 0.6.4
+## Files written by zpq before 0.7.2
 
-zpq 0.6.0 to 0.6.4 can write incorrect statistics into a Parquet file. The values are right, but zpq and other readers use
-the statistics to decide what to skip, so a filter on such a file can miss rows. It can happen when zpq does one of these:
+Copies, recompressions and merged files written by zpq before 0.7.2 could carry another writer's false statistics under
+zpq's own `created_by` name — including signed integer and date bounds from writers such as `@dsnp/parquetjs`,
+`parquet.js` and `php-parquet` — so zpq now ignores all bounds and NULL counts in files signed by zpq before 0.7.2 (in
+both footers and page indexes). `zpq repack IN -o OUT` decodes and re-encodes the values, recomputing fresh statistics
+under `zpq version 0.7.2`.
+
+zpq 0.6.0 to 0.6.4 can also write incorrect statistics of its own into a Parquet file. The values are right, but zpq and
+other readers use the statistics to decide what to skip, so a filter on such a file can miss rows. It can happen when zpq does one of these:
 
 - **It joins small row groups into larger ones,** as it does when it writes many small files into one, and the originals
   have one of these:
@@ -139,6 +155,10 @@ The new file has no statistics, page index or Bloom filters for the columns that
 by them. For correct statistics, add `--parquet-version v1` to this command. zpq then encodes the values again where it
 can. Files with nested columns, INT96 timestamps or FLOAT16 it still copies, without their statistics.
 
-Any plain copy can keep the statistics of the original file, also those in the page headers. If they are incorrect, they
-stay so. With `--scan-all` the copy leaves them out, and also the original's `encoding_stats`, the footer's counts of
-how the pages are encoded. Where zpq merges row groups, it counts the pages afresh.
+Any plain copy of a single file without recompression keeps the original writer's name and its carried claims (including
+page-header statistics). Whenever zpq signs an output with its own name (`zpq version 0.7.2`) — recompressing with
+`--codec`, merging multiple files, or copying a whole row group in a filtered query — it strips all carried claims
+(statistics, page-header statistics, page indexes, `encoding_stats` and carried Bloom filters) from any copied chunk
+whose source column is not proven, even with `--trust-stats`. Recompressed or merged copies of files from unknown
+writers therefore have no ranges until rewritten with `zpq repack IN -o OUT`. With `--scan-all` every copy leaves all
+carried claims out regardless of writer. Where zpq merges row groups, it counts the pages afresh.

@@ -50,6 +50,10 @@ pub const Layout = struct {
     coalesce: bool = true,
     /// True when rows pass through as whole raw row groups without re-encoding.
     plain_copy: bool = true,
+    /// True only for a plain copy of a single Parquet source file: when no chunk is recompressed, the output keeps
+    /// that file's `created_by`. Any other output may carry `zpq version 0.7.2`, so non-proven copied chunks strip
+    /// all carried claims.
+    single_source_copy: bool = true,
     /// First colliding flattened `avg_state` column name, checked before emitting Parquet output.
     duplicate_column: ?[]const u8 = null,
 
@@ -576,6 +580,7 @@ pub const ParquetSink = struct {
                 if (self.layout) |l| l.coalesce else true,
                 self.options.bloom_fpp,
                 self.options.strip_carried_claims,
+                if (self.layout) |l| !l.single_source_copy else false,
                 fds,
                 &self.byte_copy,
                 &self.chunks_recompressed,
@@ -947,12 +952,14 @@ pub fn buildLayout(
         .leaves = build.leaves.items,
         .coalesce = how.plain_copy,
         .plain_copy = how.plain_copy,
+        .single_source_copy = how.single_source_copy,
         .duplicate_column = try flat_names.firstDuplicate(arena, shape),
     };
 }
 
 pub const How = struct {
     plain_copy: bool = true,
+    single_source_copy: bool = true,
     keep_list_shape: bool = false,
     root_name: []const u8 = "schema",
     /// Whether columns and groups may keep the field IDs they have in `sources`. If one would be there twice, none stays:
@@ -2283,9 +2290,16 @@ test "parquet output: a file of nothing but copies keeps the name of its writer,
         const got = try metadata.open(a, ps.committed);
         try t.expectEqual(case.copied.len + @intFromBool(case.tile), got.row_groups.items.len);
         if (case.name) |name| try t.expectEqualStrings(name, got.created_by.?) else try t.expectEqual(null, got.created_by);
-        for (got.row_groups.items[0..case.copied.len]) |group| {
-            const bounds = group.columns.items[0].meta_data.?.statistics.?;
-            try t.expectEqual(case.bounds, bounds.min != null and bounds.max != null);
+        for (got.row_groups.items[0..case.copied.len], case.copied) |group, src_name| {
+            const st = group.columns.items[0].meta_data.?.statistics;
+            if (case.name != null and std.mem.eql(u8, case.name.?, schema.ZPQ_CREATED_BY) and
+                (src_name == null or !std.mem.eql(u8, src_name.?, one)))
+            {
+                try t.expect(st == null);
+            } else {
+                const bounds = st.?;
+                try t.expectEqual(case.bounds, bounds.min != null and bounds.max != null);
+            }
         }
     }
 }

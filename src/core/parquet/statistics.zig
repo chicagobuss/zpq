@@ -48,7 +48,9 @@ pub fn chunkStats(
     const elem = if (file_meta) |fm| fm.storedSchema(cm.leaf) orelse return .{} else null;
     const raw = rawBounds(stats);
     const created_by = if (file_meta) |fm| fm.created_by else null;
-    const pol = writer_statistics.policy(created_by, cm.type, elem, writer_statistics.chunkContext(cm, file_meta));
+    var ctx = writer_statistics.chunkContext(cm, file_meta);
+    ctx.trust_unknown = trust == .plausible or (file_meta != null and file_meta.?.trust_unknown);
+    const pol = writer_statistics.policy(created_by, cm.type, elem, ctx);
     if (pol.isAbsent()) return .{};
     if (!chunkBoundsFit(stats, cm.type, elem)) return .{};
     if (!valuesAddUp(rg, cm, file_meta)) return .{};
@@ -160,7 +162,9 @@ pub fn pageWriterUsable(
     if (!is_null) for ([_][]const u8{ ci.min_values.items[page], ci.max_values.items[page] }) |bound|
         if (!boundFits(cm.type, elem, bound)) return false;
     const created_by = if (file_meta) |fm| fm.created_by else null;
-    const pol = writer_statistics.policy(created_by, cm.type, elem, writer_statistics.chunkContext(cm, file_meta));
+    var ctx = writer_statistics.chunkContext(cm, file_meta);
+    ctx.trust_unknown = file_meta != null and file_meta.?.trust_unknown;
+    const pol = writer_statistics.policy(created_by, cm.type, elem, ctx);
     if (is_null) return pol.null_count == .trust and pol.bounds == .trust;
     return pol.acceptsBounds(ci.min_values.items[page], ci.max_values.items[page]);
 }
@@ -761,8 +765,8 @@ test "page index: one bound longer or shorter than the column's values drops it 
         const fx = try ColumnForTest.init(a, c.leaf, .{});
         const cm = fx.rg.columns.items[0].meta_data.?;
         const fits = len >= c.least and len <= c.most;
-        try testing.expectEqual(fits, pageIndexWriterUsable(&ci, cm, elem, null));
-        try testing.expect(pageWriterUsable(&ci, 0, cm, elem, null));
+        try testing.expectEqual(fits, pageIndexWriterUsable(&ci, cm, elem, &fx.fm));
+        try testing.expect(pageWriterUsable(&ci, 0, cm, elem, &fx.fm));
         var out = thrift.Writer.init(a);
         try ci.write(&out);
         try testing.expectEqual(fits, indexBoundsFit(out.bytes(), c.leaf.type.?, elem));
@@ -1049,20 +1053,23 @@ test "pageIndexIsPlausible: inverted page bounds are refused under any trust, co
     }
 }
 
-test "writer statistics: chunk policy separates bounds, exactness and null_count under both trust modes" {
+test "writer statistics: chunk policy separates proven, unknown and defective writers under both trust modes" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const cases = [_]struct { writer: ?[]const u8, unequal: bool, equal: bool, nulls: bool }{
-        .{ .writer = "parquet-cpp version 1.2.9", .unequal = false, .equal = true, .nulls = true },
-        .{ .writer = "parquet-cpp version 1.3.0", .unequal = true, .equal = true, .nulls = true },
-        .{ .writer = "parquet-mr version 1.7.0", .unequal = false, .equal = false, .nulls = false },
-        .{ .writer = "parquet-mr version 1.8.0", .unequal = false, .equal = true, .nulls = true },
-        .{ .writer = "parquet-mr version 1.10.0", .unequal = true, .equal = true, .nulls = true },
-        .{ .writer = "parquet-mr version 1.5.0-cdh5.5.0", .unequal = false, .equal = false, .nulls = false },
-        .{ .writer = "parquet-mr version malformed", .unequal = false, .equal = false, .nulls = false },
-        .{ .writer = "DuckDB", .unequal = true, .equal = true, .nulls = false },
-        .{ .writer = null, .unequal = true, .equal = true, .nulls = true },
+    const cases = [_]struct { writer: ?[]const u8, unequal: bool, equal: bool, nulls_def: bool, nulls_plaus: bool }{
+        .{ .writer = "parquet-cpp version 1.2.9", .unequal = false, .equal = true, .nulls_def = false, .nulls_plaus = true },
+        .{ .writer = "parquet-cpp version 1.3.0", .unequal = true, .equal = true, .nulls_def = false, .nulls_plaus = true },
+        .{ .writer = "parquet-mr version 1.7.0", .unequal = false, .equal = false, .nulls_def = false, .nulls_plaus = false },
+        .{ .writer = "parquet-mr version 1.8.0", .unequal = false, .equal = true, .nulls_def = true, .nulls_plaus = true },
+        .{ .writer = "parquet-mr version 1.10.0", .unequal = true, .equal = true, .nulls_def = true, .nulls_plaus = true },
+        .{ .writer = "parquet-mr version 1.5.0-cdh5.5.0", .unequal = false, .equal = false, .nulls_def = false, .nulls_plaus = false },
+        .{ .writer = "parquet-mr version malformed", .unequal = false, .equal = false, .nulls_def = false, .nulls_plaus = false },
+        .{ .writer = "parquet-mr compatible Photon version 0.2 (build 19.2)", .unequal = true, .equal = true, .nulls_def = false, .nulls_plaus = true },
+        .{ .writer = "DuckDB", .unequal = true, .equal = true, .nulls_def = false, .nulls_plaus = false },
+        .{ .writer = "zpq version 0.7.1", .unequal = false, .equal = false, .nulls_def = false, .nulls_plaus = false },
+        .{ .writer = "zpq version 0.7.2", .unequal = true, .equal = true, .nulls_def = true, .nulls_plaus = true },
+        .{ .writer = null, .unequal = true, .equal = true, .nulls_def = false, .nulls_plaus = true },
     };
     for (cases) |c| for ([_]bool{ false, true }) |equal| for ([_]Trust{ .corroborated, .plausible }) |trust| {
         var fx = try ColumnForTest.init(a, leafForTest(.BYTE_ARRAY), .{
@@ -1073,13 +1080,14 @@ test "writer statistics: chunk policy separates bounds, exactness and null_count
         fx.fm.created_by = c.writer;
         const got = chunkStats(&fx.rg, 0, &fx.fm, trust);
         const want = if (equal) c.equal else c.unequal;
+        const want_nulls = if (trust == .plausible) c.nulls_plaus else c.nulls_def;
         try testing.expectEqual(want, got.bounds != null);
-        try testing.expectEqual(c.nulls, got.null_count != null);
+        try testing.expectEqual(want_nulls, got.null_count != null);
         // Policy is subtractive: even an allowed equal pair cannot make signed legacy bytes type-ordered.
         fx.rg.columns.items[0].meta_data.?.statistics = .{ .min = "a", .max = "a", .null_count = 0 };
         const legacy = chunkStats(&fx.rg, 0, &fx.fm, trust);
         try testing.expect(legacy.bounds == null);
-        try testing.expectEqual(c.nulls, legacy.null_count != null);
+        try testing.expectEqual(want_nulls, legacy.null_count != null);
     };
 
     // Bare DuckDB keeps valid bounds even when cumulative null_count exceeds the row group's rows.
@@ -1106,7 +1114,8 @@ test "writer statistics: chunk policy separates bounds, exactness and null_count
     try testing.expect(pa5_st.null_count == null);
     try testing.expect(!pa5_st.min_exact and !pa5_st.max_exact);
 
-    // Bare Polars v1 dictionary BYTE_ARRAY keeps bounds and zero null_count, drops positive null_count and exactness.
+    // Bare Polars v1 dictionary BYTE_ARRAY drops null_count by default (unproven); under plausible (--trust-stats)
+    // zero null_count stays while positive inflated null_count (Polars 1.38..1.44.2) is still rejected.
     var pol_v1 = try ColumnForTest.init(a, leafForTest(.BYTE_ARRAY), .{
         .min_value = "a",
         .max_value = "z",
@@ -1116,19 +1125,20 @@ test "writer statistics: chunk policy separates bounds, exactness and null_count
     pol_v1.fm.created_by = "Polars";
     try pol_v1.rg.columns.items[0].meta_data.?.encodings.append(a, .RLE_DICTIONARY);
     const pv1_st = chunkStats(&pol_v1.rg, 0, &pol_v1.fm, .corroborated);
-    try testing.expect(pv1_st.bounds != null and pv1_st.null_count.? == 0);
+    try testing.expect(pv1_st.bounds != null and pv1_st.null_count == null);
     try testing.expect(!pv1_st.min_exact and !pv1_st.max_exact);
-    // Inflated positive null_count (Polars 1.38..1.44.2) is dropped even when bounds are absent or nc > num_values.
+    try testing.expectEqual(@as(?i64, 0), chunkStats(&pol_v1.rg, 0, &pol_v1.fm, .plausible).null_count);
+    // Inflated positive null_count (Polars 1.38..1.44.2) is dropped even under plausible or nc > num_values.
     pol_v1.rg.columns.items[0].meta_data.?.statistics = .{ .null_count = 100 };
-    try testing.expect(chunkStats(&pol_v1.rg, 0, &pol_v1.fm, .corroborated).null_count == null);
+    try testing.expect(chunkStats(&pol_v1.rg, 0, &pol_v1.fm, .plausible).null_count == null);
     pol_v1.rg.columns.items[0].meta_data.?.statistics = .{ .min_value = "a", .max_value = "z", .null_count = 300 };
-    const pv1_big = chunkStats(&pol_v1.rg, 0, &pol_v1.fm, .corroborated);
+    const pv1_big = chunkStats(&pol_v1.rg, 0, &pol_v1.fm, .plausible);
     try testing.expect(pv1_big.bounds != null and pv1_big.null_count == null);
 
-    // Bare Polars v2 dictionary BYTE_ARRAY drops even null_count = 0.
+    // Bare Polars v2 dictionary BYTE_ARRAY drops even null_count = 0 under both trust modes.
     pol_v1.fm.version = 2;
     pol_v1.rg.columns.items[0].meta_data.?.statistics = .{ .min_value = "a", .max_value = "z", .null_count = 0 };
-    const pv2_st = chunkStats(&pol_v1.rg, 0, &pol_v1.fm, .corroborated);
+    const pv2_st = chunkStats(&pol_v1.rg, 0, &pol_v1.fm, .plausible);
     try testing.expect(pv2_st.bounds != null and pv2_st.null_count == null);
     try testing.expect(!pv2_st.min_exact and !pv2_st.max_exact);
 
@@ -1171,7 +1181,36 @@ test "writer statistics: page suppression includes null-only predicates and drop
     fx.fm.created_by = "DuckDB";
     try testing.expect(!pageWriterUsable(&ci, 0, cm, null, &fx.fm));
     fx.fm.created_by = "parquet-cpp version 1.3.0";
+    try testing.expect(!pageWriterUsable(&ci, 0, cm, null, &fx.fm));
+    fx.fm.trust_unknown = true;
     try testing.expect(pageWriterUsable(&ci, 0, cm, null, &fx.fm));
+    fx.fm.trust_unknown = false;
+    fx.fm.created_by = "parquet-cpp-arrow version 6.0.0";
+    try testing.expect(pageWriterUsable(&ci, 0, cm, null, &fx.fm));
+
+    // Writers whose bounds are declined on all columns also drop ColumnIndex including null_pages (such as
+    // @dsnp/parquetjs's cumulative null_pages bug), even with --trust-stats, while chunk null_count stays unknown.
+    ci.null_pages.items[1] = true;
+    ci.min_values.items[1] = "";
+    ci.max_values.items[1] = "";
+    var fx_int = try ColumnForTest.init(a, leafForTest(.INT32), .{
+        .min_value = &.{ 1, 0, 0, 0 },
+        .max_value = &.{ 9, 0, 0, 0 },
+        .null_count = 4,
+    });
+    const cm_int = fx_int.rg.columns.items[0].meta_data.?;
+    for ([_][]const u8{ "@dsnp/parquetjs", "parquet.js", "parquets", "php-parquet" }) |w| {
+        fx_int.fm.created_by = w;
+        for ([_]bool{ false, true }) |tu| {
+            fx_int.fm.trust_unknown = tu;
+            try testing.expect(!pageWriterUsable(&ci, 0, cm_int, null, &fx_int.fm));
+            try testing.expect(!pageWriterUsable(&ci, 1, cm_int, null, &fx_int.fm));
+            try testing.expect(!pageIndexWriterUsable(&ci, cm_int, null, &fx_int.fm));
+            const st = chunkStats(&fx_int.rg, 0, &fx_int.fm, if (tu) .plausible else .corroborated);
+            try testing.expect(st.bounds == null);
+            try testing.expectEqual(if (tu) @as(?i64, 4) else null, st.null_count);
+        }
+    }
 }
 
 test "INT96 bounds are ignored for absent, type-defined and chronological orders" {

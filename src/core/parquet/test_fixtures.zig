@@ -72,7 +72,7 @@ pub const StatsColumn = struct {
         try items.append(a, c);
         return .{
             .rg = rg,
-            .fm = .{ .version = 1, .schema = items, .num_rows = 100, .created_by = null, .row_groups = .empty },
+            .fm = .{ .version = 1, .schema = items, .num_rows = 100, .created_by = schema.ZPQ_CREATED_BY, .row_groups = .empty },
         };
     }
 };

@@ -807,13 +807,14 @@ pub const Recoded = struct {
         const chunks = try a.alloc(frame.RawRowGroup.Chunk, r.chunks.len);
         for (chunks, r.chunks, 0..) |*chunk, runs, i| {
             const src = try resolveSourceChunk(r.whole, raw, i);
+            const drop = r.strip_carried_claims or !fastpath.writerPolicy(src.col, raw.meta).isTrust();
             chunk.* = .{
                 .leaf = src.leaf,
                 .origin = src.origin,
                 .bytes = if (runs.len > 0) "" else src.bytes,
-                .column_index = if (r.strip_carried_claims) null else src.column_index,
-                .offset_index = if (r.strip_carried_claims) null else src.offset_index,
-                .bloom = if (r.strip_carried_claims) null else src.bloom,
+                .column_index = if (drop) null else src.column_index,
+                .offset_index = if (drop) null else src.offset_index,
+                .bloom = if (drop) null else src.bloom,
             };
         }
         var light = raw.*;
@@ -900,6 +901,9 @@ pub const Group = struct {
     coalesce: bool,
     bloom_fpp: []const ?f64,
     strip_carried_claims: bool,
+    /// True when the output is not a plain copy of a single Parquet source file: non-proven (`!isTrust()`) copied
+    /// chunks strip all carried claims (footer/page-header stats, page indexes, encoding_stats, carried Bloom).
+    strip_unproven: bool,
     fds: *FdCache,
     stats: *ByteCopyStats,
     chunks_recompressed: *usize,
@@ -940,6 +944,7 @@ pub const Group = struct {
         coalesce: bool,
         bloom_fpp: []const ?f64,
         strip_carried_claims: bool,
+        strip_unproven: bool,
         fds: *FdCache,
         stats: *ByteCopyStats,
         chunks_recompressed: *usize,
@@ -956,6 +961,7 @@ pub const Group = struct {
             .coalesce = coalesce,
             .bloom_fpp = bloom_fpp,
             .strip_carried_claims = strip_carried_claims,
+            .strip_unproven = strip_unproven,
             .fds = fds,
             .stats = stats,
             .chunks_recompressed = chunks_recompressed,
@@ -1202,11 +1208,14 @@ pub const Group = struct {
                 any_recompressed = true;
             };
         }
+        const strip_unproven = g.strip_unproven or any_recompressed or g.codec != null or raw.meta.original_created_by != null;
         var all_trusted = !g.strip_carried_claims;
         for (srcs, 0..) |sc, i| {
             const out_elem = g.elements[g.leaves[i].element];
-            if (fastpath.writerPolicy(sc.col, raw.meta).touchesPages()) all_trusted = false;
-            if (chunkPagePolicy(out_elem, raw.meta, sc, g.strip_carried_claims, any_recompressed).touchesPages())
+            const base_policy = fastpath.writerPolicy(sc.col, raw.meta);
+            const strip = g.strip_carried_claims or (strip_unproven and !base_policy.isTrust());
+            if (strip or base_policy.touchesPages()) all_trusted = false;
+            if (chunkPagePolicy(out_elem, raw.meta, sc, strip, any_recompressed).touchesPages())
                 all_trusted = false;
             if (raw.meta.columnOrderOf(.of(sc.leaf))) |ord| {
                 if (ord != schema.COLUMN_ORDER_TYPE_DEFINED) all_trusted = false;
@@ -1240,9 +1249,10 @@ pub const Group = struct {
             const src_ord = raw.meta.columnOrderOf(.of(sc.leaf));
             const ord_invalid = src_ord != null and src_ord.? == 0;
             const base_policy = fastpath.writerPolicy(sc.col, raw.meta);
-            const force_policy: ?writer_statistics.Policy = if (g.strip_carried_claims or ord_invalid) .absent else null;
+            const strip = g.strip_carried_claims or (strip_unproven and !base_policy.isTrust());
+            const force_policy: ?writer_statistics.Policy = if (strip or ord_invalid) .absent else null;
             const chunk_policy = force_policy orelse base_policy;
-            const page_policy = chunkPagePolicy(out_elem, raw.meta, sc, g.strip_carried_claims, any_recompressed);
+            const page_policy = chunkPagePolicy(out_elem, raw.meta, sc, strip, any_recompressed);
             const mode: Chunk.Mode = if (g.codec != null and sm.codec != g.codec.?)
                 .{ .recompress = .{
                     .src = sc,
@@ -1266,7 +1276,7 @@ pub const Group = struct {
                 .rg_rows = raw.rg.num_rows,
                 .mode = mode,
                 .bloom_fpp = if (i < g.bloom_fpp.len) g.bloom_fpp[i] else null,
-                .strip_carried_claims = g.strip_carried_claims,
+                .strip_carried_claims = strip,
                 .emit = ea,
                 .scratch_alloc = g.allocator,
                 .stats = g.stats,
@@ -1419,7 +1429,9 @@ fn chunkPagePolicy(
         if (recompressing or chunkHasPageBounds(sc.bytes)) return .absent;
     }
     if (recompressing and !out_elem.deprecatedOrderIsTypeOrder()) return .absent;
-    return fastpath.writerPolicy(sc.col, raw_meta);
+    const pol = fastpath.writerPolicy(sc.col, raw_meta);
+    if (recompressing and !pol.isTrust()) return .absent;
+    return pol;
 }
 
 fn buildCoalesceSource(
@@ -1936,7 +1948,7 @@ test "copied: bounds longer than the column's values aren't handed on, in the fo
     const long = "\x1e\x00\x00\x00\x00\x00\x00\x00\x00";
     for ([_]struct { bool, bool }{ .{ false, false }, .{ true, false }, .{ false, true } }) |said| {
         var meta = try metadata_mod.open(a, file_bytes);
-        meta.created_by = "another writer";
+        meta.created_by = schema.ZPQ_CREATED_BY;
         const source = meta.schema.items[1 + leaf];
         const names = [_][]const u8{ "changed", "same" };
         var out_schema: [2]C.Field = undefined;
@@ -2005,10 +2017,10 @@ test "copied: contradictory null_pages drop ColumnIndex for any writer, and part
         .field_id = null,
     };
 
-    // 1. Unnamed writer: page flagged all-null with null_count=0 on a 3-row page drops ColumnIndex on copy.
+    // 1. Proven writer: page flagged all-null with null_count=0 on a 3-row page drops ColumnIndex on copy.
     {
         var meta = try metadata_mod.open(a, file_bytes);
-        meta.created_by = "future writer";
+        meta.created_by = schema.ZPQ_CREATED_BY;
         const leaf = 3;
         const src_elem = meta.schema.items[1 + leaf];
         const out_schema = [_]C.Field{.{ .name = src_elem.name, .meaning = C.Meaning.int64, .nullable = true }};
@@ -2044,13 +2056,14 @@ test "copied: contradictory null_pages drop ColumnIndex for any writer, and part
 
     // 2. Partial policies on a dictionary BYTE_ARRAY chunk:
     //    - parquet-cpp-arrow 5.0.0 (.no_null_or_exact): keeps bounds marked inexact, drops null_count and ColumnIndex.
-    //    - bare Polars v1 (.zero_null_only + .inexact_bounds): keeps zero null_count/ColumnIndex, drops positive ones.
-    //    - bare Polars v2 (.no_null_or_exact): drops even zero null_count and ColumnIndex.
-    for ([_]struct { by: []const u8, ver: i32, nc: ?i64, keep_nulls: bool, keep_ci: bool }{
-        .{ .by = "parquet-cpp-arrow version 5.0.0", .ver = 1, .nc = null, .keep_nulls = false, .keep_ci = false },
-        .{ .by = "Polars", .ver = 1, .nc = null, .keep_nulls = true, .keep_ci = true },
-        .{ .by = "Polars", .ver = 1, .nc = 1, .keep_nulls = false, .keep_ci = false },
-        .{ .by = "Polars", .ver = 2, .nc = null, .keep_nulls = false, .keep_ci = false },
+    //    - bare Polars v1/v2 (unproven null_count + inexact bounds): drops null_count and ColumnIndex.
+    //    - unknown writer (Photon): keeps exact bounds, drops unproven null_count and ColumnIndex.
+    for ([_]struct { by: []const u8, ver: i32, nc: ?i64, keep_exact: bool, keep_nulls: bool, keep_ci: bool }{
+        .{ .by = "parquet-cpp-arrow version 5.0.0", .ver = 1, .nc = null, .keep_exact = false, .keep_nulls = false, .keep_ci = false },
+        .{ .by = "Polars", .ver = 1, .nc = null, .keep_exact = false, .keep_nulls = false, .keep_ci = false },
+        .{ .by = "Polars", .ver = 1, .nc = 1, .keep_exact = false, .keep_nulls = false, .keep_ci = false },
+        .{ .by = "Polars", .ver = 2, .nc = null, .keep_exact = false, .keep_nulls = false, .keep_ci = false },
+        .{ .by = "parquet-mr compatible Photon version 0.2 (build 19.2)", .ver = 1, .nc = null, .keep_exact = true, .keep_nulls = false, .keep_ci = false },
     }) |case| {
         var meta = try metadata_mod.open(a, file_bytes);
         meta.created_by = case.by;
@@ -2087,17 +2100,19 @@ test "copied: contradictory null_pages drop ColumnIndex for any writer, and part
         const col = (try metadata_mod.open(a, ps.committed)).row_groups.items[0].columns.items[0];
         const st = col.meta_data.?.statistics.?;
         try t.expect(st.min_value != null and st.max_value != null);
-        try t.expectEqual(@as(?bool, false), st.is_min_value_exact);
-        try t.expectEqual(@as(?bool, false), st.is_max_value_exact);
+        if (!case.keep_exact) {
+            try t.expectEqual(@as(?bool, false), st.is_min_value_exact);
+            try t.expectEqual(@as(?bool, false), st.is_max_value_exact);
+        }
         try t.expectEqual(case.keep_nulls, st.null_count != null);
         try t.expectEqual(case.keep_ci, col.column_index_offset != null);
     }
 
-    // 3. Unnamed writer whose chunk claims all-null alongside bounds: copy drops the refuted null_count so the
+    // 3. Proven writer whose chunk claims all-null alongside bounds: copy drops the refuted null_count so the
     //    output never becomes an uncontradicted all-null chunk.
     {
         var meta = try metadata_mod.open(a, file_bytes);
-        meta.created_by = "future writer";
+        meta.created_by = schema.ZPQ_CREATED_BY;
         const leaf = 3;
         const cm3 = &meta.row_groups.items[0].columns.items[leaf].meta_data.?;
         cm3.statistics.?.null_count = cm3.num_values;
@@ -2137,8 +2152,8 @@ test "copied: old writer (parquet-cpp 1.2.9) OOM propagates instead of dropping 
 
     var meta = try metadata_mod.open(a, file_bytes);
     defer meta.deinit(a);
-    // Exercise the `equal_only` policy path where column 0 keeps its index and statistics.
-    meta.created_by = "parquet-cpp version 1.2.9";
+    // Exercise the `equal_only` policy path where column 0 keeps its index and statistics (null_count proven).
+    meta.created_by = "parquet-mr version 1.9.0";
 
     var setup = std.heap.ArenaAllocator.init(a);
     defer setup.deinit();

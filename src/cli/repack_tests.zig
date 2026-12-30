@@ -370,6 +370,48 @@ test "inspect findings and unrepackable checks across real fixtures and syntheti
             .action = "Write a copy with correct ones:",
         },
         .{
+            .fixture = "ci/fixtures/parquet/hyparquet_offset_indexed.parquet",
+            .kind = "bad_statistics",
+            .summary_has = "The stored minimum and maximum of `content` can't be trusted.",
+            .action = "Write a copy with correct ones:",
+        },
+        .{
+            .fixture = "ci/fixtures/parquet/dsnp_parquetjs_stats.parquet",
+            .kind = "bad_statistics",
+            .summary_has = "The stored minimum and maximum of 5 columns (`id`, `big`, ...) can't be trusted.",
+            .action = "Write a copy with correct ones:",
+        },
+        .{
+            .fixture = "ci/fixtures/parquet/parquet_js_stats.parquet",
+            .kind = "bad_statistics",
+            .summary_has = "The stored minimum and maximum of 5 columns (`id`, `big`, ...) can't be trusted.",
+            .action = "Write a copy with correct ones:",
+        },
+        .{
+            .fixture = "ci/fixtures/parquet/parquets_stats.parquet",
+            .kind = "bad_statistics",
+            .summary_has = "The stored minimum and maximum of 5 columns (`id`, `big`, ...) can't be trusted.",
+            .action = "Write a copy with correct ones:",
+        },
+        .{
+            .fixture = "ci/fixtures/parquet/php_parquet_stats.parquet",
+            .kind = "bad_statistics",
+            .summary_has = "The stored minimum and maximum of 5 columns (`id`, `dt`, ...) can't be trusted.",
+            .action = "Write a copy with correct ones:",
+        },
+        .{
+            .fixture = "ci/fixtures/parquet/zpq_071_copy_dsnp.parquet",
+            .kind = "bad_statistics",
+            .summary_has = "The stored minimum, maximum and NULL count of 5 columns (`id`, `big`, ...) can't be trusted.",
+            .action = "Write a copy with correct ones:",
+        },
+        .{
+            .fixture = "ci/fixtures/parquet/zpq_071_copy_php.parquet",
+            .kind = "bad_statistics",
+            .summary_has = "The stored minimum, maximum and NULL count of 5 columns (`id`, `dt`, ...) can't be trusted.",
+            .action = "Write a copy with correct ones:",
+        },
+        .{
             .synth = .{ .extra_ts = true, .contra_ts = true, .uncomp = 1024 },
             .kind = "bad_statistics",
             .summary_has = "The stored statistics of `ts` contradict themselves.",
@@ -480,6 +522,22 @@ test "inspect findings and unrepackable checks across real fixtures and syntheti
             .kind = "unsplit_embeddings",
             .summary_has = "All of `emb` is in one row group",
             .action = "Write a better copy:",
+        },
+        // Unknown writer (Photon): inspect does not warn as defective; zpq < 0.7.2 is defective and warns.
+        .{
+            .synth = .{
+                .created_by = "parquet-mr compatible Photon version 0.2 (build 19.2)",
+                .uncomp = 1024,
+                .extra_ts = true,
+            },
+            .kind = "none",
+            .summary_has = "Found nothing to improve",
+        },
+        .{
+            .synth = .{ .created_by = "zpq version 0.7.1", .uncomp = 1024, .extra_ts = true },
+            .kind = "bad_statistics",
+            .summary_has = "minimum, maximum and NULL count of `ts`",
+            .action = "Write a copy with correct ones:",
         },
         // Unrepackable synthetic cases: FINITE_VECTOR (finding fires, command null), BROTLI, unknown encoding.
         .{
@@ -653,9 +711,57 @@ test "repack preserves values, FLOAT16, 3-level LIST, decimal field_id, codec, d
     const rep1 = try inspect_mod.inspect(a, .empty, p1, false);
     try t.expectEqual(@as(i32, 1), rep1.parquet_version);
     try t.expectEqualStrings("none", rep1.finding.kind);
+    try t.expectEqualStrings(zpq.core.schema.ZPQ_CREATED_BY, rep1.created_by.?);
     for (rep1.row_groups[0].columns) |c| try t.expectEqualStrings("ZSTD", c.codec);
     for ((try inspect_mod.inspect(a, .empty, ps, false)).row_groups[0].columns) |c|
         try t.expectEqualStrings("SNAPPY", c.codec);
+
+    // Repacking a defective pre-0.7.2 zpq file recomputes statistics under zpq 0.7.2.
+    const z071_in = blk: {
+        const raw = try zpq.local_fs.readFile(a, "ci/fixtures/parquet/parquet_net_511_stats.parquet");
+        const old_f = try metadata.footerOf(raw);
+        var fm = try metadata.openFooter(a, old_f);
+        fm.created_by = "zpq version 0.7.1";
+        var fw = thrift.Writer.init(a);
+        try fm.write(&fw);
+        const flen = std.mem.toBytes(std.mem.nativeToLittle(u32, @intCast(fw.bytes().len)));
+        const bytes = try std.mem.concat(a, u8, &.{ raw[0 .. raw.len - old_f.len - 8], fw.bytes(), &flen, "PAR1" });
+        break :blk try writeFile(a, tmp.dir, "z071_in.parquet", bytes);
+    };
+    const z071_out = try std.fs.path.join(a, &.{ dir, "z071_out.parquet" });
+    const z071_rep = try inspect_mod.inspect(a, .empty, z071_in, false);
+    try t.expectEqualStrings("bad_statistics", z071_rep.finding.kind);
+    try t.expect(!z071_rep.row_groups[0].columns[0].bounds_usable);
+    try t.expect(!z071_rep.row_groups[0].columns[1].bounds_usable);
+    try t.expect(!z071_rep.row_groups[0].columns[4].bounds_usable);
+    _ = try runRepack(a, .empty, z071_in, z071_out, null, 1);
+    const z072_rep = try inspect_mod.inspect(a, .empty, z071_out, false);
+    try t.expectEqualStrings("none", z072_rep.finding.kind);
+    try t.expect(z072_rep.row_groups[0].columns[0].bounds_usable);
+    try t.expect(z072_rep.row_groups[0].columns[1].bounds_usable);
+    try t.expect(z072_rep.row_groups[0].columns[4].bounds_usable);
+    try t.expectEqualStrings(zpq.core.schema.ZPQ_CREATED_BY, z072_rep.created_by.?);
+
+    // Repacking a defective hyparquet file recomputes full text bounds under zpq 0.7.2.
+    const hy_out = try std.fs.path.join(a, &.{ dir, "hy_out.parquet" });
+    _ = try runRepack(a, .empty, "ci/fixtures/parquet/hyparquet_offset_indexed.parquet", hy_out, null, 1);
+    const hy_rep = try inspect_mod.inspect(a, .empty, hy_out, false);
+    try t.expectEqualStrings("none", hy_rep.finding.kind);
+    try t.expect(hy_rep.row_groups[0].columns[1].bounds_usable);
+    try t.expectEqualStrings(zpq.core.schema.ZPQ_CREATED_BY, hy_rep.created_by.?);
+
+    // Repacking defective @dsnp/parquetjs and php-parquet files recomputes accurate bounds under zpq 0.7.2.
+    for ([_]struct { in: []const u8, out: []const u8 }{
+        .{ .in = "ci/fixtures/parquet/dsnp_parquetjs_stats.parquet", .out = "dsnp_out.parquet" },
+        .{ .in = "ci/fixtures/parquet/php_parquet_stats.parquet", .out = "php_out.parquet" },
+    }) |pair| {
+        const out_path = try std.fs.path.join(a, &.{ dir, pair.out });
+        _ = try runRepack(a, .empty, pair.in, out_path, null, 1);
+        const rep = try inspect_mod.inspect(a, .empty, out_path, false);
+        try t.expectEqualStrings("none", rep.finding.kind);
+        for (rep.row_groups[0].columns) |col| try t.expect(col.bounds_usable);
+        try t.expectEqualStrings(zpq.core.schema.ZPQ_CREATED_BY, rep.created_by.?);
+    }
 
     // FLOAT16 fixture keeps FIXED_LEN_BYTE_ARRAY + FLOAT16; signed_zero keeps -0.0/+0.0; struct_fields keeps levels.
     const f16_out = try std.fs.path.join(a, &.{ dir, "f16.parquet" });

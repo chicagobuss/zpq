@@ -50,7 +50,7 @@ const Fixture = struct {
             .version = 1,
             .schema = elems,
             .num_rows = 10,
-            .created_by = null,
+            .created_by = schema.ZPQ_CREATED_BY,
             .row_groups = .empty,
         };
         return (cuts.Segment{ .n = 0, .rows = 10, .footer = .{ .meta = &meta, .rg = &rg } }).judge(list);
@@ -506,7 +506,7 @@ test "cuts: Cut.any evaluates min within branch, max across branches, missing st
         .schema = elems,
         .num_rows = 10,
         .row_groups = .empty,
-        .created_by = "zpq",
+        .created_by = schema.ZPQ_CREATED_BY,
     };
 
     // RG with a in [200, 500] (no nulls), b in [10, 20] (no nulls), f in [1.0, 5.0] (no nulls).

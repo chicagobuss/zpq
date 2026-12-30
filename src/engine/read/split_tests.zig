@@ -42,7 +42,7 @@ const File = struct {
             .version = 1,
             .schema = .empty,
             .num_rows = 0,
-            .created_by = "zpq",
+            .created_by = schema.ZPQ_CREATED_BY,
             .row_groups = .empty,
         } };
         try f.meta.schema.append(a, root);
@@ -503,7 +503,7 @@ fn writeFloats(a: A, dir: std.Io.Dir, name: []const u8, sizes: []const usize) !v
         .version = 1,
         .schema = .empty,
         .num_rows = 0,
-        .created_by = "zpq",
+        .created_by = schema.ZPQ_CREATED_BY,
         .row_groups = .empty,
     };
     try meta.schema.append(a, root);

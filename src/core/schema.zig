@@ -1934,6 +1934,22 @@ pub fn finalizeOutputClaims(
             const chunk = &rg.columns.items[j];
             const has_order = out_elems[leaf.element].boundOrder().hasOrder();
             const drop_bounds = e.kind == .mixed or (zpq_writer and !has_order);
+            if (zpq_writer and chunk.meta_data != null and !chunk.meta_data.?.writer_stats.isTrust()) {
+                // zpq's signature stands only under statistics computed by zpq itself or taken from a proven writer.
+                const cm = &chunk.meta_data.?;
+                cm.statistics = null;
+                cm.encoding_stats = null;
+                if (std.mem.indexOfScalar(Encoding, cm.encodings.items, .PLAIN_DICTIONARY) != null and
+                    std.mem.indexOfScalar(Encoding, cm.encodings.items, .PLAIN) == null)
+                {
+                    var next = try std.ArrayList(Encoding).initCapacity(allocator, cm.encodings.items.len + 1);
+                    next.appendSliceAssumeCapacity(cm.encodings.items);
+                    next.appendAssumeCapacity(.PLAIN);
+                    cm.encodings = next;
+                }
+                chunk.column_index_out = &.{};
+                chunk.offset_index_out = &.{};
+            }
             if (zpq_writer) dropForeignDeprecatedBounds(chunk);
             if (drop_bounds) {
                 if (chunk.meta_data) |*cm| {
@@ -1973,6 +1989,8 @@ pub const FileMetaData = struct {
     created_by: ?[]const u8,
     /// `original.created.by` from `key_values` when a rewrite tool stamped its own `created_by` over copied chunks.
     original_created_by: ?[]const u8 = null,
+    /// Runtime-only (`--trust-stats`): believe unknown (unlisted) writers' null_count and float bounds; never written.
+    trust_unknown: bool = false,
     row_groups: std.ArrayList(RowGroup),
     /// Per leaf, the `ColumnOrder` union member the writer declared (0 = an empty union). Null when the footer has no
     /// column_orders. Written from `outputColumnOrdersForSchema`.
@@ -2088,11 +2106,13 @@ pub const FileMetaData = struct {
                 try meta.row_groups.append(allocator, try RowGroup.read(allocator, reader));
             }
         }
-        // Modern files need no provenance walk. Older/unknown versions of known writers classify each chunk
-        // through one leaf walk, before the lookup index exists (never a schema walk per chunk on wide files).
+        // Proven modern files need no provenance walk. Unknown or defective writers classify each chunk through
+        // one leaf walk before the lookup index exists (never a schema walk per chunk on wide files).
         const writers = @import("parquet/writer_statistics.zig");
         meta.original_created_by = writers.originalCreatedBy(meta.key_values);
-        if (writers.mayRestrict(meta.created_by) or writers.mayRestrict(meta.original_created_by)) {
+        if (writers.mayRestrict(meta.created_by) or
+            (meta.original_created_by != null and writers.mayRestrict(meta.original_created_by)))
+        {
             var leaves = LeafIterator.init(meta.schema.items);
             while (leaves.next()) |leaf| {
                 for (meta.row_groups.items) |*rg| {

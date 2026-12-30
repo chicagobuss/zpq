@@ -11162,6 +11162,86 @@ test "engine: tracked fixture regressions (V2 miscounted nulls, empty-first mult
                     .sql = "SELECT count(*) AS n FROM '" ++ dir ++ "polars_144_dict_nulls.parquet' WHERE s IS NOT NULL",
                     .want = "{\"n\":200}\n",
                 },
+                .{
+                    .sql = "SELECT count(*) AS n FROM '" ++ dir ++
+                        "hyparquet_offset_indexed.parquet' WHERE content > 'the dolor the ju'",
+                    .want = "{\"n\":3}\n",
+                },
+                .{
+                    .sql = "SELECT id FROM '" ++ dir ++
+                        "hyparquet_offset_indexed.parquet' WHERE content > 'the dolor the ju' ORDER BY id",
+                    .want = "{\"id\":3}\n{\"id\":169}\n{\"id\":181}\n",
+                },
+                .{
+                    .sql = "SELECT count(*) AS n FROM '" ++ dir ++ "hyparquet_offset_indexed.parquet' WHERE id = 150",
+                    .want = "{\"n\":1}\n",
+                },
+                .{
+                    .sql = "SELECT count(*) AS n FROM '" ++ dir ++ "dsnp_parquetjs_stats.parquet' WHERE big = 200",
+                    .want = "{\"n\":1}\n",
+                },
+                .{
+                    .sql = "SELECT count(*) AS n FROM '" ++ dir ++
+                        "dsnp_parquetjs_stats.parquet' WHERE txt = '\xf0\x9f\x98\x80smile'",
+                    .want = "{\"n\":1}\n",
+                },
+                .{
+                    .sql = "SELECT count(*) AS n FROM '" ++ dir ++
+                        "dsnp_parquetjs_stats.parquet' WHERE j = '{\"a\":2}'",
+                    .want = "{\"n\":1}\n",
+                },
+                .{
+                    .sql = "SELECT count(*) AS n FROM '" ++ dir ++ "dsnp_parquetjs_stats.parquet' WHERE nul IS NOT NULL",
+                    .want = "{\"n\":4}\n",
+                },
+                .{
+                    .sql = "SELECT count(*) AS n FROM '" ++ dir ++ "parquet_js_stats.parquet' WHERE big = 200",
+                    .want = "{\"n\":1}\n",
+                },
+                .{
+                    .sql = "SELECT count(*) AS n FROM '" ++ dir ++
+                        "parquet_js_stats.parquet' WHERE txt = '\xf0\x9f\x98\x80smile'",
+                    .want = "{\"n\":1}\n",
+                },
+                .{
+                    .sql = "SELECT count(*) AS n FROM '" ++ dir ++ "parquet_js_stats.parquet' WHERE j = '{\"a\":2}'",
+                    .want = "{\"n\":1}\n",
+                },
+                .{
+                    .sql = "SELECT count(*) AS n FROM '" ++ dir ++ "parquets_stats.parquet' WHERE txt = 'beta'",
+                    .want = "{\"n\":1}\n",
+                },
+                .{
+                    .sql = "SELECT count(*) AS n FROM '" ++ dir ++
+                        "php_parquet_stats.parquet' WHERE dt = DATE '1970-01-01'",
+                    .want = "{\"n\":1}\n",
+                },
+                .{
+                    .sql = "SELECT count(*) AS n FROM '" ++ dir ++
+                        "php_parquet_stats.parquet' WHERE ts = TIMESTAMP '1970-01-10 00:00:00'",
+                    .want = "{\"n\":1}\n",
+                },
+                .{
+                    .sql = "SELECT count(*) AS n FROM '" ++ dir ++ "php_parquet_stats.parquet' WHERE f64 = 1.0",
+                    .want = "{\"n\":1}\n",
+                },
+                .{
+                    .sql = "SELECT count(*) AS n FROM '" ++ dir ++ "php_parquet_stats.parquet' WHERE txt = 'beta'",
+                    .want = "{\"n\":1}\n",
+                },
+                .{
+                    .sql = "SELECT count(*) AS n FROM '" ++ dir ++ "php_parquet_stats.parquet' WHERE id = 2",
+                    .want = "{\"n\":1}\n",
+                },
+                .{
+                    .sql = "SELECT count(*) AS n FROM '" ++ dir ++ "zpq_071_copy_dsnp.parquet' WHERE big = 200",
+                    .want = "{\"n\":1}\n",
+                },
+                .{
+                    .sql = "SELECT count(*) AS n FROM '" ++ dir ++
+                        "zpq_071_copy_php.parquet' WHERE dt = DATE '1970-01-01'",
+                    .want = "{\"n\":1}\n",
+                },
             };
             for (cases) |tc| {
                 for ([_]@import("choose.zig").Settings{
@@ -11288,6 +11368,211 @@ test "engine: tracked fixture regressions (V2 miscounted nulls, empty-first mult
                 const got_u = try runJsonlWith(a, check_u, .{ .workers = 1 });
                 defer a.free(got_u);
                 try t.expectEqualStrings("{\"u32\":7}\n", got_u);
+            }
+
+            // hyparquet (unversioned): copy strips truncated BYTE_ARRAY bounds (keeping INT64 bounds), and
+            // INT32 DECIMAL stats serialized with DataView.setFloat32 (<= 0.16.8) are declined even when equal.
+            {
+                const hy = dir ++ "hyparquet_offset_indexed.parquet";
+                const copied = try runParquet(a, "SELECT * FROM '" ++ hy ++ "'", true, 1);
+                defer a.free(copied.bytes);
+                var cp_meta = try metadata.open(a, copied.bytes);
+                defer cp_meta.deinit(a);
+                const cp_cols = cp_meta.row_groups.items[0].columns.items;
+                try t.expect(cp_cols[0].meta_data.?.statistics.?.min_value != null);
+                try t.expect(cp_cols[1].meta_data.?.statistics == null);
+                try tmp_rw.dir.writeFile(futex_io, .{ .sub_path = "hy_copy.parquet", .data = copied.bytes });
+                const cp_path = try tmp_rw.dir.realPathFileAlloc(futex_io, "hy_copy.parquet", a);
+                defer a.free(cp_path);
+                const cp_sql = try std.fmt.allocPrint(
+                    a,
+                    "SELECT count(*) AS n FROM '{s}' WHERE content > 'the dolor the ju'",
+                    .{cp_path},
+                );
+                defer a.free(cp_sql);
+                const got_cp = try runJsonlWith(a, cp_sql, .{ .workers = 1 });
+                defer a.free(got_cp);
+                try t.expectEqualStrings("{\"n\":3}\n", got_cp);
+
+                const dec_src = try runParquet(
+                    a,
+                    "SELECT CAST(1.00 AS DECIMAL(9, 2)) AS d FROM '" ++ hy ++ "' WHERE id = 1",
+                    false,
+                    1,
+                );
+                defer a.free(dec_src.bytes);
+                const old_f = try metadata.footerOf(dec_src.bytes);
+                var fm = try metadata.openFooter(a, old_f);
+                defer fm.deinit(a);
+                const cm = &fm.row_groups.items[0].columns.items[0].meta_data.?;
+                try t.expectEqual(schema.Type.INT32, cm.type);
+                // hyparquet-writer <= 0.16.8 wrote Float32 bits (100.0f = 0x42c80000) into INT32 DECIMAL stats.
+                const f32_bytes = std.mem.toBytes(@as(f32, 100.0));
+                cm.statistics.?.min_value = &f32_bytes;
+                cm.statistics.?.max_value = &f32_bytes;
+                cm.statistics.?.min = null;
+                cm.statistics.?.max = null;
+                fm.created_by = "hyparquet";
+                var hy_fw = thrift.Writer.init(a);
+                defer hy_fw.deinit();
+                try fm.write(&hy_fw);
+                const hy_flen = std.mem.toBytes(std.mem.nativeToLittle(u32, @intCast(hy_fw.bytes().len)));
+                const dec_body = dec_src.bytes[0 .. dec_src.bytes.len - old_f.len - 8];
+                const hy_dec = try std.mem.concat(a, u8, &.{ dec_body, hy_fw.bytes(), &hy_flen, "PAR1" });
+                defer a.free(hy_dec);
+                try tmp_rw.dir.writeFile(futex_io, .{ .sub_path = "hy_dec.parquet", .data = hy_dec });
+                const dec_path = try tmp_rw.dir.realPathFileAlloc(futex_io, "hy_dec.parquet", a);
+                defer a.free(dec_path);
+                const dec_sql = try std.fmt.allocPrint(a, "SELECT count(*) AS n FROM '{s}' WHERE d = 1.00", .{dec_path});
+                defer a.free(dec_sql);
+                for ([_]@import("choose.zig").Settings{
+                    .{ .workers = 1 },
+                    .{ .workers = 1, .trust_stats = true },
+                    .{ .workers = 1, .scan_all = true },
+                }) |settings| {
+                    const got = try runJsonlWith(a, dec_sql, settings);
+                    defer a.free(got);
+                    try t.expectEqualStrings("{\"n\":1}\n", got);
+                }
+            }
+
+            // JS parquetjs family and php-parquet: copies drop all bounds and ColumnIndex (keeping accurate
+            // answers), and a multi-page ColumnIndex with a false null_pages flag is dropped under --trust-stats
+            // even when its OffsetIndex is valid.
+            {
+                for ([_]struct { src: []const u8, name: []const u8, where: []const u8, want: []const u8 }{
+                    .{
+                        .src = dir ++ "dsnp_parquetjs_stats.parquet",
+                        .name = "dsnp_cp.parquet",
+                        .where = "big = 200",
+                        .want = "{\"n\":1}\n",
+                    },
+                    .{
+                        .src = dir ++ "parquet_js_stats.parquet",
+                        .name = "pjs_cp.parquet",
+                        .where = "j = '{\"a\":2}'",
+                        .want = "{\"n\":1}\n",
+                    },
+                    .{
+                        .src = dir ++ "parquets_stats.parquet",
+                        .name = "pqs_cp.parquet",
+                        .where = "txt = 'beta'",
+                        .want = "{\"n\":1}\n",
+                    },
+                    .{
+                        .src = dir ++ "php_parquet_stats.parquet",
+                        .name = "php_cp.parquet",
+                        .where = "dt = DATE '1970-01-01'",
+                        .want = "{\"n\":1}\n",
+                    },
+                }) |tc| {
+                    const sel = try std.fmt.allocPrint(a, "SELECT * FROM '{s}'", .{tc.src});
+                    defer a.free(sel);
+                    const copied = try runParquet(a, sel, true, 1);
+                    defer a.free(copied.bytes);
+                    var cp_meta = try metadata.open(a, copied.bytes);
+                    defer cp_meta.deinit(a);
+                    for (cp_meta.row_groups.items[0].columns.items) |col| {
+                        try t.expect(col.column_index_offset == null);
+                        if (col.meta_data.?.statistics) |st| {
+                            try t.expect(st.min_value == null and st.max_value == null);
+                            try t.expect(st.min == null and st.max == null);
+                        }
+                    }
+                    try tmp_rw.dir.writeFile(futex_io, .{ .sub_path = tc.name, .data = copied.bytes });
+                    const cp_path = try tmp_rw.dir.realPathFileAlloc(futex_io, tc.name, a);
+                    defer a.free(cp_path);
+                    const q = try std.fmt.allocPrint(
+                        a,
+                        "SELECT count(*) AS n FROM '{s}' WHERE {s}",
+                        .{ cp_path, tc.where },
+                    );
+                    defer a.free(q);
+                    const got = try runJsonlWith(a, q, .{ .workers = 1, .trust_stats = true });
+                    defer a.free(got);
+                    try t.expectEqualStrings(tc.want, got);
+                }
+
+                // Multi-page ColumnIndex with false null_pages=[true, ...] and a valid OffsetIndex (2,000 rows,
+                // 1,350 non-null): under a proven name pages.zig skips every page (0 rows); under
+                // "@dsnp/parquetjs" the index is dropped even with --trust-stats (1,350 rows).
+                const np_raw = try @import("../local_fs.zig").readFile(a, dir ++ "null_pages.parquet");
+                defer a.free(np_raw);
+                const np_old_f = try metadata.footerOf(np_raw);
+                const np_body = np_raw[0 .. np_raw.len - np_old_f.len - 8];
+                var np_fm = try metadata.openFooter(a, np_old_f);
+                defer np_fm.deinit(a);
+                var extra_ci: std.ArrayList(u8) = .empty;
+                defer extra_ci.deinit(a);
+                for (np_fm.row_groups.items) |*rg| {
+                    const col = &rg.columns.items[1]; // v
+                    const ci_off: usize = @intCast(col.column_index_offset.?);
+                    const ci_len: usize = @intCast(col.column_index_length.?);
+                    var ci_r = thrift.Reader.init(np_raw[ci_off..][0..ci_len]);
+                    var ci = try schema.ColumnIndex.read(a, &ci_r);
+                    defer {
+                        ci.null_pages.deinit(a);
+                        ci.min_values.deinit(a);
+                        ci.max_values.deinit(a);
+                        if (ci.null_counts) |*nc| nc.deinit(a);
+                        if (ci.nan_counts) |*nc| nc.deinit(a);
+                    }
+                    try t.expect(ci.null_pages.items.len >= 2);
+                    for (ci.null_pages.items, ci.min_values.items, ci.max_values.items) |*np, *lo, *hi| {
+                        np.* = true;
+                        lo.* = "";
+                        hi.* = "";
+                    }
+                    if (ci.null_counts) |*nc| {
+                        nc.deinit(a);
+                        ci.null_counts = null;
+                    }
+                    if (ci.nan_counts) |*nc| {
+                        nc.deinit(a);
+                        ci.nan_counts = null;
+                    }
+                    var ci_w = thrift.Writer.init(a);
+                    defer ci_w.deinit();
+                    try ci.write(&ci_w);
+                    col.meta_data.?.statistics = null;
+                    col.column_index_offset = @intCast(np_body.len + extra_ci.items.len);
+                    col.column_index_length = @intCast(ci_w.bytes().len);
+                    try extra_ci.appendSlice(a, ci_w.bytes());
+                }
+
+                for ([_]struct { by: []const u8, name: []const u8, want: []const u8 }{
+                    .{ .by = "parquet-cpp-arrow version 25.0.1", .name = "np_trusted.parquet", .want = "{\"n\":0}\n" },
+                    .{ .by = "@dsnp/parquetjs", .name = "np_dsnp.parquet", .want = "{\"n\":1350}\n" },
+                }) |tc| {
+                    np_fm.created_by = tc.by;
+                    var np_fw = thrift.Writer.init(a);
+                    defer np_fw.deinit();
+                    try np_fm.write(&np_fw);
+                    const np_flen = std.mem.toBytes(std.mem.nativeToLittle(u32, @intCast(np_fw.bytes().len)));
+                    const np_bytes = try std.mem.concat(
+                        a,
+                        u8,
+                        &.{ np_body, extra_ci.items, np_fw.bytes(), &np_flen, "PAR1" },
+                    );
+                    defer a.free(np_bytes);
+                    try tmp_rw.dir.writeFile(futex_io, .{ .sub_path = tc.name, .data = np_bytes });
+                    const np_path = try tmp_rw.dir.realPathFileAlloc(futex_io, tc.name, a);
+                    defer a.free(np_path);
+                    const np_sql = try std.fmt.allocPrint(
+                        a,
+                        "SELECT count(*) AS n FROM '{s}' WHERE v IS NOT NULL",
+                        .{np_path},
+                    );
+                    defer a.free(np_sql);
+                    for ([_]@import("choose.zig").Settings{
+                        .{ .workers = 1 },
+                        .{ .workers = 1, .trust_stats = true },
+                    }) |settings| {
+                        const got = try runJsonlWith(a, np_sql, settings);
+                        defer a.free(got);
+                        try t.expectEqualStrings(tc.want, got);
+                    }
+                }
             }
         }
 
@@ -11878,5 +12163,210 @@ test "engine types: isnan across types, clauses, refusals, and FLOAT16 row-group
         const ran = try q.runInto(t.allocator, js.sink(), true);
         try t.expectEqualStrings("{\"id\":10}\n{\"id\":11}\n{\"id\":20}\n", out.written());
         try t.expectEqual(@as(u64, 4), ran.summary.rows_scanned);
+    }
+}
+
+test "engine types: three-state writer trust (unknown vs defective zpq < 0.7.2, --trust-stats, copy)" {
+    const t = std.testing;
+    const thrift = @import("../core/thrift.zig");
+    var tmp = @import("../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Base file with 2 rows (row 0 present, row 1 NULL) across signed int, date, float, uint32, text.
+    try writeParquetFile(a, tmp.dir, "base.parquet", &.{
+        .{ .name = "i", .meaning = C.Meaning.int64, .nullable = true },
+        .{ .name = "d", .meaning = .date, .nullable = true },
+        .{ .name = "f", .meaning = C.Meaning.float64, .nullable = true },
+        .{ .name = "u", .meaning = .{ .int = .{ .bits = 32, .signed = false } }, .nullable = true },
+        .{ .name = "s", .meaning = .text, .nullable = true },
+    }, .{ .len = 2, .columns = &.{
+        .{ .data = .{ .int = &.{ 10, 0 } }, .valid = &.{0b01} },
+        .{ .data = .{ .int = &.{ 100, 0 } }, .valid = &.{0b01} },
+        .{ .data = .{ .double = &.{ 1.5, 0.0 } }, .valid = &.{0b01} },
+        .{ .data = .{ .int = &.{ 10, 0 } }, .valid = &.{0b01} },
+        .{ .data = .{ .bytes = &.{ "alpha", "" } }, .valid = &.{0b01} },
+    } });
+    const base_p = try tmp.dir.realPathFileAlloc(futex_io, "base.parquet", a);
+    const base_bytes = try @import("../local_fs.zig").readFile(a, base_p);
+    const old_footer = try metadata.footerOf(base_bytes);
+    const body = base_bytes[0 .. base_bytes.len - old_footer.len - 8];
+
+    // Lying bounds outside row 0 and lying null_count = 0 (with nan_count = 0 on f).
+    const lie_i = std.mem.toBytes(std.mem.nativeToLittle(i64, 100));
+    const lie_d = std.mem.toBytes(std.mem.nativeToLittle(i32, 200));
+    const lie_f = std.mem.toBytes(std.mem.nativeToLittle(u64, @bitCast(@as(f64, 9.0))));
+    const lie_u = std.mem.toBytes(std.mem.nativeToLittle(u32, 99));
+    const stamp = struct {
+        fn write(
+            aa: std.mem.Allocator,
+            dir: std.Io.Dir,
+            name: []const u8,
+            b: []const u8,
+            f_bytes: []const u8,
+            by: []const u8,
+            li: []const u8,
+            ld: []const u8,
+            lf: []const u8,
+            lu: []const u8,
+        ) ![]u8 {
+            var m = try metadata.openFooter(aa, f_bytes);
+            m.created_by = by;
+            const cols = m.row_groups.items[0].columns.items;
+            const lies = [_][]const u8{ li, ld, lf, lu, "zzz" };
+            for (cols, lies, 0..) |*col, lie, idx| {
+                col.meta_data.?.statistics = .{
+                    .min_value = lie,
+                    .max_value = lie,
+                    .null_count = 0,
+                    .nan_count = if (idx == 2) 0 else null,
+                };
+            }
+            var fw = thrift.Writer.init(aa);
+            try m.write(&fw);
+            const flen = std.mem.toBytes(std.mem.nativeToLittle(u32, @intCast(fw.bytes().len)));
+            const out = try std.mem.concat(aa, u8, &.{ b, fw.bytes(), &flen, "PAR1" });
+            try dir.writeFile(futex_io, .{ .sub_path = name, .data = out });
+            return try dir.realPathFileAlloc(futex_io, name, aa);
+        }
+    }.write;
+
+    const unk_p = try stamp(
+        a,
+        tmp.dir,
+        "photon.parquet",
+        body,
+        old_footer,
+        "parquet-mr compatible Photon version 0.2 (build 19.2)",
+        &lie_i,
+        &lie_d,
+        &lie_f,
+        &lie_u,
+    );
+    const old_p = try stamp(
+        a,
+        tmp.dir,
+        "zpq071.parquet",
+        body,
+        old_footer,
+        "zpq version 0.7.1",
+        &lie_i,
+        &lie_d,
+        &lie_f,
+        &lie_u,
+    );
+
+    const def: @import("choose.zig").Settings = .{ .workers = 1 };
+    const trust: @import("choose.zig").Settings = .{ .workers = 1, .trust_stats = true };
+    const scan: @import("choose.zig").Settings = .{ .workers = 1, .scan_all = true };
+    const Case = struct { q: []const u8, unk: [3][]const u8, old: [3][]const u8 };
+    const z0 = "{\"n\":0}\n";
+    const z1 = "{\"n\":1}\n";
+    const cases = [_]Case{
+        // Signed int and date: believed on unknown, ignored under --scan-all; never believed on zpq 0.7.1.
+        .{ .q = "SELECT count(*) AS n FROM '$f' WHERE i = 10", .unk = .{ z0, z0, z1 }, .old = .{ z1, z1, z1 } },
+        .{
+            .q = "SELECT count(*) AS n FROM '$f' WHERE d = DATE '1970-04-11'",
+            .unk = .{ z0, z0, z1 },
+            .old = .{ z1, z1, z1 },
+        },
+        // Float: ignored by default on unknown, believed under --trust-stats; never believed on zpq 0.7.1.
+        .{ .q = "SELECT count(*) AS n FROM '$f' WHERE f = 1.5", .unk = .{ z1, z0, z1 }, .old = .{ z1, z1, z1 } },
+        // Unsigned int and string: believed on unknown; never believed on zpq 0.7.1.
+        .{ .q = "SELECT count(*) AS n FROM '$f' WHERE u = 10", .unk = .{ z0, z0, z1 }, .old = .{ z1, z1, z1 } },
+        .{ .q = "SELECT count(*) AS n FROM '$f' WHERE s = 'alpha'", .unk = .{ z0, z0, z1 }, .old = .{ z1, z1, z1 } },
+        // NULL counts: ignored by default on unknown, believed under --trust-stats; never believed on zpq 0.7.1.
+        .{ .q = "SELECT count(*) AS n FROM '$f' WHERE i IS NULL", .unk = .{ z1, z0, z1 }, .old = .{ z1, z1, z1 } },
+        .{ .q = "SELECT count(*) AS n FROM '$f' WHERE f IS NULL", .unk = .{ z1, z0, z1 }, .old = .{ z1, z1, z1 } },
+    };
+    for (cases) |c| {
+        for ([_]struct { path: []const u8, wants: [3][]const u8 }{
+            .{ .path = unk_p, .wants = c.unk },
+            .{ .path = old_p, .wants = c.old },
+        }) |file| {
+            const sql = try std.mem.replaceOwned(u8, a, c.q, "$f", file.path);
+            for ([_]@import("choose.zig").Settings{ def, trust, scan }, file.wants) |set, want| {
+                try t.expectEqualStrings(want, try runJsonlWith(a, sql, set));
+            }
+        }
+    }
+
+    // Copying an unknown writer (even under --trust-stats) or zpq 0.7.1 must never launder unproven/defective stats.
+    // A plain single-source copy without recompression keeps the original writer's name and its bounds on unknown
+    // writers; recompression under zpq version 0.7.2 strips all carried claims from non-proven chunks (even with
+    // --trust-stats), and zpq 0.7.1 strips all columns everywhere.
+    for ([_]struct { path: []const u8, by: []const u8, plain_keeps_bounds: bool }{
+        .{ .path = unk_p, .by = "parquet-mr compatible Photon version 0.2 (build 19.2)", .plain_keeps_bounds = true },
+        .{ .path = old_p, .by = "zpq version 0.7.1", .plain_keeps_bounds = false },
+    }) |cp| {
+        for ([_]?schema.CompressionCodec{ null, .ZSTD }) |codec| {
+            const sql = try std.fmt.allocPrint(a, "SELECT * FROM '{s}'", .{cp.path});
+            var q: Query = undefined;
+            try q.init(a, sql, .{ .workers = 1, .copies = true, .trust_stats = true }, null, null);
+            defer q.deinit();
+            const ps = try parquet_out.ParquetSink.init(a, q.schema(), q.parquetLayout());
+            defer ps.deinit();
+            ps.options.codec = codec;
+            _ = try q.run(a, ps.sink());
+            var out_meta = try metadata.open(a, ps.committed);
+            defer out_meta.deinit(a);
+            try t.expectEqualStrings(if (codec == null) cp.by else schema.ZPQ_CREATED_BY, out_meta.created_by.?);
+            const cols = out_meta.row_groups.items[0].columns.items;
+            const keeps = codec == null and cp.plain_keeps_bounds;
+            for (cols, 0..) |col, ci| {
+                try t.expect(col.column_index_offset == null);
+                if (keeps and ci != 2) {
+                    try t.expect(col.meta_data.?.statistics != null);
+                    try t.expect(col.meta_data.?.statistics.?.null_count == null);
+                } else {
+                    try t.expect(col.meta_data.?.statistics == null);
+                    if (codec != null) try t.expect(col.meta_data.?.encoding_stats == null);
+                }
+            }
+        }
+    }
+
+    // Merging an unknown writer with a proven writer signs zpq version 0.7.2, stripping all carried claims from
+    // the unknown row group (even under --trust-stats) while keeping the proven row group's statistics intact.
+    const pro_p = try stamp(
+        a,
+        tmp.dir,
+        "arrow27.parquet",
+        body,
+        old_footer,
+        "parquet-cpp-arrow version 27.0.0",
+        &lie_i,
+        &lie_d,
+        &lie_f,
+        &lie_u,
+    );
+    {
+        var q: Query = undefined;
+        try q.initSource(
+            a,
+            .{ .flags = .{ .inputs = &.{ unk_p, pro_p } } },
+            null,
+            .{ .workers = 1, .copies = true, .trust_stats = true },
+            null,
+            null,
+        );
+        defer q.deinit();
+        const ps = try parquet_out.ParquetSink.init(a, q.schema(), q.parquetLayout());
+        defer ps.deinit();
+        _ = try q.run(a, ps.sink());
+        var out_meta = try metadata.open(a, ps.committed);
+        defer out_meta.deinit(a);
+        try t.expectEqualStrings(schema.ZPQ_CREATED_BY, out_meta.created_by.?);
+        try t.expectEqual(@as(usize, 2), out_meta.row_groups.items.len);
+        for (out_meta.row_groups.items[0].columns.items) |col| {
+            try t.expect(col.meta_data.?.statistics == null);
+            try t.expect(col.meta_data.?.encoding_stats == null);
+            try t.expect(col.column_index_offset == null);
+        }
+        for (out_meta.row_groups.items[1].columns.items) |col| {
+            try t.expect(col.meta_data.?.statistics != null);
+        }
     }
 }

@@ -16,6 +16,7 @@ const Chosen = chosen.Chosen;
 const judging = @import("cuts.zig");
 const split = @import("split.zig");
 const writers = @import("../../core/parquet/writer_statistics.zig");
+const stats_mod = @import("../../core/parquet/statistics.zig");
 const testing = @import("builtin").is_test;
 const page_index = @import("pages.zig");
 const schema = @import("../../core/schema.zig");
@@ -586,8 +587,8 @@ pub const Tiles = struct {
     }
 
     fn hasKnownNull(g: parquet.RowGroup, slot: C.ReadSlot) bool {
-        const stats = (g.rg.columns.items[slot.column.id.index()].meta_data orelse return false).statistics orelse return false;
-        return (stats.null_count orelse 0) > 0;
+        const st = stats_mod.chunkStats(g.rg, slot.column.id.index(), g.meta, .corroborated);
+        return (st.null_count orelse 0) > 0;
     }
 
     /// Whether a column may have a NULL in this row group, by its footer.
@@ -595,8 +596,8 @@ pub const Tiles = struct {
         const never = switch (col.reader.?.raw.*) {
             inline else => |*r| r.levels.max_def == 0,
         };
-        const said = g.rg.columns.items[slot.column.id.index()].meta_data.?.statistics;
-        return !never and (said == null or said.?.null_count != 0);
+        const st = stats_mod.chunkStats(g.rg, slot.column.id.index(), g.meta, .corroborated);
+        return !never and (st.null_count == null or st.null_count.? != 0);
     }
 
     /// Whether the dictionaries have few enough entries to count by, as the headers of their pages say. So one that has

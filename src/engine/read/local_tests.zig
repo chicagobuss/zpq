@@ -393,7 +393,7 @@ fn footer(a: std.mem.Allocator, groups: []const schema.Statistics) !schema.FileM
         .version = 1,
         .schema = .empty,
         .num_rows = 0,
-        .created_by = null,
+        .created_by = schema.ZPQ_CREATED_BY,
         .row_groups = .empty,
     };
     try m.schema.appendSlice(a, &.{ root, leaf });

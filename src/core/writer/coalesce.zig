@@ -1067,7 +1067,8 @@ test "coalesce never promotes deprecated min/max whose order disagrees with type
     defer arena.deinit();
     const a = arena.allocator();
 
-    // 1. STRING, UINT_32, FLBA(2) DECIMAL(4,0): deprecated min/max only (created_by = null) must be dropped.
+    // 1. STRING, UINT_32, FLBA(2) DECIMAL(4,0): deprecated min/max only (proven writers) must be dropped;
+    //    unknown writers (null, impala) are refused from coalescing by writerPolicy != .trust.
     const Cases = [_]struct {
         phys: schema.Type,
         len: ?i32,
@@ -1086,10 +1087,10 @@ test "coalesce never promotes deprecated min/max whose order disagrees with type
         .{ .phys = .INT32, .len = null, .lt = null, .ct = null, .prec = null, .lo0 = "\x01\x00\x00\x00", .hi0 = "\x0a\x00\x00\x00", .lo1 = "\x05\x00\x00\x00", .hi1 = "\x14\x00\x00\x00", .keep = true },
     };
     for (Cases) |c| {
-        const writers = [_]?[]const u8{
-            null,
+        const writers = [_][]const u8{
+            schema.ZPQ_CREATED_BY,
             "parquet-mr version 1.10.0 (build 031a6654009e3b82020012a18434c582bd74c73a)",
-            "impala version 2.9.0-cdh5.12.0 (build 03c6ddbdcec39238be4f5b14a300d5c4f576097e)",
+            "parquet-cpp-arrow version 24.0.0",
         };
         for (writers) |cb| {
             var s0 = try testSource(a, null, &.{1}, false, false);
@@ -1202,7 +1203,7 @@ test "coalesce omits float ColumnIndex from page-header stats and keeps dict ind
                 root.num_children = 1;
                 root.repetition_type = null;
                 const meta = try aa.create(schema.FileMetaData);
-                meta.* = .{ .version = 1, .schema = .empty, .row_groups = .empty, .num_rows = 2, .created_by = null };
+                meta.* = .{ .version = 1, .schema = .empty, .row_groups = .empty, .num_rows = 2, .created_by = schema.ZPQ_CREATED_BY };
                 try meta.schema.appendSlice(aa, &.{ root, elem });
                 var path: schema.StringList = .empty;
                 try path.append(aa, "f");
@@ -1349,8 +1350,8 @@ test "coalesce strips untrusted page-header stats and does not resurrect them on
 
     // 1. Two-stage coalesce: foreign [99] page-header stats must be stripped in mid and absent in final.
     {
-        const f0 = try makeUtf8Src(a, &.{ "a", "B", "c" }, "custom", 99, .{ .min_value = "a", .max_value = "c", .null_count = 0 }, .{ .min_value = "a", .max_value = "c", .null_count = 0 });
-        const f1 = try makeUtf8Src(a, &.{ "d", "e" }, "custom", schema.COLUMN_ORDER_TYPE_DEFINED, .{ .min_value = "d", .max_value = "e", .null_count = 0 }, .{ .min_value = "d", .max_value = "e", .null_count = 0 });
+        const f0 = try makeUtf8Src(a, &.{ "a", "B", "c" }, schema.ZPQ_CREATED_BY, 99, .{ .min_value = "a", .max_value = "c", .null_count = 0 }, .{ .min_value = "a", .max_value = "c", .null_count = 0 });
+        const f1 = try makeUtf8Src(a, &.{ "d", "e" }, schema.ZPQ_CREATED_BY, schema.COLUMN_ORDER_TYPE_DEFINED, .{ .min_value = "d", .max_value = "e", .null_count = 0 }, .{ .min_value = "d", .max_value = "e", .null_count = 0 });
         const plan1 = (try Plan.init(a, &.{ f0, f1 }, .{})).?;
         var out1: TestOut = .{ .arena = a };
         const mid_rg = try plan1.write(a, &out1);
@@ -1387,8 +1388,8 @@ test "coalesce strips untrusted page-header stats and does not resurrect them on
 
     // 3. Unmirrored deprecated min/max inside DataPageHeader.statistics on UTF8 is stripped on coalesce.
     {
-        const s0 = try makeUtf8Src(a, &.{ "a", "\xc3\xa9" }, "custom", schema.COLUMN_ORDER_TYPE_DEFINED, .{ .min_value = "a", .max_value = "\xc3\xa9", .null_count = 0 }, .{ .min = "\xc3\xa9", .max = "a", .null_count = 0 });
-        const s1 = try makeUtf8Src(a, &.{ "b", "m" }, "custom", schema.COLUMN_ORDER_TYPE_DEFINED, .{ .min_value = "b", .max_value = "m", .null_count = 0 }, null);
+        const s0 = try makeUtf8Src(a, &.{ "a", "\xc3\xa9" }, schema.ZPQ_CREATED_BY, schema.COLUMN_ORDER_TYPE_DEFINED, .{ .min_value = "a", .max_value = "\xc3\xa9", .null_count = 0 }, .{ .min = "\xc3\xa9", .max = "a", .null_count = 0 });
+        const s1 = try makeUtf8Src(a, &.{ "b", "m" }, schema.ZPQ_CREATED_BY, schema.COLUMN_ORDER_TYPE_DEFINED, .{ .min_value = "b", .max_value = "m", .null_count = 0 }, null);
         const plan = (try Plan.init(a, &.{ s0, s1 }, .{})).?;
         var out: TestOut = .{ .arena = a };
         _ = try plan.write(a, &out);

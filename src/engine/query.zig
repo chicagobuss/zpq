@@ -263,12 +263,12 @@ pub const Query = struct {
         } else q.bound = try bind.bindNode(arena, &q.programs, files.catalog(), query.root, query.column_set, settings.copies);
         parse_span.end(.parse_query, profile.args(.{}));
         const plan_span = profile.Span.begin(prof);
-        const trusted = chosen.trust_stats and !chosen.scan_all and q.cut == null;
+        const trusted = chosen.trust_stats and !chosen.scan_all;
         const learning = if (settings.timed) clock.monoNs() else 0;
         const writing = settings.copies and q.cut == null;
         q.bound.sources = try learned(arena, brief, q.transport, &q.bound, trusted, writing, q.programs.diag);
         if (settings.timed) q.open_ns += since(learning);
-        if (trusted) q.bound = try told.answered(arena, &q.programs, q.bound);
+        if (trusted and q.cut == null) q.bound = try told.answered(arena, &q.programs, q.bound);
         // Before `ordered`, which takes a join's key from either table. In a file it has the type of the one it is asked of.
         const last = if (q.cut) |cut| cut.at else q.bound.root;
         const sources = try arena.alloc([]const parquet.Element, q.bound.relations[last.index()].schema.len);
@@ -307,10 +307,16 @@ pub const Query = struct {
         if (q.plan.repack) try q.checkRepack(sources);
         q.answer = try answerOf(arena, &q.bound, &q.programs, copies(&q.plan) or q.plan.repack);
         const plain_copy = q.isPlainCopy();
+        const single_parquet = q.bound.sources.len == 1 and
+            if (snapshot.all(q.bound.sources[0])) |snap|
+                snap.files.len == 1 and snap.files[0].format == .parquet
+            else
+                false;
         const input = if (q.bound.sources.len == 1) snapshot.firstParquet(q.bound.sources[0]) else null;
         const keep_root = input != null and (q.keepsRootName() or q.plan.repack);
         q.parquet_layout = try parquet.buildLayout(arena, q.answer, q.bound.shape, sources, .{
             .plain_copy = plain_copy,
+            .single_source_copy = plain_copy and single_parquet,
             .keep_list_shape = q.plan.repack,
             .root_name = if (keep_root) input.?.meta.schema.items[0].name else "schema",
             .keep_ids = keep_ids,

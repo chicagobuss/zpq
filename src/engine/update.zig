@@ -1977,7 +1977,7 @@ test "UPDATE drops uncuttable bounds, invalid ColumnIndex entries, stale geospat
                 .version = 1,
                 .schema = elems,
                 .num_rows = 2,
-                .created_by = "zpq test",
+                .created_by = schema.ZPQ_CREATED_BY,
                 .row_groups = rgs,
                 .column_orders = orders,
             };
@@ -2224,7 +2224,7 @@ fn testWriteFile(a: std.mem.Allocator, path: []const u8, opts: TestFileOpts) ![]
     try elems.appendSlice(a, &.{ root_elem, id_elem, opts.elem });
     try orders.appendSlice(a, &.{ schema.COLUMN_ORDER_TYPE_DEFINED, schema.COLUMN_ORDER_TYPE_DEFINED });
     var tw = thrift.Writer.init(a);
-    try (schema.FileMetaData{ .version = 1, .schema = elems, .num_rows = @intCast(opts.rgs * n), .created_by = "zpq version 0.7.0", .row_groups = rgs, .column_orders = orders }).write(&tw);
+    try (schema.FileMetaData{ .version = 1, .schema = elems, .num_rows = @intCast(opts.rgs * n), .created_by = schema.ZPQ_CREATED_BY, .row_groups = rgs, .column_orders = orders }).write(&tw);
     try buf.appendSlice(a, tw.bytes());
     try buf.appendSlice(a, &@as([4]u8, @bitCast(std.mem.nativeToLittle(u32, @intCast(tw.bytes().len)))));
     try buf.appendSlice(a, "PAR1");

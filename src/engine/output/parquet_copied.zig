@@ -320,7 +320,7 @@ pub const Chunk = struct {
                     else
                         [2]?[]const u8{ st.min, st.max };
                     if (!c.policy.acceptsBounds(pair[0], pair[1])) {
-                        st.stripBounds(dm.num_values);
+                        st.stripBounds();
                         st.distinct_count = null;
                     } else if (!c.policy.exact) {
                         st.min = null;
@@ -2093,17 +2093,15 @@ test "copied: contradictory null_pages drop ColumnIndex for any writer, and part
         try t.expectEqual(case.keep_ci, col.column_index_offset != null);
     }
 
-    // 3. Unnamed writer whose chunk claims all-null alongside bounds: copy drops the refuted null_count (and
-    //    `stripBounds` drops it before removing bounds) so the output never becomes an uncontradicted all-null chunk.
+    // 3. Unnamed writer whose chunk claims all-null alongside bounds: copy drops the refuted null_count so the
+    //    output never becomes an uncontradicted all-null chunk.
     {
         var meta = try metadata_mod.open(a, file_bytes);
         meta.created_by = "future writer";
         const leaf = 3;
         const cm3 = &meta.row_groups.items[0].columns.items[leaf].meta_data.?;
         cm3.statistics.?.null_count = cm3.num_values;
-        var stripped = cm3.statistics.?;
-        stripped.stripBounds(cm3.num_values);
-        try t.expect(stripped.min_value == null and stripped.max_value == null and stripped.null_count == null);
+        try t.expect(cm3.statistics.?.nullCountContradicted(cm3.num_values));
         const src_elem = meta.schema.items[1 + leaf];
         const out_schema = [_]C.Field{.{ .name = src_elem.name, .meaning = C.Meaning.int64, .nullable = true }};
         var elems = [_]schema.SchemaElement{ root_elem, src_elem };

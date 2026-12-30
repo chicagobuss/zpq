@@ -1352,7 +1352,7 @@ fn chunkStats(
         }
     }
     if (!bounds_ok) {
-        out.stripBounds(null);
+        out.stripBounds();
         return out;
     }
     var min_moved = false;

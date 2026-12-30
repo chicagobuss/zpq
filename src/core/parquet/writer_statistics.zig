@@ -405,6 +405,9 @@ const whole_list_writers = [_]struct { app: []const u8, since: Version }{
     .{ .app = "Polars (python)", .since = .{ .number = .{ 0, 0, 0 } } },
     .{ .app = "Polars (standalone)", .since = .{ .number = .{ 0, 0, 0 } } },
     .{ .app = "Polars (cli)", .since = .{ .number = .{ 0, 0, 0 } } },
+    // Hardwood 1.0.x had no writer; 1.1.0.Beta1 cut lists but wrote no OffsetIndex, and Beta2+ keep them whole.
+    // Dot suffixes sort below 1.1.0, so 1.0.0 admits 1.1.0.Beta2+ and Final without trusting 0.x.
+    .{ .app = "hardwood", .since = .{ .number = .{ 1, 0, 0 } } },
 };
 
 /// Whether a list column's OffsetIndex can be trusted to start every page at a row boundary.
@@ -619,6 +622,8 @@ test "writer statistics: list OffsetIndex allowlist" {
         "zpq version 0.7.0",
         "zpq version 0.7.1",
         "zpq version 0.7.2-dev",
+        "hardwood",
+        "hardwood version 0.9.0",
         "parquet-cpp-arrow version 24.0.0 trailing",
     }) |by| try testing.expect(!keepsListsWhole(by));
     for ([_][]const u8{
@@ -636,6 +641,7 @@ test "writer statistics: list OffsetIndex allowlist" {
         "parquet-rs version 41.0.0 (build abc)",
         "parquet-go version 18.8.0",
         "zpq version 0.7.2",
+        "hardwood version 1.1.0.Final (build 75d0120)",
     }) |by| try testing.expect(keepsListsWhole(by));
     try testing.expectEqual(Policy.trust, policy("parquet-rs version 40.0.0", .BYTE_ARRAY, null, .{}));
     try testing.expectEqual(Policy.trust, policy("parquet-cpp-arrow version 24.0.0", .BYTE_ARRAY, null, .{}));

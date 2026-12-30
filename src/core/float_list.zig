@@ -65,10 +65,25 @@ pub fn readAt(elem: Float, raw: []const u8, i: usize) f64 {
 }
 
 fn checkFinite(elem: Float, raw: []const u8) error{InvalidBinaryValue}!void {
-    const w = elemWidth(elem);
-    var i: usize = 0;
-    while (i < raw.len) : (i += w) {
-        if (!std.math.isFinite(readAt(elem, raw, i / w))) return error.InvalidBinaryValue;
+    switch (elem) {
+        inline else => |tag| {
+            const U = switch (tag) { .f16 => u16, .f32 => u32, .f64 => u64 };
+            const exp: U = switch (tag) { .f16 => 0x7c00, .f32 => 0x7f80_0000, .f64 => 0x7ff0_0000_0000_0000 };
+            const V = @Vector(32 / @sizeOf(U), U);
+            const mask: V = @splat(exp);
+            var bad: V = @splat(0);
+            var i: usize = 0;
+            while (i + 32 <= raw.len) : (i += 32) {
+                var v: V = @as(*align(1) const V, @ptrCast(raw.ptr + i)).*;
+                if (comptime @import("builtin").cpu.arch.endian() == .big) v = @byteSwap(v);
+                bad |= @select(U, (v & mask) == mask, @as(V, @splat(~@as(U, 0))), @as(V, @splat(0)));
+            }
+            if (@reduce(.Or, bad) != 0) return error.InvalidBinaryValue;
+            while (i + @sizeOf(U) <= raw.len) : (i += @sizeOf(U)) {
+                if ((std.mem.readInt(U, raw[i..][0..@sizeOf(U)], .little) & exp) == exp)
+                    return error.InvalidBinaryValue;
+            }
+        },
     }
 }
 
@@ -515,4 +530,40 @@ test "float_list: wire layout round-trip, corruption checks, and JSON/CSV format
     try t.expectEqual(@as(usize, 0), exact_eof.left);
     var fast_trunc: Cursor.RepCursor = .{ .d = .init(exact_stream[0..10], 1), .left = 128 };
     try t.expectError(error.UnexpectedPage, fast_trunc.takeOnes());
+}
+
+test "float_list: checkFinite rejects NaN, +Inf, and -Inf at first, middle, and last elements for all widths" {
+    const t = std.testing;
+    const n: usize = 19; // 16 elements in 32-byte vector chunks + 3 tail elements for every width.
+    inline for (.{ .{ Float.f16, f16, u16 }, .{ Float.f32, f32, u32 }, .{ Float.f64, f64, u64 } }) |spec| {
+        const tag = spec[0];
+        const F = spec[1];
+        const U = spec[2];
+        const w = @sizeOf(F);
+        // Offset by 1 byte so the slice is unaligned, matching lent Parquet page buffers.
+        var storage: [1 + n * w]u8 = undefined;
+        const bytes = storage[1..];
+        const writeAt = struct {
+            fn put(dst: []u8, idx: usize, val: F) void {
+                std.mem.writeInt(U, dst[idx * w ..][0..w], @bitCast(val), .little);
+            }
+        }.put;
+        for (0..n) |i| writeAt(bytes, i, @as(F, @floatFromInt(i)) - 9.0);
+        writeAt(bytes, 0, -0.0);
+        writeAt(bytes, 1, std.math.floatTrueMin(F));
+        writeAt(bytes, n - 2, -std.math.floatMax(F));
+        writeAt(bytes, n - 1, std.math.floatMax(F));
+        try checkFinite(tag, bytes);
+        try checkFinite(tag, bytes[0..0]);
+
+        for ([_]F{ std.math.nan(F), std.math.inf(F), -std.math.inf(F) }) |bad| {
+            for ([_]usize{ 0, n / 2, n - 1 }) |pos| {
+                const saved = bytes[pos * w ..][0..w].*;
+                writeAt(bytes, pos, bad);
+                try t.expectError(error.InvalidBinaryValue, checkFinite(tag, bytes));
+                @memcpy(bytes[pos * w ..][0..w], &saved);
+            }
+        }
+        try checkFinite(tag, bytes);
+    }
 }

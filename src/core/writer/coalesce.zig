@@ -290,7 +290,7 @@ pub const Plan = struct {
             if (col.statistics) |*st| {
                 st.distinct_count = null;
                 const ord = elem.boundOrder();
-                if (!bounds_usable or !ord.hasOrder() or ord.isFloat()) st.stripBounds(@intCast(rows));
+                if (!bounds_usable or !ord.hasOrder() or ord.isFloat()) st.stripBounds();
             }
             if (has_filter and filters_complete) {
                 var header: [bloom.max_header_bytes]u8 = undefined;
@@ -542,7 +542,7 @@ fn normalizeStats(st: schema.Statistics, elem: schema.SchemaElement, num_values:
             out.is_max_value_exact = false;
         }
     } else {
-        out.stripBounds(num_values);
+        out.stripBounds();
     }
     return out;
 }
@@ -553,7 +553,7 @@ fn mergeStats(acc: *schema.Statistics, s: schema.Statistics, elem: *const schema
     acc.distinct_count = null;
     const ord = elem.boundOrder();
     if (!ord.hasOrder() or ord.isFloat()) {
-        acc.stripBounds(null);
+        acc.stripBounds();
         return;
     }
     const ab = acc.typeOrderedBounds(elem.*);
@@ -566,7 +566,7 @@ fn mergeStats(acc: *schema.Statistics, s: schema.Statistics, elem: *const schema
         acc.is_min_value_exact = false;
         acc.is_max_value_exact = false;
     } else {
-        acc.stripBounds(null);
+        acc.stripBounds();
     }
 }
 const Rewritten = struct { body: []const u8, uncompressed: usize };

@@ -191,6 +191,10 @@ test "engine nested: a field is called by its path, its group is none, and quote
     try t.expectEqualStrings("NestedColumnSelected", try answer(a, .{ .sql = list }, .{}, &diag));
     try t.expectEqualStrings("l.list.element", diag.detail.nested_selected.example.get());
     try t.expect(diag.detail.nested_selected.repeated);
+    var list_said: @import("../frontend.zig").Said = .{};
+    @import("../frontend.zig").queryError(list_said.report(), error.NestedColumnSelected, &diag);
+    try t.expect(std.mem.indexOf(u8, list_said.text(), "FLOAT, DOUBLE and FLOAT16 only") != null);
+    try t.expect(std.mem.indexOf(u8, list_said.text(), "  ") == null);
     // An ambiguous name comes with two that work, unless both tables have the same name.
     const renamed = "SELECT ? AS v FROM (SELECT * FROM $) x(i, p, r) JOIN (SELECT * FROM $) y(j, q, \"s t\") ON i = j WHERE i = 2";
     const twice = "SELECT ? AS v FROM $ x JOIN $ y ON x.id = y.id WHERE x.id = 2";
@@ -2263,5 +2267,28 @@ test "engine nested: re-encode float, double, float16, and FINITE_VECTOR lists d
         const cp_path = try tmp.dir.realPathFileAlloc(io, "cfg.parquet", a);
         const cp_sql = try over(a, "SELECT * FROM $ ORDER BY id", cp_path);
         try t.expectEqualStrings(want, try answer(a, .{ .sql = cp_sql }, .{}, null));
+    }
+
+    // NaN or infinity in FINITE_VECTOR fails with a decode site naming `vfv` and a FINITE_VECTOR message.
+    const fv_pat = std.mem.sliceAsBytes(&fv_v);
+    const fv_at = std.mem.indexOf(u8, body.items, fv_pat).?;
+    for ([_]f32{ std.math.nan(f32), std.math.inf(f32) }) |bad| {
+        const bad_bytes = try a.dupe(u8, body.items);
+        std.mem.writeInt(u32, bad_bytes[fv_at + 4 ..][0..4], @bitCast(bad), .little);
+        try tmp.dir.writeFile(io, .{ .sub_path = "bad_fv.parquet", .data = bad_bytes });
+        const bad_path = try tmp.dir.realPathFileAlloc(io, "bad_fv.parquet", a);
+        var diag: Diag = .{};
+        try t.expectEqualStrings(
+            "InvalidBinaryValue",
+            try answer(a, .{ .sql = try over(a, "SELECT id, vfv FROM $", bad_path) }, .{}, &diag),
+        );
+        try t.expect(diag.detail == .decode);
+        try t.expectEqualStrings("vfv", diag.detail.decode.column.get());
+        var said: @import("../frontend.zig").Said = .{};
+        @import("../frontend.zig").queryError(said.report(), error.InvalidBinaryValue, &diag);
+        const msg = said.text();
+        try t.expect(std.mem.indexOf(u8, msg, "column `vfv`") != null);
+        try t.expect(std.mem.indexOf(u8, msg, "FINITE_VECTOR") != null);
+        try t.expect(std.mem.indexOf(u8, msg, "UUID or INTERVAL") == null);
     }
 }

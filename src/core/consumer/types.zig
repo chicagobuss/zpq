@@ -86,7 +86,7 @@ pub fn isDecodeError(err: anyerror) bool {
         "LevelOutOfRange",      "IntOutOfRange",              "PageLargerThanChunk",      "UnsupportedEncoding",
         "UnsupportedPageType",  "PageValueCountExceedsChunk", "DictionaryLargerThanPage", "UnsupportedCodec",
         "InvalidColumnOffsets", "ColumnMetaMissing",          "IntegerNotDouble",         "IntegerNotBigint",
-        "IndexDisagrees",
+        "IndexDisagrees",       "InvalidBinaryValue",
     };
     for (names) |n| if (std.mem.eql(u8, n, @errorName(err))) return true;
     return false;

@@ -181,6 +181,50 @@ test "frontend: IndexDisagrees explains the mismatch and names --scan-all" {
     try std.testing.expect(std.mem.indexOf(u8, dec, "--scan-all") != null);
 }
 
+test "frontend: InvalidBinaryValue distinguishes FINITE_VECTOR decode errors from UUID/INTERVAL width" {
+    var buffer: [512]u8 = undefined;
+    var diag: Diag = .{
+        .detail = .{ .decode = .{ .input = "emb.parquet", .row_group = 0, .column = .of("vfv"), .page = 0 } },
+    };
+    const dec = printed(&buffer, error.InvalidBinaryValue, &diag);
+    try std.testing.expect(std.mem.indexOf(u8, dec, "column `vfv`, page 0:") != null);
+    try std.testing.expect(std.mem.indexOf(u8, dec, "FINITE_VECTOR") != null);
+    try std.testing.expect(std.mem.indexOf(u8, dec, "NaN, infinity") != null);
+    try std.testing.expect(std.mem.indexOf(u8, dec, "UUID or INTERVAL") == null);
+
+    diag = .{};
+    Diag.setColumn(&diag, "u");
+    const named = printed(&buffer, error.InvalidBinaryValue, &diag);
+    try std.testing.expect(std.mem.indexOf(u8, named, "column `u` holds a UUID or INTERVAL value") != null);
+
+    diag = .{};
+    const unnamed = printed(&buffer, error.InvalidBinaryValue, &diag);
+    try std.testing.expect(std.mem.indexOf(u8, unnamed, "a UUID or INTERVAL value has the wrong width") != null);
+    try std.testing.expect(std.mem.indexOf(u8, unnamed, "``") == null);
+}
+
+test "frontend: NestedColumnSelected names readable float lists and avoids broken spacing" {
+    var buffer: [512]u8 = undefined;
+    var diag: Diag = .{};
+    Diag.set(&diag, "l", .{ .nested_selected = .{ .example = .of("l.list.element"), .repeated = true } });
+    const rep = printed(&buffer, error.NestedColumnSelected, &diag);
+    try std.testing.expectEqualStrings(
+        "zpq query: column `l` is repeated (a LIST or MAP); row output reads lists of FLOAT, DOUBLE and " ++
+            "FLOAT16 only. A SELECT of bare columns in the file's order written with -o keeps it whole\n",
+        rep,
+    );
+    try std.testing.expect(std.mem.indexOf(u8, rep, "  ") == null);
+
+    Diag.set(&diag, "st", .{ .nested_selected = .{ .example = .of("st.a"), .repeated = false } });
+    const st = printed(&buffer, error.NestedColumnSelected, &diag);
+    try std.testing.expectEqualStrings(
+        "zpq query: column `st` is nested (a STRUCT); row output takes its leaves (e.g. `st.a`). " ++
+            "A SELECT of bare columns in the file's order written with -o keeps it whole\n",
+        st,
+    );
+    try std.testing.expect(std.mem.indexOf(u8, st, "  ") == null);
+}
+
 test "frontend: WindowArgumentType message lists FLOAT and DOUBLE for SUM and AVG" {
     var buffer: [512]u8 = undefined;
     const msg = printed(&buffer, error.WindowArgumentType, &.{});
@@ -247,15 +291,14 @@ pub fn queryError(to: Report, err: anyerror, diag: *const Diag) void {
         error.UnexpectedChar => to.print("zpq query: unexpected character in expression\n", .{}),
         error.ModuloNotSupported => to.print("zpq query: operator % is not supported\n", .{}),
         error.NestedColumnSelected => switch (diag.detail) {
-            .nested_selected => |n| to.print(
-                "zpq query: column `{s}` is {s}; row output takes its leaves (e.g. `{s}`){s}. A SELECT of\n" ++
-                    "  bare columns in the file's order written with -o keeps it whole\n",
-                .{
-                    diag.column.get(),
-                    if (n.repeated) "repeated (a LIST or MAP)" else "nested (a STRUCT)",
-                    n.example.get(),
-                    if (n.repeated) ", though not repeated ones yet" else "",
-                },
+            .nested_selected => |n| if (n.repeated) to.print(
+                "zpq query: column `{s}` is repeated (a LIST or MAP); row output reads lists of FLOAT, DOUBLE and " ++
+                    "FLOAT16 only. A SELECT of bare columns in the file's order written with -o keeps it whole\n",
+                .{diag.column.get()},
+            ) else to.print(
+                "zpq query: column `{s}` is nested (a STRUCT); row output takes its leaves (e.g. `{s}`). " ++
+                    "A SELECT of bare columns in the file's order written with -o keeps it whole\n",
+                .{ diag.column.get(), n.example.get() },
             ),
             else => to.print("zpq query: a nested column is selected where a value is wanted\n", .{}),
         },
@@ -578,10 +621,14 @@ fn querySetupError(to: Report, err: anyerror, diag: *const Diag) bool {
                 "  the file is invalid (a STRING, ENUM or JSON column must be UTF-8)\n",
             .{diag.column.get()},
         ),
-        error.InvalidBinaryValue => to.print(
+        error.InvalidBinaryValue => if (diag.column.len > 0) to.print(
             "zpq query: column `{s}` holds a UUID or INTERVAL value of the wrong width;\n" ++
                 "  the file is invalid (UUID is 16 bytes, INTERVAL 12)\n",
             .{diag.column.get()},
+        ) else to.print(
+            "zpq query: a UUID or INTERVAL value has the wrong width;\n" ++
+                "  the file is invalid (UUID is 16 bytes, INTERVAL 12)\n",
+            .{},
         ),
         error.InvalidTimeValue => switch (diag.detail) {
             .invalid_time => |t| to.print(
@@ -806,6 +853,10 @@ fn decodeCause(err: anyerror) []const u8 {
         .{ "IntegerNotDouble", "an integer that its column's type, DOUBLE, cannot hold exactly" },
         .{ "IntegerNotBigint", "an integer past the maximum of its column's type, BIGINT" },
         .{ "IndexDisagrees", "the file's page index contradicts its pages; re-run with --scan-all to read without it" },
+        .{
+            "InvalidBinaryValue",
+            "a FINITE_VECTOR value holds NaN, infinity, a NULL element, or a length other than its type declares",
+        },
     };
     for (causes) |c| if (std.mem.eql(u8, c[0], @errorName(err))) return c[1];
     return "the chunk cannot be read";

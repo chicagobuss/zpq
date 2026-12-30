@@ -1087,13 +1087,8 @@ pub const Statistics = struct {
         return num_values > 0 and nc == num_values and has_bounds;
     }
 
-    /// Clear all min/max bound fields and exactness flags. When `num_values` is given and `null_count` contradicted
-    /// the bounds being removed (or `num_values`), drop `null_count` too so removing bounds never turns a refuted
-    /// all-null count into an uncontradicted one.
-    pub fn stripBounds(self: *Statistics, num_values: ?i64) void {
-        if (num_values) |n| if (self.nullCountContradicted(n)) {
-            self.null_count = null;
-        };
+    /// Clear all min/max bound fields and exactness flags.
+    pub fn stripBounds(self: *Statistics) void {
         self.min = null;
         self.max = null;
         self.min_value = null;
@@ -1939,7 +1934,7 @@ pub fn finalizeOutputClaims(
             if (zpq_writer) dropForeignDeprecatedBounds(chunk);
             if (drop_bounds) {
                 if (chunk.meta_data) |*cm| {
-                    if (cm.statistics) |*st| st.stripBounds(cm.num_values);
+                    if (cm.statistics) |*st| st.stripBounds();
                 }
                 chunk.column_index_out = &.{};
             }

@@ -20,6 +20,23 @@ integers, and you get the same rows in the same order with any number of threads
 
 zpq is one binary. The codecs, TLS and the SQL parser are compiled in, so there's no server, JVM or Python to set up.
 
+## Similarity search
+
+zpq runs exact nearest-vector search directly on Parquet files, local or on S3. Every row the filter keeps is compared
+against the query vector; no database or index is needed. Find the ten articles nearest to article 42:
+
+```bash
+zpq query --query "
+  SELECT id, title,
+         cosine_distance(embedding, (SELECT embedding FROM 'news.parquet' WHERE id = 42)) AS distance
+  FROM 'news.parquet'
+  WHERE id <> 42
+  ORDER BY distance LIMIT 10"
+```
+
+If you search the same files repeatedly, build an index. [What zpq can do](docs/capabilities.md) lists the
+functions.
+
 ## How fast
 
 We time zpq against the newest DuckDB and Polars, on ClickBench and a few hundred other queries. Every query runs in a new
@@ -38,9 +55,10 @@ with DuckDB, Polars or Spark, and let zpq do the Parquet part.
 - Inputs are files, globs or URLs. zpq doesn't read standard input, and all the files of a glob or a list need the same
   columns in the same order.
 - JSON has no dates, so it gets the integers that the file stores. CSV gets dates as text.
-- zpq believes a file's metadata about what it can skip, but doesn't take its statistics as an answer. `--scan-all` turns
-  the first off, and `--trust-stats` turns the second on. With `--trust-stats`, `>`, `>=` and
-  `ORDER BY ... DESC LIMIT` can also leave out rows with NaN, if the file doesn't say how many there are.
+- zpq believes a file's metadata about what it can skip, except NULL counts and float ranges from writers that we haven't
+  checked. It doesn't take a file's statistics as an answer. `--scan-all` believes none of this metadata.
+  `--trust-stats` believes those writers too, and answers from statistics where it can. With `--trust-stats`, `>`, `>=`
+  and `ORDER BY ... DESC LIMIT` can also leave out rows with NaN, if the file doesn't say how many there are.
   [More about trust](docs/statistics-trust.md).
 
 ## Install
@@ -70,8 +88,8 @@ export PATH="$PWD/zpq/bin:$PATH"
 | Windows x86_64 (needs AVX2) | `zpq-x86_64-windows-gnu.zip` |
 | Windows x86_64, older CPUs without AVX2 | `zpq-x86_64-windows-gnu-compat.zip` |
 
-The release has `.deb` and `.rpm` packages as well (x86_64 needs AVX2): `sudo apt install ./zpq_0.7.1_amd64.deb` or
-`sudo dnf install ./zpq-0.7.1-1.x86_64.rpm`. For ARM64, take the files with `arm64` and `aarch64` in their names.
+The release has `.deb` and `.rpm` packages as well (x86_64 needs AVX2): `sudo apt install ./zpq_0.7.2_amd64.deb` or
+`sudo dnf install ./zpq-0.7.2-1.x86_64.rpm`. For ARM64, take the files with `arm64` and `aarch64` in their names.
 
 **Windows:** The Windows zips ship the CLI only (`libzpq` and `zpq-lambda` aren't built for Windows). The binary isn't
 signed, so Windows Smart App Control blocks it. Windows is slower than Linux (1.1× to 1.6× as long as Linux in WSL on
@@ -82,7 +100,7 @@ To build it yourself you need Zig 0.17.1 or a later 0.17 release, and nothing el
 checks it against a pinned checksum.
 
 ```bash
-git clone --branch v0.7.1 https://github.com/chicagobuss/zpq && cd zpq
+git clone --branch v0.7.2 https://github.com/chicagobuss/zpq && cd zpq
 zig build cli -Doptimize=ReleaseFast                                  # zig-out/bin/zpq
 zig build cli -Doptimize=ReleaseFast -Dtarget=aarch64-linux-musl      # a static arm64 Linux binary, from anywhere
 ```

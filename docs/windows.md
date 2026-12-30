@@ -34,8 +34,8 @@ Defender SmartScreen may also warn on first run.
   works on local files: it checks the input before replacing it and checks the replaced backup for concurrent changes,
   restoring the backup on conflict or naming the retained backup if restoration fails.
 - **Files written by 0.6.4:** Parquet files written by 0.6.0 to 0.6.4 can carry incorrect statistics if they joined
-  small row groups or ran `UPDATE`; 0.7.1 can read them with `--scan-all` or rewrite them
-  ([which files, and what to do](statistics-trust.md#files-written-by-060-to-064)).
+  small row groups or ran `UPDATE`. `zpq repack` writes a copy with correct ones
+  ([which files, and what to do](statistics-trust.md#files-written-by-zpq-before-072)).
 
 ## Building for Windows
 

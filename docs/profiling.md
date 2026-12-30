@@ -72,7 +72,7 @@ values are decoded, so that time is part of `decode`.
 zpq profile: 3.34 ms wall, 14 threads, 461 events
   cpu user 3.0 ms, sys 3.8 ms (2.1 cores); 1513 minor faults
   rss peak 16 MB (this run), 4 MB at start
-  0.7.1 fast x86_64-linux-gnu
+  0.7.2 fast x86_64-linux-gnu
   machine  20 CPUs on 20 cores
   workers  20 (used 12), one per core (above 16 CPUs); -j N changes it
   memory   peak 5 MB/13.8 GB, 80% of free; --max-memory SIZE changes it
@@ -215,7 +215,7 @@ zpq query packaging/fixtures/tiny.parquet \
 zpq profile: 0.77 ms wall, 2 threads, 34 events
   cpu user 0.0 ms, sys 1.0 ms (1.3 cores); 112 minor faults
   rss peak 10 MB (this run), 4 MB at start
-  0.7.1 fast x86_64-linux-gnu
+  0.7.2 fast x86_64-linux-gnu
   machine  20 CPUs on 20 cores
   workers  20 (used 1), one per core (above 16 CPUs); -j N changes it
   memory   peak 0 MB/13.8 GB, 80% of free; --max-memory SIZE changes it

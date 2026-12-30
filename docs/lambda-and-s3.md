@@ -115,7 +115,7 @@ uses the same HTTP/TLS pool and SigV4 signer as S3; function ARNs and qualifiers
 A release has no Lambda function to download. Build it from the release's tag:
 
 ```bash
-git clone --branch v0.7.1 https://github.com/chicagobuss/zpq && cd zpq
+git clone --branch v0.7.2 https://github.com/chicagobuss/zpq && cd zpq
 zig build lambda -Doptimize=ReleaseFast -Dstrip=true -Dtarget=aarch64-linux-musl   # zig-out/bin/zpq-lambda
 ```
 

@@ -144,16 +144,26 @@ other readers use the statistics to decide what to skip, so a filter on such a f
 `zpq inspect` names the program that wrote a file, as in `created_by: zpq version 0.6.4`. A file changed by `UPDATE` still
 names the program that wrote it first.
 
-Read such a file with `--scan-all`. To repair it, write it again from its original inputs with 0.7.0. If you don't have them
-any more, let 0.7.0 leave the statistics out:
+zpq 0.7.2 ignores these statistics when the file names zpq before 0.7.2. It can't recognize a file changed by `UPDATE`
+that names another program, so read such a file with `--scan-all`. To repair either kind, repack it:
+
+```sh
+zpq repack damaged.parquet -o repaired.parquet
+```
+
+zpq reads every value and writes a new file with statistics computed from them. `damaged.parquet` stays as it was. If an
+older zpq filtered a file by false statistics, the result can lack rows, and repacking it doesn't bring them back. Run
+that query again on the original file.
+
+`zpq repack` refuses files with INT96 timestamps, maps, `FINITE_VECTOR` columns or lists of anything but floats. For
+those, leave the statistics out:
 
 ```sh
 zpq query damaged.parquet --scan-all -o repaired.parquet
 ```
 
-The new file has no statistics, page index or Bloom filters for the columns that zpq copied, so readers can't skip anything
-by them. For correct statistics, add `--parquet-version v1` to this command. zpq then encodes the values again where it
-can. Files with nested columns, INT96 timestamps or FLOAT16 it still copies, without their statistics.
+That file has no statistics, page index or Bloom filters for the columns that zpq copied, so readers can't skip anything
+by them.
 
 Any plain copy of a single file without recompression keeps the original writer's name and its carried claims (including
 page-header statistics). Whenever zpq signs an output with its own name (`zpq version 0.7.2`) — recompressing with

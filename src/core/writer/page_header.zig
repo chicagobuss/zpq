@@ -43,7 +43,7 @@ fn writeStruct(out: anytype, bytes: []const u8, kind: Kind, compressed: ?i32, po
         const replacement = if (kind == .page and field.id == 3) compressed else null;
         try tag(out, field.type, field.id, &previous, replacement);
         if (replacement != null) continue;
-        if (kind == .page and policy != .trust and field.type == .Struct and (field.id == 5 or field.id == 8)) {
+        if (kind == .page and policy.touchesPages() and field.type == .Struct and (field.id == 5 or field.id == 8)) {
             try writeStruct(out, payload, if (field.id == 5) .v1 else .v2, null, policy);
         } else {
             try out.write(payload);
@@ -53,16 +53,15 @@ fn writeStruct(out: anytype, bytes: []const u8, kind: Kind, compressed: ?i32, po
 }
 
 fn accepts(policy: Policy, field_type: thrift.Type, bytes: []const u8) bool {
-    switch (policy) {
-        .trust => return true,
-        .absent => return false,
-        .equal_only => {},
-    }
+    if (!policy.touchesPages()) return true;
+    if (policy.null_count == .none or policy.bounds == .none) return false;
     if (field_type != .Struct) return false;
     var reader = thrift.Reader.init(bytes);
     const stats = schema.Statistics.read(&reader) catch return false;
-    if (stats.min_value != null and stats.max_value != null) return policy.accepts(stats.min_value, stats.max_value);
-    return policy.accepts(stats.min, stats.max);
+    if (stats.null_count != null and !policy.acceptsNullCount(stats.null_count)) return false;
+    if (stats.min_value != null and stats.max_value != null)
+        return policy.acceptsBounds(stats.min_value, stats.max_value);
+    return policy.acceptsBounds(stats.min, stats.max);
 }
 
 fn tag(out: anytype, t: thrift.Type, id: i16, previous: *i16, replacement: ?i32) !void {
@@ -104,7 +103,16 @@ test "writer page headers: both versions remove affected statistics and preserve
         try w.writeFieldBool(10, true);
         try w.writeStructEnd();
         try w.writeStructEnd();
-        for ([_]Policy{ .trust, .equal_only, .absent }) |policy| {
+        for ([_]Policy{
+            .trust,
+            .inexact_bounds,
+            .equal_only,
+            .no_bounds,
+            .no_null_count,
+            .zero_null_only,
+            .no_null_or_exact,
+            .absent,
+        }) |policy| {
             for ([_]?i32{ null, 7 }) |compressed| {
                 const rewritten = try rewrite(a, w.bytes(), compressed, policy);
                 defer a.free(rewritten);
@@ -131,7 +139,10 @@ test "writer page headers: both versions remove affected statistics and preserve
                     } else try r.skip(f.type);
                 }
                 try std.testing.expectEqual(compressed == null, found_crc);
-                try std.testing.expectEqual(policy == .trust, found_stats);
+                try std.testing.expectEqual(
+                    !policy.touchesPages() or policy == Policy.zero_null_only,
+                    found_stats,
+                );
                 try std.testing.expect(found_bool);
             }
         }

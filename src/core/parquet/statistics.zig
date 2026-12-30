@@ -48,28 +48,25 @@ pub fn chunkStats(
     const elem = if (file_meta) |fm| fm.storedSchema(cm.leaf) orelse return .{} else null;
     const raw = rawBounds(stats);
     const created_by = if (file_meta) |fm| fm.created_by else null;
-    if (!writer_statistics.usable(
-        created_by,
-        cm.type,
-        elem,
-        if (raw) |b| b.min else null,
-        if (raw) |b| b.max else null,
-    )) return .{};
+    const pol = writer_statistics.policy(created_by, cm.type, elem, writer_statistics.chunkContext(cm, file_meta));
+    if (pol.isAbsent()) return .{};
     if (!chunkBoundsFit(stats, cm.type, elem)) return .{};
     if (!valuesAddUp(rg, cm, file_meta)) return .{};
-    const bounds = writtenBounds(rg, col_idx, file_meta);
-    if (bounds) |b| if (boundsInverted(cm.type, elem, b.min, b.max)) return .{};
-    if (stats.null_count) |nc| if (nc < 0 or nc > cm.num_values) return .{};
+    const written = writtenBounds(rg, col_idx, file_meta);
+    if (written) |b| if (boundsInverted(cm.type, elem, b.min, b.max)) return .{};
+    if (stats.null_count) |nc| if (nc < 0 or (pol.null_count == .trust and nc > cm.num_values)) return .{};
+    const bounds_ok = pol.acceptsBounds(if (raw) |b| b.min else null, if (raw) |b| b.max else null);
+    const bounds = if (bounds_ok) written else null;
     const modern = stats.min_value != null and stats.max_value != null;
     const out: ChunkStats = .{
         .bounds = bounds,
-        .null_count = stats.null_count,
-        .min_exact = !modern or (stats.is_min_value_exact orelse true),
-        .max_exact = !modern or (stats.is_max_value_exact orelse true),
+        .null_count = if (pol.acceptsNullCount(stats.null_count)) stats.null_count else null,
+        .min_exact = pol.exact and (!modern or (stats.is_min_value_exact orelse true)),
+        .max_exact = pol.exact and (!modern or (stats.is_max_value_exact orelse true)),
     };
     if (trust == .plausible) return out;
 
-    const nc = stats.null_count orelse return out;
+    const nc = out.null_count orelse return out;
     // Any written pair counts, read or not: the writer saw a value.
     const has_bounds = (stats.min_value != null and stats.max_value != null) or
         (stats.min != null and stats.max != null);
@@ -148,27 +145,24 @@ pub fn indexBoundsFit(bytes: []const u8, physical: schema.Type, elem: ?schema.St
     }
 }
 
-/// Writer policy for one page's complete statistics, including null/NaN counts, and whether its bounds are as long as
-/// they have to be. No bounds on an all-null page.
+/// Writer policy for one page's statistics and whether its bounds are as long as they have to be.
+/// No bounds on an all-null page.
 pub fn pageWriterUsable(
     ci: *const schema.ColumnIndex,
     page: usize,
     cm: schema.ColumnMetaData,
     elem: ?schema.StoredElement,
-    created_by: ?[]const u8,
+    file_meta: ?*const schema.FileMetaData,
 ) bool {
     if (page >= ci.null_pages.items.len or page >= ci.min_values.items.len or page >= ci.max_values.items.len)
         return false;
     const is_null = ci.null_pages.items[page];
     if (!is_null) for ([_][]const u8{ ci.min_values.items[page], ci.max_values.items[page] }) |bound|
         if (!boundFits(cm.type, elem, bound)) return false;
-    return writer_statistics.usable(
-        created_by,
-        cm.type,
-        elem,
-        if (is_null) null else ci.min_values.items[page],
-        if (is_null) null else ci.max_values.items[page],
-    );
+    const created_by = if (file_meta) |fm| fm.created_by else null;
+    const pol = writer_statistics.policy(created_by, cm.type, elem, writer_statistics.chunkContext(cm, file_meta));
+    if (is_null) return pol.null_count == .trust and pol.bounds == .trust;
+    return pol.acceptsBounds(ci.min_values.items[page], ci.max_values.items[page]);
 }
 
 /// Drop the entire index if a known writer defect or a bound of another length affects any page, before a consumer can act
@@ -177,9 +171,9 @@ pub fn pageIndexWriterUsable(
     ci: *const schema.ColumnIndex,
     cm: schema.ColumnMetaData,
     elem: ?schema.StoredElement,
-    created_by: ?[]const u8,
+    file_meta: ?*const schema.FileMetaData,
 ) bool {
-    for (0..ci.null_pages.items.len) |page| if (!pageWriterUsable(ci, page, cm, elem, created_by)) return false;
+    for (0..ci.null_pages.items.len) |page| if (!pageWriterUsable(ci, page, cm, elem, file_meta)) return false;
     return true;
 }
 
@@ -412,6 +406,49 @@ pub fn pagesInOrder(locs: []const schema.PageLocation, cm: schema.ColumnMetaData
         } else if (loc.first_row_index <= locs[i - 1].first_row_index) return false;
     }
     return true;
+}
+
+/// Parse and vet a serialized `ColumnIndex` before copy, coalesce, or `UPDATE` hands it on. Returns `null` (drop the
+/// index) if either index is missing, malformed, has an out-of-width bound, or fails `pageIndexIsPlausible`
+/// (`.plausible`); propagates `OutOfMemory`. `oi_in` is serialized `OffsetIndex` bytes or an already-built one.
+pub fn validColumnIndex(
+    a: std.mem.Allocator,
+    ci_bytes: []const u8,
+    oi_in: union(enum) { bytes: []const u8, parsed: *const schema.OffsetIndex },
+    cm: schema.ColumnMetaData,
+    elem: ?schema.StoredElement,
+    levels: schema.Levels,
+    rg_rows: i64,
+) std.mem.Allocator.Error!?schema.ColumnIndex {
+    if (ci_bytes.len == 0 or !indexBoundsFit(ci_bytes, cm.type, elem)) return null;
+    var cr = thrift.Reader.init(ci_bytes);
+    var ci = schema.ColumnIndex.read(a, &cr) catch |err|
+        return if (err == error.OutOfMemory) error.OutOfMemory else null;
+    var keep = false;
+    defer if (!keep) deinitColumnIndex(a, &ci);
+    var owned_oi: ?schema.OffsetIndex = null;
+    defer if (owned_oi) |*o| o.page_locations.deinit(a);
+    const oi: *const schema.OffsetIndex = switch (oi_in) {
+        .parsed => |p| p,
+        .bytes => |b| blk: {
+            if (b.len == 0) return null;
+            var orr = thrift.Reader.init(b);
+            owned_oi = schema.OffsetIndex.read(a, &orr) catch |err|
+                return if (err == error.OutOfMemory) error.OutOfMemory else null;
+            break :blk &owned_oi.?;
+        },
+    };
+    if (!pageIndexIsPlausible(&ci, oi, cm, elem, levels, rg_rows, .plausible)) return null;
+    keep = true;
+    return ci;
+}
+
+pub fn deinitColumnIndex(a: std.mem.Allocator, ci: *schema.ColumnIndex) void {
+    ci.null_pages.deinit(a);
+    ci.min_values.deinit(a);
+    ci.max_values.deinit(a);
+    if (ci.null_counts) |*nc| nc.deinit(a);
+    if (ci.nan_counts) |*nc| nc.deinit(a);
 }
 
 // ============================================================
@@ -1012,21 +1049,23 @@ test "pageIndexIsPlausible: inverted page bounds are refused under any trust, co
     }
 }
 
-test "writer statistics: chunk suppression removes counts under both trust modes and never promotes legacy order" {
+test "writer statistics: chunk policy separates bounds, exactness and null_count under both trust modes" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    const cases = [_]struct { writer: ?[]const u8, unequal: bool, equal: bool }{
-        .{ .writer = "parquet-cpp version 1.2.9", .unequal = false, .equal = true },
-        .{ .writer = "parquet-cpp version 1.3.0", .unequal = true, .equal = true },
-        .{ .writer = "parquet-mr version 1.7.0", .unequal = false, .equal = false },
-        .{ .writer = "parquet-mr version 1.8.0", .unequal = false, .equal = true },
-        .{ .writer = "parquet-mr version 1.10.0", .unequal = true, .equal = true },
-        .{ .writer = "parquet-mr version 1.5.0-cdh5.5.0", .unequal = false, .equal = false },
-        .{ .writer = "parquet-mr version malformed", .unequal = false, .equal = false },
-        .{ .writer = null, .unequal = true, .equal = true },
+    const a = arena.allocator();
+    const cases = [_]struct { writer: ?[]const u8, unequal: bool, equal: bool, nulls: bool }{
+        .{ .writer = "parquet-cpp version 1.2.9", .unequal = false, .equal = true, .nulls = true },
+        .{ .writer = "parquet-cpp version 1.3.0", .unequal = true, .equal = true, .nulls = true },
+        .{ .writer = "parquet-mr version 1.7.0", .unequal = false, .equal = false, .nulls = false },
+        .{ .writer = "parquet-mr version 1.8.0", .unequal = false, .equal = true, .nulls = true },
+        .{ .writer = "parquet-mr version 1.10.0", .unequal = true, .equal = true, .nulls = true },
+        .{ .writer = "parquet-mr version 1.5.0-cdh5.5.0", .unequal = false, .equal = false, .nulls = false },
+        .{ .writer = "parquet-mr version malformed", .unequal = false, .equal = false, .nulls = false },
+        .{ .writer = "DuckDB", .unequal = true, .equal = true, .nulls = false },
+        .{ .writer = null, .unequal = true, .equal = true, .nulls = true },
     };
     for (cases) |c| for ([_]bool{ false, true }) |equal| for ([_]Trust{ .corroborated, .plausible }) |trust| {
-        var fx = try ColumnForTest.init(arena.allocator(), leafForTest(.BYTE_ARRAY), .{
+        var fx = try ColumnForTest.init(a, leafForTest(.BYTE_ARRAY), .{
             .min_value = "a",
             .max_value = if (equal) "a" else "b",
             .null_count = 0,
@@ -1035,38 +1074,104 @@ test "writer statistics: chunk suppression removes counts under both trust modes
         const got = chunkStats(&fx.rg, 0, &fx.fm, trust);
         const want = if (equal) c.equal else c.unequal;
         try testing.expectEqual(want, got.bounds != null);
-        try testing.expectEqual(want, got.null_count != null);
+        try testing.expectEqual(c.nulls, got.null_count != null);
         // Policy is subtractive: even an allowed equal pair cannot make signed legacy bytes type-ordered.
         fx.rg.columns.items[0].meta_data.?.statistics = .{ .min = "a", .max = "a", .null_count = 0 };
         const legacy = chunkStats(&fx.rg, 0, &fx.fm, trust);
         try testing.expect(legacy.bounds == null);
-        try testing.expectEqual(c.equal, legacy.null_count != null);
+        try testing.expectEqual(c.nulls, legacy.null_count != null);
     };
+
+    // Bare DuckDB keeps valid bounds even when cumulative null_count exceeds the row group's rows.
+    var duck = try ColumnForTest.init(a, leafForTest(.INT64), .{
+        .min_value = &le(i64, 1),
+        .max_value = &le(i64, 9),
+        .null_count = 999,
+    });
+    duck.fm.created_by = "DuckDB";
+    const duck_st = chunkStats(&duck.rg, 0, &duck.fm, .corroborated);
+    try testing.expect(duck_st.bounds != null and duck_st.min_exact and duck_st.max_exact);
+    try testing.expect(duck_st.null_count == null);
+
+    // PyArrow 5.0 dictionary BYTE_ARRAY keeps bounds as limits, drops null_count and exactness.
+    var pa5 = try ColumnForTest.init(a, leafForTest(.BYTE_ARRAY), .{
+        .min_value = "a",
+        .max_value = "z",
+        .null_count = 0,
+    });
+    pa5.fm.created_by = "parquet-cpp-arrow version 5.0.0";
+    pa5.rg.columns.items[0].meta_data.?.dictionary_page_offset = 4;
+    const pa5_st = chunkStats(&pa5.rg, 0, &pa5.fm, .corroborated);
+    try testing.expect(pa5_st.bounds != null);
+    try testing.expect(pa5_st.null_count == null);
+    try testing.expect(!pa5_st.min_exact and !pa5_st.max_exact);
+
+    // Bare Polars v1 dictionary BYTE_ARRAY keeps bounds and zero null_count, drops positive null_count and exactness.
+    var pol_v1 = try ColumnForTest.init(a, leafForTest(.BYTE_ARRAY), .{
+        .min_value = "a",
+        .max_value = "z",
+        .null_count = 0,
+    });
+    pol_v1.fm.version = 1;
+    pol_v1.fm.created_by = "Polars";
+    try pol_v1.rg.columns.items[0].meta_data.?.encodings.append(a, .RLE_DICTIONARY);
+    const pv1_st = chunkStats(&pol_v1.rg, 0, &pol_v1.fm, .corroborated);
+    try testing.expect(pv1_st.bounds != null and pv1_st.null_count.? == 0);
+    try testing.expect(!pv1_st.min_exact and !pv1_st.max_exact);
+    // Inflated positive null_count (Polars 1.38..1.44.2) is dropped even when bounds are absent or nc > num_values.
+    pol_v1.rg.columns.items[0].meta_data.?.statistics = .{ .null_count = 100 };
+    try testing.expect(chunkStats(&pol_v1.rg, 0, &pol_v1.fm, .corroborated).null_count == null);
+    pol_v1.rg.columns.items[0].meta_data.?.statistics = .{ .min_value = "a", .max_value = "z", .null_count = 300 };
+    const pv1_big = chunkStats(&pol_v1.rg, 0, &pol_v1.fm, .corroborated);
+    try testing.expect(pv1_big.bounds != null and pv1_big.null_count == null);
+
+    // Bare Polars v2 dictionary BYTE_ARRAY drops even null_count = 0.
+    pol_v1.fm.version = 2;
+    pol_v1.rg.columns.items[0].meta_data.?.statistics = .{ .min_value = "a", .max_value = "z", .null_count = 0 };
+    const pv2_st = chunkStats(&pol_v1.rg, 0, &pol_v1.fm, .corroborated);
+    try testing.expect(pv2_st.bounds != null and pv2_st.null_count == null);
+    try testing.expect(!pv2_st.min_exact and !pv2_st.max_exact);
+
+    // ParquetRewriter stamps a modern created_by over original.created.by; policy intersects both.
+    var rw = try ColumnForTest.init(a, leafForTest(.DOUBLE), .{
+        .min_value = &le(f64, 1.0),
+        .max_value = &le(f64, 101.0),
+        .null_count = 0,
+    });
+    rw.fm.created_by = "parquet-mr version 1.15.2 (build abc)";
+    rw.fm.original_created_by = "parquet-mr version 1.9.0 (build def)";
+    const rw_st = chunkStats(&rw.rg, 0, &rw.fm, .corroborated);
+    try testing.expect(rw_st.bounds == null and rw_st.null_count.? == 0);
 }
 
 test "writer statistics: page suppression includes null-only predicates and drops an affected index whole" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const fx = try ColumnForTest.init(a, leafForTest(.BYTE_ARRAY), .{ .min_value = "a", .max_value = "b" });
+    var fx = try ColumnForTest.init(a, leafForTest(.BYTE_ARRAY), .{ .min_value = "a", .max_value = "b" });
     const cm = fx.rg.columns.items[0].meta_data.?;
     var ci: schema.ColumnIndex = .{};
     try ci.null_pages.appendSlice(a, &.{ false, false });
     try ci.min_values.appendSlice(a, &.{ "a", "a" });
     try ci.max_values.appendSlice(a, &.{ "a", "b" });
-    const old_cpp = "parquet-cpp version 1.2.9";
-    try testing.expect(pageWriterUsable(&ci, 0, cm, null, old_cpp));
-    try testing.expect(!pageWriterUsable(&ci, 1, cm, null, old_cpp));
-    try testing.expect(!pageIndexWriterUsable(&ci, cm, null, old_cpp));
+    fx.fm.created_by = "parquet-cpp version 1.2.9";
+    try testing.expect(pageWriterUsable(&ci, 0, cm, null, &fx.fm));
+    try testing.expect(!pageWriterUsable(&ci, 1, cm, null, &fx.fm));
+    try testing.expect(!pageIndexWriterUsable(&ci, cm, null, &fx.fm));
     ci.max_values.items[1] = "a";
-    try testing.expect(pageIndexWriterUsable(&ci, cm, null, old_cpp));
-    try testing.expect(!pageIndexWriterUsable(&ci, cm, null, "parquet-mr version 1.7.0"));
-    // A null page has no extrema and cannot use the equal-extrema exception for old unsigned-order writers.
+    try testing.expect(pageIndexWriterUsable(&ci, cm, null, &fx.fm));
+    fx.fm.created_by = "parquet-mr version 1.7.0";
+    try testing.expect(!pageIndexWriterUsable(&ci, cm, null, &fx.fm));
+    // A null page has no extrema and cannot use the equal-extrema exception or a writer with untrusted null counts.
     ci.null_pages.items[0] = true;
     ci.min_values.items[0] = "";
     ci.max_values.items[0] = "";
-    try testing.expect(!pageWriterUsable(&ci, 0, cm, null, old_cpp));
-    try testing.expect(pageWriterUsable(&ci, 0, cm, null, "parquet-cpp version 1.3.0"));
+    fx.fm.created_by = "parquet-cpp version 1.2.9";
+    try testing.expect(!pageWriterUsable(&ci, 0, cm, null, &fx.fm));
+    fx.fm.created_by = "DuckDB";
+    try testing.expect(!pageWriterUsable(&ci, 0, cm, null, &fx.fm));
+    fx.fm.created_by = "parquet-cpp version 1.3.0";
+    try testing.expect(pageWriterUsable(&ci, 0, cm, null, &fx.fm));
 }
 
 test "INT96 bounds are ignored for absent, type-defined and chronological orders" {

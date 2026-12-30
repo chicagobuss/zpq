@@ -90,7 +90,8 @@ pub fn writerPolicy(src: *const schema.ColumnChunk, file_meta: ?*const schema.Fi
     const elem = storedElement(&cm, file_meta);
     if (cm.statistics) |st| if (!statistics.chunkBoundsFit(st, cm.type, elem)) return .absent;
     const fm = file_meta orelse return cm.writer_stats;
-    return writer_statistics.policy(fm.created_by, cm.type, elem);
+    if (elem == null) return .absent;
+    return writer_statistics.policy(fm.created_by, cm.type, elem, writer_statistics.chunkContext(cm, fm));
 }
 
 fn storedElement(cm: *const schema.ColumnMetaData, file_meta: ?*const schema.FileMetaData) ?schema.StoredElement {
@@ -109,7 +110,7 @@ pub fn copyPolicyChunk(
 ) !schema.ColumnChunk {
     const cm = src.meta_data orelse return error.InvalidColumnOffsets;
     const range = chunkRange(&cm, input.len) orelse return error.InvalidColumnOffsets;
-    if (cm.writer_stats == .trust) {
+    if (!cm.writer_stats.touchesPages()) {
         const placed = try copyRun(out, null, true, range.start, input[range.start..][0..range.len]);
         const moved = offsetDelta(placed.at, range.start);
         return if (emit_index) try rebaseChunk(a, input, src, moved) else copiedChunk(input, src, moved);
@@ -456,7 +457,7 @@ test "writer statistics: a copy hands on no bound longer than the column's value
         chunk.column_index_offset = 0;
         chunk.column_index_length = @intCast(index.bytes().len);
         const kept = said[0].len == 8;
-        try std.testing.expectEqual(kept, writerPolicy(chunk, &file.fm) == .trust);
+        try std.testing.expectEqual(kept, writerPolicy(chunk, &file.fm).isTrust());
         const elem = file.fm.storedSchema(chunk.meta_data.?.leaf);
         try std.testing.expectEqual(said[1].len == 8, statistics.indexBoundsFit(index.bytes(), .INT64, elem));
         // The source keeps what it says.
@@ -491,7 +492,10 @@ test "writer page headers: copied V1/V2 chunks preserve payloads and relocate di
         const a = arena_state.allocator();
         const bytes = try @import("../parquet/test_fixtures.zig").readFileSlice(path, a);
         const meta = try metadata.open(a, bytes);
-        try testing.expectEqual(.absent, meta.row_groups.items[0].columns.items[0].meta_data.?.writer_stats);
+        try testing.expectEqual(
+            writer_statistics.Policy.absent,
+            meta.row_groups.items[0].columns.items[0].meta_data.?.writer_stats,
+        );
         var out: TestOut = .{ .a = a };
         try out.write(&MAGIC);
         var new_cols: std.ArrayList(schema.ColumnChunk) = .empty;

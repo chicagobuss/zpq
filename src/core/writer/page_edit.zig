@@ -520,7 +520,7 @@ fn editTyped(
     if (T == []const u8) if (decimal_mod.kindFromSchema(chunk.elem)) |kind| {
         e.stats = decimalStats(page_values, defs, max_def, kind, @intCast(e.nulls_after));
     };
-    if (chunk.omit_bounds) e.stats.stripBounds();
+    if (chunk.omit_bounds) e.stats.stripBounds(null);
 
     const encoded_values: []const u8 = if (coded) blk: {
         var present_codes: std.ArrayList(u32) = .empty;

@@ -198,6 +198,8 @@ pub const Chunk = struct {
     prepared: ?schema.ColumnChunk = null,
     policy: writer_statistics.Policy = .trust,
     page_policy: writer_statistics.Policy = .trust,
+    /// Source row group's row count for validating carried page indexes.
+    rg_rows: i64 = 0,
     /// Explicit `--bloom-filter` FPP for this output leaf (null when not explicitly requested).
     bloom_fpp: ?f64 = null,
     /// True when `--scan-all` / `scan_all` requires stripping all carried source claims.
@@ -308,25 +310,42 @@ pub const Chunk = struct {
                 const listed = dm.encodings.items;
                 if (std.mem.indexOfScalar(schema.Encoding, listed, .PLAIN_DICTIONARY) != null and
                     std.mem.indexOfScalar(schema.Encoding, listed, .PLAIN) == null) try dm.encodings.append(kept, .PLAIN);
-            } else if (c.policy != .trust) {
-                if (dm.statistics) |st| {
+            } else if (c.policy.isAbsent()) {
+                dm.statistics = null;
+            } else if (dm.statistics) |*st| {
+                if (st.nullCountContradicted(dm.num_values)) st.null_count = null;
+                if (!c.policy.isTrust()) {
                     const pair = if (st.min_value != null and st.max_value != null)
                         [2]?[]const u8{ st.min_value, st.max_value }
                     else
                         [2]?[]const u8{ st.min, st.max };
-                    if (!c.policy.accepts(pair[0], pair[1])) dm.statistics = null;
+                    if (!c.policy.acceptsBounds(pair[0], pair[1])) {
+                        st.stripBounds(dm.num_values);
+                        st.distinct_count = null;
+                    } else if (!c.policy.exact) {
+                        st.min = null;
+                        st.max = null;
+                        st.distinct_count = null;
+                        if (st.min_value != null) st.is_min_value_exact = false;
+                        if (st.max_value != null) st.is_max_value_exact = false;
+                    }
+                    if (!c.policy.acceptsNullCount(st.null_count)) st.null_count = null;
                 }
+                if (st.min == null and st.max == null and st.min_value == null and st.max_value == null and
+                    st.null_count == null and st.nan_count == null and st.distinct_count == null)
+                    dm.statistics = null;
             }
             const path = try kept.alloc([]const u8, c.leaf.path.len);
             for (path, c.leaf.path) |*to_name, name| to_name.* = try kept.dupe(u8, name);
             dm.path_in_schema = std.ArrayList([]const u8).fromOwnedSlice(path);
         }
 
-        // Pre-validate column_index against writer policy (propagating OutOfMemory!).
+        // Pre-validate column_index against writer policy and structural plausibility (propagating OutOfMemory!).
         if (!c.drop_offset_index) {
             if (src.column_index) |ci_bytes| {
                 const stored = meta.storedSchema(sm.leaf);
-                if (try columnIndexUsable(kept, ci_bytes, c.policy, sm.type, stored)) {
+                const levels = meta.storedLevels(sm.leaf);
+                if (try columnIndexUsable(kept, ci_bytes, src.offset_index, c.policy, sm, stored, levels, c.rg_rows)) {
                     dst.column_index_out = (try fastpath.reserializeColumnIndex(kept, ci_bytes)) orelse &.{};
                 } else {
                     dst.column_index_out = &.{};
@@ -556,26 +575,31 @@ fn shiftPrepared(
 fn columnIndexUsable(
     a: Allocator,
     bytes: []const u8,
+    oi_bytes: ?[]const u8,
     policy: writer_statistics.Policy,
-    physical: schema.Type,
+    cm: schema.ColumnMetaData,
     elem: ?schema.StoredElement,
+    levels: ?schema.Levels,
+    rg_rows: i64,
 ) Allocator.Error!bool {
-    if (policy == .absent or !statistics.indexBoundsFit(bytes, physical, elem)) return false;
-    if (policy == .trust) return true;
-    var r = thrift.Reader.init(bytes);
-    var ci = schema.ColumnIndex.read(a, &r) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return false,
-    };
-    defer ci.null_pages.deinit(a);
-    defer ci.min_values.deinit(a);
-    defer ci.max_values.deinit(a);
-    defer if (ci.null_counts) |*nc| nc.deinit(a);
-    defer if (ci.nan_counts) |*nc| nc.deinit(a);
+    if (policy.bounds == .none or policy.null_count == .none) return false;
+    var ci = (try statistics.validColumnIndex(
+        a,
+        bytes,
+        .{ .bytes = oi_bytes orelse return false },
+        cm,
+        elem,
+        levels orelse return false,
+        rg_rows,
+    )) orelse return false;
+    defer statistics.deinitColumnIndex(a, &ci);
+    if (policy.bounds == .trust and policy.null_count == .trust) return true;
     for (0..ci.null_pages.items.len) |i| {
-        const min = if (!ci.null_pages.items[i] and i < ci.min_values.items.len) ci.min_values.items[i] else null;
-        const max = if (!ci.null_pages.items[i] and i < ci.max_values.items.len) ci.max_values.items[i] else null;
-        if (!policy.accepts(min, max)) return false;
+        if (ci.null_pages.items[i]) return false;
+        if (policy.null_count != .trust) {
+            if (ci.null_counts) |nc| if (!policy.acceptsNullCount(nc.items[i])) return false;
+        }
+        if (!policy.acceptsBounds(ci.min_values.items[i], ci.max_values.items[i])) return false;
     }
     return true;
 }
@@ -1008,7 +1032,7 @@ pub const Group = struct {
             const levels = raw.meta.storedLevels(sm.leaf) orelse return error.InvalidColumnOffsets;
             if (sc.bytes.len == 0 or sc.col.encrypted or sc.col.file_path != null or levels.max_rep != 0 or
                 sm.num_values != raw.rg.num_rows or !codec_ok or
-                fastpath.writerPolicy(sc.col, raw.meta) != .trust or schema.isFloat16(elem))
+                !fastpath.writerPolicy(sc.col, raw.meta).isTrust() or schema.isFloat16(elem))
             {
                 eligible_for_coalesce = false;
             }
@@ -1181,8 +1205,9 @@ pub const Group = struct {
         var all_trusted = !g.strip_carried_claims;
         for (srcs, 0..) |sc, i| {
             const out_elem = g.elements[g.leaves[i].element];
-            if (fastpath.writerPolicy(sc.col, raw.meta) != .trust) all_trusted = false;
-            if (chunkPagePolicy(out_elem, raw.meta, sc, g.strip_carried_claims, any_recompressed) != .trust) all_trusted = false;
+            if (fastpath.writerPolicy(sc.col, raw.meta).touchesPages()) all_trusted = false;
+            if (chunkPagePolicy(out_elem, raw.meta, sc, g.strip_carried_claims, any_recompressed).touchesPages())
+                all_trusted = false;
             if (raw.meta.columnOrderOf(.of(sc.leaf))) |ord| {
                 if (ord != schema.COLUMN_ORDER_TYPE_DEFINED) all_trusted = false;
             }
@@ -1232,12 +1257,13 @@ pub const Group = struct {
                 } }
             else if (whole_run) |wr|
                 .{ .whole_run = .{ .run = wr, .src = sc, .meta = raw.meta } }
-            else if (chunk_policy != .trust or page_policy != .trust)
+            else if (chunk_policy.touchesPages() or page_policy.touchesPages())
                 .{ .policy_rewrite = .{ .src = sc, .meta = raw.meta, .force_policy = force_policy, .page_policy = page_policy } }
             else
                 .{ .chunk_run = .{ .src = sc, .meta = raw.meta, .fd = fd, .stamp = raw.stamp } };
             out_chunks[i] = .{
                 .leaf = g.leaves[i],
+                .rg_rows = raw.rg.num_rows,
                 .mode = mode,
                 .bloom_fpp = if (i < g.bloom_fpp.len) g.bloom_fpp[i] else null,
                 .strip_carried_claims = g.strip_carried_claims,
@@ -1900,7 +1926,8 @@ test "copied: bounds longer than the column's values aren't handed on, in the fo
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const file_bytes = @import("../../core/parquet/test_fixtures.zig").readFileSlice("ci/fixtures/parquet/writer_stats.parquet", a) catch |err| {
+    const fixtures = @import("../../core/parquet/test_fixtures.zig");
+    const file_bytes = fixtures.readFileSlice("ci/fixtures/parquet/writer_stats.parquet", a) catch |err| {
         if (err == error.FileNotFound) return error.SkipZigTest;
         return err;
     };
@@ -1953,6 +1980,150 @@ test "copied: bounds longer than the column's values aren't handed on, in the fo
         try t.expectEqual(!said[0], written[0].meta_data.?.statistics != null);
         try t.expectEqual(!said[0] and !said[1], written[0].column_index_offset != null);
         try t.expect(written[1].meta_data.?.statistics != null and written[1].column_index_offset != null);
+    }
+}
+
+test "copied: contradictory null_pages drop ColumnIndex for any writer, and partial policies keep only trusted claims" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const fixtures = @import("../../core/parquet/test_fixtures.zig");
+    const file_bytes = fixtures.readFileSlice("ci/fixtures/parquet/writer_stats.parquet", a) catch |err| {
+        if (err == error.FileNotFound) return error.SkipZigTest;
+        return err;
+    };
+
+    const root_elem: schema.SchemaElement = .{
+        .name = "schema",
+        .type = null,
+        .type_length = null,
+        .repetition_type = null,
+        .num_children = 1,
+        .scale = null,
+        .precision = null,
+        .field_id = null,
+    };
+
+    // 1. Unnamed writer: page flagged all-null with null_count=0 on a 3-row page drops ColumnIndex on copy.
+    {
+        var meta = try metadata_mod.open(a, file_bytes);
+        meta.created_by = "future writer";
+        const leaf = 3;
+        const src_elem = meta.schema.items[1 + leaf];
+        const out_schema = [_]C.Field{.{ .name = src_elem.name, .meaning = C.Meaning.int64, .nullable = true }};
+        var elems = [_]schema.SchemaElement{ root_elem, src_elem };
+        const leaves = [_]typed.Leaf{.{ .slot = 0, .element = 1, .path = &.{src_elem.name}, .nullable = true }};
+        const built = try buildChunksFrame(a, file_bytes, &meta, 0, &.{leaf}, null, 0, 0, null);
+        const chunks = try a.dupe(frame.RawRowGroup.Chunk, built.desc.chunks);
+        var reader = thrift.Reader.init(chunks[0].column_index.?);
+        var index = try schema.ColumnIndex.read(a, &reader);
+        index.null_pages.items[0] = true;
+        index.min_values.items[0] = "";
+        index.max_values.items[0] = "";
+        index.null_counts.?.items[0] = 0;
+        var changed = thrift.Writer.init(a);
+        try index.write(&changed);
+        chunks[0].column_index = changed.bytes();
+        var desc = built.desc;
+        desc.chunks = chunks;
+        var offer = built.frame;
+        offer.metadata = &desc;
+        const layout: parquet_sink.Layout = .{ .elements = &elems, .leaves = &leaves };
+        const ps = try parquet_sink.ParquetSink.init(t.allocator, &out_schema, layout);
+        defer ps.deinit();
+        ps.options.cuts.rows = 1;
+        const s = ps.sink();
+        try s.begin.?(s.ctx, .{ .allocator = t.allocator, .bytes = 16 << 20 });
+        try s.write(s.ctx, .{ .frame = offer });
+        try s.commit(s.ctx);
+        const col = (try metadata_mod.open(a, ps.committed)).row_groups.items[0].columns.items[0];
+        try t.expect(col.meta_data.?.statistics != null);
+        try t.expect(col.column_index_offset == null);
+    }
+
+    // 2. Partial policies on a dictionary BYTE_ARRAY chunk:
+    //    - parquet-cpp-arrow 5.0.0 (.no_null_or_exact): keeps bounds marked inexact, drops null_count and ColumnIndex.
+    //    - bare Polars v1 (.zero_null_only + .inexact_bounds): keeps zero null_count/ColumnIndex, drops positive ones.
+    //    - bare Polars v2 (.no_null_or_exact): drops even zero null_count and ColumnIndex.
+    for ([_]struct { by: []const u8, ver: i32, nc: ?i64, keep_nulls: bool, keep_ci: bool }{
+        .{ .by = "parquet-cpp-arrow version 5.0.0", .ver = 1, .nc = null, .keep_nulls = false, .keep_ci = false },
+        .{ .by = "Polars", .ver = 1, .nc = null, .keep_nulls = true, .keep_ci = true },
+        .{ .by = "Polars", .ver = 1, .nc = 1, .keep_nulls = false, .keep_ci = false },
+        .{ .by = "Polars", .ver = 2, .nc = null, .keep_nulls = false, .keep_ci = false },
+    }) |case| {
+        var meta = try metadata_mod.open(a, file_bytes);
+        meta.created_by = case.by;
+        meta.version = case.ver;
+        const cm0 = &meta.row_groups.items[0].columns.items[0].meta_data.?;
+        try cm0.encodings.append(a, .RLE_DICTIONARY);
+        if (case.nc) |n| cm0.statistics.?.null_count = n;
+        const src_elem = meta.schema.items[1];
+        const out_schema = [_]C.Field{.{ .name = src_elem.name, .meaning = .text, .nullable = true }};
+        var elems = [_]schema.SchemaElement{ root_elem, src_elem };
+        const leaves = [_]typed.Leaf{.{ .slot = 0, .element = 1, .path = &.{src_elem.name}, .nullable = true }};
+        const built = try buildChunksFrame(a, file_bytes, &meta, 0, &.{0}, null, 0, 0, null);
+        const chunks = try a.dupe(frame.RawRowGroup.Chunk, built.desc.chunks);
+        if (case.nc) |n| {
+            var reader = thrift.Reader.init(chunks[0].column_index.?);
+            var index = try schema.ColumnIndex.read(a, &reader);
+            index.null_counts.?.items[0] = n;
+            var changed = thrift.Writer.init(a);
+            try index.write(&changed);
+            chunks[0].column_index = changed.bytes();
+        }
+        var desc = built.desc;
+        desc.chunks = chunks;
+        var offer = built.frame;
+        offer.metadata = &desc;
+        const layout: parquet_sink.Layout = .{ .elements = &elems, .leaves = &leaves };
+        const ps = try parquet_sink.ParquetSink.init(t.allocator, &out_schema, layout);
+        defer ps.deinit();
+        ps.options.cuts.rows = 1;
+        const s = ps.sink();
+        try s.begin.?(s.ctx, .{ .allocator = t.allocator, .bytes = 16 << 20 });
+        try s.write(s.ctx, .{ .frame = offer });
+        try s.commit(s.ctx);
+        const col = (try metadata_mod.open(a, ps.committed)).row_groups.items[0].columns.items[0];
+        const st = col.meta_data.?.statistics.?;
+        try t.expect(st.min_value != null and st.max_value != null);
+        try t.expectEqual(@as(?bool, false), st.is_min_value_exact);
+        try t.expectEqual(@as(?bool, false), st.is_max_value_exact);
+        try t.expectEqual(case.keep_nulls, st.null_count != null);
+        try t.expectEqual(case.keep_ci, col.column_index_offset != null);
+    }
+
+    // 3. Unnamed writer whose chunk claims all-null alongside bounds: copy drops the refuted null_count (and
+    //    `stripBounds` drops it before removing bounds) so the output never becomes an uncontradicted all-null chunk.
+    {
+        var meta = try metadata_mod.open(a, file_bytes);
+        meta.created_by = "future writer";
+        const leaf = 3;
+        const cm3 = &meta.row_groups.items[0].columns.items[leaf].meta_data.?;
+        cm3.statistics.?.null_count = cm3.num_values;
+        var stripped = cm3.statistics.?;
+        stripped.stripBounds(cm3.num_values);
+        try t.expect(stripped.min_value == null and stripped.max_value == null and stripped.null_count == null);
+        const src_elem = meta.schema.items[1 + leaf];
+        const out_schema = [_]C.Field{.{ .name = src_elem.name, .meaning = C.Meaning.int64, .nullable = true }};
+        var elems = [_]schema.SchemaElement{ root_elem, src_elem };
+        const leaves = [_]typed.Leaf{.{ .slot = 0, .element = 1, .path = &.{src_elem.name}, .nullable = true }};
+        const built = try buildChunksFrame(a, file_bytes, &meta, 0, &.{leaf}, null, 0, 0, null);
+        var desc = built.desc;
+        var offer = built.frame;
+        offer.metadata = &desc;
+        const layout: parquet_sink.Layout = .{ .elements = &elems, .leaves = &leaves };
+        const ps = try parquet_sink.ParquetSink.init(t.allocator, &out_schema, layout);
+        defer ps.deinit();
+        ps.options.cuts.rows = 1;
+        const s = ps.sink();
+        try s.begin.?(s.ctx, .{ .allocator = t.allocator, .bytes = 16 << 20 });
+        try s.write(s.ctx, .{ .frame = offer });
+        try s.commit(s.ctx);
+        const col = (try metadata_mod.open(a, ps.committed)).row_groups.items[0].columns.items[0];
+        const st = col.meta_data.?.statistics.?;
+        try t.expect(st.min_value != null and st.max_value != null);
+        try t.expect(st.null_count == null);
     }
 }
 

@@ -119,7 +119,9 @@ pub const Footer = struct {
         const meta = try a.create(schema.FileMetaData);
         meta.* = described.*;
         // Statistics are only as good as whoever wrote them.
+        meta.version = kept.version;
         meta.created_by = kept.created_by;
+        meta.original_created_by = kept.original_created_by;
         meta.column_orders = if (kept.column_orders) |orders| .fromOwnedSlice(@constCast(orders)) else null;
         return .{ .meta = meta, .kept = kept };
     }
@@ -345,7 +347,9 @@ pub const Kept = struct {
     dictionaries: []const ?u64,
     notes: ?[]const u8 = null,
     created_by: ?[]const u8,
+    original_created_by: ?[]const u8 = null,
     column_orders: ?[]const i16,
+    version: i32 = 0,
     /// `C.Source.trusted`.
     trusted: bool = false,
 
@@ -404,7 +408,9 @@ pub const Kept = struct {
             .dictionaries = pass.dictionaries,
             .notes = if (notes) try @import("notes.zig").retain(a, brief, &meta) else null,
             .created_by = if (meta.created_by) |by| try a.dupe(u8, by) else null,
+            .original_created_by = if (writers.originalCreatedBy(meta.key_values)) |by| try a.dupe(u8, by) else null,
             .column_orders = if (meta.column_orders) |orders| try a.dupe(i16, orders.items) else null,
+            .version = meta.version,
         };
     }
 
@@ -413,7 +419,7 @@ pub const Kept = struct {
         const apart = @alignOf(Group);
         var n: usize = @alignOf(schema.FileMetaData);
         inline for (@typeInfo(Kept).@"struct".field_names) |name| switch (@TypeOf(@field(k, name))) {
-            bool => {},
+            bool, i32 => {},
             ?[]const u8, ?[]const i16 => if (@field(k, name)) |list| {
                 n += std.mem.sliceAsBytes(list).len + apart;
             },
@@ -426,7 +432,7 @@ pub const Kept = struct {
     fn copy(k: Kept, a: A) !Kept {
         var own = k;
         inline for (@typeInfo(Kept).@"struct".field_names) |name| switch (@TypeOf(@field(k, name))) {
-            bool => {},
+            bool, i32 => {},
             ?[]const u8, ?[]const i16 => if (@field(k, name)) |list| {
                 @field(own, name) = try a.dupe(std.meta.Elem(@TypeOf(list)), list);
             },
@@ -506,7 +512,16 @@ pub const Kept = struct {
         cm.leaf = .of(k.columns[i]);
         // Checked when it was kept: it says the same, or may be left out.
         cm.path_in_schema = .fromOwnedSlice(@constCast(leaf.path));
-        cm.writer_stats = writers.policy(k.created_by, cm.type, .{ .element = own.schema.items[leaf.element] });
+        cm.writer_stats = writers.policy(
+            k.created_by,
+            cm.type,
+            .{ .element = own.schema.items[leaf.element] },
+            .{
+                .footer_version = k.version,
+                .dictionary = writers.isDictionary(cm.*),
+                .original_created_by = k.original_created_by,
+            },
+        );
     }
 };
 
@@ -733,6 +748,7 @@ fn expectSame(a: A, footer: []const u8, which: enum { all, even, none }) !bool {
 
     try t.expectEqual(whole.row_groups.items.len, kept.groups.len);
     try t.expectEqualDeep(whole.created_by, kept.created_by);
+    try t.expectEqualDeep(whole.original_created_by, kept.original_created_by);
     try t.expectEqualDeep(if (whole.column_orders) |o| @as(?[]const i16, o.items) else null, kept.column_orders);
     for (whole.row_groups.items, 0..) |want, n| {
         const got = try kept.group(a, &whole, n, ids.items);

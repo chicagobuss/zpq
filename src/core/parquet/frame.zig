@@ -82,6 +82,7 @@ pub const RawRowGroup = struct {
             .schema = .fromOwnedSlice(try cloneSchema(a, g.meta.schema.items)),
             .num_rows = g.meta.num_rows,
             .created_by = if (g.meta.created_by) |by| try a.dupe(u8, by) else null,
+            .original_created_by = if (g.meta.original_created_by) |by| try a.dupe(u8, by) else null,
             .row_groups = .empty,
             .column_orders = if (g.meta.column_orders) |orders| .fromOwnedSlice(try a.dupe(i16, orders.items)) else null,
             .stored = if (g.meta.stored) |own| try cloneSchema(a, own) else null,
@@ -233,7 +234,8 @@ test "frame: cloneWithSpan owns metadata, reslices shared span, keeps stamp, and
     try t.expectEqualStrings("bloom-bits", cloned.rg.columns.items[0].bloom_out);
     // Of the same file, so its column has the same number, and its writer is trusted as far.
     try t.expectEqual(schema.LeafId.of(0), cloned.rg.columns.items[0].meta_data.?.leaf);
-    try t.expectEqual(.absent, cloned.rg.columns.items[0].meta_data.?.writer_stats);
+    const Policy = @import("writer_statistics.zig").Policy;
+    try t.expectEqual(Policy.absent, cloned.rg.columns.items[0].meta_data.?.writer_stats);
     try t.expectEqual(@as(usize, 2), cloned.chunks.len);
     // Chunk 0 was inside old_span -> re-sliced directly into new_span without a second copy.
     try t.expectEqual(@intFromPtr(new_span.ptr), @intFromPtr(cloned.chunks[0].bytes.ptr));

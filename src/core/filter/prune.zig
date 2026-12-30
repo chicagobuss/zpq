@@ -193,7 +193,12 @@ fn comparisonProof(
     // Vetted bounds are the type-defined pair whenever it is written; without it they are the deprecated pair.
     const stats = rg.columns.items[col_idx].meta_data.?.statistics.?;
     if (stats.min_value == null or stats.max_value == null) return null;
-    return .{ .elem = elem, .min = b.min, .max = b.max, .max_exact = stats.is_max_value_exact orelse false };
+    return .{
+        .elem = elem,
+        .min = b.min,
+        .max = b.max,
+        .max_exact = st.max_exact and (stats.is_max_value_exact orelse false),
+    };
 }
 
 /// Prune on `IS NULL` / `IS NOT NULL` using the `null_count` stat:

@@ -10,6 +10,7 @@ const rle = @import("../parquet/encoding/hybrid_rle.zig");
 const bloom = @import("../parquet/bloom.zig");
 const patch = @import("thrift_patch.zig");
 const page_header = @import("page_header.zig");
+const statistics = @import("../parquet/statistics.zig");
 pub const Source = struct {
     bytes: []const u8,
     meta: *const schema.FileMetaData,
@@ -123,7 +124,7 @@ pub const Plan = struct {
                 if (chunk.encrypted or chunk.file_path != null or levels.max_rep != 0 or
                     levels.max_def != col.max_def or cm.num_values != s.rg.num_rows or
                     cm.type != cm0.type or cm.codec != col.codec or
-                    fast.writerPolicy(chunk, s.meta) != .trust or !compatible(elem, se)) return null;
+                    !fast.writerPolicy(chunk, s.meta).isTrust() or !compatible(elem, se)) return null;
                 if (s.meta.columnOrderOf(cm.leaf)) |order| {
                     if (order != schema.COLUMN_ORDER_TYPE_DEFINED) bounds_usable = false;
                 }
@@ -132,9 +133,10 @@ pub const Plan = struct {
                 };
                 if (!opts.strip_carried_claims) {
                     if (cm.statistics) |st| {
+                        const norm = normalizeStats(st, elem, cm.num_values);
                         if (si == 0) {
-                            col.statistics = normalizeStats(st, elem);
-                        } else if (col.statistics) |*acc| mergeStats(acc, st, &elem);
+                            col.statistics = norm;
+                        } else if (col.statistics) |*acc| mergeStats(acc, norm, &elem);
                     } else stats_complete = false;
                 }
                 const chunk_has_type_bounds = if (!opts.strip_carried_claims)
@@ -152,21 +154,10 @@ pub const Plan = struct {
                         } else filter_bits = try a.dupe(u8, bits);
                     } else filters_complete = false;
                 }
-                var ix: ?schema.ColumnIndex = null;
-                if (!opts.strip_carried_claims) {
-                    const raw_ix = if (chunk.column_index_out.len > 0) chunk.column_index_out else indexed(s.bytes, chunk.column_index_offset, chunk.column_index_length) orelse &.{};
-                    if (raw_ix.len > 0) {
-                        var ir = thrift.Reader.init(raw_ix);
-                        ix = schema.ColumnIndex.read(a, &ir) catch |err| switch (err) {
-                            error.OutOfMemory => return error.OutOfMemory,
-                            else => null,
-                        };
-                    }
-                }
                 const range = fast.chunkRange(&cm, s.bytes.len) orelse return error.InvalidColumnOffsets;
                 var pos = range.start;
                 var row: u64 = 0;
-                var pi: usize = 0;
+                const first_page = col.pages.items.len;
                 var seen_dict = false;
                 while (pos < range.start + range.len) {
                     var r = thrift.Reader.init(s.bytes[pos..][0 .. range.start + range.len - pos]);
@@ -233,10 +224,7 @@ pub const Plan = struct {
                                 raw_st = try schema.Statistics.read(&sr);
                             }
                         }
-                        var st: ?schema.Statistics = if (chunk_has_type_bounds) raw_st else null;
-                        if (ix) |x| if (pi < x.null_pages.items.len and pi < x.min_values.items.len and pi < x.max_values.items.len) {
-                            st = .{ .min_value = if (x.null_pages.items[pi]) null else x.min_values.items[pi], .max_value = if (x.null_pages.items[pi]) null else x.max_values.items[pi], .null_count = if (x.null_counts) |nc| if (pi < nc.items.len) nc.items[pi] else null else if (x.null_pages.items[pi]) @intCast(count) else null, .nan_count = if (x.nan_counts) |nc| if (pi < nc.items.len) nc.items[pi] else null else null };
-                        };
+                        const st: ?schema.Statistics = if (chunk_has_type_bounds) raw_st else null;
                         const drop_hdr_stats = if (raw_st) |rs| opts.strip_carried_claims or !chunk_has_type_bounds or hasUnmirroredDeprecated(rs, elem) else false;
                         try col.pages.append(a, .{
                             .source = si,
@@ -251,11 +239,49 @@ pub const Plan = struct {
                             .drop_header_stats = drop_hdr_stats,
                         });
                         row += count;
-                        pi += 1;
                     } else return null;
                     pos += len;
                 }
                 if (row != @as(u64, @intCast(s.rg.num_rows))) return error.BadPageHeader;
+                if (!opts.strip_carried_claims) {
+                    const raw_ix = if (chunk.column_index_out.len > 0)
+                        chunk.column_index_out
+                    else
+                        indexed(s.bytes, chunk.column_index_offset, chunk.column_index_length) orelse &.{};
+                    if (raw_ix.len > 0) {
+                        const pages = col.pages.items[first_page..];
+                        const locs = try a.alloc(schema.PageLocation, pages.len);
+                        for (pages, locs) |pg, *loc| loc.* = .{
+                            .offset = @intCast(pg.offset),
+                            .compressed_page_size = @intCast(pg.size),
+                            .first_row_index = @intCast(pg.first_row - first_row),
+                        };
+                        const oi: schema.OffsetIndex = .{ .page_locations = .fromOwnedSlice(locs) };
+                        if (try statistics.validColumnIndex(
+                            a,
+                            raw_ix,
+                            .{ .parsed = &oi },
+                            cm,
+                            .{ .element = se },
+                            levels,
+                            s.rg.num_rows,
+                        )) |x| {
+                            for (pages, 0..) |*pg, k| pg.stats = .{
+                                .min_value = if (x.null_pages.items[k]) null else x.min_values.items[k],
+                                .max_value = if (x.null_pages.items[k]) null else x.max_values.items[k],
+                                .null_count = if (x.null_counts) |nc|
+                                    nc.items[k]
+                                else if (x.null_pages.items[k])
+                                    @intCast(pg.rows)
+                                else
+                                    null,
+                                .nan_count = if (x.nan_counts) |nc| nc.items[k] else null,
+                            };
+                        } else for (pages) |*pg| {
+                            pg.stats = null;
+                        }
+                    }
+                }
                 first_row += row;
             }
             if (col.dictionary.items.len > (opts.dictionary_limit orelse enc.dictPageMaxBytes()) or col.entries.items.len > std.math.maxInt(i32)) return null;
@@ -264,7 +290,7 @@ pub const Plan = struct {
             if (col.statistics) |*st| {
                 st.distinct_count = null;
                 const ord = elem.boundOrder();
-                if (!bounds_usable or !ord.hasOrder() or ord.isFloat()) st.stripBounds();
+                if (!bounds_usable or !ord.hasOrder() or ord.isFloat()) st.stripBounds(@intCast(rows));
             }
             if (has_filter and filters_complete) {
                 var header: [bloom.max_header_bytes]u8 = undefined;
@@ -501,9 +527,10 @@ fn countEncoding(a: std.mem.Allocator, cm: *schema.ColumnMetaData, t: schema.Pag
         try stats.append(a, .{ .page_type = @backingInt(t), .encoding = @backingInt(e), .count = 1 });
     }
 }
-fn normalizeStats(st: schema.Statistics, elem: schema.SchemaElement) schema.Statistics {
+fn normalizeStats(st: schema.Statistics, elem: schema.SchemaElement, num_values: i64) schema.Statistics {
     var out = st;
     out.distinct_count = null;
+    if (out.nullCountContradicted(num_values)) out.null_count = null;
     const from_typed = st.min_value != null and st.max_value != null;
     if (st.typeOrderedBounds(elem)) |tb| {
         out.min = null;
@@ -515,7 +542,7 @@ fn normalizeStats(st: schema.Statistics, elem: schema.SchemaElement) schema.Stat
             out.is_max_value_exact = false;
         }
     } else {
-        out.stripBounds();
+        out.stripBounds(num_values);
     }
     return out;
 }
@@ -526,7 +553,7 @@ fn mergeStats(acc: *schema.Statistics, s: schema.Statistics, elem: *const schema
     acc.distinct_count = null;
     const ord = elem.boundOrder();
     if (!ord.hasOrder() or ord.isFloat()) {
-        acc.stripBounds();
+        acc.stripBounds(null);
         return;
     }
     const ab = acc.typeOrderedBounds(elem.*);
@@ -539,7 +566,7 @@ fn mergeStats(acc: *schema.Statistics, s: schema.Statistics, elem: *const schema
         acc.is_min_value_exact = false;
         acc.is_max_value_exact = false;
     } else {
-        acc.stripBounds();
+        acc.stripBounds(null);
     }
 }
 const Rewritten = struct { body: []const u8, uncompressed: usize };
@@ -1103,7 +1130,13 @@ test "coalesce never promotes deprecated min/max whose order disagrees with type
             elem.logical_type = .{ .STRING = .{} };
             elem.converted_type = .UTF8;
             s.rg.columns.items[0].meta_data.?.type = .BYTE_ARRAY;
-            s.rg.columns.items[0].meta_data.?.writer_stats = @import("../parquet/writer_statistics.zig").policy(s.meta.created_by, .BYTE_ARRAY, .{ .element = elem.* });
+            const ws = @import("../parquet/writer_statistics.zig");
+            s.rg.columns.items[0].meta_data.?.writer_stats = ws.policy(
+                s.meta.created_by,
+                .BYTE_ARRAY,
+                .{ .element = elem.* },
+                ws.chunkContext(s.rg.columns.items[0].meta_data.?, s.meta),
+            );
             s.rg.columns.items[0].meta_data.?.statistics = .{ .min = "\xc3\xa9", .max = "a", .null_count = 0 };
         }
         try std.testing.expect((try Plan.init(a, &.{ mr0, mr1 }, .{})) == null);

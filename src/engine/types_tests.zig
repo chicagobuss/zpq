@@ -10742,6 +10742,309 @@ test "engine: tracked fixture regressions (V2 miscounted nulls, empty-first mult
             );
         }
 
+        // xitongsys/parquet-go ("parquet-go version latest") writes false null counts on dict and plain
+        // chunks, corrupt float bounds on NaN, and malformed ColumnIndex; default and --trust-stats must
+        // match --scan-all across counts, IS NULL, min/max, GROUP BY, and joins.
+        {
+            const xit = "'" ++ dir ++ "xitongsys_162_stats.parquet'";
+            const queries = [_][]const u8{
+                "SELECT count(*) AS n, count(s) AS cs, count(always_null) AS ca FROM " ++ xit,
+                "SELECT count(*) AS n FROM " ++ xit ++ " WHERE s IS NULL",
+                "SELECT count(*) AS n FROM " ++ xit ++ " WHERE s IS NOT NULL",
+                "SELECT count(*) AS n FROM " ++ xit ++ " WHERE first_null IS NULL",
+                "SELECT count(*) AS n FROM " ++ xit ++ " WHERE f < 0",
+                "SELECT min(s) AS lo, max(s) AS hi, min(f) AS flo, max(f) AS fhi FROM " ++ xit,
+                "SELECT s, count(*) AS n FROM " ++ xit ++ " GROUP BY s ORDER BY s",
+                "SELECT count(*) AS n FROM " ++ xit ++ " a JOIN " ++ xit ++ " b ON a.s = b.s",
+            };
+            const wants = [_][]const u8{
+                "{\"n\":40,\"cs\":33,\"ca\":0}\n",
+                "{\"n\":7}\n",
+                "{\"n\":33}\n",
+                "{\"n\":1}\n",
+                "{\"n\":1}\n",
+                "{\"lo\":\"alpha\",\"hi\":\"gamma\",\"flo\":\"-Infinity\",\"fhi\":\"NaN\"}\n",
+                "{\"s\":\"alpha\",\"n\":12}\n{\"s\":\"beta\",\"n\":11}\n" ++
+                    "{\"s\":\"gamma\",\"n\":10}\n{\"s\":null,\"n\":7}\n",
+                "{\"n\":365}\n",
+            };
+            for (queries, wants) |sql, want| {
+                for ([_]@import("choose.zig").Settings{
+                    .{ .workers = 2, .all_workers = true },
+                    .{ .workers = 2, .all_workers = true, .trust_stats = true },
+                    .{ .workers = 2, .all_workers = true, .scan_all = true },
+                }) |settings| {
+                    const got = try runJsonlWith(a, sql, settings);
+                    defer a.free(got);
+                    try t.expectEqualStrings(want, got);
+                }
+            }
+        }
+
+        // Parquet.Net writes ToUtc().ToUnixMilliseconds() into all TIMESTAMP bounds and compares STRING bounds in
+        // UTF-16 order; default and --trust-stats must match --scan-all across all TIMESTAMP units.
+        {
+            const pns = "'" ++ dir ++ "parquet_net_511_stats.parquet'";
+            const queries = [_][]const u8{
+                "SELECT count(*) AS n FROM " ++ pns ++ " WHERE ts_us >= TIMESTAMP '2025-01-01 00:00:00'",
+                "SELECT count(*) AS n FROM " ++ pns ++ " WHERE ts_ns >= TIMESTAMP '2025-01-01 00:00:00'",
+                "SELECT count(*) AS n FROM " ++ pns ++ " WHERE ts_ms >= TIMESTAMP '2025-01-01 00:00:00'",
+                "SELECT count(*) AS n FROM " ++ pns ++ " WHERE s = '\xf0\x9f\x9a\x80'",
+                "SELECT count(*) AS n, count(ts_us) AS c, min(ts_us) AS lo, max(ts_us) AS hi FROM " ++ pns,
+                "SELECT ts_us, count(*) AS n FROM " ++ pns ++ " GROUP BY ts_us ORDER BY ts_us",
+                "SELECT count(*) AS n FROM " ++ pns ++ " a JOIN " ++ pns ++ " b ON a.ts_us = b.ts_us",
+            };
+            const wants = [_][]const u8{
+                "{\"n\":2}\n",
+                "{\"n\":2}\n",
+                "{\"n\":2}\n",
+                "{\"n\":1}\n",
+                "{\"n\":4,\"c\":3,\"lo\":1577836800000100,\"hi\":1798761599000999}\n",
+                "{\"ts_us\":1577836800000100,\"n\":1}\n" ++
+                    "{\"ts_us\":1749988800000500,\"n\":1}\n" ++
+                    "{\"ts_us\":1798761599000999,\"n\":1}\n{\"ts_us\":null,\"n\":1}\n",
+                "{\"n\":3}\n",
+            };
+            for (queries, wants) |sql, want| {
+                for ([_]@import("choose.zig").Settings{
+                    .{ .workers = 2, .all_workers = true },
+                    .{ .workers = 2, .all_workers = true, .trust_stats = true },
+                    .{ .workers = 2, .all_workers = true, .scan_all = true },
+                }) |settings| {
+                    const got = try runJsonlWith(a, sql, settings);
+                    defer a.free(got);
+                    try t.expectEqualStrings(want, got);
+                }
+            }
+        }
+
+        // Polars 0.20.5 list columns with NULL and empty lists also cut short the final bit-packed group of
+        // definition levels; default and --scan-all must decode all rows cleanly.
+        {
+            const pl_list = "'" ++ dir ++ "polars_020_list_short_rle.parquet'";
+            const sql = "SELECT count(*) AS n, count(emb) AS ne, sum(len(emb)) AS s FROM " ++ pl_list;
+            const want = "{\"n\":61,\"ne\":54,\"s\":94}\n";
+            for ([_]@import("choose.zig").Settings{
+                .{ .workers = 2, .all_workers = true },
+                .{ .workers = 2, .all_workers = true, .scan_all = true },
+            }) |settings| {
+                const got = try runJsonlWith(a, sql, settings);
+                defer a.free(got);
+                try t.expectEqualStrings(want, got);
+            }
+        }
+
+        // Real-writer statistics table regressions (Polars bare & < 2.1.0, Arrow2, PyArrow <= 3.0 / <= 5.0,
+        // bare DuckDB, parquet-mr < 1.10.0, Segment parquet-go < 0.28.0): default and --trust-stats match --scan-all.
+        {
+            const cases = [_]struct { sql: []const u8, want: []const u8 }{
+                .{
+                    .sql = "SELECT count(*) AS n FROM '" ++ dir ++ "polars_117_dec_flba.parquet' WHERE dec_flba < 0",
+                    .want = "{\"n\":148}\n",
+                },
+                .{
+                    .sql = "SELECT count(*) AS n FROM '" ++ dir ++ "polars_019_dict_nulls.parquet' WHERE s IS NULL",
+                    .want = "{\"n\":18}\n",
+                },
+                .{
+                    .sql = "SELECT count(*) AS n FROM '" ++ dir ++ "polars_019_dict_nulls.parquet' WHERE s = 'zzz'",
+                    .want = "{\"n\":0}\n",
+                },
+                .{
+                    .sql = "SELECT count(*) AS n FROM '" ++ dir ++ "polars_200_nan_stats.parquet' WHERE fs < -90",
+                    .want = "{\"n\":199}\n",
+                },
+                .{
+                    .sql = "SELECT count(*) AS n FROM '" ++ dir ++ "polars_200_uint_stats.parquet' " ++
+                        "WHERE u32 = 3000000000",
+                    .want = "{\"n\":1}\n",
+                },
+                .{
+                    .sql = "SELECT count(*) AS n FROM '" ++ dir ++ "polars_200_uint_stats.parquet' " ++
+                        "WHERE u64 = 9223372036854775813",
+                    .want = "{\"n\":1}\n",
+                },
+                .{
+                    .sql = "SELECT count(*) AS n FROM '" ++ dir ++ "arrow2_018_dict_nulls.parquet' WHERE s IS NULL",
+                    .want = "{\"n\":23}\n",
+                },
+                .{
+                    .sql = "SELECT count(*) AS n FROM '" ++ dir ++ "arrow2_018_dict_nulls.parquet' WHERE f < 0",
+                    .want = "{\"n\":49}\n",
+                },
+                .{
+                    .sql = "SELECT count(*) AS n FROM '" ++ dir ++ "pyarrow_300_flba_decimal.parquet' " ++
+                        "WHERE d = 25.000000",
+                    .want = "{\"n\":1}\n",
+                },
+                .{
+                    .sql = "SELECT count(*) AS n FROM '" ++ dir ++ "pyarrow_500_dict_nulls.parquet' WHERE c IS NULL",
+                    .want = "{\"n\":1}\n",
+                },
+                .{
+                    .sql = "SELECT count(*) AS n FROM '" ++ dir ++ "duckdb_092_nulls.parquet' WHERE x IS NOT NULL",
+                    .want = "{\"n\":2048}\n",
+                },
+                .{
+                    .sql = "SELECT count(*) AS n, count(x) AS cx FROM '" ++ dir ++ "duckdb_092_nulls.parquet'",
+                    .want = "{\"n\":4096,\"cx\":2048}\n",
+                },
+                .{
+                    .sql = "SELECT count(*) AS n FROM '" ++ dir ++ "parquet_mr_190_float_nan.parquet' WHERE x = 205.0",
+                    .want = "{\"n\":1}\n",
+                },
+                .{
+                    .sql = "SELECT count(*) AS n FROM '" ++ dir ++ "parquet_go_025_float_nan.parquet' WHERE x = -100.0",
+                    .want = "{\"n\":1}\n",
+                },
+                .{
+                    .sql = "SELECT count(*) AS n FROM '" ++ dir ++ "parquet_net_425_ts_ms.parquet' " ++
+                        "WHERE \"A\" = TIMESTAMP '2021-01-01 12:00:00'",
+                    .want = "{\"n\":5}\n",
+                },
+                .{
+                    .sql = "SELECT count(*) AS n, count(u32) AS cu, count(s) AS cs FROM '" ++ dir ++
+                        "polars_144_dict_nulls.parquet'",
+                    .want = "{\"n\":400,\"cu\":200,\"cs\":200}\n",
+                },
+                .{
+                    .sql = "SELECT count(*) AS n FROM '" ++ dir ++
+                        "polars_144_dict_nulls.parquet' WHERE u32 IS NOT NULL",
+                    .want = "{\"n\":200}\n",
+                },
+                .{
+                    .sql = "SELECT count(*) AS n FROM '" ++ dir ++ "polars_144_dict_nulls.parquet' WHERE s IS NOT NULL",
+                    .want = "{\"n\":200}\n",
+                },
+            };
+            for (cases) |tc| {
+                for ([_]@import("choose.zig").Settings{
+                    .{ .workers = 2, .all_workers = true },
+                    .{ .workers = 2, .all_workers = true, .trust_stats = true },
+                    .{ .workers = 2, .all_workers = true, .scan_all = true },
+                }) |settings| {
+                    const got = try runJsonlWith(a, tc.sql, settings);
+                    defer a.free(got);
+                    try t.expectEqualStrings(tc.want, got);
+                }
+            }
+
+            // Java ParquetRewriter copies bad statistics under a modern created_by and stores the original writer in
+            // key_value_metadata["original.created.by"]; reading that copy must still distrust the bad bounds.
+            const thrift = @import("../core/thrift.zig");
+            const src_bytes = try @import("../local_fs.zig").readFile(a, dir ++ "pyarrow_300_flba_decimal.parquet");
+            defer a.free(src_bytes);
+            const old_footer = try metadata.footerOf(src_bytes);
+            var rw_meta = try metadata.openFooter(a, old_footer);
+            defer rw_meta.deinit(a);
+            rw_meta.created_by = "parquet-mr version 1.15.2 (build rewriter)";
+            var kv = thrift.Writer.init(a);
+            defer kv.deinit();
+            try kv.writeListBegin(.Struct, 1);
+            kv.writeStructBegin();
+            try kv.writeFieldString(1, "original.created.by");
+            try kv.writeFieldString(2, "parquet-cpp version 1.5.1-SNAPSHOT");
+            try kv.writeStructEnd();
+            var fw = thrift.Writer.init(a);
+            defer fw.deinit();
+            try rw_meta.writeWithNotes(&fw, kv.bytes());
+            const body = src_bytes[0 .. src_bytes.len - old_footer.len - 8];
+            const flen = std.mem.toBytes(std.mem.nativeToLittle(u32, @intCast(fw.bytes().len)));
+            const rewritten = try std.mem.concat(a, u8, &.{ body, fw.bytes(), &flen, "PAR1" });
+            defer a.free(rewritten);
+            var tmp_rw = @import("../test_scratch.zig").tmpDir(.{});
+            defer tmp_rw.cleanup();
+            try tmp_rw.dir.writeFile(futex_io, .{ .sub_path = "rewritten.parquet", .data = rewritten });
+            const rw_path = try tmp_rw.dir.realPathFileAlloc(futex_io, "rewritten.parquet", a);
+            defer a.free(rw_path);
+            const rw_sql = try std.fmt.allocPrint(a, "SELECT count(*) AS n FROM '{s}' WHERE d = 25.000000", .{rw_path});
+            defer a.free(rw_sql);
+            for ([_]@import("choose.zig").Settings{
+                .{ .workers = 1 },
+                .{ .workers = 1, .trust_stats = true },
+                .{ .workers = 1, .scan_all = true },
+            }) |settings| {
+                const got = try runJsonlWith(a, rw_sql, settings);
+                defer a.free(got);
+                try t.expectEqualStrings("{\"n\":1}\n", got);
+            }
+
+            // Polars 1.44.2 dictionary columns inflate null_count across pages (null_count == num_rows here).
+            // Copying or UPDATE-ing must drop that count when stripping bounds, never leaving an all-null file.
+            {
+                const p144 = dir ++ "polars_144_dict_nulls.parquet";
+                const copied = try runParquet(a, "SELECT * FROM '" ++ p144 ++ "'", true, 1);
+                defer a.free(copied.bytes);
+                try t.expectEqual(@as(usize, 1), copied.raw_rgs);
+                var cp_meta = try metadata.open(a, copied.bytes);
+                defer cp_meta.deinit(a);
+                const cp_cols = cp_meta.row_groups.items[0].columns.items;
+                try t.expect(cp_cols[1].meta_data.?.statistics == null);
+                try t.expect(cp_cols[1].column_index_offset == null);
+                try t.expect(cp_cols[2].meta_data.?.statistics.?.null_count == null);
+                try t.expect(cp_cols[2].column_index_offset == null);
+                try tmp_rw.dir.writeFile(futex_io, .{ .sub_path = "p144_copy.parquet", .data = copied.bytes });
+                const cp_path = try tmp_rw.dir.realPathFileAlloc(futex_io, "p144_copy.parquet", a);
+                defer a.free(cp_path);
+
+                const upd = @import("update.zig");
+                try std.Io.Dir.cwd().copyFile(p144, tmp_rw.dir, "p144_in.parquet", futex_io, .{});
+                const in_path = try tmp_rw.dir.realPathFileAlloc(futex_io, "p144_in.parquet", a);
+                defer a.free(in_path);
+                const dir_path = std.fs.path.dirname(in_path).?;
+                const upd_s = try std.fmt.allocPrint(a, "{s}/p144_upd_s.parquet", .{dir_path});
+                defer a.free(upd_s);
+                const upd_u = try std.fmt.allocPrint(a, "{s}/p144_upd_u.parquet", .{dir_path});
+                defer a.free(upd_u);
+                var prob: upd.Problem = .{};
+                _ = try upd.testRun(a, futex_io, .{
+                    .target = in_path,
+                    .set = "s = 'q'",
+                    .where = "id = 5",
+                    .output = upd_s,
+                }, &prob);
+                _ = try upd.testRun(a, futex_io, .{
+                    .target = in_path,
+                    .set = "u32 = 7",
+                    .where = "id = 5",
+                    .output = upd_u,
+                }, &prob);
+
+                for ([_][]const u8{ cp_path, upd_s, upd_u }) |out_path| {
+                    inline for ([_]struct { tmpl: []const u8, want: []const u8 }{
+                        .{ .tmpl = "SELECT count(*) AS n FROM '{s}' WHERE u32 IS NOT NULL", .want = "{\"n\":200}\n" },
+                        .{ .tmpl = "SELECT count(*) AS n FROM '{s}' WHERE s IS NOT NULL", .want = "{\"n\":200}\n" },
+                        .{
+                            .tmpl = "SELECT count(u32) AS cu, count(s) AS cs FROM '{s}'",
+                            .want = "{\"cu\":200,\"cs\":200}\n",
+                        },
+                    }) |q| {
+                        const sql = try std.fmt.allocPrint(a, q.tmpl, .{out_path});
+                        defer a.free(sql);
+                        for ([_]@import("choose.zig").Settings{
+                            .{ .workers = 1 },
+                            .{ .workers = 1, .trust_stats = true },
+                            .{ .workers = 1, .scan_all = true },
+                        }) |settings| {
+                            const got = try runJsonlWith(a, sql, settings);
+                            defer a.free(got);
+                            try t.expectEqualStrings(q.want, got);
+                        }
+                    }
+                }
+                const check_s = try std.fmt.allocPrint(a, "SELECT s FROM '{s}' WHERE id = 5", .{upd_s});
+                defer a.free(check_s);
+                const got_s = try runJsonlWith(a, check_s, .{ .workers = 1 });
+                defer a.free(got_s);
+                try t.expectEqualStrings("{\"s\":\"q\"}\n", got_s);
+                const check_u = try std.fmt.allocPrint(a, "SELECT u32 FROM '{s}' WHERE id = 5", .{upd_u});
+                defer a.free(check_u);
+                const got_u = try runJsonlWith(a, check_u, .{ .workers = 1 });
+                defer a.free(got_u);
+                try t.expectEqualStrings("{\"u32\":7}\n", got_u);
+            }
+        }
+
         if (runFlags.jsonlOut(a, .{
             .inputs = &.{dir ++ "dba_expand.parquet"},
             .aggregate = "count(*) AS n",

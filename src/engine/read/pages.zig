@@ -7,6 +7,7 @@ const Segment = @import("cuts.zig").Segment;
 const schema = @import("../../core/schema.zig");
 const thrift = @import("../../core/thrift.zig");
 const stats = @import("../../core/parquet/statistics.zig");
+const writer_stats = @import("../../core/parquet/writer_statistics.zig");
 const A = std.mem.Allocator;
 
 /// The rows from `from` up to `to`.
@@ -116,11 +117,12 @@ fn ofColumn(
         return it;
     const rows = try indexOf(schema.OffsetIndex, a, file, chunk.offset_index_offset, chunk.offset_index_length) orelse
         return it;
-    const element = g.meta.storedSchema(cm.leaf);
+    const element = g.meta.storedSchema(cm.leaf) orelse return it;
     const levels = g.meta.storedLevels(cm.leaf) orelse return it;
     if (levels.max_rep > 0) return it;
-    if (!stats.pageIndexWriterUsable(&values, cm, element, g.meta.created_by)) return it;
+    if (!stats.pageIndexWriterUsable(&values, cm, element, g.meta)) return it;
     if (!stats.pageIndexIsPlausible(&values, &rows, cm, element, levels, g.rg.num_rows, .corroborated)) return it;
+    const pol = writer_stats.policy(g.meta.created_by, cm.type, element, writer_stats.chunkContext(cm, g.meta));
 
     // Row groups of one page each, with nothing in them but this column.
     const all = try a.alloc(schema.ColumnChunk, id.index() + 1);
@@ -145,7 +147,15 @@ fn ofColumn(
             // The format lets a writer shorten these, and it doesn't say where one did.
             .is_min_value_exact = false,
             .is_max_value_exact = false,
-            .null_count = if (nothing) page.num_rows else if (values.null_counts) |each| each.items[i] else null,
+            .null_count = blk: {
+                const raw_nc: ?i64 = if (nothing)
+                    page.num_rows
+                else if (values.null_counts) |each|
+                    each.items[i]
+                else
+                    null;
+                break :blk if (pol.acceptsNullCount(raw_nc)) raw_nc else null;
+            },
             .nan_count = if (whole.nan_count == 0) 0 else if (values.nan_counts) |each| each.items[i] else null,
         };
         const small: Segment = .{ .n = 0, .rows = to - from, .footer = .{ .meta = g.meta, .rg = &page } };

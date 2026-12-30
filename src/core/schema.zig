@@ -1077,8 +1077,23 @@ pub const Statistics = struct {
 
     pub const TypedBounds = struct { min: []const u8, max: []const u8 };
 
-    /// Clear all min/max bound fields and exactness flags while keeping counts.
-    pub fn stripBounds(self: *Statistics) void {
+    /// Whether `null_count` contradicts this record's bounds or chunk value count: negative, above `num_values`,
+    /// or claiming every value is null while a bound pair proves a non-null value exists.
+    pub fn nullCountContradicted(self: Statistics, num_values: i64) bool {
+        const nc = self.null_count orelse return false;
+        if (nc < 0 or nc > num_values) return true;
+        const has_bounds = (self.min_value != null and self.max_value != null) or
+            (self.min != null and self.max != null);
+        return num_values > 0 and nc == num_values and has_bounds;
+    }
+
+    /// Clear all min/max bound fields and exactness flags. When `num_values` is given and `null_count` contradicted
+    /// the bounds being removed (or `num_values`), drop `null_count` too so removing bounds never turns a refuted
+    /// all-null count into an uncontradicted one.
+    pub fn stripBounds(self: *Statistics, num_values: ?i64) void {
+        if (num_values) |n| if (self.nullCountContradicted(n)) {
+            self.null_count = null;
+        };
         self.min = null;
         self.max = null;
         self.min_value = null;
@@ -1924,7 +1939,7 @@ pub fn finalizeOutputClaims(
             if (zpq_writer) dropForeignDeprecatedBounds(chunk);
             if (drop_bounds) {
                 if (chunk.meta_data) |*cm| {
-                    if (cm.statistics) |*st| st.stripBounds();
+                    if (cm.statistics) |*st| st.stripBounds(cm.num_values);
                 }
                 chunk.column_index_out = &.{};
             }
@@ -1958,6 +1973,8 @@ pub const FileMetaData = struct {
     schema: std.ArrayList(SchemaElement),
     num_rows: i64,
     created_by: ?[]const u8,
+    /// `original.created.by` from `key_values` when a rewrite tool stamped its own `created_by` over copied chunks.
+    original_created_by: ?[]const u8 = null,
     row_groups: std.ArrayList(RowGroup),
     /// Per leaf, the `ColumnOrder` union member the writer declared (0 = an empty union). Null when the footer has no
     /// column_orders. Written from `outputColumnOrdersForSchema`.
@@ -2076,13 +2093,20 @@ pub const FileMetaData = struct {
         // Modern files need no provenance walk. Older/unknown versions of known writers classify each chunk
         // through one leaf walk, before the lookup index exists (never a schema walk per chunk on wide files).
         const writers = @import("parquet/writer_statistics.zig");
-        if (writers.policy(meta.created_by, .BYTE_ARRAY, null) != .trust) {
+        meta.original_created_by = writers.originalCreatedBy(meta.key_values);
+        if (writers.mayRestrict(meta.created_by) or writers.mayRestrict(meta.original_created_by)) {
             var leaves = LeafIterator.init(meta.schema.items);
             while (leaves.next()) |leaf| {
                 for (meta.row_groups.items) |*rg| {
                     if (leaf.index >= rg.columns.items.len) continue;
-                    if (rg.columns.items[leaf.index].meta_data) |*cm|
-                        cm.writer_stats = writers.policy(meta.created_by, cm.type, .{ .element = leaf.element.* });
+                    if (rg.columns.items[leaf.index].meta_data) |*cm| {
+                        cm.writer_stats = writers.policy(
+                            meta.created_by,
+                            cm.type,
+                            .{ .element = leaf.element.* },
+                            writers.chunkContext(cm.*, &meta),
+                        );
+                    }
                 }
             }
         }

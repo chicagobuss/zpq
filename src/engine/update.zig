@@ -11,6 +11,7 @@ const schema = @import("../core/schema.zig");
 const thrift = @import("../core/thrift.zig");
 const metadata = @import("../core/parquet/metadata.zig");
 const statistics = @import("../core/parquet/statistics.zig");
+const writer_statistics = @import("../core/parquet/writer_statistics.zig");
 const decimal_mod = @import("../core/parquet/decimal.zig");
 const bloom = @import("../core/parquet/bloom.zig");
 const lp = @import("liteparser_c");
@@ -641,8 +642,9 @@ fn editChunk(
     };
     const elem_ptr = try a.create(schema.SchemaElement);
     elem_ptr.* = elem;
+    const pol = fastpath.writerPolicy(c, meta);
     const bounds_ok = elem.boundOrder().hasOrder() and statistics.boundsReadable(rg, as.col, meta) and
-        fastpath.writerPolicy(c, meta) == .trust;
+        pol.bounds == .trust and pol.exact;
     const chunk: page_edit.Chunk = .{
         .elem = elem_ptr,
         .levels = meta.storedLevels(cm.leaf) orelse return error.BadMetadata,
@@ -879,8 +881,8 @@ fn entriesInPlace(
             const raw = entry.raw orelse return null;
             const bytes = switch (entry.kind) {
                 .column_index => blk: {
-                    if (sourceBytes(file, c.offset_index_offset, c.offset_index_length) == null) return null;
-                    break :blk (try patchColumnIndex(a, raw, meta, rg, e)) orelse return null;
+                    const oi_raw = sourceBytes(file, c.offset_index_offset, c.offset_index_length) orelse return null;
+                    break :blk (try patchColumnIndex(a, raw, oi_raw, meta, rg, e)) orelse return null;
                 },
                 .offset_index => try patchOffsetIndex(a, raw, e, layout),
                 .bloom => blk: {
@@ -942,9 +944,12 @@ fn placeIndexesAndFilters(
     for (0..cols) |ci| for (rgs, 0..) |rg, ri| {
         if (ci >= rg.columns.items.len) continue;
         const c = rg.columns.items[ci];
-        if (sourceBytes(file, c.offset_index_offset, c.offset_index_length) == null) continue;
+        const oi_raw = sourceBytes(file, c.offset_index_offset, c.offset_index_length) orelse continue;
         const raw = sourceBytes(file, c.column_index_offset, c.column_index_length) orelse continue;
-        const bytes = if (editOf(edits, ri, ci)) |e| (try patchColumnIndex(a, raw, meta, &rg, e)) orelse continue else raw;
+        const bytes = if (editOf(edits, ri, ci)) |e|
+            (try patchColumnIndex(a, raw, oi_raw, meta, &rg, e)) orelse continue
+        else
+            raw;
         placed.column_index[ri][ci] = .{ .offset = @intCast(out.pos()), .length = @intCast(bytes.len) };
         try out.write(bytes);
     };
@@ -1074,17 +1079,25 @@ fn readI64s(a: std.mem.Allocator, raw: []const u8) ![]i64 {
 
 /// An edited chunk's ColumnIndex: its edited pages' entries from their new statistics, the boundary order kept only
 /// where it still holds, and the definition-level histograms moved by the edit.
-fn patchColumnIndex(a: std.mem.Allocator, raw: []const u8, meta: *const schema.FileMetaData, rg: *const schema.RowGroup, e: *const ChunkEdit) !?[]const u8 {
+fn patchColumnIndex(
+    a: std.mem.Allocator,
+    raw: []const u8,
+    oi_raw: []const u8,
+    meta: *const schema.FileMetaData,
+    rg: *const schema.RowGroup,
+    e: *const ChunkEdit,
+) !?[]const u8 {
     const c = rg.columns.items[e.col];
     const cm = c.meta_data.?;
     const elem = meta.storedSchema(cm.leaf) orelse return null;
+    const levels = meta.storedLevels(cm.leaf) orelse return null;
     if (c.offset_index_offset == null or c.offset_index_length == null) return null;
     if (!elem.element.boundOrder().hasOrder() or !statistics.boundsReadable(rg, e.col, meta)) return null;
-    if (fastpath.writerPolicy(&c, meta) != .trust or !statistics.indexBoundsFit(raw, cm.type, elem)) return null;
-    var r = thrift.Reader.init(raw);
+    if (!fastpath.writerPolicy(&c, meta).isTrust()) return null;
     // An index whose entries are not one per page cannot be moved with the edit, and kept as it was it could prune the
     // new value away: the caller drops it.
-    var ci = schema.ColumnIndex.read(a, &r) catch return null;
+    var ci = (try statistics.validColumnIndex(a, raw, .{ .bytes = oi_raw }, cm, elem, levels, rg.num_rows)) orelse
+        return null;
     const n = e.pages.len;
     if (ci.null_pages.items.len != n or ci.min_values.items.len != n or ci.max_values.items.len != n) return null;
     for (e.pages, 0..) |p, k| if (p) |ed| {
@@ -1283,10 +1296,17 @@ fn patchColumnMeta(
     const cm = rg.columns.items[ci].meta_data.?;
     if (cm.statistics) |st| {
         const elem = meta.storedSchema(cm.leaf);
-        const bounds_ok = if (elem) |el| el.element.boundOrder().hasOrder() and statistics.boundsReadable(rg, ci, meta) and
-            fastpath.writerPolicy(&rg.columns.items[ci], meta) == .trust else false;
+        const pol = fastpath.writerPolicy(&rg.columns.items[ci], meta);
+        const bounds_ok = if (elem) |el| el.element.boundOrder().hasOrder() and
+            statistics.boundsReadable(rg, ci, meta) and pol.bounds == .trust and pol.exact else false;
+        const null_ok = writer_statistics.policy(
+            meta.created_by,
+            cm.type,
+            elem,
+            writer_statistics.chunkContext(cm, meta),
+        ).acceptsNullCount(st.null_count);
         var w = thrift.Writer.init(a);
-        const new = chunkStats(st, cm.type, elem, e, bounds_ok, cm.num_values);
+        const new = chunkStats(st, cm.type, elem, e, bounds_ok, null_ok, cm.num_values);
         try new.write(&w);
         try b.putStruct(12, w.bytes());
     }
@@ -1308,13 +1328,19 @@ fn chunkStats(
     elem: ?schema.StoredElement,
     e: *const ChunkEdit,
     bounds_ok: bool,
+    null_ok: bool,
     num_values: i64,
 ) schema.Statistics {
     var out = st;
     out.min = null;
     out.max = null;
     out.distinct_count = null;
-    if (out.null_count) |nc| out.null_count = nc + e.null_delta;
+    if (!null_ok or st.nullCountContradicted(num_values)) {
+        out.null_count = null;
+    } else if (out.null_count) |nc| {
+        const next = std.math.add(i64, nc, e.null_delta) catch -1;
+        out.null_count = if (next >= 0 and next <= num_values) next else null;
+    }
     if (physical == .FLOAT or physical == .DOUBLE) {
         if (out.nan_count) |nc| {
             const next = std.math.add(i64, nc, e.nan_delta) catch -1;
@@ -1326,7 +1352,7 @@ fn chunkStats(
         }
     }
     if (!bounds_ok) {
-        out.stripBounds();
+        out.stripBounds(null);
         return out;
     }
     var min_moved = false;

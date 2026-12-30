@@ -15,18 +15,26 @@ fn policyFile(path: [:0]const u8, buf: []u8) ?[]const u8 {
     return if (n == buf.len) null else buf[0..n];
 }
 
+/// Active mode from `/sys/kernel/mm/transparent_hugepage/defrag`, or `"madvise"` when it can't be read (as in an AWS
+/// Lambda sandbox without `/sys`, where `/proc/buddyinfo` still guards against synchronous compaction).
+fn defragMode(modes: ?[]const u8) ?[]const u8 {
+    const text = modes orelse return "madvise";
+    const start = (std.mem.indexOfScalar(u8, text, '[') orelse return null) + 1;
+    const end = std.mem.indexOfScalarPos(u8, text, start, ']') orelse return null;
+    return text[start..end];
+}
+
 /// Whether to advise blocks totalling `bytes` for huge pages: the host's THP policy, and free huge blocks that cover
 /// them, sampled now. A host without them compacts synchronously on the first touches (374 stalls and 1.85 s of
-/// system time in one measured run).
+/// system time in one measured run). When the sysfs defrag file can't be read (as in AWS Lambda), assume `"madvise"`
+/// so `/proc/buddyinfo` still gates the advice.
 pub fn worthAdvising(bytes: u64) bool {
     if (builtin.target.os.tag != .linux) return false;
     var mode_buf: [512]u8 = undefined;
-    const modes = policyFile("/sys/kernel/mm/transparent_hugepage/defrag", &mode_buf) orelse return false;
-    const start = (std.mem.indexOfScalar(u8, modes, '[') orelse return false) + 1;
-    const end = std.mem.indexOfScalarPos(u8, modes, start, ']') orelse return false;
+    const mode = defragMode(policyFile("/sys/kernel/mm/transparent_hugepage/defrag", &mode_buf)) orelse return false;
     var buddy_buf: [16 << 10]u8 = undefined;
     const buddy = policyFile("/proc/buddyinfo", &buddy_buf) orelse return false;
-    return adviceFor(modes[start..end], buddy, bytes);
+    return adviceFor(mode, buddy, bytes);
 }
 
 /// `needed` bytes of free huge-capable blocks are enough to back the advised blocks without compacting.
@@ -103,6 +111,11 @@ test "THP advice avoids synchronous compaction without enough free huge blocks" 
     }
     for ([_][]const u8{ "defer", "never" }) |mode| try std.testing.expect(adviceFor(mode, scarce, 8 << 30));
     try std.testing.expect(!adviceFor("unknown", plenty, 8 << 30));
+    try std.testing.expectEqualStrings("madvise", defragMode(null).?);
+    try std.testing.expectEqualStrings("defer+madvise", defragMode("always defer [defer+madvise] madvise never\n").?);
+    try std.testing.expectEqual(@as(?[]const u8, null), defragMode("malformed"));
+    try std.testing.expect(!adviceFor(defragMode(null).?, scarce, 8 << 30));
+    try std.testing.expect(adviceFor(defragMode(null).?, plenty, 8 << 30));
 }
 
 test "THP advice ignores x86_64 zone DMA free blocks" {

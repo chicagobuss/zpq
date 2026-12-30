@@ -94,8 +94,8 @@ so is one of these if the footers leave anything open:
 
 `--trust-stats` also reads a float chunk's missing `nan_count` as zero, and skips by its bounds as if it held no NaN.
 PyArrow 25, for one, doesn't write that count. NaN lies above every number, so `x > 5`, `x >= 5` and `NOT (x < 5)` can
-then leave out rows with NaN. So can `ORDER BY x DESC LIMIT n`, also after a join, a GROUP BY or a DISTINCT. `max` and
-`sum` don't rely on a missing count: they read the column.
+then leave out rows with NaN. So can `ORDER BY x DESC LIMIT n`, also after a join, a GROUP BY or a DISTINCT. `max`,
+`sum`, and `WHERE isnan(x)` don't rely on a missing count: they read the column (unless `nan_count` is explicitly zero).
 
 `--trust-stats` trades correctness on files with bad statistics for speed, per query. `--scan-all` takes no part of an
 answer from statistics: row-group pruning is off and every filter is evaluated on decoded values (`count(*)` still comes

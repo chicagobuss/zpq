@@ -2439,10 +2439,10 @@ test "plan: what is said about an expression is what is wrong with it" {
     for ([_]struct { []const u8, anyerror, []const u8 }{
         .{ "SELECT yeer(a) FROM t", error.UnknownFunction, "zpq has no function yeer" },
         .{ "SELECT a FROM t WHERE abs(yeer(a)) > 1", error.UnknownFunction, "zpq has no function yeer" },
-        .{ "SELECT a FROM t WHERE isnan(d)", error.UnknownFunction, "zpq has no function isnan" },
+        .{ "SELECT a FROM t WHERE isinf(d)", error.UnknownFunction, "zpq has no function isinf" },
         .{ "SELECT a FROM t WHERE foo(d)", error.UnknownFunction, "zpq has no function foo" },
-        .{ "SELECT sum(CASE WHEN isnan(d) THEN 1 ELSE 0 END) AS n FROM t", error.UnknownFunction, "zpq has no function isnan" },
-        .{ "SELECT cosine_similarity([1.0,2.0],[2.0,1.0]) AS x FROM t", error.UnknownFunction, "zpq has no function cosine_similarity" },
+        .{ "SELECT sum(CASE WHEN isinf(d) THEN 1 ELSE 0 END) AS n FROM t", error.UnknownFunction, "zpq has no function isinf" },
+        .{ "SELECT jaccard_similarity([1.0,2.0],[2.0,1.0]) AS x FROM t", error.UnknownFunction, "zpq has no function jaccard_similarity" },
         .{ "SELECT row_number() FROM t", error.WindowNotSupported, "row_number is a window function and needs OVER (...)" },
         .{ "SELECT lag(a) FROM t", error.WindowNotSupported, "lag is a window function and needs OVER (...)" },
         .{ "SELECT sum(yeer(a)) AS s FROM t", error.UnknownFunction, "zpq has no function yeer" },
@@ -8220,7 +8220,7 @@ test "plan: reused window expressions are hoisted before window so unused inputs
         },
     }) |case| try expectWindows(case[0], case[1]);
 
-    // 2. Inline QUALIFY cosine_distance drops both embedding columns from window.kept and computes distance once.
+    // 2. Inline QUALIFY cosine_distance and cosine_similarity DESC drop both embedding columns from window.kept and compute once.
     const Vecs = struct {
         fn describe(_: ?*anyopaque, _: std.mem.Allocator, _: []const u8) !c.Source {
             return .{ .name = "vecs", .versions = &.{"1"}, .replayable = true, .schema = &.{
@@ -8229,12 +8229,22 @@ test "plan: reused window expressions are hoisted before window so unused inputs
             } };
         }
     };
-    {
+    for ([_][2][]const u8{
+        .{
+            "cosine_distance",
+            "SELECT q.id, d.id AS did, cosine_distance(q.emb, d.emb) AS dist " ++
+                "FROM vecs q CROSS JOIN vecs d " ++
+                "QUALIFY row_number() OVER (PARTITION BY q.id ORDER BY cosine_distance(q.emb, d.emb)) <= 2",
+        },
+        .{
+            "cosine_similarity",
+            "SELECT q.id, d.id AS did, cosine_similarity(q.emb, d.emb) AS sim " ++
+                "FROM vecs q CROSS JOIN vecs d " ++
+                "QUALIFY row_number() OVER (PARTITION BY q.id ORDER BY cosine_similarity(q.emb, d.emb) DESC) <= 2",
+        },
+    }) |case| {
         var programs: Programs = .{ .arena = a, .parse = parse };
-        const sql = "SELECT q.id, d.id AS did, cosine_distance(q.emb, d.emb) AS dist " ++
-            "FROM vecs q CROSS JOIN vecs d " ++
-            "QUALIFY row_number() OVER (PARTITION BY q.id ORDER BY cosine_distance(q.emb, d.emb)) <= 2";
-        const bound = try bind.bind(a, &programs, .{ .describe = Vecs.describe }, sql, .{});
+        const bound = try bind.bind(a, &programs, .{ .describe = Vecs.describe }, case[1], .{});
         var saw_window = false;
         var dist_progs: usize = 0;
         for (bound.relations) |rel| switch (rel.does) {
@@ -8244,7 +8254,7 @@ test "plan: reused window expressions are hoisted before window so unused inputs
             },
             .rows => |rp| if (rp.project) |proj| for (proj) |pid| {
                 if (programs.of(pid).does == .value and
-                    std.mem.indexOf(u8, programs.of(pid).field.name, "cosine_distance") != null)
+                    std.mem.indexOf(u8, programs.of(pid).field.name, case[0]) != null)
                 {
                     dist_progs += 1;
                 }
@@ -8334,4 +8344,61 @@ test "plan: reused window expressions are hoisted before window so unused inputs
         var programs: Programs = .{ .arena = a, .parse = parse };
         try t.expectError(case[1], bind.bind(a, &programs, .{ .describe = Flt.describe }, case[0], .{}));
     }
+}
+
+test "plan: cosine_similarity DESC LIMIT uses the same late-reading plan as cosine_distance LIMIT, and isnan cuts safely" {
+    const joins_mod = @import("meaning/joins.zig");
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+    defer lp.arena_destroy(parse);
+
+    const Emb = struct {
+        fn describe(_: ?*anyopaque, _: std.mem.Allocator, _: []const u8) !c.Source {
+            return .{
+                .name = "emb",
+                .versions = &.{"1"},
+                .replayable = true,
+                .facts = .{
+                    .rows = 100_000,
+                    .segments = 4,
+                    .unpacked = &.{ 800_000, 12_000_000, 64_000_000 },
+                },
+                .schema = &.{
+                    .{ .name = "id", .meaning = .int64 },
+                    .{ .name = "body", .meaning = .text, .nullable = true },
+                    .{ .name = "v", .meaning = .{ .float_list = .f32 }, .nullable = true },
+                },
+            };
+        }
+    };
+    const queries = [_][]const u8{
+        "SELECT id, body, cosine_distance(v, [0.1, 0.2, 0.3]) AS score FROM emb ORDER BY score LIMIT 10",
+        "SELECT id, body, cosine_similarity(v, [0.1, 0.2, 0.3]) AS score FROM emb ORDER BY score DESC LIMIT 10",
+    };
+    var plans: [2][]const u8 = undefined;
+    for (queries, &plans) |sql, *dst| {
+        var programs: Programs = .{ .arena = a, .parse = parse };
+        const raw = try bind.bind(a, &programs, .{ .describe = Emb.describe }, sql, .{});
+        const bound = try joins_mod.ordered(a, &programs, raw);
+        var out: std.Io.Writer.Allocating = .init(a);
+        const explain: Explain = .{ .out = &out.writer, .programs = &programs };
+        try explain.planned(try choose.choose(a, &bound, &programs, .{}));
+        dst.* = out.written();
+    }
+    // Plans differ only in the function name and asc/desc direction; late-reading of `body` is identical.
+    try t.expect(std.mem.indexOf(u8, plans[0], "rows only as found in [") != null);
+    try t.expect(std.mem.indexOf(u8, plans[1], "rows only as found in [") != null);
+    const norm0 = try std.mem.replaceOwned(u8, a, plans[0], "cosine_distance", "F");
+    const norm1a = try std.mem.replaceOwned(u8, a, plans[1], "cosine_similarity", "F");
+    const norm1 = try std.mem.replaceOwned(u8, a, norm1a, " desc ", " asc ");
+    try t.expectEqualStrings(norm0, norm1);
+
+    // WHERE isnan(d) cuts with d = nan; WHERE NOT isnan(d) keeps non-null rows without bypassing the filter.
+    const pos = try explained(a, parse, "SELECT a FROM t WHERE isnan(d)", .{});
+    try t.expect(std.mem.indexOf(u8, pos, "d = nan") != null);
+    const neg = try explained(a, parse, "SELECT a FROM t WHERE NOT isnan(d)", .{});
+    try t.expect(std.mem.indexOf(u8, neg, "d is not null") != null);
+    try t.expect(std.mem.indexOf(u8, neg, "the filter asks no more than this") == null);
 }

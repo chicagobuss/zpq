@@ -135,6 +135,8 @@ test "engine read: a row group is passed over once it is seen that no NaN is in 
         .{ .where = "d > 2000", .spared = 1 },
         .{ .where = "d >= 2000 AND d IS NOT NULL", .spared = 1 },
         .{ .where = "d > 9000", .spared = 2 },
+        .{ .where = "isnan(d)", .spared = 2 },
+        .{ .where = "NOT isnan(d)", .spared = 0 },
         // Here the footer is enough.
         .{ .where = "d < -1", .spared = 0 },
         .{ .where = "d < 2000", .spared = 0 },
@@ -238,6 +240,8 @@ test "engine read: of a remote row group that only a NaN can save the filter's c
         .{ .where = "d > 2000", .first = 2 * third, .spared = third },
         .{ .where = "d >= 2000 AND v > 0", .first = 2 * third, .spared = third },
         .{ .where = "d > 9000", .first = groups, .spared = 2 * third },
+        .{ .where = "isnan(d)", .first = groups, .spared = 2 * third },
+        .{ .where = "NOT isnan(d)", .first = 0, .spared = 0 },
         // Here the footer is enough, or it leaves rows whatever is in them.
         .{ .where = "d < -1", .first = 0, .spared = 0 },
         .{ .where = "d < 2000", .first = 0, .spared = 0 },

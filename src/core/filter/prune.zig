@@ -264,7 +264,8 @@ fn pruneNumeric(
     const min_v = readNumericBound(T, b.min, f16_col) orelse return .keep;
     const max_v = readNumericBound(T, b.max, f16_col) orelse return .keep;
 
-    const nan_free = nanFree(&rg.columns.items[col_idx], leaf.trust_missing_nan_count);
+    const seeking_nan = if (comptime @typeInfo(T) == .float) std.math.isNan(value) else false;
+    const nan_free = nanFree(&rg.columns.items[col_idx], leaf.trust_missing_nan_count, seeking_nan);
     if (!encoded.rangeIntersectsValues(T, op, min_v, max_v, value, nan_free)) return .skip;
     // The positive assertion reads only the bounds `comparisonProof` vouches for, never the deprecated pair.
     if (comparisonProof(rg, st, col_idx, file_meta)) |p| {
@@ -274,13 +275,14 @@ fn pruneNumeric(
     return .keep;
 }
 
-/// Whether a chunk is known to hold no NaN: a nan_count of zero, `nan_free` (a probe of its values, or a missing count
-/// under `--trust-stats`), or, with `trust_nan`, no count at all. Float bounds leave NaN out, so without one a NaN row
-/// may pass a comparison no bound does (see `encoded.rangeIntersectsValues`).
-fn nanFree(chunk: *const schema.ColumnChunk, trust_nan: bool) bool {
+/// Whether a chunk is known to hold no NaN: a nan_count of zero, `nan_free` (a probe of its values), or—except when
+/// seeking NaN itself (`WHERE isnan(x)` / `= nan`)—a missing count under `--trust-stats` (`nan_assumed` / `trust_nan`).
+/// Float bounds leave NaN out, so without one a NaN row may pass a comparison no bound does (`encoded.rangeIntersectsValues`).
+fn nanFree(chunk: *const schema.ColumnChunk, trust_nan: bool, seeking_nan: bool) bool {
     if (chunk.nan_free) return true;
+    if (!seeking_nan and chunk.nan_assumed) return true;
     const stats = (chunk.meta_data orelse return false).statistics orelse return false;
-    const missing: ?i64 = if (trust_nan) 0 else null;
+    const missing: ?i64 = if (trust_nan and !seeking_nan) 0 else null;
     return (stats.nan_count orelse missing) == 0;
 }
 
@@ -683,8 +685,10 @@ test "--trust-stats reads a float chunk's missing NaN count as zero, never a cou
     const gt5: ast.Filter = .{ .double = .{ .col_idx = 0, .op = .GtEq, .value = 5, .trust_missing_nan_count = true } };
     try testing.expect(unknown_nan.decide(plain) != .skip);
     try testing.expectEqual(Decision.skip, unknown_nan.decide(gt5));
-    // A count the file does give is never overridden.
+    // A count the file does give is never overridden, and seeking NaN itself never skips on a missing count.
     try testing.expect(some_nan.decide(gt5) != .skip);
+    const eq_nan: ast.Filter = .{ .double = .{ .col_idx = 0, .op = .Eq, .value = std.math.nan(f64), .trust_missing_nan_count = true } };
+    try testing.expect(unknown_nan.decide(eq_nan) != .skip);
 }
 
 test "float pruning reads bounds under IEEE_754_TOTAL_ORDER" {

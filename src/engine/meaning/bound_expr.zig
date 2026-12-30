@@ -715,6 +715,9 @@ noinline fn bindCall(ctx: BindCtx, call: @FieldType(syntax.Expr, "call"), depth:
     if (std.ascii.eqlIgnoreCase(call.name, "sign")) {
         return bindNumericUnary(ctx, .sign, call.args, .none, depth);
     }
+    if (std.ascii.eqlIgnoreCase(call.name, "isnan")) {
+        return bindNumericUnary(ctx, .isnan, call.args, .none, depth);
+    }
     if (ast.MathFn.parse(call.name)) |mf| {
         if (mf.arity() == 1) {
             return bindNumericUnary(ctx, .math, call.args, .{ .math_fn = mf }, depth);
@@ -1558,12 +1561,13 @@ fn bindNumericUnary(
     const cm = child.meaning();
     if (func == .abs) {
         try rejectNonAggU64(child);
-    } else {
+    } else if (func != .isnan) {
         try rejectU64(cm);
     }
     if (cm == .null_only) {
         const null_m: c.Meaning = switch (func) {
             .sign => c.Meaning.int8,
+            .isnan => .boolean,
             .floor, .ceil, .sqrt, .math => c.Meaning.float64,
             else => return error.TypeMismatch,
         };

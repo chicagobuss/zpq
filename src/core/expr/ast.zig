@@ -321,6 +321,9 @@ pub const Func = enum {
     math,
     /// `sign(x)`: -1, 0 or 1 as DuckDB's TINYINT, 0 for NaN and the zeros.
     sign,
+    /// `isnan(x)`: a BOOLEAN, true for NaN of either sign on FLOAT/DOUBLE/FLOAT16, false for finite, infinite, integer
+    /// and DECIMAL values, NULL for NULL.
+    isnan,
     /// `trunc(x)`: toward zero. A DOUBLE gives a DOUBLE, a DECIMAL(p, s) DECIMAL(p, 0), an integer itself.
     trunc,
     /// `starts_with(s, 'x')`, `ends_with`, `contains` (and `prefix`, `suffix`), which `Call.str_test` names: a BOOLEAN of
@@ -367,19 +370,21 @@ pub const Func = enum {
     }
 };
 
-/// Supported vector distance functions and their SQL aliases (single source of truth).
+/// Supported vector distance and similarity functions and their SQL aliases (single source of truth).
 pub const Distance = enum(u8) {
     cosine,
+    cosine_similarity,
     euclidean,
     inner_product,
 
     pub const names = [_]struct { name: []const u8, metric: Distance }{
-        .{ .name = "cosine_distance", .metric = .cosine },           .{ .name = "list_cosine_distance", .metric = .cosine },
-        .{ .name = "array_cosine_distance", .metric = .cosine },     .{ .name = "euclidean_distance", .metric = .euclidean },
-        .{ .name = "list_distance", .metric = .euclidean },          .{ .name = "array_distance", .metric = .euclidean },
-        .{ .name = "inner_product", .metric = .inner_product },      .{ .name = "list_inner_product", .metric = .inner_product },
-        .{ .name = "array_inner_product", .metric = .inner_product }, .{ .name = "list_dot_product", .metric = .inner_product },
-        .{ .name = "array_dot_product", .metric = .inner_product },
+        .{ .name = "cosine_distance", .metric = .cosine },                   .{ .name = "list_cosine_distance", .metric = .cosine },
+        .{ .name = "array_cosine_distance", .metric = .cosine },             .{ .name = "cosine_similarity", .metric = .cosine_similarity },
+        .{ .name = "list_cosine_similarity", .metric = .cosine_similarity }, .{ .name = "array_cosine_similarity", .metric = .cosine_similarity },
+        .{ .name = "euclidean_distance", .metric = .euclidean },             .{ .name = "list_distance", .metric = .euclidean },
+        .{ .name = "array_distance", .metric = .euclidean },                 .{ .name = "inner_product", .metric = .inner_product },
+        .{ .name = "list_inner_product", .metric = .inner_product },         .{ .name = "array_inner_product", .metric = .inner_product },
+        .{ .name = "list_dot_product", .metric = .inner_product },           .{ .name = "array_dot_product", .metric = .inner_product },
     };
 
     pub fn parse(name: []const u8) ?Distance {

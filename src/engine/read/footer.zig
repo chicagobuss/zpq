@@ -504,9 +504,9 @@ pub const Kept = struct {
         var reader: thrift.Reader = .init(kept.entries[if (i == 0) 0 else kept.ends[i - 1]..kept.ends[i]]);
         schema.ColumnChunk.readInto(a, &reader, chunk) catch |err| return damaged(err);
         const cm = if (chunk.meta_data) |*cm| cm else return;
-        // Only for ruling rows out. Whoever answers with a bound goes by the count itself.
+        // Only for ruling rows out on finite bounds. Whoever answers with a bound or asks for NaN goes by the count itself.
         if (k.trusted) if (cm.statistics) |said| if (said.nan_count == null) {
-            chunk.nan_free = true;
+            chunk.nan_assumed = true;
         };
         const leaf = own.leaf_index.?.leaves.items[k.columns[i]];
         cm.leaf = .of(k.columns[i]);

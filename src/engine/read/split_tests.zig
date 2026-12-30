@@ -816,6 +816,10 @@ test "engine read: wide list under 32768 rows divides when uncompressed plain, n
         "SELECT id, cosine_distance(emb, (SELECT emb FROM $ WHERE id = 0)) AS d FROM $ ORDER BY d, id LIMIT 5",
         "plain.parquet",
     );
+    const sim_q = try folder.with(
+        "SELECT id, cosine_similarity(emb, (SELECT emb FROM $ WHERE id = 0)) AS s FROM $ ORDER BY s DESC, id LIMIT 5",
+        "plain.parquet",
+    );
     const raw_q = try folder.with(
         "SELECT id, emb FROM $ WHERE id IN (0, 255, 256, 512, 1023) ORDER BY id",
         "plain.parquet",
@@ -826,7 +830,7 @@ test "engine read: wide list under 32768 rows divides when uncompressed plain, n
         "snappy.parquet",
     );
     defer split.absent = false;
-    for ([_][]const u8{ list_q, raw_q }) |sql| {
+    for ([_][]const u8{ list_q, sim_q, raw_q }) |sql| {
         const want = try answer(a, sql, .{ .workers = 1 }, null);
         try t.expectEqual(null, want.failed);
         for ([_]bool{ false, true }) |abs| {

@@ -356,16 +356,15 @@ const windows = std.StaticStringMap(void).initComptime(.{
 });
 
 const known = std.StaticStringMap(void).initComptime(.{
-    .{"abs"},            .{"acos"},           .{"array_length"}, .{"ascii"},      .{"asin"},       .{"atan"},        .{"atan2"},     .{"cbrt"},      .{"ceil"},       .{"ceiling"},
-    .{"chr"},            .{"concat"},         .{"concat_ws"},  .{"contains"},   .{"cosh"},        .{"date_diff"}, .{"date_part"}, .{"date_trunc"}, .{"datediff"},
-    .{"datepart"},       .{"day"},            .{"dayname"},    .{"dayofmonth"}, .{"dayofweek"},   .{"dayofyear"}, .{"decode"},    .{"degrees"},    .{"ends_with"},
-    .{"epoch"},          .{"epoch_ms"},       .{"epoch_ns"},   .{"epoch_us"},   .{"floor"},       .{"greatest"},  .{"hour"},      .{"instr"},      .{"isodow"},
-    .{"last_day"},       .{"lcase"},          .{"least"},      .{"left"},       .{"len"},        .{"length"},      .{"lower"},     .{"lpad"},      .{"ltrim"},      .{"make_date"},
-    .{"minute"},         .{"mod"},            .{"month"},      .{"monthname"},  .{"nullif"},      .{"prefix"},    .{"quarter"},   .{"radians"},    .{"regexp_extract"},
-    .{"regexp_matches"}, .{"regexp_replace"}, .{"repeat"},     .{"replace"},    .{"right"},       .{"round"},     .{"rpad"},      .{"rtrim"},      .{"second"},
-    .{"sign"},           .{"sinh"},           .{"split_part"}, .{"sqrt"},       .{"starts_with"}, .{"strftime"},  .{"strlen"},    .{"strpos"},     .{"substr"},
-    .{"substring"},      .{"suffix"},         .{"tanh"},       .{"trim"},       .{"trunc"},       .{"ucase"},     .{"upper"},     .{"week"},       .{"weekofyear"},
-    .{"year"},
+    .{"abs"},         .{"acos"},      .{"array_length"}, .{"ascii"},      .{"asin"},      .{"atan"},      .{"atan2"},          .{"cbrt"},           .{"ceil"},           .{"ceiling"},
+    .{"chr"},         .{"concat"},    .{"concat_ws"},    .{"contains"},   .{"cosh"},      .{"date_diff"}, .{"date_part"},      .{"date_trunc"},     .{"datediff"},       .{"datepart"},
+    .{"day"},         .{"dayname"},   .{"dayofmonth"},   .{"dayofweek"},  .{"dayofyear"}, .{"decode"},    .{"degrees"},        .{"ends_with"},      .{"epoch"},          .{"epoch_ms"},
+    .{"epoch_ns"},    .{"epoch_us"},  .{"floor"},        .{"greatest"},   .{"hour"},      .{"instr"},     .{"isnan"},          .{"isodow"},         .{"last_day"},       .{"lcase"},
+    .{"least"},       .{"left"},      .{"len"},          .{"length"},     .{"lower"},     .{"lpad"},      .{"ltrim"},          .{"make_date"},      .{"minute"},         .{"mod"},
+    .{"month"},       .{"monthname"}, .{"nullif"},       .{"prefix"},     .{"quarter"},   .{"radians"},   .{"regexp_extract"}, .{"regexp_matches"}, .{"regexp_replace"}, .{"repeat"},
+    .{"replace"},     .{"right"},     .{"round"},        .{"rpad"},       .{"rtrim"},     .{"second"},    .{"sign"},           .{"sinh"},           .{"split_part"},     .{"sqrt"},
+    .{"starts_with"}, .{"strftime"},  .{"strlen"},       .{"strpos"},     .{"substr"},    .{"substring"}, .{"suffix"},         .{"tanh"},           .{"trim"},           .{"trunc"},
+    .{"ucase"},       .{"upper"},     .{"week"},         .{"weekofyear"}, .{"year"},
 });
 
 const Spelling = union(enum) {

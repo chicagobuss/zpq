@@ -364,9 +364,12 @@ exact nanoseconds for calendar date boundaries and conversion to microseconds. C
 (including IFNULL) return an exact nanosecond TIMESTAMP when choosing an INT96 value. The same type carries through
 grouping, CTEs, set operations, window value functions and Parquet output. Writing an INT64 nanosecond
 timestamp outside its range raises `Int96OutOfRange`. Direct comparisons, `min` and `max`
-retain the exact nanoseconds, including timestamps outside the INT64 nanosecond range. `floor`, `ceil`/`ceiling`, `sqrt` and
+retain the exact nanoseconds, including timestamps outside the INT64 nanosecond range. `floor`, `ceil`/`ceiling`, `sqrt`, `isnan` and
 `round(x [, n])` of a number (a DECIMAL floors and ceils to DECIMAL(p, 0) and rounds half away from zero, in the
 precision DuckDB gives it; an integer or a DOUBLE floors and ceils to a DOUBLE; `sqrt` is a DOUBLE and NaN below zero;
+`isnan(x)` returns BOOLEAN — true for either sign of NaN on FLOAT, DOUBLE and FLOAT16, false for finite, infinite,
+integer and DECIMAL values, NULL for NULL, refused on non-numeric types, usable anywhere an expression or condition
+works, and `WHERE isnan(x)` skips row groups only where NaN absence is proven;
 `n` is a constant, and an integer is not rounded to tens or up), `least` and `greatest` over numbers, text/BLOBs, or over dates and times of one type (NULLs skipped,
 NULL where all are, NaN above every number), `year`, `quarter`, `month`, `week`, `day`/`dayofmonth`, `hour`, `minute`,
 `second`, `dayofweek`, `isodow` and `dayofyear` of a date or timestamp (spellings of `date_part`; every part of an
@@ -461,7 +464,8 @@ use `date_part` in `--select`), `EXTRACT`, `POSITION`, `substring(x FROM ...)`, 
 `TRUE`/`FALSE`/`NULL` literals, and typed `DATE`/`TIMESTAMP`/`INTERVAL` literals.
 
 **Vectors.** Nearest-neighbor search over numeric `LIST` columns (`FLOAT`, `DOUBLE`, and `FLOAT16`) uses
-`cosine_distance` (aliases `list_cosine_distance`, `array_cosine_distance`), `euclidean_distance` (`list_distance`,
+`cosine_distance` (aliases `list_cosine_distance`, `array_cosine_distance`), `cosine_similarity`
+(`list_cosine_similarity`, `array_cosine_similarity`), `euclidean_distance` (`list_distance`,
 `array_distance`), and `inner_product` (`list_inner_product`, `array_inner_product`, `list_dot_product`,
 `array_dot_product`). The two forms needed most often are searching with a vector written out and searching by the ID
 of a row:
@@ -472,18 +476,26 @@ FROM 'embeddings.parquet' ORDER BY d LIMIT 10;
 
 SELECT id, cosine_distance(v, (SELECT v FROM 'embeddings.parquet' WHERE id = 5)) AS d
 FROM 'embeddings.parquet' WHERE id <> 5 ORDER BY d LIMIT 10;
+
+SELECT id, cosine_similarity(v, [0.1, 0.2, 0.3]) AS s
+FROM 'embeddings.parquet'
+WHERE NOT isnan(cosine_similarity(v, [0.1, 0.2, 0.3]))
+ORDER BY s DESC LIMIT 10;
 ```
 
 Check vector dimensions before searching with `len(v)`, `length(v)`, or `array_length(v)` (usable in `SELECT`, `WHERE`,
 and `GROUP BY`, returning `BIGINT`; NULL elements inside a list are counted, an empty list gives `0`, and a NULL list
-gives `NULL`). Distance functions always return `DOUBLE`, accumulated across 16 `f64` lanes and folded pairwise
-(8-4-2-1) so results are bit-identical across CPUs; identical finite nonzero vectors give exact `0` cosine distance.
+gives `NULL`). Distance and similarity functions always return `DOUBLE`, accumulated across 16 `f64` lanes and folded
+pairwise (8-4-2-1) so results are bit-identical across CPUs; identical finite nonzero vectors give exact `0` cosine
+distance and exact `1` cosine similarity, and `cosine_distance(a, b) = 1 - cosine_similarity(a, b)`.
 Because zpq computes in `DOUBLE` while DuckDB computes in `FLOAT` for `FLOAT` lists, a tight cutoff can let different
 rows through than DuckDB does, especially near zero (for example, `FLOAT` `[1, 0]` against `[1, 0.0001]` gives about
 `5e-9` in zpq and `0` in DuckDB). A NULL list returns `NULL`; a NULL element
 inside a list raises `ListNullElement`; unequal lengths raise `ListLengthMismatch` naming both lengths; empty lists
-give `NULL` for cosine and `0` for Euclidean and inner product; zero vectors give `NaN` for cosine and `0` for inner
-product; `NaN` propagates as `NaN`. Constant vectors may be written `[0.1, 0.2, 0.3]` (requiring an `AS` alias if
+give `NULL` for cosine distance and similarity and `0` for Euclidean and inner product; zero vectors give `NaN` for
+cosine distance and similarity and `0` for inner product; `NaN` propagates as `NaN`. Because `ORDER BY ... DESC` puts
+`NaN` first (as in DuckDB), `ORDER BY cosine_similarity(...) DESC` puts `NaN` and zero vectors first, while
+`ORDER BY cosine_distance(...)` puts them last; add `WHERE NOT isnan(cosine_similarity(...))` to drop them. Constant vectors may be written `[0.1, 0.2, 0.3]` (requiring an `AS` alias if
 selected bare) or quoted `'[0.1, 0.2, 0.3]'`, rounded once to the partner column's element type (`DOUBLE` when both
 arguments are literals); an invalid or out-of-range finite literal (`1e50` beside `FLOAT`, `1e5` beside `FLOAT16`)
 raises `InvalidVectorLiteral` (exit 2), while explicit `inf`, `-inf`, and `infinity` are accepted. Typed list casts

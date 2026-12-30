@@ -705,7 +705,35 @@ fn kept(arena: std.mem.Allocator, x: BoundExpr) !*const BoundExpr {
     return out;
 }
 
+fn boolConst(x: syntax.Expr) ?bool {
+    return switch (x) {
+        .bool_ => |b| b,
+        .number => |n| if (!n.floating and std.mem.eql(u8, n.token, "1"))
+            true
+        else if (!n.floating and std.mem.eql(u8, n.token, "0"))
+            false
+        else
+            null,
+        else => null,
+    };
+}
+
+/// Lower `isnan(float_col)` (and `= true/false`) to the existing `col = nan` / `col != nan` leaf so it reuses SIMD
+/// filter evaluation, sound NaN-aware row-group/page pruning, and remote/local NaN probing.
+fn isnanColumn(ctx: BindCtx, left: syntax.Expr, op: Operator, right: syntax.Expr) anyerror!?BoundFilter {
+    if (op != .Eq and op != .NotEq) return null;
+    const truth = boolConst(right) orelse return null;
+    if (left != .call or left.call.args.len != 1 or !std.ascii.eqlIgnoreCase(left.call.name, "isnan")) return null;
+    if (left.call.args[0].* != .column) return null;
+    const column = try Column.of(ctx, .{ .column = left.call.args[0].column });
+    if (column.meaning != .float) return null;
+    try checkFloatArithmetic(column.computed_float, false);
+    return try compareStored(ctx, column, if ((op == .Eq) == truth) .Eq else .NotEq, "nan");
+}
+
 fn compare(ctx: BindCtx, left: syntax.Expr, op: Operator, right: syntax.Expr, depth: u32) anyerror!BoundFilter {
+    if (try isnanColumn(ctx, left, op, right)) |f| return f;
+    if (try isnanColumn(ctx, right, op.mirror(), left)) |f| return f;
     const l = try side(ctx, left, depth);
     const r = try side(ctx, right, depth);
     // A bare NULL compares with everything.

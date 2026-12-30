@@ -554,6 +554,7 @@ test "partial: the best rows of a file's row groups, also if there are more work
         .{ "ci/fixtures/parquet/full_match.parquet", "SELECT * FROM $ WHERE n > 1500 ORDER BY n % 3 LIMIT 12" },
         .{ "ci/fixtures/parquet/struct_fields.parquet", "SELECT q.s, q.a FROM $ q ORDER BY q.x DESC LIMIT 7" },
         .{ lists, "SELECT id, cosine_distance(v, [1, 2, 0, 1]) AS d FROM $ ORDER BY d LIMIT 10" },
+        .{ lists, "SELECT id, cosine_similarity(v, [1, 2, 0, 1]) AS s FROM $ ORDER BY s DESC LIMIT 10" },
         .{ lists, "SELECT id, v, title FROM $ WHERE id % 4 <> 1 ORDER BY cosine_distance(v, [1, 2, 0, 1]) DESC NULLS FIRST LIMIT 20 OFFSET 2" },
     }) |case| {
         const file, const sql = case;

@@ -1407,6 +1407,9 @@ pub const ColumnChunk = struct {
     /// Runtime only, per query, never serialized: `filter/nanprobe.zig` read this FLOAT/DOUBLE chunk and found no NaN.
     /// Read by `filter/prune.zig` as a NaN count of zero.
     nan_free: bool = false,
+    /// Runtime only, per query, never serialized: `--trust-stats` took a missing `nan_count` as zero for finite bounds
+    /// (never when seeking NaN, as `WHERE isnan(x)`).
+    nan_assumed: bool = false,
     /// Runtime only, write side: the Bloom filter (header and bitset) an output chunk carries, copied from its source
     /// or built for it. `fastpath.placeFilters` writes it after the row groups and points fields 14/15 at it.
     bloom_out: []const u8 = &.{},

@@ -370,6 +370,7 @@ pub fn resolveFunc(name: []const u8) ?ast.Func {
     if (std.ascii.eqlIgnoreCase(name, "chr")) return .chr;
     if (std.ascii.eqlIgnoreCase(name, "repeat")) return .repeat;
     if (std.ascii.eqlIgnoreCase(name, "sign")) return .sign;
+    if (std.ascii.eqlIgnoreCase(name, "isnan")) return .isnan;
     if (std.ascii.eqlIgnoreCase(name, "trunc")) return .trunc;
     if (ast.MathFn.parse(name) != null) return .math;
     if (std.ascii.eqlIgnoreCase(name, "round")) return .round;

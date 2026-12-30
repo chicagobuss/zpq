@@ -11699,3 +11699,184 @@ test "engine types: FLOAT16 unioned with INTEGER or BIGINT compares as DOUBLE" {
         try t.expectEqualStrings("{\"x\":16777217}\n", try runJsonl(a, sql, 1));
     }
 }
+
+test "engine types: isnan across types, clauses, refusals, and FLOAT16 row-group pruning" {
+    const t = std.testing;
+    const footer_tools = @import("read/footer_tools.zig");
+    var tmp = @import("../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const pnan = std.math.nan(f64);
+    const nnan = -std.math.nan(f64);
+    const pinf = std.math.inf(f64);
+    const ninf = -std.math.inf(f64);
+    // 6 rows: finite, +nan, -nan, +inf, -inf, NULL (bit 5 cleared).
+    const valid: u64 = 0b011111;
+    const fields = [_]C.Field{
+        .{ .name = "id", .meaning = .int64, .nullable = false },
+        .{ .name = "f", .meaning = C.Meaning.float32, .nullable = true },
+        .{ .name = "d", .meaning = C.Meaning.float64, .nullable = true },
+        .{ .name = "h", .meaning = C.Meaning.float16, .nullable = true },
+        .{ .name = "i", .meaning = C.Meaning.int32, .nullable = true },
+        .{ .name = "u", .meaning = C.Meaning.uint64, .nullable = true },
+        .{ .name = "dec", .meaning = .{ .decimal = .{ .precision = 10, .scale = 2 } }, .nullable = true },
+        .{ .name = "s", .meaning = .text, .nullable = true },
+        .{ .name = "b", .meaning = .boolean, .nullable = true },
+        .{ .name = "dt", .meaning = .date, .nullable = true },
+    };
+    const ids = [_]i64{ 0, 1, 2, 3, 4, 5 };
+    const flts = [_]f64{ 1.5, pnan, nnan, pinf, ninf, 0.0 };
+    const ints = [_]i64{ 1, 2, 3, 4, 5, 0 };
+    const u64s = [_]i128{ 1, 2, 3, 4, 5, 0 };
+    const decs = [_]i64{ 150, 250, 350, 450, 550, 0 };
+    const strs = [_]C.Text{ "a", "nan", "-nan", "inf", "1.0", "" };
+    const bools = [_]bool{ true, false, true, false, true, false };
+    const dts = [_]i64{ 19000, 19001, 19002, 19003, 19004, 0 };
+    try writeParquetFile(a, tmp.dir, "isnan.parquet", &fields, .{
+        .len = 6,
+        .columns = &.{
+            .{ .data = .{ .int = &ids } },
+            .{ .data = .{ .double = &flts }, .valid = &.{valid} },
+            .{ .data = .{ .double = &flts }, .valid = &.{valid} },
+            .{ .data = .{ .double = &flts }, .valid = &.{valid} },
+            .{ .data = .{ .int = &ints }, .valid = &.{valid} },
+            .{ .data = .{ .wide = &u64s }, .valid = &.{valid} },
+            .{ .data = .{ .int = &decs }, .valid = &.{valid} },
+            .{ .data = .{ .bytes = &strs }, .valid = &.{valid} },
+            .{ .data = .{ .boolean = &bools }, .valid = &.{valid} },
+            .{ .data = .{ .int = &dts }, .valid = &.{valid} },
+        },
+    });
+    const path = try tmp.dir.realPathFileAlloc(futex_io, "isnan.parquet", a);
+
+    for ([_][2][]const u8{
+        // SELECT across FLOAT, DOUBLE, FLOAT16, INT, UBIGINT, DECIMAL, NULL literal.
+        .{
+            "SELECT id, isnan(f) AS nf, isnan(d) AS nd, isnan(h) AS nh, isnan(i) AS ni, " ++
+                "isnan(u) AS nu, isnan(dec) AS nc, isnan(NULL) AS nn FROM '$p' ORDER BY id",
+            "{\"id\":0,\"nf\":false,\"nd\":false,\"nh\":false,\"ni\":false,\"nu\":false,\"nc\":false,\"nn\":null}\n" ++
+                "{\"id\":1,\"nf\":true,\"nd\":true,\"nh\":true,\"ni\":false,\"nu\":false,\"nc\":false,\"nn\":null}\n" ++
+                "{\"id\":2,\"nf\":true,\"nd\":true,\"nh\":true,\"ni\":false,\"nu\":false,\"nc\":false,\"nn\":null}\n" ++
+                "{\"id\":3,\"nf\":false,\"nd\":false,\"nh\":false,\"ni\":false,\"nu\":false,\"nc\":false,\"nn\":null}\n" ++
+                "{\"id\":4,\"nf\":false,\"nd\":false,\"nh\":false,\"ni\":false,\"nu\":false,\"nc\":false,\"nn\":null}\n" ++
+                "{\"id\":5,\"nf\":null,\"nd\":null,\"nh\":null,\"ni\":null,\"nu\":null,\"nc\":null,\"nn\":null}\n",
+        },
+        // WHERE isnan / WHERE NOT isnan across FLOAT, DOUBLE, FLOAT16, INT, UBIGINT, DECIMAL.
+        .{ "SELECT id FROM '$p' WHERE isnan(f) ORDER BY id", "{\"id\":1}\n{\"id\":2}\n" },
+        .{ "SELECT id FROM '$p' WHERE isnan(d) ORDER BY id", "{\"id\":1}\n{\"id\":2}\n" },
+        .{ "SELECT id FROM '$p' WHERE isnan(h) ORDER BY id", "{\"id\":1}\n{\"id\":2}\n" },
+        .{ "SELECT id FROM '$p' WHERE NOT isnan(d) ORDER BY id", "{\"id\":0}\n{\"id\":3}\n{\"id\":4}\n" },
+        .{ "SELECT id FROM '$p' WHERE isnan(d) = false ORDER BY id", "{\"id\":0}\n{\"id\":3}\n{\"id\":4}\n" },
+        .{ "SELECT id FROM '$p' WHERE isnan(i) ORDER BY id", "" },
+        .{ "SELECT id FROM '$p' WHERE NOT isnan(i) ORDER BY id", "{\"id\":0}\n{\"id\":1}\n{\"id\":2}\n{\"id\":3}\n{\"id\":4}\n" },
+        .{ "SELECT id FROM '$p' WHERE NOT isnan(u) ORDER BY id", "{\"id\":0}\n{\"id\":1}\n{\"id\":2}\n{\"id\":3}\n{\"id\":4}\n" },
+        .{ "SELECT id FROM '$p' WHERE NOT isnan(dec) ORDER BY id", "{\"id\":0}\n{\"id\":1}\n{\"id\":2}\n{\"id\":3}\n{\"id\":4}\n" },
+        // CASE, aggregates, FILTER (WHERE ...), GROUP BY, HAVING, QUALIFY, and JOIN.
+        .{
+            "SELECT sum(CASE WHEN isnan(d) THEN 1 ELSE 0 END) AS n_case, " ++
+                "count(*) FILTER (WHERE isnan(f)) AS n_filt, " ++
+                "bool_or(isnan(h)) AS any_nan, bool_and(isnan(h)) AS all_nan FROM '$p'",
+            "{\"n_case\":2,\"n_filt\":2,\"any_nan\":true,\"all_nan\":false}\n",
+        },
+        .{
+            "SELECT isnan(d) AS k, count(*) AS n FROM '$p' GROUP BY isnan(d) ORDER BY k NULLS LAST",
+            "{\"k\":false,\"n\":3}\n{\"k\":true,\"n\":2}\n{\"k\":null,\"n\":1}\n",
+        },
+        .{
+            "SELECT id % 2 AS g FROM '$p' GROUP BY id % 2 HAVING isnan(avg(d)) ORDER BY g",
+            "{\"g\":0}\n{\"g\":1}\n",
+        },
+        .{
+            "SELECT id FROM '$p' QUALIFY row_number() OVER (ORDER BY id) <= 4 AND NOT isnan(d) ORDER BY id",
+            "{\"id\":0}\n{\"id\":3}\n",
+        },
+        .{
+            "SELECT a.id FROM '$p' a JOIN '$p' b ON a.id = b.id AND isnan(a.d) ORDER BY a.id",
+            "{\"id\":1}\n{\"id\":2}\n",
+        },
+        .{
+            "SELECT a.id, b.id AS bid FROM '$p' a JOIN '$p' b ON isnan(a.d) = isnan(b.h) " ++
+                "WHERE a.id = 1 AND b.id <= 2 ORDER BY b.id",
+            "{\"id\":1,\"bid\":1}\n{\"id\":1,\"bid\":2}\n",
+        },
+    }) |case| {
+        const sql = try std.mem.replaceOwned(u8, a, case[0], "$p", path);
+        errdefer std.debug.print("{s}\n", .{sql});
+        try t.expectEqualStrings(case[1], try runJsonl(a, sql, 2));
+    }
+
+    // Refused non-numeric types and bad arity (matching DuckDB 2.0.1).
+    for ([_]struct { sql: []const u8, err: anyerror }{
+        .{ .sql = "SELECT isnan(s) FROM '$p'", .err = error.TypeMismatch },
+        .{ .sql = "SELECT isnan('nan') FROM '$p'", .err = error.TypeMismatch },
+        .{ .sql = "SELECT isnan(b) FROM '$p'", .err = error.TypeMismatch },
+        .{ .sql = "SELECT isnan(dt) FROM '$p'", .err = error.TypeMismatch },
+        .{ .sql = "SELECT isnan(CAST(NULL AS VARCHAR)) FROM '$p'", .err = error.TypeMismatch },
+        .{ .sql = "SELECT id FROM '$p' WHERE isnan(s)", .err = error.TypeMismatch },
+        .{ .sql = "SELECT isnan(d, f) FROM '$p'", .err = error.WrongArity },
+        .{ .sql = "SELECT isnan() FROM '$p'", .err = error.WrongArity },
+    }) |bad| {
+        const sql = try std.mem.replaceOwned(u8, a, bad.sql, "$p", path);
+        try t.expectError(bad.err, runJsonl(a, sql, 1));
+    }
+
+    // FLOAT16 row-group pruning: missing nan_count with finite [min, max] must NOT skip a NaN row group,
+    // while nan_count = 0 skips on WHERE isnan(h) and all-NULL skips on both.
+    const h_fields = [_]C.Field{
+        .{ .name = "id", .meaning = .int64, .nullable = false },
+        .{ .name = "h", .meaning = C.Meaning.float16, .nullable = true },
+    };
+    const ps = try parquet_out.ParquetSink.init(a, &h_fields, null);
+    defer ps.deinit();
+    ps.options.cuts = .{ .rows = 2 };
+    const sink = ps.sink();
+    // RG 0: no NaN (nan_count = 0); RG 1: 3.0 and -nan (nan_count stripped to null); RG 2: all NULL.
+    try sink.write(sink.ctx, .{ .tile = .{ .len = 2, .columns = &.{
+        .{ .data = .{ .int = &.{ 10, 11 } } },
+        .{ .data = .{ .double = &.{ 1.0, 2.0 } }, .valid = &.{0b11} },
+    } } });
+    try sink.write(sink.ctx, .{ .tile = .{ .len = 2, .columns = &.{
+        .{ .data = .{ .int = &.{ 20, 21 } } },
+        .{ .data = .{ .double = &.{ 3.0, nnan } }, .valid = &.{0b11} },
+    } } });
+    try sink.write(sink.ctx, .{ .tile = .{ .len = 2, .columns = &.{
+        .{ .data = .{ .int = &.{ 30, 31 } } },
+        .{ .data = .{ .double = &.{ 0.0, 0.0 } }, .valid = &.{0b00} },
+    } } });
+    try sink.commit(sink.ctx);
+    var meta = try metadata.open(a, ps.committed);
+    try t.expectEqual(@as(usize, 3), meta.row_groups.items.len);
+    meta.row_groups.items[0].columns.items[1].meta_data.?.statistics.?.nan_count = 0;
+    meta.row_groups.items[1].columns.items[1].meta_data.?.statistics.?.nan_count = null;
+    const h_bytes = try footer_tools.refooted(a, ps.committed, "", &meta);
+    try tmp.dir.writeFile(futex_io, .{ .sub_path = "f16_rg.parquet", .data = h_bytes });
+    const h_path = try tmp.dir.realPathFileAlloc(futex_io, "f16_rg.parquet", a);
+
+    // WHERE isnan(h) skips RG 0 (nan_count = 0) and RG 2 (all-NULL), scans only RG 1 (2 rows), finds id = 21 (also with --trust-stats).
+    for ([_]bool{ false, true }) |trust_stats| {
+        var q: Query = undefined;
+        const sql = try std.fmt.allocPrint(a, "SELECT id FROM '{s}' WHERE isnan(h) ORDER BY id", .{h_path});
+        try q.init(t.allocator, sql, .{ .workers = 1, .trust_stats = trust_stats }, null, null);
+        defer q.deinit();
+        var out = std.Io.Writer.Allocating.init(a);
+        var js = jsonl.Sink.init(q.schema(), &out.writer, null);
+        const ran = try q.runInto(t.allocator, js.sink(), true);
+        try t.expectEqualStrings("{\"id\":21}\n", out.written());
+        try t.expectEqual(@as(u64, 2), ran.summary.rows_scanned);
+    }
+    // WHERE NOT isnan(h) skips only RG 2 (all-NULL), finds 10, 11, 20.
+    {
+        var q: Query = undefined;
+        const sql = try std.fmt.allocPrint(a, "SELECT id FROM '{s}' WHERE NOT isnan(h) ORDER BY id", .{h_path});
+        try q.init(t.allocator, sql, .{ .workers = 1 }, null, null);
+        defer q.deinit();
+        var out = std.Io.Writer.Allocating.init(a);
+        var js = jsonl.Sink.init(q.schema(), &out.writer, null);
+        const ran = try q.runInto(t.allocator, js.sink(), true);
+        try t.expectEqualStrings("{\"id\":10}\n{\"id\":11}\n{\"id\":20}\n", out.written());
+        try t.expectEqual(@as(u64, 4), ran.summary.rows_scanned);
+    }
+}

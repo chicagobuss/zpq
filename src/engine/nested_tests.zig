@@ -1781,10 +1781,14 @@ test "engine nested: vector distance functions, literals, subqueries, aliases, a
     try tmp.dir.writeFile(io, .{ .sub_path = "dist.parquet", .data = body.items });
     const path = try tmp.dir.realPathFileAlloc(io, "dist.parquet", a);
 
-    // All 11 aliases + two columns + WHERE + ORDER BY LIMIT + NULL list.
+    // All 14 aliases + two columns + WHERE + ORDER BY LIMIT + NULL list.
     for ([_][]const u8{ "cosine_distance", "list_cosine_distance", "array_cosine_distance" }) |fn_name| {
         const sql = try std.fmt.allocPrint(a, "SELECT id, {s}(a, b) AS d FROM $ WHERE id < 3 ORDER BY id", .{fn_name});
         try t.expectEqualStrings("{\"id\":0,\"d\":1}\n{\"id\":1,\"d\":0}\n{\"id\":2,\"d\":null}\n", try answer(a, .{ .sql = try over(a, sql, path) }, .{}, null));
+    }
+    for ([_][]const u8{ "cosine_similarity", "list_cosine_similarity", "array_cosine_similarity" }) |fn_name| {
+        const sql = try std.fmt.allocPrint(a, "SELECT id, {s}(a, b) AS s FROM $ WHERE id < 3 ORDER BY id", .{fn_name});
+        try t.expectEqualStrings("{\"id\":0,\"s\":0}\n{\"id\":1,\"s\":1}\n{\"id\":2,\"s\":null}\n", try answer(a, .{ .sql = try over(a, sql, path) }, .{}, null));
     }
     for ([_][]const u8{ "euclidean_distance", "list_distance", "array_distance" }) |fn_name| {
         const sql = try std.fmt.allocPrint(a, "SELECT id, {s}(a, b) AS d FROM $ WHERE id = 1", .{fn_name});
@@ -1802,6 +1806,15 @@ test "engine nested: vector distance functions, literals, subqueries, aliases, a
     try t.expectEqualStrings("{\"d\":null}\n", try answer(a, .{ .sql = try over(a, "SELECT cosine_distance([], []) AS d FROM $ WHERE id = 0", path) }, .{}, null));
     try t.expectEqualStrings("{\"d\":null}\n", try answer(a, .{ .sql = try over(a, "SELECT cosine_distance(a, [1, null]) AS d FROM $ WHERE id = 2", path) }, .{}, null));
     try t.expectEqualStrings("{\"id\":1,\"d\":0}\n", try answer(a, .{ .sql = try over(a, "SELECT id, cosine_distance(a, [3, 4]) AS d FROM $ WHERE id < 2 ORDER BY d LIMIT 1", path) }, .{}, null));
+    try t.expectEqualStrings("{\"id\":1,\"s\":1}\n", try answer(a, .{ .sql = try over(a, "SELECT id, cosine_similarity(a, [3, 4]) AS s FROM $ WHERE id < 2 ORDER BY s DESC LIMIT 1", path) }, .{}, null));
+    // Zero vector produces NaN; DESC puts NaN first, and WHERE NOT isnan(...) drops it.
+    try t.expectEqualStrings("{\"s\":null}\n", try answer(a, .{ .sql = try over(a, "SELECT cosine_similarity([], []) AS s FROM $ WHERE id = 0", path) }, .{}, null));
+    try t.expectEqualStrings("{\"id\":0,\"n\":true}\n", try answer(a, .{ .sql = try over(a, "SELECT id, isnan(cosine_similarity(a, [0, 0])) AS n FROM $ WHERE id = 0", path) }, .{}, null));
+    try t.expectEqualStrings(
+        "{\"id\":0,\"s\":\"NaN\"}\n{\"id\":1,\"s\":1}\n",
+        try answer(a, .{ .sql = try over(a, "SELECT id, CASE WHEN id = 0 THEN cosine_similarity(a, [0, 0]) ELSE cosine_similarity(a, [3, 4]) END AS s FROM $ WHERE id < 2 ORDER BY s DESC", path) }, .{}, null),
+    );
+    try t.expectEqualStrings("{\"id\":1,\"s\":1}\n", try answer(a, .{ .sql = try over(a, "SELECT id, cosine_similarity(a, [3, 4]) AS s FROM $ WHERE id < 3 AND NOT isnan(cosine_similarity(a, [3, 4])) ORDER BY s DESC LIMIT 1", path) }, .{}, null));
 
     // Existing column [col], unknown "missing", NULL element, unequal length, invalid literal, type mismatch.
     for ([_]struct { sql: []const u8, err: anyerror, lengths: ?[2]u32 = null }{

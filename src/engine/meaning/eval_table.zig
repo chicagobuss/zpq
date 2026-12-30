@@ -1818,6 +1818,24 @@ fn signKernel(comptime T: type) fn (void, T) i64 {
     }.f;
 }
 
+fn bindIsnan(comptime T: type) fn (Operand) ?BindResult(void) {
+    return struct {
+        fn f(a: Operand) ?BindResult(void) {
+            if ((a.meaning != .int and a.meaning != .float and a.meaning != .decimal) or a.meaning.lane() != laneOf(T))
+                return null;
+            return .{ .meaning = .boolean, .ctx = {} };
+        }
+    }.f;
+}
+
+fn isnanKernel(comptime T: type) fn (void, T) bool {
+    return struct {
+        fn f(_: void, x: T) bool {
+            return if (comptime T == f64) std.math.isNan(x) else false;
+        }
+    }.f;
+}
+
 const libm = struct {
     extern "c" fn cbrt(x: f64) f64;
     extern "c" fn asin(x: f64) f64;
@@ -2912,6 +2930,10 @@ pub const rules = blk: {
             rule(.int, .{ .func = .sign }, bindSign(i64), signKernel(i64), .{ .scalar_only = .division }, null),
             rule(.int, .{ .func = .sign }, bindSign(i128), signKernel(i128), .{ .scalar_only = .wide_128 }, null),
             rule(.int, .{ .func = .sign }, bindSign(f64), signKernel(f64), .{ .scalar_only = .division }, null),
+
+            rule(.boolean, .{ .func = .isnan }, bindIsnan(i64), isnanKernel(i64), .{ .scalar_only = .division }, null),
+            rule(.boolean, .{ .func = .isnan }, bindIsnan(i128), isnanKernel(i128), .{ .scalar_only = .wide_128 }, null),
+            rule(.boolean, .{ .func = .isnan }, bindIsnan(f64), isnanKernel(f64), .{ .scalar_only = .division }, null),
 
             rule(.double, .{ .func = .math }, bindMath1(i64), math1Kernel(i64), .{ .scalar_only = .division }, null),
             rule(.double, .{ .func = .math }, bindMath1(i128), math1Kernel(i128), .{ .scalar_only = .wide_128 }, null),
@@ -4474,6 +4496,7 @@ fn sampleExtras(comptime Rule: type) []const CallExtra {
             .strpos => &.{.{ .str_lit = "2" }},
             .vector_distance => &.{
                 .{ .distance = .{ .metric = .cosine } },
+                .{ .distance = .{ .metric = .cosine_similarity } },
                 .{ .distance = .{ .metric = .euclidean } },
                 .{ .distance = .{ .metric = .inner_product } },
             },

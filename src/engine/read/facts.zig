@@ -322,7 +322,7 @@ pub fn chunk(m: *const schema.FileMetaData, rg: *const schema.RowGroup, id: usiz
     const nulls: ?i64 = if (!field.nullable) 0 else if (is_list) null else st.null_count;
     const nans: ?i64 = if (is_list)
         null
-    else if (rg.columns.items[id].nan_free)
+    else if (rg.columns.items[id].nan_free or rg.columns.items[id].nan_assumed)
         0
     else if (cm.statistics) |s|
         s.nan_count

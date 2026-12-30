@@ -101,7 +101,7 @@ fn validateDense(elem: Float, bytes: []const u8) error{ InvalidBinaryValue, List
     return bytes.len / w;
 }
 
-noinline fn cosineRescaled(comptime left: Float, comptime right: Float, a: []const u8, b: []const u8, d: usize) ?f64 {
+noinline fn cosineRescaled(comptime left: Float, comptime right: Float, a: []const u8, b: []const u8, d: usize, similarity: bool) ?f64 {
     var max_a: f64 = 0;
     var max_b: f64 = 0;
     for (0..d) |j| {
@@ -122,10 +122,11 @@ noinline fn cosineRescaled(comptime left: Float, comptime right: Float, a: []con
         xx[j % 16] = x * x + xx[j % 16];
         yy[j % 16] = y * y + yy[j % 16];
     }
-    return 1.0 - std.math.clamp(fold(dot) / @sqrt(fold(xx) * fold(yy)), -1.0, 1.0);
+    const sim = std.math.clamp(fold(dot) / @sqrt(fold(xx) * fold(yy)), -1.0, 1.0);
+    return if (similarity) sim else 1.0 - sim;
 }
 
-inline fn evalCore(comptime m: ast.Distance, comptime lf: Float, comptime rf: Float, comptime prep: bool, a: []const u8, b: []const u8, q: []const f64, qn: f64) ?f64 {
+inline fn evalCore(comptime m: ast.Distance, comptime lf: Float, comptime rf: Float, comptime prep: bool, a: []const u8, b: []const u8, q: []const f64, qn: f64, similarity: bool) ?f64 {
     const wl, const wr = .{ float_list.elemWidth(lf), float_list.elemWidth(rf) };
     const d = if (prep) q.len else a.len / wl;
     const exact = m != .euclidean and lf != .f64 and rf != .f64;
@@ -161,11 +162,13 @@ inline fn evalCore(comptime m: ast.Distance, comptime lf: Float, comptime rf: Fl
         const xx = fold(a1);
         const yy = if (prep) qn else fold(a2);
         const prod = xx * yy;
-        return if (xx >= min_normal and yy >= min_normal and prod >= min_normal and
+        if (xx >= min_normal and yy >= min_normal and prod >= min_normal and
             std.math.isFinite(prod) and std.math.isFinite(dot))
-            1.0 - std.math.clamp(dot / @sqrt(prod), -1.0, 1.0)
-        else
-            cosineRescaled(lf, rf, a, b, d);
+        {
+            const sim = std.math.clamp(dot / @sqrt(prod), -1.0, 1.0);
+            return if (similarity) sim else 1.0 - sim;
+        }
+        return cosineRescaled(lf, rf, a, b, d, similarity);
     }
     const val = if (m == .euclidean) @sqrt(fold(a0)) else fold(a0);
     return if (std.math.isNan(val)) std.math.nan(f64) else val;
@@ -178,17 +181,21 @@ pub fn evalScalar(ctx: Ctx, a: c.Text, b: c.Text) anyerror!?f64 {
         recordMismatch(ctx, na, nb);
         return error.ListLengthMismatch;
     }
-    return switch (ctx.metric) {
-        inline else => |m| switch (ctx.left) {
+    const sim = ctx.metric == .cosine_similarity;
+    const base: ast.Distance = if (sim) .cosine else ctx.metric;
+    return switch (base) {
+        inline .cosine, .euclidean, .inner_product => |m| switch (ctx.left) {
             inline else => |lf| switch (ctx.right) {
-                inline else => |rf| evalCore(m, lf, rf, false, a, b, &.{}, 0),
+                inline else => |rf| evalCore(m, lf, rf, false, a, b, &.{}, 0, sim),
             },
         },
+        .cosine_similarity => unreachable,
     };
 }
 
 fn runTyped(comptime m: ast.Distance, comptime lf: Float, comptime rf: Float, ctx: Ctx, s0: anytype, s1: anytype, active: ?[]const u64, out: []f64, ov: ?[]u64, scratch: std.mem.Allocator) anyerror!void {
     const exact = m != .euclidean and lf != .f64 and rf != .f64;
+    const sim = ctx.metric == .cosine_similarity;
     var q: ?[]f64 = null;
     var qn: f64 = 0;
     var cb: c.Text = &.{};
@@ -198,7 +205,7 @@ fn runTyped(comptime m: ast.Distance, comptime lf: Float, comptime rf: Float, ct
         if (active) |mask| if ((mask[i / 64] >> @intCast(i % 64)) & 1 == 0) continue;
         const a, const b = .{ s0.at(i), s1.at(i) };
         const val: ?f64 = if (q != null and b.ptr == cb.ptr and b.len == cb.len)
-            if (a.len == exp_a and (a.len & 1) == 0) evalCore(m, lf, rf, true, a, b, q.?, qn) else try evalScalar(ctx, a, b)
+            if (a.len == exp_a and (a.len & 1) == 0) evalCore(m, lf, rf, true, a, b, q.?, qn, sim) else try evalScalar(ctx, a, b)
         else blk: {
             const na = try validateDense(lf, a);
             const nb = try validateDense(rf, b);
@@ -214,10 +221,10 @@ fn runTyped(comptime m: ast.Distance, comptime lf: Float, comptime rf: Float, ct
                     if (comptime m == .cosine) yy[j % 16] = mulAdd(exact, buf[j], buf[j], yy[j % 16]);
                 }
                 q, qn, cb, exp_a = .{ buf, if (comptime m == .cosine) fold(yy) else 0, b, nb * float_list.elemWidth(lf) };
-                break :blk evalCore(m, lf, rf, true, a, b, buf, qn);
+                break :blk evalCore(m, lf, rf, true, a, b, buf, qn, sim);
             }
             q, try_cache = .{ null, false };
-            break :blk evalCore(m, lf, rf, false, a, b, &.{}, 0);
+            break :blk evalCore(m, lf, rf, false, a, b, &.{}, 0, sim);
         };
         if (val) |v| out[i] = v else {
             out[i] = 0;
@@ -235,12 +242,14 @@ pub fn runSlice(ctx: Ctx, s0: anytype, s1: anytype, active: ?[]const u64, out: [
         .{ .metric = ctx.metric, .left = ctx.right, .right = ctx.left, .mismatch = ctx.mismatch, .swapped = !ctx.swapped }
     else
         ctx;
-    switch (c_eff.metric) {
-        inline else => |m| switch (c_eff.left) {
+    const base: ast.Distance = if (c_eff.metric == .cosine_similarity) .cosine else c_eff.metric;
+    switch (base) {
+        inline .cosine, .euclidean, .inner_product => |m| switch (c_eff.left) {
             inline else => |lf| switch (c_eff.right) {
                 inline else => |rf| try runTyped(m, lf, rf, c_eff, if (swap) s1 else s0, if (swap) s0 else s1, active, out, ov, scratch),
             },
         },
+        .cosine_similarity => unreachable,
     }
 }
 
@@ -253,7 +262,8 @@ fn refFold(lanes: [16]f64) f64 {
 }
 
 fn refDistance(m: ast.Distance, lf: Float, rf: Float, a: []const u8, b: []const u8, d: usize) ?f64 {
-    if (d == 0) return if (m == .cosine) null else 0.0;
+    const is_cos = m == .cosine or m == .cosine_similarity;
+    if (d == 0) return if (is_cos) null else 0.0;
     var acc: [16]f64 = @splat(0);
     var xx: [16]f64 = @splat(0);
     var yy: [16]f64 = @splat(0);
@@ -261,7 +271,7 @@ fn refDistance(m: ast.Distance, lf: Float, rf: Float, a: []const u8, b: []const 
         const x = float_list.readAt(lf, a, j);
         const y = float_list.readAt(rf, b, j);
         switch (m) {
-            .cosine => {
+            .cosine, .cosine_similarity => {
                 acc[j % 16] += x * y;
                 xx[j % 16] += x * x;
                 yy[j % 16] += y * y;
@@ -270,7 +280,7 @@ fn refDistance(m: ast.Distance, lf: Float, rf: Float, a: []const u8, b: []const 
             .inner_product => acc[j % 16] += x * y,
         }
     }
-    if (m == .cosine) {
+    if (is_cos) {
         const min_normal = std.math.floatMin(f64);
         const dot = refFold(acc);
         const sx = refFold(xx);
@@ -278,10 +288,13 @@ fn refDistance(m: ast.Distance, lf: Float, rf: Float, a: []const u8, b: []const 
         const prod = sx * sy;
         if (sx >= min_normal and sy >= min_normal and prod >= min_normal and
             std.math.isFinite(prod) and std.math.isFinite(dot))
-            return 1.0 - std.math.clamp(dot / @sqrt(prod), -1.0, 1.0);
+        {
+            const sim = std.math.clamp(dot / @sqrt(prod), -1.0, 1.0);
+            return if (m == .cosine_similarity) sim else 1.0 - sim;
+        }
         return switch (lf) {
             inline else => |cl| switch (rf) {
-                inline else => |cr| cosineRescaled(cl, cr, a, b, d),
+                inline else => |cr| cosineRescaled(cl, cr, a, b, d, m == .cosine_similarity),
             },
         };
     }
@@ -352,9 +365,9 @@ test "distance: matches 16-lane reference bit-for-bit across types, lengths, ext
         try t.expectError(error.InvalidVectorLiteral, parseLiteral(a, bad, .f64));
     }
 
-    // All 3 metrics x all 9 elem pairs across unaligned slices.
+    // All 4 metrics x all 9 elem pairs across unaligned slices.
     const elems = [_]Float{ .f16, .f32, .f64 };
-    const metrics = [_]ast.Distance{ .cosine, .euclidean, .inner_product };
+    const metrics = [_]ast.Distance{ .cosine, .cosine_similarity, .euclidean, .inner_product };
     var prng = std.Random.DefaultPrng.init(0x72c0de);
     const rng = prng.random();
     const lengths = [_]usize{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 384, 1536, 3072 };
@@ -403,6 +416,8 @@ test "distance: matches 16-lane reference bit-for-bit across types, lengths, ext
     // Explicit assertions independent of refDistance (guards Zig 0.17 std.math.ldexp(0.0, n) bug).
     try checkBits(0.0, try evalScalar(.{ .metric = .cosine, .left = .f64, .right = .f64 }, try packAs(a, .f64, &.{ 1e-310, 0.0 }, 0), try packAs(a, .f64, &.{ 1e-320, 0.0 }, 0)));
     try checkBits(1.0, try evalScalar(.{ .metric = .cosine, .left = .f64, .right = .f64 }, try packAs(a, .f64, &.{ 1e-320, 0.0 }, 0), try packAs(a, .f64, &.{ 0.0, 1e-320 }, 0)));
+    try checkBits(1.0, try evalScalar(.{ .metric = .cosine_similarity, .left = .f64, .right = .f64 }, try packAs(a, .f64, &.{ 1e-310, 0.0 }, 0), try packAs(a, .f64, &.{ 1e-320, 0.0 }, 0)));
+    try checkBits(0.0, try evalScalar(.{ .metric = .cosine_similarity, .left = .f64, .right = .f64 }, try packAs(a, .f64, &.{ 1e-320, 0.0 }, 0), try packAs(a, .f64, &.{ 0.0, 1e-320 }, 0)));
 
     // Error precedence: NULL element beats length mismatch; malformed odd length raises InvalidBinaryValue.
     const good1 = try packAs(a, .f32, &.{1.0}, 0);
@@ -496,24 +511,30 @@ test "distance: cosine self-distance is exact 0 across types, lengths, extremes,
             };
             const packed_a = try packAs(a, case.elem, vals, r % 4);
             const packed_b = try packAs(a, case.elem, vals, (r + 1) % 4);
-            const ctx: Ctx = .{ .metric = .cosine, .left = case.elem, .right = case.elem };
-            // Column with column (evalScalar and two-varying runSlice).
-            const scalar = (try evalScalar(ctx, packed_a, packed_b)).?;
-            try t.expectEqual(zero_bits, @as(u64, @bitCast(scalar)));
-            const col_l = [_]c.Text{ packed_a, packed_b };
-            const col_r = [_]c.Text{ packed_b, packed_a };
-            var out: [2]f64 = @splat(-1.0);
-            var ov = [_]u64{0b11};
-            try runSlice(ctx, Slice{ .ptr = &col_l, .idx_mask = std.math.maxInt(usize) }, Slice{ .ptr = &col_r, .idx_mask = std.math.maxInt(usize) }, null, &out, &ov, a);
-            for (out) |v| try t.expectEqual(zero_bits, @as(u64, @bitCast(v)));
-            // Column with constant (both right-constant and left-constant swap paths).
-            const single = [_]c.Text{packed_b};
-            out = @splat(-1.0);
-            try runSlice(ctx, Slice{ .ptr = &col_l, .idx_mask = std.math.maxInt(usize) }, Slice{ .ptr = &single, .idx_mask = 0 }, null, &out, &ov, a);
-            for (out) |v| try t.expectEqual(zero_bits, @as(u64, @bitCast(v)));
-            out = @splat(-1.0);
-            try runSlice(ctx, Slice{ .ptr = &single, .idx_mask = 0 }, Slice{ .ptr = &col_l, .idx_mask = std.math.maxInt(usize) }, null, &out, &ov, a);
-            for (out) |v| try t.expectEqual(zero_bits, @as(u64, @bitCast(v)));
+            const one_bits: u64 = @bitCast(@as(f64, 1.0));
+            for ([_]struct { m: ast.Distance, want: u64 }{
+                .{ .m = .cosine, .want = zero_bits },
+                .{ .m = .cosine_similarity, .want = one_bits },
+            }) |check| {
+                const ctx: Ctx = .{ .metric = check.m, .left = case.elem, .right = case.elem };
+                // Column with column (evalScalar and two-varying runSlice).
+                const scalar = (try evalScalar(ctx, packed_a, packed_b)).?;
+                try t.expectEqual(check.want, @as(u64, @bitCast(scalar)));
+                const col_l = [_]c.Text{ packed_a, packed_b };
+                const col_r = [_]c.Text{ packed_b, packed_a };
+                var out: [2]f64 = @splat(-1.0);
+                var ov = [_]u64{0b11};
+                try runSlice(ctx, Slice{ .ptr = &col_l, .idx_mask = std.math.maxInt(usize) }, Slice{ .ptr = &col_r, .idx_mask = std.math.maxInt(usize) }, null, &out, &ov, a);
+                for (out) |v| try t.expectEqual(check.want, @as(u64, @bitCast(v)));
+                // Column with constant (both right-constant and left-constant swap paths).
+                const single = [_]c.Text{packed_b};
+                out = @splat(-1.0);
+                try runSlice(ctx, Slice{ .ptr = &col_l, .idx_mask = std.math.maxInt(usize) }, Slice{ .ptr = &single, .idx_mask = 0 }, null, &out, &ov, a);
+                for (out) |v| try t.expectEqual(check.want, @as(u64, @bitCast(v)));
+                out = @splat(-1.0);
+                try runSlice(ctx, Slice{ .ptr = &single, .idx_mask = 0 }, Slice{ .ptr = &col_l, .idx_mask = std.math.maxInt(usize) }, null, &out, &ov, a);
+                for (out) |v| try t.expectEqual(check.want, @as(u64, @bitCast(v)));
+            }
         }
     }
 }

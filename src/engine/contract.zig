@@ -1754,7 +1754,11 @@ pub const KeySet = union(enum) {
                 .ne => .{ .keys = .{ .boolean = try arena.dupe(bool, &.{!v}) } },
                 else => .all,
             },
-            .double => |v| if (std.math.isNan(v)) .all else switch (op) {
+            .double => |v| if (std.math.isNan(v)) switch (op) {
+                .eq, .ge => .{ .keys = .{ .double = try arena.dupe(f64, &.{v}) } },
+                .gt => .none,
+                else => .all,
+            } else switch (op) {
                 .eq => .{ .keys = .{ .double = try arena.dupe(f64, &.{v}) } },
                 .ne => .all,
                 .lt => .{ .range = .{ .double = .{ .upper = v, .upper_inclusive = false } } },

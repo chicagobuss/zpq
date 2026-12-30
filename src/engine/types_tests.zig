@@ -5754,6 +5754,252 @@ test "engine types: SUM error ordering is independent of memory limit and worker
     try t.expectError(error.DivisionByZero, runWithMem(a, sql_tie_windows, 8 * 1024 * 1024, 1));
 }
 
+test "engine types: hoisted window expressions keep parity and error order" {
+    const t = std.testing;
+    const distance = @import("meaning/distance.zig");
+    const Float = @import("../core/float_list.zig").Float;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const runQuery = struct {
+        fn go(alloc: std.mem.Allocator, sql: []const u8, workers: usize, scan_all: bool) ![]u8 {
+            return runJsonlWith(alloc, sql, .{ .workers = workers, .all_workers = true, .scan_all = scan_all });
+        }
+    }.go;
+
+    // 1. Error & GROUP BY guards: unordered ORDER BY, RANGE .to overflow, Sends.plan tie & earlier row, post-QUALIFY.
+    const ids = [_]i64{ 0, 1 };
+    const ps = [_]i64{ 1, 1 };
+    const bs_ok = [_]i64{ 1, 0 };
+    const as_tie = [_]i64{ -128, 1 };
+    const xs = [_]i64{ 10, 20 };
+    const w_hi = [_]i64{ std.math.maxInt(i64) - 5, 1 };
+    const w_one = [_]i64{ 1, 0 };
+    const ds = [_]f64{ 1.24, 2.76 };
+    const gfields = [_]C.Field{
+        .{ .name = "id", .meaning = .int64 },
+        .{ .name = "p", .meaning = .int64 },
+        .{ .name = "b", .meaning = .int64 },
+        .{ .name = "a", .meaning = .int8 },
+        .{ .name = "x", .meaning = .int64 },
+        .{ .name = "hi", .meaning = .int64 },
+        .{ .name = "one", .meaning = .int64 },
+        .{ .name = "d", .meaning = .float64 },
+        .{ .name = "wide", .meaning = .text },
+    };
+    const wides_ok = [_]C.Text{ "alpha", "" };
+    const wides_tie = [_]C.Text{ "", "alpha" };
+    try writeParquetFile(a, tmp.dir, "win_guards.parquet", &gfields, .{
+        .len = 2,
+        .columns = &.{
+            .{ .data = .{ .int = &ids } },
+            .{ .data = .{ .int = &ps } },
+            .{ .data = .{ .int = &bs_ok } },
+            .{ .data = .{ .int = &as_tie } },
+            .{ .data = .{ .int = &xs } },
+            .{ .data = .{ .int = &w_hi } },
+            .{ .data = .{ .int = &w_one } },
+            .{ .data = .{ .double = &ds } },
+            .{ .data = .{ .bytes = &wides_ok } },
+        },
+    });
+    const gpath = try tmp.dir.realPathFileAlloc(futex_io, "win_guards.parquet", a);
+
+    // Unordered whole-partition ORDER BY must not be evaluated or hoisted into SELECT.
+    const sql_unord = try std.fmt.allocPrint(
+        a,
+        "SELECT id, CASE WHEN id = 0 THEN 1 // strlen(wide) ELSE 0 END AS v, " ++
+            "sum(x) OVER (PARTITION BY p ORDER BY 1 // strlen(wide) " ++
+            "ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS s " ++
+            "FROM '{s}' ORDER BY id",
+        .{gpath},
+    );
+    try t.expectEqualStrings(
+        "{\"id\":0,\"v\":0,\"s\":30}\n{\"id\":1,\"v\":0,\"s\":30}\n",
+        try runQuery(a, sql_unord, 1, false),
+    );
+
+    // Same-row tie: earlier fallible PARTITION BY (abs(a)) blocks later hoistable ORDER BY (1 // strlen(wide)).
+    const ps_tie = [_]i64{ 0, 1 };
+    const as_row1 = [_]i64{ -128, -128 };
+    try writeParquetFile(a, tmp.dir, "win_tie.parquet", &gfields, .{
+        .len = 2,
+        .columns = &.{
+            .{ .data = .{ .int = &ids } },
+            .{ .data = .{ .int = &ps_tie } },
+            .{ .data = .{ .int = &bs_ok } },
+            .{ .data = .{ .int = &as_row1 } },
+            .{ .data = .{ .int = &xs } },
+            .{ .data = .{ .int = &w_hi } },
+            .{ .data = .{ .int = &w_one } },
+            .{ .data = .{ .double = &ds } },
+            .{ .data = .{ .bytes = &wides_tie } },
+        },
+    });
+    const tpath = try tmp.dir.realPathFileAlloc(futex_io, "win_tie.parquet", a);
+    // RANGE offset overflow keeps WindowRangeOverflow before a sibling call's hoisted DivisionByZero.
+    const sql_range = try std.fmt.allocPrint(
+        a,
+        "SELECT 1 // strlen(wide) AS z, " ++
+            "sum(x) OVER (ORDER BY hi + strlen(wide) RANGE BETWEEN CURRENT ROW AND 10 FOLLOWING) AS w, " ++
+            "sum(1 // strlen(wide)) OVER (ORDER BY hi + strlen(wide)) AS s FROM '{s}'",
+        .{tpath},
+    );
+    try t.expectError(error.WindowRangeOverflow, runQuery(a, sql_range, 1, false));
+    const sql_tie = try std.fmt.allocPrint(
+        a,
+        "SELECT 1 // strlen(wide) AS v, " ++
+            "row_number() OVER (PARTITION BY abs(a) ORDER BY 1 // strlen(wide)) AS r FROM '{s}'",
+        .{tpath},
+    );
+    try t.expectError(error.IntegerOverflowAbs, runQuery(a, sql_tie, 1, false));
+
+    // Earlier row wins: row 0 fails ORDER BY (abs(a)) while row 1 fails PARTITION BY (1 // strlen(wide)).
+    const sql_early = try std.fmt.allocPrint(
+        a,
+        "SELECT 1 // strlen(wide) AS v, " ++
+            "row_number() OVER (PARTITION BY 1 // strlen(wide) ORDER BY abs(a)) AS r FROM '{s}'",
+        .{gpath},
+    );
+    try t.expectError(error.IntegerOverflowAbs, runQuery(a, sql_early, 1, false));
+
+    // Post-QUALIFY expression is not evaluated on dropped rows (DESC picks row 0 with b = 1, dropping row 1 with b = 0).
+    const sql_post_q = try std.fmt.allocPrint(
+        a,
+        "SELECT id, 1 // b AS q, strlen(wide) AS n FROM '{s}' QUALIFY row_number() OVER (ORDER BY strlen(wide) DESC, id) <= 1",
+        .{gpath},
+    );
+    try t.expectEqualStrings("{\"id\":0,\"q\":1,\"n\":5}\n", try runQuery(a, sql_post_q, 1, false));
+
+    // End-to-end answers for literal ORDER BY and GROUP BY from_agg mixing a wide input.
+    const sql_lit = try std.fmt.allocPrint(
+        a,
+        "SELECT id, round(d, 1) AS r, row_number() OVER (ORDER BY 1, id) AS rn FROM '{s}' ORDER BY id",
+        .{gpath},
+    );
+    try t.expectEqualStrings("{\"id\":0,\"r\":1.2,\"rn\":1}\n{\"id\":1,\"r\":2.8,\"rn\":2}\n", try runQuery(a, sql_lit, 1, false));
+    const sql_agg = try std.fmt.allocPrint(
+        a,
+        "SELECT p, round(strlen(min(wide)) + sum(x), -1) AS r, " ++
+            "row_number() OVER (ORDER BY strlen(min(wide)) + sum(x)) AS rn FROM '{s}' GROUP BY p",
+        .{gpath},
+    );
+    try t.expectEqualStrings("{\"p\":1,\"r\":30,\"rn\":1}\n", try runQuery(a, sql_agg, 1, false));
+
+    // 2. Inline QUALIFY vs precomputed subquery parity on f16/f32/f64 lists with ties, NULL list, NaN, and -0.0/+0.0.
+    inline for ([_]Float{ .f16, .f32, .f64 }) |elem| {
+        const lfields = [_]C.Field{
+            .{ .name = "id", .meaning = .int64 },
+            .{ .name = "v", .meaning = .{ .float_list = elem }, .nullable = true },
+        };
+        const lids = [_]i64{ 0, 1, 2, 3, 4 };
+        const vecs = [_]C.Text{
+            try distance.parseLiteral(a, "[1, 0]", elem),
+            try distance.parseLiteral(a, "[1, -0.0]", elem), // tie with row 0
+            try distance.parseLiteral(a, "[0, 1]", elem),
+            try distance.parseLiteral(a, "[nan, 0]", elem), // NaN distance
+            "", // NULL via valid bitmap
+        };
+        const valid = [_]u64{0b01111};
+        const fname = try std.fmt.allocPrint(a, "win_vec_{s}.parquet", .{@tagName(elem)});
+        try writeParquetFile(a, tmp.dir, fname, &lfields, .{
+            .len = 5,
+            .columns = &.{
+                .{ .data = .{ .int = &lids } },
+                .{ .data = .{ .bytes = &vecs }, .valid = &valid },
+            },
+        });
+        const vpath = try tmp.dir.realPathFileAlloc(futex_io, fname, a);
+        const sql_inline = try std.fmt.allocPrint(
+            a,
+            "SELECT q.id AS qid, d.id AS did, cosine_distance(q.v, d.v) AS dist " ++
+                "FROM '{s}' q CROSS JOIN '{s}' d " ++
+                "QUALIFY row_number() OVER (PARTITION BY q.id ORDER BY cosine_distance(q.v, d.v), d.id) <= 3 " ++
+                "ORDER BY qid, dist, did",
+            .{ vpath, vpath },
+        );
+        const sql_sub = try std.fmt.allocPrint(
+            a,
+            "SELECT qid, did, dist FROM (" ++
+                "SELECT q.id AS qid, d.id AS did, cosine_distance(q.v, d.v) AS dist FROM '{s}' q CROSS JOIN '{s}' d" ++
+                ") s QUALIFY row_number() OVER (PARTITION BY qid ORDER BY dist, did) <= 3 ORDER BY qid, dist, did",
+            .{ vpath, vpath },
+        );
+        const want = try runQuery(a, sql_sub, 1, false);
+        for ([_]usize{ 1, 8 }) |workers| for ([_]bool{ false, true }) |scan_all| {
+            try t.expectEqualStrings(want, try runQuery(a, sql_inline, workers, scan_all));
+        };
+    }
+
+    // 3. FLOAT arithmetic shared with a window stays refused in CASE comparison, CAST to VARCHAR, and QUALIFY.
+    const f_fields = [_]C.Field{
+        .{ .name = "id", .meaning = .int64 },
+        .{ .name = "f", .meaning = C.Meaning.float32 },
+        .{ .name = "h", .meaning = C.Meaning.float32 },
+        .{ .name = "txt", .meaning = .text },
+    };
+    const f_ids = [_]i64{ 0, 1 };
+    const f_fs = [_]f64{ 10.3, 14.0 };
+    const f_hs = [_]f64{ 4.4, 0.7 };
+    const f_txts = [_]C.Text{ "hello", "world!" };
+    try writeParquetFile(a, tmp.dir, "win_flt.parquet", &f_fields, .{
+        .len = 2,
+        .columns = &.{
+            .{ .data = .{ .int = &f_ids } },
+            .{ .data = .{ .double = &f_fs } },
+            .{ .data = .{ .double = &f_hs } },
+            .{ .data = .{ .bytes = &f_txts } },
+        },
+    });
+    const fpath = try tmp.dir.realPathFileAlloc(futex_io, "win_flt.parquet", a);
+    for ([_]struct { []const u8, anyerror }{
+        .{
+            "SELECT sum(c) FROM (SELECT CASE WHEN f + h <= 14.699999809265137 THEN 1 ELSE 0 END AS c, " ++
+                "row_number() OVER (ORDER BY f + h, id) AS w FROM '{s}') z",
+            error.FloatArithmeticComparison,
+        },
+        .{
+            "SELECT CAST(f + h AS VARCHAR) AS x, row_number() OVER (ORDER BY f + h, id) AS w FROM '{s}'",
+            error.TypeMismatch,
+        },
+        .{
+            "SELECT id, row_number() OVER (ORDER BY f + h, id) AS w FROM '{s}' QUALIFY f + h <= 14.699999809265137",
+            error.FloatArithmeticComparison,
+        },
+        .{
+            "SELECT sum(c) FROM (SELECT CASE WHEN f + strlen(txt) <= 15.300000190734863 THEN 1 ELSE 0 END AS c, " ++
+                "row_number() OVER (ORDER BY f + strlen(txt), id) AS w FROM '{s}') z",
+            error.FloatArithmeticComparison,
+        },
+        .{
+            "SELECT CAST(f + strlen(txt) AS VARCHAR) AS x, " ++
+                "row_number() OVER (ORDER BY f + strlen(txt), id) AS w FROM '{s}'",
+            error.TypeMismatch,
+        },
+        .{
+            "SELECT CAST(f + CAST(strlen(txt) AS DOUBLE) AS VARCHAR) AS x, " ++
+                "row_number() OVER (ORDER BY f + CAST(strlen(txt) AS DOUBLE), id) AS w FROM '{s}'",
+            error.TypeMismatch,
+        },
+        .{
+            "SELECT id, row_number() OVER (ORDER BY f + strlen(txt), id) AS w FROM '{s}' " ++
+                "QUALIFY f + strlen(txt) <= 15.300000190734863",
+            error.FloatArithmeticComparison,
+        },
+        .{
+            "SELECT id, (SELECT f + h FROM '{s}' LIMIT 1) + strlen(txt) AS s FROM '{s}' " ++
+                "QUALIFY row_number() OVER (ORDER BY s, id) <= 2 AND s <= 20.0",
+            error.FloatArithmeticComparison,
+        },
+    }) |case| {
+        const sql = try std.mem.replaceOwned(u8, a, case[0], "{s}", fpath);
+        try t.expectError(case[1], runQuery(a, sql, 1, false));
+    }
+}
+
 test "engine types: DECIMAL modulo follows result type on zero divisor (exact raises, >38 digits DOUBLE gives -nan)" {
     const t = std.testing;
     const rows_mod = @import("work/rows.zig");
@@ -8895,14 +9141,14 @@ test "engine types: deepest allowed expressions (33 levels) run on a 1 MiB stack
 
 test "types: every error that an evaluation raises is one of a row, or one of the engine or the machine" {
     const of_a_row = [_][]const u8{
-        "DivisionByZero",          "DecimalOverflow",              "IntegerOverflowAdd",         "IntegerOverflowSub",
-        "IntegerOverflowMul",      "IntegerOverflowDiv",           "IntegerOverflowAbs",         "IntegerOverflowRound",
-        "InsufficientPadding",     "ConversionInvalid",            "ConversionOutOfRange",       "DecodeInvalidUtf8",
-        "InvalidBinaryValue",      "ListNullElement",              "ListLengthMismatch",         "DateOutOfRange",               "TimestampOutOfRange",        "InfiniteDate",
-        "Int96CastDateOutOfRange", "Int96CastTimestampOutOfRange", "Int96CastVarcharOutOfRange", "Int96DateTruncOutOfRange",
-        "Int96DatePartOutOfRange", "Int96StrftimeOutOfRange",      "Int96DateDiffOutOfRange",    "Int96DateNameOutOfRange",
-        "Int96EpochOutOfRange",    "Int96EpochNsOutOfRange",       "InvalidRegex",               "UnsupportedRegex",
-        "RegexTooBig",
+        "DivisionByZero",             "DecimalOverflow",          "IntegerOverflowAdd",      "IntegerOverflowSub",
+        "IntegerOverflowMul",         "IntegerOverflowDiv",       "IntegerOverflowAbs",      "IntegerOverflowRound",
+        "InsufficientPadding",        "ConversionInvalid",        "ConversionOutOfRange",    "DecodeInvalidUtf8",
+        "InvalidBinaryValue",         "ListNullElement",          "ListLengthMismatch",      "DateOutOfRange",
+        "TimestampOutOfRange",        "InfiniteDate",             "Int96CastDateOutOfRange", "Int96CastTimestampOutOfRange",
+        "Int96CastVarcharOutOfRange", "Int96DateTruncOutOfRange", "Int96DatePartOutOfRange", "Int96StrftimeOutOfRange",
+        "Int96DateDiffOutOfRange",    "Int96DateNameOutOfRange",  "Int96EpochOutOfRange",    "Int96EpochNsOutOfRange",
+        "InvalidRegex",               "UnsupportedRegex",         "RegexTooBig",
     };
     // The format of `strftime` is compiled when a query is bound.
     const others = [_][]const u8{ "TypeMismatch", "UnsupportedType", "ColumnNotRead", "InvalidFormat", "InvalidVectorLiteral", "OutOfMemory", "Canceled" };
@@ -8921,7 +9167,7 @@ test "types: every error that an evaluation raises is one of a row, or one of th
     for ([_][]const u8{
         "src/engine/meaning/eval_arith.zig", "src/engine/meaning/eval_table.zig", "src/engine/meaning/eval_tile.zig",
         "src/core/expr/calendar.zig",        "src/core/expr/text_ops.zig",        "src/core/expr/regex.zig",
-        "src/core/expr/text_format.zig",   "src/engine/meaning/distance.zig",
+        "src/core/expr/text_format.zig",     "src/engine/meaning/distance.zig",
     }) |path| {
         // The sources lie beside the tests wherever these are built. A machine that only runs them has none.
         const text = std.Io.Dir.cwd().readFileAlloc(futex_io, path, arena.allocator(), .limited(16 << 20)) catch |err|

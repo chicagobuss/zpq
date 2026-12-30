@@ -3507,13 +3507,14 @@ const Binder = struct {
         return find.found;
     }
 
+    const WindowFound = struct { nodes: Nodes = .empty, text: []const u8, over: windows_.Over };
+
     /// Each window call in `after` becomes a column behind the ones that are there, and calls that say the same become
     /// the same one. Calls over the same partition and order are one step.
     fn windows(b: *Binder, input: c.RelationId, after: []const *Node) !c.RelationId {
-        const Found = struct { nodes: Nodes = .empty, text: []const u8, over: windows_.Over };
         const Find = struct {
             b: *Binder,
-            found: std.ArrayList(Found) = .empty,
+            found: std.ArrayList(WindowFound) = .empty,
             pub fn enter(f: *@This(), node: *Node) !Walk {
                 if (node.kind != lp.LP_EXPR_FUNCTION or node.u.function.over == null) return .children;
                 const arena = f.b.arena;
@@ -3548,12 +3549,9 @@ const Binder = struct {
                 .direction = if (term.u.order_term.direction == lp.LP_SORT_DESC) .desc else .asc,
                 .nulls = if (term.u.order_term.nulls == lp.LP_SORT_ASC) .first else .last,
             };
-            var fields: std.ArrayList(c.Field) = .empty;
-            try fields.appendSlice(b.arena, b.schemaOf(relation));
-            // All for now. What nobody reads is left out once the whole query is known.
-            const kept = try b.arena.alloc(usize, fields.items.len);
-            for (kept, 0..) |*slot, i| slot.* = i;
+            var call_fields: std.ArrayList(c.Field) = .empty;
             var calls: std.ArrayList(c.WindowCall) = .empty;
+            var batch: std.ArrayList(WindowFound) = .empty;
             var i: usize = 0;
             while (i < find.found.items.len) {
                 const f = find.found.items[i];
@@ -3569,12 +3567,21 @@ const Binder = struct {
                 var frame = f.over.frame;
                 if (f.over.distances[0]) |some| frame.start = try b.frameEnd(relation, keys[0], some, lead.order[0]);
                 if (f.over.distances[1]) |some| frame.end = try b.frameEnd(relation, keys[0], some, lead.order[0]);
-                const what = try b.windowCall(relation, f.nodes.items[0], f.over, &fields);
+                const what = try b.windowCall(relation, f.nodes.items[0], f.over, &call_fields);
                 try calls.append(b.arena, .{ .what = what, .frame = frame });
-                for (f.nodes.items) |node| _ = try b.becomes(node, fields.items.len - 1);
+                try batch.append(b.arena, f);
                 _ = find.found.orderedRemove(i);
             }
-            relation = try b.add(&.{relation}, fields.items, .{ .window = .{
+            relation = try b.hoistWindow(relation, lead, partition_ids, keys, calls.items, batch.items, after);
+            const width = b.schemaOf(relation).len;
+            const fields = try std.mem.concat(b.arena, c.Field, &.{ b.schemaOf(relation), call_fields.items });
+            // All for now. What nobody reads is left out once the whole query is known.
+            const kept = try b.arena.alloc(usize, width);
+            for (kept, 0..) |*slot, s| slot.* = s;
+            for (batch.items, 0..) |f, ci| for (f.nodes.items) |node| {
+                _ = try b.becomes(node, width + ci);
+            };
+            relation = try b.add(&.{relation}, fields, .{ .window = .{
                 .partition = partition_ids,
                 .order = keys,
                 .calls = calls.items,
@@ -3582,6 +3589,99 @@ const Binder = struct {
             } });
         }
         return relation;
+    }
+
+    /// Compute window expressions reused in `after` once before the window so unused inputs drop from `window.kept`.
+    fn hoistWindow(
+        b: *Binder,
+        rel: c.RelationId,
+        lead: windows_.Over,
+        part: []c.ProgramId,
+        keys: []c.SortKey,
+        calls: []c.WindowCall,
+        batch: []const WindowFound,
+        after: []const *Node,
+    ) !c.RelationId {
+        var uses_order = false;
+        for (calls) |call| {
+            if (call.frame.start == .to or call.frame.end == .to) return rel;
+            uses_order = uses_order or call.what != .total or call.frame.start != .edge or call.frame.end != .edge;
+        }
+        const a = b.arena;
+        const Input = struct { expr: *Node, id: *c.ProgramId };
+        const Seen = struct { text: []const u8, prog: c.ProgramId };
+        const Ref = struct { id: *c.ProgramId, idx: usize };
+        // Follow Sends.plan order (partition, call args, then order if ordered) so row-error priority is unchanged.
+        var inputs: std.ArrayList(Input) = .empty;
+        for (lead.partition, part) |e, *id| try inputs.append(a, .{ .expr = e, .id = id });
+        for (batch, calls) |f, *call| {
+            const p: ?*c.ProgramId = switch (call.what) {
+                .away => |*x| &x.arg,
+                .nth => |*x| &x.arg,
+                .total => |*x| if (x.arg != null) &x.arg.? else null,
+                else => null,
+            };
+            if (p) |id| try inputs.append(a, .{ .expr = list(f.nodes.items[0].u.function.args)[0], .id = id });
+        }
+        if (uses_order) for (lead.order, keys) |t, *k| {
+            try inputs.append(a, .{ .expr = t.u.order_term.expr, .id = &k.expr });
+        };
+        var seen: std.ArrayList(Seen) = .empty;
+        var refs: std.ArrayList(Ref) = .empty;
+        for (inputs.items) |in| {
+            const p = b.programs.of(in.id.*);
+            if (!b.programs.canFail(in.id.*)) continue;
+            const wide = for (p.read_meanings) |m| {
+                if (m.lane() == .bytes) break true;
+            } else false;
+            if (p.does != .value or !wide or p.field.lane() == .bytes or
+                p.does.value.fromAgg() or p.does.value.involvesFloat() or p.does.value.computesFloat(false))
+                return rel;
+            const text = try b.textOf(in.expr);
+            const idx = for (seen.items, 0..) |h, j| {
+                if (std.mem.eql(u8, h.text, text)) break j;
+            } else blk: {
+                try seen.append(a, .{ .text = text, .prog = in.id.* });
+                break :blk seen.items.len - 1;
+            };
+            try refs.append(a, .{ .id = in.id, .idx = idx });
+        }
+        if (seen.items.len == 0) return rel;
+        const in_schema = b.schemaOf(rel);
+        const base = in_schema.len;
+        const Match = struct {
+            b: *Binder,
+            seen: []const Seen,
+            batch: []const WindowFound,
+            base: usize,
+            found: bool = false,
+            pub fn enter(m: *@This(), node: *Node) !Walk {
+                if (slotOf(node) != null) return .skip;
+                if (node.kind == lp.LP_EXPR_FUNCTION and node.u.function.over != null) for (m.batch) |f| {
+                    if (std.mem.indexOfScalar(*Node, f.nodes.items, node) != null) return .skip;
+                };
+                if (node.kind < lp.LP_EXPR_LITERAL_INT or node.kind > lp.LP_EXPR_VECTOR) return .children;
+                const text = try m.b.textOf(node);
+                for (m.seen, 0..) |h, j| if (std.mem.eql(u8, text, h.text)) {
+                    m.found = true;
+                    return m.b.becomes(node, m.base + j);
+                };
+                return .children;
+            }
+        };
+        var rw: Match = .{ .b = b, .seen = seen.items, .batch = batch, .base = base };
+        for (after) |n| try walk(n, &rw);
+        if (!rw.found) return rel;
+        const proj = try a.alloc(c.ProgramId, base + seen.items.len);
+        const fields = try a.alloc(c.Field, base + seen.items.len);
+        @memcpy(fields[0..base], in_schema);
+        for (0..base) |i| proj[i] = try b.programs.column(in_schema, i);
+        for (seen.items, proj[base..], fields[base..]) |h, *dp, *df| {
+            dp.* = h.prog;
+            df.* = b.programs.of(h.prog).field;
+        }
+        for (refs.items) |r| r.id.* = try b.programs.column(fields, base + r.idx);
+        return b.add(&.{rel}, fields, .{ .rows = .{ .project = proj } });
     }
 
     /// What a window call says beside its arguments.

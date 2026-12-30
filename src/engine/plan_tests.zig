@@ -8178,3 +8178,152 @@ test "regression: deep expression chains bind or refuse without overflowing a sm
         if (r.err) |e| return e;
     }
 }
+
+test "plan: reused window expressions are hoisted before window so unused inputs drop" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+    defer lp.arena_destroy(parse);
+
+    // 1. ORDER BY, PARTITION BY, window arg, derived SELECT expr, and two windows sharing an expression all drop `b`.
+    for ([_]struct { []const u8, []const u8 }{
+        .{
+            "SELECT a, strlen(b) AS n, row_number() OVER (PARTITION BY a ORDER BY strlen(b)) AS r FROM t",
+            "row_number over partition by a order by strlen(b) asc nulls last; keeps a, strlen(b)\n",
+        },
+        .{
+            "SELECT a, strlen(b) AS n, row_number() OVER (PARTITION BY strlen(b) ORDER BY d) AS r FROM t",
+            "row_number over partition by strlen(b) order by d asc nulls last; keeps a, strlen(b)\n",
+        },
+        .{
+            "SELECT a, strlen(b) AS n, sum(strlen(b)) OVER (PARTITION BY a) AS s FROM t",
+            "sum(strlen(b)) over partition by a; keeps a, strlen(b)\n",
+        },
+        .{
+            "SELECT a, 1 + strlen(b) AS n FROM t QUALIFY row_number() OVER (PARTITION BY a ORDER BY strlen(b)) <= 1",
+            "row_number over partition by a order by strlen(b) asc nulls last; keeps a, strlen(b)\n",
+        },
+        .{
+            "SELECT a, row_number() OVER (PARTITION BY a ORDER BY strlen(b), d) AS r1, " ++
+                "row_number() OVER (PARTITION BY f ORDER BY strlen(b)) AS r2 FROM t",
+            "row_number over partition by a order by strlen(b) asc nulls last, d asc nulls last; keeps a, f, strlen(b)\n" ++
+                "row_number over partition by f order by strlen(b) asc nulls last; keeps a, row_number\n",
+        },
+    }) |case| try expectWindows(case[0], case[1]);
+
+    // 2. Inline QUALIFY cosine_distance drops both embedding columns from window.kept and computes distance once.
+    const Vecs = struct {
+        fn describe(_: ?*anyopaque, _: std.mem.Allocator, _: []const u8) !c.Source {
+            return .{ .name = "vecs", .versions = &.{"1"}, .replayable = true, .schema = &.{
+                .{ .name = "id", .meaning = .int64 },
+                .{ .name = "emb", .meaning = .{ .float_list = .f32 }, .nullable = true },
+            } };
+        }
+    };
+    {
+        var programs: Programs = .{ .arena = a, .parse = parse };
+        const sql = "SELECT q.id, d.id AS did, cosine_distance(q.emb, d.emb) AS dist " ++
+            "FROM vecs q CROSS JOIN vecs d " ++
+            "QUALIFY row_number() OVER (PARTITION BY q.id ORDER BY cosine_distance(q.emb, d.emb)) <= 2";
+        const bound = try bind.bind(a, &programs, .{ .describe = Vecs.describe }, sql, .{});
+        var saw_window = false;
+        var dist_progs: usize = 0;
+        for (bound.relations) |rel| switch (rel.does) {
+            .window => |w| {
+                saw_window = true;
+                for (rel.schema[0..w.kept.len]) |field| try t.expect(field.meaning != .float_list);
+            },
+            .rows => |rp| if (rp.project) |proj| for (proj) |pid| {
+                if (programs.of(pid).does == .value and
+                    std.mem.indexOf(u8, programs.of(pid).field.name, "cosine_distance") != null)
+                {
+                    dist_progs += 1;
+                }
+            },
+            else => {},
+        };
+        try t.expect(saw_window);
+        try t.expectEqual(@as(usize, 1), dist_progs);
+    }
+
+    // 3. Guards: column-only, non-reused, byte-lane output, and numeric-only expressions add no pre-window projection.
+    for ([_][]const u8{
+        "SELECT b, row_number() OVER (PARTITION BY b ORDER BY d) AS r FROM t",
+        "SELECT a, row_number() OVER (PARTITION BY b ORDER BY a + d) AS r FROM t",
+        "SELECT a, lower(b) AS n, row_number() OVER (PARTITION BY lower(b) ORDER BY d) AS r FROM t",
+        "SELECT a, b || b AS u FROM t QUALIFY row_number() OVER (PARTITION BY a ORDER BY b || b) <= 1",
+        "SELECT a, a + d AS s, row_number() OVER (PARTITION BY a ORDER BY a + d) AS r FROM t",
+    }) |sql| {
+        var programs: Programs = .{ .arena = a, .parse = parse };
+        const bound = try bind.bind(a, &programs, .{ .describe = describe }, sql, .{});
+        for (bound.relations) |rel| if (rel.does == .window) {
+            try t.expectEqual(c.RelationId.of(0), rel.inputs[0]);
+        };
+    }
+
+    // 4. Guards: literal and GROUP BY from_agg mixing a wide input must not be hoisted.
+    for ([_][]const u8{
+        "SELECT round(d, 1) AS r, row_number() OVER (ORDER BY 1) AS rn FROM t",
+        "SELECT b, round(strlen(min(b)) + sum(a), -1) AS r, " ++
+            "row_number() OVER (ORDER BY strlen(min(b)) + sum(a)) AS rn FROM t GROUP BY b",
+    }) |sql| {
+        var programs: Programs = .{ .arena = a, .parse = parse };
+        _ = try bind.bind(a, &programs, .{ .describe = describe }, sql, .{});
+    }
+
+    // 5. Guard: FLOAT arithmetic stays unhoisted so comparison and CAST-to-text refusals still fire.
+    const Flt = struct {
+        fn describe(_: ?*anyopaque, _: std.mem.Allocator, _: []const u8) !c.Source {
+            return .{ .name = "flt", .versions = &.{"1"}, .replayable = true, .schema = &.{
+                .{ .name = "id", .meaning = .int64 },
+                .{ .name = "f", .meaning = c.Meaning.float32 },
+                .{ .name = "h", .meaning = c.Meaning.float32 },
+                .{ .name = "txt", .meaning = .text },
+            } };
+        }
+    };
+    for ([_]struct { []const u8, anyerror }{
+        .{
+            "SELECT sum(c) FROM (SELECT CASE WHEN f + h <= 14.699999809265137 THEN 1 ELSE 0 END AS c, " ++
+                "row_number() OVER (ORDER BY f + h, id) AS w FROM flt) z",
+            error.FloatArithmeticComparison,
+        },
+        .{
+            "SELECT CAST(f + h AS VARCHAR) AS x, row_number() OVER (ORDER BY f + h, id) AS w FROM flt",
+            error.TypeMismatch,
+        },
+        .{
+            "SELECT id, row_number() OVER (ORDER BY f + h, id) AS w FROM flt QUALIFY f + h <= 14.699999809265137",
+            error.FloatArithmeticComparison,
+        },
+        .{
+            "SELECT sum(c) FROM (SELECT CASE WHEN f + strlen(txt) <= 15.300000190734863 THEN 1 ELSE 0 END AS c, " ++
+                "row_number() OVER (ORDER BY f + strlen(txt), id) AS w FROM flt) z",
+            error.FloatArithmeticComparison,
+        },
+        .{
+            "SELECT CAST(f + strlen(txt) AS VARCHAR) AS x, " ++
+                "row_number() OVER (ORDER BY f + strlen(txt), id) AS w FROM flt",
+            error.TypeMismatch,
+        },
+        .{
+            "SELECT CAST(f + CAST(strlen(txt) AS DOUBLE) AS VARCHAR) AS x, " ++
+                "row_number() OVER (ORDER BY f + CAST(strlen(txt) AS DOUBLE), id) AS w FROM flt",
+            error.TypeMismatch,
+        },
+        .{
+            "SELECT id, row_number() OVER (ORDER BY f + strlen(txt), id) AS w FROM flt " ++
+                "QUALIFY f + strlen(txt) <= 15.300000190734863",
+            error.FloatArithmeticComparison,
+        },
+        .{
+            "SELECT id, (SELECT f + h FROM flt LIMIT 1) + strlen(txt) AS s FROM flt " ++
+                "QUALIFY row_number() OVER (ORDER BY s, id) <= 2 AND s <= 20.0",
+            error.FloatArithmeticComparison,
+        },
+    }) |case| {
+        var programs: Programs = .{ .arena = a, .parse = parse };
+        try t.expectError(case[1], bind.bind(a, &programs, .{ .describe = Flt.describe }, case[0], .{}));
+    }
+}

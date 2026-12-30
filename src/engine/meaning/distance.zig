@@ -3,13 +3,24 @@ const std = @import("std");
 const builtin = @import("builtin");
 const c = @import("../contract.zig");
 const ast = @import("../../core/expr/ast.zig");
+const diag_mod = @import("../../core/diag.zig");
 const float_list = @import("../../core/float_list.zig");
 
 const Float = float_list.Float;
 const V = @Vector(16, f64);
 const has_fma = (builtin.cpu.arch == .x86_64 and std.Target.x86.featureSetHas(builtin.cpu.features, .fma)) or builtin.cpu.arch == .aarch64;
 
-pub const Ctx = struct { metric: ast.Distance, left: Float, right: Float };
+pub const Ctx = struct {
+    metric: ast.Distance,
+    left: Float,
+    right: Float,
+    mismatch: ?*diag_mod.ListMismatch = null,
+    swapped: bool = false,
+};
+
+fn recordMismatch(ctx: Ctx, na: usize, nb: usize) void {
+    if (ctx.mismatch) |m| m.record(if (ctx.swapped) nb else na, if (ctx.swapped) na else nb);
+}
 
 /// Parse `[a, b, ...]` (or `[]`) into `float_list` bytes of `elem` (odd-length nullable form if any `null` appears).
 /// Each token is rounded directly to `elem` with one IEEE 754 round-to-nearest-even conversion (including `f16`).
@@ -111,7 +122,7 @@ noinline fn cosineRescaled(comptime left: Float, comptime right: Float, a: []con
         xx[j % 16] = x * x + xx[j % 16];
         yy[j % 16] = y * y + yy[j % 16];
     }
-    return 1.0 - std.math.clamp(fold(dot) / (@sqrt(fold(xx)) * @sqrt(fold(yy))), -1.0, 1.0);
+    return 1.0 - std.math.clamp(fold(dot) / @sqrt(fold(xx) * fold(yy)), -1.0, 1.0);
 }
 
 inline fn evalCore(comptime m: ast.Distance, comptime lf: Float, comptime rf: Float, comptime prep: bool, a: []const u8, b: []const u8, q: []const f64, qn: f64) ?f64 {
@@ -145,9 +156,16 @@ inline fn evalCore(comptime m: ast.Distance, comptime lf: Float, comptime rf: Fl
     }
     if (m == .cosine) {
         if (d == 0) return null;
+        const min_normal = std.math.floatMin(f64);
         const dot = fold(a0);
-        const denom = @sqrt(fold(a1)) * (if (prep) qn else @sqrt(fold(a2)));
-        return if (denom > 0 and std.math.isFinite(denom) and std.math.isFinite(dot)) 1.0 - std.math.clamp(dot / denom, -1.0, 1.0) else cosineRescaled(lf, rf, a, b, d);
+        const xx = fold(a1);
+        const yy = if (prep) qn else fold(a2);
+        const prod = xx * yy;
+        return if (xx >= min_normal and yy >= min_normal and prod >= min_normal and
+            std.math.isFinite(prod) and std.math.isFinite(dot))
+            1.0 - std.math.clamp(dot / @sqrt(prod), -1.0, 1.0)
+        else
+            cosineRescaled(lf, rf, a, b, d);
     }
     const val = if (m == .euclidean) @sqrt(fold(a0)) else fold(a0);
     return if (std.math.isNan(val)) std.math.nan(f64) else val;
@@ -156,7 +174,10 @@ inline fn evalCore(comptime m: ast.Distance, comptime lf: Float, comptime rf: Fl
 pub fn evalScalar(ctx: Ctx, a: c.Text, b: c.Text) anyerror!?f64 {
     const na = try validateDense(ctx.left, a);
     const nb = try validateDense(ctx.right, b);
-    if (na != nb) return error.ListLengthMismatch;
+    if (na != nb) {
+        recordMismatch(ctx, na, nb);
+        return error.ListLengthMismatch;
+    }
     return switch (ctx.metric) {
         inline else => |m| switch (ctx.left) {
             inline else => |lf| switch (ctx.right) {
@@ -166,7 +187,7 @@ pub fn evalScalar(ctx: Ctx, a: c.Text, b: c.Text) anyerror!?f64 {
     };
 }
 
-fn runTyped(comptime m: ast.Distance, comptime lf: Float, comptime rf: Float, s0: anytype, s1: anytype, active: ?[]const u64, out: []f64, ov: ?[]u64, scratch: std.mem.Allocator) anyerror!void {
+fn runTyped(comptime m: ast.Distance, comptime lf: Float, comptime rf: Float, ctx: Ctx, s0: anytype, s1: anytype, active: ?[]const u64, out: []f64, ov: ?[]u64, scratch: std.mem.Allocator) anyerror!void {
     const exact = m != .euclidean and lf != .f64 and rf != .f64;
     var q: ?[]f64 = null;
     var qn: f64 = 0;
@@ -177,11 +198,14 @@ fn runTyped(comptime m: ast.Distance, comptime lf: Float, comptime rf: Float, s0
         if (active) |mask| if ((mask[i / 64] >> @intCast(i % 64)) & 1 == 0) continue;
         const a, const b = .{ s0.at(i), s1.at(i) };
         const val: ?f64 = if (q != null and b.ptr == cb.ptr and b.len == cb.len)
-            if (a.len == exp_a and (a.len & 1) == 0) evalCore(m, lf, rf, true, a, b, q.?, qn) else try evalScalar(.{ .metric = m, .left = lf, .right = rf }, a, b)
+            if (a.len == exp_a and (a.len & 1) == 0) evalCore(m, lf, rf, true, a, b, q.?, qn) else try evalScalar(ctx, a, b)
         else blk: {
             const na = try validateDense(lf, a);
             const nb = try validateDense(rf, b);
-            if (na != nb) return error.ListLengthMismatch;
+            if (na != nb) {
+                recordMismatch(ctx, na, nb);
+                return error.ListLengthMismatch;
+            }
             if (q == null and try_cache and (s1.idx_mask == 0 or out.len > 1)) {
                 const buf = try scratch.alloc(f64, nb);
                 var yy: [16]f64 = @splat(0);
@@ -189,7 +213,7 @@ fn runTyped(comptime m: ast.Distance, comptime lf: Float, comptime rf: Float, s0
                     buf[j] = float_list.readAt(rf, b, j);
                     if (comptime m == .cosine) yy[j % 16] = mulAdd(exact, buf[j], buf[j], yy[j % 16]);
                 }
-                q, qn, cb, exp_a = .{ buf, if (comptime m == .cosine) @sqrt(fold(yy)) else 0, b, nb * float_list.elemWidth(lf) };
+                q, qn, cb, exp_a = .{ buf, if (comptime m == .cosine) fold(yy) else 0, b, nb * float_list.elemWidth(lf) };
                 break :blk evalCore(m, lf, rf, true, a, b, buf, qn);
             }
             q, try_cache = .{ null, false };
@@ -207,11 +231,14 @@ pub fn runSlice(ctx: Ctx, s0: anytype, s1: anytype, active: ?[]const u64, out: [
     const same_l = s0.idx_mask == 0 or (out.len > 1 and s0.ptr[0].ptr == s0.ptr[1].ptr and s0.ptr[0].len == s0.ptr[1].len);
     const same_r = s1.idx_mask == 0 or (out.len > 1 and s1.ptr[0].ptr == s1.ptr[1].ptr and s1.ptr[0].len == s1.ptr[1].len);
     const swap = same_l and !same_r;
-    const c_eff: Ctx = if (swap) .{ .metric = ctx.metric, .left = ctx.right, .right = ctx.left } else ctx;
+    const c_eff: Ctx = if (swap)
+        .{ .metric = ctx.metric, .left = ctx.right, .right = ctx.left, .mismatch = ctx.mismatch, .swapped = !ctx.swapped }
+    else
+        ctx;
     switch (c_eff.metric) {
         inline else => |m| switch (c_eff.left) {
             inline else => |lf| switch (c_eff.right) {
-                inline else => |rf| try runTyped(m, lf, rf, if (swap) s1 else s0, if (swap) s0 else s1, active, out, ov, scratch),
+                inline else => |rf| try runTyped(m, lf, rf, c_eff, if (swap) s1 else s0, if (swap) s0 else s1, active, out, ov, scratch),
             },
         },
     }
@@ -244,10 +271,14 @@ fn refDistance(m: ast.Distance, lf: Float, rf: Float, a: []const u8, b: []const 
         }
     }
     if (m == .cosine) {
+        const min_normal = std.math.floatMin(f64);
         const dot = refFold(acc);
-        const denom = @sqrt(refFold(xx)) * @sqrt(refFold(yy));
-        if (denom > 0 and std.math.isFinite(denom) and std.math.isFinite(dot))
-            return 1.0 - std.math.clamp(dot / denom, -1.0, 1.0);
+        const sx = refFold(xx);
+        const sy = refFold(yy);
+        const prod = sx * sy;
+        if (sx >= min_normal and sy >= min_normal and prod >= min_normal and
+            std.math.isFinite(prod) and std.math.isFinite(dot))
+            return 1.0 - std.math.clamp(dot / @sqrt(prod), -1.0, 1.0);
         return switch (lf) {
             inline else => |cl| switch (rf) {
                 inline else => |cr| cosineRescaled(cl, cr, a, b, d),
@@ -410,4 +441,79 @@ test "distance: matches 16-lane reference bit-for-bit across types, lengths, ext
     // Two varying columns.
     try runSlice(.{ .metric = .inner_product, .left = .f32, .right = .f32 }, Slice{ .ptr = &col_a, .idx_mask = std.math.maxInt(usize) }, Slice{ .ptr = &col_v, .idx_mask = std.math.maxInt(usize) }, null, &out, &ov, a);
     for (0..3) |i| try checkBits(refDistance(.inner_product, .f32, .f32, col_a[i], col_v[i], 3), out[i]);
+}
+
+test "distance: cosine self-distance is exact 0 across types, lengths, extremes, and column/constant paths" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Slice = struct {
+        ptr: [*]const c.Text,
+        idx_mask: usize,
+        pub fn at(self: @This(), i: usize) c.Text {
+            return self.ptr[i & self.idx_mask];
+        }
+    };
+    const zero_bits: u64 = @bitCast(@as(f64, 0.0));
+    const Case = struct { elem: Float, len: usize, vals: ?[]const f64 = null };
+    const cases = [_]Case{
+        .{ .elem = .f16, .len = 2, .vals = &.{ 1.0, 1.0 } },
+        .{ .elem = .f32, .len = 2, .vals = &.{ 1.0, 2.0 } },
+        .{ .elem = .f64, .len = 2, .vals = &.{ 1.0, 2.0 } },
+        .{ .elem = .f16, .len = 5 },
+        .{ .elem = .f16, .len = 16 },
+        .{ .elem = .f16, .len = 23 },
+        .{ .elem = .f16, .len = 64 },
+        .{ .elem = .f32, .len = 7 },
+        .{ .elem = .f32, .len = 16 },
+        .{ .elem = .f32, .len = 29 },
+        .{ .elem = .f32, .len = 768 },
+        .{ .elem = .f64, .len = 11 },
+        .{ .elem = .f64, .len = 16 },
+        .{ .elem = .f64, .len = 37 },
+        .{ .elem = .f64, .len = 768 },
+        // Extremes: product overflows/underflows f64, xx itself overflows/underflows, and f16/f32 limits.
+        .{ .elem = .f64, .len = 3, .vals = &.{ 1e80, 2e80, 3e80 } },
+        .{ .elem = .f64, .len = 2, .vals = &.{ 1e200, 2e200 } },
+        .{ .elem = .f64, .len = 2, .vals = &.{ 1e308, 1e307 } },
+        .{ .elem = .f64, .len = 3, .vals = &.{ 1e-80, 2e-80, 3e-80 } },
+        .{ .elem = .f64, .len = 2, .vals = &.{ 1e-160, 2e-160 } },
+        .{ .elem = .f64, .len = 2, .vals = &.{ 1e-310, 1e-315 } },
+        .{ .elem = .f32, .len = 2, .vals = &.{ 3e38, 1e-45 } },
+        .{ .elem = .f16, .len = 2, .vals = &.{ 65504.0, 6e-8 } },
+    };
+    var prng = std.Random.DefaultPrng.init(0x5e1f00);
+    const rng = prng.random();
+    for (cases) |case| {
+        const rounds: usize = if (case.vals != null) 1 else 8;
+        for (0..rounds) |r| {
+            const vals = case.vals orelse blk: {
+                const buf = try a.alloc(f64, case.len);
+                for (buf) |*v| v.* = (rng.float(f64) - 0.5) * 20.0;
+                buf[0] = 1.0 + @as(f64, @floatFromInt(r));
+                break :blk buf;
+            };
+            const packed_a = try packAs(a, case.elem, vals, r % 4);
+            const packed_b = try packAs(a, case.elem, vals, (r + 1) % 4);
+            const ctx: Ctx = .{ .metric = .cosine, .left = case.elem, .right = case.elem };
+            // Column with column (evalScalar and two-varying runSlice).
+            const scalar = (try evalScalar(ctx, packed_a, packed_b)).?;
+            try t.expectEqual(zero_bits, @as(u64, @bitCast(scalar)));
+            const col_l = [_]c.Text{ packed_a, packed_b };
+            const col_r = [_]c.Text{ packed_b, packed_a };
+            var out: [2]f64 = @splat(-1.0);
+            var ov = [_]u64{0b11};
+            try runSlice(ctx, Slice{ .ptr = &col_l, .idx_mask = std.math.maxInt(usize) }, Slice{ .ptr = &col_r, .idx_mask = std.math.maxInt(usize) }, null, &out, &ov, a);
+            for (out) |v| try t.expectEqual(zero_bits, @as(u64, @bitCast(v)));
+            // Column with constant (both right-constant and left-constant swap paths).
+            const single = [_]c.Text{packed_b};
+            out = @splat(-1.0);
+            try runSlice(ctx, Slice{ .ptr = &col_l, .idx_mask = std.math.maxInt(usize) }, Slice{ .ptr = &single, .idx_mask = 0 }, null, &out, &ov, a);
+            for (out) |v| try t.expectEqual(zero_bits, @as(u64, @bitCast(v)));
+            out = @splat(-1.0);
+            try runSlice(ctx, Slice{ .ptr = &single, .idx_mask = 0 }, Slice{ .ptr = &col_l, .idx_mask = std.math.maxInt(usize) }, null, &out, &ov, a);
+            for (out) |v| try t.expectEqual(zero_bits, @as(u64, @bitCast(v)));
+        }
+    }
 }

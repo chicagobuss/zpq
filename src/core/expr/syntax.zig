@@ -339,7 +339,8 @@ pub fn resolveFunc(name: []const u8) ?ast.Func {
     if (std.ascii.eqlIgnoreCase(name, "date_part") or std.ascii.eqlIgnoreCase(name, "datepart")) return .date_part;
     if (std.ascii.eqlIgnoreCase(name, "regexp_replace")) return .regexp_replace;
     if (std.ascii.eqlIgnoreCase(name, "abs")) return .abs;
-    if (std.ascii.eqlIgnoreCase(name, "length")) return .length;
+    if (std.ascii.eqlIgnoreCase(name, "length") or std.ascii.eqlIgnoreCase(name, "len")) return .length;
+    if (std.ascii.eqlIgnoreCase(name, "array_length")) return .array_length;
     if (std.ascii.eqlIgnoreCase(name, "substring") or std.ascii.eqlIgnoreCase(name, "substr")) return .substring;
     if (std.ascii.eqlIgnoreCase(name, "left")) return .left;
     if (std.ascii.eqlIgnoreCase(name, "right")) return .right;

@@ -766,8 +766,11 @@ noinline fn bindCall(ctx: BindCtx, call: @FieldType(syntax.Expr, "call"), depth:
     if (std.ascii.eqlIgnoreCase(call.name, "strlen")) {
         return bindSimpleUnary(ctx, .strlen, call.args, depth);
     }
-    if (std.ascii.eqlIgnoreCase(call.name, "length")) {
+    if (std.ascii.eqlIgnoreCase(call.name, "length") or std.ascii.eqlIgnoreCase(call.name, "len")) {
         return bindSimpleUnary(ctx, .length, call.args, depth);
+    }
+    if (std.ascii.eqlIgnoreCase(call.name, "array_length")) {
+        return bindSimpleUnary(ctx, .array_length, call.args, depth);
     }
     if (std.ascii.eqlIgnoreCase(call.name, "ascii")) {
         return bindSimpleUnary(ctx, .ascii, call.args, depth);
@@ -1258,6 +1261,9 @@ fn bindSimpleUnary(ctx: BindCtx, func: ast.Func, raw_args: []const *const syntax
     if (raw_args.len != 1) return error.WrongArity;
     const child = try bindNode(ctx, raw_args[0].*, depth + 1);
     try rejectU64(child.meaning());
+    if (child.meaning() == .null_only and (func == .length or func == .array_length)) {
+        return makeEvalOrNull(ctx.arena, c.Meaning.int64, &.{child}, try ctx.checkHeight(child.depth()));
+    }
     if (eval_table.bindFunc(func, &.{child.operand()})) |bound| {
         const h = try ctx.checkHeight(child.depth());
         return wrapCall1Arena(ctx.arena, bound, child, h);
@@ -1303,7 +1309,9 @@ fn bindDistance(ctx: BindCtx, metric: ast.Distance, raw_args: []const *const syn
     }
     const h = try ctx.checkHeight(@max(args[0].depth(), args[1].depth()));
     if (any_null) return makeEvalOrNull(ctx.arena, c.Meaning.float64, &args, h);
-    const bound = eval_table.bindFuncWith(.vector_distance, &.{ args[0].operand(), args[1].operand() }, .{ .distance = metric }) orelse return error.TypeMismatch;
+    const bound = eval_table.bindFuncWith(.vector_distance, &.{ args[0].operand(), args[1].operand() }, .{
+        .distance = .{ .metric = metric, .mismatch = if (ctx.diag) |d| &d.list_mismatch else null },
+    }) orelse return error.TypeMismatch;
     return wrapCallNArena(ctx.arena, bound, &args, h);
 }
 

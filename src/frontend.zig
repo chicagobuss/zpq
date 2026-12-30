@@ -436,7 +436,12 @@ pub fn queryError(to: Report, err: anyerror, diag: *const Diag) void {
         ),
         error.DecodeInvalidUtf8 => to.print("zpq query: decode() input is not valid UTF-8\n", .{}),
         error.ListNullElement => to.print("zpq query: vector distance argument cannot contain NULL elements\n", .{}),
-        error.ListLengthMismatch => to.print("zpq query: vector distance arguments must have the same length\n", .{}),
+        error.ListLengthMismatch => {
+            if (diag.list_mismatch.get()) |n|
+                to.print("zpq query: vector distance arguments must have the same length ({d} and {d})\n", .{ n[0], n[1] })
+            else
+                to.print("zpq query: vector distance arguments must have the same length\n", .{});
+        },
         error.InvalidVectorLiteral => to.print("zpq query: invalid vector literal; expected [number, ...]\n", .{}),
         error.InsufficientPadding => to.print("zpq query: lpad/rpad needs padding and its pad text is empty\n", .{}),
         error.DecimalScaleTooLarge => to.print(
@@ -1076,6 +1081,20 @@ test "frontend: Azure and gs:// first-impression error messages name what to set
         try std.testing.expect(std.mem.indexOf(u8, msg, "S3_ENDPOINT_URL=https://storage.googleapis.com") != null);
         try std.testing.expect(std.mem.indexOf(u8, msg, "S3_REGION=auto") != null);
         try std.testing.expect(std.mem.indexOf(u8, msg, "S3_ACCESS_KEY_ID / S3_SECRET_ACCESS_KEY") != null);
+    }
+
+    // 5. ListLengthMismatch names both lengths when recorded, and falls back otherwise.
+    {
+        var d: Diag = .{};
+        try std.testing.expectEqualStrings(
+            "zpq query: vector distance arguments must have the same length\n",
+            printed(&buffer, error.ListLengthMismatch, &d),
+        );
+        d.list_mismatch.record(768, 384);
+        try std.testing.expectEqualStrings(
+            "zpq query: vector distance arguments must have the same length (768 and 384)\n",
+            printed(&buffer, error.ListLengthMismatch, &d),
+        );
     }
 }
 

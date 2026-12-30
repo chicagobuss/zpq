@@ -1748,11 +1748,12 @@ test "engine nested: vector distance functions, literals, subqueries, aliases, a
     try t.expectEqualStrings("{\"id\":1,\"d\":0}\n", try answer(a, .{ .sql = try over(a, "SELECT id, cosine_distance(a, [3, 4]) AS d FROM $ WHERE id < 2 ORDER BY d LIMIT 1", path) }, .{}, null));
 
     // Existing column [col], unknown "missing", NULL element, unequal length, invalid literal, type mismatch.
-    for ([_]struct { sql: []const u8, err: anyerror }{
+    for ([_]struct { sql: []const u8, err: anyerror, lengths: ?[2]u32 = null }{
         .{ .sql = "SELECT cosine_distance(a, [col]) FROM $ WHERE id = 0", .err = error.TypeMismatch },
         .{ .sql = "SELECT cosine_distance(a, \"missing\") FROM $ WHERE id = 0", .err = error.UnknownColumn },
         .{ .sql = "SELECT cosine_distance(a, b) FROM $ WHERE id = 3", .err = error.ListNullElement },
-        .{ .sql = "SELECT cosine_distance(a, [1, 2, 3]) AS d FROM $ WHERE id = 0", .err = error.ListLengthMismatch },
+        .{ .sql = "SELECT cosine_distance(a, [1, 2, 3]) AS d FROM $ WHERE id = 0", .err = error.ListLengthMismatch, .lengths = .{ 2, 3 } },
+        .{ .sql = "SELECT cosine_distance([1, 2, 3], a) AS d FROM $ WHERE id = 0", .err = error.ListLengthMismatch, .lengths = .{ 3, 2 } },
         .{ .sql = "SELECT cosine_distance(a, [1, 2, 3]) FROM $ WHERE id = 0", .err = error.SelectAliasRequired },
         .{ .sql = "SELECT cosine_distance(a, '[1, bad]') FROM $ WHERE id = 0", .err = error.InvalidVectorLiteral },
         .{ .sql = "SELECT cosine_distance(col, b) FROM $ WHERE id = 0", .err = error.TypeMismatch },
@@ -1768,7 +1769,128 @@ test "engine nested: vector distance functions, literals, subqueries, aliases, a
             break :blk error.TestUnexpectedResult;
         };
         try t.expectEqual(case.err, res);
+        if (case.lengths) |want| {
+            try t.expectEqual(@as(?[2]u32, want), diag.list_mismatch.get());
+        }
     }
+}
+
+test "engine nested: len, length, and array_length on list columns, WHERE, and GROUP BY" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    // 5 rows: 0:[1,2], 1:[], 2:NULL, 3:[1,NULL,3], 4:[9] across FLOAT, DOUBLE, FLOAT16 list columns.
+    const rep = [_]u8{ 0x02, 0, 0x02, 1, 0x02, 0, 0x02, 0, 0x02, 0, 0x02, 1, 0x02, 1, 0x02, 0 };
+    const def = [_]u8{ 0x04, 3, 0x02, 1, 0x02, 0, 0x02, 3, 0x02, 2, 0x04, 3 };
+    var body: std.ArrayList(u8) = .empty;
+    try body.appendSlice(a, "PAR1");
+    var lbuf: [4]u8 = undefined;
+    const writePlain = struct {
+        fn go(alloc: std.mem.Allocator, out: *std.ArrayList(u8), nv: i32, raw: []const u8) ![2]i64 {
+            const off: i64 = @intCast(out.items.len);
+            var hw = thrift.Writer.init(alloc);
+            const hdr: schema.PageHeader = .{
+                .type = .DATA_PAGE,
+                .uncompressed_page_size = @intCast(raw.len),
+                .compressed_page_size = @intCast(raw.len),
+                .crc = null,
+                .dictionary_page_header = null,
+                .data_page_header_v2 = null,
+                .data_page_header = .{ .num_values = nv, .encoding = .PLAIN, .definition_level_encoding = .RLE, .repetition_level_encoding = .RLE },
+            };
+            try hdr.write(&hw);
+            try out.appendSlice(alloc, hw.bytes());
+            try out.appendSlice(alloc, raw);
+            return .{ off, @as(i64, @intCast(out.items.len)) - off };
+        }
+    }.go;
+    const writeList = struct {
+        fn go(alloc: std.mem.Allocator, out: *std.ArrayList(u8), raw: []const u8) ![2]i64 {
+            var page: std.ArrayList(u8) = .empty;
+            var lb: [4]u8 = undefined;
+            std.mem.writeInt(u32, &lb, rep.len, .little);
+            try page.appendSlice(alloc, &lb);
+            try page.appendSlice(alloc, &rep);
+            std.mem.writeInt(u32, &lb, def.len, .little);
+            try page.appendSlice(alloc, &lb);
+            try page.appendSlice(alloc, &def);
+            try page.appendSlice(alloc, raw);
+            return writePlain(alloc, out, 8, page.items);
+        }
+    }.go;
+    const ids = [_]i64{ 0, 1, 2, 3, 4 };
+    const id_s = try writePlain(a, &body, 5, std.mem.sliceAsBytes(&ids));
+    const f32_s = try writeList(a, &body, std.mem.sliceAsBytes(&[_]f32{ 1, 2, 1, 3, 9 }));
+    const f64_s = try writeList(a, &body, std.mem.sliceAsBytes(&[_]f64{ 1, 2, 1, 3, 9 }));
+    const f16_s = try writeList(a, &body, std.mem.sliceAsBytes(&[_]f16{ 1, 2, 1, 3, 9 }));
+
+    var items: std.ArrayList(schema.SchemaElement) = .empty;
+    try items.append(a, .{ .type = null, .type_length = null, .repetition_type = null, .name = "schema", .num_children = 4, .scale = null, .precision = null, .field_id = null });
+    try items.append(a, .{ .type = .INT64, .type_length = null, .repetition_type = .REQUIRED, .name = "id", .num_children = null, .scale = null, .precision = null, .field_id = null });
+    const cols = [_]struct { name: []const u8, ty: schema.Type, tl: ?i32, lt: ?schema.LogicalType }{
+        .{ .name = "vf32", .ty = .FLOAT, .tl = null, .lt = null },
+        .{ .name = "vf64", .ty = .DOUBLE, .tl = null, .lt = null },
+        .{ .name = "vf16", .ty = .FIXED_LEN_BYTE_ARRAY, .tl = 2, .lt = .{ .FLOAT16 = .{} } },
+    };
+    for (cols) |col| {
+        try items.append(a, .{ .type = null, .type_length = null, .repetition_type = .OPTIONAL, .name = col.name, .num_children = 1, .logical_type = .{ .LIST = .{} }, .converted_type = .LIST, .scale = null, .precision = null, .field_id = null });
+        try items.append(a, .{ .type = null, .type_length = null, .repetition_type = .REPEATED, .name = "list", .num_children = 1, .scale = null, .precision = null, .field_id = null });
+        try items.append(a, .{ .type = col.ty, .type_length = col.tl, .repetition_type = .OPTIONAL, .name = "element", .num_children = null, .logical_type = col.lt, .scale = null, .precision = null, .field_id = null });
+    }
+    var rg: schema.RowGroup = .{ .columns = .empty, .total_byte_size = id_s[1] + f32_s[1] + f64_s[1] + f16_s[1], .num_rows = 5 };
+    const mkCol = struct {
+        fn go(alloc: std.mem.Allocator, ty: schema.Type, path_parts: []const []const u8, nv: i64, sp: [2]i64, leaf: usize) !schema.ColumnChunk {
+            var cm: schema.ColumnMetaData = .{ .type = ty, .encodings = .empty, .path_in_schema = .empty, .codec = .UNCOMPRESSED, .num_values = nv, .total_uncompressed_size = sp[1], .total_compressed_size = sp[1], .data_page_offset = sp[0], .index_page_offset = null, .dictionary_page_offset = null, .leaf = .of(leaf) };
+            try cm.path_in_schema.appendSlice(alloc, path_parts);
+            return .{ .file_path = null, .file_offset = sp[0], .meta_data = cm };
+        }
+    }.go;
+    try rg.columns.append(a, try mkCol(a, .INT64, &.{"id"}, 5, id_s, 0));
+    try rg.columns.append(a, try mkCol(a, .FLOAT, &.{ "vf32", "list", "element" }, 8, f32_s, 1));
+    try rg.columns.append(a, try mkCol(a, .DOUBLE, &.{ "vf64", "list", "element" }, 8, f64_s, 2));
+    try rg.columns.append(a, try mkCol(a, .FIXED_LEN_BYTE_ARRAY, &.{ "vf16", "list", "element" }, 8, f16_s, 3));
+    var meta: schema.FileMetaData = .{ .version = 2, .schema = items, .num_rows = 5, .created_by = null, .row_groups = .empty };
+    try meta.row_groups.append(a, rg);
+    var fw = thrift.Writer.init(a);
+    try meta.write(&fw);
+    try body.appendSlice(a, fw.bytes());
+    std.mem.writeInt(u32, &lbuf, @intCast(fw.bytes().len), .little);
+    try body.appendSlice(a, &lbuf);
+    try body.appendSlice(a, "PAR1");
+    try tmp.dir.writeFile(io, .{ .sub_path = "lens.parquet", .data = body.items });
+    const path = try tmp.dir.realPathFileAlloc(io, "lens.parquet", a);
+
+    const want_rows = "{\"id\":0,\"n\":2}\n{\"id\":1,\"n\":0}\n{\"id\":2,\"n\":null}\n{\"id\":3,\"n\":3}\n{\"id\":4,\"n\":1}\n";
+    for ([_][]const u8{ "vf32", "vf64", "vf16" }) |col| {
+        for ([_][]const u8{ "len", "length", "array_length" }) |fn_name| {
+            const sql = try std.fmt.allocPrint(a, "SELECT id, {s}({s}) AS n FROM $ ORDER BY id", .{ fn_name, col });
+            try t.expectEqualStrings(want_rows, try answer(a, .{ .sql = try over(a, sql, path) }, .{}, null));
+        }
+    }
+    // Default column names, WHERE, GROUP BY, text len, NULL literal, and array_length refusing text.
+    try t.expectEqualStrings(
+        "{\"len(vf32)\":2,\"length(vf32)\":2,\"array_length(vf32)\":2}\n",
+        try answer(a, .{ .sql = try over(a, "SELECT len(vf32), length(vf32), array_length(vf32) FROM $ WHERE len(vf32) = 2", path) }, .{}, null),
+    );
+    try t.expectEqualStrings(
+        "{\"dim\":0,\"c\":1}\n{\"dim\":1,\"c\":1}\n{\"dim\":2,\"c\":1}\n{\"dim\":3,\"c\":1}\n{\"dim\":null,\"c\":1}\n",
+        try answer(a, .{ .sql = try over(a, "SELECT len(vf32) AS dim, count(*) AS c FROM $ GROUP BY 1 ORDER BY dim NULLS LAST", path) }, .{}, null),
+    );
+    try t.expectEqualStrings(
+        "{\"dim\":3,\"c\":1}\n",
+        try answer(a, .{ .sql = try over(a, "SELECT array_length(vf64) AS dim, count(*) AS c FROM $ WHERE array_length(vf64) >= 3 GROUP BY array_length(vf64)", path) }, .{}, null),
+    );
+    try t.expectEqualStrings(
+        "{\"s\":5,\"nl\":null,\"na\":null}\n",
+        try answer(a, .{ .sql = try over(a, "SELECT len('héllo') AS s, len(NULL) AS nl, array_length(NULL) AS na FROM $ WHERE id = 0", path) }, .{}, null),
+    );
+    var q: query.Query = undefined;
+    var diag: Diag = .{};
+    try t.expectError(error.TypeMismatch, q.initSource(t.allocator, .{ .sql = try over(a, "SELECT array_length('abc') AS n FROM $", path) }, null, .{}, null, &diag));
 }
 
 test "engine nested: distance literals round to the partner list element type for FLOAT and FLOAT16" {
@@ -2110,7 +2232,7 @@ test "engine nested: re-encode float, double, float16, and FINITE_VECTOR lists d
     try tmp.dir.writeFile(io, .{ .sub_path = "out_all.parquet", .data = w1.bytes.items });
     const out_path = try tmp.dir.realPathFileAlloc(io, "out_all.parquet", a);
     const want =
-        "{\"id\":0,\"vd\":null,\"vh\":null,\"vfv\":[1,2],\"d\":0.0000000000000002220446049250313}\n" ++
+        "{\"id\":0,\"vd\":null,\"vh\":null,\"vfv\":[1,2],\"d\":0}\n" ++
         "{\"id\":1,\"vd\":[],\"vh\":[],\"vfv\":[3,-4],\"d\":1.4472135954999579}\n" ++
         "{\"id\":2,\"vd\":[null,2.5],\"vh\":[null,2.5],\"vfv\":[0,5],\"d\":0.10557280900008414}\n";
     const out_sql = try over(a, "SELECT * FROM $ ORDER BY id", out_path);

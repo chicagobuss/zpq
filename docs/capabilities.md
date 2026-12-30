@@ -411,20 +411,6 @@ worker's cache fills, matching continues without it.
 
 `regexp_extract` and `regexp_replace` can take a longer match than DuckDB if a group
 repeated without an upper limit (`+`, `*`, `{n,}`) can match nothing and has another choice after that. For the text
-
-Vector distance functions operate over numeric `LIST` columns (`FLOAT`, `DOUBLE`, and `FLOAT16`) and always return
-`DOUBLE`, accumulated across 16 `f64` lanes and folded pairwise (8-4-2-1) so results are bit-identical across CPUs:
-`cosine_distance` (aliases `list_cosine_distance`, `array_cosine_distance`), `euclidean_distance` (`list_distance`,
-`array_distance`), and `inner_product` (`list_inner_product`, `array_inner_product`, `list_dot_product`,
-`array_dot_product`). A NULL list returns NULL; a NULL element inside a list raises `ListNullElement`; unequal lengths
-raise `ListLengthMismatch`; empty lists give NULL for cosine and 0 for Euclidean and inner product; zero vectors give
-NaN for cosine and 0 for inner product; NaN propagates as NaN. Constant arguments may be written as bracketed vectors
-`[0.1, 0.2, 0.3]` (which require an `AS` alias if selected bare) or quoted text `'[0.1, 0.2, 0.3]'`, parsed directly
-with a single IEEE 754 round-to-nearest-even conversion to the element type of the list beside them (`FLOAT`, `FLOAT16`,
-or `DOUBLE`), or `DOUBLE` when both arguments are literals; an invalid literal, or a finite number out of range for the
-target element type (such as `1e50` beside `FLOAT` or `1e5` beside `FLOAT16`), raises `InvalidVectorLiteral` (exit 2),
-while explicit `inf`, `-inf`, and `infinity` are accepted. Typed list casts (`[0.1, 0.2]::FLOAT[2]`,
-`CAST([...] AS FLOAT[2])`) and `ARRAY[...]` syntax are refused — write `[0.1, 0.2]` directly without a cast.
 `a`, `regexp_extract(s, '(|a)+')` gives `a`, but `''` in DuckDB; `(?:\s*|a)+` and `(a??)+` differ too. `(a*)+` and
 `(a|b*)+` agree with DuckDB, and `regexp_matches` isn't affected. `trim`, `ltrim` and `rtrim` strip Unicode's space
 separators (U+0020, U+00A0, U+1680, U+2000 to U+200A, U+202F, U+205F, U+3000), not tabs or line breaks, as DuckDB's do.
@@ -473,6 +459,35 @@ With `--select` instead of SQL `--query`, computed items need `AS`, and these fo
 `month`, `week`, `weekofyear`, `day`/`dayofmonth`, `hour`, `minute`, `second`, `dayofweek`, `isodow`, `dayofyear`;
 use `date_part` in `--select`), `EXTRACT`, `POSITION`, `substring(x FROM ...)`, simple `CASE c WHEN v`, bare
 `TRUE`/`FALSE`/`NULL` literals, and typed `DATE`/`TIMESTAMP`/`INTERVAL` literals.
+
+**Vectors.** Nearest-neighbor search over numeric `LIST` columns (`FLOAT`, `DOUBLE`, and `FLOAT16`) uses
+`cosine_distance` (aliases `list_cosine_distance`, `array_cosine_distance`), `euclidean_distance` (`list_distance`,
+`array_distance`), and `inner_product` (`list_inner_product`, `array_inner_product`, `list_dot_product`,
+`array_dot_product`). The two forms needed most often are searching with a vector written out and searching by the ID
+of a row:
+
+```sql
+SELECT id, cosine_distance(v, [0.1, 0.2, 0.3]) AS d
+FROM 'embeddings.parquet' ORDER BY d LIMIT 10;
+
+SELECT id, cosine_distance(v, (SELECT v FROM 'embeddings.parquet' WHERE id = 5)) AS d
+FROM 'embeddings.parquet' WHERE id <> 5 ORDER BY d LIMIT 10;
+```
+
+Check vector dimensions before searching with `len(v)`, `length(v)`, or `array_length(v)` (usable in `SELECT`, `WHERE`,
+and `GROUP BY`, returning `BIGINT`; NULL elements inside a list are counted, an empty list gives `0`, and a NULL list
+gives `NULL`). Distance functions always return `DOUBLE`, accumulated across 16 `f64` lanes and folded pairwise
+(8-4-2-1) so results are bit-identical across CPUs; identical finite nonzero vectors give exact `0` cosine distance.
+Because zpq computes in `DOUBLE` while DuckDB computes in `FLOAT` for `FLOAT` lists, a tight cutoff can let different
+rows through than DuckDB does, especially near zero (for example, `FLOAT` `[1, 0]` against `[1, 0.0001]` gives about
+`5e-9` in zpq and `0` in DuckDB). A NULL list returns `NULL`; a NULL element
+inside a list raises `ListNullElement`; unequal lengths raise `ListLengthMismatch` naming both lengths; empty lists
+give `NULL` for cosine and `0` for Euclidean and inner product; zero vectors give `NaN` for cosine and `0` for inner
+product; `NaN` propagates as `NaN`. Constant vectors may be written `[0.1, 0.2, 0.3]` (requiring an `AS` alias if
+selected bare) or quoted `'[0.1, 0.2, 0.3]'`, rounded once to the partner column's element type (`DOUBLE` when both
+arguments are literals); an invalid or out-of-range finite literal (`1e50` beside `FLOAT`, `1e5` beside `FLOAT16`)
+raises `InvalidVectorLiteral` (exit 2), while explicit `inf`, `-inf`, and `infinity` are accepted. Typed list casts
+(`[0.1, 0.2]::FLOAT[2]`, `CAST([...] AS FLOAT[2])`) and `ARRAY[...]` syntax are refused — write `[0.1, 0.2]` directly.
 
 **Aggregate** with `sum / count / min / max / avg / avg_state`, `sum`, `avg`, and `avg_state` over `BOOLEAN` (`sum(b)` counts
 true values as `INT64` in Parquet and arbitrary-precision integer in JSON, `avg(b)` is their share as `DOUBLE`, and

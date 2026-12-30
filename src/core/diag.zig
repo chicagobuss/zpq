@@ -21,6 +21,8 @@ pub const Diag = struct {
     detail: Detail = .none,
     /// Binding errors can share tags with failures caused by decoded data.
     execution_started: bool = false,
+    /// First mismatched vector lengths recorded on `ListLengthMismatch`.
+    list_mismatch: ListMismatch = .{},
 
     pub fn setColumn(diag: ?*Diag, name: []const u8) void {
         const d = diag orelse return;
@@ -87,6 +89,24 @@ fn sanitizeDetail(detail: Detail) Detail {
     }
     return out;
 }
+
+/// First-writer-wins pair of mismatched vector lengths, using a 32-bit atomic state so wasm32 compiles.
+pub const ListMismatch = struct {
+    state: std.atomic.Value(u32) = .init(0),
+    left: u32 = 0,
+    right: u32 = 0,
+
+    pub fn record(self: *ListMismatch, left: usize, right: usize) void {
+        if (self.state.cmpxchgStrong(0, 1, .acq_rel, .monotonic) != null) return;
+        self.left = @intCast(@min(left, std.math.maxInt(u32)));
+        self.right = @intCast(@min(right, std.math.maxInt(u32)));
+        self.state.store(2, .release);
+    }
+
+    pub fn get(self: *const ListMismatch) ?[2]u32 {
+        return if (self.state.load(.acquire) == 2) .{ self.left, self.right } else null;
+    }
+};
 
 /// A name copied into fixed storage, so it outlives the arenas of the query that failed. Truncated past the buffer.
 pub const Text = struct {

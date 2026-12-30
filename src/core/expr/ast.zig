@@ -338,6 +338,8 @@ pub const Func = enum {
     strpos,
     /// Vector distance / inner product over two numeric lists (`Distance.names`), returning DOUBLE.
     vector_distance,
+    /// `array_length(list)`: number of elements in a list (NULL elements counted, empty 0), returning BIGINT.
+    array_length,
     /// `concat_ws('sep', a, b, ...)`: the non-NULL texts joined by the constant separator; empty where all are NULL.
     concat_ws,
     /// `ascii(s)`: the code point of the first character, an INTEGER; 0 for the empty text.
@@ -550,7 +552,7 @@ pub const Comparand = enum {
 
     pub const interval_hint = "INTERVAL values can only be selected, counted, or checked for NULL";
     pub const list_hint =
-        "list values can only be selected, counted, checked for NULL, or passed to a distance function";
+        "list values can only be selected, counted, checked for NULL, or passed to len or a distance function";
 
     const date_hint = "a DATE takes only - DATE (whole days) and + or - an integer; a\n" ++
         "  TIMESTAMP takes no arithmetic: use date_diff, date_trunc or date_part";

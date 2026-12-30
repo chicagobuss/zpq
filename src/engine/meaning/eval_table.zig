@@ -14,8 +14,10 @@ const builtin = @import("builtin");
 const c = @import("../contract.zig");
 const shapes = @import("../shapes.zig");
 const ast = @import("../../core/expr/ast.zig");
+const diag_mod = @import("../../core/diag.zig");
 const calendar = @import("../../core/expr/calendar.zig");
 const distance = @import("distance.zig");
+const float_list = @import("../../core/float_list.zig");
 const text_cast = @import("../../core/expr/text_cast.zig");
 const text_format = @import("../../core/expr/text_format.zig");
 const text_ops = @import("../../core/expr/text_ops.zig");
@@ -101,7 +103,7 @@ pub const CallExtra = union(enum) {
     re_replace: *const regex.Replace,
     re_extract: *const regex.Extract,
     re_match: *const regex.Match,
-    distance: ast.Distance,
+    distance: struct { metric: ast.Distance, mismatch: ?*diag_mod.ListMismatch = null },
 };
 
 /// Metadata supplied to every rule's `bind` function.
@@ -2990,6 +2992,8 @@ pub const rules = blk: {
             rule(.bytes, .{ .bin = .concat }, bindConcat, concatKernel, .{ .scalar_only = .variable_bytes }, null),
             rule(.int, .{ .func = .strlen }, bindStrlen, strlenKernel, .{ .scalar_only = .variable_bytes }, null),
             rule(.int, .{ .func = .length }, bindLength, lengthKernel, .{ .scalar_only = .variable_bytes }, null),
+            rule(.int, .{ .func = .length }, bindListLength, listLengthKernel, .{ .scalar_only = .variable_bytes }, null),
+            rule(.int, .{ .func = .array_length }, bindListLength, listLengthKernel, .{ .scalar_only = .variable_bytes }, null),
             rule(.int, .{ .func = .strpos }, bindStrpos, strposKernel, .{ .scalar_only = .variable_bytes }, null),
             rule(.double, .{ .func = .vector_distance }, bindDistance, distance.evalScalar, .{ .scalar_only = .variable_bytes }, null),
             rule(.int, .{ .func = .ascii }, bindAscii, asciiKernel, .{ .scalar_only = .variable_bytes }, null),
@@ -3104,7 +3108,12 @@ fn concatKernel(_: void, a: c.Text, b: c.Text, scratch: std.mem.Allocator) anyer
 
 fn bindDistance(l: Operand, r: Operand, extra: CallExtra) ?BindResult(distance.Ctx) {
     if (l.meaning != .float_list or r.meaning != .float_list) return null;
-    return .{ .meaning = c.Meaning.float64, .ctx = .{ .metric = extra.distance, .left = l.meaning.float_list, .right = r.meaning.float_list } };
+    return .{ .meaning = c.Meaning.float64, .ctx = .{
+        .metric = extra.distance.metric,
+        .left = l.meaning.float_list,
+        .right = r.meaning.float_list,
+        .mismatch = extra.distance.mismatch,
+    } };
 }
 
 fn bindStrlen(a: Operand) ?BindResult(void) {
@@ -3123,6 +3132,15 @@ fn bindLength(a: Operand) ?BindResult(void) {
 
 fn lengthKernel(_: void, s: c.Text) i64 {
     return @intCast(text_ops.charCount(s));
+}
+
+fn bindListLength(a: Operand) ?BindResult(float_list.Float) {
+    if (a.meaning != .float_list) return null;
+    return .{ .meaning = c.Meaning.int64, .ctx = a.meaning.float_list };
+}
+
+fn listLengthKernel(elem: float_list.Float, s: c.Text) error{InvalidBinaryValue}!i64 {
+    return @intCast((try float_list.parse(elem, s)).len);
 }
 
 fn bindStrpos(a: Operand, extra: CallExtra) ?BindResult([]const u8) {
@@ -4454,7 +4472,11 @@ fn sampleExtras(comptime Rule: type) []const CallExtra {
         },
         .func => |f| switch (f) {
             .strpos => &.{.{ .str_lit = "2" }},
-            .vector_distance => &.{ .{ .distance = .cosine }, .{ .distance = .euclidean }, .{ .distance = .inner_product } },
+            .vector_distance => &.{
+                .{ .distance = .{ .metric = .cosine } },
+                .{ .distance = .{ .metric = .euclidean } },
+                .{ .distance = .{ .metric = .inner_product } },
+            },
             .str_test => &.{
                 .{ .str_test = .{ .kind = .contains, .needle = "4" } },
                 .{ .str_test = .{ .kind = .starts_with, .needle = "4" } },

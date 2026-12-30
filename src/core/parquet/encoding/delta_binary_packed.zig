@@ -32,11 +32,8 @@ const readUleb128 = @import("../../bytes.zig").readUleb128;
 pub const Error = error{
     UnexpectedEndOfStream,
     InvalidHeader,
-    TooManyMiniBlocks,
     VarintOverflow,
 };
-
-const MAX_MINI_BLOCKS: u32 = 16;
 
 pub fn Decoder(comptime T: type) type {
     comptime {
@@ -80,7 +77,7 @@ pub fn Decoder(comptime T: type) type {
 
         // Current block
         block_min_delta: T,
-        mini_block_bit_widths: [MAX_MINI_BLOCKS]u8,
+        mini_block_bit_widths: []const u8,
         current_mini_block: u32,
         /// Values consumed from the current mini-block; always a multiple of GROUP.
         mini_block_pos: u32,
@@ -111,8 +108,8 @@ pub fn Decoder(comptime T: type) type {
                 .values_emitted = 0,
                 .first_emitted = false,
                 .block_min_delta = 0,
-                .mini_block_bit_widths = std.mem.zeroes([MAX_MINI_BLOCKS]u8),
-                .current_mini_block = MAX_MINI_BLOCKS, // forces a block read on first decode
+                .mini_block_bit_widths = &.{},
+                .current_mini_block = 0,
                 .mini_block_pos = 0,
                 .block_data_start = 0,
                 .ahead = undefined,
@@ -126,7 +123,6 @@ pub fn Decoder(comptime T: type) type {
             s.prev_value = try s.readZigzagT();
 
             if (s.num_mini_blocks == 0) return error.InvalidHeader;
-            if (s.num_mini_blocks > MAX_MINI_BLOCKS) return error.TooManyMiniBlocks;
             if (s.block_size == 0 or s.block_size % s.num_mini_blocks != 0) return error.InvalidHeader;
             s.mini_block_size = s.block_size / s.num_mini_blocks;
             // Spec requirement, and what lets decode work in byte-aligned 32-value groups. Arrow
@@ -325,18 +321,17 @@ pub fn Decoder(comptime T: type) type {
 
         fn readNextBlock(self: *Self) Error!void {
             self.block_min_delta = try self.readZigzagT();
-            if (self.pos + self.num_mini_blocks > self.bytes.len) return error.UnexpectedEndOfStream;
+            if (self.num_mini_blocks > self.bytes.len - self.pos) return error.UnexpectedEndOfStream;
             // The last block may need fewer miniblocks than it has. The others have no data, and their widths may be
             // anything.
             const left = self.total_value_count - self.values_emitted;
-            var i: u32 = 0;
-            while (i < self.num_mini_blocks) : (i += 1) {
-                const bw = self.bytes[self.pos];
-                const needed = @as(u64, i) * self.mini_block_size < left;
-                if (needed and bw > widest) return error.InvalidHeader;
-                self.mini_block_bit_widths[i] = if (needed) bw else 0;
-                self.pos += 1;
+            const widths = self.bytes[self.pos..][0..self.num_mini_blocks];
+            for (widths, 0..) |bw, i| {
+                if (@as(u64, i) * self.mini_block_size >= left) break;
+                if (bw > widest) return error.InvalidHeader;
             }
+            self.pos += self.num_mini_blocks;
+            self.mini_block_bit_widths = widths;
             self.block_data_start = self.pos;
             self.current_mini_block = 0;
             self.mini_block_pos = 0;
@@ -366,13 +361,11 @@ pub fn Decoder(comptime T: type) type {
             const emitted_mini_blocks: u32 =
                 self.current_mini_block + @as(u32, if (self.mini_block_pos > 0) 1 else 0);
             var total_bytes: usize = 0;
-            var i: u32 = 0;
-            while (i < emitted_mini_blocks) : (i += 1) {
-                total_bytes += @as(usize, self.mini_block_size) *
-                    self.mini_block_bit_widths[i] / 8;
+            for (self.mini_block_bit_widths[0..emitted_mini_blocks]) |bw| {
+                total_bytes +|= @as(usize, self.mini_block_size / 8) *| bw;
             }
             // Clamped: paddedGroup accepts a final miniblock cut short after its last real value.
-            self.pos = @min(self.block_data_start + total_bytes, self.bytes.len);
+            self.pos = @min(self.block_data_start +| total_bytes, self.bytes.len);
             self.current_mini_block = self.num_mini_blocks;
         }
 
@@ -478,7 +471,8 @@ pub fn encode(
 
         try writeZigzag(T, allocator, &buf, min_d);
 
-        var widths: [MAX_MINI_BLOCKS]u8 = std.mem.zeroes([MAX_MINI_BLOCKS]u8);
+        const widths_at = buf.items.len;
+        try buf.appendNTimes(allocator, 0, mini_blocks);
         var mb: u32 = 0;
         while (mb < mini_blocks) : (mb += 1) {
             const start = mb * mini_block_size;
@@ -496,15 +490,14 @@ pub fn encode(
                 };
                 if (u > max_diff) max_diff = u;
             }
-            widths[mb] = if (max_diff == 0) 0 else @intCast(64 - @clz(max_diff));
+            buf.items[widths_at + mb] = if (max_diff == 0) 0 else @intCast(64 - @clz(max_diff));
         }
-        try buf.appendSlice(allocator, widths[0..mini_blocks]);
 
         mb = 0;
         while (mb < mini_blocks) : (mb += 1) {
             const start = mb * mini_block_size;
             const stop = start + mini_block_size;
-            const bw = widths[mb];
+            const bw = buf.items[widths_at + mb];
             if (bw == 0) continue;
 
             // u128, not u64: staging `bits` (0..7) leftover bits plus a `bw`-bit
@@ -1078,4 +1071,23 @@ test "INT32 differences wider than 32 bits are read as the values they were made
     var bad = try Decoder(i32).init(enc);
     var out: [2]i32 = undefined;
     try testing.expectError(error.InvalidHeader, bad.decode(&out));
+}
+
+test "blocks with more than 16 miniblocks decode cleanly and reject truncated width headers" {
+    const a = testing.allocator;
+    inline for (.{ i32, i64 }) |T| {
+        var values: [1100]T = undefined;
+        for (&values, 0..) |*v, i| v.* = if (i % 7 == 0) -@as(T, @intCast(i * 13)) else @as(T, @intCast(i * 3));
+        // Parquet.Net default layout (1024/32) and a wider one (4096/128), ending mid-block.
+        for ([_][2]u32{ .{ 1024, 32 }, .{ 4096, 128 } }) |shape| {
+            const enc = try encodeFast(T, a, &values, shape[0], shape[1]);
+            defer a.free(enc);
+            try expectDecodes(T, enc, &values, &.{10000});
+            try expectDecodes(T, enc, &values, &.{ 1, 17, 65, 200 });
+            // Cutting inside the miniblock bit-width table must return UnexpectedEndOfStream.
+            var short = try Decoder(T).init(enc[0..12]);
+            var out: [8]T = undefined;
+            try testing.expectError(error.UnexpectedEndOfStream, short.decode(&out));
+        }
+    }
 }

@@ -484,11 +484,14 @@ test "chunkNanFree: a dictionary proves its coded pages, a PLAIN fallback page i
         try long.v2(6, 2, &.{ 1, 2, 3 });
         try testing.expect(!try long.nanFree());
 
-        // Indices past the dictionary, or too few, in a run and packed. Eight packed ones may be more than are wanted.
+        // Indices past the dictionary, or too few, in a run and packed. Eight packed ones may be more than are wanted,
+        // and the final packed group may stop right after the last real value (arrow2 / Polars 0.19).
         for ([_]struct { []const u8, bool }{
             .{ &.{ 2, 1 << 1 | 1, 0b10_01_00_10, 0b11_11_11_11 }, true },
             .{ &.{ 2, 1 << 1 | 1, 0b11_01_00_10, 0b11_11_11_11 }, false },
-            .{ &.{ 2, 1 << 1 | 1, 0b10_01_00_10 }, false },
+            .{ &.{ 2, 1 << 1 | 1, 0b10_01_00_10 }, true },
+            .{ &.{ 2, 1 << 1 | 1, 0b11_01_00_10 }, false },
+            .{ &.{ 3, 1 << 1 | 1, 0x00 }, false },
             .{ &.{ 2, 4 << 1, 3 }, false },
             .{ &.{ 2, 3 << 1, 1 }, false },
             .{ &.{ 2, 1 << 1, 1, 3 << 1, 2 }, true },

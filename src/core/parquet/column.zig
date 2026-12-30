@@ -187,9 +187,16 @@ pub fn chunkOptions(o: DecodeOptions, meta: *const schema.FileMetaData, cm: sche
 }
 
 /// The most the pages of chunk `cm` may inflate to: twice what the footer says it holds, plus slack for writers that
-/// count loosely.
+/// count loosely. When a compressed chunk claims no more uncompressed bytes than compressed ones (incompressible data,
+/// or hyparquet-writer <= 0.16.13 which writes the compressed size into both fields), that number cannot bound
+/// inflation; fall back to a finite bound from compressed size and value count.
 pub fn inflateLimit(cm: schema.ColumnMetaData) usize {
-    const total = std.math.cast(usize, cm.total_uncompressed_size) orelse std.math.maxInt(usize);
+    const total = std.math.cast(usize, cm.total_uncompressed_size) orelse return std.math.maxInt(usize);
+    if (cm.codec != .UNCOMPRESSED and cm.total_uncompressed_size <= cm.total_compressed_size) {
+        const compressed = std.math.lossyCast(usize, cm.total_compressed_size);
+        const values = std.math.lossyCast(usize, @max(cm.num_values, 0));
+        return @max(compressed *| 64, values *| 32) +| (1 << 20);
+    }
     return total *| 2 +| (1 << 20);
 }
 
@@ -3502,6 +3509,85 @@ test "regression: the fuzz target bounds a page's claimed size, as production do
         var out: [4]i64 = undefined;
         try testing.expectError(error.PageLargerThanChunk, reader.decode(&out));
     }
+}
+
+test "inflateLimit falls back only when a compressed chunk's uncompressed size does not exceed compressed" {
+    const base: schema.ColumnMetaData = .{
+        .type = .INT64,
+        .encodings = .empty,
+        .path_in_schema = .empty,
+        .codec = .SNAPPY,
+        .num_values = 100_000,
+        .total_uncompressed_size = 800_000,
+        .total_compressed_size = 50_000,
+        .data_page_offset = 4,
+        .index_page_offset = null,
+        .dictionary_page_offset = null,
+    };
+    // Normal compressed chunk: unchanged (2 * uncompressed + 1 MiB).
+    try testing.expectEqual(@as(usize, 800_000 * 2 + (1 << 20)), inflateLimit(base));
+
+    // Uncompressed chunk stays on the original rule even when total_uncompressed_size <= total_compressed_size.
+    var uncomp = base;
+    uncomp.codec = .UNCOMPRESSED;
+    uncomp.total_uncompressed_size = 50_000;
+    try testing.expectEqual(@as(usize, 50_000 * 2 + (1 << 20)), inflateLimit(uncomp));
+
+    // A negative total_compressed_size must not disable the bound when total_uncompressed_size is valid.
+    var neg_comp = base;
+    neg_comp.total_uncompressed_size = 50_000;
+    neg_comp.total_compressed_size = -1;
+    try testing.expectEqual(@as(usize, 50_000 * 2 + (1 << 20)), inflateLimit(neg_comp));
+
+    // Compressed chunk with total_uncompressed_size == total_compressed_size (hyparquet <= 0.16.13) or smaller
+    // (incompressible data) uses the finite fallback from compressed size and value count.
+    var equal = base;
+    equal.total_uncompressed_size = 50_000;
+    try testing.expectEqual(@as(usize, @max(50_000 * 64, 100_000 * 32) + (1 << 20)), inflateLimit(equal));
+
+    var incomp = base;
+    incomp.total_uncompressed_size = 40_000;
+    try testing.expectEqual(inflateLimit(equal), inflateLimit(incomp));
+
+    // A page bomb whose footer sets total_uncompressed_size <= total_compressed_size is still refused.
+    var bomb = base;
+    bomb.codec = .ZSTD;
+    bomb.num_values = 1;
+    bomb.total_compressed_size = 32_810;
+    bomb.total_uncompressed_size = 32_810;
+    try testing.expect(inflateLimit(bomb) < (1 << 30));
+
+    var arena_inst = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_inst.deinit();
+    const arena = arena_inst.allocator();
+    const body = [_]u8{ 0xff, 0xff, 0xff, 0xff, 0x07, 0, 0, 0 };
+    const header = schema.PageHeader{
+        .type = .DATA_PAGE,
+        .uncompressed_page_size = 1 << 30,
+        .compressed_page_size = body.len,
+        .crc = null,
+        .data_page_header = .{
+            .num_values = 1,
+            .encoding = .PLAIN,
+            .definition_level_encoding = .RLE,
+            .repetition_level_encoding = .RLE,
+        },
+        .dictionary_page_header = null,
+        .data_page_header_v2 = null,
+    };
+    var w = thrift.Writer.init(arena);
+    try header.write(&w);
+    const chunk = try std.mem.concat(arena, u8, &.{ w.bytes(), &body });
+    var reader = ColumnChunkReader(i32).initWithOptions(
+        chunk,
+        .ZSTD,
+        .{ .max_def = 0, .max_rep = 0 },
+        arena,
+        .{ .page_bytes_limit = inflateLimit(bomb) },
+        null,
+    );
+    var out: [1]i32 = undefined;
+    try testing.expectError(error.PageLargerThanChunk, reader.decode(&out));
 }
 
 /// A V1 page of three DOUBLEs in ALP, one of them an exception.

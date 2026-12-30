@@ -155,15 +155,24 @@ pub const HybridRleDecoder = struct {
                     // Decode one full group (8 values) into a temp,
                     // copy `tail` to dest, stash the rest in carry.
                     var grp: [8]u32 = undefined;
-                    try self.decodeBitPacked(&grp);
+                    const backed = if (self.remaining_in_run - aligned == 8 and
+                        self.bytes.len - self.pos < self.bit_width)
+                    blk: {
+                        const n = try self.decodeShortBitPacked(tail, &grp);
+                        self.remaining_in_run = take;
+                        break :blk n;
+                    } else blk: {
+                        try self.decodeBitPacked(&grp);
+                        // We consumed an extra `8 - tail` values from the
+                        // run; reflect that in remaining_in_run. (Take
+                        // bookkeeping below counts only `take`.)
+                        self.remaining_in_run -= 8 - tail;
+                        break :blk @as(usize, 8);
+                    };
                     @memcpy(dest[written + aligned .. written + take], grp[0..tail]);
-                    const leftover = 8 - tail;
-                    @memcpy(self.bp_carry[0..leftover], grp[tail..8]);
+                    const leftover = backed - tail;
+                    @memcpy(self.bp_carry[0..leftover], grp[tail..backed]);
                     self.bp_carry_count = @intCast(leftover);
-                    // We consumed an extra `leftover` values from the
-                    // run; reflect that in remaining_in_run. (Take
-                    // bookkeeping below counts only `take`.)
-                    self.remaining_in_run -= leftover;
                 }
             }
 
@@ -361,6 +370,25 @@ pub const HybridRleDecoder = struct {
             // here; widths >32 are rejected at init().
             else => error.InvalidBitWidth,
         };
+    }
+
+    /// Final bit-packed group cut short at stream end (arrow2 / Polars 0.19 omits trailing padding past the
+    /// last real value). Requires enough bytes for `tail` values, unpacks with zero padding, and returns how
+    /// many values the remaining bytes actually back (tail..7).
+    noinline fn decodeShortBitPacked(self: *HybridRleDecoder, tail: usize, grp: *[8]u32) Error!usize {
+        @branchHint(.cold);
+        const bw: usize = self.bit_width;
+        const avail = self.bytes.len - self.pos;
+        if (avail < (tail * bw + 7) / 8) return error.UnexpectedEndOfStream;
+        var pad: [32 + 8]u8 = @splat(0);
+        @memcpy(pad[0..avail], self.bytes[self.pos..][0..avail]);
+        for (grp, 0..) |*dst, k| {
+            const bit = k * bw;
+            const word = readLe(u64, pad[bit / 8 ..][0..8]);
+            dst.* = @as(u32, @truncate(word >> @intCast(bit % 8))) & self.mask;
+        }
+        self.pos = self.bytes.len;
+        return @min(8, (avail * 8) / bw);
     }
 
     /// Stateless bit-packed decode for `dest.len` values at comptime
@@ -1804,5 +1832,57 @@ test "hybrid_rle: what comes after values that were skipped is what comes after 
         const skipped = d.skip(got.len);
         try t.expectEqual(if (want) |_| null else |err| @as(?anyerror, err), if (skipped) |_| null else |err| @as(?anyerror, err));
         if (want) |n| try t.expectEqual(n, try skipped) else |_| {}
+    }
+}
+
+test "hybrid_rle: final bit-packed group cut short after its last real value still decodes" {
+    const t = std.testing;
+    var rng: std.Random.DefaultPrng = .init(9001);
+    const r = rng.random();
+    for ([_]u8{ 2, 3, 7, 8, 9, 13, 32 }) |bw| {
+        const mask: u32 = if (bw == 32) std.math.maxInt(u32) else (@as(u32, 1) << @intCast(bw)) - 1;
+        for (1..8) |tail| {
+            const count = 16 + tail;
+            var want: [24]u32 = @splat(0);
+            for (want[0..count]) |*v| v.* = r.int(u32) & mask;
+            var full_buf: [1 + 3 * 32]u8 = undefined;
+            const full_len = putBitPackedRun(&full_buf, 0, want[0..count], 3, bw);
+            // Cut off trailing bytes beyond the last real value in the final group (arrow2 / Polars 0.19).
+            const pad_tail = @as(usize, bw) - (tail * @as(usize, bw) + 7) / 8;
+            if (pad_tail == 0) continue;
+            const cut = full_buf[0 .. full_len - pad_tail];
+
+            // All at once, by 1, by 5, and with skip.
+            for ([_]usize{ count, 1, 5 }) |step| {
+                var d = HybridRleDecoder.init(cut, bw);
+                var got: [24]u32 = undefined;
+                var at: usize = 0;
+                while (at < count) {
+                    const n = @min(step, count - at);
+                    try t.expectEqual(n, try d.decode(got[at..][0..n]));
+                    at += n;
+                }
+                try t.expectEqualSlices(u32, want[0..count], got[0..count]);
+                // Past the backed values, EOF (0), never unbacked garbage.
+                var extra: [8]u32 = undefined;
+                const backed = @min(8, (((tail * @as(usize, bw) + 7) / 8) * 8) / bw);
+                try t.expectEqual(backed - tail, try d.decode(&extra));
+                try t.expectEqual(@as(usize, 0), try d.decode(&extra));
+            }
+            var sd = HybridRleDecoder.init(cut, bw);
+            try t.expectEqual(count, try sd.skip(count));
+
+            // One byte short of `tail` values must still fail.
+            var too_short = HybridRleDecoder.init(cut[0 .. cut.len - 1], bw);
+            var out: [24]u32 = undefined;
+            try t.expectError(error.UnexpectedEndOfStream, too_short.decode(out[0..count]));
+
+            // Claiming another full group past the end must still fail.
+            var bad_hdr = try t.allocator.dupe(u8, cut);
+            defer t.allocator.free(bad_hdr);
+            bad_hdr[0] = (4 << 1) | 1; // 4 groups instead of 3
+            var bad = HybridRleDecoder.init(bad_hdr, bw);
+            try t.expectError(error.UnexpectedEndOfStream, bad.decode(out[0..count]));
+        }
     }
 }

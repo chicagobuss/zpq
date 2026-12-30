@@ -10671,11 +10671,76 @@ test "engine: tracked fixture regressions (V2 miscounted nulls, empty-first mult
             try t.expectEqualStrings("{\"n\":0}\n", ok_big);
         }
 
-        try t.expectError(error.PageLargerThanChunk, runFlags.jsonlOut(a, .{
-            .inputs = &.{dir ++ "page_bomb.parquet"},
-            .aggregate = "count(*) AS n",
-            .filter = "x = 1",
-        }, 1, 16 << 20));
+        for ([_]?usize{ 16 << 20, null }) |mem| {
+            try t.expectError(error.PageLargerThanChunk, runFlags.jsonlOut(a, .{
+                .inputs = &.{dir ++ "page_bomb.parquet"},
+                .aggregate = "count(*) AS n",
+                .filter = "x = 1",
+            }, 1, mem));
+        }
+
+        // Compressed files from hyparquet-writer <= 0.16.13 write total_uncompressed_size = total_compressed_size;
+        // both flat and list chunks must still read cleanly.
+        {
+            const flat = "'" ++ dir ++ "hyparquet_01613_flat_snappy.parquet'";
+            const got_flat = try runJsonl(a, "SELECT count(*) AS n, sum(id) AS si, sum(v) AS sv FROM " ++ flat, 2);
+            defer a.free(got_flat);
+            try t.expectEqualStrings("{\"n\":200000,\"si\":19999900000,\"sv\":1599970}\n", got_flat);
+
+            const list = "'" ++ dir ++ "hyparquet_01613_list_snappy.parquet'";
+            const got_list = try runJsonl(a, "SELECT count(*) AS n, count(emb) AS m FROM " ++ list, 2);
+            defer a.free(got_list);
+            try t.expectEqualStrings("{\"n\":12000,\"m\":11999}\n", got_list);
+
+            const got_rows = try runJsonl(
+                a,
+                "SELECT id, len(emb) AS n FROM " ++ list ++ " WHERE id < 4 ORDER BY id",
+                1,
+            );
+            defer a.free(got_rows);
+            try t.expectEqualStrings(
+                \\{"id":0,"n":32}
+                \\{"id":1,"n":null}
+                \\{"id":2,"n":0}
+                \\{"id":3,"n":32}
+                \\
+            , got_rows);
+        }
+
+        // Parquet.Net's default DELTA_BINARY_PACKED uses 32 miniblocks per 1024-value block.
+        {
+            const pnet = "'" ++ dir ++ "parquet_net_511_delta.parquet'";
+            const got = try runJsonl(
+                a,
+                "SELECT count(*) AS n, sum(id) AS si, count(v32) AS c32, min(v32) AS lo32, max(v32) AS hi32, " ++
+                    "sum(v32) AS s32, count(v64) AS c64, min(v64) AS lo64, max(v64) AS hi64, sum(v64) AS s64 " ++
+                    "FROM " ++ pnet,
+                2,
+            );
+            defer a.free(got);
+            try t.expectEqualStrings(
+                "{\"n\":150,\"si\":11175,\"c32\":136,\"lo32\":-2147483648,\"hi32\":2147483647," ++
+                    "\"s32\":-1124001,\"c64\":141,\"lo64\":-9223372036854775808," ++
+                    "\"hi64\":9223372036854775807,\"s64\":10498999999999}\n",
+                got,
+            );
+        }
+
+        // arrow2 / Polars 0.19 omits trailing padding bytes from the final bit-packed group of RLE_DICTIONARY.
+        {
+            const p019 = "'" ++ dir ++ "polars_019_short_rle.parquet'";
+            const got = try runJsonl(
+                a,
+                "SELECT count(*) AS n, count(i8) AS ci8, sum(i8) AS si8, count(u8) AS cu8, sum(u8) AS su8, " ++
+                    "count(bin) AS cb, count(DISTINCT bin) AS db FROM " ++ p019,
+                2,
+            );
+            defer a.free(got);
+            try t.expectEqualStrings(
+                "{\"n\":355,\"ci8\":334,\"si8\":-945,\"cu8\":327,\"su8\":32531,\"cb\":339,\"db\":253}\n",
+                got,
+            );
+        }
 
         if (runFlags.jsonlOut(a, .{
             .inputs = &.{dir ++ "dba_expand.parquet"},

@@ -23,6 +23,11 @@ pub const Settings = struct {
     memory_found: bool = false,
     /// The answer goes where whole row groups can be copied as they are.
     copies: bool = false,
+    /// Decode and re-encode every row group anew (`zpq repack`); never copy raw chunks.
+    repack: bool = false,
+    /// A row-group size or byte cap was typed (`--row-group-size` / `--row-group-bytes`): plain copies re-cut instead
+    /// of copying source row groups verbatim; non-copy queries are unaffected.
+    cut_groups: bool = false,
     /// But only where values can't be written as they are in the file: `--parquet-version v1` asks for encodings that
     /// a copy needn't have.
     encodes: bool = false,
@@ -123,6 +128,8 @@ fn planFrom(
         .bound = bound,
         .programs = programs,
         .copies = settings.copies,
+        .repack = settings.repack,
+        .cut_groups = settings.cut_groups,
         .encodes = settings.encodes,
         .recompresses = settings.recompresses,
         .some_columns = settings.some_columns,
@@ -384,7 +391,7 @@ fn planFrom(
         one.edges = edges;
     };
     if (std.debug.runtime_safety) plan_check.check(planned.attempts.items, programs);
-    return .{ .bound = bound, .attempts = planned.attempts.items, .aside = in_front };
+    return .{ .bound = bound, .attempts = planned.attempts.items, .aside = in_front, .repack = p.repack };
 }
 
 /// An attempt for each way. The first `usually` ones answer the query as it stands, the others its form on pairs.
@@ -619,6 +626,8 @@ const Planner = struct {
     bound: *const c.Bound,
     programs: *Programs,
     copies: bool,
+    repack: bool,
+    cut_groups: bool,
     encodes: bool,
     recompresses: bool,
     some_columns: bool,
@@ -919,9 +928,14 @@ const Planner = struct {
         }
         // LIMIT 0 needs no input to know its answer.
         const arms_ = if (last.limit.limit == 0) &.{} else try p.arms(from);
-        if (p.copies and arms_.len == 1) {
+        if (p.copies and !p.repack and arms_.len == 1) {
             if (p.readOf(arms_[0])) |target| {
-                if (try p.whole(p.root, target.op.read)) target.op.read.mode = .raw;
+                if (try p.whole(p.root, target.op.read)) {
+                    if (p.cut_groups)
+                        p.repack = true
+                    else
+                        target.op.read.mode = .raw;
+                }
             }
         }
         if (last.limit.limit) |most| p.mayStop(arms_, most +| last.limit.offset);

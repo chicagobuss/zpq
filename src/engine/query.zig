@@ -47,6 +47,7 @@ pub const parquet = @import("output/parquet.zig");
 pub const arrow = @import("output/arrow.zig");
 pub const output_file = @import("output/file.zig");
 pub const output_remote = @import("output/remote.zig");
+pub const notes = @import("read/notes.zig");
 pub const flat_names = @import("output/flat_names.zig");
 pub const Restart = @import("output/text.zig").Restart;
 pub const recheck = @import("output/recheck.zig");
@@ -303,12 +304,15 @@ pub const Query = struct {
         chosen.aside = &q.aside;
         q.plan = try choose.choose(arena, &q.bound, &q.programs, chosen);
         try q.copyOnly();
-        q.answer = try answerOf(arena, &q.bound, &q.programs, &q.plan);
+        if (q.plan.repack) try q.checkRepack(sources);
+        q.answer = try answerOf(arena, &q.bound, &q.programs, copies(&q.plan) or q.plan.repack);
         const plain_copy = q.isPlainCopy();
         const input = if (q.bound.sources.len == 1) snapshot.firstParquet(q.bound.sources[0]) else null;
+        const keep_root = input != null and (q.keepsRootName() or q.plan.repack);
         q.parquet_layout = try parquet.buildLayout(arena, q.answer, q.bound.shape, sources, .{
             .plain_copy = plain_copy,
-            .root_name = if (input != null and q.keepsRootName()) input.?.meta.schema.items[0].name else "schema",
+            .keep_list_shape = q.plan.repack,
+            .root_name = if (keep_root) input.?.meta.schema.items[0].name else "schema",
             .keep_ids = keep_ids,
         });
         if (input != null and passed == q.parquet_layout.leaves.len)
@@ -654,11 +658,35 @@ pub const Query = struct {
                     for (q.bound.relations) |other| if (other.does == .rows and other.does.rows.filter != null)
                         return error.NestedReencodeNotSupported;
                     const name = source.schema[one.column.index()].name;
+                    if (q.plan.repack) return q.cantRepack(name, one.type, "");
                     Diag.set(q.programs.diag, name, .{ .unsupported_type = .of(one.type) });
                     return error.UnsupportedColumn;
                 };
             };
         };
+    }
+
+    /// What `zpq repack` refuses too, because it would become another type.
+    fn checkRepack(q: *const Query, sources: []const []const parquet.Element) !void {
+        for (q.bound.relations[q.bound.root.index()].schema, sources) |field, own| {
+            if (field.meaning == .int96)
+                return q.cantRepack(field.name, "INT96", " without converting to TIMESTAMP(NANOS)");
+            if (field.meaning == .float_list and own.len > 0) if (own[0].effectiveLogicalType()) |own_type|
+                if (own_type == .FINITE_VECTOR)
+                    return q.cantRepack(field.name, "FINITE_VECTOR", " without changing its type");
+        }
+    }
+
+    fn cantRepack(q: *const Query, name: []const u8, kind: []const u8, without: []const u8) error{UnsupportedColumn} {
+        Diag.setColumn(q.programs.diag, name);
+        Diag.refuse(q.programs.diag, "column `{s}` ({s}) cannot be rewritten into new row groups{s}; " ++
+            "omit the row-group option to copy it whole", .{ name, kind, without });
+        return error.UnsupportedColumn;
+    }
+
+    /// The codec that a repacked copy keeps, or null if this isn't one.
+    pub fn repackCodec(q: *const Query, gpa: std.mem.Allocator) !?snapshot.Codec {
+        return if (q.plan.repack and q.bound.sources.len == 1) snapshot.mainCodec(gpa, q.bound.sources[0]) else null;
     }
 
     /// Whether this attempt reads the source, and only to copy it.
@@ -672,9 +700,9 @@ pub const Query = struct {
     }
 
     /// The binder makes FLOAT16 a DOUBLE, and it is written as that too, unless whole row groups are copied.
-    fn answerOf(arena: std.mem.Allocator, bound: *const c.Bound, programs: *const Programs, plan: *const c.Plan) !c.Schema {
+    fn answerOf(arena: std.mem.Allocator, bound: *const c.Bound, programs: *const Programs, keep_f16: bool) !c.Schema {
         const answer = bound.relations[bound.root.index()].schema;
-        if (!copies(plan)) return answer;
+        if (!keep_f16) return answer;
         const columns = try arena.dupe(c.Field, answer);
         for (columns, 0..) |*field, slot| if (originOf(bound, programs, bound.root, slot)) |from| {
             const its = bound.sources[from.source.index()].schema[from.column.index()].meaning;
@@ -1551,7 +1579,7 @@ pub const Gather = struct {
         const bound = &g.cut.bound;
         bound.* = try joins.orderedAfter(a, &g.programs, bound.*, g.cut.begins(), g.cut.joined);
         g.plan = try choose.afterCut(a, bound, &g.programs, g.cut.begins(), charged.budget.limit);
-        g.schema = try Query.answerOf(a, bound, &g.programs, &g.plan);
+        g.schema = try Query.answerOf(a, bound, &g.programs, Query.copies(&g.plan));
     }
 
     /// The flag form names output columns. Use the same typed sort and limit as SQL.

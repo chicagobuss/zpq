@@ -4698,28 +4698,106 @@ test "engine cli: --row-group-size, --row-group-bytes, --parquet-version, and --
         }
     }
 
-    // 2. --row-group-size 1 on plain copy prevents coalescing small source row groups (8 RGs preserved verbatim).
+    // 2. Plain copy (`SELECT *` and bare input): typed --row-group-size / --row-group-bytes take effect (keeping
+    //    source codec and FLOAT16), explicit --bloom-filter rebuilds over carried Bloom filters, INT96 / FINITE_VECTOR
+    //    / copy-only LIST refuse before output with column set, and non-plain-copy queries stay untouched.
     {
-        const sql = "SELECT * FROM '" ++ src_path ++ "'";
-        const p_out = try std.fs.path.join(a, &.{ dir_path, "rgs1_copy.parquet" });
-        defer a.free(p_out);
+        var sa = std.heap.ArenaAllocator.init(a);
+        defer sa.deinit();
+        const aa = sa.allocator();
         var dg: zpq.core.diag.Diag = .{};
-        try run(a, io, .{
-            .sql = sql,
-            .output = p_out,
-            .format = .parquet,
-            .row_group = .{ .rows = 1 },
-            .fsync = false,
-            .workers = 2,
-            .memory = null,
-            .explain = false,
-            .summary = false,
-        }, &transport, &dg);
-        const bytes = try tmp.dir.readFileAlloc(io, "rgs1_copy.parquet", a, .limited(16 << 20));
-        defer a.free(bytes);
-        var m = try zpq.core.parquet.metadata.open(a, bytes);
-        defer m.deinit(a);
-        try t.expectEqual(@as(usize, 8), m.row_groups.items.len);
+        const outOf = struct {
+            fn f(alloc: std.mem.Allocator, base: []const u8, name: []const u8) ![]const u8 {
+                return std.fs.path.join(alloc, &.{ base, name });
+            }
+        }.f;
+
+        // 2a. --row-group-size (-j1 == -j4), --row-group-bytes, and explicit --bloom-filter over carried filter.
+        const sql_star = "SELECT * FROM '" ++ src_path ++ "'";
+        for ([_]struct { name: []const u8, w: usize }{ .{ .name = "rgs1.parquet", .w = 1 }, .{ .name = "rgs4.parquet", .w = 4 } }) |w| {
+            try run(a, io, .{ .sql = sql_star, .output = try outOf(aa, dir_path, w.name), .format = .parquet, .row_group = .{ .rows = 250 }, .fsync = false, .workers = w.w, .memory = null, .explain = false, .summary = false }, &transport, &dg);
+        }
+        const b1 = try tmp.dir.readFileAlloc(io, "rgs1.parquet", aa, .limited(16 << 20));
+        const b4 = try tmp.dir.readFileAlloc(io, "rgs4.parquet", aa, .limited(16 << 20));
+        try t.expectEqualSlices(u8, b1, b4);
+        const m = try zpq.core.parquet.metadata.open(aa, b1);
+        try t.expectEqual(@as(usize, 16), m.row_groups.items.len);
+        for (m.row_groups.items) |rg| try t.expectEqual(@as(i64, 250), rg.num_rows);
+
+        try run(a, io, .{ .flags = .{ .inputs = &.{src_path} }, .output = try outOf(aa, dir_path, "rgb.parquet"), .format = .parquet, .codec = .UNCOMPRESSED, .row_group = .{ .bytes = 16384 }, .fsync = false, .workers = 2, .memory = null, .explain = false, .summary = false }, &transport, &dg);
+        const m_rgb = try zpq.core.parquet.metadata.open(aa, try tmp.dir.readFileAlloc(io, "rgb.parquet", aa, .limited(16 << 20)));
+        try t.expect(m_rgb.row_groups.items.len > 1 and m_rgb.num_rows == 4000);
+
+        const tight_spec = [_]zpq.engine.parquet.BloomSpec{.{ .column = "id", .fpp = 0.0001 }};
+        try run(a, io, .{ .flags = .{ .inputs = &.{src_path} }, .output = try outOf(aa, dir_path, "plain_bf.parquet"), .format = .parquet, .fsync = false, .workers = 1, .memory = null, .explain = false, .summary = false }, &transport, &dg);
+        const plain_len = (try zpq.core.parquet.metadata.open(aa, try tmp.dir.readFileAlloc(io, "plain_bf.parquet", aa, .limited(16 << 20)))).row_groups.items[0].columns.items[0].meta_data.?.bloom_filter_length.?;
+        for ([_]?zpq.core.schema.CompressionCodec{ null, .ZSTD }) |codec| {
+            try run(a, io, .{ .flags = .{ .inputs = &.{src_path} }, .output = try outOf(aa, dir_path, "tight_bf.parquet"), .format = .parquet, .codec = codec, .bloom_filters = &tight_spec, .fsync = false, .workers = 2, .memory = null, .explain = false, .summary = false }, &transport, &dg);
+            const tight_len = (try zpq.core.parquet.metadata.open(aa, try tmp.dir.readFileAlloc(io, "tight_bf.parquet", aa, .limited(16 << 20)))).row_groups.items[0].columns.items[0].meta_data.?.bloom_filter_length.?;
+            try t.expect(tight_len > plain_len);
+        }
+
+        // 2b. Plain-copy re-cut keeps the source codec (ZSTD, UNCOMPRESSED) and FLOAT16 when --codec is omitted.
+        for ([_]struct { in_codec: zpq.core.schema.CompressionCodec, out_codec: ?zpq.core.schema.CompressionCodec, want: zpq.core.schema.CompressionCodec }{
+            .{ .in_codec = .ZSTD, .out_codec = null, .want = .ZSTD },
+            .{ .in_codec = .UNCOMPRESSED, .out_codec = null, .want = .UNCOMPRESSED },
+            .{ .in_codec = .ZSTD, .out_codec = .SNAPPY, .want = .SNAPPY },
+        }) |cc| {
+            const p_in = try outOf(aa, dir_path, "codec_in.parquet");
+            const p_out = try outOf(aa, dir_path, "codec_out.parquet");
+            try run(a, io, .{ .flags = .{ .inputs = &.{src_path} }, .output = p_in, .format = .parquet, .codec = cc.in_codec, .fsync = false, .workers = 2, .memory = null, .explain = false, .summary = false }, &transport, &dg);
+            try run(a, io, .{ .flags = .{ .inputs = &.{p_in} }, .output = p_out, .format = .parquet, .codec = cc.out_codec, .row_group = .{ .rows = 1000 }, .fsync = false, .workers = 2, .memory = null, .explain = false, .summary = false }, &transport, &dg);
+            const mc = try zpq.core.parquet.metadata.open(aa, try tmp.dir.readFileAlloc(io, "codec_out.parquet", aa, .limited(16 << 20)));
+            try t.expectEqual(@as(usize, 4), mc.row_groups.items.len);
+            for (mc.row_groups.items[0].columns.items) |col| try t.expectEqual(cc.want, col.meta_data.?.codec);
+        }
+        try run(a, io, .{ .flags = .{ .inputs = &.{"ci/fixtures/parquet/float16_rows.parquet"} }, .output = try outOf(aa, dir_path, "f16_rg.parquet"), .format = .parquet, .row_group = .{ .rows = 2 }, .fsync = false, .workers = 2, .memory = null, .explain = false, .summary = false }, &transport, &dg);
+        const m_f16 = try zpq.core.parquet.metadata.open(aa, try tmp.dir.readFileAlloc(io, "f16_rg.parquet", aa, .limited(16 << 20)));
+        try t.expect(m_f16.row_groups.items.len > 1 and zpq.core.schema.isFloat16(m_f16.schema.items[2]));
+
+        // 2c. Refusals: INT96, FINITE_VECTOR, and copy-only LIST refuse before creating any output, setting column.
+        for ([_]struct { path: []const u8, col: []const u8, why: []const u8 }{
+            .{ .path = "ci/fixtures/parquet/int96_from_spark.parquet", .col = "a", .why = "INT96" },
+            .{ .path = "ci/fixtures/parquet/finite_vector.parquet", .col = "v", .why = "FINITE_VECTOR" },
+            .{ .path = "ci/fixtures/parquet/list_int64.parquet", .col = "l.list.element", .why = "LIST" },
+        }) |refused| {
+            var rdg: zpq.core.diag.Diag = .{};
+            try t.expectError(error.UnsupportedColumn, run(a, io, .{ .flags = .{ .inputs = &.{refused.path} }, .output = try outOf(aa, dir_path, "no_out.parquet"), .format = .parquet, .row_group = .{ .rows = 1 }, .fsync = false, .workers = 1, .memory = null, .explain = false, .summary = false }, &transport, &rdg));
+            try t.expectEqualStrings(refused.col, rdg.column.get());
+            try t.expect(rdg.detail == .refused);
+            try t.expect(std.mem.indexOf(u8, rdg.detail.refused.get(), refused.why) != null);
+            try t.expect(std.mem.indexOf(u8, rdg.detail.refused.get(), "omit the row-group option") != null);
+            try t.expectError(error.FileNotFound, tmp.dir.statFile(io, "no_out.parquet", .{}));
+        }
+
+        // 2d. Non-plain-copy queries stay untouched (P0-1 JOIN FLOAT16+DOUBLE + byte parity, P0-2 UNION ALL lists,
+        //     P0-3 LEFT JOIN REQUIRED list nullable readback, and non-Parquet output on FLOAT16 / INT96).
+        const p_dbl = try outOf(aa, dir_path, "dbl.parquet");
+        try run(a, io, .{ .sql = "SELECT id, CASE WHEN id = 1 THEN 1e300 ELSE 1.1 END AS d FROM 'ci/fixtures/parquet/float16_rows.parquet'", .output = p_dbl, .format = .parquet, .fsync = false, .workers = 1, .memory = null, .explain = false, .summary = false }, &transport, &dg);
+        const join_sql = try std.fmt.allocPrint(aa, "SELECT x.h, y.d FROM 'ci/fixtures/parquet/float16_rows.parquet' x JOIN '{s}' y ON x.id = y.id ORDER BY x.id", .{p_dbl});
+        const rfl = "ci/fixtures/parquet/req_float_list.parquet";
+        for ([_]struct { name: []const u8, sql: []const u8, rg: ?zpq.engine.parquet.Cuts }{
+            .{ .name = "join_typed.parquet", .sql = join_sql, .rg = .{ .rows = 131_072 } },
+            .{ .name = "join_plain.parquet", .sql = join_sql, .rg = null },
+            .{ .name = "union_list.parquet", .sql = "SELECT v FROM '" ++ rfl ++ "' UNION ALL SELECT v FROM '" ++ rfl ++ "'", .rg = .{ .rows = 2 } },
+            .{ .name = "ljoin_list.parquet", .sql = "SELECT a.id, b.v FROM '" ++ rfl ++ "' a LEFT JOIN '" ++ rfl ++ "' b ON a.id = b.id + 1 ORDER BY a.id", .rg = .{ .rows = 2 } },
+        }) |nc| {
+            try run(a, io, .{ .sql = nc.sql, .output = try outOf(aa, dir_path, nc.name), .format = .parquet, .row_group = nc.rg, .fsync = false, .workers = 2, .memory = null, .explain = false, .summary = false }, &transport, &dg);
+        }
+        const b_jt = try tmp.dir.readFileAlloc(io, "join_typed.parquet", aa, .limited(16 << 20));
+        try t.expectEqualSlices(u8, try tmp.dir.readFileAlloc(io, "join_plain.parquet", aa, .limited(16 << 20)), b_jt);
+        const m_jt = try zpq.core.parquet.metadata.open(aa, b_jt);
+        try t.expect(m_jt.schema.items[1].type.? == .DOUBLE and m_jt.schema.items[2].type.? == .DOUBLE);
+        const m_lj = try zpq.core.parquet.metadata.open(aa, try tmp.dir.readFileAlloc(io, "ljoin_list.parquet", aa, .limited(16 << 20)));
+        try t.expectEqual(zpq.core.schema.FieldRepetitionType.OPTIONAL, m_lj.schema.items[2].repetition_type.?);
+        try run(a, io, .{ .sql = try std.fmt.allocPrint(aa, "SELECT id, array_length(v) AS n FROM '{s}' ORDER BY id", .{try outOf(aa, dir_path, "ljoin_list.parquet")}), .output = try outOf(aa, dir_path, "lj.ndjson"), .format = .jsonl, .fsync = false, .workers = 1, .memory = null, .explain = false, .summary = false }, &transport, &dg);
+        try t.expectEqualStrings("{\"id\":1,\"n\":null}\n{\"id\":2,\"n\":2}\n{\"id\":3,\"n\":2}\n", try tmp.dir.readFileAlloc(io, "lj.ndjson", aa, .limited(16 << 20)));
+        for ([_]struct { in_p: []const u8, out_n: []const u8, fmt: Format }{
+            .{ .in_p = "ci/fixtures/parquet/float16_rows.parquet", .out_n = "f16.arrow", .fmt = .arrow },
+            .{ .in_p = "ci/fixtures/parquet/int96_from_spark.parquet", .out_n = "i96.jsonl", .fmt = .jsonl },
+        }) |np| {
+            try run(a, io, .{ .flags = .{ .inputs = &.{np.in_p} }, .output = try outOf(aa, dir_path, np.out_n), .format = np.fmt, .row_group = .{ .rows = 1 }, .fsync = false, .workers = 1, .memory = null, .explain = false, .summary = false }, &transport, &dg);
+        }
     }
 
     // 3. --row-group-bytes 16384 cuts re-encoded output into multiple row groups, identical across -j1/-j4.

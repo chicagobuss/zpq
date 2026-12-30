@@ -358,13 +358,13 @@ pub const Chunk = struct {
         }
         dst.offset_index_out = &.{};
         const carried_bloom = if (c.strip_carried_claims) null else validCarriedBloom(src.bloom);
-        if (carried_bloom) |b| {
-            dst.bloom_out = b;
-            c.bloom_built = false;
-        } else if (c.bloom_fpp) |fpp| {
+        if (c.bloom_fpp) |fpp| {
             dst.bloom_out = bloom_ready orelse
                 try buildCopiedChunkBloom(c.emit, c.scratch_alloc, src, meta, fpp) orelse &.{};
             c.bloom_built = dst.bloom_out.len > 0;
+        } else if (carried_bloom) |b| {
+            dst.bloom_out = b;
+            c.bloom_built = false;
         } else {
             dst.bloom_out = &.{};
             c.bloom_built = false;
@@ -801,7 +801,7 @@ pub const Recoded = struct {
             bloom.* = "";
             const fpp = (if (i < asked.len) asked[i] else null) orelse continue;
             const src = try resolveSourceChunk(r.whole, raw, i);
-            if (runs.len == 0 or (!r.strip_carried_claims and validCarriedBloom(src.bloom) != null)) continue;
+            if (runs.len == 0) continue;
             bloom.* = (try buildCopiedChunkBloom(a, r.a, src, raw.meta, fpp)) orelse "";
         }
         const chunks = try a.alloc(frame.RawRowGroup.Chunk, r.chunks.len);
@@ -1296,7 +1296,15 @@ pub const Group = struct {
             const fd = g.fds.lookup(entry.raw);
             dst_fd.* = fd;
             dst_stamp.* = entry.raw.stamp;
-            dst_src.* = try buildCoalesceSource(ea, g.allocator, entry.frame, entry.raw, n_cols, g.bloom_fpp, g.strip_carried_claims, fd);
+            dst_src.* = try buildCoalesceSource(
+                ea,
+                entry.frame,
+                entry.raw,
+                n_cols,
+                g.bloom_fpp,
+                g.strip_carried_claims,
+                fd,
+            );
         }
 
         var used = rem.len;
@@ -1416,7 +1424,6 @@ fn chunkPagePolicy(
 
 fn buildCoalesceSource(
     a: Allocator,
-    scratch: Allocator,
     f: C.Frame,
     raw: *const frame.RawRowGroup,
     n_cols: usize,
@@ -1460,12 +1467,10 @@ fn buildCoalesceSource(
         const delta = -@as(i64, @intCast(raw.byte_origin));
         for (srcs, 0..) |sc, i| {
             var col = fastpath.shiftChunk(sc.col, delta);
-            col.bloom_out = if (strip_carried_claims)
+            col.bloom_out = if (strip_carried_claims or (i < bloom_fpp.len and bloom_fpp[i] != null))
                 &.{}
             else if (validCarriedBloom(sc.bloom)) |b|
                 b
-            else if (i < bloom_fpp.len and bloom_fpp[i] != null)
-                (try buildCopiedChunkBloom(a, scratch, sc, raw.meta, bloom_fpp[i].?)) orelse &.{}
             else
                 &.{};
             col.column_index_out = if (strip_carried_claims) &.{} else (sc.column_index orelse &.{});
@@ -1492,12 +1497,10 @@ fn buildCoalesceSource(
         const origin_usize = std.math.cast(usize, sc.origin);
         const delta = -@as(i64, @intCast(sc.origin));
         var col = fastpath.shiftChunk(sc.col, delta);
-        col.bloom_out = if (strip_carried_claims)
+        col.bloom_out = if (strip_carried_claims or (bloom_fpp.len > 0 and bloom_fpp[0] != null))
             &.{}
         else if (validCarriedBloom(sc.bloom)) |b|
             b
-        else if (bloom_fpp.len > 0 and bloom_fpp[0] != null)
-            (try buildCopiedChunkBloom(a, scratch, sc, raw.meta, bloom_fpp[0].?)) orelse &.{}
         else
             &.{};
         col.column_index_out = if (strip_carried_claims) &.{} else (sc.column_index orelse &.{});
@@ -1524,15 +1527,12 @@ fn buildCoalesceSource(
         @memcpy(buf[pos..][0..sc.bytes.len], sc.bytes);
         const delta = @as(i64, @intCast(pos)) - @as(i64, @intCast(sc.origin));
         var col = fastpath.shiftChunk(sc.col, delta);
-        if (strip_carried_claims) {
-            col.bloom_out = &.{};
-        } else if (validCarriedBloom(sc.bloom)) |b| {
-            col.bloom_out = b;
-        } else if (i < bloom_fpp.len and bloom_fpp[i] != null) {
-            col.bloom_out = (try buildCopiedChunkBloom(a, scratch, sc, raw.meta, bloom_fpp[i].?)) orelse &.{};
-        } else {
-            col.bloom_out = &.{};
-        }
+        col.bloom_out = if (strip_carried_claims or (i < bloom_fpp.len and bloom_fpp[i] != null))
+            &.{}
+        else if (validCarriedBloom(sc.bloom)) |b|
+            b
+        else
+            &.{};
         col.column_index_out = if (strip_carried_claims) &.{} else (sc.column_index orelse &.{});
         col.column_index_offset = null;
         col.column_index_length = null;

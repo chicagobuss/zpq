@@ -292,18 +292,20 @@ pub const Plan = struct {
                 const ord = elem.boundOrder();
                 if (!bounds_usable or !ord.hasOrder() or ord.isFloat()) st.stripBounds();
             }
-            if (has_filter and filters_complete) {
-                var header: [bloom.max_header_bytes]u8 = undefined;
-                col.filter = try std.mem.concat(a, u8, &.{ bloom.writeHeader(@intCast(filter_bits.?.len), &header), filter_bits.? });
-            } else if (ci < opts.filter_fpp.len) {
-                if (opts.filter_fpp[ci]) |fpp| if (elem.supportsBloom()) {
+            if (ci < opts.filter_fpp.len and opts.filter_fpp[ci] != null) {
+                if (elem.supportsBloom()) {
+                    const fpp = opts.filter_fpp[ci].?;
                     if (col.has_dictionary and col.all_dictionary) {
                         var b = try bloom.Builder.init(a, col.entries.items.len, fpp);
                         defer b.deinit(a);
                         for (col.entries.items) |entry| b.insert(bloom.hashBytes(if (cm0.type == .BYTE_ARRAY) entry[4..] else entry));
                         col.filter = try b.serialize(a);
                     } else col.filter = try rebuildFilter(a, sources, ci, fpp);
-                };
+                }
+            } else if (has_filter and filters_complete) {
+                var header: [bloom.max_header_bytes]u8 = undefined;
+                const hdr = bloom.writeHeader(@intCast(filter_bits.?.len), &header);
+                col.filter = try std.mem.concat(a, u8, &.{ hdr, filter_bits.? });
             }
         }
         return .{ .sources = sources, .columns = columns, .rows = rows, .strip_carried_claims = opts.strip_carried_claims };

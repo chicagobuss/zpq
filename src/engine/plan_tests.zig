@@ -2439,6 +2439,12 @@ test "plan: what is said about an expression is what is wrong with it" {
     for ([_]struct { []const u8, anyerror, []const u8 }{
         .{ "SELECT yeer(a) FROM t", error.UnknownFunction, "zpq has no function yeer" },
         .{ "SELECT a FROM t WHERE abs(yeer(a)) > 1", error.UnknownFunction, "zpq has no function yeer" },
+        .{ "SELECT a FROM t WHERE isnan(d)", error.UnknownFunction, "zpq has no function isnan" },
+        .{ "SELECT a FROM t WHERE foo(d)", error.UnknownFunction, "zpq has no function foo" },
+        .{ "SELECT sum(CASE WHEN isnan(d) THEN 1 ELSE 0 END) AS n FROM t", error.UnknownFunction, "zpq has no function isnan" },
+        .{ "SELECT cosine_similarity([1.0,2.0],[2.0,1.0]) AS x FROM t", error.UnknownFunction, "zpq has no function cosine_similarity" },
+        .{ "SELECT row_number() FROM t", error.WindowNotSupported, "row_number is a window function and needs OVER (...)" },
+        .{ "SELECT lag(a) FROM t", error.WindowNotSupported, "lag is a window function and needs OVER (...)" },
         .{ "SELECT sum(yeer(a)) AS s FROM t", error.UnknownFunction, "zpq has no function yeer" },
         .{ "SELECT a::TINYINT2 AS x FROM t", error.UnknownFunction, "zpq has no CAST to TINYINT2" },
         .{ "SELECT a = b FROM t", error.UnexpectedChar, "`a = b` is a condition" },
@@ -5709,10 +5715,11 @@ test "plan: typed literals and INTERVAL parse with DuckDB rules and keep keyword
             return .{ .context = self, .write = write };
         }
     };
-    for ([_]struct { sql: []const u8, want: []const u8 }{
+    for ([_]struct { sql: []const u8, want: []const u8, forbid: ?[]const u8 = null }{
         .{
             .sql = "SELECT id FROM lit WHERE id = CAST('NaN' AS DOUBLE)",
-            .want = "CAST(col AS VARCHAR) = 'nan'",
+            .want = "col > 1e400 or --filter 'col = nan'",
+            .forbid = "CAST(col AS VARCHAR)",
         },
         .{
             .sql = "SELECT id FROM lit WHERE id = CAST('Inf' AS DOUBLE)",
@@ -5744,6 +5751,7 @@ test "plan: typed literals and INTERVAL parse with DuckDB rules and keep keyword
         var p: Programs = .{ .arena = a, .parse = parse, .diag = &diag, .report = rb.report() };
         try t.expectError(error.BadValue, bind.bind(a, &p, .{ .describe = Lit.desc }, case.sql, .{}));
         try t.expect(std.mem.indexOf(u8, rb.buf[0..rb.len], case.want) != null);
+        if (case.forbid) |bad| try t.expect(std.mem.indexOf(u8, rb.buf[0..rb.len], bad) == null);
     }
     // Speculative folding in `IS NULL` must not emit a diagnostic when the query succeeds.
     {
@@ -5788,7 +5796,7 @@ test "plan: typed literals and INTERVAL parse with DuckDB rules and keep keyword
             return .{ .name = "wt", .schema = s, .versions = &.{"1"}, .replayable = true };
         }
     };
-    for ([_]struct { sql: []const u8, want: []const u8 }{
+    for ([_]struct { sql: []const u8, want: []const u8, forbid: ?[]const u8 = null }{
         .{
             .sql = "SELECT lag(d, 1, DATE '2000-01-01') OVER (ORDER BY id) AS x FROM wt",
             .want = "CASE WHEN lag(1, n) OVER (...) IS NULL THEN x ELSE lag(col, n) OVER (...) END",

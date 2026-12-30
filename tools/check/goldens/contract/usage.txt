@@ -2,7 +2,8 @@ zpq: query, join and rewrite Parquet files
 
   zpq query --query "SELECT ..."   run SQL over Parquet and CSV files
   zpq query FILE... [options]      filter, aggregate or rewrite without SQL
-  zpq inspect FILE...              show row groups, columns and statistics
+  zpq inspect FILE...              show findings, row groups and statistics
+  zpq repack FILE -o OUT           rewrite a Parquet file into a cleaner copy
   zpq schema FILE                  show the columns and their types
   zpq conform FILE                 test whether zpq can read a file
   zpq fanout [options]             run one query on many Lambda workers

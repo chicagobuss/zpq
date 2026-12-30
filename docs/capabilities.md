@@ -842,6 +842,32 @@ accepted and changes nothing.
 direct reads. It is still accepted and changes nothing, as is `--fast-levels`: columns without NULLs are always read
 that way. See [Local reads](local_io.md).
 
+**Inspect and repack.** `zpq inspect FILE...` reads footers and at most a few bounded page headers to show the real
+data-page version (`Parquet footer v2 (V1 pages)` when a v2 footer holds V1 pages) and at most one actionable finding:
+1. **Untrusted or contradictory statistics** (from the writer table in [docs/writer-statistics.md](writer-statistics.md),
+   `original.created.by`, or self-contradictory chunk bounds/NULL counts) — zpq ignores them when reading, while other
+   readers may answer incorrectly from them.
+2. **Unsplit embeddings** — large (`> 32 MiB` uncompressed) compressed V1 `LIST` chunks of `FLOAT`, `DOUBLE` or
+   `FLOAT16` with no usable `OffsetIndex` (for example, PyArrow up to 26 or DuckDB default 1-group files). V2 pages,
+   trusted page indexes and uncompressed files are already split across workers, so inspect stays silent on them.
+
+When neither applies, inspect reports `"Found nothing to improve in the statistics or the embeddings."`. It suggests a
+`zpq repack` command only when `zpq repack` will accept the file (with `--codec snappy` for Zstd/Gzip embeddings), and
+lists in one line any file metadata that will not carry over (`The copy loses: ...`). `--format json` includes
+`data_pages` and `finding` alongside the full footer report.
+
+`zpq repack FILE -o OUT` decodes every row and column in order (ignoring input statistics, page indexes and Bloom
+filters) and writes a new v1 file targeting 32 MiB row groups, keeping the input's compression codec unless `--codec`
+is given. Output statistics and page indexes are computed fresh from the data, and output bytes are identical for any
+`-j`. A local output inherits the input's mode bits (masked by umask and never wider than an existing target). Safe
+`ARROW:schema`, `pandas` and Spark notes pass through under the rule above. List element statistics, `sorting_columns`,
+and per-column key-value metadata are not carried over; `BYTE_ARRAY` decimals are written as `INT32`, `INT64` or
+`FIXED_LEN_BYTE_ARRAY` with the same precision, scale and field ID; signalling NaNs in scalar `FLOAT` and `FLOAT16`
+columns become quiet NaNs. Columns zpq cannot rewrite without changing their type (`FINITE_VECTOR`, non-float
+repeated columns, `INT96`, unsupported types/codecs/encodings, encrypted or external chunks) are refused (exit 2)
+before any output file is created, and the input is never overwritten (including via symlinks, hardlinks, alternate
+path spellings, or remote object aliases).
+
 **Remote output.** A SELECT or flag query can write Parquet straight to S3 or Azure Blob Storage with
 `-o`. Text and Arrow output require a local destination. Uploads overlap encoding and draw their part
 buffers from the query budget. Keep the output and any trace separate from every input, including the

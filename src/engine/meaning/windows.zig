@@ -133,6 +133,17 @@ pub fn read(node: *const Node, diag: ?*Diag) Refused!Over {
 
 const Name = enum { row_number, rank, dense_rank, percent_rank, cume_dist, ntile, lag, lead, first_value, last_value, nth_value, sum, count, avg, min, max };
 
+/// Whether `name` is a window-only function (one that requires `OVER (...)`).
+pub fn isWindowOnly(name: []const u8) bool {
+    var small: [16]u8 = undefined;
+    const low = if (name.len <= small.len) std.ascii.lowerString(&small, name) else return false;
+    const which = std.meta.stringToEnum(Name, low) orelse return false;
+    return switch (which) {
+        .sum, .count, .avg, .min, .max => false,
+        else => true,
+    };
+}
+
 fn wholeNumber(node: *const Node, least: u32, comptime what: []const u8, diag: ?*Diag) Refused!u32 {
     if (node.kind != lp.LP_EXPR_LITERAL_INT)
         return refuse(diag, what ++ " must be a whole number written in the query", .{});

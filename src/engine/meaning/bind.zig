@@ -9,6 +9,7 @@ const std = @import("std");
 const c = @import("../contract.zig");
 const lp = @import("liteparser_c");
 const sql_names = @import("../../core/expr/sql_names.zig");
+const sql_lower = @import("../../core/expr/sql_lower.zig");
 const ast = @import("../../core/expr/ast.zig");
 const programs_mod = @import("programs.zig");
 const conditions_mod = @import("conditions.zig");
@@ -4312,9 +4313,22 @@ const Binder = struct {
                 lp.LP_EXPR_FUNCTION => {
                     // These look like calls. Where they mean something, they have been replaced by now.
                     if (stars.isColumns(node)) return stars.refused(l.b.programs.diag);
+                    const fn_name = std.mem.span(node.u.function.name);
                     inline for (.{ "ROLLUP", "CUBE", "GROUPING SETS" }) |one|
-                        if (std.ascii.eqlIgnoreCase(std.mem.span(node.u.function.name), one)) return l.b.unsupported(one);
-                    if (ast.Distance.parse(std.mem.span(node.u.function.name)) != null and node.u.function.args.count == 2) {
+                        if (std.ascii.eqlIgnoreCase(fn_name, one)) return l.b.unsupported(one);
+                    if (node.u.function.over == null and !isAggregate(node) and !sets_.isGrouping(node) and
+                        !sql_lower.Lower.knownFunction(fn_name))
+                    {
+                        if (windows_.isWindowOnly(fn_name))
+                            return windows_.refuse(
+                                l.b.programs.diag,
+                                "{s} is a window function and needs OVER (...)",
+                                .{fn_name},
+                            );
+                        Diag.refuse(l.b.programs.diag, "zpq has no function {s}", .{fn_name});
+                        return error.UnknownFunction;
+                    }
+                    if (ast.Distance.parse(fn_name) != null and node.u.function.args.count == 2) {
                         for (0..2) |i| {
                             const arg: *Node = node.u.function.args.items[i] orelse continue;
                             if (arg.kind != lp.LP_EXPR_COLUMN_REF) continue;

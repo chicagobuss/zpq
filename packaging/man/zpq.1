@@ -6,7 +6,8 @@ zpq \- query, join and rewrite Parquet files
 .in 0
   zpq query \-\-query "SELECT ..."   run SQL over Parquet and CSV files
   zpq query FILE... [options]      filter, aggregate or rewrite without SQL
-  zpq inspect FILE...              show row groups, columns and statistics
+  zpq inspect FILE...              show findings, row groups and statistics
+  zpq repack FILE \-o OUT           rewrite a Parquet file into a cleaner copy
   zpq schema FILE                  show the columns and their types
   zpq conform FILE                 test whether zpq can read a file
   zpq fanout [options]             run one query on many Lambda workers
@@ -130,16 +131,42 @@ zpq inspect: show what is in Parquet files without reading their data
 
   zpq inspect FILE... [options]
 
-For each file: its row groups, and for each column in them the codec, the sizes,
-the smallest and largest value, the NULLs, and hints on what slows readers down.
-FILE is a path, a quoted glob or a URL, as in `zpq query \-\-help`.
+For each file: a summary line, the main layout or statistics finding (if any)
+with a `zpq repack` command when applicable, then its row groups, columns,
+codecs, sizes, bounds, NULL counts and per\-chunk hints. FILE is a path, a
+quoted glob or a URL, as in `zpq query \-\-help`.
 
       \-\-format json           Print one JSON object for all files.
-      \-\-detail                Also read page headers, page indexes and Bloom
-                              filter headers, at most 8 MiB of them per file.
+      \-\-detail                With \-\-format json, also read page headers, page
+                              indexes and Bloom filter headers, at most 8 MiB
+                              of them per file. No effect in text mode.
 
 A file that can't be read is reported and the others are still shown. The exit
 code is then 1.
+.fi
+.SH ZPQ REPACK
+.nf
+.in 0
+zpq repack: rewrite one Parquet file cleanly without touching the original
+
+  zpq repack FILE \-o OUT [options]
+
+Decodes every row and column in order and writes a new v1 file with 32 MB row
+groups, keeping the input file's codec unless \-\-codec is given. Recomputes
+statistics and page indexes for scalar columns from the data (columns inside
+lists get page offsets only) and drops none of the input's rows.
+The input is never overwritten. Columns zpq cannot rewrite without changing
+their type are refused before any output file is created.
+
+  \-o, \-\-output OUT            Destination Parquet file or S3/Azure URL.
+      \-\-codec CODEC           Compression codec: snappy, zstd, gzip, lz4,
+                              uncompressed (default: keep the input's codec).
+  \-j, \-\-threads N             Worker threads (same output bytes for any N).
+      \-\-max\-memory SIZE       Cap memory usage (e.g. 512MB, 2GB).
+      \-\-no\-fsync              Skip syncing the output file before rename.
+
+FILE and OUT may be local paths or remote URLs (s3://, az://, abfs://,
+https://). See `zpq inspect \-\-help` to check a file before repacking it.
 .fi
 .SH ZPQ SCHEMA
 .nf

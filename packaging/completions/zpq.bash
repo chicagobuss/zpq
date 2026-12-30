@@ -2,7 +2,7 @@
 _zpq() {
   local cur="${COMP_WORDS[COMP_CWORD]}" prev="${COMP_WORDS[COMP_CWORD-1]}" words='' item
   if [[ $COMP_CWORD == 1 ]]; then
-    COMPREPLY=($(compgen -W 'query inspect schema conform fanout info help --help --version' -- "$cur")); return
+    COMPREPLY=($(compgen -W 'query inspect repack schema conform fanout info help --help --version' -- "$cur")); return
   fi
   case "${COMP_WORDS[1]} $prev" in
     "inspect --format") COMPREPLY=($(compgen -W 'json' -- "$cur")); return ;;
@@ -15,11 +15,12 @@ _zpq() {
   case "${COMP_WORDS[1]}" in
     query) words='-q --query -c --columns -s --select -f --filter -a --aggregate -g --group-by --column-order --limit -o --output --format --no-fsync --codec --compress-priority --parquet-version --row-group-size --row-group-bytes --bloom-filter --no-bloom-filters --input-format --csv-delimiter --csv-header --csv-no-header --csv-null --csv-types --csv-strict -j --threads --max-memory --trust-stats --scan-all --max-expression-depth --explain --summary=json --profile --profile-summary --help' ;;
     inspect) words='--format --detail --help' ;;
+    repack) words='-o --output --codec -j --threads --max-memory --no-fsync --help' ;;
     schema) words='--help' ;;
     conform) words='--help' ;;
     fanout) words='--sql --input --aggregate --group-by --filter --order-by --limit --request --function --region --workers --concurrency --counts --endpoint --sign-endpoints --max-memory --scan-all --help' ;;
     info) words='--help' ;;
-    help) words='query inspect schema conform fanout info' ;;
+    help) words='query inspect repack schema conform fanout info' ;;
   esac
   if [[ "$cur" == -* || "${COMP_WORDS[1]}" == help ]]; then
     COMPREPLY=($(compgen -W "$words" -- "$cur"))

@@ -373,6 +373,8 @@ pub const Plan = struct {
     attempts: []const Attempt, // enter at zero, edges point strictly forward
     /// So many of the first ones turn joins round or would do so, and have memory of their own.
     aside: usize = 0,
+    /// True when the query rewrites a plain copy into new row groups (`zpq repack` or a typed row-group target).
+    repack: bool = false,
 };
 pub const Attempt = struct {
     /// Step zero already holds the sealed groups or rows of this relation. The caller owns them through the last phase.

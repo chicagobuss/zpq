@@ -89,6 +89,15 @@ pub const Lower = struct {
         right: ?*const c.LpNode,
     };
 
+    /// Whether `name_` is a scalar function name recognized by SQL lowering (direct, binary, or sugar).
+    pub fn knownFunction(name_: []const u8) bool {
+        return parser.resolveFunc(name_) != null or datePartAlias(name_) != null or
+            std.mem.eql(u8, name_, "//") or std.mem.eql(u8, name_, "\"//\"") or
+            std.ascii.eqlIgnoreCase(name_, "mod") or std.ascii.eqlIgnoreCase(name_, "if") or
+            std.ascii.eqlIgnoreCase(name_, "concat") or std.ascii.eqlIgnoreCase(name_, "ifnull") or
+            std.ascii.eqlIgnoreCase(name_, "nullif");
+    }
+
     fn binary(node: *const c.LpNode) Error!?Binary {
         if (node.kind == c.LP_EXPR_BINARY_OP) return .{
             .op = switch (node.u.binary.op) {
@@ -775,8 +784,8 @@ pub const Lower = struct {
                 const trimmed = std.mem.trim(u8, child.text, " \t\r\n");
                 if (isSpecialFloat(trimmed, "nan", "nan")) {
                     self.report.print(
-                        "sql: a filter does not fold NaN casts; test NaN with col > 1e400, " ++
-                            "CAST(col AS VARCHAR) = 'nan', or --filter 'col = nan'\n",
+                        "sql: a filter does not fold NaN casts; test NaN with col > 1e400 " ++
+                            "or --filter 'col = nan'\n",
                         .{},
                     );
                     return error.BadValue;
@@ -1026,7 +1035,7 @@ pub const Lower = struct {
                 const name_ = std.mem.span(f.name);
                 if (parser.resolveFunc(name_)) |func| {
                     if (func != .str_test and func != .regexp_matches) return error.BadOperator;
-                } else return error.BadOperator;
+                } else return if (knownFunction(name_)) error.BadOperator else error.UnknownFunction;
                 if (f.over != null or f.distinct != 0 or f.filter != null or f.order_by.count != 0) return error.ExpectedRParen;
                 const sides = try self.arena.alloc(syntax.Expr, 2);
                 sides[0] = try self.expression(node, depth + 1);

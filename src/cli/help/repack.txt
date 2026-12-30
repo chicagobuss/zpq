@@ -1,0 +1,20 @@
+zpq repack: rewrite one Parquet file cleanly without touching the original
+
+  zpq repack FILE -o OUT [options]
+
+Decodes every row and column in order and writes a new v1 file with 32 MB row
+groups, keeping the input file's codec unless --codec is given. Recomputes
+statistics and page indexes for scalar columns from the data (columns inside
+lists get page offsets only) and drops none of the input's rows.
+The input is never overwritten. Columns zpq cannot rewrite without changing
+their type are refused before any output file is created.
+
+  -o, --output OUT            Destination Parquet file or S3/Azure URL.
+      --codec CODEC           Compression codec: snappy, zstd, gzip, lz4,
+                              uncompressed (default: keep the input's codec).
+  -j, --threads N             Worker threads (same output bytes for any N).
+      --max-memory SIZE       Cap memory usage (e.g. 512MB, 2GB).
+      --no-fsync              Skip syncing the output file before rename.
+
+FILE and OUT may be local paths or remote URLs (s3://, az://, abfs://,
+https://). See `zpq inspect --help` to check a file before repacking it.

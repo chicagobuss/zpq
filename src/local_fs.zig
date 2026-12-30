@@ -541,8 +541,14 @@ pub fn createFile(path: []const u8) !fd_t {
 
 /// Create `path` for writing, mode 0644, failing with `error.PathAlreadyExists` if anything is there.
 pub fn createNewFile(path: []const u8) !fd_t {
+    return createNewFileMode(path, 0o644);
+}
+
+/// Create `path` for writing with `mode` (masked by umask), failing with `error.PathAlreadyExists` if present.
+pub fn createNewFileMode(path: []const u8, mode: u32) !fd_t {
     if (builtin.os.tag == .windows) return win.open(path, 0x40000000, 1);
-    return posix.openat(posix.AT.FDCWD, path, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .CLOEXEC = true }, 0o644);
+    const flags: posix.O = .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .CLOEXEC = true };
+    return posix.openat(posix.AT.FDCWD, path, flags, @intCast(mode));
 }
 
 /// Whether what is written to this file takes memory and no disk, as in a tmpfs. Only Linux says so.

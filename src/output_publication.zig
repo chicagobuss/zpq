@@ -11,6 +11,8 @@ pub const OutputPublication = struct {
     fsync: bool = default_fsync,
     target: ?[]const u8 = null,
     permissions: ?std.Io.File.Permissions = null,
+    /// Optional POSIX mode upper bound (masked by umask and any existing target mode) for `zpq repack`.
+    create_mode: ?u32 = null,
     fd: ?local_fs.fd_t = null,
     target_buffer: [std.fs.max_path_bytes]u8 = undefined,
     buffer: [std.fs.max_path_bytes]u8 = undefined,
@@ -36,8 +38,15 @@ pub const OutputPublication = struct {
             return target;
         }
         const cwd = std.Io.Dir.cwd();
+        const is_posix = @import("builtin").os.tag != .windows and std.posix.mode_t != u0;
+        var mode: u32 = if (self.create_mode) |m| m & 0o666 else 0o644;
         if (cwd.statFile(io, target, .{})) |st| {
-            self.permissions = st.permissions;
+            if (comptime is_posix) {
+                if (self.create_mode) |m| {
+                    mode = @as(u32, @intCast(st.permissions.toMode())) & m & 0o666;
+                    self.permissions = .fromMode(@intCast(mode));
+                } else self.permissions = st.permissions;
+            } else self.permissions = st.permissions;
             if (st.kind != .file) {
                 return error.OutputNotRegular;
             }
@@ -61,7 +70,8 @@ pub const OutputPublication = struct {
             const id = next_id.fetchAdd(1, .monotonic);
             const name = try std.fmt.bufPrint(&self.buffer, "{s}.{d}.{d}.zpq-tmp", .{ target, pid, id });
             // Retain the exclusive fd: reopening even this empty file with O_TRUNC makes ext4 flush at final close.
-            self.fd = local_fs.createNewFile(name) catch |err| if (err == error.PathAlreadyExists) continue else return err;
+            self.fd = local_fs.createNewFileMode(name, mode) catch |err|
+                if (err == error.PathAlreadyExists) continue else return err;
             break name;
         };
         self.len = tmp.len;

@@ -204,6 +204,22 @@ fn runMain(init: std.process.Init) !void {
         if (!try runConform(gpa, path)) exitWith(1);
         return;
     }
+    if (std.mem.eql(u8, cmd, "repack")) {
+        var diag: Diag = .{};
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        runRepack(init, &iter, &diag, arena.allocator()) catch |err| {
+            if (err == error.BrokenPipe) exitWith(141);
+            if (err != error.BadArgs) {
+                var cap: zpq.frontend.Said = .{};
+                zpq.frontend.queryError(cap.report(), err, &diag);
+                diagnosticPrint("zpq repack: {s}\n", .{cap.textOf(err)});
+            }
+            exitWith(queryExitCode(err, diag.execution_started));
+        };
+        local_fs.releaseLeft();
+        return;
+    }
     if (std.mem.eql(u8, cmd, "inspect")) {
         runInspect(init, &iter) catch |err| {
             if (err == error.BrokenPipe) exitWith(141);
@@ -282,7 +298,7 @@ const QueryOptions = struct {
     max_memory: ?usize = null,
     /// How deep the query's expressions may nest, as DuckDB counts them (`core/limits`); stage queries inherit it.
     max_expression_depth: u32 = zpq.core.limits.default.max_expression_depth,
-    row_group: zpq.engine.parquet.Cuts = .{},
+    row_group: ?zpq.engine.parquet.Cuts = null,
     group_by: ?[]const u8 = null,
     column_order: ?[]const u8 = null,
     profile_out: ProfileOut = .{},
@@ -399,20 +415,10 @@ const QueryOptions = struct {
                     diagnosticPrint("zpq query: --codec requires a value\n", .{});
                     return error.BadArgs;
                 };
-                if (std.ascii.eqlIgnoreCase(v, "zstd")) {
-                    self.codec = .ZSTD;
-                } else if (std.ascii.eqlIgnoreCase(v, "uncompressed")) {
-                    self.codec = .UNCOMPRESSED;
-                } else if (std.ascii.eqlIgnoreCase(v, "gzip")) {
-                    self.codec = .GZIP;
-                } else if (std.ascii.eqlIgnoreCase(v, "lz4") or std.ascii.eqlIgnoreCase(v, "lz4_raw")) {
-                    self.codec = .LZ4_RAW;
-                } else if (std.ascii.eqlIgnoreCase(v, "snappy")) {
-                    self.codec = .SNAPPY;
-                } else {
+                self.codec = parseCodec(v) orelse {
                     diagnosticPrint("zpq query: invalid codec: {s}\n", .{v});
                     return error.BadArgs;
-                }
+                };
             } else if (std.mem.eql(u8, tok, "--parquet-version")) {
                 const v = iter.next() orelse {
                     diagnosticPrint("zpq query: --parquet-version requires a value\n", .{});
@@ -566,21 +572,27 @@ const QueryOptions = struct {
                     diagnosticPrint("zpq query: --row-group-size requires a value\n", .{});
                     return error.BadArgs;
                 };
-                self.row_group.rows = std.fmt.parseInt(usize, v, 10) catch 0;
-                if (self.row_group.rows == 0) {
+                const n = std.fmt.parseInt(usize, v, 10) catch 0;
+                if (n == 0) {
                     diagnosticPrint("zpq query: invalid --row-group-size: {s} (a positive number of rows)\n", .{v});
                     return error.BadArgs;
                 }
+                var rg = self.row_group orelse zpq.engine.parquet.Cuts{};
+                rg.rows = n;
+                self.row_group = rg;
             } else if (std.mem.eql(u8, tok, "--row-group-bytes")) {
                 const v = iter.next() orelse {
                     diagnosticPrint("zpq query: --row-group-bytes requires a value\n", .{});
                     return error.BadArgs;
                 };
-                self.row_group.bytes = zpq.core.system.parseSizeString(v) catch 0;
-                if (self.row_group.bytes == 0) {
+                const n = zpq.core.system.parseSizeString(v) catch 0;
+                if (n == 0) {
                     diagnosticPrint("zpq query: invalid --row-group-bytes: {s} (examples: 64MB, 1GB)\n", .{v});
                     return error.BadArgs;
                 }
+                var rg = self.row_group orelse zpq.engine.parquet.Cuts{};
+                rg.bytes = n;
+                self.row_group = rg;
             } else if (std.mem.eql(u8, tok, "--profile")) {
                 self.profile_out.trace_path = iter.next() orelse {
                     diagnosticPrint("zpq query: --profile requires a path\n", .{});
@@ -618,6 +630,20 @@ fn admission(options: *const QueryOptions, env: std.process.Environ) zpq.engine.
     };
 }
 
+fn checkOutputUrl(out_path: []const u8, diag: *Diag) !void {
+    switch (zpq.core.remote_url.classifyAzureOpenQuery(out_path)) {
+        .damaged_sas => {
+            Diag.setInput(diag, out_path, error.DamagedAzureSas);
+            return error.DamagedAzureSas;
+        },
+        .params => {
+            Diag.setInput(diag, out_path, error.BadOutputUrl);
+            return error.BadOutputUrl;
+        },
+        else => {},
+    }
+}
+
 fn runQuery(
     init: std.process.Init,
     iter: *std.process.Args.Iterator,
@@ -628,19 +654,7 @@ fn runQuery(
     var options: QueryOptions = .{};
     defer options.deinit(gpa);
     if (!try options.parse(gpa, init.io, iter)) return;
-    if (options.output) |out_path| {
-        switch (zpq.core.remote_url.classifyAzureOpenQuery(out_path)) {
-            .damaged_sas => {
-                zpq.core.diag.Diag.setInput(diag, out_path, error.DamagedAzureSas);
-                return error.DamagedAzureSas;
-            },
-            .params => {
-                zpq.core.diag.Diag.setInput(diag, out_path, error.BadOutputUrl);
-                return error.BadOutputUrl;
-            },
-            else => {},
-        }
-    }
+    if (options.output) |out_path| try checkOutputUrl(out_path, diag);
     try options.checkTogether();
     if (comptime !build_options.enable_sql) if (options.query) |sql| {
         diagnosticPrint("zpq: this build has no SQL frontend — `query` ({s}) needs a build with -Dsql=true\n", .{sql});
@@ -1444,44 +1458,179 @@ fn runInspect(init: std.process.Init, iter: *std.process.Args.Iterator) !void {
         if (json) {
             try ws.writeAll(try std.json.Stringify.valueAlloc(file_arena.allocator(), report, .{}));
         } else {
-            try ws.print("{s}: Parquet v{d}, {d} rows, {d} bytes, {d} row groups\n", .{
-                display_path, report.parquet_version, report.rows, report.bytes, report.row_groups.len,
-            });
-            try ws.print("  created_by: {s}; sorting_columns: unsupported\n", .{report.created_by orelse "unknown"});
-            for (report.row_groups) |group| {
-                try ws.print("  row group {d}: {d} rows, {d} uncompressed bytes\n", .{
-                    group.ordinal, group.rows, group.uncompressed_bytes,
-                });
-                for (group.columns) |col| {
-                    try ws.writeAll("    ");
-                    for (col.path, 0..) |part, pi| {
-                        if (pi != 0) try ws.writeByte('.');
-                        try ws.writeAll(part);
-                    }
-                    try ws.print(" {s} {s}: {d}/{d} compressed/uncompressed bytes\n", .{
-                        col.physical_type, col.codec, col.compressed_bytes, col.uncompressed_bytes,
-                    });
-                    try ws.print("      min={s} ({s}) max={s} ({s}); nulls=", .{
-                        col.min.value orelse col.min.state, col.min.exactness,
-                        col.max.value orelse col.max.state, col.max.exactness,
-                    });
-                    if (col.null_count) |n| try ws.print("{d}", .{n}) else try ws.writeAll("unknown");
-                    if (std.mem.eql(u8, col.physical_type, "FLOAT") or std.mem.eql(u8, col.physical_type, "DOUBLE")) {
-                        if (col.nan_count) |n| try ws.print(", NaNs={d}", .{n}) else try ws.writeAll(", NaNs=unknown");
-                    }
-                    try ws.writeByte('\n');
-                    try ws.print("      index={s}/{s}, Bloom={s}, dictionary fallback={s}\n", .{
-                        col.column_index.state, col.offset_index.state, col.bloom_filter.state, col.dictionary_fallback,
-                    });
-                    for (col.hints) |hint| try ws.print("      hint: {s}\n", .{hint});
-                }
-            }
-            try ws.writeAll("  Use --format json for full types/offsets/encodings; --detail is bounded.\n");
+            if (i != 0) try ws.writeByte('\n');
+            try writeInspectText(&ws, display_path, report);
         }
     }
     if (json) try ws.writeAll("]}\n");
     try ws.flush();
     if (failures != 0) return error.InspectionFailed;
+}
+
+pub fn writeInspectText(ws: anytype, display_path: []const u8, report: @import("inspect.zig").Report) !void {
+    try ws.print("{s}\n", .{display_path});
+    try writeFacts(ws, report.rows, report.bytes, report.row_groups.len);
+    try ws.print("\n{s}\n", .{report.finding.summary});
+    if (report.finding.detail) |d| try ws.print("{s}\n", .{d});
+    if (report.finding.loses) |note| try ws.print("{s}\n", .{note});
+    if (report.finding.command) |cmd_line|
+        try ws.print("{s}\n  {s}\n", .{ report.finding.action.?, cmd_line })
+    else if (!std.mem.eql(u8, report.finding.kind, "none")) if (report.finding.repack_blocked) |why|
+        try ws.print("zpq repack cannot rewrite this file: {s}.\n", .{why});
+    const dp = report.data_pages;
+    const pg = if (std.mem.eql(u8, dp, "v1")) " (V1 pages)" else if (std.mem.eql(u8, dp, "v2"))
+        " (V2 pages)"
+    else if (std.mem.eql(u8, dp, "mixed")) " (V1 and V2 pages)" else "";
+    if (report.parquet_version == 1 and std.mem.eql(u8, dp, "v1"))
+        try ws.writeAll("\n  Parquet v1")
+    else
+        try ws.print("\n  Parquet footer v{d}{s}", .{ report.parquet_version, pg });
+    try ws.print("; created_by: {s}\n", .{report.created_by orelse "unknown"});
+    for (report.row_groups) |group| {
+        try ws.print("  row group {d}: {d} rows, {d} uncompressed bytes\n", .{
+            group.ordinal, group.rows, group.uncompressed_bytes,
+        });
+        for (group.columns) |col| {
+            try ws.writeAll("    ");
+            for (col.path, 0..) |part, pi| {
+                if (pi != 0) try ws.writeByte('.');
+                try ws.writeAll(part);
+            }
+            try ws.print(" {s} {s}: {d}/{d} compressed/uncompressed bytes\n", .{
+                col.physical_type, col.codec, col.compressed_bytes, col.uncompressed_bytes,
+            });
+            try ws.print("      min={s} ({s}) max={s} ({s}); nulls=", .{
+                col.min.value orelse col.min.state, col.min.exactness,
+                col.max.value orelse col.max.state, col.max.exactness,
+            });
+            if (col.null_count) |n| try ws.print("{d}", .{n}) else try ws.writeAll("unknown");
+            if (std.mem.eql(u8, col.physical_type, "FLOAT") or std.mem.eql(u8, col.physical_type, "DOUBLE")) {
+                if (col.nan_count) |n| try ws.print(", NaNs={d}", .{n}) else try ws.writeAll(", NaNs=unknown");
+            }
+            try ws.writeByte('\n');
+            try ws.print("      index={s}/{s}, Bloom={s}, dictionary fallback={s}\n", .{
+                col.column_index.state, col.offset_index.state, col.bloom_filter.state, col.dictionary_fallback,
+            });
+            for (col.hints) |hint| try ws.print("      hint: {s}\n", .{hint});
+        }
+    }
+    try ws.writeAll("  Use --format json for full types/offsets/encodings (add --detail for pages/indexes).\n");
+}
+
+fn parseCodec(v: []const u8) ?schema.CompressionCodec {
+    if (std.ascii.eqlIgnoreCase(v, "snappy")) return .SNAPPY;
+    if (std.ascii.eqlIgnoreCase(v, "zstd")) return .ZSTD;
+    if (std.ascii.eqlIgnoreCase(v, "gzip")) return .GZIP;
+    if (std.ascii.eqlIgnoreCase(v, "lz4") or std.ascii.eqlIgnoreCase(v, "lz4_raw")) return .LZ4_RAW;
+    if (std.ascii.eqlIgnoreCase(v, "uncompressed")) return .UNCOMPRESSED;
+    return null;
+}
+
+fn codecLabel(codec: schema.CompressionCodec) []const u8 {
+    return switch (codec) {
+        .SNAPPY => "Snappy",
+        .ZSTD => "Zstd",
+        .GZIP => "gzip",
+        .LZ4, .LZ4_RAW => "LZ4",
+        .UNCOMPRESSED => "uncompressed",
+        else => @tagName(codec),
+    };
+}
+
+fn writeFacts(ws: anytype, rows: anytype, bytes: u64, groups: usize) !void {
+    var buf: [32]u8 = undefined;
+    const d = try std.fmt.bufPrint(&buf, "{d}", .{rows});
+    for (d, 0..) |ch, idx| {
+        if (idx > 0 and d[0] != '-' and (d.len - idx) % 3 == 0) try ws.writeByte(',');
+        try ws.writeByte(ch);
+    }
+    try ws.print(" row{s} · ", .{if (rows == 1) "" else "s"});
+    const f: f64 = @floatFromInt(bytes);
+    if (bytes >= 1_000_000_000)
+        try ws.print("{d:.1} GB", .{f / 1e9})
+    else if (bytes >= 10_000_000)
+        try ws.print("{d:.0} MB", .{f / 1e6})
+    else if (bytes >= 1_000_000)
+        try ws.print("{d:.1} MB", .{f / 1e6})
+    else if (bytes >= 1_000)
+        try ws.print("{d:.1} KB", .{f / 1e3})
+    else
+        try ws.print("{d} B", .{bytes});
+    try ws.print(" · {d} row group{s}", .{ groups, if (groups == 1) "" else "s" });
+}
+
+fn repackArgErr(comptime fmt: []const u8, args: anytype) error{BadArgs} {
+    diagnosticPrint("zpq repack: " ++ fmt ++ "\n", args);
+    return error.BadArgs;
+}
+
+fn runRepack(init: std.process.Init, iter: *std.process.Args.Iterator, diag: *Diag, arena: std.mem.Allocator) !void {
+    const inspect_mod = @import("inspect.zig");
+    const gpa = zpq.core.memory.processAllocator(init.gpa);
+    var in_path: ?[]const u8 = null;
+    var out_path: ?[]const u8 = null;
+    var codec_opt: ?schema.CompressionCodec = null;
+    var workers: usize = 0;
+    var max_memory: ?usize = null;
+    var fsync = zpq.output_publication.default_fsync;
+    while (iter.next()) |tok| {
+        if (help.asked(tok)) return printHelp(.repack);
+        if (std.mem.eql(u8, tok, "-o") or std.mem.eql(u8, tok, "--output")) {
+            out_path = iter.next() orelse return repackArgErr("--output requires a value", .{});
+        } else if (std.mem.eql(u8, tok, "--codec")) {
+            const v = iter.next() orelse return repackArgErr("--codec requires a value", .{});
+            codec_opt = parseCodec(v) orelse return repackArgErr("invalid codec: {s}", .{v});
+        } else if (std.mem.eql(u8, tok, "-j") or std.mem.eql(u8, tok, "--threads")) {
+            const v = iter.next() orelse return repackArgErr("--threads requires a value", .{});
+            workers = std.fmt.parseInt(usize, v, 10) catch return repackArgErr("invalid threads value: {s}", .{v});
+        } else if (std.mem.eql(u8, tok, "--max-memory")) {
+            const v = iter.next() orelse return repackArgErr("--max-memory requires a value", .{});
+            max_memory = zpq.core.system.parseSizeString(v) catch return repackArgErr("invalid max-memory: {s}", .{v});
+        } else if (std.mem.eql(u8, tok, "--fsync") or std.mem.eql(u8, tok, "--no-fsync")) {
+            fsync = tok[2] == 'f';
+        } else if (tok.len > 0 and tok[0] == '-' or in_path != null) {
+            const what = if (tok.len > 0 and tok[0] == '-') "unrecognized option" else "takes one input file";
+            return repackArgErr("{s}; see `zpq repack --help`", .{what});
+        } else in_path = tok;
+    }
+    const input = in_path orelse return repackArgErr("missing <input.parquet>; see `zpq repack --help`", .{});
+    const output = out_path orelse return repackArgErr("missing -o <output.parquet>; see `zpq repack --help`", .{});
+    if (std.mem.eql(u8, output, "-")) return repackArgErr("-o must name a file or URL, not stdout", .{});
+    try checkOutputUrl(output, diag);
+    if (zpq.output_publication.sameLocalTarget(input, output)) return error.InputOutputSame;
+    const env = init.minimal.environ;
+    if (zpq.core.remote_url.isRemoteUrl(output))
+        try zpq.engine.output_remote.checkNotInput(gpa, env, output, &.{input});
+    const check = inspect_mod.checkRepack(arena, env, input) catch |err| {
+        Diag.setInput(diag, input, err);
+        return err;
+    };
+    if (check.blocked) |why| return repackArgErr("{s}: {s}", .{ zpq.core.remote_url.stripQuery(input), why });
+    var transport: zpq.engine.Transport = .{ .gpa = gpa, .io = init.io, .env = env, .input_format = .parquet };
+    defer transport.deinit();
+    var out: @import("query.zig").Outcome = .{};
+    try @import("query.zig").run(gpa, init.io, .{
+        .flags = .{ .inputs = &.{input}, .pieces = &.{.{ .path = input }} },
+        .output = output,
+        .format = .parquet,
+        .codec = codec_opt,
+        .parquet_version = .v1,
+        .row_group = .{ .bytes = inspect_mod.repack_row_group_bytes },
+        .fsync = fsync,
+        .scan_all = true,
+        .repack = true,
+        .outcome = &out,
+        .workers = if (workers > 0) workers else zpq.core.system.discoverAvailableParallelism(env),
+        .memory = max_memory,
+        .explain = false,
+        .summary = false,
+    }, &transport, diag);
+    var ws: Stdout = .{};
+    try ws.print("Wrote {s}: ", .{zpq.core.remote_url.stripQuery(output)});
+    try writeFacts(&ws, out.rows, out.bytes_out, out.row_groups);
+    try ws.print(" · {s}\n", .{codecLabel(out.codec)});
+    if (check.loses) |note| try ws.print("{s}\n", .{note});
+    try ws.flush();
 }
 
 test "what can't be asked for together is refused before an engine is chosen" {
@@ -2520,6 +2669,31 @@ test "zpq info prints version, shared setup lines, safe env vars and tuning hint
         errdefer std.debug.print("line ({d} cols): {s}\n", .{ line.len, line });
         try std.testing.expect(line.len <= 80);
     }
+}
+
+test "writeFacts formats file sizes in decimal KB, MB, and GB" {
+    const cases = [_]struct { rows: u64, bytes: u64, groups: usize, want: []const u8 }{
+        .{ .rows = 1, .bytes = 999, .groups = 1, .want = "1 row · 999 B · 1 row group" },
+        .{ .rows = 10, .bytes = 1_000, .groups = 2, .want = "10 rows · 1.0 KB · 2 row groups" },
+        .{ .rows = 10, .bytes = 1_500, .groups = 1, .want = "10 rows · 1.5 KB · 1 row group" },
+        .{ .rows = 10, .bytes = 1_000_000, .groups = 1, .want = "10 rows · 1.0 MB · 1 row group" },
+        .{ .rows = 10, .bytes = 10_000_000, .groups = 1, .want = "10 rows · 10 MB · 1 row group" },
+        .{ .rows = 90_432, .bytes = 129_307_434, .groups = 1, .want = "90,432 rows · 129 MB · 1 row group" },
+        .{ .rows = 10, .bytes = 1_000_000_000, .groups = 4, .want = "10 rows · 1.0 GB · 4 row groups" },
+        .{ .rows = 10, .bytes = 2_500_000_000, .groups = 4, .want = "10 rows · 2.5 GB · 4 row groups" },
+    };
+    var aw: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer aw.deinit();
+    for (cases) |c| {
+        aw.clearRetainingCapacity();
+        try writeFacts(&aw.writer, c.rows, c.bytes, c.groups);
+        try std.testing.expectEqualStrings(c.want, aw.written());
+    }
+    try std.testing.expectEqualStrings("Snappy", codecLabel(.SNAPPY));
+    try std.testing.expectEqualStrings("Zstd", codecLabel(.ZSTD));
+    try std.testing.expectEqualStrings("gzip", codecLabel(.GZIP));
+    try std.testing.expectEqualStrings("LZ4", codecLabel(.LZ4_RAW));
+    try std.testing.expectEqualStrings("uncompressed", codecLabel(.UNCOMPRESSED));
 }
 
 test {

@@ -5,12 +5,18 @@ const schema = @import("../../core/schema.zig");
 const A = std.mem.Allocator;
 const Key = enum { @"ARROW:schema", pandas, @"org.apache.spark.sql.parquet.row.metadata", @"org.apache.spark.version" };
 
-pub fn retain(a: A, brief: A, meta: *const schema.FileMetaData) !?[]const u8 {
-    const raw = meta.key_values orelse return null;
+const Scanned = struct {
+    notes: std.enums.EnumMap(Key, struct { raw: []const u8, value: []const u8 }) = .{},
+    total: usize = 0,
+    drop_known: bool = false,
+    first_other: ?[]const u8 = null,
+};
+
+fn scan(raw: []const u8) ?Scanned {
     const list = @import("../../core/writer/thrift_patch.zig").list(raw) catch return null;
     if (list.elem != .Struct) return null;
     var r = thrift.Reader.init(list.body);
-    var notes: std.enums.EnumMap(Key, struct { raw: []const u8, value: []const u8 }) = .{};
+    var out: Scanned = .{ .total = list.len };
     for (0..list.len) |_| {
         r.readStructBegin();
         const start = r.pos;
@@ -18,24 +24,52 @@ pub fn retain(a: A, brief: A, meta: *const schema.FileMetaData) !?[]const u8 {
         const value = string(&r, 2) catch return null;
         if ((r.readByte() catch return null) != 0) return null;
         const key = std.meta.stringToEnum(Key, name) orelse {
-            if (std.mem.startsWith(u8, name, "org.apache.spark.")) return null;
+            if (std.mem.startsWith(u8, name, "org.apache.spark.")) out.drop_known = true;
+            if (out.first_other == null and !std.mem.eql(u8, name, "original.created.by")) out.first_other = name;
             continue;
         };
-        if (notes.fetchPut(key, .{ .raw = list.body[start..r.pos], .value = value }) != null) return null;
+        if (out.notes.fetchPut(key, .{ .raw = list.body[start..r.pos], .value = value }) != null) return null;
     }
-    if (notes.count() == 0) return null;
-    if (notes.get(.@"org.apache.spark.sql.parquet.row.metadata")) |s| {
-        if (!std.mem.startsWith(u8, s.value, "{\"type\":\"struct\",\"fields\":[") or
-            !try std.json.validate(brief, s.value)) return null;
+    return out;
+}
+
+/// Plain-language list when `retain` drops file metadata on rewrite (`force_drop` when schema changes drop all notes).
+pub fn lossNote(a: A, meta: *const schema.FileMetaData, force_drop: bool) !?[]const u8 {
+    const raw = meta.key_values orelse return null;
+    const s = scan(raw) orelse return "The copy loses: file notes.";
+    var parts: std.ArrayList([]const u8) = .empty;
+    if (force_drop or (try retain(a, a, meta)) == null) {
+        if (s.notes.contains(.@"ARROW:schema"))
+            try parts.append(a, "Arrow type details, if any (categories, time zones, durations, list sizes)");
+        if (s.notes.contains(.pandas)) try parts.append(a, "pandas index and types");
+        if (s.notes.contains(.@"org.apache.spark.sql.parquet.row.metadata"))
+            try parts.append(a, "Spark schema");
+    }
+    if (s.first_other) |other| try parts.append(
+        a,
+        try std.fmt.allocPrint(a, "file notes ({s})", .{other[0..@min(other.len, 32)]}),
+    );
+    if (parts.items.len == 0) return null;
+    return try std.fmt.allocPrint(a, "The copy loses: {s}.", .{try std.mem.join(a, ", ", parts.items)});
+}
+
+pub fn retain(a: A, brief: A, meta: *const schema.FileMetaData) !?[]const u8 {
+    const raw = meta.key_values orelse return null;
+    const s = scan(raw) orelse return null;
+    var notes = s.notes;
+    if (s.drop_known or notes.count() == 0) return null;
+    if (notes.get(.@"org.apache.spark.sql.parquet.row.metadata")) |sp| {
+        if (!std.mem.startsWith(u8, sp.value, "{\"type\":\"struct\",\"fields\":[") or
+            !try std.json.validate(brief, sp.value)) return null;
         if (notes.get(.@"org.apache.spark.version")) |v|
             if (v.value.len == 0 or !std.ascii.isDigit(v.value[0]) or !std.unicode.utf8ValidateSlice(v.value))
                 return null;
     } else if (notes.contains(.@"org.apache.spark.version")) return null;
     const pandas = if (notes.get(.pandas)) |p| p.value else null;
-    if (notes.get(.@"ARROW:schema")) |s| {
-        arrow(brief, s.value, meta, pandas) catch |err| return if (err == error.OutOfMemory) err else null;
+    if (notes.get(.@"ARROW:schema")) |ar| {
+        arrow(brief, ar.value, meta, pandas) catch |err| return if (err == error.OutOfMemory) err else null;
     } else if (pandas != null) return null;
-    if (notes.count() == list.len) return try a.dupe(u8, raw);
+    if (notes.count() == s.total) return try a.dupe(u8, raw);
     var w = thrift.Writer.init(a);
     try w.writeListBegin(.Struct, notes.count());
     var it = notes.iterator();

@@ -461,6 +461,38 @@ test "a file is cut and packed as its request says" {
         // Each option does something to this file.
         if (case.options.len == 0) plain = out.written() else try t.expect(!std.mem.eql(u8, plain, out.written()));
     }
+
+    // Plain copy (no select / filter): typed row_group_size / row_group_bytes split source row groups and keep source
+    // codec; unrewritable columns refuse with their column name populated.
+    for ([_]struct {
+        input: []const u8,
+        options: []const u8,
+        rows: i64,
+        min_groups: usize,
+        each: ?i64,
+        codec: zpq.core.schema.CompressionCodec,
+    }{
+        .{ .input = "ci/fixtures/parquet/census_topk.parquet", .options = "", .rows = 8000, .min_groups = 1, .each = 8000, .codec = .SNAPPY },
+        .{ .input = "ci/fixtures/parquet/census_topk.parquet", .options = "\"row_group_size\":1000,", .rows = 8000, .min_groups = 8, .each = 1000, .codec = .SNAPPY },
+        .{ .input = "ci/fixtures/parquet/census_topk.parquet", .options = "\"row_group_bytes\":30000,", .rows = 8000, .min_groups = 2, .each = null, .codec = .SNAPPY },
+        .{ .input = "ci/fixtures/parquet/dictionary_fallback.parquet", .options = "\"row_group_size\":2000,", .rows = 6000, .min_groups = 3, .each = 2000, .codec = .ZSTD },
+        .{ .input = "ci/fixtures/parquet/alp_extended.zstd.parquet", .options = "\"row_group_size\":2000,", .rows = 9032, .min_groups = 5, .each = null, .codec = .UNCOMPRESSED },
+    }) |case| {
+        errdefer std.debug.print("plain {s} {s}\n", .{ case.input, case.options });
+        tmp.dir.deleteFile(t.io, "out.parquet") catch {};
+        const got = try said(a, &pool, try std.fmt.allocPrint(a, "{{\"inputs\":[\"{s}\"],{s}\"output_url\":\"{s}/out.parquet\"}}", .{ case.input, case.options, dir }));
+        try t.expectEqualStrings("", if (got.get("reason")) |reason| reason.string else "");
+        const file = try zpq.core.parquet.metadata.open(a, try tmp.dir.readFileAlloc(t.io, "out.parquet", a, .unlimited));
+        try t.expectEqual(case.rows, file.num_rows);
+        try t.expectEqual(case.codec, file.row_groups.items[0].columns.items[0].meta_data.?.codec);
+        if (case.each) |rows| {
+            try t.expectEqual(case.min_groups, file.row_groups.items.len);
+            for (file.row_groups.items) |group| try t.expectEqual(rows, group.num_rows);
+        } else try t.expect(file.row_groups.items.len >= case.min_groups);
+    }
+    const refused = try said(a, &pool, try std.fmt.allocPrint(a, "{{\"inputs\":[\"ci/fixtures/parquet/int96_from_spark.parquet\"],\"row_group_size\":1,\"output_url\":\"{s}/no.parquet\"}}", .{dir}));
+    try t.expectEqualStrings("UnsupportedColumn", refused.get("reason").?.string);
+    try t.expectEqualStrings("a", refused.get("column").?.string);
 }
 
 /// The columns of an answer by name, and how many rows there are.

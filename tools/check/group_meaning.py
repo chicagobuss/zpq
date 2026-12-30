@@ -202,7 +202,7 @@ def behavior_cases(workdir: Path):
         ('s26:flags:unaliased_expr_key', [tp, '--group-by', 'v + 1', '--aggregate', 'count(*)', '-j', '1'], None, 2, '', 'zpq query: non-trivial GROUP BY key requires AS alias\n', None),
         ('s26:sql:aliased_expr_key', ['--query', f"SELECT v + 1 AS vp, count(*) AS n FROM '{tp_sql}' GROUP BY v + 1", '-j', '1'], None, 0, '{"vp":11,"n":1}\n{"vp":21,"n":1}\n{"vp":31,"n":1}\n{"vp":41,"n":1}\n', '', None),
         ('s26:flags:aliased_expr_key', [tp, '--group-by', 'v + 1 AS vp', '--aggregate', 'count(*) AS n', '-j', '1'], None, 0, '{"vp":11,"n":1}\n{"vp":21,"n":1}\n{"vp":31,"n":1}\n{"vp":41,"n":1}\n', '', None),
-        ('s26:sql:count_distinct', ['--query', f"SELECT k, count_distinct(v) AS cd FROM '{tp_sql}' GROUP BY k", '-j', '1'], None, 2, '', "sql: column 'v' must be in the GROUP BY list or aggregated (in count_distinct(v))\n", None),
+        ('s26:sql:count_distinct', ['--query', f"SELECT k, count_distinct(v) AS cd FROM '{tp_sql}' GROUP BY k", '-j', '1'], None, 2, '', "sql: zpq has no function count_distinct\nzpq query: unknown scalar function in expression\n", None),
         ('s26:flags:count_distinct', [tp, '--group-by', 'k', '--aggregate', 'count_distinct(v) AS cd', '-j', '1'], None, 0, '{"k":"a","cd":2}\n{"k":"b","cd":2}\n', '', None),
         ('s26:sql:squote_alias', ['--query', f"SELECT k, sum(v) AS 'tot' FROM '{tp_sql}' GROUP BY k", '-j', '1'], None, 0, '{"k":"a","tot":30}\n{"k":"b","tot":70}\n', '', None),
         ('s26:flags:squote_alias', [tp, '--group-by', 'k', '--aggregate', "sum(v) AS 'tot'", '-j', '1'], None, 2, '', 'zpq query: expected column identifier in expression\n', None),

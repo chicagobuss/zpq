@@ -12,6 +12,7 @@ const Address = @import("host.zig").Address;
 const Endings = @import("tail_cache.zig").Endings;
 
 pub const InputFormat = enum { auto, parquet, csv };
+pub const Codec = schema.CompressionCodec;
 /// What a file is, once somebody has looked.
 pub const Kind = enum { parquet, csv };
 
@@ -131,6 +132,34 @@ pub fn firstParquet(src: C.Source) ?Parquet {
         .parquet => |p| p,
         .csv => null,
     };
+}
+
+/// The codec that most bytes of a Parquet source's columns are packed with, of those that zpq writes. SNAPPY if none
+/// is, and null for CSV.
+pub fn mainCodec(gpa: std.mem.Allocator, src: C.Source) !?Codec {
+    const snap = all(src) orelse return null;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var bytes: std.enums.EnumArray(Codec, ?i64) = .initFill(null);
+    for (snap.files) |f| {
+        const footer = (if (f.format == .parquet) f.format.parquet.footer else return null) orelse continue;
+        for (0..footer.kept.groups.len) |n| {
+            defer _ = arena.reset(.retain_capacity);
+            const rg = try footer.kept.few(arena.allocator(), footer.meta, n, footer.kept.columns);
+            for (rg.columns.items) |chunk| {
+                const cm = chunk.meta_data orelse continue;
+                if (cm.codec == .LZO or cm.codec == .BROTLI) continue;
+                const sum = bytes.getPtr(if (cm.codec == .LZ4) .LZ4_RAW else cm.codec);
+                sum.* = (sum.* orelse 0) +| @max(cm.total_compressed_size, 0);
+            }
+        }
+    }
+    var best: Codec = .SNAPPY;
+    var most: i64 = -1;
+    for (std.enums.values(Codec)) |codec| if (bytes.get(codec)) |n| if (n > most) {
+        most, best = .{ n, codec };
+    };
+    return best;
 }
 
 /// Each output slot already traces to the same input slot. Check the whole tree too, including group names and

@@ -5,6 +5,9 @@ const schema = zpq.core.schema;
 const metadata = zpq.core.parquet.metadata;
 const thrift = zpq.core.thrift;
 const decimal = zpq.core.parquet.decimal;
+const meaning = zpq.core.parquet.meaning;
+const stats_mod = zpq.core.parquet.statistics;
+const writers = zpq.core.parquet.writer_statistics;
 const s3 = zpq.io.s3;
 const fs = zpq.local_fs;
 
@@ -12,6 +15,7 @@ pub const footer_limit = 64 << 20;
 const detail_limit = 8 << 20;
 const request_limit = 128;
 const page_limit = 256;
+pub const repack_row_group_bytes: usize = 32 << 20;
 
 const Source = struct {
     arena: std.mem.Allocator,
@@ -204,14 +208,26 @@ const Leaf = struct {
     converted_type: ?schema.ConvertedType,
     repetition: []const u8,
 };
+pub const Finding = struct {
+    kind: []const u8,
+    summary: []const u8,
+    detail: ?[]const u8 = null,
+    loses: ?[]const u8 = null,
+    columns: []const []const u8 = &.{},
+    repack_blocked: ?[]const u8 = null,
+    action: ?[]const u8 = null,
+    command: ?[]const u8 = null,
+};
 pub const Report = struct {
     path: []const u8,
     status: []const u8 = "ok",
     parquet_version: i32,
+    data_pages: []const u8,
     created_by: ?[]const u8,
     rows: i64,
     bytes: usize,
     footer_bytes: usize,
+    finding: Finding,
     schema: []const Leaf,
     row_groups: []const Group,
     io: struct {
@@ -440,10 +456,282 @@ fn encodingName(arena: std.mem.Allocator, encoding: schema.Encoding) ![]const u8
         try std.fmt.allocPrint(arena, "UNKNOWN({d})", .{@backingInt(encoding)});
 }
 
+const PageKinds = struct { v1: bool = false, v2: bool = false };
+
+fn probePage(src: *Source, cm: schema.ColumnMetaData) !PageKinds {
+    if (cm.num_values <= 0 or cm.data_page_offset < 4) return .{};
+    var off: usize = @intCast(cm.data_page_offset);
+    const remote = src.client != null and src.whole == null;
+    for (0..2) |_| { // At most one dictionary page before the first data page.
+        if (off >= src.footer_start) return .{};
+        const avail = src.footer_start - off;
+        const tries = [2]usize{ @min(avail, 4096), if (avail > 4096) @min(avail, 64 << 10) else 0 };
+        var got: ?struct { h: schema.PageHeader, len: usize } = null;
+        for (tries) |n| {
+            if (n == 0 or (remote and src.requests >= request_limit)) break;
+            const bytes = src.range(off, n, false) catch |e| return if (e == error.OutOfMemory) e else .{};
+            var r = thrift.Reader.init(bytes);
+            if (schema.PageHeader.read(&r)) |h| {
+                got = .{ .h = h, .len = r.pos };
+                break;
+            } else |_| {}
+        }
+        const p = got orelse return .{};
+        if (p.h.type == .DATA_PAGE or p.h.type == .DATA_PAGE_V2)
+            return .{ .v1 = p.h.type == .DATA_PAGE, .v2 = p.h.type == .DATA_PAGE_V2 };
+        if (p.h.type != .DICTIONARY_PAGE or p.h.compressed_page_size < 0) return .{};
+        off +|= p.len + @as(usize, @intCast(p.h.compressed_page_size));
+    }
+    return .{};
+}
+
+fn quoteArg(a: std.mem.Allocator, s: []const u8) ![]const u8 {
+    const safe = s.len > 0 and for (s) |c| {
+        if (!std.ascii.isAlphanumeric(c) and std.mem.indexOfScalar(u8, "_./:@%+=,-", c) == null) break false;
+    } else true;
+    if (safe) return s;
+    var out: std.ArrayList(u8) = .empty;
+    try out.append(a, '\'');
+    for (s) |c| if (c == '\'') try out.appendSlice(a, "'\\''") else try out.append(a, c);
+    try out.append(a, '\'');
+    return out.items;
+}
+
+fn suggestCommand(a: std.mem.Allocator, path: []const u8, extra: []const u8) ![]const u8 {
+    const slash = if (s3.isRemoteUrl(path)) std.mem.lastIndexOfScalar(u8, path, '/') else null;
+    const base = if (slash) |p| (if (p + 1 < path.len) path[p + 1 ..] else "out.parquet") else path;
+    const stem = if (base.len > 8 and std.ascii.endsWithIgnoreCase(base, ".parquet")) base[0 .. base.len - 8] else base;
+    const dst = try std.fmt.allocPrint(a, "{s}.repacked.parquet", .{stem});
+    return std.fmt.allocPrint(a, "zpq repack {s}{s} -o {s}", .{ try quoteArg(a, path), extra, try quoteArg(a, dst) });
+}
+
+fn formatCols(a: std.mem.Allocator, cols: []const []const u8) ![]const u8 {
+    if (cols.len == 1) return std.fmt.allocPrint(a, "`{s}`", .{cols[0]});
+    if (cols.len == 2) return std.fmt.allocPrint(a, "`{s}` and `{s}`", .{ cols[0], cols[1] });
+    return std.fmt.allocPrint(a, "{d} columns (`{s}`, `{s}`, ...)", .{ cols.len, cols[0], cols[1] });
+}
+
+fn checkBadStats(meta: *const schema.FileMetaData, rg: *const schema.RowGroup, ci: usize, bad: *[3]bool) bool {
+    const chunk = rg.columns.items[ci];
+    const cm = chunk.meta_data orelse return false;
+    if (meta.storedLevels(cm.leaf)) |lv| if (lv.max_rep > 0) return false;
+    const elem = meta.storedSchema(cm.leaf);
+    const pol = cm.writer_stats;
+    const cs = stats_mod.chunkStats(rg, ci, meta, .corroborated);
+    var lo: ?[]const u8 = null;
+    var hi: ?[]const u8 = null;
+    var b: [3]bool = .{ false, false, false };
+    if (cm.statistics) |st| {
+        const modern = st.min_value != null and st.max_value != null;
+        lo = if (modern) st.min_value else st.min;
+        hi = if (modern) st.max_value else st.max;
+        const has_b = lo != null and hi != null;
+        const dep_ok = elem != null and elem.?.element.deprecatedOrderIsTypeOrder();
+        const readable = has_b and stats_mod.boundsReadable(rg, ci, meta) and (modern or dep_ok);
+        const exact_bad = !pol.exact and ((st.is_min_value_exact orelse false) or (st.is_max_value_exact orelse false));
+        if ((has_b and !pol.acceptsBounds(lo, hi)) or exact_bad) {
+            b[0] = true;
+        } else if (!stats_mod.chunkBoundsFit(st, cm.type, elem) or (readable and cs.bounds == null)) b[2] = true;
+        if (st.null_count) |nc| if (cs.null_count == null and !(nc == 0 and !has_b and pol.acceptsNullCount(nc))) {
+            b[if (!pol.acceptsNullCount(nc)) 1 else 2] = true;
+        };
+    }
+    if (chunk.column_index_offset != null) {
+        if (pol.bounds == .none or (pol.bounds == .equal_only and !pol.acceptsBounds(lo, hi))) b[0] = true;
+        const nc = if (cm.statistics) |st| st.null_count else null;
+        if (pol.null_count == .none or (pol.null_count == .zero_only and !pol.acceptsNullCount(nc))) b[1] = true;
+    }
+    for (0..3) |i| bad[i] = bad[i] or b[i];
+    return b[0] or b[1] or b[2];
+}
+
+pub const Analysis = struct {
+    data_pages: []const u8,
+    finding: Finding,
+    blocked: ?[]const u8,
+    loses: ?[]const u8,
+};
+
+fn addUnique(a: std.mem.Allocator, list: *std.ArrayList([]const u8), name: []const u8) !void {
+    for (list.items) |old| if (std.mem.eql(u8, old, name)) return;
+    try list.append(a, name);
+}
+
+fn analyze(
+    a: std.mem.Allocator,
+    src: *Source,
+    meta: *const schema.FileMetaData,
+    path_in: []const u8,
+    full: bool,
+) !Analysis {
+    const f = std.fmt.allocPrint;
+    var blocked: ?[]const u8 = if (meta.encrypted)
+        "encrypted Parquet is unsupported"
+    else if (meta.schema.items.len <= 1)
+        "file has no columns"
+    else
+        null;
+    if (blocked == null) {
+        const labels = try metadata.leafLabels(a, meta);
+        for (labels.same_path, 0..) |dup, i| if (dup) {
+            blocked = try f(a, "column `{s}` appears more than once", .{labels.names[i] orelse "?"});
+            break;
+        };
+    }
+    var has_ba_dec = false;
+    var leaves: schema.LeafIterator = .init(meta.schema.items);
+    while (leaves.next()) |leaf| {
+        if (decimal.kindFromSchema(leaf.element)) |k| has_ba_dec = has_ba_dec or k.physical == .BYTE_ARRAY;
+        if (blocked != null) continue;
+        const top = &meta.schema.items[leaf.top];
+        if (meaning.floatListOf(meta.schema.items, leaf.top, leaf)) |fl| {
+            if (fl.fixed_len != null) blocked = try f(
+                a,
+                "column `{s}` (FINITE_VECTOR) cannot be rewritten without changing its type",
+                .{top.name},
+            );
+        } else if (leaf.max_rep > 0 or meaning.meaningOf(leaf.element) == null) {
+            const name = if (leaf.max_rep > 0) top.name else try std.mem.join(a, ".", leaf.path);
+            const k = if (leaf.max_rep > 0) blk: {
+                if (top.effectiveLogicalType()) |lt| break :blk @tagName(lt);
+                break :blk if (top.converted_type) |ct| @tagName(ct) else "REPEATED";
+            } else if (leaf.element.type) |ty| @tagName(ty) else "unknown";
+            blocked = try f(a, "column `{s}` ({s}) cannot be rewritten", .{ name, k });
+        } else if (leaf.element.type == .INT96) {
+            const name = try std.mem.join(a, ".", leaf.path);
+            blocked = try f(
+                a,
+                "column `{s}` (INT96) cannot be rewritten without converting to TIMESTAMP(NANOS)",
+                .{name},
+            );
+        }
+    }
+    var seen: PageKinds = .{};
+    var first_probe: ?schema.ColumnMetaData = null;
+    var emb_kind: ?PageKinds = null;
+    var bad: [3]bool = .{ false, false, false }; // bounds, nulls, contradicted
+    var bad_cols: std.ArrayList([]const u8) = .empty;
+    var emb_cols: std.ArrayList([]const u8) = .empty;
+    var emb_groups: usize = 0;
+    var emb_slow_codec: ?schema.CompressionCodec = null;
+    const trusted_oi = writers.keepsListsWhole(meta.created_by);
+    for (meta.row_groups.items) |*rg| {
+        var rg_emb = false;
+        for (rg.columns.items, 0..) |chunk, ci| {
+            const cm = chunk.meta_data orelse {
+                if (blocked == null) blocked = "encrypted column metadata is unsupported";
+                continue;
+            };
+            const path = try std.mem.join(a, ".", cm.path_in_schema.items);
+            if (blocked == null) {
+                if (chunk.encrypted) {
+                    blocked = try f(a, "encrypted column `{s}` cannot be rewritten", .{path});
+                } else if (chunk.file_path != null and chunk.file_path.?.len > 0) {
+                    blocked = try f(a, "external column `{s}` cannot be rewritten", .{path});
+                } else if (cm.codec == .LZO or cm.codec == .BROTLI) {
+                    blocked = try f(a, "column `{s}` uses unsupported codec {s}", .{ path, @tagName(cm.codec) });
+                } else for (cm.encodings.items) |enc| if (std.enums.tagName(schema.Encoding, enc) == null) {
+                    const enc_name = try encodingName(a, enc);
+                    blocked = try f(a, "column `{s}` uses unsupported encoding {s}", .{ path, enc_name });
+                    break;
+                };
+            }
+            if (!full) continue;
+            if (first_probe == null and !chunk.encrypted and chunk.file_path == null and cm.num_values > 0)
+                first_probe = cm;
+            if (checkBadStats(meta, rg, ci, &bad)) try addUnique(a, &bad_cols, path);
+            const is_fl = meaning.floatListAt(meta, cm.leaf) != null;
+            const split_oi = chunk.offset_index_offset != null and trusted_oi;
+            if (is_fl and !chunk.encrypted and chunk.file_path == null and cm.codec != .UNCOMPRESSED and
+                cm.total_uncompressed_size > repack_row_group_bytes and !split_oi)
+            {
+                const k = emb_kind orelse blk: {
+                    const p = try probePage(src, cm);
+                    emb_kind = p;
+                    seen = .{ .v1 = seen.v1 or p.v1, .v2 = seen.v2 or p.v2 };
+                    break :blk p;
+                };
+                if (k.v1) {
+                    try addUnique(a, &emb_cols, cm.path_in_schema.items[0]);
+                    rg_emb = true;
+                    if (cm.codec == .ZSTD or cm.codec == .GZIP) emb_slow_codec = cm.codec;
+                }
+            }
+        }
+        if (rg_emb) emb_groups += 1;
+    }
+    if (full and !seen.v1 and !seen.v2) if (first_probe) |cm| {
+        seen = try probePage(src, cm);
+    };
+    const loses = if (blocked == null) try zpq.engine.notes.lossNote(a, meta, has_ba_dec) else null;
+    var finding: Finding = .{
+        .kind = "none",
+        .summary = "Found nothing to improve in the statistics or the embeddings.",
+        .repack_blocked = blocked,
+    };
+    var cmd_extra: []const u8 = "";
+    if (full and bad_cols.items.len > 0) {
+        const self_bad = bad[2] and !bad[0] and !bad[1];
+        const one_null = !self_bad and !bad[0] and bad[1] and bad_cols.items.len == 1;
+        const what = if (self_bad) "statistics" else if (bad[0] and bad[1])
+            "minimum, maximum and NULL count"
+        else if (bad[0]) "minimum and maximum" else if (one_null) "NULL count" else "NULL counts";
+        finding.kind = "bad_statistics";
+        finding.summary = try f(a, "The stored {s} of {s} {s}.", .{
+            what, try formatCols(a, bad_cols.items), if (self_bad) "contradict themselves" else "can't be trusted",
+        });
+        finding.detail = if (one_null)
+            "zpq ignores it. Other programs may use it and give incorrect answers."
+        else
+            "zpq ignores them. Other programs may use them and give incorrect answers.";
+        finding.action = if (one_null) "Write a copy with a correct one:" else "Write a copy with correct ones:";
+        finding.columns = bad_cols.items;
+    } else if (full and emb_cols.items.len > 0) {
+        const who = try formatCols(a, emb_cols.items);
+        finding.kind = "unsplit_embeddings";
+        finding.summary = if (emb_groups == 1 and meta.row_groups.items.len == 1)
+            try f(a, "All of {s} is in one row group, and only one worker can read it at a time.", .{who})
+        else if (emb_groups == 1)
+            try f(a, "One row group of {s} is large, and only one worker can read it at a time.", .{who})
+        else
+            try f(
+                a,
+                "{d} row groups of {s} are large, and only one worker can read each at a time.",
+                .{ emb_groups, who },
+            );
+        finding.detail = if (emb_slow_codec) |c| blk: {
+            cmd_extra = " --codec snappy";
+            break :blk try f(a, "In smaller groups, several can share a search. Snappy unpacks faster than {s} " ++
+                "and takes more space.", .{if (c == .ZSTD) "Zstd" else "Gzip"});
+        } else "In smaller groups, several can share a search.";
+        finding.action = "Write a better copy:";
+        finding.columns = emb_cols.items;
+    }
+    if (!std.mem.eql(u8, finding.kind, "none") and blocked == null) {
+        finding.loses = loses;
+        finding.command = try suggestCommand(a, path_in, cmd_extra);
+    } else finding.action = null;
+    return .{
+        .data_pages = if (seen.v1 and seen.v2) "mixed" else if (seen.v2) "v2" else if (seen.v1) "v1" else "unknown",
+        .finding = finding,
+        .blocked = blocked,
+        .loses = loses,
+    };
+}
+
+pub fn checkRepack(a: std.mem.Allocator, env: std.process.Environ, path: []const u8) !Analysis {
+    var src = try Source.open(a, env, path);
+    defer src.close();
+    const meta = try src.footer();
+    return analyze(a, &src, &meta, "", false);
+}
+
 pub fn inspect(arena: std.mem.Allocator, env: std.process.Environ, path: []const u8, detail: bool) !Report {
     var src = try Source.open(arena, env, path);
     defer src.close();
     const meta = try src.footer();
+    const display_path = zpq.core.remote_url.stripQuery(path);
+    const analysis = try analyze(arena, &src, &meta, display_path, true);
     const tree = try zpq.core.parquet.schema_tree.SchemaTree.build(arena, meta.schema.items);
     const leaves = try arena.alloc(Leaf, tree.leaves.len);
     for (tree.leaves, leaves) |l, *out| out.* = .{
@@ -485,13 +773,15 @@ pub fn inspect(arena: std.mem.Allocator, env: std.process.Environ, path: []const
                 }
             }
             var hints: std.ArrayList([]const u8) = .empty;
+            const is_float_list = meaning.floatListAt(&meta, cm.leaf) != null;
             if (rg.num_rows < 1000) try hints.append(arena, "tiny group: fewer than 1000 rows");
-            if (st == null) try hints.append(arena, "pruning unavailable: chunk statistics absent");
-            if (chunk.column_index_offset == null)
+            if (st == null and !is_float_list) try hints.append(arena, "pruning unavailable: chunk statistics absent");
+            if (chunk.column_index_offset == null and !is_float_list)
                 try hints.append(arena, "page pruning unavailable: column index absent");
             if (cm.total_compressed_size > 128 << 20)
                 try hints.append(arena, "large chunk: compressed size exceeds 128 MiB");
-            if (cm.total_uncompressed_size > 0 and cm.total_compressed_size >= cm.total_uncompressed_size)
+            if (cm.codec != .UNCOMPRESSED and cm.total_uncompressed_size > 0 and
+                cm.total_compressed_size >= cm.total_uncompressed_size)
                 try hints.append(arena, "compression saves no bytes: compressed >= uncompressed");
             if (std.mem.eql(u8, fallback(cm), "present"))
                 try hints.append(arena, "dictionary fallback: mixed data encodings in encoding_stats");
@@ -547,12 +837,14 @@ pub fn inspect(arena: std.mem.Allocator, env: std.process.Environ, path: []const
         group.* = .{ .ordinal = i, .rows = rg.num_rows, .uncompressed_bytes = rg.total_byte_size, .columns = cols };
     }
     return .{
-        .path = zpq.core.remote_url.stripQuery(path),
+        .path = display_path,
         .parquet_version = meta.version,
+        .data_pages = analysis.data_pages,
         .created_by = meta.created_by,
         .rows = meta.num_rows,
         .bytes = src.size,
         .footer_bytes = src.size - 8 - src.footer_start,
+        .finding = analysis.finding,
         .schema = leaves,
         .row_groups = groups,
         .io = .{

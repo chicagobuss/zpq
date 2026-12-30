@@ -36,8 +36,10 @@ pub const Running = struct {
     transport: engine.Transport,
     q: engine.Query,
 
-    /// `file`: the version of the Parquet file that the answer goes to, or null if it goes elsewhere.
-    pub fn init(r: *Running, setting: Setting, asked: engine.Query.Source, file: ?zpq.core.schema.ParquetVersion) !void {
+    const OutFile = struct { version: zpq.core.schema.ParquetVersion, cut_groups: bool = false };
+
+    /// `file`: the Parquet file that the answer goes to, or null if it goes elsewhere.
+    pub fn init(r: *Running, setting: Setting, asked: engine.Query.Source, file: ?OutFile) !void {
         r.transport = .{
             .gpa = setting.gpa,
             .io = setting.io,
@@ -50,7 +52,8 @@ pub const Running = struct {
             .workers = setting.workers,
             .memory = setting.memory,
             .copies = file != null,
-            .encodes = file == .v1,
+            .cut_groups = if (file) |f| f.cut_groups else false,
+            .encodes = if (file) |f| f.version == .v1 else false,
             .scan_all = setting.scan_all,
             .trust_stats = setting.trust_stats,
             .admit = setting.admit,
@@ -207,7 +210,7 @@ pub const Written = struct {
     /// Whether columns with a dictionary get a Bloom filter by themselves, and those that get one because they are named.
     parquet_version: zpq.core.schema.ParquetVersion,
     compress_priority: zpq.core.parquet.compression.CompressPriority,
-    row_group: zpq.engine.parquet.Cuts,
+    row_group: ?zpq.engine.parquet.Cuts = null,
     dictionary_blooms: bool,
     blooms: []const zpq.engine.parquet.BloomSpec,
     fsync: bool,
@@ -227,19 +230,23 @@ pub fn write(setting: Setting, memory: std.mem.Allocator, asked: engine.FlagQuer
     const started = nowNs();
     if (setting.pool.per_call_stats) setting.pool.resetStats();
     var running: Running = undefined;
-    try running.init(setting, .{ .flags = asked }, to.parquet_version);
+    try running.init(setting, .{ .flags = asked }, .{
+        .version = to.parquet_version,
+        .cut_groups = to.row_group != null,
+    });
     defer running.deinit();
     const q = &running.q;
     var arena: std.heap.ArenaAllocator = .init(setting.gpa);
     defer arena.deinit();
     const blooms = try engine.parquet.resolveBlooms(arena.allocator(), q.schema(), q.parquetLayout(), to.blooms, setting.diag);
+    const rg = to.row_group orelse engine.parquet.Cuts{};
     const how: engine.parquet.Options = .{
-        .codec = to.codec,
+        .codec = to.codec orelse try q.repackCodec(setting.gpa),
         .zstd = .{ .lambda = to.compress_priority.lambda() },
         .parquet_version = to.parquet_version,
         .cuts = .under(.{
-            .rows = std.math.cast(usize, to.row_group.rows) orelse std.math.maxInt(usize),
-            .bytes = to.row_group.bytes,
+            .rows = std.math.cast(usize, rg.rows) orelse std.math.maxInt(usize),
+            .bytes = rg.bytes,
         }, to.limit),
         .dictionary_bloom = to.dictionary_blooms,
         .bloom_fpp = blooms,

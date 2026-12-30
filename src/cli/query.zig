@@ -21,7 +21,7 @@ pub const Options = struct {
     codec: ?zpq.core.schema.CompressionCodec = null,
     parquet_version: zpq.core.schema.ParquetVersion = .v2,
     compress_priority: zpq.core.parquet.compression.CompressPriority = .size,
-    row_group: zpq.engine.parquet.Cuts = .{},
+    row_group: ?zpq.engine.parquet.Cuts = null,
     bloom_filters_enabled: bool = true,
     bloom_filters: []const zpq.engine.parquet.BloomSpec = &.{},
     /// Optional multipart part/block size override for remote `-o` uploads (0 uses default 8 MiB).
@@ -29,6 +29,8 @@ pub const Options = struct {
     fsync: bool = zpq.output_publication.default_fsync,
     scan_all: bool = false,
     trust_stats: bool = false,
+    repack: bool = false,
+    outcome: ?*Outcome = null,
     workers: usize,
     all_workers: bool = false,
     /// Null for as much as the machine has available, and that is a limit like any other.
@@ -47,6 +49,13 @@ pub const Options = struct {
     profiler: ?*zpq.profile.Profiler = null,
     /// Called once after `total_ns` is captured and before `writeSummary` (or before returning from `--explain`).
     before_summary: ?struct { ctx: *anyopaque, call: *const fn (*anyopaque) anyerror!void } = null,
+};
+
+pub const Outcome = struct {
+    rows: u64 = 0,
+    bytes_out: u64 = 0,
+    row_groups: usize = 0,
+    codec: zpq.core.schema.CompressionCodec = .SNAPPY,
 };
 
 pub fn run(
@@ -96,6 +105,8 @@ pub fn run(
         .memory = memory,
         .memory_found = options.memory == null,
         .copies = options.format == .parquet,
+        .repack = options.repack,
+        .cut_groups = options.row_group != null,
         .encodes = options.parquet_version == .v1,
         .recompresses = options.codec != null or options.bloom_filters.len > 0,
         .scan_all = options.scan_all,
@@ -172,13 +183,14 @@ pub fn run(
         return;
     }
     // Only a limit that somebody asks for may change what is written.
+    const rg = options.row_group orelse engine.parquet.Cuts{};
     const how: engine.parquet.Options = .{
-        .codec = options.codec,
+        .codec = options.codec orelse try q.repackCodec(gpa),
         .zstd = .{ .lambda = options.compress_priority.lambda() },
         .parquet_version = options.parquet_version,
         .cuts = .under(.{
-            .rows = std.math.cast(usize, options.row_group.rows) orelse std.math.maxInt(usize),
-            .bytes = options.row_group.bytes,
+            .rows = std.math.cast(usize, rg.rows) orelse std.math.maxInt(usize),
+            .bytes = rg.bytes,
         }, options.memory),
         .dictionary_bloom = options.bloom_filters_enabled,
         .bloom_fpp = bloom_fpp,
@@ -193,6 +205,12 @@ pub fn run(
     const done_ns = if (options.summary) monoNs() else 0;
     if (options.before_summary) |hook| try hook.call(hook.ctx);
     if (options.summary) try writeSummary(&q, if (to_stdout) null else options.output, ran, memory, done_ns - started);
+    if (options.outcome) |o| o.* = .{
+        .rows = ran.state.written,
+        .bytes_out = ran.bytes_out,
+        .row_groups = ran.row_groups,
+        .codec = how.codec orelse .SNAPPY,
+    };
 }
 
 const Ran = struct {
@@ -202,6 +220,7 @@ const Ran = struct {
     /// When the first output byte went out. 0 if none has.
     output_started: i64 = 0,
     parquet: bool = false,
+    row_groups: usize = 0,
     codec: ?zpq.core.schema.CompressionCodec = null,
     codec_mixed: bool = false,
     copied: engine.parquet.ByteCopyStats = .{},
@@ -458,6 +477,7 @@ pub fn parquetTo(
         .output_ns = output_ns,
         .output_started = file.output_started_ns,
         .parquet = true,
+        .row_groups = file.tile_rgs_encoded + file.raw_rgs_copied,
         .codec = file.codec_seen,
         .codec_mixed = file.codec_mixed,
         .copied = file.byte_copy,
@@ -582,10 +602,17 @@ fn toFile(gpa: std.mem.Allocator, io: std.Io, q: *const engine.Query, options: O
     var inputs = try engine.output_file.inputPaths(gpa, q.bound.sources);
     defer inputs.deinit(gpa);
     var publication: zpq.output_publication.OutputPublication = .{ .fsync = options.fsync };
+    if (comptime @import("builtin").os.tag != .windows and std.posix.mode_t != u0) {
+        if (options.repack and inputs.items.len == 1 and !zpq.core.remote_url.isRemoteUrl(inputs.items[0])) {
+            if (std.Io.Dir.cwd().statFile(io, inputs.items[0], .{})) |st|
+                publication.create_mode = @intCast(st.permissions.toMode())
+            else |_| {}
+        }
+    }
     defer publication.abort();
     _ = try publication.prepare(io, options.output.?, inputs.items);
     var to: engine.output_file.Target = .{ .fd = publication.fd orelse return error.BadOutputUrl, .seekable = true };
-    if (options.format == .parquet) {
+    if (options.format == .parquet and !options.repack) {
         const env = if (q.transport) |tr| tr.env else std.process.Environ.empty;
         to.share = try engine.output_file.sharesBlocks(env, inputs.items, to.fd);
     }
@@ -639,6 +666,7 @@ fn toRemote(
         .output_ns = output_ns,
         .output_started = file.output_started_ns,
         .parquet = true,
+        .row_groups = file.tile_rgs_encoded + file.raw_rgs_copied,
         .codec = file.codec_seen,
         .codec_mixed = file.codec_mixed,
     };

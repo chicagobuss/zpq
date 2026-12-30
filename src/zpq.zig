@@ -48,6 +48,8 @@ pub const core = struct {
         pub const decimal = @import("core/parquet/decimal.zig");
         pub const statistics = @import("core/parquet/statistics.zig");
         pub const bloom = @import("core/parquet/bloom.zig");
+        pub const meaning = @import("core/parquet/meaning.zig");
+        pub const writer_statistics = @import("core/parquet/writer_statistics.zig");
     };
 };
 

@@ -921,7 +921,13 @@ pub fn buildLayout(
     how: How,
 ) !Layout {
     std.debug.assert(sources.len == out_schema.len);
-    var build: Build = .{ .arena = arena, .out_schema = out_schema, .sources = sources, .plain_copy = how.plain_copy };
+    var build: Build = .{
+        .arena = arena,
+        .out_schema = out_schema,
+        .sources = sources,
+        .plain_copy = how.plain_copy,
+        .keep_list_shape = how.keep_list_shape,
+    };
     const all = shape orelse flat: {
         const all = try arena.alloc(C.Bound.Shape, out_schema.len);
         for (all, out_schema, 0..) |*one, field, slot|
@@ -947,6 +953,7 @@ pub fn buildLayout(
 
 pub const How = struct {
     plain_copy: bool = true,
+    keep_list_shape: bool = false,
     root_name: []const u8 = "schema",
     /// Whether columns and groups may keep the field IDs they have in `sources`. If one would be there twice, none stays:
     /// whoever reads by ID would get one column's values as another's.
@@ -973,6 +980,7 @@ const Build = struct {
     out_schema: C.Schema,
     sources: []const []const Element,
     plain_copy: bool = false,
+    keep_list_shape: bool = false,
     elements: std.ArrayList(schema.SchemaElement) = .empty,
     leaves: std.ArrayList(Layout.Leaf) = .empty,
     path: std.ArrayList([]const u8) = .empty,
@@ -1003,7 +1011,7 @@ const Build = struct {
                     const start = b.path.items.len;
                     defer b.path.shrinkRetainingCapacity(start);
                     var leaf_e: schema.SchemaElement = undefined;
-                    if (b.plain_copy and own.len > 1) {
+                    if (own.len > 1 and (b.plain_copy or (b.keep_list_shape and isList(&own[0])))) {
                         for (own[0 .. own.len - 1], 0..) |src_e, k| {
                             var e = src_e;
                             if (k == 0) e.name = one.name else try b.path.append(b.arena, e.name);
@@ -1153,8 +1161,12 @@ fn groupElement(name: []const u8, how: ?schema.FieldRepetitionType, fields: usiz
 fn elementOf(arena: Allocator, field: C.Field, own: []const Element, plain_copy: bool) !schema.SchemaElement {
     if (own.len == 0) return buildSchemaElement(field);
     const src = own[own.len - 1];
-    if (!storageMatchesField(&src, field) or (!canEncodeAs(&src, field) and !(plain_copy and field.meaning == .int96)))
-        return buildSchemaElement(field);
+    const enc_ok = canEncodeAs(&src, field) or (plain_copy and field.meaning == .int96);
+    if (!storageMatchesField(&src, field) or !enc_ok) {
+        var e = buildSchemaElement(field);
+        e.field_id = src.field_id;
+        return e;
+    }
     var e = src;
     e.name = field.name;
     e.repetition_type = if (field.nullable) .OPTIONAL else .REQUIRED;

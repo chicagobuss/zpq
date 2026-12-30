@@ -277,17 +277,21 @@ pub fn handleWithColumns(io: std.Io, allocator: std.mem.Allocator, env: std.proc
             .{},
         );
 
-        var row_group: zpq.engine.parquet.Cuts = .{};
-        if (req.row_group_size) |n| row_group.rows = n;
-        if (req.row_group_bytes) |b| row_group.bytes = switch (b) {
-            .bytes => |n| n,
-            .text => |t| zpq.core.system.parseSizeString(t) catch 0,
-        };
-        if (row_group.bytes == 0) return std.fmt.allocPrint(
-            allocator,
-            "{{\"error\":\"bad_json\",\"reason\":\"BadFieldType\",\"field\":\"row_group_bytes\"}}",
-            .{},
-        );
+        var row_group: ?zpq.engine.parquet.Cuts = null;
+        if (req.row_group_size != null or req.row_group_bytes != null) {
+            var rg: zpq.engine.parquet.Cuts = .{};
+            if (req.row_group_size) |n| rg.rows = n;
+            if (req.row_group_bytes) |b| rg.bytes = switch (b) {
+                .bytes => |n| n,
+                .text => |t| zpq.core.system.parseSizeString(t) catch 0,
+            };
+            if (rg.bytes == 0) return std.fmt.allocPrint(
+                allocator,
+                "{{\"error\":\"bad_json\",\"reason\":\"BadFieldType\",\"field\":\"row_group_bytes\"}}",
+                .{},
+            );
+            row_group = rg;
+        }
 
         const bloom_filters = try allocator.alloc(zpq.engine.parquet.BloomSpec, req.bloom_filters.len);
         defer allocator.free(bloom_filters);
@@ -444,7 +448,7 @@ const Options = struct {
     trust_stats: bool,
     max_memory: usize,
     max_memory_explicit: ?usize,
-    row_group: zpq.engine.parquet.Cuts,
+    row_group: ?zpq.engine.parquet.Cuts,
     bloom_filters: []const zpq.engine.parquet.BloomSpec,
     bloom_filters_enabled: bool,
     profiler: ?*zpq.profile.Profiler,

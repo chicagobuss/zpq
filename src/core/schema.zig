@@ -2426,6 +2426,8 @@ pub const LeafIterator = struct {
     left: [max_schema_depth + 1]usize = undefined,
     /// Definition / repetition levels down to open group `d`, itself included.
     group_levels: [max_schema_depth][2]u8 = undefined,
+    /// Schema index of open group `d`.
+    groups: [max_schema_depth]usize = undefined,
     /// Schema index of the top-level field the open groups sit in.
     top: usize = 0,
     /// Names of the open groups, then of the leaf just yielded: what `Leaf.path` borrows.
@@ -2477,6 +2479,7 @@ pub const LeafIterator = struct {
                     return null;
                 }
                 self.group_levels[self.depth] = .{ def, rep };
+                self.groups[self.depth] = schema_index;
                 self.depth += 1;
                 self.left[self.depth] = n;
                 continue;

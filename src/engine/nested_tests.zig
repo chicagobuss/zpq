@@ -359,6 +359,58 @@ test "engine nested: files of one query need the same fields in the same places"
     try t.expectEqualStrings("{\"n\":274,\"c\":600}\n", twice);
 }
 
+test "engine nested: names in a VARIANT are data, so files whose names differ in upper and lower case are refused" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(t.io, nested, a, .unlimited);
+    const rows = bytes[0 .. bytes.len - 8 - std.mem.readInt(u32, bytes[bytes.len - 8 ..][0..4], .little)];
+    // `st` as a struct and as a VARIANT, with one name in other letters: its own, a field's, or one further down.
+    const Case = struct { variant: bool, from: []const u8 = "", to: []const u8 = "", path: []const u8 = "" };
+    var first: [2][]const u8 = undefined;
+    for ([_]Case{
+        .{ .variant = false },
+        .{ .variant = true },
+        .{ .variant = false, .from = "a", .to = "A" },
+        .{ .variant = true, .from = "st", .to = "ST" },
+        .{ .variant = true, .from = "a", .to = "A", .path = "st.A" },
+        .{ .variant = true, .from = "deep", .to = "Deep", .path = "st.Deep.x" },
+    }, 0..) |case, i| {
+        errdefer std.debug.print("{any} {s}\n", .{ case.variant, case.to });
+        var meta = try metadata.open(a, bytes);
+        for (meta.schema.items) |*e| {
+            if (case.variant and std.mem.eql(u8, e.name, "st")) {
+                e.logical_type = .{ .UNKNOWN = .{} };
+                e.logical_type_raw = &.{ 0x0c, 0x20, 0x13, 0x01, 0x00, 0x00 };
+            }
+            if (std.mem.eql(u8, e.name, case.from)) e.name = case.to;
+        }
+        var footer: thrift.Writer = .init(a);
+        try meta.write(&footer);
+        const len = std.mem.toBytes(std.mem.nativeToLittle(u32, @intCast(footer.bytes().len)));
+        const name = try std.fmt.allocPrint(a, "{d}.parquet", .{i});
+        try tmp.dir.writeFile(t.io, .{ .sub_path = name, .data = try std.mem.concat(a, u8, &.{ rows, footer.bytes(), &len, "PAR1" }) });
+        const path = try tmp.dir.realPathFileAlloc(t.io, name, a);
+        if (case.from.len == 0) {
+            first[@intFromBool(case.variant)] = path;
+            continue;
+        }
+        const mark = first[@intFromBool(case.variant)];
+        for ([_][2][]const u8{ .{ mark, path }, .{ path, mark } }, 0..) |inputs, turned| {
+            var diag: Diag = .{};
+            const got = try answer(a, .{ .flags = .{ .inputs = &inputs, .aggregate = "count(*) AS n" } }, .{}, &diag);
+            if (case.path.len == 0) {
+                try t.expectEqualStrings("{\"n\":600}\n", got);
+            } else {
+                try t.expectEqualStrings("SchemaMismatch", got);
+                if (turned == 0) try t.expectEqualStrings(case.path, diag.detail.schema_mismatch.other.get());
+            }
+        }
+    }
+}
+
 test "engine nested: statistics of a field spare the row groups that have none of the wanted rows" {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();

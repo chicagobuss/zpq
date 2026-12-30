@@ -169,6 +169,8 @@ pub const Source = struct {
         /// For each name whether it can be missing, in one file at least,
         /// where what is around it is there.
         optional: []const bool = &.{},
+        /// The names from here on are in a VARIANT, where they are data: `Type` and `type` are two fields.
+        exact_from: usize = std.math.maxInt(usize),
         /// It lies in a LIST or MAP, or is one.
         repeated: bool = false,
         /// Set if other columns of the file have every name it could be shown

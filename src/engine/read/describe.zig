@@ -514,7 +514,11 @@ const Columns = struct {
             if (ai == all.nested.len or ni == next.nested.len) break;
             const x, const y = .{ all.nested[ai], next.nested[ni] };
             if (x.column != y.column or x.path.len != y.path.len) return @min(x.column.index(), y.column.index());
-            for (x.path, y.path, 0..) |a, b, depth| if (!all.isSame(x.path[0..depth], a, b)) return x.column.index();
+            const exact_from = @min(x.exact_from, y.exact_from);
+            for (x.path, y.path, 0..) |a, b, depth| {
+                const same = if (depth < exact_from) all.isSame(x.path[0..depth], a, b) else std.mem.eql(u8, a, b);
+                if (!same) return x.column.index();
+            }
             ai += 1;
             ni += 1;
         }
@@ -639,8 +643,11 @@ fn parquetColumns(a: A, meta: *const schema.FileMetaData) !Columns {
                 may_lack.* = depth > level;
                 level = depth;
             }
+            const exact_from = for (leaves.groups[0 .. path.len - 1], 1..) |at, depth| {
+                if (meta.schema.items[at].rawLogicalType() == .VARIANT) break depth;
+            } else path.len;
             const nameless = if (labels.names[i] == null and !labels.same_path[i]) try metadata.quotePath(a, leaf.path) else null;
-            try nested.append(a, .{ .column = .of(i), .path = path, .optional = optional, .repeated = repeated, .nameless = nameless });
+            try nested.append(a, .{ .column = .of(i), .path = path, .optional = optional, .exact_from = exact_from, .repeated = repeated, .nameless = nameless });
         }
     }
     out.nested = nested.items;

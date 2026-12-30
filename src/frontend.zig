@@ -81,6 +81,8 @@ pub fn failureMessage(err: anyerror) []const u8 {
         error.NoSpaceLeft => "output storage is full; free space or choose another output path",
         error.PathTooLong, error.NameTooLong => "the path is too long; use a shorter file or directory name",
         error.ExternalColumnChunk => "column data is in another file; rewrite it as a self-contained Parquet file",
+        error.IndexDisagrees => "the file's page index contradicts its pages; " ++
+            "re-run with --scan-all to read without it",
         else => "the operation failed; check the input, permissions and available storage,\n" ++
             "  then report the command if the failure persists",
     };
@@ -165,6 +167,20 @@ test "frontend: first-five-minutes failures explain recovery without bare error 
     );
 }
 
+test "frontend: IndexDisagrees explains the mismatch and names --scan-all" {
+    var buffer: [512]u8 = undefined;
+    try std.testing.expect(std.mem.indexOf(u8, failureMessage(error.IndexDisagrees), "--scan-all") != null);
+    var diag: Diag = .{};
+    Diag.setInput(&diag, "bad.parquet", error.IndexDisagrees);
+    const plain = printed(&buffer, error.IndexDisagrees, &diag);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "page index contradicts its pages") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "--scan-all") != null);
+    diag = .{ .detail = .{ .decode = .{ .input = "bad.parquet", .row_group = 0, .column = .{}, .page = null } } };
+    const dec = printed(&buffer, error.IndexDisagrees, &diag);
+    try std.testing.expect(std.mem.indexOf(u8, dec, "page index contradicts its pages") != null);
+    try std.testing.expect(std.mem.indexOf(u8, dec, "--scan-all") != null);
+}
+
 test "frontend: WindowArgumentType message lists FLOAT and DOUBLE for SUM and AVG" {
     var buffer: [512]u8 = undefined;
     const msg = printed(&buffer, error.WindowArgumentType, &.{});
@@ -204,14 +220,14 @@ pub fn queryError(to: Report, err: anyerror, diag: *const Diag) void {
     if (diag.detail == .decode and consumer.isDecodeError(err)) return decodeError(to, err, diag);
     if (csvError(to, err, diag)) return;
     const s3_err: ?anyerror = if (diag.detail == .s3_request) diag.detail.s3_request.err else null;
-    if (err == error.NoCredentials or s3_err == @as(?anyerror, error.NoCredentials)) {
+    if (err == error.NoCredentials or (if (s3_err) |se| se == error.NoCredentials else false)) {
         if (isAzureDiag(diag))
             printAzureNoCredentials(to, diag)
         else
             to.print("zpq query: {s}\n", .{failureMessage(error.NoCredentials)});
         return;
     }
-    if ((err == error.DnsFailed or s3_err == @as(?anyerror, error.DnsFailed)) and isAzureDiag(diag)) {
+    if ((err == error.DnsFailed or (if (s3_err) |se| se == error.DnsFailed else false)) and isAzureDiag(diag)) {
         printAzureDnsFailed(to, diag);
         return;
     }
@@ -712,6 +728,14 @@ fn querySetupError(to: Report, err: anyerror, diag: *const Diag) bool {
             to.print("zpq query: input file path {s} too long\n", .{remote_url.stripQuery(in)})
         else
             to.print("zpq query: input file path too long\n", .{}),
+        error.IndexDisagrees => if (cleanInput(diag)) |in| to.print(
+            "zpq query: input file {s}: the file's page index contradicts its pages;\n" ++
+                "  re-run with --scan-all to read without it\n",
+            .{in},
+        ) else to.print(
+            "zpq query: a file's page index contradicts its pages; re-run with --scan-all to read without it\n",
+            .{},
+        ),
         error.RowGroupOutOfRange => if (cleanInput(diag)) |in|
             to.print("zpq query: row group range is past the end of {s}\n", .{in})
         else
@@ -781,6 +805,7 @@ fn decodeCause(err: anyerror) []const u8 {
         .{ "ColumnMetaMissing", "the chunk has no column metadata" },
         .{ "IntegerNotDouble", "an integer that its column's type, DOUBLE, cannot hold exactly" },
         .{ "IntegerNotBigint", "an integer past the maximum of its column's type, BIGINT" },
+        .{ "IndexDisagrees", "the file's page index contradicts its pages; re-run with --scan-all to read without it" },
     };
     for (causes) |c| if (std.mem.eql(u8, c[0], @errorName(err))) return c[1];
     return "the chunk cannot be read";

@@ -75,7 +75,7 @@ pub fn learn(ctx: ?*anyopaque, a: A, brief: A, source: C.Source, columns: []cons
         for (entries.groups) |group| rows = std.math.add(u64, rows orelse break, try group.count()) catch null;
         segments += entries.groups.len;
         for (entries.groups) |group| {
-            pieces +|= split.most(try group.count(), split.gridFor(has_list, try group.count(), group.kept_unpacked));
+            pieces +|= split.most(try group.count(), split.stepFor(has_list, try group.count(), group.kept_unpacked));
         }
     }
     early.deinit(brief);

@@ -929,3 +929,430 @@ test "engine read: one wide list row group does not shrink tiles of short list r
         try t.expectEqualStrings(want.text, got.text);
     }
 }
+
+const IxKind = enum { v1_list, v2_list, v2_dict, flat };
+const IxDmg = enum { none, swapped, outside, rows, v2_lie, cross };
+fn ixSe(name: []const u8, ty: ?schema.Type, rep: ?schema.FieldRepetitionType, kids: ?i32,
+    lt: ?schema.LogicalType, ct: ?schema.ConvertedType) schema.SchemaElement {
+    return .{ .name = name, .type = ty, .type_length = null, .repetition_type = rep, .num_children = kids,
+        .logical_type = lt, .converted_type = ct, .scale = null, .precision = null, .field_id = null };
+}
+fn ixPage(a: A, buf: *std.ArrayList(u8), codec: schema.CompressionCodec, enc: schema.Encoding,
+    raw: []const u8, v2: ?schema.DataPageHeaderV2, nvals: usize, dict_n: ?i32, first: usize) !schema.PageLocation {
+    const compression = @import("../../core/parquet/compression.zig");
+    const start: i64 = @intCast(buf.items.len);
+    const body = if (v2) |h| blk: {
+        const l: usize = @intCast(h.repetition_levels_byte_length + h.definition_levels_byte_length);
+        const c = try compression.compress(a, raw[l..], codec);
+        break :blk try std.mem.concat(a, u8, &.{ raw[0..l], c });
+    } else try compression.compress(a, raw, codec);
+    const hdr: schema.PageHeader = if (dict_n) |dn| .{ .type = .DICTIONARY_PAGE,
+        .uncompressed_page_size = @intCast(raw.len), .compressed_page_size = @intCast(body.len), .crc = null,
+        .dictionary_page_header = .{ .num_values = dn, .encoding = .PLAIN, .is_sorted = null },
+        .data_page_header = null, .data_page_header_v2 = null }
+    else if (v2) |h| .{ .type = .DATA_PAGE_V2, .uncompressed_page_size = @intCast(raw.len),
+        .compressed_page_size = @intCast(body.len), .crc = null, .dictionary_page_header = null,
+        .data_page_header = null, .data_page_header_v2 = h }
+    else .{ .type = .DATA_PAGE, .uncompressed_page_size = @intCast(raw.len),
+        .compressed_page_size = @intCast(body.len), .crc = null, .dictionary_page_header = null,
+        .data_page_header_v2 = null, .data_page_header = .{ .num_values = @intCast(nvals),
+            .encoding = enc, .definition_level_encoding = .RLE, .repetition_level_encoding = .RLE } };
+    var hw: thrift.Writer = .init(a);
+    try hdr.write(&hw);
+    try buf.appendSlice(a, hw.bytes());
+    try buf.appendSlice(a, body);
+    return .{ .offset = start, .compressed_page_size = @intCast(@as(i64, @intCast(buf.items.len)) - start),
+        .first_row_index = @intCast(first) };
+}
+fn ixPack(a: A, vals: []const u32, bw: u5) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var x = ((vals.len + 7) / 8 << 1) | 1;
+    while (true) : (x >>= 7) {
+        try out.append(a, @as(u8, @intCast(x & 0x7f)) | @as(u8, if (x > 0x7f) 0x80 else 0));
+        if (x <= 0x7f) break;
+    }
+    const buf = try out.addManyAsSlice(a, (vals.len + 7) / 8 * bw);
+    @memset(buf, 0);
+    for (vals, 0..) |v, i| for (0..bw) |b| {
+        const bit = (i / 8) * bw * 8 + (i % 8) * bw + b;
+        buf[bit / 8] |= @as(u8, @intCast((v >> @intCast(b)) & 1)) << @intCast(bit % 8);
+    };
+    return out.items;
+}
+fn ixLenStr(a: A, out: *std.ArrayList(u8), s: []const u8) !void {
+    try out.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(u32, @intCast(s.len))));
+    try out.appendSlice(a, s);
+}
+fn ixChunk(a: A, rg: *schema.RowGroup, ty: schema.Type, path: []const []const u8,
+    encs: []const schema.Encoding, codec: schema.CompressionCodec, nvals: usize, doff: i64, end: usize,
+    dict_off: ?i64, unp: i64, locs: []schema.PageLocation, with_oi: bool, buf: *std.ArrayList(u8)) !void {
+    const sz: i64 = @intCast(@as(i64, @intCast(end)) - (dict_off orelse doff));
+    var ow: thrift.Writer = .init(a);
+    if (with_oi) try (schema.OffsetIndex{ .page_locations = .fromOwnedSlice(locs) }).write(&ow);
+    try rg.columns.append(a, .{ .file_path = null, .file_offset = 0,
+        .offset_index_offset = if (with_oi) @intCast(buf.items.len) else null,
+        .offset_index_length = if (with_oi) @intCast(ow.bytes().len) else null,
+        .meta_data = .{ .type = ty, .encodings = .fromOwnedSlice(try a.dupe(schema.Encoding, encs)),
+            .path_in_schema = .fromOwnedSlice(try a.dupe([]const u8, path)), .codec = codec,
+            .num_values = @intCast(nvals), .total_uncompressed_size = unp, .total_compressed_size = sz,
+            .data_page_offset = doff, .index_page_offset = null, .dictionary_page_offset = dict_off } });
+    if (with_oi) try buf.appendSlice(a, ow.bytes());
+}
+fn writeIndexedSplit(a: A, dir: std.Io.Dir, name: []const u8, kind: IxKind, dmg: IxDmg) !void {
+    return writeSplitFile(a, dir, name, kind, dmg, .ZSTD, true, false, "parquet-cpp-arrow version 24.0.0");
+}
+fn writeIndexedSplitAs(
+    a: A, dir: std.Io.Dir, name: []const u8, kind: IxKind, dmg: IxDmg, created_by: ?[]const u8,
+) !void {
+    return writeSplitFile(a, dir, name, kind, dmg, .ZSTD, true, false, created_by);
+}
+fn writeSplitFile(a: A, dir: std.Io.Dir, name: []const u8, kind: IxKind, dmg: IxDmg,
+    codec: schema.CompressionCodec, with_oi: bool, varlen: bool, created_by: ?[]const u8) !void {
+    const pages = 8;
+    const per: usize = if (kind == .v2_dict) 32 else 8;
+    const nrows = pages * per;
+    const dim = 16_384;
+    var buf: std.ArrayList(u8) = .empty;
+    try buf.appendSlice(a, "PAR1");
+    var items: std.ArrayList(schema.SchemaElement) = .empty;
+    const is_list = kind != .flat;
+    if (is_list) try items.appendSlice(a, &.{
+        ixSe("schema", null, null, 2, null, null),
+        ixSe("id", .INT64, .REQUIRED, null, null, null),
+        ixSe("emb", null, .OPTIONAL, 1, .{ .LIST = .{} }, .LIST),
+        ixSe("list", null, .REPEATED, 1, null, null),
+        ixSe("element", .FLOAT, .OPTIONAL, null, null, null),
+    }) else try items.appendSlice(a, &.{
+        ixSe("schema", null, null, 3, null, null),
+        ixSe("id", .INT64, .REQUIRED, null, null, null),
+        ixSe("tag", .BYTE_ARRAY, .REQUIRED, null, .{ .STRING = .{} }, .UTF8),
+        ixSe("body", .BYTE_ARRAY, .REQUIRED, null, .{ .STRING = .{} }, .UTF8),
+    });
+    var rg: schema.RowGroup = .{ .columns = .empty, .num_rows = @intCast(nrows), .total_byte_size = 0 };
+    const id_off: i64 = @intCast(buf.items.len);
+    var id_raw: std.ArrayList(u8) = .empty;
+    for (0..nrows) |r| try id_raw.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(i64, @intCast(r))));
+    const id_loc = try ixPage(a, &buf, codec, .PLAIN, id_raw.items, null, nrows, null, 0);
+    const id_end = buf.items.len;
+    const id_locs = try a.dupe(schema.PageLocation, &.{id_loc});
+    try ixChunk(a, &rg, .INT64, &.{"id"}, &.{.PLAIN}, codec, nrows, id_off, id_end, null,
+        @intCast(id_raw.items.len), id_locs, with_oi, &buf);
+    if (kind == .flat) {
+        const tag_dict: i64 = @intCast(buf.items.len);
+        var dp: std.ArrayList(u8) = .empty;
+        for ([_][]const u8{ "k0", "k1" }) |s| try ixLenStr(a, &dp, s);
+        _ = try ixPage(a, &buf, .ZSTD, .PLAIN, dp.items, null, 0, 2, 0);
+        const tag_off: i64 = @intCast(buf.items.len);
+        const tlocs = try a.alloc(schema.PageLocation, pages);
+        var tunp: i64 = @intCast(dp.items.len);
+        for (0..pages) |pg| {
+            const ix = try a.alloc(u32, per);
+            for (ix, 0..) |*v, r| v.* = @intCast((pg * per + r) % 2);
+            const pay = try std.mem.concat(a, u8, &[_][]const u8{ &.{1}, try ixPack(a, ix, 1) });
+            tunp += @intCast(pay.len);
+            tlocs[pg] = try ixPage(a, &buf, .ZSTD, .RLE_DICTIONARY, pay, null, per, null, pg * per);
+        }
+        try ixChunk(a, &rg, .BYTE_ARRAY, &.{"tag"}, &.{.RLE_DICTIONARY}, codec, nrows, tag_off, buf.items.len,
+            tag_dict, tunp, tlocs, with_oi, &buf);
+        const body_off: i64 = @intCast(buf.items.len);
+        const blocs = try a.alloc(schema.PageLocation, pages);
+        var bunp: i64 = 0;
+        const pad = try a.alloc(u8, dim * 4);
+        @memset(pad, 'a');
+        for (0..pages) |pg| {
+            var pay: std.ArrayList(u8) = .empty;
+            for (0..per) |r| {
+                pad[0] = @intCast('A' + ((pg * per + r) % 26));
+                try ixLenStr(a, &pay, pad);
+            }
+            bunp += @intCast(pay.items.len);
+            blocs[pg] = try ixPage(a, &buf, .ZSTD, .PLAIN, pay.items, null, per, null, pg * per);
+        }
+        if (dmg == .swapped) std.mem.swap(schema.PageLocation, &blocs[0], &blocs[1]);
+        if (dmg == .outside) blocs[pages - 1].compressed_page_size += 1024;
+        if (dmg == .rows) blocs[5].first_row_index += 1;
+        try ixChunk(a, &rg, .BYTE_ARRAY, &.{"body"}, &.{.PLAIN}, codec, nrows, body_off, buf.items.len, null,
+            bunp, blocs, with_oi, &buf);
+    } else {
+        const is_dict = kind == .v2_dict;
+        const emb_dict: ?i64 = if (is_dict) @intCast(buf.items.len) else null;
+        var eunp: i64 = 0;
+        if (is_dict) {
+            var dp: std.ArrayList(u8) = .empty;
+            for (0..17) |k| {
+                const fv: f32 = @floatFromInt(k + 1);
+                try dp.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(u32, @bitCast(fv))));
+            }
+            _ = try ixPage(a, &buf, codec, .PLAIN, dp.items, null, 0, 17, 0);
+            eunp += @intCast(dp.items.len);
+        }
+        const emb_off: i64 = @intCast(buf.items.len);
+        const elocs = try a.alloc(schema.PageLocation, pages);
+        var nvals: usize = 0;
+        for (0..pages) |pg| {
+            var reps: std.ArrayList(u32) = .empty;
+            var defs: std.ArrayList(u32) = .empty;
+            var vals: std.ArrayList(u8) = .empty;
+            var dix: std.ArrayList(u32) = .empty;
+            var nulls: i32 = 0;
+            if (dmg == .cross and pg == 1) for (dim / 2..dim) |d| {
+                try reps.append(a, 1);
+                try defs.append(a, 3);
+                const fv: f32 = @floatFromInt(((per - 1) * 7 + d) % 17 + 1);
+                try vals.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(u32, @bitCast(fv))));
+            };
+            for (0..per) |r| if (r == 0 or r == 1) {
+                try reps.append(a, 0);
+                try defs.append(a, @intFromBool(r == 1));
+                nulls += 1;
+            } else for (0..if (dmg == .cross and pg == 0 and r == per - 1)
+                dim / 2
+            else if (varlen and r == 3)
+                dim - 2
+            else
+                dim) |d| {
+                try reps.append(a, @intFromBool(d > 0));
+                if (r == 2 and d == 1) {
+                    try defs.append(a, 2);
+                    nulls += 1;
+                } else {
+                    try defs.append(a, 3);
+                    const idx: u32 = @intCast(((pg * per + r) * 7 + d) % 17);
+                    if (is_dict) {
+                        try dix.append(a, idx);
+                    } else {
+                        const fv: f32 = @floatFromInt(idx + 1);
+                        try vals.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(u32, @bitCast(fv))));
+                    }
+                }
+            };
+            const rb = try ixPack(a, reps.items, 1);
+            const db = try ixPack(a, defs.items, 2);
+            var pay: std.ArrayList(u8) = .empty;
+            const v2 = kind == .v2_list or is_dict;
+            if (v2) try pay.appendSlice(a, rb) else try ixLenStr(a, &pay, rb);
+            if (v2) try pay.appendSlice(a, db) else try ixLenStr(a, &pay, db);
+            if (is_dict) {
+                try pay.append(a, 5);
+                try pay.appendSlice(a, try ixPack(a, dix.items, 5));
+            } else {
+                try pay.appendSlice(a, vals.items);
+            }
+            const nr: i32 = @intCast(if (dmg == .v2_lie and pg == 2)
+                per + 1
+            else if (dmg == .v2_lie and pg == 6)
+                per - 1
+            else
+                per);
+            const enc: schema.Encoding = if (is_dict) .RLE_DICTIONARY else .PLAIN;
+            const v2h: ?schema.DataPageHeaderV2 = if (v2) .{ .num_values = @intCast(reps.items.len),
+                .num_nulls = nulls, .num_rows = nr, .encoding = enc,
+                .repetition_levels_byte_length = @intCast(rb.len), .definition_levels_byte_length = @intCast(db.len),
+                .is_compressed = codec != .UNCOMPRESSED } else null;
+            eunp += @intCast(pay.items.len);
+            elocs[pg] = try ixPage(a, &buf, codec, enc, pay.items, v2h, reps.items.len, null, pg * per);
+            nvals += reps.items.len;
+        }
+        if (dmg == .swapped) std.mem.swap(schema.PageLocation, &elocs[0], &elocs[1]);
+        if (dmg == .outside) elocs[pages - 1].compressed_page_size += 1024;
+        if (dmg == .rows) elocs[5].first_row_index += 1;
+        const encs: []const schema.Encoding = if (is_dict) &.{ .RLE_DICTIONARY, .RLE } else &.{ .PLAIN, .RLE };
+        try ixChunk(a, &rg, .FLOAT, &.{ "emb", "list", "element" }, encs, codec, nvals, emb_off,
+            buf.items.len, emb_dict, eunp, elocs, with_oi, &buf);
+    }
+    var meta: schema.FileMetaData = .{ .version = if (kind == .v2_list or kind == .v2_dict) 2 else 1, .schema = items,
+        .num_rows = @intCast(nrows), .created_by = created_by, .row_groups = .empty };
+    try meta.row_groups.append(a, rg);
+    var fw: thrift.Writer = .init(a);
+    try meta.write(&fw);
+    try buf.appendSlice(a, fw.bytes());
+    try buf.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(u32, @intCast(fw.bytes().len))));
+    try buf.appendSlice(a, "PAR1");
+    try dir.writeFile(io, .{ .sub_path = name, .data = buf.items });
+}
+
+test "engine read: compressed OffsetIndex splits V1/V2 lists and flat chunks and checks damaged indexes" {
+    var folder: Folder = undefined;
+    try folder.init();
+    defer folder.deinit();
+    const a = folder.arena.allocator();
+    defer split.absent = false;
+    for ([_]IxKind{ .v1_list, .v2_list, .v2_dict, .flat }) |kind| {
+        const name = @tagName(kind);
+        try writeIndexedSplit(a, folder.tmp.dir, name, kind, .none);
+        const sql = try folder.with(if (kind == .flat)
+            "SELECT id, tag, length(body) AS n FROM $ WHERE tag = 'k0' OR id % 8 = 3 ORDER BY id"
+        else
+            "SELECT id, emb FROM $ ORDER BY id", name);
+        const want = try answer(a, sql, .{ .workers = 1 }, null);
+        try t.expectEqual(null, want.failed);
+        for ([_]usize{ 4, 16 }) |w| {
+            const got = try answer(a, sql, .{ .workers = w, .all_workers = true }, 1 << 10);
+            try t.expect(got.failed == null and got.divided > 0);
+            try t.expectEqualStrings(want.text, got.text);
+        }
+        const sa = try answer(a, sql, .{ .workers = 4, .all_workers = true, .scan_all = true }, 1 << 10);
+        try t.expect(sa.failed == null);
+        if (kind != .flat) try t.expectEqual(0, sa.divided);
+        try t.expectEqualStrings(want.text, sa.text);
+        if (kind == .flat) {
+            split.absent = true;
+            const cold = try answer(a, sql, .{ .workers = 4, .all_workers = true }, 1 << 10);
+            split.absent = false;
+            try t.expect(cold.failed == null and cold.divided > 0);
+            try t.expectEqualStrings(want.text, cold.text);
+            const miss = try folder.with("SELECT id FROM $ WHERE tag = 'nope'", name);
+            const mg = try answer(a, miss, .{ .workers = 4, .all_workers = true }, 1 << 10);
+            try t.expect(mg.failed == null and mg.text.len == 0);
+        }
+        for ([_]IxDmg{ .swapped, .outside }) |dmg| {
+            try writeIndexedSplit(a, folder.tmp.dir, "bad", kind, dmg);
+            const bsql = try folder.with(if (kind == .flat)
+                "SELECT id, tag, length(body) AS n FROM $ WHERE tag = 'k0' OR id % 8 = 3 ORDER BY id"
+            else
+                "SELECT id, emb FROM $ ORDER BY id", "bad");
+            const bg = try answer(a, bsql, .{ .workers = 4, .all_workers = true }, 1 << 10);
+            try t.expect(bg.failed == null);
+            try t.expectEqualStrings(want.text, bg.text);
+        }
+        try writeIndexedSplit(a, folder.tmp.dir, "rows", kind, .rows);
+        const rsql = try folder.with(if (kind == .flat)
+            "SELECT id, tag, length(body) AS n FROM $ WHERE tag = 'k0' OR id % 8 = 3 ORDER BY id"
+        else
+            "SELECT id, emb FROM $ ORDER BY id", "rows");
+        const rg = try answer(a, rsql, .{ .workers = 4, .all_workers = true }, 1 << 10);
+        split.absent = true;
+        const rc = try answer(a, rsql, .{ .workers = 4, .all_workers = true }, 1 << 10);
+        split.absent = false;
+        if (kind == .flat) {
+            try t.expect(rg.failed == null and rc.failed == null);
+            try t.expectEqualStrings(want.text, rg.text);
+            try t.expectEqualStrings(want.text, rc.text);
+        } else if (kind == .v1_list) {
+            try t.expectEqual(@as(?anyerror, error.IndexDisagrees), rg.failed);
+            try t.expectEqual(@as(?anyerror, error.IndexDisagrees), rc.failed);
+        } else {
+            try t.expect(rg.failed == null and rg.divided == 0);
+            try t.expectEqualStrings(want.text, rg.text);
+            try t.expectEqual(@as(?anyerror, error.IndexDisagrees), rc.failed);
+        }
+        const rs = try answer(a, rsql, .{ .workers = 4, .all_workers = true, .scan_all = true }, 1 << 10);
+        try t.expect(rs.failed == null);
+        try t.expectEqualStrings(want.text, rs.text);
+    }
+    try writeIndexedSplit(a, folder.tmp.dir, "v2lie", .v2_list, .v2_lie);
+    const lsql = try folder.with("SELECT id, emb FROM $ ORDER BY id", "v2lie");
+    const lg = try answer(a, lsql, .{ .workers = 4, .all_workers = true }, 1 << 10);
+    try t.expectEqual(@as(?anyerror, error.UnexpectedPage), lg.failed);
+    split.absent = true;
+    const lc = try answer(a, lsql, .{ .workers = 4, .all_workers = true }, 1 << 10);
+    split.absent = false;
+    try t.expectEqual(@as(?anyerror, error.IndexDisagrees), lc.failed);
+    const ls = try answer(a, lsql, .{ .workers = 4, .all_workers = true, .scan_all = true }, 1 << 10);
+    try t.expectEqual(@as(?anyerror, error.UnexpectedPage), ls.failed);
+    // Unlisted, versionless, and pre-41 parquet-rs list OffsetIndexes are ignored locally too.
+    for ([_]?[]const u8{ "parquet-rs version 40.0.0", "parquet-go version latest", null }) |writer| {
+        try writeIndexedSplitAs(a, folder.tmp.dir, "untrusted", .v1_list, .cross, writer);
+        for ([_][]const u8{ "SELECT id, emb FROM $ WHERE id = 7", "SELECT id, emb FROM $ ORDER BY id" }) |tmpl| {
+            const sql = try folder.with(tmpl, "untrusted");
+            const want = try answer(a, sql, .{ .workers = 1 }, null);
+            try t.expectEqual(null, want.failed);
+            if (tmpl[tmpl.len - 1] == '7') try t.expectEqual(@as(usize, 16_384), std.mem.count(u8, want.text, ","));
+            for ([_]usize{ 4, 16 }) |w| {
+                const got = try answer(a, sql, .{ .workers = w, .all_workers = true }, 1 << 10);
+                try t.expect(got.failed == null and got.divided == 0);
+                try t.expectEqualStrings(want.text, got.text);
+            }
+            const sa = try answer(a, sql, .{ .workers = 16, .all_workers = true, .scan_all = true }, 1 << 10);
+            try t.expect(sa.failed == null and sa.divided == 0);
+            try t.expectEqualStrings(want.text, sa.text);
+        }
+    }
+}
+
+test "engine read: V2 lists without OffsetIndex split when rep levels match and reject lying headers" {
+    var folder: Folder = undefined;
+    try folder.init();
+    defer folder.deinit();
+    const a = folder.arena.allocator();
+    defer split.absent = false;
+    for ([_]IxKind{ .v2_list, .v2_dict }) |kind| {
+        const name = @tagName(kind);
+        try writeSplitFile(a, folder.tmp.dir, name, kind, .none, .ZSTD, false, true, null);
+        const sql = try folder.with("SELECT id, emb FROM $ ORDER BY id", name);
+        const want = try answer(a, sql, .{ .workers = 1 }, null);
+        try t.expectEqual(null, want.failed);
+        for ([_]usize{ 4, 16 }) |w| {
+            const got = try answer(a, sql, .{ .workers = w, .all_workers = true }, 1 << 10);
+            try t.expect(got.failed == null and got.divided > 0);
+            try t.expectEqualStrings(want.text, got.text);
+        }
+        const fsql = try folder.with("SELECT id, emb FROM $ WHERE id >= 24 ORDER BY id", name);
+        const fwant = try answer(a, fsql, .{ .workers = 1 }, null);
+        const fgot = try answer(a, fsql, .{ .workers = 4, .all_workers = true }, 1 << 10);
+        try t.expect(fwant.failed == null and fgot.failed == null and fgot.divided > 0);
+        try t.expectEqualStrings(fwant.text, fgot.text);
+        const sa = try answer(a, sql, .{ .workers = 4, .all_workers = true, .scan_all = true }, 1 << 10);
+        try t.expect(sa.failed == null and sa.divided == 0);
+        try t.expectEqualStrings(want.text, sa.text);
+        split.absent = true;
+        const cold = try answer(a, sql, .{ .workers = 4, .all_workers = true }, 1 << 10);
+        split.absent = false;
+        try t.expect(cold.failed == null and cold.divided == 0);
+        try t.expectEqualStrings(want.text, cold.text);
+    }
+    for ([_]schema.CompressionCodec{ .ZSTD, .UNCOMPRESSED }) |codec| {
+        try writeSplitFile(a, folder.tmp.dir, "v2lie_nooi", .v2_list, .v2_lie, codec, false, true, null);
+        for ([_][]const u8{
+            "SELECT id, emb FROM $ ORDER BY id",
+            "SELECT id, emb FROM $ WHERE id >= 24 ORDER BY id",
+        }) |tmpl| {
+            const lsql = try folder.with(tmpl, "v2lie_nooi");
+            const lg = try answer(a, lsql, .{ .workers = 4, .all_workers = true }, 1 << 10);
+            try t.expectEqual(0, lg.divided);
+            try t.expectEqual(@as(?anyerror, error.UnexpectedPage), lg.failed);
+            split.absent = true;
+            const lc = try answer(a, lsql, .{ .workers = 4, .all_workers = true }, 1 << 10);
+            split.absent = false;
+            try t.expectEqual(@as(?anyerror, error.UnexpectedPage), lc.failed);
+            const ls = try answer(a, lsql, .{ .workers = 4, .all_workers = true, .scan_all = true }, 1 << 10);
+            if (codec != .UNCOMPRESSED) try t.expectEqual(0, ls.divided);
+            try t.expectEqual(@as(?anyerror, error.UnexpectedPage), ls.failed);
+        }
+    }
+    try writeSplitFile(a, folder.tmp.dir, "v1_nooi", .v1_list, .none, .ZSTD, false, true, null);
+    const v1sql = try folder.with("SELECT id, emb FROM $ ORDER BY id", "v1_nooi");
+    const v1want = try answer(a, v1sql, .{ .workers = 1 }, null);
+    const v1got = try answer(a, v1sql, .{ .workers = 4, .all_workers = true }, 1 << 10);
+    try t.expect(v1want.failed == null and v1got.failed == null and v1got.divided == 0);
+    try t.expectEqualStrings(v1want.text, v1got.text);
+    // Unlisted writers with V2 pages and an OffsetIndex fall back to proven rep-level splits.
+    try writeSplitFile(a, folder.tmp.dir, "hy_ok", .v2_list, .none, .ZSTD, true, true, "hyparquet");
+    const hsql = try folder.with("SELECT id, emb FROM $ ORDER BY id", "hy_ok");
+    const hwant = try answer(a, hsql, .{ .workers = 1 }, null);
+    for ([_]usize{ 4, 16 }) |w| {
+        const hgot = try answer(a, hsql, .{ .workers = w, .all_workers = true }, 1 << 10);
+        try t.expect(hwant.failed == null and hgot.failed == null and hgot.divided > 0);
+        try t.expectEqualStrings(hwant.text, hgot.text);
+    }
+    try writeSplitFile(a, folder.tmp.dir, "hy_bad", .v2_list, .v2_lie, .ZSTD, true, false, "hyparquet");
+    const bsql = try folder.with("SELECT id, emb FROM $ ORDER BY id", "hy_bad");
+    const bgot = try answer(a, bsql, .{ .workers = 4, .all_workers = true }, 1 << 10);
+    try t.expectEqual(@as(usize, 0), bgot.divided);
+    try t.expectEqual(@as(?anyerror, error.UnexpectedPage), bgot.failed);
+    try writeSplitFile(a, folder.tmp.dir, "hy_cross", .v2_list, .cross, .ZSTD, true, false, "hyparquet");
+    for ([_][]const u8{ "SELECT id, emb FROM $ WHERE id = 7", "SELECT id, emb FROM $ ORDER BY id" }) |tmpl| {
+        const csql = try folder.with(tmpl, "hy_cross");
+        const cwant = try answer(a, csql, .{ .workers = 1 }, null);
+        try t.expect(cwant.failed == null and cwant.divided == 0);
+        if (tmpl[tmpl.len - 1] == '7') try t.expectEqual(@as(usize, 16_384), std.mem.count(u8, cwant.text, ","));
+        for ([_]usize{ 4, 16 }) |w| {
+            const cgot = try answer(a, csql, .{ .workers = w, .all_workers = true }, 1 << 10);
+            try t.expect(cgot.failed == null and cgot.divided == 0);
+            try t.expectEqualStrings(cwant.text, cgot.text);
+        }
+        const csa = try answer(a, csql, .{ .workers = 16, .all_workers = true, .scan_all = true }, 1 << 10);
+        try t.expect(csa.failed == null and csa.divided == 0);
+        try t.expectEqualStrings(cwant.text, csa.text);
+    }
+}

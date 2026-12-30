@@ -492,6 +492,9 @@ pub const Page = struct {
     /// How long its payload is once it is decompressed.
     unpacked: usize,
     rows: usize,
+    header: usize = 0,
+    values: usize = 0,
+    rep_len: usize = 0,
     dictionary: bool,
     /// How many a dictionary has.
     entries: usize,
@@ -517,17 +520,24 @@ pub const Page = struct {
         else if (h.data_page_header_v2) |x| x.encoding else null;
         const unpacked = std.math.cast(usize, h.uncompressed_page_size) orelse return error.NegativeSize;
         var opened = unpacked;
+        var rep_len: usize = 0;
+        var values: usize = std.math.cast(usize, rows) orelse return error.BadPageCount;
         if (h.data_page_header_v2) |v2| {
             // Levels are never compressed.
-            const levels = @as(i64, v2.definition_levels_byte_length) + v2.repetition_levels_byte_length;
-            opened -|= std.math.cast(usize, levels) orelse return error.NegativeSize;
-            if (!v2.is_compressed) opened = 0;
+            rep_len = std.math.cast(usize, v2.repetition_levels_byte_length) orelse return error.NegativeSize;
+            const def = std.math.cast(usize, v2.definition_levels_byte_length) orelse return error.NegativeSize;
+            if (rep_len > payload) return error.BadPageHeader;
+            values = std.math.cast(usize, v2.num_values) orelse return error.BadPageCount;
+            opened = if (!v2.is_compressed) 0 else opened -| (rep_len +| def);
         }
         return .{
             .size = r.pos + payload,
             .opened = opened,
             .unpacked = unpacked,
             .rows = std.math.cast(usize, rows) orelse return error.BadPageCount,
+            .header = r.pos,
+            .values = values,
+            .rep_len = rep_len,
             .dictionary = h.type == .DICTIONARY_PAGE,
             .entries = if (h.dictionary_page_header) |x| std.math.cast(usize, x.num_values) orelse 0 else 0,
             .plain = if (encoding) |e| e != .RLE_DICTIONARY and e != .PLAIN_DICTIONARY else false,

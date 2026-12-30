@@ -897,7 +897,7 @@ const Local = struct {
     }
     fn gridOf(r: *const Local, g: *const Piece.Group) !usize {
         const grp = g.footer.kept.groups[g.at];
-        return split.gridFor(split.readsList(r.plan, g.footer.meta), try grp.count(), grp.kept_unpacked);
+        return split.stepFor(split.readsList(r.plan, g.footer.meta), try grp.count(), grp.kept_unpacked);
     }
     /// The row group of a piece that may be worth dividing.
     fn largeOf(r: *const Local, p: *const Piece) ?*const Piece.Group {

@@ -67,7 +67,8 @@ fn indexedTail(bytes: []const u8) !usize {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const meta = try metadata.open(arena.allocator(), bytes);
-    var from: usize = bytes.len;
+    // Without an index the footer alone, or no request would find it.
+    var from: usize = bytes.len - 8 - std.mem.readInt(u32, bytes[bytes.len - 8 ..][0..4], .little);
     for (meta.row_groups.items) |rg| for (rg.columns.items) |chunk| {
         for ([_]?i64{ chunk.column_index_offset, chunk.offset_index_offset }) |at| {
             if (at) |offset| from = @min(from, @as(usize, @intCast(offset)));
@@ -951,6 +952,7 @@ const ListDamage = enum { none, swapped, outside, rows, rows_late, v2_lie };
 const ListSpec = struct {
     rgs: usize = 4, pages: usize = 8, rows: usize = 8, dim: usize = 128,
     v2: bool = false, oi: bool = true, dict: bool = false, mode: ListMode = .every4, damage: ListDamage = .none,
+    created_by: ?[]const u8 = "parquet-cpp-arrow version 24.0.0", cross: bool = false,
 };
 fn putLen(a: std.mem.Allocator, out: *std.ArrayList(u8), s: []const u8) !void {
     try out.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(u32, @intCast(s.len))));
@@ -1018,7 +1020,7 @@ fn writeListIndexed(a: std.mem.Allocator, spec: ListSpec) ![]u8 {
         se("cat", .BYTE_ARRAY, .REQUIRED, null, .{ .STRING = .{} }, .UTF8),
     })[0 .. if (spec.dict) 7 else 6]);
     var meta: schema.FileMetaData = .{ .version = if (spec.v2) 2 else 1, .schema = items,
-        .num_rows = 0, .created_by = null, .row_groups = .empty };
+        .num_rows = 0, .created_by = spec.created_by, .row_groups = .empty };
     const emb_oi = try a.alloc([]schema.PageLocation, spec.rgs);
     const rg_rows = spec.pages * spec.rows;
     var base: usize = 0;
@@ -1050,11 +1052,17 @@ fn writeListIndexed(a: std.mem.Allocator, spec: ListSpec) ![]u8 {
             var defs: std.ArrayList(u32) = .empty;
             var vals: std.ArrayList(u8) = .empty;
             var nulls: i32 = 0;
+            if (spec.cross and pg == 1) for (spec.dim / 2..spec.dim) |d| {
+                try reps.append(a, 1);
+                try defs.append(a, 3);
+                const fv: f32 = @floatFromInt(((base + spec.rows - 1) * 7 + d) % 17 + 1);
+                try vals.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(u32, @bitCast(fv))));
+            };
             for (0..spec.rows) |r| if (r == 0 or (r == 1 and spec.rows > 1)) {
                 try reps.append(a, 0);
                 try defs.append(a, @intFromBool(r == 1));
                 nulls += 1;
-            } else for (0..spec.dim) |d| {
+            } else for (0..if (spec.cross and pg == 0 and r == spec.rows - 1) spec.dim / 2 else spec.dim) |d| {
                 try reps.append(a, @intFromBool(d > 0));
                 if (r == 2 and d == 1 and spec.dim > 1) {
                     try defs.append(a, 2);
@@ -1187,12 +1195,12 @@ test "engine read: filter-first handles V1/V2 lists, damaged indexes, empty, no-
     const sqls = [_][]const u8{
         "SELECT id, emb FROM '" ++ url ++ "' WHERE tag LIKE '%in%'",
         try std.fmt.allocPrint(a, "SELECT id, cosine_distance(emb, [{s}]) AS d FROM '{s}' " ++
-            "WHERE tag LIKE '%in%' AND id % 8 >= 3 ORDER BY d, id LIMIT 5", .{ qvec.items, url }),
+            "WHERE tag LIKE '%in%' AND id % 8 BETWEEN 3 AND 5 ORDER BY d, id LIMIT 5", .{ qvec.items, url }),
         "SELECT id, emb FROM '" ++ url ++ "' WHERE tag LIKE '%none%'",
         "SELECT id, emb FROM '" ++ url ++ "' WHERE cat = 'keep' AND tag LIKE '%in%'",
     };
     const Check = enum {
-        pruned, empty_pruned, no_ff, all_kept, ignored_idx, contradicted, feeds_pin, dict_due, v2_lie,
+        pruned, empty_pruned, no_ff, all_kept, ignored_idx, contradicted, feeds_pin, dict_due, dict_left, v2_lie,
     };
     const table = [_]struct { s: ListSpec = .{}, sql: u2 = 0, env: ?[*:0]const u8 = null, w: usize = 1,
         all: bool = false, req: usize = 2 << 20, c: Check }{
@@ -1209,6 +1217,9 @@ test "engine read: filter-first handles V1/V2 lists, damaged indexes, empty, no-
         .{ .s = .{ .rgs = 2, .dim = 64, .mode = .all }, .env = "ZPQ_S3_WINDOW_KIB=12", .w = 4, .c = .feeds_pin },
         .{ .s = .{ .rgs = 4, .dict = true, .mode = .half }, .sql = 3, .env = "ZPQ_S3_WINDOW_KIB=20",
             .req = 1024, .c = .dict_due },
+        .{ .s = .{ .rgs = 4, .dict = true, .mode = .half, .oi = false }, .sql = 3, .env = "ZPQ_S3_WINDOW_KIB=20",
+            .req = 1024, .c = .dict_left },
+        .{ .s = .{ .dim = 4 }, .c = .no_ff },
     };
     for (table, 0..) |row, ri| {
         errdefer std.debug.print("row {d} {t}\n", .{ ri, row.c });
@@ -1239,17 +1250,18 @@ test "engine read: filter-first handles V1/V2 lists, damaged indexes, empty, no-
         try t.expectEqualStrings(whole.text, got.text);
         switch (row.c) {
             .pruned => try t.expect(counts.take(.filter_first) > 0 and counts.take(.fetched_in_part) > 0 and
-                got.bytes < whole.bytes),
+                counts.take(.index_contradicted) == 0 and got.bytes < whole.bytes),
             .empty_pruned => try t.expect(got.text.len == 0 and counts.take(.filter_pruned) == 4 and
                 got.bytes < whole.bytes),
             .no_ff => try t.expect(counts.take(.filter_first) == 0 and counts.take(.fetched_in_part) == 0 and
-                (row.all or std.meta.eql(whole, got))),
+                (row.all or (got.gets == whole.gets and got.bytes == whole.bytes))),
             .all_kept => try t.expect(got.bytes == whole.bytes and got.gets < whole.gets + 8),
             .ignored_idx => try t.expectEqual(0, counts.take(.index_contradicted)),
             .contradicted => try t.expect(counts.take(.index_contradicted) > 0),
             .feeds_pin => try t.expect(got.bytes <= whole.bytes),
             .dict_due => try t.expect(counts.take(.ruled_out_by_dictionary) == 3 and counts.take(.filter_first) > 0 and
                 counts.take(.fetched_in_part) > 0 and got.bytes < whole.bytes),
+            .dict_left => try t.expect(counts.take(.ruled_out_by_dictionary) == 3 and counts.take(.filter_first) == 0),
             .v2_lie => unreachable,
         }
     }
@@ -1453,4 +1465,99 @@ test "engine read: deciding ahead issues more payload GETs than workers across 2
     try t.expect(waitFlag(&job.done, 10_000) and job.err == null and peak >= 8 and
         f.server.get_bytes - before < whole.bytes);
     try t.expectEqualStrings(whole.text, job.text);
+}
+
+test "engine read: list OffsetIndex allowlist guards S3 and drops untrusted indexes on copy" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var qvec: std.ArrayList(u8) = .empty;
+    for (0..128) |d| try qvec.appendSlice(a, if (d > 0) ",1.0" else "1.0");
+    const row_sql = "SELECT id, emb FROM '" ++ url ++ "' WHERE id = 7";
+    var whole_ref: []const u8 = "";
+    var raw_rs40: []const u8 = "";
+    for ([_]?[]const u8{
+        "parquet-rs version 40.0.0",
+        "hyparquet",
+        "parquet-go version latest",
+        "zpq version 0.7.1",
+        null,
+    }, 0..) |writer, wi| {
+        const raw = try writeListIndexed(a, .{
+            .rgs = 1, .pages = 4, .rows = 8, .dim = 128, .oi = true, .cross = true, .created_by = writer,
+        });
+        if (wi == 0) raw_rs40 = raw;
+        var f: Fixture = undefined;
+        try serveListBytes(&f, raw);
+        defer f.deinit();
+        const whole = try askFilter(a, &f, row_sql, off, off, one);
+        if (wi == 0) {
+            whole_ref = whole.text;
+            try t.expectEqual(@as(usize, 128), std.mem.count(u8, whole.text, ","));
+        }
+        inline for (.{ counts.What.filter_first, .fetched_in_part }) |w| _ = counts.take(w);
+        const got = try askFilter(a, &f, row_sql, 1, 1, one);
+        try t.expectEqualStrings(whole.text, got.text);
+        try t.expectEqual(@as(u64, 0), counts.take(.filter_first));
+        try t.expectEqual(@as(u64, 0), counts.take(.fetched_in_part));
+        if (wi == 0) for ([_][]const u8{
+            "SELECT count(emb) AS n FROM '" ++ url ++ "' WHERE id >= 0",
+            try std.fmt.allocPrint(a,
+                "SELECT id FROM '{s}' WHERE cosine_distance(emb, [{s}]) >= 0 ORDER BY id", .{ url, qvec.items }),
+        }) |sql| {
+            try t.expectEqualStrings((try askFilter(a, &f, sql, off, off, one)).text,
+                (try askFilter(a, &f, sql, 1, 1, one)).text);
+        };
+    }
+    // V2 pages with a list continuing across page 0 -> page 1 (hyparquet 0.16.9 shape), full memory and Feed.
+    const hy_v2 = try writeListIndexed(a, .{
+        .rgs = 1, .pages = 4, .rows = 8, .dim = 128, .v2 = true, .oi = true, .cross = true, .created_by = "hyparquet",
+    });
+    var fv: Fixture = undefined;
+    try serveListBytes(&fv, hy_v2);
+    defer fv.deinit();
+    const all_sql = "SELECT id, emb FROM '" ++ url ++ "' ORDER BY id";
+    const want_row = try askFilter(a, &fv, row_sql, off, off, one);
+    const want_all = try askFilter(a, &fv, all_sql, off, off, one);
+    try t.expectEqual(@as(usize, 128), std.mem.count(u8, want_row.text, ","));
+    try t.expectEqual(@as(usize, 32), std.mem.count(u8, want_all.text, "\n"));
+    const sa = .{ .workers = 1, .memory = 64 << 20, .scan_all = true };
+    try t.expectEqualStrings(want_row.text, (try askFilter(a, &fv, row_sql, 1, 1, sa)).text);
+    try t.expectEqualStrings(want_all.text, (try askFilter(a, &fv, all_sql, 1, 1, sa)).text);
+    var feed_env: [5:null]?[*:0]const u8 = .{ fv.env[0], fv.env[1], fv.env[2], fv.env[3], "ZPQ_S3_WINDOW_KIB=12" };
+    fv.transport.env = @import("../../core/system.zig").testEnv(&feed_env);
+    try t.expectEqualStrings(want_row.text, (try askFilter(a, &fv, row_sql, 1, 1, one)).text);
+    try t.expectEqualStrings(want_all.text, (try askFilter(a, &fv, all_sql, 1, 1, one)).text);
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const trusted = try writeListIndexed(a, .{ .rgs = 1, .pages = 4, .rows = 8, .dim = 128, .oi = true });
+    for ([_]struct { name: []const u8, bytes: []const u8, keep_oi: bool }{
+        .{ .name = "rs40.parquet", .bytes = raw_rs40, .keep_oi = false },
+        .{ .name = "ok.parquet", .bytes = trusted, .keep_oi = true },
+    }) |case| {
+        try tmp.dir.writeFile(t.io, .{ .sub_path = case.name, .data = case.bytes });
+        const copy_sql = try std.fmt.allocPrint(a, "SELECT * FROM '{s}/{s}'", .{ dir_path, case.name });
+        var q: query.Query = undefined;
+        try q.init(t.allocator, copy_sql, .{ .copies = true, .workers = 1, .all_workers = true }, null, null);
+        defer q.deinit();
+        const ps = try @import("../output/parquet.zig").ParquetSink.init(t.allocator, q.schema(), q.parquetLayout());
+        defer ps.deinit();
+        ps.options.codec = .SNAPPY;
+        _ = try q.run(t.allocator, ps.sink());
+        try t.expect(ps.raw_rgs_copied > 0 and ps.chunks_recompressed > 0);
+        var dm = try metadata.open(a, ps.committed);
+        defer dm.deinit(a);
+        try t.expect(std.mem.startsWith(u8, dm.created_by.?, "zpq version "));
+        const emb = dm.row_groups.items[0].columns.items[2];
+        try t.expectEqual(case.keep_oi, emb.offset_index_offset != null);
+        if (!case.keep_oi) {
+            try t.expectEqual(null, emb.column_index_offset);
+            var f2: Fixture = undefined;
+            try serveListBytes(&f2, ps.committed);
+            defer f2.deinit();
+            f2.transport.tail = 8 + std.mem.readInt(u32, ps.committed[ps.committed.len - 8 ..][0..4], .little);
+            try t.expectEqualStrings(whole_ref, (try askFilter(a, &f2, row_sql, 1, 1, one)).text);
+        }
+    }
 }

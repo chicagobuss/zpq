@@ -86,6 +86,42 @@ pub fn usable(
     return policy(created_by, physical, elem).accepts(min, max);
 }
 
+/// Writers and first versions verified in upstream source to finish every repeated record in its page when
+/// writing an OffsetIndex. Unlisted, versionless, or unparseable writers are read as if unindexed.
+const whole_list_writers = [_]struct { app: []const u8, since: Version }{
+    .{ .app = "parquet-cpp-arrow", .since = .{ .number = .{ 12, 0, 0 } } },
+    .{ .app = "parquet-mr", .since = .{ .number = .{ 1, 11, 0 } } },
+    .{ .app = "parquet-rs", .since = .{ .number = .{ 41, 0, 0 } } },
+    .{ .app = "parquet-go", .since = .{ .number = .{ 18, 8, 0 } } },
+    .{ .app = "zpq", .since = .{ .number = .{ 0, 7, 2 } } },
+};
+
+/// Whether a list column's OffsetIndex can be trusted to start every page at a row boundary.
+pub fn keepsListsWhole(created_by: ?[]const u8) bool {
+    const w = parseVersioned(created_by) orelse return false;
+    for (whole_list_writers) |entry| {
+        if (std.mem.eql(u8, w.app, entry.app)) return w.version.order(entry.since) != .lt;
+    }
+    return false;
+}
+
+fn parseVersioned(created_by: ?[]const u8) ?struct { app: []const u8, version: Version } {
+    const text = std.mem.trim(u8, created_by orelse return null, spaces);
+    var words = std.mem.tokenizeAny(u8, text, spaces);
+    const app = words.next() orelse return null;
+    if (!std.mem.eql(u8, words.next() orelse return null, "version")) return null;
+    const version = parseVersion(words.next() orelse return null) orelse return null;
+    const rest = std.mem.trim(u8, words.rest(), spaces);
+    if (rest.len != 0) {
+        if (rest.len < 2 or rest[0] != '(' or rest[rest.len - 1] != ')') return null;
+        const inner = std.mem.trim(u8, rest[1 .. rest.len - 1], spaces);
+        var build = std.mem.tokenizeAny(u8, inner, spaces);
+        if (!std.mem.eql(u8, build.next() orelse return null, "build")) return null;
+        if (std.mem.findAny(u8, build.rest(), "()") != null) return null;
+    }
+    return .{ .app = app, .version = version };
+}
+
 fn signedOrder(physical: schema.Type, elem: ?schema.StoredElement) bool {
     if (elem) |stored| {
         const e = stored.element;
@@ -192,6 +228,39 @@ fn identifiers(text: []const u8, pre: bool) bool {
 }
 
 const testing = std.testing;
+
+test "writer statistics: list OffsetIndex allowlist" {
+    for ([_]?[]const u8{
+        null,
+        "",
+        "hyparquet",
+        "Arrow2 - Native Rust implementation of Arrow",
+        "Polars",
+        "parquet-cpp version 1.5.1",
+        "parquet-cpp-arrow version 11.0.0",
+        "parquet-mr version 1.10.0 (build abc)",
+        "parquet-rs",
+        "parquet-rs version 40.0.0",
+        "parquet-rs version 41.0.0-alpha",
+        "parquet-go version latest",
+        "parquet-go version 18.7.0",
+        "zpq version 0.7.0",
+        "zpq version 0.7.1",
+        "zpq version 0.7.2-dev",
+        "parquet-cpp-arrow version 24.0.0 trailing",
+    }) |by| try testing.expect(!keepsListsWhole(by));
+    for ([_][]const u8{
+        "parquet-cpp-arrow version 12.0.0",
+        "parquet-cpp-arrow version 27.0.0",
+        "parquet-mr version 1.11.0 (build abc)",
+        "parquet-rs version 41.0.0",
+        "parquet-rs version 41.0.0 (build abc)",
+        "parquet-go version 18.8.0",
+        "zpq version 0.7.2",
+    }) |by| try testing.expect(keepsListsWhole(by));
+    try testing.expectEqual(.trust, policy("parquet-rs version 40.0.0", .BYTE_ARRAY, null));
+    try testing.expectEqual(.trust, policy("parquet-cpp-arrow version 24.0.0", .BYTE_ARRAY, null));
+}
 
 test "writer statistics: numeric boundaries equal extrema and conservative CDH rejection" {
     const Case = struct { writer: []const u8, signed: bool = true, bytes: bool, equal_bytes: bool };

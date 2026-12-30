@@ -202,6 +202,8 @@ pub const Chunk = struct {
     bloom_fpp: ?f64 = null,
     /// True when `--scan-all` / `scan_all` requires stripping all carried source claims.
     strip_carried_claims: bool = false,
+    /// True when carried page indexes must be dropped (`strip_carried_claims`, or untrusted list `OffsetIndex`).
+    drop_offset_index: bool = false,
     /// What it takes until its row group is written.
     emit: Allocator,
     /// Scratch allocator for decoding a copied chunk when building an explicit Bloom filter.
@@ -283,6 +285,8 @@ pub const Chunk = struct {
         }
         c.policy = if (c.strip_carried_claims) .absent else (force_policy orelse fastpath.writerPolicy(src.col, meta));
         c.page_policy = if (c.strip_carried_claims) .absent else page_policy;
+        c.drop_offset_index = c.strip_carried_claims or
+            (c.leaf.repeated and !writer_statistics.keepsListsWhole(meta.created_by));
 
         // Clone the single ColumnChunk's Thrift metadata onto `kept` so no footer allocation fails mid-write.
         var one_list: [1]schema.ColumnChunk = .{src.col.*};
@@ -319,7 +323,7 @@ pub const Chunk = struct {
         }
 
         // Pre-validate column_index against writer policy (propagating OutOfMemory!).
-        if (!c.strip_carried_claims) {
+        if (!c.drop_offset_index) {
             if (src.column_index) |ci_bytes| {
                 const stored = meta.storedSchema(sm.leaf);
                 if (try columnIndexUsable(kept, ci_bytes, c.policy, sm.type, stored)) {
@@ -374,7 +378,12 @@ pub const Chunk = struct {
                     run.delta = @as(i64, @intCast(placed.at)) - @as(i64, @intCast(run.span_origin));
                     run.written = true;
                 }
-                return shiftPrepared(&c.prepared.?, kept, w.src.offset_index, run.delta);
+                return shiftPrepared(
+                    &c.prepared.?,
+                    kept,
+                    if (c.drop_offset_index) null else w.src.offset_index,
+                    run.delta,
+                );
             },
             .chunk_run => |ch| {
                 out.setStamp(ch.stamp);
@@ -385,7 +394,12 @@ pub const Chunk = struct {
                 c.stats.kernel += placed.kernel;
                 c.stats.pad += placed.pad;
                 const delta = @as(i64, @intCast(placed.at)) - @as(i64, @intCast(origin));
-                return shiftPrepared(&c.prepared.?, kept, ch.src.offset_index, delta);
+                return shiftPrepared(
+                    &c.prepared.?,
+                    kept,
+                    if (c.drop_offset_index) null else ch.src.offset_index,
+                    delta,
+                );
             },
             .policy_rewrite => |pr| {
                 const origin: usize = std.math.cast(usize, pr.src.origin) orelse return error.InvalidColumnOffsets;
@@ -406,7 +420,7 @@ pub const Chunk = struct {
                 }
                 // Stripping stats can only shorten headers: equal compressed size means page offsets did not shift.
                 const layout_changed = rewritten.meta_data.?.total_compressed_size != sm.total_compressed_size;
-                if (layout_changed or c.strip_carried_claims) {
+                if (layout_changed or c.drop_offset_index) {
                     dst.column_index_out = &.{};
                     dst.offset_index_out = &.{};
                 } else if (pr.src.offset_index) |oi_bytes| {
@@ -466,7 +480,7 @@ pub const Chunk = struct {
                 }
                 // Remap OffsetIndex page locations to their post-recompression offsets; drop both indexes if any
                 // location fails to land on a page start.
-                if (c.strip_carried_claims) {
+                if (c.drop_offset_index) {
                     dst.column_index_out = &.{};
                     dst.offset_index_out = &.{};
                 } else if (rc.src.offset_index) |oi_bytes| {

@@ -15,6 +15,7 @@ const Page = @import("feed.zig").Page;
 const schema = @import("../../core/schema.zig");
 const thrift = @import("../../core/thrift.zig");
 const stats = @import("../../core/parquet/statistics.zig");
+const writers = @import("../../core/parquet/writer_statistics.zig");
 const More = @import("../../core/parquet/page.zig").PageReader.More;
 const counts = @import("counts.zig");
 const testing = @import("builtin").is_test;
@@ -105,7 +106,7 @@ pub const Chosen = struct {
     }
 };
 
-const Located = struct { start: usize, len: usize, rows: usize, fetched: bool };
+pub const Located = struct { start: usize, len: usize, rows: usize, fetched: bool };
 
 pub const Chunk = struct {
     start: usize,
@@ -357,7 +358,7 @@ fn selectWithTail(
 
 /// The chunk's data pages. Null if its index doesn't tell exactly where each byte of it belongs, or if there is only
 /// one and nobody has `asked` its index for rows.
-fn pagesOf(
+pub fn pagesOf(
     a: A,
     g: parquet.RowGroup,
     chunk: schema.ColumnChunk,
@@ -368,8 +369,8 @@ fn pagesOf(
     const cm = chunk.meta_data orelse return null;
     const levels = g.meta.storedLevels(cm.leaf) orelse return null;
     if (levels.max_rep > 1 or (levels.max_rep == 0 and cm.num_values != g.rg.num_rows)) return null;
-    if (levels.max_rep == 1 and @import("../../core/parquet/meaning.zig").floatListAt(g.meta, cm.leaf) == null)
-        return null;
+    if (levels.max_rep == 1 and (@import("../../core/parquet/meaning.zig").floatListAt(g.meta, cm.leaf) == null or
+        !writers.keepsListsWhole(g.meta.created_by))) return null;
     const at, const long = .{ chunk.offset_index_offset, chunk.offset_index_length };
     const index = try page_index.indexOf(schema.OffsetIndex, a, file, at, long) orelse return null;
     const places = index.page_locations.items;

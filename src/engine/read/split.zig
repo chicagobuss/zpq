@@ -13,7 +13,10 @@ const std = @import("std");
 const C = @import("../contract.zig");
 const schema = @import("../../core/schema.zig");
 const parquet = @import("parquet.zig");
+const chosen = @import("chosen.zig");
 const Page = @import("feed.zig").Page;
+const HybridRleDecoder = @import("../../core/parquet/encoding/hybrid_rle.zig").HybridRleDecoder;
+const writers = @import("../../core/parquet/writer_statistics.zig");
 const Coming = @import("readahead.zig");
 const Mapped = @import("host.zig").Fs.Mapped;
 const A = std.mem.Allocator;
@@ -103,6 +106,11 @@ pub fn gridFor(has_list: bool, rows: usize, unpacked: u64) usize {
     return if (target >= grid) grid else @as(usize, 1) << @intCast(std.math.log2_int(usize, target));
 }
 
+/// Split grid in rows: `gridFor` for lists and large flat groups, and byte-sized for wide flat groups under `2 * grid`.
+pub fn stepFor(has_list: bool, rows: usize, unpacked: u64) usize {
+    return gridFor(has_list or rows < 2 * grid, rows, unpacked);
+}
+
 /// Whether `plan` actually reads any repeated (list) column of `meta`.
 pub fn readsList(plan: C.ReadPlan, meta: *const schema.FileMetaData) bool {
     for (plan.columns) |slot| {
@@ -174,12 +182,24 @@ pub fn starts(
     @memset(again, 0);
     for (0..plan.columns.len) |i| {
         const span = (g.chunk(plan, i, bytes.len) catch return &.{}) orelse continue;
-        const cm = &g.rg.columns.items[plan.columns[i].physical().?.id.index()].meta_data.?;
+        const col_chunk = g.rg.columns.items[plan.columns[i].physical().?.id.index()];
+        const cm = &col_chunk.meta_data.?;
         const list = if ((g.meta.storedLevels(cm.leaf) orelse return &.{}).max_rep > 0) cm else null;
         const there = !(testing and absent) and (mapped == null or if (list == null)
             Coming.here(mapped.?, span.start, span.start + span.len)
         else
             Some.isHere(mapped.?, span));
+        if (plan.pruning == .full and (list != null or !there) and
+            try walkIndex(brief, g, col_chunk, span, bytes, step, again, there, list != null))
+            continue;
+        if (plan.pruning == .full and list != null and there and
+            (col_chunk.offset_index_offset == null or !writers.keepsListsWhole(g.meta.created_by)))
+        {
+            if (walkV2(brief, col_chunk, span, bytes, rows, step, again) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.InvalidV2 => return &.{},
+            }) continue;
+        }
         walk(bytes[span.start..][0..span.len], rows, step, again, there, list) catch return &.{};
     }
     var out: std.ArrayList(usize) = .empty;
@@ -220,6 +240,128 @@ const Size = struct {
         return std.mem.alignForward(usize, @min(@max(n, 1), s.rows), s.step);
     }
 };
+
+fn walkIndex(
+    brief: A,
+    g: parquet.RowGroup,
+    chunk: schema.ColumnChunk,
+    span: parquet.Span,
+    bytes: []const u8,
+    step: usize,
+    again: []u64,
+    all: bool,
+    is_list: bool,
+) error{OutOfMemory}!bool {
+    var idx: std.heap.ArenaAllocator = .init(brief);
+    defer idx.deinit();
+    const file: parquet.Parts = .{ .spans = &.{}, .bytes = &.{}, .fallback = bytes };
+    const pages = (chosen.pagesOf(idx.allocator(), g, chunk, span, file, true) catch |err|
+        return if (err == error.OutOfMemory) error.OutOfMemory else false) orelse return false;
+    const dict_len = pages[0].start - span.start;
+    var dictionary: u64 = 0;
+    if (dict_len > 0) {
+        const dp = Page.read(bytes[span.start..][0..dict_len]) catch return false;
+        if (!dp.dictionary or dp.size != dict_len) return false;
+        dictionary = dp.unpacked;
+    }
+    if (all) for (pages) |pg| {
+        const hdr = Page.read(bytes[pg.start..][0..pg.len]) catch return false;
+        if (hdr.size != pg.len or hdr.dictionary) return false;
+        if (is_list) {
+            if (hdr.v2 and hdr.rows != pg.rows) return false;
+        } else if (!hdr.flat or hdr.rows != pg.rows) return false;
+    };
+    addPageWork(pages, &chunk.meta_data.?, dict_len, dictionary, step, again);
+    return true;
+}
+
+fn addPageWork(pages: []const chosen.Located, cm: *const schema.ColumnMetaData, dict_len: usize,
+    dictionary: u64, step: usize, again: []u64) void {
+    const data_comp = std.math.lossyCast(u64, cm.total_compressed_size) -| dict_len;
+    const data_unp = std.math.lossyCast(u64, cm.total_uncompressed_size) -| dictionary;
+    var row: usize = 0;
+    for (pages) |pg| {
+        const end = row + pg.rows;
+        const unp: u64 = if (data_comp > 0) @intCast(@as(u128, data_unp) * pg.len / data_comp) else 0;
+        var at = std.mem.alignForward(usize, row + 1, step);
+        while (at < end) : (at += step) again[at / step] +|= unp;
+        row = end;
+    }
+    if (dictionary > 0) for (again) |*one| {
+        one.* +|= dictionary;
+    };
+}
+
+/// Count rows from a V2 list page's uncompressed repetition levels (`max_rep == 1`). Null if malformed or truncated.
+fn v2RepRows(bytes: []const u8, values: usize) ?usize {
+    if (values == 0) return 0;
+    var d = HybridRleDecoder.init(bytes, 1);
+    var left, var rows: usize, var first = .{ values, 0, true };
+    while (left > 0) : (first = false) {
+        if (d.takeRleRun(left) catch return null) |run| {
+            if (run.value > 1 or (first and run.value != 0)) return null;
+            if (run.value == 0) rows += run.count;
+            left -= run.count;
+            continue;
+        }
+        const take = @min(left, d.packedLeft());
+        const nbytes = (take + 7) / 8;
+        if (take == 0 or nbytes > d.bytes.len - d.pos) return null;
+        const slice = d.bytes[d.pos..][0..nbytes];
+        if (first and (slice[0] & 1) != 0) return null;
+        for (slice[0 .. take / 8]) |b| rows += @popCount(~b);
+        if (take % 8 > 0) rows += @popCount((~slice[take / 8]) & ((@as(u8, 1) << @intCast(take % 8)) - 1));
+        d.pos += nbytes;
+        d.remaining_in_run -= nbytes * 8;
+        left -= take;
+    }
+    return rows;
+}
+
+/// Locate V2 data pages of a list chunk without an `OffsetIndex`, proving every page's row count from `rep_levels`.
+pub fn v2Pages(
+    a: A,
+    chunk: []const u8,
+    span_start: usize,
+    rows: usize,
+) error{ OutOfMemory, InvalidV2 }!?[]chosen.Located {
+    var out: std.ArrayList(chosen.Located) = .empty;
+    errdefer out.deinit(a);
+    var off: usize, var sum_rows: usize, var saw_dict = .{ 0, 0, false };
+    while (off < chunk.len) {
+        const rest = chunk[off..];
+        const pg = Page.read(rest) catch return if (out.items.len > 0) error.InvalidV2 else null;
+        if (pg.size == 0 or pg.size > rest.len) return if (out.items.len > 0) error.InvalidV2 else null;
+        if (pg.dictionary) {
+            if (saw_dict or out.items.len > 0) return error.InvalidV2;
+            saw_dict = true;
+            off += pg.size;
+            continue;
+        }
+        if (!pg.v2) return null;
+        if (v2RepRows(rest[pg.header..][0..pg.rep_len], pg.values) != pg.rows) return error.InvalidV2;
+        sum_rows = std.math.add(usize, sum_rows, pg.rows) catch return error.InvalidV2;
+        try out.append(a, .{ .start = span_start + off, .len = pg.size, .rows = pg.rows, .fetched = true });
+        off += pg.size;
+    }
+    if (out.items.len == 0 or sum_rows != rows) return error.InvalidV2;
+    return try out.toOwnedSlice(a);
+}
+
+fn walkV2(brief: A, chunk: schema.ColumnChunk, span: parquet.Span, bytes: []const u8,
+    rows: usize, step: usize, again: []u64) error{ OutOfMemory, InvalidV2 }!bool {
+    var arena: std.heap.ArenaAllocator = .init(brief);
+    defer arena.deinit();
+    const raw = bytes[span.start..][0..span.len];
+    const pages = (try v2Pages(arena.allocator(), raw, span.start, rows)) orelse return false;
+    const dict_len = pages[0].start - span.start;
+    const dictionary: u64 = if (dict_len > 0)
+        (Page.read(raw[0..dict_len]) catch return error.InvalidV2).unpacked
+    else
+        0;
+    addPageWork(pages, &chunk.meta_data.?, dict_len, dictionary, step, again);
+    return true;
+}
 
 /// Add what a column's chunk costs again at each of the places. Without `all` only its first page of values is looked at.
 fn walk(chunk: []const u8, rows: usize, step: usize, again: []u64, all: bool, cm: ?*const schema.ColumnMetaData) !void {
@@ -441,6 +583,8 @@ test "engine read: how many parts there can be" {
 
 test "engine read: gridFor and walkList size list work by bytes" {
     try t.expectEqual(grid, gridFor(false, 31_747, 196 << 20));
+    try t.expectEqual(grid, stepFor(false, 32_768, 196 << 20));
+    try t.expectEqual(@as(usize, 256), stepFor(false, 20_000, 80 << 20));
     try t.expectEqual(grid, gridFor(true, 0, 196 << 20));
     try t.expectEqual(grid, gridFor(true, 31_747, 0));
     try t.expectEqual(grid, gridFor(true, 10_000, 1 << 20)); // ~100 B/row stays on default grid
@@ -530,4 +674,16 @@ test "engine read: gridFor and walkList size list work by bytes" {
     try mk(&bad, a, .DATA_PAGE, .PLAIN, 50, 50);
     const bad_cm = cm(.UNCOMPRESSED, 50);
     try t.expectError(error.BadPageHeader, walk(bad.items[0 .. bad.items.len - 1], 1024, 256, &again, true, &bad_cm));
+}
+
+test "engine read: v2RepRows counts rows from RLE and bit-packed repetition levels" {
+    try t.expectEqual(@as(?usize, 0), v2RepRows(&.{}, 0));
+    try t.expectEqual(@as(?usize, 5), v2RepRows(&.{ 10, 0 }, 5)); // RLE 5x0
+    try t.expectEqual(@as(?usize, 2), v2RepRows(&.{ 2, 0, 8, 1, 2, 0, 4, 1 }, 8)); // 0,1,1,1,1,0,1,1
+    try t.expectEqual(@as(?usize, null), v2RepRows(&.{ 2, 1 }, 1)); // leading rep == 1
+    try t.expectEqual(@as(?usize, null), v2RepRows(&.{ 2, 2 }, 1)); // rep > 1
+    try t.expectEqual(@as(?usize, 2), v2RepRows(&.{ 3, 0b1111_0110 }, 5)); // low 5 bits: 0,1,1,0,1 (padding ignored)
+    try t.expectEqual(@as(?usize, null), v2RepRows(&.{ 3, 0b0000_0001 }, 5)); // bit-packed leading rep == 1
+    try t.expectEqual(@as(?usize, null), v2RepRows(&.{3}, 5)); // truncated bit-packed byte
+    try t.expectEqual(@as(?usize, null), v2RepRows(&.{ 2, 0 }, 2)); // truncated stream
 }

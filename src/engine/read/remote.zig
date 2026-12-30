@@ -40,6 +40,7 @@ const nans = @import("nans.zig");
 const counts = @import("counts.zig");
 const segments = @import("cuts.zig");
 const split = @import("split.zig");
+const writers = @import("../../core/parquet/writer_statistics.zig");
 const profile = @import("../../profile.zig");
 const testing = @import("builtin").is_test;
 const Arena = std.heap.ArenaAllocator;
@@ -1060,6 +1061,9 @@ pub const Remote = struct {
             if (has_oi) continue;
             const kept = object.kept orelse continue;
             const ch = g.rg.columns.items[(slot.physical() orelse continue).id.index()];
+            const cm = ch.meta_data orelse continue;
+            if ((g.meta.storedLevels(cm.leaf) orelse continue).max_rep > 0 and
+                !writers.keepsListsWhole(g.meta.created_by)) continue;
             const off = std.math.cast(usize, ch.offset_index_offset orelse continue) orelse continue;
             const n = std.math.cast(usize, ch.offset_index_length orelse continue) orelse continue;
             has_oi = n > 0 and kept.endings.reaches(kept.ending, off, n);

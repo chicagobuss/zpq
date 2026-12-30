@@ -276,7 +276,6 @@ pub const Cursor = struct {
                 continue;
             }
             cur.rep = .{ .d = .init(r.current_rep_bytes, 1), .left = r.current_page_num_values };
-            if (cur.v2_rows) |want| if (want == 0 or (try cur.rep.peekBit()) != 0) return error.UnexpectedPage;
             if (cur.expected_rows) |want| if (want == 0 or (try cur.rep.peekBit()) != 0) return error.IndexDisagrees;
             return true;
         }
@@ -338,10 +337,11 @@ pub const Cursor = struct {
             }
             if ((try cur.rep.nextBit()) != 0) return error.UnexpectedPage;
             cur.page_rows += 1;
+            if (cur.v2_rows) |exp_rows| if (cur.page_rows > exp_rows) return error.UnexpectedPage;
             if (cur.expected_rows) |exp_rows| if (cur.page_rows > exp_rows) return error.IndexDisagrees;
             const want = !no_vals and (keep.len == 0 or (keep[i / 64] >> @intCast(i % 64)) & 1 != 0);
             var piece = 1 + try cur.rep.takeOnes();
-            const single_page = cur.rep.left > 0 or cur.v2_rows != null or
+            const single_page = cur.rep.left > 0 or
                 (cur.expected_rows != null and cur.page_rows == cur.expected_rows.?);
             cur.vals.clearRetainingCapacity();
             cur.valid.clearRetainingCapacity();
@@ -397,8 +397,7 @@ pub const Cursor = struct {
                         if (cur.page_rows != exp_rows) return error.IndexDisagrees;
                         break;
                     }
-                    const loaded = try cur.loadPage(sr, r, a, rows, &b_start, i);
-                    if (!loaded or cur.v2_rows != null) break;
+                    if (!try cur.loadPage(sr, r, a, rows, &b_start, i)) break;
                 }
                 if ((try cur.rep.peekBit()) == 0) break;
                 if (kind != .non_empty) return error.UnexpectedPage;
@@ -423,6 +422,7 @@ pub const Cursor = struct {
                 try encodeNullable(a, count, cur.valid.items, cur.vals.items);
         }
         if (cur.rep.left == 0) {
+            if (cur.v2_rows) |want| if (cur.page_rows != want) return error.UnexpectedPage;
             if (cur.expected_rows) |want| if (cur.page_rows != want) return error.IndexDisagrees;
         }
         if (opts.at_end) {

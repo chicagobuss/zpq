@@ -11,9 +11,11 @@ const Page = @import("feed.zig").Page;
 const Feed = @import("feed.zig").Feed;
 const Feeds = @import("feed.zig").Feeds;
 const parquet = @import("parquet.zig");
-const Chosen = @import("chosen.zig").Chosen;
+const chosen = @import("chosen.zig");
+const Chosen = chosen.Chosen;
 const judging = @import("cuts.zig");
 const split = @import("split.zig");
+const writers = @import("../../core/parquet/writer_statistics.zig");
 const testing = @import("builtin").is_test;
 const page_index = @import("pages.zig");
 const schema = @import("../../core/schema.zig");
@@ -272,7 +274,7 @@ pub const Tiles = struct {
                 // A smaller tile doesn't help with a store that fails.
                 if (file == .feeds) if (file.feeds.failure()) |why| return why;
                 // A lack of memory ends the attempt, and whoever cancels means all of it.
-                if (err == error.OutOfMemory or err == error.Canceled) return err;
+                if (err == error.OutOfMemory or err == error.Canceled or err == error.IndexDisagrees) return err;
                 // What is wrong with rows that can't be wanted is no error. Whoever has read another part of the row
                 // group may know that already, and then this one would never have been read. So it can't matter who
                 // comes first, or whether there are parts.
@@ -1312,10 +1314,12 @@ pub const Tiles = struct {
                 std.mem.indexOfScalar(?usize, t.filtered, i) != null or
                 slot.wants == .value and (col.texts or t.isAsked(plan, id)));
             var first: usize = 0;
+            var chunk_bytes: ?[]const u8 = null;
             const src: RGSrc = switch (file) {
                 .parts => |parts| src: {
                     const src = try parts.with(span);
                     const chunk = src.bytes[span.start - @as(usize, @intCast(src.byte_origin)) ..][0..span.len];
+                    chunk_bytes = chunk;
                     if (col.texts) col.text = .{ .rest = chunk };
                     break :src src;
                 },
@@ -1337,9 +1341,52 @@ pub const Tiles = struct {
             }, &t.pages) orelse return error.UnsupportedColumn;
             const r = &col.reader.?;
             if (slot.wants != .value) r.levelsOnly();
+            var sought = false;
+            if (is_list and file == .parts and plan.pruning == .full and t.contradicted != g.segment.n and
+                (g.from > 0 or g.to < g.segment.rows))
+            {
+                const col_chunk = g.rg.columns.items[id.index()];
+                const oi = try chosen.pagesOf(a, g, col_chunk, span, file.parts, false);
+                const pages_opt = oi orelse if (col_chunk.offset_index_offset == null or
+                    !writers.keepsListsWhole(g.meta.created_by))
+                    split.v2Pages(a, chunk_bytes.?, span.start, g.segment.rows) catch |err|
+                        if (err == error.OutOfMemory) return error.OutOfMemory else null
+                else
+                    null;
+                if (pages_opt) |pages| {
+                    var row: usize = 0;
+                    var p_start: usize = 0;
+                    for (pages, 0..) |pg, k| {
+                        if (row + pg.rows > from) {
+                            p_start = k;
+                            first = row;
+                            break;
+                        }
+                        row += pg.rows;
+                    }
+                    var p_end = p_start;
+                    var end_row = first;
+                    while (p_end < pages.len and end_row < g.to) : (p_end += 1) end_row += pages[p_end].rows;
+                    const dict_len = pages[0].start - span.start;
+                    if (p_start > 0) {
+                        const byte_off = pages[p_start].start - span.start;
+                        r.seekPage(byte_off, @intCast(p_start + @intFromBool(dict_len > 0)), dict_len > 0, first);
+                        sought = true;
+                    }
+                    const exp = try a.alloc(usize, pages.len - p_start);
+                    for (exp, pages[p_start..]) |*dst, pg| dst.* = pg.rows;
+                    r.expectListPages(exp);
+                    if (oi != null) col.verify = .{
+                        .chunk = chunk_bytes.?,
+                        .span_start = span.start,
+                        .dict_len = dict_len,
+                        .pages = pages[p_start..p_end],
+                    };
+                }
+            }
             if (is_list and file == .some) if (file.some.chosen.chunks[i]) |ch| if (ch.parted)
                 r.expectListPages(try ch.pageRows(a));
-            r.startsAt(first);
+            if (!sought) r.startsAt(first);
             col.behind = from - first;
             r.borrow_page = true;
             // It would go by way of a DOUBLE, or lose the years that 64 bits of nanoseconds don't reach.
@@ -1522,12 +1569,32 @@ const Column = struct {
     feed: ?*Feed = null,
     /// Rows the reader has yet to pass before the next one that is wanted. Whole pages of them are never opened.
     behind: usize = 0,
+    verify: ?Verify = null,
     /// The chunk's one dictionary in the column's lane.
     dictionary: ?C.Plain = null,
     /// Whether the chunk's dictionary is likely to cover every page of the segment.
     whole_dict: bool = true,
     /// An entry of it has no place in that lane, so only what rows have is converted.
     by_row: bool = false,
+
+    const Verify = struct {
+        chunk: []const u8,
+        span_start: usize,
+        dict_len: usize,
+        pages: []const chosen.Located,
+
+        fn check(v: Verify) error{IndexDisagrees}!void {
+            if (v.dict_len > 0) {
+                const dp = Page.read(v.chunk[0..v.dict_len]) catch return error.IndexDisagrees;
+                if (!dp.dictionary or dp.size != v.dict_len) return error.IndexDisagrees;
+            }
+            for (v.pages) |loc| {
+                const pg = Page.read(v.chunk[loc.start - v.span_start ..][0..loc.len]) catch
+                    return error.IndexDisagrees;
+                if (pg.size != loc.len or pg.dictionary or (pg.v2 and pg.rows != loc.rows)) return error.IndexDisagrees;
+            }
+        }
+    };
 
     /// Pass over the pages that have none but rows to pass. One that can't be passed over fails who wants a row after it.
     fn passPages(col: *Column) error{OutOfMemory}!void {
@@ -1542,6 +1609,10 @@ const Column = struct {
     /// `a` is for the tile, `chunk` for as long as the reader lives.
     fn next(col: *Column, a: A, chunk: A, segment: usize, n: usize, keep: []const u64) !C.Column {
         const r = if (col.reader) |*r| r else return .{ .data = if (col.full) .{ .boolean = parquet.trues(n) } else .omitted };
+        if (col.verify) |v| {
+            col.verify = null;
+            try v.check();
+        }
         if (col.behind > 0) {
             r.enter();
             try r.skip(a, col.behind);

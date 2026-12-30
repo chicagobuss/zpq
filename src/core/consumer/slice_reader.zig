@@ -225,6 +225,27 @@ pub const SliceReader = struct {
         }
     }
 
+    /// Jump directly to a data page located by `OffsetIndex`, leaving any leading dictionary page deferred at offset 0.
+    pub fn seekPage(
+        self: *SliceReader,
+        byte_off: usize,
+        page_ordinal: u32,
+        has_dict: bool,
+        first_row: usize,
+    ) void {
+        std.debug.assert(first_row <= self.left);
+        self.left -= first_row;
+        switch (self.raw.*) {
+            inline else => |*r| {
+                if (self.list == null) r.value_budget -= first_row;
+                r.pages.pos = byte_off;
+                r.pages.ordinal = page_ordinal;
+                r.data_page_seen = true;
+                if (has_dict) r.dictionary_at = .{ .pos = 0, .ordinal = 0 };
+            },
+        }
+    }
+
     /// What this thread reads next is this column (`enterChunk`), for whoever calls more than `next`.
     pub fn enter(self: *const SliceReader) void {
         enterChunk(self.site.rg, self.site.column);
@@ -1853,6 +1874,107 @@ test "SliceReader: 3-level float lists cover page-crossing V1, V2, shapes, BSS, 
     var br2 = (try SliceReader.init(a, t.allocator, &bad_null_meta.row_groups.items[0], &bad_null_meta, .{ .bytes = bad_null.items, .byte_origin = 0 }, 0, .{})).?;
     defer br2.deinit();
     try t.expectError(error.UnexpectedPage, br2.next(a, 1));
+}
+
+test "SliceReader: V2 float lists continue across pages and still reject lying num_rows" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Two V2 pages where row 1 starts on page 0 and finishes on page 1 (v2.num_rows == count(rep == 0)).
+    var chunk: std.ArrayList(u8) = .empty;
+    const p0v = [_]f32{ 2.0, 3.0 };
+    const p1v = [_]f32{ 4.0, 5.0, 6.0 };
+    try appendListPage(a, &chunk, &.{ 0, 0, 1 }, &.{ 0, 3, 3 }, std.mem.sliceAsBytes(&p0v), .PLAIN, 2);
+    try appendListPage(a, &chunk, &.{ 1, 0, 1 }, &.{ 3, 3, 3 }, std.mem.sliceAsBytes(&p1v), .PLAIN, 1);
+    var meta = try testListMeta(a, .FLOAT, null, true, true, 3, @intCast(chunk.items.len), 6, null);
+    const src: RGSrc = .{ .bytes = chunk.items, .byte_origin = 0 };
+
+    // Full next with borrow_page = true.
+    var sr = (try SliceReader.init(a, t.allocator, &meta.row_groups.items[0], &meta, src, 0, .{})).?;
+    defer sr.deinit();
+    sr.borrow_page = true;
+    const col = (try sr.next(a, 3)).string;
+    try t.expectEqualSlices(u32, &.{ 0, 3, 3 }, col.def_levels.?);
+    const r1 = try float_list.parse(.f32, col.values[1]);
+    const r2 = try float_list.parse(.f32, col.values[2]);
+    try t.expectEqual(@as(usize, 3), r1.len);
+    try t.expectEqual(@as(f64, 2.0), float_list.readAt(.f32, r1.values, 0));
+    try t.expectEqual(@as(f64, 3.0), float_list.readAt(.f32, r1.values, 1));
+    try t.expectEqual(@as(f64, 4.0), float_list.readAt(.f32, r1.values, 2));
+    try t.expectEqual(@as(usize, 2), r2.len);
+    try t.expectEqual(@as(f64, 5.0), float_list.readAt(.f32, r2.values, 0));
+    try t.expectEqual(@as(f64, 6.0), float_list.readAt(.f32, r2.values, 1));
+
+    // Stopping right on the crossing row (next(1) + next(1)) returns the complete row, never truncated.
+    var step = (try SliceReader.init(a, t.allocator, &meta.row_groups.items[0], &meta, src, 0, .{})).?;
+    defer step.deinit();
+    step.borrow_page = true;
+    const s0 = (try step.next(a, 1)).string;
+    try t.expectEqual(@as(u32, 0), s0.def_levels.?[0]);
+    const s1 = (try step.next(a, 1)).string;
+    const sr1 = try float_list.parse(.f32, s1.values[0]);
+    try t.expectEqual(@as(usize, 3), sr1.len);
+    try t.expectEqual(@as(f64, 4.0), float_list.readAt(.f32, sr1.values, 2));
+
+    // skip(2) + next(1) and levelsOnly.
+    var sk = (try SliceReader.init(a, t.allocator, &meta.row_groups.items[0], &meta, src, 0, .{})).?;
+    defer sk.deinit();
+    try sk.skip(a, 2);
+    const sk2 = (try sk.next(a, 1)).string;
+    try t.expectEqual(@as(f64, 5.0), float_list.readAt(.f32, (try float_list.parse(.f32, sk2.values[0])).values, 0));
+
+    var lv = (try SliceReader.init(a, t.allocator, &meta.row_groups.items[0], &meta, src, 0, .{})).?;
+    defer lv.deinit();
+    lv.levelsOnly();
+    const lc = (try lv.next(a, 3)).string;
+    try t.expectEqualSlices(u32, &.{ 0, 3, 3 }, lc.def_levels.?);
+    try t.expectEqual(@as(usize, 3), lc.levels_only_rows);
+
+    // Three-page list whose middle V2 page has num_rows == 0 and all rep == 1.
+    var c3: std.ArrayList(u8) = .empty;
+    const a1 = [_]f32{1.0};
+    const a2 = [_]f32{ 2.0, 3.0 };
+    const a3 = [_]f32{4.0};
+    try appendListPage(a, &c3, &.{0}, &.{3}, std.mem.sliceAsBytes(&a1), .PLAIN, 1);
+    try appendListPage(a, &c3, &.{ 1, 1 }, &.{ 3, 3 }, std.mem.sliceAsBytes(&a2), .PLAIN, 0);
+    try appendListPage(a, &c3, &.{1}, &.{3}, std.mem.sliceAsBytes(&a3), .PLAIN, 0);
+    var m3 = try testListMeta(a, .FLOAT, null, true, true, 1, @intCast(c3.items.len), 4, null);
+    const s3: RGSrc = .{ .bytes = c3.items, .byte_origin = 0 };
+    var r3 = (try SliceReader.init(a, t.allocator, &m3.row_groups.items[0], &m3, s3, 0, .{})).?;
+    defer r3.deinit();
+    const v3 = try float_list.parse(.f32, (try r3.next(a, 1)).string.values[0]);
+    try t.expectEqual(@as(usize, 4), v3.len);
+    for (0..4) |k| try t.expectEqual(@as(f64, @floatFromInt(k + 1)), float_list.readAt(.f32, v3.values, k));
+
+    // Lying v2_rows too small (caught on row start even without loading next page).
+    var small: std.ArrayList(u8) = .empty;
+    try appendListPage(a, &small, &.{ 0, 0 }, &.{ 3, 3 }, std.mem.sliceAsBytes(&[_]f32{ 1.0, 2.0 }), .PLAIN, 1);
+    var sm_meta = try testListMeta(a, .FLOAT, null, true, true, 2, @intCast(small.items.len), 2, null);
+    const sm_src: RGSrc = .{ .bytes = small.items, .byte_origin = 0 };
+    var sm_r = (try SliceReader.init(a, t.allocator, &sm_meta.row_groups.items[0], &sm_meta, sm_src, 0, .{})).?;
+    defer sm_r.deinit();
+    try t.expectError(error.UnexpectedPage, sm_r.next(a, 2));
+
+    // Lying v2_rows too large (caught when draining the page).
+    var big: std.ArrayList(u8) = .empty;
+    try appendListPage(a, &big, &.{0}, &.{3}, std.mem.sliceAsBytes(&[_]f32{1.0}), .PLAIN, 2);
+    var bg_meta = try testListMeta(a, .FLOAT, null, true, true, 1, @intCast(big.items.len), 1, null);
+    const bg_src: RGSrc = .{ .bytes = big.items, .byte_origin = 0 };
+    var bg_r = (try SliceReader.init(a, t.allocator, &bg_meta.row_groups.items[0], &bg_meta, bg_src, 0, .{})).?;
+    defer bg_r.deinit();
+    try t.expectError(error.UnexpectedPage, bg_r.next(a, 1));
+
+    // NULL list at end of V2 page 0 followed by rep == 1 continuation on V2 page 1.
+    var bad_cont: std.ArrayList(u8) = .empty;
+    try appendListPage(a, &bad_cont, &.{0}, &.{0}, &.{}, .PLAIN, 1);
+    try appendListPage(a, &bad_cont, &.{1}, &.{3}, std.mem.sliceAsBytes(&[_]f32{1.0}), .PLAIN, 0);
+    var bc_meta = try testListMeta(a, .FLOAT, null, true, true, 1, @intCast(bad_cont.items.len), 2, null);
+    const bc_src: RGSrc = .{ .bytes = bad_cont.items, .byte_origin = 0 };
+    var bc_r = (try SliceReader.init(a, t.allocator, &bc_meta.row_groups.items[0], &bc_meta, bc_src, 0, .{})).?;
+    defer bc_r.deinit();
+    try t.expectError(error.UnexpectedPage, bc_r.next(a, 1));
 }
 
 test "SliceReader: FINITE_VECTOR(3) accepts finite rows and NULLs and rejects length or non-finite values" {

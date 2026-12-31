@@ -3157,7 +3157,10 @@ const Planner = struct {
         } else null;
         plan.counts = slots;
         if (plan_check.canCount(p.programs, read_.read, p.steps.items, from[0].steps.items, plan.*)) {
-            read_.read.counts = if (plan.keys.len > 0) .places else .times;
+            const of_column = for (slots) |slot| {
+                if (slot != null) break true;
+            } else false;
+            read_.read.counts = if (plan.keys.len > 0) .places else if (of_column) .times else .rows;
             if (plan.keys.len == 1)
                 read_.read.count_key = plan_check.keySlot(p.programs, p.steps.items, from[0].steps.items, plan.*).?;
         } else plan.counts = &.{};

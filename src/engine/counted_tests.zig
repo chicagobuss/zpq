@@ -13,6 +13,7 @@ const metadata = @import("../core/parquet/metadata.zig");
 const split = @import("read/split.zig");
 const hw = @import("../core/hw.zig");
 const marks = @import("read/counts.zig");
+const footer_tools = @import("read/footer_tools.zig");
 const Settings = @import("choose.zig").Settings;
 
 const io = std.Io.Threaded.global_single_threaded.io();
@@ -1064,7 +1065,7 @@ test "counts by dictionary: single-key groups through offer, bailout, split piec
         .{ .file = main_f, .sql = "SELECT s, count(*) AS n FROM {f} WHERE i = 0 AND s <> 'a' GROUP BY s ORDER BY n DESC, s NULLS FIRST", .counted = true },
         .{ .file = main_f, .sql = "SELECT s, count(*) AS n FROM {f} WHERE i = 0 AND d < 0 GROUP BY s", .counted = false },
         .{ .file = main_f, .sql = "SELECT d, count(*) AS n FROM {f} WHERE i = 0 GROUP BY d ORDER BY n DESC, d", .counted = false },
-        .{ .file = main_f, .sql = "SELECT count(*) AS n FROM {f} WHERE i <> 0", .counted = true },
+        .{ .file = main_f, .sql = "SELECT count(*) AS n FROM {f} WHERE i <> 0", .counted = false },
         .{ .file = sparse_f, .sql = "SELECT l, count(*) AS n FROM {f} WHERE i < 5 GROUP BY l ORDER BY n DESC, l LIMIT 10", .counted = false },
         .{ .file = split_f, .sql = "SELECT l, count(*) AS n FROM {f} WHERE i = 0 GROUP BY l ORDER BY n DESC LIMIT 4", .counted = true, .divided = true },
         .{ .file = mixed_f, .sql = "SELECT k, count(*) AS n FROM {f} GROUP BY k ORDER BY n DESC, k LIMIT 5", .counted = false },
@@ -1081,5 +1082,55 @@ test "counts by dictionary: single-key groups through offer, bailout, split piec
             try t.expect(marks.take(.divided) > 0);
         } else try t.expectEqual(case.counted, try same(a, sql) > 0);
         try t.expectEqual(case.counted, marks.take(.counted_by_entry) > 0);
+    }
+}
+
+test "counts by dictionary: how many rows pass is counted only by runs, whatever the footer says" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    // `i` has runs, `l` has the same values in no order, and `u` has runs of NULL too.
+    const rows = try a.alloc(Row, 24_000);
+    for (rows, 0..) |*row, n| {
+        const run = n / 1000 % 8;
+        const any = std.hash.int(@as(u32, @intCast(n))) % 8;
+        row.* = .{ .i = @intCast(run), .l = any, .u = if (run == 5) null else run };
+    }
+    const good = try made(a, &tmp, "good", &.{ rows, rows[0..12_000], rows }, 1);
+    const bytes = try tmp.dir.readFileAlloc(io, "good", a, .unlimited);
+    const from = try std.fmt.allocPrint(a, "'{s}/x'", .{try tmp.dir.realPathFileAlloc(io, ".", a)});
+    const Says = union(enum) { truth, size: i64, nulls: ?i64, writer: []const u8 };
+    for ([_]Says{
+        .truth,          .{ .size = 0 },     .{ .size = 1 },       .{ .size = std.math.maxInt(i64) },
+        .{ .nulls = 0 }, .{ .nulls = null }, .{ .nulls = 24_000 }, .{ .writer = "somebody version 1" },
+    }) |says| {
+        var meta = try metadata.open(a, bytes);
+        switch (says) {
+            .truth => {},
+            .writer => |name| meta.created_by = name,
+            .size, .nulls => for (meta.row_groups.items) |rg| for (rg.columns.items[0..3]) |*col| {
+                const cm = &col.meta_data.?;
+                if (says == .size) cm.total_uncompressed_size = says.size else cm.statistics.?.null_count = says.nulls;
+            },
+        }
+        try tmp.dir.writeFile(io, .{ .sub_path = "x", .data = try footer_tools.refooted(a, bytes, "", &meta) });
+        for ([_]struct { []const u8, bool }{
+            .{ "SELECT count(*) AS n FROM {f} WHERE i <> 3", true },
+            .{ "SELECT count(*) AS n FROM {f} WHERE i IN (1, 6)", true },
+            .{ "SELECT count(*) AS n FROM {f} WHERE l <> 3", false },
+            .{ "SELECT count(*) AS n FROM {f} WHERE u <> 3", false },
+            .{ "SELECT count(*) AS n FROM {f} WHERE coalesce(u, 3) = 3", false },
+        }) |case| {
+            errdefer std.debug.print("{any}: {s}\n", .{ says, case[0] });
+            const want = try ask(a, try std.mem.replaceOwned(u8, a, case[0], "{f}", good), .{ .scan_all = true });
+            const sql = try std.mem.replaceOwned(u8, a, case[0], "{f}", from);
+            _ = marks.take(.counted_by_entry);
+            for ([_]usize{ 1, 3, 8 }) |workers|
+                try t.expectEqualStrings(want.text, (try ask(a, sql, .{ .workers = workers, .all_workers = true })).text);
+            const counted = marks.take(.counted_by_entry) > 0;
+            if (says == .truth) try t.expectEqual(case[1], counted);
+        }
     }
 }

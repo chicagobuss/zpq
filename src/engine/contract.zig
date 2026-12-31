@@ -1389,8 +1389,9 @@ pub const ReadPlan = struct {
     /// The keeper after this read takes a `Counted` for a whole row group in place of its rows, and gets the same from it.
     /// READ hands one out where it can count all columns by their dictionaries, and rows everywhere else. With a `filter`
     /// it counts only what that keeps, and the step that has the same one is passed by. `places`: it also says where each
-    /// value comes first. `plan_check.zig` has what else has to be true of such a read and its steps.
-    counts: enum { none, times, places } = .none,
+    /// value comes first. `rows`: only how many rows there are is asked, which the rows themselves mostly say sooner.
+    /// `plan_check.zig` has what else has to be true of such a read and its steps.
+    counts: enum { none, times, places, rows } = .none,
     /// Which slot of `columns` holds the group key when `counts` counts by a key.
     count_key: usize = 0,
     /// All that the keeper after this read asks is which rows there are, not how many have the same in all columns. So

@@ -567,6 +567,7 @@ pub const Tiles = struct {
         plan: C.ReadPlan,
     ) error{Canceled}!bool {
         if (g.to <= t.not_counted or g.from != 0 or !inDictionaries(g, plan) or !areFew(g, file, plan)) return false;
+        if (plan.counts == .rows and !isInRuns(g, file, plan)) return false;
         // The rows say this in no time, and in their own way.
         return plan.filter == null or !try t.noneIsWanted(scratch, g, .{ .parts = file }, plan);
     }
@@ -614,6 +615,20 @@ pub const Tiles = struct {
             const first = Page.read(file.get(span) catch break false) catch break false;
             if (!first.dictionary or first.entries > most) break false;
         } else true;
+    }
+
+    /// Whether the only column has most of its codes in runs of one value, by what its pages take. A run is counted at
+    /// once, but to compare codes with the filter takes half as long as to count each. What the footer says here can
+    /// only cost time. With a NULL the rows are read in any case.
+    pub fn isInRuns(g: parquet.RowGroup, file: parquet.Parts, plan: C.ReadPlan) bool {
+        const cm = &g.rg.columns.items[plan.columns[0].column.id.index()].meta_data.?;
+        const bytes = std.math.cast(usize, cm.total_uncompressed_size) orelse return false;
+        const values = std.math.cast(usize, cm.num_values) orelse return false;
+        const span = (g.chunk(plan, 0, std.math.maxInt(usize)) catch return false) orelse return false;
+        const first = Page.read(file.get(span) catch return false) catch return false;
+        if (!first.dictionary or bytes <= first.unpacked) return false;
+        const width = std.math.log2_int_ceil(usize, @max(first.entries, 2));
+        return (bytes - first.unpacked) *| 16 <= values *| width and !hasKnownNull(g, plan.columns[0]);
     }
 
     fn noneIsWanted(t: *Tiles, scratch: *Scratch, g: parquet.RowGroup, file: From, plan: C.ReadPlan) error{Canceled}!bool {
@@ -688,7 +703,11 @@ pub const Tiles = struct {
         // The statistics say that every row passes, and the rows aren't asked either.
         if (g.passed) |id| return .{ .rows = to - from, .columns = columns, .passed_filter = id };
         // A NULL has no entry that the filter could be asked about.
-        if (columns.len != 1 or columns[0].absent > 0) return null;
+        if (columns.len != 1 or columns[0].absent > 0) {
+            // The footer didn't say so. The next row groups are likely the same.
+            if (plan.counts == .rows) t.not_counted = @max(t.not_counted, g.to);
+            return null;
+        }
         const own = &columns[0];
         const some = C.Lease.most_rows;
         const codes = try a.alloc(u32, some);

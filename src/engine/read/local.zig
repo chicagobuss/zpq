@@ -764,7 +764,8 @@ const Local = struct {
             const n = split.work(g, r.plan);
             all +|= n;
             // The headers are looked at one after the other. So the disk is asked for all of them before that.
-            if (split.isWork(n) and !(whole and tiles.Tiles.inDictionaries(g, r.plan))) if (mappedOf(p)) |file| split.tell(g, file, r.plan);
+            const counted = whole and r.plan.counts != .rows and tiles.Tiles.inDictionaries(g, r.plan);
+            if (split.isWork(n) and !counted) if (mappedOf(p)) |file| split.tell(g, file, r.plan);
         }
         if (wanted) |rows| {
             all = 0;
@@ -800,7 +801,11 @@ const Local = struct {
                     if (err == error.OutOfMemory) return error.OutOfMemory else break :starts &.{};
                 // Whoever has all of it looks for a NaN once.
                 if (r.plan.pruning == .full and nans.mayRuleOut(g.segment, r.cuts)) break :starts &.{};
-                if (whole and tiles.Tiles.inDictionaries(g, r.plan)) break :starts &.{};
+                // `starts` would say so too, but only after a header has been read here.
+                if (split.work(g, r.plan) < 2 * each) break :starts &.{};
+                const file: P.Parts = .{ .spans = &.{}, .bytes = &.{}, .fallback = p.file.backing.slice() };
+                if (whole and tiles.Tiles.inDictionaries(g, r.plan) and
+                    (r.plan.counts != .rows or tiles.Tiles.isInRuns(g, file, r.plan))) break :starts &.{};
                 const step = r.gridOf(large) catch break :starts &.{};
                 break :starts try split.starts(a, brief, g, p.file.backing.slice(), mappedOf(p), r.plan, each, step);
             };

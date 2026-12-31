@@ -113,6 +113,9 @@ fn countsFor(programs: *const Programs, read_: c.ReadPlan, plan: c.GroupPlan) bo
         .none => true,
         .times => plan.keys.len == 0 or read_.filter == null and needsNoPlaces(programs, plan),
         .places => plan.keys.len == 1,
+        .rows => plan.keys.len == 0 and for (plan.totals) |total| {
+            if (total.arg != null) break false;
+        } else true,
     };
 }
 

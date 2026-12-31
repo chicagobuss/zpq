@@ -122,6 +122,7 @@ pub const Footer = struct {
         meta.version = kept.version;
         meta.created_by = kept.created_by;
         meta.original_created_by = kept.original_created_by;
+        meta.known_writers = .of(kept.created_by, kept.original_created_by);
         meta.trust_unknown = kept.trusted;
         meta.column_orders = if (kept.column_orders) |orders| .fromOwnedSlice(@constCast(orders)) else null;
         return .{ .meta = meta, .kept = kept };

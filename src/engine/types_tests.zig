@@ -12293,6 +12293,23 @@ test "engine types: three-state writer trust (unknown vs defective zpq < 0.7.2, 
         }
     }
 
+    // Two writers in one query, whichever comes first: each file goes by its own rules, and each query by its settings.
+    for ([_][2][]const u8{ .{ unk_p, "one-1" }, .{ old_p, "one-2" }, .{ old_p, "two-1" }, .{ unk_p, "two-2" } }) |f| {
+        const bytes = try @import("../local_fs.zig").readFile(a, f[0]);
+        try tmp.dir.writeFile(futex_io, .{ .sub_path = f[1], .data = bytes });
+    }
+    const dir = try tmp.dir.realPathFileAlloc(futex_io, ".", a);
+    for ([_][]const u8{ "one-*", "two-*" }) |names| for (cases) |c| {
+        const sql = try std.mem.replaceOwned(u8, a, c.q, "$f", try std.fs.path.join(a, &.{ dir, names }));
+        for ([_]usize{ 0, 1, 0, 2, 1 }) |i| {
+            const set = ([_]@import("choose.zig").Settings{ def, trust, scan })[i];
+            var n: usize = 0;
+            for ([_][3][]const u8{ c.unk, c.old }) |wants| n += @intFromBool(std.mem.eql(u8, wants[i], z1));
+            const want = try std.fmt.allocPrint(a, "{{\"n\":{d}}}\n", .{n});
+            try t.expectEqualStrings(want, try runJsonlWith(a, sql, set));
+        }
+    };
+
     // Copying an unknown writer (even under --trust-stats) or zpq 0.7.1 must never launder unproven/defective stats.
     // A plain single-source copy without recompression keeps the original writer's name and its bounds on unknown
     // writers; recompression under zpq version 0.7.2 strips all carried claims from non-proven chunks (even with

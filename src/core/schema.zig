@@ -1991,6 +1991,8 @@ pub const FileMetaData = struct {
     original_created_by: ?[]const u8 = null,
     /// Runtime-only (`--trust-stats`): believe unknown (unlisted) writers' null_count and float bounds; never written.
     trust_unknown: bool = false,
+    /// What `created_by` and `original_created_by` say, where they were read once for all chunks. Set with the names.
+    known_writers: ?@import("parquet/writer_statistics.zig").Known = null,
     row_groups: std.ArrayList(RowGroup),
     /// Per leaf, the `ColumnOrder` union member the writer declared (0 = an empty union). Null when the footer has no
     /// column_orders. Written from `outputColumnOrdersForSchema`.

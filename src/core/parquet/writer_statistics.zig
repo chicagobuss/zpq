@@ -44,6 +44,17 @@ const App = enum {
 
 const Writer = struct { app: App, version: ?Version };
 
+/// Who wrote a file, read from its names once: reading them takes longer than the rules do, and those are asked for
+/// every chunk. Borrows from the names.
+pub const Known = struct {
+    writer: ?Writer,
+    original: ?Writer,
+
+    pub fn of(created_by: ?[]const u8, original_created_by: ?[]const u8) Known {
+        return .{ .writer = parse(created_by), .original = parse(original_created_by) };
+    }
+};
+
 const Version = struct {
     number: [3]u31 = .{ 0, 0, 0 },
     unknown: bool = false,
@@ -161,6 +172,8 @@ pub const Context = struct {
     dictionary: bool = false,
     original_created_by: ?[]const u8 = null,
     trust_unknown: bool = false,
+    /// What the file's names say, if somebody has read them.
+    known: ?*const Known = null,
 };
 
 pub fn isDictionary(cm: schema.ColumnMetaData) bool {
@@ -176,6 +189,7 @@ pub fn chunkContext(cm: schema.ColumnMetaData, file_meta: ?*const schema.FileMet
         .footer_version = if (file_meta) |fm| fm.version else 0,
         .dictionary = isDictionary(cm),
         .original_created_by = if (file_meta) |fm| fm.original_created_by else null,
+        .known = if (file_meta) |fm| if (fm.known_writers) |*known| known else null else null,
     };
 }
 
@@ -497,7 +511,7 @@ pub fn policy(
     elem: ?schema.StoredElement,
     ctx: Context,
 ) Policy {
-    var out = policyFor(created_by, physical, elem, ctx);
+    var out = policyFor(if (ctx.known) |k| k.writer else parse(created_by), physical, elem, ctx);
     if (ctx.original_created_by) |orig| if (!out.isAbsent()) {
         // Rewriters replace FileMetaData.version with their own, so check original_created_by with v2 rules too.
         const orig_ctx: Context = .{
@@ -505,18 +519,17 @@ pub fn policy(
             .dictionary = ctx.dictionary,
             .trust_unknown = ctx.trust_unknown,
         };
-        out = out.combine(policyFor(orig, physical, elem, orig_ctx));
+        out = out.combine(policyFor(if (ctx.known) |k| k.original else parse(orig), physical, elem, orig_ctx));
     };
     return out;
 }
 
 fn policyFor(
-    created_by: ?[]const u8,
+    writer: ?Writer,
     physical: schema.Type,
     elem: ?schema.StoredElement,
     ctx: Context,
 ) Policy {
-    const writer = parse(created_by);
     var out: Policy = .trust;
     if (!ctx.trust_unknown) {
         const sp: Spec = if (writer) |w| spec(w.app) else .{};

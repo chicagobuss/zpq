@@ -1067,7 +1067,7 @@ test "writer statistics: chunk policy separates proven, unknown and defective wr
         .{ .writer = "parquet-mr version malformed", .unequal = false, .equal = false, .nulls_def = false, .nulls_plaus = false },
         .{ .writer = "parquet-mr compatible Photon version 0.2 (build 19.2)", .unequal = true, .equal = true, .nulls_def = false, .nulls_plaus = true },
         .{ .writer = "DuckDB", .unequal = true, .equal = true, .nulls_def = false, .nulls_plaus = false },
-        .{ .writer = "zpq version 0.7.1", .unequal = false, .equal = false, .nulls_def = false, .nulls_plaus = false },
+        .{ .writer = "zpq version 0.7.1", .unequal = false, .equal = false, .nulls_def = false, .nulls_plaus = true },
         .{ .writer = "zpq version 0.7.2", .unequal = true, .equal = true, .nulls_def = true, .nulls_plaus = true },
         .{ .writer = null, .unequal = true, .equal = true, .nulls_def = false, .nulls_plaus = true },
     };
@@ -1079,7 +1079,9 @@ test "writer statistics: chunk policy separates proven, unknown and defective wr
         });
         fx.fm.created_by = c.writer;
         const got = chunkStats(&fx.rg, 0, &fx.fm, trust);
-        const want = if (equal) c.equal else c.unequal;
+        const zpq_old_plaus = trust == .plausible and
+            c.writer != null and std.mem.eql(u8, c.writer.?, "zpq version 0.7.1");
+        const want = zpq_old_plaus or (if (equal) c.equal else c.unequal);
         const want_nulls = if (trust == .plausible) c.nulls_plaus else c.nulls_def;
         try testing.expectEqual(want, got.bounds != null);
         try testing.expectEqual(want_nulls, got.null_count != null);

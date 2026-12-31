@@ -521,6 +521,7 @@ fn checkBadStats(meta: *const schema.FileMetaData, rg: *const schema.RowGroup, c
     known.trust_unknown = true;
     var ctx = writers.chunkContext(cm, &known);
     ctx.trust_unknown = true;
+    ctx.inspect = true;
     const pol = writers.policy(known.created_by, cm.type, elem, ctx);
     const cs = stats_mod.chunkStats(rg, ci, &known, .corroborated);
     var lo: ?[]const u8 = null;
@@ -537,8 +538,10 @@ fn checkBadStats(meta: *const schema.FileMetaData, rg: *const schema.RowGroup, c
         if ((has_b and !pol.acceptsBounds(lo, hi)) or exact_bad) {
             b[0] = true;
         } else if (!stats_mod.chunkBoundsFit(st, cm.type, elem) or (readable and cs.bounds == null)) b[2] = true;
-        if (st.null_count) |nc| if (cs.null_count == null and !(nc == 0 and !has_b and pol.acceptsNullCount(nc))) {
-            b[if (!pol.acceptsNullCount(nc)) 1 else 2] = true;
+        if (st.null_count) |nc| if (!pol.acceptsNullCount(nc)) {
+            b[1] = true;
+        } else if (cs.null_count == null and !(nc == 0 and !has_b)) {
+            b[2] = true;
         };
     }
     if (chunk.column_index_offset != null) {

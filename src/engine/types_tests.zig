@@ -11233,15 +11233,6 @@ test "engine: tracked fixture regressions (V2 miscounted nulls, empty-first mult
                     .sql = "SELECT count(*) AS n FROM '" ++ dir ++ "php_parquet_stats.parquet' WHERE id = 2",
                     .want = "{\"n\":1}\n",
                 },
-                .{
-                    .sql = "SELECT count(*) AS n FROM '" ++ dir ++ "zpq_071_copy_dsnp.parquet' WHERE big = 200",
-                    .want = "{\"n\":1}\n",
-                },
-                .{
-                    .sql = "SELECT count(*) AS n FROM '" ++ dir ++
-                        "zpq_071_copy_php.parquet' WHERE dt = DATE '1970-01-01'",
-                    .want = "{\"n\":1}\n",
-                },
             };
             for (cases) |tc| {
                 for ([_]@import("choose.zig").Settings{
@@ -11250,6 +11241,24 @@ test "engine: tracked fixture regressions (V2 miscounted nulls, empty-first mult
                     .{ .workers = 2, .all_workers = true, .scan_all = true },
                 }) |settings| {
                     const got = try runJsonlWith(a, tc.sql, settings);
+                    defer a.free(got);
+                    try t.expectEqualStrings(tc.want, got);
+                }
+            }
+
+            // Pre-0.7.2 zpq copies carry false foreign bounds under `zpq version 0.7.1`: default and --scan-all
+            // ignore them (returning 1), while --trust-stats explicitly overrides `zpq < 0.7.2` and prunes to 0.
+            const old_zpq_cases = [_][]const u8{
+                "SELECT count(*) AS n FROM '" ++ dir ++ "zpq_071_copy_dsnp.parquet' WHERE big = 200",
+                "SELECT count(*) AS n FROM '" ++ dir ++ "zpq_071_copy_php.parquet' WHERE dt = DATE '1970-01-01'",
+            };
+            for (old_zpq_cases) |sql| {
+                for ([_]struct { settings: @import("choose.zig").Settings, want: []const u8 }{
+                    .{ .settings = .{ .workers = 2, .all_workers = true }, .want = "{\"n\":1}\n" },
+                    .{ .settings = .{ .workers = 2, .all_workers = true, .trust_stats = true }, .want = "{\"n\":0}\n" },
+                    .{ .settings = .{ .workers = 2, .all_workers = true, .scan_all = true }, .want = "{\"n\":1}\n" },
+                }) |tc| {
+                    const got = try runJsonlWith(a, sql, tc.settings);
                     defer a.free(got);
                     try t.expectEqualStrings(tc.want, got);
                 }
@@ -12265,21 +12274,21 @@ test "engine types: three-state writer trust (unknown vs defective zpq < 0.7.2, 
     const z0 = "{\"n\":0}\n";
     const z1 = "{\"n\":1}\n";
     const cases = [_]Case{
-        // Signed int and date: believed on unknown, ignored under --scan-all; never believed on zpq 0.7.1.
-        .{ .q = "SELECT count(*) AS n FROM '$f' WHERE i = 10", .unk = .{ z0, z0, z1 }, .old = .{ z1, z1, z1 } },
+        // Signed int and date: believed on unknown; ignored by default on zpq 0.7.1, believed under --trust-stats.
+        .{ .q = "SELECT count(*) AS n FROM '$f' WHERE i = 10", .unk = .{ z0, z0, z1 }, .old = .{ z1, z0, z1 } },
         .{
             .q = "SELECT count(*) AS n FROM '$f' WHERE d = DATE '1970-04-11'",
             .unk = .{ z0, z0, z1 },
-            .old = .{ z1, z1, z1 },
+            .old = .{ z1, z0, z1 },
         },
-        // Float: ignored by default on unknown, believed under --trust-stats; never believed on zpq 0.7.1.
-        .{ .q = "SELECT count(*) AS n FROM '$f' WHERE f = 1.5", .unk = .{ z1, z0, z1 }, .old = .{ z1, z1, z1 } },
-        // Unsigned int and string: believed on unknown; never believed on zpq 0.7.1.
-        .{ .q = "SELECT count(*) AS n FROM '$f' WHERE u = 10", .unk = .{ z0, z0, z1 }, .old = .{ z1, z1, z1 } },
-        .{ .q = "SELECT count(*) AS n FROM '$f' WHERE s = 'alpha'", .unk = .{ z0, z0, z1 }, .old = .{ z1, z1, z1 } },
-        // NULL counts: ignored by default on unknown, believed under --trust-stats; never believed on zpq 0.7.1.
-        .{ .q = "SELECT count(*) AS n FROM '$f' WHERE i IS NULL", .unk = .{ z1, z0, z1 }, .old = .{ z1, z1, z1 } },
-        .{ .q = "SELECT count(*) AS n FROM '$f' WHERE f IS NULL", .unk = .{ z1, z0, z1 }, .old = .{ z1, z1, z1 } },
+        // Float: ignored by default on unknown and zpq 0.7.1, believed under --trust-stats.
+        .{ .q = "SELECT count(*) AS n FROM '$f' WHERE f = 1.5", .unk = .{ z1, z0, z1 }, .old = .{ z1, z0, z1 } },
+        // Unsigned int and string: believed on unknown; ignored by default on zpq 0.7.1, believed under --trust-stats.
+        .{ .q = "SELECT count(*) AS n FROM '$f' WHERE u = 10", .unk = .{ z0, z0, z1 }, .old = .{ z1, z0, z1 } },
+        .{ .q = "SELECT count(*) AS n FROM '$f' WHERE s = 'alpha'", .unk = .{ z0, z0, z1 }, .old = .{ z1, z0, z1 } },
+        // NULL counts: ignored by default on unknown and zpq 0.7.1, believed under --trust-stats.
+        .{ .q = "SELECT count(*) AS n FROM '$f' WHERE i IS NULL", .unk = .{ z1, z0, z1 }, .old = .{ z1, z0, z1 } },
+        .{ .q = "SELECT count(*) AS n FROM '$f' WHERE f IS NULL", .unk = .{ z1, z0, z1 }, .old = .{ z1, z0, z1 } },
     };
     for (cases) |c| {
         for ([_]struct { path: []const u8, wants: [3][]const u8 }{
@@ -12345,8 +12354,8 @@ test "engine types: three-state writer trust (unknown vs defective zpq < 0.7.2, 
         }
     }
 
-    // Merging an unknown writer with a proven writer signs zpq version 0.7.2, stripping all carried claims from
-    // the unknown row group (even under --trust-stats) while keeping the proven row group's statistics intact.
+    // Merging an unknown writer or zpq 0.7.1 with a proven writer signs zpq version 0.7.2, stripping all carried
+    // claims from the non-proven row group (even under --trust-stats) while keeping the proven row group's intact.
     const pro_p = try stamp(
         a,
         tmp.dir,
@@ -12359,11 +12368,11 @@ test "engine types: three-state writer trust (unknown vs defective zpq < 0.7.2, 
         &lie_f,
         &lie_u,
     );
-    {
+    for ([_][]const u8{ unk_p, old_p }) |first_p| {
         var q: Query = undefined;
         try q.initSource(
             a,
-            .{ .flags = .{ .inputs = &.{ unk_p, pro_p } } },
+            .{ .flags = .{ .inputs = &.{ first_p, pro_p } } },
             null,
             .{ .workers = 1, .copies = true, .trust_stats = true },
             null,
@@ -12384,6 +12393,27 @@ test "engine types: three-state writer trust (unknown vs defective zpq < 0.7.2, 
         }
         for (out_meta.row_groups.items[1].columns.items) |col| {
             try t.expect(col.meta_data.?.statistics != null);
+        }
+    }
+
+    // Filtered whole-RG copy of zpq 0.7.1 under --trust-stats (where `i >= 0` matches the lying bounds [100, 200]
+    // so the row group passes whole) strips all carried claims so no filtered output can carry old zpq stats under
+    // zpq 0.7.2's name (even if another row group in the same query were encoded).
+    {
+        const sql = try std.fmt.allocPrint(a, "SELECT * FROM '{s}' WHERE i >= 0", .{old_p});
+        var q: Query = undefined;
+        try q.init(a, sql, .{ .workers = 1, .copies = true, .trust_stats = true }, null, null);
+        defer q.deinit();
+        const ps = try parquet_out.ParquetSink.init(a, q.schema(), q.parquetLayout());
+        defer ps.deinit();
+        _ = try q.run(a, ps.sink());
+        var out_meta = try metadata.open(a, ps.committed);
+        defer out_meta.deinit(a);
+        try t.expectEqualStrings("zpq version 0.7.1", out_meta.created_by.?);
+        for (out_meta.row_groups.items[0].columns.items) |col| {
+            try t.expect(col.meta_data.?.statistics == null);
+            try t.expect(col.meta_data.?.encoding_stats == null);
+            try t.expect(col.column_index_offset == null);
         }
     }
 }

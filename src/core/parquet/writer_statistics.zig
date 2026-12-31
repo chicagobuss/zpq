@@ -1,8 +1,9 @@
 //! Writer-version statistics policy: proven, unknown, and defective writers.
 //! By default, `null_count` and FLOAT/DOUBLE/FLOAT16 bounds are believed only from proven writers
 //! (and list OffsetIndexes only from writers verified to keep repeated records whole). With
-//! `Context.trust_unknown` (`--trust-stats`), unknown writers are believed too; known defects never
-//! are. Malformed versions of known writers match old-writer defect rules and are never proven.
+//! `Context.trust_unknown` (`--trust-stats`), unknown writers and `zpq` before 0.7.2 are believed
+//! too; other known defects never are. Malformed versions of known writers match old-writer defect
+//! rules and are never proven.
 //! This policy only removes claims; it never makes otherwise unreadable bounds usable.
 //! Sources and allowlist evidence: docs/writer-statistics.md.
 
@@ -174,6 +175,8 @@ pub const Context = struct {
     trust_unknown: bool = false,
     /// What the file's names say, if somebody has read them.
     known: ?*const Known = null,
+    /// True when `zpq inspect` probes known-defect rules: keeps `default_only` rules active.
+    inspect: bool = false,
 };
 
 pub fn isDictionary(cm: schema.ColumnMetaData) bool {
@@ -357,6 +360,8 @@ const Rule = struct {
     when: When = .always,
     columns: ColumnKind,
     policy: Policy,
+    /// When true, `--trust-stats` (`ctx.trust_unknown`, except under `inspect`) overrides this rule.
+    default_only: bool = false,
 };
 
 const rules = [_]Rule{
@@ -379,7 +384,8 @@ const rules = [_]Rule{
     .{ .app = .mr, .cmp = .semver, .before = .{ 1, 10, 0 }, .columns = .floats, .policy = .no_bounds },
     // zpq < 0.7.2: copies, merges and recompressions could carry any foreign writer's false stats under zpq's name
     // (including signed integers and dates from parquetjs / php-parquet), and < 0.6.0 wrote unsigned BYTE_ARRAY DECIMAL bounds.
-    .{ .app = .zpq, .cmp = .semver, .before = .{ 0, 7, 2 }, .columns = .any, .policy = .absent },
+    // Overridable with `--trust-stats` on read; still flagged by `zpq inspect` and stripped when 0.7.2 signs a copy.
+    .{ .app = .zpq, .cmp = .semver, .before = .{ 0, 7, 2 }, .columns = .any, .policy = .absent, .default_only = true },
     // xitongsys/parquet-go ("parquet-go version latest"): broken null_count, NaN bounds, shifted ColumnIndex.
     .{ .app = .xitongsys, .columns = .any, .policy = .absent },
     // Segment github.com/parquet-go/parquet-go < 0.28.0: NaN resets running float min/max.
@@ -518,6 +524,7 @@ pub fn policy(
             .footer_version = 2,
             .dictionary = ctx.dictionary,
             .trust_unknown = ctx.trust_unknown,
+            .inspect = ctx.inspect,
         };
         out = out.combine(policyFor(if (ctx.known) |k| k.original else parse(orig), physical, elem, orig_ctx));
     };
@@ -543,6 +550,7 @@ fn policyFor(
     }
     const w = writer orelse return out;
     for (rules) |rule| {
+        if (rule.default_only and ctx.trust_unknown and !ctx.inspect) continue;
         if (!ruleMatchesWriter(rule, w)) continue;
         if (!matchesWhen(rule.when, ctx)) continue;
         if (!matchesColumn(rule.columns, physical, elem)) continue;
@@ -553,7 +561,7 @@ fn policyFor(
 }
 
 /// Whether a writer's whole statistics record is usable unchanged. `--trust-stats` (`ctx.trust_unknown`) can
-/// believe unknown writers, never known defects.
+/// believe unknown writers and `zpq < 0.7.2`, never other known defects.
 pub fn usable(
     created_by: ?[]const u8,
     physical: schema.Type,
@@ -886,7 +894,7 @@ test "writer statistics: numeric boundaries equal extrema and conservative CDH r
     }
 }
 
-test "writer statistics: zpq before 0.7.2 declines all statistics; 0.7.2+ is proven" {
+test "writer statistics: zpq before 0.7.2 declines stats by default; --trust-stats believes them; 0.7.2+ is proven" {
     const statsLeaf = @import("test_fixtures.zig").statsLeaf;
     var date = statsLeaf(.INT32);
     date.logical_type = .{ .DATE = .{} };
@@ -901,20 +909,36 @@ test "writer statistics: zpq before 0.7.2 declines all statistics; 0.7.2+ is pro
     var str = statsLeaf(.BYTE_ARRAY);
     str.logical_type = .{ .STRING = .{} };
 
-    for ([_][]const u8{ "zpq version 0.5.2", "zpq version 0.6.4", "zpq version 0.7.1", "zpq version 0.7.2-dev", "zpq version broken" }) |old| {
-        for ([_]Context{ .{}, .{ .trust_unknown = true } }) |ctx| {
-            try testing.expectEqual(Policy.absent, policy(old, .INT32, .{ .element = statsLeaf(.INT32) }, ctx));
-            try testing.expectEqual(Policy.absent, policy(old, .INT64, .{ .element = statsLeaf(.INT64) }, ctx));
-            try testing.expectEqual(Policy.absent, policy(old, .INT32, .{ .element = date }, ctx));
-            try testing.expectEqual(Policy.absent, policy(old, .BOOLEAN, .{ .element = statsLeaf(.BOOLEAN) }, ctx));
-            try testing.expectEqual(Policy.absent, policy(old, .FLOAT, .{ .element = statsLeaf(.FLOAT) }, ctx));
-            try testing.expectEqual(Policy.absent, policy(old, .DOUBLE, .{ .element = statsLeaf(.DOUBLE) }, ctx));
-            try testing.expectEqual(Policy.absent, policy(old, .INT32, .{ .element = u32_col }, ctx));
-            try testing.expectEqual(Policy.absent, policy(old, .INT64, .{ .element = ts }, ctx));
-            try testing.expectEqual(Policy.absent, policy(old, .BYTE_ARRAY, .{ .element = dec_ba }, ctx));
-            try testing.expectEqual(Policy.absent, policy(old, .INT64, .{ .element = dec_i64 }, ctx));
-            try testing.expectEqual(Policy.absent, policy(old, .BYTE_ARRAY, .{ .element = str }, ctx));
+    const cols = [_]struct { phys: schema.Type, elem: schema.SchemaElement }{
+        .{ .phys = .INT32, .elem = statsLeaf(.INT32) },
+        .{ .phys = .INT64, .elem = statsLeaf(.INT64) },
+        .{ .phys = .INT32, .elem = date },
+        .{ .phys = .BOOLEAN, .elem = statsLeaf(.BOOLEAN) },
+        .{ .phys = .FLOAT, .elem = statsLeaf(.FLOAT) },
+        .{ .phys = .DOUBLE, .elem = statsLeaf(.DOUBLE) },
+        .{ .phys = .INT32, .elem = u32_col },
+        .{ .phys = .INT64, .elem = ts },
+        .{ .phys = .BYTE_ARRAY, .elem = dec_ba },
+        .{ .phys = .INT64, .elem = dec_i64 },
+        .{ .phys = .BYTE_ARRAY, .elem = str },
+    };
+    for ([_][]const u8{
+        "zpq version 0.5.2",
+        "zpq version 0.6.4",
+        "zpq version 0.7.1",
+        "zpq version 0.7.2-dev",
+        "zpq version broken",
+    }) |old| {
+        for (cols) |c| {
+            const se: schema.StoredElement = .{ .element = c.elem };
+            try testing.expectEqual(Policy.absent, policy(old, c.phys, se, .{}));
+            try testing.expectEqual(Policy.trust, policy(old, c.phys, se, .{ .trust_unknown = true }));
+            const insp: Context = .{ .trust_unknown = true, .inspect = true };
+            try testing.expectEqual(Policy.absent, policy(old, c.phys, se, insp));
         }
+        // A known-defective `original.created.by` stays declined even under `--trust-stats`.
+        const carried: Context = .{ .trust_unknown = true, .original_created_by = "@dsnp/parquetjs" };
+        try testing.expectEqual(Policy.no_bounds, policy(old, .INT64, .{ .element = statsLeaf(.INT64) }, carried));
     }
     for ([_][]const u8{ "zpq version 0.7.2", "zpq version 0.8.0" }) |cur| {
         try testing.expect(!mayRestrict(cur));

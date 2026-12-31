@@ -314,7 +314,7 @@
       "rows": 12,
       "j16": "answered",
       "mem": "answered",
-      "order": "refused:invalid value in filter"
+      "order": "refused:zpq has no function count_star zpq query: unknown scalar function in expression"
     },
     {
       "suite": "ds",

@@ -12,9 +12,9 @@ gives `2.00` as the `min` of a column that contains `1.00`.
   `parquet.js`, `parquets`, and `php-parquet` lose bounds on all columns, signed integers and dates included). It
   doesn't answer `min`, `max` or `count(column)` from statistics, but reads the values.
 - **`--scan-all`** turns all of that off, and zpq tests every row.
-- **`--trust-stats`** answers from statistics too, for files whose writer you know, and believes unlisted writers' NULL
-  counts and float ranges as well (known defects stay ignored). It also takes a missing count of NaN for zero, so `>`,
-  `>=` and `ORDER BY ... DESC LIMIT` can leave out rows with NaN.
+- **`--trust-stats`** answers from statistics too, for files whose writer you know. It believes unlisted writers' NULL
+  counts and float ranges, and statistics in files written by zpq before 0.7.2. Other known defects stay ignored. It
+  also takes a missing count of NaN for zero, so `>`, `>=` and `ORDER BY ... DESC LIMIT` can leave out rows with NaN.
 
 If your files come from a writer that isn't on the [proven list](writer-statistics.md), you have three options: pass
 `--trust-stats` when you know that writer's statistics are accurate, rewrite a file once with `zpq repack IN -o OUT`
@@ -119,9 +119,10 @@ statistics.
 
 Copies, recompressions and merged files written by zpq before 0.7.2 could carry another writer's false statistics under
 zpq's own `created_by` name — including signed integer and date bounds from writers such as `@dsnp/parquetjs`,
-`parquet.js` and `php-parquet` — so zpq now ignores all bounds and NULL counts in files signed by zpq before 0.7.2 (in
-both footers and page indexes). `zpq repack IN -o OUT` decodes and re-encodes the values, recomputing fresh statistics
-under `zpq version 0.7.2`.
+`parquet.js` and `php-parquet` — so by default zpq now ignores all bounds and NULL counts in files signed by zpq before
+0.7.2 (in both footers and page indexes). `--trust-stats` uses them again for that query. Only pass it
+if you know they're correct. `zpq repack IN -o OUT` decodes and re-encodes the values and writes fresh statistics under
+`zpq version 0.7.2`.
 
 zpq 0.6.0 to 0.6.4 can also write incorrect statistics of its own into a Parquet file. The values are right, but zpq and
 other readers use the statistics to decide what to skip, so a filter on such a file can miss rows. It can happen when zpq does one of these:
@@ -144,8 +145,8 @@ other readers use the statistics to decide what to skip, so a filter on such a f
 `zpq inspect` names the program that wrote a file, as in `created_by: zpq version 0.6.4`. A file changed by `UPDATE` still
 names the program that wrote it first.
 
-zpq 0.7.2 ignores these statistics when the file names zpq before 0.7.2. It can't recognize a file changed by `UPDATE`
-that names another program, so read such a file with `--scan-all`. To repair either kind, repack it:
+zpq 0.7.2 ignores these statistics by default when the file names zpq before 0.7.2. It can't recognize a file changed by
+`UPDATE` that names another program, so read such a file with `--scan-all`. To repair either kind, repack it:
 
 ```sh
 zpq repack damaged.parquet -o repaired.parquet

@@ -13,8 +13,9 @@ zpq classifies every file's `created_by` into three states — **proven**, **unk
   does not warn about them as defective (its `--format json` output still reports `bounds_usable` under the default
   policy).
 - **Defective writers** decline the specific claims that writer is known to get incorrect: bounds as limits (all bounds,
-  or non-equal bounds), bounds as exact present values, or null counts. Neither pruning nor `--trust-stats` may use a
-  declined claim, and `zpq inspect` flags them with `bad_statistics`.
+  or non-equal bounds), bounds as exact present values, or null counts. Neither pruning nor `--trust-stats` uses those
+  statistics, except in files written by `zpq` before 0.7.2, where `--trust-stats` overrides the default rule on read.
+  `zpq inspect` flags all of these writers with `bad_statistics`.
 
 Decoded values and structural row counts keep their existing semantics. Chunk statistics and page indexes use the same
 table; one affected page drops its index as a whole. Raw input metadata remains available for inspection.
@@ -105,7 +106,7 @@ no ranges by default: `Parquet2.jl` (default), `Parquet.jl` 0.8.6 (`Parquet.jl 0
 | `parquet-mr` before semantic version 1.8.0 | `BYTE_ARRAY`, `FIXED_LEN_BYTE_ARRAY` | All (bounds, exactness, null count) | PARQUET-251: reused buffers corrupted binary statistics (CDH backport banner ignored, matching Arrow) |
 | `parquet-mr` before 1.10.0 | Non-signed-order | Bounds as limits (unless equal) | PARQUET-686: signed bytewise comparison |
 | `parquet-mr` before semantic version 1.10.0 | `FLOAT`, `DOUBLE`, `FLOAT16` | Bounds as limits and exact values | PARQUET-1246: `NaN` poisoned page/chunk min/max updates, leaving finite bounds that excluded later values |
-| `zpq` before semantic version 0.7.2 | All | All (bounds, exactness, null count) | Copies, recompressions and merges before 0.7.2 could carry any foreign writer's false statistics under `zpq`'s name, including signed integers (`@dsnp/parquetjs`, `parquet.js`) and dates (`php-parquet`), and < 0.6.0 wrote unsigned `BYTE_ARRAY` `DECIMAL` bounds |
+| `zpq` before semantic version 0.7.2 | All | All by default. `--trust-stats` overrides this on read, but `zpq inspect` still flags the file, and 0.7.2 strips them when it writes a copy under its own name | Copies, recompressions and merges before 0.7.2 could carry any foreign writer's false statistics under `zpq`'s name, including signed integers (`@dsnp/parquetjs`, `parquet.js`) and dates (`php-parquet`), and < 0.6.0 wrote unsigned `BYTE_ARRAY` `DECIMAL` bounds |
 | `parquet-go version latest` (`xitongsys/parquet-go`) | All | All (bounds, exactness, null count) | Dictionary pages check row 0 for `null_count`, plain pages skip row 0, float bounds corrupt on `NaN`, `ColumnIndex` shifts dictionary pages |
 | `github.com/parquet-go/parquet-go` before 0.28.0 (Segment) | `FLOAT`, `DOUBLE`, `FLOAT16` | Bounds as limits and exact values | `NaN` reset running min/max (`minFloat64`/`maxFloat64` and `VMINPD`/`VMAXPD`), leaving finite bounds that excluded earlier values |
 | `Parquet.Net` (through 6.1) | `STRING`/`UTF8`/`JSON`/`ENUM` | Bounds as limits (unless equal) | UTF-16 code-unit order instead of UTF-8 byte order |

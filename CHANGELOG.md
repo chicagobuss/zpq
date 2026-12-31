@@ -30,14 +30,14 @@ TPC-H timings use the benchmark's queries and aren't official TPC-H results.
 
 Known limits and slowdowns:
 
-- If you search the same files repeatedly, build an index. On ten million vectors (19.6 GB, 16-core Linux), zpq takes 3.0 seconds on the first search (about as fast as the disk reads the files) and about half a second once they're in the system's cache. An in-memory Faiss IVF index answers in 5 ms after 461 seconds and 12.7 GB of memory to build, returning 94.8% of the ten nearest where zpq returns all ten. That build time breaks even after about 930 searches, or about 700 on a million vectors.
-- When a row group of embeddings is compressed with V1 pages and has no page index, only one worker at a time can read it. pyarrow up to 26 writes that layout by default; `zpq repack` writes a new copy (leaving the original untouched) that several workers can read in parallel.
+- If you search the same files repeatedly, build an index. On ten million vectors (19.6 GB, 16-core Linux), zpq takes 3.0 seconds on the first search, about as fast as the disk reads the files, and about half a second once the files are in the system's cache. An in-memory Faiss IVF index takes 461 seconds and 12.7 GB of memory to build. It then answers in 5 ms and returns 94.8% of the ten nearest, where zpq returns all ten. That build time breaks even after about 930 searches, or about 700 on a million vectors.
+- When a row group of embeddings is compressed with V1 pages and has no page index, only one worker at a time can read it. pyarrow up to 26 writes that layout by default. `zpq repack` writes a new copy that several workers can read in parallel.
 - On S3 and in `zpq fanout`, each row group is still read by one worker.
 - `zpq fanout` rejects searches that look up the target vector in the same files (as in the query above). Put the vector directly in the query, or, when searching several files, point the lookup at just the one file that holds the vector.
 - `ORDER BY cosine_similarity(...) DESC` and `ORDER BY inner_product(...) DESC` sort NaN results first. `cosine_similarity` gives NaN for vectors that contain NaN or infinity, or only zeros; `inner_product` gives NaN for vectors that contain NaN. Add `WHERE NOT isnan(cosine_similarity(...))` to leave them out, or use `ORDER BY cosine_distance(...)`, which sorts them last.
 - Vectors with a NULL element, or comparisons between vectors of different lengths, fail with an error.
 - A filter on a float column reads more data from files written by Polars before 2.1.0 because their statistics can't be used: in two tests, 116 MB instead of 30 MB from S3, and 8.8 ms instead of 7.2 ms from disk.
-- zpq no longer uses NULL counts and float ranges from writers we haven't checked, so float filters and `IS NULL` filters on their files can read much more data. This affects files from Databricks Photon and, unless they name Trino 484 or later, from Amazon Athena. In one test on a 279 MB file where only one of 48 row groups is needed, a float filter took 5.6 seconds instead of 0.2 over a 25 MB/s connection, and 7 ms instead of 4 with the file in memory (20-core Linux). `IS NULL` took 5.2 seconds instead of 0.2 over that connection. Filters on integers, dates, timestamps, text, and decimals still skip as before. `--trust-stats` or `zpq repack` gets the speed back (see "Which statistics zpq believes").
+- zpq no longer uses NULL counts and float ranges from writers we haven't checked, so float filters and `IS NULL` filters on their files can read much more data. This affects files from Databricks Photon, and files from Amazon Athena unless they name Trino 484 or later. In one test on a 279 MB file where only one of 48 row groups is needed, a float filter took 5.6 seconds instead of 0.2 over a 25 MB/s connection, and 7 ms instead of 4 with the file in memory (20-core Linux). `IS NULL` took 5.2 seconds instead of 0.2 over that connection. Filters on integers, dates, timestamps, text, and decimals still skip as before. `--trust-stats` or `zpq repack` gets the speed back (see "Which statistics zpq believes").
 - Filters on files from the PHP packages and the "other JavaScript packages" listed under Fixes no longer skip data by its ranges, so they can read much more. `zpq repack` writes a copy with correct ranges.
 - When zpq combines files or changes the codec with `--codec`, it leaves out the statistics, page indexes, and Bloom filters that came from writers it hasn't checked or from zpq before 0.7.2. Filters on the new file then skip less, in other programs too. With `--trust-stats`, the same happens to row groups that a filter keeps whole. `zpq repack` writes a copy with fresh statistics. A plain copy of one file keeps the first writer's name and the statistics that zpq believes.
 - `parquet-concat` copies false statistics under its own writer name, so zpq can't recognize them. Pass `--scan-all` for files joined with it.
@@ -60,7 +60,7 @@ Known limits and slowdowns:
 
 ### Inspect and repack
 
-- `zpq inspect` starts with at most one finding and the command to run if it spots statistics that can't be trusted or embeddings that only one worker at a time can read.
+- At the top of its output, `zpq inspect` prints at most one warning and a suggested command if it spots statistics that can't be trusted or embeddings that only one worker at a time can read.
 - `zpq repack IN -o OUT` writes the same rows in the same order with statistics recomputed from the data, leaving the original file untouched.
 - Repacked files can speed up other readers too: on the 90,432-vector search from the table above, DuckDB 2.0.1 takes 90 ms instead of 282 ms.
 - Repacked files can be larger. For Zstd embeddings, `zpq inspect` suggests `--codec snappy`, which decompresses faster and uses more space (139 MB instead of 129 MB for those 90,432 vectors).
@@ -78,6 +78,7 @@ Known limits and slowdowns:
 
 - When a query computes `count(DISTINCT x)` but keeps only the groups with the most rows (`ORDER BY count(*) DESC LIMIT 10`), zpq can count the rows of each group first and read values only for groups that can still make the list. ClickBench 9 takes 146 ms instead of 309 (16-core Linux).
 - When a grouping or join only needs a few output rows, it uses less time and memory under a memory limit. With 8 GB and 8 workers on 16-core Linux, finding duplicates takes 274 ms instead of 1,045 ms, and a join takes 390 ms instead of 911.
+- `count(*)` with a filter on one column is faster when equal values stand next to each other in the file. Counting ClickBench's rows with `AdvEngineID <> 0` takes 9.7 ms instead of 27.8 with one worker, and 5.9 ms instead of 8.0 with 16 (16-core Linux).
 - `MIN` and `MAX` on text columns compare eight bytes at a time.
 
 ### Fixes
@@ -96,14 +97,15 @@ Known limits and slowdowns:
 - `--row-group-size` and `--row-group-bytes` now also split row groups when a file is copied unchanged. 0.7.1 kept the file's own row groups. The copy keeps the file's main codec unless you pass `--codec`. `--bloom-filter` now replaces a Bloom filter that the file already has.
 - zpq now refuses to combine files whose field names inside a `VARIANT` differ only in upper and lower case, such as `Type` and `type`. 0.7.1 returned the second file's values under the first file's name.
 - `FLOAT16`, `INT96`, and `BYTE_ARRAY` decimal columns keep their field ID when zpq stores them differently.
+- Files whose V2 page headers state an incorrect number of NULLs can now be copied. `arrow-go` writes such headers when statistics are off, and older versions of parquet-java did too. When zpq combined small row groups of such a file, the copy could stop with an error. If a header stated too many NULLs, zpq reported success but wrote a file that no program can read; we know of no writer that does this. Where zpq has to encode such a page again, it now counts the NULLs itself and corrects the page's header.
 
 ### Which statistics zpq believes
 
 Parquet files store each column's smallest and largest value and its number of NULLs, and zpq uses them to skip data. NULL counts and the ranges of `FLOAT`, `DOUBLE`, and `FLOAT16` columns were incorrect most often in the files we tested.
 
 - **Believed by default:** NULL counts and float ranges from writers whose source code and files we checked. These are recent versions of pyarrow, Spark and parquet-mr, DuckDB, Polars, DataFusion, parquet-rs, delta-rs, Trino, ClickHouse, fastparquet, Apache arrow-go, `parquet-go/parquet-go`, Hardwood, and zpq from 0.7.2. [docs/writer-statistics.md](https://github.com/chicagobuss/zpq/blob/v0.7.2/docs/writer-statistics.md) lists the versions.
-- **All other writers**, and files that don't name a writer or version, lose only those two, unless they're listed under Fixes. zpq still uses their ranges for integers, dates, timestamps, text, and decimals.
-- **If you know that a writer's statistics are accurate,** `--trust-stats` uses them for that query. It also assumes that float columns without a NaN count hold no NaN, so filters such as `x > 5` can miss NaN rows. Statistics known to be false stay ignored.
+- **All other writers**, and files that don't name a writer or version, have only their NULL counts and float ranges ignored by default, unless they're listed under Fixes. zpq still uses their ranges for integers, dates, timestamps, text, and decimals.
+- **If you know that a writer's statistics are accurate,** `--trust-stats` uses them for that query, including in files written by zpq before 0.7.2. It also assumes that float columns without a NaN count hold no NaN, so filters such as `x > 5` can miss NaN rows. Other statistics known to be false stay ignored.
 - **To fix a file for good,** `zpq repack old.parquet -o new.parquet` writes a copy with statistics computed from the data.
 - `zpq inspect` doesn't warn about files from unchecked writers. `--scan-all` still turns off everything that relies on statistics.
 
@@ -115,7 +117,7 @@ zpq 0.7.1 and earlier could copy false statistics from another writer's file int
 - **How to find them:** for a file that names zpq 0.7.1 or earlier, `zpq inspect` says that its statistics can't be trusted and suggests `zpq repack`. It says so for every such file, because it can't see which program wrote the original.
 - **How to fix them:** `zpq repack old.parquet -o new.parquet` recomputes the statistics from the data.
 - **Write filtered results again:** if an older zpq filtered a file with false statistics, rows can be missing from the result, and `zpq repack` can't bring them back. Run the query again on the original file with 0.7.2.
-- **Until you repack them,** 0.7.2 uses no stored ranges and no NULL counts from these files. Filters can read more data than in 0.7.1, also filters on integers and dates. `--trust-stats` doesn't change that. On a 212 MB file sorted by a number, looking up one value reads 95 MB instead of 3, and takes 8 ms instead of 2.4 with the file in memory (20-core Linux, 16 workers).
+- **Until you repack them,** 0.7.2 uses no stored ranges and no NULL counts from these files by default. Filters can read more data than in 0.7.1, including filters on integers and dates. `--trust-stats` uses their statistics again for that query. Only use it if you know they're correct. Copies written under 0.7.2's own name still leave those statistics out. On a 212 MB file sorted by a number, looking up one value reads 95 MB instead of 3, and takes 8 ms instead of 2.4 with the file in memory (20-core Linux, 16 workers).
 
 ## 0.7.1 — 2026-12-29
 

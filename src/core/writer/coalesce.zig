@@ -207,6 +207,12 @@ pub const Plan = struct {
                     } else if (h.type == .DATA_PAGE or h.type == .DATA_PAGE_V2) {
                         const nv = if (h.data_page_header) |d| d.num_values else (h.data_page_header_v2 orelse return error.BadPageHeader).num_values;
                         if (nv < 0) return error.BadPageHeader;
+                        if (h.data_page_header_v2) |d| {
+                            if (d.num_rows < 0 or d.definition_levels_byte_length < 0 or
+                                d.repetition_levels_byte_length != 0)
+                                return error.BadPageHeader;
+                            if (d.num_rows != d.num_values) return null;
+                        }
                         const count: u64 = @intCast(nv);
                         const encoding = if (h.data_page_header) |d| d.encoding else h.data_page_header_v2.?.encoding;
                         const coded = encoding == .RLE_DICTIONARY or encoding == .PLAIN_DICTIONARY;
@@ -380,7 +386,16 @@ pub const Plan = struct {
                         cm.total_uncompressed_size += @intCast(pg.header_len + @as(usize, @intCast(h.uncompressed_page_size)));
                     }
                 } else {
-                    const rewritten = try remap(sa, &col, h, original[pg.header_len..], map);
+                    const v2_present: ?usize = if (h.data_page_header_v2) |dh|
+                        try v2Present(&col, dh, original[pg.header_len..], @intCast(h.uncompressed_page_size))
+                    else
+                        null;
+                    const v2_nulls: ?i32 = if (v2_present) |vp| blk: {
+                        const dh = h.data_page_header_v2.?;
+                        const actual: i32 = dh.num_values - @as(i32, @intCast(vp));
+                        break :blk if (actual != dh.num_nulls) actual else null;
+                    } else null;
+                    const rewritten = try remap(sa, &col, h, original[pg.header_len..], map, v2_present);
                     h.compressed_page_size = std.math.cast(i32, rewritten.body.len) orelse return error.TooLarge;
                     h.uncompressed_page_size = std.math.cast(i32, rewritten.uncompressed) orelse return error.TooLarge;
                     if (h.crc != null) h.crc = @bitCast(std.hash.Crc32.hash(rewritten.body));
@@ -390,6 +405,7 @@ pub const Plan = struct {
                         original[0..pg.header_len];
                     var header = patch.Builder.init(sa);
                     try header.keep(try patch.fieldsOf(sa, base_hdr));
+                    if (v2_nulls) |nn| try patchV2Nulls(sa, &header, nn);
                     try header.putInt(2, i32, h.uncompressed_page_size);
                     try header.putInt(3, i32, h.compressed_page_size);
                     if (h.crc) |crc| try header.putInt(4, i32, crc);
@@ -571,8 +587,38 @@ fn mergeStats(acc: *schema.Statistics, s: schema.Statistics, elem: *const schema
         acc.stripBounds();
     }
 }
+/// Present value count of a V2 data page, counted from its uncompressed definition levels rather than
+/// `DataPageHeaderV2.num_nulls`, which writers have miscounted.
+fn v2Present(col: *const Column, dh: schema.DataPageHeaderV2, body: []const u8, uncompressed_size: usize) !usize {
+    if (dh.num_values < 0 or dh.num_rows < 0 or dh.definition_levels_byte_length < 0 or
+        dh.repetition_levels_byte_length != 0)
+        return error.BadPageHeader;
+    const level_len: usize = @intCast(dh.definition_levels_byte_length);
+    if (level_len > body.len or level_len > uncompressed_size) return error.TruncatedPage;
+    const num_values: usize = @intCast(dh.num_values);
+    if (col.max_def == 0 or num_values == 0) return num_values;
+    if (level_len == 0) return error.BadPageHeader;
+    var d = rle.HybridRleDecoder.init(body[0..level_len], enc.bitWidthFor(@intCast(col.max_def)));
+    return try d.countPresentLevels(@intCast(col.max_def), num_values);
+}
+
+fn patchV2Nulls(a: std.mem.Allocator, hdr: *patch.Builder, num_nulls: i32) !void {
+    const v2_field = patch.find(hdr.fields.items, 8) orelse return error.BadPageHeader;
+    var v2 = patch.Builder.init(a);
+    try v2.keep(try patch.fieldsOf(a, v2_field.raw));
+    try v2.putInt(2, i32, num_nulls);
+    try hdr.putStruct(8, try v2.encode());
+}
+
 const Rewritten = struct { body: []const u8, uncompressed: usize };
-fn remap(a: std.mem.Allocator, col: *const Column, h: schema.PageHeader, body: []const u8, map: []const u32) !Rewritten {
+fn remap(
+    a: std.mem.Allocator,
+    col: *const Column,
+    h: schema.PageHeader,
+    body: []const u8,
+    map: []const u32,
+    v2_present: ?usize,
+) !Rewritten {
     var level_len: usize = 0;
     var present: usize = 0;
     var plain: []const u8 = undefined;
@@ -590,11 +636,8 @@ fn remap(a: std.mem.Allocator, col: *const Column, h: schema.PageHeader, body: [
         }
     } else {
         const dh = h.data_page_header_v2.?;
-        if (dh.num_nulls < 0 or dh.num_nulls > dh.num_values or dh.definition_levels_byte_length < 0 or
-            dh.repetition_levels_byte_length != 0) return error.BadPageHeader;
-        present = @intCast(dh.num_values - dh.num_nulls);
+        present = v2_present orelse try v2Present(col, dh, body, @intCast(h.uncompressed_page_size));
         level_len = @intCast(dh.definition_levels_byte_length);
-        if (level_len > body.len or level_len > @as(usize, @intCast(h.uncompressed_page_size))) return error.TruncatedPage;
         compress_values = dh.is_compressed;
         const v = if (compress_values) try compression.decompress(a, body[level_len..], col.codec, @as(usize, @intCast(h.uncompressed_page_size)) - level_len) else body[level_len..];
         plain = try std.mem.concat(a, u8, &.{ body[0..level_len], v });
@@ -1441,4 +1484,221 @@ test "coalesce writeWithScratch matches write byte-for-byte while reusing a sepa
     _ = try plan.writeWithScratch(meta_arena.allocator(), &scratch, &out_d);
     try std.testing.expectEqual(warm_cap, scratch.queryCapacity());
     try std.testing.expectEqualSlices(u8, out_a.buffer.items, out_d.buffer.items);
+}
+
+fn patchSourceV2Header(a: std.mem.Allocator, src: Source, num_nulls: ?i32, num_rows: ?i32) !Source {
+    const cm = src.rg.columns.items[0].meta_data.?;
+    const data_at: usize = @intCast(cm.data_page_offset);
+    var r = thrift.Reader.init(src.bytes[data_at..]);
+    const h = try schema.PageHeader.read(&r);
+    var hdr = patch.Builder.init(a);
+    try hdr.keep(try patch.fieldsOf(a, src.bytes[data_at..][0..r.pos]));
+    const v2_field = patch.find(hdr.fields.items, 8).?;
+    var v2 = patch.Builder.init(a);
+    try v2.keep(try patch.fieldsOf(a, v2_field.raw));
+    if (num_nulls) |nn| try v2.putInt(2, i32, nn);
+    if (num_rows) |nr| try v2.putInt(3, i32, nr);
+    try hdr.putStruct(8, try v2.encode());
+    const new_hdr = try hdr.encode();
+    const new_bytes = try std.mem.concat(a, u8, &.{ src.bytes[0..data_at], new_hdr, src.bytes[data_at + r.pos ..] });
+    const meta = try a.create(schema.FileMetaData);
+    meta.* = src.meta.*;
+    meta.row_groups = .empty;
+    var rg = src.rg.*;
+    rg.columns = .empty;
+    var col = src.rg.columns.items[0];
+    col.meta_data.?.total_compressed_size = @intCast(new_bytes.len);
+    const body_uncompressed: usize = @intCast(h.uncompressed_page_size);
+    col.meta_data.?.total_uncompressed_size = @intCast(data_at + new_hdr.len + body_uncompressed);
+    try rg.columns.append(a, col);
+    try meta.row_groups.append(a, rg);
+    return .{ .bytes = new_bytes, .meta = meta, .rg = &meta.row_groups.items[0] };
+}
+
+fn firstDataPageHeader(src: Source) ![]const u8 {
+    const cm = src.rg.columns.items[0].meta_data.?;
+    const pos: usize = @intCast(cm.data_page_offset);
+    var r = thrift.Reader.init(src.bytes[pos..]);
+    _ = try schema.PageHeader.read(&r);
+    return src.bytes[pos .. pos + r.pos];
+}
+
+test "coalesce: V2 pages count nulls from definition levels and repair rewritten headers only" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const column = @import("../parquet/column.zig");
+    const defs = [_]u32{ 1, 0, 1, 0, 1, 0, 1, 0, 1, 0 }; // 10 rows, 5 real nulls
+    const want_vals = [_]i32{ 10, 20, 10, 20, 10, 30, 40, 40, 30, 40, 50, 60, 70, 80, 90 };
+    const opt_levels: schema.Levels = .{ .max_def = 1, .max_rep = 0 };
+
+    // Sweep out-of-range (-1, 12), under-reported (0, 2), and over-reported (8, 10) DataPageHeaderV2.num_nulls
+    // across an untouched identity dictionary page, a rewritten remapped dictionary page, and an untouched PLAIN page.
+    for ([_]i32{ -1, 0, 2, 8, 10, 12 }) |lying_nulls| {
+        const raw0 = try testColumn(a, "x", &.{ 10, 20 }, &.{ 0, 1, 0, 1, 0 }, true, &defs);
+        const raw1 = try testColumn(a, "x", &.{ 30, 40 }, &.{ 0, 1, 1, 0, 1 }, true, &defs);
+        const raw2 = try testColumn(a, "x", null, &.{ 50, 60, 70, 80, 90 }, true, &defs);
+        const s0 = try patchSourceV2Header(a, raw0, lying_nulls, null);
+        const s1 = try patchSourceV2Header(a, raw1, lying_nulls, null);
+        const s2 = try patchSourceV2Header(a, raw2, lying_nulls, null);
+        const hdr0 = try firstDataPageHeader(s0);
+        const hdr2 = try firstDataPageHeader(s2);
+        const plan = (try Plan.init(a, &.{ s0, s1, s2 }, .{})).?;
+        var out: TestOut = .{ .arena = a };
+        const rg = try plan.write(a, &out);
+        try std.testing.expectEqual(@as(i64, 30), rg.num_rows);
+
+        // Untouched identity-dict (page 0) and PLAIN (page 2) keep their header byte-for-byte;
+        // rewritten remapped page (page 1) repairs num_nulls to 5 and carries a valid CRC.
+        var pos: usize = 0;
+        var v2_pages: usize = 0;
+        while (pos < out.buffer.items.len) {
+            var r = thrift.Reader.init(out.buffer.items[pos..]);
+            const h = try schema.PageHeader.read(&r);
+            const hdr_bytes = out.buffer.items[pos .. pos + r.pos];
+            const body = out.buffer.items[pos + r.pos ..][0..@intCast(h.compressed_page_size)];
+            if (h.data_page_header_v2) |dh| {
+                if (v2_pages == 0) {
+                    try std.testing.expectEqualSlices(u8, hdr0, hdr_bytes);
+                    try std.testing.expectEqual(lying_nulls, dh.num_nulls);
+                } else if (v2_pages == 1) {
+                    try std.testing.expectEqual(@as(i32, 5), dh.num_nulls);
+                    try std.testing.expectEqual(@as(u32, @bitCast(h.crc.?)), std.hash.Crc32.hash(body));
+                } else {
+                    try std.testing.expectEqualSlices(u8, hdr2, hdr_bytes);
+                    try std.testing.expectEqual(lying_nulls, dh.num_nulls);
+                }
+                v2_pages += 1;
+            }
+            pos += r.pos + body.len;
+        }
+        try std.testing.expectEqual(@as(usize, 3), v2_pages);
+
+        // In-range lying counts on untouched pages still decode back completely in zpq;
+        // when only the rewritten page lies (including -1 and 12), all 30 rows decode back completely too.
+        if (lying_nulls >= 0 and lying_nulls <= 10) {
+            var reader = column.ColumnChunkReader(i32).init(out.buffer.items, .UNCOMPRESSED, opt_levels, a);
+            const got = try reader.readAll(30);
+            var vi: usize = 0;
+            for (0..30) |row| {
+                const want_def: u32 = if (row % 2 == 0) 1 else 0;
+                try std.testing.expectEqual(want_def, got.def_levels.?[row]);
+                if (want_def == 1) {
+                    try std.testing.expectEqual(want_vals[vi], got.values[row]);
+                    vi += 1;
+                }
+            }
+        } else {
+            const p_rewritten = (try Plan.init(a, &.{ raw0, s1, raw2 }, .{})).?;
+            var out2: TestOut = .{ .arena = a };
+            _ = try p_rewritten.write(a, &out2);
+            var reader = column.ColumnChunkReader(i32).init(out2.buffer.items, .UNCOMPRESSED, opt_levels, a);
+            const got = try reader.readAll(30);
+            var vi: usize = 0;
+            for (0..30) |row| {
+                const want_def: u32 = if (row % 2 == 0) 1 else 0;
+                try std.testing.expectEqual(want_def, got.def_levels.?[row]);
+                if (want_def == 1) {
+                    try std.testing.expectEqual(want_vals[vi], got.values[row]);
+                    vi += 1;
+                }
+            }
+        }
+    }
+
+    // All-NULL V2 pages whose header claims num_nulls = 0 remap without ShortDecode; rewritten page repairs to 3,
+    // untouched identity page keeps its header byte-for-byte.
+    {
+        const all_null_defs = [_]u32{ 0, 0, 0 };
+        const s0 = try patchSourceV2Header(a, try testColumn(a, "x", &.{10}, &.{}, true, &all_null_defs), 0, null);
+        const s1 = try patchSourceV2Header(a, try testColumn(a, "x", &.{20}, &.{}, true, &all_null_defs), 0, null);
+        const hdr0 = try firstDataPageHeader(s0);
+        const plan = (try Plan.init(a, &.{ s0, s1 }, .{})).?;
+        var out: TestOut = .{ .arena = a };
+        _ = try plan.write(a, &out);
+        var reader = column.ColumnChunkReader(i32).init(out.buffer.items, .UNCOMPRESSED, opt_levels, a);
+        const got = try reader.readAll(6);
+        try std.testing.expectEqualSlices(u32, &.{ 0, 0, 0, 0, 0, 0 }, got.def_levels.?);
+        var pos: usize = 0;
+        var v2_pages: usize = 0;
+        while (pos < out.buffer.items.len) {
+            var r = thrift.Reader.init(out.buffer.items[pos..]);
+            const h = try schema.PageHeader.read(&r);
+            const hdr_bytes = out.buffer.items[pos .. pos + r.pos];
+            if (h.data_page_header_v2) |dh| {
+                if (v2_pages == 0) {
+                    try std.testing.expectEqualSlices(u8, hdr0, hdr_bytes);
+                    try std.testing.expectEqual(@as(i32, 0), dh.num_nulls);
+                } else {
+                    try std.testing.expectEqual(@as(i32, 3), dh.num_nulls);
+                }
+                v2_pages += 1;
+            }
+            pos += r.pos + @as(usize, @intCast(h.compressed_page_size));
+        }
+        try std.testing.expectEqual(@as(usize, 2), v2_pages);
+    }
+
+    // REQUIRED V2 pages (max_def = 0) whose header claims num_nulls > 0 remap all values and repair the rewritten page to 0.
+    {
+        const s0 = try patchSourceV2Header(a, try testColumn(a, "x", &.{ 10, 20 }, &.{ 0, 1, 0 }, true, null), 2, null);
+        const s1 = try patchSourceV2Header(a, try testColumn(a, "x", &.{ 30, 40 }, &.{ 0, 1, 1 }, true, null), 2, null);
+        const hdr0 = try firstDataPageHeader(s0);
+        const plan = (try Plan.init(a, &.{ s0, s1 }, .{})).?;
+        var out: TestOut = .{ .arena = a };
+        _ = try plan.write(a, &out);
+        const req_levels: schema.Levels = .{ .max_def = 0, .max_rep = 0 };
+        var reader = column.ColumnChunkReader(i32).init(out.buffer.items, .UNCOMPRESSED, req_levels, a);
+        const got = try reader.readAll(6);
+        try std.testing.expectEqualSlices(i32, &.{ 10, 20, 10, 30, 40, 40 }, got.values);
+        var pos: usize = 0;
+        var v2_pages: usize = 0;
+        while (pos < out.buffer.items.len) {
+            var r = thrift.Reader.init(out.buffer.items[pos..]);
+            const h = try schema.PageHeader.read(&r);
+            const hdr_bytes = out.buffer.items[pos .. pos + r.pos];
+            if (h.data_page_header_v2) |dh| {
+                if (v2_pages == 0) {
+                    try std.testing.expectEqualSlices(u8, hdr0, hdr_bytes);
+                    try std.testing.expectEqual(@as(i32, 2), dh.num_nulls);
+                } else {
+                    try std.testing.expectEqual(@as(i32, 0), dh.num_nulls);
+                }
+                v2_pages += 1;
+            }
+            pos += r.pos + @as(usize, @intCast(h.compressed_page_size));
+        }
+        try std.testing.expectEqual(@as(usize, 2), v2_pages);
+    }
+
+    // Untouched PLAIN V2 pages are passed through without reading definition levels (even if levels are corrupt).
+    {
+        const raw0 = try testColumn(a, "x", null, &.{ 10, 20, 30, 40, 50 }, true, &defs);
+        const raw1 = try testColumn(a, "x", null, &.{ 60, 70, 80, 90, 100 }, true, &defs);
+        const buf = try a.dupe(u8, raw0.bytes);
+        const at: usize = @intCast(raw0.rg.columns.items[0].meta_data.?.data_page_offset);
+        var r = thrift.Reader.init(buf[at..]);
+        _ = try schema.PageHeader.read(&r);
+        buf[at + r.pos] = 0x02;
+        buf[at + r.pos + 1] = 0x02;
+        var s0 = raw0;
+        s0.bytes = buf;
+        const plan = (try Plan.init(a, &.{ s0, raw1 }, .{})).?;
+        var out: TestOut = .{ .arena = a };
+        _ = try plan.write(a, &out);
+        try std.testing.expectEqualSlices(u8, buf[at..], out.buffer.items[0..buf[at..].len]);
+    }
+}
+
+test "coalesce: V2 pages with negative num_rows are refused and num_rows mismatch declines coalescing" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const defs = [_]u32{ 1, 0, 1 };
+    const good = try testColumn(a, "x", &.{10}, &.{ 0, 0 }, true, &defs);
+    const neg_rows = try patchSourceV2Header(a, good, null, -1);
+    try std.testing.expectError(error.BadPageHeader, Plan.init(a, &.{ neg_rows, good }, .{}));
+    // A flat V2 page claiming num_rows != num_values declines coalescing rather than misaligning OffsetIndex.
+    const mismatch_rows = try patchSourceV2Header(a, good, null, 2);
+    try std.testing.expectEqual(@as(?Plan, null), try Plan.init(a, &.{ mismatch_rows, good }, .{}));
 }

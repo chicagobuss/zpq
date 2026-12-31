@@ -806,12 +806,16 @@ test "Bloom filters are kept for queries that overlap, of the file's own version
     }
     try t.expect(!std.mem.eql(u8, r.answers[0], r.answers[1]));
     const body = try std.fmt.allocPrint(a, "{{" ++ asks, .{"s3://bkt/one.parquet"});
-    // The least that this query is answered with, so that whatever it copies has to fit into it too.
+    // The least that this query is answered with at its first attempt, so that whatever it copies has to fit into it too.
+    // With a little less the answer is the same, but its row group is read twice.
     const step = 16 << 10;
-    const least = for (1..256) |n| {
+    const least = for (1..16) |n| {
         r.body = try std.fmt.allocPrint(a, "{s},\"max_memory\":{d}}}", .{ body, n * step });
         try r.server.serveBytes("one.parquet", r.versions[0]);
-        if (std.mem.eql(u8, r.answers[0], try r.askRemote(a))) break n * step;
+        if (!std.mem.eql(u8, r.answers[0], try r.askRemote(a))) continue;
+        const before = r.server.gets;
+        try t.expectEqualStrings(r.answers[0], try r.askRemote(a));
+        if (r.server.gets - before == 2) break n * step;
     } else return error.NeedsTooMuch;
     errdefer std.debug.print("answered from {d} bytes on\n", .{least});
 

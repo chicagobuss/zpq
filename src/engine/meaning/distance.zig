@@ -65,7 +65,9 @@ pub fn parseLiteral(
 }
 
 inline fn load16(comptime elem: Float, raw: []const u8) V {
-    if (comptime builtin.cpu.arch.endian() == .little) {
+    // Zig 0.17.1 turns a vector of f16 into one of f64 with calls that no wasm32 engine accepts.
+    const one_by_one = comptime builtin.cpu.arch.isWasm() and elem == .f16;
+    if (comptime builtin.cpu.arch.endian() == .little and !one_by_one) {
         const T = switch (elem) { .f16 => f16, .f32 => f32, .f64 => f64 };
         var tmp: [16]T = undefined;
         @memcpy(std.mem.asBytes(&tmp), raw[0 .. 16 * @sizeOf(T)]);
@@ -73,7 +75,7 @@ inline fn load16(comptime elem: Float, raw: []const u8) V {
         return if (comptime elem == .f64) v else @floatCast(v);
     }
     var out: [16]f64 = undefined;
-    inline for (0..16) |k| out[k] = float_list.readAt(elem, raw, k);
+    for (0..16) |k| out[k] = float_list.readAt(elem, raw, k);
     return out;
 }
 

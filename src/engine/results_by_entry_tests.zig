@@ -138,6 +138,21 @@ test "entries: a query says the same as if its expressions were worked out for e
     const few = [_]?[]const u8{ "a", "A", "ab", "b", "", null, "12", "7" };
     const numbers = [_]?[]const u8{ "3", "12", "-7", null };
     var by_entry: [queries.len]u64 = @splat(0);
+    // One deterministic dictionary-sized file ensures every query reaches `eval_by_entry` regardless of seed
+    // (random rounds can draw groups under the 64-value dictionary floor or erroring / empty-filter pairs).
+    {
+        var fixed: [256]Row = undefined;
+        for (&fixed, 0..) |*row, idx| row.* = .{
+            .s = few[idx % few.len],
+            .i = if (idx % 5 == 0) null else @intCast(1 + (idx % 6)),
+        };
+        var file: File = try .init(&fixed, 128);
+        defer file.deinit();
+        const a = file.arena.allocator();
+        for (queries, &by_entry) |sql, *n| {
+            n.* += try file.expectSame(try fill(a, sql, "lower([s])", "[i] + 1"));
+        }
+    }
     for (0..6) |round| {
         const rows = try t.allocator.alloc(Row, random.intRangeAtMost(usize, 1, 700));
         defer t.allocator.free(rows);
